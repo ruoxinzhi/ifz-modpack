@@ -108,6 +108,27 @@ namespace IFZ.ModPack
             return AliveCount == 0;
         }
 
+        /// <summary>
+        /// Hand a standing base to another seat. The native HQ object is untouched - only
+        /// the registry entry changes hands, and the loser can claim a new building.
+        /// One base per owner still holds: the capturer's old base is retired.
+        /// </summary>
+        public static bool Capture(string key, string newOwner)
+        {
+            Base b = Find(key);
+            if (b == null || !b.Alive || string.IsNullOrEmpty(newOwner)) return false;
+            if (b.Owner == newOwner) return false;
+            for (int i = 0; i < Bases.Count; i++)
+                if (Bases[i].Owner == newOwner && Bases[i].Key != key && Bases[i].Alive)
+                {
+                    Bases[i].Alive = false;
+                    Bases[i].FallenDay = -1;      // moved, not destroyed
+                }
+            b.Owner = newOwner;
+            b.FallenDay = -1;                     // the world object stays where it is
+            return true;
+        }
+
         public static Base Find(string key)
         {
             for (int i = 0; i < Bases.Count; i++)

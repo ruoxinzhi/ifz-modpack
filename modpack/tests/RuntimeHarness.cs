@@ -5514,6 +5514,110 @@ public static class Program
             NetPact.Reset();
             NetCoop.Reset();
 
+            // ---------------- Stage 68: shared orders and war aims
+            // A room goal has to grow with the room, or four players finish it by accident.
+            Check("Stage 68 a shared order scales with the room",
+                  Math.Abs(NetObjective.GoalFor(1) - 40f) < 0.01f
+                  && Math.Abs(NetObjective.GoalFor(4) - 160f) < 0.01f
+                  && Math.Abs(NetObjective.GoalFor(0) - 40f) < 0.01f,
+                  "solo=" + NetObjective.GoalFor(1) + " four=" + NetObjective.GoalFor(4));
+
+            NetPeerRegistry.ApplyRoster(new List<NetPeer>
+            {
+                new NetPeer { Owner = "p0", Name = "甲", Active = true },
+                new NetPeer { Owner = "p1", Name = "乙", Active = true }
+            });
+            NetCoop.Reset();
+            NetObjective.Reset();
+            NetCoop.Enter("p1");
+            NetCoop.Arm();
+            NetCoop.Gain("res_food_rations", 200f);
+            NetCoop.Exit();
+            NetObjective.Begin(100, 2, 0);
+            Check("Stage 68 the order asks for one named resource",
+                  NetObjective.Current != null
+                  && NetObjective.Current.Resource == "res_food_rations"
+                  && Math.Abs(NetObjective.Current.Goal - 80f) < 0.01f,
+                  "goal=" + (NetObjective.Current == null ? "none" : NetObjective.Current.Goal.ToString()));
+            string wrong68 = NetObjective.Contribute("p1", 0f);
+            float p0wood68 = BalanceOf("p0", "res_wood");
+            string part68 = NetObjective.Contribute("p1", 50f);
+            Check("Stage 68 a contribution leaves the purse and fills the pool",
+                  wrong68 != null && part68 == null
+                  && Math.Abs(NetObjective.Current.Pool - 50f) < 0.01f,
+                  "pool=" + NetObjective.Current.Pool);
+            string done68 = NetObjective.Contribute("p1", 30f);
+            Check("Stage 68 finishing the order pays every seated player",
+                  done68 == null && NetObjective.Current.Done
+                  && Math.Abs(BalanceOf("p0", "res_wood") - p0wood68 - NetObjective.Reward) < 0.01f
+                  && NetObjective.Completed == 1,
+                  "done=" + NetObjective.Current.Done
+                  + " p0 wood=" + BalanceOf("p0", "res_wood"));
+            Check("Stage 68 a finished order cannot be paid into again",
+                  NetObjective.Contribute("p1", 10f) != null,
+                  "no double reward");
+            int rolled68 = NetObjective.Tick(100 + NetObjective.CycleHours + 1, 2);
+            Check("Stage 68 a closed window starts the next order",
+                  rolled68 == 1 && !NetObjective.Current.Done && NetObjective.Current.Id == 1,
+                  "id=" + NetObjective.Current.Id);
+            Check("Stage 68 a rewound clock does not roll a hundred orders",
+                  NetObjective.Tick(3, 2) == 0 && NetObjective.Tick(4, 2) == 0,
+                  "a load rewinds the hour key");
+
+            // War aims: standing on somebody else's HQ takes it, but only at war.
+            NetPact.Reset();
+            NetBases.Reset();
+            NetWar.Reset();
+            NetWar.Award("p1", 6);
+            NetWar.Award("p1", 8);
+            NetWar.Award("p0", 3);
+            Check("Stage 68 hostile acts build a war score",
+                  NetWar.ScoreOf("p1") == 14 && NetWar.ScoreOf("p0") == 3
+                  && NetWar.ScoreLine().Contains("14"),
+                  NetWar.ScoreLine());
+
+            NetBases.Register("w1", "p0", 0f, 0f, null);
+            NetCoop.Reset();
+            NetCoop.BindSquad(51, "p1");
+            var siege68 = new List<GroupState>
+            {
+                new GroupState { Handle = 51, X = 10f, Z = 0f, Members = 5 }
+            };
+            NetWar.Snapshot = delegate { return siege68; };
+            NetPact.SetTruce("p0", "p1", true);
+            NetWar.Tick(NetWar.CaptureSeconds + 5f);
+            Check("Stage 68 a truce partner cannot take your headquarters",
+                  NetBases.Of("p0") != null && NetWar.Captures == 0,
+                  "captures=" + NetWar.Captures);
+
+            NetPact.SetTruce("p0", "p1", false);
+            NetWar.Tick(100f);
+            float half68 = NetWar.PressureOn("w1");
+            siege68[0] = new GroupState { Handle = 51, X = 500f, Z = 0f, Members = 5 };
+            NetWar.Tick(1f);
+            Check("Stage 68 walking away resets the siege",
+                  half68 > 0f && NetWar.PressureOn("w1") <= 0.01f,
+                  "half=" + half68 + " after=" + NetWar.PressureOn("w1"));
+
+            siege68[0] = new GroupState { Handle = 51, X = 10f, Z = 0f, Members = 5 };
+            int captured68 = NetWar.Tick(NetWar.CaptureSeconds + 1f);
+            Check("Stage 68 holding the ground takes the base",
+                  captured68 == 1 && NetWar.Captures == 1
+                  && NetBases.Of("p1") != null && NetBases.Of("p0") == null,
+                  "captures=" + NetWar.Captures
+                  + " owner=" + (NetBases.Of("p1") == null ? "none" : "p1"));
+            Check("Stage 68 a capture is worth more than a raid",
+                  NetWar.ScoreOf("p1") >= 14 + 50,
+                  "score=" + NetWar.ScoreOf("p1"));
+
+            NetWar.Snapshot = null;
+            NetWar.Reset();
+            NetBases.Reset();
+            NetPact.Reset();
+            NetPeerRegistry.Reset();
+            NetCoop.Reset();
+            NetObjective.Reset();
+
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");
             return _failures == 0 ? 0 : 1;

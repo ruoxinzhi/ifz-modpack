@@ -30,6 +30,7 @@ namespace IFZ.ModPack
         public const byte SquadRecruit = 14;// train a squad at a barracks (native path)
         public const byte TruceSeat = 15;  // set the relation between my seat and one other
         public const byte Trade = 16;      // send a convoy: give X, ask for Y on the way home
+        public const byte Contribute = 17; // put supplies into the shared room order
 
         /// <summary>Which command a payload carries (the header is cmdId + kind).</summary>
         public static byte KindOf(byte[] payload)
@@ -91,6 +92,7 @@ namespace IFZ.ModPack
                 case SquadRecruit: return "squad recruit";
                 case TruceSeat: return "truce seat";
                 case Trade: return "trade";
+                case Contribute: return "contribute";
                 default: return "unknown";
             }
         }
@@ -108,6 +110,12 @@ namespace IFZ.ModPack
             return new NetMessage(NetMsg.Command, new NetWriter()
                 .U16(cmdId).U8(Strike).I32(groupHandle)
                 .I32(NetFixed.FromMeters(x)).I32(NetFixed.FromMeters(z)).Build());
+        }
+
+        public static NetMessage EncContribute(float amount, ushort cmdId)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter()
+                .U16(cmdId).U8(Contribute).F32(amount).Build());
         }
 
         public static NetMessage EncTrade(string target, string give, float giveAmount,
@@ -766,6 +774,18 @@ namespace IFZ.ModPack
                                                                    horizontal, share, extra);
                             return refusal == null
                                 ? EncResult(id, true, "partial adapt")
+                                : EncResult(id, false, refusal);
+                        }
+                    case Contribute:
+                        {
+                            float amount = r.F32();
+                            if (amount <= 0f || amount > 500f)
+                                return EncResult(id, false, "数量超出范围");
+                            string mine = NetCoop.CurrentOwner;
+                            if (string.IsNullOrEmpty(mine)) return EncResult(id, false, "没有座位");
+                            string refusal = NetObjective.Contribute(mine, amount);
+                            return refusal == null
+                                ? EncResult(id, true, "contributed")
                                 : EncResult(id, false, refusal);
                         }
                     case Trade:

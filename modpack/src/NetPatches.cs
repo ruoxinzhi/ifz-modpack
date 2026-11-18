@@ -46,6 +46,8 @@ namespace IFZ.ModPack
         private static string _pactCursor = "";
         /// <summary>Anything within this radius of a base is streamed at full rate.</summary>
         private const float InterestRadius = 300f;
+        /// <summary>Last GameplayTime the siege clock saw (-1 = none yet).</summary>
+        private static float _warClock = -1f;
         private static float _deltaClock;
         private static float _sinceDelta;
         private static float _autosaveClock;
@@ -346,6 +348,20 @@ namespace IFZ.ModPack
             // Both are host-only because only the host owns the sockets.
             // Physical trade with the seat the relation cursor points at. The bundle is
             // fixed so a click cannot empty a stockroom by accident.
+            NetMenus.ContributeObjective = delegate
+            {
+                float left = NetObjective.Current == null
+                    ? 0f : NetObjective.Current.Goal - NetObjective.Current.Pool;
+                float amount = left < 10f ? left : 10f;
+                if (amount <= 0f) { PushNotice("这一单已经满了"); return; }
+                NetMessage cmd = NetCmd.EncContribute(amount, NextId());
+                string res = _hosting ? RunLocal(cmd) : null;
+                if (!_hosting) Issue(cmd);
+                if (!string.IsNullOrEmpty(res)) PushNotice(res);
+                else PushNotice("已捐 " + amount.ToString("0") + " 给联合订单", 6f);
+            };
+            NetMenus.ObjectiveLine = delegate { return NetObjective.Line(); };
+            NetMenus.ScoreLine = delegate { return NetWar.ScoreLine(); };
             NetMenus.SendConvoy = delegate
             {
                 if (string.IsNullOrEmpty(_pactCursor) || _pactCursor == _mySeat)
@@ -422,6 +438,7 @@ namespace IFZ.ModPack
             NetPvp.Share = section.RaidShare;
             NetPvp.OnRaid = delegate(string raider, string victim, Dictionary<string, float> loot)
             {
+                NetWar.Award(raider, 6);
                 string what = DescribeLoot(loot);
                 if (string.Equals(victim, _mySeat, StringComparison.Ordinal))
                     PushNotice("你的基地被 " + NetPeerRegistry.NameOf(raider) + " 抢走 " + what, 12f);
@@ -434,6 +451,25 @@ namespace IFZ.ModPack
             {
                 return _hosting ? NetGroups.Collect() : NetGroups.Mirror();
             };
+            NetWar.Snapshot = NetPvp.Snapshot;
+            NetWar.OnCapture = delegate(string key, string newOwner, string oldOwner)
+            {
+                if (string.Equals(newOwner, _mySeat, StringComparison.Ordinal))
+                    PushNotice("你把 " + NetPeerRegistry.NameOf(oldOwner) + " 的总部拿下来了", 12f);
+                else if (string.Equals(oldOwner, _mySeat, StringComparison.Ordinal))
+                    PushNotice("总部被 " + NetPeerRegistry.NameOf(newOwner)
+                               + " 占了。去认领一栋新的楼。", 20f);
+                else
+                    PushNotice(NetPeerRegistry.NameOf(newOwner) + " 拿下了 "
+                               + NetPeerRegistry.NameOf(oldOwner) + " 的总部", 10f);
+                BroadcastRoster();
+            };
+            NetWar.OnScore = delegate(string owner, int points) { };
+            NetObjective.OnComplete = delegate(NetObjective.State state)
+            {
+                PushNotice("联合订单完成：全房都收到了一份补给", 12f);
+            };
+            NetObjective.OnContribute = delegate(string owner, float amount) { };
             // Convoys read the same view and drive squads through the same native move.
             NetTrade.Snapshot = delegate
             {
@@ -518,6 +554,9 @@ namespace IFZ.ModPack
             NetTrade.OnEvent = null;
             NetTrade.Reset();
             NetRegions.Reset();
+            NetObjective.Reset();
+            NetWar.Reset();
+            _warClock = -1f;
             NetRegions.Reset();
             NetPvp.RemoveAll();
             NetPvp.Reset();
@@ -539,6 +578,9 @@ namespace IFZ.ModPack
             NetMenus.Ban = null;
             NetMenus.CycleTruce = null;
             NetMenus.SendConvoy = null;
+            NetMenus.ContributeObjective = null;
+            NetMenus.ObjectiveLine = null;
+            NetMenus.ScoreLine = null;
             NetMenus.AttackNearest = null;
             NetMenus.RaidNearest = null;
             NetMenus.PvpLine = null;
@@ -691,6 +733,19 @@ namespace IFZ.ModPack
                 NetPerf.Begin();
                 NetRegions.Tick(GameBridge.Day * 24 + GameBridge.Hour);
                 NetPerf.End("辖区");
+                NetPerf.Begin();
+                NetObjective.Tick(GameBridge.Day * 24 + GameBridge.Hour,
+                                  NetPeerRegistry.ActiveCount);
+                NetPerf.End("联合订单");
+                NetPerf.Begin();
+                // Capture pressure counts game seconds, not wall clock: pausing the game
+                // must pause a siege as well.
+                float warNow = GameBridge.Now;
+                float warDt = _warClock < 0f ? 0f : warNow - _warClock;
+                if (warDt < 0f) warDt = 0f;
+                _warClock = warNow;
+                NetWar.Tick(warDt);
+                NetPerf.End("围攻");
                 NetPerf.Begin();
                 NetRegions.Tick(GameBridge.Day * 24 + GameBridge.Hour);
                 NetPerf.End("辖区");

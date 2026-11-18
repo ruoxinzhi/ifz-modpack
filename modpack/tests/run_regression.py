@@ -1358,6 +1358,78 @@ def main():
           and "NetTrade.Import(paper.Convoys);" in coop_src,
           "goods in transit belong to neither purse, so they need their own record")
 
+    # ---- Stage 68: war aims, shared orders and the tabbed hub -------------------
+    war_src = (MOD / "src" / "NetWar.cs").read_text(encoding="utf-8")
+    obj_src = (MOD / "src" / "NetObjective.cs").read_text(encoding="utf-8")
+    check("Stage 68 holding an enemy HQ takes it",
+          "public const float CaptureSeconds = 300f;" in war_src
+          and "NetBases.Capture(key, holder)" in war_src
+          and "public static bool Capture(string key, string newOwner)" in bases_src
+          and "if (!NetPact.CanFight(attacker, target.Owner)) continue;" in war_src,
+          "a siege needs an enemy who is not at peace, standing there, for five minutes")
+    check("Stage 68 walking away abandons the siege",
+          "if (Pressure.ContainsKey(key)) Pressure[key] = 0f;" in war_src,
+          "pressure resets the moment nobody is standing on the ground")
+    check("Stage 68 hostile acts are scored",
+          "public static void Award(string owner, int points)" in war_src
+          and "NetWar.Award(raider, 6)" in patches_src
+          and "NetWar.Award(who, 8)" in trade_src,
+          "raids and ambushes both count; the horde does not")
+    check("Stage 68 the shared order grows with the room and pays everyone",
+          "public static float GoalFor(int seats)" in obj_src
+          and "List<string> owners = NetPeerRegistry.ActiveOwners();" in obj_src
+          and "public static string Contribute(string owner, float amount)" in obj_src
+          and "NetObjective.Tick(GameBridge.Day * 24 + GameBridge.Hour" in patches_src,
+          "a goal four players finish by accident is not a goal")
+    check("Stage 68 the pause panel is a tabbed hub, not one long column",
+          "private static readonly string[] TabNames" in pausemenu
+          and "private static void BuildRoom(object panel)" in pausemenu
+          and "private static void BuildPlayers(object panel)" in pausemenu
+          and "private static void BuildTrade(object panel)" in pausemenu
+          and "private static void BuildAdmin(object panel)" in pausemenu
+          and "private static void BuildRelations(object panel)" in pausemenu,
+          "room / players / trade / admin / relations, each built on demand")
+    check("Stage 68 the layout oracle checks every tab body",
+          "NetMenus.BuildRoom" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8")
+          and "NetMenus.BuildTrade" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8"),
+          "tab contents are where the layout actually lives now")
+
+    # ---- Stage 68: war aims, shared orders and the tabbed hub -------------------
+    war_src = (MOD / "src" / "NetWar.cs").read_text(encoding="utf-8")
+    obj_src = (MOD / "src" / "NetObjective.cs").read_text(encoding="utf-8")
+    check("Stage 68 holding an enemy HQ takes it",
+          "public const float CaptureSeconds = 300f;" in war_src
+          and "NetBases.Capture(key, holder)" in war_src
+          and "public static bool Capture(string key, string newOwner)" in bases_src
+          and "if (!NetPact.CanFight(attacker, target.Owner)) continue;" in war_src,
+          "a siege needs an enemy who is not at peace, standing there, for five minutes")
+    check("Stage 68 walking away abandons the siege",
+          "if (Pressure.ContainsKey(key)) Pressure[key] = 0f;" in war_src,
+          "pressure resets the moment nobody is standing on the ground")
+    check("Stage 68 hostile acts are scored",
+          "public static void Award(string owner, int points)" in war_src
+          and "NetWar.Award(raider, 6)" in patches_src
+          and "NetWar.Award(who, 8)" in trade_src,
+          "raids and ambushes both count; the horde does not")
+    check("Stage 68 the shared order grows with the room and pays everyone",
+          "public static float GoalFor(int seats)" in obj_src
+          and "List<string> owners = NetPeerRegistry.ActiveOwners();" in obj_src
+          and "public static string Contribute(string owner, float amount)" in obj_src
+          and "NetObjective.Tick(GameBridge.Day * 24 + GameBridge.Hour" in patches_src,
+          "a goal four players finish by accident is not a goal")
+    check("Stage 68 the pause panel is a tabbed hub, not one long column",
+          "private static readonly string[] TabNames" in pausemenu
+          and "private static void BuildRoom(object panel)" in pausemenu
+          and "private static void BuildPlayers(object panel)" in pausemenu
+          and "private static void BuildTrade(object panel)" in pausemenu
+          and "private static void BuildAdmin(object panel)" in pausemenu
+          and "private static void BuildRelations(object panel)" in pausemenu,
+          "room / players / trade / admin / relations, each built on demand")
+    check("Stage 68 the layout oracle checks every tab body",
+          "NetMenus.BuildRoom" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8")
+          and "NetMenus.BuildTrade" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8"),
+          "tab contents are where the layout actually lives now")
+
     check("Stage 62 an offline UI layout oracle exists",
           preview.is_file() and "OUT OF CARD" in preview.read_text(encoding="utf-8")
           and "OVERLAP" in preview.read_text(encoding="utf-8"),

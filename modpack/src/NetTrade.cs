@@ -298,6 +298,8 @@ namespace IFZ.ModPack
                     c.Cargo[id] = have - take;
                     lost += (int)take;
                 }
+                // An ambush is a hostile act worth war score. The horde does not get any.
+                if (who != null) NetWar.Award(who, 8);
                 Report("raided", c);
                 ModPackLog.Info("convoy " + c.Id + " ambushed by "
                                 + (who ?? "the horde") + " lost=" + lost);

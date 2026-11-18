@@ -44,6 +44,10 @@ namespace IFZ.ModPack
         public static Func<string> PvpLine;
         /// <summary>Send a fixed consignment to the seat the relation cursor points at.</summary>
         public static Action SendConvoy;
+        /// <summary>Put ten units into the room's shared order.</summary>
+        public static Action ContributeObjective;
+        public static Func<string> ObjectiveLine;
+        public static Func<string> ScoreLine;
         /// <summary>Host moderation, addressed by seat id.</summary>
         public static Action<string> Kick;
         public static Action<string> Ban;
@@ -585,42 +589,187 @@ namespace IFZ.ModPack
                     return;
                 }
 
-                Text(panel, "── 查看 ──", 13, 0, 226, 400, 22);
-                Button(panel, "自检（哪一环断了）", -85, 172, 270, 48, delegate
-                { Close(); Run(ShowDiag); });
-                Button(panel, "态势板", 148, 172, 150, 48, delegate
-                { Close(); Run(ShowBoard); });
-
-                Text(panel, "── 战局 ──", 13, 0, 132, 400, 22);
-                Button(panel, "尸潮压力 +", -85, 78, 270, 48, delegate { Run(TideUp); Refresh(); });
-                Button(panel, "尸潮压力 −", 148, 78, 150, 48, delegate { Run(TideDown); Refresh(); });
-
-                Text(panel, "── 对人 ──", 13, 0, 22, 400, 22);
-                Button(panel, "打最近的小队", -85, -34, 270, 48, delegate { Run(AttackNearest); });
-                Button(panel, "抢最近的基地", 148, -34, 150, 48, delegate { Run(RaidNearest); });
-
-                Button(panel, "与下一位：和战", -85, -90, 270, 48, delegate { Run(CycleTruce); });
-                Button(panel, "离开联机", 148, -90, 150, 48, delegate { Run(Leave); Close(); });
-
-                Text(panel, "── 贸易与支援 ──", 13, 0, -146, 400, 22);
-                Button(panel, "派车队：20 口粮 → 要 10 弹药", -85, -196, 270, 48,
-                       delegate { Run(SendConvoy); });
-                Button(panel, "送弹药 ×10", 148, -196, 150, 48, delegate { Run(GiftAmmo); });
-
-                // No native "make this my HQ" exists, so the building you last had open
-                // is the subject. Selecting a building is already a native action.
-                Button(panel, "认领选中的楼 · 作为我的基地（客机用）", 0, -250, 480, 48,
-                       delegate { Run(ClaimBase); });
-
-                Text(panel, "建造、招兵、接管、点地移动都用游戏本来的界面。",
-                     12, 0, -292, 540, 30);
-
-                Button(panel, "关闭", 0, -350, 180, 48, delegate { Close(); });
-
+                // Five tabs instead of one long column: a room with eight players has
+                // more to say than fits on one screen, and the old dump made the player
+                // read everything to find the one button they wanted.
+                BuildTabs(panel);
+                BuildFooter(panel);
+                BuildBody(panel);
                 Refresh();
                 _openClock = 0f;
             }
             catch (Exception e) { ModPackLog.Warn("coop panel build failed: " + e.Message); }
+        }
+
+        private static int _tab;
+        private static object _panel;
+
+        private static readonly string[] TabNames = { "房间", "玩家", "贸易", "管理", "关系" };
+
+        private static void BuildTabs(object panel)
+        {
+            _panel = panel;
+            for (int i = 0; i < TabNames.Length; i++)
+            {
+                int index = i;
+                float x = -224f + i * 112f;
+                object btn = SmallButton(panel, (_tab == i ? "▸ " : "") + TabNames[i],
+                                         x, 236f, 104f, 34f,
+                                         delegate { SwitchTab(index); });
+                if (btn == null) continue;
+            }
+        }
+
+        private static void BuildFooter(object panel)
+        {
+            Button(panel, "关闭", 0, -350, 180, 48, delegate { Close(); });
+        }
+
+        /// <summary>Switch tabs by rebuilding the frame; the panel is cheap and this keeps
+        /// one code path for layout instead of a hide/show matrix.</summary>
+        private static void SwitchTab(int index)
+        {
+            _tab = index;
+            if (_root != null) Destroy(_root);
+            _root = null;
+            _statusLabel = null;
+            Open();
+        }
+
+        private static void BuildBody(object panel)
+        {
+            switch (_tab)
+            {
+                case 1: BuildPlayers(panel); break;
+                case 2: BuildTrade(panel); break;
+                case 3: BuildAdmin(panel); break;
+                case 4: BuildRelations(panel); break;
+                default: BuildRoom(panel); break;
+            }
+        }
+
+        private static void BuildRoom(object panel)
+        {
+            Func<string> seatOf = MySeat;
+            string mine = seatOf == null ? null : seatOf();
+            Text(panel, mine == null ? "房间号：未知" : "我的座位：" + NetPeerRegistry.NameOf(mine),
+                 14, 0, 196, 520, 32);
+            Text(panel, "基地 " + NetBases.Line(), 13, 0, 166, 540, 28);
+            Text(panel, mine == null ? "辖区：未定" : NetRegions.Line(mine), 13, 0, 136, 540, 28);
+
+            Button(panel, "自检（哪一环断了）", -85, 88, 270, 46, delegate
+            { Close(); Run(ShowDiag); });
+            Button(panel, "态势板", 148, 88, 150, 46, delegate
+            { Close(); Run(ShowBoard); });
+
+            Button(panel, "尸潮压力 +", -85, 30, 270, 46, delegate { Run(TideUp); Refresh(); });
+            Button(panel, "尸潮压力 −", 148, 30, 150, 46, delegate { Run(TideDown); Refresh(); });
+
+            // No native "make this my HQ" exists, so the building you last had open is
+            // the subject. Selecting a building is already a native action.
+            Button(panel, "认领选中的楼 · 作为我的基地（客机用）", 0, -30, 480, 46,
+                   delegate { Run(ClaimBase); });
+            Button(panel, "离开联机", 0, -90, 480, 46, delegate { Run(Leave); Close(); });
+
+            Func<string> order = ObjectiveLine;
+            Text(panel, order == null ? "联合订单：等待开局" : order(), 13, 0, -146, 540, 28);
+            Button(panel, "捐 10 给联合订单", 0, -196, 480, 44,
+                   delegate { Run(ContributeObjective); Refresh(); });
+            Text(panel, "订单是全房共用的目标，完成后每个座位都有补给。",
+                 12, 0, -246, 540, 28);
+        }
+
+        private static void BuildPlayers(object panel)
+        {
+            Text(panel, "房间里的人", 14, 0, 196, 520, 30);
+            IReadOnlyList<NetPeer> peers = NetPeerRegistry.Peers;
+            float y = 156f;
+            int shown = 0;
+            Func<string> seatOf = MySeat;
+            string mine = seatOf == null ? null : seatOf();
+            bool hosting = false;
+            try { if (Hosting != null) hosting = Hosting(); } catch (Exception) { }
+            for (int i = 0; i < peers.Count && shown < 6; i++)
+            {
+                NetPeer p = peers[i];
+                if (p == null) continue;
+                string who = p.Owner == mine ? "你" : p.Name;
+                string rel = p.Owner == mine ? "" : " · " + NetPact.RelationLine(mine, p.Owner);
+                Text(panel, who + (p.Active ? "" : "（离线）") + rel, 13, -90, y, 380, 30);
+                if (hosting && p.Owner != mine)
+                {
+                    string owner = p.Owner;
+                    SmallButton(panel, "踢", 190, y, 56, 28, delegate { Run(delegate { Kick(owner); }); });
+                    SmallButton(panel, "封", 250, y, 56, 28, delegate { Run(delegate { Ban(owner); }); });
+                }
+                y -= 40f;
+                shown++;
+            }
+            if (shown == 0) Text(panel, "只有你一个人。", 13, 0, 120, 520, 28);
+            Text(panel, hosting ? "你是房主：踢和封都会立即生效。"
+                                : "只有房主能踢人。", 12, 0, -150, 540, 28);
+        }
+
+        private static void BuildTrade(object panel)
+        {
+            Text(panel, "车队贸易", 14, 0, 196, 520, 30);
+            Text(panel, "车队会带着货走过地图。路上可能被别的玩家或尸群劫走。",
+                 12, 0, 164, 540, 28);
+            Button(panel, "派车队：20 口粮 → 要 10 弹药", 0, 96, 520, 46,
+                   delegate { Run(SendConvoy); Refresh(); });
+            Button(panel, "送口粮 ×10", -130, 36, 250, 46, delegate { Run(GiftFood); });
+            Button(panel, "送弹药 ×10", 130, 36, 250, 46, delegate { Run(GiftAmmo); });
+            Text(panel, "在途车队 " + NetTrade.Count + " 支 · 已送达 " + NetTrade.Delivered
+                       + " · 被劫 " + NetTrade.Raided + " · 丢失 " + NetTrade.Lost,
+                 13, 0, -30, 540, 28);
+            Text(panel, "目标由「关系」页选中的那位决定；口粮不够时车队不会出发。",
+                 12, 0, -90, 540, 28);
+        }
+
+        private static void BuildAdmin(object panel)
+        {
+            Text(panel, "房间管理", 14, 0, 196, 520, 30);
+            Text(panel, NetAdmin.Line(), 13, 0, 160, 540, 28);
+            List<string> keys = NetAdmin.Keys();
+            float y = 118f;
+            for (int i = 0; i < keys.Count && i < 6; i++)
+            {
+                string key = keys[i];
+                Text(panel, key, 12, -80, y, 400, 26);
+                SmallButton(panel, "解封", 230, y, 80, 26,
+                            delegate { Run(delegate { NetAdmin.Unban(key); }); });
+                y -= 34f;
+            }
+            if (keys.Count == 0) Text(panel, "封禁名单是空的。", 12, 0, 80, 520, 26);
+            Text(panel, "封禁按 Steam 号记录；没有 Steam 号时按名字。",
+                 12, 0, -150, 540, 28);
+        }
+
+        private static void BuildRelations(object panel)
+        {
+            Text(panel, "和战关系", 14, 0, 196, 520, 30);
+            Func<string> seatOf = MySeat;
+            string mine = seatOf == null ? null : seatOf();
+            IReadOnlyList<NetPeer> peers = NetPeerRegistry.Peers;
+            float y = 150f;
+            int shown = 0;
+            for (int i = 0; i < peers.Count && shown < 6; i++)
+            {
+                NetPeer p = peers[i];
+                if (p == null || p.Owner == mine) continue;
+                Text(panel, p.Name + " · " + NetPact.RelationLine(mine, p.Owner),
+                     13, 0, y, 520, 28);
+                y -= 36f;
+                shown++;
+            }
+            if (shown == 0) Text(panel, "房间里还没有别人。", 13, 0, 120, 520, 28);
+            Button(panel, "与下一位：和战", -85, -60, 270, 46, delegate { Run(CycleTruce); Refresh(); });
+            Button(panel, "打最近的小队", 148, -60, 150, 46, delegate { Run(AttackNearest); });
+            Button(panel, "抢最近的基地", 148, -118, 150, 46, delegate { Run(RaidNearest); });
+            Func<string> score = ScoreLine;
+            Text(panel, score == null ? "战功：还没有人动手" : score(), 13, 0, -166, 540, 28);
+            Text(panel, "停战的人不会互相开火，也不会劫对方车队。站住对方总部五分钟可以夺下它。",
+                 12, 0, -206, 540, 40);
         }
 
         private static bool Run(Action action)
@@ -962,6 +1111,35 @@ namespace IFZ.ModPack
         }
 
         private static readonly List<FlashEntry> _flashes = new List<FlashEntry>();
+
+        /// <summary>Compact button for tab strips and roster rows: same wiring, smaller type.</summary>
+        private static object SmallButton(object parent, string label, float x, float y,
+                                          float w, float h, Action onClick)
+        {
+            object go = NewGo("Button", parent);
+            if (_imageType != null)
+            {
+                object img = Add(go, _imageType);
+                SetColor(img, "color", 0.14f, 0.20f, 0.28f, 1f);
+                Set(img, "raycastTarget", true);
+            }
+            Rect(go, x, y, w, h);
+            object txt = Text(go, label, 12, 0, 0, w - 8f, h - 4f);
+            object btn = Add(go, _buttonType);
+            if (btn == null) return go;
+            BindClick(btn, delegate
+            {
+                bool ok = Run(onClick);
+                SetText(txt, ok ? "✓" : "✕");
+                _flashes.Add(new FlashEntry
+                {
+                    Label = txt,
+                    Text = label,
+                    Until = UnityEngine.Time.unscaledTime + 1.0f
+                });
+            });
+            return go;
+        }
 
         private static void Button(object parent, string label, float x, float y,
                                    float w, float h, Action onClick)
