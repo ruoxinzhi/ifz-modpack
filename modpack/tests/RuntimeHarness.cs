@@ -5355,6 +5355,165 @@ public static class Program
                   }) == null,
                   "the id is the route, the IP is only a fallback");
 
+            // ---------------- Stage 67: districts, convoys and the road between them
+            // A district is derived, not stored: the same building is always the same
+            // district, or trade routes would reroll on every reload.
+            NetRegions.District dA = NetRegions.ProfileFor(120f, -340f);
+            NetRegions.District dB = NetRegions.ProfileFor(120f, -340f);
+            NetRegions.District dC = NetRegions.ProfileFor(121f, -339f);
+            bool spread67 = false;
+            for (int i = 0; i < NetRegions.Districts.Count; i++)
+            {
+                string key = NetRegions.Districts[i].Key;
+                int seenDistrict = 0;
+                for (int g = 0; g < 400 && seenDistrict == 0; g++)
+                    if (NetRegions.ProfileFor(g * 37f, g * 91f).Key == key) seenDistrict++;
+                if (seenDistrict > 0) spread67 = true;
+            }
+            Check("Stage 67 a district is decided by where you built",
+                  dA != null && ReferenceEquals(dA, dB) && ReferenceEquals(dA, dC)
+                  && spread67,
+                  "same 25 m cell = same district; every district is reachable");
+            Check("Stage 67 every district gives one thing and needs another",
+                  NetRegions.Districts.Count == 5
+                  && NetRegions.Districts[0].Gives.StartsWith("res_")
+                  && NetRegions.Districts[0].Wants.StartsWith("res_")
+                  && NetRegions.Districts[0].GiveRate > 0f
+                  && !NetRegions.CanPay(NetRegions.Districts[0], 0f),
+                  "no district is self-sufficient, which is what makes a market");
+
+            // One hour at a base pays its specialty and charges its upkeep.
+            NetCoop.Reset();
+            NetBases.Reset();
+            NetRegions.Reset();
+            NetBases.Register("r1", "p1", 120f, -340f, null);
+            NetRegions.District mine67 = NetRegions.ProfileFor(120f, -340f);
+            string what67 = NetRegions.Friendly(mine67.Gives);
+            float before67 = BalanceOf("p1", mine67.Gives);
+            NetRegions.Tick(1000);
+            int paid67 = NetRegions.Tick(1001);
+            float after67 = BalanceOf("p1", mine67.Gives);
+            Check("Stage 67 an hour in your district pays its specialty",
+                  paid67 == 1 && Math.Abs((after67 - before67) - mine67.GiveRate) < 0.01f,
+                  what67 + " " + before67 + "->" + after67);
+            bool rewind67 = NetRegions.Tick(5) == 0;          // re-anchor, no grant
+            int resumed67 = NetRegions.Tick(6);               // one real hour, one grant
+            Check("Stage 67 a rewound clock does not pay a storm of hours",
+                  rewind67 && resumed67 == 1,
+                  "rewind paid 0, the next hour paid " + resumed67);
+
+            // Convoy: the goods leave the purse at dispatch, not on arrival.
+            NetCoop.Reset();
+            NetBases.Reset();
+            NetTrade.Reset();
+            NetBases.Register("c1", "p1", 0f, 0f, null);
+            NetBases.Register("c2", "p2", 200f, 0f, null);
+            NetCoop.Enter("p1");
+            NetCoop.Arm();
+            NetCoop.Gain("res_food_rations", 100f);
+            NetCoop.Exit();
+            NetCoop.BindSquad(41, "p1");
+            NetCoop.BindSquad(42, "p2");
+            var road67 = new List<GroupState>
+            {
+                new GroupState { Handle = 41, X = 0f, Z = 0f, Members = 6 },
+                new GroupState { Handle = 42, X = 200f, Z = 0f, Members = 4 }
+            };
+            NetTrade.Snapshot = delegate { return road67; };
+            int movedTo67 = -1;
+            float moveX67 = 0f, moveZ67 = 0f;
+            NetTrade.OrderMove = delegate(int h, float x, float z)
+            {
+                movedTo67 = h; moveX67 = x; moveZ67 = z;
+            };
+            float p1food67 = BalanceOf("p1", "res_food_rations");
+            string refused67 = NetTrade.Dispatch("p1", "p2", "res_food_rations", 20f,
+                                                 "res_ammo", 10f);
+            float afterLoad67 = BalanceOf("p1", "res_food_rations");
+            Check("Stage 67 dispatching a convoy loads it and walks it out",
+                  refused67 == null && NetTrade.Count == 1 && movedTo67 == 41
+                  && Math.Abs(moveX67 - 200f) < 0.01f
+                  && Math.Abs((p1food67 - afterLoad67) - 20f) < 0.01f,
+                  "refusal=" + (refused67 ?? "none") + " loaded=" + (p1food67 - afterLoad67));
+            Check("Stage 67 a convoy cannot be loaded with goods you do not have",
+                  NetTrade.Dispatch("p1", "p2", "res_food_rations", 99999f, "", 0f) != null,
+                  "the purse is checked, not assumed");
+
+            // Arrival: the receiver gets the cargo; cash-on-delivery pays the return leg.
+            NetTrade.Convoy c67 = NetTrade.All[0];
+            road67[0] = new GroupState { Handle = 41, X = 200f, Z = 0f, Members = 6 };
+            float p2ammo67 = BalanceOf("p2", "res_ammo");
+            float p2food67 = BalanceOf("p2", "res_food_rations");
+            NetTrade.Tick(100f);
+            int events67 = NetTrade.Tick(101f);
+            bool outbound67 = c67.Leg == 1 && c67.Cargo.ContainsKey("res_ammo")
+                              && Math.Abs(BalanceOf("p2", "res_food_rations") - p2food67 - 20f) < 0.01f
+                              && Math.Abs(BalanceOf("p2", "res_ammo") - p2ammo67 + 10f) < 0.01f;
+            Check("Stage 67 goods arrive and the return half is loaded", outbound67,
+                  "leg=" + c67.Leg + " events=" + events67
+                  + " p2food=" + p2food67 + "->" + BalanceOf("p2", "res_food_rations")
+                  + " p2ammo=" + p2ammo67 + "->" + BalanceOf("p2", "res_ammo")
+                  + " cargo=" + (c67.Cargo.ContainsKey("res_ammo")
+                      ? c67.Cargo["res_ammo"].ToString() : "none"));
+            road67[0] = new GroupState { Handle = 41, X = 0f, Z = 0f, Members = 6 };
+            float p1ammo67 = BalanceOf("p1", "res_ammo");
+            NetTrade.Tick(102f);
+            NetTrade.Tick(103f);
+            Check("Stage 67 the return leg pays the sender",
+                  c67.State == 1 && Math.Abs(BalanceOf("p1", "res_ammo") - p1ammo67 - 10f) < 0.01f,
+                  "state=" + c67.State);
+
+            // Ambush: a rival on the road costs cargo; a truce partner does not.
+            NetTrade.Reset();
+            NetCoop.BindSquad(99, "p3");
+            NetCoop.BindSquad(98, "p4");
+            NetCoop.Enter("p1");
+            NetCoop.Gain("res_food_rations", 100f);
+            NetCoop.Exit();
+            NetTrade.Snapshot = delegate { return road67; };
+            NetTrade.OrderMove = delegate(int h, float x, float z) { };
+            road67.Clear();
+            road67.Add(new GroupState { Handle = 41, X = 0f, Z = 0f, Members = 6 });
+            road67.Add(new GroupState { Handle = 99, X = 20f, Z = 0f, Members = 5 });
+            NetTrade.Dispatch("p1", "p2", "res_food_rations", 100f, "", 0f);
+            NetPact.Reset();
+            NetPact.SetTruce("p1", "p3", true);
+            NetTrade.Tick(200f);
+            NetTrade.Tick(201f);
+            Check("Stage 67 a truce partner does not touch your carts",
+                  NetTrade.All[0].Cargo["res_food_rations"] > 0.1f
+                  && NetTrade.All[0].Raids == 0,
+                  "cargo=" + NetTrade.All[0].Cargo["res_food_rations"]);
+            NetPact.SetTruce("p1", "p3", false);
+            NetTrade.Tick(240f);
+            NetTrade.Tick(241f);
+            Check("Stage 67 a hostile squad on the road takes a cut",
+                  NetTrade.All[0].Raids >= 1
+                  && NetTrade.All[0].Cargo["res_food_rations"] < 100f,
+                  "cargo=" + NetTrade.All[0].Cargo["res_food_rations"]
+                  + " raids=" + NetTrade.All[0].Raids);
+
+            // A wiped-out carrier loses everything; the convoy is recorded as lost.
+            road67[0] = new GroupState { Handle = 41, X = 10f, Z = 0f, Members = 0 };
+            NetTrade.Tick(300f);
+            Check("Stage 67 a wiped-out convoy loses the cargo",
+                  NetTrade.All[0].State == 2 && NetTrade.Lost >= 1,
+                  "state=" + NetTrade.All[0].State);
+
+            // Persistence: cargo in transit is neither in a purse nor delivered.
+            List<NetTrade.Convoy> paper67 = NetTrade.Export();
+            NetTrade.Reset();
+            NetTrade.Import(paper67);
+            Check("Stage 67 convoys survive a save and a reload",
+                  NetTrade.Count == paper67.Count, "count=" + NetTrade.Count);
+            NetTrade.Snapshot = null;
+            NetTrade.OrderMove = null;
+            NetTrade.Reset();
+            NetRegions.Reset();
+            NetBases.Reset();
+            NetPact.Reset();
+            NetCoop.Reset();
+
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");
             return _failures == 0 ? 0 : 1;

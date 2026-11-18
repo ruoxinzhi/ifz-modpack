@@ -344,6 +344,24 @@ namespace IFZ.ModPack
             NetMenus.Leave = delegate { Leave("left by player"); };
             // Moderation: the host removes a seat, optionally keeping it out for good.
             // Both are host-only because only the host owns the sockets.
+            // Physical trade with the seat the relation cursor points at. The bundle is
+            // fixed so a click cannot empty a stockroom by accident.
+            NetMenus.SendConvoy = delegate
+            {
+                if (string.IsNullOrEmpty(_pactCursor) || _pactCursor == _mySeat)
+                {
+                    PushNotice("先点「与下一位」选一个贸易对象");
+                    return;
+                }
+                NetMessage cmd = NetCmd.EncTrade(_pactCursor,
+                    "res_food_rations", 20f, "res_ammo", 10f, NextId());
+                string res = _hosting ? RunLocal(cmd) : null;
+                if (!_hosting) Issue(cmd);
+                string who = NetPeerRegistry.NameOf(_pactCursor);
+                PushNotice(res != null && res.Length > 0
+                    ? res
+                    : "车队出发：20 口粮送往 " + who + "，回程要 10 弹药", 10f);
+            };
             NetMenus.Kick = delegate(string owner)
             {
                 if (!_hosting) { PushNotice("只有房主能踢人"); return; }
@@ -416,6 +434,40 @@ namespace IFZ.ModPack
             {
                 return _hosting ? NetGroups.Collect() : NetGroups.Mirror();
             };
+            // Convoys read the same view and drive squads through the same native move.
+            NetTrade.Snapshot = delegate
+            {
+                return _hosting ? NetGroups.Collect() : NetGroups.Mirror();
+            };
+            NetTrade.OrderMove = delegate(int handle, float tx, float tz)
+            {
+                if (_hosting)
+                {
+                    NetMessage cmd = NetCmd.EncSquadMove(handle, tx, tz, NextId());
+                    RunLocal(cmd);
+                }
+                else Issue(NetCmd.EncSquadMove(handle, tx, tz, NextId()));
+            };
+            NetTrade.OnEvent = delegate(string kind, NetTrade.Convoy c)
+            {
+                if (kind == "raided" || kind == "lost")
+                {
+                    if (string.Equals(c.Owner, _mySeat, StringComparison.Ordinal))
+                        PushNotice(kind == "lost"
+                            ? "车队被劫了：货全没了"
+                            : "车队被袭击：丢了大约三成货", 10f);
+                    else if (string.Equals(c.Target, _mySeat, StringComparison.Ordinal)
+                             && kind == "lost")
+                        PushNotice(NetPeerRegistry.NameOf(c.Owner) + " 的货车没能到你这里", 8f);
+                }
+                else if (kind == "deal" || kind == "returned")
+                {
+                    if (string.Equals(c.Owner, _mySeat, StringComparison.Ordinal))
+                        PushNotice(kind == "returned" ? "车队带货回来了" : "货送到了，对方付了回程货", 8f);
+                    else if (string.Equals(c.Target, _mySeat, StringComparison.Ordinal))
+                        PushNotice("收到 " + NetPeerRegistry.NameOf(c.Owner) + " 送来的一车货", 8f);
+                }
+            };
             // Where PvP asks "who is standing where": a live scan on the host, the
             // mirrored handle table on a guest.
             NetPvp.Snapshot = delegate
@@ -461,6 +513,12 @@ namespace IFZ.ModPack
             NetRecruit.MySeat = null;
             NetPvp.OnRaid = null;
             NetPvp.Snapshot = null;
+            NetTrade.Snapshot = null;
+            NetTrade.OrderMove = null;
+            NetTrade.OnEvent = null;
+            NetTrade.Reset();
+            NetRegions.Reset();
+            NetRegions.Reset();
             NetPvp.RemoveAll();
             NetPvp.Reset();
             NetDifficulty.RemoveAll();
@@ -480,6 +538,7 @@ namespace IFZ.ModPack
             NetMenus.Kick = null;
             NetMenus.Ban = null;
             NetMenus.CycleTruce = null;
+            NetMenus.SendConvoy = null;
             NetMenus.AttackNearest = null;
             NetMenus.RaidNearest = null;
             NetMenus.PvpLine = null;
@@ -626,6 +685,15 @@ namespace IFZ.ModPack
                 NetPerf.Begin();
                 NetPvp.Tick(GameBridge.Now);
                 NetPerf.End("掠夺");
+                NetPerf.Begin();
+                NetTrade.Tick(GameBridge.Now);
+                NetPerf.End("车队");
+                NetPerf.Begin();
+                NetRegions.Tick(GameBridge.Day * 24 + GameBridge.Hour);
+                NetPerf.End("辖区");
+                NetPerf.Begin();
+                NetRegions.Tick(GameBridge.Day * 24 + GameBridge.Hour);
+                NetPerf.End("辖区");
                 if (NetBases.All.Count > 0 && NetBases.AliveCount == 0)
                     ModPackLog.Warn("all bases lost");
                 if (NetCoop.Dirty && _autosaveClock >= 45f)

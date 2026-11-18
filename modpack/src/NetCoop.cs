@@ -407,6 +407,44 @@ namespace IFZ.ModPack
             return OwnerOfSquad(handle);
         }
 
+        /// <summary>Exact amount a seat holds, read through the real purse.</summary>
+        public static float Holdings(string owner, string resource)
+        {
+            if (string.IsNullOrEmpty(owner) || string.IsNullOrEmpty(resource)) return 0f;
+            string keep = _current;
+            try
+            {
+                NetTreasury.Enter(owner);
+                return NetTreasury.Get(resource);
+            }
+            finally { NetTreasury.Enter(keep); }
+        }
+
+        /// <summary>
+        /// Move an exact amount between two seats (or destroy it when
+        /// <paramref name="to"/> is null). Trading uses this: a consignment is a precise
+        /// number, not a share of whatever happens to be in the crate.
+        /// </summary>
+        public static bool MoveExact(string from, string to, string resource, float amount)
+        {
+            if (string.IsNullOrEmpty(from) || string.IsNullOrEmpty(resource) || amount <= 0f)
+                return false;
+            string keep = _current;
+            try
+            {
+                NetTreasury.Enter(from);
+                if (NetTreasury.Get(resource) + 0.001f < amount) return false;
+                if (!NetTreasury.TrySpend(resource, amount)) return false;
+                if (!string.IsNullOrEmpty(to))
+                {
+                    NetTreasury.Enter(to);
+                    NetTreasury.Gain(resource, amount);
+                }
+                return true;
+            }
+            finally { NetTreasury.Enter(keep); }
+        }
+
         /// <summary>Live ledger of one seat, or null. Raiding reads and writes this.</summary>
         public static Dictionary<string, float> LedgerOf(string owner)
         {
@@ -550,6 +588,7 @@ namespace IFZ.ModPack
                                          : PackSeat(DefaultOwner, only);
                     paper.Bases = NetBases.Export();
                     paper.Pacts = NetPact.ExportPairs();
+                    paper.Convoys = NetTrade.Export();
                 }
                 else
                 {
@@ -557,7 +596,8 @@ namespace IFZ.ModPack
                     {
                         Seats = new Dictionary<string, CoopSave>(),
                         Bases = NetBases.Export(),
-                        Pacts = NetPact.ExportPairs()
+                        Pacts = NetPact.ExportPairs(),
+                        Convoys = NetTrade.Export()
                     };
                     foreach (KeyValuePair<string, Colony> kv in Colonies)
                         paper.Seats[kv.Key] = PackSeat(kv.Key, kv.Value);
@@ -601,6 +641,7 @@ namespace IFZ.ModPack
                 }
                 NetBases.Import(paper.Bases);
                 NetPact.ImportPairs(paper.Pacts);
+                NetTrade.Import(paper.Convoys);
             }
             catch (Exception e)
             {
@@ -638,6 +679,8 @@ namespace IFZ.ModPack
             // Peace table. Saved with the colony file because a truce is a property of the
             // room, not of the running process: a reload used to put everyone back to war.
             public List<string> Pacts;
+            // Convoys in flight: cargo that is neither in a purse nor delivered yet.
+            public List<NetTrade.Convoy> Convoys;
         }
 
         private sealed class CoopJob

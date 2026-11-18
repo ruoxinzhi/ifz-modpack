@@ -29,6 +29,7 @@ namespace IFZ.ModPack
         public const byte ClaimBase = 13;  // claim / reclaim a building as a coop HQ
         public const byte SquadRecruit = 14;// train a squad at a barracks (native path)
         public const byte TruceSeat = 15;  // set the relation between my seat and one other
+        public const byte Trade = 16;      // send a convoy: give X, ask for Y on the way home
 
         /// <summary>Which command a payload carries (the header is cmdId + kind).</summary>
         public static byte KindOf(byte[] payload)
@@ -89,6 +90,7 @@ namespace IFZ.ModPack
                 case ClaimBase: return "claim base";
                 case SquadRecruit: return "squad recruit";
                 case TruceSeat: return "truce seat";
+                case Trade: return "trade";
                 default: return "unknown";
             }
         }
@@ -106,6 +108,15 @@ namespace IFZ.ModPack
             return new NetMessage(NetMsg.Command, new NetWriter()
                 .U16(cmdId).U8(Strike).I32(groupHandle)
                 .I32(NetFixed.FromMeters(x)).I32(NetFixed.FromMeters(z)).Build());
+        }
+
+        public static NetMessage EncTrade(string target, string give, float giveAmount,
+                                          string want, float wantAmount, ushort cmdId)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter()
+                .U16(cmdId).U8(Trade).Text(target ?? "")
+                .Text(give ?? "").F32(giveAmount)
+                .Text(want ?? "").F32(wantAmount).Build());
         }
 
         public static NetMessage EncTruceSeat(string owner, bool truce, ushort cmdId)
@@ -755,6 +766,22 @@ namespace IFZ.ModPack
                                                                    horizontal, share, extra);
                             return refusal == null
                                 ? EncResult(id, true, "partial adapt")
+                                : EncResult(id, false, refusal);
+                        }
+                    case Trade:
+                        {
+                            string target = r.Text();
+                            string give = r.Text();
+                            float giveAmount = r.F32();
+                            string want = r.Text();
+                            float wantAmount = r.F32();
+                            string mine = NetCoop.CurrentOwner;
+                            if (string.IsNullOrEmpty(mine)) return EncResult(id, false, "没有座位");
+                            // The sender pays, so the sender is the seat, never the payload.
+                            string refusal = NetTrade.Dispatch(mine, target, give, giveAmount,
+                                                               want, wantAmount);
+                            return refusal == null
+                                ? EncResult(id, true, "convoy sent")
                                 : EncResult(id, false, refusal);
                         }
                     case TruceSeat:

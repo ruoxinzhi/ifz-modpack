@@ -42,6 +42,8 @@ namespace IFZ.ModPack
         public static Action RaidNearest;
         /// <summary>One line naming each other seat and its relation.</summary>
         public static Func<string> PvpLine;
+        /// <summary>Send a fixed consignment to the seat the relation cursor points at.</summary>
+        public static Action SendConvoy;
         /// <summary>Host moderation, addressed by seat id.</summary>
         public static Action<string> Kick;
         public static Action<string> Ban;
@@ -597,11 +599,12 @@ namespace IFZ.ModPack
                 Button(panel, "打最近的小队", -85, -34, 270, 48, delegate { Run(AttackNearest); });
                 Button(panel, "抢最近的基地", 148, -34, 150, 48, delegate { Run(RaidNearest); });
 
-                Button(panel, "与下一位：和战切换", -85, -90, 270, 48, delegate { Run(CycleTruce); });
+                Button(panel, "与下一位：和战", -85, -90, 270, 48, delegate { Run(CycleTruce); });
                 Button(panel, "离开联机", 148, -90, 150, 48, delegate { Run(Leave); Close(); });
 
-                Text(panel, "── 给对方 ──", 13, 0, -146, 400, 22);
-                Button(panel, "送口粮 ×10", -85, -196, 270, 48, delegate { Run(GiftFood); });
+                Text(panel, "── 贸易与支援 ──", 13, 0, -146, 400, 22);
+                Button(panel, "派车队：20 口粮 → 要 10 弹药", -85, -196, 270, 48,
+                       delegate { Run(SendConvoy); });
                 Button(panel, "送弹药 ×10", 148, -196, 150, 48, delegate { Run(GiftAmmo); });
 
                 // No native "make this my HQ" exists, so the building you last had open
@@ -664,7 +667,7 @@ namespace IFZ.ModPack
                 Func<string> seatOf = MySeat;
                 string mine = seatOf == null ? null : seatOf();
                 if (mine != null && NetBases.Of(mine) != null)
-                    return "已认领基地 · " + NetBases.Line() + " · 想换：先点选另一栋楼再认领";
+                    return NetRegions.Line(mine) + " · 想换基地：点选另一栋楼再认领";
                 return "你还没有基地：先点选一栋楼，再点上面的「认领」。";
             }
             catch (Exception) { return ""; }

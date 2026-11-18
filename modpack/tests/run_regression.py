@@ -1300,6 +1300,64 @@ def main():
           and "房主 Steam 号" in menu,
           "the id is the route; the IP stays as the LAN fallback")
 
+    # ---- Stage 67: districts and physical trade ---------------------------------
+    trade_src = (MOD / "src" / "NetTrade.cs").read_text(encoding="utf-8")
+    region_src = (MOD / "src" / "NetRegions.cs").read_text(encoding="utf-8")
+    check("Stage 67 a district is derived from where the base stands",
+          "public static District ProfileFor(float x, float z)" in region_src
+          and "return Table[(int)(h % (uint)Table.Length)];" in region_src
+          and "if (hourKey < _lastHour) { _lastHour = hourKey; return 0; }" in region_src,
+          "same 25 m cell, same district, across saves; a rewound hour never storms")
+    check("Stage 67 no district feeds itself",
+          region_src.count("Wants = \"res_") == 5
+          and "Gives = \"res_food_rations\"" in region_src
+          and "NetRegions.Tick(GameBridge.Day * 24 + GameBridge.Hour)" in patches_src,
+          "each specialty is short of something, which is what makes a market")
+    check("Stage 67 trade is physical: cargo leaves the purse at dispatch",
+          "public static string Dispatch(" in trade_src
+          and "NetCoop.MoveExact(owner, null, giveResource, giveAmount)" in trade_src
+          and "move(handle, dest.X, dest.Z);" in trade_src,
+          "a consignment exists on the map, not in a menu")
+    check("Stage 67 cargo can be lost on the road",
+          "public const float AmbushShare = 0.30f;" in trade_src
+          and "if (mine == null || mine.Members <= 0)" in trade_src
+          and "string.Equals(who, c.Target, StringComparison.Ordinal)" in trade_src,
+          "rivals and hordes take a cut; the receiver's escort does not")
+    check("Stage 67 convoys are part of the save",
+          "public List<NetTrade.Convoy> Convoys;" in coop_src
+          and "paper.Convoys = NetTrade.Export();" in coop_src
+          and "NetTrade.Import(paper.Convoys);" in coop_src,
+          "goods in transit belong to neither purse, so they need their own record")
+
+    # ---- Stage 67: districts and physical trade ---------------------------------
+    trade_src = (MOD / "src" / "NetTrade.cs").read_text(encoding="utf-8")
+    region_src = (MOD / "src" / "NetRegions.cs").read_text(encoding="utf-8")
+    check("Stage 67 a district is derived from where the base stands",
+          "public static District ProfileFor(float x, float z)" in region_src
+          and "return Table[(int)(h % (uint)Table.Length)];" in region_src
+          and "if (hourKey < _lastHour) { _lastHour = hourKey; return 0; }" in region_src,
+          "same 25 m cell, same district, across saves; a rewound hour never storms")
+    check("Stage 67 no district feeds itself",
+          region_src.count("Wants = \"res_") == 5
+          and "Gives = \"res_food_rations\"" in region_src
+          and "NetRegions.Tick(GameBridge.Day * 24 + GameBridge.Hour)" in patches_src,
+          "each specialty is short of something, which is what makes a market")
+    check("Stage 67 trade is physical: cargo leaves the purse at dispatch",
+          "public static string Dispatch(" in trade_src
+          and "NetCoop.MoveExact(owner, null, giveResource, giveAmount)" in trade_src
+          and "move(handle, dest.X, dest.Z);" in trade_src,
+          "a consignment exists on the map, not in a menu")
+    check("Stage 67 cargo can be lost on the road",
+          "public const float AmbushShare = 0.30f;" in trade_src
+          and "if (mine == null || mine.Members <= 0)" in trade_src
+          and "string.Equals(who, c.Target, StringComparison.Ordinal)" in trade_src,
+          "rivals and hordes take a cut; the receiver's escort does not")
+    check("Stage 67 convoys are part of the save",
+          "public List<NetTrade.Convoy> Convoys;" in coop_src
+          and "paper.Convoys = NetTrade.Export();" in coop_src
+          and "NetTrade.Import(paper.Convoys);" in coop_src,
+          "goods in transit belong to neither purse, so they need their own record")
+
     check("Stage 62 an offline UI layout oracle exists",
           preview.is_file() and "OUT OF CARD" in preview.read_text(encoding="utf-8")
           and "OVERLAP" in preview.read_text(encoding="utf-8"),
