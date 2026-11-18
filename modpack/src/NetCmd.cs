@@ -121,10 +121,17 @@ namespace IFZ.ModPack
         public static NetMessage EncTrade(string target, string give, float giveAmount,
                                           string want, float wantAmount, ushort cmdId)
         {
+            return EncTrade(target, give, giveAmount, want, wantAmount, 0, cmdId);
+        }
+
+        /// <summary>With an explicit escort squad handle (0 = nearest squad).</summary>
+        public static NetMessage EncTrade(string target, string give, float giveAmount,
+                                          string want, float wantAmount, int escort, ushort cmdId)
+        {
             return new NetMessage(NetMsg.Command, new NetWriter()
                 .U16(cmdId).U8(Trade).Text(target ?? "")
                 .Text(give ?? "").F32(giveAmount)
-                .Text(want ?? "").F32(wantAmount).Build());
+                .Text(want ?? "").F32(wantAmount).I32(escort).Build());
         }
 
         public static NetMessage EncTruceSeat(string owner, bool truce, ushort cmdId)
@@ -795,11 +802,14 @@ namespace IFZ.ModPack
                             float giveAmount = r.F32();
                             string want = r.Text();
                             float wantAmount = r.F32();
+                            int escort = 0;
+                            try { if (r.HasMore()) escort = r.I32(); }
+                            catch (Exception) { }   // an older client has no escort field
                             string mine = NetCoop.CurrentOwner;
                             if (string.IsNullOrEmpty(mine)) return EncResult(id, false, "没有座位");
                             // The sender pays, so the sender is the seat, never the payload.
                             string refusal = NetTrade.Dispatch(mine, target, give, giveAmount,
-                                                               want, wantAmount);
+                                                               want, wantAmount, escort);
                             return refusal == null
                                 ? EncResult(id, true, "convoy sent")
                                 : EncResult(id, false, refusal);

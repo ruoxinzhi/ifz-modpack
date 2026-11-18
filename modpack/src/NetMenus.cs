@@ -47,8 +47,10 @@ namespace IFZ.ModPack
         public static Action RaidNearest;
         /// <summary>One line naming each other seat and its relation.</summary>
         public static Func<string> PvpLine;
-        /// <summary>Send a fixed consignment to the seat the relation cursor points at.</summary>
+        /// <summary>Send the drafted consignment to the selected trade target.</summary>
         public static Action SendConvoy;
+        public static Action CycleGive, CycleAmount, CycleWant, CycleEscort, CycleTradeTarget;
+        public static Func<string> TradeDraftLine;
         /// <summary>Put ten units into the room's shared order.</summary>
         public static Action ContributeObjective;
         public static Func<string> ObjectiveLine;

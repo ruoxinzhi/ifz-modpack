@@ -43,7 +43,8 @@ namespace IFZ.ModPack
         /// are clipped. Legend stays player-facing: no ids, no fractions enum.
         /// </summary>
         public static string BoardText(IList<Blip> blips, bool hasHq, float hqX, float hqZ,
-                                       bool truce, float tide, float rttMs)
+                                       bool truce, float tide, float rttMs,
+                                       IReadOnlyList<NetBases.Base> bases = null, string districtHint = "")
         {
             char[,] grid = new char[BoardRows, BoardCols];
             for (int r = 0; r < BoardRows; r++)
@@ -51,6 +52,17 @@ namespace IFZ.ModPack
                     grid[r, c] = ' ';
 
             if (hasHq) Put(grid, hqX, hqZ, hqX, hqZ, 'H');
+
+            // District glyphs sit on the map, so a glance at the board shows who is
+            // standing in which economy. Without this the five districts were text only.
+            if (bases != null)
+                for (int i = 0; i < bases.Count; i++)
+                {
+                    NetBases.Base b = bases[i];
+                    if (b == null || !b.Alive) continue;
+                    NetRegions.District d = NetRegions.ProfileFor(b.X, b.Z);
+                    if (d != null) Put(grid, b.X, b.Z, hqX, hqZ, d.Glyph);
+                }
 
             for (int i = 0; i < blips.Count; i++)
             {
@@ -71,6 +83,8 @@ namespace IFZ.ModPack
                 sb.Append('\n');
             }
             sb.Append("P 你的小队 · O 别的玩家 · Z 尸群 · H 主基地");
+            sb.Append("\n辖区 F农 O油 W林 M工 D医");
+            if (!string.IsNullOrEmpty(districtHint)) sb.Append("\n").Append(Escape(districtHint));
             if (_chatHold > 0f && _chat.Length > 0)
                 sb.Append("\n<color=#E8C47A>房里说：").Append(Escape(_chat)).Append("</color>");
             return sb.ToString();

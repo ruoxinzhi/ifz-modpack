@@ -23,24 +23,36 @@ namespace IFZ.ModPack
         {
             public string Key;
             public string Name;
+            /// <summary>Single ASCII letter so the tactical board stays aligned.</summary>
+            public char Glyph;
             public string Gives;
             public float GiveRate;      // per game hour
             public string Wants;
             public float WantRate;      // per game hour, paid only if affordable
         }
 
+        /// <summary>
+        /// A closed five-step ring: farm -> oil -> forest -> factory -> medicine -> farm.
+        /// Each district wants exactly what the previous one produces. That is what turns
+        /// "I am short of fuel" into "go find the oil district", instead of a dead end.
+        /// </summary>
         private static readonly District[] Table =
         {
-            new District { Key = "farm",  Name = "农业区", Gives = "res_food_rations", GiveRate = 8f,
-                           Wants = "res_fuel",  WantRate = 3f },
-            new District { Key = "mill",  Name = "工业区", Gives = "res_ammo", GiveRate = 6f,
-                           Wants = "res_food_rations", WantRate = 4f },
-            new District { Key = "wood",  Name = "林区",   Gives = "res_wood", GiveRate = 9f,
+            new District { Key = "farm", Name = "农业区", Glyph = 'F',
+                           Gives = "res_food_rations", GiveRate = 8f,
+                           Wants = "res_medicines", WantRate = 2f },
+            new District { Key = "oil",  Name = "油料区", Glyph = 'O',
+                           Gives = "res_fuel", GiveRate = 5f,
                            Wants = "res_food_rations", WantRate = 3f },
-            new District { Key = "oil",   Name = "油料区", Gives = "res_fuel", GiveRate = 5f,
-                           Wants = "res_ammo",  WantRate = 2f },
-            new District { Key = "med",   Name = "医药区", Gives = "res_medicines", GiveRate = 2f,
-                           Wants = "res_food_rations", WantRate = 4f }
+            new District { Key = "wood", Name = "林区",   Glyph = 'W',
+                           Gives = "res_wood", GiveRate = 9f,
+                           Wants = "res_fuel", WantRate = 2f },
+            new District { Key = "mill", Name = "工业区", Glyph = 'M',
+                           Gives = "res_ammo", GiveRate = 6f,
+                           Wants = "res_wood", WantRate = 3f },
+            new District { Key = "med",  Name = "医药区", Glyph = 'D',
+                           Gives = "res_medicines", GiveRate = 2f,
+                           Wants = "res_ammo", WantRate = 2f }
         };
 
         public static bool Enabled = true;
@@ -127,6 +139,51 @@ namespace IFZ.ModPack
             }
             if (paid > 0) Grants += paid;
             return paid;
+        }
+
+        /// <summary>The district that produces what this one is short of.</summary>
+        public static District PartnerFor(District d)
+        {
+            if (d == null) return null;
+            for (int i = 0; i < Table.Length; i++)
+                if (Table[i].Gives == d.Wants) return Table[i];
+            return null;
+        }
+
+        /// <summary>Which seated players are standing in a district, for a trade hint.</summary>
+        public static List<string> SeatsIn(District d)
+        {
+            var list = new List<string>();
+            if (d == null) return list;
+            IReadOnlyList<NetBases.Base> bases = NetBases.All;
+            for (int i = 0; i < bases.Count; i++)
+            {
+                NetBases.Base b = bases[i];
+                if (b == null || !b.Alive) continue;
+                if (ReferenceEquals(ProfileFor(b.X, b.Z), d) && !list.Contains(b.Owner))
+                    list.Add(b.Owner);
+            }
+            return list;
+        }
+
+        /// <summary>"Short of X -> the Y district: 乙" — answers who to trade with, not just what.</summary>
+        public static string TradeHintLine(string owner)
+        {
+            NetBases.Base mine = NetBases.Of(owner);
+            if (mine == null) return "";
+            District here = ProfileFor(mine.X, mine.Z);
+            District partner = PartnerFor(here);
+            if (partner == null) return "";
+            List<string> seats = SeatsIn(partner);
+            if (seats.Count == 0)
+                return "缺" + Friendly(here.Wants) + "：房里没有" + partner.Name + "，先交易再说";
+            string names = "";
+            for (int i = 0; i < seats.Count && i < 3; i++)
+            {
+                if (i > 0) names += "、";
+                names += NetPeerRegistry.NameOf(seats[i]);
+            }
+            return "缺" + Friendly(here.Wants) + " → " + partner.Name + "：" + names;
         }
 
         /// <summary>One line for the panel and the self-check page.</summary>

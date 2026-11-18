@@ -5682,6 +5682,49 @@ public static class Program
             NetEvents.Reset();
             NetPeerRegistry.Reset();
 
+            // ---------------- Stage 69: a closed five-district market
+            bool ring69 = true;
+            for (int i = 0; i < NetRegions.Districts.Count; i++)
+            {
+                NetRegions.District here = NetRegions.Districts[i];
+                NetRegions.District supplier = NetRegions.PartnerFor(here);
+                if (supplier == null || supplier == here || supplier.Gives != here.Wants)
+                    ring69 = false;
+            }
+            Check("Stage 69 the five districts form a closed supply ring",
+                  ring69 && NetRegions.Districts.Count == 5,
+                  "every shortage has exactly one supplier district");
+            NetBases.Reset();
+            NetPeerRegistry.ApplyRoster(new List<NetPeer>
+            {
+                new NetPeer { Owner = "p0", Name = "甲", Active = true },
+                new NetPeer { Owner = "p1", Name = "乙", Active = true }
+            });
+            NetRegions.District farm69 = NetRegions.Districts[0];
+            NetRegions.District source69 = NetRegions.PartnerFor(farm69);
+            // Put each seat in the district the test is actually asking about.
+            for (int g = 0; g < 500; g++)
+            {
+                float fx = g * 53f, fz = g * 29f;
+                if (NetBases.Of("p0") == null
+                    && ReferenceEquals(NetRegions.ProfileFor(fx, fz), farm69))
+                    NetBases.Register("d1", "p0", fx, fz, null);
+                if (NetBases.Of("p1") == null
+                    && ReferenceEquals(NetRegions.ProfileFor(fx, fz), source69))
+                    NetBases.Register("d2", "p1", fx, fz, null);
+                if (NetBases.Of("p0") != null && NetBases.Of("p1") != null) break;
+            }
+            string hint69 = NetRegions.TradeHintLine("p0");
+            Check("Stage 69 the hint names the district and the player who has it",
+                  hint69.Contains(source69.Name) && hint69.Contains("乙"),
+                  hint69);
+            Check("Stage 69 each district has a single-letter map glyph",
+                  farm69.Glyph != '\0' && source69.Glyph != '\0'
+                  && farm69.Glyph != source69.Glyph,
+                  farm69.Glyph + "/" + source69.Glyph);
+            NetBases.Reset();
+            NetPeerRegistry.Reset();
+
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");
             return _failures == 0 ? 0 : 1;

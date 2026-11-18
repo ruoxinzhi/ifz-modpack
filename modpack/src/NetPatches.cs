@@ -47,6 +47,15 @@ namespace IFZ.ModPack
         private static string _tradeCursor = "";
         /// <summary>Seat the war/peace button is aiming at.</summary>
         private static string _warCursor = "";
+
+        // The cargo draft is a choice about MY goods, so it lives next to the seat state
+        // rather than in the drawing code. The panel only cycles these values.
+        private static readonly string[] CargoIds =
+        {
+            "res_food_rations", "res_ammo", "res_wood", "res_fuel", "res_medicines"
+        };
+        private static readonly float[] CargoAmounts = { 10f, 20f, 50f, 100f };
+        private static int _giveIndex = 0, _amountIndex = 1, _wantIndex = 0, _escortIndex = 0;
         /// <summary>Anything within this radius of a base is streamed at full rate.</summary>
         private const float InterestRadius = 300f;
         /// <summary>Last GameplayTime the siege clock saw (-1 = none yet).</summary>
@@ -397,6 +406,44 @@ namespace IFZ.ModPack
                 else PushNotice("房间号：" + text, 8f);
             };
             NetMenus.ScoreLine = delegate { return NetWar.ScoreLine(); };
+            NetMenus.CycleGive = delegate
+            {
+                _giveIndex = (_giveIndex + 1) % CargoIds.Length;
+                if (_giveIndex == _wantIndex) _wantIndex = (_wantIndex + 1) % (CargoIds.Length + 1);
+            };
+            NetMenus.CycleAmount = delegate
+            {
+                _amountIndex = (_amountIndex + 1) % CargoAmounts.Length;
+            };
+            NetMenus.CycleWant = delegate
+            {
+                _wantIndex = (_wantIndex + 1) % (CargoIds.Length + 1);
+            };
+            NetMenus.CycleEscort = delegate
+            {
+                List<int> mine = NetCoop.SquadsOf(_mySeat);
+                if (mine.Count > 0) _escortIndex = (_escortIndex + 1) % mine.Count;
+            };
+            NetMenus.CycleTradeTarget = delegate
+            {
+                List<string> others = NetPeerRegistry.ActiveOwners();
+                if (others.Count <= 1) return;
+                int at = others.IndexOf(_tradeCursor);
+                for (int step = 1; step <= others.Count; step++)
+                {
+                    string candidate = others[(at + step + others.Count) % others.Count];
+                    if (candidate == _mySeat) continue;
+                    NetMenus.SelectTradeTarget(candidate);
+                    return;
+                }
+            };
+            NetMenus.TradeDraftLine = delegate
+            {
+                string want = _wantIndex == 0 ? "" : CargoIds[_wantIndex - 1];
+                return "装 " + CargoIds[_giveIndex] + " ×" + CargoAmounts[_amountIndex].ToString("0")
+                       + " · 回程 " + NetRegions.Friendly(want)
+                       + " · 护送 " + EscortLabel() + " · 收 " + TradeTargetLabel();
+            };
             NetMenus.SendConvoy = delegate
             {
                 if (string.IsNullOrEmpty(_tradeCursor) || _tradeCursor == _mySeat)
@@ -404,14 +451,17 @@ namespace IFZ.ModPack
                     PushNotice("先在「贸易」页选一个收货人");
                     return;
                 }
+                List<int> escortList = NetCoop.SquadsOf(_mySeat);
+                int escort = escortList.Count == 0 ? 0 : escortList[_escortIndex % escortList.Count];
+                string want = _wantIndex == 0 ? "" : CargoIds[_wantIndex - 1];
                 NetMessage cmd = NetCmd.EncTrade(_tradeCursor,
-                    "res_food_rations", 20f, "res_ammo", 10f, NextId());
+                    CargoIds[_giveIndex], CargoAmounts[_amountIndex],
+                    want, want == "" ? 0f : 10f, escort, NextId());
                 string res = _hosting ? RunLocal(cmd) : null;
                 if (!_hosting) Issue(cmd);
                 string who = NetPeerRegistry.NameOf(_tradeCursor);
-                PushNotice(res != null && res.Length > 0
-                    ? res
-                    : "车队出发：20 口粮送往 " + who + "，回程要 10 弹药", 10f);
+                PushNotice(res != null && res.Length > 0 ? res
+                    : "车队出发 → " + who, 10f);
             };
             NetMenus.Kick = delegate(string owner)
             {
@@ -639,6 +689,12 @@ namespace IFZ.ModPack
             NetMenus.TradeTarget = null;
             NetMenus.WarTarget = null;
             NetMenus.SendConvoy = null;
+            NetMenus.CycleGive = null;
+            NetMenus.CycleAmount = null;
+            NetMenus.CycleWant = null;
+            NetMenus.CycleEscort = null;
+            NetMenus.CycleTradeTarget = null;
+            NetMenus.TradeDraftLine = null;
             NetMenus.ContributeObjective = null;
             NetMenus.ObjectiveLine = null;
             NetMenus.RoomCode = null;
@@ -1446,6 +1502,19 @@ namespace IFZ.ModPack
         /// and defeat verdict have a starting point. The guest base is added when its
         /// claim order arrives.
         /// </summary>
+        private static string EscortLabel()
+        {
+            List<int> list = NetCoop.SquadsOf(_mySeat);
+            if (list.Count == 0) return "自动";
+            return "小队 #" + list[_escortIndex % list.Count];
+        }
+
+        private static string TradeTargetLabel()
+        {
+            return string.IsNullOrEmpty(_tradeCursor) ? "未选"
+                                                      : NetPeerRegistry.NameOf(_tradeCursor);
+        }
+
         /// <summary>Put text on the OS clipboard through Unity, without a compile-time
         /// dependency on UnityEngine.GUIUtility.</summary>
         private static bool CopyToClipboard(string text)
@@ -1894,7 +1963,8 @@ namespace IFZ.ModPack
                 });
             }
             string text = NetView.BoardText(blips, _hasHq, _hqX, _hqZ,
-                NetPact.Truce, NetPact.Tide, _session == null ? -1f : _session.RttMs);
+                NetPact.Truce, NetPact.Tide, _session == null ? -1f : _session.RttMs,
+                NetBases.All, NetRegions.TradeHintLine(_mySeat));
             BoardPanel.Show(text);
         }
 

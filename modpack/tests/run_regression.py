@@ -1444,6 +1444,18 @@ def main():
           and "_pactCursor" not in patches_src,
           "buying from somebody must never change who you are at war with")
 
+    check("Stage 69 districts form a ring and show up on the map",
+          "public static District PartnerFor(District d)" in region_src
+          and "public static string TradeHintLine(string owner)" in region_src
+          and "辖区 F农 O油 W林 M工 D医" in (MOD / "src" / "NetView.cs").read_text(encoding="utf-8")
+          and "NetRegions.TradeHintLine(_mySeat)" in patches_src,
+          "a shortage names the supplier district and the seated player who owns it")
+    check("Stage 69 convoys carry a drafted cargo and a chosen escort",
+          "public static string Dispatch(string owner, string target," in trade_src
+          and "int escort, ushort cmdId" in cmd_src
+          and "NetMenus.CycleEscort" in patches_src,
+          "the player picks what goes in the carts and which squad walks with it")
+
     check("Stage 62 an offline UI layout oracle exists",
           preview.is_file() and "OUT OF CARD" in preview.read_text(encoding="utf-8")
           and "OVERLAP" in preview.read_text(encoding="utf-8"),

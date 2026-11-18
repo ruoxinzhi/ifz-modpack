@@ -35,6 +35,8 @@ namespace IFZ.ModPack
             public string Owner;
             public string Target;
             public int Handle;
+            /// <summary>Handle of the squad chosen as escort (0 = auto).</summary>
+            public int Escort;
             /// <summary>What is in the carts right now.</summary>
             public Dictionary<string, float> Cargo = new Dictionary<string, float>();
             /// <summary>What the sender asked for on the way back ("" = one-way gift).</summary>
@@ -89,6 +91,18 @@ namespace IFZ.ModPack
                                        string giveResource, float giveAmount,
                                        string wantResource, float wantAmount)
         {
+            return Dispatch(owner, target, giveResource, giveAmount,
+                            wantResource, wantAmount, 0);
+        }
+
+        /// <summary>
+        /// Same consignment with a chosen escort. 0 means "auto: nearest squad", which is
+        /// what the one-click button and older clients use.
+        /// </summary>
+        public static string Dispatch(string owner, string target,
+                                       string giveResource, float giveAmount,
+                                       string wantResource, float wantAmount, int escort)
+        {
             if (string.IsNullOrEmpty(owner)) return "没有座位";
             if (string.IsNullOrEmpty(target) || target == owner) return "要选一个别的玩家";
             if (!IsResource(giveResource)) return "要送的东西不对";
@@ -108,12 +122,17 @@ namespace IFZ.ModPack
             {
                 if (!string.Equals(NetCoop.OwnerOfSquad(groups[i].Handle), owner, StringComparison.Ordinal))
                     continue;
+                if (escort != 0 && groups[i].Handle != escort) continue;
                 float dx = groups[i].X - home.X;
                 float dz = groups[i].Z - home.Z;
                 float d = dx * dx + dz * dz;
                 if (d < best) { best = d; handle = groups[i].Handle; }
             }
-            if (handle == 0) return "没有可用的小队：先在兵营训练一队";
+            if (handle == 0)
+            {
+                if (escort != 0) return "选定的护送小队不在你的控制下或已经不在了";
+                return "没有可用的小队：先在兵营训练一队";
+            }
 
             if (NetCoop.Holdings(owner, giveResource) + 0.001f < giveAmount)
                 return "你的" + Friendly(giveResource) + "不够";
@@ -127,6 +146,7 @@ namespace IFZ.ModPack
                 Owner = owner,
                 Target = target,
                 Handle = handle,
+                Escort = escort,
                 ToX = dest.X,
                 ToZ = dest.Z,
                 BornAt = _clock < 0f ? 0f : _clock
@@ -374,6 +394,7 @@ namespace IFZ.ModPack
                 var copy = new Convoy
                 {
                     Id = c.Id, Owner = c.Owner, Target = c.Target, Handle = c.Handle,
+                    Escort = c.Escort,
                     WantResource = c.WantResource, WantAmount = c.WantAmount,
                     ToX = c.ToX, ToZ = c.ToZ, Leg = c.Leg, State = c.State,
                     BornAt = c.BornAt, AmbushAt = c.AmbushAt, Raids = c.Raids,
