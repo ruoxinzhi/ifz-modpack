@@ -355,6 +355,17 @@ namespace IFZ.ModPack
             NetTreasury.Enter(keep);
         }
 
+        /// <summary>
+        /// Record ownership without touching a colony. Used by the guest when it mirrors
+        /// the host's groups: this machine never pays for those squads, so it must not
+        /// create a colony record just to remember who they belong to.
+        /// </summary>
+        public static void NoteSquadOwner(int handle, string owner)
+        {
+            if (handle == 0 || string.IsNullOrEmpty(owner)) return;
+            SquadOwner[handle] = owner;
+        }
+
         /// <summary>The seat a squad belongs to, or null when this handle is unknown.</summary>
         public static string OwnerOfSquad(int handle)
         {
@@ -381,10 +392,80 @@ namespace IFZ.ModPack
         /// <summary>Squads whose seat is gone: retained for the record, never targeted.</summary>
         public static int SquadCount { get { return SquadOwner.Count; } }
 
-        public static void ForgetSquad(int handle)
+        /// <summary>
+        /// Which seat a live group belongs to. Host side reads its own handle table;
+        /// guest side reads the mirrored one. Unknown means "not a player squad", which is
+        /// the correct answer for hordes and wildlife - they keep vanilla faction rules.
+        /// </summary>
+        public static string OwnerOfGroup(object group)
         {
-            C.SquadHandles.Remove(handle);
-            SquadOwner.Remove(handle);
+            if (group == null) return null;
+            int handle;
+            if (!NetHost.TryHandleOf(group, out handle))
+                handle = NetGroups.HandleOf(group);
+            if (handle == 0) return null;
+            return OwnerOfSquad(handle);
+        }
+
+        /// <summary>Live ledger of one seat, or null. Raiding reads and writes this.</summary>
+        public static Dictionary<string, float> LedgerOf(string owner)
+        {
+            Colony c;
+            return owner != null && Colonies.TryGetValue(owner, out c) ? c.Ledger : null;
+        }
+
+        /// <summary>
+        /// Move a share of every resource from one colony to another. Returns what moved,
+        /// so the caller can tell both players in plain words. Per-resource rounding keeps
+        /// a small stock from being wiped out by a percentage.
+        /// </summary>
+        public static Dictionary<string, float> Transfer(string from, string to,
+                                                          float share, float maxTotal)
+        {
+            var moved = new Dictionary<string, float>();
+            if (string.IsNullOrEmpty(from) || string.IsNullOrEmpty(to) || from == to) return moved;
+            if (share <= 0f || maxTotal <= 0f) return moved;
+
+            string keep = _current;
+            float total = 0f;
+            IReadOnlyList<string> ids = NetTreasury.Resources;
+            try
+            {
+                for (int i = 0; i < ids.Count; i++)
+                {
+                    if (total >= maxTotal) break;
+                    string id = ids[i];
+                    // The purse is the treasury's, not the colony record's: reading the
+                    // ledger here would have looted an accounting shadow while the player's
+                    // real stockroom stayed untouched.
+                    NetTreasury.Enter(from);
+                    float have = NetTreasury.Get(id);
+                    if (have <= 0f) continue;
+                    float take = (float)Math.Floor(have * share);
+                    if (take < 1f && have >= 4f) take = 1f;
+                    if (take <= 0f) continue;
+                    if (total + take > maxTotal) take = maxTotal - total;
+                    if (take <= 0f) break;
+                    if (!NetTreasury.TrySpend(id, take)) continue;
+                    NetTreasury.Enter(to);
+                    NetTreasury.Gain(id, take);
+                    moved[id] = take;
+                    total += take;
+                }
+            }
+            finally
+            {
+                _current = keep;
+                NetTreasury.Enter(keep);
+            }
+
+            if (moved.Count > 0)
+            {
+                Colony src, dst;
+                if (Colonies.TryGetValue(from, out src)) src.Dirty = true;
+                if (Colonies.TryGetValue(to, out dst)) dst.Dirty = true;
+            }
+            return moved;
         }
 
         // ------------------------------------------------------ persistence

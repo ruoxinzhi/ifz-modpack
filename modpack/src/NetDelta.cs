@@ -34,6 +34,23 @@ namespace IFZ.ModPack
         public static int LastCompacted;
         private int _tick;                             // sender clock, one per SendInterval
 
+        /// <summary>
+        /// Hard ceiling on one delta. A hundred-group city plus a wave can otherwise build
+        /// a packet bigger than any useful MTU and stall the socket for everybody.
+        /// </summary>
+        public int MaxUnitsPerMessage = 400;
+
+        /// <summary>
+        /// Units that must go out every tick (near a base, near a player's own squad).
+        /// Everything else - a wave crossing the far side of the map - is sent every
+        /// FarEveryTicks instead. Null means "send everything every tick", which is what
+        /// the offline tests use.
+        /// </summary>
+        public Func<UnitSample, bool> Important;
+        public int FarEveryTicks = 3;
+
+        private int _cursor;                           // fairness cursor for the cap
+
         // ------------------------------------------------------- host side
 
         /// <summary>World sampler. Game code fills this; tests inject fixtures.</summary>
@@ -49,8 +66,13 @@ namespace IFZ.ModPack
             // Compacting against the live set is memory hygiene, not correctness.
             if (_tick % CompactEveryTicks == 0) Compact(current);
             List<UnitSample> moved = new List<UnitSample>();
-            for (int i = 0; i < current.Count; i++)
+            int total = current.Count;
+            int start = total == 0 ? 0 : _cursor % total;
+            int cap = MaxUnitsPerMessage < 1 ? 1 : MaxUnitsPerMessage;
+            int scanned = 0;
+            for (; scanned < total; scanned++)
             {
+                int i = (start + scanned) % total;
                 UnitSample u = current[i];
                 UnitSample prev;
                 bool changed = !_last.TryGetValue(u.Id, out prev)
@@ -58,9 +80,16 @@ namespace IFZ.ModPack
                                || Math.Abs(NetFixed.FromMeters(prev.Z) - NetFixed.FromMeters(u.Z)) > MoveEpsilonCm
                                || prev.Count != u.Count || prev.Kind != u.Kind;
                 if (!changed) continue;
+                // Far-away units are still sent, just less often: the recipient keeps a
+                // consistent world without paying full rate for a wave it cannot see.
+                Func<UnitSample, bool> important = Important;
+                bool mustSend = important == null || FarEveryTicks <= 1 || important(u);
+                if (!mustSend && (_tick % FarEveryTicks) != 0) continue;
                 moved.Add(u);
                 _last[u.Id] = u;
+                if (moved.Count >= cap) { scanned++; break; }
             }
+            _cursor = total == 0 ? 0 : (start + scanned) % total;
             NetWriter w = new NetWriter().I32(_tick).Var((uint)moved.Count);
             for (int i = 0; i < moved.Count; i++)
             {

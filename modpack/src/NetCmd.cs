@@ -28,6 +28,7 @@ namespace IFZ.ModPack
         public const byte PartialAdapt = 12;// claim part of one (the drag-a-floor flow)
         public const byte ClaimBase = 13;  // claim / reclaim a building as a coop HQ
         public const byte SquadRecruit = 14;// train a squad at a barracks (native path)
+        public const byte TruceSeat = 15;  // set the relation between my seat and one other
 
         /// <summary>Which command a payload carries (the header is cmdId + kind).</summary>
         public static byte KindOf(byte[] payload)
@@ -87,6 +88,7 @@ namespace IFZ.ModPack
                 case PartialAdapt: return "partial adapt";
                 case ClaimBase: return "claim base";
                 case SquadRecruit: return "squad recruit";
+                case TruceSeat: return "truce seat";
                 default: return "unknown";
             }
         }
@@ -104,6 +106,12 @@ namespace IFZ.ModPack
             return new NetMessage(NetMsg.Command, new NetWriter()
                 .U16(cmdId).U8(Strike).I32(groupHandle)
                 .I32(NetFixed.FromMeters(x)).I32(NetFixed.FromMeters(z)).Build());
+        }
+
+        public static NetMessage EncTruceSeat(string owner, bool truce, ushort cmdId)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter()
+                .U16(cmdId).U8(TruceSeat).Text(owner ?? "").Bool(truce).Build());
         }
 
         public static NetMessage EncTide(float multiplier, ushort cmdId)
@@ -309,23 +317,34 @@ namespace IFZ.ModPack
             return list;
         }
 
-        public static NetMessage EncRoster(List<NetPeer> peers)
+        /// <summary>Seats plus the peace table: everything a guest needs to name and place
+        /// the other players. Sent on join and whenever either part changes.</summary>
+        public sealed class RoomState
+        {
+            public readonly List<NetPeer> Seats = new List<NetPeer>();
+            public readonly List<string> Pacts = new List<string>();
+        }
+
+        public static NetMessage EncRoster(List<NetPeer> peers, List<string> pacts)
         {
             NetWriter w = new NetWriter();
-            int count = peers == null ? 0 : peers.Count;
-            w.U8((byte)Math.Min(255, count));
-            for (int i = 0; i < count && i < 255; i++)
+            int count = peers == null ? 0 : Math.Min(255, peers.Count);
+            w.U8((byte)count);
+            for (int i = 0; i < count; i++)
             {
                 NetPeer p = peers[i];
                 if (p == null) { w.Text("").Text("").Bool(false); continue; }
                 w.Text(p.Owner ?? "").Text(p.Name ?? "").Bool(p.Active);
             }
+            int pairs = pacts == null ? 0 : Math.Min(4096, pacts.Count);
+            w.U16((ushort)pairs);
+            for (int i = 0; i < pairs; i++) w.Text(pacts[i] ?? "");
             return new NetMessage(NetMsg.Roster, w.Build());
         }
 
-        public static List<NetPeer> DecRoster(byte[] payload)
+        public static RoomState DecRoster(byte[] payload)
         {
-            var list = new List<NetPeer>();
+            var state = new RoomState();
             NetReader r = new NetReader(payload);
             int count = r.U8();
             for (int i = 0; i < count && r.HasMore(); i++)
@@ -336,9 +355,15 @@ namespace IFZ.ModPack
                     Name = r.Text(),
                     Active = r.Bool()
                 };
-                if (!string.IsNullOrEmpty(p.Owner)) list.Add(p);
+                if (!string.IsNullOrEmpty(p.Owner)) state.Seats.Add(p);
             }
-            return list;
+            try
+            {
+                int pairs = r.U16();
+                for (int i = 0; i < pairs && r.HasMore(); i++) state.Pacts.Add(r.Text());
+            }
+            catch (Exception) { }   // a build that predates pacts in the roster
+            return state;
         }
 
         public static NetMessage EncUnits(List<UnitState> units)
@@ -523,6 +548,42 @@ namespace IFZ.ModPack
         /// Decode + execute one command. Returns the result message for the
         /// wire; never throws - failures become CmdResult(ok=false).
         /// </summary>
+        /// <summary>
+        /// The playable map is a couple of kilometres across. A coordinate beyond this is
+        /// not a long walk, it is a malformed or hostile order, and clamping it keeps the
+        /// host from pathing a squad into NaN space.
+        /// </summary>
+        public const float MaxWorldMeters = 4000f;
+
+        public static float ClampWorld(float v)
+        {
+            if (float.IsNaN(v) || float.IsInfinity(v)) return 0f;
+            if (v < -MaxWorldMeters) return -MaxWorldMeters;
+            if (v > MaxWorldMeters) return MaxWorldMeters;
+            return v;
+        }
+
+        public static float ClampAmount(float v, float max)
+        {
+            if (float.IsNaN(v) || float.IsInfinity(v) || v < 0f) return 0f;
+            return v > max ? max : v;
+        }
+
+        /// <summary>
+        /// Refusal text when this squad belongs to somebody else. Unknown ownership is
+        /// allowed on purpose: squads created outside the barracks path (events, saves
+        /// written before seats existed) have no record, and refusing them would break
+        /// play that used to work.
+        /// </summary>
+        private static string NotMine(int handle)
+        {
+            string owner = NetCoop.OwnerOfSquad(handle);
+            if (owner == null) return null;
+            string seat = NetCoop.CurrentOwner;
+            if (seat == null) return null;
+            return string.Equals(owner, seat, StringComparison.Ordinal) ? null : "那是别人的小队";
+        }
+
         public static NetMessage Execute(NetMessage cmd, Env env)
         {
             NetReader r = new NetReader(cmd.Payload);
@@ -535,6 +596,8 @@ namespace IFZ.ModPack
                     case Raid:
                         {
                             int handle = r.I32();
+                            string wrong = NotMine(handle);
+                            if (wrong != null) return EncResult(id, false, wrong);
                             object group = GroupOrThrow(env, handle);
                             object hq = env.ResolvePlayerHq != null ? env.ResolvePlayerHq() : null;
                             if (hq == null) return EncResult(id, false, "no HQ standing");
@@ -544,8 +607,10 @@ namespace IFZ.ModPack
                     case Strike:
                         {
                             int handle = r.I32();
-                            float x = NetFixed.ToMeters(r.I32());
-                            float z = NetFixed.ToMeters(r.I32());
+                            float x = ClampWorld(NetFixed.ToMeters(r.I32()));
+                            float z = ClampWorld(NetFixed.ToMeters(r.I32()));
+                            string wrong = NotMine(handle);
+                            if (wrong != null) return EncResult(id, false, wrong);
                             object group = GroupOrThrow(env, handle);
                             object structure = env.ResolveStructureNear != null
                                 ? env.ResolveStructureNear(x, z) : null;
@@ -572,8 +637,8 @@ namespace IFZ.ModPack
                         }
                     case SquadRecruit:
                         {
-                            float rx = NetFixed.ToMeters(r.I32());
-                            float rz = NetFixed.ToMeters(r.I32());
+                            float rx = ClampWorld(NetFixed.ToMeters(r.I32()));
+                            float rz = ClampWorld(NetFixed.ToMeters(r.I32()));
                             r.Text();          // legacy owner field: the seat is authoritative
                             int weapon = r.I32();
                             int gear = r.I32();
@@ -592,8 +657,8 @@ namespace IFZ.ModPack
                         }
                     case ClaimBase:
                         {
-                            float cx = NetFixed.ToMeters(r.I32());
-                            float cz = NetFixed.ToMeters(r.I32());
+                            float cx = ClampWorld(NetFixed.ToMeters(r.I32()));
+                            float cz = ClampWorld(NetFixed.ToMeters(r.I32()));
                             r.Text();          // legacy owner field: the seat is authoritative
                             float partial = r.F32();
                             // The base belongs to whoever sent the order. Trusting the
@@ -609,6 +674,8 @@ namespace IFZ.ModPack
                     case Recall:
                         {
                             int handle = r.I32();
+                            string wrong = NotMine(handle);
+                            if (wrong != null) return EncResult(id, false, wrong);
                             object group = GroupOrThrow(env, handle);
                             if (env.ClearTarget != null) env.ClearTarget(group);
                             return EncResult(id, true, Name(Recall));
@@ -617,8 +684,10 @@ namespace IFZ.ModPack
                         {
                             string draftId = r.Text();
                             string kind = r.Text();
-                            float x = NetFixed.ToMeters(r.I32());
-                            float z = NetFixed.ToMeters(r.I32());
+                            float x = ClampWorld(NetFixed.ToMeters(r.I32()));
+                            float z = ClampWorld(NetFixed.ToMeters(r.I32()));
+                            if (string.IsNullOrEmpty(draftId) || draftId.Length > 96)
+                                return EncResult(id, false, "unknown building");
                             if (env.Coop == null) return EncResult(id, false, "colony offline");
                             string err = NetCoop.StartBuild(draftId, kind, x, z, 30f, 10f, 6f);
                             return err == null
@@ -632,6 +701,11 @@ namespace IFZ.ModPack
                             bool toClient = r.Bool();
                             if (amount <= 0f || amount > 500f)
                                 return EncResult(id, false, "amount out of range");
+                            // Only a real resource id may reach the ledger lookup; an
+                            // arbitrary string used to travel straight into the dictionary.
+                            if (string.IsNullOrEmpty(resource) || resource.Length > 64
+                                || !resource.StartsWith("res_", StringComparison.Ordinal))
+                                return EncResult(id, false, "unknown resource");
                             if (env.Coop == null) return EncResult(id, false, "colony offline");
                             bool ok = NetCoop.Gift(resource, amount, toClient);
                             return ok
@@ -649,8 +723,10 @@ namespace IFZ.ModPack
                     case SquadMove:
                         {
                             int handle = r.I32();
-                            float x = NetFixed.ToMeters(r.I32());
-                            float z = NetFixed.ToMeters(r.I32());
+                            float x = ClampWorld(NetFixed.ToMeters(r.I32()));
+                            float z = ClampWorld(NetFixed.ToMeters(r.I32()));
+                            string wrong = NotMine(handle);
+                            if (wrong != null) return EncResult(id, false, wrong);
                             object group = GroupOrThrow(env, handle);
                             if (env.OrderMoveGroup == null)
                                 return EncResult(id, false, "no move bridge");
@@ -681,13 +757,43 @@ namespace IFZ.ModPack
                                 ? EncResult(id, true, "partial adapt")
                                 : EncResult(id, false, refusal);
                         }
+                    case TruceSeat:
+                        {
+                            string other = r.Text();
+                            bool truce = r.Bool();
+                            string mine = NetCoop.CurrentOwner;
+                            if (string.IsNullOrEmpty(mine)) return EncResult(id, false, "没有座位");
+                            if (string.IsNullOrEmpty(other) || other == mine)
+                                return EncResult(id, false, "不能和自己定和战");
+                            // Only a seated peer can be a party to a pact.
+                            if (NetPeerRegistry.Of(other) == null)
+                                return EncResult(id, false, "没有这个玩家");
+                            bool changed = NetPact.SetTruce(mine, other, truce);
+                            return EncResult(id, true,
+                                (truce ? "truce: " : "hostile: ") + other
+                                + (changed ? "" : " (unchanged)"));
+                        }
                     case SquadAttack:
                         {
                             int handle = r.I32();
                             int targetHandle = r.I32();
+                            string wrong = NotMine(handle);
+                            if (wrong != null) return EncResult(id, false, wrong);
                             object group = GroupOrThrow(env, handle);
                             object target = GroupOrThrow(env, targetHandle);
                             if (env.OrderTarget == null) return EncResult(id, false, "no targeting");
+                            // Player-versus-player is a decision, not an accident: the two
+                            // seats must differ and must not be at peace. Everything else
+                            // (hordes, wildlife) stays on the vanilla faction rules.
+                            string mine = NetCoop.CurrentOwner;
+                            string theirs = NetCoop.OwnerOfSquad(targetHandle);
+                            if (theirs != null && mine != null)
+                            {
+                                if (string.Equals(mine, theirs, StringComparison.Ordinal))
+                                    return EncResult(id, false, "那是自己的小队");
+                                if (!NetPact.CanFight(mine, theirs))
+                                    return EncResult(id, false, "你们在停战，先解除再动手");
+                            }
                             env.OrderTarget(group, target, false, true);
                             return EncResult(id, true, Name(SquadAttack));
                         }

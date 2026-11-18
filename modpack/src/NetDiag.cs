@@ -40,7 +40,7 @@ namespace IFZ.ModPack
                 Label = "会话",
                 Ok = NetPatches.SessionActive,
                 Detail = NetPatches.SessionActive
-                    ? (hosting ? "房主 · 对手 " : "客机 · 房主 ") + Safe(NetPatches.PeerName)
+                    ? (hosting ? "房主 · 对面 " : "客机 · 房主 ") + Safe(NetPatches.PeerName)
                     : "未连接"
             });
 
@@ -51,9 +51,7 @@ namespace IFZ.ModPack
             {
                 Label = "房间人数",
                 Ok = !NetPeerRegistry.Full,
-                Detail = hosting
-                    ? Safe(NetPeerRegistry.Line())
-                    : "客机侧不统计（由房主分配座位）"
+                Detail = Safe(NetPeerRegistry.Line())
             });
 
             items.Add(GuestOnly(hosting, "世界时钟",

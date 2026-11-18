@@ -38,6 +38,9 @@ namespace IFZ.ModPack
         };
         private static readonly float[] Start = { 200f, 120f, 150f, 60f, 10f };
 
+        /// <summary>The resources a colony can hold. Raiding walks this list.</summary>
+        public static IReadOnlyList<string> Resources { get { return Ids; } }
+
         /// <summary>Crates available to B. One crate holds one resource stack.</summary>
         public static int CapacityCrates = 16;
 

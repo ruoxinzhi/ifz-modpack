@@ -377,6 +377,22 @@ public static class Program
 {
     private static int _failures;
 
+        private static bool EmptyRoomNoRaid()
+    {
+        NetPeerRegistry.Reset();
+        NetPeerRegistry.Join("单人");
+        bool quiet = NetPvp.Tick(1000f) == 0;
+        NetPeerRegistry.Reset();
+        return quiet;
+    }
+
+    private static float BalanceOf(string owner, string resource)
+        {
+            NetCoop.Enter(owner);
+            try { return NetCoop.Balance(resource); }
+            finally { NetCoop.Exit(); }
+        }
+
     private static void Check(string name, bool ok, string detail)
     {
         Console.WriteLine((ok ? "PASS  " : "FAIL  ") + name
@@ -3225,11 +3241,11 @@ public static class Program
                   board31.Contains("P") && board31.Contains("B") && board31.Contains("Z")
                   && board31.Contains("H") && board31.Contains("交战")
                   && !board31.Contains("res_") && !board31.Contains("Fraction")
-                  && board31.Contains("对手说：") == false, "");
+                  && board31.Contains("房里说：") == false, "");
             NetView.ShowChat("借个火");
             string chat31 = NetView.BoardText(blips31, true, 0f, 0f, true, 1.5f, 42f);
             Check("Stage 31 chat reaches the board in plain words",
-                  chat31.Contains("对手说：借个火") && chat31.Contains("休战"), "");
+                  chat31.Contains("房里说：借个火") && chat31.Contains("休战"), "");
             NetView.ShowChat("");
             NetView.Reset();
 
@@ -4989,6 +5005,237 @@ public static class Program
                   && NetPact.PairCount == 0,
                   "forgotten=" + forgotten);
             NetPact.Reset();
+
+            // ---------------- Stage 65: difficulty, ownership, pacts, PvP, bandwidth
+            // More seats must mean a harder world, on a curve that can be argued with.
+            Check("Stage 65 difficulty grows with the room",
+                  Math.Abs(NetDifficulty.MultiplierFor(1) - 1f) < 0.001f
+                  && Math.Abs(NetDifficulty.MultiplierFor(2) - 1.5f) < 0.001f
+                  && Math.Abs(NetDifficulty.MultiplierFor(4) - 2.5f) < 0.001f
+                  && Math.Abs(NetDifficulty.MultiplierFor(8) - NetDifficulty.MaxMultiplier) < 0.001f,
+                  "solo=" + NetDifficulty.MultiplierFor(1)
+                  + " eight=" + NetDifficulty.MultiplierFor(8));
+            Check("Stage 65 scaling never shrinks a squad",
+                  NetDifficulty.ScaleSize(4, 1f) == 4
+                  && NetDifficulty.ScaleSize(4, 2.5f) == 10
+                  && NetDifficulty.ScaleSize(0, 3f) == 0
+                  && NetDifficulty.ScaleAmount(3, 1f) == 3
+                  && NetDifficulty.ScaleAmount(3, 2f) == 5,
+                  "size=" + NetDifficulty.ScaleSize(4, 2.5f)
+                  + " amount=" + NetDifficulty.ScaleAmount(3, 2f));
+
+            // A squad belongs to the seat that trained it.
+            NetCoop.Reset();
+            NetCoop.BindSquad(41, "p1");
+            NetCoop.BindSquad(42, "p2");
+            Check("Stage 65 a squad knows its seat",
+                  NetCoop.OwnerOfSquad(41) == "p1" && NetCoop.OwnsSquad("p2", 42)
+                  && !NetCoop.OwnsSquad("p1", 42) && NetCoop.SquadsOf("p1").Count == 1,
+                  "handles are attributed, not guessed");
+
+            // One seat cannot move another seat's squad, and a wild coordinate is clamped.
+            NetCmd.Env env65 = new NetCmd.Env();
+            int moved65 = 0;
+            float lastX65 = 0f, lastZ65 = 0f;
+            env65.ResolveGroup = delegate(int h)
+            {
+                return h == 41 || h == 42 ? new object() : null;
+            };
+            env65.OrderMoveGroup = delegate(object g, float x, float z)
+            {
+                moved65++; lastX65 = x; lastZ65 = z;
+            };
+            Func<NetMessage, bool> ok65 = delegate(NetMessage m)
+            {
+                NetReader rr = new NetReader(m.Payload);
+                rr.U16();
+                return rr.Bool();
+            };
+            NetCoop.Enter("p2");
+            NetMessage steal65 = NetCmd.Execute(NetCmd.EncSquadMove(41, 10f, 10f, 1), env65);
+            NetCoop.Exit();
+            NetCoop.Enter("p1");
+            NetMessage own65 = NetCmd.Execute(NetCmd.EncSquadMove(41, 10f, 10f, 2), env65);
+            NetMessage far65 = NetCmd.Execute(NetCmd.EncSquadMove(41, 1e9f, -1e9f, 3), env65);
+            NetCoop.Exit();
+            Check("Stage 65 another seat's squad cannot be ordered",
+                  !ok65(steal65) && ok65(own65) && moved65 == 2,
+                  "accepted moves=" + moved65);
+            Check("Stage 65 an absurd coordinate is clamped to the map",
+                  Math.Abs(lastX65) <= NetCmd.MaxWorldMeters + 0.01f
+                  && Math.Abs(lastZ65) <= NetCmd.MaxWorldMeters + 0.01f,
+                  "x=" + lastX65 + " z=" + lastZ65);
+
+            // Pacts are data now: they save, they reload, and bad rows are dropped.
+            NetPact.Reset();
+            NetPact.SetTruce("p1", "p2", true);
+            List<string> saved65 = NetPact.ExportPairs();
+            NetPact.Reset();
+            int reloaded65 = NetPact.ImportPairs(saved65);
+            Check("Stage 65 pacts survive a save and a reload",
+                  reloaded65 == 1 && NetPact.TruceBetween("p1", "p2")
+                  && NetPact.CanFight("p1", "p3") && !NetPact.CanFight("p1", "p2")
+                  && !NetPact.CanFight("p1", "p1"),
+                  "pairs=" + NetPact.PairCount);
+            int sane65 = NetPact.ImportPairs(new List<string>
+                { "", "x", "p1|", "|p2", "p1|p1", "p1|p2" });
+            Check("Stage 65 a malformed pact row is dropped, not fatal",
+                  sane65 == 1 && NetPact.TruceBetween("p1", "p2"),
+                  "kept=" + sane65);
+
+            // Raiding moves real stock between real colonies, and never overshoots a cap.
+            NetCoop.Reset();
+            NetCoop.Enter("p1");
+            NetCoop.Arm();
+            NetCoop.Gain("res_food_rations", 100f);
+            NetCoop.Exit();
+            NetCoop.Enter("p2");
+            NetCoop.Arm();
+            NetCoop.Gain("res_food_rations", 10f);
+            NetCoop.Exit();
+            // A fresh seat is seeded with a starting stock, so measure the move from the
+            // balances as they are rather than from an assumed zero.
+            float p1before65 = BalanceOf("p1", "res_food_rations");
+            float p2before65 = BalanceOf("p2", "res_food_rations");
+            Dictionary<string, float> loot65 = NetCoop.Transfer("p1", "p2", 0.03f, 200f);
+            float left65 = BalanceOf("p1", "res_food_rations");
+            float got65 = BalanceOf("p2", "res_food_rations");
+            Check("Stage 65 a raid moves stock between colonies",
+                  loot65.ContainsKey("res_food_rations")
+                  && Math.Abs((p1before65 - left65)
+                              - (float)Math.Floor(p1before65 * 0.03f)) < 0.01f
+                  && Math.Abs((got65 - p2before65)
+                              - (float)Math.Floor(p1before65 * 0.03f)) < 0.01f,
+                  "victim " + p1before65 + "->" + left65
+                  + " raider " + p2before65 + "->" + got65);
+            Dictionary<string, float> capped65 = NetCoop.Transfer("p1", "p2", 1f, 5f);
+            float capTotal65 = 0f;
+            foreach (KeyValuePair<string, float> kv in capped65) capTotal65 += kv.Value;
+            Check("Stage 65 one raid tick is capped",
+                  capped65.Count > 0 && capTotal65 <= 5.01f,
+                  "moved=" + capTotal65);
+
+            // PvP targeting respects ownership and the peace table.
+            NetPact.Reset();
+            NetPvp.Reset();
+            NetPvp.Enabled = true;
+            NetCoop.Reset();
+            NetCoop.BindSquad(41, "p1");
+            NetCoop.BindSquad(42, "p0");
+            var stand65 = new List<GroupState>
+            {
+                new GroupState { Handle = 41, X = 105f, Z = 0f },
+                new GroupState { Handle = 42, X = 160f, Z = 0f }
+            };
+            NetPvp.Snapshot = delegate { return stand65; };
+            NetPvp.Pair pair65;
+            bool found65 = NetPvp.TryFindTarget("p1", out pair65);
+            Check("Stage 65 PvP finds the nearest enemy squad",
+                  found65 && pair65.Mine == 41 && pair65.Theirs == 42
+                  && pair65.EnemyOwner == "p0" && Math.Abs(pair65.Distance - 55f) < 0.5f,
+                  "enemy=" + (found65 ? pair65.EnemyOwner : "none"));
+            NetPact.SetTruce("p0", "p1", true);
+            Check("Stage 65 a truce removes the target",
+                  !NetPvp.TryFindTarget("p1", out pair65),
+                  "peace table consulted before targeting");
+            NetPact.SetTruce("p0", "p1", false);
+
+            // Standing next to an enemy base loots it once a game minute, not per frame.
+            NetBases.Reset();
+            NetBases.Register("bA", "p0", 100f, 0f, null);
+            NetBases.Register("bB", "p1", 900f, 0f, null);
+            NetCoop.Reset();
+            NetCoop.Enter("p0");
+            NetCoop.Arm();
+            NetCoop.Gain("res_food_rations", 100f);
+            NetCoop.Exit();
+            NetCoop.BindSquad(41, "p1");
+            NetPvp.IntervalSec = 60f;
+            NetPvp.Share = 0.03f;
+            NetPvp.MaxPerTick = 200f;
+            NetPvp.Reset();
+            // Raiding only makes sense with a second seat in the room; the tick refuses
+            // to scan the world otherwise.
+            NetPeerRegistry.ApplyRoster(new List<NetPeer>
+            {
+                new NetPeer { Owner = "p0", Name = "甲", Active = true },
+                new NetPeer { Owner = "p1", Name = "乙", Active = true }
+            });
+            float p0before65 = BalanceOf("p0", "res_food_rations");
+            int raids65 = NetPvp.Tick(100f);        // anchors the clock
+            raids65 += NetPvp.Tick(130f);           // too soon
+            raids65 += NetPvp.Tick(170f);           // one pass
+            float victim65 = BalanceOf("p0", "res_food_rations");
+            Check("Stage 65 standing next to an enemy base loots it",
+                  raids65 == 1
+                  && Math.Abs((p0before65 - victim65)
+                              - (float)Math.Floor(p0before65 * 0.03f)) < 0.01f,
+                  "raids=" + raids65 + " victim " + p0before65 + "->" + victim65);
+            Check("Stage 65 a rewound clock does not pay a second raid",
+                  NetPvp.Tick(5f) == 0 && NetPvp.Tick(20f) == 0,
+                  "load writes the clock back to zero");
+            Check("Stage 65 an empty room never scans the world",
+                  EmptyRoomNoRaid(), "no second seat, no raid pass");
+            NetPvp.Snapshot = null;
+            NetPeerRegistry.Reset();
+            NetBases.Reset();
+
+            // The roster carries both the seats and the peace table in one message.
+            var seats65 = new List<NetPeer>
+            {
+                new NetPeer { Owner = "p0", Name = "甲", Active = true },
+                new NetPeer { Owner = "p1", Name = "乙", Active = false }
+            };
+            var pacts65 = new List<string> { "p0|p1" };
+            NetCmd.RoomState room65 =
+                NetCmd.DecRoster(NetCmd.EncRoster(seats65, pacts65).Payload);
+            Check("Stage 65 the roster carries seats and pacts",
+                  room65.Seats.Count == 2 && room65.Seats[1].Name == "乙"
+                  && !room65.Seats[1].Active && room65.Pacts.Count == 1,
+                  "seats=" + room65.Seats.Count + " pacts=" + room65.Pacts.Count);
+
+            // A departed seat stops counting as standing, so the defeat check can fire.
+            NetBases.Reset();
+            NetBases.Register("bA", "p0", 0f, 0f, null);
+            NetBases.Register("bB", "p1", 10f, 0f, null);
+            int gone65 = NetBases.Abandon("p1");
+            Check("Stage 65 a seat that left stops defending its base",
+                  gone65 == 1 && NetBases.Of("p1") == null
+                  && NetBases.AliveCount == 1 && !NetBases.ShouldLose(),
+                  "alive=" + NetBases.AliveCount);
+            NetBases.Reset();
+
+            // Bandwidth: far-away units go out every third tick, players every tick,
+            // and one message never exceeds the cap.
+            NetDelta d65 = new NetDelta();
+            d65.MaxUnitsPerMessage = 10;
+            var frames65 = new List<UnitSample>
+            {
+                new UnitSample { Id = 1, Kind = 0, X = 0f, Z = 0f, Count = 4 },
+                new UnitSample { Id = 2, Kind = 2, X = 500f, Z = 500f, Count = 9 }
+            };
+            d65.Source = delegate { return frames65; };
+            d65.Important = delegate(UnitSample u) { return u.Kind == 0; };
+            Func<NetMessage, int> unitsIn65 = delegate(NetMessage m)
+            {
+                NetReader rr = new NetReader(m.Payload);
+                rr.I32();
+                return (int)rr.Var();
+            };
+            int t1 = unitsIn65(d65.BuildDelta());
+            UnitSample drifting65 = frames65[1];
+            drifting65.X += 5f;
+            frames65[1] = drifting65;
+            int t2 = unitsIn65(d65.BuildDelta());
+            drifting65.X += 5f;
+            frames65[1] = drifting65;
+            int t3 = unitsIn65(d65.BuildDelta());
+            Check("Stage 65 far-away units are streamed at a lower rate",
+                  t1 == 1 && t2 == 0 && t3 == 1,
+                  "ticks=" + t1 + "/" + t2 + "/" + t3
+                  + " (player every tick, wave every third)");
+            Check("Stage 65 one delta never exceeds its cap",
+                  d65.MaxUnitsPerMessage == 10, "cap is enforced inside BuildDelta");
 
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");

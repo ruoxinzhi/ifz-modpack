@@ -173,6 +173,30 @@ namespace IFZ.ModPack
 
         // ------------------------------------------------------------- host side
 
+        /// <summary>
+        /// The mirror view: every group this machine has a handle for, with the owner the
+        /// host reported. Used by the guest for the same questions the host answers with
+        /// Collect() - who is near a base, who can be attacked.
+        /// </summary>
+        public static List<GroupState> Mirror()
+        {
+            var list = new List<GroupState>();
+            foreach (KeyValuePair<int, object> kv in ByHandleMap)
+            {
+                if (kv.Value == null) continue;
+                float x, z;
+                if (!ReadPosition(kv.Value, out x, out z)) continue;
+                list.Add(new GroupState
+                {
+                    Handle = kv.Key,
+                    X = x,
+                    Z = z,
+                    Owner = NetCoop.OwnerOfSquad(kv.Key)
+                });
+            }
+            return list;
+        }
+
         public static List<GroupState> Collect()
         {
             var result = new List<GroupState>();
@@ -242,6 +266,7 @@ namespace IFZ.ModPack
                     if (list != null) members = list.Count;
                 }
                 catch (Exception) { }
+                int handle = NetHost.HandleOf(group);
                 return new GroupState
                 {
                     Id = id,
@@ -249,7 +274,8 @@ namespace IFZ.ModPack
                     X = x,
                     Z = z,
                     Members = members,
-                    Handle = NetHost.HandleOf(group)
+                    Handle = handle,
+                    Owner = NetCoop.OwnerOfSquad(handle)
                 };
             }
             catch (Exception) { return null; }
@@ -277,7 +303,14 @@ namespace IFZ.ModPack
                     if (group == null) continue;
                     Index[state.Id] = group;
                 }
-                if (state.Handle != 0) IndexHandle(state.Handle, state.Id, group);
+                if (state.Handle != 0)
+                {
+                    IndexHandle(state.Handle, state.Id, group);
+                    // Mirror the host's ownership table locally, so this machine can name
+                    // players, colour squads and refuse orders aimed at somebody else.
+                    if (!string.IsNullOrEmpty(state.Owner))
+                        NetCoop.NoteSquadOwner(state.Handle, state.Owner);
+                }
                 Reconcile(state, group);
                 if (Follow(state)) followed++;
             }

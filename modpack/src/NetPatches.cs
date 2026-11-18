@@ -14,6 +14,12 @@ namespace IFZ.ModPack
         public string PlayerName = "";
         public string CommandedFraction = "Bandits";
         public float TideStep = 0.25f;
+        /// <summary>Seats are hostile to each other unless a truce is set.</summary>
+        public bool Pvp = true;
+        /// <summary>Wave size growth per extra seat (0 = every room as easy as solo).</summary>
+        public float DifficultyPerPlayer = 0.5f;
+        /// <summary>Share of a victim's stock one raid tick moves (0 disables looting).</summary>
+        public float RaidShare = 0.03f;
     }
 
     /// <summary>
@@ -36,6 +42,10 @@ namespace IFZ.ModPack
         /// host-vs-guest, which stopped being a complete answer once a room had three.
         /// </summary>
         private static string _mySeat = "p0";
+        /// <summary>Seat the "next relation" button is pointing at.</summary>
+        private static string _pactCursor = "";
+        /// <summary>Anything within this radius of a base is streamed at full rate.</summary>
+        private const float InterestRadius = 300f;
         private static float _deltaClock;
         private static float _sinceDelta;
         private static float _autosaveClock;
@@ -224,17 +234,78 @@ namespace IFZ.ModPack
                 if (_hosting) NetPact.SetTide(NetPact.Tide - _s.TideStep);
                 else Issue(NetCmd.EncTide(NetPact.Tide - _s.TideStep, NextId()));
             };
-            NetMenus.TogglePact = delegate
+            // Per-seat relation. The old button flipped one global flag, which cannot say
+            // "A and B are allied against C" - the whole reason the matrix exists.
+            NetMenus.CycleTruce = delegate
             {
-                bool truce = !NetPact.Truce;
+                List<string> others = NetPeerRegistry.ActiveOwners();
+                if (others.Count <= 1) { PushNotice("房间里只有你一个人"); return; }
+                int at = others.IndexOf(_pactCursor);
+                at = at < 0 ? 0 : (at + 1) % others.Count;
+                _pactCursor = others[at];
+                if (_pactCursor == _mySeat)
+                {
+                    at = (at + 1) % others.Count;
+                    _pactCursor = others[at];
+                }
+                if (_pactCursor == _mySeat) return;
+                bool nowTruce = !NetPact.TruceBetween(_mySeat, _pactCursor);
                 if (_hosting)
                 {
-                    NetPact.SetPact(truce, new PactEnv
-                    {
-                        Apply = delegate(bool t) { NetHost.ApplyPact(t); }
-                    });
+                    NetPact.SetTruce(_mySeat, _pactCursor, nowTruce);
+                    BroadcastRoster();            // the table lives on the host
+                    PushNotice(NetPeerRegistry.NameOf(_pactCursor)
+                               + (nowTruce ? "：停战" : "：开战"), 8f);
                 }
-                else Issue(NetCmd.EncPact(truce, NextId()));
+                else
+                {
+                    Issue(NetCmd.EncTruceSeat(_pactCursor, nowTruce, NextId()));
+                    PushNotice("正在把和战状态发给房主…");
+                }
+            };
+            NetMenus.PvpLine = delegate
+            {
+                List<string> owners = NetPeerRegistry.ActiveOwners();
+                if (owners.Count <= 1) return "房间里只有你一个人";
+                string s = "你 " + NetPeerRegistry.NameOf(_mySeat);
+                int shown = 0;
+                for (int i = 0; i < owners.Count && shown < 4; i++)
+                {
+                    if (owners[i] == _mySeat) continue;
+                    s += " · " + NetPeerRegistry.NameOf(owners[i]) + " "
+                         + NetPact.RelationLine(_mySeat, owners[i]);
+                    shown++;
+                }
+                if (owners.Count - 1 > shown) s += " · 还有 " + (owners.Count - 1 - shown) + " 人";
+                return s;
+            };
+            NetMenus.AttackNearest = delegate
+            {
+                NetPvp.Pair pair;
+                if (!NetPvp.TryFindTarget(_mySeat, out pair))
+                {
+                    PushNotice("附近没有可以打的玩家小队");
+                    return;
+                }
+                NetMessage cmd = NetCmd.EncSquadAttack(pair.Mine, pair.Theirs, NextId());
+                string res = _hosting ? RunLocal(cmd) : null;
+                if (!_hosting) Issue(cmd);
+                PushNotice(res ?? ("打 " + NetPeerRegistry.NameOf(pair.EnemyOwner)
+                                   + " 的小队（" + pair.Distance.ToString("0") + " 米）"), 8f);
+            };
+            NetMenus.RaidNearest = delegate
+            {
+                int handle;
+                float x, z;
+                if (!NetPvp.TryFindRaidTarget(_mySeat, out handle, out x, out z))
+                {
+                    PushNotice("附近没有可抢的基地（先在地图上靠近对方基地）");
+                    return;
+                }
+                NetMessage cmd = NetCmd.EncSquadMove(handle, x, z, NextId());
+                string res = _hosting ? RunLocal(cmd) : null;
+                if (!_hosting) Issue(cmd);
+                PushNotice(res ?? "小队过去了：站在对方基地旁，每分钟搬走他一部分物资", 10f);
             };
             NetMenus.GiftFood = delegate
             {
@@ -271,6 +342,55 @@ namespace IFZ.ModPack
                 Issue(NetCmd.EncClaimBase(bx, bz, _mySeat, 1f, NextId()));
             };
             NetMenus.Leave = delegate { Leave("left by player"); };
+
+            // Bandwidth: player squads and anything near a standing base go out every
+            // tick; a wave walking the far side of the map goes out every third tick.
+            _delta.Important = delegate(UnitSample u)
+            {
+                if (u.Kind == 0) return true;                 // a player's own squad
+                IReadOnlyList<NetBases.Base> bases = NetBases.All;
+                for (int i = 0; i < bases.Count; i++)
+                {
+                    NetBases.Base b = bases[i];
+                    if (b == null || !b.Alive) continue;
+                    float dx = u.X - b.X;
+                    float dz = u.Z - b.Z;
+                    if (dx * dx + dz * dz <= InterestRadius * InterestRadius) return true;
+                }
+                return false;
+            };
+
+            // Difficulty: waves grow with the number of seated players. The curve lives in
+            // NetDifficulty so the balance can be argued with a test, not a guess.
+            NetDifficulty.PerExtraPlayer = section.DifficultyPerPlayer;
+            int difficultyHooks = NetDifficulty.Apply();
+
+            // PvP: seats are hostile unless a truce says otherwise, and a squad parked
+            // next to somebody else's base loots it once a game minute.
+            NetPvp.Enabled = section.Pvp;
+            NetPvp.Share = section.RaidShare;
+            NetPvp.OnRaid = delegate(string raider, string victim, Dictionary<string, float> loot)
+            {
+                string what = DescribeLoot(loot);
+                if (string.Equals(victim, _mySeat, StringComparison.Ordinal))
+                    PushNotice("你的基地被 " + NetPeerRegistry.NameOf(raider) + " 抢走 " + what, 12f);
+                else if (string.Equals(raider, _mySeat, StringComparison.Ordinal))
+                    PushNotice("抢到 " + what + "（来自 " + NetPeerRegistry.NameOf(victim) + "）", 10f);
+            };
+            // Where PvP asks "who is standing where": a live scan on the host, the
+            // mirrored handle table on a guest.
+            NetPvp.Snapshot = delegate
+            {
+                return _hosting ? NetGroups.Collect() : NetGroups.Mirror();
+            };
+            // Where PvP asks "who is standing where": a live scan on the host, the
+            // mirrored handle table on a guest.
+            NetPvp.Snapshot = delegate
+            {
+                return _hosting ? NetGroups.Collect() : NetGroups.Mirror();
+            };
+            int pvpHooks = NetPvp.Apply();
+
             int pickHooks = NetPick.Apply();
             int menuHooks = NetMenus.Apply();
             ModPackLog.Info("multiplayer layer " + (_applied ? "bound" : "skipped: world types missing")
@@ -285,7 +405,10 @@ namespace IFZ.ModPack
                             + " | recruit=" + recruitHooks + " hooks"
                             + " | orders=" + orderHooks + " hooks"
                             + " | pick=" + pickHooks + " hooks"
-                            + " | pausemenu=" + (NetMenus.Installed ? "button" : "pending"));
+                            + " | pausemenu=" + (NetMenus.Installed ? "button" : "pending")
+                            + " | difficulty=" + difficultyHooks + " hooks"
+                            + " | pvp=" + pvpHooks + " hooks"
+                            + (NetPvp.Enabled ? "" : " (off)"));
             return _applied ? 1 : 0;
         }
 
@@ -303,6 +426,11 @@ namespace IFZ.ModPack
             NetRecruit.GuestMode = null;
             NetRecruit.SendRecruit = null;
             NetRecruit.MySeat = null;
+            NetPvp.OnRaid = null;
+            NetPvp.Snapshot = null;
+            NetPvp.RemoveAll();
+            NetPvp.Reset();
+            NetDifficulty.RemoveAll();
             NetRecruit.Notify = null;
             NetRecruit.RemoveAll();
             NetOrders.GuestMode = null;
@@ -316,7 +444,10 @@ namespace IFZ.ModPack
             NetMenus.ShowBoard = null;
             NetMenus.TideUp = null;
             NetMenus.TideDown = null;
-            NetMenus.TogglePact = null;
+            NetMenus.CycleTruce = null;
+            NetMenus.AttackNearest = null;
+            NetMenus.RaidNearest = null;
+            NetMenus.PvpLine = null;
             NetMenus.GiftFood = null;
             NetMenus.GiftAmmo = null;
             NetMenus.ClaimBase = null;
@@ -417,10 +548,20 @@ namespace IFZ.ModPack
                 HostBroadcast(Time.unscaledDeltaTime);
                 NetPerf.End("广播");
 
+                // World-level work runs once, no matter how many seats there are. It used
+                // to sit inside the per-seat loop and only stayed single because the shared
+                // clock happened to be reset by the first seat - an accident, not a design.
+                NetPerf.Begin();
+                SyncBuildings(Time.unscaledDeltaTime);
+                NetPerf.End("建筑同步");
+
                 // Per-seat work. A 1v1 room has exactly one guest, so this loop runs once
                 // and behaves like the old single-colony code. Each iteration enters its
                 // own colony; the finally is what keeps one seat's spend out of the next.
+                // Adopted buildings are collected and shipped as one message: N separate
+                // broadcasts per frame told every guest about every other guest's claim.
                 List<string> seats = NetRoom.Owners;
+                List<BuildingOp> adoptedAll = null;
                 for (int seat = 0; seat < seats.Count; seat++)
                 {
                     NetCoop.Enter(seats[seat]);
@@ -432,19 +573,24 @@ namespace IFZ.ModPack
                         NetCoop.TickJobs(GameBridge.Now, CoopEnv());
                         NetPerf.End("工地");
 
-                        NetPerf.Begin();
-                        SyncBuildings(Time.unscaledDeltaTime);
-                        NetPerf.End("建筑同步");
-
                         List<BuildingOp> adopted = NetAdopt.Tick(Time.unscaledDeltaTime);
-                        if (adopted.Count > 0) NetRoom.Broadcast(NetCmd.EncBuildings(adopted));
+                        if (adopted.Count > 0)
+                        {
+                            if (adoptedAll == null) adoptedAll = new List<BuildingOp>();
+                            adoptedAll.AddRange(adopted);
+                        }
                     }
                     finally { NetCoop.Exit(); }
                 }
+                if (adoptedAll != null && adoptedAll.Count > 0)
+                    NetRoom.Broadcast(NetCmd.EncBuildings(adoptedAll));
 
                 NetPerf.Begin();
                 NetBasesPatches.Watch();
                 NetPerf.End("基地");
+                NetPerf.Begin();
+                NetPvp.Tick(GameBridge.Now);
+                NetPerf.End("掠夺");
                 if (NetBases.All.Count > 0 && NetBases.AliveCount == 0)
                     ModPackLog.Warn("all bases lost");
                 if (NetCoop.Dirty && _autosaveClock >= 45f)
@@ -967,8 +1113,11 @@ namespace IFZ.ModPack
             // one anonymous "对手".
             s.OnRoster += delegate(NetMessage m)
             {
-                NetPeerRegistry.ApplyRoster(NetCmd.DecRoster(m.Payload));
-                ModPackLog.Info("roster: " + NetPeerRegistry.Line());
+                NetCmd.RoomState room = NetCmd.DecRoster(m.Payload);
+                NetPeerRegistry.ApplyRoster(room.Seats);
+                NetPact.ImportPairs(room.Pacts);
+                ModPackLog.Info("roster: " + NetPeerRegistry.Line()
+                                + " | pacts=" + NetPact.PairCount);
             };
             s.OnUnits += delegate(NetMessage m)
             {
@@ -1055,10 +1204,59 @@ namespace IFZ.ModPack
         /// claim order arrives.
         /// </summary>
         /// <summary>Tell every guest who is seated. Cheap, and only on membership changes.</summary>
+        /// <summary>Plain name for a resource id. The panel never shows res_* to a player.</summary>
+        private static string ResourceName(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return "物资";
+            string low = id.ToLowerInvariant();
+            if (low.IndexOf("food", StringComparison.Ordinal) >= 0) return "口粮";
+            if (low.IndexOf("ammo", StringComparison.Ordinal) >= 0) return "弹药";
+            if (low.IndexOf("fuel", StringComparison.Ordinal) >= 0) return "燃料";
+            if (low.IndexOf("wood", StringComparison.Ordinal) >= 0) return "木材";
+            if (low.IndexOf("metal", StringComparison.Ordinal) >= 0) return "金属";
+            if (low.IndexOf("med", StringComparison.Ordinal) >= 0) return "药品";
+            return "物资";
+        }
+
+        private static string DescribeLoot(Dictionary<string, float> loot)
+        {
+            if (loot == null || loot.Count == 0) return "一些物资";
+            string s = "";
+            int n = 0;
+            foreach (KeyValuePair<string, float> kv in loot)
+            {
+                if (n > 0) s += "、";
+                s += ResourceName(kv.Key) + " ×" + kv.Value.ToString("0");
+                if (++n >= 3) break;
+            }
+            return s;
+        }
+
+        /// <summary>
+        /// Execute one command against this machine's own world. Used by the host when a
+        /// panel button is pressed: the same validation path as a guest order, so a host
+        /// cannot do something a guest would be refused.
+        /// </summary>
+        private static string RunLocal(NetMessage cmd)
+        {
+            NetCoop.Enter(_mySeat);
+            try
+            {
+                NetMessage result = NetCmd.Execute(cmd, BuildEnv());
+                if (result == null) return null;
+                NetReader r = new NetReader(result.Payload);
+                r.U16();
+                r.Bool();
+                return r.Text();
+            }
+            catch (Exception e) { return "执行失败：" + e.Message; }
+            finally { NetCoop.Exit(); }
+        }
+
         private static void BroadcastRoster()
         {
             if (!_hosting || NetRoom.Count == 0) return;
-            NetRoom.Broadcast(NetCmd.EncRoster(NetPeerRegistry.Snapshot()));
+            NetRoom.Broadcast(NetCmd.EncRoster(NetPeerRegistry.Snapshot(), NetPact.ExportPairs()));
         }
 
         private static void RegisterHostBase()

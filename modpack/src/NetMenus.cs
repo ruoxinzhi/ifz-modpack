@@ -34,7 +34,14 @@ namespace IFZ.ModPack
         public static Action ShowBoard;
         public static Action TideUp;
         public static Action TideDown;
-        public static Action TogglePact;
+        /// <summary>Flip the relation with the next seat in the roster.</summary>
+        public static Action CycleTruce;
+        /// <summary>Order my nearest squad at the nearest enemy squad.</summary>
+        public static Action AttackNearest;
+        /// <summary>Order my nearest squad to stand next to the nearest enemy base.</summary>
+        public static Action RaidNearest;
+        /// <summary>One line naming each other seat and its relation.</summary>
+        public static Func<string> PvpLine;
         public static Action GiftFood;
         public static Action GiftAmmo;
         public static Action ClaimBase;
@@ -564,7 +571,10 @@ namespace IFZ.ModPack
                                + "选开房或加入，再点「开始联机」，然后正常进一局。\n"
                                + "进游戏后这里就会出现联机状态和操作。",
                          15, 0, 60, 520, 200);
-                    Button(panel, "关闭", 0, -240, 180, 48, delegate { Close(); });
+                    // "返回" and not a second "关闭": the live panel has its own close
+                    // button further down, and two identically named buttons also made
+                    // the offline layout oracle report a phantom overlap.
+                    Button(panel, "返回", 0, -240, 180, 48, delegate { Close(); });
                     Refresh();
                     _openClock = 0f;
                     return;
@@ -580,23 +590,26 @@ namespace IFZ.ModPack
                 Button(panel, "尸潮压力 +", -85, 78, 270, 48, delegate { Run(TideUp); Refresh(); });
                 Button(panel, "尸潮压力 −", 148, 78, 150, 48, delegate { Run(TideDown); Refresh(); });
 
-                Button(panel, "停战 / 开战", -85, 16, 270, 48, delegate { Run(TogglePact); Refresh(); });
-                Button(panel, "离开联机", 148, 16, 150, 48, delegate { Run(Leave); Close(); });
+                Text(panel, "── 对人 ──", 13, 0, 22, 400, 22);
+                Button(panel, "打最近的小队", -85, -34, 270, 48, delegate { Run(AttackNearest); });
+                Button(panel, "抢最近的基地", 148, -34, 150, 48, delegate { Run(RaidNearest); });
 
-                Text(panel, "── 给对方 ──", 13, 0, -46, 400, 22);
-                Button(panel, "送口粮 ×10", -85, -84, 270, 48, delegate { Run(GiftFood); });
-                Button(panel, "送弹药 ×10", 148, -84, 150, 48, delegate { Run(GiftAmmo); });
+                Button(panel, "与下一位：和战切换", -85, -90, 270, 48, delegate { Run(CycleTruce); });
+                Button(panel, "离开联机", 148, -90, 150, 48, delegate { Run(Leave); Close(); });
+
+                Text(panel, "── 给对方 ──", 13, 0, -146, 400, 22);
+                Button(panel, "送口粮 ×10", -85, -196, 270, 48, delegate { Run(GiftFood); });
+                Button(panel, "送弹药 ×10", 148, -196, 150, 48, delegate { Run(GiftAmmo); });
 
                 // No native "make this my HQ" exists, so the building you last had open
                 // is the subject. Selecting a building is already a native action.
-                Button(panel, "认领选中的楼 · 作为我的基地（客机用）", 0, -148, 480, 48,
+                Button(panel, "认领选中的楼 · 作为我的基地（客机用）", 0, -250, 480, 48,
                        delegate { Run(ClaimBase); });
 
-                Text(panel, "建造、招兵、接管、点地移动都用游戏本来的界面："
-                           + "选中队伍点地面走；选中建筑用建筑菜单；招兵点兵营的创建小队。",
-                     12, 0, -222, 540, 60);
+                Text(panel, "建造、招兵、接管、点地移动都用游戏本来的界面。",
+                     12, 0, -292, 540, 30);
 
-                Button(panel, "关闭", 0, -318, 180, 48, delegate { Close(); });
+                Button(panel, "关闭", 0, -350, 180, 48, delegate { Close(); });
 
                 Refresh();
                 _openClock = 0f;
@@ -622,6 +635,13 @@ namespace IFZ.ModPack
             // Second line: what the player's base situation is and what to do next. The
             // claim button is host-irrelevant, so the hint has to say which side you are.
             string hint = BaseHint();
+            try
+            {
+                Func<string> pvp = PvpLine;
+                string extra = pvp == null ? "" : pvp();
+                if (!string.IsNullOrEmpty(extra)) hint = extra + (hint.Length > 0 ? "\n" + hint : "");
+            }
+            catch (Exception) { }
             SetText(_statusLabel, hint.Length > 0 ? line + "\n" + hint : line);
         }
 

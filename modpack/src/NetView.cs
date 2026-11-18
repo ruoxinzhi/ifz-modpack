@@ -70,9 +70,9 @@ namespace IFZ.ModPack
                 for (int c = 0; c < BoardCols; c++) sb.Append(grid[r, c]);
                 sb.Append('\n');
             }
-            sb.Append("P 你的小队 · B 对方的队伍 · Z 尸群 · H 主基地");
+            sb.Append("P 你的小队 · O 别的玩家 · Z 尸群 · H 主基地");
             if (_chatHold > 0f && _chat.Length > 0)
-                sb.Append("\n<color=#E8C47A>对手说：").Append(Escape(_chat)).Append("</color>");
+                sb.Append("\n<color=#E8C47A>房里说：").Append(Escape(_chat)).Append("</color>");
             return sb.ToString();
         }
 
@@ -114,7 +114,7 @@ namespace IFZ.ModPack
             string role = hosting ? "房主" : "客机";
             string head = "联机[" + role + "] " + peer;
             if (_chatHold > 0f && _chat.Length > 0)
-                return head + " · " + state + " · 对手说：" + _chat;
+                return head + " · " + state + " · 房里说：" + _chat;
             string body = head + " · " + state + " · 延迟 " + link;
             if (!string.IsNullOrEmpty(bases)) body += " · 基地 " + bases;
             // No trailing hotkey hint: every Alt binding was removed. The operations live

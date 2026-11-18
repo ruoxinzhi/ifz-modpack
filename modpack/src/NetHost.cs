@@ -116,6 +116,17 @@ namespace IFZ.ModPack
             return ByHandle.TryGetValue(handle, out group) ? group : null;
         }
 
+        /// <summary>
+        /// Look up a handle without minting one. Combat asks this for every group it
+        /// considers, so it must not grow the table as a side effect.
+        /// </summary>
+        public static bool TryHandleOf(object group, out int handle)
+        {
+            handle = 0;
+            if (group == null) return false;
+            return Handles.TryGetValue(group, out handle);
+        }
+
         /// <summary>Player squads (kind 0) + hostile groups (kind 1/2) as wire samples.</summary>
         public static List<UnitSample> CollectUnits()
         {

@@ -528,7 +528,7 @@ def main():
           "B never draws from A's stockroom; completion follows the NPC triple")
     check("Stage 31 player-facing net text stays in plain words",
           'res_' not in view and 'CommandedFraction' not in view
-          and '对手说' in view and '延迟' in view and '交战' in view,
+          and '房里说' in view and '延迟' in view and '交战' in view,
           "peer, latency, pact and chat never leak ids or enum names")
 
     # Stage 33: B's colony runs on the game's own objects - the same sites, the
@@ -797,7 +797,7 @@ def main():
           and 'OrderTarget' not in patches.split('private static NetCmd.Env LocalEnv()')[1][:700],
           "a local economy would be a second, unarbitrated answer")
     check("Stage 44 the host handle travels with the group",
-          'Handle = NetHost.HandleOf(group)' in squads2
+          'NetHost.HandleOf(group)' in squads2
           and '.I32(g.Handle)' in cmd2 and 'Handle = r.I32()' in cmd2
           and 'IndexHandle(state.Handle, state.Id, group)' in squads2,
           "so the guest can find its own copy of the group the host means")
@@ -1139,6 +1139,91 @@ def main():
           and "public static int Forget(string owner)" in
           (MOD / "src" / "NetPact.cs").read_text(encoding="utf-8"),
           "a 3-player room needs A-B allied against C")
+    # ---- Stage 65: room-level balance, ownership, PvP and bandwidth -------------
+    diff_src = (MOD / "src" / "NetDifficulty.cs").read_text(encoding="utf-8")
+    pvp_src = (MOD / "src" / "NetPvp.cs").read_text(encoding="utf-8")
+    pact_src = (MOD / "src" / "NetPact.cs").read_text(encoding="utf-8")
+    delta_src = (MOD / "src" / "NetDelta.cs").read_text(encoding="utf-8")
+    treasury_src = treasury
+    cmd_src = cmd
+    coop_src = coop
+    proto_src = proto
+    peers_src = peers
+    view_src = view
+    check("Stage 65 waves grow with the room, on the game's own spawn list",
+          "public static float MultiplierFor(int seats)" in diff_src
+          and "CreateSwarmPrefix" in diff_src
+          and "__args[0] = scaled;" in diff_src
+          and "NetDifficulty.Apply()" in patches_src,
+          "a copy is scaled per wave; the ScriptableObject is never mutated")
+    check("Stage 65 scaling is bounded and never shrinks a squad",
+          "return n < 1 ? 1 : n;" in diff_src
+          and "MaxMultiplier" in diff_src
+          and "for (int i = 0; i < groups.Count" not in diff_src,
+          "size and amount both clamp at one body / one squad")
+
+    check("Stage 65 a squad belongs to the seat that trained it",
+          "private static readonly Dictionary<int, string> SquadOwner" in coop_src
+          and "public static void BindSquad(int handle, string owner)" in coop_src
+          and "public static string OwnerOfSquad(int handle)" in coop_src,
+          "handle -> seat, so orders and PvP can both ask who is who")
+    check("Stage 65 one seat cannot order another seat's squad",
+          "private static string NotMine(int handle)" in cmd_src
+          and "那是别人的小队" in cmd_src
+          and cmd_src.count("string wrong = NotMine(handle);") >= 4,
+          "move, recall, attack, raid and strike all ask first")
+    check("Stage 65 orders are range-checked before they touch the world",
+          "public const float MaxWorldMeters" in cmd_src
+          and "ClampWorld(NetFixed.ToMeters" in cmd_src
+          and 'StartsWith("res_", StringComparison.Ordinal)' in cmd_src,
+          "a malformed coordinate or resource id cannot reach the simulation")
+
+    check("Stage 65 PvP is the game's own hostility check, not a second combat system",
+          "_isEnemyGroup" in pvp_src and "IsEnemyPrefix" in pvp_src
+          and "NetPact.CanFight(mine, theirs)" in pvp_src
+          and "__result = true;" in pvp_src,
+          "EnemiesProvider.IsEnemy is overridden only for two seated, hostile players")
+    check("Stage 65 raiding moves real stock through the real purse",
+          "public static IReadOnlyList<string> Resources" in treasury_src
+          and "NetTreasury.TrySpend(id, take)" in coop_src
+          and "NetTreasury.Gain(id, take)" in coop_src
+          and "if (now < _lastRaid) { _lastRaid = now; return 0; }" in pvp_src,
+          "the ledger shadow is not the purse; the clock guard is the usual F-008 one")
+    check("Stage 65 a per-seat truce exists and is saved",
+          "public static bool CanFight(string a, string b)" in pact_src
+          and "public static List<string> ExportPairs()" in pact_src
+          and "NetPact.ImportPairs(paper.Pacts)" in coop_src
+          and "case TruceSeat:" in cmd_src,
+          "pairwise peace survives a reload and reaches the host as a command")
+
+    check("Stage 65 a guest learns the roster and the peace table",
+          "public const byte Roster = 17;" in proto_src
+          and "public static void ApplyRoster(List<NetPeer> peers)" in peers_src
+          and "NetPact.ImportPairs(room.Pacts);" in patches_src,
+          "names, seats and pacts travel together; without them a guest sees one anonymous rival")
+    check("Stage 65 a seat that leaves stops defending its base",
+          "public static int Abandon(string owner)" in bases_src
+          and "NetBases.Abandon(owner)" in patches_src
+          and "NetPact.Forget(owner)" in patches_src,
+          "otherwise the horde farms an empty shell and the defeat check never fires")
+
+    check("Stage 65 world-level work runs once, not once per seat",
+          patches_src.index("SyncBuildings(Time.unscaledDeltaTime);")
+          < patches_src.index("List<string> seats = NetRoom.Owners;")
+          and "adoptedAll" in patches_src,
+          "the old order only looked single because a shared clock reset itself")
+    check("Stage 65 bandwidth has a cap and an interest tier",
+          "MaxUnitsPerMessage" in delta_src and "FarEveryTicks" in delta_src
+          and "public Func<UnitSample, bool> Important;" in delta_src
+          and "_delta.Important = delegate(UnitSample u)" in patches_src,
+          "player squads and anything near a base every tick; distant waves every third")
+    check("Stage 65 the panel speaks in seats, not in host/guest",
+          "public static Action CycleTruce;" in pausemenu
+          and "public static Action AttackNearest;" in pausemenu
+          and "打最近的小队" in pausemenu and "抢最近的基地" in pausemenu
+          and "对手说" not in view_src,
+          "three or more players cannot be described with two words")
+
     check("Stage 62 an offline UI layout oracle exists",
           preview.is_file() and "OUT OF CARD" in preview.read_text(encoding="utf-8")
           and "OVERLAP" in preview.read_text(encoding="utf-8"),
