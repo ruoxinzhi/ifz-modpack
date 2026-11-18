@@ -1,4 +1,5 @@
 using System;
+using System.Text;
 using System.Threading;
 
 namespace IFZ.ModPack
@@ -20,7 +21,7 @@ namespace IFZ.ModPack
         public const float HandshakeTimeoutSec = 10f;
         public const float IdleTimeoutSec = 12f;
 
-        private NetLink _link;
+        private INetLink _link;
         private readonly NetRole _role;
         private NetPhase _phase = NetPhase.Idle;
         private string _peerName = "";
@@ -47,6 +48,38 @@ namespace IFZ.ModPack
         public string MyOwner { get { return _myOwner; } }
         /// <summary>Host: seat a joining peer. Returning null refuses the connection.</summary>
         public Func<string, string> SeatFor;
+        /// <summary>Host: SHA-256 of the room password, empty = open room.</summary>
+        public string RequiredPasswordHash = "";
+        /// <summary>Host: refuse a peer before it is seated. (steamId, name) -> banned?</summary>
+        public Func<string, string, bool> BanCheck;
+        /// <summary>Guest: SHA-256 of the password we will present in Hello.</summary>
+        private string _passwordHash = "";
+        /// <summary>The Steam id this peer presented, when it had one.</summary>
+        public string PeerSteamId = "";
+
+        /// <summary>Set what this side will ask for (host) or answer (guest).</summary>
+        public void SetPassword(string password)
+        {
+            _passwordHash = Hash(password);
+            RequiredPasswordHash = _passwordHash;
+        }
+
+        public static string Hash(string password)
+        {
+            if (string.IsNullOrEmpty(password)) return "";
+            try
+            {
+                using (System.Security.Cryptography.SHA256 sha =
+                       System.Security.Cryptography.SHA256.Create())
+                {
+                    byte[] bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(password));
+                    var sb = new StringBuilder(bytes.Length * 2);
+                    for (int i = 0; i < bytes.Length; i++) sb.Append(bytes[i].ToString("x2"));
+                    return sb.ToString();
+                }
+            }
+            catch (Exception) { return ""; }
+        }
         public string Reason { get { return _reason; } }
         public float RttMs { get { return _link == null ? -1f : _link.RttMs; } }
         public bool Active { get { return _phase == NetPhase.Active; } }
@@ -102,13 +135,19 @@ namespace IFZ.ModPack
         /// entry - the single Host(port) path can only ever own one connection because its
         /// listener stops after the first accept.
         /// </summary>
-        public void HostOn(NetLink link, int mapFingerprint)
+        /// <summary>Guest on any transport: the caller dialled, this only starts talking.</summary>
+        public void JoinOn(INetLink link, int mapFingerprint)
+        {
+            Begin(link, mapFingerprint);
+        }
+
+        public void HostOn(INetLink link, int mapFingerprint)
         {
             if (link == null) return;
             Begin(link, mapFingerprint);
         }
 
-        private void Begin(NetLink link, int mapFingerprint)
+        private void Begin(INetLink link, int mapFingerprint)
         {
             Dispose();
             _link = link;
@@ -142,6 +181,8 @@ namespace IFZ.ModPack
                     .I32(ProtoVersion)
                     .Text(_modVersion)
                     .Text(PlayerLabel())
+                    .Text(_passwordHash ?? "")
+                    .Text(SteamBridge.MySteamIdText)
                     .Build()));
         }
 
@@ -159,6 +200,14 @@ namespace IFZ.ModPack
             int proto = r.I32();
             string modVer = r.Text();
             string name = r.Text();
+            string passwordHash = "";
+            string steamId = "";
+            try
+            {
+                if (r.HasMore()) passwordHash = r.Text();
+                if (r.HasMore()) steamId = r.Text();
+            }
+            catch (Exception) { }        // a peer from the previous build
             if (proto != ProtoVersion || modVer != _modVersion)
             {
                 Send(Msg(NetMsg.Bye, new NetWriter()
@@ -166,6 +215,23 @@ namespace IFZ.ModPack
                 Fail("version mismatch");
                 return;
             }
+            // Refuse before seating: a wrong password must not consume a seat, and a
+            // banned peer must not even learn the room's state.
+            if (!string.IsNullOrEmpty(RequiredPasswordHash)
+                && !string.Equals(passwordHash, RequiredPasswordHash, StringComparison.Ordinal))
+            {
+                Send(Msg(NetMsg.Bye, new NetWriter().Text("wrong password").Build()));
+                Fail("wrong password");
+                return;
+            }
+            Func<string, string, bool> ban = BanCheck;
+            if (ban != null && ban(steamId, name))
+            {
+                Send(Msg(NetMsg.Bye, new NetWriter().Text("banned").Build()));
+                Fail("banned");
+                return;
+            }
+            PeerSteamId = steamId ?? "";
             _peerName = string.IsNullOrEmpty(name) ? "peer" : name;
             string seat = "";
             Func<string, string> seatFor = SeatFor;

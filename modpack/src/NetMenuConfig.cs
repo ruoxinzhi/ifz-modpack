@@ -27,6 +27,20 @@ namespace IFZ.ModPack
             public string HostIp = "127.0.0.1";
             public int Port = 7777;
             public string PlayerName = "";
+            /// <summary>Empty = open room.</summary>
+            public string Password = "";
+            /// <summary>Host's Steam id. Present = join over Steam P2P, no port forwarding.</summary>
+            public string SteamId = "";
+        }
+
+        /// <summary>SteamID64 as printed by Steam: 17 digits, nothing else.</summary>
+        public static bool ValidSteamId(string text)
+        {
+            string t = (text ?? "").Trim();
+            if (t.Length < 15 || t.Length > 20) return false;
+            for (int i = 0; i < t.Length; i++)
+                if (t[i] < '0' || t[i] > '9') return false;
+            return true;
         }
 
         /// <summary>Validate four IPv4 octets, each 0..255. No DNS, no ranges.</summary>
@@ -58,7 +72,14 @@ namespace IFZ.ModPack
             if (d.Role != RoleHost && d.Role != RoleJoin && d.Role != RoleOff) return "没选模式";
             if (d.Role == RoleJoin)
             {
-                if (!ValidIp(d.HostIp)) return "房主地址不对（要填成 192.168.x.x 这样）";
+                // A Steam id makes the IP irrelevant: Steam routes the packets.
+                bool bySteam = !string.IsNullOrEmpty((d.SteamId ?? "").Trim());
+                if (bySteam)
+                {
+                    if (!ValidSteamId(d.SteamId)) return "Steam 号不对（17 位数字，个人资料里能看到）";
+                }
+                else if (!ValidIp(d.HostIp))
+                    return "房主地址不对（填 IP，或填房主的 Steam 号）";
             }
             if (!ValidPort(d.Port)) return "端口不对（1 到 65535）";
             return null;
@@ -76,6 +97,8 @@ namespace IFZ.ModPack
             m["Enabled"] = d.Role != RoleOff;
             if (d.Role == RoleJoin) m["HostIp"] = d.HostIp.Trim();
             m["Port"] = d.Port;
+            m["Password"] = (d.Password ?? "").Trim();
+            m["SteamId"] = (d.SteamId ?? "").Trim();
             if (d.PlayerName != null) m["PlayerName"] = d.PlayerName.Trim();
             return m;
         }

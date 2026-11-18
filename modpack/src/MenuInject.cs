@@ -36,6 +36,7 @@ namespace IFZ.ModPack
         private static PropertyInfo _anchoredPos, _pivot, _anchorMin, _anchorMax;
 
         private static object _root, _ipField, _portField, _status, _roomLabel;
+        private static object _passField, _steamField;
         private static object _hostCard, _joinCard, _offCard;   // mode-card Image objects
         private static float _roomClock;
         private static float _openClock;
@@ -690,18 +691,23 @@ namespace IFZ.ModPack
                 _ipField = Input(panel, "房主 IP 地址", "192.168.1.10", -150f, -8f, 300f);
                 _portField = Input(panel, "端口", "7777", 190f, -8f, 150f);
 
-                _roomLabel = Text(panel, "正在找同一WiFi里的房间…", 13, -100f, -58f, 420f, 26);
-                SmallButton(panel, "用找到的房间", 190f, -58f, 150f, 32f, delegate { UseFoundRoom(); });
+                // Two ways in: a Steam id (no port forwarding, works across the internet)
+                // and the plain IP above (LAN, or when Steam is not running).
+                _passField = Input(panel, "房间密码（可空）", "留空=谁都能进", -180f, -66f, 220f);
+                _steamField = Input(panel, "房主 Steam 号", "对方开房后告诉你", 85f, -66f, 400f);
+
+                _roomLabel = Text(panel, "正在找同一WiFi里的房间…", 13, -100f, -116f, 420f, 26);
+                SmallButton(panel, "用找到的房间", 190f, -116f, 150f, 32f, delegate { UseFoundRoom(); });
                 NetDiscovery.StartScan();
 
-                _status = Text(panel, "", 15, 0f, -112f, 620f, 44);
-                Rule(panel, 0f, -148f, 620f);
+                _status = Text(panel, "", 15, 0f, -162f, 620f, 44);
+                Rule(panel, 0f, -196f, 620f);
 
                 // ---- actions ----
-                BigButton(panel, "开始联机", -165f, -208f, 280f, 60f,
+                BigButton(panel, "开始联机", -165f, -248f, 280f, 60f,
                     delegate { StartMode(_draft.Role); });
-                SmallButton(panel, "取消", 160f, -208f, 160f, 60f, delegate { Hide(); });
-                Text(panel, "Esc 也可以关闭", 12, 0f, -266f, 300f, 24);
+                SmallButton(panel, "取消", 160f, -248f, 160f, 60f, delegate { Hide(); });
+                Text(panel, "Esc 也可以关闭", 12, 0f, -300f, 300f, 24);
 
                 Refresh();
                 _openClock = 0f;
@@ -923,6 +929,8 @@ namespace IFZ.ModPack
         public static string StartMode(string role)
         {
             _draft.HostIp = GetInput(_ipField, _draft.HostIp);
+            _draft.Password = GetInput(_passField, _draft.Password);
+            _draft.SteamId = GetInput(_steamField, _draft.SteamId);
             string portText = GetInput(_portField, _draft.Port.ToString());
             int port;
             if (!int.TryParse(portText, out port)) port = -1;
@@ -954,6 +962,8 @@ namespace IFZ.ModPack
             try
             {
                 _draft.HostIp = GetInput(_ipField, _draft.HostIp);
+                _draft.Password = GetInput(_passField, _draft.Password);
+                _draft.SteamId = GetInput(_steamField, _draft.SteamId);
                 string portText = GetInput(_portField, _draft.Port.ToString());
                 int port;
                 if (!int.TryParse(portText, out port)) port = -1;

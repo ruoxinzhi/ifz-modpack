@@ -8,6 +8,23 @@ using System.Threading;
 namespace IFZ.ModPack
 {
     /// <summary>
+    /// What a session needs from a transport. TCP and Steam P2P both satisfy it, so the
+    /// handshake, the delta stream and every command stay identical no matter how the
+    /// bytes get there. The interface exists because "can two strangers connect" is a
+    /// transport problem, not a game one.
+    /// </summary>
+    public interface INetLink : IDisposable
+    {
+        void Send(NetMessage msg);
+        bool TryReceive(out NetMessage msg);
+        void Tick(float unscaledDt);
+        void OnPong(ushort id);
+        float RttMs { get; }
+        bool Connected { get; }
+        event Action<string> OnDropped;
+    }
+
+    /// <summary>
     /// One TCP connection = one multiplayer link. Frames are
     /// [int32 big-endian length][byte type][payload] where length counts the
     /// type byte plus payload. A dedicated reader thread fills a concurrent
@@ -15,7 +32,7 @@ namespace IFZ.ModPack
     /// under one lock. Both roles (host/client) use the same class - the only
     /// difference is who called Listen() and who called Connect().
     /// </summary>
-    public sealed class NetLink : IDisposable
+    public sealed class NetLink : INetLink
     {
         public const int HeaderBytes = 5;               // int32 length + byte type
         public const int MaxFrameBytes = 8 * 1024 * 1024; // full snapshot headroom

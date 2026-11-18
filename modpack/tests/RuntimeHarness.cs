@@ -386,6 +386,35 @@ public static class Program
         return quiet;
     }
 
+    /// <summary>Build the packets SteamLink.Send would send, without a Steam session.</summary>
+    private static List<byte[]> SplitLikeSteam(NetMessage msg, uint frameId)
+    {
+        var list = new List<byte[]>();
+        byte[] payload = msg.Payload ?? new byte[0];
+        byte[] frame = new byte[payload.Length + 1];
+        frame[0] = msg.Type;
+        Buffer.BlockCopy(payload, 0, frame, 1, payload.Length);
+        int total = frame.Length;
+        int chunks = (total + SteamBridge.ChunkBytes - 1) / SteamBridge.ChunkBytes;
+        for (int i = 0; i < chunks; i++)
+        {
+            int offset = i * SteamBridge.ChunkBytes;
+            int take = Math.Min(SteamBridge.ChunkBytes, total - offset);
+            byte[] packet = new byte[8 + take];
+            packet[0] = (byte)(frameId >> 24);
+            packet[1] = (byte)(frameId >> 16);
+            packet[2] = (byte)(frameId >> 8);
+            packet[3] = (byte)frameId;
+            packet[4] = (byte)(i >> 8);
+            packet[5] = (byte)i;
+            packet[6] = (byte)(chunks >> 8);
+            packet[7] = (byte)chunks;
+            Buffer.BlockCopy(frame, offset, packet, 8, take);
+            list.Add(packet);
+        }
+        return list;
+    }
+
     private static float BalanceOf(string owner, string resource)
         {
             NetCoop.Enter(owner);
@@ -4367,8 +4396,10 @@ public static class Program
 
             Dictionary<string, object> mut51 = NetMenuConfig.Mutations(draft51);
             Check("Stage 51 host mode only flips the keys it needs",
-                  mut51.Count == 3 && (bool)mut51["Enabled"]
-                  && mut51.ContainsKey("Port") && mut51.ContainsKey("PlayerName")                  && !mut51.ContainsKey("CommandedFraction"),
+                  mut51.Count == 5 && (bool)mut51["Enabled"]
+                  && mut51.ContainsKey("Port") && mut51.ContainsKey("PlayerName")
+                  && mut51.ContainsKey("Password") && mut51.ContainsKey("SteamId")
+                  && !mut51.ContainsKey("CommandedFraction"),
                   "keys=" + string.Join(",", new List<string>(mut51.Keys).ToArray()));
             draft51.Role = NetMenuConfig.RoleJoin;
             draft51.HostIp = " 10.0.0.7 ";
@@ -5236,6 +5267,93 @@ public static class Program
                   + " (player every tick, wave every third)");
             Check("Stage 65 one delta never exceeds its cap",
                   d65.MaxUnitsPerMessage == 10, "cap is enforced inside BuildDelta");
+
+            // ---------------- Stage 66: transport, password and moderation
+            // A password is compared as a hash, never as the password itself.
+            string hashA66 = NetSession.Hash("hunter2");
+            string hashB66 = NetSession.Hash("hunter2");
+            string hashC66 = NetSession.Hash("hunter3");
+            Check("Stage 66 the room password is hashed, not compared as text",
+                  hashA66.Length == 64 && hashA66 == hashB66 && hashA66 != hashC66
+                  && NetSession.Hash("") == "" && NetSession.Hash(null) == "",
+                  "sha256 length=" + hashA66.Length);
+
+            // Bans survive a restart, and key on the identity that cannot be renamed.
+            NetAdmin.Reset();
+            string key66 = NetAdmin.Ban("76561198000000001", "甲");
+            Check("Stage 66 a ban prefers the Steam id over the display name",
+                  key66 == "steam:76561198000000001"
+                  && NetAdmin.IsBanned("76561198000000001", "谁")
+                  && !NetAdmin.IsBanned("76561198000000002", "甲"),
+                  "key=" + key66);
+            string byName66 = NetAdmin.Ban("", "捣乱的");
+            Check("Stage 66 a TCP-only peer is banned by name",
+                  byName66 == "name:捣乱的" && NetAdmin.IsBanned("", "捣乱的"),
+                  "key=" + byName66);
+            string dir66 = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+                                                  "ifz-admin-" + System.Guid.NewGuid().ToString("N"));
+            NetAdmin.Save(dir66);
+            NetAdmin.Reset();
+            int loaded66 = NetAdmin.Load(dir66);
+            Check("Stage 66 the ban list outlives the session",
+                  loaded66 == 2 && NetAdmin.IsBanned("76561198000000001", "")
+                  && NetAdmin.IsBanned("", "捣乱的"),
+                  "loaded=" + loaded66);
+            Check("Stage 66 unban removes exactly one entry",
+                  NetAdmin.Unban("steam:76561198000000001")
+                  && !NetAdmin.IsBanned("76561198000000001", "")
+                  && NetAdmin.IsBanned("", "捣乱的"),
+                  "remaining=" + NetAdmin.BanCount);
+            try { System.IO.Directory.Delete(dir66, true); } catch (Exception) { }
+            NetAdmin.Reset();
+
+            // Steam packets are chunked; the receiver must rebuild the exact frame.
+            SteamLink steam66 = new SteamLink(1UL, false);
+            byte[] body66 = new byte[SteamBridge.ChunkBytes + 500];
+            for (int i = 0; i < body66.Length; i++) body66[i] = (byte)(i % 251);
+            NetMessage sent66 = new NetMessage(NetMsg.Delta, body66);
+            List<byte[]> packets66 = SplitLikeSteam(sent66, 7u);
+            Check("Stage 66 a large frame is split into several packets",
+                  packets66.Count == 2, "packets=" + packets66.Count);
+            for (int i = 0; i < packets66.Count; i++)
+                steam66.Consume(packets66[i], packets66[i].Length);
+            NetMessage got66;
+            bool ok66 = steam66.TryReceive(out got66);
+            bool same66 = ok66 && got66.Type == NetMsg.Delta
+                          && got66.Payload.Length == body66.Length;
+            if (same66)
+                for (int i = 0; i < body66.Length; i++)
+                    if (got66.Payload[i] != body66[i]) { same66 = false; break; }
+            Check("Stage 66 chunks reassemble into the original frame", same66,
+                  "type=" + (ok66 ? got66.Type.ToString() : "none")
+                  + " len=" + (ok66 ? got66.Payload.Length.ToString() : "0"));
+            steam66.Dispose();
+
+            // Out-of-order arrival is normal on a relay; a frame is only delivered whole.
+            SteamLink steam66b = new SteamLink(1UL, false);
+            List<byte[]> packets66b = SplitLikeSteam(sent66, 8u);
+            for (int i = packets66b.Count - 1; i >= 0; i--)
+                steam66b.Consume(packets66b[i], packets66b[i].Length);
+            NetMessage got66b;
+            bool ok66b = steam66b.TryReceive(out got66b);
+            Check("Stage 66 a frame arriving out of order still reassembles",
+                  ok66b && got66b.Payload.Length == body66.Length,
+                  "len=" + (ok66b ? got66b.Payload.Length.ToString() : "0"));
+            steam66b.Dispose();
+
+            // The config gate: a Steam id replaces the IP requirement, but must be digits.
+            Check("Stage 66 joining by Steam id does not require an IP",
+                  NetMenuConfig.ValidSteamId("76561198000000001")
+                  && !NetMenuConfig.ValidSteamId("7656119800000000x")
+                  && !NetMenuConfig.ValidSteamId("123")
+                  && NetMenuConfig.Refusal(new NetMenuConfig.Draft
+                  {
+                      Role = NetMenuConfig.RoleJoin,
+                      HostIp = "not an ip",
+                      SteamId = "76561198000000001",
+                      Port = 7777
+                  }) == null,
+                  "the id is the route, the IP is only a fallback");
 
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");

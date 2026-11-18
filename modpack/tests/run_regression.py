@@ -979,7 +979,7 @@ def main():
     check("Stage 51 panel labels stay inside the 680px card",
           'Text(panel, "1  选玩法", 17, -235f' in menu
           and 'Text(panel, "2  连接设置", 17, -210f' in menu
-          and '"正在找同一WiFi里的房间…", 13, -100f, -58f, 420f' in menu
+          and '"正在找同一WiFi里的房间…", 13, -100f, -116f, 420f' in menu
           and "搜索中…（也可以手动填地址）" not in menu,
           "left-aligned text is centered at -340 + width/2, not at the old -268")
     check("Stage 51 the IP field is a wired TMP_InputField",
@@ -1102,7 +1102,7 @@ def main():
     session_src = (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8")
     room_src = (MOD / "src" / "NetRoom.cs").read_text(encoding="utf-8")
     check("Stage 63 the host accepts sockets through the room server",
-          "public void HostOn(NetLink link, int mapFingerprint)" in session_src
+          "public void HostOn(INetLink link, int mapFingerprint)" in session_src
           and "if (!NetServer.Start(_s.Port))" in patches_src
           and "NetServer.Take()" in patches_src
           and "ServiceAccepts();" in patches_src,
@@ -1223,6 +1223,82 @@ def main():
           and "打最近的小队" in pausemenu and "抢最近的基地" in pausemenu
           and "对手说" not in view_src,
           "three or more players cannot be described with two words")
+
+    # ---- Stage 66: transport abstraction, password, moderation -----------------
+    steam_src = (MOD / "src" / "NetSteam.cs").read_text(encoding="utf-8")
+    admin_src = (MOD / "src" / "NetAdmin.cs").read_text(encoding="utf-8")
+    session_src66 = (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8")
+    check("Stage 66 a session no longer knows which transport it rides",
+          "public interface INetLink : IDisposable" in (MOD / "src" / "NetLink.cs").read_text(encoding="utf-8")
+          and "public sealed class SteamLink : INetLink" in steam_src
+          and "private INetLink _link;" in session_src66
+          and "public void JoinOn(INetLink link" in session_src66,
+          "TCP and Steam P2P are interchangeable under the handshake")
+    check("Stage 66 Steam packets are chunked and reassembled",
+          "public const int ChunkBytes = 48 * 1024;" in steam_src
+          and "asm.Chunks[index] = slice;" in steam_src
+          and "if (asm.Chunks[0] == null) return;" in steam_src,
+          "a frame is delivered whole, even when the chunks arrive out of order")
+    check("Stage 66 a wrong password is refused before a seat is taken",
+          "RequiredPasswordHash" in session_src66
+          and "wrong password" in session_src66
+          and session_src66.index("wrong password") < session_src66.index("seat = seatFor("),
+          "refusal happens in Hello, so a bad guest never sees room state")
+    check("Stage 66 bans are checked before seating and survive a restart",
+          "public static bool IsBanned(string steamId, string name)" in admin_src
+          and "NetAdmin.Load(AssetDir())" in patches_src
+          and "NetAdmin.Save(AssetDir())" in patches_src
+          and "BanCheck" in session_src66,
+          "a ban list that forgets is theatre")
+    check("Stage 66 the host can remove a seat, and keep it out",
+          "NetMenus.Kick = delegate(string owner)" in patches_src
+          and "NetMenus.Ban = delegate(string owner)" in patches_src
+          and "guest.Dispose();" in patches_src,
+          "kick closes the socket, ban also writes the list")
+    check("Stage 66 joining by Steam id is offered next to the IP field",
+          "public static bool ValidSteamId(string text)" in
+          (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
+          and "m[\"SteamId\"]" in (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
+          and "房主 Steam 号" in menu,
+          "the id is the route; the IP stays as the LAN fallback")
+
+    # ---- Stage 66: transport abstraction, password, moderation -----------------
+    steam_src = (MOD / "src" / "NetSteam.cs").read_text(encoding="utf-8")
+    admin_src = (MOD / "src" / "NetAdmin.cs").read_text(encoding="utf-8")
+    session_src66 = (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8")
+    check("Stage 66 a session no longer knows which transport it rides",
+          "public interface INetLink : IDisposable" in (MOD / "src" / "NetLink.cs").read_text(encoding="utf-8")
+          and "public sealed class SteamLink : INetLink" in steam_src
+          and "private INetLink _link;" in session_src66
+          and "public void JoinOn(INetLink link" in session_src66,
+          "TCP and Steam P2P are interchangeable under the handshake")
+    check("Stage 66 Steam packets are chunked and reassembled",
+          "public const int ChunkBytes = 48 * 1024;" in steam_src
+          and "asm.Chunks[index] = slice;" in steam_src
+          and "if (asm.Chunks[0] == null) return;" in steam_src,
+          "a frame is delivered whole, even when the chunks arrive out of order")
+    check("Stage 66 a wrong password is refused before a seat is taken",
+          "RequiredPasswordHash" in session_src66
+          and "wrong password" in session_src66
+          and session_src66.index("wrong password") < session_src66.index("seat = seatFor("),
+          "refusal happens in Hello, so a bad guest never sees room state")
+    check("Stage 66 bans are checked before seating and survive a restart",
+          "public static bool IsBanned(string steamId, string name)" in admin_src
+          and "NetAdmin.Load(AssetDir())" in patches_src
+          and "NetAdmin.Save(AssetDir())" in patches_src
+          and "BanCheck" in session_src66,
+          "a ban list that forgets is theatre")
+    check("Stage 66 the host can remove a seat, and keep it out",
+          "NetMenus.Kick = delegate(string owner)" in patches_src
+          and "NetMenus.Ban = delegate(string owner)" in patches_src
+          and "guest.Dispose();" in patches_src,
+          "kick closes the socket, ban also writes the list")
+    check("Stage 66 joining by Steam id is offered next to the IP field",
+          "public static bool ValidSteamId(string text)" in
+          (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
+          and "m[\"SteamId\"]" in (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
+          and "房主 Steam 号" in menu,
+          "the id is the route; the IP stays as the LAN fallback")
 
     check("Stage 62 an offline UI layout oracle exists",
           preview.is_file() and "OUT OF CARD" in preview.read_text(encoding="utf-8")

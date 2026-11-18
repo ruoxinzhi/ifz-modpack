@@ -342,6 +342,39 @@ namespace IFZ.ModPack
                 Issue(NetCmd.EncClaimBase(bx, bz, _mySeat, 1f, NextId()));
             };
             NetMenus.Leave = delegate { Leave("left by player"); };
+            // Moderation: the host removes a seat, optionally keeping it out for good.
+            // Both are host-only because only the host owns the sockets.
+            NetMenus.Kick = delegate(string owner)
+            {
+                if (!_hosting) { PushNotice("只有房主能踢人"); return; }
+                NetSession guest = NetRoom.SessionOf(owner);
+                if (guest == null) { PushNotice("这个人已经不在房间里了"); return; }
+                string name = NetPeerRegistry.NameOf(owner);
+                NetAdmin.NoteKick(owner, name);
+                PushNotice("已移出：" + name, 6f);
+                // Drop the seat first so the room does not keep a ghost entry while the
+                // socket closes underneath it.
+                NetRoom.Remove(owner);
+                NetPeerRegistry.Leave(owner);
+                NetBases.Abandon(owner);
+                NetPact.Forget(owner);
+                try { guest.SendChat("你被房主移出房间"); } catch (Exception) { }
+                guest.Dispose();
+                BroadcastRoster();
+                ModPackLog.Info("kicked " + owner);
+            };
+            NetMenus.Ban = delegate(string owner)
+            {
+                if (!_hosting) { PushNotice("只有房主能封禁"); return; }
+                NetSession guest = NetRoom.SessionOf(owner);
+                string steamId = guest == null ? "" : guest.PeerSteamId;
+                string name = NetPeerRegistry.NameOf(owner);
+                string stored = NetAdmin.Ban(steamId, name);
+                if (stored == null) { PushNotice("没拿到可封禁的身份"); return; }
+                NetAdmin.Save(AssetDir());
+                PushNotice("已封禁：" + name + "（" + stored + "）", 8f);
+                NetMenus.Kick(owner);
+            };
 
             // Bandwidth: player squads and anything near a standing base go out every
             // tick; a wave walking the far side of the map goes out every third tick.
@@ -444,6 +477,8 @@ namespace IFZ.ModPack
             NetMenus.ShowBoard = null;
             NetMenus.TideUp = null;
             NetMenus.TideDown = null;
+            NetMenus.Kick = null;
+            NetMenus.Ban = null;
             NetMenus.CycleTruce = null;
             NetMenus.AttackNearest = null;
             NetMenus.RaidNearest = null;
@@ -800,6 +835,10 @@ namespace IFZ.ModPack
                 ? "房主" : _s.PlayerName;
             NetPeer hostSeat = NetPeerRegistry.Join(myName);
             _mySeat = hostSeat == null ? "p0" : hostSeat.Owner;
+            // Moderation survives a restart; a ban list that forgets is theatre.
+            NetAdmin.Load(AssetDir());
+            // Moderation survives a restart; a ban list that forgets is theatre.
+            NetAdmin.Load(AssetDir());
 
             // One listener for the whole room. The old single-session path could not do
             // this: NetLink.Listen accepts one socket and stops listening.
@@ -1025,11 +1064,11 @@ namespace IFZ.ModPack
             _delta.Clear();
             NetView.SetBoardOpen(false);
             NetDiscovery.StopBeacon();
-            NetRoom.Reset();            // every guest socket is gone with the session
-            NetServer.Stop();          // stop accepting new guests
-            NetServer.Stop();          // stop accepting new guests
+            NetServer.Stop();          // stop accepting new TCP guests
+            SteamP2P.Reset();          // and forget every Steam peer
             NetRoom.Reset();            // every guest socket is gone with the session
             NetPeerRegistry.Reset();   // leaving the room frees every seat
+            NetAdmin.Save(AssetDir());  // moderation outlives the session
             _pendingSession = null;
             _guestGuideShown = false;
             NetPerf.Reset();

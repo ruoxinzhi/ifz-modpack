@@ -42,6 +42,9 @@ namespace IFZ.ModPack
         public static Action RaidNearest;
         /// <summary>One line naming each other seat and its relation.</summary>
         public static Func<string> PvpLine;
+        /// <summary>Host moderation, addressed by seat id.</summary>
+        public static Action<string> Kick;
+        public static Action<string> Ban;
         public static Action GiftFood;
         public static Action GiftAmmo;
         public static Action ClaimBase;
