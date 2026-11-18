@@ -693,8 +693,8 @@ namespace IFZ.ModPack
 
                 // Two ways in: a Steam id (no port forwarding, works across the internet)
                 // and the plain IP above (LAN, or when Steam is not running).
-                _passField = Input(panel, "房间密码（可空）", "留空=谁都能进", -180f, -66f, 220f);
-                _steamField = Input(panel, "房主 Steam 号", "对方开房后告诉你", 85f, -66f, 400f);
+                _passField = Input(panel, "房间密码（可空）", "留空=谁都能进", -200f, -66f, 190f);
+                _steamField = Input(panel, "房主 Steam 号", "对方开房后告诉你", 95f, -66f, 380f);
 
                 _roomLabel = Text(panel, "正在找同一WiFi里的房间…", 13, -100f, -116f, 420f, 26);
                 SmallButton(panel, "用找到的房间", 190f, -116f, 150f, 32f, delegate { UseFoundRoom(); });
@@ -707,7 +707,7 @@ namespace IFZ.ModPack
                 BigButton(panel, "开始联机", -165f, -248f, 280f, 60f,
                     delegate { StartMode(_draft.Role); });
                 SmallButton(panel, "取消", 160f, -248f, 160f, 60f, delegate { Hide(); });
-                Text(panel, "Esc 也可以关闭", 12, 0f, -300f, 300f, 24);
+                Text(panel, "Esc 也可以关闭", 12, 0f, -286f, 300f, 24);
 
                 Refresh();
                 _openClock = 0f;
