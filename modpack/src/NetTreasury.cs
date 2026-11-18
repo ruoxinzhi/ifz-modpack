@@ -98,6 +98,10 @@ namespace IFZ.ModPack
                     for (int i = 0; i < Ids.Length && i < Start.Length; i++)
                         p.Ledger[Ids[i]] = Start[i];
                     Purses[_current] = p;
+                    // Types may already be resolved by the first seat: give this one its
+                    // own native containers too, otherwise a second player would pay from
+                    // the in-memory ledger while the world showed an empty stockroom.
+                    if (_typesResolved) BindSeat(p);
                 }
                 return p;
             }
@@ -127,70 +131,19 @@ namespace IFZ.ModPack
 
         // ------------------------------------------------------------- binding
 
+        private static bool _typesResolved;
+        private static Type _stockroomsType;
+        private static Type _containerType;
+        private static Type _charsCfgType;
+        private static Type _foodCfgType;
+
         public static bool Bind()
         {
             P.Why = "";
             try
             {
-                Type stockrooms = ReflectionUtil.FindType("Controllers.StockroomsController");
-                Type containerType = ReflectionUtil.FindType(
-                    "Gameplay.GameResources.MainResourcesContainer");
-                _resourceIdType = ReflectionUtil.FindType("Gameplay.GameResources.ResourceID");
-                Type charactersConfig = FindType(new[]
-                {
-                    "CharactersConfig", "Gameplay.Units.CharactersConfig",
-                    "JutsuGamesConfig.Runtime.CharactersConfig"
-                });
-                Type foodConfig = FindType(new[]
-                {
-                    "FoodConsumingConfig", "Gameplay.GameResources.FoodConsumingConfig",
-                    "JutsuGamesConfig.Runtime.FoodConsumingConfig"
-                });
-                if (stockrooms == null) { P.Why = "no StockroomsController"; return false; }
-                if (containerType == null) { P.Why = "no MainResourcesContainer"; return false; }
-                if (_resourceIdType == null) { P.Why = "no ResourceID"; return false; }
-
-                object cc = charactersConfig == null ? null : Config(charactersConfig);
-                object fc = foodConfig == null ? null : Config(foodConfig);
-                if (cc == null || fc == null)
-                {
-                    P.Why = "configs unavailable";
-                    return false;
-                }
-
-                P.Container = NewContainer(containerType, cc, fc);
-                P.Virtual = NewContainer(containerType, cc, fc);
-                if (P.Container == null || P.Virtual == null)
-                {
-                    P.Why = "container construction failed";
-                    return false;
-                }
-                P.Controller = FormatterServices.GetUninitializedObject(stockrooms);
-                SetBacking(P.Controller, "Container", P.Container);
-                SetBacking(P.Controller, "VirtualResourcesContainer", P.Virtual);
-
-                _getQuantity = containerType.GetMethod("GetResourceQuantity",
-                    BindingFlags.Public | BindingFlags.Instance);
-                _forceAdd = FindAdd(containerType, "ForceAddResource");
-                _add = FindAdd(containerType, "AddResource") ?? _forceAdd;
-                _tryRemove = containerType.GetMethod("TryRemoveResource",
-                    BindingFlags.Public | BindingFlags.Instance, null,
-                    new[] { _resourceIdType, typeof(float), typeof(bool) }, null);
-                _spaceLeft = containerType.GetProperty("SpaceLeftInCrates",
-                    BindingFlags.Public | BindingFlags.Instance);
-
-                _tryAddStockroom = stockrooms.GetMethod("TryAddStockroom",
-                    BindingFlags.NonPublic | BindingFlags.Instance);
-                PrepareCollections(stockrooms);
-
-                P.Native = _getQuantity != null && _tryRemove != null && _add != null;
-                if (!P.Native)
-                {
-                    P.Why = "container API incomplete";
-                    return false;
-                }
-                ModPackLog.Info("treasury: native purse ready (" + CapacityCrates + " crates)");
-                return true;
+                if (!ResolveTypes()) return false;
+                return BindSeat(P);
             }
             catch (Exception e)
             {
@@ -200,12 +153,110 @@ namespace IFZ.ModPack
             }
         }
 
+        /// <summary>Resolve the reflection surface once; it is identical for every seat.</summary>
+        private static bool ResolveTypes()
+        {
+            if (_typesResolved) return _stockroomsType != null;
+            _typesResolved = true;
+            try
+            {
+                _stockroomsType = ReflectionUtil.FindType("Controllers.StockroomsController");
+                _containerType = ReflectionUtil.FindType(
+                    "Gameplay.GameResources.MainResourcesContainer");
+                _resourceIdType = ReflectionUtil.FindType("Gameplay.GameResources.ResourceID");
+                _charsCfgType = FindType(new[]
+                {
+                    "CharactersConfig", "Gameplay.Units.CharactersConfig",
+                    "JutsuGamesConfig.Runtime.CharactersConfig"
+                });
+                _foodCfgType = FindType(new[]
+                {
+                    "FoodConsumingConfig", "Gameplay.GameResources.FoodConsumingConfig",
+                    "JutsuGamesConfig.Runtime.FoodConsumingConfig"
+                });
+                if (_stockroomsType == null || _containerType == null
+                    || _resourceIdType == null)
+                    return false;
+
+                _getQuantity = _containerType.GetMethod("GetResourceQuantity",
+                    BindingFlags.Public | BindingFlags.Instance);
+                _forceAdd = FindAdd(_containerType, "ForceAddResource");
+                _add = FindAdd(_containerType, "AddResource") ?? _forceAdd;
+                _tryRemove = _containerType.GetMethod("TryRemoveResource",
+                    BindingFlags.Public | BindingFlags.Instance, null,
+                    new[] { _resourceIdType, typeof(float), typeof(bool) }, null);
+                _spaceLeft = _containerType.GetProperty("SpaceLeftInCrates",
+                    BindingFlags.Public | BindingFlags.Instance);
+                _tryAddStockroom = _stockroomsType.GetMethod("TryAddStockroom",
+                    BindingFlags.NonPublic | BindingFlags.Instance);
+                return _getQuantity != null && _tryRemove != null && _add != null;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Give one seat its own native purse: a shell StockroomsController plus two
+        /// MainResourcesContainer instances. Each seat pays for its own buildings, so each
+        /// seat needs its own containers - sharing one would make every player draw from
+        /// the same stock.
+        /// </summary>
+        private static bool BindSeat(Seat s)
+        {
+            if (s == null) return false;
+            if (s.Native) return true;
+            if (!ResolveTypes())
+            {
+                s.Why = "reflection surface unavailable";
+                return false;
+            }
+            try
+            {
+                object cc = _charsCfgType == null ? null : Config(_charsCfgType);
+                object fc = _foodCfgType == null ? null : Config(_foodCfgType);
+                if (cc == null || fc == null)
+                {
+                    s.Why = "configs unavailable";
+                    return false;
+                }
+                s.Container = NewContainer(_containerType, cc, fc);
+                s.Virtual = NewContainer(_containerType, cc, fc);
+                if (s.Container == null || s.Virtual == null)
+                {
+                    s.Why = "container construction failed";
+                    return false;
+                }
+                s.Controller = FormatterServices.GetUninitializedObject(_stockroomsType);
+                SetBacking(s.Controller, "Container", s.Container);
+                SetBacking(s.Controller, "VirtualResourcesContainer", s.Virtual);
+                PrepareCollections(_stockroomsType, s.Controller);
+                s.Native = _getQuantity != null && _tryRemove != null && _add != null;
+                if (!s.Native)
+                {
+                    s.Why = "container API incomplete";
+                    return false;
+                }
+                s.Why = "";
+                ModPackLog.Info("treasury: native purse ready for " + _current
+                                + " (" + CapacityCrates + " crates)");
+                return true;
+            }
+            catch (Exception e)
+            {
+                s.Why = e.Message;
+                s.Native = false;
+                return false;
+            }
+        }
+
         /// <summary>
         /// GetUninitializedObject skips field initialisers, so the controller's own
         /// bookkeeping (HashSet&lt;Structure&gt; _stockrooms, Dictionary&lt;ResourceID, float&gt;
         /// _resourcesBuffer) has to exist before any of its methods run.
         /// </summary>
-        private static void PrepareCollections(Type stockrooms)
+        private static void PrepareCollections(Type stockrooms, object controller)
         {
             try
             {
@@ -215,14 +266,14 @@ namespace IFZ.ModPack
                 if (stockroomsField != null && structure != null)
                 {
                     Type setType = typeof(HashSet<>).MakeGenericType(structure);
-                    stockroomsField.SetValue(P.Controller, Activator.CreateInstance(setType));
+                    stockroomsField.SetValue(controller, Activator.CreateInstance(setType));
                 }
                 FieldInfo buffer = stockrooms.GetField("_resourcesBuffer",
                     BindingFlags.NonPublic | BindingFlags.Instance);
                 if (buffer != null && _resourceIdType != null)
                 {
                     Type dictType = typeof(Dictionary<,>).MakeGenericType(_resourceIdType, typeof(float));
-                    buffer.SetValue(P.Controller, Activator.CreateInstance(dictType));
+                    buffer.SetValue(controller, Activator.CreateInstance(dictType));
                 }
             }
             catch (Exception) { }

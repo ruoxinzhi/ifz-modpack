@@ -1121,6 +1121,12 @@ def main():
           and "if (slot < hostBand) return HostOwner;" in bases
           and "int pick = ((slot - hostBand) * guests.Count) / band;" in bases,
           "N bases, not two")
+    check("Stage 63 every seat gets its own native purse",
+          "private static bool BindSeat(Seat s)" in
+          (MOD / "src" / "NetTreasury.cs").read_text(encoding="utf-8")
+          and "if (_typesResolved) BindSeat(p);" in
+          (MOD / "src" / "NetTreasury.cs").read_text(encoding="utf-8"),
+          "a second player must not draw from the first player's stockroom")
     check("Stage 63 pacts are pairwise and forgotten on leave",
           "public static bool TruceBetween(string a, string b)" in
           (MOD / "src" / "NetPact.cs").read_text(encoding="utf-8")
