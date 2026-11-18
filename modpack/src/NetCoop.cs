@@ -37,13 +37,74 @@ namespace IFZ.ModPack
             public int Handle;
         }
 
-        private static readonly Dictionary<string, float> _ledger =
-            new Dictionary<string, float>();
-        private static readonly List<BuildJob> _jobs = new List<BuildJob>();
-        private static readonly List<int> _squadHandles = new List<int>();
-        private static float _lastGameNow = -1f;
-        private static bool _dirty;
-        private static int _nextNativeHandle = 1;
+        /// <summary>
+        /// One player's colony: its own purse, build queue and squads. The shipped game
+        /// only ever had "player B", so this used to be six loose static fields. A room of
+        /// N players needs one of these per seat; the default seat keeps the old behaviour
+        /// byte for byte.
+        /// </summary>
+        private sealed class Colony
+        {
+            public readonly Dictionary<string, float> Ledger = new Dictionary<string, float>();
+            public readonly List<BuildJob> Jobs = new List<BuildJob>();
+            public readonly List<int> SquadHandles = new List<int>();
+            public float LastGameNow = -1f;
+            public bool Dirty;
+            public int NextNativeHandle = 1;
+        }
+
+        /// <summary>Seat that keeps the pre-multiplayer semantics (the single guest).</summary>
+        public const string DefaultOwner = "p1";
+
+        private static readonly Dictionary<string, Colony> Colonies =
+            new Dictionary<string, Colony>();
+        private static string _current = DefaultOwner;
+
+        /// <summary>Owner whose colony the next call operates on. Host switches this per command.</summary>
+        public static string CurrentOwner { get { return _current; } }
+
+        /// <summary>All seats that have ever been active, for the self-check page.</summary>
+        public static List<string> Owners
+        {
+            get
+            {
+                List<string> list = new List<string>();
+                foreach (KeyValuePair<string, Colony> kv in Colonies) list.Add(kv.Key);
+                return list;
+            }
+        }
+
+        /// <summary>
+        /// Run the following calls against one seat. Always pair with Exit in a finally:
+        /// a leaked context would spend another player's supplies.
+        /// </summary>
+        public static void Enter(string owner)
+        {
+            _current = string.IsNullOrEmpty(owner) ? DefaultOwner : owner;
+            // The purse is a separate static holder; both must move together or a command
+            // would spend one seat's queue against another seat's supplies.
+            NetTreasury.Enter(_current);
+        }
+
+        public static void Exit()
+        {
+            _current = DefaultOwner;
+            NetTreasury.Exit();
+        }
+
+        private static Colony C
+        {
+            get
+            {
+                Colony c;
+                if (!Colonies.TryGetValue(_current, out c))
+                {
+                    c = new Colony();
+                    Colonies[_current] = c;
+                }
+                return c;
+            }
+        }
 
         public static bool Armed { get; private set; }
 
@@ -52,7 +113,7 @@ namespace IFZ.ModPack
         public static void Arm()
         {
             Armed = true;
-            _dirty = true;
+            C.Dirty = true;
         }
 
         public static void Disarm()
@@ -75,14 +136,14 @@ namespace IFZ.ModPack
         public static bool TrySpend(string resource, float amount)
         {
             if (!NetTreasury.TrySpend(resource, amount)) return false;
-            _dirty = true;
+            C.Dirty = true;
             return true;
         }
 
         public static bool Gain(string resource, float amount)
         {
             if (!NetTreasury.Gain(resource, amount)) return false;
-            _dirty = true;
+            C.Dirty = true;
             return true;
         }
 
@@ -116,7 +177,7 @@ namespace IFZ.ModPack
 
         // ------------------------------------------------------ building
 
-        public static IReadOnlyList<BuildJob> Jobs { get { return _jobs; } }
+        public static IReadOnlyList<BuildJob> Jobs { get { return C.Jobs; } }
 
         public static string StartBuild(string draftId, string kind, float x, float z,
                                         float costWood, float costAmmo, float hours)
@@ -137,7 +198,7 @@ namespace IFZ.ModPack
                     ModPackLog.Warn("native site refused: " + refusal);
                     return refusal;
                 }
-                _jobs.Add(new BuildJob
+                C.Jobs.Add(new BuildJob
                 {
                     DraftId = draftId,
                     Kind = kind ?? "farmland",
@@ -149,7 +210,7 @@ namespace IFZ.ModPack
                     Native = true,
                     Handle = handle
                 });
-                _dirty = true;
+                C.Dirty = true;
                 return null;
             }
 
@@ -160,7 +221,7 @@ namespace IFZ.ModPack
                 if (costWood > 0f) Gain("res_wood", costWood);   // refund the first draw
                 return "not enough ammo";
             }
-            _jobs.Add(new BuildJob
+            C.Jobs.Add(new BuildJob
             {
                 DraftId = draftId,
                 Kind = kind ?? "farmland",
@@ -170,7 +231,7 @@ namespace IFZ.ModPack
                 HoursDone = 0f,
                 Paid = true
             });
-            _dirty = true;
+            C.Dirty = true;
             return null;   // accepted
         }
 
@@ -181,15 +242,15 @@ namespace IFZ.ModPack
         /// </summary>
         public static void TickJobs(float gameNow, CoopEnv env)
         {
-            if (!Armed || _jobs.Count == 0) return;
-            if (_lastGameNow < 0f) { _lastGameNow = gameNow; return; }
-            float deltaSeconds = gameNow - _lastGameNow;
-            _lastGameNow = gameNow;
+            if (!Armed || C.Jobs.Count == 0) return;
+            if (C.LastGameNow < 0f) { C.LastGameNow = gameNow; return; }
+            float deltaSeconds = gameNow - C.LastGameNow;
+            C.LastGameNow = gameNow;
             if (deltaSeconds <= 0f) return;                      // F-008: rewind guard
             float hoursDelta = deltaSeconds / Math.Max(1f, GameBridge.HourSeconds);
-            for (int i = _jobs.Count - 1; i >= 0; i--)
+            for (int i = C.Jobs.Count - 1; i >= 0; i--)
             {
-                BuildJob job = _jobs[i];
+                BuildJob job = C.Jobs[i];
                 if (job.Native) continue;          // finished by NetBuild.Tick
                 job.HoursDone += hoursDelta;
                 if (job.HoursDone < job.HoursTotal) continue;
@@ -201,8 +262,8 @@ namespace IFZ.ModPack
                     ModPackLog.Warn("coop build retry: " + error);
                     continue;                                    // retried next tick
                 }
-                _jobs.RemoveAt(i);
-                _dirty = true;
+                C.Jobs.RemoveAt(i);
+                C.Dirty = true;
                 ModPackLog.Info("coop building completed: " + job.DraftId);
             }
         }
@@ -215,8 +276,8 @@ namespace IFZ.ModPack
         public static int RegisterNativeJob(string draftId, string kind,
                                             float x, float z, float hours)
         {
-            int handle = _nextNativeHandle++;
-            _jobs.Add(new BuildJob
+            int handle = C.NextNativeHandle++;
+            C.Jobs.Add(new BuildJob
             {
                 DraftId = draftId,
                 Kind = kind,
@@ -227,7 +288,7 @@ namespace IFZ.ModPack
                 Native = true,
                 Handle = handle
             });
-            _dirty = true;
+            C.Dirty = true;
             return handle;
         }
 
@@ -236,7 +297,7 @@ namespace IFZ.ModPack
             get
             {
                 int n = 0;
-                for (int i = 0; i < _jobs.Count; i++) if (_jobs[i].Native) n++;
+                for (int i = 0; i < C.Jobs.Count; i++) if (C.Jobs[i].Native) n++;
                 return n;
             }
         }
@@ -249,30 +310,30 @@ namespace IFZ.ModPack
         public static void CompleteNative(System.Collections.Generic.IList<int> handles)
         {
             if (handles == null || handles.Count == 0) return;
-            for (int i = _jobs.Count - 1; i >= 0; i--)
+            for (int i = C.Jobs.Count - 1; i >= 0; i--)
             {
-                BuildJob job = _jobs[i];
+                BuildJob job = C.Jobs[i];
                 if (!job.Native) continue;
                 if (!handles.Contains(job.Handle)) continue;
                 ModPackLog.Info("coop building completed: " + job.DraftId);
-                _jobs.RemoveAt(i);
-                _dirty = true;
+                C.Jobs.RemoveAt(i);
+                C.Dirty = true;
             }
         }
 
         // ---------------------------------------------------------- squads
 
-        public static IReadOnlyList<int> SquadHandles { get { return _squadHandles; } }
+        public static IReadOnlyList<int> SquadHandles { get { return C.SquadHandles; } }
 
         public static void RegisterSquad(int handle)
         {
-            if (!_squadHandles.Contains(handle)) _squadHandles.Add(handle);
-            _dirty = true;
+            if (!C.SquadHandles.Contains(handle)) C.SquadHandles.Add(handle);
+            C.Dirty = true;
         }
 
         public static void ForgetSquad(int handle)
         {
-            _squadHandles.Remove(handle);
+            C.SquadHandles.Remove(handle);
         }
 
         // ------------------------------------------------------ persistence
@@ -280,37 +341,100 @@ namespace IFZ.ModPack
         private const string CoopFile = "coop.json";
 
         /// <summary>Write beside the save: B's purse, construction sites, squads.</summary>
+        /// <summary>Pack one colony into its serialisable shape (ledger included).</summary>
+        private static CoopSave PackSeat(string owner, Colony c)
+        {
+            var paper = new CoopSave
+            {
+                Owner = owner,
+                Ledger = new Dictionary<string, float>(c.Ledger),
+                SquadHandles = new List<int>(c.SquadHandles),
+                Jobs = new List<CoopJob>()
+            };
+            for (int i = 0; i < c.Jobs.Count; i++)
+            {
+                BuildJob j = c.Jobs[i];
+                paper.Jobs.Add(new CoopJob
+                {
+                    DraftId = j.DraftId,
+                    Kind = j.Kind,
+                    X = j.X,
+                    Z = j.Z,
+                    HoursDone = j.HoursDone,
+                    HoursTotal = j.HoursTotal,
+                    Native = j.Native,
+                    Handle = j.Handle
+                });
+            }
+            return paper;
+        }
+
+        /// <summary>Load one colony's shape into its seat.</summary>
+        private static void UnpackSeat(string owner, CoopSave paper)
+        {
+            if (paper == null) return;
+            string keep = _current;
+            Enter(owner);
+            Colony c = C;
+            c.Ledger.Clear();
+            if (paper.Ledger != null)
+                foreach (KeyValuePair<string, float> kv in paper.Ledger) c.Ledger[kv.Key] = kv.Value;
+            c.Jobs.Clear();
+            if (paper.Jobs != null)
+                for (int i = 0; i < paper.Jobs.Count; i++)
+                {
+                    CoopJob j = paper.Jobs[i];
+                    c.Jobs.Add(new BuildJob
+                    {
+                        DraftId = j.DraftId,
+                        Kind = j.Kind,
+                        X = j.X,
+                        Z = j.Z,
+                        HoursDone = j.HoursDone,
+                        HoursTotal = j.HoursTotal,
+                        Native = j.Native,
+                        Handle = j.Handle
+                    });
+                }
+            c.SquadHandles.Clear();
+            if (paper.SquadHandles != null) c.SquadHandles.AddRange(paper.SquadHandles);
+            _current = keep;
+        }
+
         public static void Save(string directory)
         {
             if (string.IsNullOrEmpty(directory)) return;
             try
             {
                 NetTreasury.Save(directory);
-                var paper = new CoopSave
+                CoopSave paper;
+                if (Colonies.Count <= 1)
                 {
-                    Ledger = new Dictionary<string, float>(),
-                    Jobs = _jobs.ConvertAll(delegate(BuildJob j)
+                    // Exactly the shipped shape. A 1v1 save therefore stays readable by the
+                    // previous build, which is what "don't break existing saves" means here.
+                    Colony only = null;
+                    foreach (KeyValuePair<string, Colony> kv in Colonies) { only = kv.Value; break; }
+                    paper = only == null ? new CoopSave { Ledger = new Dictionary<string, float>() }
+                                         : PackSeat(DefaultOwner, only);
+                    paper.Bases = NetBases.Export();
+                }
+                else
+                {
+                    paper = new CoopSave
                     {
-                        return new CoopJob
-                        {
-                            DraftId = j.DraftId,
-                            Kind = j.Kind,
-                            X = j.X,
-                            Z = j.Z,
-                            HoursDone = j.HoursDone,
-                            HoursTotal = j.HoursTotal,
-                            Native = j.Native,
-                            Handle = j.Handle
-                        };
-                    }),
-                    SquadHandles = new List<int>(_squadHandles),
-                    Bases = NetBases.Export()
-                };
+                        Seats = new Dictionary<string, CoopSave>(),
+                        Bases = NetBases.Export()
+                    };
+                    foreach (KeyValuePair<string, Colony> kv in Colonies)
+                        paper.Seats[kv.Key] = PackSeat(kv.Key, kv.Value);
+                }
                 Directory.CreateDirectory(directory);
                 File.WriteAllText(Path.Combine(directory, CoopFile),
                     Newtonsoft.Json.JsonConvert.SerializeObject(paper,
                         Newtonsoft.Json.Formatting.Indented), System.Text.Encoding.UTF8);
-                _dirty = false;
+                C.Dirty = false;
+                ModPackLog.VerboseInfo("coop saved | seats=" + Colonies.Count
+                                       + " bases=" + NetBases.Count);
             }
             catch (Exception e)
             {
@@ -327,24 +451,20 @@ namespace IFZ.ModPack
                 CoopSave paper = Newtonsoft.Json.JsonConvert.DeserializeObject<CoopSave>(
                     File.ReadAllText(path, System.Text.Encoding.UTF8));
                 if (paper == null) return;
-                _ledger.Clear();
                 NetTreasury.Load(directory);
-                _jobs.Clear();
-                if (paper.Jobs != null)
-                    foreach (CoopJob j in paper.Jobs)
-                        _jobs.Add(new BuildJob
-                        {
-                            DraftId = j.DraftId,
-                            Kind = j.Kind,
-                            X = j.X,
-                            Z = j.Z,
-                            HoursDone = j.HoursDone,
-                            HoursTotal = j.HoursTotal,
-                            Native = j.Native,
-                            Handle = j.Handle
-                        });
-                _squadHandles.Clear();
-                if (paper.SquadHandles != null) _squadHandles.AddRange(paper.SquadHandles);
+                Colonies.Clear();
+                _current = DefaultOwner;
+                if (paper.Seats != null && paper.Seats.Count > 0)
+                {
+                    foreach (KeyValuePair<string, CoopSave> kv in paper.Seats)
+                        UnpackSeat(kv.Key, kv.Value);
+                    ModPackLog.Info("coop loaded | seats=" + paper.Seats.Count);
+                }
+                else
+                {
+                    // Legacy single-colony save: it belonged to the one guest seat.
+                    UnpackSeat(DefaultOwner, paper);
+                }
                 NetBases.Import(paper.Bases);
             }
             catch (Exception e)
@@ -353,27 +473,32 @@ namespace IFZ.ModPack
             }
         }
 
-        public static bool Dirty { get { return _dirty; } }
+        public static bool Dirty { get { return C.Dirty; } }
 
         public static void Reset()
         {
-            _ledger.Clear();
+            // Every seat, not just the one the context happens to point at: leaving a
+            // stale colony behind would hand a reconnecting player someone else's queue.
+            Colonies.Clear();
+            _current = DefaultOwner;
             NetTreasury.Reset();
             NetBuild.Reset();
             NetAdopt.Reset();
-            _jobs.Clear();
-            _squadHandles.Clear();
-            _lastGameNow = -1f;
-            _nextNativeHandle = 1;
             Armed = false;
         }
 
         private sealed class CoopSave
         {
+            // Legacy single-colony shape. Written when exactly one seat exists, so an
+            // existing save keeps loading in the shipped build.
             public Dictionary<string, float> Ledger;
             public List<CoopJob> Jobs;
             public List<int> SquadHandles;
             public List<NetBases.SaveData> Bases;
+            // Multi-colony shape: seat -> its own ledger/jobs/squads. Bets on both shapes
+            // existing at once (a 1v1 save read by a room build) are handled in Load.
+            public Dictionary<string, CoopSave> Seats;
+            public string Owner;
         }
 
         private sealed class CoopJob

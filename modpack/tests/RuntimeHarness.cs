@@ -4826,13 +4826,164 @@ public static class Program
                   NetPeerRegistry.Count == 0 && NetPeerRegistry.ActiveCount == 0,
                   "reset leaves no ghost seat");
 
-            // The accept loop exists and is not the 1v1 listener. No sockets are opened here:
-            // Start() binds a real port, which a unit test must not do.
+            // Real sockets: prove the room server accepts more than one connection. This
+            // is the one assertion that would have caught the shipped 1v1 limit directly -
+            // NetLink.Listen stops listening after its first accept.
+            NetPeerRegistry.Reset();
+            NetServer.Reset();
+            bool started = NetServer.Start(0);
+            int boundPort = NetServer.Port;
+            int accepted = 0;
+            if (started && boundPort > 0)
+            {
+                System.Net.Sockets.TcpClient a = new System.Net.Sockets.TcpClient();
+                System.Net.Sockets.TcpClient b = new System.Net.Sockets.TcpClient();
+                try
+                {
+                    a.Connect("127.0.0.1", boundPort);
+                    b.Connect("127.0.0.1", boundPort);
+                    // The accept loop runs on its own thread; give it a moment.
+                    for (int i = 0; i < 50 && NetServer.PendingCount < 2; i++)
+                        System.Threading.Thread.Sleep(10);
+                    System.Net.Sockets.TcpClient sockOne = NetServer.Take();
+                    System.Net.Sockets.TcpClient sockTwo = NetServer.Take();
+                    if (sockOne != null) { accepted++; try { sockOne.Close(); } catch (Exception) { } }
+                    if (sockTwo != null) { accepted++; try { sockTwo.Close(); } catch (Exception) { } }
+                }
+                finally
+                {
+                    try { a.Close(); } catch (Exception) { }
+                    try { b.Close(); } catch (Exception) { }
+                }
+            }
+            NetServer.Stop();
+            Check("Stage 63 the server accepts two sockets at once",
+                  started && accepted == 2,
+                  "started=" + started + " port=" + boundPort + " accepted=" + accepted);
+
+            // A full room must turn the next socket away rather than seat it.
+            NetPeerRegistry.Reset();
+            for (int i = 0; i < NetPeerRegistry.MaxPeers; i++) NetPeerRegistry.Join("seat" + i);
+            NetServer.Reset();
+            bool startedFull = NetServer.Start(0);
+            int portFull = NetServer.Port;
+            int refusedBefore = NetServer.Refused;
+            if (startedFull && portFull > 0)
+            {
+                System.Net.Sockets.TcpClient overFull = new System.Net.Sockets.TcpClient();
+                try
+                {
+                    overFull.Connect("127.0.0.1", portFull);
+                    for (int i = 0; i < 50 && NetServer.Refused == refusedBefore; i++)
+                        System.Threading.Thread.Sleep(10);
+                }
+                finally { try { overFull.Close(); } catch (Exception) { } }
+            }
+            bool refused = NetServer.Refused > refusedBefore;
+            NetServer.Stop();
+            Check("Stage 63 a full room refuses the next socket",
+                  startedFull && refused,
+                  "refused=" + (NetServer.Refused - refusedBefore));
+            NetPeerRegistry.Reset();
+            NetServer.Reset();
             Check("Stage 63 the room has a multi-accept server",
                   typeof(NetServer).GetMethod("Start") != null
                   && typeof(NetServer).GetMethod("Take") != null
                   && typeof(NetLink).GetMethod("Accepted") != null,
                   "NetServer accepts N sockets; NetLink.Accepted wraps one");
+
+            // ---------------- Stage 64: multiple colonies, rooms and pacts
+            // Per-player colonies: the purse is per seat, and a leaked context would let
+            // one player spend another's supplies.
+            NetCoop.Reset();
+            NetCoop.Enter("p1");
+            NetCoop.Arm();
+            NetCoop.Gain("res_food_rations", 100f);
+            float p1Food = NetCoop.Balance("res_food_rations");
+            NetCoop.Exit();
+
+            NetCoop.Enter("p2");
+            NetCoop.Arm();
+            float p2Food = NetCoop.Balance("res_food_rations");
+            NetCoop.Gain("res_food_rations", 7f);
+            bool spentOwn = NetCoop.TrySpend("res_food_rations", 5f);
+            float p2After = NetCoop.Balance("res_food_rations");
+            NetCoop.Exit();
+
+            Check("Stage 64 each seat keeps its own purse",
+                  Math.Abs(p1Food - 300f) < 0.01f && Math.Abs(p2Food - 200f) < 0.01f
+                  && spentOwn && Math.Abs(p2After - 202f) < 0.01f,
+                  "p1=" + p1Food + " p2before=" + p2Food + " p2after=" + p2After);
+            Check("Stage 64 spending on one seat leaves the other alone",
+                  Math.Abs(NetCoop.Balance("res_food_rations") - 300f) < 0.01f,
+                  "after p2 spent, default seat still has its own balance");
+            NetCoop.Reset();
+            Check("Stage 64 reset drops every seat",
+                  NetCoop.Owners.Count == 0,
+                  "owners after reset=" + NetCoop.Owners.Count);
+
+            // Room: connections are addressed by seat, and a dropped seat is removable
+            // without touching the others.
+            NetRoom.Reset();
+            Check("Stage 64 an empty room broadcasts to nobody",
+                  NetRoom.Count == 0 && !NetRoom.SendTo("p1", null)
+                  && NetRoom.Line().Contains("无客机"),
+                  "broadcast on an empty room is a no-op");
+            NetRoom.Reset();
+
+            // Bases: any seat may hold one, and the horde splits across all of them.
+            NetBases.Reset();
+            NetBases.Register("b0", NetBases.HostOwner, 0f, 0f, null);
+            NetBases.Register("b1", "p1", 100f, 0f, null);
+            NetBases.Register("b2", "p2", 200f, 0f, null);
+            Check("Stage 64 any seat can own a base",
+                  NetBases.Count == 3 && NetBases.Of("p2") != null
+                  && NetBases.AliveOwners().Count == 3,
+                  "owners=" + NetBases.AliveOwners().Count);
+
+            // Every owner must receive some share of the waves over one full rotation.
+            System.Collections.Generic.Dictionary<string, int> hits =
+                new System.Collections.Generic.Dictionary<string, int>();
+            for (int i = 0; i < 100; i++)
+            {
+                string who = NetBases.TargetOwner(i);
+                if (who == null) continue;
+                int n;
+                hits.TryGetValue(who, out n);
+                hits[who] = n + 1;
+            }
+            bool everyOwnerTargeted = hits.ContainsKey(NetBases.HostOwner)
+                                      && hits.ContainsKey("p1") && hits.ContainsKey("p2");
+            Check("Stage 64 waves reach every standing base",
+                  everyOwnerTargeted,
+                  "host=" + (hits.ContainsKey(NetBases.HostOwner) ? hits[NetBases.HostOwner] : 0)
+                  + " p1=" + (hits.ContainsKey("p1") ? hits["p1"] : 0)
+                  + " p2=" + (hits.ContainsKey("p2") ? hits["p2"] : 0));
+
+            // Moving a base must retire the old one, not add a fourth.
+            NetBases.Register("b3", "p1", 300f, 0f, null);
+            Check("Stage 64 moving a base retires the old one",
+                  NetBases.Count == 4 && NetBases.AliveCount == 3
+                  && NetBases.Of("p1") != null
+                  && Math.Abs(NetBases.Of("p1").X - 300f) < 0.01f,
+                  "count=" + NetBases.Count + " alive=" + NetBases.AliveCount);
+            NetBases.Reset();
+
+            // Pacts: symmetric, seat-scoped, and forgotten when a seat leaves.
+            NetPact.Reset();
+            Check("Stage 64 a seat never fights itself",
+                  NetPact.TruceBetween("p1", "p1"), "self pair is peaceful by definition");
+            NetPact.SetTruce("p1", "p2", true);
+            Check("Stage 64 a pact holds in both directions",
+                  NetPact.TruceBetween("p1", "p2") && NetPact.TruceBetween("p2", "p1")
+                  && !NetPact.TruceBetween("p1", "p3"),
+                  "pairs=" + NetPact.PairCount);
+            int forgotten = NetPact.Forget("p2");
+            Check("Stage 64 leaving clears that seat's pacts",
+                  forgotten == 1 && !NetPact.TruceBetween("p1", "p2")
+                  && NetPact.PairCount == 0,
+                  "forgotten=" + forgotten);
+            NetPact.Reset();
 
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");

@@ -1091,13 +1091,50 @@ def main():
           and "无上限" in design.read_text(encoding="utf-8")
           and "8 人" in design.read_text(encoding="utf-8"),
           "docs/MULTIPLAYER-SCALE.md states the O(N^2) cost and the LAN/public caps")
+    # The room now accepts sockets through NetServer, not NetLink.Listen (which stops
+    # after one accept). Every guest session must be ticked, or the second joiner's
+    # handshake never completes.
+    session_src = (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8")
+    room_src = (MOD / "src" / "NetRoom.cs").read_text(encoding="utf-8")
+    check("Stage 63 the host accepts sockets through the room server",
+          "public void HostOn(NetLink link, int mapFingerprint)" in session_src
+          and "if (!NetServer.Start(_s.Port))" in patches_src
+          and "NetServer.Take()" in patches_src
+          and "ServiceAccepts();" in patches_src,
+          "one listener serves every seat; the old path accepted exactly one")
+    check("Stage 63 every guest session is ticked",
+          "NetRoom.Snapshot" in patches_src
+          and "ReferenceEquals(guests[i].Session, _session)" in patches_src,
+          "a second joiner's handshake and heartbeat were never serviced")
+    check("Stage 63 leaving stops the listener",
+          "NetServer.Stop();" in patches_src
+          and "NetRoom.Reset();" in patches_src,
+          "no listener may outlive the room")
+    check("Stage 63 per-seat colonies exist",
+          "private sealed class Colony" in (MOD / "src" / "NetCoop.cs").read_text(encoding="utf-8")
+          and "public static void Enter(string owner)" in (MOD / "src" / "NetCoop.cs").read_text(encoding="utf-8")
+          and "private sealed class Seat" in (MOD / "src" / "NetTreasury.cs").read_text(encoding="utf-8")
+          and "NetTreasury.Enter(_current);" in (MOD / "src" / "NetCoop.cs").read_text(encoding="utf-8"),
+          "colony and purse move together, or one seat spends another's supplies")
+    check("Stage 63 any seat owns a base and waves split across all",
+          "public static List<string> AliveOwners()" in bases
+          and "if (slot < hostBand) return HostOwner;" in bases
+          and "int pick = ((slot - hostBand) * guests.Count) / band;" in bases,
+          "N bases, not two")
+    check("Stage 63 pacts are pairwise and forgotten on leave",
+          "public static bool TruceBetween(string a, string b)" in
+          (MOD / "src" / "NetPact.cs").read_text(encoding="utf-8")
+          and "public static int Forget(string owner)" in
+          (MOD / "src" / "NetPact.cs").read_text(encoding="utf-8"),
+          "a 3-player room needs A-B allied against C")
     check("Stage 62 an offline UI layout oracle exists",
           preview.is_file() and "OUT OF CARD" in preview.read_text(encoding="utf-8")
           and "OVERLAP" in preview.read_text(encoding="utf-8"),
           "python modpack/tools/ui_preview.py -> ui-preview.html, no Unity needed")
     check("Stage 51 session open is guarded against double-firing",
-          patches_src.count("if (_session != null) return;") >= 2,
-          "GUI + key cannot open two sessions")
+          "if (_session != null || NetServer.Running) return;" in patches_src
+          or patches_src.count("if (_session != null) return;") >= 2,
+          "GUI + key cannot open two rooms")
     session_src = (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8")
     check("Stage 52 the welcome handshake carries the host city",
           "SetCity" in session_src and "I32(_cityTx).I32(_cityTy).I32(_cityZoom)" in session_src

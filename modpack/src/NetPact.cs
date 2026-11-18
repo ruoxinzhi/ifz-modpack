@@ -91,11 +91,78 @@ namespace IFZ.ModPack
             _tide = Math.Max(0.5f, Math.Min(3f, multiplier));
         }
 
+        // ------------------------------------------------- pairwise relations
+
+        /// <summary>
+        /// Pairwise truce table. The shipped switch was a single global bool because there
+        /// were exactly two sides; a room of N players needs "who is at peace with whom",
+        /// otherwise three players cannot express "A and B are allied against C".
+        ///
+        /// Only the data layer lands here. Mapping a pair to a game Fraction is a gameplay
+        /// decision (which fractions represent players) and is deliberately left to a later
+        /// design pass - the matrix is what that pass will read.
+        /// </summary>
+        private static readonly HashSet<string> TrucePairs = new HashSet<string>();
+
+        private static string PairKey(string a, string b)
+        {
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return null;
+            // Order-independent so both callers agree on one entry.
+            return string.CompareOrdinal(a, b) <= 0 ? a + "|" + b : b + "|" + a;
+        }
+
+        /// <summary>True when these two seats have agreed not to fight.</summary>
+        public static bool TruceBetween(string a, string b)
+        {
+            if (a == b) return true;                 // nobody fights themselves
+            string key = PairKey(a, b);
+            if (key == null) return false;
+            return TrucePairs.Contains(key);
+        }
+
+        /// <summary>Set one pair's relation. Symmetric: setting A-B sets B-A.</summary>
+        public static bool SetTruce(string a, string b, bool truce)
+        {
+            string key = PairKey(a, b);
+            if (key == null) return false;
+            bool changed = truce ? TrucePairs.Add(key) : TrucePairs.Remove(key);
+            if (changed)
+                ModPackLog.Info("pact " + a + " <-> " + b + ": "
+                                + (truce ? "truce" : "hostile"));
+            return changed;
+        }
+
+        /// <summary>Every pair that is currently at peace, for the self-check page.</summary>
+        public static List<string> TrucePairs_()
+        {
+            List<string> list = new List<string>();
+            foreach (string key in TrucePairs) list.Add(key);
+            return list;
+        }
+
+        /// <summary>Drop every pair involving a seat that left the room.</summary>
+        public static int Forget(string owner)
+        {
+            if (string.IsNullOrEmpty(owner)) return 0;
+            List<string> doomed = new List<string>();
+            foreach (string key in TrucePairs)
+            {
+                string[] parts = key.Split('|');
+                if (parts.Length == 2 && (parts[0] == owner || parts[1] == owner))
+                    doomed.Add(key);
+            }
+            for (int i = 0; i < doomed.Count; i++) TrucePairs.Remove(doomed[i]);
+            return doomed.Count;
+        }
+
+        public static int PairCount { get { return TrucePairs.Count; } }
+
         /// <summary>Reset after a run or a disconnect.</summary>
         public static void Reset()
         {
             _truce = false;
             _tide = 1f;
+            TrucePairs.Clear();
             _affiliationType = null;
             _groupType = null;
             _groupFraction = null;

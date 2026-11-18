@@ -42,6 +42,67 @@ namespace IFZ.ModPack
         public static int CapacityCrates = 16;
 
         private static readonly Dictionary<string, float> Ledger = new Dictionary<string, float>();
+        /// <summary>
+        /// One seat's purse: its own StockroomsController shell, its own two native
+        /// containers, its own offline ledger. The shipped build had exactly one because
+        /// there was exactly one other player; a room needs one of these per seat.
+        /// </summary>
+        private sealed class Seat
+        {
+            public bool Native;
+            public object Controller;
+            public object Container;
+            public object Virtual;
+            public string Why = "not bound";
+            public readonly Dictionary<string, float> Ledger = new Dictionary<string, float>();
+        }
+
+        private static readonly Dictionary<string, Seat> Purses =
+            new Dictionary<string, Seat>();
+        private static string _current = NetCoop.DefaultOwner;
+
+        /// <summary>Seat whose purse the next call touches. Host sets this per command.</summary>
+        public static void Enter(string owner)
+        {
+            _current = string.IsNullOrEmpty(owner) ? NetCoop.DefaultOwner : owner;
+        }
+
+        public static void Exit()
+        {
+            _current = NetCoop.DefaultOwner;
+        }
+
+        public static string CurrentOwner { get { return _current; } }
+
+        /// <summary>Every seat that owns a purse, for the self-check page.</summary>
+        public static List<string> Owners
+        {
+            get
+            {
+                List<string> list = new List<string>();
+                foreach (KeyValuePair<string, Seat> kv in Purses) list.Add(kv.Key);
+                return list;
+            }
+        }
+
+        private static Seat P
+        {
+            get
+            {
+                Seat p;
+                if (!Purses.TryGetValue(_current, out p))
+                {
+                    p = new Seat();
+                    // A fresh seat starts as a fresh colony, not as an empty ledger:
+                    // without this every new player would open with zero supplies.
+                    for (int i = 0; i < Ids.Length && i < Start.Length; i++)
+                        p.Ledger[Ids[i]] = Start[i];
+                    Purses[_current] = p;
+                }
+                return p;
+            }
+        }
+
         private static bool _native;
         private static object _purse;          // StockroomsController shell
         private static object _container;      // MainResourcesContainer
@@ -56,19 +117,19 @@ namespace IFZ.ModPack
         private static string _why = "not bound";
 
         /// <summary>True when the purse is backed by native containers.</summary>
-        public static bool Native { get { return _native; } }
+        public static bool Native { get { return P.Native; } }
 
         /// <summary>The StockroomsController shell to inject into B's structures.</summary>
-        public static object Purse { get { return _purse; } }
+        public static object Purse { get { return P.Controller; } }
 
         /// <summary>Why the native purse is unavailable (for the ready log).</summary>
-        public static string Unavailable { get { return _why; } }
+        public static string Unavailable { get { return P.Why; } }
 
         // ------------------------------------------------------------- binding
 
         public static bool Bind()
         {
-            _why = "";
+            P.Why = "";
             try
             {
                 Type stockrooms = ReflectionUtil.FindType("Controllers.StockroomsController");
@@ -85,28 +146,28 @@ namespace IFZ.ModPack
                     "FoodConsumingConfig", "Gameplay.GameResources.FoodConsumingConfig",
                     "JutsuGamesConfig.Runtime.FoodConsumingConfig"
                 });
-                if (stockrooms == null) { _why = "no StockroomsController"; return false; }
-                if (containerType == null) { _why = "no MainResourcesContainer"; return false; }
-                if (_resourceIdType == null) { _why = "no ResourceID"; return false; }
+                if (stockrooms == null) { P.Why = "no StockroomsController"; return false; }
+                if (containerType == null) { P.Why = "no MainResourcesContainer"; return false; }
+                if (_resourceIdType == null) { P.Why = "no ResourceID"; return false; }
 
                 object cc = charactersConfig == null ? null : Config(charactersConfig);
                 object fc = foodConfig == null ? null : Config(foodConfig);
                 if (cc == null || fc == null)
                 {
-                    _why = "configs unavailable";
+                    P.Why = "configs unavailable";
                     return false;
                 }
 
-                _container = NewContainer(containerType, cc, fc);
-                _virtual = NewContainer(containerType, cc, fc);
-                if (_container == null || _virtual == null)
+                P.Container = NewContainer(containerType, cc, fc);
+                P.Virtual = NewContainer(containerType, cc, fc);
+                if (P.Container == null || P.Virtual == null)
                 {
-                    _why = "container construction failed";
+                    P.Why = "container construction failed";
                     return false;
                 }
-                _purse = FormatterServices.GetUninitializedObject(stockrooms);
-                SetBacking(_purse, "Container", _container);
-                SetBacking(_purse, "VirtualResourcesContainer", _virtual);
+                P.Controller = FormatterServices.GetUninitializedObject(stockrooms);
+                SetBacking(P.Controller, "Container", P.Container);
+                SetBacking(P.Controller, "VirtualResourcesContainer", P.Virtual);
 
                 _getQuantity = containerType.GetMethod("GetResourceQuantity",
                     BindingFlags.Public | BindingFlags.Instance);
@@ -122,10 +183,10 @@ namespace IFZ.ModPack
                     BindingFlags.NonPublic | BindingFlags.Instance);
                 PrepareCollections(stockrooms);
 
-                _native = _getQuantity != null && _tryRemove != null && _add != null;
-                if (!_native)
+                P.Native = _getQuantity != null && _tryRemove != null && _add != null;
+                if (!P.Native)
                 {
-                    _why = "container API incomplete";
+                    P.Why = "container API incomplete";
                     return false;
                 }
                 ModPackLog.Info("treasury: native purse ready (" + CapacityCrates + " crates)");
@@ -133,8 +194,8 @@ namespace IFZ.ModPack
             }
             catch (Exception e)
             {
-                _why = e.Message;
-                _native = false;
+                P.Why = e.Message;
+                P.Native = false;
                 return false;
             }
         }
@@ -154,14 +215,14 @@ namespace IFZ.ModPack
                 if (stockroomsField != null && structure != null)
                 {
                     Type setType = typeof(HashSet<>).MakeGenericType(structure);
-                    stockroomsField.SetValue(_purse, Activator.CreateInstance(setType));
+                    stockroomsField.SetValue(P.Controller, Activator.CreateInstance(setType));
                 }
                 FieldInfo buffer = stockrooms.GetField("_resourcesBuffer",
                     BindingFlags.NonPublic | BindingFlags.Instance);
                 if (buffer != null && _resourceIdType != null)
                 {
                     Type dictType = typeof(Dictionary<,>).MakeGenericType(_resourceIdType, typeof(float));
-                    buffer.SetValue(_purse, Activator.CreateInstance(dictType));
+                    buffer.SetValue(P.Controller, Activator.CreateInstance(dictType));
                 }
             }
             catch (Exception) { }
@@ -175,10 +236,10 @@ namespace IFZ.ModPack
         /// </summary>
         public static bool AdoptStockroom(object structure)
         {
-            if (!_native || _tryAddStockroom == null || structure == null) return false;
+            if (!P.Native || _tryAddStockroom == null || structure == null) return false;
             try
             {
-                _tryAddStockroom.Invoke(_purse, new[] { structure });
+                _tryAddStockroom.Invoke(P.Controller, new[] { structure });
                 return true;
             }
             catch (Exception e)
@@ -190,12 +251,12 @@ namespace IFZ.ModPack
 
         public static void Unbind()
         {
-            _native = false;
-            _purse = _container = _virtual = null;
+            P.Native = false;
+            P.Controller = P.Container = P.Virtual = null;
             _getQuantity = _tryRemove = _add = _forceAdd = null;
             _spaceLeft = null;
             _tryAddStockroom = null;
-            _why = "unbound";
+            P.Why = "unbound";
         }
 
         private static object NewContainer(Type containerType, object cc, object fc)
@@ -287,36 +348,36 @@ namespace IFZ.ModPack
         public static float Get(string resource)
         {
             if (string.IsNullOrEmpty(resource)) return 0f;
-            if (_native && _getQuantity != null)
+            if (P.Native && _getQuantity != null)
             {
                 try
                 {
                     return Convert.ToSingle(
-                        _getQuantity.Invoke(_container, new[] { Res(resource) }),
+                        _getQuantity.Invoke(P.Container, new[] { Res(resource) }),
                         CultureInfo.InvariantCulture);
                 }
                 catch (Exception) { }
             }
             float v;
-            return Ledger.TryGetValue(resource, out v) ? v : 0f;
+            return P.Ledger.TryGetValue(resource, out v) ? v : 0f;
         }
 
         public static bool TrySpend(string resource, float amount)
         {
             if (string.IsNullOrEmpty(resource) || amount <= 0f) return false;
-            if (_native && _tryRemove != null)
+            if (P.Native && _tryRemove != null)
             {
                 try
                 {
-                    object ok = _tryRemove.Invoke(_container,
+                    object ok = _tryRemove.Invoke(P.Container,
                         new object[] { Res(resource), amount, false });
                     return ok is bool && (bool)ok;
                 }
                 catch (Exception) { }
             }
             float v;
-            if (!Ledger.TryGetValue(resource, out v) || v < amount) return false;
-            Ledger[resource] = v - amount;
+            if (!P.Ledger.TryGetValue(resource, out v) || v < amount) return false;
+            P.Ledger[resource] = v - amount;
             return true;
         }
 
@@ -324,30 +385,30 @@ namespace IFZ.ModPack
         public static bool Gain(string resource, float amount)
         {
             if (string.IsNullOrEmpty(resource) || amount <= 0f) return false;
-            if (_native && _add != null)
+            if (P.Native && _add != null)
             {
                 try
                 {
                     ParameterInfo[] ps = _add.GetParameters();
                     object reason = Enum.ToObject(ps[2].ParameterType, 0);
-                    object ok = _add.Invoke(_container,
+                    object ok = _add.Invoke(P.Container,
                         new[] { Res(resource), (object)amount, reason });
                     return ok is bool && (bool)ok;
                 }
                 catch (Exception) { }
             }
             float v;
-            Ledger.TryGetValue(resource, out v);
-            Ledger[resource] = v + amount;
+            P.Ledger.TryGetValue(resource, out v);
+            P.Ledger[resource] = v + amount;
             return true;
         }
 
         /// <summary>Crates still free, or -1 when the purse is the plain ledger.</summary>
         public static int FreeCrates()
         {
-            if (_native && _spaceLeft != null)
+            if (P.Native && _spaceLeft != null)
             {
-                try { return Convert.ToInt32(_spaceLeft.GetValue(_container, null)); }
+                try { return Convert.ToInt32(_spaceLeft.GetValue(P.Container, null)); }
                 catch (Exception) { }
             }
             return -1;
@@ -391,8 +452,27 @@ namespace IFZ.ModPack
 
         public static void Reset()
         {
-            if (_native) Clear();
-            Ledger.Clear();
+            // Every seat's purse, not just the current one: a stale purse would hand a
+            // reconnecting player someone else's remaining supplies.
+            foreach (KeyValuePair<string, Seat> kv in Purses)
+            {
+                if (kv.Value.Native && _tryRemove != null)
+                {
+                    for (int i = 0; i < Ids.Length; i++)
+                    {
+                        try
+                        {
+                            _tryRemove.Invoke(kv.Value.Container,
+                                new[] { Res(Ids[i]), (object)float.MaxValue, (object)true });
+                        }
+                        catch (Exception) { }
+                    }
+                }
+                kv.Value.Ledger.Clear();
+            }
+            Purses.Clear();
+            _current = NetCoop.DefaultOwner;
+            // Seed the default seat so a fresh colony opens stocked, as before.
             for (int i = 0; i < Ids.Length && i < Start.Length; i++)
             {
                 Set(Ids[i], Start[i]);
@@ -401,12 +481,12 @@ namespace IFZ.ModPack
 
         private static void Clear()
         {
-            if (!_native) return;
+            if (!P.Native) return;
             for (int i = 0; i < Ids.Length; i++)
             {
                 try
                 {
-                    _tryRemove.Invoke(_container,
+                    _tryRemove.Invoke(P.Container,
                         new[] { Res(Ids[i]), (object)float.MaxValue, (object)true });
                 }
                 catch (Exception) { }
@@ -429,14 +509,14 @@ namespace IFZ.ModPack
             {
                 Directory.CreateDirectory(directory);
                 var sb = new System.Text.StringBuilder();
-                sb.AppendLine("native=" + (_native ? "1" : "0"));
+                sb.AppendLine("native=" + (P.Native ? "1" : "0"));
                 var seen = new HashSet<string>();
                 for (int i = 0; i < Ids.Length; i++)
                 {
                     sb.AppendLine(Ids[i] + "=" + Get(Ids[i]).ToString("0.##", CultureInfo.InvariantCulture));
                     seen.Add(Ids[i]);
                 }
-                foreach (KeyValuePair<string, float> kv in Ledger)
+                foreach (KeyValuePair<string, float> kv in P.Ledger)
                 {
                     if (seen.Contains(kv.Key)) continue;
                     sb.AppendLine(kv.Key + "=" + kv.Value.ToString("0.##", CultureInfo.InvariantCulture));

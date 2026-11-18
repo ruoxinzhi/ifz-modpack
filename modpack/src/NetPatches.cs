@@ -361,6 +361,7 @@ namespace IFZ.ModPack
         private static void TickInner()
         {
             TryPendingSession();
+            ServiceAccepts();
             MenuInject.TickRooms(Time.unscaledDeltaTime);
             MenuInject.TickInput();
             MenuInject.TickPlace();
@@ -368,7 +369,15 @@ namespace IFZ.ModPack
             NetMenus.Tick(Time.unscaledDeltaTime);
             RefreshDiag(Time.unscaledDeltaTime);
 
+            // Every guest session needs its heartbeat/handshake tick, not just the first.
             if (_session != null) _session.Tick(Time.unscaledDeltaTime);
+            if (NetRoom.Count > 0)
+            {
+                System.Collections.Generic.List<NetRoom.Entry> guests = NetRoom.Snapshot;
+                for (int i = 0; i < guests.Count; i++)
+                    if (!ReferenceEquals(guests[i].Session, _session))
+                        guests[i].Session.Tick(Time.unscaledDeltaTime);
+            }
             NetView.Tick(Time.unscaledDeltaTime);
 
             if (!SessionActive)
@@ -389,21 +398,37 @@ namespace IFZ.ModPack
                 NetPerf.Begin();
                 HostBroadcast(Time.unscaledDeltaTime);
                 NetPerf.End("广播");
-                NetPerf.Begin();
-                List<int> finishedSites = NetBuild.Tick(Time.unscaledDeltaTime);
-                NetPerf.End("工地");
+
+                // Per-seat work. A 1v1 room has exactly one guest, so this loop runs once
+                // and behaves like the old single-colony code. Each iteration enters its
+                // own colony; the finally is what keeps one seat's spend out of the next.
+                List<string> seats = NetRoom.Owners;
+                for (int seat = 0; seat < seats.Count; seat++)
+                {
+                    NetCoop.Enter(seats[seat]);
+                    try
+                    {
+                        NetPerf.Begin();
+                        List<int> finishedSites = NetBuild.Tick(Time.unscaledDeltaTime);
+                        if (finishedSites.Count > 0) NetCoop.CompleteNative(finishedSites);
+                        NetCoop.TickJobs(GameBridge.Now, CoopEnv());
+                        NetPerf.End("工地");
+
+                        NetPerf.Begin();
+                        SyncBuildings(Time.unscaledDeltaTime);
+                        NetPerf.End("建筑同步");
+
+                        List<BuildingOp> adopted = NetAdopt.Tick(Time.unscaledDeltaTime);
+                        if (adopted.Count > 0) NetRoom.Broadcast(NetCmd.EncBuildings(adopted));
+                    }
+                    finally { NetCoop.Exit(); }
+                }
+
                 NetPerf.Begin();
                 NetBasesPatches.Watch();
                 NetPerf.End("基地");
                 if (NetBases.All.Count > 0 && NetBases.AliveCount == 0)
-                    ModPackLog.Warn("two-base: all bases lost");
-                if (finishedSites.Count > 0) NetCoop.CompleteNative(finishedSites);
-                NetCoop.TickJobs(GameBridge.Now, CoopEnv());
-                NetPerf.Begin();
-                SyncBuildings(Time.unscaledDeltaTime);
-                NetPerf.End("建筑同步");
-                List<BuildingOp> adopted = NetAdopt.Tick(Time.unscaledDeltaTime);
-                if (adopted.Count > 0) _session.SendTo(NetCmd.EncBuildings(adopted));
+                    ModPackLog.Warn("all bases lost");
                 if (NetCoop.Dirty && _autosaveClock >= 45f)
                 {
                     _autosaveClock = 0f;
@@ -594,28 +619,70 @@ namespace IFZ.ModPack
 
         // ------------------------------------------------------- sessions
 
+        // Room state the accept loop needs when a socket arrives.
+        private static int _hostPort;
+        private static int _hostFingerprint;
+        private static int _hostCityTx, _hostCityTy, _hostCityZoom;
+
         private static void HostRoom()
         {
-            if (_session != null) return;   // GUI + key could both fire
+            if (_session != null || NetServer.Running) return;   // GUI + key could both fire
             int fingerprint = MapFingerprint();
             if (fingerprint == 0) { ModPackLog.Warn("host: no world yet"); return; }
             // Seat the host first. The seat table is the room's capacity model: p0 is
-            // always the host, guests take p1..p7. Today one guest can join; the table is
-            // what the multi-peer session will fill.
+            // always the host, guests take p1..p7.
             NetPeerRegistry.Reset();
             string myName = _s == null || string.IsNullOrEmpty(_s.PlayerName)
                 ? "房主" : _s.PlayerName;
             NetPeerRegistry.Join(myName);
-            NetSession s = new NetSession(NetRole.Host, ModVersion());
-            Wire(s);
+
+            // One listener for the whole room. The old single-session path could not do
+            // this: NetLink.Listen accepts one socket and stops listening.
+            if (!NetServer.Start(_s.Port))
+            {
+                ModPackLog.Warn("host: cannot listen on port " + _s.Port
+                                + " (" + NetServer.LastError + ")");
+                return;
+            }
+            _hostPort = _s.Port;
+            _hostFingerprint = fingerprint;
+            _hostCityZoom = 0;
             int tx, ty, zoom;
-            if (ReadCityCoordinate(out tx, out ty, out zoom)) s.SetCity(tx, ty, zoom);
-            s.Host(_s.Port, fingerprint);
-            _session = s;
+            if (ReadCityCoordinate(out tx, out ty, out zoom))
+            {
+                _hostCityTx = tx;
+                _hostCityTy = ty;
+                _hostCityZoom = zoom;
+            }
             _hosting = true;
             NetDiscovery.StartBeacon(PlayerLabelForRoom(), _s.Port,
-                delegate { return CityName(); }, delegate { return 1; });   // one human now; squad count is not a player count
-            ModPackLog.Info("hosting on port " + _s.Port);
+                delegate { return CityName(); },
+                delegate { return NetPeerRegistry.ActiveCount; });
+            ModPackLog.Info("hosting on port " + _s.Port
+                            + " | seats=" + NetPeerRegistry.MaxPeers);
+        }
+
+        /// <summary>
+        /// Main thread: turn accepted sockets into sessions. Capped per frame so a burst of
+        /// joins cannot stall the simulation.
+        /// </summary>
+        private static void ServiceAccepts()
+        {
+            if (!_hosting || !NetServer.Running) return;
+            for (int guard = 0; guard < 4; guard++)
+            {
+                System.Net.Sockets.TcpClient client = NetServer.Take();
+                if (client == null) return;
+                NetLink link = NetLink.Accepted(client);
+                NetSession s = new NetSession(NetRole.Host, ModVersion());
+                Wire(s);
+                if (_hostCityZoom != 0) s.SetCity(_hostCityTx, _hostCityTy, _hostCityZoom);
+                s.HostOn(link, _hostFingerprint);
+                // The first connection is "the session" for every single-peer code path;
+                // the rest live in NetRoom and are reached through Broadcast.
+                if (_session == null) _session = s;
+                ModPackLog.Info("accepted a guest connection (pending handshake)");
+            }
         }
 
         private static void JoinRoom()
@@ -786,6 +853,10 @@ namespace IFZ.ModPack
             _delta.Clear();
             NetView.SetBoardOpen(false);
             NetDiscovery.StopBeacon();
+            NetRoom.Reset();            // every guest socket is gone with the session
+            NetServer.Stop();          // stop accepting new guests
+            NetServer.Stop();          // stop accepting new guests
+            NetRoom.Reset();            // every guest socket is gone with the session
             NetPeerRegistry.Reset();   // leaving the room frees every seat
             _pendingSession = null;
             _guestGuideShown = false;
@@ -813,13 +884,29 @@ namespace IFZ.ModPack
                 catch (Exception) { }
                 if (_hosting)
                 {
+                    // Seat the guest and remember which socket carries that seat. In a 1v1
+                    // room this is exactly one entry; the broadcast paths above already
+                    // iterate it, so adding a second guest needs no change down there.
+                    NetPeer seated = NetPeerRegistry.Join(s.PeerName);
+                    if (seated != null)
+                    {
+                        NetRoom.Add(seated.Owner, s);
+                        ModPackLog.Info("seated " + seated.Owner + " as " + seated.Name);
+                    }
+                    else
+                    {
+                        // No seat left: tell the peer why instead of leaving it hanging.
+                        PushNotice("房间已满（" + NetPeerRegistry.MaxPeers + " 人）", 8f);
+                        s.SendChat("房间已满");
+                        ModPackLog.Warn("guest refused: room full");
+                    }
                     RegisterHostBase();
                     s.SendTo(_delta.BuildSnapshot());
                     SendBuildingBaseline(s);
                     // we roll the waves and report them; the guest rebuilds them exactly
                     NetHorde.OnWaveSpawned = delegate(WaveState wave)
                     {
-                        if (_session != null) _session.SendTo(NetCmd.EncWave(wave));
+                        NetRoom.Broadcast(NetCmd.EncWave(wave));
                     };
                     NetHorde.Install(true);
                 }
@@ -862,7 +949,15 @@ namespace IFZ.ModPack
             s.OnSlowState += delegate(NetMessage m) { ApplySlowState(m); };
             s.OnCommand += delegate(NetMessage m)
             {
-                NetMessage result = NetCmd.Execute(m, BuildEnv());
+                // A command belongs to the seat that sent it. Enter that colony for the
+                // duration of the call so spending, building and recruiting hit the right
+                // purse - and leave the context in a finally, because a leaked context
+                // would charge the next player's supplies.
+                string owner = NetRoom.OwnerOf(s) ?? NetCoop.DefaultOwner;
+                NetMessage result;
+                NetCoop.Enter(owner);
+                try { result = NetCmd.Execute(m, BuildEnv()); }
+                finally { NetCoop.Exit(); }
                 s.SendTo(result);
             };
             s.OnCmdResult += delegate(NetMessage m)
@@ -892,7 +987,15 @@ namespace IFZ.ModPack
             s.OnPeerLeft += delegate(string reason)
             {
                 ModPackLog.Warn("peer left: " + reason);
-                Leave(reason);
+                // Drop the seat that left, not the room. A 1v1 room still ends when its
+                // only guest goes; a bigger room keeps serving the remaining guests.
+                string owner = NetRoom.OwnerOf(s);
+                if (owner != null)
+                {
+                    NetRoom.Remove(owner);
+                    NetPeerRegistry.Leave(owner);
+                }
+                if (NetRoom.Count == 0) Leave(reason);
             };
         }
 
@@ -987,7 +1090,7 @@ namespace IFZ.ModPack
             {
                 _groupClock = 0f;
                 List<GroupState> squads = NetGroups.Collect();
-                if (squads.Count > 0) _session.SendTo(NetCmd.EncGroups(squads));
+                if (squads.Count > 0) NetRoom.Broadcast(NetCmd.EncGroups(squads));
             }
             // people: 10 Hz ring sample, so the guest's world follows ours
             _unitClock += dt;
@@ -997,20 +1100,20 @@ namespace IFZ.ModPack
                 if (!NetGroups.Bound)          // per-person writes are the fallback path
                 {
                     List<UnitState> people = NetUnits.Collect();
-                    if (people.Count > 0) _session.SendTo(NetCmd.EncUnits(people));
+                    if (people.Count > 0) NetRoom.Broadcast(NetCmd.EncUnits(people));
                 }
             }
             _deltaClock += dt;
             if (_deltaClock >= NetDelta.SendInterval)
             {
                 _deltaClock -= NetDelta.SendInterval;
-                _session.SendTo(_delta.BuildDelta());
+                NetRoom.Broadcast(_delta.BuildDelta());
             }
             _slowClock += dt;
             if (_slowClock >= 1f)
             {
                 _slowClock -= 1f;
-                _session.SendTo(BuildSlowState());
+                NetRoom.Broadcast(BuildSlowState());
             }
         }
 
@@ -1166,7 +1269,7 @@ namespace IFZ.ModPack
             List<BuildingOp> ops = NetSync.Diff(_lastSnapshot, now);
             _lastSnapshot = now;
             if (ops.Count == 0) return;
-            if (_session != null) _session.SendTo(NetCmd.EncBuildings(ops));
+            NetRoom.Broadcast(NetCmd.EncBuildings(ops));
         }
 
         /// <summary>

@@ -60,7 +60,9 @@ namespace IFZ.ModPack
         /// <summary>Register or refresh a base. Same key + owner replaces in place.</summary>
         public static Base Register(string key, string owner, float x, float z, object structure)
         {
-            if (string.IsNullOrEmpty(key) || (owner != HostOwner && owner != GuestOwner)) return null;
+            // Any seated owner can hold a base now (p0..p7). The old two-constant check
+            // was the 1v1 model leaking into the data layer.
+            if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(owner)) return null;
 
             // One building, one owner: don't let a second player claim a standing base.
             Base claimed = Find(key);
@@ -127,25 +129,51 @@ namespace IFZ.ModPack
             _waveCounter = 0;
         }
 
+        /// <summary>Owners with at least one standing base, host first.</summary>
+        public static List<string> AliveOwners()
+        {
+            List<string> list = new List<string>();
+            for (int i = 0; i < Bases.Count; i++)
+                if (Bases[i].Alive && !list.Contains(Bases[i].Owner))
+                {
+                    if (Bases[i].Owner == HostOwner) list.Insert(0, Bases[i].Owner);
+                    else list.Add(Bases[i].Owner);
+                }
+            return list;
+        }
+
         /// <summary>
-        /// Which base the i-th horde group should attack. When only one base stands,
-        /// everything targets it. Otherwise split by the configured guest share, with a
-        /// deterministic alternating tie-break so one wave does not starve either base.
-        /// Returns the owner string, or null when nobody is standing.
+        /// Which base the i-th horde group should attack.
+        ///
+        /// Two bases: split by GuestShare with a deterministic alternating tie-break, as
+        /// before. More than two: the host keeps its 1-GuestShare slice and the guests
+        /// split the rest evenly. Still fully deterministic - a wave never rerolls its
+        /// target between the decision and the spawn.
         /// </summary>
         public static string TargetOwner(int index)
         {
-            if (AliveCount == 0) return null;
-            Base host = Of(HostOwner);
-            Base guest = Of(GuestOwner);
-            if (host == null) return guest.Owner;
-            if (guest == null) return host.Owner;
+            List<string> alive = AliveOwners();
+            if (alive.Count == 0) return null;
+            if (alive.Count == 1) return alive[0];
+
             float share = GuestShare;
             if (share < 0f) share = 0.5f;
             if (share > 1f) share = 1f;
-            int perWave = (int)(share * 100f);
+
             int slot = ((index + _waveCounter) * 37) % 100;
-            return slot < perWave ? guest.Owner : host.Owner;
+            int hostBand = (int)((1f - share) * 100f);
+            if (slot < hostBand) return HostOwner;
+
+            List<string> guests = new List<string>();
+            for (int i = 0; i < alive.Count; i++)
+                if (alive[i] != HostOwner) guests.Add(alive[i]);
+            if (guests.Count == 0) return HostOwner;
+            int band = 100 - hostBand;
+            if (band <= 0) return guests[0];
+            int pick = ((slot - hostBand) * guests.Count) / band;
+            if (pick < 0) pick = 0;
+            if (pick >= guests.Count) pick = guests.Count - 1;
+            return guests[pick];
         }
 
         /// <summary>Advance the wave tie-break. Called once per swarm target pass.</summary>

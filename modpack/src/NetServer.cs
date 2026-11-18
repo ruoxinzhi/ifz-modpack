@@ -25,8 +25,11 @@ namespace IFZ.ModPack
             new ConcurrentQueue<TcpClient>();
         private static int _refused;
         private static string _lastError = "";
+        private static int _port;
 
         public static bool Running { get { return _running; } }
+        /// <summary>Port actually bound (useful when Start was given 0).</summary>
+        public static int Port { get { return _port; } }
         public static int PendingCount { get { return Pending.Count; } }
         /// <summary>Connections turned away because every seat was taken.</summary>
         public static int Refused { get { return _refused; } }
@@ -50,6 +53,8 @@ namespace IFZ.ModPack
                 _listener = null;
                 return false;
             }
+            try { _port = ((IPEndPoint)_listener.LocalEndpoint).Port; }
+            catch (Exception) { _port = port; }
             _running = true;
             _thread = new Thread(AcceptLoop);
             _thread.IsBackground = true;
@@ -123,6 +128,7 @@ namespace IFZ.ModPack
             Stop();
             _refused = 0;
             _lastError = "";
+            _port = 0;
         }
     }
 }

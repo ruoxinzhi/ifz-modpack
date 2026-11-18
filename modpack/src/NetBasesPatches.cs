@@ -189,7 +189,7 @@ namespace IFZ.ModPack
         public static string Claim(object building, string owner, float partialValue)
         {
             if (building == null) return "没有选中建筑";
-            if (owner != NetBases.HostOwner && owner != NetBases.GuestOwner) return "没有归属方";
+            if (string.IsNullOrEmpty(owner)) return "没有归属方";
             if (_adaptImmediately == null || _datasType == null)
                 return "认领接口未就绪";
             try

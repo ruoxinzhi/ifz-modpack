@@ -87,6 +87,17 @@ namespace IFZ.ModPack
             Begin(NetLink.Connect(host, port), mapFingerprint);
         }
 
+        /// <summary>
+        /// Host: adopt a socket that NetServer already accepted. This is the multi-player
+        /// entry - the single Host(port) path can only ever own one connection because its
+        /// listener stops after the first accept.
+        /// </summary>
+        public void HostOn(NetLink link, int mapFingerprint)
+        {
+            if (link == null) return;
+            Begin(link, mapFingerprint);
+        }
+
         private void Begin(NetLink link, int mapFingerprint)
         {
             Dispose();
