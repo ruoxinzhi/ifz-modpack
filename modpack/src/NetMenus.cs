@@ -34,8 +34,13 @@ namespace IFZ.ModPack
         public static Action ShowBoard;
         public static Action TideUp;
         public static Action TideDown;
-        /// <summary>Flip the relation with the next seat in the roster.</summary>
+        /// <summary>Flip the relation with the selected war target (default peace).</summary>
         public static Action CycleTruce;
+        /// <summary>Trade and war targets are chosen separately.</summary>
+        public static Action<string> SelectTradeTarget;
+        public static Action<string> SelectWarTarget;
+        public static Func<string> TradeTarget;
+        public static Func<string> WarTarget;
         /// <summary>Order my nearest squad at the nearest enemy squad.</summary>
         public static Action AttackNearest;
         /// <summary>Order my nearest squad to stand next to the nearest enemy base.</summary>

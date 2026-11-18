@@ -1430,6 +1430,20 @@ def main():
           and "NetMenus.BuildTrade" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8"),
           "tab contents are where the layout actually lives now")
 
+    # ---- Stage 69: cooperative default, independent targets --------------------
+    check("Stage 69 rooms start at peace and war is explicit",
+          "private static readonly HashSet<string> WarPairs" in pact_src
+          and "return !WarPairs.Contains(key);" in pact_src
+          and "bool changed = truce ? WarPairs.Remove(key) : WarPairs.Add(key);" in pact_src,
+          "saved pairs are wars, not truces: co-op needs no setup")
+    check("Stage 69 trade and war targets are chosen separately",
+          "private static string _tradeCursor" in patches_src
+          and "private static string _warCursor" in patches_src
+          and "NetMenus.SelectTradeTarget = delegate(string owner)" in patches_src
+          and "NetMenus.SelectWarTarget = delegate(string owner)" in patches_src
+          and "_pactCursor" not in patches_src,
+          "buying from somebody must never change who you are at war with")
+
     check("Stage 62 an offline UI layout oracle exists",
           preview.is_file() and "OUT OF CARD" in preview.read_text(encoding="utf-8")
           and "OVERLAP" in preview.read_text(encoding="utf-8"),

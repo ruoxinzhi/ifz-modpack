@@ -42,8 +42,11 @@ namespace IFZ.ModPack
         /// host-vs-guest, which stopped being a complete answer once a room had three.
         /// </summary>
         private static string _mySeat = "p0";
-        /// <summary>Seat the "next relation" button is pointing at.</summary>
-        private static string _pactCursor = "";
+        /// <summary>Seat the trade panel is aiming at. Independent of the war cursor:
+        /// buying from somebody must never change who you are at war with.</summary>
+        private static string _tradeCursor = "";
+        /// <summary>Seat the war/peace button is aiming at.</summary>
+        private static string _warCursor = "";
         /// <summary>Anything within this radius of a base is streamed at full rate.</summary>
         private const float InterestRadius = 300f;
         /// <summary>Last GameplayTime the siege clock saw (-1 = none yet).</summary>
@@ -238,32 +241,43 @@ namespace IFZ.ModPack
             };
             // Per-seat relation. The old button flipped one global flag, which cannot say
             // "A and B are allied against C" - the whole reason the matrix exists.
+            NetMenus.SelectTradeTarget = delegate(string owner)
+            {
+                if (string.IsNullOrEmpty(owner) || owner == _mySeat) return;
+                _tradeCursor = owner;
+                PushNotice("收货人：" + NetPeerRegistry.NameOf(owner), 5f);
+            };
+            NetMenus.SelectWarTarget = delegate(string owner)
+            {
+                if (string.IsNullOrEmpty(owner) || owner == _mySeat) return;
+                _warCursor = owner;
+                PushNotice("和战对象：" + NetPeerRegistry.NameOf(owner)
+                           + " · " + NetPact.RelationLine(_mySeat, owner), 5f);
+            };
+            NetMenus.TradeTarget = delegate { return _tradeCursor; };
+            NetMenus.WarTarget = delegate { return _warCursor; };
             NetMenus.CycleTruce = delegate
             {
-                List<string> others = NetPeerRegistry.ActiveOwners();
-                if (others.Count <= 1) { PushNotice("房间里只有你一个人"); return; }
-                int at = others.IndexOf(_pactCursor);
-                at = at < 0 ? 0 : (at + 1) % others.Count;
-                _pactCursor = others[at];
-                if (_pactCursor == _mySeat)
+                string who = _warCursor;
+                if (string.IsNullOrEmpty(who) || who == _mySeat)
                 {
-                    at = (at + 1) % others.Count;
-                    _pactCursor = others[at];
+                    PushNotice("先在「关系」页选一个对手，再宣战或停战");
+                    return;
                 }
-                if (_pactCursor == _mySeat) return;
-                bool nowTruce = !NetPact.TruceBetween(_mySeat, _pactCursor);
+                // Rooms start at peace; this button now means "declare war" the first
+                // time and "make peace" the second, with the target's name in the notice.
+                bool peace = NetPact.TruceBetween(_mySeat, who);
                 if (_hosting)
                 {
-                    NetPact.SetTruce(_mySeat, _pactCursor, nowTruce);
-                    BroadcastRoster();            // the table lives on the host
-                    PushNotice(NetPeerRegistry.NameOf(_pactCursor)
-                               + (nowTruce ? "：停战" : "：开战"), 8f);
+                    NetPact.SetTruce(_mySeat, who, peace);
+                    BroadcastRoster();
                 }
                 else
                 {
-                    Issue(NetCmd.EncTruceSeat(_pactCursor, nowTruce, NextId()));
-                    PushNotice("正在把和战状态发给房主…");
+                    Issue(NetCmd.EncTruceSeat(who, peace, NextId()));
                 }
+                PushNotice((peace ? "已与 " : "已向 ") + NetPeerRegistry.NameOf(who)
+                           + (peace ? " 停战" : " 宣战"), 8f);
             };
             NetMenus.PvpLine = delegate
             {
@@ -381,16 +395,16 @@ namespace IFZ.ModPack
             NetMenus.ScoreLine = delegate { return NetWar.ScoreLine(); };
             NetMenus.SendConvoy = delegate
             {
-                if (string.IsNullOrEmpty(_pactCursor) || _pactCursor == _mySeat)
+                if (string.IsNullOrEmpty(_tradeCursor) || _tradeCursor == _mySeat)
                 {
-                    PushNotice("先点「与下一位」选一个贸易对象");
+                    PushNotice("先在「贸易」页选一个收货人");
                     return;
                 }
-                NetMessage cmd = NetCmd.EncTrade(_pactCursor,
+                NetMessage cmd = NetCmd.EncTrade(_tradeCursor,
                     "res_food_rations", 20f, "res_ammo", 10f, NextId());
                 string res = _hosting ? RunLocal(cmd) : null;
                 if (!_hosting) Issue(cmd);
-                string who = NetPeerRegistry.NameOf(_pactCursor);
+                string who = NetPeerRegistry.NameOf(_tradeCursor);
                 PushNotice(res != null && res.Length > 0
                     ? res
                     : "车队出发：20 口粮送往 " + who + "，回程要 10 弹药", 10f);
@@ -594,6 +608,10 @@ namespace IFZ.ModPack
             NetMenus.Kick = null;
             NetMenus.Ban = null;
             NetMenus.CycleTruce = null;
+            NetMenus.SelectTradeTarget = null;
+            NetMenus.SelectWarTarget = null;
+            NetMenus.TradeTarget = null;
+            NetMenus.WarTarget = null;
             NetMenus.SendConvoy = null;
             NetMenus.ContributeObjective = null;
             NetMenus.ObjectiveLine = null;

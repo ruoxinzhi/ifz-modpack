@@ -5025,14 +5025,17 @@ public static class Program
             NetPact.Reset();
             Check("Stage 64 a seat never fights itself",
                   NetPact.TruceBetween("p1", "p1"), "self pair is peaceful by definition");
-            NetPact.SetTruce("p1", "p2", true);
-            Check("Stage 64 a pact holds in both directions",
-                  NetPact.TruceBetween("p1", "p2") && NetPact.TruceBetween("p2", "p1")
-                  && !NetPact.TruceBetween("p1", "p3"),
+            Check("Stage 64 a room starts at peace",
+                  NetPact.TruceBetween("p1", "p2") && !NetPact.CanFight("p1", "p2"),
+                  "co-op is the default; war is an explicit act");
+            NetPact.SetTruce("p1", "p2", false);
+            Check("Stage 64 a declared war holds in both directions",
+                  !NetPact.TruceBetween("p1", "p2") && !NetPact.TruceBetween("p2", "p1")
+                  && NetPact.TruceBetween("p1", "p3") && NetPact.CanFight("p1", "p2"),
                   "pairs=" + NetPact.PairCount);
             int forgotten = NetPact.Forget("p2");
-            Check("Stage 64 leaving clears that seat's pacts",
-                  forgotten == 1 && !NetPact.TruceBetween("p1", "p2")
+            Check("Stage 64 leaving clears that seat's wars",
+                  forgotten == 1 && NetPact.TruceBetween("p1", "p2")
                   && NetPact.PairCount == 0,
                   "forgotten=" + forgotten);
             NetPact.Reset();
@@ -5099,19 +5102,19 @@ public static class Program
 
             // Pacts are data now: they save, they reload, and bad rows are dropped.
             NetPact.Reset();
-            NetPact.SetTruce("p1", "p2", true);
+            NetPact.SetTruce("p1", "p2", false);
             List<string> saved65 = NetPact.ExportPairs();
             NetPact.Reset();
             int reloaded65 = NetPact.ImportPairs(saved65);
             Check("Stage 65 pacts survive a save and a reload",
-                  reloaded65 == 1 && NetPact.TruceBetween("p1", "p2")
-                  && NetPact.CanFight("p1", "p3") && !NetPact.CanFight("p1", "p2")
+                  reloaded65 == 1 && !NetPact.TruceBetween("p1", "p2")
+                  && !NetPact.CanFight("p1", "p3") && NetPact.CanFight("p1", "p2")
                   && !NetPact.CanFight("p1", "p1"),
                   "pairs=" + NetPact.PairCount);
             int sane65 = NetPact.ImportPairs(new List<string>
                 { "", "x", "p1|", "|p2", "p1|p1", "p1|p2" });
             Check("Stage 65 a malformed pact row is dropped, not fatal",
-                  sane65 == 1 && NetPact.TruceBetween("p1", "p2"),
+                  sane65 == 1 && !NetPact.TruceBetween("p1", "p2"),
                   "kept=" + sane65);
 
             // Raiding moves real stock between real colonies, and never overshoots a cap.
@@ -5159,17 +5162,22 @@ public static class Program
                 new GroupState { Handle = 42, X = 160f, Z = 0f }
             };
             NetPvp.Snapshot = delegate { return stand65; };
+            // War is opt-in: without a declaration there is no enemy to target.
             NetPvp.Pair pair65;
+            Check("Stage 65 a peaceful room has no PvP targets",
+                  !NetPvp.TryFindTarget("p1", out pair65),
+                  "co-op players cannot accidentally fight each other");
+            NetPact.SetTruce("p0", "p1", false);
+            pair65 = new NetPvp.Pair();
             bool found65 = NetPvp.TryFindTarget("p1", out pair65);
             Check("Stage 65 PvP finds the nearest enemy squad",
                   found65 && pair65.Mine == 41 && pair65.Theirs == 42
                   && pair65.EnemyOwner == "p0" && Math.Abs(pair65.Distance - 55f) < 0.5f,
                   "enemy=" + (found65 ? pair65.EnemyOwner : "none"));
             NetPact.SetTruce("p0", "p1", true);
-            Check("Stage 65 a truce removes the target",
+            Check("Stage 65 making peace removes the target",
                   !NetPvp.TryFindTarget("p1", out pair65),
                   "peace table consulted before targeting");
-            NetPact.SetTruce("p0", "p1", false);
 
             // Standing next to an enemy base loots it once a game minute, not per frame.
             NetBases.Reset();
@@ -5181,6 +5189,10 @@ public static class Program
             NetCoop.Gain("res_food_rations", 100f);
             NetCoop.Exit();
             NetCoop.BindSquad(41, "p1");
+            // Raiding needs a declared war now; a peaceful room cannot loot a neighbour.
+            NetPact.SetTruce("p0", "p1", false);
+            // Raiding needs a declared war now; a peaceful room cannot loot a neighbour.
+            NetPact.SetTruce("p0", "p1", false);
             NetPvp.IntervalSec = 60f;
             NetPvp.Share = 0.03f;
             NetPvp.MaxPerTick = 200f;

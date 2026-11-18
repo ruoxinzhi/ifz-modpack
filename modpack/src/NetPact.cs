@@ -7,7 +7,14 @@ using System.Text;
 namespace IFZ.ModPack
 {
     /// <summary>
-    /// Turns the verified affiliation chain into the truce/backstab switch.
+    /// Turns the verified affiliation chain into the war/peace switch.
+    ///
+    /// Rooms start at peace. War is an explicit act between two seats, not the default
+    /// state: a co-op player must not discover that they have been shooting a friend
+    /// since they joined. The saved pair list therefore records WARS, not truces.
+    /// Method names stay the same so the existing wire command and the host hooks do
+    /// not change; SetTruce(a,b,false) means "declare war" and true means "make peace".
+    ///
     ///
     /// Verified facts this class relies on (decompiled corpus):
     /// - EnemiesProvider.IsEnemy(IGroup g): a Player-fraction group asks the
@@ -98,11 +105,10 @@ namespace IFZ.ModPack
         /// were exactly two sides; a room of N players needs "who is at peace with whom",
         /// otherwise three players cannot express "A and B are allied against C".
         ///
-        /// Only the data layer lands here. Mapping a pair to a game Fraction is a gameplay
-        /// decision (which fractions represent players) and is deliberately left to a later
-        /// design pass - the matrix is what that pass will read.
+        /// Rooms start peaceful; only declared wars are stored. That way a co-op room
+        /// needs no setup, and PvP is something you opt into with a visible button.
         /// </summary>
-        private static readonly HashSet<string> TrucePairs = new HashSet<string>();
+        private static readonly HashSet<string> WarPairs = new HashSet<string>();
 
         private static string PairKey(string a, string b)
         {
@@ -116,8 +122,8 @@ namespace IFZ.ModPack
         {
             if (a == b) return true;                 // nobody fights themselves
             string key = PairKey(a, b);
-            if (key == null) return false;
-            return TrucePairs.Contains(key);
+            if (key == null) return true;            // no seat = no player war
+            return !WarPairs.Contains(key);
         }
 
         /// <summary>Set one pair's relation. Symmetric: setting A-B sets B-A.</summary>
@@ -125,10 +131,11 @@ namespace IFZ.ModPack
         {
             string key = PairKey(a, b);
             if (key == null) return false;
-            bool changed = truce ? TrucePairs.Add(key) : TrucePairs.Remove(key);
+            // false = declare war, true = make peace. The pair only exists while at war.
+            bool changed = truce ? WarPairs.Remove(key) : WarPairs.Add(key);
             if (changed)
                 ModPackLog.Info("pact " + a + " <-> " + b + ": "
-                                + (truce ? "truce" : "hostile"));
+                                + (truce ? "peace" : "war"));
             return changed;
         }
 
@@ -136,7 +143,7 @@ namespace IFZ.ModPack
         public static List<string> TrucePairs_()
         {
             List<string> list = new List<string>();
-            foreach (string key in TrucePairs) list.Add(key);
+            foreach (string key in WarPairs) list.Add(key);
             return list;
         }
 
@@ -145,17 +152,17 @@ namespace IFZ.ModPack
         {
             if (string.IsNullOrEmpty(owner)) return 0;
             List<string> doomed = new List<string>();
-            foreach (string key in TrucePairs)
+            foreach (string key in WarPairs)
             {
                 string[] parts = key.Split('|');
                 if (parts.Length == 2 && (parts[0] == owner || parts[1] == owner))
                     doomed.Add(key);
             }
-            for (int i = 0; i < doomed.Count; i++) TrucePairs.Remove(doomed[i]);
+            for (int i = 0; i < doomed.Count; i++) WarPairs.Remove(doomed[i]);
             return doomed.Count;
         }
 
-        public static int PairCount { get { return TrucePairs.Count; } }
+        public static int PairCount { get { return WarPairs.Count; } }
 
         /// <summary>
         /// The one question combat asks: may these two seats hurt each other?
@@ -180,7 +187,7 @@ namespace IFZ.ModPack
         /// <summary>Snapshot of the table for the save file.</summary>
         public static List<string> ExportPairs()
         {
-            return new List<string>(TrucePairs);
+            return new List<string>(WarPairs);
         }
 
         /// <summary>
@@ -189,7 +196,7 @@ namespace IFZ.ModPack
         /// </summary>
         public static int ImportPairs(List<string> pairs)
         {
-            TrucePairs.Clear();
+            WarPairs.Clear();
             if (pairs == null) return 0;
             for (int i = 0; i < pairs.Count; i++)
             {
@@ -199,9 +206,9 @@ namespace IFZ.ModPack
                 if (parts.Length != 2) continue;
                 if (string.IsNullOrEmpty(parts[0]) || string.IsNullOrEmpty(parts[1])) continue;
                 if (parts[0] == parts[1]) continue;
-                TrucePairs.Add(PairKey(parts[0], parts[1]));
+                WarPairs.Add(PairKey(parts[0], parts[1]));
             }
-            return TrucePairs.Count;
+            return WarPairs.Count;
         }
 
         /// <summary>Reset after a run or a disconnect.</summary>
@@ -209,7 +216,7 @@ namespace IFZ.ModPack
         {
             _truce = false;
             _tide = 1f;
-            TrucePairs.Clear();
+            WarPairs.Clear();
             _affiliationType = null;
             _groupType = null;
             _groupFraction = null;
