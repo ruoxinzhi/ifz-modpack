@@ -70,6 +70,27 @@ namespace IFZ.ModPack
 
         public static float Multiplier { get { return MultiplierFor(Seats); } }
 
+        /// <summary>
+        /// Groups per base. The old code divided one wave between all bases, so a big
+        /// room made every individual base safer. We now duplicate the wave per base and
+        /// cap the total so eight players do not turn one night into a slideshow.
+        /// </summary>
+        public static float AmountMultiplier(int seats, int bases)
+        {
+            int n = bases < 1 ? 1 : bases;
+            float perBase = 1f + 0.25f * ((seats < 1 ? 1 : seats) - 1);
+            if (perBase > 3f) perBase = 3f;
+            float total = n * perBase;
+            return total > 12f ? 12f : total;
+        }
+
+        public static int ScaleGroupCount(int amount, float multiplier)
+        {
+            if (amount <= 0) return 0;
+            int v = (int)Math.Round(amount * multiplier, MidpointRounding.AwayFromZero);
+            return v < 1 ? 1 : v;
+        }
+
         /// <summary>Bodies in one squad after scaling, never below one.</summary>
         public static int ScaleSize(int size, float multiplier)
         {
@@ -181,7 +202,8 @@ namespace IFZ.ModPack
                 {
                     object entry = source[i];
                     if (entry == null) continue;
-                    object copy = CopyWithScale(entry, mult);
+                    int bases = NetBases.AliveCount < 1 ? 1 : NetBases.AliveCount;
+                    object copy = CopyWithScale(entry, mult, AmountMultiplier(Seats, bases));
                     if (copy != null) scaled.Add(copy);
                 }
                 if (scaled.Count == 0) return;
@@ -197,7 +219,7 @@ namespace IFZ.ModPack
             }
         }
 
-        private static object CopyWithScale(object entry, float mult)
+        private static object CopyWithScale(object entry, float mult, float amountMult)
         {
             Type t = entry.GetType();
             object copy = Activator.CreateInstance(t);
@@ -208,7 +230,8 @@ namespace IFZ.ModPack
                 if (f == _amountField || f == _sizeField)
                 {
                     object v = f.GetValue(entry);
-                    object scaledVec = ScaleVec(v, mult, ReferenceEquals(f, _amountField));
+                    bool amount = ReferenceEquals(f, _amountField);
+                    object scaledVec = ScaleVec(v, amount ? amountMult : mult, amount);
                     f.SetValue(copy, scaledVec ?? v);
                     continue;
                 }
@@ -227,8 +250,8 @@ namespace IFZ.ModPack
                 int y = Convert.ToInt32(_vecY.GetValue(vec, null));
                 // The pair is a min/max range: scaling both keeps the spread, and scaling
                 // the upper bound first avoids ending with min > max after rounding.
-                int nx = forAmount ? ScaleAmount(x, mult) : ScaleSize(x, mult);
-                int ny = forAmount ? ScaleAmount(y, mult) : ScaleSize(y, mult);
+                int nx = forAmount ? ScaleGroupCount(x, mult) : ScaleSize(x, mult);
+                int ny = forAmount ? ScaleGroupCount(y, mult) : ScaleSize(y, mult);
                 if (ny < nx)
                 {
                     int tmp = nx; nx = ny; ny = tmp;

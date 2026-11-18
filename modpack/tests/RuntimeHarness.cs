@@ -4306,16 +4306,19 @@ public static class Program
                   hostHits > 20 && guestHits > 20 && hostHits + guestHits == 100,
                   "host=" + hostHits + " guest=" + guestHits);
 
+            // A wave is no longer one pot split by GuestShare: each standing base gets
+            // its own quota, dealt round-robin. Setting the legacy share must not change it.
             NetBases.GuestShare = 1f;
-            bool allGuest = true;
+            int qHost = 0, qGuest = 0;
             for (int t = 0; t < 20; t++)
-                if (NetBases.TargetOwner(t) != NetBases.GuestOwner) allGuest = false;
-            NetBases.GuestShare = 0f;
-            bool allHost = true;
-            for (int t = 0; t < 20; t++)
-                if (NetBases.TargetOwner(t) != NetBases.HostOwner) allHost = false;
-            Check("Stage 50 an all-or-none share routes every group to one base",
-                  allGuest && allHost, "guests share=1, hosts share=0");
+            {
+                string q = NetBases.TargetOwner(t);
+                if (q == NetBases.HostOwner) qHost++;
+                else if (q == NetBases.GuestOwner) qGuest++;
+            }
+            Check("Stage 50 every base gets its own equal horde quota",
+                  qHost == 10 && qGuest == 10,
+                  "host=" + qHost + " guest=" + qGuest);
             NetBases.GuestShare = 0.5f;
 
             bool lastOnFirst = NetBases.Fallen("hq-2", 7);
@@ -5681,6 +5684,16 @@ public static class Program
             NetPact.Reset();
             NetEvents.Reset();
             NetPeerRegistry.Reset();
+
+            // More seats must mean more bodies per base, not a bigger pot divided further.
+            Check("Stage 69 a bigger room raises the wave each base receives",
+                  Math.Abs(NetDifficulty.AmountMultiplier(1, 1) - 1f) < 0.01f
+                  && Math.Abs(NetDifficulty.AmountMultiplier(4, 4) - 7f) < 0.01f
+                  && NetDifficulty.AmountMultiplier(8, 8) <= 12f
+                  && NetDifficulty.ScaleGroupCount(3, 2f) == 6,
+                  "solo=" + NetDifficulty.AmountMultiplier(1, 1)
+                  + " four=" + NetDifficulty.AmountMultiplier(4, 4)
+                  + " eight=" + NetDifficulty.AmountMultiplier(8, 8));
 
             // ---------------- Stage 69: a closed five-district market
             bool ring69 = true;

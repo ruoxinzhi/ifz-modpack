@@ -200,10 +200,12 @@ namespace IFZ.ModPack
         /// <summary>
         /// Which base the i-th horde group should attack.
         ///
-        /// Two bases: split by GuestShare with a deterministic alternating tie-break, as
-        /// before. More than two: the host keeps its 1-GuestShare slice and the guests
-        /// split the rest evenly. Still fully deterministic - a wave never rerolls its
-        /// target between the decision and the spawn.
+        /// The old share-band rule divided ONE wave among every base. With eight bases a
+        /// guest saw a fraction of a solo wave even after the size multiplier, so the room
+        /// got easier the more people joined. Now quotas are per base: NetDifficulty
+        /// multiplies the group count by the number of standing bases, and this method
+        /// deals those groups round-robin, one to each base in turn. Every base receives
+        /// the same pressure, and that pressure grows with the room.
         /// </summary>
         public static string TargetOwner(int index)
         {
@@ -211,27 +213,11 @@ namespace IFZ.ModPack
             if (alive.Count == 0) return null;
             if (alive.Count == 1) return alive[0];
 
-            string host = HostSeat;
-            if (host == null || !alive.Contains(host)) host = alive[0];
-
-            float share = GuestShare;
-            if (share < 0f) share = 0.5f;
-            if (share > 1f) share = 1f;
-
-            int slot = ((index + _waveCounter) * 37) % 100;
-            int hostBand = (int)((1f - share) * 100f);
-            if (slot < hostBand) return host;
-
-            List<string> guests = new List<string>();
-            for (int i = 0; i < alive.Count; i++)
-                if (alive[i] != host) guests.Add(alive[i]);
-            if (guests.Count == 0) return host;
-            int band = 100 - hostBand;
-            if (band <= 0) return guests[0];
-            int pick = ((slot - hostBand) * guests.Count) / band;
-            if (pick < 0) pick = 0;
-            if (pick >= guests.Count) pick = guests.Count - 1;
-            return guests[pick];
+            // Round-robin over the standing seats. The rotation offset changes once per
+            // wave so the same seat is not always first in line; a wave never rerolls a
+            // target halfway through, because index and _waveCounter are both stable.
+            int slot = ((index + _waveCounter) % alive.Count + alive.Count) % alive.Count;
+            return alive[slot];
         }
 
         /// <summary>Advance the wave tie-break. Called once per swarm target pass.</summary>

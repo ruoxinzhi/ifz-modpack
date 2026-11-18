@@ -1124,8 +1124,8 @@ def main():
     check("Stage 63 any seat owns a base and waves split across all",
           "public static List<string> AliveOwners()" in bases
           and "string host = HostSeat;" in bases
-          and "if (slot < hostBand) return host;" in bases
-          and "int pick = ((slot - hostBand) * guests.Count) / band;" in bases,
+          and "int slot = ((index + _waveCounter) % alive.Count + alive.Count) % alive.Count;" in bases
+          and "return alive[slot];" in bases,
           "N bases, not two")
     check("Stage 63 every seat gets its own native purse",
           "private static bool BindSeat(Seat s)" in
@@ -1443,6 +1443,12 @@ def main():
           and "NetMenus.SelectWarTarget = delegate(string owner)" in patches_src
           and "_pactCursor" not in patches_src,
           "buying from somebody must never change who you are at war with")
+
+    check("Stage 69 each standing base gets its own wave quota",
+          "public static float AmountMultiplier(int seats, int bases)" in diff_src
+          and "amountMult" in diff_src
+          and "return alive[slot];" in bases,
+          "splitting one wave made big rooms safer; now the wave is duplicated per base")
 
     check("Stage 69 districts form a ring and show up on the map",
           "public static District PartnerFor(District d)" in region_src
