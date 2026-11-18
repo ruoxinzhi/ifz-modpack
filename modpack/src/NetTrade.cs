@@ -48,6 +48,8 @@ namespace IFZ.ModPack
             public float BornAt;
             public float AmbushAt = -999f;
             public int Raids;
+            /// <summary>Who attacked us last; the notice needs a name, not just "somebody".</summary>
+            public string RaiderOwner = "";
         }
 
         private static readonly List<Convoy> Convoys = new List<Convoy>();
@@ -285,6 +287,7 @@ namespace IFZ.ModPack
 
                 c.AmbushAt = now;
                 c.Raids++;
+                c.RaiderOwner = who ?? "";
                 Raided++;
                 int lost = 0;
                 List<string> keys = new List<string>(c.Cargo.Keys);

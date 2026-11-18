@@ -22,6 +22,7 @@ namespace IFZ.ModPack
         public const float CaptureSeconds = 300f;
 
         private static readonly Dictionary<string, float> Pressure = new Dictionary<string, float>();
+        private static readonly Dictionary<string, string> Attackers = new Dictionary<string, string>();
         private static readonly Dictionary<string, int> Score = new Dictionary<string, int>();
 
         public static Func<List<GroupState>> Snapshot;
@@ -34,6 +35,7 @@ namespace IFZ.ModPack
         public static void Reset()
         {
             Pressure.Clear();
+            Attackers.Clear();
             Score.Clear();
             Captures = 0;
         }
@@ -78,6 +80,34 @@ namespace IFZ.ModPack
             return Pressure.TryGetValue(baseKey ?? "", out v) ? v : 0f;
         }
 
+        public static string AttackerOn(string baseKey)
+        {
+            string who;
+            return Attackers.TryGetValue(baseKey ?? "", out who) ? who : "";
+        }
+
+        /// <summary>One persistent line: either "you are besieging X" or "X is at your gate".
+        /// The number matters - a progress bar with no number still leaves the player guessing.</summary>
+        public static string SiegeLine(string owner)
+        {
+            IReadOnlyList<NetBases.Base> bases = NetBases.All;
+            for (int i = 0; i < bases.Count; i++)
+            {
+                NetBases.Base b = bases[i];
+                if (b == null || !b.Alive) continue;
+                string attacker = AttackerOn(b.Key);
+                float p = PressureOn(b.Key);
+                if (string.IsNullOrEmpty(attacker) || p <= 0f) continue;
+                if (string.Equals(b.Owner, owner, StringComparison.Ordinal))
+                    return "你正被 " + NetPeerRegistry.NameOf(attacker) + " 围攻："
+                           + p.ToString("0") + "/" + CaptureSeconds.ToString("0") + " 秒";
+                if (string.Equals(attacker, owner, StringComparison.Ordinal))
+                    return "你正在围攻 " + NetPeerRegistry.NameOf(b.Owner) + "："
+                           + p.ToString("0") + "/" + CaptureSeconds.ToString("0") + " 秒";
+            }
+            return "";
+        }
+
         /// <summary>
         /// dt in seconds, called every host tick. Only bases that somebody is actually
         /// standing on accumulate pressure; everyone else's decays back to zero.
@@ -111,13 +141,16 @@ namespace IFZ.ModPack
                 {
                     // Contested or abandoned: an interrupted siege loses its progress.
                     if (Pressure.ContainsKey(key)) Pressure[key] = 0f;
+                    if (Attackers.ContainsKey(key)) Attackers.Remove(key);
                     continue;
                 }
                 float was = PressureOn(key);
                 float now = was + dt;
                 Pressure[key] = now;
+                Attackers[key] = holder;
                 if (now < CaptureSeconds) continue;
                 Pressure[key] = 0f;
+                Attackers.Remove(key);
                 if (!NetBases.Capture(key, holder)) continue;
                 Captures++;
                 Award(holder, 50);

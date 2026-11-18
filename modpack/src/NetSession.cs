@@ -106,6 +106,7 @@ namespace IFZ.ModPack
         public Action<NetMessage> OnGroups;            // squad destinations for the peer's world
         public Action<NetMessage> OnWave;              // a wave the host rolled
         public Action<NetMessage> OnRoster;            // who is seated (names, online state)
+        public Action<NetMessage> OnEvent;             // named room event from the host
         public Action<NetMessage> OnCommand;           // client intent (host side)
         public Action<NetMessage> OnCmdResult;         // host ack (client side)
         public Action<string> OnPeerLeft;              // graceful or dropped
@@ -452,6 +453,12 @@ namespace IFZ.ModPack
                 case NetMsg.Roster:
                     {
                         Action<NetMessage> h = OnRoster;
+                        if (h != null) h(msg);
+                        break;
+                    }
+                case NetMsg.Event:
+                    {
+                        Action<NetMessage> h = OnEvent;
                         if (h != null) h(msg);
                         break;
                     }

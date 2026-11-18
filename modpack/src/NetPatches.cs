@@ -51,6 +51,8 @@ namespace IFZ.ModPack
         private const float InterestRadius = 300f;
         /// <summary>Last GameplayTime the siege clock saw (-1 = none yet).</summary>
         private static float _warClock = -1f;
+        /// <summary>Last time the room was told about ongoing sieges.</summary>
+        private static float _eventClock = -1f;
         private static float _deltaClock;
         private static float _sinceDelta;
         private static float _autosaveClock;
@@ -271,6 +273,8 @@ namespace IFZ.ModPack
                 {
                     NetPact.SetTruce(_mySeat, who, peace);
                     BroadcastRoster();
+                    NetEvents.Emit(peace ? NetEvents.Peace : NetEvents.WarDeclared,
+                                   _mySeat, who, "");
                 }
                 else
                 {
@@ -467,10 +471,14 @@ namespace IFZ.ModPack
             // next to somebody else's base loots it once a game minute.
             NetPvp.Enabled = section.Pvp;
             NetPvp.Share = section.RaidShare;
-            NetPvp.OnRaid = delegate(string raider, string victim, Dictionary<string, float> loot)
+            NetPvp.OnRaid = delegate(string raider, string victim, Dictionary<string, float> lootPair)
             {
                 NetWar.Award(raider, 6);
-                string what = DescribeLoot(loot);
+                string loot = "";
+                foreach (KeyValuePair<string, float> kv in lootPair)
+                    if (loot.Length == 0) loot = NetRegions.Friendly(kv.Key) + " ×" + kv.Value.ToString("0");
+                NetEvents.Emit(NetEvents.Raid, raider, victim, loot);
+                string what = loot.Length > 0 ? loot : "一些物资";
                 if (string.Equals(victim, _mySeat, StringComparison.Ordinal))
                     PushNotice("你的基地被 " + NetPeerRegistry.NameOf(raider) + " 抢走 " + what, 12f);
                 else if (string.Equals(raider, _mySeat, StringComparison.Ordinal))
@@ -483,8 +491,14 @@ namespace IFZ.ModPack
                 return _hosting ? NetGroups.Collect() : NetGroups.Mirror();
             };
             NetWar.Snapshot = NetPvp.Snapshot;
+            NetEvents.Broadcast = delegate(NetMessage m)
+            {
+                if (_hosting) NetRoom.Broadcast(m);
+            };
             NetWar.OnCapture = delegate(string key, string newOwner, string oldOwner)
             {
+                NetEvents.Emit(NetEvents.Capture, newOwner, oldOwner,
+                               "基地 " + key);
                 if (string.Equals(newOwner, _mySeat, StringComparison.Ordinal))
                     PushNotice("你把 " + NetPeerRegistry.NameOf(oldOwner) + " 的总部拿下来了", 12f);
                 else if (string.Equals(oldOwner, _mySeat, StringComparison.Ordinal))
@@ -498,6 +512,8 @@ namespace IFZ.ModPack
             NetWar.OnScore = delegate(string owner, int points) { };
             NetObjective.OnComplete = delegate(NetObjective.State state)
             {
+                NetEvents.Emit(NetEvents.OrderComplete, "", "",
+                               NetRegions.Friendly(state.Resource));
                 PushNotice("联合订单完成：全房都收到了一份补给", 12f);
             };
             NetObjective.OnContribute = delegate(string owner, float amount) { };
@@ -517,6 +533,14 @@ namespace IFZ.ModPack
             };
             NetTrade.OnEvent = delegate(string kind, NetTrade.Convoy c)
             {
+                if (kind == "sent")
+                    NetEvents.Emit(NetEvents.ConvoySent, c.Owner, c.Target, "在途");
+                else if (kind == "raided")
+                    NetEvents.Emit(NetEvents.Ambush, c.RaiderOwner, c.Owner,
+                                   "损失约三成物资");
+                else if (kind == "delivered" || kind == "returned")
+                    NetEvents.Emit(NetEvents.ConvoyDelivered, c.Owner, c.Target,
+                                   kind == "returned" ? "回程带货" : "货已送到");
                 if (kind == "raided" || kind == "lost")
                 {
                     if (string.Equals(c.Owner, _mySeat, StringComparison.Ordinal))
@@ -587,7 +611,9 @@ namespace IFZ.ModPack
             NetRegions.Reset();
             NetObjective.Reset();
             NetWar.Reset();
+            NetEvents.Reset();
             _warClock = -1f;
+            _eventClock = -1f;
             NetRegions.Reset();
             NetPvp.RemoveAll();
             NetPvp.Reset();
@@ -784,6 +810,21 @@ namespace IFZ.ModPack
                 if (warDt < 0f) warDt = 0f;
                 _warClock = warNow;
                 NetWar.Tick(warDt);
+                if (warNow - _eventClock >= 5f)
+                {
+                    _eventClock = warNow;
+                    IReadOnlyList<NetBases.Base> watched = NetBases.All;
+                    for (int s = 0; s < watched.Count; s++)
+                    {
+                        NetBases.Base wb = watched[s];
+                        if (wb == null || !wb.Alive) continue;
+                        string by = NetWar.AttackerOn(wb.Key);
+                        float p = NetWar.PressureOn(wb.Key);
+                        if (string.IsNullOrEmpty(by) || p <= 0f) continue;
+                        NetEvents.Emit(NetEvents.Siege, by, wb.Owner,
+                                       p.ToString("0") + "/" + NetWar.CaptureSeconds.ToString("0") + " 秒");
+                    }
+                }
                 NetPerf.End("围攻");
                 NetPerf.Begin();
                 NetRegions.Tick(GameBridge.Day * 24 + GameBridge.Hour);
@@ -1312,6 +1353,7 @@ namespace IFZ.ModPack
             // The roster is what lets a guest name other players, know which squad belongs
             // to whom, and express a truce with a third seat. Without it every guest sees
             // one anonymous "对手".
+            s.OnEvent += delegate(NetMessage m) { NetEvents.Apply(m); };
             s.OnRoster += delegate(NetMessage m)
             {
                 NetCmd.RoomState room = NetCmd.DecRoster(m.Payload);

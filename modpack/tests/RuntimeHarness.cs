@@ -5630,6 +5630,58 @@ public static class Program
             NetCoop.Reset();
             NetObjective.Reset();
 
+            // ---------------- Stage 69: named events and siege visibility
+            NetEvents.Reset();
+            NetPeerRegistry.ApplyRoster(new List<NetPeer>
+            {
+                new NetPeer { Owner = "p0", Name = "甲", Active = true },
+                new NetPeer { Owner = "p1", Name = "乙", Active = true }
+            });
+            NetEvents.Item ev69 = NetEvents.Decode(
+                NetEvents.Encode(new NetEvents.Item
+                {
+                    Kind = NetEvents.Ambush, Actor = "p1", Target = "p0",
+                    Detail = "口粮 ×7", Hour = 42, Index = 3
+                }).Payload);
+            Check("Stage 69 an event keeps its actor across the wire",
+                  ev69.Kind == NetEvents.Ambush && ev69.Actor == "p1"
+                  && ev69.Target == "p0" && ev69.Detail.Contains("7")
+                  && NetEvents.Line(ev69).Contains("乙") && NetEvents.Line(ev69).Contains("甲"),
+                  NetEvents.Line(ev69));
+            NetEvents.Apply(ev69);
+            Check("Stage 69 the feed keeps the latest events first",
+                  NetEvents.Count == 1 && NetEvents.All[0].Index == 3,
+                  "count=" + NetEvents.Count);
+
+            NetBases.Reset();
+            NetWar.Reset();
+            NetCoop.Reset();
+            NetCoop.BindSquad(61, "p1");
+            NetBases.Register("s1", "p0", 0f, 0f, null);
+            var siege69 = new List<GroupState>
+            {
+                new GroupState { Handle = 61, X = 5f, Z = 0f, Members = 4 }
+            };
+            NetWar.Snapshot = delegate { return siege69; };
+            NetPact.Reset();
+            NetPact.SetTruce("p1", "p0", false);
+            NetWar.Tick(120f);
+            string attackerLine69 = NetWar.SiegeLine("p1");
+            string defenderLine69 = NetWar.SiegeLine("p0");
+            Check("Stage 69 both sides can see the siege and its number",
+                  attackerLine69.Contains("120") && attackerLine69.Contains("围攻")
+                  && defenderLine69.Contains("乙") && defenderLine69.Contains("300"),
+                  "attack=" + attackerLine69 + " | defend=" + defenderLine69);
+            Check("Stage 69 the attacker is named, not anonymous",
+                  NetWar.AttackerOn("s1") == "p1" && NetWar.PressureOn("s1") == 120f,
+                  "attacker=" + NetWar.AttackerOn("s1"));
+            NetWar.Snapshot = null;
+            NetWar.Reset();
+            NetBases.Reset();
+            NetPact.Reset();
+            NetEvents.Reset();
+            NetPeerRegistry.Reset();
+
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");
             return _failures == 0 ? 0 : 1;
