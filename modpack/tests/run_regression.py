@@ -1444,6 +1444,30 @@ def main():
           and "_pactCursor" not in patches_src,
           "buying from somebody must never change who you are at war with")
 
+    check("Stage 69 a room has a shared ending, not only failure states",
+          "public const int GoalDays = 21;" in (MOD / "src" / "NetEnding.cs").read_text(encoding="utf-8")
+          and "public const byte Ending = 19;" in proto_src
+          and "NetEnding.Tick(GameBridge.Day, NetObjective.Completed)" in patches_src
+          and "ShowEnding" in pausemenu,
+          "the base game only knows how to lose; a co-op room needs a finish line")
+    check("Stage 69 named events and sieges are visible in the hub",
+          "NetEvents.Lines(4)" in pausemenu
+          and "NetWarSiegeLine" in pausemenu
+          and "NetEvents.Emit(NetEvents.Ambush, c.RaiderOwner" in patches_src,
+          "a raid names who took it; a siege shows the 0/300 progress")
+
+    check("Stage 69 a room has a shared ending, not only failure states",
+          "public const int GoalDays = 21;" in (MOD / "src" / "NetEnding.cs").read_text(encoding="utf-8")
+          and "public const byte Ending = 19;" in proto_src
+          and "NetEnding.Tick(GameBridge.Day, NetObjective.Completed)" in patches_src
+          and "ShowEnding" in pausemenu,
+          "the base game only knows how to lose; a co-op room needs a finish line")
+    check("Stage 69 named events and sieges are visible in the hub",
+          "NetEvents.Lines(4)" in pausemenu
+          and "NetWarSiegeLine" in pausemenu
+          and "NetEvents.Emit(NetEvents.Ambush, c.RaiderOwner" in patches_src,
+          "a raid names who took it; a siege shows the 0/300 progress")
+
     check("Stage 69 each standing base gets its own wave quota",
           "public static float AmountMultiplier(int seats, int bases)" in diff_src
           and "amountMult" in diff_src

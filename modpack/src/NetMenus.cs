@@ -51,6 +51,9 @@ namespace IFZ.ModPack
         public static Action SendConvoy;
         public static Action CycleGive, CycleAmount, CycleWant, CycleEscort, CycleTradeTarget;
         public static Func<string> TradeDraftLine;
+        public static Func<string> NetWarSiegeLine;
+        public static Func<string> EndingLine;
+        public static Action ShowEnding;
         /// <summary>Put ten units into the room's shared order.</summary>
         public static Action ContributeObjective;
         public static Func<string> ObjectiveLine;
@@ -77,7 +80,7 @@ namespace IFZ.ModPack
         private static bool _bound;
         private static bool _hasButton;
         private static float _injectClock;
-        private static object _root, _statusLabel;
+        private static object _root, _statusLabel, _draftLabel;
         private static float _openClock;
         private static bool _builtForLive;
         private static object _pendingClone, _pendingPanel;
@@ -688,10 +691,12 @@ namespace IFZ.ModPack
 
             Func<string> order = ObjectiveLine;
             Text(panel, order == null ? "联合订单：等待开局" : order(), 13, 0, -146, 540, 28);
-            Button(panel, "捐 10 给联合订单", 0, -196, 480, 44,
+            Button(panel, "捐 10 给联合订单", 0, -194, 480, 44,
                    delegate { Run(ContributeObjective); Refresh(); });
-            Text(panel, "订单是全房共用的目标，完成后每个座位都有补给。",
-                 12, 0, -246, 540, 28);
+            Func<string> over = EndingLine;
+            Text(panel, over == null ? "" : over(), 12, -90, -248, 420, 26);
+            if (ShowEnding != null)
+                SmallButton(panel, "看结局", 230, -248, 80, 26, delegate { Run(ShowEnding); });
         }
 
         private static void BuildPlayers(object panel)
@@ -727,18 +732,26 @@ namespace IFZ.ModPack
 
         private static void BuildTrade(object panel)
         {
-            Text(panel, "车队贸易", 14, 0, 196, 520, 30);
-            Text(panel, "车队会带着货走过地图。路上可能被别的玩家或尸群劫走。",
-                 12, 0, 164, 540, 28);
-            Button(panel, "派车队：20 口粮 → 要 10 弹药", 0, 96, 520, 46,
+            Text(panel, "车队贸易", 14, 0, 200, 520, 30);
+            Func<string> draft = TradeDraftLine;
+            _draftLabel = Text(panel, draft == null ? "" : draft(), 13, 0, 168, 540, 30);
+            Button(panel, "货物：点我换", -130, 118, 250, 40,
+                   delegate { Run(CycleGive); Refresh(); });
+            Button(panel, "数量：点我换", 130, 118, 250, 40,
+                   delegate { Run(CycleAmount); Refresh(); });
+            Button(panel, "回程：点我换", -130, 66, 250, 40,
+                   delegate { Run(CycleWant); Refresh(); });
+            Button(panel, "护送：点我换", 130, 66, 250, 40,
+                   delegate { Run(CycleEscort); Refresh(); });
+            Button(panel, "收货人：点我换", -130, 14, 250, 40,
+                   delegate { Run(CycleTradeTarget); Refresh(); });
+            Button(panel, "派车队", 130, 14, 250, 40,
                    delegate { Run(SendConvoy); Refresh(); });
-            Button(panel, "送口粮 ×10", -130, 36, 250, 46, delegate { Run(GiftFood); });
-            Button(panel, "送弹药 ×10", 130, 36, 250, 46, delegate { Run(GiftAmmo); });
-            Text(panel, "在途车队 " + NetTrade.Count + " 支 · 已送达 " + NetTrade.Delivered
+            Text(panel, "在途 " + NetTrade.Count + " · 送达 " + NetTrade.Delivered
                        + " · 被劫 " + NetTrade.Raided + " · 丢失 " + NetTrade.Lost,
-                 13, 0, -30, 540, 28);
-            Text(panel, "目标由「关系」页选中的那位决定；口粮不够时车队不会出发。",
-                 12, 0, -90, 540, 28);
+                 12, 0, -42, 540, 26);
+            Text(panel, "房里刚发生的事：", 12, 0, -78, 540, 24);
+            Text(panel, NetEvents.Lines(4), 12, 0, -146, 540, 110);
         }
 
         private static void BuildAdmin(object panel)
@@ -773,18 +786,26 @@ namespace IFZ.ModPack
                 NetPeer p = peers[i];
                 if (p == null || p.Owner == mine) continue;
                 Text(panel, p.Name + " · " + NetPact.RelationLine(mine, p.Owner),
-                     13, 0, y, 520, 28);
+                     13, -130, y, 340, 28);
+                string who = p.Owner;
+                SmallButton(panel, "和战", 78, y, 70, 26,
+                            delegate { Run(delegate { SelectWarTarget(who); CycleTruce(); }); });
+                SmallButton(panel, "贸易", 158, y, 70, 26,
+                            delegate { Run(delegate { SelectTradeTarget(who); }); });
                 y -= 36f;
                 shown++;
             }
             if (shown == 0) Text(panel, "房间里还没有别人。", 13, 0, 120, 520, 28);
-            Button(panel, "与下一位：和战", -85, -60, 270, 46, delegate { Run(CycleTruce); Refresh(); });
-            Button(panel, "打最近的小队", 148, -60, 150, 46, delegate { Run(AttackNearest); });
-            Button(panel, "抢最近的基地", 148, -118, 150, 46, delegate { Run(RaidNearest); });
+            Button(panel, "打最近的小队", -85, -60, 270, 46, delegate { Run(AttackNearest); });
+            Button(panel, "抢最近的基地", 148, -60, 150, 46, delegate { Run(RaidNearest); });
+            Func<string> siege = NetWarSiegeLine;
+            Text(panel, siege == null ? "" : siege(), 13, 0, -130, 540, 26);
             Func<string> score = ScoreLine;
-            Text(panel, score == null ? "战功：还没有人动手" : score(), 13, 0, -166, 540, 28);
-            Text(panel, "停战的人不会互相开火，也不会劫对方车队。站住对方总部五分钟可以夺下它。",
-                 12, 0, -206, 540, 40);
+            Text(panel, score == null ? "战功：还没有人动手" : score(), 13, 0, -172, 540, 26);
+            Text(panel, "和战：点一行的「和战」选中对手，随后该按钮立即宣战或停战。",
+                 12, 0, -214, 540, 28);
+            Button(panel, "向选中者宣战 / 停战", 0, -272, 480, 44,
+                   delegate { Run(CycleTruce); Refresh(); });
         }
 
         private static bool Run(Action action)
@@ -792,6 +813,9 @@ namespace IFZ.ModPack
             try { if (action != null) action(); return true; }
             catch (Exception e) { ModPackLog.Warn("coop action: " + ModPackLog.Detail(e)); return false; }
         }
+
+        /// <summary>Cycle buttons live in NetPatches; give them a way to redraw the draft row.</summary>
+        public static void Redraw() { Refresh(); }
 
         private static void Refresh()
         {
@@ -813,6 +837,12 @@ namespace IFZ.ModPack
             }
             catch (Exception) { }
             SetText(_statusLabel, hint.Length > 0 ? line + "\n" + hint : line);
+            try
+            {
+                Func<string> draft = TradeDraftLine;
+                if (_draftLabel != null && draft != null) SetText(_draftLabel, draft());
+            }
+            catch (Exception) { }
         }
 
         /// <summary>

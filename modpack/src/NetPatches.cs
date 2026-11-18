@@ -410,19 +410,23 @@ namespace IFZ.ModPack
             {
                 _giveIndex = (_giveIndex + 1) % CargoIds.Length;
                 if (_giveIndex == _wantIndex) _wantIndex = (_wantIndex + 1) % (CargoIds.Length + 1);
+                NetMenus.Redraw();
             };
             NetMenus.CycleAmount = delegate
             {
                 _amountIndex = (_amountIndex + 1) % CargoAmounts.Length;
+                NetMenus.Redraw();
             };
             NetMenus.CycleWant = delegate
             {
                 _wantIndex = (_wantIndex + 1) % (CargoIds.Length + 1);
+                NetMenus.Redraw();
             };
             NetMenus.CycleEscort = delegate
             {
                 List<int> mine = NetCoop.SquadsOf(_mySeat);
                 if (mine.Count > 0) _escortIndex = (_escortIndex + 1) % mine.Count;
+                NetMenus.Redraw();
             };
             NetMenus.CycleTradeTarget = delegate
             {
@@ -434,9 +438,11 @@ namespace IFZ.ModPack
                     string candidate = others[(at + step + others.Count) % others.Count];
                     if (candidate == _mySeat) continue;
                     NetMenus.SelectTradeTarget(candidate);
+                    NetMenus.Redraw();
                     return;
                 }
             };
+            NetMenus.NetWarSiegeLine = delegate { return NetWar.SiegeLine(_mySeat); };
             NetMenus.TradeDraftLine = delegate
             {
                 string want = _wantIndex == 0 ? "" : CargoIds[_wantIndex - 1];
@@ -560,6 +566,15 @@ namespace IFZ.ModPack
                 BroadcastRoster();
             };
             NetWar.OnScore = delegate(string owner, int points) { };
+            NetEnding.OnEnd = delegate(NetEnding.State state)
+            {
+                NetRoom.Broadcast(NetEnding.Encode(state));
+                BoardPanel.Show(NetEnding.Summary());
+                PushNotice(NetEnding.Line(), 30f);
+                NetAdmin.Save(AssetDir());
+            };
+            NetMenus.EndingLine = delegate { return NetEnding.Line(); };
+            NetMenus.ShowEnding = delegate { BoardPanel.Show(NetEnding.Summary()); };
             NetObjective.OnComplete = delegate(NetObjective.State state)
             {
                 NetEvents.Emit(NetEvents.OrderComplete, "", "",
@@ -662,6 +677,9 @@ namespace IFZ.ModPack
             NetObjective.Reset();
             NetWar.Reset();
             NetEvents.Reset();
+            NetEnding.OnEnd = null;
+            NetMenus.EndingLine = null;
+            NetMenus.ShowEnding = null;
             _warClock = -1f;
             _eventClock = -1f;
             NetRegions.Reset();
@@ -695,6 +713,7 @@ namespace IFZ.ModPack
             NetMenus.CycleEscort = null;
             NetMenus.CycleTradeTarget = null;
             NetMenus.TradeDraftLine = null;
+            NetMenus.NetWarSiegeLine = null;
             NetMenus.ContributeObjective = null;
             NetMenus.ObjectiveLine = null;
             NetMenus.RoomCode = null;
@@ -866,6 +885,8 @@ namespace IFZ.ModPack
                 if (warDt < 0f) warDt = 0f;
                 _warClock = warNow;
                 NetWar.Tick(warDt);
+                if (NetEnding.Tick(GameBridge.Day, NetObjective.Completed))
+                    NetEnding.Save(AssetDir());
                 if (warNow - _eventClock >= 5f)
                 {
                     _eventClock = warNow;
@@ -1410,6 +1431,15 @@ namespace IFZ.ModPack
             // to whom, and express a truce with a third seat. Without it every guest sees
             // one anonymous "对手".
             s.OnEvent += delegate(NetMessage m) { NetEvents.Apply(m); };
+            s.OnEnding += delegate(NetMessage m)
+            {
+                NetEnding.Apply(m);
+                if (!NetEnding.Running)
+                {
+                    BoardPanel.Show(NetEnding.Summary());
+                    PushNotice(NetEnding.Line(), 30f);
+                }
+            };
             s.OnRoster += delegate(NetMessage m)
             {
                 NetCmd.RoomState room = NetCmd.DecRoster(m.Payload);

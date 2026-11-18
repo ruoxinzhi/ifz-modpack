@@ -5738,6 +5738,33 @@ public static class Program
             NetBases.Reset();
             NetPeerRegistry.Reset();
 
+            // ---------------- Stage 69: a room-level ending
+            NetEnding.Reset();
+            bool earlyEnd = NetEnding.Tick(5, 1);
+            Check("Stage 69 a room ends only at the shared goal",
+                  !earlyEnd && NetEnding.Running && NetEnding.Line().Contains("21"),
+                  NetEnding.Line());
+            bool wonEnd = NetEnding.Tick(NetEnding.GoalDays, NetEnding.GoalOrders);
+            Check("Stage 69 surviving the goal wins for the whole room",
+                  wonEnd && NetEnding.Current.Result == 1
+                  && NetEnding.Summary().Contains("全房胜利"),
+                  NetEnding.Summary().Split('\n')[0]);
+            NetEnding.State decodedEnd = NetEnding.Decode(NetEnding.Encode(NetEnding.Current).Payload);
+            Check("Stage 69 the verdict reaches every guest",
+                  decodedEnd.Result == 1 && decodedEnd.Day == NetEnding.GoalDays
+                  && decodedEnd.Orders == NetEnding.GoalOrders,
+                  "day=" + decodedEnd.Day + " orders=" + decodedEnd.Orders);
+            NetEnding.Reset();
+            NetBases.Reset();
+            NetBases.Register("e1", "p0", 0f, 0f, null);
+            NetBases.Fallen("e1", 9);
+            bool lostEnd = NetEnding.Tick(9, 0);
+            Check("Stage 69 losing every base ends the room",
+                  lostEnd && NetEnding.Current.Result == 2,
+                  "result=" + NetEnding.Current.Result);
+            NetBases.Reset();
+            NetEnding.Reset();
+
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");
             return _failures == 0 ? 0 : 1;

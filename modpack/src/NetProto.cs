@@ -25,6 +25,7 @@ namespace IFZ.ModPack
         public const byte Wave = 16;        // host-rolled wave, rebuilt by the guest
         public const byte Roster = 17;      // who is seated: owner id, name, online
         public const byte Event = 18;       // named room event (raid, siege, capture...)
+        public const byte Ending = 19;      // host's room verdict, shown to every seat
     }
 
     /// <summary>Immutable received message; payload is still wire bytes.</summary>

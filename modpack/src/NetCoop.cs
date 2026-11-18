@@ -589,6 +589,7 @@ namespace IFZ.ModPack
                     paper.Bases = NetBases.Export();
                     paper.Pacts = NetPact.ExportPairs();
                     paper.Convoys = NetTrade.Export();
+                    paper.Ending = NetEnding.Export();
                 }
                 else
                 {
@@ -597,7 +598,8 @@ namespace IFZ.ModPack
                         Seats = new Dictionary<string, CoopSave>(),
                         Bases = NetBases.Export(),
                         Pacts = NetPact.ExportPairs(),
-                        Convoys = NetTrade.Export()
+                        Convoys = NetTrade.Export(),
+                        Ending = NetEnding.Export()
                     };
                     foreach (KeyValuePair<string, Colony> kv in Colonies)
                         paper.Seats[kv.Key] = PackSeat(kv.Key, kv.Value);
@@ -642,6 +644,7 @@ namespace IFZ.ModPack
                 NetBases.Import(paper.Bases);
                 NetPact.ImportPairs(paper.Pacts);
                 NetTrade.Import(paper.Convoys);
+                NetEnding.Import(paper.Ending);
             }
             catch (Exception e)
             {
@@ -681,6 +684,7 @@ namespace IFZ.ModPack
             public List<string> Pacts;
             // Convoys in flight: cargo that is neither in a purse nor delivered yet.
             public List<NetTrade.Convoy> Convoys;
+            public NetEnding.Paper Ending;
         }
 
         private sealed class CoopJob
