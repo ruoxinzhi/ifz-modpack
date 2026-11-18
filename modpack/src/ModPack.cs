@@ -1,0 +1,649 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using Newtonsoft.Json;
+using UnityEngine;
+
+namespace IFZ.ModPack
+{
+    /// <summary>Entry point registered in RuntimeInitializeOnLoads.json (and via the attribute as a fallback).</summary>
+    public static class ModPackBootstrap
+    {
+        private static bool s_started;
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+        public static void Init()
+        {
+            if (s_started) return;
+            s_started = true;
+            try
+            {
+                ModPackLog.Info("bootstrap: IFZ.ModPack " + ModPackInfo.Version);
+                GameObject go = new GameObject("IFZ.ModPack.Runner");
+                UnityEngine.Object.DontDestroyOnLoad(go);
+                go.AddComponent<ModPackRunner>();
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Error("bootstrap failed", e);
+            }
+        }
+
+        /// <summary>Can be called from the game's debug console to re-read modpack.json at runtime.</summary>
+        public static void Reload()
+        {
+            ModPackRunner runner = UnityEngine.Object.FindObjectOfType<ModPackRunner>();
+            if (runner != null) runner.Reload();
+        }
+    }
+
+    public static class ModPackInfo
+    {
+        public const string Version = "1.0.0";
+        public const string ConfigFolder = "IFZ.ModPack";
+        public const string ConfigFile = "modpack.json";
+    }
+
+    [Serializable]
+    public class ConfigOverride
+    {
+        public string Group = "misc";
+        public bool Enabled = true;
+        public string Type = "";
+        public string Field = "";
+        public string Mode = "multiply"; // multiply | add | set
+        public float Factor = 1f;        // used by multiply
+        public float Delta = 0f;         // used by add
+        public object Value = null;      // used by set
+        public string Note = "";
+    }
+
+    [Serializable]
+    public class PatchRule
+    {
+        public string Group = "misc";
+        public bool Enabled = true;
+        public string Id = "";
+        public string Type = "";
+        public string Method = "";
+        public string Kind = "float"; // float | int | object | throttle
+        public float Multiplier = 1f;
+        public float Add = 0f;
+        public string ResultField = "";
+        public int MinIntervalMs = 0;
+    }
+
+    /// <summary>
+    /// One frame-budget hook: the target method is simply not called on (interval-1) of every
+    /// interval frames. Only safe for work that does not own simulation state (UI, achievements,
+    /// notification refresh, purely visual systems).
+    /// </summary>
+    [Serializable]
+    public class FrameSkipRule
+    {
+        public string Type = "";
+        public string Method = "";
+        public int Interval = 3;   // 1 = never skip
+        /// <summary>0 = never back off, 1 = add budget deficit, 2 = multiply (cosmetic only).</summary>
+        public int Priority = 1;
+        public string Note = "";
+    }
+
+    /// <summary>
+    /// New mechanics, not number tweaks. ThreatDirector reads these at runtime and injects
+    /// extra swarm pressure into the game's own hour tick (see GameplayPatches).
+    /// </summary>
+    [Serializable]
+    public class GameplaySection
+    {
+        public bool Enabled = true;
+        public bool NightRaids = true;
+        public int NightStartHour = 22;          // inclusive
+        public int NightEndHour = 4;             // exclusive, wraps past midnight
+        public float RaidChancePerHour = 0.18f;  // per nightly hour tick
+        public int MinHoursBetweenRaids = 2;
+        public bool QuietEscalation = true;
+        public int QuietHoursBeforeForcedRaid = 36;
+    }
+
+    /// <summary>
+    /// Combat depth layer. Every field here drives real code in CombatPatches: hit zones change
+    /// actual damage numbers, bleeding is a damage-over-time that keeps ticking after the fight,
+    /// suppression makes concentrated fire pin a horde down, reload pacing inserts real pauses
+    /// between magazines, last stand stops one fatal hit per cooldown, and escalation makes
+    /// hordes grow with the colony's age.
+    /// </summary>
+    [Serializable]
+    public class CombatSection
+    {
+        public bool Enabled = true;
+
+        // --- aimed shots: head / limb damage zones ---
+        public bool HitLocations = true;
+        public float HeadChance = 0.10f;
+        public float HeadMultiplier = 2.20f;
+        public float LimbChance = 0.22f;
+        public float LimbMultiplier = 0.75f;
+
+        // --- bleeding wounds: damage over time after a hit ---
+        public bool Bleeding = true;
+        public float BleedChancePerHit = 0.35f;
+        public float BleedDpsFraction = 0.05f;   // of the hit's damage, per second
+        public float BleedSeconds = 45f;
+        public int BleedMaxStacks = 3;
+
+        // --- suppression: sustained ranged fire staggers the target ---
+        public bool Suppression = true;
+        public float StaggerChancePerRangedHit = 0.25f;
+        public int StaggerAttacks = 1;           // attack ticks skipped per stagger
+
+        // --- reload pacing: real pauses between magazines ---
+        public bool ReloadPacing = true;
+        public int MagazineShots = 12;
+        public float ReloadSeconds = 2.5f;
+
+        // --- last stand: one fatal blow leaves the soldier at 1 hp ---
+        public bool LastStand = true;
+        public float LastStandCooldownHours = 8f;
+
+        // --- garrison cover: incoming damage while inside a building ---
+        public float CoverDamageReduction = 0f;      // 0 = off (e.g. 0.15)
+
+        // --- ambush: the first shot fired from a garrison aims for the head ---
+        public float AmbushHeadChanceMultiplier = 0f;  // 0 = off (e.g. 1.5)
+        public float AmbushCooldownSeconds = 300f;     // game seconds between ambush shots
+
+        // --- horde escalation: swarms grow with the colony's age ---
+        public bool HordeEscalation = true;
+        public float AggroGrowthPerDay = 0.035f;
+        public float MaxAggroMultiplier = 2.50f;
+    }
+
+    [Serializable]
+    public class PerformanceSection
+    {
+        public bool Enabled = true;
+        public int TargetFrameRate = 60;
+        public int VSyncCount = 0;
+        public float LodBias = 1.0f;
+        public int MaximumLODLevel = 0;
+        public float ShadowDistance = 60f;
+        public int AntiAliasing = 0;
+        public bool UseGameFpsHandler = true;
+        public bool DisableHeavyPostProcessing = false;
+        /// <summary>Re-scan for newly spawned heavy render components every N seconds (0 = once only).</summary>
+        public int HeavyComponentRescanSeconds = 0;
+        /// <summary>Official unit update divider (UpdateFrameProvider.MaxFrames, vanilla = 15). 0 = leave alone.</summary>
+        public int CharacterUpdateDivider = 15;
+        /// <summary>Debounce repeated Movement.Repath for the same unit, in game seconds. 0 = off.</summary>
+        public float MinRepathIntervalGts = 0f;
+        /// <summary>Adaptive frame budget: back off non-simulation layers when the frame is over budget.</summary>
+        public bool AdaptiveFrameBudget = true;
+        public float BudgetTargetMs = 16.7f;
+        public int BudgetMaxScale = 4;
+        public int BudgetAdjustFrames = 30;
+        public List<string> DisableComponents = new List<string>
+        {
+            "VolumetricFogAndMist.VolumetricFog",
+            "BeautifyEffect.Beautify",
+            "DynamicFogAndMist.DynamicFogOfWar"
+        };
+        public List<FrameSkipRule> FrameSkips = new List<FrameSkipRule>();
+    }
+
+    /// <summary>
+    /// 24 solar terms on the game's own 365-day calendar. Affects real farmland production
+    /// speed and real harvest quantity (see SolarTermPatches).
+    /// </summary>
+    [Serializable]
+    public class SolarTermSection
+    {
+        public bool Enabled = true;
+        public float FrostTemperatureC = 2f;
+        public float MaxFrostPenalty = 0.6f;
+        public bool GreenhouseImmune = true;
+        public List<string> CropResourceIds = new List<string> { "res_grain", "res_vegetables" };
+    }
+
+    /// <summary>Runtime uGUI overlay. Created by reflection; no packed prefab required.</summary>
+    [Serializable]
+    public class HudSection
+    {
+        public bool Enabled = true;
+        public bool ShowSolarTerm = true;
+        public bool ShowModStatus = true;
+        public float ScreenX = 12f;
+        public float ScreenY = 12f;
+        public float Width = 430f;
+        public float Height = 56f;
+        public string FontName = "Microsoft YaHei";
+        public int FontSize = 15;
+        /// <summary>Slide/scale/fade on the decision prompt. False = fade-only snappy fallback.</summary>
+        public bool DecisionAnimations = true;
+        /// <summary>Optional PNG copied by the installer into IFZ.ModPack/assets. Empty = no icon.</summary>
+        public string IconPng = "";
+    }
+
+    [Serializable]
+    public class ModPackConfig
+    {
+        public bool Enabled = true;
+        public string Profile = "complete";
+        public bool VerboseLog = false;
+        public int ReapplyIntervalSeconds = 0; // 0 = apply once; >0 = re-apply periodically
+        public List<ConfigOverride> ConfigOverrides = new List<ConfigOverride>();
+        public List<PatchRule> HarmonyPatches = new List<PatchRule>();
+        public GameplaySection Gameplay = new GameplaySection();
+        public CombatSection Combat = new CombatSection();
+        public NoiseSection Noise = new NoiseSection();
+        public InfectionSection Infection = new InfectionSection();
+        public VeterancySection Veterancy = new VeterancySection();
+        public RationingSection Rationing = new RationingSection();
+        public EventSection Events = new EventSection();
+        public SecuritySection Security = new SecuritySection();
+        public SpecializationSection Specialization = new SpecializationSection();
+        public WeatherSection Weather = new WeatherSection();
+        public LogisticsSection Logistics = new LogisticsSection();
+        public PerformanceSection Performance = new PerformanceSection();
+        public SolarTermSection SolarTerms = new SolarTermSection();
+        public ExpeditionSection Expedition = new ExpeditionSection();
+        public FactionSection Faction = new FactionSection();
+        public BuildSection Build = new BuildSection();
+        public DecoySection Decoy = new DecoySection();
+        public LoadSpeedSection LoadSpeed = new LoadSpeedSection();
+        public DownloadRetrySection DownloadRetry = new DownloadRetrySection();
+        public OverwatchSection Overwatch = new OverwatchSection();
+        public TradeSection Trade = new TradeSection();
+        public MultiplayerSection Multiplayer = new MultiplayerSection();
+        public DisturbanceSection Disturbance = new DisturbanceSection();
+        public ContractSection Contracts = new ContractSection();
+        public HudSection Hud = new HudSection();
+
+        public static string ConfigDirectory
+        {
+            get
+            {
+                string dataPath = Application.dataPath;
+                string root = Directory.GetParent(dataPath).FullName;
+                return Path.Combine(root, ModPackInfo.ConfigFolder);
+            }
+        }
+
+        public static string ConfigPath
+        {
+            get { return Path.Combine(ConfigDirectory, ModPackInfo.ConfigFile); }
+        }
+
+        public static ModPackConfig Load()
+        {
+            try
+            {
+                // Self-contained delivery: drop config + HUD art next to the game if absent.
+                EmbeddedResources.ExtractAll(new EmbeddedResources.AssemblySource(), EmbeddedResources.GameRoot());
+                if (!Directory.Exists(ConfigDirectory)) Directory.CreateDirectory(ConfigDirectory);
+                if (!File.Exists(ConfigPath))
+                {
+                    File.WriteAllText(ConfigPath, JsonConvert.SerializeObject(new ModPackConfig(), Formatting.Indented));
+                    ModPackLog.Warn("no config found, wrote defaults to " + ConfigPath);
+                }
+                ModPackConfig cfg = JsonConvert.DeserializeObject<ModPackConfig>(File.ReadAllText(ConfigPath));
+                return cfg ?? new ModPackConfig();
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Error("config load failed, using built-in defaults", e);
+                return new ModPackConfig();
+            }
+        }
+    }
+
+    public class ModPackRunner : MonoBehaviour
+    {
+        private ModPackConfig _config;
+
+        /// <summary>Per-layer tick failure counts (F-010). Session diagnostic, reset on every ApplyAll.</summary>
+        private static readonly Dictionary<string, int> TickFailures = new Dictionary<string, int>();
+
+        private void Start()
+        {
+            StartCoroutine(Boot());
+        }
+
+        private static FieldInfo _gameStartedField;
+
+        /// <summary>
+        /// The game's own "a run is actually underway" switch: ZenjectExtensions.Installers.
+        /// GameInitializer.IsGameStarted (public static field). Unresolvable (tests, odd
+        /// installs) falls back to "started" so the HUD stays available.
+        /// </summary>
+        public static bool GameStarted()
+        {
+            if (_gameStartedField == null)
+            {
+                Type gi = ReflectionUtil.FindType("ZenjectExtensions.Installers.GameInitializer");
+                _gameStartedField = gi == null ? null
+                    : gi.GetField("IsGameStarted", BindingFlags.Public | BindingFlags.Static);
+            }
+            if (_gameStartedField == null) return true;
+            try { return (bool)_gameStartedField.GetValue(null); }
+            catch (Exception) { return true; }
+        }
+
+        /// <summary>
+        /// Deferred HUD creation: build the canvas only once the game reports it has started,
+        /// so the main menu and the loading screen stay clean. SetSolarTerm/SetStatus cache
+        /// their text while the canvas is absent; Apply renders it on creation.
+        /// </summary>
+        public static void MaybeCreateHud(ModPackConfig cfg)
+        {
+            if (cfg == null || cfg.Hud == null || !cfg.Hud.Enabled) return;
+            if (!GameStarted())
+            {
+                // The HUD root is DontDestroyOnLoad, so after leaving a run it would keep
+                // floating over the main menu (2026-11-15 report). Tear it down on the way
+                // out; the drivers re-arm it as soon as a run starts again.
+                if (ModPackHud.Created) ModPackHud.RemoveAll();
+                return;
+            }
+            if (ModPackHud.Created) return;
+            try { ModPackHud.Apply(cfg.Hud); }
+            catch (Exception e) { ModPackLog.Error("deferred HUD build failed", e); }
+        }
+
+        /// <summary>
+        /// Per-frame driver for the combat layer (bleeding ticks in game time). Cheap when no
+        /// wound is open: CombatPatches.Tick returns immediately on an empty registry.
+        /// </summary>
+        private void Update()
+        {
+            // Sample the frame cost first: every throttled layer below reads the same scale.
+            SafeTick("perf", delegate
+            {
+                FrameBudget.Sample();
+                PerformanceEngine.Tick(_config == null ? null : _config.Performance);
+            });
+            SafeTick("combat", CombatPatches.Tick);
+            SafeTick("noise", NoisePatches.Tick);
+            SafeTick("infection", InfectionPatches.Tick);
+            SafeTick("veterancy", VeterancyPatches.Tick);
+            SafeTick("rationing", RationingPatches.Tick);
+            SafeTick("security", SecurityPatches.Tick);
+            SafeTick("weather", WeatherPatches.Tick);
+            SafeTick("logistics", LogisticsPatches.Tick);
+            SafeTick("faction", FactionPatches.Tick);
+            SafeTick("disturbance", DisturbancePatches.Tick);
+            SafeTick("contracts", ContractPatches.Tick);
+            SafeTick("decoy", DecoyPatches.Tick);
+            SafeTick("net", NetPatches.Tick);
+            SafeTick("hud", delegate
+            {
+                MaybeCreateHud(_config);
+                ModPackHud.Tick(Time.unscaledDeltaTime);
+            });
+            SafeTick("solarterm", delegate
+            {
+                SolarTermPatches.Tick();
+                if (Time.frameCount % 30 == 0 && _config != null
+                    && _config.Hud != null && _config.Hud.ShowModStatus)
+                    ModPackHud.SetStatus(ModPackHud.StatusLine(
+                        WeatherPatches.Applied, LogisticsPatches.Applied,
+                        SecurityControl.Security, FrameBudget.Scale));
+            });
+        }
+
+        /// <summary>
+        /// F-010: the per-frame ticks used to sit in empty catch blocks, so a
+        /// layer that threw simply vanished - no log line, no counter, and the only symptom was
+        /// "the gameplay seems to be gone". Every tick now goes through here: the first failure per
+        /// layer is logged at WARN (repeat failures collapse into a counter instead of flooding the
+        /// log), and the tally is surfaced on the ready line.
+        /// </summary>
+        private static void SafeTick(string layer, Action tick)
+        {
+            try { tick(); }
+            catch (Exception e)
+            {
+                int n;
+                TickFailures.TryGetValue(layer, out n);
+                TickFailures[layer] = ++n;
+                if (n == 1 || n % 600 == 0)
+                    ModPackLog.Warn("tick failed: " + layer + " x" + n + " "
+                                    + e.GetType().Name + ": " + e.Message);
+            }
+        }
+
+        /// <summary>Space-separated failing layers with counts; empty when everything is healthy.</summary>
+        private static string TickFailureSummary()
+        {
+            if (TickFailures.Count == 0) return "";
+            string text = "";
+            foreach (KeyValuePair<string, int> pair in TickFailures)
+                text += (text.Length == 0 ? "" : ",") + pair.Key + ":" + pair.Value;
+            return text;
+        }
+
+        /// <summary>
+        /// Full hot reload: exactly the same engines as Boot, plus the global switch, verbose flag
+        /// and a real teardown when the mod is turned off. Previously only config overrides were
+        /// replayed, so patch/perf/log/enabled edits looked applied but were not. F-003.
+        /// </summary>
+        public void Reload()
+        {
+            _config = ModPackConfig.Load();
+            if (_config == null) _config = new ModPackConfig();
+            ModPackLog.Verbose = _config.VerboseLog;
+
+            if (!_config.Enabled)
+            {
+                ConfigOverrideEngine.Restore();
+                BehaviourPatches.RemoveAll();
+                GameplayPatches.RemoveAll();
+                CombatPatches.RemoveAll();
+                NoisePatches.RemoveAll();
+                InfectionPatches.RemoveAll();
+                VeterancyPatches.RemoveAll();
+                RationingPatches.RemoveAll();
+                ColonyEventPatches.RemoveAll();
+                SecurityPatches.RemoveAll();
+                SpecPatches.RemoveAll();
+                WeatherPatches.RemoveAll();
+                LogisticsPatches.RemoveAll();
+                SolarTermPatches.RemoveAll();
+                ExpeditionPatches.RemoveAll();
+                FactionPatches.RemoveAll();
+                BuildPatches.RemoveAll();
+                DecoyPatches.RemoveAll();
+                LoadSpeedPatches.RemoveAll();
+                DownloadRetryPatches.RemoveAll();
+                OverwatchPatches.RemoveAll();
+                TradePatches.RemoveAll();
+                NetPatches.RemoveAll();
+                DisturbancePatches.RemoveAll();
+                ContractPatches.RemoveAll();
+                DecisionPanel.Reset();
+                ModPackHud.RemoveAll();
+                PerformanceHooks.RemoveAll();
+                PerformanceEngine.Restore();
+                GameBridge.Reset();
+                ModPackLog.Info("configuration reloaded: mod disabled, all changes reverted");
+                return;
+            }
+
+            ApplyAll();
+            ModPackLog.Info("configuration reloaded and re-applied");
+        }
+
+        private IEnumerator Boot()
+        {
+            // Let the game finish its own bootstrap (Zenject, Configs, scene objects).
+            for (int i = 0; i < 30; i++) yield return null;
+
+            _config = ModPackConfig.Load();
+            if (_config == null || !_config.Enabled)
+            {
+                ModPackLog.Info("disabled by config");
+                yield break;
+            }
+            ModPackLog.Verbose = _config.VerboseLog;
+
+            // Wait until the game's Config system is ready (max ~10 seconds).
+            for (int attempt = 0; attempt < 60; attempt++)
+            {
+                if (ConfigOverrideEngine.IsReady()) break;
+                if (attempt % 10 == 0) ModPackLog.Info("waiting for game Configs...");
+                yield return new WaitForSeconds(0.2f);
+            }
+
+            int overrides = ApplyAll();
+            if (overrides == 0 || ConfigOverrideEngine.MissingTargets > 0)
+            {
+                // Configs (or map generator assets loaded from MapGeneratorConfigs) may appear
+                // later, e.g. after the main menu. Retry once; Apply is baseline-idempotent.
+                yield return new WaitForSeconds(20f);
+                if (_config != null && _config.Enabled)
+                {
+                    int retried = ApplyAll();
+                    ModPackLog.Info("delayed retry applied " + retried + " overrides; unresolved rules "
+                                    + ConfigOverrideEngine.MissingTargets);
+                }
+            }
+
+            if (_config.ReapplyIntervalSeconds > 0)
+            {
+                WaitForSeconds wait = new WaitForSeconds(_config.ReapplyIntervalSeconds);
+                // Idempotent replay (baseline-based), and it stops as soon as Reload disables the mod.
+                while (_config != null && _config.Enabled)
+                {
+                    yield return wait;
+                    if (_config == null || !_config.Enabled) break;
+                    ConfigOverrideEngine.Apply(_config);
+                    PerformanceEngine.Apply(_config.Performance, false);
+                }
+            }
+        }
+
+        private int ApplyAll()
+        {
+            if (_config == null || !_config.Enabled) return 0;
+            ModPackLog.Verbose = _config.VerboseLog;
+            GameBridge.Reset();
+            TickFailures.Clear();
+            int overrides = ConfigOverrideEngine.Apply(_config);
+            int patches = BehaviourPatches.Apply(_config);
+            int gameplay = GameplayPatches.Apply(_config);
+            int combat = CombatPatches.Apply(_config);
+            int noise = NoisePatches.Apply(_config);
+            int infection = InfectionPatches.Apply(_config);
+            int veterancy = VeterancyPatches.Apply(_config);
+            int rationing = RationingPatches.Apply(_config);
+            int events = ColonyEventPatches.Apply(_config);
+            int security = SecurityPatches.Apply(_config);
+            int spec = SpecPatches.Apply(_config);
+            int weather = WeatherPatches.Apply(_config);
+            int logistics = LogisticsPatches.Apply(_config);
+            int expedition = ExpeditionPatches.Apply(_config);
+            int faction = FactionPatches.Apply(_config);
+            int build = BuildPatches.Apply(_config);
+            int decoy = DecoyPatches.Apply(_config);
+            int loadspeed = LoadSpeedPatches.Apply(_config);
+            int download = DownloadRetryPatches.Apply(_config);
+            int overwatch = OverwatchPatches.Apply(_config);
+            int trade = TradePatches.Apply(_config);
+            int net = NetPatches.Apply(_config);
+            int nativePanel = NativePanelInject.Apply();
+            int menuBtn = MenuInject.Apply();
+            if (menuBtn > 0) MenuInject.InjectExisting();
+            // Game-update guard: report a version change and any spine a patch renamed,
+            // so an update shows up as a clear warning instead of silent failure.
+            string updateWarning = VersionGuard.Check(ModPackConfig.ConfigDirectory);
+            if (!string.IsNullOrEmpty(updateWarning))
+                ModPackHud.SetStatus(updateWarning);
+            int disturbance = DisturbancePatches.Apply(_config);
+            int contracts = ContractPatches.Apply(_config);
+            int perf = PerformanceEngine.Apply(_config.Performance, true);
+            int frameHooks = PerformanceHooks.Apply(_config.Performance);
+            // HUD is NOT built here: the bootstrap fires after the first scene, which is the
+            // main menu - the HUD used to pop up over the menu and the loading screen
+            // (reported 2026-11-14). MaybeCreateHud builds it on the first game frame.
+            if (_config.Faction != null && _config.Faction.Enabled
+                && (_config.Hud == null || !_config.Hud.Enabled))
+                ModPackLog.Warn("faction layer is on but the HUD is off - demands cannot be shown");
+            int solar = SolarTermPatches.Apply(_config);
+            if (_config.Hud != null && !_config.Hud.ShowSolarTerm) ModPackHud.SetSolarTerm("");
+            ModPackLog.Info("ready | overrides=" + overrides + " patches=" + patches
+                            + " gameplay=" + gameplay + " combat=" + combat
+                            + " noise=" + noise + " infection=" + infection
+                            + " veterancy=" + veterancy + " rationing=" + rationing
+                            + " events=" + events + " security=" + security + " spec=" + spec
+                            + " weather=" + weather + " logistics=" + logistics
+                            + " expedition=" + expedition + " faction=" + faction
+                            + " build=" + build + " decoy=" + decoy
+                            + " load=" + loadspeed + " download=" + download
+                            + " overwatch=" + overwatch + " trade=" + trade
+                            + " night=" + disturbance + " chores=" + contracts
+                            + " net=" + net
+                            + " perf=" + perf + " frameHooks=" + frameHooks
+                            + " pathHooks=" + PerformanceHooks.PathHookCount
+                            + " solar=" + solar + " hud=" + (ModPackHud.Created ? 1 : 0)
+                            + " budget=" + (_config.Performance != null && _config.Performance.AdaptiveFrameBudget
+                                            ? "adaptive" : "fixed")
+                            + " profile=" + _config.Profile);
+            string failures = TickFailureSummary();
+            if (failures.Length > 0) ModPackLog.Warn("tick failures so far: " + failures);
+            return overrides;
+        }
+    }
+
+    public static class ModPackLog
+    {
+        public static bool Verbose;
+        private static readonly object Gate = new object();
+
+        private static string LogPath
+        {
+            get { return Path.Combine(Application.persistentDataPath, "IFZ.ModPack.log"); }
+        }
+
+        public static void Info(string message) { Write("INFO ", message); }
+        public static void Warn(string message) { Write("WARN ", message); }
+        public static void Error(string message, Exception e) { Write("ERROR", message + ": " + e); }
+
+        /// <summary>
+        /// One line that names the real cause. Reflection wraps everything in
+        /// TargetInvocationException, whose Message is "Exception has been thrown by the
+        /// target of an invocation" - useless when a button silently fails to appear.
+        /// </summary>
+        public static string Detail(Exception e)
+        {
+            Exception cur = e;
+            string text = "";
+            int depth = 0;
+            while (cur != null && depth++ < 4)
+            {
+                text += (text.Length == 0 ? "" : " <- ")
+                        + cur.GetType().Name + ": " + cur.Message;
+                cur = cur.InnerException;
+            }
+            return text.Length == 0 ? "unknown" : text;
+        }
+
+        public static void VerboseInfo(string message)
+        {
+            if (Verbose) Write("DEBUG", message);
+        }
+
+        private static void Write(string level, string message)
+        {
+            string line = DateTime.Now.ToString("HH:mm:ss") + " [" + level + "] " + message;
+            try { Debug.Log("[IFZ.ModPack] " + message); }
+            catch (Exception) { /* Unity not ready yet */ }
+            try
+            {
+                lock (Gate) { File.AppendAllText(LogPath, line + Environment.NewLine); }
+            }
+            catch (Exception) { /* disk full / permissions - never break the game */ }
+        }
+    }
+}

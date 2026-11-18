@@ -1,0 +1,1107 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Reflection;
+using HarmonyLib;
+
+namespace IFZ.ModPack
+{
+    /// <summary>
+    /// The multiplayer commands live in the game's own pause menu, not on hotkeys.
+    ///
+    /// Why: a key is invisible. You have to remember it, it collides with the game's own
+    /// bindings, and after a week nobody remembers what Alt+Q did. The pause menu is where
+    /// players already look for "do something to the session" - save, settings, quit - so
+    /// one "联机" button there replaces nine keys.
+    ///
+    /// Implementation mirrors MenuInject: clone the game's own MenuButton out of
+    /// EscMenuCanvas, rename it, and bind through MenuButton.Button.onClick. Everything is
+    /// reflection; if any type is missing the vanilla pause menu is untouched.
+    /// </summary>
+    public static class NetMenus
+    {
+        private const string HarmonyId = "ifz.modpack.pausemenu";
+        private static readonly Harmony Harmony = new Harmony(HarmonyId);
+
+        // ---- what the buttons do (filled in by NetPatches) ----
+        public static Func<bool> SessionActive;
+        /// <summary>True on the machine that hosts. Drives the base guidance text.</summary>
+        public static Func<bool> Hosting;
+        public static Func<string> StatusLine;
+        public static Action ShowDiag;
+        public static Action ShowBoard;
+        public static Action TideUp;
+        public static Action TideDown;
+        public static Action TogglePact;
+        public static Action GiftFood;
+        public static Action GiftAmmo;
+        public static Action ClaimBase;
+        public static Action Leave;
+
+        private static Type _menuType, _menuButtonType, _goType, _transformType, _rectType;
+        private static Type _canvasType, _imageType, _textType, _buttonType;
+        private static FieldInfo _template, _menuPanel, _buttonText;
+        private static FieldInfo _exitButton;   // the last row of the pause-menu column
+        private static MethodInfo _addComponent, _setParent, _instantiate;
+        private static PropertyInfo _goTransform, _buttonProp, _anchorMin, _anchorMax,
+                                    _pivot, _sizeDelta, _anchoredPos;
+
+        private static bool _bound;
+        private static bool _hasButton;
+        private static float _injectClock;
+        private static object _root, _statusLabel;
+        private static float _openClock;
+        private static bool _builtForLive;
+        private static object _pendingClone, _pendingPanel;
+        private static int _pendingFrames;
+
+        public static bool Installed { get { return _hasButton; } }
+
+        // ------------------------------------------------------------- injection
+
+        public static int Apply()
+        {
+            RemoveAll();
+            if (!Bind())
+            {
+                ModPackLog.Warn("pause menu skipped: EscMenuCanvas/MenuButton missing");
+                return 0;
+            }
+            try
+            {
+                // Awake runs once per scene; the postfix adds the button right after the
+                // game wires its own. InjectExisting covers the menu that already exists.
+                Type t = _menuType;
+                MethodInfo awake = t.GetMethod("Awake", BindingFlags.Public | BindingFlags.Instance);
+                if (awake != null)
+                {
+                    Harmony.Patch(awake, null,
+                        new HarmonyMethod(typeof(NetMenus)
+                            .GetMethod("AwakePostfix", BindingFlags.Public | BindingFlags.Static)));
+                }
+                InjectExisting();
+                ModPackLog.Info("pause menu hook armed（联机入口在 Esc 菜单里）");
+                return 1;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("pause menu patch failed: " + e.Message);
+                return 0;
+            }
+        }
+
+        public static void RemoveAll()
+        {
+            try { Harmony.UnpatchAll(HarmonyId); }
+            catch (Exception) { }
+            _hasButton = false;
+            _root = null;
+            _statusLabel = null;
+            _builtForLive = false;
+        }
+
+        private static bool Bind()
+        {
+            try
+            {
+                _menuType = ReflectionUtil.FindType("UI.EscMenuCanvas");
+                _menuButtonType = ReflectionUtil.FindType("UI.EscMenu.MenuButton");
+                _goType = ReflectionUtil.FindType("UnityEngine.GameObject");
+                _transformType = ReflectionUtil.FindType("UnityEngine.Transform");
+                if (_menuType == null || _menuButtonType == null || _goType == null) return false;
+
+                _template = _menuType.GetField("settingsBtn",
+                    BindingFlags.NonPublic | BindingFlags.Instance);
+                _menuPanel = _menuType.GetField("menuPanel",
+                    BindingFlags.NonPublic | BindingFlags.Instance);
+                _buttonText = _menuButtonType.GetField("buttonText",
+                    BindingFlags.NonPublic | BindingFlags.Instance);
+                // Last row of the column. Scanning for the lowest MenuButton picks the
+                // 发送反馈 button at the screen bottom instead.
+                _exitButton = _menuType.GetField("exitBtn",
+                    BindingFlags.NonPublic | BindingFlags.Instance);
+                if (_template == null || _menuPanel == null || _buttonText == null) return false;
+
+                _canvasType = ReflectionUtil.FindType("UnityEngine.Canvas");
+                _imageType = ReflectionUtil.FindType("UnityEngine.UI.Image");
+                _textType = ReflectionUtil.FindType("TMPro.TextMeshProUGUI");
+                _buttonType = ReflectionUtil.FindType("UnityEngine.UI.Button");
+                _rectType = ReflectionUtil.FindType("UnityEngine.RectTransform");
+                _addComponent = _goType.GetMethod("AddComponent", new Type[] { typeof(Type) });
+                _goTransform = _goType.GetProperty("transform",
+                    BindingFlags.Public | BindingFlags.Instance);
+                _setParent = _transformType == null ? null : _transformType.GetMethod("SetParent",
+                    new[] { _transformType, typeof(bool) });
+                _instantiate = null;
+                foreach (MethodInfo m in typeof(UnityEngine.Object).GetMethods(
+                             BindingFlags.Public | BindingFlags.Static))
+                    if (m.Name == "Instantiate" && m.IsGenericMethodDefinition
+                        && m.GetGenericArguments().Length == 1 && m.GetParameters().Length == 1)
+                    { _instantiate = m; break; }
+                Type btnT = _buttonType;
+                if (btnT != null)
+                    _buttonProp = _menuButtonType.GetProperty("Button",
+                        BindingFlags.Public | BindingFlags.Instance);
+                if (_rectType != null)
+                {
+                    _anchorMin = _rectType.GetProperty("anchorMin");
+                    _anchorMax = _rectType.GetProperty("anchorMax");
+                    _pivot = _rectType.GetProperty("pivot");
+                    _sizeDelta = _rectType.GetProperty("sizeDelta");
+                    _anchoredPos = _rectType.GetProperty("anchoredPosition");
+                }
+                _bound = _addComponent != null && _goTransform != null;
+                return _bound;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("pause menu bind: " + e.Message);
+                return false;
+            }
+        }
+
+        public static void AwakePostfix(object __instance)
+        {
+            try { AddButton(__instance); }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("pause button add failed: " + ModPackLog.Detail(e));
+            }
+        }
+
+        /// <summary>For a menu that was already alive when the mod loaded.</summary>
+        public static void InjectExisting()
+        {
+            if (_hasButton) return;
+            try
+            {
+                object menu = FindLiveMenu();
+                if (menu != null) AddButton(menu);
+            }
+            catch (Exception) { }
+        }
+
+        /// <summary>Called from the mod's tick so a late scene still gets the button.</summary>
+        public static void Tick(float dt)
+        {
+            TickPlace();
+            TickFlashes();
+            if (_hasButton)
+            {
+                TickInput();
+                return;
+            }
+            _injectClock += dt;
+            if (_injectClock < 3f) return;
+            _injectClock = 0f;
+            InjectExisting();
+        }
+
+        /// <summary>
+        /// Place the clone once the pause menu has a real rect. Awake runs before layout,
+        /// so a coordinate computed there lands at the canvas origin.
+        /// </summary>
+        private static void TickPlace()
+        {
+            if (_pendingClone == null) return;
+            _pendingFrames++;
+            if (_pendingFrames < 2) return;
+
+            object panelT = AsTransform(_pendingPanel);
+            if (panelT != null && _setParent != null)
+                _setParent.Invoke(_pendingClone, new object[] { panelT, false });
+            MethodInfo last = _pendingClone.GetType().GetMethod("SetAsLastSibling");
+            if (last != null) last.Invoke(_pendingClone, null);
+            object go = getMember(_pendingClone, "gameObject");
+            if (go != null) SetActive(go, true);
+            try
+            {
+                Type rb = ReflectionUtil.FindType("UnityEngine.UI.LayoutRebuilder");
+                if (rb != null)
+                {
+                    MethodInfo force = rb.GetMethod("ForceRebuildLayoutImmediate",
+                        BindingFlags.Public | BindingFlags.Static);
+                    if (force != null && panelT != null)
+                        force.Invoke(null, new object[] { panelT });
+                }
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("pause inject: layout rebuild: " + ModPackLog.Detail(e));
+            }
+            ModPackLog.Info("pause inject: handed to native layout");
+            _pendingClone = null;
+            _pendingPanel = null;
+        }
+
+        private static object FindLiveMenu()
+        {
+            Type t = _menuType;
+            if (t == null) return null;
+            try
+            {
+                MethodInfo find = typeof(UnityEngine.Object).GetMethod("FindObjectOfType",
+                    BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(Type) }, null);
+                if (find != null) return find.Invoke(null, new object[] { t });
+            }
+            catch (Exception) { }
+            return null;
+        }
+
+        private static void AddButton(object menu)
+        {
+            if (menu == null || _hasButton) return;
+            string step = "template";
+            try
+            {
+                object template = _template.GetValue(menu);
+                object panel = _menuPanel.GetValue(menu);
+                if (template == null) { ModPackLog.Warn("pause inject: settingsBtn is null"); return; }
+                if (panel == null) { ModPackLog.Warn("pause inject: menuPanel is null"); return; }
+                BorrowFont(_buttonText.GetValue(template));
+                // settingsBtn is a MenuButton component; Instantiate needs its GameObject.
+                step = "gameObject";
+                object templateGo = GoOf(template);
+                if (templateGo == null) { ModPackLog.Warn("pause inject: no gameObject"); return; }
+                object panelT = AsTransform(panel);
+                if (panelT == null) { ModPackLog.Warn("pause inject: no panel transform"); return; }
+
+                step = "instantiate";
+                object clone = Clone(templateGo);
+                if (clone == null) { ModPackLog.Warn("pause inject: Instantiate returned null"); return; }
+                object cloneT = GetTransform(clone);
+                if (cloneT == null) { ModPackLog.Warn("pause inject: clone has no transform"); return; }
+                step = "parent";
+                // menuPanel is the whole left column (full screen height); settingsBtn's
+                // parent is the actual button list, which is what we want to sit under.
+                object templateT = AsTransform(templateGo);
+                object listT = GetParent(templateT);
+                if (listT == null
+                    || Comp(getMember(listT, "rect"), "height")
+                       > Comp(getMember(panelT, "rect"), "height") - 1f)
+                    listT = panelT;
+                // Leave the clone in the game's own list: the native layout component
+                // places the seven buttons, so manual coordinates can never match.
+                object hostT = panelT;
+                if (_setParent != null) _setParent.Invoke(cloneT, new object[] { hostT, false });
+                SetName(clone, "IFZ.ModPack.CoopButton");
+
+                step = "component";
+                object menuBtn = FindComponent(cloneT, _menuButtonType);
+                if (menuBtn == null) { Destroy(clone); ModPackLog.Warn("pause inject: clone has no MenuButton"); return; }
+                object label = _buttonText.GetValue(menuBtn);
+                step = "text";
+                SetText(label, "联机");
+
+                step = "click";
+                object unityBtn = _buttonProp == null ? null : _buttonProp.GetValue(menuBtn, null);
+                if (!BindClick(unityBtn, delegate { Open(); }))
+                {
+                    ModPackLog.Warn("pause button click binding unavailable");
+                    Destroy(clone);
+                    return;
+                }
+                // Same rule as the main menu: a layout group inside the list overrides any
+                // position we set on a child, so sit outside the list and use world space.
+                // Deferred, because Awake runs before the menu has a real rect.
+                step = "layout";
+                _pendingClone = cloneT;
+                _pendingPanel = panelT;
+                _pendingFrames = 0;
+                _hasButton = true;
+                ModPackLog.Info("pause menu button added: 联机");
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("pause button add failed at [" + step + "]: "
+                                + ModPackLog.Detail(e));
+                try
+                {
+                    object anyTemplate = _template.GetValue(menu);
+                    object anyListT = null;
+                    if (anyTemplate != null)
+                        anyListT = GetParent(AsTransform(GoOf(anyTemplate)));
+                    if (anyListT == null) anyListT = AsTransform(_menuPanel.GetValue(menu));
+                    if (anyListT != null && AddFallback(anyListT)) _hasButton = true;
+                }
+                catch (Exception) { }
+            }
+        }
+
+        /// <summary>Plain button for when the game's own MenuButton cannot be cloned.</summary>
+        private static bool AddFallback(object panelT)
+        {
+            try
+            {
+                if (panelT == null || _setParent == null || _buttonType == null) return false;
+                object go = NewGo("IFZ.ModPack.CoopButton", null);
+                object t = GetTransform(go);
+                if (t == null) return false;
+                _setParent.Invoke(t, new object[] { GetParent(panelT) ?? panelT, false });
+                if (_imageType != null)
+                {
+                    object img = Add(go, _imageType);
+                    SetColor(img, "color", 0.12f, 0.12f, 0.12f, 0.85f);
+                    Set(img, "raycastTarget", true);
+                }
+                Text(go, "联机", 18, 0, 0, 300, 44);
+                object btn = Add(go, _buttonType);
+                if (btn == null || !BindClick(btn, delegate { Open(); })) return false;
+                _pendingClone = t;
+                _pendingPanel = panelT;
+                _pendingFrames = 0;
+                MethodInfo last = t.GetType().GetMethod("SetAsLastSibling");
+                if (last != null) last.Invoke(t, null);
+                ModPackLog.Info("pause menu button added: 联机 (fallback)");
+                return true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("pause fallback failed: " + ModPackLog.Detail(e));
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Put the clone directly under the button list, in world space. rect is relative to
+        /// the list's own pivot, so xMin/yMin are the real edges regardless of anchoring.
+        /// </summary>
+        private static bool PlaceUnderList(object cloneT, object panelT)
+        {
+            try
+            {
+                if (cloneT == null || panelT == null) return false;
+                if (_sizeDelta == null) return false;
+
+                // panelT is exitBtn's GameObject (preferred) or the column itself. Its own
+                // rect gives the real bottom-left corner, whatever the anchoring is.
+                object anchorT = AsTransform(panelT);
+                if (anchorT == null) return false;
+                object rect = getMember(anchorT, "rect");
+                float w = Comp(rect, "width");
+                float h = Comp(rect, "height");
+                if (w < 20f || h < 10f) return false;
+                // The overlay canvas reports nonsense world coordinates (-150,-51 for a
+                // visible ExitBtn). Use anchoredPosition: local to the shared parent.
+                object ap = getMember(anchorT, "anchoredPosition");
+                if (ap == null) return false;
+                float ax = Comp(ap, "x");
+                float ay = Comp(ap, "y");
+                float ny = ay - h - h * 0.2f;
+                _anchoredPos.SetValue(cloneT, Vec2(ax, ny), null);
+                _sizeDelta.SetValue(cloneT, Vec2(w, h), null);
+                object go = getMember(cloneT, "gameObject");
+                if (go != null) SetActive(go, true);
+                MethodInfo last = cloneT.GetType().GetMethod("SetAsLastSibling");
+                if (last != null) last.Invoke(cloneT, null);
+                ModPackLog.Info("pause inject: anchored under "
+                                + (getMember(anchorT, "name") as string ?? "?")
+                                + " at local (" + ax.ToString("0") + ","
+                                + ny.ToString("0") + ")");
+                return true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("pause inject: place failed: " + ModPackLog.Detail(e));
+                return true;
+            }
+        }
+
+        /// <summary>The bottom-most native MenuButton, ignoring our own clone.</summary>
+        private static object LowestButton(object columnT)
+        {
+            try
+            {
+                object countObj = getMember(columnT, "childCount");
+                int count = countObj == null ? 0 : Convert.ToInt32(countObj);
+                object best = null;
+                float bestY = float.MaxValue;
+                for (int i = 0; i < count; i++)
+                {
+                    object child = Call(columnT, "GetChild", i);
+                    if (child == null) continue;
+                    if (FindComponent(child, _menuButtonType) == null) continue;
+                    string nm = getMember(child, "name") as string;
+                    if (nm != null && nm.StartsWith("IFZ.ModPack.")) continue;
+                    float y = Comp(getMember(child, "position"), "y");
+                    if (y < bestY) { bestY = y; best = child; }
+                }
+                return best;
+            }
+            catch (Exception) { return null; }
+        }
+
+        private static object Call(object target, string name, int arg)
+        {
+            try
+            {
+                MethodInfo m = target.GetType().GetMethod(name, new[] { typeof(int) });
+                return m == null ? null : m.Invoke(target, new object[] { arg });
+            }
+            catch (Exception) { return null; }
+        }
+
+        private static void SetPosition(object transform, float x, float y, float z)
+        {
+            try
+            {
+                PropertyInfo p = transform.GetType().GetProperty("position",
+                    BindingFlags.Public | BindingFlags.Instance);
+                Type v3 = ReflectionUtil.FindType("UnityEngine.Vector3");
+                if (p == null || v3 == null) return;
+                p.SetValue(transform, Activator.CreateInstance(v3, new object[] { x, y, z }), null);
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("pause inject: setPosition failed: " + ModPackLog.Detail(e));
+            }
+        }
+
+        private static void MoveUnder(object cloneT, object template)
+        {
+            try
+            {
+                SetSiblingLast(cloneT);
+                object parent = GetParent(cloneT);
+                if (parent != null && HasLayoutGroup(parent)) return;
+                object templateT = GetTransform(template);
+                if (templateT == null) return;
+                float h = HeightOf(templateT);
+                object pos = _anchoredPos == null ? null : _anchoredPos.GetValue(templateT, null);
+                if (pos == null || _anchoredPos == null) return;
+                _anchoredPos.SetValue(cloneT, Vec2(Comp(pos, "x"), Comp(pos, "y") - h - 8f), null);
+            }
+            catch (Exception) { }
+        }
+
+        private static float HeightOf(object rectT)
+        {
+            try
+            {
+                if (_sizeDelta == null) return 52f;
+                object v = _sizeDelta.GetValue(rectT, null);
+                if (v == null) return 52f;
+                float y = Comp(v, "y");
+                return y > 1f ? y : 52f;
+            }
+            catch (Exception) { return 52f; }
+        }
+
+        private static bool HasLayoutGroup(object parent)
+        {
+            try
+            {
+                Type t = ReflectionUtil.FindType("UnityEngine.UI.LayoutGroup");
+                if (t == null) return false;
+                MethodInfo get = parent.GetType().GetMethod("GetComponent",
+                    new[] { typeof(Type) });
+                return get != null && get.Invoke(parent, new object[] { t }) != null;
+            }
+            catch (Exception) { return false; }
+        }
+
+        // ---------------------------------------------------------------- panel
+
+        public static bool PanelOpen
+        {
+            get { return _root != null && IsActive(_root); }
+        }
+
+        private static bool IsSessionLive()
+        {
+            try { return SessionActive != null && SessionActive(); }
+            catch (Exception) { return false; }
+        }
+
+        public static void Open()
+        {
+            bool live = IsSessionLive();
+            if (_root != null)
+            {
+                // The panel's contents depend on whether a session is running; a panel
+                // built for one state must not be reused for the other.
+                if (_builtForLive == live)
+                {
+                    SetActive(_root, true);
+                    _openClock = 0f;
+                    Refresh();
+                    return;
+                }
+                Destroy(_root);
+                _root = null;
+                _statusLabel = null;
+            }
+            if (!_bound || _canvasType == null || _textType == null) return;
+            _builtForLive = live;
+            try
+            {
+                _root = NewGo("IFZ.ModPack.CoopPanel", null);
+                object canvas = Add(_root, _canvasType);
+                SetEnum(canvas, "renderMode", "ScreenSpaceOverlay");
+                Set(canvas, "sortingOrder", 2500);
+                EnsureScaler();
+                EnsureRaycaster();
+
+                object panel = NewGo("Panel", _root);
+                if (_imageType != null)
+                {
+                    object img = Add(panel, _imageType);
+                    SetColor(img, "color", 0.04f, 0.06f, 0.09f, 0.97f);
+                    Set(img, "raycastTarget", true);
+                }
+                Rect(panel, 0f, 0f, 620f, 780f);
+
+                Text(panel, "联  机", 30, 0, 340, 560, 46);
+                _statusLabel = Text(panel, "", 15, 0, 280, 560, 58);
+
+                // Single player sees a short explanation, not eight dead buttons.
+                if (!live)
+                {
+                    Text(panel, "现在没有联机。\n\n"
+                               + "要联机：先回主菜单，点「联机模式」，"
+                               + "选开房或加入，再点「开始联机」，然后正常进一局。\n"
+                               + "进游戏后这里就会出现联机状态和操作。",
+                         15, 0, 60, 520, 200);
+                    Button(panel, "关闭", 0, -240, 180, 48, delegate { Close(); });
+                    Refresh();
+                    _openClock = 0f;
+                    return;
+                }
+
+                Text(panel, "── 查看 ──", 13, 0, 226, 400, 22);
+                Button(panel, "自检（哪一环断了）", -85, 172, 270, 48, delegate
+                { Close(); Run(ShowDiag); });
+                Button(panel, "态势板", 148, 172, 150, 48, delegate
+                { Close(); Run(ShowBoard); });
+
+                Text(panel, "── 战局 ──", 13, 0, 132, 400, 22);
+                Button(panel, "尸潮压力 +", -85, 78, 270, 48, delegate { Run(TideUp); Refresh(); });
+                Button(panel, "尸潮压力 −", 148, 78, 150, 48, delegate { Run(TideDown); Refresh(); });
+
+                Button(panel, "停战 / 开战", -85, 16, 270, 48, delegate { Run(TogglePact); Refresh(); });
+                Button(panel, "离开联机", 148, 16, 150, 48, delegate { Run(Leave); Close(); });
+
+                Text(panel, "── 给对方 ──", 13, 0, -46, 400, 22);
+                Button(panel, "送口粮 ×10", -85, -84, 270, 48, delegate { Run(GiftFood); });
+                Button(panel, "送弹药 ×10", 148, -84, 150, 48, delegate { Run(GiftAmmo); });
+
+                // No native "make this my HQ" exists, so the building you last had open
+                // is the subject. Selecting a building is already a native action.
+                Button(panel, "认领选中的楼 · 作为我的基地（客机用）", 0, -148, 480, 48,
+                       delegate { Run(ClaimBase); });
+
+                Text(panel, "建造、招兵、接管、点地移动都用游戏本来的界面："
+                           + "选中队伍点地面走；选中建筑用建筑菜单；招兵点兵营的创建小队。",
+                     12, 0, -222, 540, 60);
+
+                Button(panel, "关闭", 0, -318, 180, 48, delegate { Close(); });
+
+                Refresh();
+                _openClock = 0f;
+            }
+            catch (Exception e) { ModPackLog.Warn("coop panel build failed: " + e.Message); }
+        }
+
+        private static bool Run(Action action)
+        {
+            try { if (action != null) action(); return true; }
+            catch (Exception e) { ModPackLog.Warn("coop action: " + ModPackLog.Detail(e)); return false; }
+        }
+
+        private static void Refresh()
+        {
+            string line = "未连接";
+            try
+            {
+                Func<string> s = StatusLine;
+                if (s != null && !string.IsNullOrEmpty(s())) line = s();
+            }
+            catch (Exception) { }
+            // Second line: what the player's base situation is and what to do next. The
+            // claim button is host-irrelevant, so the hint has to say which side you are.
+            string hint = BaseHint();
+            SetText(_statusLabel, hint.Length > 0 ? line + "\n" + hint : line);
+        }
+
+        /// <summary>
+        /// The one thing a player needs to know about bases, in their own side's terms.
+        /// Host: the map HQ is already yours. Guest: claim a building, or move to another.
+        /// </summary>
+        private static string BaseHint()
+        {
+            try
+            {
+                Func<bool> h = Hosting;
+                if (h == null) return "";
+                bool hosting = h();
+                if (hosting)
+                    return "你是房主：地图上的总部就是你的基地，不用认领。";
+                if (NetBases.Of(NetBases.GuestOwner) != null)
+                    return "已认领基地 · " + NetBases.Line() + " · 想换：先点选另一栋楼再认领";
+                return "你还没有基地：先点选一栋楼，再点上面的「认领」。";
+            }
+            catch (Exception) { return ""; }
+        }
+
+        public static void Close()
+        {
+            if (_root == null) return;
+            SetActive(_root, false);
+        }
+
+        private static void TickInput()
+        {
+            if (_root == null || !IsActive(_root)) return;
+            _openClock += UnityEngine.Time.unscaledDeltaTime;
+            if (_openClock < 0.2f) return;
+            try
+            {
+                if (UnityEngine.Input.GetKeyDown(UnityEngine.KeyCode.Escape)) Close();
+            }
+            catch (Exception) { }
+        }
+
+        private static bool _scalerTried, _raycasterTried;
+
+        private static void EnsureScaler()
+        {
+            if (_scalerTried) return;
+            _scalerTried = true;
+            try
+            {
+                Type t = ReflectionUtil.FindType("UnityEngine.UI.CanvasScaler");
+                object s = Add(_root, t);
+                if (s == null) return;
+                SetEnum(s, "uiScaleMode", "ScaleWithScreenSize");
+                Set(s, "referenceResolution", Vec2(1920f, 1080f));
+                Set(s, "matchWidthOrHeight", 0.5f);
+            }
+            catch (Exception) { }
+        }
+
+        private static void EnsureRaycaster()
+        {
+            if (_raycasterTried) return;
+            _raycasterTried = true;
+            try { Add(_root, ReflectionUtil.FindType("UnityEngine.UI.GraphicRaycaster")); }
+            catch (Exception) { }
+        }
+
+        // -------------------------------------------------------------- primitives
+
+        private static object Clone(object go)
+        {
+            try
+            {
+                if (_instantiate != null && go != null)
+                {
+                    object clone = _instantiate.IsGenericMethodDefinition
+                        ? _instantiate.MakeGenericMethod(_goType).Invoke(null, new object[] { go })
+                        : _instantiate.Invoke(null, new object[] { go });
+                    if (clone != null) return clone;
+                }
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("pause inject: Instantiate failed: " + ModPackLog.Detail(e));
+            }
+            try
+            {
+                Type objType = ReflectionUtil.FindType("UnityEngine.Object");
+                MethodInfo plain = objType == null ? null : objType.GetMethod("Instantiate",
+                    BindingFlags.Public | BindingFlags.Static, null, new[] { objType }, null);
+                return plain == null || go == null ? null : plain.Invoke(null, new object[] { go });
+            }
+            catch (Exception) { return null; }
+        }
+
+        /// <summary>The GameObject behind a component (property in Unity, field in stubs).</summary>
+        private static object GoOf(object component)
+        {
+            if (component == null) return null;
+            try
+            {
+                PropertyInfo p = component.GetType().GetProperty("gameObject",
+                    BindingFlags.Public | BindingFlags.Instance);
+                if (p != null) return p.GetValue(component, null);
+                FieldInfo f = component.GetType().GetField("gameObject",
+                    BindingFlags.Public | BindingFlags.Instance);
+                return f == null ? null : f.GetValue(component);
+            }
+            catch (Exception) { return null; }
+        }
+
+        private static object GetTransform(object go)
+        {
+            return _goTransform == null ? null : _goTransform.GetValue(go, null);
+        }
+
+        /// <summary>
+        /// A Transform for something that may already be one. EscMenuCanvas.menuPanel is a
+        /// RectTransform, not a GameObject.
+        /// </summary>
+        private static object AsTransform(object maybeGoOrTransform)
+        {
+            if (maybeGoOrTransform == null) return null;
+            try
+            {
+                if (_transformType != null
+                    && _transformType.IsAssignableFrom(maybeGoOrTransform.GetType()))
+                    return maybeGoOrTransform;
+                return GetTransform(maybeGoOrTransform);
+            }
+            catch (Exception) { return null; }
+        }
+
+        private static object GetParent(object transform)
+        {
+            try
+            {
+                PropertyInfo p = transform.GetType().GetProperty("parent");
+                return p == null ? null : p.GetValue(transform, null);
+            }
+            catch (Exception) { return null; }
+        }
+
+        private static void SetSiblingLast(object transform)
+        {
+            try
+            {
+                MethodInfo m = transform.GetType().GetMethod("SetAsLastSibling");
+                if (m != null) m.Invoke(transform, null);
+            }
+            catch (Exception) { }
+        }
+
+        private static object FindComponent(object transform, Type wanted)
+        {
+            if (transform == null || wanted == null) return null;
+            try
+            {
+                MethodInfo get = transform.GetType().GetMethod("GetComponent", new[] { typeof(Type) });
+                return get == null ? null : get.Invoke(transform, new object[] { wanted });
+            }
+            catch (Exception) { return null; }
+        }
+
+        private static void Destroy(object go)
+        {
+            try
+            {
+                MethodInfo d = typeof(UnityEngine.Object).GetMethod("Destroy",
+                    BindingFlags.Public | BindingFlags.Static, null,
+                    new[] { typeof(UnityEngine.Object) }, null);
+                if (d != null) d.Invoke(null, new object[] { go });
+            }
+            catch (Exception) { }
+        }
+
+        private static object NewGo(string name, object parent)
+        {
+            object go = Activator.CreateInstance(_goType, new object[] { name });
+            if (parent != null)
+            {
+                object parentT = AsTransform(parent);
+                object goT = GetTransform(go);
+                if (_setParent != null && parentT != null && goT != null)
+                    _setParent.Invoke(goT, new object[] { parentT, false });
+            }
+            return go;
+        }
+
+        private static object Add(object go, Type comp)
+        {
+            return comp == null || _addComponent == null
+                ? null : _addComponent.Invoke(go, new object[] { comp });
+        }
+
+        private static void SetName(object go, string name)
+        {
+            try
+            {
+                PropertyInfo p = go.GetType().GetProperty("name");
+                if (p != null) p.SetValue(go, name, null);
+            }
+            catch (Exception) { }
+        }
+
+        private static object Text(object parent, string content, int size,
+                                   float x, float y, float w, float h)
+        {
+            object go = NewGo("Label", parent);
+            object txt = Add(go, _textType);
+            SetText(txt, content);
+            SetChecked(txt, "fontSize", size, "label size");
+            // TMP needs a TMP_FontAsset; a raw UnityEngine.Font silently does nothing and
+            // every Chinese glyph comes out as a box.
+            object font = _fontAsset ?? MakeTmpFont();
+            if (font == null)
+                ModPackLog.Warn("ui: no TMP font asset - CJK will render as boxes");
+            else
+                SetChecked(txt, "font", font, "label font");
+            Set(txt, "raycastTarget", false);
+            Rect(go, x, y, w, h);
+            return txt;
+        }
+
+        /// <summary>Font asset borrowed from a native label - guaranteed to have CJK.</summary>
+        private static object _fontAsset;
+
+        private static void BorrowFont(object nativeLabel)
+        {
+            if (_fontAsset != null || nativeLabel == null) return;
+            try
+            {
+                object f = getMember(nativeLabel, "font");
+                if (f != null) _fontAsset = f;
+            }
+            catch (Exception) { }
+        }
+
+        private static object MakeTmpFont()
+        {
+            try
+            {
+                Type assetType = ReflectionUtil.FindType("TMPro.TMP_FontAsset");
+                Type fontType = ReflectionUtil.FindType("UnityEngine.Font");
+                if (assetType == null || fontType == null) return null;
+                MethodInfo create = assetType.GetMethod("CreateFontAsset",
+                    BindingFlags.Public | BindingFlags.Static, null, new[] { fontType }, null);
+                if (create == null) return null;
+                object osFont = Font();
+                if (osFont == null) return null;
+                object asset = create.Invoke(null, new object[] { osFont });
+                if (asset != null) _fontAsset = asset;
+                return asset;
+            }
+            catch (Exception) { return null; }
+        }
+
+        private static object getMember(object target, string member)
+        {
+            if (target == null) return null;
+            try
+            {
+                PropertyInfo p = target.GetType().GetProperty(member,
+                    BindingFlags.Public | BindingFlags.Instance);
+                if (p != null) return p.GetValue(target, null);
+                FieldInfo f = target.GetType().GetField(member,
+                    BindingFlags.Public | BindingFlags.Instance);
+                return f == null ? null : f.GetValue(target);
+            }
+            catch (Exception) { return null; }
+        }
+
+        /// <summary>Write and read back, so a silently ignored assignment becomes visible.</summary>
+        private static bool SetChecked(object target, string member, object value, string what)
+        {
+            if (target == null) return false;
+            Set(target, member, value);
+            object back = getMember(target, member);
+            bool ok = value == null
+                ? back == null
+                : (back != null && (ReferenceEquals(back, value) || back.Equals(value)));
+            if (!ok)
+            {
+                ModPackLog.Warn("ui: " + what + " did not take | " + member + " <- "
+                                + (value == null ? "null" : value.GetType().Name)
+                                + ", got " + (back == null ? "null" : back.GetType().Name));
+            }
+            return ok;
+        }
+
+        private static object Font()
+        {
+            try
+            {
+                Type fontType = ReflectionUtil.FindType("UnityEngine.Font");
+                MethodInfo create = fontType == null ? null : fontType.GetMethod(
+                    "CreateDynamicFontFromOSFont", BindingFlags.Public | BindingFlags.Static,
+                    null, new Type[] { typeof(string), typeof(int) }, null);
+                return create == null ? null : create.Invoke(null, new object[] { "Microsoft YaHei", 18 });
+            }
+            catch (Exception) { return null; }
+        }
+
+        /// <summary>A pressed button says so, then goes back to its own label.</summary>
+        private sealed class FlashEntry
+        {
+            public object Label;
+            public string Text;
+            public float Until;
+        }
+
+        private static readonly List<FlashEntry> _flashes = new List<FlashEntry>();
+
+        private static void Button(object parent, string label, float x, float y,
+                                   float w, float h, Action onClick)
+        {
+            object go = NewGo("Button", parent);
+            if (_imageType != null)
+            {
+                object img = Add(go, _imageType);
+                SetColor(img, "color", 0.16f, 0.28f, 0.42f, 1f);
+                Set(img, "raycastTarget", true);
+            }
+            Rect(go, x, y, w, h);
+            object txt = Text(go, label, 15, 0, 0, w - 12f, h - 4f);
+            object btn = Add(go, _buttonType);
+            if (btn == null) return;
+            BindClick(btn, delegate
+            {
+                // Feedback must follow the action, not precede it: a refused command used
+                // to flash "✓ 已发送" anyway, so players pressed again and re-spent supplies.
+                bool ok = Run(onClick);
+                SetText(txt, ok ? "✓ 已发送" : "✕ 没发出去");
+                _flashes.Add(new FlashEntry
+                {
+                    Label = txt,
+                    Text = label,
+                    Until = UnityEngine.Time.unscaledTime + 1.2f
+                });
+            });
+        }
+
+        private static void TickFlashes()
+        {
+            if (_flashes.Count == 0) return;
+            float now = UnityEngine.Time.unscaledTime;
+            for (int i = _flashes.Count - 1; i >= 0; i--)
+            {
+                if (now < _flashes[i].Until) continue;
+                SetText(_flashes[i].Label, _flashes[i].Text);
+                _flashes.RemoveAt(i);
+            }
+        }
+
+        private static void Rect(object go, float x, float y, float w, float h)
+        {
+            try
+            {
+                object t = GetTransform(go);
+                if (t == null) return;
+                if (_anchorMin != null) _anchorMin.SetValue(t, Vec2(0.5f, 0.5f), null);
+                if (_anchorMax != null) _anchorMax.SetValue(t, Vec2(0.5f, 0.5f), null);
+                if (_pivot != null) _pivot.SetValue(t, Vec2(0.5f, 0.5f), null);
+                if (_sizeDelta != null) _sizeDelta.SetValue(t, Vec2(w, h), null);
+                if (_anchoredPos != null) _anchoredPos.SetValue(t, Vec2(x, y), null);
+            }
+            catch (Exception) { }
+        }
+
+        private static void Set(object target, string member, object value)
+        {
+            if (target == null) return;
+            try
+            {
+                PropertyInfo p = target.GetType().GetProperty(member,
+                    BindingFlags.Public | BindingFlags.Instance);
+                if (p != null && p.CanWrite) { p.SetValue(target, value, null); return; }
+                FieldInfo f = target.GetType().GetField(member,
+                    BindingFlags.Public | BindingFlags.Instance);
+                if (f != null) f.SetValue(target, value);
+            }
+            catch (Exception) { }
+        }
+
+        private static void SetEnum(object target, string member, string name)
+        {
+            if (target == null) return;
+            try
+            {
+                PropertyInfo p = target.GetType().GetProperty(member,
+                    BindingFlags.Public | BindingFlags.Instance);
+                if (p == null) return;
+                object v = Enum.Parse(p.PropertyType, name);
+                p.SetValue(target, v, null);
+            }
+            catch (Exception) { }
+        }
+
+        private static void SetColor(object img, string member, float r, float g, float b, float a)
+        {
+            try
+            {
+                Type colorType = ReflectionUtil.FindType("UnityEngine.Color");
+                Set(img, member, Activator.CreateInstance(colorType, new object[] { r, g, b, a }));
+            }
+            catch (Exception) { }
+        }
+
+        /// <summary>UnityEngine.Vector2 built by reflection: the offline host has no such type.</summary>
+        private static object Vec2(float x, float y)
+        {
+            Type vt = ReflectionUtil.FindType("UnityEngine.Vector2");
+            return vt == null ? null : Activator.CreateInstance(vt, new object[] { x, y });
+        }
+
+        /// <summary>Read x or y off a Vector2 without naming the type.</summary>
+        private static float Comp(object vec, string member)
+        {
+            if (vec == null) return 0f;
+            try
+            {
+                FieldInfo f = vec.GetType().GetField(member,
+                    BindingFlags.Public | BindingFlags.Instance);
+                if (f != null) return Convert.ToSingle(f.GetValue(vec));
+                PropertyInfo p = vec.GetType().GetProperty(member,
+                    BindingFlags.Public | BindingFlags.Instance);
+                return p == null ? 0f : Convert.ToSingle(p.GetValue(vec, null));
+            }
+            catch (Exception) { return 0f; }
+        }
+
+        private static void SetText(object target, string value)
+        {
+            if (target == null || value == null) return;
+            try
+            {
+                PropertyInfo p = target.GetType().GetProperty("text",
+                    BindingFlags.Public | BindingFlags.Instance);
+                if (p != null) p.SetValue(target, value, null);
+            }
+            catch (Exception) { }
+        }
+
+        private static bool BindClick(object btn, Action onClick)
+        {
+            if (btn == null || onClick == null) return false;
+            try
+            {
+                PropertyInfo p = btn.GetType().GetProperty("onClick",
+                    BindingFlags.Public | BindingFlags.Instance);
+                object clickEvent = p == null ? null : p.GetValue(btn, null);
+                if (clickEvent == null) return false;
+                MethodInfo add = clickEvent.GetType().GetMethod("AddListener");
+                if (add == null) return false;
+                Type unityAction = add.GetParameters()[0].ParameterType;
+                Delegate d = Delegate.CreateDelegate(unityAction, onClick.Target, onClick.Method);
+                add.Invoke(clickEvent, new object[] { d });
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        private static bool IsActive(object go)
+        {
+            try
+            {
+                PropertyInfo p = go.GetType().GetProperty("activeSelf",
+                    BindingFlags.Public | BindingFlags.Instance);
+                return p != null && (bool)p.GetValue(go, null);
+            }
+            catch (Exception) { return false; }
+        }
+
+        private static void SetActive(object go, bool value)
+        {
+            try
+            {
+                MethodInfo m = go.GetType().GetMethod("SetActive",
+                    BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(bool) }, null);
+                if (m != null) m.Invoke(go, new object[] { value });
+            }
+            catch (Exception) { }
+        }
+    }
+}

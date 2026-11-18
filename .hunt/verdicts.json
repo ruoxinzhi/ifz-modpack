@@ -1,0 +1,106 @@
+{
+ "verdicts": [
+  {
+   "claim": "DecisionPanel.Expire 唯一驱动被 Faction 层 _applied 门控，卡片永不过期队列卡死",
+   "verdict": "REAL_BUG",
+   "kill": "none",
+   "severity": "major",
+   "mechanism": "skeptic-core：K1-K6 全未命中；P1 pending=1/onExpire=0 与不变量直接冲突；FactionSystem.cs:452-456 给出反射失败可达态",
+   "note": "我补的 P1 探针 + skeptic 静态追踪 -> confirmed"
+  },
+  {
+   "claim": "读档回退不重锚 NextCardDay/NextIssueDay/Active.Baseline",
+   "verdict": "REAL_BUG",
+   "kill": "none",
+   "severity": "major",
+   "mechanism": "skeptic-core：K1-K6 全未命中；sibling FactionControl.OnDay:260-265 正确重锚；Stage 30 回退断言用旧 NextCardDay 跳过空窗，属绕过",
+   "note": "P2/P3/P4 reproduced -> confirmed"
+  },
+  {
+   "claim": "EffectSink 无条件触发使 ApplyEffects 成为产品缺陷",
+   "verdict": "NOT_A_BUG",
+   "kill": "K4",
+   "severity": "cosmetic",
+   "mechanism": "skeptic-core：EffectSink 是 test seam（NightEvents.cs:278 契约注释），生产恒 null；applied 才是真实落地数且语义正确。真问题是 Stage 30 断言读声明效果而非落地数，归入 F-010 测试盲区"
+  },
+  {
+   "claim": "BepInEx 模式 --profile 难度全部无效",
+   "verdict": "REAL_BUG",
+   "kill": "none",
+   "severity": "major",
+   "mechanism": "skeptic-install：K1-K6 全未命中；DLL 嵌入资源表 + EnsureConfig 单一 CFG + manifest 只作回显；标准安装器是行为不同的 sibling",
+   "note": "traced，未实机运行 BepInEx"
+  },
+  {
+   "claim": "manifest 丢失后 --force 重装产生残缺清单、卸载假成功",
+   "verdict": "REAL_BUG",
+   "kill": "none",
+   "severity": "major",
+   "mechanism": "skeptic-install：K1-K6 全未命中但当时只读无法复现 --force 链，判 traced；我随后用 install_force_probe.py 端到端复现（28->25 actions、ROLLED BACK 25/25、sa 字节未还原），confidence 升级为 reproduced",
+   "note": "假成功形态比原 C4 的「明确报错」更隐蔽，命中 intent F9"
+  },
+  {
+   "claim": "override_rules=len(OVERRIDES) 常量脱钩是运行时缺陷",
+   "verdict": "NOT_A_BUG",
+   "kill": "K4",
+   "severity": "minor",
+   "mechanism": "skeptic-install：交付态 57==57，掏空函数需要源码改动、无用户输入可达，交付态无错误数字到达运行时；归入 F-010 作为覆盖洞佐证"
+  },
+  {
+   "claim": "夜间卡文案因果方向与数值效果相反",
+   "verdict": "NOT_A_BUG",
+   "kill": "K4",
+   "severity": "cosmetic",
+   "mechanism": "skeptic-install：明写「今天干活慢些」的两张卡恰是 SlowWork 所在的两张，其余为连贯取舍；原断言把两张不同卡的选项当同一卡配对。玩家观感仍可作 cosmetic note"
+  },
+  {
+   "claim": "crates 被当「份/发」造成单位漂移",
+   "verdict": "NEEDS_REPRO",
+   "kill": "none",
+   "severity": "minor",
+   "mechanism": "skeptic-install：换算链成立，但实机 ResourcesData 草稿 trueQuantity 实值不在仓内可读；点名缺失检查=实机读 TrueQuantity",
+   "note": "记录为 F-017 needs-review"
+  }
+ ],
+ "dismissed": [
+  {
+   "claim": "Reload(enabled) 分支不调 DecisionPanel.Reset，孤儿卡片残留",
+   "kill": "K3",
+   "mechanism": "ApplyAll(:544) 无条件先调 FactionPatches.Apply -> RemoveAll(:441) -> DecisionPanel.Reset(:498)，与 Faction 开关无关；hot reload 必然清队列"
+  },
+  {
+   "claim": "三个反射挂点全名拼错导致整层静默",
+   "kill": "K3",
+   "mechanism": "反编译 namespace 逐一核对一致（Gameplay.Mood/Laws/Units.Spawning），方法均 public float；build_presets.validate():768-777 在生成配置前按文件+方法名校验，缺则 SystemExit(1)"
+  },
+  {
+   "claim": "Reanchor 被 Tick 与 OnHour 每帧调用两次会覆盖清理",
+   "kill": "K4",
+   "mechanism": "timing 猎手帧级交错：第二次调用时 now<now 为假、清理是赋 0 的幂等 no-op，无覆盖语义"
+  },
+  {
+   "claim": "Push 与 Expire 同帧队列头错序",
+   "kill": "K4",
+   "mechanism": "timing 猎手帧级交错：faction->disturbance->contracts->hud 顺序固定，Expire 先跑、Push 后追加队尾，FIFO 确定"
+  },
+  {
+   "claim": "LoadSpeed 外层守卫 if/else 反位使失败语义不可辨",
+   "kill": "K4",
+   "mechanism": "复核 LoadSpeed.cs:354-400：正常路径 return true(:399)，blob 空显式 Error(:360) 且 dataTile null 时 Error+return false(:381-388)，catch-all(:401-408) 是失败兜底且 Warn，与原版 Task 不变量一致"
+  },
+  {
+   "claim": "玩家可见文案含内部技术词（res_*/系数/层开关）",
+   "kill": "K2",
+   "mechanism": "visible 猎手 131 个中文串全查、area-entry 逐构造器复核：0 命中；但静态契约只扫 3 文件 6 字面量，护栏盲区归入 F-010"
+  },
+  {
+   "claim": "Stage 30 诊断行仍打印陈旧 aggro 变量名",
+   "kill": "K4",
+   "mechanism": "仅宿主诊断输出（FAIL 时 detail 标签与变量名不一致），不影响判据与玩家，列为 cosmetic note"
+  }
+ ],
+ "notes": [
+  "skeptic 独立性：skeptic-core 为 cross-model 反驳；其 3 条 verdict 在收到任何 finder framing 之前完成。",
+  "hunt-lens-error 向 skeptic-core 发送过材料，skeptic-core 已按 06-skeptic 退回未采用；lens-error 的 C4 结论与最终 reproduced 事实一致。"
+ ]
+}

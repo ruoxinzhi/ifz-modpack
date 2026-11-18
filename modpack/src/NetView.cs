@@ -1,0 +1,148 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace IFZ.ModPack
+{
+    /// <summary>
+    /// Client-side visibility. Two pieces:
+    /// 1. A pure-function battle board (plain text over rich-text uGUI, the same
+    ///    technique every shipped overlay uses) so the shadow commander sees the
+    ///    whole city: player squads, commanded bands, hordes, the HQ.
+    /// 2. The multiplayer HUD line: peer name, latency, pact state, latest chat.
+    /// The board is generated from NetDelta's interpolated positions - no new
+    /// Unity APIs, fully testable offline, and nothing on screen uses internal ids.
+    /// </summary>
+    public static class NetView
+    {
+        public const int BoardCols = 44;
+        public const int BoardRows = 16;
+        public const float BoardSpanMeters = 1200f;    // world metres mapped edge to edge
+        public const float ChatHoldSeconds = 10f;
+
+        private static string _chat = "";
+        private static float _chatHold;
+        private static bool _boardOpen;
+
+        public static bool BoardOpen { get { return _boardOpen; } }
+
+        // ----------------------------------------------------- battle board
+
+        /// <summary>
+        /// One rendered unit for the board. Positions come from NetDelta.TryRender.
+        /// </summary>
+        public struct Blip
+        {
+            public float X, Z;
+            public byte Kind;      // 0 player squad, 1 commanded band, 2 horde
+            public byte Count;
+        }
+
+        /// <summary>
+        /// Draw the tactical board. HQ sits at the centre; cells beyond the span
+        /// are clipped. Legend stays player-facing: no ids, no fractions enum.
+        /// </summary>
+        public static string BoardText(IList<Blip> blips, bool hasHq, float hqX, float hqZ,
+                                       bool truce, float tide, float rttMs)
+        {
+            char[,] grid = new char[BoardRows, BoardCols];
+            for (int r = 0; r < BoardRows; r++)
+                for (int c = 0; c < BoardCols; c++)
+                    grid[r, c] = ' ';
+
+            if (hasHq) Put(grid, hqX, hqZ, hqX, hqZ, 'H');
+
+            for (int i = 0; i < blips.Count; i++)
+            {
+                Blip b = blips[i];
+                char ch = b.Kind == 0 ? 'P' : b.Kind == 1 ? 'B' : 'Z';
+                Put(grid, b.X, b.Z, hqX, hqZ, ch);
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.Append("<b>战场态势</b>");
+            sb.Append(truce ? " · <color=#9FE1CB>休战</color>" : " · <color=#E24B4A>交战</color>");
+            sb.Append(" · 尸潮压力 x").Append(tide.ToString("0.0"));
+            if (rttMs >= 0f) sb.Append(" · 延迟 ").Append(rttMs.ToString("0")).Append("ms");
+            sb.Append('\n');
+            for (int r = 0; r < BoardRows; r++)
+            {
+                for (int c = 0; c < BoardCols; c++) sb.Append(grid[r, c]);
+                sb.Append('\n');
+            }
+            sb.Append("P 你的小队 · B 对方的队伍 · Z 尸群 · H 主基地");
+            if (_chatHold > 0f && _chat.Length > 0)
+                sb.Append("\n<color=#E8C47A>对手说：").Append(Escape(_chat)).Append("</color>");
+            return sb.ToString();
+        }
+
+        private static void Put(char[,] grid, float x, float z, float hqX, float hqZ, char ch)
+        {
+            float dx = x - hqX;
+            float dz = z - hqZ;
+            if (Math.Abs(dx) > BoardSpanMeters / 2f || Math.Abs(dz) > BoardSpanMeters / 2f) return;
+            int col = BoardCols / 2 + (int)Math.Round(dx / BoardSpanMeters * BoardCols);
+            int row = BoardRows / 2 - (int)Math.Round(dz / BoardSpanMeters * BoardRows);
+            if (col < 0 || col >= BoardCols || row < 0 || row >= BoardRows) return;
+            grid[row, col] = ch;
+        }
+
+        private static string Escape(string s)
+        {
+            return s == null ? "" : s.Replace("<", "＜").Replace(">", "＞");
+        }
+
+        // ------------------------------------------------------ HUD + chat
+
+        /// <summary>The dedicated multiplayer HUD line (fourth line).</summary>
+        public static string HudLine(bool active, string peer, float rttMs, bool truce)
+        {
+            return HudLine(active, peer, rttMs, truce, false, "");
+        }
+
+        /// <summary>
+        /// One line that tells the player who they are, who they are with, and how the
+        /// link is doing. The old line never said "you are the host" - a player could not
+        /// tell which side they were on after alt-tabbing back in.
+        /// </summary>
+        public static string HudLine(bool active, string peer, float rttMs, bool truce,
+                                     bool hosting, string bases)
+        {
+            if (!active) return "";
+            string link = rttMs < 0f ? "连接中" : rttMs.ToString("0") + "ms";
+            string state = truce ? "休战" : "交战";
+            string role = hosting ? "房主" : "客机";
+            string head = "联机[" + role + "] " + peer;
+            if (_chatHold > 0f && _chat.Length > 0)
+                return head + " · " + state + " · 对手说：" + _chat;
+            string body = head + " · " + state + " · 延迟 " + link;
+            if (!string.IsNullOrEmpty(bases)) body += " · 基地 " + bases;
+            // No trailing hotkey hint: every Alt binding was removed. The operations live
+            // in the Esc → 联机 panel, and naming a dead key only teaches the wrong habit.
+            return body;
+        }
+
+        public static void ShowChat(string line)
+        {
+            _chat = line ?? "";
+            _chatHold = ChatHoldSeconds;
+        }
+
+        public static void Tick(float unscaledDt)
+        {
+            if (_chatHold > 0f) _chatHold -= unscaledDt;
+        }
+
+        public static void SetBoardOpen(bool open)
+        {
+            _boardOpen = open;
+        }
+
+        public static void Reset()
+        {
+            _chat = "";
+            _chatHold = 0f;
+            _boardOpen = false;
+        }
+    }
+}

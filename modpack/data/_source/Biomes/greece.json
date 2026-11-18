@@ -1,0 +1,13 @@
+{
+	"biomeName": "Greece",
+	"countryCode": "GR",
+	"priority": 50,
+	"namesFile": "GR",
+	"graffitiFile": "GR",
+	"graffitiFrequency": 0.02,
+	"facesDistribution": {
+		"europeanFacesFraction": 1,
+		"asianFacesFraction": 0,
+		"africanFacesFraction": 0
+	}
+}

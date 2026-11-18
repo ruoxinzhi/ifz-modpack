@@ -1,0 +1,4 @@
+M30 every drift becomes a write | caught | FAIL  Stage 46 a gap smaller than the threshold is left alone
+M31 unreadable stock guessed as empty | caught | FAIL  Stage 46 an unreadable stock is never guessed
+byte-for-byte restored=True
+final regression = REGRESSION: PASS 131 / 131 -> regression-report.json

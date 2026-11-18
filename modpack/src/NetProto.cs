@@ -1,0 +1,154 @@
+using System;
+using System.IO;
+using System.Text;
+
+namespace IFZ.ModPack
+{
+    /// <summary>Frame payload types. One byte on the wire.</summary>
+    public static class NetMsg
+    {
+        public const byte Hello = 1;        // version + role + display name
+        public const byte Welcome = 2;      // map coordinates + mod version
+        public const byte Snapshot = 3;     // full dynamic-state snapshot (join/reconnect)
+        public const byte Delta = 4;        // per-tick moving-unit diff
+        public const byte SlowState = 5;    // 1 Hz: resources, hold points, pact state
+        public const byte Command = 6;      // client intent, executed by the host
+        public const byte CmdResult = 7;    // host ack/failure for one command
+        public const byte Chat = 8;         // short line, shown on the decision panel
+        public const byte Ping = 9;
+        public const byte Pong = 10;
+        public const byte Bye = 11;         // graceful goodbye + reason
+        public const byte SaveNotice = 12;  // host is writing a save; brief pause
+        public const byte Buildings = 13;   // structure create / progress / complete / remove
+        public const byte Units = 14;       // per-person position, ring-sampled
+        public const byte Groups = 15;      // squad destinations + composition
+        public const byte Wave = 16;        // host-rolled wave, rebuilt by the guest
+    }
+
+    /// <summary>Immutable received message; payload is still wire bytes.</summary>
+    public sealed class NetMessage
+    {
+        public readonly byte Type;
+        public readonly byte[] Payload;
+
+        public NetMessage(byte type, byte[] payload)
+        {
+            Type = type;
+            Payload = payload ?? new byte[0];
+        }
+
+        public static NetMessage Ping(ushort id)
+        {
+            return new NetMessage(NetMsg.Ping, new NetWriter().U16(id).Build());
+        }
+
+        public static NetMessage Pong(ushort id)
+        {
+            return new NetMessage(NetMsg.Pong, new NetWriter().U16(id).Build());
+        }
+    }
+
+    /// <summary>Compact binary encoder. Strings are UTF-8 with a 7-bit varint length.</summary>
+    public sealed class NetWriter
+    {
+        private readonly MemoryStream _ms = new MemoryStream(64);
+        private readonly BinaryWriter _w;
+
+        public NetWriter()
+        {
+            _w = new BinaryWriter(_ms);
+        }
+
+        public NetWriter U8(byte v) { _w.Write(v); return this; }
+        public NetWriter Bool(bool v) { _w.Write(v); return this; }
+        public NetWriter U16(ushort v) { _w.Write(v); return this; }
+        public NetWriter I32(int v) { _w.Write(v); return this; }
+        public NetWriter F32(float v) { _w.Write(v); return this; }
+        public NetWriter Var(uint v)
+        {
+            // hand-rolled LEB128: Unity's runtime mscorlib keeps the BinaryWriter
+            // 7-bit pair internal to its own assembly, so we own the codec
+            uint x = v;
+            while (x >= 0x80)
+            {
+                _w.Write((byte)(x | 0x80));
+                x >>= 7;
+            }
+            _w.Write((byte)x);
+            return this;
+        }
+        public NetWriter Text(string s)
+        {
+            byte[] b = Encoding.UTF8.GetBytes(s ?? "");
+            _w.Write(b.Length);
+            _w.Write(b);
+            return this;
+        }
+
+        public byte[] Build()
+        {
+            _w.Flush();
+            return _ms.ToArray();
+        }
+    }
+
+    /// <summary>Decoder for one received payload. Reads mirror NetWriter.</summary>
+    public sealed class NetReader
+    {
+        private readonly BinaryReader _r;
+
+        public NetReader(byte[] payload)
+        {
+            _r = new BinaryReader(new MemoryStream(payload));
+        }
+
+        public byte U8() { return _r.ReadByte(); }
+        public bool Bool() { return _r.ReadBoolean(); }
+        public ushort U16() { return _r.ReadUInt16(); }
+        public int I32() { return _r.ReadInt32(); }
+        public float F32() { return _r.ReadSingle(); }
+        public uint Var()
+        {
+            uint result = 0;
+            int shift = 0;
+            while (true)
+            {
+                byte b = _r.ReadByte();
+                result |= (uint)(b & 0x7F) << shift;
+                if ((b & 0x80) == 0) break;
+                shift += 7;
+            }
+            return result;
+        }
+        public string Text()
+        {
+            int len = _r.ReadInt32();
+            if (len < 0 || len > 64 * 1024) throw new IOException("bad string length " + len);
+            return Encoding.UTF8.GetString(_r.ReadBytes(len));
+        }
+
+        public bool HasMore()
+        {
+            Stream s = _r.BaseStream;
+            return s.Position < s.Length;
+        }
+    }
+
+    /// <summary>
+    /// World positions travel as centimetre integers: the playable map is about
+    /// 950 m across, so int32 covers it with room to spare and avoids float
+    /// binary drift between builds.
+    /// </summary>
+    public static class NetFixed
+    {
+        public static int FromMeters(float meters)
+        {
+            return (int)Math.Round(meters * 100f);
+        }
+
+        public static float ToMeters(int cm)
+        {
+            return cm / 100f;
+        }
+    }
+}

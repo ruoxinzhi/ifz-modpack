@@ -1,0 +1,14 @@
+{
+	"biomeName": "Egypt",
+	"countryCode": "EG",
+	"priority": 50,
+	"treeTypesDistribution":
+	{
+		"deciduous": 0,
+		"coniferous": 0,
+		"shrubs": 0.3,
+		"palms": 0.3,
+		"tropical": 0
+	},
+	"namesFile": "EG",
+}

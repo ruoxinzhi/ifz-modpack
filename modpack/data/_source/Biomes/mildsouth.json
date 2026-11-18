@@ -1,0 +1,43 @@
+{
+	"biomeName": "Mildsouth",
+	"geoCoordinates": 
+    [
+			[
+              -180,
+              -40
+            ],
+            [
+              -180,
+              -52
+            ],
+            [
+              180,
+              -52
+            ],
+            [
+              180,
+              -40
+            ],
+            [
+              -180,
+              -40
+            ]
+    ],
+	"countryCode": "N/A",
+	"priority": 15,
+	"monthlySeasons":
+	{
+		"january": "summer",
+		"february": "summer",
+		"march": "autumn",
+		"april": "autumn",
+		"may": "autumn",
+		"june": "winter",
+		"july": "winter",
+		"august": "winter",
+		"september": "spring",
+		"october": "spring",
+		"november": "spring",
+		"december": "summer"
+	}
+}

@@ -1,0 +1,5 @@
+M56 panel lets hotkeys through | caught | FAIL  Stage 55 the panel closes with Esc and swallows game hotkeys | typing an IP must not
+M57 HUD back on top of vanilla UI | caught | FAIL  Stage 55 the HUD sits where vanilla UI is not | bottom-left anchor + a floor tall en
+M55b raycaster call removed | caught | FAIL  Stage 55 the config panel can actually be clicked | no raycaster = every button dead
+restored=True
+final=REGRESSION: PASS 176 / 176 -> regression-report.json

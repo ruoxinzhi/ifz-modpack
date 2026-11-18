@@ -1,0 +1,15 @@
+{
+	"biomeName": "Indonesia",
+	"countryCode": "ID",
+	"priority": 50,
+	"treeTypesDistribution": {
+		"deciduous": 0,
+		"coniferous": 0,
+		"shrubs": 0,
+		"palms": 0,
+		"tropical": 1
+	},
+	"namesFile": "ID",
+	"graffitiFile": "ID",
+	"graffitiFrequency": 0.02
+}

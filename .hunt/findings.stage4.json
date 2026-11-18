@@ -1,0 +1,218 @@
+[
+ {
+  "title": "默认「单机」下点「开始联机」实际强制开房，与按钮/状态文案矛盾",
+  "layer": "user_visible",
+  "trigger": "主菜单点「联机模式」，什么都不选（默认「单机」卡片高亮），点「开始联机」，看状态栏提示和写入的 modpack.json",
+  "expected": "保持单机、联机关闭，或提示先选一种玩法",
+  "actual": "StartMode 收到被强制转换的 RoleHost，状态栏显示「开房已就绪…」；RoleOff 分支从 UI 永不可达；Draft.Role 默认即 RoleOff",
+  "evidence": {
+   "file": "src/MenuInject.cs",
+   "line": 702,
+   "quote": "delegate { StartMode(_draft.Role == NetMenuConfig.RoleOff ? NetMenuConfig.RoleHost : _draft.Role); }"
+  },
+  "probe": {
+   "kind": "trace",
+   "artifact": ".hunt/evidence/probe_ui_20261118.out",
+   "command": "python .hunt/evidence/probe_ui_20261118.py",
+   "result": "PROBE-PASS menu-roleoff-forced-host"
+  },
+  "blast_radius": "所有首次打开联机面板、未主动选卡片的玩家",
+  "signature": "menu-roleoff-forced-host",
+  "status": "needs-review",
+  "severity": "major",
+  "confidence": "traced",
+  "found_by": "user_visible/src#2/8"
+ },
+ {
+  "title": "游戏内联机面板指引引用不存在的按钮名「并开始」",
+  "layer": "user_visible",
+  "trigger": "联机关闭时在游戏内暂停菜单点「联机」，读面板说明，回主菜单按指引找「并开始」按钮",
+  "expected": "指引中的按钮名与真实按钮一致",
+  "actual": "主菜单实际按钮叫「开始联机」，没有「并开始」",
+  "evidence": {
+   "file": "src/NetMenus.cs",
+   "line": 560,
+   "quote": "+ \"选开房或加入，再点「并开始」，然后正常进一局。\\n\""
+  },
+  "probe": {
+   "kind": "trace",
+   "artifact": ".hunt/evidence/probe_ui_20261118.out",
+   "command": "python .hunt/evidence/probe_ui_20261118.py",
+   "result": "PROBE-PASS stale-button-name-in-guide"
+  },
+  "blast_radius": "所有未配置联机、从游戏内联机面板读指引的玩家",
+  "signature": "stale-button-name-in-guide",
+  "status": "needs-review",
+  "severity": "minor",
+  "confidence": "traced",
+  "found_by": "user_visible/src#5/8"
+ },
+ {
+  "title": "联机面板所有按钮无条件显示「✓ 已发送」，失败与本地命令也报成功",
+  "layer": "user_visible",
+  "trigger": "联机后打开游戏内联机面板，点「尸潮压力 +」或「送口粮 ×10」，看按钮文字",
+  "expected": "按钮反馈反映命令真实结果；命令失败时不显示成功",
+  "actual": "BindClick 在调用 onClick 前无条件把文字改为「✓ 已发送」；Run() 吞异常只写日志，按钮仍报成功；本地调整类按钮也被标成「已发送」",
+  "evidence": {
+   "file": "src/NetMenus.cs",
+   "line": 929,
+   "quote": "SetText(txt, \"✓ 已发送\");"
+  },
+  "probe": {
+   "kind": "trace",
+   "artifact": ".hunt/evidence/probe_ui_20261118.out",
+   "command": "python .hunt/evidence/probe_ui_20261118.py",
+   "result": "PROBE-PASS coop-button-fake-sent-feedback"
+  },
+  "blast_radius": "NetMenus 面板全部 10 个按钮",
+  "signature": "coop-button-fake-sent-feedback",
+  "status": "needs-review",
+  "severity": "minor",
+  "confidence": "traced",
+  "found_by": "user_visible/src#5/8"
+ },
+ {
+  "title": "夜间事件「放着不管按最麻烦的算」与实际过期结算不符",
+  "layer": "user_visible",
+  "trigger": "夜间事件「门口来了辆车」弹出时不按任何键，等 AnswerDays 到期，看实际结算结果",
+  "expected": "按提示取代价最大/最麻烦的那种结果",
+  "actual": "过期走 Settle(card.Kind,false)，与主动选 OptionB「不交易，放他们走」完全相同；OptionB 并非最麻烦（OptionA 才需拿 20 口粮换 25 子弹）",
+  "evidence": {
+   "file": "src/NightEvents.cs",
+   "line": 259,
+   "quote": "Hint = \"按住 Alt 按数字选；放着不管，就按最麻烦的那种算。\""
+  },
+  "probe": {
+   "kind": "trace",
+   "artifact": ".hunt/evidence/probe_ui_20261118.out",
+   "command": "python .hunt/evidence/probe_ui_20261118.py",
+   "result": "PROBE-PASS night-event-expiry-hint-mismatch"
+  },
+  "blast_radius": "全部夜间事件卡片共用该 Hint 与同一过期分支",
+  "signature": "night-event-expiry-hint-mismatch",
+  "status": "needs-review",
+  "severity": "minor",
+  "confidence": "traced",
+  "found_by": "user_visible/src#1/8"
+ },
+ {
+  "title": "IP/端口输入框的 Text Area 无 RectTransform，viewport 赋值静默失败",
+  "layer": "user_visible",
+  "trigger": "主菜单点「联机模式」，点 IP 输入框输入地址，看文字与光标",
+  "expected": "输入框文字与光标正常显示，可点击输入",
+  "actual": "「Text Area」由 new GameObject 创建且无 UI 组件，只有普通 Transform；Rect() 的 anchoredPosition/sizeDelta 对它静默失败，textViewport 赋 RectTransform 失败并只打日志",
+  "evidence": {
+   "file": "src/MenuInject.cs",
+   "line": 1340,
+   "quote": "object area = NewGo(\"Text Area\", go);"
+  },
+  "probe": {
+   "kind": "trace",
+   "artifact": ".hunt/evidence/probe_ui_20261118.out",
+   "command": "python .hunt/evidence/probe_ui_20261118.py",
+   "result": "PROBE-PASS input-textarea-no-recttransform"
+  },
+  "blast_radius": "联机面板两个输入框（IP、端口）",
+  "signature": "input-textarea-no-recttransform",
+  "status": "needs-review",
+  "severity": "major",
+  "confidence": "traced",
+  "found_by": "user_visible/src#2/8"
+ },
+ {
+  "title": "诱饵系统启用后，每帧通过反射 Invoke 检查小队存活并重建 HUD 字符串",
+  "layer": "timing_concurrency",
+  "trigger": "游戏内启用诱饵系统并选中小队开始引诱，保持激活，观察帧率与 GC 分配",
+  "expected": "每帧路径只读缓存字段，无反射 Invoke、无字符串拼接",
+  "actual": "Tick 每帧调用 SquadAlive() 对缓存 MethodInfo 执行 _isEmpty.Invoke；StatusLine() 每帧字符串拼接并 SetDecoyLine；GameBridge.Alive/PositionOfSwarm 每次未缓存 GetProperty/GetField",
+  "evidence": {
+   "file": "src/DecoySystem.cs",
+   "line": 407,
+   "quote": "DecoyControl.Tick(_s, GameBridge.Now, SquadAlive(), delegate (float amount) { return GameBridge.ConsumeResource(\"res_ammo\", amount); });"
+  },
+  "probe": {
+   "kind": "trace",
+   "artifact": ".hunt/evidence/probe_ui_20261118.out",
+   "command": "python .hunt/evidence/probe_ui_20261118.py",
+   "result": "PROBE-PASS per-frame-reflection-decoy"
+  },
+  "blast_radius": "所有启用并激活诱饵的会话",
+  "signature": "per-frame-reflection-decoy",
+  "status": "needs-review",
+  "severity": "minor",
+  "confidence": "traced",
+  "found_by": "timing_concurrency/src#5/8"
+ },
+ {
+  "title": "大城市存档加载时，每个 tile 重复 5 次 MethodInfo 反射查找且无缓存",
+  "layer": "timing_concurrency",
+  "trigger": "加载大城市存档，用 CPU profiler 观察加载阶段 MethodInfo/GetMethod 占比",
+  "expected": "GetCachePath/GetFileName/FileExists 的 MethodInfo 在循环外解析一次复用",
+  "actual": "ReadTile 方法体内对每个 tile 执行 5 次 cacheType.GetMethod，由 LoadAllTiles 的 for 循环按 tile 调用 total 次，合计 5×total 次反射查找",
+  "evidence": {
+   "file": "src/LoadSpeed.cs",
+   "line": 419,
+   "quote": "MethodInfo getCachePath = cacheType.GetMethod(\"GetCachePath\", BindingFlags.Public | BindingFlags.Instance);"
+  },
+  "probe": {
+   "kind": "trace",
+   "artifact": ".hunt/evidence/probe_ui_20261118.out",
+   "command": "python .hunt/evidence/probe_ui_20261118.py",
+   "result": "PROBE-PASS per-tile-reflection-lookup"
+  },
+  "blast_radius": "所有读档，随地图 tile 数线性放大",
+  "signature": "per-tile-reflection-lookup",
+  "status": "needs-review",
+  "severity": "major",
+  "confidence": "traced",
+  "found_by": "timing_concurrency/src#2/8"
+ },
+ {
+  "title": "大城市存档加载时一次性发起 total 个并发磁盘读任务，无并发上限",
+  "layer": "timing_concurrency",
+  "trigger": "加载大城市存档，观察加载期间磁盘队列长度、线程池与内存峰值",
+  "expected": "对同时读盘数设并发闸门（如 SemaphoreSlim）",
+  "actual": "LoadAllTiles 用 new List<Task<TileBlob>>(total) 一次性 Add total 个 ReadTile 任务，await Task.WhenAll(reads)，无并发限制",
+  "evidence": {
+   "file": "src/LoadSpeed.cs",
+   "line": 342,
+   "quote": "List<Task<TileBlob>> reads = new List<Task<TileBlob>>(total); for (int i = 0; i < total; i++) reads.Add(ReadTile(...)); TileBlob[] blobs = await Task.WhenAll(reads);"
+  },
+  "probe": {
+   "kind": "trace",
+   "artifact": ".hunt/evidence/probe_ui_20261118.out",
+   "command": "python .hunt/evidence/probe_ui_20261118.py",
+   "result": "PROBE-PASS unbounded-io-fanout"
+  },
+  "blast_radius": "所有读档，尤其 tile 多、机械硬盘或低内存机器",
+  "signature": "unbounded-io-fanout",
+  "status": "needs-review",
+  "severity": "major",
+  "confidence": "traced",
+  "found_by": "timing_concurrency/src#2/8"
+ },
+ {
+  "title": "联机主机模式下每帧为工地结算与建筑认领分配新 List，即使结果为空",
+  "layer": "timing_concurrency",
+  "trigger": "开启联机主机并保持有工地在建/建筑认领活动，观察每帧 GC 分配",
+  "expected": "仅在有结果时分配，或复用集合",
+  "actual": "NetPatches.TickInner 每帧调用 NetBuild.Tick 与 NetAdopt.Tick，两者无论是否有结果都 new List",
+  "evidence": {
+   "file": "src/NetAdopt.cs",
+   "line": 298,
+   "quote": "List<int> finishedSites = NetBuild.Tick(Time.unscaledDeltaTime);"
+  },
+  "probe": {
+   "kind": "trace",
+   "artifact": ".hunt/evidence/probe_ui_20261118.out",
+   "command": "python .hunt/evidence/probe_ui_20261118.py",
+   "result": "PROBE-PASS unconditional-per-tick-allocation"
+  },
+  "blast_radius": "所有联机主机会话，每帧持续",
+  "signature": "unconditional-per-tick-allocation",
+  "status": "needs-review",
+  "severity": "minor",
+  "confidence": "traced",
+  "found_by": "timing_concurrency/src#5/8"
+ }
+]

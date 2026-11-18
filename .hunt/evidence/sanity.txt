@@ -1,0 +1,3 @@
+S1 planted=True | gate caught=True | FAIL  Stage 30 both layers are wired into apply / tick / teardown | hot reload tears the queued cards down too
+final regression = REGRESSION: PASS 71 / 71 -> regression-report.json
+byte-for-byte restored = True

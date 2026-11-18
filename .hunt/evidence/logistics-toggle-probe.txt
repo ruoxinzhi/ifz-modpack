@@ -1,0 +1,2 @@
+PROBE-COVERAGE logisticsHooks=0 coverageWhenDisabled=1 workHeated=1 workUnheated=0.8 workWithDisabledLogistics=1
+REGRESSION: PASS 40 / 40 -> regression-report.json

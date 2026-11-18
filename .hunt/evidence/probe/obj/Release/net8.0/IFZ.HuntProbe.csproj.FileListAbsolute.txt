@@ -1,0 +1,17 @@
+C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\obj\Release\net8.0\IFZ.HuntProbe.csproj.AssemblyReference.cache
+C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\obj\Release\net8.0\IFZ.HuntProbe.GeneratedMSBuildEditorConfig.editorconfig
+C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\obj\Release\net8.0\IFZ.HuntProbe.AssemblyInfoInputs.cache
+C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\obj\Release\net8.0\IFZ.HuntProbe.AssemblyInfo.cs
+C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\obj\Release\net8.0\IFZ.HuntProbe.csproj.CoreCompileInputs.cache
+C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\bin\Release\net8.0\IFZ.HuntProbe.exe
+C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\bin\Release\net8.0\IFZ.HuntProbe.deps.json
+C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\bin\Release\net8.0\IFZ.HuntProbe.runtimeconfig.json
+C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\bin\Release\net8.0\IFZ.HuntProbe.dll
+C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\bin\Release\net8.0\IFZ.HuntProbe.pdb
+C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\bin\Release\net8.0\Newtonsoft.Json.dll
+C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\obj\Release\net8.0\IFZ.Hunt.D60A9749.Up2Date
+C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\obj\Release\net8.0\IFZ.HuntProbe.dll
+C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\obj\Release\net8.0\refint\IFZ.HuntProbe.dll
+C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\obj\Release\net8.0\IFZ.HuntProbe.pdb
+C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\obj\Release\net8.0\IFZ.HuntProbe.genruntimeconfig.cache
+C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\obj\Release\net8.0\ref\IFZ.HuntProbe.dll

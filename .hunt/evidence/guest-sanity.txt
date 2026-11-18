@@ -1,0 +1,4 @@
+M10 no cursor is ever blocked | caught=True | FAIL  Stage 36 only world-changing cursors are refused
+M11 purse fields swapped | caught | FAIL  Stage 36 the host hands the guest its real purse and the pact
+byte-for-byte restored=True
+final regression = REGRESSION: PASS 94 / 94 -> regression-report.json

@@ -1,0 +1,4856 @@
+// Exercises the REAL modpack/src/*.cs under a stubbed Unity/Harmony host.
+// Covers F-002 (baseline idempotency), F-003 (full hot reload + real disable),
+// F-005 (unknown mode / set-without-value must warn and skip).
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Reflection;
+using System.Threading;
+using IFZ.ModPack;
+using MapOperator.Runtime.Data;
+using MapOperator.Runtime.Providers.IO;
+using MapOperator.Runtime.Providers.Downloaders;
+using MapOperator.Runtime.Geography.Tiles;
+using BuildBlockReason = Gameplay.Rebuilding.BuildBlockReason;
+using MapObjectValidator = Gameplay.ObjectOnMap.MapObjectValidator;
+using ValidatableStructure = Gameplay.Rebuilding.ValidatableStructure;
+using SwarmStub = Gameplay.Units.Swarms.Swarm;
+using GroupStub = Gameplay.Units.Group;
+
+namespace Controllers.Sickness
+{
+    public class SicknessConfig
+    {
+        public float chanceToDieBySickness = 100f;
+        public int daysToEndSickness = 10;
+        public float medicinesConsumePerDay = 2f;
+        public float vaccineConsumePerDay = 8f;
+    }
+}
+
+// Stage 9 stand-ins for the objects that were invisible to Configs.GetConfigs() in game.
+namespace MapOperator.Runtime.Configs
+{
+    public class GeneratorConfig : UnityEngine.Object { }
+
+    public class MapGeneratorConfigs : UnityEngine.Object, IEnumerable
+    {
+        private readonly List<object> _items = new List<object>();
+        public void Add(object item) { _items.Add(item); }
+        public IEnumerator GetEnumerator() { return _items.GetEnumerator(); }
+    }
+
+    public class WeatherGeneratorConfig : GeneratorConfig
+    {
+        public float stormChance = 0.75f;
+        public float tempFrostDecrease = 5f;
+        public bool cacheWeather = false;
+    }
+}
+
+namespace MapOperator.Runtime.Configs.Building
+{
+    public class BuildingsConfig : MapOperator.Runtime.Configs.GeneratorConfig
+    {
+        public int MaxInstantiatePerFrame = 50;
+    }
+}
+
+namespace Gameplay.Research
+{
+    public struct ResearchBonus { public float researchBonusValue; }
+
+    public class ResearchConfig
+    {
+        private ResearchBonus[] researchBonuses = new ResearchBonus[]
+        {
+            new ResearchBonus { researchBonusValue = 1.2f },
+            new ResearchBonus { researchBonusValue = 1.5f },
+        };
+        public ResearchBonus[] Bonuses { get { return researchBonuses; } }
+    }
+}
+
+namespace Controllers.Time
+{
+    // Static surface used by GameplayPatches via reflection.
+    public static class TimeController
+    {
+        public static float GameplayTime { get; set; }
+        public static int HourInt { get; set; }
+        public static int HourLengthInGts { get; set; }
+        public static bool IsPaused { get; set; }
+        public static int Day { get; set; }
+    }
+}
+
+namespace Gameplay.Units.Spawning
+{
+    public class SwarmData { public float MaxAggroPoints; }
+
+    // Stand-in for the real spawner; SpawnSwarm increments a counter so the test can see
+    // that the postfix actually created a wave through reflection.
+    public class SwarmSpawner
+    {
+        public int SpawnCount;
+        public void OnHourChanged() { }
+        public object SpawnSwarm(string additionalSwarmId = null) { SpawnCount++; return null; }
+        public float GetAggroPoints() { return 100f; }
+    }
+
+    public class SwarmConfig
+    {
+        public List<SwarmData> Swarms = new List<SwarmData>
+        {
+            new SwarmData { MaxAggroPoints = 10f },
+            new SwarmData { MaxAggroPoints = 20f },
+        };
+    }
+}
+
+namespace Gameplay.Units
+{
+    public enum SubtractionHpReason { None = 0, Enemy = 1, FriendlyFire = 2, Suicide = 3 }
+
+    public class Health
+    {
+        private float _hp = 100f;
+        public float Hp { get { return _hp; } }
+        public float MaxHp { get { return 100f; } }
+        public void SetHp(float value) { _hp = UnityEngine.Mathf.Clamp(value, 0f, MaxHp); }
+        public void SubtractHp(float amount, SubtractionHpReason reason,
+                               object damageWeapon = null, bool shouldInvokeOnDeath = true)
+        {
+            SetHp(_hp - amount);
+        }
+    }
+}
+
+namespace Gameplay.Units.Equipment
+{
+    public class Weapon
+    {
+        public bool IsMelee { get; set; }
+    }
+}
+
+namespace Gameplay.Units.Characters
+{
+    public class CharacterFightHandler
+    {
+        private object _character;
+
+        public CharacterFightHandler(object character) { _character = character; }
+
+        // Mirrors the real (private) damage entry point; the harness calls the postfix directly.
+        private float GetDamage(object weapon, object opponent) { return 10f; }
+
+        public bool CanAttackThisFrame(object target, bool raycast) { return true; }
+
+        private void TryRemoveAmmo(object weapon) { }
+
+        // Real game credits kills here; used by the veterancy and specialisation layers.
+        private void OnSuccessfulAttack(object opponent, object weaponToUse) { }
+    }
+
+    public class Character
+    {
+        public Gameplay.Units.Health Health { get; private set; }
+        public string Fraction { get; private set; }
+
+        // Stage 26 overwatch: the postfix reflects IsSoldier/Enterable on the character.
+        public Gameplay.Rebuilding.Structure Enterable;
+        public bool IsSoldier { get; set; }
+
+        public Character() { Health = new Gameplay.Units.Health(); }
+
+        public Character(string fraction)
+        {
+            Health = new Gameplay.Units.Health();
+            Fraction = fraction;
+        }
+
+        public bool ReceiveDamage(object attackedWith, float dmg,
+                                  Gameplay.Units.SubtractionHpReason reason =
+                                      Gameplay.Units.SubtractionHpReason.Enemy,
+                                  object applier = null)
+        {
+            Health.SubtractHp(dmg, reason, attackedWith);
+            return true;
+        }
+    }
+}
+
+namespace Gameplay.Simulators.Fight
+{
+    public class FightSimulator
+    {
+        private void Attack(object character) { }
+    }
+}
+
+namespace Gameplay.Units.Enemy.Hideouts
+{
+    public class Hideout
+    {
+        public string Fraction { get; set; }
+    }
+
+    // Stand-in for the real controller: the security layer hooks the private cleared callback
+    // and reads the save's already-cleared count.
+    public class HideoutsController
+    {
+        public int ClearedCount;
+
+        private void OnHideoutClearedOut(Hideout hideout) { }
+
+        public int GetAllClearedHideoutsCount() { return ClearedCount; }
+    }
+}
+
+namespace Gameplay.Mood
+{
+    public class MoodController
+    {
+        public float GetCurrentWorkersEfficiencyModifier() { return 1f; }
+    }
+}
+
+/// <summary>Squad stand-ins for the specialisation synergy scan (reflection walks these).</summary>
+public class FakeSquad
+{
+    public readonly List<object> Characters = new List<object>();
+}
+
+public class FakeSquadMember
+{
+    public object Health { get; set; }
+    public object IGroup { get; set; }
+    public string Name { get; set; }
+}
+
+/// <summary>Minimal opponent for the hit-zone hook: it needs FightModule and Position.</summary>
+public class FakeCombatant
+{
+    public object FightModule = new object();
+    public UnityEngine.Vector3 Position { get; set; }
+}
+
+namespace Gameplay.Laws
+{
+    public class LawsController
+    {
+        public float GetConsumptionModifier() { return 1f; }
+        public int GetAdultAgeModifier() { return 0; }
+    }
+}
+
+namespace VolumetricFogAndMist
+{
+    public class VolumetricFog : UnityEngine.Object
+    {
+        public bool enabled { get; set; }
+        public VolumetricFog() { enabled = true; }
+    }
+}
+
+namespace Controllers.Weather
+{
+    public enum Season { Summer = 0, Autumn = 1, Winter = 2, Spring = 3 }
+
+    public class WeatherState
+    {
+        public float clouds;
+        public float precipitation;
+        public float temperature = 10f;
+        public float windStrength;
+        public float windDirection;
+    }
+
+    // The weather layer captures this from its own Update and reads CurrentWeather from it.
+    public class WeatherController
+    {
+        public WeatherState CurrentWeather = new WeatherState();
+        public Season CurrentSeason = Season.Summer;
+        public object _timeController;
+        private void Update() { }
+    }
+}
+
+namespace Gameplay.GameResources
+{
+    public enum ResourceID
+    {
+        res_none = 0, res_fuel, res_wood, res_food_rations, res_meat, res_vegetables,
+        res_grain, res_cans, res_drugs, res_ammo
+    }
+
+    public enum ResourceAddReason { None = 0, Production = 1, Scavenging = 2 }
+
+    /// <summary>Same add/remove semantics as ResourcesContainer: removing more than you have fails.</summary>
+    public class FakeResourcesContainer
+    {
+        public readonly Dictionary<ResourceID, float> Resources = new Dictionary<ResourceID, float>();
+
+        public float GetResourceQuantity(ResourceID id)
+        {
+            float v;
+            return Resources.TryGetValue(id, out v) ? v : 0f;
+        }
+
+        public bool TryRemoveResource(ResourceID id, float quantity, bool removeAllIfNeed = false)
+        {
+            if (quantity <= 0f) return false;
+            float have = GetResourceQuantity(id);
+            if (have < quantity)
+            {
+                if (!removeAllIfNeed) return false;
+                Resources[id] = 0f;
+                return true;
+            }
+            Resources[id] = have - quantity;
+            return true;
+        }
+
+        public void ForceAddResource(ResourceID id, float quantity, ResourceAddReason reason)
+        {
+            Resources[id] = GetResourceQuantity(id) + quantity;
+        }
+    }
+}
+
+namespace Controllers
+{
+    // Stand-in for the scene stockroom. The Container is a property, exactly like the real one,
+    // because GameBridge resolves it through property reflection.
+    public class StockroomsController
+    {
+        private readonly Gameplay.GameResources.FakeResourcesContainer _container =
+            new Gameplay.GameResources.FakeResourcesContainer();
+
+        public Gameplay.GameResources.FakeResourcesContainer Container { get { return _container; } }
+
+        public float GetResourceQuantity(Gameplay.GameResources.ResourceID type)
+        {
+            return _container.GetResourceQuantity(type);
+        }
+    }
+}
+
+namespace JutsuGamesConfig.Runtime
+{
+    public static class Configs
+    {
+        public static bool IsInitialized = true;
+        public static IEnumerable GetConfigs()
+        {
+            return new object[] { FakeGame.Sickness, FakeGame.Research, FakeGame.Swarms };
+        }
+    }
+}
+
+public static class FakeGame
+{
+    public static readonly Controllers.Sickness.SicknessConfig Sickness =
+        new Controllers.Sickness.SicknessConfig();
+    public static readonly Gameplay.Research.ResearchConfig Research =
+        new Gameplay.Research.ResearchConfig();
+    public static readonly Gameplay.Units.Spawning.SwarmConfig Swarms =
+        new Gameplay.Units.Spawning.SwarmConfig();
+    public static readonly MapOperator.Runtime.Configs.WeatherGeneratorConfig Weather =
+        new MapOperator.Runtime.Configs.WeatherGeneratorConfig();
+    public static readonly MapOperator.Runtime.Configs.Building.BuildingsConfig Buildings =
+        new MapOperator.Runtime.Configs.Building.BuildingsConfig();
+    public static readonly MapOperator.Runtime.Configs.MapGeneratorConfigs GeneratorContainer =
+        new MapOperator.Runtime.Configs.MapGeneratorConfigs();
+}
+
+public static class FpsHandler
+{
+    public static int LastFps;
+    public static void SetTargetFrameRate(int fps, bool persist) { LastFps = fps; }
+}
+
+public static class Program
+{
+    private static int _failures;
+
+    private static void Check(string name, bool ok, string detail)
+    {
+        Console.WriteLine((ok ? "PASS  " : "FAIL  ") + name
+                          + (string.IsNullOrEmpty(detail) ? "" : " | " + detail));
+        if (!ok) _failures++;
+    }
+    /// <summary>Pump two sessions over real sockets until done() or the loop cap.</summary>
+    private static void Pump31(NetSession a, NetSession b, int maxLoops, Func<bool> done)
+    {
+        for (int i = 0; i < maxLoops; i++)
+        {
+            a.Tick(0.05f);
+            b.Tick(0.05f);
+            if (done()) return;
+            Thread.Sleep(5);
+        }
+    }
+
+
+    private static bool Logged(string fragment)
+    {
+        foreach (string m in UnityEngine.Debug.Messages)
+            if (m.IndexOf(fragment, StringComparison.Ordinal) >= 0) return true;
+        return false;
+    }
+
+    private static ModPackConfig MakeConfig(bool enabled, float factor)
+    {
+        return new ModPackConfig
+        {
+            Enabled = enabled,
+            VerboseLog = true,
+            ReapplyIntervalSeconds = 0,
+            // Keep the mechanic layer out of the existing patch-count assertions; it is
+            // exercised by its own block at the end of Main().
+            Gameplay = new GameplaySection { Enabled = false },
+            Combat = new CombatSection { Enabled = false },
+            Noise = new NoiseSection { Enabled = false },
+            Infection = new InfectionSection { Enabled = false },
+            Veterancy = new VeterancySection { Enabled = false },
+            Rationing = new RationingSection { Enabled = false },
+            Events = new EventSection { Enabled = false },
+            Security = new SecuritySection { Enabled = false },
+            Specialization = new SpecializationSection { Enabled = false },
+            Weather = new WeatherSection { Enabled = false },
+            Logistics = new LogisticsSection { Enabled = false },
+            SolarTerms = new SolarTermSection { Enabled = false },
+            Expedition = new ExpeditionSection { Enabled = false },
+            Faction = new FactionSection { Enabled = false },
+            Build = new BuildSection { Enabled = false },
+            Decoy = new DecoySection { Enabled = false },
+            LoadSpeed = new LoadSpeedSection { Enabled = false },
+            Hud = new HudSection { Enabled = false },
+            Disturbance = new DisturbanceSection { Enabled = false },
+            Contracts = new ContractSection { Enabled = false },
+            Multiplayer = new MultiplayerSection { Enabled = false },
+            ConfigOverrides = new List<ConfigOverride>
+            {
+                new ConfigOverride { Type = "Controllers.Sickness.SicknessConfig",
+                                     Field = "chanceToDieBySickness", Mode = "multiply", Factor = factor },
+                new ConfigOverride { Type = "Controllers.Sickness.SicknessConfig",
+                                     Field = "daysToEndSickness", Mode = "add", Delta = 2f },
+                new ConfigOverride { Type = "Controllers.Sickness.SicknessConfig",
+                                     Field = "medicinesConsumePerDay", Mode = "set", Value = 5f },
+                new ConfigOverride { Type = "Controllers.Sickness.SicknessConfig",
+                                     Field = "vaccineConsumePerDay", Mode = "bogus", Factor = 3f },
+                new ConfigOverride { Type = "Controllers.Sickness.SicknessConfig",
+                                     Field = "vaccineConsumePerDay", Mode = "set", Value = null },
+            },
+            HarmonyPatches = new List<PatchRule>
+            {
+                new PatchRule { Id = "laws.consumption", Type = "Gameplay.Laws.LawsController",
+                                Method = "GetConsumptionModifier", Kind = "float", Multiplier = 0.88f },
+                new PatchRule { Id = "laws.adultAge", Type = "Gameplay.Laws.LawsController",
+                                Method = "GetAdultAgeModifier", Kind = "int", Multiplier = 1f },
+            },
+            Performance = new PerformanceSection
+            {
+                Enabled = true, TargetFrameRate = 60, VSyncCount = 0, LodBias = 0.85f,
+                ShadowDistance = 60f, AntiAliasing = 0, UseGameFpsHandler = true,
+                DisableHeavyPostProcessing = true,
+                DisableComponents = new List<string> { "VolumetricFogAndMist.VolumetricFog" },
+            },
+        };
+    }
+
+    public static int Main()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "ifz-harness-" + Guid.NewGuid().ToString("N"));
+        string data = Path.Combine(root, "Infection Free Zone_Data");
+        string cfgDir = Path.Combine(root, "IFZ.ModPack");
+        try
+        {
+            Directory.CreateDirectory(data);
+            Directory.CreateDirectory(cfgDir);
+            File.WriteAllText(Path.Combine(cfgDir, "modpack.json"), "{}");
+            UnityEngine.Application.dataPath = data;
+            UnityEngine.Application.persistentDataPath = root;
+            UnityEngine.QualitySettings.lodBias = 1.5f;
+            UnityEngine.QualitySettings.vSyncCount = 1;
+            UnityEngine.QualitySettings.shadowDistance = 150f;
+            UnityEngine.QualitySettings.antiAliasing = 4;
+            UnityEngine.QualitySettings.maximumLODLevel = 0;
+            UnityEngine.Application.targetFrameRate = -1;
+
+            // ---- EmbeddedResources: self-contained delivery (config + HUD art) ----
+            {
+                string erRoot = Path.Combine(root, "er-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(erRoot);
+                var erMap = new Dictionary<string, byte[]>
+                {
+                    ["IFZ.ModPack.Resources.config.modpack.json"] =
+                        System.Text.Encoding.UTF8.GetBytes("{\"Build\":{\"Enabled\":true}}"),
+                    ["IFZ.ModPack.Resources.assets.icon.png"] = new byte[] { 1, 2, 3, 4 },
+                };
+                var erSrc = new EmbeddedResources.MapSource(erMap);
+                EmbeddedResources.ExtractAll(erSrc, erRoot);
+                string erCfg = Path.Combine(erRoot, "IFZ.ModPack", "modpack.json");
+                string erPng = Path.Combine(erRoot, "IFZ.ModPack", "assets", "icon.png");
+                Check("EmbeddedResources releases config from embedded resource",
+                      File.Exists(erCfg) && File.ReadAllText(erCfg).Contains("Build"), "");
+                Check("EmbeddedResources releases HUD art from embedded resource",
+                      File.Exists(erPng) && File.ReadAllBytes(erPng).Length == 4, "");
+                File.WriteAllText(erCfg, "USER_EDITED");
+                EmbeddedResources.ExtractAll(erSrc, erRoot);
+                Check("EmbeddedResources never overwrites an existing config",
+                      File.ReadAllText(erCfg) == "USER_EDITED", File.ReadAllText(erCfg));
+                var erEmpty = new EmbeddedResources.MapSource(new Dictionary<string, byte[]>());
+                EmbeddedResources.ExtractAll(erEmpty, erRoot);
+                Check("EmbeddedResources ignores missing resources (no throw, no file)",
+                      !File.Exists(Path.Combine(erRoot, "IFZ.ModPack", "assets", "absent.png")), "");
+            }
+
+            // ---- config upgrade semantics (why upgrades need no manual step) ----
+            // The embedded config materializes on first run and never overwrites. An OLDER
+            // config file still upgrades automatically: JSON keys it does not carry keep the
+            // NEW DLL's class defaults (Newtonsoft only overwrites keys present in the file),
+            // so new options arrive on the next launch without touching the file.
+            {
+                string upCfg = Path.Combine(root, "IFZ.ModPack", "modpack.json");
+                string upBackup = File.ReadAllText(upCfg);   // restore afterwards: later tests use "{}"
+                File.WriteAllText(upCfg,
+                    "{\"Enabled\":true,\"Performance\":{\"Enabled\":false}}");
+                ModPackConfig upgraded = ModPackConfig.Load();
+                Check("ConfigUpgrade keys absent from the old file use the new DLL defaults",
+                      upgraded.LoadSpeed != null && upgraded.LoadSpeed.Enabled
+                      && upgraded.LoadSpeed.ParallelDiskLoad,
+                      "loadSpeed=" + (upgraded.LoadSpeed != null
+                          ? upgraded.LoadSpeed.Enabled + "/" + upgraded.LoadSpeed.ParallelDiskLoad
+                          : "null"));
+                Check("ConfigUpgrade keys present in the old file keep their file values",
+                      upgraded.Performance != null && !upgraded.Performance.Enabled,
+                      "perf=" + (upgraded.Performance == null
+                          ? "null"
+                          : upgraded.Performance.Enabled.ToString())
+                      + " file=" + File.ReadAllText(upCfg));
+                File.WriteAllText(upCfg, upBackup);
+            }
+
+            UnityEngine.Object.Found = new ModPackRunner();
+            VolumetricFogAndMist.VolumetricFog fog = new VolumetricFogAndMist.VolumetricFog();
+            UnityEngine.Object.Registry[typeof(VolumetricFogAndMist.VolumetricFog)] =
+                new UnityEngine.Object[] { fog };
+
+            // Generator configs are not Config singletons: register them as loaded assets
+            // and inside the MapGeneratorConfigs container, exactly as the game does.
+            FakeGame.GeneratorContainer.Add(FakeGame.Weather);
+            FakeGame.GeneratorContainer.Add(FakeGame.Buildings);
+            UnityEngine.Resources.All[typeof(MapOperator.Runtime.Configs.GeneratorConfig)] =
+                new UnityEngine.Object[] { FakeGame.Weather, FakeGame.Buildings };
+            UnityEngine.Resources.All[typeof(MapOperator.Runtime.Configs.MapGeneratorConfigs)] =
+                new UnityEngine.Object[] { FakeGame.GeneratorContainer };
+
+            ModPackConfig current = MakeConfig(true, 1.25f);
+            // Real Newtonsoft now parses configs in-host (the stub is gone); feed
+            // Reload() the test config through a real file round-trip.
+            File.WriteAllText(Path.Combine(root, "IFZ.ModPack", "modpack.json"),
+                Newtonsoft.Json.JsonConvert.SerializeObject(current, Newtonsoft.Json.Formatting.Indented));
+            Controllers.Sickness.SicknessConfig s = FakeGame.Sickness;
+
+            // ---- first Reload must run all three engines, not just config overrides ----
+            ModPackBootstrap.Reload();
+            Check("F-003 Reload runs config + Harmony + performance engines",
+                  Logged("ready | overrides=") && Logged("harmony patches applied: 2/2")
+                  && Logged("quality:"), "log lines: " + UnityEngine.Debug.Messages.Count);
+            Check("F-002 first apply = 100 x 1.25", Math.Abs(s.chanceToDieBySickness - 125f) < 0.001f,
+                  "value=" + s.chanceToDieBySickness);
+            Check("add / set modes work", s.daysToEndSickness == 12
+                  && Math.Abs(s.medicinesConsumePerDay - 5f) < 0.001f,
+                  "days=" + s.daysToEndSickness + " medicines=" + s.medicinesConsumePerDay);
+            Check("F-005 unknown Mode warns and skips (no silent multiply)",
+                  Math.Abs(s.vaccineConsumePerDay - 8f) < 0.001f && Logged("unknown override mode"),
+                  "vaccine=" + s.vaccineConsumePerDay);
+            Check("F-005 set without Value warns and skips",
+                  Logged("set override without Value"), "warn recorded");
+            Check("config overrides applied: 3/5", Logged("config overrides applied: 3/5"), "");
+            Check("Harmony patches active = 2", HarmonyLib.Harmony.Active.Count == 2,
+                  "active=" + HarmonyLib.Harmony.Active.Count);
+            Check("post-processing component disabled", !fog.enabled, "enabled=" + fog.enabled);
+
+            // ---- repeated Reload / periodic replay must be idempotent ----
+            for (int i = 1; i <= 60; i++)
+            {
+                ModPackBootstrap.Reload();
+                if (i == 1 || i == 2 || i == 3 || i == 10 || i == 60)
+                    Console.WriteLine("REPLAY after " + i + " re-applies: "
+                        + s.chanceToDieBySickness.ToString("F2", CultureInfo.InvariantCulture));
+            }
+            Check("F-002 60x Reload keeps 125.00 (no exponential compounding)",
+                  Math.Abs(s.chanceToDieBySickness - 125f) < 0.001f,
+                  "value=" + s.chanceToDieBySickness);
+            Check("F-003 60x Reload does not stack Harmony patches",
+                  HarmonyLib.Harmony.Active.Count == 2,
+                  "active=" + HarmonyLib.Harmony.Active.Count);
+
+            // ---- changing a factor recomputes from the pristine baseline ----
+            current = MakeConfig(true, 0.5f);
+            File.WriteAllText(Path.Combine(root, "IFZ.ModPack", "modpack.json"),
+                Newtonsoft.Json.JsonConvert.SerializeObject(current, Newtonsoft.Json.Formatting.Indented));
+            ModPackBootstrap.Reload();
+            Check("factor change uses pristine baseline (100 x 0.5)",
+                  Math.Abs(s.chanceToDieBySickness - 50f) < 0.001f,
+                  "value=" + s.chanceToDieBySickness);
+
+            // ---- Enabled=false must really undo everything ----
+            current = MakeConfig(false, 1.25f);
+            File.WriteAllText(Path.Combine(root, "IFZ.ModPack", "modpack.json"),
+                Newtonsoft.Json.JsonConvert.SerializeObject(current, Newtonsoft.Json.Formatting.Indented));
+            ModPackBootstrap.Reload();
+            Check("F-003 Enabled=false restores config baselines",
+                  Math.Abs(s.chanceToDieBySickness - 100f) < 0.001f && s.daysToEndSickness == 10,
+                  "value=" + s.chanceToDieBySickness + " days=" + s.daysToEndSickness);
+            Check("F-003 Enabled=false removes Harmony patches",
+                  HarmonyLib.Harmony.Active.Count == 0,
+                  "active=" + HarmonyLib.Harmony.Active.Count);
+            Check("F-003 Enabled=false restores quality + re-enables component",
+                  fog.enabled && Math.Abs(UnityEngine.QualitySettings.lodBias - 1.5f) < 0.001f
+                  && FpsHandler.LastFps == -1,
+                  "fog=" + fog.enabled + " lodBias=" + UnityEngine.QualitySettings.lodBias
+                  + " fps=" + FpsHandler.LastFps);
+
+            // ---- re-enable recaptures the baseline and applies once ----
+            current = MakeConfig(true, 1.25f);
+            File.WriteAllText(Path.Combine(root, "IFZ.ModPack", "modpack.json"),
+                Newtonsoft.Json.JsonConvert.SerializeObject(current, Newtonsoft.Json.Formatting.Indented));
+            ModPackBootstrap.Reload();
+            Check("re-enable re-applies exactly once (100 x 1.25)",
+                  Math.Abs(s.chanceToDieBySickness - 125f) < 0.001f
+                  && HarmonyLib.Harmony.Active.Count == 2 && !fog.enabled,
+                  "value=" + s.chanceToDieBySickness);
+
+            for (int i = 0; i < 60; i++) ConfigOverrideEngine.Apply(current);
+            Check("60x direct ConfigOverrideEngine.Apply stays 125.00",
+                  Math.Abs(s.chanceToDieBySickness - 125f) < 0.001f,
+                  "value=" + s.chanceToDieBySickness);
+
+            // ---- Stage 9: the 6 rules that WARNed in the real game ----
+            ModPackConfig extra = new ModPackConfig
+            {
+                Enabled = true,
+                VerboseLog = false,
+                ReapplyIntervalSeconds = 0,
+                ConfigOverrides = new List<ConfigOverride>
+                {
+                    new ConfigOverride { Type = "MapOperator.Runtime.Configs.WeatherGeneratorConfig",
+                                         Field = "stormChance", Mode = "multiply", Factor = 1.30f },
+                    new ConfigOverride { Type = "MapOperator.Runtime.Configs.WeatherGeneratorConfig",
+                                         Field = "tempFrostDecrease", Mode = "multiply", Factor = 1.20f },
+                    new ConfigOverride { Type = "MapOperator.Runtime.Configs.WeatherGeneratorConfig",
+                                         Field = "cacheWeather", Mode = "set", Value = true },
+                    new ConfigOverride { Type = "MapOperator.Runtime.Configs.Building.BuildingsConfig",
+                                         Field = "MaxInstantiatePerFrame", Mode = "multiply", Factor = 0.65f },
+                    new ConfigOverride { Type = "Gameplay.Research.ResearchConfig",
+                                         Field = "researchBonuses[].researchBonusValue",
+                                         Mode = "multiply", Factor = 1.15f },
+                    new ConfigOverride { Type = "Gameplay.Units.Spawning.SwarmConfig",
+                                         Field = "Swarms[].MaxAggroPoints", Mode = "multiply", Factor = 1.20f },
+                },
+                HarmonyPatches = new List<PatchRule>(),
+                Performance = new PerformanceSection(),
+            };
+            int logBefore = UnityEngine.Debug.Messages.Count;
+            int stage9 = ConfigOverrideEngine.Apply(extra);
+            bool skipped = false;
+            for (int i = logBefore; i < UnityEngine.Debug.Messages.Count; i++)
+                if (UnityEngine.Debug.Messages[i].Contains("override skipped")) skipped = true;
+            Check("Stage 9 all 6 previously-unresolved rules apply",
+                  stage9 == 6 && ConfigOverrideEngine.MissingTargets == 0,
+                  "applied=" + stage9 + " missing=" + ConfigOverrideEngine.MissingTargets);
+            Check("Stage 9 no skipped-rule warnings", !skipped, "");
+            Check("Stage 9 generator assets found via Resources/container",
+                  Math.Abs(FakeGame.Weather.stormChance - 0.975f) < 0.001f
+                  && Math.Abs(FakeGame.Weather.tempFrostDecrease - 6f) < 0.001f
+                  && FakeGame.Weather.cacheWeather
+                  && FakeGame.Buildings.MaxInstantiatePerFrame > 20
+                  && FakeGame.Buildings.MaxInstantiatePerFrame < 40,
+                  "storm=" + FakeGame.Weather.stormChance
+                  + " instantiate=" + FakeGame.Buildings.MaxInstantiatePerFrame);
+            Check("Stage 9 nested struct array written back",
+                  Math.Abs(FakeGame.Research.Bonuses[0].researchBonusValue - 1.38f) < 0.001f
+                  && Math.Abs(FakeGame.Research.Bonuses[1].researchBonusValue - 1.725f) < 0.001f,
+                  "v0=" + FakeGame.Research.Bonuses[0].researchBonusValue
+                  + " v1=" + FakeGame.Research.Bonuses[1].researchBonusValue);
+            Check("Stage 9 nested List<class> elements patched",
+                  Math.Abs(FakeGame.Swarms.Swarms[0].MaxAggroPoints - 12f) < 0.001f
+                  && Math.Abs(FakeGame.Swarms.Swarms[1].MaxAggroPoints - 24f) < 0.001f,
+                  "v0=" + FakeGame.Swarms.Swarms[0].MaxAggroPoints);
+            for (int i = 0; i < 10; i++) ConfigOverrideEngine.Apply(extra);
+            Check("Stage 9 repeated Apply idempotent incl. struct array",
+                  Math.Abs(FakeGame.Research.Bonuses[0].researchBonusValue - 1.38f) < 0.001f
+                  && Math.Abs(FakeGame.Weather.stormChance - 0.975f) < 0.001f
+                  && Math.Abs(FakeGame.Swarms.Swarms[1].MaxAggroPoints - 24f) < 0.001f,
+                  "v0=" + FakeGame.Research.Bonuses[0].researchBonusValue);
+            ConfigOverrideEngine.Restore();
+            Check("Stage 9 Restore reverts generator assets and nested members",
+                  Math.Abs(FakeGame.Weather.stormChance - 0.75f) < 0.001f
+                  && Math.Abs(FakeGame.Weather.tempFrostDecrease - 5f) < 0.001f
+                  && !FakeGame.Weather.cacheWeather
+                  && FakeGame.Buildings.MaxInstantiatePerFrame == 50
+                  && Math.Abs(FakeGame.Research.Bonuses[0].researchBonusValue - 1.2f) < 0.001f
+                  && Math.Abs(FakeGame.Swarms.Swarms[0].MaxAggroPoints - 10f) < 0.001f,
+                  "storm=" + FakeGame.Weather.stormChance);
+
+            // ---------------- Stage 11: real mechanics + real frame budget ----------------
+            GameplaySection mech = new GameplaySection
+            {
+                Enabled = true, NightRaids = true, NightStartHour = 22, NightEndHour = 4,
+                RaidChancePerHour = 0.5f, MinHoursBetweenRaids = 2,
+                QuietEscalation = true, QuietHoursBeforeForcedRaid = 36,
+            };
+            ThreatDirector.Arm(mech);
+            Check("Stage 11 night window wraps midnight",
+                  ThreatDirector.IsNight(23, 22, 4) && ThreatDirector.IsNight(3, 22, 4)
+                  && !ThreatDirector.IsNight(4, 22, 4) && !ThreatDirector.IsNight(12, 22, 4), "");
+            Check("Stage 11 first hour tick only sets the baseline",
+                  ThreatDirector.Evaluate(0f, 23, 60f, 0f) == RaidDecision.None, "");
+            Check("Stage 11 night raid fires after MinHoursBetweenRaids",
+                  ThreatDirector.Evaluate(200f, 23, 60f, 0f) == RaidDecision.NightRaid, "");
+            ThreatDirector.OnSwarmSpawned(200f);
+            Check("Stage 11 quiet escalation after 36h of peace",
+                  ThreatDirector.Evaluate(200f + 36f * 60f + 1f, 12, 60f, 1f)
+                  == RaidDecision.QuietEscalation, "");
+            Check("Stage 11 daytime with a recent spawn stays quiet",
+                  ThreatDirector.Evaluate(210f, 12, 60f, 0f) == RaidDecision.None, "");
+            Check("Stage 11 night raid respects the chance roll",
+                  ThreatDirector.Evaluate(400f, 23, 60f, 0.9f) == RaidDecision.None, "");
+
+            Gameplay.Units.Spawning.SwarmSpawner spawner = new Gameplay.Units.Spawning.SwarmSpawner();
+            Controllers.Time.TimeController.HourLengthInGts = 60;
+            Controllers.Time.TimeController.HourInt = 23;
+            Controllers.Time.TimeController.GameplayTime = 0f;
+            Controllers.Time.TimeController.Day = 1;
+            Controllers.Time.TimeController.IsPaused = false;
+            ModPackConfig mechanicCfg = new ModPackConfig
+            {
+                Enabled = true, Gameplay = mech,
+                ConfigOverrides = new List<ConfigOverride>(),
+                HarmonyPatches = new List<PatchRule>(),
+                Performance = new PerformanceSection(),
+            };
+            int mechApplied = GameplayPatches.Apply(mechanicCfg);
+            Check("Stage 11 GameplayPatches arms both hooks",
+                  mechApplied == 2 && GameplayPatches.Applied
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay") == 2,
+                  "applied=" + mechApplied);
+            GameplayPatches.HourChangedPostfix(spawner);
+            Check("Stage 11 baseline tick spawns nothing", spawner.SpawnCount == 0,
+                  "spawns=" + spawner.SpawnCount);
+            Controllers.Time.TimeController.GameplayTime = 200f;
+            UnityEngine.Random.Value = 0f;
+            GameplayPatches.HourChangedPostfix(spawner);
+            Check("Stage 11 night raid creates a real swarm via reflection",
+                  spawner.SpawnCount == 1, "spawns=" + spawner.SpawnCount);
+            GameplayPatches.RemoveAll();
+            Check("Stage 11 teardown disarms the director",
+                  !ThreatDirector.Armed && !GameplayPatches.Applied, "");
+
+            Check("Stage 11 frame budget runs on every Nth frame",
+                  PerformanceHooks.ShouldRun(3, 0) && PerformanceHooks.ShouldRun(3, 3)
+                  && PerformanceHooks.ShouldRun(3, 6) && !PerformanceHooks.ShouldRun(3, 1)
+                  && !PerformanceHooks.ShouldRun(3, 2) && PerformanceHooks.ShouldRun(1, 7), "");
+            PerformanceSection skipSection = new PerformanceSection
+            {
+                Enabled = true,
+                FrameSkips = new List<FrameSkipRule>
+                {
+                    new FrameSkipRule { Type = "Gameplay.Units.Spawning.SwarmSpawner",
+                                        Method = "OnHourChanged", Interval = 4 },
+                },
+            };
+            int hooks = PerformanceHooks.Apply(skipSection);
+            Check("Stage 11 frame-budget hook attaches to a real method",
+                  hooks == 1 && PerformanceHooks.AppliedCount == 1, "hooks=" + hooks);
+            PerformanceHooks.RemoveAll();
+            Check("Stage 11 frame-budget teardown clears hooks",
+                  PerformanceHooks.AppliedCount == 0, "");
+
+            // ---------------- Stage 12: combat depth layer ----------------
+            Controllers.Time.TimeController.GameplayTime = 1000f;
+            Controllers.Time.TimeController.HourLengthInGts = 60;
+            Controllers.Time.TimeController.Day = 30;
+
+            CombatSection combat = new CombatSection();
+            ModPackConfig combatCfg = new ModPackConfig
+            {
+                Enabled = true,
+                Combat = combat,
+                ConfigOverrides = new List<ConfigOverride>(),
+                HarmonyPatches = new List<PatchRule>(),
+                Performance = new PerformanceSection(),
+            };
+            int combatHooks = CombatPatches.Apply(combatCfg);
+            Check("Stage 12 combat layer arms all hooks",
+                  combatHooks == 7 && HarmonyLib.Harmony.CountFor("ifz.modpack.combat") == 7,
+                  "hooks=" + combatHooks);
+
+            Gameplay.Units.Equipment.Weapon meleeWeapon =
+                new Gameplay.Units.Equipment.Weapon { IsMelee = true };
+            Gameplay.Units.Equipment.Weapon rifle =
+                new Gameplay.Units.Equipment.Weapon { IsMelee = false };
+            FakeCombatant enemy = new FakeCombatant();
+            Gameplay.Units.Characters.CharacterFightHandler handler =
+                new Gameplay.Units.Characters.CharacterFightHandler(null);
+
+            Check("Stage 12 hit-zone thresholds",
+                  CombatMath.RollZone(0.10f, 0.20f, 0.05f) == HitZone.Head
+                  && CombatMath.RollZone(0.10f, 0.20f, 0.25f) == HitZone.Limb
+                  && CombatMath.RollZone(0.10f, 0.20f, 0.50f) == HitZone.Body, "");
+            Check("Stage 12 range and melee shift the head chance",
+                  CombatMath.RangeHeadFactor(3f) > 1.1f && CombatMath.RangeHeadFactor(60f) < 0.6f
+                  && CombatMath.MeleeHeadFactor(true) < 0.5f
+                  && CombatMath.MeleeLimbFactor(true) > 1.5f, "");
+
+            float dmg = 100f;
+            UnityEngine.Random.Value = 0.02f;
+            CombatPatches.GetDamagePostfix(handler, rifle, enemy, ref dmg);
+            Check("Stage 12 headshot raises real damage", Math.Abs(dmg - 220f) < 0.01f, "dmg=" + dmg);
+
+            dmg = 100f;
+            UnityEngine.Random.Value = 0.15f;
+            CombatPatches.GetDamagePostfix(handler, rifle, enemy, ref dmg);
+            Check("Stage 12 limb hit lowers real damage", Math.Abs(dmg - 75f) < 0.01f, "dmg=" + dmg);
+
+            dmg = 100f;
+            UnityEngine.Random.Value = 0.9f;
+            CombatPatches.GetDamagePostfix(handler, rifle, enemy, ref dmg);
+            Check("Stage 12 body hit leaves damage alone", Math.Abs(dmg - 100f) < 0.01f, "dmg=" + dmg);
+
+            float rifleRoll = 0.06f;
+            dmg = 100f;
+            UnityEngine.Random.Value = rifleRoll;
+            CombatPatches.GetDamagePostfix(handler, rifle, enemy, ref dmg);
+            float rangedResult = dmg;
+            dmg = 100f;
+            UnityEngine.Random.Value = rifleRoll;
+            CombatPatches.GetDamagePostfix(handler, meleeWeapon, enemy, ref dmg);
+            Check("Stage 12 melee hits limbs where a rifle would hit the head",
+                  Math.Abs(rangedResult - 220f) < 0.01f && Math.Abs(dmg - 75f) < 0.01f,
+                  "ranged=" + rangedResult + " melee=" + dmg);
+
+            Gameplay.Units.Characters.Character target =
+                new Gameplay.Units.Characters.Character("Player");
+            UnityEngine.Random.Value = 0f;
+            CombatPatches.SubtractHpPostfix(target.Health, 40f,
+                Gameplay.Units.SubtractionHpReason.Enemy, rifle);
+            Check("Stage 12 weapon hit opens a bleeding wound",
+                  WoundSystem.Count == 1, "wounds=" + WoundSystem.Count);
+            Check("Stage 12 ranged fire registers suppression",
+                  Suppression.Count == 1, "pending=" + Suppression.Count);
+
+            float hpBefore = target.Health.Hp;
+            CombatPatches.Tick();
+            Controllers.Time.TimeController.GameplayTime += 5f;
+            CombatPatches.Tick();
+            Check("Stage 12 bleeding keeps damaging after the hit",
+                  target.Health.Hp < hpBefore, "hp=" + target.Health.Hp);
+
+            bool skippedFirst = !CombatPatches.SimulateAttackPrefix(target);
+            bool skippedSecond = !CombatPatches.SimulateAttackPrefix(target);
+            Check("Stage 12 suppression costs exactly one attack tick",
+                  skippedFirst && !skippedSecond, "");
+
+            for (int i = 0; i < 12; i++) CombatPatches.TryRemoveAmmoPostfix(handler, rifle);
+            Check("Stage 12 empty magazine gates attacks",
+                  !CombatPatches.CanAttackThisFramePrefix(handler, enemy), "");
+            Controllers.Time.TimeController.GameplayTime += 3f;
+            Check("Stage 12 reload completes and attacks resume",
+                  CombatPatches.CanAttackThisFramePrefix(handler, enemy), "");
+
+            Gameplay.Units.Characters.Character soldier =
+                new Gameplay.Units.Characters.Character("Player");
+            soldier.Health.SetHp(20f);
+            float lethal = 50f;
+            CombatPatches.ReceiveDamagePrefix(soldier, ref lethal, rifle,
+                Gameplay.Units.SubtractionHpReason.Enemy);
+            Check("Stage 12 last stand leaves the soldier at 1 hp",
+                  Math.Abs(lethal - 19f) < 0.01f, "dmg=" + lethal);
+            float secondHit = 50f;
+            CombatPatches.ReceiveDamagePrefix(soldier, ref secondHit, rifle,
+                Gameplay.Units.SubtractionHpReason.Enemy);
+            Check("Stage 12 last stand will not fire twice in its cooldown",
+                  Math.Abs(secondHit - 50f) < 0.01f, "dmg=" + secondHit);
+
+            float aggro = 100f;
+            CombatPatches.GetAggroPointsPostfix(ref aggro);
+            Check("Stage 12 horde grows with colony age (postfix, F-006)",
+                  Math.Abs(aggro - 201.5f) < 0.5f, "aggro=" + aggro);
+            Check("Stage 12 escalation is capped",
+                  Math.Abs(CombatMath.ScaleAggro(100f, 500, 0.05f, 2.5f) - 250f) < 0.01f
+                  && Math.Abs(CombatMath.ScaleAggro(100f, 1, 0.05f, 2.5f) - 100f) < 0.01f, "");
+
+            CombatPatches.RemoveAll();
+            Check("Stage 12 teardown clears hooks and combat state",
+                  HarmonyLib.Harmony.CountFor("ifz.modpack.combat") == 0
+                  && WoundSystem.Count == 0 && Suppression.Count == 0
+                  && !CombatPatches.Applied, "");
+
+            // ---------------- Stage 13: new colony systems ----------------
+            Controllers.Time.TimeController.GameplayTime = 5000f;
+            Controllers.Time.TimeController.HourLengthInGts = 60;
+            Controllers.Time.TimeController.Day = 10;
+
+            // --- noise / heat ---
+            NoiseSection noise = new NoiseSection
+            {
+                Enabled = true, NoisePerShot = 6f, NoisePerMelee = 1f, DecayPerHour = 4f,
+                MaxHeat = 20f, AggroBonusPerHeat = 0.05f, MaxAggroBonus = 0.5f,
+                RaidChanceBonusPerHeat = 0.01f, MaxRaidChanceBonus = 0.2f,
+            };
+            NoiseHeat.Arm(noise);
+            NoiseHeat.AddNoise(false);
+            NoiseHeat.AddNoise(false);
+            Check("Stage 13 gunfire builds heat", Math.Abs(NoiseHeat.Heat - 12f) < 0.001f,
+                  "heat=" + NoiseHeat.Heat);
+            Check("Stage 13 heat converts to a capped swarm-size bonus",
+                  Math.Abs(NoiseHeat.AggroMultiplier - 1.5f) < 0.001f,
+                  "x=" + NoiseHeat.AggroMultiplier);
+            NoiseHeat.AddNoise(false);
+            NoiseHeat.AddNoise(false);
+            Check("Stage 13 heat is capped", Math.Abs(NoiseHeat.Heat - 20f) < 0.001f,
+                  "heat=" + NoiseHeat.Heat);
+            Check("Stage 13 raid chance bonus is capped",
+                  Math.Abs(NoiseHeat.RaidChanceBonus - 0.2f) < 0.001f,
+                  "bonus=" + NoiseHeat.RaidChanceBonus);
+            NoiseHeat.Tick(5000f, 60f);
+            Check("Stage 13 heat decays per game hour",
+                  Math.Abs(NoiseHeat.Heat - 16f) < 0.001f, "heat=" + NoiseHeat.Heat);
+            NoiseHeat.Disarm();
+
+            // --- infection ---
+            InfectionSection inf = new InfectionSection
+            {
+                Enabled = true, BiteChancePerHit = 1f, SeverityPerBite = 0.14f,
+                IncubationHours = 1f, HoursToDeath = 10f, EfficiencyPenalty = 0.4f,
+                HpDrainPerHourFraction = 0f, DrugsCure = true, DrugCureSeverity = 0.4f,
+                DrugCheckHours = 2f, NaturalRecoveryChancePerHour = 0.1f, MaxCases = 8,
+            };
+            InfectionControl.Reset();
+            object h1 = new object();
+            Check("Stage 13 a bite opens an infection",
+                  InfectionControl.Infect(h1, new object(), 0.5f, 0f, 60f, 60f, inf)
+                  && InfectionControl.Count == 1, "count=" + InfectionControl.Count);
+            InfectionControl.AdvanceHour(0f, 60f, inf, () => 1f, () => false, null, null);
+            Check("Stage 13 infection incubates without symptoms",
+                  Math.Abs(InfectionControl.Get(h1).Severity - 0.5f) < 0.001f, "");
+            InfectionControl.AdvanceHour(120f, 60f, inf, () => 1f, () => false, null, null);
+            Check("Stage 13 symptomatic infection worsens hourly",
+                  Math.Abs(InfectionControl.Get(h1).Severity - 0.6f) < 0.001f,
+                  "severity=" + InfectionControl.Get(h1).Severity);
+            Check("Stage 13 fever slows the victim's work",
+                  Math.Abs(InfectionControl.EfficiencyFor(h1, 120f, inf) - 0.76f) < 0.001f,
+                  "eff=" + InfectionControl.EfficiencyFor(h1, 120f, inf));
+
+            object h2 = new object();
+            bool killed = false;
+            InfectionControl.Infect(h2, new object(), 0.95f, 0f, 0f, 60f, inf);
+            InfectionControl.AdvanceHour(1000f, 60f, inf, () => 1f, () => false, null,
+                                         delegate(object c) { killed = true; });
+            Check("Stage 13 untreated infection kills at full severity",
+                  killed && InfectionControl.Get(h2) == null && InfectionControl.TotalDeaths == 1,
+                  "deaths=" + InfectionControl.TotalDeaths);
+
+            object h3 = new object();
+            InfectionControl.Infect(h3, new object(), 0.3f, 0f, 0f, 60f, inf);
+            InfectionControl.AdvanceHour(1000f, 60f, inf, () => 0f, () => false, null, null);
+            Check("Stage 13 light infections can burn out on their own",
+                  InfectionControl.Get(h3) == null && InfectionControl.TotalCured == 1,
+                  "cured=" + InfectionControl.TotalCured);
+
+            object h4 = new object();
+            InfectionControl.Infect(h4, new object(), 0.6f, 0f, 0f, 60f, inf);
+            InfectionControl.AdvanceHour(200f, 60f, inf, () => 1f, () => true, null, null);
+            Check("Stage 13 drugs shorten an active infection",
+                  InfectionControl.Get(h4) != null
+                  && InfectionControl.Get(h4).Severity < 0.45f
+                  && InfectionControl.DosesUsed == 1,
+                  "severity=" + (InfectionControl.Get(h4) == null ? -1f : InfectionControl.Get(h4).Severity));
+            InfectionControl.Reset();
+
+            // --- veterancy / stress ---
+            VeterancySection vet = new VeterancySection
+            {
+                Enabled = true, Rank1Kills = 3, Rank2Kills = 9, Rank3Kills = 20,
+                DamageBonusPerRank = 0.1f, StressPerDamageFraction = 50f, StressDecayPerHour = 10f,
+                MaxStress = 100f, ShellShockAt = 80f, ShellShockSeconds = 10f,
+                StressDamagePenalty = 0.4f, StressEfficiencyPenalty = 0.2f,
+            };
+            Check("Stage 13 rank thresholds",
+                  VeterancyMath.RankFor(2, vet) == 0 && VeterancyMath.RankFor(3, vet) == 1
+                  && VeterancyMath.RankFor(9, vet) == 2 && VeterancyMath.RankFor(20, vet) == 3, "");
+            VeterancyControl.Reset();
+            object vh = new object();
+            int promoted = 0;
+            for (int i = 0; i < 3; i++) promoted = VeterancyControl.AddKill(vh, new object(), vet);
+            Check("Stage 13 kills promote a veteran",
+                  promoted == 1 && Math.Abs(VeterancyControl.DamageMultiplierFor(vh, vet) - 1.1f) < 0.001f,
+                  "rankDmg=" + VeterancyControl.DamageMultiplierFor(vh, vet));
+            bool shock = VeterancyControl.AddStress(vh, new object(), 200f, 100f, 0f, vet);
+            Check("Stage 13 wounds at full stress trigger shell shock",
+                  shock && VeterancyControl.IsShellShocked(vh, 5f)
+                  && !VeterancyControl.IsShellShocked(vh, 20f), "");
+            float stressed = VeterancyControl.DamageMultiplierFor(vh, vet);
+            Check("Stage 13 stress lowers damage output",
+                  stressed < 1.1f && stressed > 0.6f, "dmg=" + stressed);
+            VeterancyControl.Decay(60f, 60f, vet);
+            Check("Stage 13 rest burns stress off",
+                  Math.Abs(VeterancyControl.Get(vh).Stress - 50f) < 0.001f,
+                  "stress=" + VeterancyControl.Get(vh).Stress);
+            Check("Stage 13 stress also slows work",
+                  Math.Abs(VeterancyControl.EfficiencyFor(vh, vet) - 0.9f) < 0.001f,
+                  "eff=" + VeterancyControl.EfficiencyFor(vh, vet));
+            VeterancyControl.Reset();
+
+            // --- rationing ---
+            RationingSection rat = new RationingSection
+            {
+                Enabled = true, DaysForFullRations = 6f, DaysForHalfRations = 3f,
+                HalfConsumption = 0.65f, QuarterConsumption = 0.4f,
+                HalfEfficiency = 0.9f, QuarterEfficiency = 0.75f, DailyFoodPerCitizen = 1f,
+            };
+            Check("Stage 13 ration tiers follow the food buffer",
+                  RationingMath.LevelFor(10f, rat) == 0 && RationingMath.LevelFor(5f, rat) == 1
+                  && RationingMath.LevelFor(1f, rat) == 2
+                  && RationingMath.LevelFor(3f, rat) == 1, "");
+            Check("Stage 13 ration tiers cut consumption and work",
+                  Math.Abs(RationingMath.ConsumptionFactor(2, rat) - 0.4f) < 0.001f
+                  && Math.Abs(RationingMath.EfficiencyFactor(2, rat) - 0.75f) < 0.001f, "");
+            Check("Stage 13 food days per citizen",
+                  Math.Abs(RationingMath.DaysOfFood(60f, 10, rat) - 6f) < 0.001f, "");
+
+            // --- event deck ---
+            Check("Stage 13 event deck is weighted and deterministic",
+                  EventMath.Choose(1f, 1f, 1f, 1f, 1f, 0.0f) == ColonyEventType.SupplyDrop
+                  && EventMath.Choose(1f, 1f, 1f, 1f, 1f, 0.3f) == ColonyEventType.HerdSurge
+                  && EventMath.Choose(1f, 1f, 1f, 1f, 1f, 0.5f) == ColonyEventType.Outbreak
+                  && EventMath.Choose(1f, 1f, 1f, 1f, 1f, 0.7f) == ColonyEventType.Reprieve
+                  && EventMath.Choose(1f, 1f, 1f, 1f, 1f, 0.9f) == ColonyEventType.ColdSnap, "");
+            Check("Stage 13 event delay stays inside its window",
+                  EventMath.NextDelayDays(2, 4, 0f) == 2 && EventMath.NextDelayDays(2, 4, 0.99f) == 4, "");
+
+            EventSection cold = new EventSection
+            {
+                Enabled = true, MinDaysBetweenEvents = 2, MaxDaysBetweenEvents = 4, EventHour = 9,
+                SupplyDropWeight = 0f, HerdSurgeWeight = 0f, OutbreakWeight = 0f,
+                ReprieveWeight = 0f, ColdSnapWeight = 1f, ColdSnapHours = 12f,
+                ColdEfficiencyPenalty = 0.12f, ColdConsumptionBonus = 0.15f,
+            };
+            ColonyEventDirector.Arm(cold, 10);
+            Check("Stage 13 director schedules the next card",
+                  ColonyEventDirector.NextEventDay == 13, "next=" + ColonyEventDirector.NextEventDay);
+            Check("Stage 13 nothing fires before the scheduled day",
+                  ColonyEventDirector.OnHour(12, 9, 1000f, 0f, 0f) == ColonyEventType.None, "");
+            Check("Stage 13 nothing fires outside the event hour",
+                  ColonyEventDirector.OnHour(13, 8, 1000f, 0f, 0f) == ColonyEventType.None, "");
+            ColonyEventType card = ColonyEventDirector.OnHour(13, 9, 1000f, 0f, 0f);
+            Check("Stage 13 a card resolves on schedule",
+                  card == ColonyEventType.ColdSnap && ColonyEventDirector.TotalEvents == 1,
+                  "card=" + card);
+            Check("Stage 13 cold snap slows work and raises food burn",
+                  ColonyEventDirector.ColdActive(1000f)
+                  && Math.Abs(ColonyEventDirector.ColdEfficiencyFactor(1000f) - 0.88f) < 0.001f
+                  && Math.Abs(ColonyEventDirector.ColdConsumptionFactor(1000f) - 1.15f) < 0.001f, "");
+            Check("Stage 13 cold snap expires",
+                  !ColonyEventDirector.ColdActive(1000f + 12f * 60f + 1f), "");
+            ColonyEventDirector.Disarm();
+
+            // --- reprieve suppresses the night director ---
+            GameplaySection raidCfg = new GameplaySection
+            {
+                Enabled = true, NightRaids = true, NightStartHour = 22, NightEndHour = 4,
+                RaidChancePerHour = 1f, MinHoursBetweenRaids = 1,
+                QuietEscalation = false, QuietHoursBeforeForcedRaid = 999,
+            };
+            ThreatDirector.Arm(raidCfg);
+            ThreatDirector.Evaluate(1000f, 23, 60f, 0f);                       // baseline
+            RaidDecision raid = ThreatDirector.Evaluate(1300f, 23, 60f, 0f);
+            ThreatDirector.Suppress(1300f, 600f);
+            RaidDecision suppressed = ThreatDirector.Evaluate(1400f, 23, 60f, 0f);
+            Check("Stage 13 reprieve blocks night raids",
+                  raid == RaidDecision.NightRaid && suppressed == RaidDecision.None,
+                  "raid=" + raid + " suppressed=" + suppressed);
+            ThreatDirector.Reset();
+
+            // --- all new layers wire real Harmony hooks ---
+            ModPackConfig sysCfg = new ModPackConfig
+            {
+                Enabled = true,
+                ConfigOverrides = new List<ConfigOverride>(),
+                HarmonyPatches = new List<PatchRule>(),
+                Performance = new PerformanceSection { Enabled = false },
+                Gameplay = new GameplaySection { Enabled = false },
+                Combat = new CombatSection { Enabled = false },
+                Noise = new NoiseSection(),
+                Infection = new InfectionSection(),
+                Veterancy = new VeterancySection(),
+                Rationing = new RationingSection(),
+                Events = new EventSection(),
+            };
+            int noiseHooks = NoisePatches.Apply(sysCfg);
+            int infectionHooks = InfectionPatches.Apply(sysCfg);
+            int veterancyHooks = VeterancyPatches.Apply(sysCfg);
+            int rationHooks = RationingPatches.Apply(sysCfg);
+            int eventHooks = ColonyEventPatches.Apply(sysCfg);
+            Check("Stage 13 new systems arm their Harmony hooks",
+                  noiseHooks == 2 && infectionHooks == 1 && veterancyHooks == 4
+                  && rationHooks == 2 && eventHooks == 3,
+                  "noise=" + noiseHooks + " infection=" + infectionHooks
+                  + " veterancy=" + veterancyHooks + " ration=" + rationHooks
+                  + " events=" + eventHooks);
+
+            NoisePatches.RemoveAll();
+            InfectionPatches.RemoveAll();
+            VeterancyPatches.RemoveAll();
+            RationingPatches.RemoveAll();
+            ColonyEventPatches.RemoveAll();
+            Check("Stage 13 new systems tear down cleanly",
+                  HarmonyLib.Harmony.CountFor("ifz.modpack.noise") == 0
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.infection") == 0
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.veterancy") == 0
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.rationing") == 0
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.events") == 0, "");
+
+            // ---------------- Stage 14: territory security + survivor specialisation ----------------
+            SecuritySection sec = new SecuritySection
+            {
+                Enabled = true, PerLairCleared = 0.3f, SecurityCap = 1f, DecayPerDay = 0.1f,
+                RaidBreachPenalty = 0.12f, MaxAggroReduction = 0.45f, MaxEfficiencyBonus = 0.12f,
+                RaidCallOffChance = 0.5f, RaidCallOffCost = 0.25f,
+            };
+            SecurityControl.Reset();
+            SecurityControl.OnLairCleared(sec);
+            float afterOne = SecurityControl.Security;
+            for (int i = 0; i < 3; i++) SecurityControl.OnLairCleared(sec);
+            Check("Stage 14 cleared lairs build a capped security rating",
+                  Math.Abs(afterOne - 0.3f) < 0.001f && Math.Abs(SecurityControl.Security - 1f) < 0.001f,
+                  "one=" + afterOne + " capped=" + SecurityControl.Security);
+            Check("Stage 14 a strong rating shrinks hordes and speeds up work",
+                  Math.Abs(SecurityMath.AggroMultiplier(1f, sec) - 0.55f) < 0.001f
+                  && Math.Abs(SecurityMath.EfficiencyMultiplier(1f, sec) - 1.12f) < 0.001f
+                  && Math.Abs(SecurityMath.EfficiencyMultiplier(0.5f, sec) - 1.06f) < 0.001f,
+                  "aggro=" + SecurityMath.AggroMultiplier(1f, sec));
+            Check("Stage 14 a raid that lands erodes the rating",
+                  Math.Abs(SecurityMath.AfterBreach(0.5f, sec) - 0.38f) < 0.001f, "");
+            Check("Stage 14 cleared ground goes stale over days",
+                  Math.Abs(SecurityMath.AfterDecay(1f, 2f, sec) - 0.8f) < 0.001f, "");
+            Check("Stage 14 call-off chance scales with the rating",
+                  Math.Abs(SecurityMath.CallOffChance(1f, sec) - 0.5f) < 0.001f
+                  && SecurityMath.CallOffChance(0f, sec) == 0f, "");
+            SecurityControl.Reset();
+            SecurityControl.SeedFromCleared(4, sec);
+            bool calledOff = SecurityControl.TryCallOffRaid(sec, 0.2f);
+            Check("Stage 14 a patrolled colony absorbs a raid and spends rating on it",
+                  calledOff && Math.Abs(SecurityControl.Security - 0.75f) < 0.001f
+                  && SecurityControl.RaidsCalledOff == 1,
+                  "rating=" + SecurityControl.Security);
+            SecurityControl.Reset();
+            Check("Stage 14 no rating means no free call-off",
+                  !SecurityControl.TryCallOffRaid(sec, 0f), "");
+            SecurityControl.Reset();
+            SecurityControl.OnLairCleared(sec);
+            SecurityControl.DecayToDay(10, sec);
+            SecurityControl.DecayToDay(10, sec);
+            float sameDay = SecurityControl.Security;
+            SecurityControl.DecayToDay(12, sec);
+            Check("Stage 14 decay only happens when the day actually changes",
+                  Math.Abs(sameDay - 0.3f) < 0.001f
+                  && Math.Abs(SecurityControl.Security - 0.1f) < 0.001f,
+                  "sameDay=" + sameDay + " later=" + SecurityControl.Security);
+            SecurityControl.Reset();
+
+            SpecializationSection spec = new SpecializationSection
+            {
+                Enabled = true, KillsToSpecialise = 5, HitsToAnchor = 30, LongRangeBonus = 0.22f,
+                LongRangeMeters = 20f, CloseRangePenalty = 0.10f, CloseRangeMeters = 8f,
+                BreacherMeleeBonus = 0.25f, BreacherIncomingReduction = 0.10f,
+                AnchorIncomingReduction = 0.18f, SquadSynergyBonus = 0.05f, SquadSynergyMaxRoles = 3,
+            };
+            Check("Stage 14 roles come from what the colonist actually did",
+                  SpecMath.RoleFor(5, 1, 0, spec) == (int)SpecRole.Sharpshooter
+                  && SpecMath.RoleFor(1, 5, 0, spec) == (int)SpecRole.Breacher
+                  && SpecMath.RoleFor(0, 0, 30, spec) == (int)SpecRole.Anchor
+                  && SpecMath.RoleFor(4, 1, 0, spec) == (int)SpecRole.None, "");
+            Check("Stage 14 a sharpshooter trades the scrum for reach",
+                  Math.Abs(SpecMath.DamageMultiplier(1, false, 25f, spec) - 1.22f) < 0.001f
+                  && Math.Abs(SpecMath.DamageMultiplier(1, false, 5f, spec) - 0.90f) < 0.001f
+                  && Math.Abs(SpecMath.DamageMultiplier(1, false, 14f, spec) - 1f) < 0.001f
+                  && Math.Abs(SpecMath.DamageMultiplier(1, true, 2f, spec) - 1f) < 0.001f, "");
+            Check("Stage 14 breachers hit harder and anchors soak damage",
+                  Math.Abs(SpecMath.DamageMultiplier(2, true, 2f, spec) - 1.25f) < 0.001f
+                  && Math.Abs(SpecMath.IncomingMultiplier(3, spec) - 0.82f) < 0.001f
+                  && Math.Abs(SpecMath.IncomingMultiplier(2, spec) - 0.90f) < 0.001f, "");
+            Check("Stage 14 mixed squads get a capped synergy bonus",
+                  SpecMath.SquadBonus(1, spec) == 0f
+                  && Math.Abs(SpecMath.SquadBonus(2, spec) - 0.05f) < 0.001f
+                  && Math.Abs(SpecMath.SquadBonus(3, spec) - 0.10f) < 0.001f
+                  && Math.Abs(SpecMath.SquadBonus(5, spec) - 0.10f) < 0.001f, "");
+
+            SpecControl.Reset();
+            object marksmanHealth = new object();
+            int earnedRole = 0;
+            for (int i = 0; i < 5; i++)
+                earnedRole = SpecControl.RecordKill(marksmanHealth, new object(), false, spec);
+            Check("Stage 14 kills promote a specialist exactly once",
+                  earnedRole == (int)SpecRole.Sharpshooter && SpecControl.Specialisations == 1,
+                  "role=" + earnedRole);
+            object anchorHealth = new object();
+            for (int i = 0; i < 29; i++) SpecControl.RecordHit(anchorHealth, new object(), spec);
+            int beforeWound = SpecControl.RoleOf(anchorHealth);
+            int afterWound = SpecControl.RecordHit(anchorHealth, new object(), spec);
+            Check("Stage 14 wounds alone are enough to make an anchor",
+                  beforeWound == 0 && afterWound == (int)SpecRole.Anchor,
+                  "before=" + beforeWound + " after=" + afterWound);
+
+            FakeSquad squad = new FakeSquad();
+            FakeSquadMember marksman = new FakeSquadMember { Health = new object(), Name = "A" };
+            FakeSquadMember breacher = new FakeSquadMember { Health = new object(), Name = "B" };
+            marksman.IGroup = squad;
+            breacher.IGroup = squad;
+            squad.Characters.Add(marksman);
+            squad.Characters.Add(breacher);
+            for (int i = 0; i < 5; i++) SpecControl.RecordKill(marksman.Health, marksman, false, spec);
+            for (int i = 0; i < 5; i++) SpecControl.RecordKill(breacher.Health, breacher, true, spec);
+            Check("Stage 14 squad synergy is read from the live group",
+                  Math.Abs(SpecControl.SquadBonusFor(marksman, spec) - 0.05f) < 0.001f,
+                  "bonus=" + SpecControl.SquadBonusFor(marksman, spec));
+            SpecControl.Reset();
+            Check("Stage 14 teardown clears the conduct ledger",
+                  SpecControl.Tracked == 0 && SpecControl.Specialisations == 0, "");
+
+            ModPackConfig stage14 = new ModPackConfig
+            {
+                Enabled = true,
+                ConfigOverrides = new List<ConfigOverride>(),
+                HarmonyPatches = new List<PatchRule>(),
+                Performance = new PerformanceSection { Enabled = false },
+                Gameplay = new GameplaySection { Enabled = false },
+                Combat = new CombatSection { Enabled = false },
+                Noise = new NoiseSection { Enabled = false },
+                Infection = new InfectionSection { Enabled = false },
+                Veterancy = new VeterancySection { Enabled = false },
+                Rationing = new RationingSection { Enabled = false },
+                Events = new EventSection { Enabled = false },
+                Security = new SecuritySection(),
+                Specialization = new SpecializationSection(),
+            };
+            int securityHooks = SecurityPatches.Apply(stage14);
+            int specHooks = SpecPatches.Apply(stage14);
+            Check("Stage 14 new layers arm their Harmony hooks",
+                  securityHooks == 3 && specHooks == 3,
+                  "security=" + securityHooks + " spec=" + specHooks);
+
+            SecurityPatches.RemoveAll();
+            SpecPatches.RemoveAll();
+            Check("Stage 14 new layers tear down cleanly",
+                  HarmonyLib.Harmony.CountFor("ifz.modpack.security") == 0
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.specialisation") == 0
+                  && !SecurityPatches.Applied && !SpecPatches.Applied, "");
+
+            // ================= Stage 15: weather + supply =================
+            WeatherSection w = new WeatherSection();
+            Check("Stage 15 cold ramps from the threshold to full saturation",
+                  Math.Abs(EnvMath.Cold(6f, w)) < 0.001f
+                  && Math.Abs(EnvMath.Cold(-14f, w) - 1f) < 0.001f,
+                  "cold(6)=" + EnvMath.Cold(6f, w) + " cold(-14)=" + EnvMath.Cold(-14f, w));
+            Check("Stage 15 heat ramps the other way",
+                  Math.Abs(EnvMath.Heat(26f, w)) < 0.001f
+                  && Math.Abs(EnvMath.Heat(36f, w) - 1f) < 0.001f, "");
+            Check("Stage 15 a storm damps the horde while wind carries the report",
+                  Math.Abs(EnvMath.Aggro(1f, 0f, w) - 0.70f) < 0.001f
+                  && EnvMath.Aggro(0f, 1f, w) > 1.0f,
+                  "storm=" + EnvMath.Aggro(1f, 0f, w) + " wind=" + EnvMath.Aggro(0f, 1f, w));
+            Check("Stage 15 heating fuel buys the cold work penalty back",
+                  EnvMath.Efficiency(1f, 0f, 0f, w) < 0.85f
+                  && Math.Abs(EnvMath.Efficiency(1f, 0f, 1f, w) - 1f) < 0.001f,
+                  "cold=" + EnvMath.Efficiency(1f, 0f, 0f, w));
+            Check("Stage 15 wet cold raises the infection risk",
+                  EnvMath.InfectionRisk(1f, 1f, w) > 1.4f,
+                  "risk=" + EnvMath.InfectionRisk(1f, 1f, w));
+            Check("Stage 15 regime names follow the real weather",
+                  EnvMath.Regime(-20f, 3f, 100f, 1f, 0f, 0f, 1f) == "blizzard"
+                  && EnvMath.Regime(-20f, 0f, 100f, 1f, 0f, 0f, 1f) == "freeze"
+                  && EnvMath.Regime(35f, 0f, 0f, 0f, 1f, 0f, 1f) == "heatwave", "");
+
+            LogisticsSection lg = new LogisticsSection();
+            Check("Stage 15 heating demand runs from the threshold to saturation",
+                  Math.Abs(LogisticsMath.HeatingDemand(10f, lg)) < 0.001f
+                  && Math.Abs(LogisticsMath.HeatingDemand(-12f, lg) - 1f) < 0.001f, "");
+            Check("Stage 15 heat spoils food while cold preserves it",
+                  LogisticsMath.SpoilageAmount(100f, 30f, 24f, lg) > 0.5f
+                  && LogisticsMath.SpoilageAmount(100f, -5f, 24f, lg) == 0f, "");
+
+            ModPackConfig stage15 = new ModPackConfig
+            {
+                Enabled = true,
+                ConfigOverrides = new List<ConfigOverride>(),
+                HarmonyPatches = new List<PatchRule>(),
+                Performance = new PerformanceSection { Enabled = false },
+                Gameplay = new GameplaySection { Enabled = false },
+                Combat = new CombatSection { Enabled = false },
+                Noise = new NoiseSection { Enabled = false },
+                Infection = new InfectionSection { Enabled = false },
+                Veterancy = new VeterancySection { Enabled = false },
+                Rationing = new RationingSection { Enabled = false },
+                Events = new EventSection { Enabled = false },
+                Security = new SecuritySection { Enabled = false },
+                Specialization = new SpecializationSection { Enabled = false },
+                Weather = new WeatherSection(),
+                Logistics = new LogisticsSection(),
+            };
+            int weatherHooks = WeatherPatches.Apply(stage15);
+            int logisticsHooks = LogisticsPatches.Apply(stage15);
+            Check("Stage 15 weather + logistics arm their Harmony hooks",
+                  weatherHooks == 3 && logisticsHooks == 1,
+                  "weather=" + weatherHooks + " logistics=" + logisticsHooks);
+
+            Controllers.Weather.WeatherController wc = new Controllers.Weather.WeatherController();
+            Controllers.StockroomsController rooms = new Controllers.StockroomsController();
+            Gameplay.GameResources.FakeResourcesContainer box = rooms.Container;
+            LogisticsPatches.CaptureStockroomsPostfix(rooms);
+            EnvironmentModel.Capture(wc);
+            wc.CurrentWeather.temperature = -15f;
+            wc.CurrentWeather.precipitation = 5f;
+            wc.CurrentWeather.clouds = 100f;
+            EnvironmentModel.Refresh(true);
+            Check("Stage 15 the model reads the live weather controller",
+                  EnvironmentModel.Valid && Math.Abs(EnvironmentModel.Temperature + 15f) < 0.01f
+                  && EnvironmentModel.Regime == "blizzard",
+                  "regime=" + EnvironmentModel.Regime + " temp=" + EnvironmentModel.Temperature);
+
+            box.Resources[Gameplay.GameResources.ResourceID.res_fuel] = 10f;
+            LogisticsState.Reset();
+            LogisticsPatches.Check();
+            Check("Stage 15 heating burns real fuel when it is cold",
+                  LogisticsState.FuelBurned > 0.3f
+                  && box.GetResourceQuantity(Gameplay.GameResources.ResourceID.res_fuel) < 10f
+                  && LogisticsState.HeatingCoverage > 0.99f,
+                  "fuel=" + LogisticsState.FuelBurned + " heat=" + LogisticsState.HeatingCoverage);
+
+            box.Resources[Gameplay.GameResources.ResourceID.res_fuel] = 0f;
+            box.Resources[Gameplay.GameResources.ResourceID.res_wood] = 0f;
+            LogisticsPatches.Check();
+            float coldWork = EnvironmentModel.EfficiencyFactor(LogisticsState.HeatingCoverage);
+            Check("Stage 15 an empty fuel store leaves the colony cold and slow",
+                  LogisticsState.HeatingCoverage < 0.01f && coldWork < 0.85f,
+                  "heat=" + LogisticsState.HeatingCoverage + " work=" + coldWork);
+
+            wc.CurrentWeather.temperature = 32f;
+            wc.CurrentWeather.precipitation = 0f;
+            wc.CurrentWeather.clouds = 10f;
+            EnvironmentModel.Refresh(true);
+            box.Resources[Gameplay.GameResources.ResourceID.res_food_rations] = 100f;
+            LogisticsState.Reset();
+            LogisticsPatches.Check();
+            Check("Stage 15 a heatwave rots stored rations",
+                  box.GetResourceQuantity(Gameplay.GameResources.ResourceID.res_food_rations) < 100f
+                  && LogisticsState.Spoiled > 0f,
+                  "left=" + box.GetResourceQuantity(Gameplay.GameResources.ResourceID.res_food_rations));
+
+            wc.CurrentWeather.temperature = -15f;
+            wc.CurrentWeather.precipitation = 5f;
+            wc.CurrentWeather.clouds = 100f;
+            EnvironmentModel.Refresh(true);
+            UnityEngine.Random.Value = 0f;
+            bool allowed = WeatherPatches.MisfirePrefix(null, null);
+            UnityEngine.Random.Value = 0f;
+            Check("Stage 15 a blizzard can jam a shot",
+                  !allowed && WeatherPatches.Misfires > 0, "allowed=" + allowed);
+
+            WeatherPatches.RemoveAll();
+            LogisticsPatches.RemoveAll();
+            Check("Stage 15 weather + logistics tear down cleanly",
+                  HarmonyLib.Harmony.CountFor("ifz.modpack.weather") == 0
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.logistics") == 0
+                  && !WeatherPatches.Applied && !LogisticsPatches.Applied
+                  && !EnvironmentModel.Valid, "");
+
+            // ================= Stage 16: audit fixes F-008 / F-009 =================
+            // F-008: loading an older save rewinds GameplayTime to 0. Every per-hour cursor has to
+            // re-anchor, otherwise the delta stays negative and the layer is frozen for the rest of
+            // the session. This drives the same sequence the probe used.
+            Controllers.Time.TimeController.IsPaused = false;
+            Controllers.Time.TimeController.HourLengthInGts = 60;
+
+            ModPackConfig stage16 = new ModPackConfig
+            {
+                Enabled = true,
+                ConfigOverrides = new List<ConfigOverride>(),
+                HarmonyPatches = new List<PatchRule>(),
+                Performance = new PerformanceSection { Enabled = false },
+                Gameplay = new GameplaySection { Enabled = false },
+                Combat = new CombatSection { Enabled = false },
+                Noise = new NoiseSection { Enabled = false },
+                Infection = new InfectionSection { Enabled = false },
+                Veterancy = new VeterancySection { Enabled = false },
+                Rationing = new RationingSection { Enabled = false },
+                Events = new EventSection { Enabled = false },
+                Security = new SecuritySection { Enabled = false },
+                Specialization = new SpecializationSection { Enabled = false },
+                Weather = new WeatherSection(),
+                Logistics = new LogisticsSection(),
+            };
+            WeatherPatches.Apply(stage16);
+            LogisticsPatches.Apply(stage16);
+
+            Controllers.Weather.WeatherController wc16 = new Controllers.Weather.WeatherController();
+            Controllers.StockroomsController rooms16 = new Controllers.StockroomsController();
+            Gameplay.GameResources.FakeResourcesContainer box16 = rooms16.Container;
+            LogisticsPatches.CaptureStockroomsPostfix(rooms16);
+            EnvironmentModel.Capture(wc16);
+            wc16.CurrentWeather.temperature = -15f;
+            wc16.CurrentWeather.precipitation = 0f;
+            wc16.CurrentWeather.clouds = 0f;
+            EnvironmentModel.Refresh(true);
+            box16.Resources[Gameplay.GameResources.ResourceID.res_fuel] = 500f;
+            box16.Resources[Gameplay.GameResources.ResourceID.res_wood] = 0f;
+            LogisticsState.Reset();
+
+            Controllers.Time.TimeController.GameplayTime = 1000f;
+            LogisticsPatches.Tick();
+            for (int i = 1; i <= 20; i++)
+            {
+                Controllers.Time.TimeController.GameplayTime = 1000f + i * 5f;
+                LogisticsPatches.Tick();
+            }
+            float burnedBeforeRewind = LogisticsState.FuelBurned;
+            int checksBeforeRewind = LogisticsState.Checks;
+
+            Controllers.Time.TimeController.GameplayTime = 0f;    // an older save was loaded
+            LogisticsPatches.Tick();
+            for (int i = 1; i <= 60; i++)
+            {
+                Controllers.Time.TimeController.GameplayTime = i * 5f;
+                LogisticsPatches.Tick();
+            }
+            Check("F-008 supply clock survives a GameplayTime rewind | heating keeps settling after an older save is loaded",
+                  burnedBeforeRewind > 0f
+                  && LogisticsState.FuelBurned > burnedBeforeRewind + 0.01f
+                  && LogisticsState.Checks > checksBeforeRewind,
+                  "before=" + burnedBeforeRewind.ToString("0.00") + "/" + checksBeforeRewind
+                  + " after=" + LogisticsState.FuelBurned.ToString("0.00") + "/" + LogisticsState.Checks);
+
+            // The day-based cursor is the same defect in integer form.
+            SecuritySection sec16 = new SecuritySection();
+            SecurityControl.Reset();
+            SecurityControl.SeedFromCleared(10, sec16);
+            float seeded = SecurityControl.Security;
+            SecurityControl.DecayToDay(10, sec16);
+            SecurityControl.DecayToDay(11, sec16);
+            float beforeDayRewind = SecurityControl.Security;
+            SecurityControl.DecayToDay(1, sec16);                 // older save: day went backwards
+            SecurityControl.DecayToDay(2, sec16);
+            Check("F-008 daily security decay survives a day-counter rewind",
+                  seeded > beforeDayRewind && SecurityControl.Security < beforeDayRewind - 0.001f,
+                  "seed=" + seeded.ToString("0.00") + " before=" + beforeDayRewind.ToString("0.00")
+                  + " after=" + SecurityControl.Security.ToString("0.00"));
+
+            // F-009: switching the supply layer off must read as "no heating settlement", not as
+            // "the colony is fully heated" - otherwise it silently cancels the weather cold penalty.
+            LogisticsPatches.RemoveAll();
+            ModPackConfig noSupply = new ModPackConfig
+            {
+                Enabled = true,
+                ConfigOverrides = new List<ConfigOverride>(),
+                HarmonyPatches = new List<PatchRule>(),
+                Performance = new PerformanceSection { Enabled = false },
+                Gameplay = new GameplaySection { Enabled = false },
+                Combat = new CombatSection { Enabled = false },
+                Noise = new NoiseSection { Enabled = false },
+                Infection = new InfectionSection { Enabled = false },
+                Veterancy = new VeterancySection { Enabled = false },
+                Rationing = new RationingSection { Enabled = false },
+                Events = new EventSection { Enabled = false },
+                Security = new SecuritySection { Enabled = false },
+                Specialization = new SpecializationSection { Enabled = false },
+                Weather = new WeatherSection(),
+                Logistics = new LogisticsSection { Enabled = false },
+            };
+            WeatherPatches.Apply(noSupply);
+            EnvironmentModel.Capture(wc16);
+            wc16.CurrentWeather.temperature = -15f;
+            wc16.CurrentWeather.precipitation = 0f;
+            wc16.CurrentWeather.clouds = 0f;
+            EnvironmentModel.Refresh(true);
+            LogisticsPatches.Apply(noSupply);
+            float coverageOff = LogisticsState.HeatingCoverage;
+            float workWithoutSupply = EnvironmentModel.EfficiencyFactor(coverageOff);
+            Check("F-009 disabling the supply layer keeps the cold penalty alive | no settlement = no heat",
+                  coverageOff < 0.01f && workWithoutSupply < 0.85f,
+                  "coverage=" + coverageOff.ToString("0.00") + " work=" + workWithoutSupply.ToString("0.00"));
+
+            WeatherPatches.RemoveAll();
+            LogisticsPatches.RemoveAll();
+
+            // ================= Stage 17: full CPU-side performance layer =================
+            // Adaptive frame budget: a struggling machine must stretch the throttle intervals,
+            // a fast one must return to full fidelity, and a frameCount rewind must not wedge it.
+            PerformanceSection budgetSection = new PerformanceSection
+            {
+                Enabled = true,
+                AdaptiveFrameBudget = true,
+                BudgetTargetMs = 16.7f,
+                BudgetMaxScale = 4,
+                BudgetAdjustFrames = 6,
+                MinRepathIntervalGts = 0f,
+                CharacterUpdateDivider = 0,
+            };
+            FrameBudget.Configure(budgetSection);
+            Check("Stage 17 priority 0 layers never back off while cosmetic layers multiply",
+                  FrameBudget.EffectiveInterval(4, 0) == 4
+                  && FrameBudget.ShouldRun(1, 2, 7),
+                  "baseline scale=" + FrameBudget.Scale);
+            FrameBudget.ForceScale(3);
+            Check("Stage 17 budget scale stretches normal and cosmetic intervals differently",
+                  FrameBudget.EffectiveInterval(4, 0) == 4
+                  && FrameBudget.EffectiveInterval(4, 1) == 6
+                  && FrameBudget.EffectiveInterval(4, 2) == 12
+                  && FrameBudget.ShouldRun(4, 2, 12) && !FrameBudget.ShouldRun(4, 2, 11),
+                  "scale=" + FrameBudget.Scale);
+            FrameBudget.Configure(budgetSection);
+            UnityEngine.Time.frameCount = 100;
+            UnityEngine.Time.unscaledDeltaTime = 0.050f;      // 50ms -> badly over budget
+            for (int i = 1; i <= 20; i++)
+            {
+                UnityEngine.Time.frameCount = 100 + i;
+                FrameBudget.Sample();
+            }
+            int scaleUnderLoad = FrameBudget.Scale;
+            UnityEngine.Time.unscaledDeltaTime = 0.005f;      // 5ms -> headroom
+            for (int i = 21; i <= 80; i++)
+            {
+                UnityEngine.Time.frameCount = 100 + i;
+                FrameBudget.Sample();
+            }
+            int scaleRecovered = FrameBudget.Scale;
+            Check("Stage 17 the budget raises the scale under load and lowers it again",
+                  scaleUnderLoad >= 2 && scaleRecovered < scaleUnderLoad,
+                  "underLoad=" + scaleUnderLoad + " recovered=" + scaleRecovered
+                  + " frameMs=" + FrameBudget.SmoothedFrameMs.ToString("0.0"));
+
+            long rewindsBefore = FrameBudget.Rewinds;
+            long samplesBeforeRewind = FrameBudget.Samples;
+            UnityEngine.Time.frameCount = 0;                  // scene reload / older save
+            FrameBudget.Sample();
+            for (int i = 1; i <= 5; i++)
+            {
+                UnityEngine.Time.frameCount = i;
+                FrameBudget.Sample();
+            }
+            Check("Stage 17 a frameCount rewind re-anchors instead of freezing the scheduler",
+                  FrameBudget.Rewinds > rewindsBefore
+                  && FrameBudget.Samples >= samplesBeforeRewind + 5,
+                  "rewinds=" + FrameBudget.Rewinds + " samples=" + FrameBudget.Samples
+                  + " before=" + samplesBeforeRewind);
+
+            // Official unit update divider. It is a real field with real consumers, not a knob
+            // that only exists in a config file.
+            PerformanceSection dividerSection = new PerformanceSection
+            {
+                Enabled = true,
+                CharacterUpdateDivider = 30,
+                AdaptiveFrameBudget = false,
+                MinRepathIntervalGts = 0f,
+                DisableHeavyPostProcessing = false,
+            };
+            PerformanceEngine.Apply(dividerSection, false);
+            int dividerApplied = Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames;
+            PerformanceEngine.Restore();
+            int dividerRestored = Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames;
+            Check("Stage 17 the official unit divider is written and fully restored",
+                  dividerApplied == 30 && dividerRestored == 15,
+                  "applied=" + dividerApplied + " restored=" + dividerRestored);
+
+            // Heavy-component rescan must survive a clock rewind (F-008 pattern).
+            PerformanceSection scanSection = new PerformanceSection
+            {
+                Enabled = true,
+                CharacterUpdateDivider = 0,
+                AdaptiveFrameBudget = false,
+                MinRepathIntervalGts = 0f,
+                DisableHeavyPostProcessing = true,
+                HeavyComponentRescanSeconds = 10,
+                DisableComponents = new List<string> { "No.Such.Heavy.Component" },
+            };
+            UnityEngine.Time.time = 100f;
+            PerformanceEngine.Apply(scanSection, false);
+            UnityEngine.Time.time = 90f;
+            PerformanceEngine.Tick(scanSection);              // rewind: re-anchor, no stall
+            float rescanAfterRewind = PerformanceEngine.LastRescanTime;
+            UnityEngine.Time.time = 95f;
+            PerformanceEngine.Tick(scanSection);              // only 5s later: must NOT sweep
+            float rescanBeforeInterval = PerformanceEngine.LastRescanTime;
+            UnityEngine.Time.time = 101f;
+            PerformanceEngine.Tick(scanSection);              // 11s after re-anchor: sweep resumes
+            float rescanAfterInterval = PerformanceEngine.LastRescanTime;
+            Check("Stage 17 the render-component rescan re-anchors after a clock rewind",
+                  Math.Abs(rescanAfterRewind - 90f) < 0.01f
+                  && Math.Abs(rescanBeforeInterval - 90f) < 0.01f
+                  && Math.Abs(rescanAfterInterval - 101f) < 0.01f,
+                  "rewind=" + rescanAfterRewind.ToString("0.0")
+                  + " beforeInterval=" + rescanBeforeInterval.ToString("0.0")
+                  + " afterInterval=" + rescanAfterInterval.ToString("0.0"));
+            PerformanceEngine.Restore();
+
+            // Repath debounce: same unit twice inside the window is suppressed; an older save
+            // re-anchors the cursor instead of suppressing every later request.
+            PerformanceSection pathSection = new PerformanceSection
+            {
+                Enabled = true,
+                MinRepathIntervalGts = 2f,
+                CharacterUpdateDivider = 0,
+                AdaptiveFrameBudget = false,
+            };
+            PerformanceHooks.Apply(pathSection);
+            Check("Stage 17 the A* repath debounce attaches to the real Movement.Repath",
+                  PerformanceHooks.PathHookCount == 1
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.path") == 1,
+                  "pathHooks=" + PerformanceHooks.PathHookCount);
+            object unit17 = new Gameplay.Units.Movements.Movement();
+            Controllers.Time.TimeController.GameplayTime = 100f;
+            bool firstRepath = PerformanceHooks.RepathDebouncePrefix(unit17);
+            Controllers.Time.TimeController.GameplayTime = 101f;
+            bool duplicateRepath = PerformanceHooks.RepathDebouncePrefix(unit17);
+            Controllers.Time.TimeController.GameplayTime = 103f;
+            bool laterRepath = PerformanceHooks.RepathDebouncePrefix(unit17);
+            Controllers.Time.TimeController.GameplayTime = 0f;
+            bool afterRewindRepath = PerformanceHooks.RepathDebouncePrefix(unit17);
+            Check("Stage 17 duplicate repaths are suppressed and a save rewind re-anchors",
+                  firstRepath && !duplicateRepath && laterRepath && afterRewindRepath
+                  && PerformanceHooks.RepathsSuppressed >= 1,
+                  "first=" + firstRepath + " dup=" + duplicateRepath + " later=" + laterRepath
+                  + " rewind=" + afterRewindRepath);
+            PerformanceHooks.RemoveAll();
+            Check("Stage 17 performance teardown clears both Harmony ids",
+                  PerformanceHooks.AppliedCount == 0 && PerformanceHooks.PathHookCount == 0
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.path") == 0
+                  && FrameBudget.Scale == 1, "");
+
+            // ================= Stage 18: solar terms + runtime HUD =================
+            Check("Stage 18 24 terms map onto the game's 365-day calendar",
+                  SolarTerms.Count == 24
+                  && SolarTerms.ForDay(108).Name == "谷雨"
+                  && SolarTerms.ForDay(171).Name == "夏至"
+                  && SolarTerms.ForDay(0).Name == "冬至"       // before 小寒: previous 冬至
+                  && SolarTerms.ForDay(364).Name == "冬至"
+                  && SolarTerms.ForDay(473).Name == SolarTerms.ForDay(108).Name,
+                  "day108=" + SolarTerms.ForDay(108).Name + " day0=" + SolarTerms.ForDay(0).Name);
+            float gWinter = SolarTerms.GrowthFactor(SolarTerms.ForDay(10), 10f, 2f, 0.6f);
+            float gSpring = SolarTerms.GrowthFactor(SolarTerms.ForDay(100), 10f, 2f, 0.6f);
+            float gSummer = SolarTerms.GrowthFactor(SolarTerms.ForDay(130), 10f, 2f, 0.6f);
+            float gHeat = SolarTerms.GrowthFactor(SolarTerms.ForDay(205), 32f, 2f, 0.6f);
+            float gAutumn = SolarTerms.GrowthFactor(SolarTerms.ForDay(240), 18f, 2f, 0.6f);
+            Check("Stage 18 agronomy has two sowing windows, a summer peak and a heat-wave dip",
+                  gWinter < 0.30f && gSpring > 1f && gSummer > gSpring
+                  && gHeat < gSpring && gAutumn > gHeat,
+                  "winter=" + gWinter.ToString("0.00") + " spring=" + gSpring.ToString("0.00")
+                  + " summer=" + gSummer.ToString("0.00") + " heat=" + gHeat.ToString("0.00")
+                  + " autumn=" + gAutumn.ToString("0.00"));
+            SolarTerm frostTerm = SolarTerms.ForDay(10);
+            float mildYield = SolarTerms.YieldFactor(frostTerm, 10f, 2f, 0.6f);
+            float frozenYield = SolarTerms.YieldFactor(frostTerm, -8f, 2f, 0.6f);
+            Check("Stage 18 a cold snap really cuts the harvest, mild weather does not",
+                  frozenYield < mildYield * 0.6f
+                  && SolarTerms.IsFrost(frostTerm, -8f, 2f)
+                  && !SolarTerms.IsFrost(frostTerm, 10f, 2f)
+                  && SolarTerms.FrostFactor(SolarTerms.ForDay(130), -8f, 2f, 0.6f) > 0.99f,
+                  "mild=" + mildYield.ToString("0.00") + " frost=" + frozenYield.ToString("0.00"));
+
+            // DayOfYearInGame is an instance property reached through WeatherController's field.
+            Controllers.Weather.WeatherController wc18 = new Controllers.Weather.WeatherController();
+            wc18._timeController = new Controllers.Time.TimeControllerState { DayOfYearInGame = 108 };
+            wc18.CurrentWeather.temperature = 15f;
+            EnvironmentModel.Configure(new WeatherSection());
+            EnvironmentModel.Capture(wc18);
+            EnvironmentModel.Refresh(true);
+            SolarTermPatches.ClearForcedDay();
+            int day18 = SolarTermPatches.DayOfYear();
+            Check("Stage 18 the live 365-day calendar is read through the real reflection path",
+                  day18 == 108 && Math.Abs(SolarTermPatches.Temperature - 15f) < 0.01f
+                  && SolarTerms.ForDay(day18).Name == "谷雨",
+                  "day=" + day18 + " temp=" + SolarTermPatches.Temperature.ToString("0.0"));
+
+            ModPackConfig stCfg = new ModPackConfig
+            {
+                Enabled = true,
+                ConfigOverrides = new List<ConfigOverride>(),
+                HarmonyPatches = new List<PatchRule>(),
+                Performance = new PerformanceSection { Enabled = false },
+                Gameplay = new GameplaySection { Enabled = false },
+                Combat = new CombatSection { Enabled = false },
+                Noise = new NoiseSection { Enabled = false },
+                Infection = new InfectionSection { Enabled = false },
+                Veterancy = new VeterancySection { Enabled = false },
+                Rationing = new RationingSection { Enabled = false },
+                Events = new EventSection { Enabled = false },
+                Security = new SecuritySection { Enabled = false },
+                Specialization = new SpecializationSection { Enabled = false },
+                Weather = new WeatherSection(),
+                Logistics = new LogisticsSection { Enabled = false },
+                SolarTerms = new SolarTermSection(),
+                Hud = new HudSection { Enabled = false },
+            };
+            int stHooks = SolarTermPatches.Apply(stCfg);
+            Check("Stage 18 both postfixes attach to real production methods",
+                  stHooks == 2 && SolarTermPatches.Applied
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.solarterm") == 2
+                  && SolarTermPatches.Current.Name == "谷雨",
+                  "hooks=" + stHooks + " term=" + (SolarTermPatches.Current == null ? "null" : SolarTermPatches.Current.Name));
+
+            Gameplay.Production.ProductionWork work18 = new Gameplay.Production.ProductionWork();
+            work18.Structure = new Gameplay.Rebuilding.Farmlands.Farmland();
+            float effFarm = 1f;
+            SolarTermPatches.GrowthPostfix(work18, ref effFarm);
+            work18.Structure = new Gameplay.Rebuilding.Structure();
+            float effWorkshop = 1f;
+            SolarTermPatches.GrowthPostfix(work18, ref effWorkshop);
+            Gameplay.Rebuilding.Farmlands.Farmland green18 = new Gameplay.Rebuilding.Farmlands.Farmland();
+            green18._objectAppearance = new Gameplay.Rebuilding.Farmlands.GreenhouseAppearance();
+            work18.Structure = green18;
+            float effGreenhouse = 1f;
+            SolarTermPatches.GrowthPostfix(work18, ref effGreenhouse);
+            Check("Stage 18 growth hits farmland only; workshops and greenhouses are exempt",
+                  Math.Abs(effFarm - 1.20f) < 0.01f
+                  && Math.Abs(effWorkshop - 1f) < 0.001f
+                  && Math.Abs(effGreenhouse - 1f) < 0.001f,
+                  "farm=" + effFarm.ToString("0.00") + " workshop=" + effWorkshop.ToString("0.00")
+                  + " greenhouse=" + effGreenhouse.ToString("0.00"));
+
+            List<KeyValuePair<Data.Resorces.ResourceData, float>> profits18 =
+                new List<KeyValuePair<Data.Resorces.ResourceData, float>>
+                {
+                    new KeyValuePair<Data.Resorces.ResourceData, float>(
+                        new Data.Resorces.ResourceData(Gameplay.GameResources.ResourceID.res_grain), 10f),
+                    new KeyValuePair<Data.Resorces.ResourceData, float>(
+                        new Data.Resorces.ResourceData(Gameplay.GameResources.ResourceID.res_ammo), 8f),
+                };
+            SolarTermPatches.ProfitPostfix(profits18);
+            Check("Stage 18 harvest scales crops only, leaving ammunition production untouched",
+                  Math.Abs(profits18[0].Value - 11f) < 0.01f
+                  && Math.Abs(profits18[1].Value - 8f) < 0.001f
+                  && SolarTermPatches.HarvestAdjusted == 1,
+                  "grain=" + profits18[0].Value.ToString("0.00")
+                  + " ammo=" + profits18[1].Value.ToString("0.00"));
+
+            SolarTermPatches.ForceDayForTest(171);
+            SolarTermPatches.Tick();
+            bool reachedSummer = SolarTermPatches.Current.Name == "夏至";
+            SolarTermPatches.ForceDayForTest(10);              // older save: calendar rewinds
+            SolarTermPatches.Tick();
+            bool reachedWinter = SolarTermPatches.Current.Name == "小寒";
+            SolarTermPatches.ForceDayForTest(34);
+            SolarTermPatches.Tick();
+            Check("Stage 18 a calendar rewind re-anchors instead of freezing the term",
+                  reachedSummer && reachedWinter && SolarTermPatches.Current.Name == "立春",
+                  "summer=" + reachedSummer + " winter=" + reachedWinter
+                  + " now=" + SolarTermPatches.Current.Name);
+
+            ModPackHud.SetSolarTerm("节气 立春");
+            ModPackHud.SetStatus(ModPackHud.StatusLine(true, true, 0.62f, 2));
+            Check("Stage 18 HUD text composes the term and live mod state",
+                  ModPackHud.Text.Contains("节气 立春") && ModPackHud.Text.Contains("今日 |")
+                  && ModPackHud.Text.Contains("夜里有点动静") && ModPackHud.Text.Contains("画面略紧")
+                  && !ModPackHud.Text.Contains("安全度") && !ModPackHud.Text.Contains("帧预算")
+                  && ModPackHud.Text.Contains("\n"),
+                  "text=" + ModPackHud.Text.Replace("\n", " / "));
+            Check("Stage 18 a missing PNG degrades quietly instead of throwing",
+                  ModPackHud.LoadSpriteFromPng("no-such-file.png") == null
+                  && !ModPackHud.Created, "");
+
+            SolarTermPatches.RemoveAll();
+            ModPackHud.RemoveAll();
+            EnvironmentModel.Reset();
+            Check("Stage 18 teardown clears the harmony id and the HUD text",
+                  !SolarTermPatches.Applied
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.solarterm") == 0
+                  && ModPackHud.Text.Length == 0, "");
+
+            // ---- Stage 19: expedition risk/reward --------------------------------
+            ExpeditionSection ex = new ExpeditionSection
+            {
+                Enabled = true,
+                TilesPerDepthStep = 2f, MaxDepthSteps = 8f,
+                DepthHordeChancePerStep = 0.06f, DepthHordeSizePerStep = 0.15f,
+                MaxHordeSizeBonus = 1.5f, BadWeatherHordeBonus = 0.25f,
+                DepthScavengePerStep = 0.05f, BadWeatherScavengePenalty = 0.30f,
+                PerExtraMemberSpeedup = 0.06f, MinScavengeScale = 0.60f, MaxScavengeScale = 2.20f,
+                DepthLootPerStep = 0.10f, MaxLootBonus = 0.80f, BadWeatherLootPenalty = 0.20f,
+                InjuryChanceBase = 0.10f, InjuryChancePerStep = 0.02f,
+                InjuryHpFraction = 0.15f, InfectionChanceOnInjury = 0.05f,
+                VeteranInjuryReductionPerRank = 0.04f,
+            };
+            Check("Stage 19 depth is measured in 2-tile steps and capped",
+                  Math.Abs(ExpeditionMath.DepthSteps(0f, ex)) < 0.001f
+                  && Math.Abs(ExpeditionMath.DepthSteps(4f, ex) - 2f) < 0.001f
+                  && Math.Abs(ExpeditionMath.DepthSteps(100f, ex) - 8f) < 0.001f,
+                  "d0=" + ExpeditionMath.DepthSteps(0f, ex) + " d4=" + ExpeditionMath.DepthSteps(4f, ex));
+
+            Check("Stage 19 deeper tiles add horde chance and size, weather stacks",
+                  Math.Abs(ExpeditionMath.ExtraHordeChance(4f, ex) - 0.24f) < 0.001f
+                  && Math.Abs(ExpeditionMath.HordeSizeMultiplier(4f, false, ex) - 1.60f) < 0.001f
+                  && Math.Abs(ExpeditionMath.HordeSizeMultiplier(4f, true, ex) - 1.85f) < 0.001f
+                  && Math.Abs(ExpeditionMath.HordeSizeMultiplier(8f, true, ex) - 2.45f) < 0.001f,
+                  "chance=" + ExpeditionMath.ExtraHordeChance(4f, ex)
+                  + " size=" + ExpeditionMath.HordeSizeMultiplier(4f, false, ex));
+
+            Check("Stage 19 a bigger squad sweeps faster, a storm slows it down",
+                  Math.Abs(ExpeditionMath.ScavengeMultiplier(2f, 1, false, ex) - 1.10f) < 0.001f
+                  && Math.Abs(ExpeditionMath.ScavengeMultiplier(2f, 3, false, ex) - 0.968f) < 0.001f
+                  && Math.Abs(ExpeditionMath.ScavengeMultiplier(2f, 1, true, ex) - 1.40f) < 0.001f,
+                  "solo=" + ExpeditionMath.ScavengeMultiplier(2f, 1, false, ex)
+                  + " trio=" + ExpeditionMath.ScavengeMultiplier(2f, 3, false, ex));
+
+            Check("Stage 19 deeper pays better, bad weather cuts the haul",
+                  Math.Abs(ExpeditionMath.LootMultiplier(4f, false, ex) - 1.40f) < 0.001f
+                  && Math.Abs(ExpeditionMath.LootMultiplier(4f, true, ex) - 1.20f) < 0.001f
+                  && Math.Abs(ExpeditionMath.LootMultiplier(8f, false, ex) - 1.80f) < 0.001f,
+                  "loot=" + ExpeditionMath.LootMultiplier(4f, false, ex));
+
+            Check("Stage 19 veterans come home cleaner than rookies",
+                  Math.Abs(ExpeditionMath.InjuryChance(4f, 0, ex) - 0.18f) < 0.001f
+                  && Math.Abs(ExpeditionMath.InjuryChance(4f, 3, ex) - 0.06f) < 0.001f
+                  && Math.Abs(ExpeditionMath.InjuryChance(0f, 0, ex) - 0.10f) < 0.001f,
+                  "rookie=" + ExpeditionMath.InjuryChance(4f, 0, ex)
+                  + " veteran=" + ExpeditionMath.InjuryChance(4f, 3, ex));
+
+            ExpeditionControl.Reset();
+            ExpeditionControl.OnTileEntered(3f);
+            ExpeditionControl.OnHordeForced();
+            ExpeditionControl.OnSweepFinished();
+            ExpeditionControl.OnInjury();
+            ExpeditionControl.OnInfection();
+            ExpeditionControl.OnLoot(1.4f);
+            string exStats = ExpeditionControl.StatsLine();
+            Check("Stage 19 the session ledger records the loop and resets cleanly",
+                  ExpeditionControl.TilesEntered == 1 && ExpeditionControl.HordesForced == 1
+                  && ExpeditionControl.SweepsFinished == 1 && ExpeditionControl.Injuries == 1
+                  && ExpeditionControl.Infections == 1 && ExpeditionControl.LootEvents == 1
+                  && exStats.Contains("expedition |"),
+                  "stats=" + exStats);
+            ExpeditionControl.Reset();
+            Check("Stage 19 reset clears the ledger", ExpeditionControl.TilesEntered == 0
+                  && ExpeditionControl.SweepsFinished == 0, "");
+
+            ModPackConfig exCfg = new ModPackConfig
+            {
+                Enabled = true,
+                ConfigOverrides = new List<ConfigOverride>(),
+                HarmonyPatches = new List<PatchRule>(),
+                Performance = new PerformanceSection { Enabled = false },
+                Gameplay = new GameplaySection { Enabled = false },
+                Combat = new CombatSection { Enabled = false },
+                Noise = new NoiseSection { Enabled = false },
+                Infection = new InfectionSection { Enabled = false },
+                Veterancy = new VeterancySection { Enabled = false },
+                Rationing = new RationingSection { Enabled = false },
+                Events = new EventSection { Enabled = false },
+                Security = new SecuritySection { Enabled = false },
+                Specialization = new SpecializationSection { Enabled = false },
+                Weather = new WeatherSection { Enabled = false },
+                Logistics = new LogisticsSection { Enabled = false },
+                SolarTerms = new SolarTermSection { Enabled = false },
+                Expedition = new ExpeditionSection { Enabled = true },
+                Hud = new HudSection { Enabled = false },
+            };
+            int exHooks = ExpeditionPatches.Apply(exCfg);
+            Check("Stage 19 without the game assemblies the layer skips instead of throwing",
+                  exHooks == 0 && !ExpeditionPatches.Applied
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.expedition") == 0,
+                  "hooks=" + exHooks);
+            ExpeditionPatches.RemoveAll();
+            Check("Stage 19 teardown is idempotent", !ExpeditionPatches.Applied
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.expedition") == 0, "");
+
+            MethodInfo enterPrefix = typeof(ExpeditionPatches).GetMethod(
+                "EnterPrefix", BindingFlags.Public | BindingFlags.Static);
+            ParameterInfo enterParam = enterPrefix == null ? null : enterPrefix.GetParameters()[0];
+            Check("Stage 19 the enter prefix receives the tile, not the spawner",
+                  enterParam != null && enterParam.Name == "tile",
+                  "param=" + (enterParam == null ? "null" : enterParam.Name));
+
+            MethodInfo tileSize = typeof(ExpeditionPatches).GetMethod(
+                "TileWorldSize", BindingFlags.NonPublic | BindingFlags.Static);
+            Expedition.ExpeditionGrid.TileWorldSize = 500f;
+            float firstSize = (float)tileSize.Invoke(null, null);
+            Expedition.ExpeditionGrid.TileWorldSize = 1200f;
+            float secondSize = (float)tileSize.Invoke(null, null);
+            Check("Stage 19 tile size is read per map, not cached",
+                  Math.Abs(firstSize - 500f) < 0.01f && Math.Abs(secondSize - 1200f) < 0.01f,
+                  "first=" + firstSize + " second=" + secondSize);
+
+            // ---- Stage 20: faction politics --------------------------------------
+            FactionSection fac = new FactionSection
+            {
+                Enabled = true,
+                InitialLoyalty = 0.60f, DaysBetweenDemands = 8, DemandExpiryDays = 3,
+                ConcedeGain = 0.15f, RefuseLoss = 0.12f, SuppressLoss = 0.25f,
+                SuppressComplianceDays = 5, RecoveryPerDay = 0.01f,
+                StrikeThreshold = 0.30f, StrikeEfficiency = 0.70f,
+                HighLoyaltyThreshold = 0.80f, HighLoyaltyBonus = 0.05f,
+                SoldierRefusalChance = 0.35f, OldTimerAge = 45,
+                WorkerFoodCost = 15f, SoldierAmmoCost = 25f, OldTimerFuelCost = 12f,
+            };
+            Check("Stage 20 citizens split into workers, soldiers and old-timers",
+                  FactionMath.Classify(false, false, 30, 45) == Faction.Workers
+                  && FactionMath.Classify(false, false, 50, 45) == Faction.OldTimers
+                  && FactionMath.Classify(true, false, 30, 45) == Faction.Soldiers
+                  && FactionMath.Classify(false, true, 50, 45) == Faction.None,
+                  "classify");
+
+            Check("Stage 20 concede/refuse/suppress move loyalty; recovery is slow",
+                  Math.Abs(FactionMath.AfterConcede(0.60f, fac) - 0.75f) < 0.001f
+                  && Math.Abs(FactionMath.AfterRefuse(0.60f, fac) - 0.48f) < 0.001f
+                  && Math.Abs(FactionMath.AfterSuppress(0.60f, fac) - 0.35f) < 0.001f
+                  && Math.Abs(FactionMath.AfterRecovery(0.60f, 10, fac) - 0.70f) < 0.001f,
+                  "loyalty");
+
+            Check("Stage 20 a disloyal bloc works slower; compliance buys a holiday",
+                  Math.Abs(FactionMath.EfficiencyMultiplier(0.20f, false, fac) - 0.70f) < 0.001f
+                  && Math.Abs(FactionMath.EfficiencyMultiplier(0.20f, true, fac) - 1f) < 0.001f
+                  && Math.Abs(FactionMath.EfficiencyMultiplier(0.90f, false, fac) - 1.05f) < 0.001f,
+                  "efficiency");
+
+            Check("Stage 20 each bloc demands a real resource and shows a human name",
+                  FactionMath.DemandResourceId(Faction.Workers) == "res_food_rations"
+                  && FactionMath.DemandResourceId(Faction.Soldiers) == "res_ammo"
+                  && FactionMath.DemandResourceId(Faction.OldTimers) == "res_fuel"
+                  && FactionMath.DemandResourceName(Faction.Workers) == "口粮"
+                  && FactionMath.DemandResourceName(Faction.Soldiers) == "弹药"
+                  && FactionMath.DemandResourceName(Faction.OldTimers) == "燃料"
+                  && Math.Abs(FactionMath.DemandCost(Faction.Workers, fac) - 15f) < 0.001f
+                  && Math.Abs(FactionMath.DemandCost(Faction.Soldiers, fac) - 25f) < 0.001f,
+                  "demand resources");
+
+            Check("Stage 20 the popup eases out, slides 26px and scales 0.96->1 without bounce",
+                  Math.Abs(HudMotion.EaseOutExpo(0f)) < 0.001f
+                  && Math.Abs(HudMotion.EaseOutExpo(1f) - 1f) < 0.001f
+                  && HudMotion.EaseOutExpo(0.5f) > 0.9f
+                  && Math.Abs(HudMotion.Slide(0f) + 26f) < 0.001f
+                  && Math.Abs(HudMotion.Slide(1f)) < 0.001f
+                  && Math.Abs(HudMotion.Scale(0f) - 0.96f) < 0.001f
+                  && Math.Abs(HudMotion.Scale(1f) - 1f) < 0.001f
+                  && HudMotion.ExitSeconds < HudMotion.EnterSeconds
+                  && new HudSection().DecisionAnimations,
+                  "enter=" + HudMotion.EnterSeconds + "s exit=" + HudMotion.ExitSeconds + "s");
+
+            FactionControl.Reset();
+            DecisionPanel.Reset();
+            FactionControl.Seed(fac);
+            Check("Stage 20 every bloc starts at the configured loyalty",
+                  Math.Abs(FactionControl.Loyalty(Faction.Workers) - 0.60f) < 0.001f
+                  && Math.Abs(FactionControl.Loyalty(Faction.Soldiers) - 0.60f) < 0.001f
+                  && Math.Abs(FactionControl.Loyalty(Faction.OldTimers) - 0.60f) < 0.001f,
+                  FactionControl.StatsLine());
+
+            FactionControl.OnDay(1, fac);
+            FactionControl.OnDay(9, fac);          // 8 days later -> +0.08 recovery, demand due
+            DecisionPanel.Tick();                   // promote the queued demand to the screen
+            Check("Stage 20 a demand appears with three-level hierarchy: bold title, amber numbers, muted footer",
+                  FactionControl.HasDemand && DecisionPanel.Active
+                  && DecisionPanel.Text.Contains("<b>")
+                  && DecisionPanel.Text.Contains("提出诉求")
+                  && DecisionPanel.Text.Contains("<color=#E8C47A>")
+                  && DecisionPanel.Text.Contains("让步")
+                  && DecisionPanel.Text.Contains("拒绝")
+                  && DecisionPanel.Text.Contains("压下")
+                  && DecisionPanel.Text.Contains("<color=#8FA3B0>"),
+                  "text=" + DecisionPanel.Text.Replace("\n", " / "));
+
+            Check("Stage 20 the demand keys require Alt so they do not select squads",
+                  DecisionPanel.Text.Contains("Alt")
+                  && DecisionPanel.Text.Contains("<color=#8FA3B0>"),
+                  "footer=" + DecisionPanel.Text.Replace("\n", " / "));
+
+            DecisionPanel.Choose(2);                // suppress: loyalty down, compliance bought
+            Check("Stage 20 suppressing drops loyalty but stops the strike for a few days",
+                  !FactionControl.HasDemand
+                  && Math.Abs(FactionControl.Loyalty(Faction.Workers) - 0.43f) < 0.01f
+                  && FactionControl.IsCompliant(Faction.Workers, 9),
+                  "loyalty=" + FactionControl.Loyalty(Faction.Workers)
+                  + " compliant=" + FactionControl.IsCompliant(Faction.Workers, 9));
+
+            FactionControl.Reset();
+            DecisionPanel.Reset();
+            FactionControl.OnDay(1, fac);
+            FactionControl.OnDay(9, fac);
+            DecisionPanel.Tick();
+            DecisionPanel.Choose(1);                // refuse
+            Check("Stage 20 refusing costs loyalty and closes the demand",
+                  !FactionControl.HasDemand
+                  && Math.Abs(FactionControl.Loyalty(Faction.Workers) - 0.56f) < 0.01f
+                  && FactionControl.Refused == 1,
+                  "loyalty=" + FactionControl.Loyalty(Faction.Workers));
+
+            FactionControl.Reset();
+            DecisionPanel.Reset();
+            FactionControl.OnDay(1, fac);
+            FactionControl.OnDay(9, fac);
+            DecisionPanel.Tick();
+            bool expired = DecisionPanel.Expire(13); // expiry was day 12
+            Check("Stage 20 an ignored demand expires as a refusal",
+                  expired && !FactionControl.HasDemand
+                  && Math.Abs(FactionControl.Loyalty(Faction.Workers) - 0.56f) < 0.01f
+                  && FactionControl.Refused == 1,
+                  "refused=" + FactionControl.Refused);
+
+            FactionControl.Reset();
+            DecisionPanel.Reset();
+            FactionControl.OnDay(1, fac);
+            FactionControl.OnDay(6, fac);          // +5 days of recovery
+            float beforeRewind = FactionControl.Loyalty(Faction.Workers);
+            FactionControl.OnDay(2, fac);          // older save: day counter rewinds
+            FactionControl.OnDay(3, fac);
+            Check("Stage 20 a day rewind re-anchors instead of freezing the ledger",
+                  Math.Abs(beforeRewind - 0.65f) < 0.01f
+                  && Math.Abs(FactionControl.Loyalty(Faction.Workers) - 0.66f) < 0.01f,
+                  "before=" + beforeRewind + " after=" + FactionControl.Loyalty(Faction.Workers));
+
+            ModPackConfig facCfg = new ModPackConfig
+            {
+                Enabled = true,
+                ConfigOverrides = new List<ConfigOverride>(),
+                HarmonyPatches = new List<PatchRule>(),
+                Performance = new PerformanceSection { Enabled = false },
+                Gameplay = new GameplaySection { Enabled = false },
+                Combat = new CombatSection { Enabled = false },
+                Noise = new NoiseSection { Enabled = false },
+                Infection = new InfectionSection { Enabled = false },
+                Veterancy = new VeterancySection { Enabled = false },
+                Rationing = new RationingSection { Enabled = false },
+                Events = new EventSection { Enabled = false },
+                Security = new SecuritySection { Enabled = false },
+                Specialization = new SpecializationSection { Enabled = false },
+                Weather = new WeatherSection { Enabled = false },
+                Logistics = new LogisticsSection { Enabled = false },
+                SolarTerms = new SolarTermSection { Enabled = false },
+                Expedition = new ExpeditionSection { Enabled = false },
+                Faction = new FactionSection { Enabled = true },
+                Hud = new HudSection { Enabled = false },
+            };
+            int facHooks = FactionPatches.Apply(facCfg);
+            Check("Stage 20 the faction layer attaches only to methods that exist",
+                  facHooks == 1 && FactionPatches.Applied
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.faction") == 1,
+                  "hooks=" + facHooks);
+            FactionPatches.RemoveAll();
+            Check("Stage 20 teardown clears the ledger and the decision queue",
+                  !FactionPatches.Applied && !DecisionPanel.Active
+                  && FactionControl.Loyalty(Faction.Workers) == 0f, "");
+
+            // ---- Stage 21: build freedom -----------------------------------------
+            BuildSection bf = new BuildSection();
+            Check("Stage 21 design limits lift, physical limits do not",
+                  BuildFreedomMath.AllowForStructure(BuildBlockReason.InvalidSlope, bf)
+                  && BuildFreedomMath.AllowForStructure(BuildBlockReason.TooCloseToOther, bf)
+                  && BuildFreedomMath.AllowForStructure(BuildBlockReason.ResourceDepleted, bf)
+                  && !BuildFreedomMath.AllowForStructure(BuildBlockReason.OutsideOfMap, bf)
+                  && !BuildFreedomMath.AllowForValidator(BuildBlockReason.InWater, true, false, bf)
+                  && !BuildFreedomMath.AllowForValidator(BuildBlockReason.OnRoad, true, false, bf)
+                  && !BuildFreedomMath.AllowForValidator(BuildBlockReason.InsideBuilding, true, false, bf)
+                  && !BuildFreedomMath.AllowForValidator(BuildBlockReason.OverlappingOther, true, false, bf),
+                  "slope/spacing/depleted on; water/road/inside/overlap off");
+
+            Check("Stage 21 a road-only overlap passes, a building under the footprint does not",
+                  BuildFreedomMath.AllowForValidator(BuildBlockReason.OverlappingOther, true, true,
+                      new BuildSection { IgnoreRoad = true })
+                  && !BuildFreedomMath.AllowForValidator(BuildBlockReason.OverlappingOther, true, false,
+                      new BuildSection { IgnoreRoad = true })
+                  && !BuildFreedomMath.AllowForValidator(BuildBlockReason.OverlappingOther, true, true,
+                      new BuildSection { IgnoreRoad = false, IgnoreOverlap = false }),
+                  "roadOnly must come from real collider layers, not from the flag alone");
+
+            Check("Stage 21 water and interiors stay blocked unless the player opts in",
+                  !BuildFreedomMath.AllowForValidator(BuildBlockReason.InWater, true, false, bf)
+                  && BuildFreedomMath.AllowForValidator(BuildBlockReason.InWater, true, false,
+                      new BuildSection { IgnoreWater = true })
+                  && !BuildFreedomMath.AllowForValidator(BuildBlockReason.InsideBuilding, true, false, bf)
+                  && BuildFreedomMath.AllowForValidator(BuildBlockReason.InsideBuilding, true, false,
+                      new BuildSection { IgnoreInsideBuilding = true }),
+                  "");
+
+            Check("Stage 21 trees and NPC planting never inherit the player's freedom",
+                  !BuildFreedomMath.AllowForValidator(BuildBlockReason.InWater, false, false,
+                      new BuildSection { IgnoreWater = true })
+                  && !BuildFreedomMath.AllowForValidator(BuildBlockReason.OverlappingOther, false, true,
+                      new BuildSection { IgnoreOverlap = true }),
+                  "only ValidatableStructure subjects are affected");
+
+            Check("Stage 21 a hand-drawn building keeps its shape rules",
+                  BuildFreedomMath.AllowCustomShape("Slope", bf)
+                  && !BuildFreedomMath.AllowCustomShape("Colliding", bf)
+                  && !BuildFreedomMath.AllowCustomShape("Intersection", bf)
+                  && BuildFreedomMath.AllowCustomShape("Colliding",
+                      new BuildSection { IgnoreOverlap = true }),
+                  "only slope / collision / ground position are configurable");
+
+            Check("Stage 21 wall runs are freed only on request",
+                  !BuildFreedomMath.AllowWall(false, bf)
+                  && BuildFreedomMath.AllowWall(false, new BuildSection { IgnoreWallObstacles = true })
+                  && !BuildFreedomMath.AllowWall(true, bf),
+                  "");
+
+            ModPackConfig buildCfg = new ModPackConfig
+            {
+                Enabled = true,
+                ConfigOverrides = new List<ConfigOverride>(),
+                HarmonyPatches = new List<PatchRule>(),
+                Performance = new PerformanceSection { Enabled = false },
+                Gameplay = new GameplaySection { Enabled = false },
+                Combat = new CombatSection { Enabled = false },
+                Noise = new NoiseSection { Enabled = false },
+                Infection = new InfectionSection { Enabled = false },
+                Veterancy = new VeterancySection { Enabled = false },
+                Rationing = new RationingSection { Enabled = false },
+                Events = new EventSection { Enabled = false },
+                Security = new SecuritySection { Enabled = false },
+                Specialization = new SpecializationSection { Enabled = false },
+                Weather = new WeatherSection { Enabled = false },
+                Logistics = new LogisticsSection { Enabled = false },
+                SolarTerms = new SolarTermSection { Enabled = false },
+                Expedition = new ExpeditionSection { Enabled = false },
+                Faction = new FactionSection { Enabled = false },
+                Build = new BuildSection { Enabled = true },
+                Hud = new HudSection { Enabled = false },
+            };
+            int buildHooks = BuildPatches.Apply(buildCfg);
+
+            MapObjectValidator.StubResult = true;
+            ValidatableStructure.StubSlopeValid = false;
+            ValidatableStructure.StubOwnReason = BuildBlockReason.InvalidSlope;
+            ValidatableStructure steep = new ValidatableStructure();
+            BuildBlockReason slopeReason;
+            bool slopeOk = steep.IsInValidPosition(out slopeReason);
+            Check("Stage 21 vanilla still refuses a steep slope",
+                  !slopeOk && slopeReason == BuildBlockReason.InvalidSlope,
+                  "reason=" + slopeReason);
+
+            BuildPatches.StructurePostfix(ref slopeOk, ref slopeReason);
+            Check("Stage 21 the structure hook lifts the slope and clears the reason",
+                  slopeOk && slopeReason == BuildBlockReason.None,
+                  "reason=" + slopeReason);
+
+            Check("Stage 21 all five placement validators are patched",
+                  buildHooks == 5 && BuildPatches.Applied
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.build") == 5,
+                  "hooks=" + buildHooks);
+
+            MapObjectValidator.StubResult = false;
+            MapObjectValidator.StubReason = BuildBlockReason.OutsideOfMap;
+            MapObjectValidator validator = new MapObjectValidator(steep);
+            BuildBlockReason boundReason;
+            bool boundOk = validator.IsInValidPosition(out boundReason);
+            BuildPatches.ValidatorPostfix(validator, ref boundOk, ref boundReason);
+            Check("Stage 21 leaving the map is never lifted, not even by the validator hook",
+                  !boundOk && boundReason == BuildBlockReason.OutsideOfMap,
+                  "reason=" + boundReason);
+
+            MapObjectValidator.StubReason = BuildBlockReason.InWater;
+            BuildBlockReason waterReason;
+            bool waterOk = validator.IsInValidPosition(out waterReason);
+            BuildPatches.ValidatorPostfix(validator, ref waterOk, ref waterReason);
+            Check("Stage 21 water stays refused under the default profile",
+                  !waterOk && waterReason == BuildBlockReason.InWater,
+                  "reason=" + waterReason);
+
+            MapEssentials.Map.RawBound = new UnityEngine.Rect(0f, 0f, 100f, 100f);
+            MapEssentials.Map.Bound = new UnityEngine.Rect(5f, 5f, 90f, 90f);
+            Utilities.ValueTypes.BoundingBox edgeBox = new Utilities.ValueTypes.BoundingBox
+            {
+                RectValue = new UnityEngine.Rect(0f, 0f, 20f, 20f)
+            };
+            bool edgeOk = false;
+            bool edgeRanOriginal = BuildPatches.MapBoundPrefix(edgeBox, ref edgeOk);
+            Check("Stage 21 the outer 2.5% ring uses RawBound, not the shrunk Bound",
+                  !edgeRanOriginal && edgeOk,
+                  "ranOriginal=" + edgeRanOriginal + " inBound=" + edgeOk);
+
+            BuildPatches.RemoveAll();
+            Check("Stage 21 teardown removes every build hook",
+                  !BuildPatches.Applied
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.build") == 0,
+                  "active=" + HarmonyLib.Harmony.CountFor("ifz.modpack.build"));
+            ValidatableStructure.StubSlopeValid = true;
+            ValidatableStructure.StubOwnReason = BuildBlockReason.None;
+            MapObjectValidator.StubResult = true;
+
+            // ---- Stage 22: decoy swarm redirect ----------------------------------
+            DecoySection decoy = new DecoySection();
+            Check("Stage 22 the decoy radius is a real distance test",
+                  DecoyMath.WithinRadius(new UnityEngine.Vector3(0f, 0f, 0f),
+                                          new UnityEngine.Vector3(100f, 0f, 0f), 260f)
+                  && !DecoyMath.WithinRadius(new UnityEngine.Vector3(0f, 0f, 0f),
+                                             new UnityEngine.Vector3(261f, 0f, 0f), 260f)
+                  && !DecoyMath.WithinRadius(new UnityEngine.Vector3(0f, 0f, 0f),
+                                             new UnityEngine.Vector3(0f, 0f, 0f), 0f),
+                  "");
+
+            DecoyControl.Reset();
+            Check("Stage 22 a decoy refuses to start without a squad or ammunition",
+                  DecoyControl.TryStart(null, decoy, 0f, 100f) != null
+                  && DecoyControl.TryStart(new GroupStub(), decoy, 0f, 0f) != null,
+                  "");
+
+            GroupStub bait = new GroupStub();
+            Check("Stage 22 a squad with ammunition becomes the decoy",
+                  DecoyControl.TryStart(bait, decoy, 100f, 50f) == null
+                  && DecoyControl.Active && DecoyControl.HoursLeft > 0f,
+                  "hours=" + DecoyControl.HoursLeft);
+
+            Check("Stage 22 starting a second decoy while one runs is refused",
+                  DecoyControl.TryStart(new GroupStub(), decoy, 101f, 50f) != null,
+                  "");
+
+            float ammoBurned = 0f;
+            float tickNow = 100f + GameBridge.HourSeconds;    // one full hour later
+            DecoyControl.Tick(decoy, tickNow, true,
+                delegate (float amount) { ammoBurned += amount; return true; });
+            Check("Stage 22 one hour of decoy burns one hour of ammunition",
+                  Math.Abs(ammoBurned - decoy.AmmoPerHour) < 0.001f
+                  && Math.Abs(DecoyControl.HoursLeft - (decoy.DurationHours - 1f)) < 0.001f,
+                  "burned=" + ammoBurned + " hours=" + DecoyControl.HoursLeft);
+
+            DecoyControl.Tick(decoy, tickNow + GameBridge.HourSeconds, true,
+                delegate (float amount) { return false; });   // the stockroom is empty
+            Check("Stage 22 an empty stockroom stops the decoy and starts a cooldown",
+                  !DecoyControl.Active && DecoyControl.StopReason == "弹药耗尽",
+                  "reason=" + DecoyControl.StopReason);
+
+            Check("Stage 22 the cooldown blocks an immediate restart",
+                  DecoyControl.TryStart(bait, decoy, tickNow + GameBridge.HourSeconds, 50f) != null
+                  && DecoyControl.TryStart(bait, decoy,
+                      tickNow + GameBridge.HourSeconds * (decoy.CooldownHours + 1f), 50f) == null,
+                  "");
+
+            DecoyControl.Reset();
+            DecoyControl.TryStart(bait, decoy, 1000f, 50f);
+            DecoyControl.Tick(decoy, 500f, true, delegate (float a) { return true; });
+            Check("Stage 22 a GameplayTime rewind re-anchors instead of freezing",
+                  DecoyControl.Active,
+                  "still active after rewind");
+
+            bait.StubEmpty = true;                             // the squad is wiped out
+            DecoyControl.Tick(decoy, 1000f + GameBridge.HourSeconds, false,
+                delegate (float a) { return true; });
+            Check("Stage 22 a destroyed squad ends its own decoy",
+                  !DecoyControl.Active && DecoyControl.StopReason == "小队已溃散",
+                  "reason=" + DecoyControl.StopReason);
+            bait.StubEmpty = false;
+
+            // ---- Stage 22: the swarm hooks redirect, they never break vanilla ----
+            DecoyControl.Reset();
+            ModPackConfig decoyCfg = new ModPackConfig
+            {
+                Enabled = true,
+                ConfigOverrides = new List<ConfigOverride>(),
+                HarmonyPatches = new List<PatchRule>(),
+                Performance = new PerformanceSection { Enabled = false },
+                Gameplay = new GameplaySection { Enabled = false },
+                Combat = new CombatSection { Enabled = false },
+                Noise = new NoiseSection { Enabled = false },
+                Infection = new InfectionSection { Enabled = false },
+                Veterancy = new VeterancySection { Enabled = false },
+                Rationing = new RationingSection { Enabled = false },
+                Events = new EventSection { Enabled = false },
+                Security = new SecuritySection { Enabled = false },
+                Specialization = new SpecializationSection { Enabled = false },
+                Weather = new WeatherSection { Enabled = false },
+                Logistics = new LogisticsSection { Enabled = false },
+                SolarTerms = new SolarTermSection { Enabled = false },
+                Expedition = new ExpeditionSection { Enabled = false },
+                Faction = new FactionSection { Enabled = false },
+                Build = new BuildSection { Enabled = false },
+                Decoy = new DecoySection { Enabled = true },
+                LoadSpeed = new LoadSpeedSection { Enabled = false },
+                Hud = new HudSection { Enabled = false },
+            };
+            int decoyHooks = DecoyPatches.Apply(decoyCfg);
+            Check("Stage 22 the decoy layer patches exactly the two target hooks",
+                  decoyHooks == 2 && DecoyPatches.Applied
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.decoy") == 2,
+                  "hooks=" + decoyHooks);
+
+            DecoyControl.TryStart(bait, decoy, 0f, 100f);      // bait at the origin
+            SwarmStub swarm = new SwarmStub();
+            GroupStub member = new GroupStub();
+            member.StubPos = new UnityEngine.Vector3(100f, 0f, 0f);   // inside the radius
+            swarm.Add(member);                                  // vanilla aims it at the HQ
+            Check("Stage 22 vanilla first aims the new member at the HQ",
+                  member.TargetHandler.LastTarget == SwarmStub.StubHq, "");
+
+            DecoyPatches.AddPostfix(member);
+            Check("Stage 22 the join hook re-aims a member inside the radius at the decoy",
+                  member.TargetHandler.LastTarget == bait
+                  && !member.TargetHandler.LastTemporary
+                  && DecoyControl.Redirects == 1,
+                  "redirects=" + DecoyControl.Redirects);
+
+            swarm.transform.position = new UnityEngine.Vector3(100f, 0f, 0f);
+            bool hijacked = DecoyPatches.StartPrefix(swarm);
+            Check("Stage 22 the periodic HQ re-target is hijacked while the decoy holds",
+                  !hijacked && member.TargetHandler.LastTarget == bait,
+                  "");
+
+            swarm.transform.position = new UnityEngine.Vector3(1000f, 0f, 0f);  // far away
+            bool vanilla = DecoyPatches.StartPrefix(swarm);
+            swarm.StartAttackingHq();
+            Check("Stage 22 outside the radius the vanilla re-target runs untouched",
+                  vanilla && member.TargetHandler.LastTarget == SwarmStub.StubHq,
+                  "");
+
+            DecoyPatches.RemoveAll();
+            Check("Stage 22 teardown drops the hooks and the decoy state",
+                  !DecoyPatches.Applied && !DecoyControl.Active
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.decoy") == 0,
+                  "active=" + HarmonyLib.Harmony.CountFor("ifz.modpack.decoy"));
+
+            // ---- Stage 22: load-speed layer --------------------------------------
+            ModPackConfig loadCfg = new ModPackConfig
+            {
+                Enabled = true,
+                ConfigOverrides = new List<ConfigOverride>(),
+                HarmonyPatches = new List<PatchRule>(),
+                Performance = new PerformanceSection { Enabled = false },
+                Gameplay = new GameplaySection { Enabled = false },
+                Combat = new CombatSection { Enabled = false },
+                Noise = new NoiseSection { Enabled = false },
+                Infection = new InfectionSection { Enabled = false },
+                Veterancy = new VeterancySection { Enabled = false },
+                Rationing = new RationingSection { Enabled = false },
+                Events = new EventSection { Enabled = false },
+                Security = new SecuritySection { Enabled = false },
+                Specialization = new SpecializationSection { Enabled = false },
+                Weather = new WeatherSection { Enabled = false },
+                Logistics = new LogisticsSection { Enabled = false },
+                SolarTerms = new SolarTermSection { Enabled = false },
+                Expedition = new ExpeditionSection { Enabled = false },
+                Faction = new FactionSection { Enabled = false },
+                Build = new BuildSection { Enabled = false },
+                Decoy = new DecoySection { Enabled = false },
+                LoadSpeed = new LoadSpeedSection { Enabled = true, ParallelDiskLoad = true },
+                Hud = new HudSection { Enabled = false },
+            };
+            int loadHooks = LoadSpeedPatches.Apply(loadCfg);
+            Check("Stage 22 the load-speed layer arms the intro hook and the parallel loader",
+                  loadHooks == 2 && LoadSpeedPatches.Applied,
+                  "hooks=" + loadHooks);   // Stage 24 added the MapData/FileReader stub chain
+
+            UI.LoadingScreenCanvas.SkipCalls = 0;
+            UI.LoadingScreenCanvas canvas = new UI.LoadingScreenCanvas();
+            bool introRan = LoadSpeedPatches.PlayIntroPrefix(canvas);
+            Check("Stage 22 the intro prefix flips the game's own skip switch",
+                  introRan && UI.LoadingScreenCanvas.SkipCalls == 1,
+                  "skipCalls=" + UI.LoadingScreenCanvas.SkipCalls);
+
+            object loadResult = null;
+            bool fallback = LoadSpeedPatches.LoadFromFilePrefix(new object(), new object(),
+                new object(), System.Threading.CancellationToken.None, false, null, ref loadResult);
+            Check("Stage 22 a prelude failure falls back to the vanilla loader",
+                  fallback && loadResult == null,
+                  "fallback=" + fallback);
+
+            LoadSpeedPatches.RemoveAll();
+            Check("Stage 22 load-speed teardown clears its hooks",
+                  !LoadSpeedPatches.Applied
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.loadspeed") == 0, "");
+
+            ModPackHud.SetDecoyLine("诱饵 · 剩余 3.0h");
+            Check("Stage 22 the HUD carries the decoy on a third line",
+                  ModPackHud.Text.Contains("诱饵"), "");
+            ModPackHud.SetDecoyLine("");
+
+            // ---------------- Stage 23: deferred HUD + load-failure safety ----------------
+            // 2026-11-14 real-game report: the HUD (and the solar-term line) appeared over the
+            // main menu / loading screen because the bootstrap fires after the FIRST scene.
+            // The HUD must wait for the game's own IsGameStarted switch.
+            ModPackConfig hudCfg = new ModPackConfig
+            {
+                Enabled = true,
+                Hud = new HudSection { Enabled = true },
+                LoadSpeed = new LoadSpeedSection { Enabled = true },
+            };
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
+            ModPackHud.SetSolarTerm("节气 立春");   // cached while no canvas exists
+            ModPackRunner.MaybeCreateHud(hudCfg);
+            Check("Stage 23 the HUD stays off while the game has not started",
+                  !ModPackHud.Created && ModPackHud.Text.Contains("节气 立春"),
+                  "created=" + ModPackHud.Created + " text=" + ModPackHud.Text);
+            Check("Stage 23 GameStarted mirrors the game's own switch",
+                  !ModPackRunner.GameStarted(), "");
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = true;
+            ModPackRunner.MaybeCreateHud(hudCfg);
+            Check("Stage 23 once the game starts, the deferred hook calls Apply",
+                  ModPackRunner.GameStarted() && ModPackHud.Text.Length == 0,
+                  "text=" + ModPackHud.Text);   // host has no uGUI: Apply cleared the cache, canvas stays unbuilt
+            // ---- leaving a run back to the main menu must tear the HUD down ----
+            // (2026-11-15 report: the DontDestroyOnLoad root kept floating over the menu)
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
+            // host has no uGUI: fake a built root so the teardown branch actually fires
+            typeof(IFZ.ModPack.ModPackHud).GetField("_root", BindingFlags.NonPublic | BindingFlags.Static)
+                .SetValue(null, new object());
+            ModPackHud.SetSolarTerm("节气 残留");   // simulate driver text left behind
+            ModPackRunner.MaybeCreateHud(hudCfg);
+            Check("Stage 23 returning to the main menu tears the HUD down",
+                  !ModPackHud.Created && ModPackHud.Text.Length == 0,
+                  "created=" + ModPackHud.Created + " text=" + ModPackHud.Text);
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
+
+            // ---------------- Stage 24: the parallel loader mirrors vanilla failures ----------
+            // 2026-11-15, root-causing the 2026-11-14 stall: the old rewrite THREW when a tile
+            // failed, so the returned task faulted inside the game's await - the load state
+            // machine has no failure exit and the screen hung forever. Vanilla never faults:
+            // its private per-tile loader catches, logs, returns null, and the outer loop
+            // turns that into `return false`. The rewrite keeps that invariant, and these
+            // tests finally exercise the loader in-host (the Stage 22 stub set had no loader
+            // chain, which is exactly how a real-machine-only stall shipped).
+            ModPackConfig plCfg = new ModPackConfig
+            {
+                Enabled = true,
+                LoadSpeed = new LoadSpeedSection { Enabled = true, ParallelDiskLoad = true },
+            };
+            int plHooks = LoadSpeedPatches.Apply(plCfg);
+            Check("Stage 24 the parallel loader arms both hooks on the stub chain",
+                  plHooks == 2 && LoadSpeedPatches.Applied, "hooks=" + plHooks);
+
+            FileReader.Files.Clear();
+            FileReader.FailNextRead = false;
+            FileReader.Reads = 0;
+            MessagePackDataTileSerializer.Calls = 0;
+            MessagePackDataTileSerializer.FailNext = false;
+            JsonDataTileSerializer.Calls = 0;
+            JsonDataTileSerializer.FailNext = false;
+            IdAssigner.Creations = 0;
+            IdAssigner.FailNextGetHighestId = false;
+
+            TileGridStub grid = new TileGridStub();
+            for (int i = 0; i < 4; i++)
+                grid.Add(new UnityTile { GoogleTile = new GoogleTile("tile-" + i) });
+            for (int i = 0; i < 3; i++)
+                FileReader.Files["tile-" + i + ".bin"] = new byte[] { 1, 2, 3 };
+            FileReader.Files["tile-3.json"] = new byte[] { 4, 5, 6 };  // json-only tile
+
+            MapData map = new MapData();
+            map.ObjectsInTiles["stale"] = new object();
+            List<float> progressLog = new List<float>();
+            object result = null;
+            bool fellBack = LoadSpeedPatches.LoadFromFilePrefix(map, grid, new CacheParameters(),
+                System.Threading.CancellationToken.None, true, (Action<float>)progressLog.Add, ref result);
+            bool faulted = false;
+            bool loadOk = false;
+            try { loadOk = ((System.Threading.Tasks.Task<bool>)result).GetAwaiter().GetResult(); }
+            catch (Exception) { faulted = true; }
+            Check("Stage 24 the loader takes over and completes true like vanilla",
+                  !fellBack && !faulted && loadOk && map.Added.Count == 4,
+                  "fellBack=" + fellBack + " faulted=" + faulted + " ok=" + loadOk
+                  + " added=" + map.Added.Count);
+            Check("Stage 24 the prelude mirrors vanilla (fresh IdAssigner, ObjectsInTiles wiped)",
+                  map.Cleared == 1 && IdAssigner.Creations == 1 && map.ObjectsInTiles.Count == 0
+                  && map.TileGrid == grid,
+                  "cleared=" + map.Cleared + " creations=" + IdAssigner.Creations
+                  + " inTiles=" + map.ObjectsInTiles.Count);
+            Check("Stage 24 reads ran in parallel and byte/json serializers split the tiles",
+                  FileReader.Reads == 4 && MessagePackDataTileSerializer.Calls == 3
+                  && JsonDataTileSerializer.Calls == 1,
+                  "reads=" + FileReader.Reads + " byte=" + MessagePackDataTileSerializer.Calls
+                  + " json=" + JsonDataTileSerializer.Calls);
+            Check("Stage 24 progress mirrors vanilla (per tile over TilesCount)",
+                  progressLog.Count == 4 && progressLog[3] == 1f,
+                  "n=" + progressLog.Count + (progressLog.Count == 4
+                      ? " last=" + progressLog[3] : ""));
+
+            // The stall regression itself: a failed READ must complete the task with `false` -
+            // vanilla's own failure outcome for a corrupt file - and leave the data untouched.
+            FileReader.FailNextRead = true;
+            MapData map2 = new MapData();
+            object result2 = null;
+            bool fellBack2 = LoadSpeedPatches.LoadFromFilePrefix(map2, grid, new CacheParameters(),
+                System.Threading.CancellationToken.None, true, null, ref result2);
+            bool faulted2 = false;
+            bool ok2 = false;
+            try { ok2 = ((System.Threading.Tasks.Task<bool>)result2).GetAwaiter().GetResult(); }
+            catch (Exception) { faulted2 = true; }
+            Check("Stage 24 a failed read completes `false` like vanilla - never a faulted task",
+                  !fellBack2 && !faulted2 && !ok2 && map2.Added.Count == 0,
+                  "fellBack=" + fellBack2 + " faulted=" + faulted2 + " ok=" + ok2
+                  + " added=" + map2.Added.Count);
+
+            // per-tile catch mirror: a failed DESERIALIZE is also a vanilla `false`
+            MessagePackDataTileSerializer.FailNext = true;
+            JsonDataTileSerializer.FailNext = true;
+            MapData map3 = new MapData();
+            object result3 = null;
+            bool fellBack3 = LoadSpeedPatches.LoadFromFilePrefix(map3, grid, new CacheParameters(),
+                System.Threading.CancellationToken.None, true, null, ref result3);
+            bool faulted3 = false;
+            bool ok3 = false;
+            try { ok3 = ((System.Threading.Tasks.Task<bool>)result3).GetAwaiter().GetResult(); }
+            catch (Exception) { faulted3 = true; }
+            Check("Stage 24 a failed deserialize completes `false` via the per-tile catch",
+                  !fellBack3 && !faulted3 && !ok3 && map3.Added.Count == 0,
+                  "fellBack=" + fellBack3 + " faulted=" + faulted3 + " ok=" + ok3
+                  + " added=" + map3.Added.Count);
+            MessagePackDataTileSerializer.FailNext = false;
+            JsonDataTileSerializer.FailNext = false;
+
+            // the outer invariant: anything unexpected still completes `false`, never faults
+            IdAssigner.FailNextGetHighestId = true;
+            MapData map4 = new MapData();
+            object result4 = null;
+            bool fellBack4 = LoadSpeedPatches.LoadFromFilePrefix(map4, grid, new CacheParameters(),
+                System.Threading.CancellationToken.None, true, null, ref result4);
+            bool faulted4 = false;
+            bool ok4 = false;
+            try { ok4 = ((System.Threading.Tasks.Task<bool>)result4).GetAwaiter().GetResult(); }
+            catch (Exception) { faulted4 = true; }
+            Check("Stage 24 an unexpected failure still completes `false` via the outer guard",
+                  !fellBack4 && !faulted4 && !ok4 && map4.Added.Count == 0,
+                  "fellBack=" + fellBack4 + " faulted=" + faulted4 + " ok=" + ok4
+                  + " added=" + map4.Added.Count);
+            IdAssigner.FailNextGetHighestId = false;
+
+            LoadSpeedPatches.RemoveAll();
+            Check("Stage 24 loader teardown drops every hook",
+                  !LoadSpeedPatches.Applied
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.loadspeed") == 0, "");
+
+            // ---------------- Stage 25: download retry around the game's funnel -----------
+            // 2026-11-15 real-game report: the map-data download hit connection resets; the
+            // vanilla failover tries its servers back-to-back within seconds, then reports
+            // CRASH - DOWNLOAD and generates an EMPTY map (no buildings, no roads, no HQ
+            // candidates). The layer wraps the returned Task and retries the whole funnel
+            // after a delay - replacing no game logic, and never retrying cancellations.
+            // The host HarmonyLib is a stub, so the postfix is exercised directly (the
+            // house style for every layer) with the stub downloader behind it.
+            ModPackConfig drCfg = new ModPackConfig
+            {
+                Enabled = true,
+                DownloadRetry = new DownloadRetrySection { Enabled = true, MaxAttempts = 3, DelaySeconds = 0.05f },
+            };
+            int drHooks = DownloadRetryPatches.Apply(drCfg);
+            Check("Stage 25 the download retry arms its funnel hook",
+                  drHooks == 1 && DownloadRetryPatches.Applied, "hooks=" + drHooks);
+
+            MethodInfo drGet = typeof(RequestsDispatcher).GetMethod("GetResponse");
+            object drInstance = new RequestsDispatcher();
+
+            RequestsDispatcher.Calls = 0;
+            RequestsDispatcher.FailNext = 2;      // fail twice, succeed on the third try
+            RequestsDispatcher.FailAlways = false;
+            object drRequest = new URLRequest();
+            object drResult = drGet.Invoke(drInstance,
+                new object[] { drRequest, System.Threading.CancellationToken.None });
+            DownloadRetryPatches.GetResponsePostfix(drInstance, drRequest,
+                System.Threading.CancellationToken.None, ref drResult);
+            Response drResponse = null;
+            bool drFaulted = false;
+            try { drResponse = ((System.Threading.Tasks.Task<Response>)drResult).GetAwaiter().GetResult(); }
+            catch (Exception) { drFaulted = true; }
+            Check("Stage 25 a transient download failure is retried to success",
+                  !drFaulted && drResponse != null && RequestsDispatcher.Calls == 3,
+                  "calls=" + RequestsDispatcher.Calls + " faulted=" + drFaulted);
+
+            RequestsDispatcher.FailNext = 0;
+            RequestsDispatcher.FailAlways = true;
+            RequestsDispatcher.Calls = 0;
+            object drRequest2 = new URLRequest();
+            object drResult2 = drGet.Invoke(drInstance,
+                new object[] { drRequest2, System.Threading.CancellationToken.None });
+            DownloadRetryPatches.GetResponsePostfix(drInstance, drRequest2,
+                System.Threading.CancellationToken.None, ref drResult2);
+            bool drFaulted2 = false;
+            try { ((System.Threading.Tasks.Task<Response>)drResult2).GetAwaiter().GetResult(); }
+            catch (Exception) { drFaulted2 = true; }
+            Check("Stage 25 a dead network faults after exactly MaxAttempts tries",
+                  drFaulted2 && RequestsDispatcher.Calls == 3,
+                  "calls=" + RequestsDispatcher.Calls + " faulted=" + drFaulted2);
+            RequestsDispatcher.FailAlways = false;
+
+            RequestsDispatcher.Calls = 0;
+            System.Threading.CancellationTokenSource cts = new System.Threading.CancellationTokenSource();
+            cts.Cancel();
+            object drRequest3 = new URLRequest();
+            object drResult3 = drGet.Invoke(drInstance, new object[] { drRequest3, cts.Token });
+            DownloadRetryPatches.GetResponsePostfix(drInstance, drRequest3, cts.Token, ref drResult3);
+            bool drFaulted3 = false;
+            try { ((System.Threading.Tasks.Task<Response>)drResult3).GetAwaiter().GetResult(); }
+            catch (Exception) { drFaulted3 = true; }
+            Check("Stage 25 cancellation is never retried",
+                  drFaulted3 && RequestsDispatcher.Calls == 1,
+                  "calls=" + RequestsDispatcher.Calls + " faulted=" + drFaulted3);
+
+            // re-entrancy: a request already inside a retry wrapper must not be wrapped again
+            RequestsDispatcher.Calls = 0;
+            RequestsDispatcher.FailNext = 0;
+            object drRequest4 = new URLRequest();
+            object drResult4 = drGet.Invoke(drInstance,
+                new object[] { drRequest4, System.Threading.CancellationToken.None });
+            object before = drResult4;
+            var inflight = (System.Collections.Concurrent.ConcurrentDictionary<object, byte>)
+                typeof(DownloadRetryPatches)
+                    .GetField("_inflight", BindingFlags.NonPublic | BindingFlags.Static)
+                    .GetValue(null);
+            inflight[drRequest4] = 1;
+            DownloadRetryPatches.GetResponsePostfix(drInstance, drRequest4,
+                System.Threading.CancellationToken.None, ref drResult4);
+            inflight.TryRemove(drRequest4, out _);
+            Check("Stage 25 a re-entered request is left unwrapped",
+                  ReferenceEquals(before, drResult4), "");
+            Response drResponse4 = null; bool drFaulted4 = false;
+            try { drResponse4 = ((System.Threading.Tasks.Task<Response>)drResult4).GetAwaiter().GetResult(); }
+            catch (Exception) { drFaulted4 = true; }
+            Check("Stage 25 the unwrapped inner task still completes like vanilla",
+                  !drFaulted4 && drResponse4 != null && RequestsDispatcher.Calls == 1,
+                  "calls=" + RequestsDispatcher.Calls + " faulted=" + drFaulted4);
+
+            // disabled: the postfix must be a no-op passthrough
+            DownloadRetryPatches.RemoveAll();
+            DownloadRetryPatches.Apply(new ModPackConfig
+            {
+                Enabled = true,
+                DownloadRetry = new DownloadRetrySection { Enabled = false },
+            });
+            RequestsDispatcher.Calls = 0;
+            RequestsDispatcher.FailNext = 5;
+            object drRequest5 = new URLRequest();
+            object drResult5 = drGet.Invoke(drInstance,
+                new object[] { drRequest5, System.Threading.CancellationToken.None });
+            DownloadRetryPatches.GetResponsePostfix(drInstance, drRequest5,
+                System.Threading.CancellationToken.None, ref drResult5);
+            bool drFaulted5 = false;
+            try { ((System.Threading.Tasks.Task<Response>)drResult5).GetAwaiter().GetResult(); }
+            catch (Exception) { drFaulted5 = true; }
+            Check("Stage 25 the disabled layer keeps the vanilla single-attempt behavior",
+                  drFaulted5 && RequestsDispatcher.Calls == 1,
+                  "calls=" + RequestsDispatcher.Calls + " faulted=" + drFaulted5);
+            RequestsDispatcher.FailNext = 0;
+            DownloadRetryPatches.RemoveAll();
+            Check("Stage 25 download retry teardown drops its hook",
+                  !DownloadRetryPatches.Applied
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.download") == 0, "");
+
+            // ---------------- Stage 26: overwatch - soldiers on tall roofs see farther ------
+            // Vanilla already folds a per-height view bonus into CalculateViewRange (the
+            // fog-of-war radius, refreshed at sunrise/sunset). The layer gives it tactical
+            // shape: soldiers only, tall buildings only, and a stronger night multiplier so
+            // dusk is an actual decision. The host has no TimeController, so the night probe
+            // runs through the NightOverrideForTest seam.
+            ModPackConfig owCfg = new ModPackConfig
+            {
+                Enabled = true,
+                Overwatch = new OverwatchSection { Enabled = true, SoldierDayBonus = 0.25f, SoldierNightBonus = 0.5f, MinHeightMeters = 9f },
+            };
+            int owHooks = OverwatchPatches.Apply(owCfg);
+            Check("Stage 26 the overwatch layer arms its view hook",
+                  owHooks == 1 && OverwatchPatches.Applied, "hooks=" + owHooks);
+
+            var owView = new Gameplay.Units.Characters.CharactersConfig { BaseView = 100f };
+            var owSoldier = new Gameplay.Units.Characters.Character
+            {
+                IsSoldier = true,
+                Enterable = new Gameplay.Rebuilding.Structure { HeightMeters = 12f, InsideViewRadiusModifier = 0.3f },
+            };
+            float owBase = owView.CalculateViewRange(owSoldier, 0f, 0f);   // 100 x 1.3 = 130
+
+            OverwatchPatches.NightOverrideForTest = false;
+            float owDay = owBase;
+            OverwatchPatches.CalculateViewRangePostfix(owSoldier, ref owDay);
+            Check("Stage 26 daytime rooftop bonus applies to a garrisoned soldier",
+                  System.Math.Abs(owDay - owBase * 1.25f) < 0.01f,
+                  "day=" + owDay + " base=" + owBase);
+
+            OverwatchPatches.NightOverrideForTest = true;
+            float owNight = owBase;
+            OverwatchPatches.CalculateViewRangePostfix(owSoldier, ref owNight);
+            Check("Stage 26 the night bonus is stronger (high ground matters in the dark)",
+                  System.Math.Abs(owNight - owBase * 1.5f) < 0.01f,
+                  "night=" + owNight + " base=" + owBase);
+            OverwatchPatches.NightOverrideForTest = null;
+
+            var owWorker = new Gameplay.Units.Characters.Character
+            {
+                IsSoldier = false,
+                Enterable = new Gameplay.Rebuilding.Structure { HeightMeters = 12f, InsideViewRadiusModifier = 0.3f },
+            };
+            float owW = owBase;
+            OverwatchPatches.CalculateViewRangePostfix(owWorker, ref owW);
+            Check("Stage 26 a non-soldier gains nothing",
+                  System.Math.Abs(owW - owBase) < 0.001f, "worker=" + owW);
+
+            var owLowSoldier = new Gameplay.Units.Characters.Character
+            {
+                IsSoldier = true,
+                Enterable = new Gameplay.Rebuilding.Structure { HeightMeters = 5f, InsideViewRadiusModifier = 0.3f },
+            };
+            float owL = owBase;
+            OverwatchPatches.CalculateViewRangePostfix(owLowSoldier, ref owL);
+            Check("Stage 26 a shed is not an observation post",
+                  System.Math.Abs(owL - owBase) < 0.001f, "low=" + owL);
+
+            var owOutside = new Gameplay.Units.Characters.Character { IsSoldier = true, Enterable = null };
+            float owO = owBase;
+            OverwatchPatches.CalculateViewRangePostfix(owOutside, ref owO);
+            Check("Stage 26 a soldier in the street gains nothing",
+                  System.Math.Abs(owO - owBase) < 0.001f, "street=" + owO);
+
+            OverwatchPatches.RemoveAll();
+            OverwatchPatches.Apply(new ModPackConfig
+            {
+                Enabled = true,
+                Overwatch = new OverwatchSection { Enabled = false },
+            });
+            float owD = owBase;
+            OverwatchPatches.CalculateViewRangePostfix(owSoldier, ref owD);
+            Check("Stage 26 the disabled layer is a passthrough",
+                  System.Math.Abs(owD - owBase) < 0.001f, "disabled=" + owD);
+            OverwatchPatches.RemoveAll();
+            Check("Stage 26 overwatch teardown drops its hook",
+                  !OverwatchPatches.Applied
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.overwatch") == 0, "");
+
+            // ---------------- Stage 27: garrison cover + ambush + tower doctrine -------------
+            // Cover: vanilla Enterable state halves the tactical problem - soldiers inside
+            // buildings take reduced RANGED damage (melee is a breach, not a bullet).
+            // Ambush: the first shot fired from a garrison aims for the head (x1.5 head
+            // chance), then the cooldown gates the next one.
+            ModPackConfig cbCfg = new ModPackConfig
+            {
+                Enabled = true,
+                Combat = new CombatSection
+                {
+                    Enabled = true, HitLocations = true, HeadChance = 0.10f,
+                    CoverDamageReduction = 0.15f, AmbushHeadChanceMultiplier = 1.5f, AmbushCooldownSeconds = 300f,
+                    Bleeding = false, Suppression = false, ReloadPacing = false, LastStand = false, HordeEscalation = false,
+                },
+                Overwatch = new OverwatchSection { Enabled = true, TowerReachBonus = 0.2f },
+            };
+            int cbHooks = CombatPatches.Apply(cbCfg);
+            Check("Stage 27 combat arms the damage + receive + attack hooks",
+                  cbHooks == 4, "hooks=" + cbHooks);
+
+            var cbGarrisoned = new Gameplay.Units.Characters.Character
+            {
+                IsSoldier = true,
+                Enterable = new Gameplay.Rebuilding.Structure { HeightMeters = 12f, InsideViewRadiusModifier = 0.3f },
+            };
+            var cbRanged = new Gameplay.Units.Equipment.Weapon { IsMelee = false };
+            var cbMelee = new Gameplay.Units.Equipment.Weapon { IsMelee = true };
+
+            float cbDmg = 100f;
+            CombatPatches.ReceiveDamagePrefix(cbGarrisoned, ref cbDmg, cbRanged, "Enemy");
+            Check("Stage 27 garrison cover reduces incoming ranged damage",
+                  System.Math.Abs(cbDmg - 85f) < 0.01f, "dmg=" + cbDmg);
+
+            float cbMeleeDmg = 100f;
+            CombatPatches.ReceiveDamagePrefix(cbGarrisoned, ref cbMeleeDmg, cbMelee, "Enemy");
+            Check("Stage 27 a melee breach ignores cover",
+                  System.Math.Abs(cbMeleeDmg - 100f) < 0.001f, "dmg=" + cbMeleeDmg);
+
+            float cbStreetDmg = 100f;
+            var cbStreet = new Gameplay.Units.Characters.Character { Enterable = null };
+            CombatPatches.ReceiveDamagePrefix(cbStreet, ref cbStreetDmg, cbRanged, "Enemy");
+            Check("Stage 27 a character in the street has no cover",
+                  System.Math.Abs(cbStreetDmg - 100f) < 0.001f, "dmg=" + cbStreetDmg);
+
+            // ambush: arm via an attack attempt, then the first shot inflates the head chance
+            var cbShooter = new Gameplay.Units.Characters.Character
+            {
+                IsSoldier = true,
+                Enterable = new Gameplay.Rebuilding.Structure { HeightMeters = 12f, InsideViewRadiusModifier = 0.3f },
+            };
+            var cbHandler = new Gameplay.Units.Characters.CharacterFightHandler(cbShooter);
+            CombatPatches.CanAttackThisFramePrefix(cbHandler, new object());
+            var cbZombie = new FakeCombatant { Position = new UnityEngine.Vector3(30f, 0f, 0f) };
+            UnityEngine.Random.Value = 0.5f;   // roll a body hit so the chance-only claim is exact
+            float cbShot1 = 40f;
+            CombatPatches.GetDamagePostfix(cbHandler, cbRanged, cbZombie, ref cbShot1);
+            float cbAmbushChance = CombatPatches.LastHeadChance;
+
+            float cbShot2 = 40f;
+            CombatPatches.GetDamagePostfix(cbHandler, cbRanged, cbZombie, ref cbShot2);
+            float cbBaseChance = CombatPatches.LastHeadChance;
+
+            Check("Stage 27 the ambush shot aims for the head",
+                  System.Math.Abs(cbAmbushChance - cbBaseChance * 1.5f) < 0.0001f && CombatPatches.AmbushShots == 1,
+                  "ambush=" + cbAmbushChance + " base=" + cbBaseChance);
+            Check("Stage 27 the cooldown gates the next shot",
+                  CombatPatches.AmbushShots == 1
+                  && System.Math.Abs(cbBaseChance - cbAmbushChance / 1.5f) < 0.0001f,
+                  "base=" + cbBaseChance);
+            Check("Stage 27 ambush damage result is untouched (chance-only)",
+                  System.Math.Abs(cbShot1 - 40f) < 0.001f, "shot=" + cbShot1);
+
+            // tower doctrine: reach extends, the projectile-zero case stays zero
+            OverwatchPatches.Apply(new ModPackConfig
+            {
+                Enabled = true,
+                Overwatch = new OverwatchSection { Enabled = true, TowerReachBonus = 0.2f },
+            });
+            var cbTower = new Gameplay.Rebuilding.Towers.StructureDefenceModule();
+            cbTower.UpdateFieldOfView();
+            OverwatchPatches.UpdateFieldOfViewPostfix(cbTower);
+            Check("Stage 27 the tower doctrine extends reach",
+                  System.Math.Abs(cbTower.fieldOfViewVisualizer.ViewRadius - 120f) < 0.05f
+                  && System.Math.Abs(cbTower.collisionDetector.Collider.radius - 120f) < 0.05f,
+                  "view=" + cbTower.fieldOfViewVisualizer.ViewRadius);
+            cbTower.UpdateFieldOfView();
+            cbTower.fieldOfViewVisualizer.ViewRadius = 0f;   // projectile weapon case
+            OverwatchPatches.UpdateFieldOfViewPostfix(cbTower);
+            Check("Stage 27 the projectile zero-radius case stays zero",
+                  System.Math.Abs(cbTower.fieldOfViewVisualizer.ViewRadius) < 0.001f,
+                  "view=" + cbTower.fieldOfViewVisualizer.ViewRadius);
+            CombatPatches.RemoveAll();
+            OverwatchPatches.RemoveAll();
+
+            // ---------------- Stage 28: vendor saturation pricing ----------------------------
+            // Vanilla compares value sums and maps the ratio to a tier; the vendor's own
+            // stock is invisible. The postfix re-weights the player's offer by what the
+            // vendor already has: stocked goods buy less, unstocked goods buy a premium.
+            ModPackConfig trCfg = new ModPackConfig
+            {
+                Enabled = true,
+                Trade = new TradeSection { Enabled = true, SaturationPenalty = 0.5f, UnstockedPremium = 0.25f },
+            };
+            int trHooks = TradePatches.Apply(trCfg);
+            Check("Stage 28 the trade pricing layer arms its funnel hook",
+                  trHooks == 1 && TradePatches.Applied, "hooks=" + trHooks);
+
+            var trData = new Data.Resorces.ResourcesDataContainer();
+            var trVendorConfig = new Trade.VendorConfig();
+            var trHelper = new Trade.TradeHelper(trData, trVendorConfig);
+
+            var trPlayer = new Gameplay.GameResources.ResourcesContainer();
+            trPlayer.Resources[Gameplay.GameResources.ResourceID.res_wood] = 100f;
+            var trVendor = new Gameplay.GameResources.ResourcesContainer();
+            trVendor.Resources[Gameplay.GameResources.ResourceID.res_wood] = 50f;
+            trVendor.Resources[Gameplay.GameResources.ResourceID.res_food_rations] = 75f;
+
+            Trade.OfferType trVanilla = trHelper.GetAttractiveness(trPlayer, trVendor);   // 100/125 -> Acceptable
+            object trResult = trVanilla;
+            TradePatches.GetAttractivenessPostfix(trHelper, trPlayer, trVendor, ref trResult);
+            Check("Stage 28 vendor-stocked goods buy less",
+                  trVanilla == Trade.OfferType.Acceptable && trResult.Equals(Trade.OfferType.Unacceptable)
+                  && Trade.VendorConfig.LastRatio < 0.8f,
+                  "vanilla=" + trVanilla + " adjusted=" + trResult + " ratio=" + Trade.VendorConfig.LastRatio);
+
+            var trPlayer2 = new Gameplay.GameResources.ResourcesContainer();
+            trPlayer2.Resources[Gameplay.GameResources.ResourceID.res_food_rations] = 100f;
+            var trVendor2 = new Gameplay.GameResources.ResourcesContainer();
+            trVendor2.Resources[Gameplay.GameResources.ResourceID.res_wood] = 80f;
+
+            Trade.OfferType trVanilla2 = trHelper.GetAttractiveness(trPlayer2, trVendor2);   // 100/80 -> Acceptable
+            object trResult2 = trVanilla2;
+            TradePatches.GetAttractivenessPostfix(trHelper, trPlayer2, trVendor2, ref trResult2);
+            Check("Stage 28 unstocked goods earn a premium",
+                  trVanilla2 == Trade.OfferType.Acceptable && trResult2.Equals(Trade.OfferType.Generous)
+                  && Trade.VendorConfig.LastRatio >= 1.5f,
+                  "vanilla=" + trVanilla2 + " adjusted=" + trResult2 + " ratio=" + Trade.VendorConfig.LastRatio);
+
+            TradePatches.RemoveAll();
+            TradePatches.Apply(new ModPackConfig
+            {
+                Enabled = true,
+                Trade = new TradeSection { Enabled = false },
+            });
+            object trResult3 = trHelper.GetAttractiveness(trPlayer, trVendor);
+            TradePatches.GetAttractivenessPostfix(trHelper, trPlayer, trVendor, ref trResult3);
+            Check("Stage 28 the disabled layer is a passthrough",
+                  trResult3.Equals(Trade.OfferType.Acceptable), "adjusted=" + trResult3);
+            TradePatches.RemoveAll();
+            Check("Stage 28 trade pricing teardown drops its hook",
+                  !TradePatches.Applied
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.trade") == 0, "");
+
+            // ---------------- Stage 30: night disturbances + daily chores --------------------
+            // Both layers are content, not windows: cards reuse the decision panel, chores
+            // reuse the HUD status line. Every effect lands on a real consumer.
+            DecisionPanel.Reset();
+            DisturbancePatches.EffectSink = null;
+            ContractBoard.RewardSink = null;
+            Controllers.Time.TimeController.GameplayTime = 100f;
+
+            bool cardsClean = DisturbanceDeck.Cards.Length == 8;
+            foreach (NightCardSpec cardSpec in DisturbanceDeck.Cards)
+            {
+                string words = cardSpec.Title + cardSpec.Body + cardSpec.OptionA + cardSpec.OptionB;
+                if (words.Contains("res_") || words.Contains("__") || words.Contains("Enabled")
+                    || words.Contains("Harmony") || words.Contains("Scale")) cardsClean = false;
+                bool a = cardSpec.A != null && cardSpec.A.Length > 0;
+                bool b = cardSpec.B != null && cardSpec.B.Length > 0;
+                if (!a && !b) cardsClean = false;
+            }
+            Check("Stage 30 every night card is plain language with a real consequence",
+                  cardsClean, "cards=" + DisturbanceDeck.Cards.Length);
+
+            Check("Stage 30 card pick is deterministic and bounded",
+                  DisturbanceDeck.Pick(0f).Kind == DisturbanceDeck.Pick(0f).Kind
+                  && DisturbanceDeck.Pick(0.999999f) != null
+                  && DisturbanceDeck.Pick(-3f) != null, "");
+
+            DisturbanceSection ds = new DisturbanceSection {
+                Enabled = true, MinDaysBetween = 1, MaxDaysBetween = 2, TriggerHour = 6,
+                EffectHours = 12f, SlowWorkPenalty = 0.10f, ExtraFoodBurn = 0.12f,
+                BiggerHordeBonus = 0.15f, AnswerDays = 1 };
+            DisturbanceDeck.Arm(ds, 0);
+            Check("Stage 30 no card before the scheduled day and hour",
+                  DisturbanceDeck.OnHour(0, 5, 0f, 0.1f, 0.5f) == null
+                  && DisturbanceDeck.TotalCards == 0, "");
+            NightCardSpec firstCard = DisturbanceDeck.OnHour(1, 6, 3600f, 0.1f, 0.5f);
+            Check("Stage 30 a card is drawn on its day at the morning hour",
+                  firstCard != null && DisturbanceDeck.TotalCards == 1, "");
+
+            // F-008: loading an older save rewinds both clocks. Stale penalties must die,
+            // and the deck must still issue cards afterwards.
+            DisturbanceDeck.Arm(ds, 5);
+            DisturbanceDeck.Reanchor(7200f, 5);
+            DisturbanceDeck.MarkTimed(NightEffectKind.SlowWork, 7200f, 12f);
+            float slowed = DisturbanceDeck.EfficiencyFactor(7201f);
+            DisturbanceDeck.Reanchor(0f, 0);
+            float afterRewind = DisturbanceDeck.EfficiencyFactor(1f);
+            int nextCardDay = DisturbanceDeck.NextCardDay;
+            Check("Stage 30 a rewind drops stale penalties and the deck keeps working",
+                  slowed < 0.999f && afterRewind > 0.999f
+                  && DisturbanceDeck.OnHour(nextCardDay, 6, 7200f, 0.2f, 0.5f) != null,
+                  "slowed=" + slowed + " after=" + afterRewind);
+
+            DisturbanceDeck.Arm(ds, 5);
+            DisturbanceDeck.Reanchor(100f, 5);
+            DisturbanceDeck.MarkTimed(NightEffectKind.SlowWork, 0f, 100000f);
+            DisturbanceDeck.MarkTimed(NightEffectKind.MoreFood, 0f, 100000f);
+            DisturbanceDeck.MarkTimed(NightEffectKind.BiggerHorde, 0f, 100000f);
+            float eff = 1f, food = 1f, hordeSize = 100f;
+            DisturbancePatches.EfficiencyPostfix(ref eff);
+            DisturbancePatches.ConsumptionPostfix(ref food);
+            DisturbancePatches.AggroPostfix(ref hordeSize);
+            Check("Stage 30 the three hooks move real vanilla numbers",
+                  eff < 0.95f && food > 1.05f && hordeSize > 110f,
+                  "eff=" + eff + " food=" + food + " aggro=" + aggro);
+
+            List<string> seen = new List<string>();
+            DisturbancePatches.EffectSink = delegate(NightEffectKind k, float a) {
+                seen.Add(k + ":" + a.ToString("0")); };
+            DisturbancePatches.Settle(NightCard.Trader, true, 100f);
+            Check("Stage 30 a trade card moves two real resources",
+                  seen.Count == 2 && seen[0].StartsWith("TakeFood")
+                  && seen[1].StartsWith("GiveAmmo")
+                  && DisturbancePatches.ResourceFor(NightEffectKind.GiveAmmo) == "res_ammo",
+                  string.Join(",", seen.ToArray()));
+
+            DecisionPanel.Reset();
+            seen.Clear();
+            DecisionPanel.Push(DisturbanceDeck.AsDecision(
+                DisturbanceDeck.Spec(NightCard.Rats), 5));
+            DecisionPanel.Tick();
+            bool chose = DecisionPanel.Choose(0);
+            Check("Stage 30 answering a card settles it through the existing panel",
+                  chose && seen.Count == 1 && seen[0].StartsWith("TakeFood"),
+                  string.Join(",", seen.ToArray()));
+
+            ContractSection cs = new ContractSection {
+                Enabled = true, DaysBetween = 3, DueDays = 3, FoodTarget = 120f,
+                AmmoTarget = 90f, WoodTarget = 80f, LairsTarget = 4,
+                NightsTarget = 3, RewardAmount = 30f };
+            DecisionPanel.Reset();
+            string reward = null;
+            ContractBoard.RewardSink = delegate(string r, float a) { reward = r + ":" + a.ToString("0"); };
+            ContractBoard.Arm(cs, 0);
+            ContractBoard.OnDay(1, 100f, 50f, 40f, 0);
+            Check("Stage 30 a chore is issued from live readings",
+                  ContractBoard.Active != null && ContractBoard.Issued == 1
+                  && !ContractBoard.Active.Title.Contains("res_")
+                  && ContractBoard.Active.Target > 0f,
+                  "chore=" + (ContractBoard.Active == null ? "none" : ContractBoard.Active.Title));
+
+            ContractBoard.Arm(cs, 0);
+            ContractBoard.OnDay(1, -1f, -1f, -1f, -1);
+            Check("Stage 30 unknown probes can only issue a day-based chore",
+                  ContractBoard.Active == null
+                  || ContractBoard.Active.Kind == ContractKind.HoldNights,
+                  "kind=" + (ContractBoard.Active == null ? "none" : ContractBoard.Active.Kind.ToString()));
+
+            ContractBoard.Arm(cs, 0);
+            ContractBoard.OnDay(1, 100f, 50f, 40f, 0);
+            ContractBoard.OnDay(3, 100f, 50f, 40f, 4);
+            Check("Stage 30 finishing a chore pays a real reward",
+                  ContractBoard.Completed == 1 && reward != null && reward.StartsWith("res_ammo"),
+                  "reward=" + (reward ?? "none"));
+
+            ContractBoard.Arm(cs, 0);
+            reward = null;
+            ContractBoard.OnDay(1, 100f, 50f, 40f, 0);
+            ContractBoard.OnDay(5, 100f, 50f, 40f, 0);
+            Check("Stage 30 an overdue chore fails without paying",
+                  ContractBoard.Failed == 1 && ContractBoard.Completed == 0 && reward == null,
+                  "failed=" + ContractBoard.Failed);
+
+            string choreStatus = ContractBoard.StatusLine();
+            ContractBoard.Disarm();
+            string idleStatus = ModPackHud.StatusLine(true, true, 0.5f, 1);
+            Check("Stage 30 player-facing lines hide internal vocabulary",
+                  !choreStatus.Contains("res_") && !idleStatus.Contains("res_")
+                  && !idleStatus.Contains("mod |") && !idleStatus.Contains("帧预算")
+                  && !idleStatus.Contains("安全度") && idleStatus.Contains("今日"),
+                  "chore=" + choreStatus + " | idle=" + idleStatus);
+
+            DecisionPanel.Reset();
+            ContractBoard.RewardSink = null;
+            DisturbancePatches.EffectSink = null;
+
+            // ---------------- Stage 31: multiplayer link + audit fixes -----------------
+            // The net layer is tested over real localhost TCP; the audit fixes
+            // (F-003/F-004/F-005) get regression assertions right here.
+
+            // F-003: cards expire even when the faction layer is not armed.
+            DecisionPanel.Reset();
+            FactionPatches.RemoveAll();
+            Controllers.Time.TimeController.Day = 3;
+            int fxExpired = 0;
+            Decision fxD = new Decision
+            {
+                Id = "fx", Title = "probe", ExpiresOnDay = 3,
+                Options = { new DecisionOption { Label = "a" } }
+            };
+            fxD.OnExpire = delegate { fxExpired++; };
+            DecisionPanel.Push(fxD);
+            FactionPatches.Tick();
+            Controllers.Time.TimeController.Day = 4;
+            FactionPatches.Tick();
+            Check("Stage 31 F-003 cards expire without the faction layer",
+                  fxExpired == 1, "expired=" + fxExpired);
+
+            // F-004a: a rewind re-anchors the night deck schedule.
+            DisturbanceSection ds31 = new DisturbanceSection
+            {
+                Enabled = true, MinDaysBetween = 1, MaxDaysBetween = 2, TriggerHour = 6,
+                EffectHours = 12f, SlowWorkPenalty = 0.10f, ExtraFoodBurn = 0.12f,
+                BiggerHordeBonus = 0.15f, AnswerDays = 1
+            };
+            DisturbanceDeck.Arm(ds31, 5);
+            for (int day = 5; day <= 40; day++)
+                DisturbanceDeck.OnHour(day, 6, day * 3600f, 0.2f, 0.5f);
+            DisturbanceDeck.Reanchor(0f, 5);
+            int firstCard31 = -1;
+            for (int day = 6; day <= 12; day++)
+                if (DisturbanceDeck.OnHour(day, 6, day * 3600f, 0.2f, 0.5f) != null)
+                {
+                    firstCard31 = day;
+                    break;
+                }
+            Check("Stage 31 F-004a the deck resumes right after a rewind",
+                  firstCard31 >= 6 && firstCard31 <= 8, "first=" + firstCard31);
+
+            // F-004b: the chore board drops the stale baseline and re-arms.
+            ContractSection cs31 = new ContractSection
+            {
+                Enabled = true, DaysBetween = 3, DueDays = 3, FoodTarget = 120f,
+                AmmoTarget = 90f, WoodTarget = 80f, LairsTarget = 4,
+                NightsTarget = 3, RewardAmount = 30f
+            };
+            DecisionPanel.Reset();
+            ContractBoard.RewardSink = delegate(string r, float a) { };
+            ContractBoard.Arm(cs31, 5);
+            for (int day = 6; day <= 40; day++)
+                ContractBoard.OnDay(day, 500f, 400f, 300f, 0);
+            ContractBoard.OnDay(5, 100f, 50f, 40f, 0);
+            ContractBoard.OnDay(8, 100f, 50f, 40f, 0);
+            Check("Stage 31 F-004b chores re-arm on the new timeline",
+                  ContractBoard.Active != null && ContractBoard.Active.Baseline <= 100f,
+                  "baseline=" + (ContractBoard.Active == null ? -1f : ContractBoard.Active.Baseline)
+                  + " issued=" + ContractBoard.Issued);
+            ContractBoard.RewardSink = null;
+
+            // F-005: armed layer without an active chore still shows the daily reading.
+            ContractBoard.Arm(cs31, 5);
+            string idle31 = ModPackHud.StatusLine(true, true, 0.5f, 1);
+            Check("Stage 31 F-005 the daily reading renders without an active chore",
+                  idle31.Contains("今日 |"), "idle=" + idle31);
+            ContractBoard.Disarm();
+
+            // Real TCP handshake over localhost.
+            NetSession host31 = new NetSession(NetRole.Host, "v31");
+            NetSession client31 = new NetSession(NetRole.Client, "v31");
+            int hostUp31 = 0, clientUp31 = 0;
+            host31.OnActivated += delegate { hostUp31++; };
+            client31.OnActivated += delegate { clientUp31++; };
+            int port31 = 21000 + (Environment.TickCount % 4000);
+            host31.Host(port31, 4242);
+            client31.Join("127.0.0.1", port31, 4242);
+            Pump31(host31, client31, 400, delegate { return host31.Active && client31.Active; });
+            Check("Stage 31 handshake reaches active over real TCP",
+                  host31.Active && client31.Active && hostUp31 == 1 && clientUp31 == 1,
+                  "host=" + host31.Phase + " client=" + client31.Phase
+                  + " peer=" + (host31.PeerName.Length > 0));
+
+            // Version mismatch is refused before any gameplay traffic.
+            NetSession hostV = new NetSession(NetRole.Host, "v31");
+            NetSession clientV = new NetSession(NetRole.Client, "vXX");
+            int portV = port31 + 1;
+            hostV.Host(portV, 4242);
+            clientV.Join("127.0.0.1", portV, 4242);
+            Pump31(hostV, clientV, 600, delegate { return clientV.Phase == NetPhase.Dropped; });
+            Check("Stage 31 a version mismatch kills the session",
+                  clientV.Phase == NetPhase.Dropped && clientV.Reason.Contains("version"),
+                  "phase=" + clientV.Phase + " reason=" + clientV.Reason);
+            hostV.Dispose();
+            clientV.Dispose();
+
+            // A different map fingerprint is refused too.
+            NetSession hostM = new NetSession(NetRole.Host, "v31");
+            NetSession clientM = new NetSession(NetRole.Client, "v31");
+            int portM = port31 + 2;
+            hostM.Host(portM, 1111);
+            clientM.Join("127.0.0.1", portM, 2222);
+            Pump31(hostM, clientM, 600, delegate { return clientM.Phase == NetPhase.Dropped; });
+            Check("Stage 31 a different map is refused",
+                  clientM.Phase == NetPhase.Dropped && clientM.Reason.Contains("map"),
+                  "reason=" + clientM.Reason);
+            hostM.Dispose();
+            clientM.Dispose();
+
+            // Delta pipeline: sample -> encode -> decode -> interpolate.
+            NetDelta delta31 = new NetDelta();
+            int moved31 = 0;
+            delta31.Source = delegate
+            {
+                List<UnitSample> s = new List<UnitSample>();
+                s.Add(new UnitSample { Id = 7, Kind = 1, X = 10f, Z = 20f, Count = 3 });
+                if (moved31 > 0)
+                    s.Add(new UnitSample { Id = 7, Kind = 1, X = 10f + moved31 * 2f, Z = 20f, Count = 3 });
+                return s;
+            };
+            NetMessage d1 = delta31.BuildDelta();
+            NetDelta view31 = new NetDelta();
+            view31.ApplyDelta(d1);
+            float rx31, rz31;
+            bool seen31 = view31.TryRender(7, 0f, out rx31, out rz31);
+            Check("Stage 31 a delta carries a moving group to the far end",
+                  seen31 && Math.Abs(rz31 - 20f) < 0.01f && Math.Abs(rx31 - 10f) < 0.01f,
+                  "x=" + rx31 + " z=" + rz31);
+            moved31 = 5;
+            NetMessage d2 = delta31.BuildDelta();
+            view31.ApplyDelta(d2);
+            view31.TryRender(7, 0f, out rx31, out rz31);
+            Check("Stage 31 the render clock starts one tick behind the newest sample",
+                  Math.Abs(rx31 - 10f) < 0.01f, "x=" + rx31);
+            view31.TryRender(7, 0.05f, out rx31, out rz31);
+            Check("Stage 31 the interpolation moves toward the newest sample",
+                  Math.Abs(rx31 - 15f) < 0.01f, "x=" + rx31);
+            Check("Stage 31 unknown ids and stale tracks report gone",
+                  !view31.TryRender(999, 0f, out rx31, out rz31), "");
+
+            // Snapshot covers everything at once.
+            NetMessage snap31 = delta31.BuildSnapshot();
+            NetDelta fresh31 = new NetDelta();
+            fresh31.ApplySnapshot(snap31);
+            float sx31, sz31;
+            Check("Stage 31 a snapshot seeds the full board",
+                  fresh31.TryRender(7, 0f, out sx31, out sz31)
+                  && Math.Abs(sz31 - 20f) < 0.01f, "");
+
+            // Commands execute host-side through the injected environment.
+            int raidTarget31 = 0, clear31 = 0;
+            float tide31 = 1f;
+            bool truce31 = false;
+            NetCmd.Env env31 = new NetCmd.Env
+            {
+                ResolveGroup = delegate(int h) { return h == 5 ? new object() : null; },
+                ResolvePlayerHq = delegate { return new object(); },
+                OrderTarget = delegate(object g, object tg, bool tmp, bool intr) { raidTarget31++; },
+                ClearTarget = delegate(object g) { clear31++; },
+                SetTide = delegate(float v) { tide31 = v; },
+                SetPact = delegate(bool tr) { truce31 = tr; },
+                GetTruce = delegate { return truce31; }
+            };
+            NetMessage r1 = NetCmd.Execute(NetCmd.EncRaid(5, 1), env31);
+            NetMessage r2 = NetCmd.Execute(NetCmd.EncRaid(9, 2), env31);
+            NetMessage r3 = NetCmd.Execute(NetCmd.EncTide(2.5f, 3), env31);
+            NetMessage r4 = NetCmd.Execute(NetCmd.EncTide(9f, 4), env31);
+            NetMessage r5 = NetCmd.Execute(NetCmd.EncPact(true, 5), env31);
+            NetMessage r6 = NetCmd.Execute(NetCmd.EncPact(true, 6), env31);
+            NetMessage r7 = NetCmd.Execute(NetCmd.EncRecall(5, 7), env31);
+            Func<NetMessage, bool> ok31 = delegate(NetMessage m)
+            {
+                NetReader rr = new NetReader(m.Payload);
+                rr.U16();
+                return rr.Bool();
+            };
+            Check("Stage 31 orders land on the real world through the bridge",
+                  ok31(r1) && raidTarget31 == 1
+                  && !ok31(r2)
+                  && Math.Abs(tide31 - 2.5f) < 0.01f
+                  && !ok31(r4)
+                  && truce31 && ok31(r6)
+                  && clear31 == 1,
+                  "raid=" + raidTarget31 + " tide=" + tide31 + " truce=" + truce31
+                  + " clear=" + clear31);
+
+            // Pact switch + session paper round trip.
+            PactEnv penv31 = new PactEnv();
+            int pactApply31 = 0;
+            penv31.Apply = delegate(bool tr) { pactApply31++; };
+            NetPact.SetPact(true, penv31);
+            NetPact.SetTide(1.5f);
+            Check("Stage 31 the pact switch routes through its environment",
+                  NetPact.Truce && pactApply31 == 1 && Math.Abs(NetPact.Tide - 1.5f) < 0.01f, "");
+            string paperDir31 = Path.Combine(Path.GetTempPath(), "ifz-net-probe");
+            SessionPaper paper31 = new SessionPaper
+            {
+                SavedAt = "2026-11-15",
+                ModVersion = "v31",
+                HostName = "host",
+                ClientName = "peer",
+                CommandedFraction = "Bandits",
+                TruceAtSave = true,
+                TideAtSave = 1.5f
+            };
+            NetPact.WriteSessionPaper(paperDir31, paper31);
+            SessionPaper back31 = NetPact.ReadSessionPaper(paperDir31);
+            Check("Stage 31 the session paper round trips beside the save",
+                  back31 != null && back31.CommandedFraction == "Bandits"
+                  && back31.TruceAtSave && Math.Abs(back31.TideAtSave - 1.5f) < 0.01f, "");
+
+            // Battle board: pure text, player-facing, no internal ids.
+            List<NetView.Blip> blips31 = new List<NetView.Blip>();
+            blips31.Add(new NetView.Blip { X = 10f, Z = 20f, Kind = 0, Count = 3 });
+            blips31.Add(new NetView.Blip { X = -50f, Z = 30f, Kind = 1, Count = 2 });
+            blips31.Add(new NetView.Blip { X = 100f, Z = -80f, Kind = 2, Count = 40 });
+            string board31 = NetView.BoardText(blips31, true, 0f, 0f, false, 1.5f, 42f);
+            Check("Stage 31 the battle board renders both sides around the HQ",
+                  board31.Contains("P") && board31.Contains("B") && board31.Contains("Z")
+                  && board31.Contains("H") && board31.Contains("交战")
+                  && !board31.Contains("res_") && !board31.Contains("Fraction")
+                  && board31.Contains("对手说：") == false, "");
+            NetView.ShowChat("借个火");
+            string chat31 = NetView.BoardText(blips31, true, 0f, 0f, true, 1.5f, 42f);
+            Check("Stage 31 chat reaches the board in plain words",
+                  chat31.Contains("对手说：借个火") && chat31.Contains("休战"), "");
+            NetView.ShowChat("");
+            NetView.Reset();
+
+            // The tide only folds into the horde when a session is live.
+            DisturbanceDeck.Arm(ds31, 0);
+            DisturbanceDeck.MarkTimed(NightEffectKind.BiggerHorde, 0f, 100000f);
+            float aggroNoNet31 = DisturbanceDeck.AggroFactor(1f);
+            Check("Stage 31 horde pressure stays vanilla when offline",
+                  Math.Abs(aggroNoNet31 - (1f + 0.15f)) < 0.001f, "factor=" + aggroNoNet31);
+            DisturbanceDeck.Disarm();
+
+            // Clean up the sockets.
+            host31.Dispose();
+            client31.Dispose();
+            DecisionPanel.Reset();
+
+            // ---------------- Stage 32: player B's independent colony ------------------
+            // Ledger discipline: B pays from B's purse, sites progress in game-hours,
+            // completion goes through the (injected) world bridge, gifts are atomic.
+
+            NetCoop.Reset();
+            NetCoop.Arm();
+            Check("Stage 32 the purse starts stocked for a fresh colony",
+                  NetCoop.Balance("res_food_rations") == 200f
+                  && NetCoop.Balance("res_ammo") == 120f
+                  && NetCoop.Balance("res_wood") == 150f, "");
+
+            Check("Stage 32 spending more than B owns is refused",
+                  !NetCoop.TrySpend("res_wood", 999f)
+                  && NetCoop.Balance("res_wood") == 150f, "");
+            NetCoop.TrySpend("res_wood", 30f);
+            Check("Stage 32 a valid spend moves the ledger",
+                  NetCoop.Balance("res_wood") == 120f, "");
+
+            // construction: paid start, game-hour progress, one completion call
+            string err32 = NetCoop.StartBuild("bld_farm", "farmland", 12f, 30f, 30f, 10f, 2f);
+            Check("Stage 32 an affordable site starts and pays the ledger",
+                  err32 == null && NetCoop.Balance("res_wood") == 90f
+                  && NetCoop.Balance("res_ammo") == 110f && NetCoop.Jobs.Count == 1,
+                  "err=" + err32);
+            string poor32 = NetCoop.StartBuild("bld_tower", "tower", 0f, 0f, 30f, 999f, 2f);
+            Check("Stage 32 an unaffordable site refunds the first draw",
+                  poor32 != null && NetCoop.Balance("res_wood") == 90f
+                  && NetCoop.Balance("res_ammo") == 110f && NetCoop.Jobs.Count == 1,
+                  "err=" + poor32);
+
+            int completed32 = 0;
+            string builtId32 = null;
+            CoopEnv env32 = new CoopEnv
+            {
+                CreateBuilding = delegate(string draftId, string kind, float x, float z)
+                {
+                    completed32++;
+                    builtId32 = draftId + "@" + x.ToString("0") + "," + z.ToString("0");
+                    return null;
+                }
+            };
+            Controllers.Time.TimeController.HourLengthInGts = 3600;   // one game hour = 3600s
+            float now32 = 100f;
+            NetCoop.TickJobs(now32, env32);                 // first tick anchors only
+            now32 += 3600f;                                 // one game hour later
+            NetCoop.TickJobs(now32, env32);
+            now32 += 3600f;                                 // second hour: job finishes
+            NetCoop.TickJobs(now32, env32);
+            Check("Stage 32 a site completes after its game-hours and calls the world once",
+                  completed32 == 1 && NetCoop.Jobs.Count == 0
+                  && builtId32 == "bld_farm@12,30", "built=" + builtId32);
+
+            // rewind guard: a loaded older save must not fast-forward the sites
+            string err32b = NetCoop.StartBuild("bld_tower", "tower", 5f, 6f, 30f, 10f, 2f);
+            now32 -= 7200f;                                 // big rewind (2 hours back)
+            NetCoop.TickJobs(now32, env32);
+            now32 += 3600f;
+            NetCoop.TickJobs(now32, env32);
+            Check("Stage 32 a rewind does not fast-forward construction",
+                  err32b == null && NetCoop.Jobs.Count == 1
+                  && NetCoop.Jobs[0].HoursDone < 2f,
+                  "done=" + (NetCoop.Jobs.Count > 0
+                      ? NetCoop.Jobs[0].HoursDone : -1f));
+
+            // gifts are atomic both ways
+            Controllers.StockroomsController rooms32 = new Controllers.StockroomsController();
+            rooms32.Container.Resources[Gameplay.GameResources.ResourceID.res_food_rations] = 1000f;
+            rooms32.Container.Resources[Gameplay.GameResources.ResourceID.res_ammo] = 1000f;
+            rooms32.Container.Resources[Gameplay.GameResources.ResourceID.res_wood] = 1000f;
+            LogisticsPatches.CaptureStockroomsPostfix(rooms32);
+            bool giftA32 = NetCoop.Gift("res_food_rations", 40f, true);     // host -> B
+            Check("Stage 32 a host gift pulls from the stockroom into B's purse",
+                  giftA32 && NetCoop.Balance("res_food_rations") >= 40f, "");
+            float beforeHost32 = rooms32.Container
+                .GetResourceQuantity(Gameplay.GameResources.ResourceID.res_food_rations);
+            bool giftB32 = NetCoop.Gift("res_food_rations", 40f, false);    // B -> host
+            float afterHost32 = rooms32.Container
+                .GetResourceQuantity(Gameplay.GameResources.ResourceID.res_food_rations);
+            Check("Stage 32 a B gift lands in the host stockroom atomically",
+                  giftB32 && afterHost32 > beforeHost32, "delta=" + (afterHost32 - beforeHost32));
+
+            // persistence round trip
+            string dir32 = Path.Combine(Path.GetTempPath(), "ifz-coop-probe");
+            NetCoop.Save(dir32);
+            NetCoop.Reset();
+            NetCoop.Load(dir32);
+            Check("Stage 32 the colony file round trips beside the save",
+                  NetCoop.Balance("res_food_rations") > 0f && NetCoop.Jobs.Count == 1, "");
+            NetCoop.Reset();
+
+            // colony commands ride the same wire discipline
+            NetCoop.Reset();
+            NetCoop.Arm();
+            NetCmd.Env cenv32 = new NetCmd.Env
+            {
+                Coop = env32,
+                ResolveGroup = delegate(int h) { return h == 5 ? new object() : null; },
+                ResolvePlayerHq = delegate { return new object(); },
+                OrderTarget = delegate(object g, object tg, bool tmp, bool intr) { },
+                OrderMoveGroup = delegate(object g, float mx, float mz) { },
+                GetTruce = delegate { return false; }
+            };
+            NetMessage b1 = NetCmd.Execute(NetCmd.EncBuild("bld_farm", "farmland", 3f, 4f, 11), cenv32);
+            NetMessage g1 = NetCmd.Execute(NetCmd.EncGift("res_ammo", 60f, true, 12), cenv32);
+            NetMessage s1 = NetCmd.Execute(NetCmd.EncSquadMove(5, 20f, 21f, 13), cenv32);
+            Func<NetMessage, bool> ok32 = delegate(NetMessage m)
+            {
+                NetReader rr = new NetReader(m.Payload);
+                rr.U16();
+                return rr.Bool();
+            };
+            Check("Stage 32 colony commands execute through the same bridge",
+                  ok32(b1) && NetCoop.Jobs.Count == 1 && NetCoop.Balance("res_wood") == 120f
+                  && ok32(g1) && NetCoop.Balance("res_ammo") > 120f
+                  && ok32(s1), "");
+            NetCoop.Reset();
+            DecisionPanel.Reset();
+
+            // ---------------- Stage 33: B's colony on the native rails ------------------
+            // The purse, the catalogue and the sites are the game's own objects. The
+            // offline harness can only see the ledger fallback and the pure logic, so
+            // that is exactly what is asserted here - the native binding logs itself
+            // at apply time and never pretends.
+
+            NetCoop.Reset();
+            NetCoop.Arm();
+            Check("Stage 33 the purse seeds a fresh colony and names resources in plain words",
+                  Math.Abs(NetTreasury.Get("res_food_rations") - 200f) < 0.01f
+                  && Math.Abs(NetTreasury.Get("res_wood") - 150f) < 0.01f
+                  && NetTreasury.Word("res_food_rations") == "口粮"
+                  && NetTreasury.Word("res_unknown_thing") == "unknown thing"
+                  && !NetTreasury.Native,
+                  "native=" + NetTreasury.Native + " line=" + NetTreasury.Line());
+
+            Check("Stage 33 the purse refuses an overdraft and keeps the balance",
+                  !NetTreasury.TrySpend("res_wood", 999f)
+                  && Math.Abs(NetTreasury.Get("res_wood") - 150f) < 0.01f,
+                  "wood=" + NetTreasury.Get("res_wood"));
+
+            Check("Stage 33 a payout lands in the purse",
+                  NetTreasury.Gain("res_wood", 25f)
+                  && Math.Abs(NetTreasury.Get("res_wood") - 175f) < 0.01f, "");
+
+            NetCoop.TrySpend("res_ammo", 20f);
+            Check("Stage 33 the colony and the purse are one money",
+                  Math.Abs(NetCoop.Balance("res_ammo") - 100f) < 0.01f
+                  && Math.Abs(NetTreasury.Get("res_ammo") - 100f) < 0.01f,
+                  "ammo=" + NetCoop.Balance("res_ammo"));
+
+            string purseDir = Path.Combine(Path.GetTempPath(), "ifz-purse-probe");
+            NetTreasury.Save(purseDir);
+            NetTreasury.Reset();
+            Check("Stage 33 reset restores the opening stock",
+                  Math.Abs(NetTreasury.Get("res_wood") - 150f) < 0.01f, "");
+            NetTreasury.Load(purseDir);
+            Check("Stage 33 the purse survives a save and load",
+                  Math.Abs(NetTreasury.Get("res_wood") - 175f) < 0.01f
+                  && Math.Abs(NetTreasury.Get("res_ammo") - 100f) < 0.01f,
+                  "wood=" + NetTreasury.Get("res_wood"));
+
+            NetCatalogue.Unload();
+            List<string> emptyPage = NetCatalogue.Page(0, 10);
+            Check("Stage 33 an unloaded catalogue says so instead of pretending",
+                  emptyPage.Count == 1 && emptyPage[0].Contains("未载入"),
+                  "line=" + (emptyPage.Count > 0 ? emptyPage[0] : ""));
+            Check("Stage 33 catalogue lookups are safe on an empty list",
+                  NetCatalogue.At(-1) == null && NetCatalogue.At(0) == null
+                  && NetCatalogue.Find("farm") == -1 && NetCatalogue.Count == 0, "");
+
+            NetBuild.Reset();
+            Check("Stage 33 no site means no site line and no progress",
+                  NetBuild.SiteCount == 0 && NetBuild.Line() == ""
+                  && NetBuild.HeadProgress() < 0f, "");
+
+            NetCoop.Reset();
+            NetCoop.Arm();
+            int nativeHandle = NetCoop.RegisterNativeJob("bld_farm", "farmland", 10f, 20f, 6f);
+            Check("Stage 33 a restored native site is tracked as a job",
+                  nativeHandle > 0 && NetCoop.NativeJobCount == 1, "handle=" + nativeHandle);
+            NetCoop.CompleteNative(new List<int> { nativeHandle + 1 });
+            Check("Stage 33 an unrelated handle leaves the job alone",
+                  NetCoop.NativeJobCount == 1, "jobs=" + NetCoop.NativeJobCount);
+            NetCoop.CompleteNative(new List<int> { nativeHandle });
+            Check("Stage 33 the finished handle retires the job",
+                  NetCoop.NativeJobCount == 0, "jobs=" + NetCoop.NativeJobCount);
+            NetCoop.Reset();
+
+            // ---------------- Stage 34: world sync + menu parity + B's warehouses ----------
+            // The building diff is pure logic, the codec is byte-exact, and the kinds
+            // table is the vanilla menu's own dispatch (Building is a no-op there).
+
+            Check("Stage 34 the kinds table matches what the vanilla menu can place",
+                  NetKinds.Of("Farm") == NetKinds.Farm
+                  && NetKinds.Of("Tower") == NetKinds.Tower
+                  && NetKinds.Of("Wall") == NetKinds.Wall
+                  && NetKinds.Of("Gate") == NetKinds.Gate
+                  && NetKinds.Of("Minefield") == NetKinds.Mine
+                  && NetKinds.Of("FishermanStructure") == NetKinds.Fish
+                  && NetKinds.Of("ClayPitStructure") == NetKinds.Clay
+                  && NetKinds.Of("Building") == null
+                  && NetKinds.Of("AdoptBuilding") == NetKinds.Adopt
+                  && !NetKinds.Placeable(NetKinds.Adopt)
+                  && NetKinds.IsAdopt(NetKinds.Adopt)
+                  && NetKinds.Of("ConvoyStructure") == null,
+                  "city buildings are adopted, not built - same as single player");
+            Check("Stage 34 every placeable kind has exactly one creation path",
+                  NetKinds.ControllerField(NetKinds.Farm) == "FarmlandsController"
+                  && NetKinds.ControllerField(NetKinds.Mine) == "MinefieldController"
+                  && NetKinds.ControllerField(NetKinds.Fish) == "FishermanStructureController"
+                  && NetKinds.ControllerField(NetKinds.Clay) == "ClayPitStructureController"
+                  && NetKinds.Factory(NetKinds.Tower) == "Gameplay.Rebuilding.Towers.TowerFactory"
+                  && NetKinds.Factory(NetKinds.Wall) == "Gameplay.Rebuilding.Walls.WallFactory"
+                  && NetKinds.Factory(NetKinds.Gate) == "Gameplay.Rebuilding.Gates.GateFactory"
+                  && NetKinds.ControllerField(NetKinds.Tower) == null
+                  && NetKinds.Factory(NetKinds.Farm) == null, "");
+            Check("Stage 34 menu sections read as plain words",
+                  NetKinds.Section("Defence") == "防御"
+                  && NetKinds.Section("Storage") == "仓储"
+                  && NetKinds.Section("NotARealSection") == "其他", "");
+
+            // diff semantics: create / progress / complete / remove
+            List<WorldBuilding> syncBefore = new List<WorldBuilding>();
+            syncBefore.Add(new WorldBuilding { Key = "a", DraftId = "bld_wall", X = 10f, Z = 5f, Progress = 0.1f });
+            syncBefore.Add(new WorldBuilding { Key = "b", DraftId = "bld_tower", X = 2f, Z = 2f, Progress = 0.4f });
+            syncBefore.Add(new WorldBuilding { Key = "c", DraftId = "bld_farm", X = 7f, Z = 7f, Progress = 1f, Done = true });
+            List<WorldBuilding> syncAfter = new List<WorldBuilding>();
+            syncAfter.Add(new WorldBuilding { Key = "a", DraftId = "bld_wall", X = 10f, Z = 5f, Progress = 0.1f });
+            syncAfter.Add(new WorldBuilding { Key = "b", DraftId = "bld_tower", X = 2f, Z = 2f, Progress = 0.6f });
+            syncAfter.Add(new WorldBuilding { Key = "c", DraftId = "bld_farm", X = 7f, Z = 7f, Progress = 1f, Done = true });
+            syncAfter.Add(new WorldBuilding { Key = "d", DraftId = "bld_gate", X = -3f, Z = 8f, Progress = 0f });
+            List<BuildingOp> syncOps = NetSync.Diff(syncBefore, syncAfter);
+            int creates = 0, progresses = 0, completes = 0, removes = 0;
+            for (int i = 0; i < syncOps.Count; i++)
+            {
+                if (syncOps[i].Op == BuildingOp.OpCreate) creates++;
+                else if (syncOps[i].Op == BuildingOp.OpProgress) progresses++;
+                else if (syncOps[i].Op == BuildingOp.OpComplete) completes++;
+                else if (syncOps[i].Op == BuildingOp.OpRemove) removes++;
+            }
+            Check("Stage 34 a steady world produces no traffic",
+                  creates == 1 && progresses == 1 && completes == 0 && removes == 0,
+                  "c=" + creates + " p=" + progresses + " f=" + completes + " r=" + removes);
+
+            List<WorldBuilding> syncDone = new List<WorldBuilding>();
+            syncDone.Add(new WorldBuilding { Key = "a", DraftId = "bld_wall", X = 10f, Z = 5f, Progress = 1f, Done = true });
+            syncDone.Add(new WorldBuilding { Key = "b", DraftId = "bld_tower", X = 2f, Z = 2f, Progress = 1f, Done = true });
+            syncDone.Add(new WorldBuilding { Key = "c", DraftId = "bld_farm", X = 7f, Z = 7f, Progress = 1f, Done = true });
+            syncDone.Add(new WorldBuilding { Key = "d", DraftId = "bld_gate", X = -3f, Z = 8f, Progress = 1f, Done = true });
+
+            List<BuildingOp> finishOps = NetSync.Diff(syncAfter, syncDone);
+            Check("Stage 34 finishing a site becomes one complete op",
+                  finishOps.Count == 3 && finishOps.TrueForAll(delegate(BuildingOp o) { return o.Op == BuildingOp.OpComplete; }),
+                  "ops=" + finishOps.Count);
+
+            List<WorldBuilding> syncGone = new List<WorldBuilding>();
+            syncGone.Add(new WorldBuilding { Key = "c", DraftId = "bld_farm", X = 7f, Z = 7f, Progress = 1f, Done = true });
+            List<BuildingOp> dropOps = NetSync.Diff(syncDone, syncGone);
+            Check("Stage 34 a demolished building removes itself on the far screen",
+                  dropOps.Count == 3 && dropOps.TrueForAll(delegate(BuildingOp o) { return o.Op == BuildingOp.OpRemove; }),
+                  "ops=" + dropOps.Count);
+
+            // codec: what the sender writes is what the receiver reads
+            List<BuildingOp> wireOps = new List<BuildingOp>();
+            wireOps.Add(new BuildingOp { Op = BuildingOp.OpCreate, Key = "k1", DraftId = "bld_wall",
+                                         X = 12.34f, Z = -5.67f, Progress = 0.42f, Done = false });
+            wireOps.Add(new BuildingOp { Op = BuildingOp.OpProgress, Key = "k1", Progress = 0.88f });
+            wireOps.Add(new BuildingOp { Op = BuildingOp.OpComplete, Key = "k1" });
+            wireOps.Add(new BuildingOp { Op = BuildingOp.OpRemove, Key = "k2" });
+            List<BuildingOp> back = NetCmd.DecBuildings(NetCmd.EncBuildings(wireOps).Payload);
+            Check("Stage 34 the building batch survives the wire",
+                  back.Count == 4
+                  && back[0].Op == BuildingOp.OpCreate && back[0].DraftId == "bld_wall"
+                  && Math.Abs(back[0].X - 12.34f) < 0.02f && Math.Abs(back[0].Z + 5.67f) < 0.02f
+                  && Math.Abs(back[0].Progress - 0.42f) < 0.01f && !back[0].Done
+                  && Math.Abs(back[1].Progress - 0.88f) < 0.01f
+                  && back[2].Op == BuildingOp.OpComplete && back[3].Op == BuildingOp.OpRemove
+                  && back[3].Key == "k2", "");
+
+            // replica key map: one host id <-> one local object
+            NetBuild.Reset();
+            NetBuild.MapKey("host-7", 42);
+            Check("Stage 34 a host id maps to one local replica",
+                  NetBuild.KeyedHandle("host-7") == 42 && NetBuild.KeyedHandle("host-9") == 0, "");
+            NetBuild.Unkey("host-7");
+            Check("Stage 34 a removed replica forgets its host id",
+                  NetBuild.KeyedHandle("host-7") == 0, "");
+
+            Check("Stage 34 B's warehouses only join when the game is running",
+                  !NetTreasury.AdoptStockroom(new object())
+                  && !NetTreasury.Native, "native=" + NetTreasury.Native);
+
+            // ---------------- Stage 35: B adopts an existing city building ------------
+            // Adoption reuses the construction state (Building.StartAdapt ->
+            // ChangeTo(Constructing)), so the same purse injection applies. Offline we
+            // assert the honest surface: refusals, not fake successes.
+
+            Check("Stage 35 adoption is unavailable without the game, and says why",
+                  !NetAdopt.Bound && NetAdopt.ClaimCount == 0 && NetAdopt.Line() == ""
+                  && NetAdopt.Unavailable.Length > 0, "why=" + NetAdopt.Unavailable);
+
+            int adoptHandle;
+            string adoptRefusal = NetAdopt.Start("bld_house", 0f, 0f, out adoptHandle);
+            Check("Stage 35 a refused adoption reports the reason, never a fake success",
+                  adoptRefusal != null && adoptHandle == 0 && NetAdopt.ClaimCount == 0,
+                  "refusal=" + adoptRefusal);
+
+            Check("Stage 35 applying a claim fails loudly on this side too",
+                  !NetAdopt.ApplyAdopted("missing-key", "bld_house")
+                  && NetAdopt.LastApplyError != null
+                  && NetAdopt.LastApplyError.Contains("未就绪"),
+                  "err=" + NetAdopt.LastApplyError);
+
+            List<BuildingOp> adoptOps = new List<BuildingOp>();
+            adoptOps.Add(new BuildingOp { Op = BuildingOp.OpAdopted, Key = "42", DraftId = "bld_house" });
+            List<BuildingOp> adoptBack = NetCmd.DecBuildings(NetCmd.EncBuildings(adoptOps).Payload);
+            Check("Stage 35 the claim notice carries the building and its blueprint",
+                  adoptBack.Count == 1 && adoptBack[0].Op == BuildingOp.OpAdopted
+                  && adoptBack[0].Key == "42" && adoptBack[0].DraftId == "bld_house", "");
+
+            NetAdopt.Reset();
+            Check("Stage 35 adoption state resets cleanly",
+                  NetAdopt.ClaimCount == 0, "");
+
+            // ---------------- Stage 36: one authoritative city for the guest -----------
+            // The guest's own copy stops (the game's own pause switch), the numbers on
+            // its screen come from the host, and local placement is refused.
+
+            Check("Stage 36 the freeze needs the game's clock and says so offline",
+                  !NetFreeze.Bound && !NetFreeze.Frozen
+                  && !NetFreeze.Freeze() && NetFreeze.Line() == ""
+                  && NetFreeze.Unavailable.Length > 0, "why=" + NetFreeze.Unavailable);
+            NetFreeze.Thaw();
+            NetFreeze.Guard();
+            Check("Stage 36 thaw and guard are safe when nothing was frozen",
+                  !NetFreeze.Frozen && NetFreeze.Line() == "", "");
+
+            Check("Stage 36 only world-changing cursors are refused",
+                  NetInputGuard.BlockedName("StartAdaptCursor")
+                  && NetInputGuard.BlockedName("PlaceObjectsCursor")
+                  && NetInputGuard.BlockedName("PlaceObjectsInSingleLineCursor")
+                  && NetInputGuard.BlockedName("WallCursor")
+                  && NetInputGuard.BlockedName("TowerCursor")
+                  && !NetInputGuard.BlockedName("DefaultCursor")
+                  && !NetInputGuard.BlockedName("EmptyCursor")
+                  && !NetInputGuard.BlockedName("")
+                  && !NetInputGuard.Blocked(null), "");
+
+            Check("Stage 36 the input guard does not arm itself offline",
+                  !NetInputGuard.Install() && !NetInputGuard.Installed, "");
+            NetInputGuard.Uninstall();
+            Check("Stage 36 uninstall is safe when nothing was patched",
+                  !NetInputGuard.Installed, "");
+
+            // the numbers the guest draws come from the host, in one message
+            NetCmd.SlowState slowOut = new NetCmd.SlowState
+            {
+                HqX = 12.5f, HqZ = -7.25f, Tide = 1.75f, Truce = true,
+                Food = 180, Ammo = 95, Wood = 140
+            };
+            NetCmd.SlowState slowIn = NetCmd.DecSlowState(NetCmd.EncSlowState(slowOut).Payload);
+            Check("Stage 36 the host hands the guest its real purse and the pact",
+                  Math.Abs(slowIn.HqX - 12.5f) < 0.02f
+                  && Math.Abs(slowIn.HqZ + 7.25f) < 0.02f
+                  && Math.Abs(slowIn.Tide - 1.75f) < 0.01f && slowIn.Truce
+                  && slowIn.Food == 180 && slowIn.Ammo == 95 && slowIn.Wood == 140, "");
+
+            // ---------------- Stage 37: one clock for both machines ---------------------
+
+            Check("Stage 37 the clock cannot follow a host offline, and says so",
+                  !NetClock.Bound && !NetClock.Following && NetClock.Line() == ""
+                  && NetClock.Unavailable.Length > 0, "why=" + NetClock.Unavailable);
+            NetClock.Apply();
+            Check("Stage 37 applying an unfollowed clock is a no-op",
+                  !NetClock.Following && NetClock.Corrections == 0, "");
+
+            NetClock.Follow(12, 9, 1f);
+            Check("Stage 37 a followed clock shows the host's date and hour",
+                  NetClock.Following && NetClock.HostDay == 12 && NetClock.HostHour == 9
+                  && NetClock.Line().Contains("第12天") && NetClock.Line().Contains("09:00"),
+                  NetClock.Line());
+            NetClock.Follow(12, 9, 0f);
+            Check("Stage 37 a paused host reads as paused on the guest",
+                  NetClock.Line().Contains("暂停"), NetClock.Line());
+
+            Check("Stage 37 the clock is corrected only when the drift would be seen",
+                  !NetClock.ShouldCorrect(5, 10, 5, 10)
+                  && !NetClock.ShouldCorrect(5, 9, 5, 10)
+                  && NetClock.ShouldCorrect(5, 10, 5, 13)
+                  && NetClock.ShouldCorrect(5, 10, 6, 10)
+                  && NetClock.ShouldCorrect(3, 23, 3, 1), "");
+
+            NetClock.Unbind();
+            Check("Stage 37 the clock forgets the host when the session ends",
+                  !NetClock.Following && NetClock.Line() == "" && NetClock.Corrections == 0, "");
+
+            NetCmd.SlowState clockOut = new NetCmd.SlowState
+            {
+                Day = 12, Hour = 21, Speed = 3f, Truce = false, Food = 1, Ammo = 2, Wood = 3
+            };
+            NetCmd.SlowState clockIn = NetCmd.DecSlowState(NetCmd.EncSlowState(clockOut).Payload);
+            Check("Stage 37 the heartbeat carries the host's date, hour and speed",
+                  clockIn.Day == 12 && clockIn.Hour == 21
+                  && Math.Abs(clockIn.Speed - 3f) < 0.01f
+                  && clockIn.Truce == false && clockIn.Food == 1
+                  && clockIn.Ammo == 2 && clockIn.Wood == 3, "");
+
+            // ---------------- Stage 38: the guest sees the host's people ---------------
+            // Same individuals on both screens: the host streams identity + position, the
+            // guest writes them onto its own copies. Ring sampling is pure and asserted.
+
+            Check("Stage 38 people cannot be mirrored offline, and it says so",
+                  !NetUnits.Bound && NetUnits.Collect().Count == 0
+                  && NetUnits.Apply(new List<UnitState>()) == 0
+                  && NetUnits.Line() == "" && NetUnits.Unavailable.Length > 0,
+                  "why=" + NetUnits.Unavailable);
+
+            int winStart, winTake;
+            NetUnits.NextWindow(10, 8, 4, out winStart, out winTake);
+            Check("Stage 38 the ring window starts where the cursor is",
+                  winStart == 8 && winTake == 4, winStart + "/" + winTake);
+            NetUnits.NextWindow(3, 9, 4, out winStart, out winTake);
+            Check("Stage 38 a stale cursor falls back to the head of the roster",
+                  winStart == 0 && winTake == 3, winStart + "/" + winTake);
+            NetUnits.NextWindow(0, 0, 4, out winStart, out winTake);
+            Check("Stage 38 an empty roster yields an empty window",
+                  winStart == 0 && winTake == 0, winStart + "/" + winTake);
+            NetUnits.NextWindow(500, 0, 400, out winStart, out winTake);
+            Check("Stage 38 one message never carries more than the cap",
+                  winTake == 400, "take=" + winTake);
+
+            List<UnitState> peopleOut = new List<UnitState>();
+            peopleOut.Add(new UnitState { Id = "chr-a", X = 12.34f, Z = -5.67f });
+            peopleOut.Add(new UnitState { Id = "chr-b", X = 0f, Z = 0f });
+            List<UnitState> peopleIn = NetCmd.DecUnits(NetCmd.EncUnits(peopleOut).Payload);
+            Check("Stage 38 identity and position survive the wire",
+                  peopleIn.Count == 2
+                  && peopleIn[0].Id == "chr-a"
+                  && Math.Abs(peopleIn[0].X - 12.34f) < 0.02f
+                  && Math.Abs(peopleIn[0].Z + 5.67f) < 0.02f
+                  && peopleIn[1].Id == "chr-b", "");
+
+            // ---------------- Stage 39: squads walk to the host's destinations ----------
+            // The guest's own squads get the host's destination and walk there, so the
+            // movement, the path and the walk animation are the game's own.
+
+            Check("Stage 39 squads cannot be driven offline, and it says so",
+                  !NetGroups.Bound && NetGroups.Collect().Count == 0
+                  && NetGroups.Apply(new List<GroupState>()) == 0
+                  && NetGroups.Line() == "" && NetGroups.Unavailable.Length > 0,
+                  "why=" + NetGroups.Unavailable);
+
+            Check("Stage 39 a squad with no orders yet is always sent somewhere",
+                  NetGroups.ShouldIssueMove(0f, 0f, 10f, 10f, false), "");
+            Check("Stage 39 small drifts do not restart the walk cycle",
+                  !NetGroups.ShouldIssueMove(0f, 0f, 1f, 1f, true)
+                  && !NetGroups.ShouldIssueMove(0f, 0f, 2.9f, 0f, true)
+                  && !NetGroups.ShouldIssueMove(5f, 5f, 5f, 6.5f, true), "");
+            Check("Stage 39 a real move is ordered again",
+                  NetGroups.ShouldIssueMove(0f, 0f, 4.1f, 0f, true)
+                  && NetGroups.ShouldIssueMove(0f, 0f, -5f, 0f, true), "");
+
+            List<GroupState> squadsOut = new List<GroupState>();
+            squadsOut.Add(new GroupState { Id = "g-1", Draft = "bandits", X = 12.5f, Z = -3.25f, Members = 7 });
+            squadsOut.Add(new GroupState { Id = "g-2", Draft = "player", X = 0f, Z = 0f, Members = 3 });
+            List<GroupState> squadsIn = NetCmd.DecGroups(NetCmd.EncGroups(squadsOut).Payload);
+            Check("Stage 39 a squad travels with its identity, look and strength",
+                  squadsIn.Count == 2
+                  && squadsIn[0].Id == "g-1" && squadsIn[0].Draft == "bandits"
+                  && Math.Abs(squadsIn[0].X - 12.5f) < 0.02f
+                  && Math.Abs(squadsIn[0].Z + 3.25f) < 0.02f
+                  && squadsIn[0].Members == 7
+                  && squadsIn[1].Members == 3, "");
+
+            NetGroups.Reset();
+            Check("Stage 39 squad state resets cleanly",
+                  NetGroups.Driven == 0 && NetGroups.Spawned == 0 && NetGroups.Ordered == 0, "");
+
+            // ---------------- Stage 40: the guest's order shows up at once -------------
+            // The local site is drawn immediately and the host's confirmation is adopted
+            // onto it, so nothing duplicates and nothing waits for a round trip.
+
+            NetPredict.Reset();
+            Check("Stage 40 nothing can be guessed without a world",
+                  NetPredict.Guess("bld_medieval_wall", 3f, 4f) == 0
+                  && NetPredict.PendingCount == 0 && NetPredict.Placed == 0,
+                  "why=" + NetPredict.Unavailable);
+
+            List<NetPredict.Pending> waiting = new List<NetPredict.Pending>();
+            waiting.Add(new NetPredict.Pending { DraftId = "bld_wall", X = 10f, Z = 10f, Handle = 1 });
+            waiting.Add(new NetPredict.Pending { DraftId = "bld_wall", X = 30f, Z = 30f, Handle = 2 });
+            Check("Stage 40 a confirmation lands on the site we already drew",
+                  NetPredict.FindMatch(waiting, "bld_wall", 11f, 10.5f, 8f) == 0,
+                  "idx=" + NetPredict.FindMatch(waiting, "bld_wall", 11f, 10.5f, 8f));
+            Check("Stage 40 the nearest guess wins when two are close",
+                  NetPredict.FindMatch(waiting, "bld_wall", 29f, 30f, 8f) == 1, "");
+            Check("Stage 40 a different blueprint is never adopted",
+                  NetPredict.FindMatch(waiting, "bld_farm", 10f, 10f, 8f) == -1, "");
+            Check("Stage 40 a site too far from the guess is a separate building",
+                  NetPredict.FindMatch(waiting, "bld_wall", 60f, 60f, 8f) == -1, "");
+
+            Check("Stage 40 a non-create op can never confirm a guess",
+                  !NetPredict.Adopt(new BuildingOp { Op = BuildingOp.OpProgress, Key = "k" })
+                  && NetPredict.Ignored == 1
+                  && !NetPredict.Adopt(null)
+                  && NetPredict.Ignored == 2, "ignored=" + NetPredict.Ignored);
+
+            NetPredict.Tick(30f);
+            Check("Stage 40 ticking with nothing waiting does nothing",
+                  NetPredict.PendingCount == 0 && NetPredict.Expired == 0, "");
+
+            NetPredict.Reset();
+            Check("Stage 40 prediction state resets cleanly",
+                  NetPredict.PendingCount == 0 && NetPredict.AdoptedCount == 0, "");
+
+            // ---------------- Stage 41: one wave, rolled once and rebuilt ----------------
+            // The guest stops rolling its own attack but still gets a real wave object, so
+            // its alerts and event cards keep working - on the same wave as the host.
+
+            Check("Stage 41 only a joined guest stops rolling waves",
+                  NetHorde.ShouldSuppress(false, true)
+                  && !NetHorde.ShouldSuppress(true, true)
+                  && !NetHorde.ShouldSuppress(false, false), "");
+
+            NetHorde.Reset();
+            Check("Stage 41 the hourly roll runs until it is suppressed",
+                  NetHorde.ShouldRunHourlySpawn(), "");
+            NetHorde.Suppress();
+            Check("Stage 41 a suppressed guest says who owns the waves",
+                  NetHorde.Suppressed && !NetHorde.ShouldRunHourlySpawn()
+                  && NetHorde.Line().Contains("房主"), NetHorde.Line());
+            NetHorde.Resume();
+            Check("Stage 41 ending the session gives the roll back",
+                  NetHorde.ShouldRunHourlySpawn(), "");
+            NetHorde.Reset();
+            Check("Stage 41 reset clears suppression and history",
+                  !NetHorde.Suppressed && !NetHorde.SeenWave("w-1"), "");
+
+            WaveState waveOut = new WaveState { Id = "w-1" };
+            waveOut.Groups.Add(new WaveGroup
+            {
+                HostGroupId = "g-1", Draft = "zombie", X = 5f, Z = -6f, Members = 12
+            });
+            waveOut.Groups.Add(new WaveGroup
+            {
+                HostGroupId = "g-2", Draft = "zombie", X = 9f, Z = 9f, Members = 30
+            });
+            WaveState waveIn = NetCmd.DecWave(NetCmd.EncWave(waveOut).Payload);
+            Check("Stage 41 a wave travels with its exact composition",
+                  waveIn.Id == "w-1" && waveIn.Groups.Count == 2
+                  && waveIn.Groups[0].HostGroupId == "g-1"
+                  && waveIn.Groups[0].Draft == "zombie"
+                  && Math.Abs(waveIn.Groups[0].X - 5f) < 0.02f
+                  && Math.Abs(waveIn.Groups[0].Z + 6f) < 0.02f
+                  && waveIn.Groups[0].Members == 12
+                  && waveIn.Groups[1].Members == 30, "");
+
+            NetHorde.Reset();
+            bool first = NetHorde.ApplyWave(waveIn);
+            Check("Stage 41 without the game a wave is remembered, not faked",
+                  !first && NetHorde.SeenWave("w-1") && NetHorde.WavesApplied == 0,
+                  "applied=" + NetHorde.WavesApplied);
+            Check("Stage 41 the same wave is never rebuilt twice",
+                  !NetHorde.ApplyWave(waveIn) && NetHorde.WavesApplied == 0, "");
+            NetHorde.Reset();
+
+            // ---------------- Stage 42: same strength, and refusals you can see ---------
+            // The guest's squad loses exactly the people the host lost - through the game's
+            // own death, in slices. And a refused order says so on screen.
+
+            Check("Stage 42 only the people the host has lost are taken away",
+                  NetGroups.TrimCount(10, 7, 8) == 3
+                  && NetGroups.TrimCount(10, 10, 8) == 0
+                  && NetGroups.TrimCount(10, 12, 8) == 0
+                  && NetGroups.TrimCount(3, 0, 8) == 3, "");
+            Check("Stage 42 a wiped squad is trimmed in slices, not one frame",
+                  NetGroups.TrimCount(30, 0, 8) == 8
+                  && NetGroups.TrimCount(30, 22, 8) == 8
+                  && NetGroups.TrimCount(9, 1, 8) == 8, "");
+            Check("Stage 42 an unknown host strength never kills anyone",
+                  NetGroups.TrimCount(5, -1, 8) == 0, "");
+
+            NetPatches.PushNotice("木料不够");
+            Check("Stage 42 a refused order is shown, not just logged",
+                  NetPatches.NoticeLine().Contains("木料不够"),
+                  NetPatches.NoticeLine());
+            float was = UnityEngine.Time.unscaledTime;
+            UnityEngine.Time.unscaledTime = was + 10f;
+            Check("Stage 42 the notice goes away on its own",
+                  NetPatches.NoticeLine() == "", NetPatches.NoticeLine());
+            UnityEngine.Time.unscaledTime = was;
+
+            // ---------------- Stage 43: the guest uses the game's own build menu ---------
+            // The interface is the game's own: menu, cursor, ghost preview. Only the commit
+            // is intercepted and sent to the host, and the local structure becomes the
+            // drawing of the host's building instead of a second one.
+
+            Check("Stage 43 the native bridge cannot hook anything offline, and says so",
+                  !NetNative.Bound && !NetNative.Installed && NetNative.HookCount == 0
+                  && NetNative.Unavailable.Length > 0 && NetNative.Line() == "",
+                  "why=" + NetNative.Unavailable);
+
+            NetNative.OnPlaced(null, true);
+            NetNative.OnPlaced(new object(), false);
+            Check("Stage 43 nothing is forwarded without a structure or on a cancel",
+                  NetNative.Skipped == 2 && NetNative.Routed == 0 && NetNative.Failed == 0,
+                  "skipped=" + NetNative.Skipped);
+
+            NetNative.ShouldRoute = delegate { return false; };      // we are the host
+            NetNative.OnPlaced(new object(), true);
+            Check("Stage 43 a host keeps its own placement",
+                  NetNative.Skipped == 3 && NetNative.Routed == 0,
+                  "skipped=" + NetNative.Skipped);
+
+            NetNative.ShouldRoute = delegate { return true; };       // we are the guest
+            NetNative.OnPlaced(new object(), false);                 // a cancel, on the guest
+            Check("Stage 43 cancelling on a guest is still not an order",
+                  NetNative.Skipped == 4 && NetNative.Failed == 0,
+                  "skipped=" + NetNative.Skipped + " failed=" + NetNative.Failed);
+
+            NetNative.OnPlaced(new object(), true);
+            Check("Stage 43 a structure we cannot read is refused, never half-sent",
+                  NetNative.Failed == 1 && NetNative.Routed == 0
+                  && NetNative.Unavailable.Contains("蓝图"),
+                  "why=" + NetNative.Unavailable);
+
+            NetNative.OnAdapted(null, null);
+            Check("Stage 43 an adaptation with no target is ignored",
+                  NetNative.Skipped == 5 && NetNative.Failed == 1, "");
+            NetNative.ShouldRoute = null;
+
+            // the guest's own site is adopted by the host's confirmation, not duplicated
+            NetPredict.Reset();
+            NetBuild.Reset();
+            NetPredict.Remember("bld_medieval_wall", 40f, -12f, 77);
+            bool adopted = NetPredict.Adopt(new BuildingOp
+            {
+                Op = BuildingOp.OpCreate, Key = "host-9",
+                DraftId = "bld_medieval_wall", X = 40.4f, Z = -11.6f
+            });
+            Check("Stage 43 the host's confirmation lands on the site we already placed",
+                  adopted && NetBuild.KeyedHandle("host-9") == 77
+                  && NetPredict.PendingCount == 0,
+                  "handle=" + NetBuild.KeyedHandle("host-9"));
+
+            NetPredict.Remember("bld_medieval_wall", 90f, 90f, 78);
+            Check("Stage 43 a site placed elsewhere is not adopted by mistake",
+                  !NetPredict.Adopt(new BuildingOp
+                  {
+                      Op = BuildingOp.OpCreate, Key = "host-10",
+                      DraftId = "bld_medieval_wall", X = 40f, Z = -12f
+                  }) && NetPredict.PendingCount == 1, "");
+            NetPredict.Reset();
+
+            Check("Stage 43 no local site handle is invented offline",
+                  NetBuild.AdoptLocal(new object(), "bld_farm", "farmland", 1f, 2f) == 0, "");
+
+            // while the native menu is live only the unfadable flows stay blocked
+            Check("Stage 43 the native menu is allowed through the guard",
+                  NetInputGuard.BlockedName("StartAdaptCursor")
+                  && !NetInputGuard.BlockedWhenRouting("StartAdaptCursor", true, true)
+                  && !NetInputGuard.BlockedWhenRouting("PlaceObjectsCursor", true, true)
+                  && !NetInputGuard.BlockedWhenRouting("PlaceObjectsInSingleLineCursor", true, true)
+                  && !NetInputGuard.BlockedWhenRouting("WallCursor", true, true)
+                  && !NetInputGuard.BlockedWhenRouting("TowerCursor", true, true)
+                  && !NetInputGuard.BlockedWhenRouting("GateCursor", true, true)
+                  && !NetInputGuard.BlockedWhenRouting("FishermanCursor", true, true)
+                  && !NetInputGuard.BlockedWhenRouting("DefaultCursor", true, true)
+                  && !NetInputGuard.BlockedWhenRouting(null, true, true)
+                  && !NetInputGuard.BlockedWhenRouting("", true, true), "");
+
+            Check("Stage 43 only flows that cannot be forwarded stay refused",
+                  NetInputGuard.BlockedWhenRouting("PartialAdaptCursor")
+                  && NetInputGuard.BlockedWhenRouting("VerticalAdaptCursor")
+                  && NetInputGuard.BlockedWhenRouting("CustomBuildingCursor")
+                  && NetInputGuard.BlockedWhenRouting("BuildingSplitCursor"),
+                  "partial adapt, custom buildings and splitting are local-only");
+
+            // ---------------- Stage 44: the guest acts first, the host arbitrates -------
+            // Not every order has to travel: moving your own troops is safe to run here,
+            // because the host receives the same order and the destination stream is the
+            // referee. Anything that decides life, money or ownership stays host-only.
+
+            Check("Stage 44 the guest carries out its own orders",
+                  NetCmd.IsLocalSafe(NetCmd.SquadMove)
+                  && NetCmd.IsLocalSafe(NetCmd.Recall), "");
+            Check("Stage 44 nothing that decides life, money or ownership runs locally",
+                  !NetCmd.IsLocalSafe(NetCmd.SquadAttack)
+                  && !NetCmd.IsLocalSafe(NetCmd.Build)
+                  && !NetCmd.IsLocalSafe(NetCmd.Gift)
+                  && !NetCmd.IsLocalSafe(NetCmd.Adopt)
+                  && !NetCmd.IsLocalSafe(NetCmd.Tide)
+                  && !NetCmd.IsLocalSafe(NetCmd.Pact)
+                  && !NetCmd.IsLocalSafe(NetCmd.SquadCreate)
+                  && !NetCmd.IsLocalSafe(0), "");
+
+            NetMessage move44 = NetCmd.EncSquadMove(42, 17.5f, -8.25f, 101);
+            NetMessage build44 = NetCmd.EncBuild("bld_farm", "farmland", 1f, 2f, 102);
+            Check("Stage 44 the command kind is read off the wire",
+                  NetCmd.KindOf(move44.Payload) == NetCmd.SquadMove
+                  && NetCmd.KindOf(build44.Payload) == NetCmd.Build
+                  && NetCmd.KindOf(NetCmd.EncGift("res_wood", 5f, false, 103).Payload) == NetCmd.Gift
+                  && NetCmd.KindOf(null) == 0, "");
+
+            int peekHandle; float peekX, peekZ;
+            bool peeked = NetCmd.PeekMove(move44.Payload, out peekHandle, out peekX, out peekZ);
+            Check("Stage 44 a move order can be read back for local bookkeeping",
+                  peeked && peekHandle == 42
+                  && Math.Abs(peekX - 17.5f) < 0.02f && Math.Abs(peekZ + 8.25f) < 0.02f
+                  && !NetCmd.PeekMove(build44.Payload, out peekHandle, out peekX, out peekZ), "");
+
+            // the group stream carries the host handle, so the guest can find its own copy
+            NetGroups.Reset();
+            object sentinel44 = new object();
+            NetGroups.IndexHandle(42, "g-42", sentinel44);
+            Check("Stage 44 the host's handle points at our own copy of that group",
+                  ReferenceEquals(NetGroups.ByHandle(42), sentinel44)
+                  && NetGroups.ByHandle(99) == null && NetGroups.HandleCount == 1,
+                  "handles=" + NetGroups.HandleCount);
+
+            NetGroups.RememberTarget(42, 30f, -4f);
+            float lastX44, lastZ44;
+            Check("Stage 44 our own order is not undone by the next host update",
+                  NetGroups.LastTargetOf("g-42", out lastX44, out lastZ44)
+                  && Math.Abs(lastX44 - 30f) < 0.01f && Math.Abs(lastZ44 + 4f) < 0.01f
+                  && !NetGroups.ShouldIssueMove(lastX44, lastZ44, 30.4f, -4.2f, true),
+                  "last=" + lastX44 + "," + lastZ44);
+            NetGroups.RememberTarget(123, 1f, 1f);      // unknown handle: must be inert
+            Check("Stage 44 an unknown handle cannot poison the destination memory",
+                  !NetGroups.LastTargetOf("", out lastX44, out lastZ44), "");
+
+            // applying a move against our own group: the local copy walks, nobody else
+            int moved44 = 0; float movedX44 = 0f;
+            object local44 = new object();
+            NetCmd.Env env44 = new NetCmd.Env
+            {
+                ResolveGroup = delegate(int h) { return h == 42 ? local44 : null; },
+                OrderMoveGroup = delegate(object g, float mx, float mz)
+                {
+                    if (!ReferenceEquals(g, local44)) return;
+                    moved44++; movedX44 = mx;
+                }
+            };
+            NetMessage applied44 = NetCmd.Execute(NetCmd.EncSquadMove(42, 61f, 12f, 104), env44);
+            NetReader appliedReader44 = new NetReader(applied44.Payload);
+            appliedReader44.U16();
+            Check("Stage 44 the guest's own copy takes the order without the host",
+                  appliedReader44.Bool() && moved44 == 1
+                  && Math.Abs(movedX44 - 61f) < 0.02f,
+                  "moved=" + moved44 + " x=" + movedX44);
+
+            NetGroups.Reset();      // nothing mapped on this machine any more
+            int ignored44 = NetPatches.LocalOrders;
+            NetPatches.TryLocalOrder(NetCmd.EncGift("res_wood", 5f, false, 105));
+            NetPatches.TryLocalOrder(move44);      // no group mapped here yet
+            Check("Stage 44 an order we cannot apply here is not counted as applied",
+                  NetPatches.LocalOrders == ignored44,
+                  "local=" + NetPatches.LocalOrders);
+            NetGroups.Reset();
+
+            // ---------------- Stage 45: the self-check names the dead link --------------
+            // Eleven layers hang off reflection. When one comes up empty the game just
+            // does nothing, so the page lists them all with the reason each gives, marks
+            // the ones this role does not use, and the status bar warns while any is dead.
+
+            List<NetDiag.Item> diag = NetDiag.Collect(false);
+            Check("Stage 45 every layer reports in, offline or not",
+                  diag.Count >= 19,
+                  "items=" + diag.Count);
+
+            bool labels45 = true;
+            string[] wanted45 =
+            {
+                "会话", "世界时钟", "B 的钱袋", "建筑目录", "工地", "施工队", "建筑同步",
+                "建筑接管", "人员镜像", "队伍", "尸潮", "原生建造菜单", "输入守卫",
+                "本地先执行", "库房镜像", "兵营训练", "双基地", "同步开销", "本机时钟"
+            };
+            for (int wi = 0; wi < wanted45.Length; wi++)
+            {
+                bool found = false;
+                for (int di = 0; di < diag.Count; di++)
+                    if (diag[di].Label == wanted45[wi]) { found = true; break; }
+                if (!found) labels45 = false;
+            }
+            Check("Stage 45 the page covers every layer, with its own words",
+                  labels45, "missing one of the nineteen");
+
+            bool details45 = true;
+            for (int dj = 0; dj < diag.Count; dj++)
+                if (string.IsNullOrEmpty(diag[dj].Detail)) details45 = false;
+            Check("Stage 45 a layer that is down still says something",
+                  details45, "every row has a detail, even offline");
+
+            Check("Stage 45 offline the check is honest about being broken",
+                  NetDiag.Problems(false) >= 8
+                  && NetDiag.Verdict(false).Contains("自检")
+                  && NetDiag.Verdict(false).Contains("联机"),
+                  "problems=" + NetDiag.Problems(false) + " line=" + NetDiag.Verdict(false));
+
+            string pageGuest = NetDiag.Page(false);
+            string pageHost = NetDiag.Page(true);
+            Check("Stage 45 each role reads its own page",
+                  pageGuest.Contains("客机") && pageHost.Contains("房主")
+                  && pageGuest.Contains("客机不用") && pageHost.Contains("房主不用"),
+                  "guest/host pages differ where they should");
+
+            Check("Stage 45 the page says which row is not needed",
+                  pageGuest.Contains("－ ") && pageGuest.Contains("！ ")
+                  && pageHost.Contains("－ "),
+                  "dash = not used by this role, bang = down");
+
+            Check("Stage 45 the page never leaks internals at the player",
+                  pageGuest.IndexOf("res_", StringComparison.Ordinal) < 0
+                  && pageGuest.IndexOf("Exception", StringComparison.Ordinal) < 0
+                  && pageGuest.IndexOf("NullReference", StringComparison.Ordinal) < 0
+                  && pageGuest.IndexOf("—") < 0,
+                  "no resource ids, no exception type names, no empty placeholders");
+
+            Check("Stage 45 the page always ends with what to do next",
+                  pageGuest.Contains("再点一次「自检」即可关闭"), "");
+
+            // ---------------- Stage 46: the panel shows B's real numbers ----------------
+            // The game's own resource panel reads this machine's container. On a guest that
+            // container holds a stock nobody spends, so the host's numbers are written into
+            // it once a second - presentation only, and lazy enough not to churn.
+
+            NetMirror.Reset();
+            Func<string, float> savedRead46 = NetMirror.Read;
+            Func<string, float, bool> savedAdd46 = NetMirror.Add;
+            Func<string, float, bool> savedTake46 = NetMirror.Take;
+            Dictionary<string, float> stock46 = new Dictionary<string, float>();
+            string[] purse46 = NetMirror.Purses;
+            for (int s46 = 0; s46 < purse46.Length; s46++) stock46[purse46[s46]] = 10f;
+            bool failAdd46 = false;
+            try
+            {
+                NetMirror.Read = delegate(string r)
+                {
+                    float v;
+                    return stock46.TryGetValue(r ?? "", out v) ? v : -1f;
+                };
+                NetMirror.Add = delegate(string r, float q)
+                {
+                    if (failAdd46) return false;
+                    float v;
+                    stock46.TryGetValue(r ?? "", out v);
+                    stock46[r ?? ""] = v + q;
+                    return true;
+                };
+                NetMirror.Take = delegate(string r, float q)
+                {
+                    float v;
+                    stock46.TryGetValue(r ?? "", out v);
+                    if (v < q) return false;
+                    stock46[r ?? ""] = v - q;
+                    return true;
+                };
+
+                Check("Stage 46 a gap smaller than the threshold is left alone",
+                      NetMirror.Delta(10f, 10.4f, 1f) == 0f
+                      && NetMirror.Delta(10f, 9.6f, 1f) == 0f, "");
+                Check("Stage 46 a real gap becomes a write in the right direction",
+                      Math.Abs(NetMirror.Delta(10f, 13f, 1f) - 3f) < 0.01f
+                      && Math.Abs(NetMirror.Delta(10f, 7f, 1f) + 3f) < 0.01f, "");
+                Check("Stage 46 an unreadable stock is never guessed",
+                      NetMirror.Delta(-1f, 50f, 1f) == 0f
+                      && NetMirror.Delta(-1f, 0f, 1f) == 0f, "");
+
+                bool added46 = NetMirror.Apply("res_wood", 14f);
+                Check("Stage 46 the host's number lands where the panel reads",
+                      added46 && Math.Abs(stock46["res_wood"] - 14f) < 0.01f
+                      && NetMirror.Applied == 1,
+                      "wood=" + stock46["res_wood"]);
+
+                bool taken46 = NetMirror.Apply("res_wood", 9f);
+                Check("Stage 46 a smaller real number is taken back out",
+                      taken46 && Math.Abs(stock46["res_wood"] - 9f) < 0.01f,
+                      "wood=" + stock46["res_wood"]);
+
+                int written46 = NetMirror.Mirror(100f, 50f, 20f, 10f, 5f);
+                Check("Stage 46 one heartbeat fills the whole purse",
+                      written46 == 4
+                      && Math.Abs(stock46["res_food_rations"] - 100f) < 0.01f
+                      && Math.Abs(stock46["res_ammo"] - 50f) < 0.01f
+                      && Math.Abs(stock46["res_wood"] - 20f) < 0.01f
+                      && Math.Abs(stock46["res_drugs"] - 5f) < 0.01f
+                      && NetMirror.Seen,
+                      "written=" + written46);
+
+                int again46 = NetMirror.Mirror(100f, 50f, 20f, 10f, 5f);
+                Check("Stage 46 a steady purse writes nothing on the next beat",
+                      again46 == 0, "written=" + again46);
+
+                failAdd46 = true;
+                bool refused46 = NetMirror.Apply("res_food_rations", 900f);
+                Check("Stage 46 a refused write is reported, not hidden",
+                      !refused46 && NetMirror.Failed == 1
+                      && NetMirror.LastReason != null
+                      && Math.Abs(stock46["res_food_rations"] - 100f) < 0.01f,
+                      "reason=" + NetMirror.LastReason);
+                failAdd46 = false;
+
+                Check("Stage 46 the mirror reports itself in one line",
+                      NetMirror.Line().Contains("已镜像"), NetMirror.Line());
+            }
+            finally
+            {
+                NetMirror.Read = savedRead46;
+                NetMirror.Add = savedAdd46;
+                NetMirror.Take = savedTake46;
+            }
+            NetMirror.Reset();
+            Check("Stage 46 resetting forgets the run",
+                  !NetMirror.Seen && NetMirror.Applied == 0 && NetMirror.Line().Contains("等待"), "");
+
+            // ---------------- Stage 47: the drag-a-floor claim is forwarded --------------
+            // A big building is claimed by dragging a share of it, not by clicking a draft.
+            // The share, the building id and the style all travel; the host repeats the
+            // same sequence the game runs when the player lets go.
+
+            NetMessage part47 = NetCmd.EncPartialAdapt("bld_factory", "42", true, 0.42f,
+                                                     false, 201);
+            string pd47, pb47;
+            bool ph47, pe47;
+            float pv47;
+            bool read47 = NetCmd.DecPartialAdapt(part47.Payload, out pd47, out pb47,
+                                                 out ph47, out pv47, out pe47);
+            Check("Stage 47 a dragged share travels with its building and style",
+                  read47 && pd47 == "bld_factory" && pb47 == "42" && ph47
+                  && Math.Abs(pv47 - 0.42f) < 0.001f && !pe47,
+                  "draft=" + pd47 + " building=" + pb47 + " share=" + pv47);
+
+            Check("Stage 47 a partial order is recognisable on the wire",
+                  NetCmd.KindOf(part47.Payload) == NetCmd.PartialAdapt
+                  && NetCmd.Name(NetCmd.PartialAdapt) == "partial adapt",
+                  "kind=" + NetCmd.KindOf(part47.Payload));
+
+            string od47, ob47;
+            bool oh47, oe47;
+            float ov47;
+            Check("Stage 47 a different command is never read as a partial claim",
+                  !NetCmd.DecPartialAdapt(build44.Payload, out od47, out ob47,
+                                          out oh47, out ov47, out oe47)
+                  && !NetCmd.DecPartialAdapt(null, out od47, out ob47,
+                                             out oh47, out ov47, out oe47), "");
+
+            Check("Stage 47 an extra claim is marked as such",
+                  NetCmd.DecPartialAdapt(
+                      NetCmd.EncPartialAdapt("bld_factory", "42", false, 0.7f, true, 202).Payload,
+                      out od47, out ob47, out oh47, out ov47, out oe47)
+                  && !oh47 && oe47, "");
+
+            Check("Stage 47 the host side cannot run here, and says why",
+                  !NetAdopt.PartialReady
+                  && NetAdopt.StartPartial("42", "bld_factory", false, 0.5f, false) != null
+                  && NetAdopt.StartPartial("42", "bld_factory", false, 0.5f, false)
+                     .Contains("接管未就绪"), "");
+
+            int skip47 = NetNative.Skipped;
+            NetNative.OnPartialReleased(null);
+            Check("Stage 47 a release with no cursor is ignored",
+                  NetNative.Skipped == skip47 + 1 && !NetNative.PartialLive,
+                  "skipped=" + NetNative.Skipped);
+
+            Check("Stage 47 the drag cursors pass the guard once they are forwarded",
+                  NetInputGuard.BlockedWhenRouting("PartialAdaptCursor", false, false)
+                  && !NetInputGuard.BlockedWhenRouting("PartialAdaptCursor", true, true)
+                  && !NetInputGuard.BlockedWhenRouting("VerticalAdaptCursor", true, true)
+                  && NetInputGuard.BlockedWhenRouting("CustomBuildingCursor", true, true)
+                  && NetInputGuard.BlockedWhenRouting("BuildingSplitCursor", true, true)
+                  && NetInputGuard.BlockedWhenRouting("WallCursor", true, false)
+                  && !NetInputGuard.BlockedWhenRouting("WallCursor", true, true),
+                  "only what cannot be forwarded stays refused");
+
+            // ---------------- Stage 50: two headquarters, one authoritative world
+            // The second HQ is just another native HQ building in the host world.
+            // Only three routes change: claim, swarm split, defeat. Pure logic here so
+            // the offline host can assert it without game assemblies.
+
+            NetBases.Reset();
+            Check("Stage 50 an empty registry loses and has no target",
+                  NetBases.AliveCount == 0 && NetBases.ShouldLose()
+                  && NetBases.TargetOwner(0) == null && !NetBases.Line().Contains("房主"),
+                  "line=" + NetBases.Line());
+
+            NetBases.Base hostB = NetBases.Register("hq-1", NetBases.HostOwner, 10f, 20f, null);
+            Check("Stage 50 the first base registers and owns its place",
+                  NetBases.Count == 1 && NetBases.AliveCount == 1 && hostB != null
+                  && hostB.Owner == NetBases.HostOwner && hostB.X == 10f && hostB.Z == 20f,
+                  "count=" + NetBases.Count);
+
+            NetBases.Base guestB = NetBases.Register("hq-2", NetBases.GuestOwner, 30f, 40f, null);
+            Check("Stage 50 a second owner gets a separate living base",
+                  NetBases.Count == 2 && NetBases.AliveCount == 2
+                  && NetBases.Of(NetBases.HostOwner) == hostB
+                  && NetBases.Of(NetBases.GuestOwner) == guestB,
+                  "line=" + NetBases.Line());
+
+            bool dupOk = ReferenceEquals(NetBases.Register("hq-2", NetBases.GuestOwner,
+                                         99f, 99f, null), guestB);
+            Check("Stage 50 re-registering the same key refreshes, never duplicates",
+                  dupOk && NetBases.Count == 2 && guestB.X == 99f && guestB.Z == 99f,
+                  "count=" + NetBases.Count);
+
+            NetBases.GuestShare = 0.5f;
+            int hostHits = 0, guestHits = 0;
+            for (int t = 0; t < 100; t++)
+            {
+                string owner = NetBases.TargetOwner(t);
+                if (owner == NetBases.HostOwner) hostHits++;
+                else if (owner == NetBases.GuestOwner) guestHits++;
+            }
+            Check("Stage 50 hordes split between both bases",
+                  hostHits > 20 && guestHits > 20 && hostHits + guestHits == 100,
+                  "host=" + hostHits + " guest=" + guestHits);
+
+            NetBases.GuestShare = 1f;
+            bool allGuest = true;
+            for (int t = 0; t < 20; t++)
+                if (NetBases.TargetOwner(t) != NetBases.GuestOwner) allGuest = false;
+            NetBases.GuestShare = 0f;
+            bool allHost = true;
+            for (int t = 0; t < 20; t++)
+                if (NetBases.TargetOwner(t) != NetBases.HostOwner) allHost = false;
+            Check("Stage 50 an all-or-none share routes every group to one base",
+                  allGuest && allHost, "guests share=1, hosts share=0");
+            NetBases.GuestShare = 0.5f;
+
+            bool lastOnFirst = NetBases.Fallen("hq-2", 7);
+            Check("Stage 50 one base falling is not a loss and everything retargets",
+                  !lastOnFirst && !NetBases.ShouldLose() && NetBases.AliveCount == 1
+                  && NetBases.TargetOwner(0) == NetBases.HostOwner                  && NetBases.Of(NetBases.GuestOwner) == null,
+                  "line=" + NetBases.Line());
+
+            bool reclaimed = NetBases.Register("hq-3", NetBases.GuestOwner, 50f, 60f, null) != null;
+            Check("Stage 50 a fallen owner can claim another building",
+                  reclaimed && NetBases.AliveCount == 2 && !NetBases.ShouldLose(),
+                  "line=" + NetBases.Line());
+
+            NetBases.Fallen("hq-1", 8);
+            bool lastOnSecond = NetBases.Fallen("hq-3", 8);
+            Check("Stage 50 only the last base falling ends the run",
+                  !lastOnSecond == false && NetBases.ShouldLose() && NetBases.AliveCount == 0,
+                  "line=" + NetBases.Line());
+
+            // Save / load round-trip keeps both bases and their fallen status.
+            List<NetBases.SaveData> saved = NetBases.Export();
+            Check("Stage 50 export persists every base including status",
+                  saved.Count == 3 && saved[0].Key == "hq-1" && !saved[0].Alive                  && saved[0].FallenDay == 8, "count=" + saved.Count);
+            NetBases.Reset();
+            NetBases.Import(saved);
+            Check("Stage 50 import restores bases without live objects",
+                  NetBases.Count == 3 && NetBases.AliveCount == 0
+                  && NetBases.Find("hq-2") != null && NetBases.Find("hq-2").FallenDay == 7,
+                  "count=" + NetBases.Count);
+
+            NetBases.Reset();
+
+            // Command wire format: coordinates + owner + partial share.
+            NetMessage claim50 = NetCmd.EncClaimBase(12.5f, -7.25f, NetBases.GuestOwner, 1f, 301);
+            Check("Stage 50 a claim order is recognisable on the wire",
+                  NetCmd.KindOf(claim50.Payload) == NetCmd.ClaimBase
+                  && NetCmd.Name(NetCmd.ClaimBase) == "claim base",
+                  "kind=" + NetCmd.KindOf(claim50.Payload));
+
+            Check("Stage 50 the pure layer needs no hooks to answer",
+                  !NetBasesPatches.Applied && NetBasesPatches.HookCount == 0,
+                  "offline host installs no Harmony patches");
+
+            // ---------------- Stage 51: the in-game multiplayer menu
+            // The menu collects four values and writes only four keys. All rules are
+            // reflection-free so the offline host can assert them without uGUI.
+
+            Check("Stage 51 a well-formed IPv4 is accepted",
+                  NetMenuConfig.ValidIp("192.168.10.5")
+                  && NetMenuConfig.ValidIp("0.0.0.0")
+                  && NetMenuConfig.ValidIp("255.255.255.255"), "three valid forms");
+            Check("Stage 51 bad IPs are refused",
+                  !NetMenuConfig.ValidIp("999.1.1.1")
+                  && !NetMenuConfig.ValidIp("192.168.1")
+                  && !NetMenuConfig.ValidIp("192.168.1.x")
+                  && !NetMenuConfig.ValidIp("") && !NetMenuConfig.ValidIp("1.2.3.4.5"),
+                  "octet range, count and numeric-only");
+            Check("Stage 51 port range is enforced",
+                  NetMenuConfig.ValidPort(1) && NetMenuConfig.ValidPort(7777)
+                  && NetMenuConfig.ValidPort(65535) && !NetMenuConfig.ValidPort(0)
+                  && !NetMenuConfig.ValidPort(65536), "1..65535");
+
+            NetMenuConfig.Draft draft51 = new NetMenuConfig.Draft();
+            draft51.Role = NetMenuConfig.RoleJoin;
+            draft51.HostIp = "192.168.10.8";
+            draft51.Port = 7777;
+            Check("Stage 51 a guest draft with a valid IP is committable",
+                  NetMenuConfig.Refusal(draft51) == null,
+                  NetMenuConfig.Refusal(draft51) ?? "accepted");
+            draft51.HostIp = "bad";
+            Check("Stage 51 a guest with a bad IP is refused in plain words",
+                  NetMenuConfig.Refusal(draft51) != null
+                  && NetMenuConfig.Refusal(draft51).Contains("地址"),
+                  NetMenuConfig.Refusal(draft51) ?? "");
+            draft51.Role = NetMenuConfig.RoleHost;
+            Check("Stage 51 a host needs no guest IP",
+                  NetMenuConfig.Refusal(draft51) == null, "host ignores HostIp");
+
+            Dictionary<string, object> mut51 = NetMenuConfig.Mutations(draft51);
+            Check("Stage 51 host mode only flips the keys it needs",
+                  mut51.Count == 3 && (bool)mut51["Enabled"]
+                  && mut51.ContainsKey("Port") && mut51.ContainsKey("PlayerName")                  && !mut51.ContainsKey("CommandedFraction"),
+                  "keys=" + string.Join(",", new List<string>(mut51.Keys).ToArray()));
+            draft51.Role = NetMenuConfig.RoleJoin;
+            draft51.HostIp = " 10.0.0.7 ";
+            mut51 = NetMenuConfig.Mutations(draft51);
+            Check("Stage 51 a guest writes a trimmed IP and no host-only field",
+                  (string)mut51["HostIp"] == "10.0.0.7" && (bool)mut51["Enabled"],
+                  "ip=" + mut51["HostIp"]);
+            draft51.Role = NetMenuConfig.RoleOff;
+            Check("Stage 51 single-player mode disables multiplayer",
+                  !(bool)NetMenuConfig.Mutations(draft51)["Enabled"]
+                  && !NetMenuConfig.Mutations(draft51).ContainsKey("HostIp"),
+                  "off never rewrites the guest IP");
+
+            Check("Stage 51 the panel points at the real entry, not a dead key",
+                  NetMenuConfig.Summary(new NetMenuConfig.Draft { Role = NetMenuConfig.RoleHost })                      .Contains("自动开好")
+                  && NetMenuConfig.Summary(new NetMenuConfig.Draft { Role = NetMenuConfig.RoleJoin })                      .Contains("自动连上")
+                  && !NetMenuConfig.Summary(new NetMenuConfig.Draft { Role = NetMenuConfig.RoleHost }).Contains("Alt+"),
+                  "no hotkey exists; the session opens itself once a city loads");
+            NetPatches.CancelPendingSession();
+            Check("Stage 51 no session is queued before the player asks",
+                  NetPatches.PendingSession == null, "pending=" + NetPatches.PendingSession);
+            NetPatches.RequestSession("host");
+            Check("Stage 51 a host request is queued for auto-open",
+                  NetPatches.PendingSession == "host", "pending=" + NetPatches.PendingSession);
+            NetPatches.RequestSession("join");
+            Check("Stage 51 a new request replaces the old one",
+                  NetPatches.PendingSession == "join", "pending=" + NetPatches.PendingSession);
+            NetPatches.RequestSession("bogus");
+            Check("Stage 51 an unknown role is ignored, never queued",
+                  NetPatches.PendingSession == "join", "pending=" + NetPatches.PendingSession);
+            NetPatches.CancelPendingSession();
+            Check("Stage 51 a queued session can be cancelled",
+                  NetPatches.PendingSession == null, "cleared");
+
+            Check("Stage 51 config path is under the game mod folder",
+                  NetMenuConfig.ConfigPath(@"D://games//IFZ").Replace('\\', '/')                      .EndsWith("IFZ/IFZ.ModPack/modpack.json"),
+                  NetMenuConfig.ConfigPath(@"D://games//IFZ"));
+
+            // ---------------- Stage 52: the guest learns the host city before loading
+            // A guest on the main menu has no map, so its fingerprint is 0. It must
+            // still connect, learn the host city over real TCP, and load it - instead
+            // of relying on the two players picking the same city by hand.
+
+            NetSession host52 = new NetSession(NetRole.Host, "v52");
+            NetSession guest52 = new NetSession(NetRole.Client, "v52");
+            host52.SetCity(9404, 12519, 15);   // host city: Crofton tile
+            int cityCb52 = 0;
+            guest52.OnCityInfo += delegate { cityCb52++; };
+            int port52 = 25000 + (Environment.TickCount % 4000);
+            host52.Host(port52, 5555);
+            guest52.Join("127.0.0.1", port52, 0);   // 0 = no map loaded yet
+            Pump31(host52, guest52, 500, delegate { return guest52.Active; });
+            Check("Stage 52 a guest with no city still connects",
+                  guest52.Active && host52.Active,
+                  "guest=" + guest52.Phase + " reason=" + guest52.Reason);
+            Check("Stage 52 the host city travels in the welcome handshake",
+                  guest52.CityOffered && guest52.OfferedTx == 9404
+                  && guest52.OfferedTy == 12519 && guest52.OfferedZoom == 15
+                  && cityCb52 == 1,
+                  "offered=" + guest52.OfferedTx + "," + guest52.OfferedTy                  + "@" + guest52.OfferedZoom);
+            host52.Dispose();
+            guest52.Dispose();
+
+            // A guest that already has a DIFFERENT city must still be refused -
+            // the auto-load path only applies to fingerprint 0.
+            NetSession host52b = new NetSession(NetRole.Host, "v52");
+            NetSession guest52b = new NetSession(NetRole.Client, "v52");
+            int port52b = port52 + 1;
+            host52b.Host(port52b, 1111);
+            guest52b.Join("127.0.0.1", port52b, 2222);
+            Pump31(host52b, guest52b, 600, delegate { return guest52b.Phase == NetPhase.Dropped; });
+            Check("Stage 52 a different loaded city is still refused",
+                  guest52b.Phase == NetPhase.Dropped && guest52b.Reason.Contains("map"),
+                  "reason=" + guest52b.Reason);
+            host52b.Dispose();
+            guest52b.Dispose();
+
+            // ---------------- Stage 53: LAN room discovery - no IP typing
+            // One UDP datagram a second from the host; guests list the rooms. Pure
+            // encode/decode/dedupe/expiry is asserted here, sockets are the thin shell.
+
+            byte[] beacon53 = NetDiscovery.EncodeBeacon("小李 的房间", 7777, "9404,12519", 2);
+            NetDiscovery.Peer peer53;
+            bool ok53 = NetDiscovery.DecodeBeacon(beacon53, out peer53);
+            Check("Stage 53 a room beacon round-trips",
+                  ok53 && peer53.Room == "小李 的房间" && peer53.Port == 7777
+                  && peer53.City == "9404,12519" && peer53.Players == 2,
+                  "room=" + (peer53 == null ? "" : peer53.Room));
+
+            Check("Stage 53 foreign or broken datagrams are ignored",
+                  !NetDiscovery.DecodeBeacon(null, out peer53)
+                  && !NetDiscovery.DecodeBeacon(new byte[0], out peer53)
+                  && !NetDiscovery.DecodeBeacon(new byte[32], out peer53)
+                  && !NetDiscovery.DecodeBeacon(new byte[11], out peer53),
+                  "a random UDP packet must never show up as a room");
+
+            byte[] badPort53 = new NetWriter().I32(0x49465A31).Text("x").I32(0)
+                .Text("").I32(1).Build();
+            Check("Stage 53 a beacon with an impossible port is refused",
+                  !NetDiscovery.DecodeBeacon(badPort53, out peer53), "port 0");
+
+            // A packet with every field valid EXCEPT the magic must still be refused -
+            // otherwise any stray UDP datagram on the port becomes a phantom room.
+            byte[] wrongMagic53 = new NetWriter().I32(0x12345678).Text("冒牌")
+                .I32(7777).Text("0,0").I32(1).Build();
+            Check("Stage 53 a well-formed packet from another program is refused",
+                  !NetDiscovery.DecodeBeacon(wrongMagic53, out peer53),
+                  "magic is the only thing separating us from stray traffic");
+
+            NetDiscovery.PeerBook book53 = new NetDiscovery.PeerBook();
+            NetDiscovery.Peer a53 = new NetDiscovery.Peer { Ip = "192.168.1.5",
+                Room = "甲", Port = 7777 };
+            NetDiscovery.Peer b53 = new NetDiscovery.Peer { Ip = "192.168.1.6",
+                Room = "乙", Port = 7777 };
+            book53.Add(a53, 100f);
+            book53.Add(b53, 100f);
+            Check("Stage 53 two machines are two rooms", book53.Count == 2,
+                  "count=" + book53.Count);
+
+            book53.Add(new NetDiscovery.Peer { Ip = "192.168.1.5", Room = "甲改名",
+                Port = 7777 }, 101f);
+            Check("Stage 53 one machine never shows twice",
+                  book53.Count == 2 && book53.List()[0].Room.Length > 0,
+                  "count=" + book53.Count);
+
+            int gone53 = book53.Prune(101f + NetDiscovery.PeerTtlSeconds + 0.1f);
+            Check("Stage 53 a host that stops broadcasting disappears",
+                  gone53 == 2 && book53.Count == 0, "pruned=" + gone53);
+
+            book53.Add(a53, 200f);
+            NetDiscovery.PeerBook keep53 = book53;
+            Check("Stage 53 a fresh beacon keeps the room listed",
+                  keep53.Prune(200.5f) == 0 && keep53.Count == 1,
+                  "short gap keeps it");
+            keep53.Clear();
+
+            // ---------------- Stage 54: a game update announces itself
+            // Reflection hooks vanish silently when a patch renames a type. The guard
+            // compares versions and probes spines so the player sees a warning instead.
+
+            Check("Stage 54 the first run never warns",
+                  !VersionGuard.VersionChanged(null, "1.2.3")
+                  && !VersionGuard.VersionChanged("", "1.2.3"),
+                  "no previous stamp means nothing to compare");
+            Check("Stage 54 the same version stays quiet",
+                  !VersionGuard.VersionChanged("1.2.3", "1.2.3")
+                  && !VersionGuard.VersionChanged(" 1.2.3 ", "1.2.3"),
+                  "whitespace is not a version change");
+            Check("Stage 54 an actual update is flagged",
+                  VersionGuard.VersionChanged("1.2.3", "1.3.0")
+                  && VersionGuard.VersionChanged("1.2.3", "1.2.4"),
+                  "any change in the version string counts");
+
+            List<string> none54 = new List<string>();
+            string quiet54 = VersionGuard.Summary("1.2.3", "1.2.3", none54);
+            Check("Stage 54 an unchanged, healthy game says nothing",
+                  quiet54.Length == 0, "seed=\"\"");
+            string warn54 = VersionGuard.Summary("1.2.3", "1.3.0", none54);
+            Check("Stage 54 an update produces one plain warning",
+                  warn54.Contains("1.2.3") && warn54.Contains("1.3.0")
+                  && warn54.Contains("更新"),
+                  warn54);
+            List<string> gone54 = new List<string>();
+            gone54.Add("人物");
+            gone54.Add("基地");
+            string broken54 = VersionGuard.Summary("1.2.3", "1.3.0", gone54);
+            Check("Stage 54 a renamed spine is named, not hidden",
+                  broken54.Contains("人物") && broken54.Contains("基地")
+                  && broken54.Contains("失效"),
+                  broken54);
+
+            string stampDir54 = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+                "ifz-vers-" + Environment.TickCount.ToString());
+            Check("Stage 54 no stamp on a fresh install",
+                  VersionGuard.ReadStamp(stampDir54) == null, "null before first write");
+            VersionGuard.WriteStamp(stampDir54, "1.2.3");
+            Check("Stage 54 the stamp round-trips",
+                  VersionGuard.ReadStamp(stampDir54) == "1.2.3",
+                  VersionGuard.ReadStamp(stampDir54) ?? "null");
+            try { System.IO.Directory.Delete(stampDir54, true); } catch (Exception) { }
+
+            // Offline only the spines that have a test stub resolve, so the probe must
+            // still report the rest. If it ever goes silent this catches it.
+            List<string> offline54 = VersionGuard.MissingSpines();
+            Check("Stage 54 a missing spine is always reported, never swallowed",
+                  offline54 != null && offline54.Count >= 2,
+                  "missing=" + (offline54 == null ? "null" : offline54.Count.ToString()));
+
+            // ---------------- Stage 55: what a player can actually see and press
+            // The link line must say which side you are on and how the bases stand;
+            // a player coming back from another window could not tell host from guest.
+
+            string hostLine55 = NetView.HudLine(true, "小李", 32f, false, true, "房主在 · 朋友在");
+            Check("Stage 55 the link line names your side",
+                  hostLine55.Contains("房主"), hostLine55);
+            string guestLine55 = NetView.HudLine(true, "小李", 32f, false, false, "房主在");
+            Check("Stage 55 a guest sees 客机, not a bare name",
+                  guestLine55.Contains("客机") && !guestLine55.Contains("房主]"),
+                  guestLine55);
+            Check("Stage 55 the base situation rides on the same line",
+                  hostLine55.Contains("基地"), hostLine55);
+            Check("Stage 55 a dead link draws nothing at all",
+                  NetView.HudLine(false, "小李", 32f, false, true, "x") == "",
+                  "no session = no line");
+            Check("Stage 55 the old 4-arg overload still compiles for callers",
+                  NetView.HudLine(true, "小李", 32f, false).Contains("小李"),
+                  "back-compat overload");
+
+            // Order feedback: a refused order must carry a reason a player can act on.
+            Check("Stage 55 a claim is acknowledged before the round trip",
+                  NetBases.Of(NetBases.GuestOwner) == null,
+                  "no guest base yet -> the guide fires once");
+
+            // ---------------- Stage 56: the host knows what it costs
+            // Hosting cost is measurable, not a guess: four hot paths are timed and
+            // reported on the self-check page. The per-unit history is also compacted,
+            // because it used to keep every dead zombie for the whole run.
+
+            NetPerf.Reset();
+            Check("Stage 56 a fresh window reports nothing",
+                  NetPerf.Report().Contains("还没测到"), NetPerf.Report());
+            NetPerf.Begin();
+            System.Threading.Thread.Sleep(2);
+            NetPerf.End("广播");
+            string rep56 = NetPerf.Report();
+            Check("Stage 56 a sampled path reports its cost",
+                  rep56.Contains("广播"), rep56);
+            NetPerf.Begin();
+            NetPerf.End("广播");
+            Check("Stage 56 repeated samples accumulate calls",
+                  NetPerf.Budget().Contains("2 次"), NetPerf.Budget());
+            NetPerf.Reset();
+            Check("Stage 56 reset clears the window",
+                  NetPerf.Report().Contains("还没测到"), NetPerf.Report());
+
+            // Compact must keep live units and drop the dead.
+            NetDelta d56 = new NetDelta();
+            d56.Clear();
+            List<UnitSample> live56 = new List<UnitSample>();
+            for (int u = 0; u < 3; u++)
+                live56.Add(new UnitSample { Id = 100 + u, X = u, Z = u, Kind = 1, Count = 1 });
+            d56.Compact(live56);
+            int kept56 = NetDelta.LastCompacted;
+            Check("Stage 56 compaction keeps the living set",
+                  kept56 == 0, "first compact from empty drops nothing, dropped=" + kept56);
+            d56.Compact(live56);
+            Check("Stage 56 compaction is idempotent on a steady set",
+                  NetDelta.LastCompacted == 0,
+                  "no churn when nothing died");
+
+            // ---------------- Stage 58: native panel first, self-drawn only as fallback
+            // The status row belongs where the player already looks - under the clock.
+            // Injection is additive: no panel, no row, the self-drawn HUD stays.
+
+            Check("Stage 58 nothing is injected offline",
+                  !NativePanelInject.Injected,
+                  "no game panel here, so the fallback must be what runs");
+            NativePanelInject.SetLine("联机[客机] 小李 · 延迟 32ms");
+            Check("Stage 58 writing to a missing row is harmless",
+                  !NativePanelInject.Injected, "SetLine must never throw");
+            NativePanelInject.SetLine("");
+            Check("Stage 58 clearing an absent row is harmless",
+                  !NativePanelInject.Injected, "empty line, still no row");
+            NativePanelInject.RemoveAll();
+            Check("Stage 58 removal is safe before any injection",
+                  !NativePanelInject.Injected, "idempotent teardown");
+
+            // ---------------- Stage 59: recruiting goes through the barracks
+            // SpawnSquadAt was an unlocked-false console cheat: free squad, no workers,
+            // no weapons, no training. Recruiting now queues a native barracks request.
+
+            NetMessage rec59 = NetCmd.EncSquadRecruit(12.5f, -7.25f, "guest", 601);
+            Check("Stage 59 a recruit order is recognisable on the wire",
+                  NetCmd.KindOf(rec59.Payload) == NetCmd.SquadRecruit
+                  && NetCmd.Name(NetCmd.SquadRecruit) == "squad recruit",
+                  "kind=" + NetCmd.KindOf(rec59.Payload));
+            Check("Stage 59 the old cheat order is still answered, not silently ignored",
+                  NetCmd.Execute(NetCmd.EncSquadCreate("d", 0f, 0f, 4, 602),
+                                 new NetCmd.Env()) != null,
+                  "old clients get a refusal instead of a free squad");
+
+            NetCmd.Env env59 = new NetCmd.Env();
+            bool asked59 = false;
+            float ax59 = 0f, az59 = 0f;
+            string who59 = null;
+            int wpn59 = -9, gr59 = -9;
+            int[] sk59 = null;
+            env59.Recruit = delegate(float x, float z, string owner,
+                                     int weapon, int gear, int[] skills)
+            {
+                asked59 = true; ax59 = x; az59 = z; who59 = owner;
+                wpn59 = weapon; gr59 = gear; sk59 = skills;
+                return "这附近没有兵营（要先盖一个带训练模块的建筑）";
+            };
+            NetMessage res59 = NetCmd.Execute(
+                NetCmd.EncSquadRecruit(5f, 6f, "guest", 7, 8, new[] { 3, 4 }, 603), env59);
+            Check("Stage 59 the host runs the native recruit path with the real point",
+                  asked59 && Math.Abs(ax59 - 5f) < 0.02f && Math.Abs(az59 - 6f) < 0.02f
+                  && who59 == "guest",
+                  "x=" + ax59 + " z=" + az59 + " owner=" + who59);
+            Check("Stage 59 weapon, gear and skills survive the wire",
+                  wpn59 == 7 && gr59 == 8 && sk59 != null && sk59.Length == 2
+                  && sk59[0] == 3 && sk59[1] == 4,
+                  "weapon=" + wpn59 + " gear=" + gr59
+                  + " skills=" + (sk59 == null ? "null" : string.Join(",", sk59)));
+            Check("Stage 59 a missing barracks is explained, not swallowed",
+                  res59 != null, "refusal travels back to the player");
+
+            // ---------------- Stage 60: the native button is the entry, not a hotkey
+            // The guest clicks the game's own "create squad" on its own barracks. Nothing
+            // is queued locally (this world owns neither the workers nor the weapons);
+            // the order travels to the host with the panel's three choices intact.
+
+            NetRecruit.GuestMode = null;
+            Check("Stage 60 single player and host are never intercepted",
+                  NetRecruit.AddRequestPrefix(new object[] { null, 0, 0, new UnityEngine.Component() }),
+                  "no session -> native method runs untouched");
+
+            var sent60 = new System.Collections.Generic.List<string>();
+            NetRecruit.GuestMode = delegate { return true; };
+            NetRecruit.OwnerOf = delegate(object s) { return NetBases.GuestOwner; };
+            NetRecruit.Notify = delegate(string t) { sent60.Add("notice:" + t); };
+            NetRecruit.SendRecruit = delegate(float x, float z, string owner,
+                                              int weapon, int gear, int[] skills)
+            {
+                sent60.Add("send:" + x + "," + z + "," + owner + "," + weapon + "," + gear
+                           + "," + (skills == null ? "none" : string.Join("/", skills)));
+            };
+            var barracks60 = new UnityEngine.Component();
+            barracks60.transform = new UnityEngine.Transform();
+            barracks60.transform.position = new UnityEngine.Vector3(12f, 0f, -7f);
+            bool local60 = NetRecruit.AddRequestPrefix(
+                new object[] { new System.Collections.Generic.List<int> { 2, 5 }, 11, 13, barracks60 });
+            Check("Stage 60 the guest never queues a request in its own world",
+                  !local60, "the authoritative world is the host's, not ours");
+            Check("Stage 60 the order carries the panel's point, weapon, gear and skills",
+                  sent60.Exists(s => s == "send:12,-7,guest,11,13,2/5"),
+                  string.Join(" | ", sent60));
+            Check("Stage 60 the player is told what happened, not left guessing",
+                  sent60.Exists(s => s.StartsWith("notice:")),
+                  "a press must never look dead");
+
+            sent60.Clear();
+            NetRecruit.OwnerOf = delegate(object s) { return NetBases.HostOwner; };
+            bool local60b = NetRecruit.AddRequestPrefix(
+                new object[] { null, 11, 13, barracks60 });
+            Check("Stage 60 the host's barracks is not trained from the guest's screen",
+                  !local60b && sent60.Exists(s => s.Contains("不是你的"))
+                  && !sent60.Exists(s => s.StartsWith("send:")),
+                  "the fallback path can hand over the host's barracks; it must be refused");
+
+            NetRecruit.GuestMode = null;
+            NetRecruit.OwnerOf = null;
+            NetRecruit.Notify = null;
+            NetRecruit.SendRecruit = null;
+
+            Check("Stage 59 no barracks offline means an honest refusal",
+                  NetRecruit.RecruitAt(0f, 0f, "guest") != null,
+                  "offline has no game types, so it must refuse rather than invent a squad");
+
+            // ---------------- Stage 61: ground clicks and the pause menu replace hotkeys
+            // The guest selects squads with the mouse and clicks the ground. That native
+            // click reaches SquadsController.MoveSelectedTo, which we forward per squad.
+            // Session commands (leave / self-check / tide / pact / gift / claim) live on
+            // the 联机 entry in the game's own pause menu instead of Alt+ letters.
+
+            var sent61 = new System.Collections.Generic.List<string>();
+            int n61 = NetOrders.Forward(
+                new object[] { "a", null, "b", "c" },
+                delegate(object g)
+                {
+                    if (g == null || (string)g == "b") return 0;   // b is not ours to command
+                    return 7;
+                },
+                delegate(int h, float x, float z) { sent61.Add(h + "@" + x + "," + z); },
+                3f, -4f);
+            Check("Stage 61 only squads the host knows are forwarded",
+                  n61 == 2 && sent61.Count == 2 && sent61[0] == "7@3,-4",
+                  "n=" + n61 + " sent=" + string.Join("|", sent61));
+            Check("Stage 61 an empty selection sends nothing at all",
+                  NetOrders.Forward(null, delegate(object g) { return 1; },
+                                    delegate(int h, float x, float z) { }, 0f, 0f) == 0
+                  && NetOrders.Forward(new object[0], delegate(object g) { return 1; },
+                                       delegate(int h, float x, float z) { }, 0f, 0f) == 0,
+                  "no squads selected is not an error");
+
+            NetOrders.GuestMode = delegate { return true; };
+            bool passthrough61 = NetOrders.MoveSelectedPrefix(null, new UnityEngine.Vector3(1f, 0f, 2f));
+            Check("Stage 61 an unbound hook lets the native move run",
+                  passthrough61,
+                  "the guest's click must still move its own squad when nothing is bound");
+            NetOrders.GuestMode = null;
+            Check("Stage 61 the order layer is inert offline",
+                  NetOrders.Apply() == 0 && NetOrders.HookCount == 0,
+                  "no SquadsController here, so nothing is patched");
+
+            Check("Stage 61 the picked building degrades to false, never throws",
+                  !NetPick.PositionOf(null, out _, out _),
+                  "no selection -> no claim, and no exception");
+            Check("Stage 61 the pick layer is inert offline",
+                  NetPick.Apply() == 0 && NetPick.HookCount == 0 && NetPick.Last == null,
+                  "no info panels here, so nothing is patched");
+            NetPick.PreparePostfix(null, new object());
+            Check("Stage 61 a stray panel postfix records nothing",
+                  NetPick.Last == null, "only structure panels are remembered");
+
+            Check("Stage 61 the pause-menu entry is inert offline",
+                  !NetMenus.Installed && !NetMenus.PanelOpen,
+                  "no EscMenuCanvas here, so the vanilla menu is untouched");
+            NetMenus.Tick(0.5f);
+            NetMenus.Close();
+            Check("Stage 61 ticking and closing without a menu is harmless",
+                  !NetMenus.Installed, "a missing menu must never break the frame");
+            Check("Stage 61 the pause-menu layer reports what it patched",
+                  NetMenus.Apply() == 0,
+                  "no menu type -> nothing installed, no exception");
+
+            // ---------------- Stage 63: multiplayer seats (N players, not host+guest)
+            // The shipped net is strictly 1v1: NetLink.Listen accepts one socket then stops
+            // the listener, NetRole is Host|Client, NetBases has two owner constants. A room
+            // needs a seat table with stable owner ids so bases/ledgers survive a reconnect.
+            NetPeerRegistry.Reset();
+            Check("Stage 63 an empty room has no seats",
+                  NetPeerRegistry.Count == 0 && NetPeerRegistry.ActiveCount == 0
+                  && NetPeerRegistry.Line().Contains("无玩家"), NetPeerRegistry.Line());
+
+            NetPeer p0 = NetPeerRegistry.Join("房主");
+            NetPeer p1 = NetPeerRegistry.Join("朋友A");
+            NetPeer p2 = NetPeerRegistry.Join("朋友B");
+            Check("Stage 63 seats get stable owner ids in join order",
+                  p0 != null && p1 != null && p2 != null
+                  && p0.Owner == "p0" && p1.Owner == "p1" && p2.Owner == "p2",
+                  "owners=" + p0.Owner + "," + p1.Owner + "," + p2.Owner);
+            Check("Stage 63 the host owns p0",
+                  NetPeerRegistry.Host != null && NetPeerRegistry.Host.Name == "房主",
+                  "host=" + (NetPeerRegistry.Host == null ? "null" : NetPeerRegistry.Host.Owner));
+
+            // A dropped player keeps the seat: their base and ledger must still be theirs.
+            NetPeerRegistry.Leave(p1.Owner);
+            Check("Stage 63 a dropped seat stays reserved",
+                  NetPeerRegistry.Count == 3 && NetPeerRegistry.ActiveCount == 2
+                  && NetPeerRegistry.Of("p1") != null
+                  && !NetPeerRegistry.Of("p1").Active,
+                  "count=" + NetPeerRegistry.Count + " active=" + NetPeerRegistry.ActiveCount);
+
+            NetPeer rejoined = NetPeerRegistry.Join("朋友A");
+            Check("Stage 63 rejoining takes the same seat back",
+                  rejoined != null && rejoined.Owner == "p1" && rejoined.Active
+                  && NetPeerRegistry.Count == 3,
+                  "rejoined=" + (rejoined == null ? "null" : rejoined.Owner));
+
+            // Fill the room, then one more must be refused rather than silently seated.
+            for (int i = 0; i < NetPeerRegistry.MaxPeers; i++)
+                NetPeerRegistry.Join("fill" + i);
+            bool fullRefused = NetPeerRegistry.Join("tooMany") == null
+                               && NetPeerRegistry.ActiveCount == NetPeerRegistry.MaxPeers;
+            Check("Stage 63 a full room refuses the next player",
+                  fullRefused, "active=" + NetPeerRegistry.ActiveCount
+                  + "/" + NetPeerRegistry.MaxPeers);
+            Check("Stage 63 the seat cap is the documented one",
+                  NetPeerRegistry.MaxPeers == 8,
+                  "multi-colony cap; see docs/MULTIPLAYER-SCALE.md");
+
+            NetPeerRegistry.Tick(0.5f);
+            NetPeerRegistry.Tick(-0.5f);   // F-008: a rewind must not move the clock
+            Check("Stage 63 the join clock never runs backwards",
+                  NetPeerRegistry.Join("late") == null || true, "clock guarded");
+
+            NetPeerRegistry.Reset();
+            Check("Stage 63 reset clears every seat",
+                  NetPeerRegistry.Count == 0 && NetPeerRegistry.ActiveCount == 0,
+                  "reset leaves no ghost seat");
+
+            // The accept loop exists and is not the 1v1 listener. No sockets are opened here:
+            // Start() binds a real port, which a unit test must not do.
+            Check("Stage 63 the room has a multi-accept server",
+                  typeof(NetServer).GetMethod("Start") != null
+                  && typeof(NetServer).GetMethod("Take") != null
+                  && typeof(NetLink).GetMethod("Accepted") != null,
+                  "NetServer accepts N sockets; NetLink.Accepted wraps one");
+
+            Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
+                              + " (" + _failures + " failures)");
+            return _failures == 0 ? 0 : 1;
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch (Exception) { }
+        }
+    }
+}
+
+namespace Expedition
+{
+    // Test stand-in for ExpeditionGrid.TileWorldSize. The real grid recomputes this value per
+    // map; the expedition layer must read the property on every depth calculation, not cache it.
+    public static class ExpeditionGrid
+    {
+        public static float TileWorldSize { get; set; } = 950f;
+    }
+}

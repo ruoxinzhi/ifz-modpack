@@ -1,0 +1,4 @@
+M18 distance ignored when matching | caught | FAIL  Stage 40 a confirmation lands on the site we already drew | idx=1
+M19c guard removed, any op counts | caught | FAIL  Stage 40 a non-create op can never confirm a guess | ignored=0
+byte-for-byte restored=True
+final regression = REGRESSION: PASS 106 / 106 -> regression-report.json

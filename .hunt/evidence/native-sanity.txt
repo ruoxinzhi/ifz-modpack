@@ -1,0 +1,4 @@
+M24 cancel treated as an order | caught | FAIL  Stage 43 cancelling on a guest is still not an order | skipped=3 failed=1
+M25 native menu blocked again | caught | FAIL  Stage 43 the native menu is allowed through the guard
+byte-for-byte restored=True
+final regression = REGRESSION: PASS 119 / 119 -> regression-report.json

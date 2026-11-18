@@ -1,0 +1,25 @@
+{
+	"biomeName": "China",
+	"countryCode": "CN",
+	"priority": 50,
+	"namesFile": "CN",
+	"graffitiFile": "CN",
+	"graffitiFrequency": 0.02,
+	"facesDistribution":
+	{
+		"europeanFacesFraction": 0,
+		"asianFacesFraction": 1,
+		"africanFacesFraction": 0
+	},
+	"resourcesInBuildings": 
+	[
+		{
+			"resourceID": "eq_pistol",
+			"modifierValue": 0.5
+		},
+		{
+			"resourceID": "res_ammo",
+			"modifierValue": 0.5
+		}
+	]
+}

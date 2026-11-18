@@ -1,0 +1,4 @@
+M28 self-check never warns | caught | FAIL  Stage 45 offline the check is honest about being broken | problems=11 line=
+M29b host page stops marking unused rows | caught | FAIL  Stage 45 the page says which row is not needed | dash = not used by this role, bang = down
+byte-for-byte restored=True
+final regression = REGRESSION: PASS 127 / 127 -> regression-report.json

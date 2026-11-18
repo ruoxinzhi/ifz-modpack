@@ -1,0 +1,6 @@
+PROBE-DIAG i=5 applied=True paused=False now=1025 hourSec=60 valid=True lastSample=1025 accum=25 checks=0
+PROBE-DIAG i=10 applied=True paused=False now=1050 hourSec=60 valid=True lastSample=1050 accum=50 checks=0
+PROBE-DIAG i=15 applied=True paused=False now=1075 hourSec=60 valid=True lastSample=1075 accum=15 checks=1
+PROBE-DIAG i=20 applied=True paused=False now=1100 hourSec=60 valid=True lastSample=1100 accum=40 checks=1
+PROBE-TIMEREWIND burned start=0/0 afterNormalTicks=0.45/1 afterRewind=0.45/1 rewindDelta=0 rewindChecks=0
+REGRESSION: PASS 40 / 40 -> regression-report.json

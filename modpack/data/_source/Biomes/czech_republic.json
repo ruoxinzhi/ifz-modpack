@@ -1,0 +1,12 @@
+{
+	"biomeName": "Czech_Republic",
+	"countryCode": "CZ",
+	"priority": 50,
+	"namesFile": "CZ",
+	"facesDistribution":
+	{
+		"europeanFacesFraction": 1,
+		"asianFacesFraction": 0,
+		"africanFacesFraction": 0
+	},
+}

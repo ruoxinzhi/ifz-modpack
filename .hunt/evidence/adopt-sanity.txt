@@ -1,0 +1,3 @@
+M9c unbound guard removed | caught=True | FAIL  Stage 35 applying a claim fails loudly on this side too | err=�����Ҳ����ⶰ¥
+byte-for-byte restored=True
+final regression = REGRESSION: PASS 90 / 90 -> regression-report.json

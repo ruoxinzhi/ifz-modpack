@@ -1,0 +1,43 @@
+{
+	"biomeName": "Subpolarsouth",
+	"geoCoordinates": 
+    [
+			[
+              -180,
+              -52
+            ],
+            [
+              -180,
+              -90
+            ],
+            [
+              180,
+              -90
+            ],
+            [
+              180,
+              -52
+            ],
+            [
+              -180,
+              -52
+            ]
+    ],
+	"countryCode": "N/A",
+	"priority": 15,
+	"monthlySeasons":
+	{
+		"january": "summer",
+		"february": "autumn",
+		"march": "autumn",
+		"april": "winter",
+		"may": "winter",
+		"june": "winter",
+		"july": "winter",
+		"august": "winter",
+		"september": "winter",
+		"october": "winter",
+		"november": "spring",
+		"december": "spring"
+	}
+}

@@ -1,0 +1,43 @@
+{
+	"biomeName": "Subpolarnorth",
+	"geoCoordinates": 
+    [
+			[
+              -180,
+              90
+            ],
+            [
+              -180,
+              61
+            ],
+            [
+              180,
+              61
+            ],
+            [
+              180,
+              90
+            ],
+            [
+              -180,
+              90
+            ]
+    ],
+	"countryCode": "N/A",
+	"priority": 15,
+	"monthlySeasons":
+	{
+		"january": "winter",
+		"february": "winter",
+		"march": "winter",
+		"april": "winter",
+		"may": "spring",
+		"june": "spring",
+		"july": "summer",
+		"august": "autumn",
+		"september": "autumn",
+		"october": "winter",
+		"november": "winter",
+		"december": "winter"
+	}
+}

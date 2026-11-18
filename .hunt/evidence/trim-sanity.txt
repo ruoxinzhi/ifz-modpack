@@ -1,0 +1,4 @@
+M22 losses never applied | caught | FAIL  Stage 42 only the people the host has lost are taken away
+M23 refusals stay silent | caught | FAIL  Stage 42 a refused order is shown, not just logged
+byte-for-byte restored=True
+final regression = REGRESSION: PASS 113 / 113 -> regression-report.json

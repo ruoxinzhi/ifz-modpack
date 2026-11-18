@@ -1,0 +1,256 @@
+using System;
+using System.Collections.Generic;
+
+namespace IFZ.ModPack
+{
+    /// <summary>One group-level entity that travels over the wire.</summary>
+    public struct UnitSample
+    {
+        public int Id;
+        public byte Kind;       // 0 = player squad, 1 = client-commanded faction, 2 = horde
+        public float X, Z;      // metres, world space
+        public byte Count;      // members still alive in the group
+    }
+
+    /// <summary>
+    /// Host side: samples the world through a supplied delegate (so the net8 host
+    /// can test the whole pipeline without Unity), diffs against the last send,
+    /// and packs only what moved. Client side: applies deltas/snapshots and
+    /// renders positions through a one-tick interpolation buffer with velocity
+    /// extrapolation, so 10 Hz updates look smooth.
+    /// </summary>
+    public sealed class NetDelta
+    {
+        public const int SendHz = 10;                 // delta cadence
+        public const float SendInterval = 1f / SendHz;
+        public const int MoveEpsilonCm = 20;          // below this, a unit is "stationary"
+        public const int RenderDelayTicks = 1;        // interpolation buffer
+        public const int ExtrapolateTicks = 2;        // cap for guessing past the last sample
+
+        private readonly Dictionary<int, UnitSample> _last = new Dictionary<int, UnitSample>();
+        /// <summary>How often the per-unit history is purged of units that no longer exist.</summary>
+        public const int CompactEveryTicks = 300;   // 10 Hz -> every 30 s
+        /// <summary>Records dropped by the last Compact(), for the self-check page.</summary>
+        public static int LastCompacted;
+        private int _tick;                             // sender clock, one per SendInterval
+
+        // ------------------------------------------------------- host side
+
+        /// <summary>World sampler. Game code fills this; tests inject fixtures.</summary>
+        public Func<List<UnitSample>> Source;
+
+        /// <summary>Only groups that moved (or changed) are on the wire.</summary>
+        public NetMessage BuildDelta()
+        {
+            List<UnitSample> current = Sample();
+            _tick++;
+            // _last only ever grew: every enemy that died stayed in it for the whole
+            // run, so a couple of zombie waves left thousands of dead records behind.
+            // Compacting against the live set is memory hygiene, not correctness.
+            if (_tick % CompactEveryTicks == 0) Compact(current);
+            List<UnitSample> moved = new List<UnitSample>();
+            for (int i = 0; i < current.Count; i++)
+            {
+                UnitSample u = current[i];
+                UnitSample prev;
+                bool changed = !_last.TryGetValue(u.Id, out prev)
+                               || Math.Abs(NetFixed.FromMeters(prev.X) - NetFixed.FromMeters(u.X)) > MoveEpsilonCm
+                               || Math.Abs(NetFixed.FromMeters(prev.Z) - NetFixed.FromMeters(u.Z)) > MoveEpsilonCm
+                               || prev.Count != u.Count || prev.Kind != u.Kind;
+                if (!changed) continue;
+                moved.Add(u);
+                _last[u.Id] = u;
+            }
+            NetWriter w = new NetWriter().I32(_tick).Var((uint)moved.Count);
+            for (int i = 0; i < moved.Count; i++)
+            {
+                UnitSample u = moved[i];
+                w.I32(u.Id).U8(u.Kind).I32(NetFixed.FromMeters(u.X))
+                 .I32(NetFixed.FromMeters(u.Z)).U8(u.Count);
+            }
+            return new NetMessage(NetMsg.Delta, w.Build());
+        }
+
+        /// <summary>Full state for a freshly joined or reconnected peer.</summary>
+        public NetMessage BuildSnapshot()
+        {
+            _last.Clear();
+            List<UnitSample> current = Sample();
+            _tick++;
+            NetWriter w = new NetWriter().I32(_tick).Var((uint)current.Count);
+            for (int i = 0; i < current.Count; i++)
+            {
+                UnitSample u = current[i];
+                w.I32(u.Id).U8(u.Kind).I32(NetFixed.FromMeters(u.X))
+                 .I32(NetFixed.FromMeters(u.Z)).U8(u.Count);
+                _last[u.Id] = u;
+            }
+            return new NetMessage(NetMsg.Snapshot, w.Build());
+        }
+
+        private List<UnitSample> Sample()
+        {
+            Func<List<UnitSample>> s = Source;
+            List<UnitSample> list = s == null ? new List<UnitSample>() : s();
+            return list ?? new List<UnitSample>();
+        }
+
+        // ----------------------------------------------------- client side
+
+        private sealed class Track
+        {
+            public byte Kind;
+            public byte Count;
+            public int Tick;
+            public float X, Z;          // metres at Tick
+            public float Px, Pz;        // metres at Tick-1 (previous)
+        }
+
+        private readonly Dictionary<int, Track> _tracks = new Dictionary<int, Track>();
+        private int _latestTick = -1;
+
+        /// <summary>Units the client currently tracks (for marker cleanup).</summary>
+        public IEnumerable<int> KnownIds { get { return _tracks.Keys; } }
+
+        public void ApplyDelta(NetMessage msg)
+        {
+            NetReader r = new NetReader(msg.Payload);
+            int tick = r.I32();
+            int moved = (int)r.Var();
+            for (int i = 0; i < moved && r.HasMore(); i++)
+            {
+                int id = r.I32();
+                byte kind = r.U8();
+                float x = NetFixed.ToMeters(r.I32());
+                float z = NetFixed.ToMeters(r.I32());
+                byte count = r.U8();
+                Apply(id, kind, x, z, count, tick);
+            }
+        }
+
+        public void ApplySnapshot(NetMessage msg)
+        {
+            NetReader r = new NetReader(msg.Payload);
+            int tick = r.I32();
+            int n = (int)r.Var();
+            _tracks.Clear();
+            for (int i = 0; i < n && r.HasMore(); i++)
+            {
+                int id = r.I32();
+                byte kind = r.U8();
+                float x = NetFixed.ToMeters(r.I32());
+                float z = NetFixed.ToMeters(r.I32());
+                byte count = r.U8();
+                _tracks[id] = new Track
+                {
+                    Kind = kind,
+                    Count = count,
+                    Tick = tick,
+                    X = x,
+                    Z = z,
+                    Px = x,
+                    Pz = z
+                };
+            }
+            if (tick > _latestTick) _latestTick = tick;
+        }
+
+        private void Apply(int id, byte kind, float x, float z, byte count, int tick)
+        {
+            Track t;
+            bool fresh = !_tracks.TryGetValue(id, out t);
+            if (fresh)
+            {
+                // first sighting: no history, so the "previous" sample equals the
+                // current one and interpolation can never drag it toward the origin
+                t = new Track { Px = x, Pz = z };
+            }
+            else
+            {
+                t.Px = t.X;
+                t.Pz = t.Z;
+            }
+            t.X = x;
+            t.Z = z;
+            t.Tick = tick;
+            t.Kind = kind;
+            t.Count = count;
+            _tracks[id] = t;
+            if (tick > _latestTick) _latestTick = tick;
+        }
+
+        /// <summary>
+        /// Smoothed position at the render clock: the latest sample minus the
+        /// one-tick interpolation buffer, then blended between the last two
+        /// samples. <paramref name="sinceArrival"/> is seconds since the newest
+        /// delta landed. Beyond the current sample the velocity extrapolates,
+        /// capped at ExtrapolateTicks - past that the unit counts as gone.
+        /// </summary>
+        public bool TryRender(int id, float sinceArrival, out float x, out float z)
+        {
+            x = z = 0f;
+            Track t;
+            if (!_tracks.TryGetValue(id, out t)) return false;
+            float r = _latestTick - RenderDelayTicks + sinceArrival * SendHz;
+            if (t.Tick >= _latestTick)
+            {
+                // blend inside the newest sample pair, then extrapolate
+                int prevTick = t.Tick - 1;
+                float alpha = r - prevTick;
+                if (alpha <= 0f) { x = t.Px; z = t.Pz; return true; }
+                if (alpha <= 1f)
+                {
+                    x = t.Px + (t.X - t.Px) * alpha;
+                    z = t.Pz + (t.Z - t.Pz) * alpha;
+                    return true;
+                }
+                float ext = alpha - 1f;
+                if (ext > ExtrapolateTicks) return false;
+                x = t.X + (t.X - t.Px) * ext;
+                z = t.Z + (t.Z - t.Pz) * ext;
+                return true;
+            }
+            // no updates since: the unit is standing still where it was last seen
+            x = t.X;
+            z = t.Z;
+            return true;
+        }
+
+        public byte KindOf(int id)
+        {
+            Track t;
+            return _tracks.TryGetValue(id, out t) ? t.Kind : byte.MaxValue;
+        }
+
+        public byte CountOf(int id)
+        {
+            Track t;
+            return _tracks.TryGetValue(id, out t) ? t.Count : (byte)0;
+        }
+
+        /// <summary>
+        /// Drop history for units that are no longer in the world. Rebuilds the dictionary
+        /// from the live sample instead of walking and removing, which is both simpler and
+        /// allocation-free in steady state.
+        /// </summary>
+        public void Compact(List<UnitSample> current)
+        {
+            int before = _last.Count;
+            var keep = new Dictionary<int, UnitSample>(current.Count);
+            for (int i = 0; i < current.Count; i++)
+                keep[current[i].Id] = current[i];
+            _last.Clear();
+            foreach (KeyValuePair<int, UnitSample> kv in keep) _last[kv.Key] = kv.Value;
+            // Only a shrink counts as "dropped": filling an empty history is not a drop.
+            LastCompacted = before > _last.Count ? before - _last.Count : 0;
+        }
+
+        public void Clear()
+        {
+            _tracks.Clear();
+            _last.Clear();
+            _latestTick = -1;
+            _tick = 0;
+        }
+    }
+}

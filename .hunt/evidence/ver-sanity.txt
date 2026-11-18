@@ -1,0 +1,4 @@
+M53 version change never detected | caught | FAIL  Stage 54 an actual update is flagged | any change in the version string counts
+M54b missing spines hidden | caught | FAIL  Stage 54 a missing spine is always reported, never swallowed | missing=0
+restored=True
+final=REGRESSION: PASS 170 / 170 -> regression-report.json

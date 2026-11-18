@@ -1,0 +1,13 @@
+{
+	"biomeName": "USA",
+	"countryCode": "US",
+	"priority": 50,
+	"namesFile": "US",
+	"graffitiFile": "US",
+	"graffitiFrequency": 0.02,
+	"facesDistribution": {
+		"europeanFacesFraction": 0.75,
+		"asianFacesFraction": 0.1,
+		"africanFacesFraction": 0.15
+	}
+}

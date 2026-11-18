@@ -1,0 +1,292 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace IFZ.ModPack
+{
+    /// <summary>
+    /// In-game self-check, opened from the pause menu (Esc → 联机 → 自检).
+    ///
+    /// Every layer of this mod hangs off a piece of the game found by reflection: the
+    /// purse, the catalogue, the sites, the worker bridge, the structure sync, the
+    /// adoption flow, the people stream, the squads, the wave hook, the native menu and
+    /// the input guard. Any one of them can come up empty on a build we have never seen,
+    /// and the failure is silent - the player just notices "nothing happens".
+    ///
+    /// So this page lists them all with the reason each one gives, marks the ones that
+    /// matter for the current role, and puts a warning in the status bar while anything
+    /// is wrong. One screenshot from a real machine then says exactly which link is dead.
+    /// </summary>
+    public static class NetDiag
+    {
+        public sealed class Item
+        {
+            public string Label;
+            public string Detail;
+            public bool Ok;
+
+            /// <summary>True when this layer is not used by the current role.</summary>
+            public bool NotNeeded;
+        }
+
+        // ------------------------------------------------------------ collecting
+
+        public static List<Item> Collect(bool hosting)
+        {
+            List<Item> items = new List<Item>();
+
+            items.Add(new Item
+            {
+                Label = "会话",
+                Ok = NetPatches.SessionActive,
+                Detail = NetPatches.SessionActive
+                    ? (hosting ? "房主 · 对手 " : "客机 · 房主 ") + Safe(NetPatches.PeerName)
+                    : "未连接"
+            });
+
+            // Seats are the room's capacity model. Today the shipped link still carries one
+            // peer, so the line reads 2/8 with only the host seated; once the multi-peer
+            // session lands this is where a full room becomes visible.
+            items.Add(new Item
+            {
+                Label = "房间人数",
+                Ok = !NetPeerRegistry.Full,
+                Detail = hosting
+                    ? Safe(NetPeerRegistry.Line())
+                    : "客机侧不统计（由房主分配座位）"
+            });
+
+            items.Add(GuestOnly(hosting, "世界时钟",
+                NetClock.Bound,
+                NetClock.Following ? Safe(NetClock.Line()) : "未跟随",
+                Safe(NetClock.Unavailable)));
+
+            items.Add(new Item
+            {
+                Label = "B 的钱袋",
+                Ok = NetTreasury.Native,
+                Detail = NetTreasury.Native ? Safe(NetTreasury.Line()) : Safe(NetTreasury.Unavailable)
+            });
+
+            items.Add(new Item
+            {
+                Label = "建筑目录",
+                Ok = NetCatalogue.Loaded && NetCatalogue.Count > 0,
+                Detail = NetCatalogue.Loaded
+                    ? NetCatalogue.Count + " 项"
+                    : Safe(NetCatalogue.Unavailable)
+            });
+
+            items.Add(new Item
+            {
+                Label = "工地",
+                Ok = NetBuild.Bound && NetTreasury.Native,
+                Detail = NetBuild.Bound
+                    ? (NetTreasury.Native
+                        ? (NetBuild.SiteCount == 0 ? "空闲" : Safe(NetBuild.Line()))
+                        : "钱包未就绪")
+                    : Safe(NetBuild.Unavailable)
+            });
+
+            items.Add(HostOnly(hosting, "施工队",
+                NetLabor.Bound,
+                NetLabor.Count() + " 人",
+                Safe(NetLabor.Unavailable)));
+
+            items.Add(HostOnly(hosting, "建筑同步",
+                NetSync.Bound,
+                "扫描中",
+                Safe(NetSync.Unavailable)));
+
+            items.Add(new Item
+            {
+                Label = "建筑接管",
+                Ok = NetAdopt.Bound,
+                Detail = NetAdopt.Bound
+                    ? (NetAdopt.ClaimCount == 0 ? "空闲" : "进行中 " + NetAdopt.ClaimCount + " 处")
+                    : Safe(NetAdopt.Unavailable)
+            });
+
+            items.Add(GuestOnly(hosting, "人员镜像",
+                NetUnits.Bound,
+                Safe(NetUnits.Line()),
+                Safe(NetUnits.Unavailable)));
+
+            items.Add(new Item
+            {
+                Label = "队伍",
+                Ok = NetGroups.Bound,
+                Detail = NetGroups.Bound
+                    ? Safe(NetGroups.Line()) + " · 句柄 " + NetGroups.HandleCount
+                    : Safe(NetGroups.Unavailable)
+            });
+
+            items.Add(new Item
+            {
+                Label = "尸潮",
+                Ok = hosting
+                    ? NetHorde.Installed && !NetHorde.Suppressed
+                    : NetHorde.Installed && NetHorde.Suppressed,
+                Detail = NetHorde.Installed
+                    ? (hosting
+                        ? "房主决定"
+                        : (NetHorde.Suppressed ? "跟随房主" : "未停止自主"))
+                    : "未接入"
+            });
+
+            items.Add(GuestOnly(hosting, "原生建造菜单",
+                NetNative.Installed,
+                NetNative.Installed
+                    ? NetNative.HookCount + " 处钩子 · 已下单 " + NetNative.Routed
+                        + (NetNative.Failed > 0 ? " · 失败 " + NetNative.Failed : "")
+                    : Safe(NetNative.Unavailable),
+                Safe(NetNative.Unavailable)));
+
+            items.Add(GuestOnly(hosting, "输入守卫",
+                NetInputGuard.Installed,
+                NetInputGuard.Installed ? "已启" : "未启",
+                "未启（客机可以本地改世界）"));
+
+            items.Add(new Item
+            {
+                Label = "本地先执行",
+                Ok = true,
+                Detail = "已本地执行 " + NetPatches.LocalOrders + " 单 · 待确认 "
+                         + NetPredict.PendingCount,
+                NotNeeded = false
+            });
+
+            items.Add(GuestOnly(hosting, "库房镜像",
+                NetMirror.Seen && NetMirror.Failed == 0,
+                NetMirror.Line() + (NetMirror.Failed > 0 ? "（" + Safe(NetMirror.LastReason) + "）" : ""),
+                "房主数据还没到"));
+
+            // Two hooks: the native create-squad button (guest orders travel to the host)
+            // and the finished-squad ownership. One of them missing means a player can
+            // press the button and get nothing, which is exactly the silent failure this
+            // page exists to name.
+            items.Add(new Item
+            {
+                Label = "兵营训练",
+                Ok = NetRecruit.HookCount >= 2,
+                Detail = NetRecruit.HookCount >= 2
+                    ? (hosting
+                        ? "原生按钮 + 完工归属 · 已接管"
+                        : "点自己的兵营 → 原生「创建小队」，武器/技能按你选的来")
+                    : "只接管 " + NetRecruit.HookCount + " 处，招兵可能没反应"
+            });
+
+            items.Add(new Item
+            {
+                Label = "双基地",
+                Ok = NetBases.Count >= 1 && NetBases.AliveCount >= 1,
+                Detail = NetBases.Line() + (NetBasesPatches.Applied ? "（钩子已装）" : "（未装）"),
+                NotNeeded = false
+            });
+
+            items.Add(HostOnly(hosting, "同步开销",
+                true,
+                NetPerf.Report() + "（" + NetPerf.Budget() + "）",
+                "房主不测开销"));
+
+            items.Add(GuestOnly(hosting, "本机时钟",
+                !NetFreeze.Frozen,
+                NetFreeze.Frozen
+                    ? "时钟绑不上，本机世界已停（只能看）"
+                    : (NetClock.Bound ? "跟随房主（世界在跑，判定以房主为准）"
+                                      : "未跟随"),
+                Safe(NetFreeze.Unavailable)));
+
+            return items;
+        }
+
+        /// <summary>A layer only the guest uses: on the host it is simply not needed.</summary>
+        private static Item GuestOnly(bool hosting, string label, bool ok, string detail,
+                                      string why)
+        {
+            if (!hosting)
+                return new Item { Label = label, Ok = ok, Detail = ok ? detail : why };
+            return new Item
+            {
+                Label = label,
+                Ok = true,
+                Detail = "房主不用",
+                NotNeeded = true
+            };
+        }
+
+        /// <summary>A layer only the host uses: on the guest it is simply not needed.</summary>
+        private static Item HostOnly(bool hosting, string label, bool ok, string detail,
+                                     string why)
+        {
+            if (hosting)
+                return new Item { Label = label, Ok = ok, Detail = ok ? detail : why };
+            return new Item
+            {
+                Label = label,
+                Ok = true,
+                Detail = "客机不用",
+                NotNeeded = true
+            };
+        }
+
+        // ---------------------------------------------------------- presentation
+
+        /// <summary>How many layers that this role needs are not working.</summary>
+        public static int Problems(bool hosting)
+        {
+            List<Item> items = Collect(hosting);
+            int n = 0;
+            for (int i = 0; i < items.Count; i++)
+                if (!items[i].Ok) n++;
+            return n;
+        }
+
+        /// <summary>One line for the status bar; empty while everything that matters works.</summary>
+        public static string Verdict(bool hosting)
+        {
+            int problems = Problems(hosting);
+            if (problems == 0) return "";
+            return "自检 " + problems + " 项异常（Esc → 联机 → 自检）";
+        }
+
+        /// <summary>The page shown from Esc → 联机 → 自检. Plain words only, no ids, no enum names.</summary>
+        public static string Page(bool hosting)
+        {
+            List<Item> items = Collect(hosting);
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("联机自检　" + (hosting ? "房主" : "客机")
+                          + "（斜杠项本角色不用）");
+            sb.AppendLine();
+            for (int i = 0; i < items.Count; i++)
+            {
+                Item item = items[i];
+                sb.Append(item.NotNeeded ? "－ " : (item.Ok ? "✓ " : "！ "));
+                sb.Append(Pad(Safe(item.Label), 7));
+                sb.Append("　");
+                sb.AppendLine(Safe(item.Detail));
+            }
+            sb.AppendLine();
+            int problems = Problems(hosting);
+            sb.AppendLine(problems == 0
+                ? "全部就绪。再点一次「自检」即可关闭"
+                : "有 " + problems + " 项没起来，把这一页发给我就能定位。再点一次「自检」即可关闭");
+            return sb.ToString();
+        }
+
+        private static string Safe(string text)
+        {
+            return string.IsNullOrEmpty(text) ? "—" : text;
+        }
+
+        /// <summary>Pad by display width: CJK counts as two columns.</summary>
+        private static string Pad(string text, int width)
+        {
+            int used = 0;
+            for (int i = 0; i < text.Length; i++)
+                used += text[i] > 0x2E80 ? 2 : 1;
+            if (used >= width) return text;
+            return text + new string(' ', width - used);
+        }
+    }
+}

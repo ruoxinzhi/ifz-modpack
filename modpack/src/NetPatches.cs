@@ -1,0 +1,1457 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using UnityEngine;
+
+namespace IFZ.ModPack
+{
+    /// <summary>Config block. Ships disabled everywhere - joining is an explicit act.</summary>
+    public class MultiplayerSection
+    {
+        public bool Enabled = false;
+        public int Port = 7777;
+        public string HostIp = "127.0.0.1";
+        public string PlayerName = "";
+        public string CommandedFraction = "Bandits";
+        public float TideStep = 0.25f;
+    }
+
+    /// <summary>
+    /// Facade wired into ModPack's Apply/Tick/RemoveAll. Keybinds (all Alt-guarded,
+    /// clear of the squad 1-9 and F1-F3 maps):
+    ///   Alt+O  host a room        Alt+I  join the configured host
+    ///   Alt+K  leave              Alt+M  toggle the battle board (client)
+    /// Client orders on the board: R raid HQ, T tide up, G tide down,
+    /// C truce/backstab, X recall. Every order executes on the host.
+    /// </summary>
+    public static class NetPatches
+    {
+        private static MultiplayerSection _s;
+        private static NetSession _session;
+        private static readonly NetDelta _delta = new NetDelta();
+        private static bool _hosting;
+        private static float _deltaClock;
+        private static float _sinceDelta;
+        private static float _autosaveClock;
+        private static string _notice = "";
+        private static float _noticeUntil;
+        private static float _groupClock;
+        private static float _unitClock;
+        private static float _syncClock;
+        private static bool _syncSeeded;
+        private static List<WorldBuilding> _baseSnapshot;   // world as it was when we started hosting
+        private static List<WorldBuilding> _lastSnapshot;   // last diffed state
+        private static float _slowClock;
+        private static ushort _cmdId;
+        private static string _detachedNotice = "";
+        private static bool _guestGuideShown;
+        private static float _detachedUntil;
+        private static bool _applied;
+
+        public static bool SessionActive
+        {
+            get { return _session != null && _session.Active; }
+        }
+
+        /// <summary>
+        /// A GUI-initiated session request that fires as soon as a map is loaded. The player
+        /// picks a mode in the menu, the game loads a city, and the session opens itself once
+        /// MapFingerprint is non-zero - no Alt key required.
+        /// </summary>
+        private static string _pendingSession;   // "host" | "join" | null
+
+        public static string PendingSession { get { return _pendingSession; } }
+
+        /// <summary>GUI entry: queue a session to open once the city is loaded.</summary>
+        public static void RequestSession(string role)
+        {
+            if (role != "host" && role != "join") return;
+            _pendingSession = role;
+            ModPackLog.Info("session requested from menu: " + role);
+        }
+
+        public static void CancelPendingSession() { _pendingSession = null; }
+
+        public static string PeerName
+        {
+            get { return _session == null ? "" : _session.PeerName; }
+        }
+
+        // ----------------------------------------------------------- apply
+
+        public static int Apply(ModPackConfig cfg)
+        {
+            if (cfg == null || !cfg.Enabled)
+            {
+                RemoveAll();
+                return 0;
+            }
+            MultiplayerSection section = cfg.Multiplayer;
+            if (section == null || !section.Enabled)
+            {
+                RemoveAll();
+                return 0;
+            }
+            _s = section;
+            _applied = NetHost.Bind() | NetWorld.Bind();
+            NetTreasury.Bind();
+            NetCatalogue.Load();
+            NetBuild.Bind();
+            NetLabor.Bind();
+            NetSync.Bind();
+            NetAdopt.Bind();
+            NetClock.Bind();
+            NetUnits.Bind();
+            NetGroups.Bind();
+            NetHorde.Bind();
+            NetNative.Bind();
+            NetNative.ShouldRoute = delegate { return SessionActive && !_hosting; };
+            NetNative.OrderBuild = delegate(string draftId, string kind, float nx, float nz)
+            {
+                Issue(NetCmd.EncBuild(draftId, kind, nx, nz, NextId()));
+            };
+            NetNative.OrderAdopt = delegate(string draftId, float nx, float nz)
+            {
+                Issue(NetCmd.EncAdopt(draftId, nx, nz, NextId()));
+            };
+            NetNative.OrderPartial = delegate(string draftId, string buildingId,
+                                              bool horizontal, float share, bool extra)
+            {
+                Issue(NetCmd.EncPartialAdapt(draftId, buildingId, horizontal, share, extra,
+                                             NextId()));
+            };
+            NetNative.RegisterLocal = delegate(object structure, string draftId,
+                                              string kind, float nx, float nz)
+            {
+                int localHandle = NetBuild.AdoptLocal(structure, draftId, kind, nx, nz);
+                NetPredict.Remember(draftId, nx, nz, localHandle);
+                return localHandle;
+            };
+            NetInputGuard.Restricted = delegate { return SessionActive && !_hosting; };
+            NetBuild.BuilderSource = delegate(float bx, float bz)
+            {
+                return NetLabor.Near(bx, bz, NetLabor.Reach);
+            };
+            NetCoop.Arm();
+            // Two-base layer: only meaningful while hosting with a live session. The
+            // guest's orders land in this authoritative world, so both bases live here.
+            NetBasesPatches.Active = delegate
+            {
+                return SessionActive && _hosting && NetBases.Count > 0;
+            };
+            NetBasesPatches.StructureOf = delegate(string owner)
+            {
+                NetBases.Base b = NetBases.Of(owner);
+                return b == null ? null : b.Structure;
+            };
+            NetBasesPatches.CurrentDay = delegate { return NetClock.LocalDay(); };
+            int baseHooks = NetBasesPatches.Apply();
+            NetRecruit.OwnerOf = delegate(object structure)
+            {
+                if (structure == null) return null;
+                NetBases.Base b = NetBases.Find(BaseKeyOf(structure));
+                return b == null ? null : b.Owner;
+            };
+            NetRecruit.OnSquadReady = delegate(object group, string owner)
+            {
+                if (group == null) return;
+                if (owner == NetBases.GuestOwner || owner == null) NetLabor.Enlist(group);
+            };
+            // The guest presses the game's own "create squad" button; the order is carried
+            // to the world that actually owns the workers and the weapons.
+            NetRecruit.GuestMode = delegate { return SessionActive && !_hosting; };
+            NetRecruit.SendRecruit = delegate(float rx, float rz, string owner,
+                                              int weapon, int gear, int[] skills)
+            {
+                Issue(NetCmd.EncSquadRecruit(rx, rz, owner, weapon, gear, skills, NextId()));
+            };
+            NetRecruit.Notify = PushNotice;
+            int recruitHooks = NetRecruit.Apply();
+
+            // Native squad orders: the guest clicks the ground, the host hears about it.
+            // No hotkey involved - this is the same call the game makes for a click.
+            NetOrders.GuestMode = delegate { return SessionActive && !_hosting; };
+            NetOrders.HandleOf = delegate(object group) { return NetGroups.HandleOf(group); };
+            NetOrders.SendMove = delegate(int handle, float mx, float mz)
+            {
+                Issue(NetCmd.EncSquadMove(handle, mx, mz, NextId()));
+            };
+            NetOrders.Say = PushNotice;
+            int orderHooks = NetOrders.Apply();
+
+            // Session commands live in the pause menu, not on Alt+ letters.
+            NetMenus.SessionActive = delegate { return SessionActive; };
+            NetMenus.Hosting = delegate { return _hosting; };
+            NetMenus.StatusLine = delegate
+            {
+                return NetView.HudLine(SessionActive, PeerName,
+                    _session == null ? -1f : _session.RttMs, NetPact.Truce,
+                    _hosting, NetBases.Count > 0 ? NetBases.Line() : "");
+            };
+            NetMenus.ShowDiag = delegate { ToggleDiag(); };
+            NetMenus.ShowBoard = delegate
+            {
+                // Only one board overlay at a time. Opening/closing the situation board
+                // must also retire the self-check page, otherwise its 1Hz RefreshDiag
+                // re-shows over the board every second and neither can be dismissed.
+                if (_diagOpen) { _diagOpen = false; _diagClock = 0f; BoardPanel.Hide(); }
+                if (_hosting) { PushNotice("房主不需要态势板：世界就在这台机器上"); return; }
+                NetView.SetBoardOpen(!NetView.BoardOpen);
+                if (!NetView.BoardOpen) BoardPanel.Hide();
+            };
+            NetMenus.TideUp = delegate
+            {
+                if (_hosting) NetPact.SetTide(NetPact.Tide + _s.TideStep);
+                else Issue(NetCmd.EncTide(NetPact.Tide + _s.TideStep, NextId()));
+            };
+            NetMenus.TideDown = delegate
+            {
+                if (_hosting) NetPact.SetTide(NetPact.Tide - _s.TideStep);
+                else Issue(NetCmd.EncTide(NetPact.Tide - _s.TideStep, NextId()));
+            };
+            NetMenus.TogglePact = delegate
+            {
+                bool truce = !NetPact.Truce;
+                if (_hosting)
+                {
+                    NetPact.SetPact(truce, new PactEnv
+                    {
+                        Apply = delegate(bool t) { NetHost.ApplyPact(t); }
+                    });
+                }
+                else Issue(NetCmd.EncPact(truce, NextId()));
+            };
+            NetMenus.GiftFood = delegate
+            {
+                Issue(NetCmd.EncGift("res_food_rations", 10f, false, NextId()));
+            };
+            NetMenus.GiftAmmo = delegate
+            {
+                Issue(NetCmd.EncGift("res_ammo", 10f, false, NextId()));
+            };
+            // The building you last opened a panel on is the subject - selecting a
+            // building is already a native action, so no cursor coordinate is needed.
+            NetMenus.ClaimBase = delegate
+            {
+                if (_hosting)
+                {
+                    PushNotice("你是房主：地图上的总部就是你的基地，不用认领。这个按钮给客机用。", 8f);
+                    return;
+                }
+                object structure = NetPick.Last;
+                if (structure == null)
+                {
+                    PushNotice("先关掉这个面板，在游戏里点选一栋楼，再回这里点「认领」。", 10f);
+                    return;
+                }
+                float bx, bz;
+                if (!NetPick.PositionOf(structure, out bx, out bz))
+                {
+                    PushNotice("这栋楼的位置没读出来，换一栋试试");
+                    return;
+                }
+                PushNotice("正在认领…");
+                Issue(NetCmd.EncClaimBase(bx, bz, NetBases.GuestOwner, 1f, NextId()));
+            };
+            NetMenus.Leave = delegate { Leave("left by player"); };
+            int pickHooks = NetPick.Apply();
+            int menuHooks = NetMenus.Apply();
+            ModPackLog.Info("multiplayer layer " + (_applied ? "bound" : "skipped: world types missing")
+                            + " | port=" + section.Port
+                            + " | purse=" + (NetTreasury.Native ? "native" : NetTreasury.Unavailable)
+                            + " | catalogue=" + NetCatalogue.Count
+                            + " | sites=" + (NetBuild.Bound ? "native" : NetBuild.Unavailable)
+                            + " | menu=" + (NetNative.Bound
+                                ? NetNative.HookCount + " hooks"
+                                : NetNative.Unavailable)
+                            + " | bases=" + baseHooks + " hooks"
+                            + " | recruit=" + recruitHooks + " hooks"
+                            + " | orders=" + orderHooks + " hooks"
+                            + " | pick=" + pickHooks + " hooks"
+                            + " | pausemenu=" + (NetMenus.Installed ? "button" : "pending"));
+            return _applied ? 1 : 0;
+        }
+
+        public static void RemoveAll()
+        {
+            Leave("mod reloading");
+            NetDiscovery.Reset();
+            // A self-check overlay can be open when the mod reloads; leave no orphan.
+            _diagOpen = false;
+            _diagClock = 0f;
+            BoardPanel.Hide();
+            NativePanelInject.RemoveAll();
+            NetRecruit.OwnerOf = null;
+            NetRecruit.OnSquadReady = null;
+            NetRecruit.GuestMode = null;
+            NetRecruit.SendRecruit = null;
+            NetRecruit.Notify = null;
+            NetRecruit.RemoveAll();
+            NetOrders.GuestMode = null;
+            NetOrders.HandleOf = null;
+            NetOrders.SendMove = null;
+            NetOrders.Say = null;
+            NetOrders.RemoveAll();
+            NetMenus.SessionActive = null;
+            NetMenus.StatusLine = null;
+            NetMenus.ShowDiag = null;
+            NetMenus.ShowBoard = null;
+            NetMenus.TideUp = null;
+            NetMenus.TideDown = null;
+            NetMenus.TogglePact = null;
+            NetMenus.GiftFood = null;
+            NetMenus.GiftAmmo = null;
+            NetMenus.ClaimBase = null;
+            NetMenus.Leave = null;
+            NetMenus.RemoveAll();
+            NetPick.RemoveAll();
+            NetBasesPatches.Active = null;
+            NetBasesPatches.StructureOf = null;
+            NetBasesPatches.CurrentDay = null;
+            NetBasesPatches.RemoveAll();
+            NetBases.Reset();
+            NetCoop.Save(AssetDir());
+            NetCoop.Disarm();
+            NetBuild.BuilderSource = null;
+            NetBuild.Unbind();
+            NetSync.Unbind();
+            NetAdopt.Unbind();
+            NetClock.Unbind();
+            NetUnits.Unbind();
+            NetGroups.Unbind();
+            NetHorde.OnWaveSpawned = null;
+            NetHorde.Uninstall();
+            NetHorde.Reset();
+            NetNative.Unbind();
+            NetInputGuard.Restricted = null;
+            NetPredict.Reset();
+            _lastSnapshot = null;
+            _baseSnapshot = null;
+            _syncSeeded = false;
+            _syncClock = 0f;
+            NetLabor.Unbind();
+            NetCatalogue.Unload();
+            NetTreasury.Unbind();
+            NetHost.Unbind();
+            NetWorld.Unbind();
+            NetPact.Reset();
+            NetView.Reset();
+            ModPackHud.SetNetLine("");
+            _s = null;
+            _applied = false;
+        }
+
+        // ------------------------------------------------------ keybinds
+
+        // No keybinds. The net layer used to hold Alt+O/I/K/M/J/B/N/A/E/H/F/C/T/G/R/X;
+        // every one of them is gone. Orders start from the game's own UI (ground clicks,
+        // the building menu, the barracks button) and session commands from the 联机 entry
+        // in the pause menu. Keeping this comment is deliberate: it is the contract that
+        // stops a hotkey from growing back.
+
+        // ----------------------------------------------------------- tick
+
+        public static void Tick()
+        {
+            if (!_applied || _s == null) return;
+            try { TickInner(); }
+            catch (Exception e) { ModPackLog.Warn("net tick: " + e.Message); }
+        }
+
+        private static void TickInner()
+        {
+            TryPendingSession();
+            MenuInject.TickRooms(Time.unscaledDeltaTime);
+            MenuInject.TickInput();
+            MenuInject.TickPlace();
+            LateBind(Time.unscaledDeltaTime);
+            NetMenus.Tick(Time.unscaledDeltaTime);
+            RefreshDiag(Time.unscaledDeltaTime);
+
+            if (_session != null) _session.Tick(Time.unscaledDeltaTime);
+            NetView.Tick(Time.unscaledDeltaTime);
+
+            if (!SessionActive)
+            {
+                // A dropped link used to freeze the HUD on its last frame, so the player
+                // still saw "联机中". Say plainly that the session ended, and why.
+                if (_detachedNotice.Length > 0)
+                {
+                    if (Time.unscaledTime > _detachedUntil) { _detachedNotice = ""; ModPackHud.SetNetLine(""); }
+                    else ModPackHud.SetNetLine(_detachedNotice);
+                }
+                return;
+            }
+            _detachedNotice = "";
+
+            if (_hosting)
+            {
+                NetPerf.Begin();
+                HostBroadcast(Time.unscaledDeltaTime);
+                NetPerf.End("广播");
+                NetPerf.Begin();
+                List<int> finishedSites = NetBuild.Tick(Time.unscaledDeltaTime);
+                NetPerf.End("工地");
+                NetPerf.Begin();
+                NetBasesPatches.Watch();
+                NetPerf.End("基地");
+                if (NetBases.All.Count > 0 && NetBases.AliveCount == 0)
+                    ModPackLog.Warn("two-base: all bases lost");
+                if (finishedSites.Count > 0) NetCoop.CompleteNative(finishedSites);
+                NetCoop.TickJobs(GameBridge.Now, CoopEnv());
+                NetPerf.Begin();
+                SyncBuildings(Time.unscaledDeltaTime);
+                NetPerf.End("建筑同步");
+                List<BuildingOp> adopted = NetAdopt.Tick(Time.unscaledDeltaTime);
+                if (adopted.Count > 0) _session.SendTo(NetCmd.EncBuildings(adopted));
+                if (NetCoop.Dirty && _autosaveClock >= 45f)
+                {
+                    _autosaveClock = 0f;
+                    NetCoop.Save(AssetDir());
+                }
+            }
+            else
+            {
+                _sinceDelta += Time.unscaledDeltaTime;
+                NetFreeze.Guard();
+                NetClock.Apply();
+                NetPredict.Tick(Time.unscaledDeltaTime);
+                // First time in a session: tell the guest the one thing they must do.
+                if (!_guestGuideShown && NetBases.Of(NetBases.GuestOwner) == null)
+                {
+                    _guestGuideShown = true;
+                    PushNotice("你还没有基地。地图上的总部是房主的，你需要认领一栋楼当自己的："
+                               + "点选一栋楼 → Esc → 联机 → 认领选中的楼。", 20f);
+                }
+            }
+
+            RefreshHud();
+            if (NetView.BoardOpen && !_hosting) RenderBoard(_sinceDelta);
+        }
+
+        /// <summary>
+        /// Fire a queued GUI session request once the map is live. Called every frame from
+        /// the DontDestroy runner so it survives the main-menu -> city scene change.
+        /// </summary>
+        private static void TryPendingSession()
+        {
+            if (_pendingSession == null || !GameStarted()) return;
+            if (MapFingerprint() == 0) return;      // city not generated yet
+            string role = _pendingSession;
+            _pendingSession = null;
+            if (role == "host") HostRoom();
+            else if (role == "join") JoinRoom();
+        }
+
+        private static float _rebindClock;
+
+        /// <summary>
+        /// Spines that need live objects (the purse configs, the catalogue singleton) come
+        /// up later than bootstrap - the log from the first real launch showed
+        /// "purse=configs unavailable, catalogue=0, sites=structure spine missing" because
+        /// everything bound while the loading screen was still up. Retry quietly once a
+        /// run is actually running, and log the change.
+        /// </summary>
+        private static void LateBind(float dt)
+        {
+            _rebindClock += dt;
+            if (_rebindClock < 2f) return;
+            _rebindClock = 0f;
+            if (!GameStarted()) return;
+            if (NetTreasury.Native && NetCatalogue.Count > 0
+                && NetBuild.Bound && NetLabor.Bound) return;
+
+            ModPackLog.Info("rebinding world spines: purse="
+                            + (NetTreasury.Native ? "native" : NetTreasury.Unavailable)
+                            + " | catalogue=" + NetCatalogue.Count
+                            + " | sites=" + (NetBuild.Bound ? "native" : NetBuild.Unavailable));
+            if (!NetTreasury.Native) NetTreasury.Bind();
+            if (NetCatalogue.Count == 0) NetCatalogue.Load();
+            if (!NetBuild.Bound) NetBuild.Bind();
+            if (!NetLabor.Bound) NetLabor.Bind();
+            ModPackLog.Info("rebound | purse="
+                            + (NetTreasury.Native ? "native" : NetTreasury.Unavailable)
+                            + " | catalogue=" + NetCatalogue.Count
+                            + " | sites=" + (NetBuild.Bound ? "native" : NetBuild.Unavailable)
+                            + " | menu=" + (NetNative.Installed
+                                ? NetNative.HookCount + " hooks"
+                                : NetNative.Unavailable));
+        }
+
+        /// <summary>
+        /// The self-check page redraws once a second while it is open. It is opened from
+        /// the 联机 entry in the pause menu now, not from a key.
+        /// </summary>
+        private static void RefreshDiag(float dt)
+        {
+            if (!_diagOpen) return;
+            _diagClock += dt;
+            if (_diagClock < 1f) return;
+            _diagClock = 0f;
+            BoardPanel.Show(NetDiag.Page(_hosting));
+        }
+
+        private static void ToggleDiag()
+        {
+            _diagOpen = !_diagOpen;
+            _diagClock = 0f;
+            if (_diagOpen) BoardPanel.Show(NetDiag.Page(_hosting));
+            else BoardPanel.Hide();
+        }
+
+        /// <summary>Nth commanded band by snapshot order; 0 when none exist yet.</summary>
+        private static ushort NextId()
+        {
+            return ++_cmdId;
+        }
+
+        // ---- self-check page state (opened from 联机 in the pause menu, redrawn 1 Hz) ----
+        private static bool _diagOpen;
+        private static float _diagClock;
+
+        /// <summary>The mod asset folder next to the save (AssetPath precedent).</summary>
+        private static string AssetDir()
+        {
+            try { return System.IO.Path.Combine(
+                Application.dataPath, "..", "IFZ.ModPack"); }
+            catch (Exception) { return ""; }
+        }
+
+        /// <summary>
+        /// Game-side world bridge: farmland/tower follow the verified NPC path
+        /// (CreateStructure -> position/AdjustToTerrain -> BuildImmediately ->
+        /// Constructed); squads spawn through the official SpawnSquadAt builder.
+        /// </summary>
+        private static CoopEnv CoopEnv()
+        {
+            return new CoopEnv
+            {
+                CreateBuilding = delegate(string draftId, string kind, float x, float z)
+                {
+                    return NetWorld.CreateBuilding(draftId, kind, x, z);
+                },
+                SpawnSquad = delegate(string draftName, float x, float z, int count)
+                {
+                    return NetWorld.SpawnSquad(draftName, x, z, count);
+                }
+            };
+        }
+
+        private static void Issue(NetMessage cmd)
+        {
+            if (_session == null) return;
+            // act here first when the order only moves our own troops: waiting a round
+            // trip for your own soldiers to start walking is pure loss, and the host
+            // receives the very same order and stays the arbiter.
+            TryLocalOrder(cmd);
+            _session.SendCommand(cmd);
+        }
+
+        /// <summary>
+        /// Carry out an order on this machine before it goes to the host - only for the
+        /// commands that are safe to run twice (see NetCmd.IsLocalSafe). Everything that
+        /// decides life, death, money or ownership is deliberately not applied here.
+        /// </summary>
+        public static void TryLocalOrder(NetMessage cmd)
+        {
+            if (_hosting || cmd == null) return;
+            if (!NetCmd.IsLocalSafe(NetCmd.KindOf(cmd.Payload))) return;
+            try
+            {
+                NetMessage result = NetCmd.Execute(cmd, LocalEnv());
+                NetReader reader = new NetReader(result.Payload);
+                reader.U16();
+                if (!reader.Bool()) return;      // the group is not on this machine (yet)
+                LocalOrders++;
+                int handle;
+                float mx, mz;
+                if (NetCmd.PeekMove(cmd.Payload, out handle, out mx, out mz))
+                    NetGroups.RememberTarget(handle, mx, mz);
+            }
+            catch (Exception e) { ModPackLog.Warn("local order: " + e.Message); }
+        }
+
+        /// <summary>Orders the guest carried out here instead of waiting for the host.</summary>
+        public static int LocalOrders { get; private set; }
+
+        /// <summary>
+        /// The guest's own bridge: handles resolve against its own copies of the groups,
+        /// so an order can run right here. Nothing the host owns has an entry - no purse,
+        /// no tide, no pact, no combat.
+        /// </summary>
+        private static NetCmd.Env LocalEnv()
+        {
+            return new NetCmd.Env
+            {
+                ResolveGroup = delegate(int handle) { return NetGroups.ByHandle(handle); },
+                ClearTarget = delegate(object group) { NetHost.ClearTarget(group); },
+                OrderMoveGroup = delegate(object group, float mx, float mz)
+                {
+                    NetWorld.MoveGroup(group, mx, mz);
+                }
+            };
+        }
+
+        // ------------------------------------------------------- sessions
+
+        private static void HostRoom()
+        {
+            if (_session != null) return;   // GUI + key could both fire
+            int fingerprint = MapFingerprint();
+            if (fingerprint == 0) { ModPackLog.Warn("host: no world yet"); return; }
+            // Seat the host first. The seat table is the room's capacity model: p0 is
+            // always the host, guests take p1..p7. Today one guest can join; the table is
+            // what the multi-peer session will fill.
+            NetPeerRegistry.Reset();
+            string myName = _s == null || string.IsNullOrEmpty(_s.PlayerName)
+                ? "房主" : _s.PlayerName;
+            NetPeerRegistry.Join(myName);
+            NetSession s = new NetSession(NetRole.Host, ModVersion());
+            Wire(s);
+            int tx, ty, zoom;
+            if (ReadCityCoordinate(out tx, out ty, out zoom)) s.SetCity(tx, ty, zoom);
+            s.Host(_s.Port, fingerprint);
+            _session = s;
+            _hosting = true;
+            NetDiscovery.StartBeacon(PlayerLabelForRoom(), _s.Port,
+                delegate { return CityName(); }, delegate { return 1; });   // one human now; squad count is not a player count
+            ModPackLog.Info("hosting on port " + _s.Port);
+        }
+
+        private static void JoinRoom()
+        {
+            if (_session != null) return;   // GUI + key could both fire
+            int fingerprint = MapFingerprint();  // 0 = joining from main menu, no city yet
+            NetSession s = new NetSession(NetRole.Client, ModVersion());
+            Wire(s);
+            s.OnCityInfo += delegate { OnHostCityOffered(s); };
+            s.Join(_s.HostIp, _s.Port, fingerprint);
+            _session = s;
+            _hosting = false;
+            ModPackLog.Info("joining " + _s.HostIp + ":" + _s.Port);
+        }
+
+        /// <summary>Turn an internal drop reason into something a player can act on.</summary>
+        private static string PlainReason(string reason)
+        {
+            if (string.IsNullOrEmpty(reason)) return "连接结束";
+            string r = reason;
+            if (r.IndexOf("connection lost", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "和对方的连接断了，检查网络后重新开房";
+            if (r.IndexOf("could not reach", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "连不上对方，确认地址对、防火墙放行";
+            if (r.IndexOf("different map", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "两边城市不一样";
+            if (r.IndexOf("version", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "两边 mod 版本不同，需装同一个版本";
+            if (r.IndexOf("left by player", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "你主动退出了";
+            return r;
+        }
+
+        /// <summary>Registry key of a live structure (its GetId), for owner lookups.</summary>
+        private static string BaseKeyOf(object structure)
+        {
+            try
+            {
+                Type st = ReflectionUtil.FindType("Gameplay.Rebuilding.Structure");
+                MethodInfo gid = st == null ? null : st.GetMethod("GetId",
+                    BindingFlags.Public | BindingFlags.Instance);
+                return gid == null ? null : gid.Invoke(structure, null) as string;
+            }
+            catch (Exception) { return null; }
+        }
+
+        private static string PlayerLabelForRoom()
+        {
+            try
+            {
+                string n = _s == null ? "" : (_s.PlayerName ?? "");
+                return string.IsNullOrEmpty(n) ? "IFZ 房间" : n + " 的房间";
+            }
+            catch (Exception) { return "IFZ 房间"; }
+        }
+
+        private static string CityName()
+        {
+            try
+            {
+                object map = GameBridge.Resolve("Gameplay.Map");
+                if (map == null) return "";
+                PropertyInfo c = map.GetType().GetProperty("Coordinate",
+                    BindingFlags.Public | BindingFlags.Static);
+                object v = c == null ? null : c.GetValue(null, null);
+                if (v == null) return "";
+                Type t = v.GetType();
+                PropertyInfo tx = t.GetProperty("Tx", BindingFlags.Public | BindingFlags.Instance);
+                PropertyInfo ty = t.GetProperty("Ty", BindingFlags.Public | BindingFlags.Instance);
+                if (tx == null || ty == null) return "";
+                return tx.GetValue(v, null) + "," + ty.GetValue(v, null);
+            }
+            catch (Exception) { return ""; }
+        }
+
+        /// <summary>Read the loaded city's tile coordinate (Tx/Ty/Zoom) by reflection.</summary>
+        private static bool ReadCityCoordinate(out int tx, out int ty, out int zoom)
+        {
+            tx = ty = zoom = 0;
+            try
+            {
+                object map = GameBridge.Resolve("Gameplay.Map");
+                if (map == null) return false;
+                PropertyInfo coord = map.GetType().GetProperty("Coordinate",
+                    BindingFlags.Public | BindingFlags.Static);
+                object c = coord == null ? null : coord.GetValue(null, null);
+                if (c == null) return false;
+                Type ct = c.GetType();
+                PropertyInfo px = ct.GetProperty("Tx", BindingFlags.Public | BindingFlags.Instance);
+                PropertyInfo py = ct.GetProperty("Ty", BindingFlags.Public | BindingFlags.Instance);
+                PropertyInfo pz = ct.GetProperty("Zoom", BindingFlags.Public | BindingFlags.Instance);
+                if (px == null || py == null) return false;
+                tx = (int)px.GetValue(c, null);
+                ty = (int)py.GetValue(c, null);
+                zoom = pz == null ? 0 : (int)pz.GetValue(c, null);
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        /// <summary>
+        /// The host told us which city the world lives in. If we are still on the main menu
+        /// (or loaded a different city), load the host's city now. When it finishes the
+        /// fingerprint will match and the already-open session stays alive.
+        /// </summary>
+        private static void OnHostCityOffered(NetSession s)
+        {
+            if (s == null || !s.CityOffered) return;
+            int myTx, myTy, myZoom;
+            bool haveCity = ReadCityCoordinate(out myTx, out myTy, out myZoom);
+            if (haveCity && myTx == s.OfferedTx && myTy == s.OfferedTy
+                && myZoom == s.OfferedZoom) return;   // already on the same city
+
+            ModPackLog.Info("auto-loading host city " + s.OfferedTx + ","
+                            + s.OfferedTy + "@" + s.OfferedZoom);
+            PushNotice("正在加载房主的城市，请稍等（可能要几分钟）…", 180f);
+            if (LoadCity(s.OfferedTx, s.OfferedTy, s.OfferedZoom))
+                ModPackLog.Info("host city load requested");
+            else ModPackLog.Warn("host city load failed - please pick the city manually");
+        }
+
+        /// <summary>Invoke the game's public city loader by reflection.</summary>
+        private static bool LoadCity(int tx, int ty, int zoom)
+        {
+            try
+            {
+                Type h = ReflectionUtil.FindType("Commands.MenuConsoleCommandsHandler");
+                if (h == null) return false;
+                MethodInfo m = h.GetMethod("LoadTileWithConfiguration",
+                    BindingFlags.Public | BindingFlags.Static);
+                if (m == null) return false;
+                ParameterInfo[] ps = m.GetParameters();
+                object[] args = new object[ps.Length];
+                for (int i = 0; i < ps.Length; i++)
+                {
+                    object def = ps[i].HasDefaultValue ? ps[i].DefaultValue : null;
+                    // DBNull means no metadata default (structs/refs) - use a zeroed value
+                    // for value types so Invoke never sees null where a struct is required.
+                    if (def == null || def is DBNull)
+                        def = ps[i].ParameterType.IsValueType
+                            ? Activator.CreateInstance(ps[i].ParameterType) : null;
+                    args[i] = def;
+                }
+                if (ps.Length > 0) args[0] = tx;
+                if (ps.Length > 1) args[1] = ty;
+                if (ps.Length > 2) args[2] = zoom;
+                // offset(Vector2Int) + fromSuggested(bool) come from defaults above
+                m.Invoke(null, args);
+                return true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("load city failed: " + e.Message);
+                return false;
+            }
+        }
+
+        private static void Leave(string reason)
+        {
+            if (_session == null) return;
+            _session.Dispose();
+            _session = null;
+            _hosting = false;
+            NetFreeze.Thaw();
+            NetInputGuard.Uninstall();
+            NetNative.Uninstall();
+            LocalOrders = 0;
+            _delta.Clear();
+            NetView.SetBoardOpen(false);
+            NetDiscovery.StopBeacon();
+            NetPeerRegistry.Reset();   // leaving the room frees every seat
+            _pendingSession = null;
+            _guestGuideShown = false;
+            NetPerf.Reset();
+            NativePanelInject.SetLine("");
+            _detachedNotice = "联机已断开：" + PlainReason(reason);
+            _detachedUntil = Time.unscaledTime + 12f;
+            ModPackLog.Info("session closed: " + reason);
+        }
+
+        private static void Wire(NetSession s)
+        {
+            s.OnActivated += delegate
+            {
+                ModPackLog.Info("peer joined: " + s.PeerName);
+                // A config panel left open over the game would block the view. Hide it once
+                // the link is live; the menu button reopens it on return to the main menu.
+                try
+                {
+                    Type mi = ReflectionUtil.FindType("IFZ.ModPack.MenuInject");
+                    MethodInfo hide = mi == null ? null
+                        : mi.GetMethod("Hide", BindingFlags.Public | BindingFlags.Static);
+                    if (hide != null) hide.Invoke(null, null);
+                }
+                catch (Exception) { }
+                if (_hosting)
+                {
+                    RegisterHostBase();
+                    s.SendTo(_delta.BuildSnapshot());
+                    SendBuildingBaseline(s);
+                    // we roll the waves and report them; the guest rebuilds them exactly
+                    NetHorde.OnWaveSpawned = delegate(WaveState wave)
+                    {
+                        if (_session != null) _session.SendTo(NetCmd.EncWave(wave));
+                    };
+                    NetHorde.Install(true);
+                }
+                else
+                {
+                    // the guest runs on the host's clock - that is what gives it native
+                    // walking, attacks and day/night. Only if the clock cannot be driven
+                    // do we fall back to stopping the copy outright.
+                    NetFreeze.Bind();
+                    if (!NetClock.Bound && !NetFreeze.Freeze())
+                        ModPackLog.Warn("guest clock unavailable: " + NetClock.Unavailable);
+                    // the game's own build menu: the player places, we forward the order
+                    if (!NetNative.Install())
+                        ModPackLog.Warn("native build menu unavailable: " + NetNative.Unavailable);
+                    NetInputGuard.Install();
+                    // the guest stops rolling its own attack and rebuilds the host's
+                    NetHorde.Install(false);
+                    if (NetHorde.Installed) NetHorde.Suppress();
+                }
+            };
+            s.OnChat += delegate(string line) { NetView.ShowChat(line); };
+            s.OnDelta += delegate(NetMessage m)
+            {
+                _delta.ApplyDelta(m);
+                _sinceDelta = 0f;      // restart the interpolation window
+            };
+            s.OnBuildings += ApplyBuildings;
+            s.OnUnits += delegate(NetMessage m)
+            {
+                // squads walk by destination; teleporting their members would fight the
+                // walk cycle, so per-person writes only happen when group driving is off
+                if (!NetGroups.Bound) NetUnits.Apply(NetCmd.DecUnits(m.Payload));
+            };
+            s.OnGroups += delegate(NetMessage m) { NetGroups.Apply(NetCmd.DecGroups(m.Payload)); };
+            s.OnWave += delegate(NetMessage m) { NetHorde.ApplyWave(NetCmd.DecWave(m.Payload)); };
+            s.OnSnapshot += delegate(NetMessage m)
+            {
+                if (m.Type == NetMsg.Snapshot) _delta.ApplySnapshot(m);
+            };
+            s.OnSlowState += delegate(NetMessage m) { ApplySlowState(m); };
+            s.OnCommand += delegate(NetMessage m)
+            {
+                NetMessage result = NetCmd.Execute(m, BuildEnv());
+                s.SendTo(result);
+            };
+            s.OnCmdResult += delegate(NetMessage m)
+            {
+                NetReader r = new NetReader(m.Payload);
+                r.U16();
+                bool ok = r.Bool();
+                string detail = r.Text();
+                ModPackLog.Info("order " + (ok ? "accepted" : "refused") + ": " + detail);
+                if (!ok)
+                {
+                    // Gift refusals came back as raw "not enough res_food_rations".
+                    string friendly = detail;
+                    if (detail.IndexOf("res_food", StringComparison.OrdinalIgnoreCase) >= 0)
+                        friendly = "口粮不够，送不了";
+                    else if (detail.IndexOf("res_ammo", StringComparison.OrdinalIgnoreCase) >= 0)
+                        friendly = "弹药不够，送不了";
+                    PushNotice(friendly);
+                }
+                else if (detail.IndexOf("base claimed", StringComparison.OrdinalIgnoreCase) >= 0)
+                    PushNotice("基地认好了：尸潮现在会同时打两个基地，全灭才算输。"
+                               + "想换一栋：点选另一栋楼，Esc → 联机 → 认领。", 12f);
+                else if (detail.StartsWith("res_", StringComparison.OrdinalIgnoreCase))
+                    PushNotice(detail.IndexOf("ammo", StringComparison.OrdinalIgnoreCase) >= 0
+                        ? "弹药已送出 ×10" : "口粮已送出 ×10");
+            };
+            s.OnPeerLeft += delegate(string reason)
+            {
+                ModPackLog.Warn("peer left: " + reason);
+                Leave(reason);
+            };
+        }
+
+        private static string ModVersion()
+        {
+            return "IFZ.ModPack 1.0.0";
+        }
+
+        /// <summary>Coarse identity of the loaded world: bounds + building count.</summary>
+        /// <summary>
+        /// Register the host's standing HQ in the two-base registry so the swarm split
+        /// and defeat verdict have a starting point. The guest base is added when its
+        /// claim order arrives.
+        /// </summary>
+        private static void RegisterHostBase()
+        {
+            try
+            {
+                object hq = NetHost.PlayerHq();
+                if (hq == null) { ModPackLog.Warn("two-base: host HQ not found yet"); return; }
+                string id = null;
+                float x, z;
+                Type st = ReflectionUtil.FindType("Gameplay.Rebuilding.Structure");
+                if (st != null)
+                {
+                    MethodInfo gid = st.GetMethod("GetId", BindingFlags.Public | BindingFlags.Instance);
+                    if (gid != null) id = gid.Invoke(hq, null) as string;
+                }
+                NetWorld.HqPosition(out x, out z);
+                if (string.IsNullOrEmpty(id)) id = "host@" + x.ToString("0") + "," + z.ToString("0");
+                NetBases.Register(id, NetBases.HostOwner, x, z, hq);
+                ModPackLog.Info("two-base: host base registered " + id);
+            }
+            catch (Exception e) { ModPackLog.Warn("two-base: register host failed: " + e.Message); }
+        }
+
+        private static int MapFingerprint()
+        {
+            try
+            {
+                object map = GameBridge.Resolve("Gameplay.Map");
+                if (map == null) return 0;
+                // Prefer the city's tile coordinate. The old fingerprint used only Map.Bound
+                // size, which is identical for many cities and let mismatched peers connect
+                // into a visually corrupt shared world. Tx/Ty/Zoom identify the actual city.
+                PropertyInfo coord = map.GetType().GetProperty("Coordinate",
+                    BindingFlags.Public | BindingFlags.Static);
+                if (coord != null)
+                {
+                    object c = coord.GetValue(null, null);
+                    if (c != null)
+                    {
+                        Type ct = c.GetType();
+                        PropertyInfo tx = ct.GetProperty("Tx", BindingFlags.Public | BindingFlags.Instance);
+                        PropertyInfo ty = ct.GetProperty("Ty", BindingFlags.Public | BindingFlags.Instance);
+                        PropertyInfo zoom = ct.GetProperty("Zoom", BindingFlags.Public | BindingFlags.Instance);
+                        if (tx != null && ty != null)
+                        {
+                            int x = (int)tx.GetValue(c, null);
+                            int y = (int)ty.GetValue(c, null);
+                            int z = zoom == null ? 0 : (int)zoom.GetValue(c, null);
+                            int fp = unchecked(x * 73856093 ^ y * 19349663 ^ z * 83492791);
+                            if (fp != 0) return fp;
+                        }
+                    }
+                }
+                PropertyInfo bound = map.GetType().GetProperty("Bound",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                object b = bound == null ? null : bound.GetValue(map, null);
+                if (b == null) return 0;
+                PropertyInfo size = b.GetType().GetProperty("Size",
+                    BindingFlags.Public | BindingFlags.Instance);
+                object sz = size == null ? null : size.GetValue(b, null);
+                if (sz == null) return 0;
+                UnityEngine.Vector3 v = (UnityEngine.Vector3)sz;
+                return (int)(v.x * 7f + v.y * 13f + v.z * 29f) ^ (int)v.x;
+            }
+            catch (Exception)
+            {
+                return 0;
+            }
+        }
+
+        // ------------------------------------------------- host broadcast
+
+        private static void HostBroadcast(float dt)
+        {
+            if (_delta.Source == null) _delta.Source = NetHost.CollectUnits;
+            // squads: destinations twice a second; walking is done by the guest's own AI
+            _groupClock += dt;
+            if (_groupClock >= 0.5f)
+            {
+                _groupClock = 0f;
+                List<GroupState> squads = NetGroups.Collect();
+                if (squads.Count > 0) _session.SendTo(NetCmd.EncGroups(squads));
+            }
+            // people: 10 Hz ring sample, so the guest's world follows ours
+            _unitClock += dt;
+            if (_unitClock >= NetDelta.SendInterval)
+            {
+                _unitClock -= NetDelta.SendInterval;
+                if (!NetGroups.Bound)          // per-person writes are the fallback path
+                {
+                    List<UnitState> people = NetUnits.Collect();
+                    if (people.Count > 0) _session.SendTo(NetCmd.EncUnits(people));
+                }
+            }
+            _deltaClock += dt;
+            if (_deltaClock >= NetDelta.SendInterval)
+            {
+                _deltaClock -= NetDelta.SendInterval;
+                _session.SendTo(_delta.BuildDelta());
+            }
+            _slowClock += dt;
+            if (_slowClock >= 1f)
+            {
+                _slowClock -= 1f;
+                _session.SendTo(BuildSlowState());
+            }
+        }
+
+        private static NetMessage BuildSlowState()
+        {
+            float hx = 0f, hz = 0f;
+            object hq = NetHost.PlayerHq();
+            if (hq != null) HqPosition(hq, out hx, out hz);
+            // B's purse, not A's stockroom: the guest draws its own numbers on screen
+            // and its own copy of the treasury is not the one being spent.
+            return NetCmd.EncSlowState(new NetCmd.SlowState
+            {
+                HqX = hx,
+                HqZ = hz,
+                Tide = NetPact.Tide,
+                Truce = NetPact.Truce,
+                Food = (int)NetTreasury.Get("res_food_rations"),
+                Ammo = (int)NetTreasury.Get("res_ammo"),
+                Wood = (int)NetTreasury.Get("res_wood"),
+                Fuel = (int)NetTreasury.Get("res_fuel"),
+                Drugs = (int)NetTreasury.Get("res_drugs"),
+                Day = NetClock.LocalDay(),
+                Hour = NetClock.LocalHour(),
+                Speed = NetClock.LocalSpeed()
+            });
+        }
+
+        private static void HqPosition(object hq, out float x, out float z)
+        {
+            x = z = 0f;
+            try
+            {
+                PropertyInfo pos = hq.GetType().GetProperty("Position",
+                    BindingFlags.Public | BindingFlags.Instance);
+                object v = pos == null ? null : pos.GetValue(hq, null);
+                if (v == null) return;
+                UnityEngine.Vector3 p = (UnityEngine.Vector3)v;
+                x = p.x;
+                z = p.z;
+            }
+            catch (Exception) { }
+        }
+
+        // --------------------------------------------- client slow state
+
+        private static float _hqX, _hqZ;
+        private static bool _hasHq;
+        private static int _food, _ammo, _wood;
+        private static bool _purseSeen;
+
+        public static int FoodShown { get { return _food; } }
+        public static int AmmoShown { get { return _ammo; } }
+        public static int WoodShown { get { return _wood; } }
+
+        private static void ApplySlowState(NetMessage m)
+        {
+            NetCmd.SlowState s = NetCmd.DecSlowState(m.Payload);
+            _hqX = s.HqX;
+            _hqZ = s.HqZ;
+            _hasHq = true;
+            NetPact.SetTide(s.Tide);
+            if (s.Truce != NetPact.Truce) NetPact.SetPact(s.Truce, null);
+            _food = s.Food;
+            _ammo = s.Ammo;
+            _wood = s.Wood;
+            _purseSeen = true;
+            // the game's own resource panel reads this machine's container, so put B's
+            // real numbers there - otherwise it shows a stock nobody spends
+            NetMirror.Mirror(s.Food, s.Ammo, s.Wood, s.Fuel, s.Drugs);
+            NetClock.Follow(s.Day, s.Hour, s.Speed);
+        }
+
+        // ------------------------------------------------- host exec env
+
+        private static NetCmd.Env BuildEnv()
+        {
+            return new NetCmd.Env
+            {
+                ResolveGroup = delegate(int handle) { return NetHost.GroupByHandle(handle); },
+                ResolvePlayerHq = delegate { return NetHost.PlayerHq(); },
+                ResolveStructureNear = null,      // raids only this phase; strikes stay real later
+                OrderTarget = delegate(object group, object target, bool temp, bool intr)
+                {
+                    NetHost.OrderTarget(group, target, temp, intr);
+                },
+                ClearTarget = delegate(object group) { NetHost.ClearTarget(group); },
+                SetTide = delegate(float mult) { NetPact.SetTide(mult); },
+                SetPact = delegate(bool truce) { NetPact.SetPact(truce, new PactEnv
+                {
+                    Apply = delegate(bool t) { NetHost.ApplyPact(t); }
+                }); },
+                OrderMoveGroup = delegate(object group, float mx, float mz)
+                {
+                    NetWorld.MoveGroup(group, mx, mz);
+                },
+                Coop = CoopEnv(),
+                ClaimBase = delegate(float cx, float cz, string owner, float partial)
+                {
+                    return NetBasesPatches.ClaimAt(cx, cz, owner, partial);
+                },
+                Recruit = delegate(float rx, float rz, string owner, int weapon, int gear, int[] skills)
+                {
+                    return NetRecruit.RecruitAt(rx, rz, owner, weapon, gear, skills);
+                },
+                GetTruce = delegate { return NetPact.Truce; }
+            };
+        }
+
+        /// <summary>Show a line for a few seconds - a refused order must not vanish.</summary>
+        public static void PushNotice(string text)
+        {
+            PushNotice(text, 6f);
+        }
+
+        /// <summary>Same, but held for a caller-chosen time (city loads take minutes).</summary>
+        public static void PushNotice(string text, float seconds)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            _notice = text;
+            _noticeUntil = Time.unscaledTime + Mathf.Max(1f, seconds);
+        }
+
+        /// <summary>Current on-screen notice (empty when nothing to say).</summary>
+        public static string NoticeLine()
+        {
+            if (_notice.Length == 0) return "";
+            if (Time.unscaledTime > _noticeUntil) { _notice = ""; return ""; }
+            return "! " + _notice;
+        }
+
+        // ------------------------------------------------------- world sync
+
+        /// <summary>
+        /// Host side: every half second, diff the placeables in the world and ship
+        /// the changes. The first pass only records the baseline - the peer already
+        /// has those buildings from the shared save, so nothing is re-created.
+        /// </summary>
+        private static void SyncBuildings(float dt)
+        {
+            if (!_hosting || !NetSync.Bound) return;
+            _syncClock += dt;
+            if (_syncClock < 0.5f) return;
+            _syncClock = 0f;
+            List<WorldBuilding> now = NetSync.Scan();
+            if (!_syncSeeded)
+            {
+                _baseSnapshot = now;
+                _lastSnapshot = now;
+                _syncSeeded = true;
+                ModPackLog.Info("world sync: baseline " + now.Count + " structures");
+                return;
+            }
+            List<BuildingOp> ops = NetSync.Diff(_lastSnapshot, now);
+            _lastSnapshot = now;
+            if (ops.Count == 0) return;
+            if (_session != null) _session.SendTo(NetCmd.EncBuildings(ops));
+        }
+
+        /// <summary>
+        /// A peer that joins late still needs everything built since we started
+        /// hosting; the create op carries position, progress and done-ness.
+        /// </summary>
+        private static void SendBuildingBaseline(NetSession s)
+        {
+            if (!_syncSeeded || _baseSnapshot == null || _lastSnapshot == null) return;
+            List<BuildingOp> diff = NetSync.Diff(_baseSnapshot, _lastSnapshot);
+            var creates = new List<BuildingOp>();
+            for (int i = 0; i < diff.Count; i++)
+                if (diff[i].Op == BuildingOp.OpCreate) creates.Add(diff[i]);
+            if (creates.Count == 0) return;
+            s.SendTo(NetCmd.EncBuildings(creates));
+            ModPackLog.Info("world sync: sent " + creates.Count + " structures to the newcomer");
+        }
+
+        /// <summary>Client side: materialise the host's structures in our own world.</summary>
+        private static void ApplyBuildings(NetMessage msg)
+        {
+            List<BuildingOp> ops;
+            try { ops = NetCmd.DecBuildings(msg.Payload); }
+            catch (Exception e) { ModPackLog.Warn("world sync decode: " + e.Message); return; }
+            for (int i = 0; i < ops.Count; i++)
+            {
+                BuildingOp op = ops[i];
+                int handle = NetBuild.KeyedHandle(op.Key);
+                switch (op.Op)
+                {
+                    case BuildingOp.OpCreate:
+                        if (handle == 0 && !_hosting) NetPredict.Adopt(op);
+                        handle = NetBuild.KeyedHandle(op.Key);
+                        if (handle == 0) handle = NetBuild.SpawnReplica(op.DraftId, op.X, op.Z);
+                        if (handle == 0) continue;
+                        NetBuild.MapKey(op.Key, handle);
+                        if (op.Done) NetBuild.FinishReplica(handle);
+                        else if (op.Progress > 0.01f) NetBuild.SetReplicaProgress(handle, op.Progress);
+                        break;
+                    case BuildingOp.OpProgress:
+                        if (handle != 0) NetBuild.SetReplicaProgress(handle, op.Progress);
+                        break;
+                    case BuildingOp.OpComplete:
+                        if (handle != 0) NetBuild.FinishReplica(handle);
+                        break;
+                    case BuildingOp.OpAdopted:
+                        NetAdopt.ApplyAdopted(op.Key, op.DraftId);
+                        break;
+                    case BuildingOp.OpRemove:
+                        if (handle != 0)
+                        {
+                            NetBuild.DropReplica(handle);
+                            NetBuild.Unkey(op.Key);
+                        }
+                        break;
+                }
+            }
+        }
+
+        // ---------------------------------------------------------- view
+
+        private static void RefreshHud()
+        {
+            // One line a player can read at a glance: who I am, who I am with, how the
+            // link is, and how the bases stand. Diagnostics live on Alt+J; a real problem
+            // (order refused, link dropped, a layer dead) gets its own line below.
+            string line = NetView.HudLine(SessionActive, PeerName,
+                _session == null ? -1f : _session.RttMs, NetPact.Truce,
+                _hosting, NetBases.Count > 0 ? NetBases.Line() : "");
+            if (NetCoop.Armed) line += " · " + (_hosting ? NetTreasury.Line() : GuestPurseLine());
+            if (NetBuild.SiteCount > 0) line += " · 工地 " + NetBuild.SiteCount;
+            if (NetHorde.Line().Length > 0) line += " · 尸潮 " + NetHorde.Line();
+
+            // Line two: only what needs attention right now.
+            string alert = NoticeLine();
+            string selfCheck = NetDiag.Verdict(_hosting);
+            if (selfCheck.Length > 0)
+                alert = alert.Length > 0 ? alert + "　" + selfCheck : selfCheck;
+
+            // Prefer the game's own clock panel for the status row: the player already
+            // looks there, and a second floating HUD is one more thing to explain.
+            // The self-drawn line keeps only alerts when the native row took over.
+            if (NativePanelInject.Injected)
+            {
+                NativePanelInject.SetLine(alert.Length > 0 ? line + "　" + alert : line);
+                ModPackHud.SetNetLine(alert.Length > 0 ? alert : "");
+                return;
+            }
+            if (alert.Length > 0) line += "\n" + alert;
+            ModPackHud.SetNetLine(line);
+        }
+
+        private static string GuestPurseLine()
+        {
+            if (!_purseSeen) return "B 库房 等待房主";
+            return "B 库房 " + NetTreasury.Word("res_food_rations") + " " + _food
+                   + " · " + NetTreasury.Word("res_ammo") + " " + _ammo
+                   + " · " + NetTreasury.Word("res_wood") + " " + _wood;
+        }
+
+        private static void RenderBoard(float sinceDelta)
+        {
+            List<NetView.Blip> blips = new List<NetView.Blip>();
+            foreach (int id in _delta.KnownIds)
+            {
+                float x, z;
+                if (!_delta.TryRender(id, sinceDelta, out x, out z)) continue;
+                blips.Add(new NetView.Blip
+                {
+                    X = x,
+                    Z = z,
+                    Kind = _delta.KindOf(id),
+                    Count = _delta.CountOf(id)
+                });
+            }
+            string text = NetView.BoardText(blips, _hasHq, _hqX, _hqZ,
+                NetPact.Truce, NetPact.Tide, _session == null ? -1f : _session.RttMs);
+            BoardPanel.Show(text);
+        }
+
+        private static bool GameStarted()
+        {
+            try { return ModPackRunner.GameStarted(); }
+            catch (Exception) { return false; }
+        }
+    }
+
+    /// <summary>
+    /// Alt+M board: one uGUI text overlay drawn with the same reflection
+    /// technique as the HUD (object + FindType, no strong uGUI references -
+    /// the offline harness has no UnityEngine.UI). Created lazily on the client.
+    /// </summary>
+    public static class BoardPanel
+    {
+        private static object _root;
+        private static object _text;
+        private static bool _warned;
+
+        public static void Show(string content)
+        {
+            try
+            {
+                if (_root == null) Create();
+                if (_text == null) return;
+                Set(_text, "text", content);
+                SetActive(_root, true);
+            }
+            catch (Exception e)
+            {
+                if (!_warned) { ModPackLog.Warn("board: " + e.Message); _warned = true; }
+            }
+        }
+
+        public static void Hide()
+        {
+            try { if (_root != null) SetActive(_root, false); }
+            catch (Exception) { }
+        }
+
+        private static void SetActive(object go, bool on)
+        {
+            MethodInfo m = go.GetType().GetMethod("SetActive",
+                BindingFlags.Public | BindingFlags.Instance);
+            if (m != null) m.Invoke(go, new object[] { on });
+        }
+
+        private static void Create()
+        {
+            Type goType = ReflectionUtil.FindType("UnityEngine.GameObject");
+            Type canvasType = ReflectionUtil.FindType("UnityEngine.Canvas");
+            Type textType = ReflectionUtil.FindType("UnityEngine.UI.Text");
+            if (goType == null || canvasType == null || textType == null) return;
+            MethodInfo add = goType.GetMethod("AddComponent", new Type[] { typeof(Type) });
+            if (add == null) return;
+
+            _root = Activator.CreateInstance(goType, "IFZ.ModPack.Board");
+            object canvas = add.Invoke(_root, new object[] { canvasType });
+            SetEnum(canvas, "renderMode", "ScreenSpaceOverlay");
+            Set(canvas, "sortingOrder", 900);
+
+            object label = Activator.CreateInstance(goType, "BoardText");
+            Parent(label, _root);
+            _text = add.Invoke(label, new object[] { textType });
+            Set(_text, "fontSize", 15);
+            SetCjkFont(_text, 15);
+            Set(_text, "supportRichText", true);
+            Set(_text, "raycastTarget", false);
+            SetColor(_text, "color", 0.92f, 0.95f, 0.88f, 0.9f);
+            Rect(label, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0f, 40f, 620f, 340f);
+        }
+
+        /// <summary>
+        /// UI.Text needs a real Font object; without one Unity falls back to Arial, which
+        /// has no CJK glyphs, and the whole self-check page renders as boxes.
+        /// </summary>
+        private static void SetCjkFont(object text, int size)
+        {
+            try
+            {
+                Type fontType = ReflectionUtil.FindType("UnityEngine.Font");
+                MethodInfo create = fontType == null ? null : fontType.GetMethod(
+                    "CreateDynamicFontFromOSFont", BindingFlags.Public | BindingFlags.Static,
+                    null, new Type[] { typeof(string), typeof(int) }, null);
+                if (create == null) return;
+                string[] names = { "Microsoft YaHei", "微软雅黑", "SimHei", "SimSun",
+                                   "Noto Sans CJK SC", "Arial Unicode MS" };
+                for (int i = 0; i < names.Length; i++)
+                {
+                    object f = create.Invoke(null, new object[] { names[i], size });
+                    if (f == null) continue;
+                    Set(text, "font", f);
+                    return;
+                }
+                ModPackLog.Warn("ui: no CJK font from the OS - board text will be boxes");
+            }
+            catch (Exception) { }
+        }
+
+        private static void Parent(object child, object parent)
+        {
+            PropertyInfo p = child.GetType().GetProperty("transform",
+                BindingFlags.Public | BindingFlags.Instance);
+            MethodInfo set = p.PropertyType.GetProperty("SetParent",
+                new[] { typeof(Transform) }) != null
+                ? p.PropertyType.GetMethod("SetParent", new[] { typeof(Transform) })
+                : p.PropertyType.GetMethod("SetParent",
+                    new[] { typeof(Transform), typeof(bool) });
+            object t = p.GetValue(child, null);
+            object pt = p.GetValue(parent, null);
+            if (set != null && set.GetParameters().Length == 1)
+                set.Invoke(t, new[] { pt });
+            else if (set != null)
+                set.Invoke(t, new[] { pt, false });
+        }
+
+        private static void Set(object target, string prop, object value)
+        {
+            PropertyInfo p = target.GetType().GetProperty(prop,
+                BindingFlags.Public | BindingFlags.Instance);
+            if (p != null) p.SetValue(target, value, null);
+            else
+            {
+                FieldInfo f = target.GetType().GetField(prop,
+                    BindingFlags.Public | BindingFlags.Instance);
+                if (f != null) f.SetValue(target, value);
+            }
+        }
+
+        private static void SetEnum(object target, string prop, string name)
+        {
+            PropertyInfo p = target.GetType().GetProperty(prop,
+                BindingFlags.Public | BindingFlags.Instance);
+            if (p == null) return;
+            object parsed = Enum.Parse(p.PropertyType, name);
+            p.SetValue(target, parsed, null);
+        }
+
+        private static void SetColor(object target, string prop, float r, float g, float b, float a)
+        {
+            PropertyInfo p = target.GetType().GetProperty(prop,
+                BindingFlags.Public | BindingFlags.Instance);
+            if (p == null) return;
+            Type ct = p.PropertyType;
+            object color = Activator.CreateInstance(ct, r, g, b, a);
+            p.SetValue(target, color, null);
+        }
+
+        private static void Rect(object go, float ax, float ay, float bx, float by,
+                                 float px, float py, float ox, float oy, float w, float h)
+        {
+            PropertyInfo rt = go.GetType().GetProperty("rectTransform",
+                BindingFlags.Public | BindingFlags.Instance);
+            object t = rt == null ? null : rt.GetValue(go, null);
+            if (t == null) return;
+            Set(t, "anchorMin", NewVector(ax, ay));
+            Set(t, "anchorMax", NewVector(bx, by));
+            Set(t, "pivot", NewVector(px, py));
+            Set(t, "anchoredPosition", NewVector(ox, oy));
+            Set(t, "sizeDelta", NewVector(w, h));
+        }
+
+        private static object NewVector(float x, float y)
+        {
+            Type vt = ReflectionUtil.FindType("UnityEngine.Vector2");
+            return Activator.CreateInstance(vt, x, y);
+        }
+    }
+}

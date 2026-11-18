@@ -1,0 +1,192 @@
+{
+  "biomeName": "United_Kingdom",
+  "geoCoordinates": [
+    [
+      -5.753488558742163,
+      49.819837643954685
+    ],
+    [
+      -3.275381996728555,
+      49.90982933503466
+    ],
+    [
+      1.1040100194067008,
+      50.71031961142424
+    ],
+    [
+      2.1329477577317846,
+      51.85235948200028
+    ],
+    [
+      1.6217658965517785,
+      53.579751395660224
+    ],
+    [
+      -1.7848122933631885,
+      56.366667367393575
+    ],
+    [
+      -0.3010533010848633,
+      61.45788274437112
+    ],
+    [
+      -8.569744509783646,
+      58.05963960045918
+    ],
+    [
+      -6.893597185997891,
+      55.23447208429104
+    ],
+    [
+      -7.244972122365255,
+      55.070271243837766
+    ],
+    [
+      -7.379283829466232,
+      55.038754703193774
+    ],
+    [
+      -7.552424343356535,
+      54.75571743964608
+    ],
+    [
+      -7.933993618492764,
+      54.70977322027784
+    ],
+    [
+      -7.735744515945612,
+      54.60339480545068
+    ],
+    [
+      -8.184853026502367,
+      54.475318203897075
+    ],
+    [
+      -7.572511567797989,
+      54.11719413693291
+    ],
+    [
+      -7.1623924026362715,
+      54.20407603870677
+    ],
+    [
+      -7.092584427607733,
+      54.4229628424969
+    ],
+    [
+      -6.605689296288006,
+      54.0477788297126
+    ],
+    [
+      -6.283050456741648,
+      54.10140352316387
+    ],
+    [
+      -6.0446425256164105,
+      53.996988008784626
+    ],
+    [
+      -5.553641233917574,
+      52.26705888741816
+    ],
+    [
+      -6.685968148788277,
+      50.54952620038742
+    ],
+    [
+      -5.753488558742163,
+      49.819837643954685
+    ]
+  ],
+  "countryCode": "N/A",
+  "priority": 45,
+  "namesFile": "GB",
+  "graffitiFile": "GB",
+  "graffitiFrequency": 0.02,
+  "facesDistribution": {
+    "europeanFacesFraction": 0.85,
+    "asianFacesFraction": 0.05,
+    "africanFacesFraction": 0.1
+  },
+  "gabledToFlatRoofsRatio": 0.9,
+  "detachedBuildingFacadeDistribution": [
+    {
+      "facade": "wood",
+      "probabilityModifier": 0
+    },
+    {
+      "facade": "bricks",
+      "probabilityModifier": 0.6
+    },
+    {
+      "facade": "plaster",
+      "probabilityModifier": 0.1
+    },
+    {
+      "facade": "cementBlocks",
+      "probabilityModifier": 0
+    },
+    {
+      "facade": "metal",
+      "probabilityModifier": 0
+    },
+    {
+      "facade": "stone",
+      "probabilityModifier": 0.3
+    },
+    {
+      "facade": "wood_only",
+      "probabilityModifier": 0
+    },
+    {
+      "facade": "metal_only",
+      "probabilityModifier": 0
+    }
+  ],
+  "wallsColors":
+	[
+		{
+			"colour": "#4E3325",
+			"probability": 0.3
+		},
+		{
+			"colour": "#3C2222",
+			"probability": 0.1
+		},
+		{
+			"colour": "#3F322C",
+			"probability": 0.2
+		},
+		{
+			"colour": "#464036",
+			"probability": 0.2
+		},
+		{
+			"colour": "#4F4F4F",
+			"probability": 0.2
+		}
+	],
+	"roofsColors":
+	[
+		{
+			"colour": "#2D2F38",
+			"probability": 0.2
+		},
+		{
+			"colour": "#48494A",
+			"probability": 0.1
+		},
+		{
+			"colour": "#37262D",
+			"probability": 0.1
+		},
+		{
+			"colour": "#373330",
+			"probability": 0.3
+		},
+		{
+			"colour": "#3D3D3D",
+			"probability": 0.3
+		}
+	]
+}

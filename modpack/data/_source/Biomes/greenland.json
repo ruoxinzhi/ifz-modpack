@@ -1,0 +1,16 @@
+{
+	"biomeName": "Greenland",
+	"countryCode": "GL",
+	"priority": 50,
+	"namesFile": "GL",
+	"animalsDistribution":
+	{
+		"moose": 0,
+		"bear": 1,
+		"boar": 0,
+		"birds": 1,
+		"deer": 0.5,
+		"bull": 1,
+		"dog": 1
+	},
+}

@@ -1,0 +1,4 @@
+M12 clock never corrected | caught | FAIL  Stage 37 the clock is corrected only when the drift would be seen
+M13 host day dropped | caught | FAIL  Stage 37 the heartbeat carries the host's date, hour and speed
+byte-for-byte restored=True
+final regression = REGRESSION: PASS 97 / 97 -> regression-report.json

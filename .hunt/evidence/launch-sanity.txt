@@ -1,0 +1,4 @@
+M34 prefix stripping removed | caught | FAIL  Stage 48 a wrongly prefixed type still resolves | the decompiler folder is not a namespace; three spines failed on
+M35 late rebind removed | caught | FAIL  Stage 48 the world spines rebind once a run is up | bootstrap is too early for the purse configs and the catalogue
+byte-for-byte restored=True
+final regression = REGRESSION: PASS 139 / 139 -> regression-report.json

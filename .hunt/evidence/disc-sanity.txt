@@ -1,0 +1,5 @@
+M51 stale rooms never pruned | caught | FAIL  Stage 53 a host that stops broadcasting disappears | pruned=0
+M52 same machine listed twice | caught | FAIL  Stage 53 one machine never shows twice | count=3
+M50b magic check removed | caught | FAIL  Stage 53 a well-formed packet from another program is refused | magic is the only thing s
+restored=True
+final=REGRESSION: PASS 167 / 167 -> regression-report.json

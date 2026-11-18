@@ -1,0 +1,13 @@
+{
+	"biomeName": "Turkey",
+	"countryCode": "TR",
+	"priority": 50,
+	"namesFile": "TR",
+	"graffitiFile": "TR",
+	"graffitiFrequency": 0.02,
+	"facesDistribution": {
+		"europeanFacesFraction": 1,
+		"asianFacesFraction": 0,
+		"africanFacesFraction": 0
+	}
+}

@@ -1,0 +1,33 @@
+OK   assembly -> C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\_tree2\Infection Free Zone\Infection Free Zone_Data\Managed\IFZ.ModPack.dll
+OK   assembly -> C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\_tree2\Infection Free Zone\Infection Free Zone_Data\Managed\0Harmony.dll
+OK   ScriptingAssemblies.json: +2 assemblies
+OK   RuntimeInitializeOnLoads.json + bootstrap entry
+OK   config (complete) -> C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\_tree2\Infection Free Zone\IFZ.ModPack\modpack.json
+OK   biome overlay: 22 files from Biomes
+OK   HUD art: 1 png -> IFZ.ModPack/assets
+
+INSTALLED. manifest: C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\_tree2\Infection Free Zone\IFZ.ModPack\install-manifest.json
+Start the game, then check %APPDATA%/../LocalLow/JutsuGames/Infection Free Zone/IFZ.ModPack.log
+If the log is missing, the assembly was not loaded - see the delivery notes for the BepInEx fallback.
+PROBE first_manifest.actions      = 28
+PROBE first_manifest.sa_recorded  = True
+OK   assembly -> C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\_tree2\Infection Free Zone\Infection Free Zone_Data\Managed\IFZ.ModPack.dll
+OK   assembly -> C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\_tree2\Infection Free Zone\Infection Free Zone_Data\Managed\0Harmony.dll
+OK   ScriptingAssemblies.json: +2 assemblies (already present)
+SKIP bootstrap entry already present
+KEEP existing config C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\_tree2\Infection Free Zone\IFZ.ModPack\modpack.json
+OK   biome overlay: 22 files from Biomes
+OK   HUD art: 1 png -> IFZ.ModPack/assets
+
+INSTALLED. manifest: C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\_tree2\Infection Free Zone\IFZ.ModPack\install-manifest.json
+Start the game, then check %APPDATA%/../LocalLow/JutsuGames/Infection Free Zone/IFZ.ModPack.log
+If the log is missing, the assembly was not loaded - see the delivery notes for the BepInEx fallback.
+PROBE second_manifest.actions     = 25
+PROBE second_manifest.sa_recorded = False
+PROBE second_manifest.rio_recorded= False
+ROLLED BACK 25/25 changes.
+Backup kept at C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\.hunt\evidence\probe\_tree2\Infection Free Zone\IFZ.ModPack\backup (user config kept on purpose).
+PROBE uninstall.result            = returned normally
+PROBE sa.still_injected_after     = True
+PROBE sa.byte_restored            = False
+PROBE-PASS force-reinstall leaves boot manifests unrecorded and unrestored | sa_recorded=False rio_recorded=False restored=False

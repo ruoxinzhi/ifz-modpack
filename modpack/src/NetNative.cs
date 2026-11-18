@@ -1,0 +1,563 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+
+namespace IFZ.ModPack
+{
+    /// <summary>
+    /// The guest uses the game's own build menu, cursors and ghost previews.
+    ///
+    /// Why this is possible at all: the guest runs the real game client, so the whole
+    /// interface is already there - BuildingMenuCanvas, every placement cursor, the
+    /// yellow/red validity colouring, the rotation preview. What was wrong on a guest
+    /// was only the *commit*: the cursor ended by creating a structure in the guest's
+    /// own copy of the world, which the host never heard about.
+    ///
+    /// So instead of blocking the interface (previous approach) or rebuilding it as a
+    /// text list, we let it run and catch the one moment a player commits:
+    ///
+    ///   PlaceObjectsCursor.OnReleasedPrimary -> ..OnCursorReleased(true)
+    ///     -> Structure.Place() -> InvokeOnPlaced() -> 建好一座楼
+    ///
+    /// Every placeable type overrides OnCursorReleased (verified in the corpus:
+    /// Tower:197, Gate:174, AreaStructure:91, PlaceableProductionObject:204,
+    /// ConvoyStructure:199) and every one of them is reached only by a real placement -
+    /// loading a save goes through PlaceBeforeLoad, which never calls it. So a postfix
+    /// on those five methods sees exactly "the player just put a building down".
+    ///
+    /// On the guest that postfix:
+    ///   1. turns the local structure into a replica (no local workers, no local cost),
+    ///   2. remembers it so the host's confirmation is adopted onto the same object,
+    ///   3. sends the order to the host, which builds it for real.
+    ///
+    /// The result is the single-player experience on the guest's screen: the real menu,
+    /// the real preview, the real scaffolding - while the authoritative building, its
+    /// cost and its progress live on the host (R1/R3).
+    /// </summary>
+    public static class NetNative
+    {
+        private const string HarmonyId = "ifz.modpack.net.native";
+
+        private static HarmonyLib.Harmony _harmony;
+        private static readonly List<MethodInfo> PlacementHooks = new List<MethodInfo>();
+
+        private static Type _placeableType;
+        private static PropertyInfo _structureDraft;   // Structure.Draft
+        private static PropertyInfo _draftId;          // PlaceableObjectDraft.Id
+        private static PropertyInfo _draftKind;        // PlaceableObjectDraft.PlaceableObjectType
+        private static PropertyInfo _transform;        // Component.transform
+        private static PropertyInfo _position;         // Transform.position
+        private static MethodInfo _startFullAdapt;     // AdaptController.StartFullAdapt
+        private static MethodInfo _getId;              // Structure.GetId()
+        private static MethodInfo _partialHook;        // PartialAdaptCursor.OnReleasedPrimary
+        private static PropertyInfo _adaptValue;       // PartialAdaptCursor.AdaptValue
+        private static PropertyInfo _cursorBuilding;   // PartialAdaptCursor.Building
+        private static PropertyInfo _extraAdapt;       // PartialAdaptCursor.IsExtraAdapt
+        private static PropertyInfo _currentDraft;     // AdaptController.CurrentDraft
+        private static MethodInfo _wallCreate;         // WallFactory.Create(prefab, pos, rot, isGenerated)
+
+        private static bool _bound;
+        private static string _why = "not bound";
+
+        /// <summary>True while this machine is the guest of a live session.</summary>
+        public static Func<bool> ShouldRoute;
+
+        /// <summary>Send a placement order (draftId, kind, x, z).</summary>
+        public static Action<string, string, float, float> OrderBuild;
+
+        /// <summary>Send an adoption order (draftId, x, z).</summary>
+        public static Action<string, float, float> OrderAdopt;
+
+        /// <summary>Send a partial claim (draftId, buildingId, horizontal, share, extra).</summary>
+        public static Action<string, string, bool, float, bool> OrderPartial;
+
+        /// <summary>Turn the placed object into a replica and remember it. Returns a handle.</summary>
+        public static Func<object, string, string, float, float, int> RegisterLocal;
+
+        public static int Routed { get; private set; }
+        public static int Skipped { get; private set; }
+        public static int Failed { get; private set; }
+
+        public static bool Bound { get { return _bound; } }
+        public static bool Installed { get { return _harmony != null; } }
+        public static string Unavailable { get { return _why; } }
+        public static int HookCount { get { return PlacementHooks.Count; } }
+
+        /// <summary>True when the drag-a-floor flow is forwarded too.</summary>
+        public static bool PartialLive { get { return _partialHook != null; } }
+
+        /// <summary>True when player-placed walls are forwarded too.</summary>
+        public static bool WallLive { get { return _wallCreate != null; } }
+
+        // ------------------------------------------------------------- binding
+
+        public static bool Bind()
+        {
+            _why = "";
+            try
+            {
+                _placeableType = ReflectionUtil.FindType("Gameplay.Rebuilding.PlaceableObject");
+                Type structure = ReflectionUtil.FindType("Gameplay.Rebuilding.Structure");
+                if (_placeableType == null || structure == null)
+                {
+                    _why = "placeable types missing";
+                    return false;
+                }
+
+                _structureDraft = structure.GetProperty("Draft",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (_structureDraft == null)
+                {
+                    _why = "Structure.Draft missing";
+                    return false;
+                }
+
+                Type draftType = _structureDraft.PropertyType;
+                _draftId = draftType.GetProperty("Id",
+                    BindingFlags.Public | BindingFlags.Instance);
+                _draftKind = draftType.GetProperty("PlaceableObjectType",
+                    BindingFlags.Public | BindingFlags.Instance);
+                if (_draftId == null || _draftKind == null)
+                {
+                    _why = "draft identity missing";
+                    return false;
+                }
+
+                Type component = ReflectionUtil.FindType("UnityEngine.Component");
+                if (component != null)
+                {
+                    _transform = component.GetProperty("transform",
+                        BindingFlags.Public | BindingFlags.Instance);
+                    if (_transform != null)
+                        _position = _transform.PropertyType.GetProperty("position",
+                            BindingFlags.Public | BindingFlags.Instance);
+                }
+
+                _startFullAdapt = FindAdaptMethod(draftType);
+                _getId = _placeableType.GetMethod("GetId",
+                    BindingFlags.Public | BindingFlags.Instance);
+                BindPartialCursor();
+                CollectPlacementHooks();
+
+                _bound = _transform != null && _position != null && PlacementHooks.Count > 0;
+                if (!_bound)
+                {
+                    _why = PlacementHooks.Count == 0
+                        ? "no placeable overrides found"
+                        : "transform missing";
+                }
+                return _bound;
+            }
+            catch (Exception e)
+            {
+                _why = e.Message;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Every concrete placeable type declares its own OnCursorReleased; that is the
+        /// only place the player's commit passes through.
+        /// </summary>
+        private static void CollectPlacementHooks()
+        {
+            PlacementHooks.Clear();
+            Type[] all;
+            try { all = _placeableType.Assembly.GetTypes(); }
+            catch (ReflectionTypeLoadException e) { all = e.Types; }
+            catch (Exception) { return; }
+
+            for (int i = 0; i < all.Length; i++)
+            {
+                Type t = all[i];
+                if (t == null || t.IsInterface) continue;
+                // abstract classes may still declare the override (AreaStructure for every
+                // farm/mine, PlaceableProductionObject for every factory) and their body is
+                // what subclasses run - skipping them here silently dropped two families
+                if (!_placeableType.IsAssignableFrom(t)) continue;
+                MethodInfo m;
+                try
+                {
+                    m = t.GetMethod("OnCursorReleased",
+                        BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+                }
+                catch (Exception) { continue; }
+                if (m == null) continue;
+                ParameterInfo[] ps = m.GetParameters();
+                if (ps.Length != 1 || ps[0].ParameterType != typeof(bool)) continue;
+                if (m.IsAbstract) continue;      // no body to patch
+                PlacementHooks.Add(m);
+            }
+        }
+
+        /// <summary>The drag-a-floor claim: cursor value, target building and blueprint.</summary>
+        private static void BindPartialCursor()
+        {
+            try
+            {
+                Type cursor = ReflectionUtil.FindType("UI.PartialAdaptCursor");
+                Type adapt = ReflectionUtil.FindType("Controllers.AdaptController");
+                if (cursor != null)
+                {
+                    _partialHook = cursor.GetMethod("OnReleasedPrimary",
+                        BindingFlags.Public | BindingFlags.Instance);
+                    _adaptValue = cursor.GetProperty("AdaptValue",
+                        BindingFlags.Public | BindingFlags.Instance);
+                    _cursorBuilding = cursor.GetProperty("Building",
+                        BindingFlags.Public | BindingFlags.Instance);
+                    _extraAdapt = cursor.GetProperty("IsExtraAdapt",
+                        BindingFlags.Public | BindingFlags.Instance);
+                }
+                if (adapt != null)
+                    _currentDraft = adapt.GetProperty("CurrentDraft",
+                        BindingFlags.Public | BindingFlags.Instance);
+                Type walls = ReflectionUtil.FindType("Gameplay.Rebuilding.Walls.WallFactory");
+                if (walls != null)
+                {
+                    foreach (MethodInfo m in walls.GetMethods(BindingFlags.Public | BindingFlags.Instance))
+                    {
+                        ParameterInfo[] ps = m.GetParameters();
+                        if (m.Name != "Create" || ps.Length != 4) continue;
+                        _wallCreate = m;
+                        break;
+                    }
+                }
+            }
+            catch (Exception) { }
+        }
+
+        private static MethodInfo FindAdaptMethod(Type draftType)
+        {
+            try
+            {
+                Type adapt = ReflectionUtil.FindType("Controllers.AdaptController");
+                if (adapt == null) return null;
+                foreach (MethodInfo m in adapt.GetMethods(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    if (m.Name != "StartFullAdapt") continue;
+                    ParameterInfo[] ps = m.GetParameters();
+                    if (ps.Length == 2 && ps[1].ParameterType == draftType) return m;
+                }
+            }
+            catch (Exception) { }
+            return null;
+        }
+
+        // ---------------------------------------------------------- installing
+
+        public static bool Install()
+        {
+            if (_harmony != null) return true;
+            if (!_bound) return false;
+
+            MethodInfo placed = typeof(NetNative).GetMethod("PlacedPost",
+                BindingFlags.NonPublic | BindingFlags.Static);
+            MethodInfo adapted = typeof(NetNative).GetMethod("AdaptedPost",
+                BindingFlags.NonPublic | BindingFlags.Static);
+            if (placed == null) { _why = "postfix missing"; return false; }
+
+            HarmonyLib.Harmony harmony = new HarmonyLib.Harmony(HarmonyId);
+            int ok = 0;
+            for (int i = 0; i < PlacementHooks.Count; i++)
+            {
+                MethodInfo target = PlacementHooks[i];
+                try
+                {
+                    harmony.Patch(target, null, new HarmonyLib.HarmonyMethod(placed));
+                    ok++;
+                }
+                catch (Exception e)
+                {
+                    ModPackLog.Warn("native hook " + target.DeclaringType.Name + ": " + e.Message);
+                }
+            }
+            if (_wallCreate != null)
+            {
+                MethodInfo wallPost = typeof(NetNative).GetMethod("WallPost",
+                    BindingFlags.NonPublic | BindingFlags.Static);
+                try
+                {
+                    harmony.Patch(_wallCreate, null, new HarmonyLib.HarmonyMethod(wallPost));
+                    ok++;
+                }
+                catch (Exception e) { ModPackLog.Warn("native hook wall: " + e.Message); }
+            }
+            if (_partialHook != null)
+            {
+                MethodInfo partialPost = typeof(NetNative).GetMethod("PartialPost",
+                    BindingFlags.NonPublic | BindingFlags.Static);
+                try
+                {
+                    harmony.Patch(_partialHook, null, new HarmonyLib.HarmonyMethod(partialPost));
+                    ok++;
+                }
+                catch (Exception e) { ModPackLog.Warn("native hook partial: " + e.Message); }
+            }
+            if (_startFullAdapt != null && adapted != null)
+            {
+                try
+                {
+                    harmony.Patch(_startFullAdapt, null, new HarmonyLib.HarmonyMethod(adapted));
+                    ok++;
+                }
+                catch (Exception e) { ModPackLog.Warn("native hook adapt: " + e.Message); }
+            }
+
+            if (ok == 0)
+            {
+                try { harmony.UnpatchAll(HarmonyId); } catch (Exception) { }
+                _why = "nothing could be hooked";
+                return false;
+            }
+
+            _harmony = harmony;
+            _why = "";
+            ModPackLog.Info("native build menu live: " + ok + " hook(s)");
+            return true;
+        }
+
+        public static void Uninstall()
+        {
+            if (_harmony == null) return;
+            try { _harmony.UnpatchAll(HarmonyId); }
+            catch (Exception) { }
+            _harmony = null;
+        }
+
+        public static void Unbind()
+        {
+            Uninstall();
+            PlacementHooks.Clear();
+            ShouldRoute = null;
+            OrderBuild = null;
+            OrderAdopt = null;
+            OrderPartial = null;
+            RegisterLocal = null;
+            Routed = Skipped = Failed = 0;
+            _bound = false;
+            _why = "unbound";
+        }
+
+        public static void Reset()
+        {
+            Routed = Skipped = Failed = 0;
+            _why = _bound ? "" : _why;
+        }
+
+        // -------------------------------------------------------------- hooks
+
+        /// <summary>Harmony postfix on every PlaceableObject.OnCursorReleased(bool).</summary>
+        private static void PlacedPost(object __instance, object[] __args)
+        {
+            bool placed = __args != null && __args.Length > 0 && __args[0] is bool
+                          && (bool)__args[0];
+            OnPlaced(__instance, placed);
+        }
+
+        /// <summary>Harmony postfix on PartialAdaptCursor.OnReleasedPrimary.</summary>
+        private static void PartialPost(object __instance)
+        {
+            OnPartialReleased(__instance);
+        }
+
+        /// <summary>Harmony postfix on WallFactory.Create(prefab, pos, rot, isGenerated).</summary>
+        private static void WallPost(object __result, object[] __args)
+        {
+            bool playerPlaced = __args != null && __args.Length > 3 && __args[3] is bool
+                                && (bool)__args[3];
+            OnWallPlaced(__result, playerPlaced);
+        }
+
+        /// <summary>
+        /// A wall the player just put down. Map-generated walls come through the same
+        /// factory with isGenerated = true and are left alone.
+        /// </summary>
+        public static void OnWallPlaced(object wall, bool playerPlaced)
+        {
+            if (!playerPlaced || wall == null)
+            {
+                Skipped++;
+                return;
+            }
+            if (ShouldRoute == null || !ShouldRoute())
+            {
+                Skipped++;
+                return;
+            }
+            Route(wall, null);
+        }
+
+        /// <summary>Harmony postfix on AdaptController.StartFullAdapt.</summary>
+        private static void AdaptedPost(object __instance, object[] __args)
+        {
+            if (__args == null || __args.Length < 2) return;
+            OnAdapted(__args[0], __args[1]);
+        }
+
+        /// <summary>
+        /// A placement happened on this machine. On a guest it becomes an order; on a
+        /// host (or single player) it is left alone.
+        /// </summary>
+        public static void OnPlaced(object structure, bool placeObject)
+        {
+            if (!placeObject || structure == null)
+            {
+                Skipped++;
+                return;
+            }
+            if (ShouldRoute == null || !ShouldRoute())
+            {
+                Skipped++;
+                return;
+            }
+            Route(structure, null);
+        }
+
+        /// <summary>An adaptation was started on this machine (same story as a placement).</summary>
+        public static void OnAdapted(object building, object draft)
+        {
+            if (building == null)
+            {
+                Skipped++;
+                return;
+            }
+            if (ShouldRoute == null || !ShouldRoute())
+            {
+                Skipped++;
+                return;
+            }
+            Route(building, draft);
+        }
+
+        /// <summary>
+        /// The player dragged a share of a building and let go. A quick click means "all of
+        /// it" and is already routed by the StartFullAdapt hook, so only a real share is
+        /// forwarded here.
+        /// </summary>
+        public static void OnPartialReleased(object cursor)
+        {
+            if (cursor == null)
+            {
+                Skipped++;
+                return;
+            }
+            if (ShouldRoute == null || !ShouldRoute())
+            {
+                Skipped++;
+                return;
+            }
+            try
+            {
+                float value = _adaptValue == null ? 1f
+                    : Convert.ToSingle(_adaptValue.GetValue(cursor, null));
+                if (value >= 0.995f)
+                {
+                    Skipped++;      // "the whole building" - routed as a full claim
+                    return;
+                }
+                object building = _cursorBuilding == null ? null : _cursorBuilding.GetValue(cursor, null);
+                if (building == null) { Fail("没有目标建筑"); return; }
+                string buildingId = _getId == null ? null : _getId.Invoke(building, null) as string;
+                if (string.IsNullOrEmpty(buildingId)) { Fail("建筑没有编号"); return; }
+
+                object controller = GameBridge.Resolve("Controllers.AdaptController");
+                object draft = controller == null || _currentDraft == null
+                    ? null : _currentDraft.GetValue(controller, null);
+                string draftId = draft == null || _draftId == null
+                    ? null : _draftId.GetValue(draft, null) as string;
+                if (string.IsNullOrEmpty(draftId)) { Fail("不知道要改成什么"); return; }
+
+                bool horizontal = cursor.GetType().Name.IndexOf("Horizontal",
+                    StringComparison.OrdinalIgnoreCase) >= 0;
+                bool extra = _extraAdapt != null && (bool)_extraAdapt.GetValue(cursor, null);
+                if (OrderPartial == null) { Fail("没有局部改造通道"); return; }
+
+                OrderPartial(draftId, buildingId, horizontal, value, extra);
+                Routed++;
+                ModPackLog.Info("native partial: " + draftId + " " + value.ToString("0.00")
+                                + (horizontal ? " horizontal" : " vertical")
+                                + (extra ? " extra" : ""));
+            }
+            catch (Exception e) { Fail(e.Message); }
+        }
+
+        private static void Route(object structure, object draft)
+        {
+            try
+            {
+                if (draft == null && _structureDraft != null)
+                    draft = _structureDraft.GetValue(structure, null);
+                if (draft == null) { Fail("结构没有蓝图"); return; }
+
+                string id = _draftId.GetValue(draft, null) as string;
+                if (string.IsNullOrEmpty(id)) { Fail("蓝图没有编号"); return; }
+
+                object kindValue = _draftKind.GetValue(draft, null);
+                string kind = NetKinds.Of(kindValue == null ? "" : kindValue.ToString());
+
+                float x, z;
+                if (!PositionOf(structure, out x, out z)) { Fail("没有位置"); return; }
+
+                if (NetKinds.IsAdopt(kind))
+                {
+                    if (OrderAdopt == null) { Fail("没有接管通道"); return; }
+                    OrderAdopt(id, x, z);
+                    Routed++;
+                    return;
+                }
+
+                if (!NetKinds.Placeable(kind))
+                {
+                    Fail("这类建筑客机不能下单：" + (kind ?? "未知"));
+                    return;
+                }
+
+                // the local structure becomes the drawing of the host's building; the
+                // host's confirmation is adopted onto this same object (no duplicate).
+                if (RegisterLocal != null) RegisterLocal(structure, id, kind, x, z);
+                if (OrderBuild == null) { Fail("没有下单通道"); return; }
+                OrderBuild(id, kind, x, z);
+                Routed++;
+                ModPackLog.Info("native order: " + id + " at "
+                                + x.ToString("0") + "," + z.ToString("0"));
+            }
+            catch (Exception e) { Fail(e.Message); }
+        }
+
+        private static void Fail(string reason)
+        {
+            Failed++;
+            _why = reason;
+            ModPackLog.Warn("native order refused: " + reason);
+        }
+
+        private static bool PositionOf(object structure, out float x, out float z)
+        {
+            x = z = 0f;
+            if (structure == null || _transform == null || _position == null) return false;
+            try
+            {
+                object tr = _transform.GetValue(structure, null);
+                object pos = tr == null ? null : _position.GetValue(tr, null);
+                if (pos == null) return false;
+                UnityEngine.Vector3 v = (UnityEngine.Vector3)pos;
+                x = v.x;
+                z = v.z;
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        // --------------------------------------------------------- presentation
+
+        /// <summary>One short token for the status bar; empty when nothing to say.</summary>
+        public static string Line()
+        {
+            if (!Installed) return "";
+            string line = "原生建造 已接";
+            if (Routed > 0) line += " " + Routed + " 单";
+            if (Failed > 0) line += "（失败 " + Failed + "）";
+            return line;
+        }
+    }
+}

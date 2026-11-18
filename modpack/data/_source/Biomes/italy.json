@@ -1,0 +1,13 @@
+{
+	"biomeName": "Italy",
+	"countryCode": "IT",
+	"priority": 50,
+	"namesFile": "IT",
+	"graffitiFile": "IT",
+	"graffitiFrequency": 0.02,
+	"facesDistribution": {
+		"europeanFacesFraction": 1,
+		"asianFacesFraction": 0,
+		"africanFacesFraction": 0
+	}
+}

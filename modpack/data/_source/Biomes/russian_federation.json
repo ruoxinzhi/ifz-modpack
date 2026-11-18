@@ -1,0 +1,13 @@
+{
+	"biomeName": "Russian_Federation",
+	"countryCode": "RU",
+	"priority": 50,
+	"namesFile": "RU",
+	"graffitiFile": "RU",
+	"graffitiFrequency": 0.02,
+	"facesDistribution": {
+		"europeanFacesFraction": 0.8,
+		"asianFacesFraction": 0.2,
+		"africanFacesFraction": 0
+	}
+}

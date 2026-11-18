@@ -1,0 +1,43 @@
+{
+	"biomeName": "Tropical",
+	"geoCoordinates": 
+    [
+			[
+              -180,
+              20
+            ],
+            [
+              -180,
+              -20
+            ],
+            [
+              180,
+              -20
+            ],
+            [
+              180,
+              20
+            ],
+            [
+              -180,
+              20
+            ]
+    ],
+	"countryCode": "N/A",
+	"priority": 15,
+	"monthlySeasons":
+	{
+		"january": "summer",
+		"february": "summer",
+		"march": "summer",
+		"april": "summer",
+		"may": "summer",
+		"june": "summer",
+		"july": "summer",
+		"august": "summer",
+		"september": "summer",
+		"october": "summer",
+		"november": "summer",
+		"december": "summer"
+	}
+}

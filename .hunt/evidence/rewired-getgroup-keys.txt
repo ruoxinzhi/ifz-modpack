@@ -1,0 +1,10 @@
+== GetGroup1 offset 2999268
+  keycode candidates near: [(8, 49), (36, 49)]
+== GetGroup2 offset 2999348
+  keycode candidates near: [(8, 50), (36, 50)]
+== GetGroup3 offset 2999428
+  keycode candidates near: [(8, 51), (36, 51)]
+== GetGroup4 offset 2999508
+  keycode candidates near: [(8, 52), (36, 52)]
+== GetGroup5 offset 2999588
+  keycode candidates near: [(8, 53), (36, 53)]

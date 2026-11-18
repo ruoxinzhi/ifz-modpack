@@ -1,0 +1,70 @@
+{
+  "biomeName": "Scandinavian_Mountains",
+  "geoCoordinates": [
+    [
+      5.028096842248516,
+      61.945136585496556
+    ],
+    [
+      5.79730008933916,
+      58.54890000527291
+    ],
+    [
+      7.4656725707536395,
+      58.63924500158291
+    ],
+    [
+      14.077843466950128,
+      62.34578171634064
+    ],
+    [
+      20.841374706904503,
+      68.29876041973168
+    ],
+    [
+      27.310093903931715,
+      70.14217381976395
+    ],
+    [
+      25.796809686100517,
+      70.49014851749655
+    ],
+    [
+      17.996463528993615,
+      69.27078937403385
+    ],
+    [
+      9.470678422952318,
+      63.78232198113446
+    ],
+    [
+      5.028096842248516,
+      61.945136585496556
+    ]
+  ],
+  "countryCode": "N/A",
+  "priority": 30,
+  "treeTypesDistribution": {
+    "deciduous": 0.1,
+    "coniferous": 0.6,
+    "shrubs": 0.2,
+    "palms": 0,
+    "tropical": 0
+  },
+  "treesDensity": 0.7225,
+  "grassDensityModifier": 0.68,
+  "monthlySeasons": {
+    "january": "winter",
+    "february": "winter",
+    "march": "winter",
+    "april": "winter",
+    "may": "spring",
+    "june": "summer",
+    "july": "summer",
+    "august": "summer",
+    "september": "autumn",
+    "october": "autumn",
+    "november": "winter",
+    "december": "winter"
+  }
+}

@@ -1,0 +1,488 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Reflection;
+using UnityEngine;
+
+namespace IFZ.ModPack
+{
+    /// <summary>
+    /// Shared runtime access for the new gameplay systems. Everything here is resolved by name
+    /// so the mod keeps no compile-time reference to the game assemblies (the same rule the
+    /// config engine and the patch layers follow). No game state is cached longer than needed:
+    /// properties are re-read, singleton controllers are resolved once and re-tried on failure.
+    /// </summary>
+    public static class GameBridge
+    {
+        private static bool _timeResolved;
+        private static Type _timeType;
+        private static PropertyInfo _pNow;
+        private static PropertyInfo _pHour;
+        private static PropertyInfo _pDay;
+        private static PropertyInfo _pHourSeconds;
+        private static PropertyInfo _pDaySeconds;
+        private static PropertyInfo _pPaused;
+
+        private static object _stockrooms;
+        private static float _lastResolveAttempt = -1f;
+        private static Type _resourceIdType;
+        private static Type _addReasonType;
+        private static PropertyInfo _pContainer;
+
+        private static readonly List<object> Seen = new List<object>();
+
+        private static readonly Dictionary<string, PropertyInfo> Props = new Dictionary<string, PropertyInfo>();
+        private static readonly Dictionary<string, FieldInfo> Fields = new Dictionary<string, FieldInfo>();
+        private static readonly Dictionary<string, MethodInfo> Methods = new Dictionary<string, MethodInfo>();
+
+        public static void Reset()
+        {
+            _timeResolved = false;
+            _timeType = null;
+            _pNow = _pHour = _pDay = _pHourSeconds = _pDaySeconds = _pPaused = null;
+            _stockrooms = null;
+            _citizens = null;
+            _lastResolveAttempt = -1f;
+            _resourceIdType = null;
+            _addReasonType = null;
+            _pContainer = null;
+            Seen.Clear();
+        }
+
+        // ------------------------------------------------------------------ game time
+
+        private static void EnsureTime()
+        {
+            if (_timeResolved) return;
+            _timeResolved = true;
+            _timeType = ReflectionUtil.FindType("Controllers.Time.TimeController");
+            if (_timeType == null) return;
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.Static;
+            // RefCache resolves once, logs a single Warn on a miss and invalidates on
+            // assembly change. These six are required: without them every timed system drifts.
+            _pNow = RefCache.Property(_timeType, "GameplayTime", true);
+            _pHour = RefCache.Property(_timeType, "HourInt", true);
+            _pDay = RefCache.Property(_timeType, "Day", true);
+            _pHourSeconds = RefCache.Property(_timeType, "HourLengthInGts", true);
+            _pDaySeconds = RefCache.Property(_timeType, "DayLengthInSeconds", true);
+            _pPaused = RefCache.Property(_timeType, "IsPaused", true);
+        }
+
+        public static float Now
+        {
+            get
+            {
+                EnsureTime();
+                if (_pNow != null)
+                {
+                    try { return Convert.ToSingle(_pNow.GetValue(null, null)); }
+                    catch (Exception) { }
+                }
+                try { return Time.time; }
+                catch (Exception) { return 0f; }
+            }
+        }
+
+        public static int Hour
+        {
+            get
+            {
+                EnsureTime();
+                if (_pHour == null) return 0;
+                try { return Convert.ToInt32(_pHour.GetValue(null, null)); }
+                catch (Exception) { return 0; }
+            }
+        }
+
+        public static int Day
+        {
+            get
+            {
+                EnsureTime();
+                if (_pDay == null) return 1;
+                try { return Convert.ToInt32(_pDay.GetValue(null, null)); }
+                catch (Exception) { return 1; }
+            }
+        }
+
+        public static float HourSeconds
+        {
+            get
+            {
+                EnsureTime();
+                if (_pHourSeconds == null) return 60f;
+                try
+                {
+                    float v = Convert.ToSingle(_pHourSeconds.GetValue(null, null));
+                    return v > 0f ? v : 60f;
+                }
+                catch (Exception) { return 60f; }
+            }
+        }
+
+        public static float DaySeconds
+        {
+            get
+            {
+                EnsureTime();
+                if (_pDaySeconds == null) return HourSeconds * 24f;
+                try
+                {
+                    float v = Convert.ToSingle(_pDaySeconds.GetValue(null, null));
+                    return v > 0f ? v : HourSeconds * 24f;
+                }
+                catch (Exception) { return HourSeconds * 24f; }
+            }
+        }
+
+        public static bool Paused
+        {
+            get
+            {
+                EnsureTime();
+                if (_pPaused == null) return false;
+                try { return (bool)_pPaused.GetValue(null, null); }
+                catch (Exception) { return false; }
+            }
+        }
+
+        // ------------------------------------------------------------------ characters
+
+        /// <summary>True for a living UnityEngine object, false for null or destroyed.</summary>
+        public static bool Alive(object target)
+        {
+            if (target == null) return false;
+            UnityEngine.Object unity = target as UnityEngine.Object;
+            if (unity != null) return true;
+            return !(target is UnityEngine.Object);   // destroyed Unity object compares null
+        }
+
+        public static object Member(object target, string name)
+        {
+            if (target == null) return null;
+            PropertyInfo p = Prop(target.GetType(), name);
+            if (p != null && p.CanRead)
+            {
+                try { return p.GetValue(target, null); }
+                catch (Exception) { }
+            }
+            FieldInfo f = Field(target.GetType(), name);
+            if (f != null)
+            {
+                try { return f.GetValue(target); }
+                catch (Exception) { }
+            }
+            return null;
+        }
+
+        public static bool HasMember(object target, string name)
+        {
+            if (target == null) return false;
+            Type t = target.GetType();
+            return Prop(t, name) != null || Field(t, name) != null;
+        }
+
+        public static bool IsPlayer(object character)
+        {
+            object fraction = Member(character, "Fraction");
+            return fraction != null && string.Equals(fraction.ToString(), "Player", StringComparison.Ordinal);
+        }
+
+        /// <summary>0 = human, 1 = infected, 2 = animal, -1 = not a character.</summary>
+        public static int CharacterTypeOf(object character)
+        {
+            object type = Member(character, "Type");
+            if (type == null) return -1;
+            string name = type.ToString();
+            if (name == "Infected") return 1;
+            if (name == "Animal") return 2;
+            if (name == "Human") return 0;
+            return -1;
+        }
+
+        public static object HealthOf(object character)
+        {
+            return Member(character, "Health");
+        }
+
+        public static float HpOf(object health)
+        {
+            return ReadFloat(Prop(health == null ? typeof(object) : health.GetType(), "Hp"), health, 0f);
+        }
+
+        public static float MaxHpOf(object health)
+        {
+            return ReadFloat(Prop(health == null ? typeof(object) : health.GetType(), "MaxHp"), health, 0f);
+        }
+
+        public static void Track(object character)
+        {
+            if (character == null) return;
+            for (int i = 0; i < Seen.Count; i++)
+                if (ReferenceEquals(Seen[i], character)) return;
+            if (Seen.Count >= 256) Seen.RemoveAt(0);
+            Seen.Add(character);
+        }
+
+        /// <summary>Citizens from the game controller, falling back to the characters this mod saw.</summary>
+        public static List<object> PlayerCitizens()
+        {
+            List<object> result = new List<object>();
+            object controller = _citizens ?? Resolve("Controllers.CharacterLogic.CitizensController");
+            if (controller != null)
+            {
+                object list = Member(controller, "Citizens");
+                IEnumerable items = list as IEnumerable;
+                if (items != null)
+                {
+                    foreach (object item in items)
+                        if (Alive(item) && IsPlayer(item)) result.Add(item);
+                }
+            }
+            if (result.Count > 0) return result;
+            for (int i = 0; i < Seen.Count; i++)
+            {
+                object c = Seen[i];
+                if (Alive(c) && IsPlayer(c) && HpOf(HealthOf(c)) > 0f) result.Add(c);
+            }
+            return result;
+        }
+
+        // ------------------------------------------------------------------ resources
+
+        /// <summary>Main stockroom container, resolved through Zenject once and re-tried on failure.</summary>
+        public static object Stockrooms()
+        {
+            if (_stockrooms != null) return _stockrooms;
+            float now;
+            try { now = Time.time; }
+            catch (Exception) { now = 0f; }
+            if (_lastResolveAttempt >= 0f && now - _lastResolveAttempt < 5f) return null;
+            _lastResolveAttempt = now;
+            _stockrooms = Resolve("Controllers.StockroomsController");
+            return _stockrooms;
+        }
+
+        /// <summary>
+        /// Scene-context singletons are not always visible from the project container. Any
+        /// patched instance method is a reliable capture point, so the layers also hand us the
+        /// live instance the first time the game calls it.
+        /// </summary>
+        public static void CaptureStockrooms(object instance)
+        {
+            if (instance != null) _stockrooms = instance;
+        }
+
+        private static object _citizens;
+
+        public static void CaptureCitizens(object instance)
+        {
+            if (instance != null) _citizens = instance;
+        }
+
+        /// <summary>Resolve a game singleton from the Zenject project container, or null.</summary>
+        public static object Resolve(string typeName)
+        {
+            Type wanted = ReflectionUtil.FindType(typeName);
+            if (wanted == null) return null;
+            return ResolveType(wanted);
+        }
+
+        /// <summary>Same container lookup for a type we already hold (nested factories).</summary>
+        // Container resolution is not cheap: two property lookups, a method lookup and a
+        // Zenject resolve. It is called 10-20 times a second from the sync loops, so the
+        // result is cached briefly. A scene change can invalidate it, hence the TTL.
+        private static readonly Dictionary<Type, object> Resolved =
+            new Dictionary<Type, object>();
+        private static readonly Dictionary<Type, float> ResolvedAt = new Dictionary<Type, float>();
+        private const float ResolveTtlSeconds = 1f;
+
+        private static float ResolveClock()
+        {
+            try { return UnityEngine.Time.unscaledTime; }
+            catch (Exception) { return Environment.TickCount / 1000f; }
+        }
+
+        public static void ClearResolveCache()
+        {
+            Resolved.Clear();
+            ResolvedAt.Clear();
+        }
+
+        public static object ResolveType(Type wanted)
+        {
+            if (wanted == null) return null;
+            float now = ResolveClock();
+            object cached;
+            float at;
+            if (Resolved.TryGetValue(wanted, out cached) && ResolvedAt.TryGetValue(wanted, out at)
+                && now - at < ResolveTtlSeconds)
+            {
+                // Unity destroys objects on scene change; a dead reference throws on use.
+                if (!(cached is UnityEngine.Object) || (UnityEngine.Object)cached != null)
+                    return cached;
+            }
+            object fresh = ResolveUncached(wanted);
+            Resolved[wanted] = fresh;
+            ResolvedAt[wanted] = now;
+            return fresh;
+        }
+
+        private static object ResolveUncached(Type wanted)
+        {
+            try
+            {
+                Type pcType = ReflectionUtil.FindType("Zenject.ProjectContext");
+                if (pcType == null) return null;
+                PropertyInfo hasInstance = pcType.GetProperty("HasInstance",
+                    BindingFlags.Public | BindingFlags.Static);
+                if (hasInstance != null && !(bool)hasInstance.GetValue(null, null)) return null;
+                PropertyInfo instance = pcType.GetProperty("Instance",
+                    BindingFlags.Public | BindingFlags.Static);
+                if (instance == null) return null;
+                object context = instance.GetValue(null, null);
+                if (context == null) return null;
+                PropertyInfo container = pcType.GetProperty("Container",
+                    BindingFlags.Public | BindingFlags.Instance);
+                object di = container == null ? null : container.GetValue(context, null);
+                if (di == null) return null;
+                MethodInfo resolve = di.GetType().GetMethod("Resolve", new Type[] { typeof(Type) });
+                if (resolve == null) return null;
+                return resolve.Invoke(di, new object[] { wanted });
+            }
+            catch (Exception) { return null; }
+        }
+
+        private static object ResourceEnum(string name)
+        {
+            if (_resourceIdType == null)
+                _resourceIdType = ReflectionUtil.FindType("Gameplay.GameResources.ResourceID");
+            if (_resourceIdType == null) return null;
+            try { return Enum.Parse(_resourceIdType, name); }
+            catch (Exception) { return null; }
+        }
+
+        private static object Container()
+        {
+            object stockrooms = Stockrooms();
+            if (stockrooms == null) return null;
+            if (_pContainer == null)
+                _pContainer = Prop(stockrooms.GetType(), "Container");
+            if (_pContainer == null) return null;
+            try { return _pContainer.GetValue(stockrooms, null); }
+            catch (Exception) { return null; }
+        }
+
+        public static float ResourceQuantity(string resource)
+        {
+            object container = Container();
+            object id = ResourceEnum(resource);
+            if (container == null || id == null) return -1f;
+            try
+            {
+                MethodInfo m = Method(container.GetType(), "GetResourceQuantity");
+                if (m == null) return -1f;
+                return Convert.ToSingle(m.Invoke(container, new object[] { id }));
+            }
+            catch (Exception) { return -1f; }
+        }
+
+        /// <summary>Positive means "unknown" (-1) so callers can choose a safe branch.</summary>
+        public static bool ConsumeResource(string resource, float quantity)
+        {
+            object container = Container();
+            object id = ResourceEnum(resource);
+            if (container == null || id == null) return false;
+            try
+            {
+                MethodInfo m = Method(container.GetType(), "TryRemoveResource");
+                if (m == null) return false;
+                object[] args = m.GetParameters().Length >= 3
+                    ? new object[] { id, quantity, false }
+                    : new object[] { id, quantity };
+                object ok = m.Invoke(container, args);
+                return ok is bool && (bool)ok;
+            }
+            catch (Exception) { return false; }
+        }
+
+        public static bool AddResource(string resource, float quantity)
+        {
+            object container = Container();
+            object id = ResourceEnum(resource);
+            if (container == null || id == null || quantity <= 0f) return false;
+            try
+            {
+                MethodInfo m = Method(container.GetType(), "ForceAddResource");
+                if (m == null) return false;
+                if (_addReasonType == null)
+                    _addReasonType = ReflectionUtil.FindType("Gameplay.GameResources.ResourceAddReason");
+                object reason = _addReasonType == null ? null : Enum.Parse(_addReasonType, "None");
+                m.Invoke(container, new object[] { id, quantity, reason });
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        // ------------------------------------------------------------------ reflection caches
+
+        public static PropertyInfo Prop(Type type, string name)
+        {
+            if (type == null) return null;
+            string key = type.FullName + "." + name;
+            PropertyInfo cached;
+            if (Props.TryGetValue(key, out cached)) return cached;
+            PropertyInfo found = type.GetProperty(name, BindingFlags.Public | BindingFlags.NonPublic |
+                                                       BindingFlags.Instance);
+            Props[key] = found;
+            return found;
+        }
+
+        public static FieldInfo Field(Type type, string name)
+        {
+            if (type == null) return null;
+            string key = type.FullName + "." + name;
+            FieldInfo cached;
+            if (Fields.TryGetValue(key, out cached)) return cached;
+            FieldInfo found = type.GetField(name, BindingFlags.Public | BindingFlags.NonPublic |
+                                                   BindingFlags.Instance);
+            Fields[key] = found;
+            return found;
+        }
+
+        public static MethodInfo Method(Type type, string name)
+        {
+            if (type == null) return null;
+            string key = type.FullName + "." + name;
+            MethodInfo cached;
+            if (Methods.TryGetValue(key, out cached)) return cached;
+            MethodInfo found = type.GetMethod(name, BindingFlags.Public | BindingFlags.NonPublic |
+                                                    BindingFlags.Instance);
+            Methods[key] = found;
+            return found;
+        }
+
+        public static float ReadFloat(PropertyInfo p, object target, float fallback)
+        {
+            if (p == null || target == null) return fallback;
+            try { return Convert.ToSingle(p.GetValue(target, null)); }
+            catch (Exception) { return fallback; }
+        }
+
+        /// <summary>Character behind a CharacterFightHandler, via its private _character field.</summary>
+        public static object OwnerOf(object fightHandler)
+        {
+            if (fightHandler == null) return null;
+            FieldInfo f = Field(fightHandler.GetType(), "_character");
+            if (f == null) return null;
+            try { return f.GetValue(fightHandler); }
+            catch (Exception) { return null; }
+        }
+
+        public static bool IsMeleeWeapon(object weapon)
+        {
+            object v = Member(weapon, "IsMelee");
+            return v is bool && (bool)v;
+        }
+    }
+}

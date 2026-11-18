@@ -1,0 +1,4 @@
+M62 console-cheat squad re-enabled | caught | FAIL  Stage 59 the free-spawn path is closed to players | no hotkey or menu path reaches S
+M63b ownership check dropped | caught | FAIL  Stage 59 you cannot train at someone else's barracks | ownership and reach are 
+restored=True
+final=REGRESSION: PASS 187 / 187 -> regression-report.json

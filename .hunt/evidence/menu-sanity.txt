@@ -1,0 +1,6 @@
+M41 no IP octet upper bound | caught | FAIL  Stage 51 bad IPs are refused | octet range, count and numeric-only
+M42 single-player never disables | caught | FAIL  Stage 51 single-player mode disables multiplayer | off never rewrites the guest IP
+M44 atomic write removed | caught | FAIL  Stage 51 the panel writes only the four documented keys | mutations come from the pure layer, 
+M43 duplicate guard removed | caught | FAIL  Stage 51 duplicate-button guard is actually called in AddButton | deleting only the guard call
+restored=True
+final=REGRESSION: PASS 157 / 157 -> regression-report.json

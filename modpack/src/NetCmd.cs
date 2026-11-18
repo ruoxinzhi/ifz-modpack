@@ -1,0 +1,668 @@
+using System;
+using System.Collections.Generic;
+
+namespace IFZ.ModPack
+{
+    /// <summary>
+    /// Command set the client (shadow commander) may issue. Every command is
+    /// executed by the HOST against the real world - the client never touches
+    /// state directly, which keeps one authoritative save and prevents forks.
+    /// All effects land on hooks with verified consumers:
+    /// TargetHandler.SetTarget (native targeting), the affiliation table
+    /// (hostile/neutral), and the horde-pressure multiplier behind
+    /// SwarmSpawner.GetAggroPoints.
+    /// </summary>
+    public static class NetCmd
+    {
+        public const byte Raid = 1;        // order a commanded group to attack the player HQ
+        public const byte Strike = 2;      // order it at a player structure near a world point
+        public const byte Tide = 3;        // horde pressure multiplier (0.5 - 3.0)
+        public const byte Pact = 4;        // 0 = hostile (backstab), 1 = neutral (truce)
+        public const byte Recall = 5;      // stand down: clear the group's target
+        public const byte Build = 6;       // order a B-colony building (ledger pays)
+        public const byte Gift = 7;        // transfer supplies between the colonies
+        public const byte SquadCreate = 8; // spawn one of B's squads
+        public const byte SquadMove = 9;   // Group.MoveTo
+        public const byte SquadAttack = 10;// SetTarget another group
+        public const byte Adopt = 11;      // claim an existing city building
+        public const byte PartialAdapt = 12;// claim part of one (the drag-a-floor flow)
+        public const byte ClaimBase = 13;  // claim / reclaim a building as a coop HQ
+        public const byte SquadRecruit = 14;// train a squad at a barracks (native path)
+
+        /// <summary>Which command a payload carries (the header is cmdId + kind).</summary>
+        public static byte KindOf(byte[] payload)
+        {
+            if (payload == null || payload.Length < 3) return 0;
+            NetReader r = new NetReader(payload);
+            r.U16();
+            return r.U8();
+        }
+
+        /// <summary>
+        /// Orders the guest may carry out on its own copy at once.
+        ///
+        /// These two only start or stop the guest's own troops: both machines already
+        /// hold the same group and the same destination, the host receives the very same
+        /// order, and the destination stream overwrites a wrong guess within half a
+        /// second - so acting locally is free and saves a round trip.
+        ///
+        /// Everything that decides life, death, money or ownership stays host-only:/n        /// a local combat roll would be a second, different answer with nothing to
+        /// arbitrate it.
+        /// </summary>
+        /// <summary>Handle and destination of a move order, for local bookkeeping.</summary>
+        public static bool PeekMove(byte[] payload, out int handle, out float x, out float z)
+        {
+            handle = 0;
+            x = z = 0f;
+            if (payload == null || payload.Length < 11) return false;
+            NetReader r = new NetReader(payload);
+            r.U16();
+            if (r.U8() != SquadMove) return false;
+            handle = r.I32();
+            x = NetFixed.ToMeters(r.I32());
+            z = NetFixed.ToMeters(r.I32());
+            return true;
+        }
+
+        public static bool IsLocalSafe(byte kind)
+        {
+            return kind == SquadMove || kind == Recall;
+        }
+
+        public static string Name(byte type)
+        {
+            switch (type)
+            {
+                case Raid: return "raid";
+                case Strike: return "strike";
+                case Tide: return "tide";
+                case Pact: return "pact";
+                case Recall: return "recall";
+                case Build: return "build";
+                case Gift: return "gift";
+                case SquadCreate: return "squad create";
+                case SquadMove: return "squad move";
+                case SquadAttack: return "squad attack";
+                case Adopt: return "adopt";
+                case PartialAdapt: return "partial adapt";
+                case ClaimBase: return "claim base";
+                case SquadRecruit: return "squad recruit";
+                default: return "unknown";
+            }
+        }
+
+        // ------------------------------------------------------- encoders
+
+        public static NetMessage EncRaid(int groupHandle, ushort cmdId)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter()
+                .U16(cmdId).U8(Raid).I32(groupHandle).Build());
+        }
+
+        public static NetMessage EncStrike(int groupHandle, float x, float z, ushort cmdId)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter()
+                .U16(cmdId).U8(Strike).I32(groupHandle)
+                .I32(NetFixed.FromMeters(x)).I32(NetFixed.FromMeters(z)).Build());
+        }
+
+        public static NetMessage EncTide(float multiplier, ushort cmdId)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter()
+                .U16(cmdId).U8(Tide).F32(multiplier).Build());
+        }
+
+        public static NetMessage EncPact(bool truce, ushort cmdId)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter()
+                .U16(cmdId).U8(Pact).Bool(truce).Build());
+        }
+
+        public static NetMessage EncRecall(int groupHandle, ushort cmdId)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter()
+                .U16(cmdId).U8(Recall).I32(groupHandle).Build());
+        }
+
+        public static NetMessage EncBuild(string draftId, string kind, float x, float z, ushort cmdId)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter()
+                .U16(cmdId).U8(Build).Text(draftId ?? "").Text(kind ?? "")
+                .I32(NetFixed.FromMeters(x)).I32(NetFixed.FromMeters(z)).Build());
+        }
+
+        public static NetMessage EncAdopt(string draftId, float x, float z, ushort cmdId)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter()
+                .U16(cmdId).U8(Adopt).Text(draftId ?? "")
+                .I32(NetFixed.FromMeters(x)).I32(NetFixed.FromMeters(z)).Build());
+        }
+
+        /// <summary>The drag-a-floor claim: building, blueprint, style and the dragged share.</summary>
+        public static NetMessage EncPartialAdapt(string draftId, string buildingId,
+                                                 bool horizontal, float value, bool extra,
+                                                 ushort cmdId)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter()
+                .U16(cmdId).U8(PartialAdapt).Text(draftId ?? "").Text(buildingId ?? "")
+                .Bool(horizontal).F32(value).Bool(extra).Build());
+        }
+
+        /// <summary>Read a partial-adapt order back (asserted offline).</summary>
+        public static bool DecPartialAdapt(byte[] payload, out string draftId,
+                                           out string buildingId, out bool horizontal,
+                                           out float value, out bool extra)
+        {
+            draftId = "";
+            buildingId = "";
+            horizontal = false;
+            value = 0f;
+            extra = false;
+            if (payload == null || payload.Length < 3) return false;
+            NetReader r = new NetReader(payload);
+            r.U16();
+            if (r.U8() != PartialAdapt) return false;
+            draftId = r.Text();
+            buildingId = r.Text();
+            horizontal = r.Bool();
+            value = r.F32();
+            extra = r.Bool();
+            return true;
+        }
+
+        /// <summary>Claim (or reclaim) a building as a coop headquarters.</summary>
+        public static NetMessage EncClaimBase(float x, float z, string owner, float partial, ushort cmdId)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter()
+                .U16(cmdId).U8(ClaimBase)
+                .I32(NetFixed.FromMeters(x)).I32(NetFixed.FromMeters(z))
+                .Text(owner ?? "").F32(partial).Build());
+        }
+
+        /// <summary>
+        /// Train a squad at the barracks nearest a world point (native pipeline). Carries
+        /// the same three choices the vanilla panel makes - weapon, gear and the skill
+        /// list - so a guest pressing the real "create squad" button gets exactly the
+        /// squad it asked for, not a house default.
+        /// </summary>
+        public static NetMessage EncSquadRecruit(float x, float z, string owner,
+            int weapon, int gear, int[] skills, ushort cmdId)
+        {
+            NetWriter w = new NetWriter()
+                .U16(cmdId).U8(SquadRecruit)
+                .I32(NetFixed.FromMeters(x)).I32(NetFixed.FromMeters(z))
+                .Text(owner ?? "")
+                .I32(weapon).I32(gear);
+            int count = skills == null ? 0 : skills.Length;
+            if (count > 32) count = 32;          // the panel never offers more than a handful
+            w.U8((byte)count);
+            for (int i = 0; i < count; i++) w.I32(skills[i]);
+            return new NetMessage(NetMsg.Command, w.Build());
+        }
+
+        /// <summary>Old four-field order: keep the overload so callers that only know a point still work.</summary>
+        public static NetMessage EncSquadRecruit(float x, float z, string owner, ushort cmdId)
+        {
+            return EncSquadRecruit(x, z, owner, -1, -1, null, cmdId);
+        }
+
+        public static NetMessage EncGift(string resource, float amount, bool hostToClient, ushort cmdId)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter()
+                .U16(cmdId).U8(Gift).Text(resource ?? "").F32(amount).Bool(hostToClient).Build());
+        }
+
+        public static NetMessage EncSquadCreate(string draftName, float x, float z, int count, ushort cmdId)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter()
+                .U16(cmdId).U8(SquadCreate).Text(draftName ?? "")
+                .I32(NetFixed.FromMeters(x)).I32(NetFixed.FromMeters(z)).I32(count).Build());
+        }
+
+        public static NetMessage EncSquadMove(int handle, float x, float z, ushort cmdId)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter()
+                .U16(cmdId).U8(SquadMove).I32(handle)
+                .I32(NetFixed.FromMeters(x)).I32(NetFixed.FromMeters(z)).Build());
+        }
+
+        public static NetMessage EncSquadAttack(int handle, int targetHandle, ushort cmdId)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter()
+                .U16(cmdId).U8(SquadAttack).I32(handle).I32(targetHandle).Build());
+        }
+
+        /// <summary>Batch of structure changes for the peer's copy of the world.</summary>
+        /// <summary>Per-person positions: the guest drives its own copies of these people.</summary>
+        /// <summary>Squad destinations: the guest walks its own squads to these.</summary>
+        /// <summary>One wave: its identity and the exact groups it is made of.</summary>
+        public static NetMessage EncWave(WaveState wave)
+        {
+            NetWriter w = new NetWriter();
+            w.Text(wave == null ? "" : (wave.Id ?? ""));
+            int count = wave == null ? 0 : wave.Groups.Count;
+            w.U16((ushort)count);
+            for (int i = 0; i < count; i++)
+            {
+                WaveGroup g = wave.Groups[i];
+                w.Text(g.HostGroupId ?? "").Text(g.Draft ?? "")
+                 .I32(NetFixed.FromMeters(g.X)).I32(NetFixed.FromMeters(g.Z))
+                 .U16((ushort)Math.Max(0, g.Members));
+            }
+            return new NetMessage(NetMsg.Wave, w.Build());
+        }
+
+        public static WaveState DecWave(byte[] payload)
+        {
+            NetReader r = new NetReader(payload);
+            var wave = new WaveState { Id = r.Text() };
+            int count = r.U16();
+            for (int i = 0; i < count; i++)
+            {
+                wave.Groups.Add(new WaveGroup
+                {
+                    HostGroupId = r.Text(),
+                    Draft = r.Text(),
+                    X = NetFixed.ToMeters(r.I32()),
+                    Z = NetFixed.ToMeters(r.I32()),
+                    Members = r.U16()
+                });
+            }
+            return wave;
+        }
+
+        public static NetMessage EncGroups(List<GroupState> groups)
+        {
+            NetWriter w = new NetWriter();
+            int count = groups == null ? 0 : groups.Count;
+            w.U16((ushort)count);
+            for (int i = 0; i < count; i++)
+            {
+                GroupState g = groups[i];
+                w.Text(g.Id ?? "").Text(g.Draft ?? "")
+                 .I32(NetFixed.FromMeters(g.X)).I32(NetFixed.FromMeters(g.Z))
+                 .U16((ushort)Math.Max(0, g.Members))
+                 .I32(g.Handle);
+            }
+            return new NetMessage(NetMsg.Groups, w.Build());
+        }
+
+        public static List<GroupState> DecGroups(byte[] payload)
+        {
+            var list = new List<GroupState>();
+            NetReader r = new NetReader(payload);
+            int count = r.U16();
+            for (int i = 0; i < count; i++)
+            {
+                list.Add(new GroupState
+                {
+                    Id = r.Text(),
+                    Draft = r.Text(),
+                    X = NetFixed.ToMeters(r.I32()),
+                    Z = NetFixed.ToMeters(r.I32()),
+                    Members = r.U16(),
+                    Handle = r.I32()
+                });
+            }
+            return list;
+        }
+
+        public static NetMessage EncUnits(List<UnitState> units)
+        {
+            NetWriter w = new NetWriter();
+            int count = units == null ? 0 : units.Count;
+            w.U16((ushort)count);
+            for (int i = 0; i < count; i++)
+            {
+                UnitState u = units[i];
+                w.Text(u.Id ?? "")
+                 .I32(NetFixed.FromMeters(u.X)).I32(NetFixed.FromMeters(u.Z));
+            }
+            return new NetMessage(NetMsg.Units, w.Build());
+        }
+
+        public static List<UnitState> DecUnits(byte[] payload)
+        {
+            var list = new List<UnitState>();
+            NetReader r = new NetReader(payload);
+            int count = r.U16();
+            for (int i = 0; i < count; i++)
+            {
+                list.Add(new UnitState
+                {
+                    Id = r.Text(),
+                    X = NetFixed.ToMeters(r.I32()),
+                    Z = NetFixed.ToMeters(r.I32())
+                });
+            }
+            return list;
+        }
+
+        public static NetMessage EncBuildings(List<BuildingOp> ops)
+        {
+            NetWriter w = new NetWriter();
+            int count = ops == null ? 0 : ops.Count;
+            w.U16((ushort)count);
+            for (int i = 0; i < count; i++)
+            {
+                BuildingOp op = ops[i];
+                w.U8(op.Op).Text(op.Key ?? "");
+                if (op.Op == BuildingOp.OpCreate)
+                {
+                    w.Text(op.DraftId ?? "")
+                     .I32(NetFixed.FromMeters(op.X)).I32(NetFixed.FromMeters(op.Z))
+                     .U16(ProgressUnits(op.Progress)).Bool(op.Done);
+                }
+                else if (op.Op == BuildingOp.OpProgress)
+                {
+                    w.U16(ProgressUnits(op.Progress));
+                }
+                else if (op.Op == BuildingOp.OpAdopted)
+                {
+                    w.Text(op.DraftId ?? "");
+                }
+            }
+            return new NetMessage(NetMsg.Buildings, w.Build());
+        }
+
+        public static List<BuildingOp> DecBuildings(byte[] payload)
+        {
+            var ops = new List<BuildingOp>();
+            NetReader r = new NetReader(payload);
+            int count = r.U16();
+            for (int i = 0; i < count; i++)
+            {
+                BuildingOp op = new BuildingOp();
+                op.Op = r.U8();
+                op.Key = r.Text();
+                if (op.Op == BuildingOp.OpCreate)
+                {
+                    op.DraftId = r.Text();
+                    op.X = NetFixed.ToMeters(r.I32());
+                    op.Z = NetFixed.ToMeters(r.I32());
+                    op.Progress = r.U16() / 1000f;
+                    op.Done = r.Bool();
+                }
+                else if (op.Op == BuildingOp.OpProgress)
+                {
+                    op.Progress = r.U16() / 1000f;
+                }
+                else if (op.Op == BuildingOp.OpAdopted)
+                {
+                    op.DraftId = r.Text();
+                }
+                ops.Add(op);
+            }
+            return ops;
+        }
+
+        private static ushort ProgressUnits(float progress)
+        {
+            if (progress <= 0f) return 0;
+            if (progress >= 1f) return 1000;
+            return (ushort)Math.Round(progress * 1000f);
+        }
+
+        /// <summary>Host -> guest heartbeat: A's HQ, the pact, and what B's purse holds.</summary>
+        public sealed class SlowState
+        {
+            public float HqX, HqZ, Tide;
+            public bool Truce;
+            public int Food, Ammo, Wood, Fuel, Drugs;
+            public int Day, Hour;
+            public float Speed;
+        }
+
+        public static NetMessage EncSlowState(SlowState s)
+        {
+            if (s == null) s = new SlowState();
+            return new NetMessage(NetMsg.SlowState, new NetWriter()
+                .I32(NetFixed.FromMeters(s.HqX)).I32(NetFixed.FromMeters(s.HqZ))
+                .F32(s.Tide).Bool(s.Truce)
+                .I32(s.Food).I32(s.Ammo).I32(s.Wood).I32(s.Fuel).I32(s.Drugs)
+                .I32(s.Day).I32(s.Hour).F32(s.Speed).Build());
+        }
+
+        public static SlowState DecSlowState(byte[] payload)
+        {
+            NetReader r = new NetReader(payload);
+            var s = new SlowState();
+            s.HqX = NetFixed.ToMeters(r.I32());
+            s.HqZ = NetFixed.ToMeters(r.I32());
+            s.Tide = r.F32();
+            s.Truce = r.Bool();
+            s.Food = r.I32();
+            s.Ammo = r.I32();
+            s.Wood = r.I32();
+            s.Fuel = r.I32();
+            s.Drugs = r.I32();
+            s.Day = r.I32();
+            s.Hour = r.I32();
+            s.Speed = r.F32();
+            return s;
+        }
+
+        public static NetMessage EncResult(ushort cmdId, bool ok, string detail)
+        {
+            return new NetMessage(NetMsg.CmdResult, new NetWriter()
+                .U16(cmdId).Bool(ok).Text(detail ?? "").Build());
+        }
+
+        // -------------------------------------------------- host execution
+
+        /// <summary>
+        /// Everything the executor needs from the living world. The game wires
+        /// reflection-backed implementations; tests wire fakes. Keeping this as
+        /// data makes the dispatch loop fully testable offline.
+        /// </summary>
+        public sealed class Env
+        {
+            /// <summary>Group handle -> live group instance (null if gone).</summary>
+            public Func<int, object> ResolveGroup;
+            /// <summary>Player HQ structure instance (null outside a run).</summary>
+            public Func<object> ResolvePlayerHq;
+            /// <summary>Nearest player-owned structure to a world point (null if none).</summary>
+            public Func<float, float, object> ResolveStructureNear;
+            /// <summary>Native targeting: group.SetTarget(target, temporary, interruptable).</summary>
+            public Action<object, object, bool, bool> OrderTarget;
+            /// <summary>Native stand-down: clear the group's current target.</summary>
+            public Action<object> ClearTarget;
+            /// <summary>Horde pressure multiplier; lands behind the verified aggro consumer.</summary>
+            public Action<float> SetTide;
+            /// <summary>Truce/backstab switch over the affiliation tables.</summary>
+            public Action<bool> SetPact;
+            /// <summary>Current truce state, for pact idempotence checks.</summary>
+            public Func<bool> GetTruce;
+            /// <summary>B-colony world bridge: ledger, sites, squads (NetCoop).</summary>
+            public CoopEnv Coop;
+            /// <summary>Group.MoveTo(Vector3) for commanded squads.</summary>
+            public Action<object, float, float> OrderMoveGroup;
+            /// <summary>Claim a building as a coop HQ by world point. Returns null on success.</summary>
+            public Func<float, float, string, float, string> ClaimBase;
+            /// <summary>Queue a native squad training at the barracks near a point.</summary>
+            public Func<float, float, string, int, int, int[], string> Recruit;
+        }
+
+        /// <summary>
+        /// Decode + execute one command. Returns the result message for the
+        /// wire; never throws - failures become CmdResult(ok=false).
+        /// </summary>
+        public static NetMessage Execute(NetMessage cmd, Env env)
+        {
+            NetReader r = new NetReader(cmd.Payload);
+            ushort id = r.U16();
+            byte type = r.U8();
+            try
+            {
+                switch (type)
+                {
+                    case Raid:
+                        {
+                            int handle = r.I32();
+                            object group = GroupOrThrow(env, handle);
+                            object hq = env.ResolvePlayerHq != null ? env.ResolvePlayerHq() : null;
+                            if (hq == null) return EncResult(id, false, "no HQ standing");
+                            env.OrderTarget(group, hq, false, true);
+                            return EncResult(id, true, Name(Raid));
+                        }
+                    case Strike:
+                        {
+                            int handle = r.I32();
+                            float x = NetFixed.ToMeters(r.I32());
+                            float z = NetFixed.ToMeters(r.I32());
+                            object group = GroupOrThrow(env, handle);
+                            object structure = env.ResolveStructureNear != null
+                                ? env.ResolveStructureNear(x, z) : null;
+                            if (structure == null)
+                                return EncResult(id, false, "nothing to strike there");
+                            env.OrderTarget(group, structure, false, true);
+                            return EncResult(id, true, Name(Strike));
+                        }
+                    case Tide:
+                        {
+                            float mult = r.F32();
+                            if (mult < 0.5f || mult > 3f)
+                                return EncResult(id, false, "tide out of range");
+                            if (env.SetTide != null) env.SetTide(mult);
+                            return EncResult(id, true, Name(Tide));
+                        }
+                    case Pact:
+                        {
+                            bool truce = r.Bool();
+                            if (env.GetTruce != null && env.GetTruce() == truce)
+                                return EncResult(id, true, "already " + (truce ? "truce" : "hostile"));
+                            if (env.SetPact != null) env.SetPact(truce);
+                            return EncResult(id, true, truce ? "truce" : "backstab");
+                        }
+                    case SquadRecruit:
+                        {
+                            float rx = NetFixed.ToMeters(r.I32());
+                            float rz = NetFixed.ToMeters(r.I32());
+                            string owner = r.Text();
+                            int weapon = r.I32();
+                            int gear = r.I32();
+                            int count = r.U8();
+                            if (count > 32) count = 32;
+                            int[] skills = count == 0 ? null : new int[count];
+                            for (int i = 0; i < count; i++) skills[i] = r.I32();
+                            if (env.Recruit == null) return EncResult(id, false, "招兵未就绪");
+                            string refusal = env.Recruit(rx, rz, owner, weapon, gear, skills);
+                            return refusal == null
+                                ? EncResult(id, true, "squad training queued")
+                                : EncResult(id, false, refusal);
+                        }
+                    case ClaimBase:
+                        {
+                            float cx = NetFixed.ToMeters(r.I32());
+                            float cz = NetFixed.ToMeters(r.I32());
+                            string owner = r.Text();
+                            float partial = r.F32();
+                            if (env.ClaimBase == null) return EncResult(id, false, "no claim channel");
+                            string refusal = env.ClaimBase(cx, cz, owner, partial);
+                            return refusal == null
+                                ? EncResult(id, true, "base claimed")
+                                : EncResult(id, false, refusal);
+                        }
+                    case Recall:
+                        {
+                            int handle = r.I32();
+                            object group = GroupOrThrow(env, handle);
+                            if (env.ClearTarget != null) env.ClearTarget(group);
+                            return EncResult(id, true, Name(Recall));
+                        }
+                    case Build:
+                        {
+                            string draftId = r.Text();
+                            string kind = r.Text();
+                            float x = NetFixed.ToMeters(r.I32());
+                            float z = NetFixed.ToMeters(r.I32());
+                            if (env.Coop == null) return EncResult(id, false, "colony offline");
+                            string err = NetCoop.StartBuild(draftId, kind, x, z, 30f, 10f, 6f);
+                            return err == null
+                                ? EncResult(id, true, "construction started")
+                                : EncResult(id, false, err);
+                        }
+                    case Gift:
+                        {
+                            string resource = r.Text();
+                            float amount = r.F32();
+                            bool toClient = r.Bool();
+                            if (amount <= 0f || amount > 500f)
+                                return EncResult(id, false, "amount out of range");
+                            if (env.Coop == null) return EncResult(id, false, "colony offline");
+                            bool ok = NetCoop.Gift(resource, amount, toClient);
+                            return ok
+                                ? EncResult(id, true, resource)
+                                : EncResult(id, false, "not enough " + resource);
+                        }
+                    case SquadCreate:
+                        {
+                            // Disabled: this was GameConsoleCommandHandler.SpawnSquadAt, an
+                            // unlocked-false console cheat that skipped workers, weapons and
+                            // training time. Kept as a recognised kind so old clients get a
+                            // clear answer instead of silence; use SquadRecruit instead.
+                            return EncResult(id, false, "招小队已改为在兵营里训练（点兵营 → 创建小队）");
+                        }
+                    case SquadMove:
+                        {
+                            int handle = r.I32();
+                            float x = NetFixed.ToMeters(r.I32());
+                            float z = NetFixed.ToMeters(r.I32());
+                            object group = GroupOrThrow(env, handle);
+                            if (env.OrderMoveGroup == null)
+                                return EncResult(id, false, "no move bridge");
+                            env.OrderMoveGroup(group, x, z);
+                            return EncResult(id, true, Name(SquadMove));
+                        }
+                    case Adopt:
+                        {
+                            string draftId = r.Text();
+                            float ax = NetFixed.ToMeters(r.I32());
+                            float az = NetFixed.ToMeters(r.I32());
+                            int adopted;
+                            string refusal = NetAdopt.Start(draftId, ax, az, out adopted);
+                            return refusal == null
+                                ? EncResult(id, true, Name(Adopt))
+                                : EncResult(id, false, refusal);
+                        }
+                    case PartialAdapt:
+                        {
+                            string draftId = r.Text();
+                            string buildingId = r.Text();
+                            bool horizontal = r.Bool();
+                            float share = r.F32();
+                            bool extra = r.Bool();
+                            string refusal = NetAdopt.StartPartial(buildingId, draftId,
+                                                                   horizontal, share, extra);
+                            return refusal == null
+                                ? EncResult(id, true, "partial adapt")
+                                : EncResult(id, false, refusal);
+                        }
+                    case SquadAttack:
+                        {
+                            int handle = r.I32();
+                            int targetHandle = r.I32();
+                            object group = GroupOrThrow(env, handle);
+                            object target = GroupOrThrow(env, targetHandle);
+                            if (env.OrderTarget == null) return EncResult(id, false, "no targeting");
+                            env.OrderTarget(group, target, false, true);
+                            return EncResult(id, true, Name(SquadAttack));
+                        }
+                    default:
+                        return EncResult(id, false, "unknown command " + type);
+                }
+            }
+            catch (Exception e)
+            {
+                return EncResult(id, false, e.Message);
+            }
+        }
+
+        private static object GroupOrThrow(Env env, int handle)
+        {
+            object group = env.ResolveGroup != null ? env.ResolveGroup(handle) : null;
+            if (group == null) throw new InvalidOperationException("that group is gone");
+            return group;
+        }
+    }
+}

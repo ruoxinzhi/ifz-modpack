@@ -1,0 +1,50 @@
+SURFACE MAP  C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev
+files=6188  code_lines=613020  code_files=5182  docs=29  data=600
+
+LANGUAGES            (files / lines)
+  csharp        5157     605632
+  python          14       4060
+  c                9       1575
+  powershell       2       1753
+
+AREAS BY CODE SIZE
+  decompiled                   5132 files    573269 lines
+  modpack                       285 files     36088 lines
+  tools                         751 files      3663 lines
+
+ENTRY POINTS / REGISTRATION SURFACE (test files excluded)
+  [csharp] MonoBehaviour -> decompiled/Assembly-CSharp/CameraFollow.cs:3
+  [csharp] MonoBehaviour -> decompiled/Assembly-CSharp/CameraLookAt.cs:3
+  [csharp] MonoBehaviour -> decompiled/Assembly-CSharp/Demo_Animator_MooseBullSh.cs:3
+  [csharp] MonoBehaviour -> decompiled/Assembly-CSharp/Demo_Animator_WolfMaleSh.cs:3
+  [csharp] MonoBehaviour -> decompiled/Assembly-CSharp/Grizzly.cs:4
+  [csharp] MonoBehaviour -> decompiled/Assembly-CSharp/BrainFailProductions/PolyFew/ObjectMaterialLinks.cs:8
+  [csharp] MonoBehaviour -> decompiled/Assembly-CSharp/BrainFailProductions/PolyFew/PolyFew.cs:5
+  [csharp] MonoBehaviour -> decompiled/Assembly-CSharp/BrainFailProductions/PolyFew/RefreshEnforcer.cs:6
+  [csharp] MonoBehaviour -> decompiled/Assembly-CSharp/BrainFailProductions/PolyFew/AsImpL/Loader.cs:12
+  [csharp] Unity lifecycle -> decompiled/Assembly-CSharp/BrainFailProductions/PolyFew/AsImpL/MultiObjectImporter.cs:61
+  [csharp] MonoBehaviour -> decompiled/Assembly-CSharp/BrainFailProductions/PolyFew/AsImpL/ObjectImporter.cs:10
+  [csharp] MonoBehaviour -> decompiled/Assembly-CSharp/BrainFailProductions/PolyFew/AsImpL/ObjectImporterUI.cs:7
+  [csharp] MonoBehaviour -> decompiled/Assembly-CSharp/BrainFailProductions/PolyFew/AsImpL/PathSettings.cs:6
+  [csharp] MonoBehaviour -> decompiled/Assembly-CSharp/BrainFailProductions/PolyFew/AsImpL/TextureLoader.cs:7
+  [csharp] MonoBehaviour -> decompiled/Assembly-CSharp/BrainFailProductions/PolyFewRuntime/PolyfewRuntime.cs:14
+  [csharp] MonoBehaviour -> decompiled/Assembly-CSharp/BrainFailProductions/PolyFewRuntime/UtilityServicesRuntime.cs:11
+  [csharp] MonoBehaviour -> decompiled/Assembly-CSharp/GameOpsReporter/ErrorReporter.cs:14
+  [csharp] MonoBehaviour -> decompiled/Assembly-CSharp/MapOperator/Samples/CommonRequestsExample.cs:18
+  [csharp] MonoBehaviour -> decompiled/Assembly-CSharp/Sandbox/LODShow.cs:6
+  [csharp] MonoBehaviour -> decompiled/Assembly-CSharp-firstpass/NVBoids.cs:6
+  ... 792 more
+
+TEST SURFACE      4 test files (0 cases) vs 5178 source files (0%)
+  modpack/tests/RuntimeHarness.cs
+  modpack/tests/run_regression.py
+  modpack/tests/test_net_setup.py
+  modpack/tests/UnityStubs.cs
+
+CONFIG / ENV SURFACE
+  env keys read in code: 0
+  data/config files: 600
+
+GIT CHANGE HOTSPOTS: unavailable (not a git repo or git missing)
+
+IGNORED BINARY/JUNK: 3646 files (.dllx3520, .pdbx89, .exex32, .pngx3, .logx2)

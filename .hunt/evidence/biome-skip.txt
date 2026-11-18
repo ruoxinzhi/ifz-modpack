@@ -1,0 +1,8 @@
+PROBE: trailing-comma biome files skipped by build_presets.py
+
+shipped biome json files: 102
+unparseable (trailing comma): 29
+... of those, containing density fields: 1
+skipped density-bearing files: ['mediterranean_north_america.json']
+overlay actually written: 21
+expected if lossless: 22

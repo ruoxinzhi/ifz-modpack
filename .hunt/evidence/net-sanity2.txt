@@ -1,0 +1,3 @@
+M1 net pump removed (forced rebuild) | caught=True | FAIL  Stage 31 the net layer is wired into apply / tick / teardown | same Apply/Tick/RemoveAll symme
+M3 B construction made free (forced rebuild) | caught=True | FAIL  Stage 32 an affordable site starts and pays the ledger | err=
+final regression = REGRESSION: PASS 77 / 77 -> regression-report.json

@@ -1,0 +1,558 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Reflection;
+
+namespace IFZ.ModPack
+{
+    /// <summary>One group as the host has it.</summary>
+    public sealed class GroupState
+    {
+        public string Id;         // Group.Id - stable across a shared save
+        public string Draft;      // Group.Type => Draft.name
+        public float X, Z;
+        public int Members;
+        public int Handle;        // the host's order handle: lets the guest act at once
+    }
+
+    /// <summary>
+    /// Drives the guest's groups from the host's groups.
+    ///
+    /// Why groups and not individuals: in this game a squad walks as a squad
+    /// (Group.MoveTo, Group.cs:2887). Handing the group the host's destination makes
+    /// the guest's own characters really walk there - native path, native animation,
+    /// no teleporting statues - which is exactly the "rendering like single player"
+    /// requirement. Individuals may take slightly different steps; that is the
+    /// tolerance the requirement allows.
+    ///
+    /// Verified surfaces:
+    ///   Group.Id (Group.cs:478), Group.Type/Draft (:490/498), Group.Characters (:472)
+    ///   GroupsController.Groups (:58)  - enemies and the player's own squads
+    ///   GroupBuilder.Clear().SetCharactersCountToCreate(n).SetPosition(p).Build(draft)
+    ///   GroupsConfig.GetDraftByName (GroupsConfig.cs:24)
+    /// </summary>
+    public static class NetGroups
+    {
+        /// <summary>A new destination must differ by this much before we re-order.</summary>
+        public static float RepathDistance = 4f;
+
+        /// <summary>Deaths applied per tick, so a wiped squad does not stall a frame.</summary>
+        public static int TrimPerTick = 8;
+
+        /// <summary>Groups per message (squads are few; this is a safety cap).</summary>
+        public static int MaxPerMessage = 64;
+
+        private static Type _groupType;
+        private static Type _draftType;
+        private static Type _configType;
+        private static PropertyInfo _id;
+        private static PropertyInfo _type;
+        private static PropertyInfo _characters;
+        private static PropertyInfo _groups;
+        private static MethodInfo _moveTo;
+        private static MethodInfo _getDraftByName;
+        private static MethodInfo _build;
+        private static MethodInfo _removeCharacter;   // Group.RemoveCharacter
+        private static MethodInfo _killAll;           // Group.KillAllCharacters
+        private static MethodInfo _characterKill;     // Character.Kill
+        private static readonly Dictionary<int, object> ByHandleMap =
+            new Dictionary<int, object>();
+        private static readonly Dictionary<int, string> HandleIds = new Dictionary<int, string>();
+        private static int _trimmed;
+        private static int _wiped;
+        private static PropertyInfo _transform;
+        private static PropertyInfo _position;
+        private static object _groupsConfig;
+
+        private static bool _bound;
+        private static string _why = "not bound";
+
+        private static readonly Dictionary<string, object> Index = new Dictionary<string, object>();
+        private static readonly Dictionary<string, float[]> LastTarget = new Dictionary<string, float[]>();
+        private static int _driven;
+        private static int _spawned;
+        private static int _ordered;
+
+        public static bool Bound { get { return _bound; } }
+        public static string Unavailable { get { return _why; } }
+        public static int Driven { get { return _driven; } }
+        public static int Spawned { get { return _spawned; } }
+        public static int Ordered { get { return _ordered; } }
+
+        public static bool Bind()
+        {
+            _why = "";
+            try
+            {
+                _groupType = ReflectionUtil.FindType("Gameplay.Units.Group");
+                if (_groupType == null) { _why = "no Group type"; return false; }
+                _id = _groupType.GetProperty("Id", BindingFlags.Public | BindingFlags.Instance);
+                _type = _groupType.GetProperty("Type", BindingFlags.Public | BindingFlags.Instance);
+                _characters = _groupType.GetProperty("Characters",
+                    BindingFlags.Public | BindingFlags.Instance);
+                _moveTo = _groupType.GetMethod("MoveTo", BindingFlags.Public | BindingFlags.Instance);
+
+                Type controller = ReflectionUtil.FindType("Gameplay.Units.Enemy.GroupsController");
+                if (controller != null)
+                    _groups = controller.GetProperty("Groups", BindingFlags.Public | BindingFlags.Instance);
+
+                Type config = ReflectionUtil.FindType("Gameplay.Units.Enemy.GroupsConfig");
+                if (config != null)
+                {
+                    _configType = config;
+                    _getDraftByName = config.GetMethod("GetDraftByName",
+                        BindingFlags.Public | BindingFlags.Instance);
+                    _groupsConfig = ResolveConfig(config, "GroupsConfig");
+                }
+                _draftType = ReflectionUtil.FindType("Gameplay.Units.GroupDraft");
+
+                Type builder = ReflectionUtil.FindType("Gameplay.Units.GroupBuilder");
+                if (builder != null)
+                {
+                    foreach (MethodInfo m in builder.GetMethods(BindingFlags.Public | BindingFlags.Instance))
+                        if (m.Name == "Build" && m.GetParameters().Length == 1)
+                        {
+                            _build = m;
+                            break;
+                        }
+                }
+
+                if (_groupType != null)
+                {
+                    _removeCharacter = _groupType.GetMethod("RemoveCharacter",
+                        BindingFlags.Public | BindingFlags.Instance);
+                    _killAll = _groupType.GetMethod("KillAllCharacters",
+                        BindingFlags.Public | BindingFlags.Instance);
+                }
+                Type characterType = ReflectionUtil.FindType("Gameplay.Units.Characters.Character");
+                if (characterType != null)
+                    _characterKill = characterType.GetMethod("Kill",
+                        BindingFlags.Public | BindingFlags.Instance);
+
+                Type component = ReflectionUtil.FindType("UnityEngine.Component");
+                if (component != null)
+                {
+                    _transform = component.GetProperty("transform", BindingFlags.Public | BindingFlags.Instance);
+                    if (_transform != null)
+                        _position = _transform.PropertyType.GetProperty("position",
+                            BindingFlags.Public | BindingFlags.Instance);
+                }
+
+                _bound = _id != null && _type != null && _characters != null && _moveTo != null
+                         && _groups != null && _transform != null && _position != null;
+                if (!_bound) _why = "group spine incomplete";
+                return _bound;
+            }
+            catch (Exception e)
+            {
+                _why = e.Message;
+                return false;
+            }
+        }
+
+        public static void Unbind()
+        {
+            _bound = false;
+            Index.Clear();
+            LastTarget.Clear();
+            ByHandleMap.Clear();
+            HandleIds.Clear();
+            _driven = _spawned = _ordered = _trimmed = _wiped = 0;
+            _why = "unbound";
+        }
+
+        public static void Reset()
+        {
+            Index.Clear();
+            LastTarget.Clear();
+            ByHandleMap.Clear();
+            HandleIds.Clear();
+            _driven = _spawned = _ordered = _trimmed = _wiped = 0;
+        }
+
+        // ------------------------------------------------------------- host side
+
+        public static List<GroupState> Collect()
+        {
+            var result = new List<GroupState>();
+            if (!_bound) return result;
+            List<object> all = Gather();
+            for (int i = 0; i < all.Count && result.Count < MaxPerMessage; i++)
+            {
+                GroupState state = Describe(all[i]);
+                if (state != null) result.Add(state);
+            }
+            return result;
+        }
+
+        private static List<object> Gather()
+        {
+            var all = new List<object>();
+            if (!_bound) return all;
+            object controller = GameBridge.Resolve("Gameplay.Units.Enemy.GroupsController");
+            IEnumerable groups = null;
+            try { groups = controller == null ? null : _groups.GetValue(controller, null) as IEnumerable; }
+            catch (Exception) { groups = null; }
+            if (groups != null)
+                foreach (object g in groups)
+                    if (g != null) all.Add(g);
+
+            // the player's own squads may be tracked by a separate controller
+            try
+            {
+                Type squadsType = ReflectionUtil.FindType("Gameplay.Units.SquadsController");
+                PropertyInfo prop = squadsType == null ? null
+                    : squadsType.GetProperty("Squads", BindingFlags.Public | BindingFlags.Instance);
+                object squadsController = squadsType == null ? null
+                    : GameBridge.Resolve("Gameplay.Units.SquadsController");
+                IEnumerable squads = prop == null || squadsController == null
+                    ? null : prop.GetValue(squadsController, null) as IEnumerable;
+                if (squads != null)
+                {
+                    foreach (object s in squads)
+                    {
+                        if (s == null) continue;
+                        bool known = false;
+                        for (int i = 0; i < all.Count; i++)
+                            if (ReferenceEquals(all[i], s)) { known = true; break; }
+                        if (!known) all.Add(s);
+                    }
+                }
+            }
+            catch (Exception) { }
+            return all;
+        }
+
+        private static GroupState Describe(object group)
+        {
+            try
+            {
+                string id = _id.GetValue(group, null) as string;
+                if (string.IsNullOrEmpty(id)) return null;
+                float x, z;
+                if (!ReadPosition(group, out x, out z)) return null;
+                string draft = null;
+                try { draft = _type == null ? null : _type.GetValue(group, null) as string; }
+                catch (Exception) { }
+                int members = 0;
+                try
+                {
+                    ICollection list = _characters.GetValue(group, null) as ICollection;
+                    if (list != null) members = list.Count;
+                }
+                catch (Exception) { }
+                return new GroupState
+                {
+                    Id = id,
+                    Draft = draft,
+                    X = x,
+                    Z = z,
+                    Members = members,
+                    Handle = NetHost.HandleOf(group)
+                };
+            }
+            catch (Exception) { return null; }
+        }
+
+        // ------------------------------------------------------------ guest side
+
+        /// <summary>
+        /// Give our own groups the host's destinations; create the ones we do not have.
+        /// Returns how many groups are now following the host.
+        /// </summary>
+        public static int Apply(List<GroupState> states)
+        {
+            if (!_bound || states == null) return 0;
+            if (Index.Count == 0) RebuildIndex();
+            int followed = 0;
+            for (int i = 0; i < states.Count; i++)
+            {
+                GroupState state = states[i];
+                if (state == null || string.IsNullOrEmpty(state.Id)) continue;
+                object group;
+                if (!Index.TryGetValue(state.Id, out group) || group == null)
+                {
+                    group = Spawn(state);
+                    if (group == null) continue;
+                    Index[state.Id] = group;
+                }
+                if (state.Handle != 0) IndexHandle(state.Handle, state.Id, group);
+                Reconcile(state, group);
+                if (Follow(state)) followed++;
+            }
+            _driven = followed;
+            return followed;
+        }
+
+        /// <summary>
+        /// Keep the squad equal to the host's strength. People the host has lost are
+        /// killed here too, through the game's own Kill, so the death animation and the
+        /// drop are the game's - not a silent disappearance.
+        /// </summary>
+        private static void Reconcile(GroupState state, object group)
+        {
+            if (group == null || _characters == null) return;
+            try
+            {
+                IList list = _characters.GetValue(group, null) as IList;
+                if (list == null) return;
+                int local = list.Count;
+                if (state.Members <= 0)
+                {
+                    if (local > 0 && _killAll != null)
+                    {
+                        _killAll.Invoke(group, new[] { Reason(_killAll) });
+                        _wiped++;
+                    }
+                    return;
+                }
+                int remove = TrimCount(local, state.Members, TrimPerTick);
+                for (int i = 0; i < remove && list.Count > state.Members; i++)
+                {
+                    object victim = list[list.Count - 1];
+                    if (!KillOne(victim))
+                    {
+                        if (_removeCharacter == null) break;
+                        _removeCharacter.Invoke(group, new[] { victim, (object)true, (object)true });
+                    }
+                    _trimmed++;
+                }
+            }
+            catch (Exception) { }
+        }
+
+        private static bool KillOne(object character)
+        {
+            if (character == null || _characterKill == null) return false;
+            try
+            {
+                _characterKill.Invoke(character, new[] { Reason(_characterKill) });
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        private static object Reason(MethodInfo method)
+        {
+            ParameterInfo[] ps = method.GetParameters();
+            if (ps.Length == 0) return null;
+            Type t = ps[0].ParameterType;
+            try { return Enum.Parse(t, "Enemy"); }
+            catch (Exception) { return Enum.ToObject(t, 0); }
+        }
+
+        /// <summary>How many members to take away this tick. Pure, so it is asserted.</summary>
+        public static int TrimCount(int local, int host, int cap)
+        {
+            if (host < 0 || local <= host) return 0;
+            int over = local - host;
+            if (cap > 0 && over > cap) return cap;
+            return over;
+        }
+
+        private static bool Follow(GroupState state)
+        {
+            float lastX, lastZ;
+            bool hasLast = LastTargetOf(state.Id, out lastX, out lastZ);
+            if (!ShouldIssueMove(lastX, lastZ, state.X, state.Z, hasLast)) return true;
+            try
+            {
+                _moveTo.Invoke(Index[state.Id], new[] { NewVector(state.X, 0f, state.Z) });
+                LastTarget[state.Id] = new[] { state.X, state.Z };
+                _ordered++;
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        /// <summary>Last destination we sent a group to (host id). Asserted offline.</summary>
+        public static bool LastTargetOf(string id, out float x, out float z)
+        {
+            float[] pair;
+            if (LastTarget.TryGetValue(id ?? "", out pair) && pair != null && pair.Length == 2)
+            {
+                x = pair[0];
+                z = pair[1];
+                return true;
+            }
+            x = z = 0f;
+            return false;
+        }
+
+        /// <summary>
+        /// Only re-order when the host's destination really moved: re-issuing every
+        /// tick would restart the walk cycle and the squad would jitter in place.
+        /// </summary>
+        /// <summary>
+        /// Map the host's order handle onto our own copy of that group. This is what lets
+        /// the guest carry out its own orders immediately instead of waiting a round trip.
+        /// </summary>
+        public static void IndexHandle(int handle, string id, object group)
+        {
+            if (handle == 0 || group == null) return;
+            ByHandleMap[handle] = group;
+            if (!string.IsNullOrEmpty(id)) HandleIds[handle] = id;
+        }
+
+        /// <summary>
+        /// We already sent this group to (x, z) ourselves. Recording it keeps the host's
+        /// destination stream from restarting the walk the player just watched start.
+        /// </summary>
+        public static void RememberTarget(int handle, float x, float z)
+        {
+            string id;
+            if (!HandleIds.TryGetValue(handle, out id) || string.IsNullOrEmpty(id)) return;
+            LastTarget[id] = new[] { x, z };
+        }
+
+        /// <summary>Our own copy of the group the host calls <paramref name="handle"/>.</summary>
+        public static object ByHandle(int handle)
+        {
+            object group;
+            return ByHandleMap.TryGetValue(handle, out group) ? group : null;
+        }
+
+        /// <summary>
+        /// The host's handle for one of our groups, or 0 when the group is not one we sync.
+        /// The move hook needs this direction: the player clicks with a Group in hand, and
+        /// the wire speaks handles.
+        /// </summary>
+        public static int HandleOf(object group)
+        {
+            if (group == null) return 0;
+            foreach (KeyValuePair<int, object> kv in ByHandleMap)
+                if (ReferenceEquals(kv.Value, group)) return kv.Key;
+            return 0;
+        }
+
+        public static int HandleCount { get { return ByHandleMap.Count; } }
+
+        /// <summary>
+        /// Adopt a group we just created ourselves (a rebuilt wave) under the host's id,
+        /// so the destination stream drives it instead of spawning a second copy.
+        /// </summary>
+        public static void Register(string hostId, object group)
+        {
+            if (string.IsNullOrEmpty(hostId) || group == null) return;
+            Index[hostId] = group;
+        }
+
+        public static bool ShouldIssueMove(float lastX, float lastZ, float x, float z, bool hasLast)
+        {
+            if (!hasLast) return true;
+            float dx = x - lastX;
+            float dz = z - lastZ;
+            return dx * dx + dz * dz >= RepathDistance * RepathDistance;
+        }
+
+        /// <summary>Create the same squad on this machine (a person we never had).</summary>
+        private static object Spawn(GroupState state)
+        {
+            if (_build == null || _groupsConfig == null || _getDraftByName == null) return null;
+            try
+            {
+                object draft = string.IsNullOrEmpty(state.Draft)
+                    ? null : _getDraftByName.Invoke(_groupsConfig, new object[] { state.Draft });
+                if (draft == null) return null;
+                object builder = GameBridge.Resolve("Gameplay.Units.GroupBuilder");
+                if (builder == null) return null;
+                Type t = builder.GetType();
+                Call(t, builder, "Clear");
+                Call(t, builder, "SetCharactersCountToCreate", Math.Max(1, state.Members));
+                Call(t, builder, "SetPosition", NewVector(state.X, 0f, state.Z));
+                object group = _build.Invoke(builder, new[] { draft });
+                if (group == null) return null;
+                _spawned++;
+                return group;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("group spawn: " + e.Message);
+                return null;
+            }
+        }
+
+        private static void Call(Type t, object target, string name, params object[] args)
+        {
+            try
+            {
+                foreach (MethodInfo m in t.GetMethods(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    if (m.Name != name || m.GetParameters().Length != args.Length) continue;
+                    m.Invoke(target, args);
+                    return;
+                }
+            }
+            catch (Exception) { }
+        }
+
+        public static void RebuildIndex()
+        {
+            Index.Clear();
+            if (!_bound) return;
+            List<object> all = Gather();
+            for (int i = 0; i < all.Count; i++)
+            {
+                object group = all[i];
+                try
+                {
+                    string id = _id.GetValue(group, null) as string;
+                    if (!string.IsNullOrEmpty(id)) Index[id] = group;
+                }
+                catch (Exception) { }
+            }
+        }
+
+        // ---------------------------------------------------------------- shared
+
+        private static bool ReadPosition(object group, out float x, out float z)
+        {
+            x = z = 0f;
+            try
+            {
+                object transform = _transform.GetValue(group, null);
+                object v = transform == null ? null : _position.GetValue(transform, null);
+                if (v == null) return false;
+                UnityEngine.Vector3 p = (UnityEngine.Vector3)v;
+                x = p.x;
+                z = p.z;
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        private static object NewVector(float x, float y, float z)
+        {
+            Type vt = ReflectionUtil.FindType("UnityEngine.Vector3");
+            return Activator.CreateInstance(vt, x, y, z);
+        }
+
+        private static object ResolveConfig(Type configType, string fieldName)
+        {
+            try
+            {
+                Type configs = ReflectionUtil.FindType("JutsuGamesConfig.Runtime.Configs")
+                               ?? ReflectionUtil.FindType("Ifz.Configs")
+                               ?? ReflectionUtil.FindType("Configs");
+                if (configs == null) return null;
+                foreach (MethodInfo m in configs.GetMethods(BindingFlags.Public | BindingFlags.Static))
+                {
+                    if (m.Name != "GetConfig" || !m.IsGenericMethodDefinition) continue;
+                    if (m.GetGenericArguments().Length != 1 || m.GetParameters().Length != 0) continue;
+                    object value = m.MakeGenericMethod(configType).Invoke(null, null);
+                    if (value != null) return value;
+                }
+            }
+            catch (Exception) { }
+            return null;
+        }
+
+        public static string Line()
+        {
+            if (!_bound) return "";
+            return "队伍 " + _driven + " 支"
+                   + (_spawned > 0 ? "（新生成 " + _spawned + "）" : "")
+                   + (_trimmed > 0 ? "（阵亡 " + _trimmed + "）" : "");
+        }
+    }
+}

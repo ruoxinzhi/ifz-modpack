@@ -1,0 +1,151 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Reflection;
+
+namespace IFZ.ModPack
+{
+    /// <summary>
+    /// Player B's labour corps.
+    ///
+    /// B's workers are real characters: they come out of the official runtime
+    /// group builder behind SpawnSquadAt (GameConsoleCommandHandler:857), so they
+    /// walk, fight and get hurt like anyone else. They are deliberately kept out
+    /// of the host's WorkersController roster, which is what keeps A's workforce
+    /// and B's workforce from stealing each other's jobs - the isolation is
+    /// structural, not a filter.
+    ///
+    /// The site tick asks for the characters standing near a site and hands them
+    /// to the native ConstructableWork.Execute(worker) step.
+    /// </summary>
+    public static class NetLabor
+    {
+        private static readonly List<object> Corps = new List<object>();
+        private static PropertyInfo _characters;      // Group.Characters
+        private static PropertyInfo _position;        // Character.Position
+        private static bool _bound;
+        private static string _why = "not bound";
+
+        /// <summary>How many builders may work one site at a time.</summary>
+        public static int MaxPerSite = 6;
+
+        /// <summary>How close a builder has to be to the site to work it (metres).</summary>
+        public static float Reach = 34f;
+
+        public static bool Bound { get { return _bound; } }
+        public static string Unavailable { get { return _why; } }
+
+        public static bool Bind()
+        {
+            _why = "";
+            try
+            {
+                Type group = ReflectionUtil.FindType("Gameplay.Units.Group");
+                Type character = ReflectionUtil.FindType("Gameplay.Units.Character");
+                if (group == null || character == null) { _why = "no group/character types"; return false; }
+                _characters = group.GetProperty("Characters",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (_characters == null)
+                {
+                    _why = "group has no Characters";
+                    return false;
+                }
+                _position = character.GetProperty("Position",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (_position == null) { _why = "character has no Position"; return false; }
+                _bound = true;
+                return true;
+            }
+            catch (Exception e)
+            {
+                _why = e.Message;
+                return false;
+            }
+        }
+
+        public static void Unbind()
+        {
+            _bound = false;
+            Corps.Clear();
+            _why = "unbound";
+        }
+
+        /// <summary>A freshly spawned group becomes B's workforce.</summary>
+        public static void Enlist(object group)
+        {
+            if (group == null) return;
+            for (int i = 0; i < Corps.Count; i++)
+                if (ReferenceEquals(Corps[i], group)) return;
+            Corps.Add(group);
+        }
+
+        public static void Discharge(object group)
+        {
+            for (int i = Corps.Count - 1; i >= 0; i--)
+                if (ReferenceEquals(Corps[i], group)) Corps.RemoveAt(i);
+        }
+
+        public static void Reset()
+        {
+            Corps.Clear();
+        }
+
+        /// <summary>Living characters in B's corps.</summary>
+        public static int Count()
+        {
+            if (!_bound) return 0;
+            int n = 0;
+            foreach (object c in All()) n++;
+            return n;
+        }
+
+        /// <summary>Builders within reach of a site, capped per site.</summary>
+        public static object[] Near(float x, float z, float radius)
+        {
+            if (!_bound) return new object[0];
+            var found = new List<object>();
+            float limit = radius * radius;
+            foreach (object character in All())
+            {
+                if (character == null) continue;
+                float cx, cz;
+                if (!PositionOf(character, out cx, out cz)) continue;
+                float dx = cx - x;
+                float dz = cz - z;
+                if (dx * dx + dz * dz > limit) continue;
+                found.Add(character);
+                if (found.Count >= MaxPerSite) break;
+            }
+            return found.ToArray();
+        }
+
+        private static IEnumerable All()
+        {
+            for (int i = Corps.Count - 1; i >= 0; i--)
+            {
+                object group = Corps[i];
+                IEnumerable list = null;
+                try { list = _characters.GetValue(group, null) as IEnumerable; }
+                catch (Exception) { list = null; }
+                if (list == null) { Corps.RemoveAt(i); continue; }
+                foreach (object c in list)
+                    if (c != null) yield return c;
+            }
+        }
+
+        private static bool PositionOf(object character, out float x, out float z)
+        {
+            x = z = 0f;
+            try
+            {
+                object v = _position.GetValue(character, null);
+                if (v == null) return false;
+                UnityEngine.Vector3 p = (UnityEngine.Vector3)v;
+                x = p.x;
+                z = p.z;
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+    }
+}

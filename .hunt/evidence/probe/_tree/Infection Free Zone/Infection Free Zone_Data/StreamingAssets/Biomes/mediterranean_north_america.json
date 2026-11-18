@@ -1,0 +1,101 @@
+{
+	"biomeName": "Mediterranean_North_America",
+	"geoCoordinates": 
+    [
+						[
+              -123.67102638398082,
+              38.62863687686141
+            ],
+            [
+              -120.96684394402881,
+              33.68142096659096
+            ],
+            [
+              -116.79827625056797,
+              31.403209711189447
+            ],
+            [
+              -116.69097884077144,
+              34.11325218763295
+            ],
+            [
+              -118.93303420729039,
+              34.87648372395064
+            ],
+            [
+              -120.98012823759086,
+              37.31785569751193
+            ],
+            [
+              -123.05163240605773,
+              39.47907678983131
+            ],
+            [
+              -123.67102638398082,
+              38.62863687686141
+            ]
+    ],
+	"countryCode": "N/A",
+	"priority": 30,
+	"treeTypesDistribution":
+	{
+		"deciduous": 0.4,
+		"coniferous": 0.2,
+		"shrubs": 0.5,
+		"palms": 0.01,
+		"tropical": 0
+	},
+	"treesDensity": 0.7,
+	"gabledToFlatRoofsRatio": 0.1,
+	"grassDensityModifier": 0.6,
+	"monthlySeasons":
+	{
+		"january": "winter",
+		"february": "winter",
+		"march": "spring",
+		"april": "spring",
+		"may": "summer",
+		"june": "summer",
+		"july": "summer",
+		"august": "summer",
+		"september": "summer",
+		"october": "summer",
+		"november": "autumn",
+		"december": "winter"
+	},
+	"detachedBuildingFacadeDistribution":
+	[
+		{
+			"facade": "wood",
+			"probabilityModifier": 1
+		},
+		{
+			"facade": "bricks",
+			"probabilityModifier": 1
+		},
+		{
+			"facade": "plaster",
+			"probabilityModifier": 1
+		},
+		{
+			"facade": "cementBlocks",
+			"probabilityModifier": 1
+		},
+		{
+			"facade": "metal",
+			"probabilityModifier": 1
+		},
+		{
+			"facade": "stone",
+			"probabilityModifier": 1
+		},
+		{
+			"facade": "wood_only",
+			"probabilityModifier": 1
+		},
+		{
+			"facade": "metal_only",
+			"probabilityModifier": 1
+		}
+	],
+}

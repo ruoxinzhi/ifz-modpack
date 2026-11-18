@@ -1,0 +1,205 @@
+using System;
+using System.Collections.Generic;
+
+namespace IFZ.ModPack
+{
+    /// <summary>One connected player seat.</summary>
+    public sealed class NetPeer
+    {
+        /// <summary>Stable owner id ("p0", "p1", ...). Never reused while the seat exists.</summary>
+        public string Owner;
+        public string Name;
+        public bool Active;
+        public float JoinedAt;
+        public int Drops;
+    }
+
+    /// <summary>
+    /// The seat table for a multiplayer room. Replaces the host/guest pair with N seats.
+    ///
+    /// Why a cap: every extra player is a full colony simulation broadcast to every other
+    /// player (see docs/MULTIPLAYER-SCALE.md). The cap is a documented product decision,
+    /// not an implementation accident - raising it needs batched sampling first, or the
+    /// host loses frames.
+    ///
+    /// Slots are stable: a player who drops keeps their owner id so their base and ledger
+    /// still belong to them when they reconnect. A new player takes the lowest free slot.
+    /// </summary>
+    public static class NetPeerRegistry
+    {
+        /// <summary>Multi-colony cap. LAN 8; public internet realistically 4 (host upload).</summary>
+        public const int MaxPeers = 8;
+
+        private static readonly List<NetPeer> Seats = new List<NetPeer>();
+        // The accept loop runs on a background thread and asks whether the room is full
+        // while the main thread seats and drops players. Every read and write of Seats
+        // takes this lock; without it a List observed mid-Add throws and kills the
+        // listener.
+        private static readonly object Gate = new object();
+        private static float _clock;
+
+        /// <summary>Snapshot: safe to enumerate from any thread.</summary>
+        public static IReadOnlyList<NetPeer> Peers
+        {
+            get { lock (Gate) { return Seats.ToArray(); } }
+        }
+
+        public static int Count { get { lock (Gate) { return Seats.Count; } } }
+
+        public static int ActiveCount
+        {
+            get
+            {
+                lock (Gate)
+                {
+                    int n = 0;
+                    for (int i = 0; i < Seats.Count; i++) if (Seats[i].Active) n++;
+                    return n;
+                }
+            }
+        }
+
+        public static bool Full { get { return ActiveCount >= MaxPeers; } }
+
+        public static void Reset()
+        {
+            lock (Gate)
+            {
+                Seats.Clear();
+                _clock = 0f;
+            }
+        }
+
+        /// <summary>Advance the join clock. Called from the host tick.</summary>
+        public static void Tick(float dt)
+        {
+            if (dt <= 0f) return;      // F-008: never move backwards on a load
+            _clock += dt;
+        }
+
+        /// <summary>
+        /// Seat a new player. Returns null when the room is full. A rejoining name takes
+        /// its old seat back rather than consuming a second one.
+        /// </summary>
+        public static NetPeer Join(string name)
+        {
+            lock (Gate)
+            {
+                return JoinLocked(name);
+            }
+        }
+
+        private static NetPeer JoinLocked(string name)
+        {
+            string clean = string.IsNullOrEmpty(name) ? "玩家" : name.Trim();
+            for (int i = 0; i < Seats.Count; i++)
+                if (Seats[i].Name == clean)
+                {
+                    if (!Seats[i].Active) Seats[i].Active = true;
+                    return Seats[i];
+                }
+            if (Full) return null;
+            int slot = 0;
+            while (slot < MaxPeers)
+            {
+                bool taken = false;
+                for (int i = 0; i < Seats.Count; i++)
+                    if (Seats[i].Owner == "p" + slot) { taken = true; break; }
+                if (!taken) break;
+                slot++;
+            }
+            if (slot >= MaxPeers) return null;
+            NetPeer peer = new NetPeer
+            {
+                Owner = "p" + slot,
+                Name = clean,
+                Active = true,
+                JoinedAt = _clock
+            };
+            Seats.Add(peer);
+            ModPackLog.Info("peer joined: " + peer.Owner + " " + clean
+                            + " (" + ActiveCount + "/" + MaxPeers + ")");
+            return peer;
+        }
+
+        /// <summary>Mark a seat inactive. The owner id and everything it owns stay put.</summary>
+        public static bool Leave(string owner)
+        {
+            lock (Gate)
+            {
+                return LeaveLocked(owner);
+            }
+        }
+
+        private static bool LeaveLocked(string owner)
+        {
+            NetPeer peer = OfLocked(owner);
+            if (peer == null || !peer.Active) return false;
+            peer.Active = false;
+            peer.Drops++;
+            ModPackLog.Info("peer left: " + peer.Owner + " " + peer.Name
+                            + " (" + ActiveCount + "/" + MaxPeers + ")");
+            return true;
+        }
+
+        public static NetPeer Of(string owner)
+        {
+            lock (Gate) { return OfLocked(owner); }
+        }
+
+        private static NetPeer OfLocked(string owner)
+        {
+            if (string.IsNullOrEmpty(owner)) return null;
+            for (int i = 0; i < Seats.Count; i++)
+                if (Seats[i].Owner == owner) return Seats[i];
+            return null;
+        }
+
+        public static NetPeer ByName(string name)
+        {
+            lock (Gate)
+            {
+                if (string.IsNullOrEmpty(name)) return null;
+                for (int i = 0; i < Seats.Count; i++)
+                    if (Seats[i].Name == name) return Seats[i];
+                return null;
+            }
+        }
+
+        /// <summary>The host always owns seat p0; hosts never count against the guest cap.</summary>
+        public static NetPeer Host
+        {
+            get { lock (Gate) { return OfLocked("p0"); } }
+        }
+
+        /// <summary>Every active owner, host first.</summary>
+        public static List<string> ActiveOwners()
+        {
+            lock (Gate)
+            {
+                List<string> list = new List<string>();
+                for (int i = 0; i < Seats.Count; i++)
+                    if (Seats[i].Active) list.Insert(0, Seats[i].Owner);
+                return list;
+            }
+        }
+
+        /// <summary>One line for the HUD / self-check: who is in the room.</summary>
+        public static string Line()
+        {
+            lock (Gate)
+            {
+                if (Seats.Count == 0) return "无玩家";
+                string s = "";
+                int active = 0;
+                for (int i = 0; i < Seats.Count; i++)
+                {
+                    if (i > 0) s += " · ";
+                    s += Seats[i].Name + (Seats[i].Active ? "" : "(离线)");
+                    if (Seats[i].Active) active++;
+                }
+                return s + " " + active + "/" + MaxPeers;
+            }
+        }
+    }
+}

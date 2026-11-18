@@ -1,0 +1,18 @@
+{
+	"biomeName": "South_Korea",
+	"countryCode": "KR",
+	"priority": 50,
+	"namesFile": "KR",
+	"graffitiFile": "KR",
+	"graffitiFrequency": 0.02,
+	"resourcesInBuildings": [
+		{
+			"resourceID": "eq_pistol",
+			"modifierValue": 0.5
+		},
+		{
+			"resourceID": "res_ammo",
+			"modifierValue": 0.5
+		}
+	]
+}

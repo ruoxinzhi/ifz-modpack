@@ -1,0 +1,13 @@
+{
+	"biomeName": "Canada",
+	"countryCode": "CA",
+	"priority": 50,
+	"namesFile": "CA",
+	"graffitiFile": "CA",
+	"graffitiFrequency": 0.02,
+	"facesDistribution": {
+		"europeanFacesFraction": 0.8,
+		"asianFacesFraction": 0.1,
+		"africanFacesFraction": 0.1
+	}
+}

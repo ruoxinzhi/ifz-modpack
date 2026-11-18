@@ -1,0 +1,69 @@
+{
+  "name": "IFZ.ModPack",
+  "version": "1.0.0",
+  "built_at": "2026-11-16T20:10:24",
+  "target_game": {
+    "title": "Infection Free Zone",
+    "unity": "6000.0.26f1 (Unity 6)",
+    "backend": "Mono",
+    "root": "D:\\games\\Infection Free Zone"
+  },
+  "verification": {
+    "compiled": true,
+    "compiler": "localized .NET 8.0.427 SDK Roslyn, net472, C# 7.3",
+    "preset_rules_validated": 64,
+    "preset_validation_errors": [],
+    "installer_selftest": {
+      "passed": 21,
+      "total": 21,
+      "all_passed": true
+    },
+    "regression_gate": {
+      "passed": 151,
+      "total": 151,
+      "all_passed": true
+    },
+    "csharp_runtime_harness": "PASS - stubbed Unity/Harmony .NET 8 host compiled from src/*.cs",
+    "hunt_gate": "VALID - 5/5 findings fixed (.hunt/report.md Stage 8)",
+    "runtime_game_test": "NOT PERFORMED - requires launching the game"
+  },
+  "artifacts": {
+    "plugin_dll": {
+      "path": "modpack/bin/IFZ.ModPack.dll",
+      "sha256": "7e5246e61911427789ff67444d022840f174f2a9326d3ed71c078194d9f110d0"
+    },
+    "harmony_dll": {
+      "path": "modpack/deps/harmony/lib/net472/0Harmony.dll",
+      "sha256": "8ac54fdf0fab257148d68bc744d67609b74554ee72a4f3452e32030eaad009c6"
+    },
+    "source_files": 64,
+    "config_profiles": 3,
+    "biome_overlay_balanced": 22,
+    "biome_overlay_aggressive": 22
+  },
+  "structure": {
+    "bin": "compiled plugin + runtime dependency",
+    "src": "4 C# sources: bootstrap/config, config override engine, Harmony patches, performance engine",
+    "config": "modpack.json + 3 switchable profiles (hardcore / performance-first / vanilla-plus)",
+    "data": "StreamingAssets Biomes overlay (two intensity levels)",
+    "install": "install.py (install / --verify / --uninstall / --dry-run), selftest.py, install.cmd",
+    "tools": "compile.py, build_presets.py, extract_fields.py, build_manifest.py",
+    "tests": "run_regression.py + UnityStubs.cs + RuntimeHarness.cs (real C# runtime checks)",
+    "optional": "BepInExEntry.cs.example - fallback loader if Unity ignores ScriptingAssemblies.json"
+  },
+  "how_to_use": [
+    "python modpack/install/install.py --dry-run",
+    "python modpack/install/install.py --profile complete",
+    "python modpack/install/install.py --verify",
+    "python modpack/install/install.py --uninstall",
+    "python modpack/tests/run_regression.py  # full post-fix regression gate"
+  ],
+  "runtime_log": "persistentDataPath/IFZ.ModPack.log",
+  "known_limitations": [
+    "Assembly injection relies on Unity honouring ScriptingAssemblies.json additions; confirm by starting the game and checking the log. Fallback adapter is provided.",
+    "Config values are ScriptableObject assets; overrides are applied in memory at runtime, not written back to save files.",
+    "Optional throttle patch on AstarPath.FlushGraphUpdates is disabled by default because it can affect pathfinding responsiveness.",
+    "No in-game runtime test was possible in this environment; C# logic is verified by a stubbed .NET 8 host, installer by a synthetic game tree, and everything else is compile-time/static."
+  ],
+  "legal": "Personal interoperability / mod development only. Do not redistribute original game code or assets; respect the EULA."
+}

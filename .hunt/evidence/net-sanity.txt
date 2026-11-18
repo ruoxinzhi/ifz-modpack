@@ -1,0 +1,4 @@
+M1 net pump removed | caught=True | FAIL  Stage 31 the net layer is wired into apply / tick / teardown | same Apply/Tick/RemoveAll symme
+M2 varint continuation dropped | caught=True | FAIL  Stage 31 the wire format is framed, varint-symmetric, fixed-point | hand-rolled LEB128 both wa
+byte-for-byte restored=True
+final regression = REGRESSION: PASS 76 / 76 -> regression-report.json

@@ -1,0 +1,19 @@
+// OPTIONAL FALLBACK - not compiled by tools/compile.py.
+//
+// Only needed if Unity does not load assemblies added to ScriptingAssemblies.json.
+// Install BepInEx (Unity Mono build), then compile this small adapter against
+// BepInEx.dll + IFZ.ModPack.dll and drop the result into BepInEx/plugins/.
+// It simply calls the same bootstrap that the built-in installer registers.
+
+using BepInEx;
+using UnityEngine;
+
+[BepInPlugin("ifz.modpack.adapter", "IFZ.ModPack Adapter", "1.0.0")]
+public class ModPackBepInExEntry : BaseUnityPlugin
+{
+    private void Awake()
+    {
+        IFZ.ModPack.ModPackBootstrap.Init();
+        Logger.LogInfo("IFZ.ModPack bootstrap invoked via BepInEx");
+    }
+}

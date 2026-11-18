@@ -1,0 +1,579 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Reflection;
+
+namespace IFZ.ModPack
+{
+    /// <summary>
+    /// Player B adopts an existing city building - the vanilla "adapt" flow, which
+    /// is how anyone gets a house, a clinic or a workshop (there is no build menu
+    /// entry for city buildings; BuildingMenuCanvas routes AdoptBuilding to
+    /// HandleStartAdaptation).
+    ///
+    /// Verified model (corpus):
+    ///   AdaptController.StartFullAdapt(building, draft)      -> building.StartAdapt(draft)
+    ///   Building.StartAdapt(draft) -> SetDraft + StateMachine.ChangeTo(Constructing)
+    ///   ConstructingState.Enter -> InitializeBuildWork(_stockroomsController)
+    /// So adoption lands on the *same* native construction work as a new site:
+    /// vanilla cost, vanilla time, vanilla progress, vanilla completion. The only
+    /// things that differ are the purse (B's) and the workers (B's).
+    ///
+    /// Full adaptation is only offered for buildings the vanilla path also fully
+    /// adapts (AdaptController.CanBeFullyAdapted: Volume below MinVolumeForPartialAdapt);
+    /// larger buildings need the partial-adapt drag flow, which is not wired.
+    /// </summary>
+    public static class NetAdopt
+    {
+        public sealed class Claim
+        {
+            public int Handle;
+            public object Building;
+            public object Work;
+            public string DraftId;
+            public float X, Z;
+            public int Builders;
+        }
+
+        private static readonly List<Claim> Claims = new List<Claim>();
+        private static readonly Dictionary<Type, MethodInfo> ExecuteCache =
+            new Dictionary<Type, MethodInfo>();
+
+        private static bool _bound;
+        private static string _why = "not bound";
+        private static int _nextHandle = 1;
+
+        private static Type _buildingType;
+        private static PropertyInfo _buildings;        // BuildingsController.Buildings
+        private static MethodInfo _isStanding;         // Building.IsStanding()
+        private static PropertyInfo _isClaimed;        // Structure.IsClaimedByPlayer
+        private static PropertyInfo _canAdapt;         // Building.CanAdapt
+        private static PropertyInfo _draft;            // Structure.Draft
+        private static PropertyInfo _transform;
+        private static PropertyInfo _position;
+        private static MethodInfo _markClaimed;        // Structure.MarkAsClaimedByPlayer()
+        private static MethodInfo _isDone;
+        private static MethodInfo _getId;              // Structure.GetId()
+        private static MethodInfo _canBeFullyAdapted;  // AdaptController.CanBeFullyAdapted
+        private static MethodInfo _startFullAdapt;     // AdaptController.StartFullAdapt
+        private static PropertyInfo _buildWork;
+        private static PropertyInfo _progress;
+
+        public static bool Bound { get { return _bound; } }
+        public static string Unavailable { get { return _why; } }
+        public static int ClaimCount { get { return Claims.Count; } }
+
+        /// <summary>Why the last peer claim could not be applied (null = applied).</summary>
+        public static string LastApplyError { get; private set; }
+
+        /// <summary>How far from B's marker a building may stand (metres).</summary>
+        public static float Reach = 90f;
+
+        public static bool Bind()
+        {
+            _why = "";
+            try
+            {
+                _buildingType = ReflectionUtil.FindType("Gameplay.Buildings.Building");
+                Type structure = ReflectionUtil.FindType("Gameplay.Rebuilding.Structure");
+                if (_buildingType == null || structure == null)
+                {
+                    _why = "no Building type";
+                    return false;
+                }
+                Type controller = ReflectionUtil.FindType("Controllers.BuildingsController");
+                _buildings = controller == null ? null
+                    : controller.GetProperty("Buildings", BindingFlags.Public | BindingFlags.Instance);
+                _isStanding = _buildingType.GetMethod("IsStanding",
+                    BindingFlags.Public | BindingFlags.Instance);
+                _isClaimed = structure.GetProperty("IsClaimedByPlayer",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                _markClaimed = structure.GetMethod("MarkAsClaimedByPlayer",
+                    BindingFlags.Public | BindingFlags.Instance);
+                _canAdapt = _buildingType.GetProperty("CanAdapt",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                _draft = structure.GetProperty("Draft",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                _buildWork = structure.GetProperty("BuildWork",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                _isDone = structure.GetProperty("IsDone",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance).GetGetMethod();
+                _getId = structure.GetMethod("GetId", BindingFlags.Public | BindingFlags.Instance);
+
+                Type adapt = ReflectionUtil.FindType("Controllers.AdaptController");
+                if (adapt != null)
+                {
+                    _canBeFullyAdapted = adapt.GetMethod("CanBeFullyAdapted",
+                        BindingFlags.Public | BindingFlags.Instance);
+                    _startFullAdapt = adapt.GetMethod("StartFullAdapt",
+                        BindingFlags.Public | BindingFlags.Instance);
+                }
+                Type work = ReflectionUtil.FindType(
+                    "Gameplay.Units.Player.Workers.WorkSystem.WorkBase");
+                if (work != null)
+                    _progress = work.GetProperty("Progress", BindingFlags.Public | BindingFlags.Instance);
+
+                Type component = ReflectionUtil.FindType("UnityEngine.Component");
+                if (component != null)
+                {
+                    _transform = component.GetProperty("transform", BindingFlags.Public | BindingFlags.Instance);
+                    if (_transform != null)
+                        _position = _transform.PropertyType.GetProperty("position",
+                            BindingFlags.Public | BindingFlags.Instance);
+                }
+
+                _bound = _buildings != null && _isStanding != null && _canAdapt != null
+                         && _startFullAdapt != null && _buildWork != null
+                         && _transform != null && _position != null;
+                if (!_bound) _why = "adoption spine incomplete";
+                return _bound;
+            }
+            catch (Exception e)
+            {
+                _why = e.Message;
+                return false;
+            }
+        }
+
+        public static void Unbind()
+        {
+            _bound = false;
+            Claims.Clear();
+            ExecuteCache.Clear();
+            _nextHandle = 1;
+            _why = "unbound";
+        }
+
+        public static void Reset()
+        {
+            Claims.Clear();
+            _nextHandle = 1;
+        }
+
+        // ---------------------------------------------------------------- start
+
+        /// <summary>
+        /// Adopt the nearest building the vanilla cursor would accept for this
+        /// blueprint. Null = work started; otherwise the refusal in plain words.
+        /// </summary>
+        public static string Start(string draftId, float x, float z, out int handle)
+        {
+            handle = 0;
+            if (!_bound) return "接管未就绪：" + _why;
+            if (!NetTreasury.Native) return "B 的钱包未就绪：" + NetTreasury.Unavailable;
+
+            object draft;
+            string draftError;
+            object building;
+            string findError;
+            building = FindTarget(draftId, x, z, out draft, out draftError, out findError);
+            if (building == null) return findError ?? draftError ?? "附近没有可接管的建筑";
+
+            try
+            {
+                if (!NetBuild.AttachPurse(building)) return "接管失败：钱包无法接入";
+                object adapt = GameBridge.Resolve("Controllers.AdaptController");
+                if (adapt == null) return "接管失败：适配控制器不在场景里";
+                _startFullAdapt.Invoke(adapt, new[] { building, draft });
+
+                object work = _buildWork.GetValue(building, null);
+                NetBuild.IsolateFromHost(work);
+
+                var claim = new Claim
+                {
+                    Handle = _nextHandle++,
+                    Building = building,
+                    Work = work,
+                    DraftId = draftId,
+                    X = x,
+                    Z = z
+                };
+                Claims.Add(claim);
+                handle = claim.Handle;
+                ModPackLog.Info("adopting #" + claim.Handle + " " + draftId
+                                + " at " + x.ToString("0") + "," + z.ToString("0"));
+                return null;
+            }
+            catch (Exception e)
+            {
+                return "接管失败：" + e.Message;
+            }
+        }
+
+        private static object FindTarget(string draftId, float x, float z,
+                                         out object draft, out string draftError,
+                                         out string findError)
+        {
+            draft = null;
+            draftError = null;
+            findError = null;
+            try
+            {
+                Type datasType = ReflectionUtil.FindType("Data.Building.BuildingsDatas");
+                PropertyInfo instance = datasType == null ? null
+                    : datasType.GetProperty("Instance",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                object datas = instance == null ? null : instance.GetValue(null, null);
+                MethodInfo byId = datasType == null ? null
+                    : datasType.GetMethod("GetPlaceableObjectDraftById",
+                        BindingFlags.Public | BindingFlags.Instance);
+                draft = datas == null || byId == null ? null : byId.Invoke(datas, new object[] { draftId });
+                if (draft == null)
+                {
+                    draftError = "目录里没有这个建筑";
+                    return null;
+                }
+
+                object controller = GameBridge.Resolve("Controllers.BuildingsController");
+                object adapt = GameBridge.Resolve("Controllers.AdaptController");
+                if (controller == null || adapt == null)
+                {
+                    findError = "场景里没有建筑控制器";
+                    return null;
+                }
+                IEnumerable list = _buildings.GetValue(controller, null) as IEnumerable;
+                if (list == null)
+                {
+                    findError = "建筑列表为空";
+                    return null;
+                }
+
+                object best = null;
+                float bestDistance = Reach * Reach;
+                foreach (object item in list)
+                {
+                    if (item == null) continue;
+                    if (!_buildingType.IsInstanceOfType(item)) continue;
+                    if (!(bool)_isStanding.Invoke(item, null)) continue;
+                    if (_isClaimed != null && (bool)_isClaimed.GetValue(item, null)) continue;
+                    if (_canAdapt != null && !(bool)_canAdapt.GetValue(item, null)) continue;
+                    bool full = _canBeFullyAdapted == null
+                                || (bool)_canBeFullyAdapted.Invoke(adapt, new[] { item });
+                    if (!full) continue;                     // partial adapt is a drag flow
+                    if (_draft.GetValue(item, null) == null) continue;
+
+                    float bx, bz;
+                    if (!PositionOf(item, out bx, out bz)) continue;
+                    float dx = bx - x;
+                    float dz = bz - z;
+                    float distance = dx * dx + dz * dz;
+                    if (distance > bestDistance) continue;
+                    bestDistance = distance;
+                    best = item;
+                }
+                if (best == null) findError = "附近没有可接管的建筑（或它太大，只能局部改造）";
+                return best;
+            }
+            catch (Exception e)
+            {
+                findError = "找建筑失败：" + e.Message;
+                return null;
+            }
+        }
+
+        private static bool PositionOf(object building, out float x, out float z)
+        {
+            x = z = 0f;
+            try
+            {
+                object transform = _transform.GetValue(building, null);
+                object v = transform == null ? null : _position.GetValue(transform, null);
+                if (v == null) return false;
+                UnityEngine.Vector3 p = (UnityEngine.Vector3)v;
+                x = p.x;
+                z = p.z;
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        // ----------------------------------------------------------------- tick
+
+        /// <summary>
+        /// B's builders work the claims. Finishing one produces the op the peer
+        /// needs to flip the same building in its own world.
+        /// </summary>
+        public static List<BuildingOp> Tick(float dt)
+        {
+            var finished = new List<BuildingOp>();
+            if (!_bound || Claims.Count == 0) return finished;
+            for (int i = Claims.Count - 1; i >= 0; i--)
+            {
+                Claim claim = Claims[i];
+                try
+                {
+                    if (claim.Work == null) claim.Work = _buildWork.GetValue(claim.Building, null);
+                    if (claim.Work == null || (bool)_isDone.Invoke(claim.Building, null))
+                    {
+                        Finish(claim);
+                        Claims.RemoveAt(i);
+                        string key = _getId == null ? null
+                            : _getId.Invoke(claim.Building, null) as string;
+                        if (!string.IsNullOrEmpty(key))
+                            finished.Add(new BuildingOp
+                            {
+                                Op = BuildingOp.OpAdopted,
+                                Key = key,
+                                DraftId = claim.DraftId
+                            });
+                        continue;
+                    }
+                    object[] builders = NetBuild.BuilderSource == null
+                        ? null : NetBuild.BuilderSource(claim.X, claim.Z);
+                    claim.Builders = builders == null ? 0 : builders.Length;
+                    if (claim.Builders == 0) continue;
+                    for (int b = 0; b < builders.Length; b++)
+                        Execute(claim.Work, builders[b]);
+                }
+                catch (Exception)
+                {
+                    Claims.RemoveAt(i);
+                }
+            }
+            return finished;
+        }
+
+        private static void Finish(Claim claim)
+        {
+            try
+            {
+                bool claimed = _isClaimed != null && (bool)_isClaimed.GetValue(claim.Building, null);
+                if (!claimed && _markClaimed != null) _markClaimed.Invoke(claim.Building, null);
+                ModPackLog.Info("adopted " + claim.DraftId + " (#" + claim.Handle + ")");
+            }
+            catch (Exception e) { ModPackLog.Warn("adopt finish: " + e.Message); }
+        }
+
+        private static void Execute(object work, object worker)
+        {
+            if (work == null || worker == null) return;
+            Type t = work.GetType();
+            MethodInfo execute;
+            if (!ExecuteCache.TryGetValue(t, out execute))
+            {
+                foreach (MethodInfo m in t.GetMethods(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    if (m.Name != "Execute") continue;
+                    ParameterInfo[] ps = m.GetParameters();
+                    if (ps.Length != 1) continue;
+                    if (!ps[0].ParameterType.IsAssignableFrom(worker.GetType())) continue;
+                    execute = m;
+                    break;
+                }
+                ExecuteCache[t] = execute;
+            }
+            if (execute != null) execute.Invoke(work, new[] { worker });
+        }
+
+        // -------------------------------------------------------- partial adapt
+
+        private static bool _partialBound;
+        private static FieldInfo _materialField;       // Building.BuildingMaterialChanger
+        private static PropertyInfo _partialProp;      // Building.PartialBuildingHandler
+        private static MethodInfo _setStyle;           // MaterialChanger.SetAdaptationStyle(enum)
+        private static MethodInfo _setProgress;        // MaterialChanger.SetShowingAdaptationProgress
+        private static MethodInfo _setCompleted;       // MaterialChanger.SetAdaptationCompleted
+        private static MethodInfo _setTarget;          // PartialHandler.SetTargetValue(float)
+        private static MethodInfo _startAdapt;         // Building.StartAdapt(draft)
+        private static MethodInfo _startExtraAdapt;    // Building.StartExtraAdapt()
+
+        /// <summary>
+        /// Resolve the partial-adaptation spine. All of these are the same calls the game
+        /// makes in AdaptController.StartFullAdapt / HandleOnDeselect, so replicating them
+        /// keeps the site, the cost and the progress native.
+        /// </summary>
+        private static bool BindPartial()
+        {
+            if (_partialBound) return _materialField != null;
+            _partialBound = true;
+            Type building = ReflectionUtil.FindType("Gameplay.Buildings.Building");
+            if (building == null) return false;
+            _materialField = building.GetField("BuildingMaterialChanger",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            _partialProp = building.GetProperty("PartialBuildingHandler",
+                BindingFlags.Public | BindingFlags.Instance);
+            _startAdapt = building.GetMethod("StartAdapt", BindingFlags.Public | BindingFlags.Instance);
+            _startExtraAdapt = building.GetMethod("StartExtraAdapt",
+                BindingFlags.Public | BindingFlags.Instance);
+
+            Type material = _materialField == null ? null : _materialField.FieldType;
+            if (material != null)
+            {
+                _setStyle = material.GetMethod("SetAdaptationStyle",
+                    BindingFlags.Public | BindingFlags.Instance);
+                _setProgress = material.GetMethod("SetShowingAdaptationProgress",
+                    BindingFlags.Public | BindingFlags.Instance);
+                _setCompleted = material.GetMethod("SetAdaptationCompleted",
+                    BindingFlags.Public | BindingFlags.Instance);
+            }
+            Type handler = _partialProp == null ? null : _partialProp.PropertyType;
+            if (handler != null)
+                _setTarget = handler.GetMethod("SetTargetValue",
+                    BindingFlags.Public | BindingFlags.Instance);
+
+            return _materialField != null && _partialProp != null && _setTarget != null
+                   && _startAdapt != null && _setStyle != null;
+        }
+
+        /// <summary>Is a partial adaptation something this build can carry out?</summary>
+        public static bool PartialReady { get { return BindPartial(); } }
+
+        /// <summary>
+        /// Start the same partial adaptation the guest just dragged, on this machine.
+        /// Mirrors AdaptController.StartFullAdapt (BuildingMaterialChanger + SetTargetValue)
+        /// and then HandleOnDeselect's commit (StartAdapt / StartExtraAdapt), with the
+        /// value the player dragged instead of 1.
+        /// </summary>
+        public static string StartPartial(string buildingId, string draftId, bool horizontal,
+                                          float value, bool extra)
+        {
+            if (!_bound) return "接管未就绪：" + _why;
+            if (!BindPartial()) return "局部改造接口缺失";
+            if (string.IsNullOrEmpty(buildingId)) return "没有目标建筑";
+            object building = FindLocalById(buildingId);
+            if (building == null) return "本机找不到这栋楼";
+            object draft = DraftById(draftId);
+            if (draft == null) return "没有这个蓝图";
+
+            if (value < 0.05f) value = 0.05f;
+            if (value > 0.99f) value = 0.99f;
+
+            try
+            {
+                if (NetTreasury.Native) NetBuild.AttachPurse(building);
+                object material = _materialField.GetValue(building);
+                if (material == null) return "没有材质组件";
+                ParameterInfo[] styleParams = _setStyle.GetParameters();
+                if (styleParams.Length != 1 || !styleParams[0].ParameterType.IsEnum)
+                    return "改造样式接口不对";
+                object style = Enum.Parse(styleParams[0].ParameterType,
+                    horizontal ? "Horizontal" : "Vertical");
+                _setStyle.Invoke(material, new[] { style });
+                if (_setProgress != null) _setProgress.Invoke(material, new object[] { true });
+                if (_setCompleted != null) _setCompleted.Invoke(material, new object[] { false });
+
+                object handler = _partialProp.GetValue(building, null);
+                if (handler == null) return "没有局部改造组件";
+                _setTarget.Invoke(handler, new object[] { value });
+
+                if (extra)
+                {
+                    if (_startExtraAdapt == null) return "这台版本不支持追加改造";
+                    _startExtraAdapt.Invoke(building, null);
+                }
+                else
+                {
+                    _startAdapt.Invoke(building, new[] { draft });
+                }
+                ModPackLog.Info("partial adapt: " + draftId + " at " + value.ToString("0.00")
+                                + (extra ? " (extra)" : ""));
+                return null;
+            }
+            catch (Exception e)
+            {
+                return "局部改造失败：" + e.Message;
+            }
+        }
+
+        // ------------------------------------------------------- peer's side
+
+        /// <summary>
+        /// Apply an adoption the peer reported: the local copy of that building is
+        /// adapted through the native call, so both screens show the same house.
+        /// </summary>
+        public static bool ApplyAdopted(string key, string draftId)
+        {
+            LastApplyError = null;
+            if (!_bound) { LastApplyError = "接管未就绪：" + _why; return false; }
+            if (string.IsNullOrEmpty(key)) { LastApplyError = "没有目标建筑"; return false; }
+            object building = FindLocalById(key);
+            if (building == null) { LastApplyError = "本机找不到这栋楼"; return false; }
+            object draft = DraftById(draftId);
+            if (draft == null) { LastApplyError = "没有这个蓝图"; return false; }
+            try
+            {
+                if (NetTreasury.Native) NetBuild.AttachPurse(building);
+                MethodInfo adapt = building.GetType().GetMethod("AdaptImmediately",
+                    BindingFlags.Public | BindingFlags.Instance);
+                if (adapt == null) return false;
+                ParameterInfo[] ps = adapt.GetParameters();
+                object[] args = new object[ps.Length];
+                args[0] = draft;
+                for (int i = 1; i < ps.Length; i++)
+                    args[i] = ps[i].ParameterType.IsValueType
+                        ? Activator.CreateInstance(ps[i].ParameterType) : null;
+                if (ps.Length > 1) args[1] = Enum.ToObject(ps[1].ParameterType, 0);   // AdaptationStyle.Vertical
+                if (ps.Length > 2) args[2] = 1f;                                      // fully adapted
+                if (ps.Length > 3) args[3] = true;
+                if (ps.Length > 4) args[4] = true;                                    // force
+                adapt.Invoke(building, args);
+                // the guest's own copy must stop offering the same house, exactly like
+                // the host's copy does when it finishes the claim
+                bool claimed = _isClaimed != null && (bool)_isClaimed.GetValue(building, null);
+                if (!claimed && _markClaimed != null) _markClaimed.Invoke(building, null);
+                return true;
+            }
+            catch (Exception e)
+            {
+                LastApplyError = e.Message;
+                ModPackLog.Warn("adopt apply: " + e.Message);
+                return false;
+            }
+        }
+
+        private static object FindLocalById(string key)
+        {
+            try
+            {
+                object controller = GameBridge.Resolve("Controllers.BuildingsController");
+                IEnumerable list = controller == null ? null
+                    : _buildings.GetValue(controller, null) as IEnumerable;
+                if (list == null) return null;
+                foreach (object item in list)
+                {
+                    if (item == null) continue;
+                    if (_getId == null) continue;
+                    string id = _getId.Invoke(item, null) as string;
+                    if (id == key) return item;
+                }
+            }
+            catch (Exception) { }
+            return null;
+        }
+
+        private static object DraftById(string draftId)
+        {
+            try
+            {
+                Type datasType = ReflectionUtil.FindType("Data.Building.BuildingsDatas");
+                PropertyInfo instance = datasType.GetProperty("Instance",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                object datas = instance.GetValue(null, null);
+                MethodInfo byId = datasType.GetMethod("GetPlaceableObjectDraftById",
+                    BindingFlags.Public | BindingFlags.Instance);
+                return datas == null ? null : byId.Invoke(datas, new object[] { draftId });
+            }
+            catch (Exception) { return null; }
+        }
+
+        // --------------------------------------------------------- presentation
+
+        public static string Line()
+        {
+            if (Claims.Count == 0) return "";
+            Claim claim = Claims[0];
+            float progress = 0f;
+            try
+            {
+                if (claim.Work != null && _progress != null)
+                    progress = Convert.ToSingle(_progress.GetValue(claim.Work, null));
+            }
+            catch (Exception) { }
+            string name = claim.DraftId ?? "";
+            if (name.StartsWith("bld_")) name = name.Substring(4);
+            return "接管 " + name + " " + (int)Math.Round(progress * 100f) + "%　在场 "
+                   + claim.Builders + " 人"
+                   + (Claims.Count > 1 ? "　另有 " + (Claims.Count - 1) + " 处" : "");
+        }
+    }
+}

@@ -1,0 +1,555 @@
+using System;
+using System.IO;
+using System.Reflection;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace IFZ.ModPack
+{
+    /// <summary>
+    /// Runtime HUD overlay. IMPORTANT: this class holds NO compile-time reference to
+    /// UnityEngine.UI / TextMeshPro. Every UI object is created through reflection, so the
+    /// offline .NET 8 harness (which has no UI assemblies) can still compile and test the pure
+    /// text logic, while the real Mono game builds a genuine uGUI Canvas at runtime.
+    ///
+    /// Why reflection instead of a prefab: the game ships its UI as packed prefabs in
+    /// resources.assets, and an external AssetBundle is not loaded by the game at all. A
+    /// prefab we ship cannot be deserialised into the game's type universe. Runtime creation
+    /// through the engine's own public API is the supported path.
+    ///
+    /// Sprites: Texture2D.LoadImage + Sprite.Create can turn ANY PNG on disk into a real Sprite
+    /// at runtime, so new UI art needs no atlas rebuild and no game file replacement.
+    /// </summary>
+    public static class ModPackHud
+    {
+        private static object _root;
+        private static object _text;
+        private static object _image;
+        private static object _decisionRoot;
+        private static object _decisionText;
+        private static object _decisionImage;
+        private static object _decisionAccent;
+        private static float _decisionT;
+        private static float _decisionTarget;
+        private static bool _decisionPanelActive;
+        private static bool _decisionAnimated = true;
+        private static MethodInfo _decisionSetActive;
+        private const float DecisionBaseY = 170f;
+        private static string _line1 = "";
+        private static string _line2 = "";
+        private static string _line3 = "";
+        private static string _netLine = "";
+        private static string _decision = "";
+        private static bool _warned;
+
+        public static bool Created { get { return _root != null; } }
+        public static string Text { get { return Combine(); } }
+        public static string DecisionText { get { return _decision; } }
+
+        public static void SetSolarTerm(string line) { _line1 = line ?? ""; Refresh(); }
+        public static void SetStatus(string line) { _line2 = line ?? ""; Refresh(); }
+        /// <summary>Third line: transient layer state (decoy countdown). Empty clears it.</summary>
+        public static void SetDecoyLine(string line) { _line3 = line ?? ""; Refresh(); }
+
+        /// <summary>Fourth line: multiplayer status (peer, latency, pact, chat). Empty clears.</summary>
+        public static void SetNetLine(string line) { _netLine = line ?? ""; Refresh(); }
+        public static void SetDecision(string text)
+        {
+            string next = text ?? "";
+            if (_decision == next) return;
+            _decision = next;
+            if (_decisionText == null) return;   // HUD not built yet
+            if (next.Length == 0)
+            {
+                _decisionTarget = 0f;            // animate out; Tick deactivates at the end
+                return;
+            }
+            _decisionTarget = 1f;
+            _decisionT = 0f;                     // a new demand pops in again
+            SetPanelActive(true);
+            ApplyDecisionVisual(0f);
+            RefreshDecision();
+        }
+
+        public static string Combine()
+        {
+            var lines = new List<string>();
+            if (_line1.Length > 0) lines.Add(_line1);
+            if (_line2.Length > 0) lines.Add(_line2);
+            if (_line3.Length > 0) lines.Add(_line3);
+            if (_netLine.Length > 0) lines.Add(_netLine);
+            return string.Join("\n", lines.ToArray());
+        }
+
+        public static string StatusLine(bool weather, bool logistics, float security, int budgetScale)
+        {
+            // The old line exposed layer switches and frame-budget internals. Players get
+            // a chore first; otherwise a plain-language reading of the day.
+            // audit F-005: "Armed" means the layer is enabled, not that a chore
+            // exists. Gate on the live chore so the daily reading still renders.
+            if (ContractBoard.Armed && ContractBoard.Active != null)
+                return ContractBoard.StatusLine();
+            string sky = weather ? "天气有人盯着" : "天气随它去";
+            string store = logistics ? "库房清点过了" : "库房还没清点";
+            string night = security > 0.66f ? "夜里安稳"
+                          : (security > 0.33f ? "夜里有点动静" : "今夜难熬");
+            string screen = budgetScale > 1 ? "画面略紧" : "画面顺畅";
+            return "今日 | " + sky + " · " + store + " · " + night + " · " + screen;
+        }
+
+        public static void Apply(HudSection section)
+        {
+            RemoveAll();
+            _decisionAnimated = section == null || section.DecisionAnimations;
+            if (section == null || !section.Enabled) return;
+            try
+            {
+                Type goType = ReflectionUtil.FindType("UnityEngine.GameObject");
+                Type canvasType = ReflectionUtil.FindType("UnityEngine.Canvas");
+                Type textType = ReflectionUtil.FindType("UnityEngine.UI.Text");
+                if (goType == null || canvasType == null || textType == null)
+                {
+                    WarnOnce("uGUI types unavailable; HUD skipped (expected in the offline harness)");
+                    return;
+                }
+
+                MethodInfo add = goType.GetMethod("AddComponent", new Type[] { typeof(Type) });
+                if (add == null) { WarnOnce("GameObject.AddComponent(Type) unavailable"); return; }
+
+                _root = Activator.CreateInstance(goType, new object[] { "IFZ.ModPack.HUD" });
+                object canvas = add.Invoke(_root, new object[] { canvasType });
+                SetEnum(canvas, "renderMode", "ScreenSpaceOverlay");
+                Set(canvas, "sortingOrder", 1000);
+                DontDestroy(_root);
+
+                Type scalerType = ReflectionUtil.FindType("UnityEngine.UI.CanvasScaler");
+                if (scalerType != null) add.Invoke(_root, new object[] { scalerType });
+                Type raycasterType = ReflectionUtil.FindType("UnityEngine.UI.GraphicRaycaster");
+                if (raycasterType != null) add.Invoke(_root, new object[] { raycasterType });
+
+                object panel = Activator.CreateInstance(goType, new object[] { "Panel" });
+                Parent(panel, _root);
+                Type imageType = ReflectionUtil.FindType("UnityEngine.UI.Image");
+                if (imageType != null)
+                {
+                    _image = add.Invoke(panel, new object[] { imageType });
+                    Set(_image, "raycastTarget", false);
+                    // Bottom-left: the game owns the top-left with its resource and time
+                    // panels, so a HUD there sat on top of vanilla UI. Bottom is clear.
+                    // Several one-line rows stack here (sky, chores, link, alerts). A 56px
+                    // panel clipped the lower rows, so enforce a floor tall enough for five.
+                    float hudH = section.Height < 96f ? 96f : section.Height;
+                    Rect(panel, 0f, 0f, 0f, 0f, 0f, 0f,
+                         section.ScreenX, section.ScreenY, section.Width, hudH);
+                    object sprite = string.IsNullOrEmpty(section.IconPng)
+                        ? null : LoadSpriteFromPng(AssetPath(section.IconPng));
+                    if (sprite != null)
+                    {
+                        Set(_image, "sprite", sprite);
+                        SetColor(_image, "color", 1f, 1f, 1f, 1f);
+                    }
+                    else SetColor(_image, "color", 0.04f, 0.06f, 0.09f, 0.72f);
+                }
+
+                object label = Activator.CreateInstance(goType, new object[] { "Label" });
+                Parent(label, panel);
+                _text = add.Invoke(label, new object[] { textType });
+                SetFont(_text, section.FontName, section.FontSize);
+                SetColor(_text, "color", 0.93f, 0.95f, 0.88f, 1f);
+                Set(_text, "raycastTarget", false);
+                Rect(label, 0f, 0f, 0f, 1f, 0f, 0.5f, 58f, 0f, 360f, 0f);
+                CreateDecisionPanel(goType, textType, imageType, add, section);
+                Refresh();
+                ModPackLog.Info("HUD overlay created | uGUI runtime, sprites loadable from PNG");
+            }
+            catch (Exception e)
+            {
+                WarnOnce("HUD creation failed: " + e.Message);
+                _root = _text = _image = null;
+            }
+        }
+
+        /// <summary>
+        /// Second overlay, bottom-centre: the decision prompt. It reads like a dispatch slip
+        /// (flat slate panel with an amber left rule), enters with an ease-out-expo slide and
+        /// never blocks input. Only transform and opacity animate - no layout, no bounce.
+        /// </summary>
+        private static void CreateDecisionPanel(Type goType, Type textType, Type imageType,
+                                                MethodInfo add, HudSection section)
+        {
+            try
+            {
+                _decisionRoot = Activator.CreateInstance(goType, new object[] { "IFZ.ModPack.Decision" });
+                Parent(_decisionRoot, _root);
+                if (imageType != null)
+                {
+                    _decisionImage = add.Invoke(_decisionRoot, new object[] { imageType });
+                    Set(_decisionImage, "raycastTarget", false);
+                    Rect(_decisionRoot, 0.5f, 0f, 0.5f, 0f, 0.5f, 0f, 0f, DecisionBaseY, 760f, 170f);
+                    SetColor(_decisionImage, "color", 0.04f, 0.06f, 0.09f, 0f);
+
+                    // Amber left rule: the one intentional accent, like a stamped dispatch slip.
+                    object accent = Activator.CreateInstance(goType, new object[] { "DecisionAccent" });
+                    Parent(accent, _decisionRoot);
+                    _decisionAccent = add.Invoke(accent, new object[] { imageType });
+                    Set(_decisionAccent, "raycastTarget", false);
+                    Rect(accent, 0f, 0f, 0f, 1f, 0f, 0.5f, 0f, 0f, 3f, 0f);
+                    SetColor(_decisionAccent, "color", 0.93f, 0.70f, 0.36f, 0f);
+                }
+
+                object label = Activator.CreateInstance(goType, new object[] { "DecisionLabel" });
+                Parent(label, _decisionRoot);
+                _decisionText = add.Invoke(label, new object[] { textType });
+                SetFont(_decisionText, section.FontName, section.FontSize + 1);
+                SetColor(_decisionText, "color", 0.94f, 0.92f, 0.84f, 0f);
+                Set(_decisionText, "raycastTarget", false);
+                Set(_decisionText, "supportRichText", true);
+                SetEnum(_decisionText, "alignment", "UpperLeft");
+                SetEnum(_decisionText, "horizontalOverflow", "Wrap");
+                SetEnum(_decisionText, "verticalOverflow", "Overflow");
+                Rect(label, 0f, 0f, 1f, 1f, 0.5f, 0.5f, 0f, 0f, -44f, -28f);
+
+                _decisionPanelActive = false;
+                SetActiveRaw(false);
+                RefreshDecision();
+                if (_decision.Length > 0)
+                {
+                    _decisionTarget = 1f;
+                    _decisionT = 1f;
+                    SetPanelActive(true);
+                    ApplyDecisionVisual(1f);
+                }
+                else
+                {
+                    _decisionTarget = 0f;
+                    _decisionT = 0f;
+                }
+            }
+            catch (Exception e)
+            {
+                ModPackLog.VerboseInfo("decision panel: " + e.Message);
+            }
+        }
+
+        /// <summary>Per-frame popup tween. Cheap when no prompt is on screen.</summary>
+        public static void Tick(float dt)
+        {
+            if (_decisionRoot == null) return;
+            if (Math.Abs(_decisionT - _decisionTarget) < 0.0005f)
+            {
+                _decisionT = _decisionTarget;
+                ApplyDecisionVisual(_decisionT);
+                if (_decisionTarget <= 0f) SetPanelActive(false);
+                return;
+            }
+
+            float duration = _decisionTarget > 0.5f
+                ? HudMotion.EnterSeconds : HudMotion.ExitSeconds;
+            if (duration <= 0.001f) duration = 0.001f;
+            float step = (dt <= 0f ? 0.016f : dt) / duration;
+            if (_decisionT < _decisionTarget) _decisionT = Mathf.Min(_decisionTarget, _decisionT + step);
+            else _decisionT = Mathf.Max(_decisionTarget, _decisionT - step);
+            ApplyDecisionVisual(_decisionT);
+            if (_decisionTarget <= 0f && _decisionT <= 0.0005f) SetPanelActive(false);
+        }
+
+        private static void ApplyDecisionVisual(float t)
+        {
+            if (_decisionRoot == null) return;
+            float alpha = HudMotion.Alpha(t);
+            SetColor(_decisionImage, "color", 0.04f, 0.06f, 0.09f, 0.92f * alpha);
+            SetColor(_decisionAccent, "color", 0.93f, 0.70f, 0.36f, alpha);
+            SetColor(_decisionText, "color", 0.94f, 0.92f, 0.84f, alpha);
+            if (_decisionAnimated)
+            {
+                SetAnchoredPosition(_decisionRoot, 0f, DecisionBaseY + HudMotion.Slide(t));
+                SetLocalScale(_decisionRoot, HudMotion.Scale(t));
+            }
+            else
+            {
+                // Reduced motion: crossfade only, no spatial movement.
+                SetAnchoredPosition(_decisionRoot, 0f, DecisionBaseY);
+                SetLocalScale(_decisionRoot, 1f);
+            }
+        }
+
+        private static void SetAnchoredPosition(object go, float x, float y)
+        {
+            object rt = Get(go, "transform");
+            Type vec2 = ReflectionUtil.FindType("UnityEngine.Vector2");
+            if (rt == null || vec2 == null) return;
+            try { Set(rt, "anchoredPosition", Activator.CreateInstance(vec2, x, y)); }
+            catch (Exception) { }
+        }
+
+        private static void SetLocalScale(object go, float scale)
+        {
+            object rt = Get(go, "transform");
+            Type vec3 = ReflectionUtil.FindType("UnityEngine.Vector3");
+            if (rt == null || vec3 == null) return;
+            try { Set(rt, "localScale", Activator.CreateInstance(vec3, scale, scale, 1f)); }
+            catch (Exception) { }
+        }
+
+        private static void SetPanelActive(bool active)
+        {
+            if (_decisionRoot == null || _decisionPanelActive == active) return;
+            _decisionPanelActive = active;
+            SetActiveRaw(active);
+        }
+
+        private static void SetActiveRaw(bool active)
+        {
+            try
+            {
+                if (_decisionSetActive == null)
+                    _decisionSetActive = _decisionRoot.GetType().GetMethod(
+                        "SetActive", new Type[] { typeof(bool) });
+                if (_decisionSetActive != null)
+                    _decisionSetActive.Invoke(_decisionRoot, new object[] { active });
+            }
+            catch (Exception) { }
+        }
+
+        private static void RefreshDecision()
+        {
+            if (_decisionText == null) return;
+            try { Set(_decisionText, "text", _decision); }
+            catch (Exception) { }
+        }
+
+        public static void RemoveAll()
+        {
+            if (_root != null)
+            {
+                try
+                {
+                    Type t = _root.GetType();
+                    MethodInfo destroy = typeof(UnityEngine.Object).GetMethod(
+                        "Destroy", BindingFlags.Public | BindingFlags.Static,
+                        null, new Type[] { typeof(UnityEngine.Object) }, null);
+                    if (destroy != null) destroy.Invoke(null, new object[] { _root });
+                }
+                catch (Exception) { }
+            }
+            _root = _text = _image = null;
+            _decisionRoot = _decisionText = _decisionImage = _decisionAccent = null;
+            _decisionT = _decisionTarget = 0f;
+            _decisionPanelActive = false;
+            _decisionSetActive = null;
+            _line1 = _line2 = _line3 = _netLine = _decision = "";
+        }
+
+        private static void Refresh()
+        {
+            if (_text == null) return;
+            try { Set(_text, "text", Combine()); }
+            catch (Exception) { }
+        }
+
+        /// <summary>Materialises an arbitrary PNG on disk into a real Sprite. This is the "add UI art" path.</summary>
+        public static object LoadSpriteFromPng(string path)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+                Type texType = ReflectionUtil.FindType("UnityEngine.Texture2D");
+                Type spriteType = ReflectionUtil.FindType("UnityEngine.Sprite");
+                if (texType == null || spriteType == null) return null;
+                object tex = Activator.CreateInstance(texType, new object[] { 2, 2 });
+                MethodInfo load = texType.GetMethod("LoadImage", new Type[] { typeof(byte[]) });
+                if (load == null) return null;
+                load.Invoke(tex, new object[] { File.ReadAllBytes(path) });
+                int w = Convert.ToInt32(Get(tex, "width"));
+                int h = Convert.ToInt32(Get(tex, "height"));
+                Type rectType = ReflectionUtil.FindType("UnityEngine.Rect");
+                Type vec2Type = ReflectionUtil.FindType("UnityEngine.Vector2");
+                if (rectType == null || vec2Type == null) return null;
+                object rect = Activator.CreateInstance(rectType, 0f, 0f, (float)w, (float)h);
+                object pivot = Activator.CreateInstance(vec2Type, 0.5f, 0.5f);
+                foreach (MethodInfo m in spriteType.GetMethods(BindingFlags.Public | BindingFlags.Static))
+                {
+                    if (m.Name != "Create") continue;
+                    ParameterInfo[] ps = m.GetParameters();
+                    if (ps.Length == 3)
+                        return m.Invoke(null, new object[] { tex, rect, pivot });
+                    if (ps.Length == 4)
+                        return m.Invoke(null, new object[] { tex, rect, pivot, 100f });
+                }
+                return null;
+            }
+            catch (Exception e)
+            {
+                WarnOnce("PNG sprite load failed: " + e.Message);
+                return null;
+            }
+        }
+
+        /// <summary>Proof that existing UI art can also be REPLACED, not just added.</summary>
+        public static bool TryReplaceSprite(object target, string member, string pngPath)
+        {
+            if (target == null || string.IsNullOrEmpty(member)) return false;
+            object sprite = LoadSpriteFromPng(pngPath);
+            if (sprite == null) return false;
+            try { Set(target, member, sprite); return true; }
+            catch (Exception) { return false; }
+        }
+
+        public static string AssetPath(string fileName)
+        {
+            // The installer copies modpack/assets into <game>/IFZ.ModPack/assets.
+            try
+            {
+                return Path.Combine(Application.dataPath, "..", "IFZ.ModPack", "assets", fileName);
+            }
+            catch (Exception) { return fileName; }
+        }
+
+        // -------------------------------------------------------------- reflection helpers
+
+        private static object Get(object target, string name)
+        {
+            if (target == null) return null;
+            Type t = target.GetType();
+            PropertyInfo p = t.GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
+            if (p != null && p.CanRead) return p.GetValue(target, null);
+            FieldInfo f = t.GetField(name, BindingFlags.Public | BindingFlags.Instance);
+            return f == null ? null : f.GetValue(target);
+        }
+
+        private static void Set(object target, string name, object value)
+        {
+            if (target == null || value == null) return;
+            Type t = target.GetType();
+            PropertyInfo p = t.GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
+            if (p != null && p.CanWrite) { p.SetValue(target, value, null); return; }
+            FieldInfo f = t.GetField(name, BindingFlags.Public | BindingFlags.Instance);
+            if (f != null) f.SetValue(target, value);
+        }
+
+        private static void SetEnum(object target, string name, string value)
+        {
+            if (target == null) return;
+            PropertyInfo p = target.GetType().GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
+            if (p == null || !p.CanWrite) return;
+            try { p.SetValue(target, Enum.Parse(p.PropertyType, value), null); }
+            catch (Exception) { }
+        }
+
+        private static void SetColor(object target, string name, float r, float g, float b, float a)
+        {
+            Type colorType = ReflectionUtil.FindType("UnityEngine.Color");
+            if (colorType == null) return;
+            try { Set(target, name, Activator.CreateInstance(colorType, r, g, b, a)); }
+            catch (Exception) { }
+        }
+
+        private static void SetFont(object target, string osFont, int size)
+        {
+            try
+            {
+                Type fontType = ReflectionUtil.FindType("UnityEngine.Font");
+                MethodInfo create = fontType == null ? null : fontType.GetMethod(
+                    "CreateDynamicFontFromOSFont", BindingFlags.Public | BindingFlags.Static,
+                    null, new Type[] { typeof(string), typeof(int) }, null);
+                if (create != null) Set(target, "font", create.Invoke(null, new object[] { osFont, size }));
+                Set(target, "fontSize", size);
+            }
+            catch (Exception) { }
+        }
+
+        private static void DontDestroy(object go)
+        {
+            try
+            {
+                MethodInfo m = typeof(UnityEngine.Object).GetMethod("DontDestroyOnLoad",
+                    BindingFlags.Public | BindingFlags.Static, null,
+                    new Type[] { typeof(UnityEngine.Object) }, null);
+                if (m != null) m.Invoke(null, new object[] { go });
+            }
+            catch (Exception) { }
+        }
+
+        private static void Parent(object child, object parent)
+        {
+            object ct = Get(child, "transform");
+            object pt = Get(parent, "transform");
+            if (ct == null || pt == null) return;
+            MethodInfo m = ct.GetType().GetMethod("SetParent",
+                new Type[] { pt.GetType(), typeof(bool) });
+            if (m != null) m.Invoke(ct, new object[] { pt, false });
+            else
+            {
+                MethodInfo m2 = ct.GetType().GetMethod("SetParent", new Type[] { pt.GetType() });
+                if (m2 != null) m2.Invoke(ct, new object[] { pt });
+            }
+        }
+
+        private static void Rect(object go, float aminX, float aminY, float amaxX, float amaxY,
+                                 float pivotX, float pivotY, float posX, float posY,
+                                 float sizeX, float sizeY)
+        {
+            object rt = Get(go, "transform");
+            Type vec2 = ReflectionUtil.FindType("UnityEngine.Vector2");
+            if (rt == null || vec2 == null) return;
+            try
+            {
+                Set(rt, "anchorMin", Activator.CreateInstance(vec2, aminX, aminY));
+                Set(rt, "anchorMax", Activator.CreateInstance(vec2, amaxX, amaxY));
+                Set(rt, "pivot", Activator.CreateInstance(vec2, pivotX, pivotY));
+                Set(rt, "anchoredPosition", Activator.CreateInstance(vec2, posX, posY));
+                Set(rt, "sizeDelta", Activator.CreateInstance(vec2, sizeX, sizeY));
+            }
+            catch (Exception) { }
+        }
+
+        private static void WarnOnce(string message)
+        {
+            if (_warned) return;
+            _warned = true;
+            ModPackLog.Warn("HUD: " + message);
+        }
+    }
+
+    /// <summary>
+    /// Pure motion math for the decision popup, kept out of the uGUI reflection path so the
+    /// easing, slide and scale are testable without a canvas. The curve is ease-out-expo
+    /// (no bounce, no elastic): fast commitment, smooth deceleration. Exits are ~75% of the
+    /// entrance, per the motion-design rule.
+    /// </summary>
+    public static class HudMotion
+    {
+        public const float EnterSeconds = 0.24f;
+        public const float ExitSeconds = 0.18f;
+        public const float SlidePixels = 26f;
+        public const float ScaleFrom = 0.96f;
+
+        public static float Clamp01(float v)
+        {
+            if (v < 0f) return 0f;
+            return v > 1f ? 1f : v;
+        }
+
+        public static float EaseOutExpo(float t)
+        {
+            t = Clamp01(t);
+            if (t >= 1f) return 1f;
+            return 1f - (float)Math.Pow(2, -10 * t);
+        }
+
+        public static float Slide(float t)
+        {
+            return -SlidePixels * (1f - EaseOutExpo(t));
+        }
+
+        public static float Scale(float t)
+        {
+            return ScaleFrom + (1f - ScaleFrom) * EaseOutExpo(t);
+        }
+
+        public static float Alpha(float t)
+        {
+            return Clamp01(t);
+        }
+    }
+}

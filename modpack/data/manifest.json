@@ -1,0 +1,481 @@
+{
+  "purpose": "StreamingAssets overlay - plain JSON, applied by the installer",
+  "source_files": 102,
+  "skipped": 0,
+  "balanced": {
+    "dir": "Biomes",
+    "rule": "treesDensity/grassDensityModifier * 0.85",
+    "files": 22
+  },
+  "aggressive": {
+    "dir": "Biomes-aggressive",
+    "rule": "treesDensity/grassDensityModifier * 0.70",
+    "files": 22
+  },
+  "parse_repairs": {
+    "balanced": [
+      "animal_bear_north_america.json",
+      "animal_bear_north_america_transitional.json",
+      "animal_bear_south_america.json",
+      "animal_bear_south_america_transitional.json",
+      "animal_moose_eurasia_transitional.json",
+      "animal_moose_north_america.json",
+      "animal_moose_north_america_transitional.json",
+      "asia.json",
+      "belarus.json",
+      "czech_republic.json",
+      "egypt.json",
+      "finland.json",
+      "greenland.json",
+      "hungary.json",
+      "iceland.json",
+      "iran.json",
+      "japan.json",
+      "kazakhstan.json",
+      "mediterranean_north_america.json",
+      "mongolia.json",
+      "north_korea.json",
+      "norway.json",
+      "pakistan.json",
+      "portugal.json",
+      "romania.json",
+      "saudi_arabia.json",
+      "serbia.json",
+      "sweden.json",
+      "taiwan.json"
+    ],
+    "aggressive": [
+      "animal_bear_north_america.json",
+      "animal_bear_north_america_transitional.json",
+      "animal_bear_south_america.json",
+      "animal_bear_south_america_transitional.json",
+      "animal_moose_eurasia_transitional.json",
+      "animal_moose_north_america.json",
+      "animal_moose_north_america_transitional.json",
+      "asia.json",
+      "belarus.json",
+      "czech_republic.json",
+      "egypt.json",
+      "finland.json",
+      "greenland.json",
+      "hungary.json",
+      "iceland.json",
+      "iran.json",
+      "japan.json",
+      "kazakhstan.json",
+      "mediterranean_north_america.json",
+      "mongolia.json",
+      "north_korea.json",
+      "norway.json",
+      "pakistan.json",
+      "portugal.json",
+      "romania.json",
+      "saudi_arabia.json",
+      "serbia.json",
+      "sweden.json",
+      "taiwan.json"
+    ]
+  },
+  "parse_failures": {
+    "balanced": [],
+    "aggressive": []
+  },
+  "no_density_fields": {
+    "balanced": [
+      "africa.json",
+      "animal_bear_asia.json",
+      "animal_bear_asia_transitional.json",
+      "animal_bear_carpathian_mountains.json",
+      "animal_bear_carpathian_mountains_transitional.json",
+      "animal_bear_caucasus.json",
+      "animal_bear_caucasus_transitional.json",
+      "animal_bear_dinaric_mountains.json",
+      "animal_bear_dinaric_mountains_transitional.json",
+      "animal_bear_eurasia.json",
+      "animal_bear_eurasia_transitional.json",
+      "animal_bear_north_america.json",
+      "animal_bear_north_america_transitional.json",
+      "animal_bear_south_america.json",
+      "animal_bear_south_america_transitional.json",
+      "animal_moose_eurasia.json",
+      "animal_moose_eurasia_transitional.json",
+      "animal_moose_north_america.json",
+      "animal_moose_north_america_transitional.json",
+      "animals_mixed_eurasia.json",
+      "animals_mixed_eurasia_transitional.json",
+      "animals_mixed_north_america.json",
+      "animals_mixed_north_america_transitional.json",
+      "argentina.json",
+      "asia.json",
+      "australia.json",
+      "belarus.json",
+      "belgium.json",
+      "brazil.json",
+      "bulgaria.json",
+      "canada.json",
+      "china.json",
+      "czech_republic.json",
+      "egypt.json",
+      "europe.json",
+      "finland.json",
+      "france.json",
+      "germany.json",
+      "greece.json",
+      "greenland.json",
+      "hungary.json",
+      "iceland.json",
+      "india.json",
+      "indonesia.json",
+      "iran.json",
+      "italy.json",
+      "japan.json",
+      "kazakhstan.json",
+      "kenya.json",
+      "mildnorth.json",
+      "mildsouth.json",
+      "mongolia.json",
+      "netherlands.json",
+      "north_america.json",
+      "north_korea.json",
+      "norway.json",
+      "pakistan.json",
+      "poland.json",
+      "portugal.json",
+      "romania.json",
+      "russian_federation.json",
+      "rwanda.json",
+      "saudi_arabia.json",
+      "scandinavia.json",
+      "serbia.json",
+      "south_america.json",
+      "south_korea.json",
+      "spain.json",
+      "subpolarnorth.json",
+      "subpolarsouth.json",
+      "subtropicalnorth.json",
+      "subtropicalsouth.json",
+      "sweden.json",
+      "taiwan.json",
+      "togo.json",
+      "tropical.json",
+      "turkey.json",
+      "ukraine.json",
+      "united_kingdom.json",
+      "usa.json"
+    ]
+  },
+  "versions": {
+    "balanced": [
+      {
+        "file": "Biomes/alps_mountains.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes/apennine_mountains.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes/carpathian_mountains.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes/default.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes/desert_africa.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes/desert_asia.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes/desert_australia.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes/desert_north_america.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes/dinaric_mountains.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes/mediterranean.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes/mediterranean_australia.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes/mediterranean_north_america.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes/pyrenees_mountains.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes/scandinavian_mountains.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes/steppe_asia.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes/steppe_north_america.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes/sudeten_mountains.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes/taiga_eurasia.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes/taiga_north_america.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes/tropical_africa.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes/tropical_asia.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes/tropical_south_america.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      }
+    ],
+    "aggressive": [
+      {
+        "file": "Biomes-aggressive/alps_mountains.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes-aggressive/apennine_mountains.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes-aggressive/carpathian_mountains.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes-aggressive/default.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes-aggressive/desert_africa.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes-aggressive/desert_asia.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes-aggressive/desert_australia.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes-aggressive/desert_north_america.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes-aggressive/dinaric_mountains.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes-aggressive/mediterranean.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes-aggressive/mediterranean_australia.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes-aggressive/mediterranean_north_america.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes-aggressive/pyrenees_mountains.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes-aggressive/scandinavian_mountains.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes-aggressive/steppe_asia.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes-aggressive/steppe_north_america.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes-aggressive/sudeten_mountains.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes-aggressive/taiga_eurasia.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes-aggressive/taiga_north_america.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes-aggressive/tropical_africa.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes-aggressive/tropical_asia.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      },
+      {
+        "file": "Biomes-aggressive/tropical_south_america.json",
+        "changed": [
+          "treesDensity",
+          "grassDensityModifier"
+        ]
+      }
+    ]
+  }
+}

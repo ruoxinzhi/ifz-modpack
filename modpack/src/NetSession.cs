@@ -1,0 +1,370 @@
+using System;
+using System.Threading;
+
+namespace IFZ.ModPack
+{
+    public enum NetRole { Host = 0, Client = 1 }
+
+    public enum NetPhase { Idle, Linking, Handshaking, Active, Dropped }
+
+    /// <summary>
+    /// Session state machine on top of one NetLink. Handshake: the client sends
+    /// Hello (protocol + mod version), the host answers Welcome (map
+    /// fingerprint). Mismatch closes the link before any gameplay traffic -
+    /// two different mod builds would fork the same world. Heartbeat timeout
+    /// kills half-open connections the TCP stack alone would keep alive.
+    /// </summary>
+    public sealed class NetSession : IDisposable
+    {
+        public const int ProtoVersion = 1;
+        public const float HandshakeTimeoutSec = 10f;
+        public const float IdleTimeoutSec = 12f;
+
+        private NetLink _link;
+        private readonly NetRole _role;
+        private NetPhase _phase = NetPhase.Idle;
+        private string _peerName = "";
+        private string _reason = "";
+        private float _phaseClock;                 // unscaled seconds in current phase
+        private float _sinceLastRecv;
+        private int _mapFingerprint;
+        private string _modVersion = "";
+        // Host: our city tile, sent in Welcome so the guest can load the same map.
+        private int _cityTx, _cityTy, _cityZoom;
+        // Guest: city announced by the host when we joined without a map yet.
+        private bool _cityOffered;
+        private int _offeredTx, _offeredTy, _offeredZoom, _offeredFingerprint;
+
+        public NetPhase Phase { get { return _phase; } }
+        public NetRole Role { get { return _role; } }
+        public string PeerName { get { return _peerName; } }
+        public string Reason { get { return _reason; } }
+        public float RttMs { get { return _link == null ? -1f : _link.RttMs; } }
+        public bool Active { get { return _phase == NetPhase.Active; } }
+        /// <summary>Set by the host before Host(): the city tile to offer to guests.</summary>
+        public void SetCity(int tx, int ty, int zoom)
+        { _cityTx = tx; _cityTy = ty; _cityZoom = zoom; }
+        /// <summary>True when the host offered a city we must load to match the world.</summary>
+        public bool CityOffered { get { return _cityOffered; } }
+        public int OfferedTx { get { return _offeredTx; } }
+        public int OfferedTy { get { return _offeredTy; } }
+        public int OfferedZoom { get { return _offeredZoom; } }
+        public int OfferedFingerprint { get { return _offeredFingerprint; } }
+        /// <summary>Guest: once our city is loaded, call this to accept the offered map.</summary>
+        public Action OnCityInfo;
+
+        // ---- events, all raised on the Unity main thread ----
+        public Action OnActivated;
+        public Action<string> OnChat;                  // peer line
+        public Action<NetMessage> OnSnapshot;          // full state after join/reconnect
+        public Action<NetMessage> OnDelta;             // 10 Hz moving units
+        public Action<NetMessage> OnSlowState;         // 1 Hz resources / holds / pact
+        public Action<NetMessage> OnBuildings;         // structure lifecycle for the peer's world
+        public Action<NetMessage> OnUnits;             // per-person positions for the peer's world
+        public Action<NetMessage> OnGroups;            // squad destinations for the peer's world
+        public Action<NetMessage> OnWave;              // a wave the host rolled
+        public Action<NetMessage> OnCommand;           // client intent (host side)
+        public Action<NetMessage> OnCmdResult;         // host ack (client side)
+        public Action<string> OnPeerLeft;              // graceful or dropped
+
+        public NetSession(NetRole role, string modVersion)
+        {
+            _role = role;
+            _modVersion = modVersion ?? "";
+        }
+
+        // ------------------------------------------------------------ dial
+
+        /// <summary>Host: listen for the first client. Fingerprint identifies the map.</summary>
+        public void Host(int port, int mapFingerprint)
+        {
+            Begin(NetLink.Listen(port), mapFingerprint);
+        }
+
+        /// <summary>Client: dial the host by ip/port.</summary>
+        public void Join(string host, int port, int mapFingerprint)
+        {
+            Begin(NetLink.Connect(host, port), mapFingerprint);
+        }
+
+        private void Begin(NetLink link, int mapFingerprint)
+        {
+            Dispose();
+            _link = link;
+            _mapFingerprint = mapFingerprint;
+            _phase = NetPhase.Linking;
+            _phaseClock = 0f;
+            _reason = "";
+            _peerName = "";
+            link.OnDropped += delegate(string r) { Fail(r); };
+        }
+
+        private void Fail(string reason)
+        {
+            if (_phase == NetPhase.Dropped) return;
+            bool wasActive = _phase == NetPhase.Active;
+            _phase = NetPhase.Dropped;
+            _reason = reason;
+            Action<string> left = OnPeerLeft;
+            if (left != null)
+                left((wasActive ? "connection lost" : "could not reach peer") + ": " + reason);
+        }
+
+        // ------------------------------------------------------- handshake
+
+        private void OnLinkUp()
+        {
+            _phase = NetPhase.Handshaking;
+            _phaseClock = 0f;
+            if (_role == NetRole.Client)
+                Send(Msg(NetMsg.Hello, new NetWriter()
+                    .I32(ProtoVersion)
+                    .Text(_modVersion)
+                    .Text(PlayerLabel())
+                    .Build()));
+        }
+
+        /// <summary>What the remote side will see. Overridable for tests.</summary>
+        public Func<string> PlayerLabelSource = delegate { return "survivor"; };
+
+        private string PlayerLabel()
+        {
+            try { return PlayerLabelSource(); }
+            catch (Exception) { return "survivor"; }
+        }
+
+        private void HandleHello(NetReader r)
+        {
+            int proto = r.I32();
+            string modVer = r.Text();
+            string name = r.Text();
+            if (proto != ProtoVersion || modVer != _modVersion)
+            {
+                Send(Msg(NetMsg.Bye, new NetWriter()
+                    .Text("version mismatch: " + modVer + " vs " + _modVersion).Build()));
+                Fail("version mismatch");
+                return;
+            }
+            _peerName = string.IsNullOrEmpty(name) ? "peer" : name;
+            Send(Msg(NetMsg.Welcome, new NetWriter()
+                .I32(_mapFingerprint)
+                .Text(PlayerLabel())
+                .I32(_cityTx).I32(_cityTy).I32(_cityZoom)
+                .Build()));
+            Activate();
+        }
+
+        private void HandleWelcome(NetReader r)
+        {
+            int fingerprint = r.I32();
+            string name = r.Text();
+            int tx = 0, ty = 0, zoom = 0;
+            try { tx = r.I32(); ty = r.I32(); zoom = r.I32(); }
+            catch (Exception) { }   // host from an older build: no city tail
+            _peerName = string.IsNullOrEmpty(name) ? "peer" : name;
+
+            if (_mapFingerprint == 0)
+            {
+                // We joined from the main menu with no city loaded yet. Remember the host's
+                // city and activate the link; the caller loads that city, then we match.
+                _cityOffered = tx != 0 || ty != 0;
+                _offeredTx = tx; _offeredTy = ty; _offeredZoom = zoom;
+                _offeredFingerprint = fingerprint;
+                ModPackLog.Info("host city offered: " + tx + "," + ty + "@" + zoom);
+                if (_cityOffered && OnCityInfo != null) OnCityInfo();
+                Activate();
+                return;
+            }
+            if (fingerprint != _mapFingerprint)
+            {
+                Send(Msg(NetMsg.Bye, new NetWriter()
+                    .Text("different map").Build()));
+                Fail("peer is playing a different map");
+                return;
+            }
+            Activate();
+        }
+
+        private void Activate()
+        {
+            _phase = NetPhase.Active;
+            _sinceLastRecv = 0f;
+            Action h = OnActivated;
+            if (h != null) h();
+        }
+
+        private static NetMessage Msg(byte type, byte[] payload)
+        {
+            return new NetMessage(type, payload);
+        }
+
+        // ------------------------------------------------------ outbound
+
+        public void SendChat(string line)
+        {
+            Send(Msg(NetMsg.Chat, new NetWriter().Text(line ?? "").Build()));
+        }
+
+        public void SendCommand(NetMessage cmd)
+        {
+            Send(cmd);
+        }
+
+        public void SendTo(NetMessage msg)
+        {
+            Send(msg);
+        }
+
+        public void SendSaveNotice(bool begin)
+        {
+            if (!Active) return;
+            Send(Msg(NetMsg.SaveNotice, new NetWriter().Bool(begin).Build()));
+        }
+
+        private void Send(NetMessage msg)
+        {
+            if (_link != null) _link.Send(msg);
+        }
+
+        // ---------------------------------------------------------- pump
+
+        /// <summary>Main-thread pump: handshake progress, heartbeats, message dispatch.</summary>
+        public void Tick(float unscaledDt)
+        {
+            if (_link == null || _phase == NetPhase.Idle || _phase == NetPhase.Dropped) return;
+
+            _phaseClock += unscaledDt;
+            _sinceLastRecv += unscaledDt;
+
+            if (_phase == NetPhase.Linking && _phaseClock > HandshakeTimeoutSec)
+            {
+                Fail("no connection within " + (int)HandshakeTimeoutSec + "s");
+                return;
+            }
+            if (_phase == NetPhase.Handshaking && _phaseClock > HandshakeTimeoutSec)
+            {
+                Fail("handshake stalled");
+                return;
+            }
+            if (_phase == NetPhase.Active && _sinceLastRecv > IdleTimeoutSec)
+            {
+                Fail("peer went silent for " + (int)IdleTimeoutSec + "s");
+                return;
+            }
+
+            if (_phase == NetPhase.Linking && _link.Connected) OnLinkUp();
+
+            NetMessage msg;
+            while (_link.TryReceive(out msg))
+            {
+                _sinceLastRecv = 0f;
+                switch (msg.Type)
+                {
+                    case NetMsg.Hello: HandleHello(new NetReader(msg.Payload)); break;
+                    case NetMsg.Welcome: HandleWelcome(new NetReader(msg.Payload)); break;
+                    case NetMsg.Ping:
+                        Send(NetMessage.Pong(new NetReader(msg.Payload).U16()));
+                        break;
+                    case NetMsg.Pong:
+                        _link.OnPong(new NetReader(msg.Payload).U16());
+                        break;
+                    case NetMsg.Bye:
+                        Fail("peer left: " + new NetReader(msg.Payload).Text());
+                        return;
+                    default:
+                        Dispatch(msg);
+                        break;
+                }
+            }
+
+            if (_phase == NetPhase.Active) _link.Tick(unscaledDt);
+        }
+
+        private void Dispatch(NetMessage msg)
+        {
+            switch (msg.Type)
+            {
+                case NetMsg.Chat:
+                    {
+                        Action<string> h = OnChat;
+                        if (h != null) h(new NetReader(msg.Payload).Text());
+                        break;
+                    }
+                case NetMsg.Snapshot:
+                    {
+                        Action<NetMessage> h = OnSnapshot;
+                        if (h != null) h(msg);
+                        break;
+                    }
+                case NetMsg.Delta:
+                    {
+                        Action<NetMessage> h = OnDelta;
+                        if (h != null) h(msg);
+                        break;
+                    }
+                case NetMsg.SlowState:
+                    {
+                        Action<NetMessage> h = OnSlowState;
+                        if (h != null) h(msg);
+                        break;
+                    }
+                case NetMsg.Command:
+                    {
+                        Action<NetMessage> h = OnCommand;
+                        if (h != null) h(msg);
+                        break;
+                    }
+                case NetMsg.Buildings:
+                    {
+                        Action<NetMessage> h = OnBuildings;
+                        if (h != null) h(msg);
+                        break;
+                    }
+                case NetMsg.Wave:
+                    {
+                        Action<NetMessage> h = OnWave;
+                        if (h != null) h(msg);
+                        break;
+                    }
+                case NetMsg.Groups:
+                    {
+                        Action<NetMessage> h = OnGroups;
+                        if (h != null) h(msg);
+                        break;
+                    }
+                case NetMsg.Units:
+                    {
+                        Action<NetMessage> h = OnUnits;
+                        if (h != null) h(msg);
+                        break;
+                    }
+                case NetMsg.CmdResult:
+                    {
+                        Action<NetMessage> h = OnCmdResult;
+                        if (h != null) h(msg);
+                        break;
+                    }
+                case NetMsg.SaveNotice:
+                    {
+                        Action<NetMessage> h = OnSnapshot;   // view treats it as a pause banner
+                        if (h != null) h(msg);
+                        break;
+                    }
+            }
+        }
+
+        // ---------------------------------------------------------- close
+
+        public void Dispose()
+        {
+            if (_link != null)
+            {
+                if (_link.Connected)
+                    Send(Msg(NetMsg.Bye, new NetWriter().Text("closing").Build()));
+                _link.Dispose();
+                _link = null;
+            }
+            if (_phase != NetPhase.Dropped) _phase = NetPhase.Idle;
+        }
+    }
+}

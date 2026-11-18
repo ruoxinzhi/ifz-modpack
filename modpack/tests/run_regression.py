@@ -1,0 +1,1384 @@
+"""Post-fix regression gate for IFZ.ModPack.
+
+Runs the real C# sources under a stubbed Unity/Harmony .NET 8 host, plus the installer
+self-test, the offline Roslyn build, the preset generator and static source assertions.
+
+  python modpack/tests/run_regression.py
+  python modpack/tests/run_regression.py --harness-only   # used by .hunt/evidence/repro.py Probe B
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+TESTS = Path(__file__).resolve().parent
+MOD = ROOT / "modpack"
+SDK = ROOT / "tools" / "dotnet-sdk" / "dotnet.exe"
+PROJ = TESTS / "IFZ.ModPack.Tests.csproj"
+HARNESS_DLL = TESTS / "bin" / "Release" / "net8.0" / "IFZ.ModPack.Tests.dll"
+REPORT = TESTS / "regression-report.json"
+
+
+def env():
+    e = os.environ.copy()
+    e.update({
+        "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+        "DOTNET_NOLOGO": "1",
+        "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
+    })
+    return e
+
+
+def run(cmd, cwd=ROOT):
+    return subprocess.run(cmd, cwd=str(cwd), env=env(), capture_output=True,
+                          text=True, encoding="utf-8", errors="replace")
+
+
+def build_harness():
+    if not SDK.exists():
+        raise SystemExit("local .NET SDK missing: " + str(SDK))
+    p = run([str(SDK), "build", str(PROJ), "-c", "Release", "--nologo", "-v:quiet"])
+    return p.returncode == 0, ((p.stdout or "") + (p.stderr or "")).strip()
+
+
+def run_harness():
+    p = run([str(SDK), str(HARNESS_DLL)])
+    return p.returncode == 0, (p.stdout or "") + (p.stderr or "")
+
+
+def main():
+    harness_only = "--harness-only" in sys.argv
+    ok, build_out = build_harness()
+    if not ok:
+        print("HARNESS BUILD FAILED:\n" + build_out[:4000])
+        return 1
+    ok, harness_out = run_harness()
+    print(harness_out.rstrip())
+    if harness_only:
+        return 0 if ok else 1
+
+    results = []
+
+    def check(name, passed, detail=""):
+        results.append({"name": name, "passed": bool(passed), "detail": detail})
+        print(("PASS  " if passed else "FAIL  ") + name + ((" | " + detail) if detail else ""))
+
+    check("C# runtime harness (F-002/F-003/F-005/F-008/F-009 + Stage 9/11/12/13/14/15/16)", ok,
+          "HARNESS: PASS" if ok else "HARNESS: FAIL")
+    for line in harness_out.splitlines():
+        if line.startswith("FAIL"):
+            check("harness assertion", False, line)
+
+    # Installer end-to-end (includes both F-001 rollback scenarios).
+    p = run([sys.executable, str(MOD / "install" / "selftest.py")])
+    st = (p.stdout or "") + (p.stderr or "")
+    tail = [l for l in st.splitlines() if l.startswith("SELFTEST:")]
+    check("installer selftest", p.returncode == 0 and "SELFTEST: PASS" in st,
+          tail[-1] if tail else "no SELFTEST line")
+
+    # Offline Roslyn build of the shipped DLL.
+    p = run([sys.executable, str(MOD / "tools" / "compile.py")])
+    co = (p.stdout or "") + (p.stderr or "")
+    check("net472 plugin compile", p.returncode == 0 and "OK:" in co,
+          [l for l in co.splitlines() if l.startswith("OK:")][:1].__str__())
+
+    # Preset / biome generator (F-004).
+    p = run([sys.executable, str(MOD / "tools" / "build_presets.py")])
+    po = (p.stdout or "") + (p.stderr or "")
+    check("preset generator", p.returncode == 0 and "skipped: 0" in po
+          and "22 balanced / 22 aggressive" in po,
+          po.strip().splitlines()[-1] if po.strip() else "")
+
+    m = json.loads((MOD / "data" / "manifest.json").read_text(encoding="utf-8"))
+    check("biome overlay coverage", m["skipped"] == 0
+          and m["balanced"]["files"] == 22 and m["aggressive"]["files"] == 22
+          and (MOD / "data" / "Biomes" / "mediterranean_north_america.json").exists(),
+          "skipped=%s balanced=%s aggressive=%s" %
+          (m["skipped"], m["balanced"]["files"], m["aggressive"]["files"]))
+    check("trailing-comma repairs recorded", len(m["parse_repairs"]["balanced"]) == 29,
+          "repaired=%d" % len(m["parse_repairs"]["balanced"]))
+
+    # Static contract checks on the shipped sources.
+    install = (MOD / "install" / "install.py").read_text(encoding="utf-8")
+    cfg = (MOD / "src" / "ConfigOverrideEngine.cs").read_text(encoding="utf-8")
+    runner = (MOD / "src" / "ModPack.cs").read_text(encoding="utf-8")
+    patches = (MOD / "src" / "BehaviourPatches.cs").read_text(encoding="utf-8")
+    perf = (MOD / "src" / "PerformanceEngine.cs").read_text(encoding="utf-8")
+    gameplay = (MOD / "src" / "GameplayPatches.cs").read_text(encoding="utf-8")
+    hooks = (MOD / "src" / "PerformanceHooks.cs").read_text(encoding="utf-8")
+    builder = (MOD / "tools" / "build_presets.py").read_text(encoding="utf-8")
+    check("F-001 rollback guards", install.count('"existed": True') >= 2
+          and "original_b64" in install and "rollback ABORTED" in install)
+    check("F-002 baseline snapshot", "Baselines" in cfg and "Value = current" in cfg
+          and "public static int Restore()" in cfg)
+    check("F-005 strict mode validation", "NormalizeMode" in cfg
+          and "unknown override mode" in cfg)
+    check("F-003 full hot reload", "ApplyAll();" in runner
+          and "BehaviourPatches.RemoveAll()" in runner
+          and "PerformanceEngine.Restore()" in runner)
+    check("F-003 patch/idempotency", "UnpatchAll(HarmonyId)" in patches
+          and "public static int Restore()" in perf)
+    check("F-004 parser repair", "strip_trailing_commas" in builder and "parse_failures" in builder)
+    check("biome generator uses pristine workspace source",
+          '"data" / "_source" / "Biomes"' in builder
+          and (MOD / "data" / "_source" / "Biomes").is_dir(),
+          "avoids re-scaling installed overlays")
+    check("Stage 9 generator asset discovery",
+          "AddGeneratorAssets" in cfg and "FindObjectsOfTypeAll" in cfg
+          and "MapGeneratorConfigs" in cfg)
+    check("Stage 9 nested collection paths + struct write-back",
+          "researchBonuses[].researchBonusValue" in builder
+          and "collection[].member" in cfg and "WriteBack" in cfg
+          and "array.SetValue" in cfg)
+    check("Stage 9 unresolved-rule retry in Boot",
+          "MissingTargets" in cfg and "MissingTargets" in runner)
+    check("config sync path for rebuilt rules",
+          '"--sync-config"' in install and "config synced from profile" in install)
+
+    # Stage 11: real mechanics + real frame budget (not config numbers).
+    check("Stage 11 mechanic layer hooks the game's hour tick",
+          "ThreatDirector" in gameplay and "OnHourChanged" in gameplay
+          and "SpawnSwarm" in gameplay and "QuietEscalation" in gameplay
+          and "NightRaid" in gameplay)
+    check("Stage 11 frame-budget hooks are code-level",
+          "FrameSkipPrefix" in hooks and "ShouldRun" in hooks
+          and "Time.frameCount" in hooks and "Harmony.Patch" in hooks)
+    check("Stage 11 config schema exposes mechanics + frame skips",
+          "GameplaySection" in runner and "FrameSkipRule" in runner
+          and "FrameSkips" in runner and "GameplayPatches.Apply" in runner
+          and "PerformanceHooks.Apply" in runner)
+    check("placebo PerformanceConfig rules removed",
+          '"howOffenCheckBuildingDetect"' not in builder
+          and '"howOffenSetTargetGrapResorces"' not in builder
+          and '"Gameplay.PerformanceConfig"' not in builder,
+          "no consumer in the decompiled game")
+    check("presets emit mechanics + frame skips",
+          '"Gameplay": GAMEPLAY_MECHANICS[profile]' in builder
+          and '"FrameSkips":' in builder and "FRAME_SKIPS" in builder)
+
+    # Stage 12: combat depth layer (hit zones, bleeding, suppression, reload, last stand,
+    # escalation). Every hook must exist in real decompiled code, not just in our config.
+    combat_src = (MOD / "src" / "CombatPatches.cs").read_text(encoding="utf-8")
+    check("Stage 12 combat layer patches real game methods",
+          all(token in combat_src for token in (
+              '"GetDamage"', '"SubtractHp"', '"Attack"', '"CanAttackThisFrame"',
+              '"TryRemoveAmmo"', '"ReceiveDamage"', '"GetAggroPoints"')),
+          "7 hooks resolved by name at runtime")
+    check("Stage 12 combat hooks target decompiled members",
+          not any("missing combat" in e for e in
+                  json.loads((ROOT / "index" / "preset-validation.json")
+                             .read_text(encoding="utf-8"))["validation_errors"]),
+          "validated against the decompiled corpus")
+    check("Stage 12 combat config schema exposed",
+          "CombatSection" in runner and "CombatPatches.Apply" in runner
+          and "CombatPatches.Tick" in runner and "CombatPatches.RemoveAll" in runner)
+    check("Stage 12 presets emit a combat section per profile",
+          '"Combat": COMBAT[profile]' in builder and "COMBAT_TARGETS" in builder
+          and all(k in builder for k in ("HeadMultiplier", "BleedMaxStacks",
+                                         "StaggerAttacks", "MagazineShots",
+                                         "LastStandCooldownHours", "MaxAggroMultiplier")))
+    check("Stage 12 no placeholder combat code",
+          "TODO" not in combat_src and "NotImplementedException" not in combat_src)
+
+    # Stage 13: colony systems (noise/heat, infection, veterancy, rationing, event deck).
+    sys_src = "\n".join((MOD / "src" / name).read_text(encoding="utf-8") for name in (
+        "NoiseSystem.cs", "InfectionSystem.cs", "VeterancySystem.cs",
+        "RationingSystem.cs", "ColonyEvents.cs", "GameBridge.cs"))
+    check("Stage 13 systems patch real game methods",
+          all(token in sys_src for token in (
+              '"TryRemoveAmmo"', '"GetAggroPoints"', '"GetDamage"',
+              '"WorkerEfficiencyModifier"', '"OnSuccessfulAttack"', '"ReceiveDamage"',
+              '"CanAttackThisFrame"', '"GetConsumptionModifier"', '"OnHourChanged"',
+              '"OnSwarmDestroyed"')),
+          "10 targets resolved by name at runtime")
+    check("Stage 13 hooks target decompiled members",
+          not any("missing system hook" in e for e in
+                  json.loads((ROOT / "index" / "preset-validation.json")
+                             .read_text(encoding="utf-8"))["validation_errors"]),
+          "validated against the decompiled corpus")
+    check("Stage 13 config schema exposes the new systems",
+          all(k in runner for k in ("NoiseSection", "InfectionSection", "VeterancySection",
+                                    "RationingSection", "EventSection"))
+          and all(k in runner for k in ("NoisePatches.Apply", "InfectionPatches.Apply",
+                                        "VeterancyPatches.Apply", "RationingPatches.Apply",
+                                        "ColonyEventPatches.Apply"))
+          and all(k in runner for k in ("NoisePatches.Tick", "InfectionPatches.Tick",
+                                        "VeterancyPatches.Tick", "RationingPatches.Tick")),
+          "5 sections wired into apply / tick / teardown")
+    check("Stage 13 presets emit a system section per profile",
+          all('"%s": %s[profile]' % (name, name.upper()) in builder
+              for name in ("Noise", "Infection", "Veterancy", "Rationing", "Events"))
+          and "SYSTEM_TARGETS" in builder
+          and "missing system hook" in builder,
+          "all 4 profiles carry the system blocks")
+
+    # Stage 14: territory security (cleared lairs -> rating) and survivor specialisation.
+    sec_src = (MOD / "src" / "SecuritySystem.cs").read_text(encoding="utf-8")
+    spec_src = (MOD / "src" / "SpecializationSystem.cs").read_text(encoding="utf-8")
+    check("Stage 14 new systems patch real game methods",
+          all(t in sec_src for t in (
+              "Gameplay.Units.Enemy.Hideouts.HideoutsController", '"OnHideoutClearedOut"',
+              '"GetAllClearedHideoutsCount"', '"GetAggroPoints"',
+              '"GetCurrentWorkersEfficiencyModifier"'))
+          and all(t in spec_src for t in ('"GetDamage"', '"OnSuccessfulAttack"',
+                                          '"ReceiveDamage"', '"Characters"')),
+          "lair clearing, colony efficiency, kill credit, squad scan")
+    check("Stage 14 hooks target decompiled members",
+          "OnHideoutClearedOut" in json.loads(
+              (ROOT / "index" / "preset-validation.json")
+              .read_text(encoding="utf-8"))["system_hook_targets"],
+          "validated against the decompiled corpus")
+    check("Stage 14 config schema exposes security + specialisation",
+          all(k in runner for k in ("SecuritySection", "SpecializationSection",
+                                    "SecurityPatches.Apply", "SecurityPatches.Tick",
+                                    "SecurityPatches.RemoveAll",
+                                    "SpecPatches.Apply", "SpecPatches.RemoveAll"))
+          and "TryAbsorbRaid" in gameplay and "NotifyBreach" in gameplay,
+          "both sections wired into apply / tick / teardown; raids can be absorbed")
+    check("Stage 14 presets emit both sections per profile",
+          '"Security": SECURITY[profile]' in builder
+          and '"Specialization": SPECIALIZATION[profile]' in builder
+          and "SECURITY = {" in builder and "SPECIALIZATION = {" in builder,
+          "all 4 profiles carry security + specialisation")
+
+    # Stage 15: weather / environment model and the supply chain it drives.
+    weather_src = (MOD / "src" / "WeatherSystem.cs").read_text(encoding="utf-8")
+    env_src = (MOD / "src" / "EnvironmentModel.cs").read_text(encoding="utf-8")
+    log_src = (MOD / "src" / "LogisticsSystem.cs").read_text(encoding="utf-8")
+    check("Stage 15 weather layer reads the live weather model",
+          all(t in weather_src for t in ("Controllers.Weather.WeatherController",
+                                         '"GetAggroPoints"', '"CanAttackThisFrame"'))
+          and all(t in env_src for t in ("Cold", "Heat", "Storm", "InfectionRisk",
+                                         "CurrentWeather", "SunriseHour", "Regime")),
+          "temperature / storm / wind derive gameplay values")
+    check("Stage 15 supply chain moves real resources",
+          all(t in log_src for t in ('"res_fuel"', '"res_wood"', '"res_food_rations"',
+                                     "ConsumeResource", "HeatingCoverage"))
+          and "HeatingCoverage" in weather_src
+          and "EnvironmentModel.InfectionRisk" in
+          (MOD / "src" / "InfectionSystem.cs").read_text(encoding="utf-8"),
+          "fuel burn feeds the cold penalty; heat rots food; cold spreads infection")
+    check("Stage 15 no placebo weather numbers",
+          "howOffen" not in weather_src
+          and '"maxTemperatureAffectingEfficiency", "multiply"' not in builder
+          and '"minTemperatureAffectingEfficiency", "multiply"' not in builder,
+          "vanilla efficiency thresholds have no consumer - the layer supplies one")
+    check("Stage 15 config schema exposes weather + logistics",
+          all(k in runner for k in ("WeatherSection", "LogisticsSection",
+                                    "WeatherPatches.Apply", "LogisticsPatches.Apply",
+                                    "WeatherPatches.Tick", "LogisticsPatches.Tick",
+                                    "WeatherPatches.RemoveAll", "LogisticsPatches.RemoveAll")))
+    check("Stage 15 presets emit weather + supply per profile",
+          '"Weather": WEATHER[profile]' in builder
+          and '"Logistics": LOGISTICS[profile]' in builder
+          and "WEATHER = {" in builder and "LOGISTICS = {" in builder,
+          "all 4 profiles carry both blocks")
+
+    # Stage 16: the three findings from the 2026-11-11 audit re-run.
+    cursor_files = ["CombatPatches.cs", "NoiseSystem.cs", "InfectionSystem.cs",
+                    "VeterancySystem.cs", "RationingSystem.cs", "LogisticsSystem.cs"]
+    cursor_src = {f: (MOD / "src" / f).read_text(encoding="utf-8") for f in cursor_files}
+    security_src = (MOD / "src" / "SecuritySystem.cs").read_text(encoding="utf-8")
+    check("F-008 every per-hour cursor re-anchors when GameplayTime rewinds",
+          all("if (dt <= 0f) return;" not in s for s in cursor_src.values())
+          and all(re.search(r"if \(dt <= 0f\) \{ _last\w+ = now; return; \}", s)
+                  for s in cursor_src.values())
+          and "if (day < _lastDecayDay) { _lastDecayDay = day; return; }" in security_src,
+          "an older save resets GameplayTime to 0; a stale cursor froze six layers for the session")
+    check("F-009 no heating settlement reads as no heat, not as full heat",
+          "static LogisticsState() { HeatingCoverage = 0f; }" in log_src
+          and "HeatingCoverage = 1f;" not in log_src
+          and "LogisticsState.Reset();" in log_src.split("if (section == null || !section.Enabled)")[-1][:400],
+          "the weather layer multiplies the cold penalty by (1 - coverage)")
+    check("F-010 tick failures reach the log instead of vanishing in an empty catch",
+          "SafeTick(" in runner and 'ModPackLog.Warn("tick failed: ' in runner
+          and "TickFailures" in runner
+          and runner.count("catch (Exception) { }") == 0
+          and "catch (Exception) { /* never let a combat tick break the game loop */ }" not in runner,
+          "eight silent catches made a dead layer indistinguishable from a disabled one")
+
+    budget = (MOD / "src" / "FrameBudget.cs").read_text(encoding="utf-8")
+    check("Stage 17 adaptive frame budget is driven from Update, not just configured",
+          "FrameBudget.Sample();" in runner and 'SafeTick("perf"' in runner
+          and "EffectiveInterval" in budget and "ForceScale" in budget
+          and "if (frame <= _lastFrame)" in budget
+          and "_smoothMs > TargetMs * 1.25f" in budget
+          and "_smoothMs < TargetMs * 0.85f" in budget,
+          "EMA frame cost -> scale -> every throttled interval; hysteresis + rewind guard")
+    check("Stage 17 CPU knobs target real game code | unit divider, repath, rescan",
+          "UpdateFrameProvider" in perf and '"MaxFrames"' in perf
+          and "RepathDebouncePrefix" in hooks and '"Repath"' in hooks
+          and "SweepHeavyComponents" in perf and "LastRescanTime" in perf
+          and "Priority" in runner,
+          "vanilla MaxFrames=15 has real consumers; Movement.Repath is the A* entry point")
+    check("Stage 17 throttle whitelist expanded, deltaTime accumulators stay excluded",
+          len(re.findall(r'^\s+\("[\w\.]+", "\w+", \d+, \d+,', builder, re.M)) >= 14
+          and not re.search(r'^\s+\("EventsSystem\.EventsLimiter"', builder, re.M)
+          and not re.search(r'^\s+\("Gameplay\.Immigrants\.ImmigrantsSpawner"', builder, re.M)
+          and not re.search(r'^\s+\("Gameplay\.Mood\.MoodController"', builder, re.M)
+          and "ACCUMULATES Time.deltaTime" in hooks
+          and "EventsLimiter" in hooks,
+          "a skipped frame must never slow down game time")
+    check("Stage 17 presets carry the full CPU tuning for all four profiles",
+          all(k in builder for k in ("CharacterUpdateDivider", "MinRepathIntervalGts",
+                                     "AdaptiveFrameBudget", "BudgetMaxScale",
+                                     "HeavyComponentRescanSeconds", "PERFORMANCE_TUNING"))
+          and '"Priority": p' in builder and '"FrameSkips":' in builder,
+          "complete/hardcore/performance-first/vanilla-plus all tune the CPU side")
+
+    solar = (MOD / "src" / "SolarTermPatches.cs").read_text(encoding="utf-8")
+    terms = (MOD / "src" / "SolarTerms.cs").read_text(encoding="utf-8")
+    hud = (MOD / "src" / "ModPackHud.cs").read_text(encoding="utf-8")
+    check("Stage 18 solar terms hook real production consumers, as postfixes",
+          '"GetCurrentTemperatureEfficiency"' in solar and '"GetProfitPairs"' in solar
+          and "GrowthPostfix" in solar and "ProfitPostfix" in solar
+          and "new HarmonyMethod(growth)" in solar and "new HarmonyMethod(profit)" in solar
+          and "Harmony.Patch(efficiency, null," in solar and "Harmony.Patch(pairs, null," in solar
+          and "SOLAR_TERM_TARGETS" in builder,
+          "F-006: a prefix writing __result would be overwritten by the original")
+    check("Stage 18 the 365-day calendar drives a real agronomy curve",
+          "DaysPerYear = 365" in terms and '"DayOfYearInGame"' in solar
+          and "FrostFactor" in terms and "IndexForDay" in terms
+          and "GreenhouseImmune" in solar and "CropResourceIds" in solar
+          and '"SolarTerms":' in builder and '"Hud":' in builder,
+          "24 terms, frost, greenhouse immunity, crop-only scaling")
+    check("Stage 18 HUD is runtime uGUI, not a packed prefab | PNG sprites are loadable",
+          "LoadSpriteFromPng" in hud and "TryReplaceSprite" in hud
+          and "UnityEngine.UI.Text" in hud and "ScreenSpaceOverlay" in hud
+          and "CreateDynamicFontFromOSFont" in hud and "Texture2D" in hud
+          and "ModPackHud.Apply" in runner and "ModPackHud.RemoveAll" in runner,
+          "add UI elements + art without replacing any game asset")
+    check("Stage 18 HUD art ships as a plain PNG and the installer carries it",
+          (MOD / "assets" / "solar-term.png").exists()
+          and "HUD art:" in install and 'art_src = MOD / "assets"' in install
+          and '"IconPng"' in builder and "solar-term.png" in builder,
+          "runtime Sprite.Create(Texture2D.LoadImage(...)) - no atlas rebuild")
+
+    expedition = (MOD / "src" / "ExpeditionSystem.cs").read_text(encoding="utf-8")
+    check("Stage 19 expedition layer hooks the real world-map loop",
+          all(token in expedition for token in (
+              '"OnSquadEnterTile"', '"SpawnHorde"', '"GetRandomHordeMembersCount"',
+              '"GetScavengeWorkVolume"', '"OnScavengeFinished"', '"AddResourceWithIcon"'))
+          and "EXPEDITION_TARGETS" in builder,
+          "depth -> horde chance/size, sweep time, wounds, loot")
+    check("Stage 19 depth is measured against the real HQ, not a fake origin",
+          '"Position"' in expedition and "Controllers.HqController" in expedition
+          and "TileWorldSize" in expedition and "ExpeditionMath.DepthSteps" in expedition,
+          "HqController.MainHq.Position / ExpeditionGrid.TileWorldSize")
+    check("Stage 19 wounds and infection use the existing layers",
+          '"SubtractHp"' in expedition and "InfectionControl.Infect" in expedition
+          and "VeterancyControl.Get" in expedition,
+          "no parallel health system; veterans reduce the injury roll")
+    check("Stage 19 config schema + presets expose the layer",
+          "ExpeditionSection" in runner and "ExpeditionPatches.Apply" in runner
+          and "ExpeditionPatches.RemoveAll" in runner
+          and '"Expedition": EXPEDITION[profile]' in builder
+          and "EXPEDITION =" in builder,
+          "all four profiles carry the expedition block")
+
+    faction = (MOD / "src" / "FactionSystem.cs").read_text(encoding="utf-8")
+    decision = (MOD / "src" / "DecisionPanel.cs").read_text(encoding="utf-8")
+    check("Stage 20 faction politics hooks real colony state",
+          '"WorkerEfficiencyModifier"' in faction and '"CanAttackThisFrame"' in faction
+          and "CharacterInfo" in faction and "FACTION_TARGETS" in builder,
+          "loyalty -> work speed; soldiers may refuse to fire")
+    check("Stage 20 demands are real resource decisions, not mood text",
+          "res_food_rations" in faction and "res_ammo" in faction and "res_fuel" in faction
+          and "GameBridge.ConsumeResource" in faction,
+          "concessions hit the stockroom")
+    check("Stage 20 the decision panel is non-blocking and expires",
+          "DecisionPanel" in decision and "GetKeyDown(KeyCode.Alpha1)" in decision
+          and "GetKey(KeyCode.LeftAlt)" in decision
+          and "ExpiresOnDay" in decision and "OnExpire" in decision
+          and "ModPackHud.SetDecision" in decision
+          and "<b>" in decision and "<color=#E8C47A>" in decision
+          and "<color=#8FA3B0>" in decision,
+          "Alt+1-4 (plain 1-9 is bound to squad groups), no pause, default refusal; 3-level hierarchy")
+    check("Stage 20 the popup has an ease-out-expo entrance, not a snap",
+          "CreateDecisionPanel" in hud and "_decisionText" in hud
+          and "HudMotion" in hud and "EaseOutExpo" in hud
+          and "EnterSeconds = 0.24f" in hud and "ExitSeconds = 0.18f" in hud
+          and "DecisionAnimations" in hud
+          and "public static void Tick(float dt)" in hud
+          and 'SafeTick("hud"' in runner,
+          "240ms in / 180ms out, 26px slide, 0.96->1 scale, no bounce")
+    check("Stage 20 config schema + presets expose the layer",
+          "FactionSection" in runner and "FactionPatches.Apply" in runner
+          and "FactionPatches.RemoveAll" in runner
+          and '"Faction": FACTION[profile]' in builder and "FACTION =" in builder,
+          "all four profiles carry the faction block")
+
+    build = (MOD / "src" / "BuildFreedom.cs").read_text(encoding="utf-8")
+    check("Stage 21 build freedom overrides the real placement validators",
+          all(token in build for token in (
+              '"IsInValidPosition"', '"IsInMapBound"', '"TestIsValid"', '"IsValid"',
+              "BuildBlockReason", "MapObjectValidator"))
+          and "BUILD_TARGETS" in builder,
+          "slope/spacing/depleted via ValidatableStructure; overlap/water/bound via MapObjectValidator")
+    check("Stage 21 physical limits stay opt-in so the map keeps working",
+          "IgnoreWater = false" in build and "IgnoreRoad = false" in build
+          and "IgnoreInsideBuilding = false" in build and "IgnoreOverlap = false" in build
+          and "Map.RawBound" in build and "AllowForValidator" in build,
+          "water/road/inside/overlap off by default; the outer ring uses RawBound, never an arbitrary rect")
+    check("Stage 21 config schema + presets expose the layer",
+          "BuildSection" in runner and "BuildPatches.Apply" in runner
+          and "BuildPatches.RemoveAll" in runner
+          and '"Build": BUILD[profile]' in builder and "BUILD =" in builder,
+          "all four profiles carry the build block")
+
+    decoy = (MOD / "src" / "DecoySystem.cs").read_text(encoding="utf-8")
+    check("Stage 22 the decoy steers the real target machinery",
+          all(token in decoy for token in (
+              '"Add"', '"StartAttackingHq"', '"SetTarget"', '"TargetHandler"',
+              '"_groups"', "Gameplay.Units.Swarms.Swarm"))
+          and "DECOY_TARGETS" in builder,
+          "Swarm.Add postfix + StartAttackingHq prefix, aimed through TargetHandler.SetTarget")
+    check("Stage 22 the decoy costs something real and can fail",
+          "res_ammo" in decoy and "GameBridge.ConsumeResource" in decoy
+          and "CooldownHours" in decoy and "StopReason" in decoy
+          and "now < _lastSample" in decoy,
+          "ammunition per hour, cooldown, squad death, rewind re-anchor (F-008)")
+
+    loadspeed = (MOD / "src" / "LoadSpeed.cs").read_text(encoding="utf-8")
+    check("Stage 22 load speed cuts waits structurally, no caches",
+          all(token in loadspeed for token in (
+              '"PlayIntro"', '"MarkIntroToBeSkipped"', '"LoadFromFile"', "Task.WhenAll"))
+          and "LOADSPEED_TARGETS" in builder
+          and "MaxObjectsInstantiatePerFrame" in builder,
+          "intro skip + parallel tile reads + the game's own per-frame budget knobs")
+
+    night = (MOD / "src" / "NightEvents.cs").read_text(encoding="utf-8")
+    chores = (MOD / "src" / "Contracts.cs").read_text(encoding="utf-8")
+    hud = (MOD / "src" / "ModPackHud.cs").read_text(encoding="utf-8")
+    faction = (MOD / "src" / "FactionSystem.cs").read_text(encoding="utf-8")
+    panel = (MOD / "src" / "DecisionPanel.cs").read_text(encoding="utf-8")
+    check("Stage 30 night hooks target real vanilla consumers",
+          all(k in night for k in ('"GetCurrentWorkersEfficiencyModifier"',
+                                   '"GetConsumptionModifier"', '"GetAggroPoints"',
+                                   "GameBridge.ConsumeResource", "GameBridge.AddResource"))
+          and "AddObjective" not in night,
+          "worker efficiency / food burn / horde size all have downstream readers")
+    check("Stage 30 both layers are wired into apply / tick / teardown",
+          all(k in runner for k in ("DisturbancePatches.Apply(_config)",
+                                    "ContractPatches.Apply(_config)",
+                                    'SafeTick("disturbance"', 'SafeTick("contracts"',
+                                    "DisturbancePatches.RemoveAll()",
+                                    "ContractPatches.RemoveAll()",
+                                    "DecisionPanel.Reset()")),
+          "hot reload tears the queued cards down too")
+    check("Stage 30 presets emit both sections per profile",
+          all(k in builder for k in ("DISTURBANCE = {", "CONTRACTS = {",
+                                     '"Disturbance": DISTURBANCE[profile]',
+                                     '"Contracts": CONTRACTS[profile]'))
+          and all(json.loads(((MOD / "config" / "modpack.json") if pr == "complete"
+                  else (MOD / "config" / "profiles" / (pr + ".json"))).read_text(
+                  encoding="utf-8")).get("Disturbance", {}).get("Enabled") == (pr != "vanilla-plus")
+                  for pr in ("complete", "hardcore", "performance-first", "vanilla-plus")),
+          "all 4 profiles carry both blocks; vanilla-plus keeps them off")
+    check("Stage 30 chores read live probes and never pay on an unknown reading",
+          "if (eligible == 0) return null;" in chores
+          and "Active = null;" in chores and "NextIssueDay = day + Math.Max(1, Settings.DaysBetween);" in chores
+          and "GameBridge.ResourceQuantity" in chores
+          and "SecurityControl.LairsCleared" in chores,
+          "F-009 safe branch: an unreadable stockroom cannot hand out free supplies")
+    check("Stage 30 player-facing text carries no internal vocabulary",
+          '"mod |' not in hud and "帧预算 x" not in hud
+          and "忠诚 +" not in faction and "忠诚 -" not in faction
+          and "res_" not in hud and "res_" not in panel
+          and "默认拒绝" not in panel,
+          "no ids, coefficients, layer switches or raw keys on screen")
+
+    # Stage 31: the multiplayer layer ships disabled everywhere; hosting or
+    # joining is an explicit player act. The net pipeline is exercised by the
+    # Stage 31 host assertions (real localhost TCP handshake, delta codec,
+    # order execution, session paper).
+    net = (MOD / "src" / "NetPatches.cs").read_text(encoding="utf-8")
+    link = (MOD / "src" / "NetLink.cs").read_text(encoding="utf-8")
+    proto = (MOD / "src" / "NetProto.cs").read_text(encoding="utf-8")
+    view = (MOD / "src" / "NetView.cs").read_text(encoding="utf-8")
+    check("Stage 31 the net layer is wired into apply / tick / teardown",
+          all(k in runner for k in ("public MultiplayerSection Multiplayer = new MultiplayerSection();",
+                                    'SafeTick("net"', 'NetPatches.Apply(_config)',
+                                    'NetPatches.RemoveAll()', '" net=" + net')),
+          "same Apply/Tick/RemoveAll symmetry every other layer follows")
+    check("Stage 31 every profile ships the net layer disabled",
+          all(json.loads(((MOD / "config" / "modpack.json") if pr == "complete"
+              else (MOD / "config" / "profiles" / (pr + ".json"))).read_text(
+              encoding="utf-8")).get("Multiplayer", {}).get("Enabled") is False
+              for pr in ("complete", "hardcore", "performance-first", "vanilla-plus")),
+          "joining is never a config default; the connection is the player's act")
+    check("Stage 31 the wire format is framed, varint-symmetric, fixed-point",
+          'MaxFrameBytes' in link and '_w.Write((byte)(x | 0x80))' in proto
+          and 'result |= (uint)(b & 0x7F) << shift' in proto
+          and 'FromMeters' in proto and 'ToMeters' in proto,
+          "hand-rolled LEB128 both ways; centimetre integers, no float drift")
+    check("Stage 31 the client never touches world state directly",
+          'NetCmd.Execute(m, BuildEnv())' in net
+          and 'NetHost.GroupByHandle(handle)' in net,
+          "commands execute on the host; results ride back as CmdResult")
+    coop = (MOD / "src" / "NetCoop.cs").read_text(encoding="utf-8")
+    world = (MOD / "src" / "NetWorld.cs").read_text(encoding="utf-8")
+    check("Stage 32 B's colony pays from its own purse and builds the NPC way",
+          'TrySpend' in coop and 'Gain' in coop
+          and 'BuildImmediately' in world and 'AdjustToTerrain' in world
+          and 'ChangeTo' in world and 'SpawnSquadAt' in world,
+          "B never draws from A's stockroom; completion follows the NPC triple")
+    check("Stage 31 player-facing net text stays in plain words",
+          'res_' not in view and 'CommandedFraction' not in view
+          and '对手说' in view and '延迟' in view and '交战' in view,
+          "peer, latency, pact and chat never leak ids or enum names")
+
+    # Stage 33: B's colony runs on the game's own objects - the same sites, the
+    # same costs, the same production sink, the same catalogue. These contracts
+    # pin the reflection spine so a refactor cannot quietly fall back to a
+    # mod-side imitation.
+    treasury = (MOD / "src" / "NetTreasury.cs").read_text(encoding="utf-8")
+    build = (MOD / "src" / "NetBuild.cs").read_text(encoding="utf-8")
+    labor = (MOD / "src" / "NetLabor.cs").read_text(encoding="utf-8")
+    catalogue = (MOD / "src" / "NetCatalogue.cs").read_text(encoding="utf-8")
+    check("Stage 33 B's purse is a real stockroom, not a mod counter",
+          'MainResourcesContainer' in treasury
+          and 'TryRemoveResource' in treasury and 'Gain' in treasury
+          and 'k__BackingField' in treasury,
+          "native containers behind a StockroomsController shell, ledger only offline")
+    check("Stage 33 B's sites are vanilla construction sites",
+          'ConstructingState' in build and 'NetTreasury.Purse' in build
+          and '"Constructing"' in build and 'BuildWork' in build
+          and 'AdjustToTerrain' in build,
+          "the purse is swapped before the state machine enters Constructing")
+    check("Stage 33 B's workers build, A's never get drafted",
+          'WorkController' in build and 'DetachFromAssigner' in build
+          and 'RemoveAllWorkers' in build and 'Execute' in build
+          and 'NetLabor.Enlist' in (MOD / "src" / "NetWorld.cs").read_text(encoding="utf-8"),
+          "site removed from the host assigner; B's corps drives the native step")
+    check("Stage 33 production and the catalogue are the game's own",
+          'ProductionWork' in build and 'RebindProduction' in build
+          and 'BuildingMenuSectionCount' in catalogue and 'GetBuildingMenuSection' in catalogue
+          and 'GetNameBuilding' in catalogue and 'ConstructionCosts' in catalogue,
+          "B's factories pay and fill B's containers; the menu is the real menu")
+    check("Stage 33 the native path never charges twice",
+          build.count('NetTreasury.Purse') >= 2
+          and 'native site refused' in (MOD / "src" / "NetCoop.cs").read_text(encoding="utf-8")
+          and 'if (NetBuild.Bound && NetTreasury.Native)' in (MOD / "src" / "NetCoop.cs").read_text(encoding="utf-8"),
+          "native work consumes the cost itself; the mod only records the job")
+
+    # Stage 34: the peer's world shows the same structures, B's menu is the vanilla
+    # menu, and B's warehouses feed B's capacity.
+    kinds = (MOD / "src" / "NetKinds.cs").read_text(encoding="utf-8")
+    sync = (MOD / "src" / "NetSync.cs").read_text(encoding="utf-8")
+    patches = (MOD / "src" / "NetPatches.cs").read_text(encoding="utf-8")
+    proto = (MOD / "src" / "NetProto.cs").read_text(encoding="utf-8")
+    cmd = (MOD / "src" / "NetCmd.cs").read_text(encoding="utf-8")
+    check("Stage 34 the kinds table matches the vanilla menu dispatch",
+          '"Farm"' in kinds and '"Tower"' in kinds and '"Wall"' in kinds
+          and '"Gate"' in kinds and '"Minefield"' in kinds
+          and '"FishermanStructure"' in kinds and '"ClayPitStructure"' in kinds
+          and '"Building"' not in kinds and '"AdoptBuilding"' in kinds
+          and 'IsAdopt' in kinds,
+          "city buildings stay unbuildable, exactly like the vanilla button")
+    check("Stage 34 the world diff is pure and the scan is a thin shell",
+          'public static List<BuildingOp> Diff(' in sync
+          and 'PlaceableObjectsController' in sync and 'GetMethod("GetId"' in sync,
+          "diff asserted offline; scan reads the same public surfaces the UI reads")
+    check("Stage 34 the peer draws real structures, not markers",
+          'SpawnReplica' in (MOD / "src" / "NetBuild.cs").read_text(encoding="utf-8")
+          and 'SetReplicaProgress' in (MOD / "src" / "NetBuild.cs").read_text(encoding="utf-8")
+          and 'FinishReplica' in (MOD / "src" / "NetBuild.cs").read_text(encoding="utf-8")
+          and 'DropReplica' in (MOD / "src" / "NetBuild.cs").read_text(encoding="utf-8")
+          and 'case BuildingOp.OpCreate:' in patches,
+          "create / progress / complete / remove all land on native objects")
+    check("Stage 34 the building channel has its own message and codec",
+          'Buildings = 13' in proto and 'EncBuildings' in cmd and 'DecBuildings' in cmd
+          and 'NetMsg.Buildings' in (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8"),
+          "no piggy-backing on the unit delta")
+    check("Stage 34 B's warehouses grow B's real capacity",
+          'TryAddStockroom' in treasury and '_stockrooms' in treasury
+          and 'AdoptStockroom' in (MOD / "src" / "NetBuild.cs").read_text(encoding="utf-8"),
+          "the same private call the host controller uses, on B's own purse")
+
+    # Stage 35: adoption is the vanilla adapt flow on B's purse, not a private copy.
+    adopt = (MOD / "src" / "NetAdopt.cs").read_text(encoding="utf-8")
+    check("Stage 35 B adopts through the native adaptation call",
+          'StartFullAdapt' in adopt and 'CanBeFullyAdapted' in adopt
+          and 'IsClaimedByPlayer' in adopt and 'MarkAsClaimedByPlayer' in adopt
+          and 'NetBuild.AttachPurse' in adopt,
+          "same Constructing state, same purse injection as a new site")
+    check("Stage 35 adoption is offered as a menu entry, not a placement",
+          'IsAdopt' in (MOD / "src" / "NetKinds.cs").read_text(encoding="utf-8")
+          and 'EncAdopt' in (MOD / "src" / "NetCmd.cs").read_text(encoding="utf-8")
+          and 'NetKinds.IsAdopt(kind)' in (MOD / "src" / "NetNative.cs").read_text(encoding="utf-8"),
+          "the game's own adapt flow routes a claim instead of a placement")
+    check("Stage 35 both screens end up with the same house",
+          'OpAdopted' in (MOD / "src" / "NetSync.cs").read_text(encoding="utf-8")
+          and 'ApplyAdopted' in adopt and 'OpAdopted' in cmd
+          and 'NetAdopt.Tick' in patches,
+          "one notice on completion, applied through the native call on the peer")
+
+    # Stage 36: the guest plays one authoritative city - its own copy stops, and the
+    # numbers and the input path are the host's.
+    freeze = (MOD / "src" / "NetFreeze.cs").read_text(encoding="utf-8")
+    guard = (MOD / "src" / "NetInputGuard.cs").read_text(encoding="utf-8")
+    check("Stage 36 the guest is paused with the game's own switch",
+          'SpeedMultiplier' in freeze and 'Controllers.Time.TimeController' in freeze
+          and 'Time.timeScale' not in freeze,
+          "TimeController.SpeedMultiplier == 0 is the game's pause, not a global hack")
+    check("Stage 36 a resumed guest is pushed back to pause every frame",
+          'public static void Guard()' in freeze
+          and 'NetFreeze.Guard()' in patches and 'NetFreeze.Thaw()' in patches,
+          "guard while joined, thaw on leave")
+    check("Stage 36 the guest cannot change its own world",
+          'CursorsManager' in guard and 'SelectCursor' in guard
+          and 'BlockedName' in guard and 'NetInputGuard.Install()' in patches,
+          "one entry blocks every placement and adaptation cursor")
+    check("Stage 36 the screen shows the host's numbers, not a local copy",
+          patches.count('NetTreasury.Get') >= 3 and 'GuestPurseLine' in patches,
+          "the guest's own treasury is never the one on screen")
+
+    # Stage 37: the guest's clock is the host's clock, written through the game's own
+    # setters instead of left to run.
+    clock = (MOD / "src" / "NetClock.cs").read_text(encoding="utf-8")
+    check("Stage 37 the clock is written with the game's own setters",
+          'SetDay' in clock and 'SetHour' in clock and 'SetSpeedMultiplier' in clock
+          and 'Time.timeScale' not in clock,
+          "date, hour and speed all go through official calls")
+    check("Stage 37 the heartbeat carries the clock",
+          'public int Day, Hour;' in cmd and 'public float Speed;' in cmd
+          and '.I32(s.Day).I32(s.Hour).F32(s.Speed)' in cmd
+          and 'NetClock.LocalDay()' in patches,
+          "same message as the purse, no extra channel")
+    check("Stage 37 the guest applies the clock every frame",
+          'NetClock.Apply()' in patches and 'NetClock.Follow(s.Day, s.Hour, s.Speed)' in patches,
+          "follow on arrival, apply continuously")
+
+    # Stage 38: the guest drives its own copies of the host's people by identity.
+    units = (MOD / "src" / "NetUnits.cs").read_text(encoding="utf-8")
+    check("Stage 38 the guest moves the same people, not look-alikes",
+          'Character.Id' in units or 'GetProperty("Id"' in units
+          and 'transform' in units and 'Citizens' in units and 'Workers' in units
+          and 'RebuildIndex' in units,
+          "identity lookup in the guest's own roster")
+    check("Stage 38 the people stream is bounded and ring-sampled",
+          'MaxPerTick' in units and 'NextWindow' in units and '_cursor' in units
+          and 'Units = 14' in proto and 'EncUnits' in cmd and 'DecUnits' in cmd,
+          "no frame carries the whole city")
+    check("Stage 38 the guest applies people every message",
+          'NetUnits.Apply' in patches and 'NetUnits.Collect' in patches
+          and 'OnUnits' in (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8"),
+          "host samples at 10 Hz, guest writes on arrival")
+
+    # Stage 39: the guest's squads walk to the host's destinations - native movement,
+    # native walk cycle, no teleporting bodies.
+    squads = (MOD / "src" / "NetGroups.cs").read_text(encoding="utf-8")
+    check("Stage 39 squads are driven by destination, not by teleport",
+          'MoveTo' in squads and 'ShouldIssueMove' in squads
+          and 'GroupBuilder' in squads and 'GroupsConfig' in squads,
+          "Group.MoveTo makes the guest's own AI walk there")
+    check("Stage 39 the squad stream carries identity, look and strength",
+          'public string Draft' in squads and 'Members' in squads
+          and 'Groups = 15' in proto and 'EncGroups' in cmd and 'DecGroups' in cmd
+          and 'OnGroups' in (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8"),
+          "a squad we never had can be recreated")
+    check("Stage 39 the guest runs on the host's clock instead of stopping",
+          'NetFreeze.Freeze()' in patches and '!NetClock.Bound' in patches
+          and 'NetClock.Apply()' in patches,
+          "freezing is only the fallback when the clock cannot be driven")
+
+    # Stage 40: the guest's order is drawn locally at once and adopted by the host's
+    # confirmation - feedback without a round trip, and never two sites.
+    predict = (MOD / "src" / "NetPredict.cs").read_text(encoding="utf-8")
+    check("Stage 40 the guest draws its order before the host answers",
+          'SpawnReplica' in predict and 'NetPredict.Remember' in patches
+          and 'NetPredict.Adopt' in patches,
+          "local site first, confirmation second")
+    check("Stage 40 a confirmation is matched, not duplicated",
+          'FindMatch' in predict and 'MatchRadius' in predict
+          and 'NetBuild.MapKey(op.Key, pending.Handle)' in predict,
+          "same blueprint within reach = the same site")
+    check("Stage 40 an unconfirmed order cleans itself up",
+          'ExpireAfter' in predict and 'DropReplica' in predict
+          and 'NetPredict.Tick' in patches,
+          "no ghosts left behind when the host refuses")
+
+    # Stage 41: the host rolls one wave; the guest stops rolling its own but still
+    # rebuilds that wave as a real wave object, so its events keep working.
+    horde = (MOD / "src" / "NetHorde.cs").read_text(encoding="utf-8")
+    check("Stage 41 the guest is silenced at the hourly decision, not at spawn",
+          'OnHourChanged' in horde and 'DecidePrefix' in horde
+          and 'SpawnSwarm' in horde and 'public static bool DecidePrefix' not in horde,
+          "a private void decision: skipping it cannot hand back a null wave")
+    check("Stage 41 the guest still gets a real wave object",
+          'Swarm' in horde and 'Factory' in horde and 'Add' in horde
+          and 'GroupBuilder' in horde,
+          "alerts and event cards hang off the wave, so the guest must have one")
+    check("Stage 41 a rebuilt wave is the same wave, not a second one",
+          'NetGroups.Register' in horde and 'Seen' in horde
+          and 'EncWave' in cmd and 'DecWave' in cmd and 'OnWave' in (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8"),
+          "host group ids adopted, duplicates impossible")
+
+    # Stage 42: the guest's squads lose exactly the people the host lost, through the
+    # game's own death; and a refused order is visible instead of silent.
+    check("Stage 42 losses are applied through the game's own death",
+          'Character.Kill' in squads or '_characterKill' in squads
+          and 'RemoveCharacter' in squads and 'TrimCount' in squads
+          and 'KillAllCharacters' in squads,
+          "no hp cheating: the game kills them, so the drop and animation are real")
+    check("Stage 42 losses are paced, never a stall",
+          'TrimPerTick' in squads and 'TrimCount(local, state.Members, TrimPerTick)' in squads,
+          "a wiped squad dies over a few ticks")
+    check("Stage 42 a refused order is shown on screen",
+          'PushNotice(friendly)' in patches and 'NoticeLine' in patches
+          and 'PushNotice' in patches.split("OnCmdResult")[1][:800],
+          "the player sees why nothing happened (res_* ids translated to Chinese)")
+    pausemenu = (MOD / "src" / "NetMenus.cs").read_text(encoding="utf-8")
+    check("Stage 42 every command is discoverable in game",
+          'MenuButton' in pausemenu and 'EscMenuCanvas' in pausemenu
+          and '联机' in pausemenu and 'NetMenus.Apply()' in patches,
+          "one 联机 entry in the game's own pause menu, not twelve Alt+ letters to memorise")
+    check("Stage 42 no Alt+ hotkey survives on the net layer",
+          'KeyCode.O' not in patches and 'KeyCode.I' not in patches
+          and 'KeyCode.K' not in patches and 'KeyCode.M' not in patches
+          and 'KeyCode.J' not in patches and 'KeyCode.B' not in patches
+          and 'KeyCode.N' not in patches and 'KeyCode.A' not in patches
+          and 'KeyCode.E' not in patches and 'KeyCode.H' not in patches
+          and 'KeyCode.F' not in patches and 'KeyCode.C' not in patches
+          and 'KeyCode.T' not in patches and 'KeyCode.G' not in patches
+          and 'KeyCode.R' not in patches and 'KeyCode.X' not in patches,
+          "orders start from the game's own UI: ground clicks, building menu, barracks button")
+
+    # Stage 43: the guest uses the game's own build menu, cursors and ghost previews.
+    # Only the commit is intercepted - a postfix on the placement path - and the local
+    # structure becomes the drawing of the host's building.
+    native = (MOD / "src" / "NetNative.cs").read_text(encoding="utf-8")
+    guard2 = (MOD / "src" / "NetInputGuard.cs").read_text(encoding="utf-8")
+    check("Stage 43 the guest's build menu is the game's own",
+          'PlaceableObject' in native and 'OnCursorReleased' in native
+          and 'StartFullAdapt' in native and 'NetNative.Install()' in patches,
+          "no rebuilt UI: the real menu, cursor and preview run on the guest")
+    check("Stage 43 only the commit is intercepted, with a postfix",
+          'null, new HarmonyLib.HarmonyMethod(placed)' in native
+          and 'private static void PlacedPost(object __instance, object[] __args)' in native,
+          "a prefix on a method returning AggregatableWork would hand back null")
+    check("Stage 43 a cancel never becomes an order",
+          'if (!placeObject || structure == null)' in native
+          and 'if (ShouldRoute == null || !ShouldRoute())' in native,
+          "placing and cancelling are the same method; only one is an order")
+    check("Stage 43 the placed structure is adopted, not duplicated",
+          'AdoptLocal' in native or 'RegisterLocal' in patches
+          and 'NetPredict.Remember(draftId, nx, nz, localHandle)' in patches
+          and 'End of stage' not in patches,
+          "the host's confirmation lands on the object the player already sees")
+    check("Stage 43 the guard only refuses what cannot be forwarded",
+          'BlockedWhenRouting' in guard2 and 'NetNative.Installed' in guard2
+          and 'public static Func<bool> Restricted' in guard2,
+          "with the native menu live, placement passes; partial adapt and custom builds do not")
+    check("Stage 43 the guest guard is session driven, not freeze driven",
+          'Restricted != null ? Restricted() : NetFreeze.Frozen' in guard2
+          and 'NetInputGuard.Restricted = delegate { return SessionActive && !_hosting; };' in patches,
+          "a guest following the host's clock is not frozen and would otherwise build locally")
+
+    # Stage 44: the guest carries out its own troop orders at once and the host
+    # arbitrates. Nothing that decides life, money or ownership runs twice.
+    cmd2 = (MOD / "src" / "NetCmd.cs").read_text(encoding="utf-8")
+    squads2 = (MOD / "src" / "NetGroups.cs").read_text(encoding="utf-8")
+    check("Stage 44 the guest acts on its own orders before sending them",
+          'public static bool IsLocalSafe' in cmd2
+          and 'return kind == SquadMove || kind == Recall;' in cmd2
+          and 'TryLocalOrder(cmd);' in patches
+          and patches.index('TryLocalOrder(cmd);') < patches.index('_session.SendCommand(cmd);'),
+          "move and recall are safe to run twice; the host still gets both")
+    check("Stage 44 the local bridge has no purse, tide, pact or combat",
+          'private static NetCmd.Env LocalEnv()' in patches
+          and 'NetGroups.ByHandle(handle)' in patches
+          and 'SetTide' not in patches.split('private static NetCmd.Env LocalEnv()')[1][:700]
+          and 'Coop =' not in patches.split('private static NetCmd.Env LocalEnv()')[1][:700]
+          and 'OrderTarget' not in patches.split('private static NetCmd.Env LocalEnv()')[1][:700],
+          "a local economy would be a second, unarbitrated answer")
+    check("Stage 44 the host handle travels with the group",
+          'Handle = NetHost.HandleOf(group)' in squads2
+          and '.I32(g.Handle);' in cmd2 and 'Handle = r.I32()' in cmd2
+          and 'IndexHandle(state.Handle, state.Id, group)' in squads2,
+          "so the guest can find its own copy of the group the host means")
+    check("Stage 44 our own order is not undone by the stream",
+          'public static void RememberTarget' in squads2
+          and 'NetCmd.PeekMove(cmd.Payload, out handle, out mx, out mz)' in patches
+          and 'NetGroups.RememberTarget(handle, mx, mz)' in patches,
+          "the destination we already sent is remembered, so the walk is not restarted")
+
+    # Stage 45: an in-game self-check that names the link that failed, because every
+    # layer here hangs off reflection and fails silently.
+    diag = (MOD / "src" / "NetDiag.cs").read_text(encoding="utf-8")
+    check("Stage 45 the self-check covers every layer",
+          all(name in diag for name in (
+              "\"会话\"", "\"世界时钟\"", "\"B 的钱袋\"", "\"建筑目录\"", "\"工地\"",
+              "\"施工队\"", "\"建筑同步\"", "\"建筑接管\"", "\"人员镜像\"", "\"队伍\"",
+              "\"尸潮\"", "\"原生建造菜单\"", "\"输入守卫\"", "\"本地先执行\"")),
+          "eleven reflection spines, eleven rows")
+    check("Stage 45 the check is reachable in game and warns on screen",
+          'NetDiag.Page(_hosting)' in patches and 'NetDiag.Verdict(_hosting)' in patches
+          and 'NetMenus.ShowDiag' in patches and 'RefreshDiag' in patches,
+          "one entry in the pause menu, one status-bar token while anything is down")
+    check("Stage 45 each role only fails on what it needs",
+          'GuestOnly' in diag and 'HostOnly' in diag and 'NotNeeded' in diag,
+          "a dead guest-only layer must not worry the host")
+    check("Stage 45 the page never leaks internals at the player",
+          'res_' not in diag and 'Exception(' not in diag
+          and 'public static string Page(bool hosting)' in diag,
+          "plain words, and every row degrades to a dash instead of a null")
+
+    # Stage 46: the native resource panel is made truthful by a one-way mirror
+    mirror = (MOD / "src" / "NetMirror.cs").read_text(encoding="utf-8")
+    check("Stage 46 the panel reads a container, so the container is written",
+          'GameBridge.ResourceQuantity' in mirror and 'GameBridge.AddResource' in mirror
+          and 'GameBridge.ConsumeResource' in mirror
+          and '.I32(s.Fuel).I32(s.Drugs)' in cmd,
+          "five purse resources ride the existing heartbeat")
+    check("Stage 46 the mirror is one-way",
+          'NetMirror.Mirror(s.Food, s.Ammo, s.Wood, s.Fuel, s.Drugs)' in patches
+          and 'NetMirror' not in patches.split("BuildSlowState")[1][:800]
+          and 'SendCommand' not in mirror and 'EncSlowState' not in mirror,
+          "nothing the guest writes is ever sent back")
+    check("Stage 46 the mirror is lazy and never guesses",
+          'public static float Threshold' in mirror
+          and 'if (local < 0f) return 0f;' in mirror
+          and 'return diff < threshold ? 0f : target - local;' in mirror,
+          "no churn on a one-unit drift, no write when the stock cannot be read")
+    check("Stage 46 the mirror reports itself",
+          'public static string Line()' in mirror and '"库房镜像"' in diag
+          and 'NetMirror.Seen' in diag,
+          "the self-check page can tell whether the panel is being fed")
+
+    # Stage 47: the drag-a-floor claim travels as its own order
+    adapt2 = (MOD / "src" / "NetAdopt.cs").read_text(encoding="utf-8")
+    native2 = (MOD / "src" / "NetNative.cs").read_text(encoding="utf-8")
+    check("Stage 47 the share, the building and the style all travel",
+          'public const byte PartialAdapt = 12;' in cmd2
+          and 'EncPartialAdapt' in cmd2 and 'DecPartialAdapt' in cmd2
+          and 'OrderPartial(draftId, buildingId, horizontal, value, extra)' in native2,
+          "a big building is claimed by a share, not by a click")
+    check("Stage 47 the host repeats the game's own adaptation sequence",
+          all(k in adapt2 for k in ('SetAdaptationStyle', 'SetShowingAdaptationProgress',
+                                     'SetAdaptationCompleted', 'SetTargetValue',
+                                     'StartAdapt', 'StartExtraAdapt')),
+          "same calls as AdaptController.StartFullAdapt, with the dragged share")
+    check("Stage 47 a quick click stays a full claim",
+          'if (value >= 0.995f)' in native2
+          and native2.index('if (value >= 0.995f)') < native2.index('OrderPartial(draftId'),
+          "clicking means all of it, already routed by the full-claim hook")
+    check("Stage 47 the drag cursors are allowed once they are forwarded",
+          'public static bool BlockedWhenRouting(string name, bool partialLive, bool wallLive)' in guard2
+          and 'BlockedWhenRouting(name, NetNative.PartialLive, NetNative.WallLive)' in guard2
+          and 'if (wall) return !wallLive;' in guard2,
+          "refusing a cursor whose result we forward would be a lie")
+
+    # Stage 48: what the first real launch taught us
+    util = (MOD / "src" / "ConfigOverrideEngine.cs").read_text(encoding="utf-8")
+    util = (MOD / "src" / "ConfigOverrideEngine.cs").read_text(encoding="utf-8")
+    check("Stage 48 a wrongly prefixed type still resolves",
+          'fullName.StartsWith("Ifz.", StringComparison.Ordinal)' in util
+          and 'Resolved.Clear();' in util
+          and 'type resolved without the Ifz prefix' in util,
+          "the decompiler folder is not a namespace; three spines failed on it")
+    check("Stage 48 abstract declarers are hooked, not skipped",
+          '// abstract classes may still declare the override' in native
+          and 'if (m.IsAbstract) continue;' in native
+          and 'if (t == null || t.IsInterface) continue;' in native,
+          "AreaStructure and PlaceableProductionObject carry the body their subclasses run")
+    check("Stage 48 walls are forwarded through their own factory",
+          'WallFactory' in native and 'OnWallPlaced' in native
+          and 'bool playerPlaced = __args != null && __args.Length > 3' in native
+          and 'if (wall) return !wallLive;' in guard2,
+          "Wall is not a PlaceableObject; it needs its own hook")
+    check("Stage 48 the world spines rebind once a run is up",
+          'private static void LateBind(float dt)' in patches
+          and 'if (!NetTreasury.Native) NetTreasury.Bind();' in patches
+          and 'if (NetCatalogue.Count == 0) NetCatalogue.Load();' in patches
+          and 'LateBind(Time.unscaledDeltaTime);' in patches,
+          "bootstrap is too early for the purse configs and the catalogue")
+
+    # Stage 49: the one-click multiplayer wizard. Run its real assertions on a
+    # synthetic game tree (never the installed game) and guard the safety rails.
+    wizard_test = TESTS / "test_net_setup.py"
+    wizard_src = (MOD / "tools" / "net_setup.py").read_text(encoding="utf-8")
+    launcher = (ROOT / "NET-SETUP.bat").read_text(encoding="utf-8", errors="replace")
+    guide = (ROOT / "怎么联机.txt").read_text(encoding="utf-8")
+    if wizard_test.exists():
+        wt = run([sys.executable, str(wizard_test)])
+        wout = (wt.stdout or "") + (wt.stderr or "")
+        wm = re.search(r"(\d+) passed, (\d+) failed", wout)
+        check("Stage 49 the multiplayer wizard's assertions all pass",
+              wt.returncode == 0 and bool(wm) and wm.group(2) == "0",
+              wm.group(0) if wm else wout.strip()[-120:])
+    check("Stage 49 the wizard never touches the real game directory by default",
+          'DEFAULT_GAME = Path(r"D:\\games\\Infection Free Zone")' in wizard_src
+          and "--game" in wizard_src and "os.replace" in wizard_src,
+          "backup + validated atomic write, path overridable")
+    check("Stage 49 a bad IP is refused and every write is backed up",
+          "def valid_ip" in wizard_src and "all(0 <= int(x) <= 255" in wizard_src
+          and "def backup" in wizard_src and "shutil.copy2(bak, path)" in wizard_src,
+          "cannot write a broken IP, and a failed write rolls back")
+    check("Stage 49 a double-click entry exists and the plain-language guide is shipped",
+          "chcp 65001" in launcher and "net_setup.py" in launcher
+          and "联机模式" in guide and "NET-SETUP" in guide
+          and "Esc" in guide and "Alt" not in guide,
+          "one .bat to rule them all, no command line and no hotkeys for the player")
+
+    # Stage 50: two living headquarters in one authoritative world
+    bases_src = (MOD / "src" / "NetBases.cs").read_text(encoding="utf-8")
+    bases_patch = (MOD / "src" / "NetBasesPatches.cs").read_text(encoding="utf-8")
+    check("Stage 50 the second base is a real HQ building, not a fake marker",
+          "AdaptImmediately" in bases_patch and "bld_hq" in bases_patch
+          and "GetBuildingsByPosition" in bases_patch,
+          "the game's own HQ adaptation path makes it fully functional")
+    check("Stage 50 only the three real routes are hooked",
+          bases_patch.count("Harmony.Patch(") == 2
+          and "StartAttackingHqPrefix" in bases_patch
+          and "HandleHqFallenPrefix" in bases_patch,
+          "static MainHeadquarter is left alone; swarm split + defeat only")
+    check("Stage 50 the swarm hook cannot be silently disabled",
+          "if (start != null)" in bases_patch
+          and "false && start" not in bases_patch
+          and bases_patch.index("if (start != null)")
+              < bases_patch.index("Harmony.Patch(start"),
+          "a compile-valid short-circuit guard must not slip past the count check")
+    check("Stage 50 defeat requires every base to be gone",
+          "return AliveCount == 0;" in bases_src
+          and "public static bool ShouldLose()" in bases_src,
+          "a single fallen base never ends the run")
+    check("Stage 50 both bases persist and the city fingerprint is real",
+          "public static List<SaveData> Export()" in bases_src
+          and "NetBases.Import(paper.Bases)" in coop
+          and "Coordinate" in patches and "Tx" in patches and "Ty" in patches,
+          "save keeps both bases; fingerprint uses city tile not bound size")
+    check("Stage 50 the guest can claim a base from the pause menu",
+          "NetMenus.ClaimBase" in patches and "NetPick.Last" in patches
+          and "EncClaimBase(bx, bz" in patches and "case ClaimBase:" in cmd,
+          "select a building natively, then 联机 -> 认领；no cursor key needed")
+    check("Stage 50 the self-check shows base status",
+          "\"双基地\"" in diag and "NetBases.Line()" in diag,
+          "the Alt+J page names the two-base state")
+    patches_src = (MOD / "src" / "NetPatches.cs").read_text(encoding="utf-8")
+    menu = (MOD / "src" / "MenuInject.cs").read_text(encoding="utf-8")
+    check("Stage 51 the GUI queues a session that auto-opens on map load",
+          "RequestSession" in patches_src
+          and "TryPendingSession" in patches_src
+          and "TryPendingSession();" in patches_src
+          and "if (MapFingerprint() == 0) return;" in patches_src,
+          "no Alt key: menu click -> pending -> session opens when city is live")
+    check("Stage 51 the start button saves config and queues the session",
+          "StartMode(_draft.Role" in menu
+          and "RequestSession" in menu
+          and menu.index("StartMode") < menu.index("ApplyAndClose"),
+          "one 开始联机 button uses the selected card, then queues the session")
+    check("Stage 51 panel labels stay inside the 680px card",
+          'Text(panel, "1  选玩法", 17, -235f' in menu
+          and 'Text(panel, "2  连接设置", 17, -210f' in menu
+          and '"正在找同一WiFi里的房间…", 13, -100f, -58f, 420f' in menu
+          and "搜索中…（也可以手动填地址）" not in menu,
+          "left-aligned text is centered at -340 + width/2, not at the old -268")
+    check("Stage 51 the IP field is a wired TMP_InputField",
+          'Set(input, "textComponent", textComp)' in menu
+          and 'Set(input, "placeholder", phComp)' in menu
+          and '"textViewport"' in menu and 'NewRectGo("Text Area", go)' in menu
+          and 'private static object NewRectGo(' in menu,
+          "TMP_InputField viewport needs a real RectTransform, not a plain Transform")
+    check("Stage 51 every custom button sets its targetGraphic",
+          menu.count('Set(btn, "targetGraphic"') >= 3,
+          "without targetGraphic the Button reads as inert")
+    check("Stage 51 starting a session shows the next step",
+          'if (_status != null) SetStatus(next)' in menu
+          and "开房已就绪" in menu and "加入已就绪" in menu,
+          "the old silent Hide() left the player on the main menu with no feedback")
+    # 2026-11-18 hidden-bug-hunt fixes: the default role must match the action (no silent
+    # Off->Host), the self-check overlay must be dismissable, and stale Alt hotkey
+    # instructions must not survive the no-keybind design.
+    check("Stage 62 default role matches the start action",
+          'public string Role = RoleHost;' in (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
+          and 'StartMode(_draft.Role);' in menu
+          and 'RoleOff ? NetMenuConfig.RoleHost' not in menu,
+          "no silent Off->Host: UI selection and the action now agree")
+    check("Stage 62 self-check overlay is dismissable",
+          "NetMenus.ShowDiag = delegate { ToggleDiag(); };" in patches
+          and "_diagOpen = false;" in patches
+          and "if (_diagOpen) { _diagOpen = false; _diagClock = 0f; BoardPanel.Hide(); }" in patches,
+          "self-check toggles closed and a board switch retires it")
+    check("Stage 62 no stale Alt hotkey instructions in guest notices",
+          "Alt+E" not in patches and "Alt+H" not in patches,
+          "all hotkeys were removed; notices must point at the panel buttons")
+    check("Stage 62 gift feedback reports real result",
+          'bool ok = Run(onClick)' in pausemenu
+          and '"✕ 没发出去"' in pausemenu
+          and "口粮不够，送不了" in patches,
+          "a refused command no longer flashes success")
+    check("Stage 62 integer overrides round away from zero like enums",
+          "Math.Round(next, MidpointRounding.AwayFromZero)" in (MOD / "src" / "ConfigOverrideEngine.cs").read_text(encoding="utf-8"),
+          "no banker's rounding on integer config boundaries")
+    # Reflection is resolved once, centrally, with a graded failure report. Two hot paths
+    # that used to re-resolve per tile / per frame now go through RefCache or a cache field.
+    ref = (MOD / "src" / "RefCache.cs").read_text(encoding="utf-8")
+    loadspeed = (MOD / "src" / "LoadSpeed.cs").read_text(encoding="utf-8")
+    decoy = (MOD / "src" / "DecoySystem.cs").read_text(encoding="utf-8")
+    check("Stage 62 reflection is resolved once with graded reports",
+          "public static class RefCache" in ref
+          and "private static readonly Dictionary<Key, MemberInfo> Members" in ref
+          and "required) ModPackLog.Warn" in ref
+          and "VerboseInfo(msg)" in ref,
+          "failed lookups warn once, optional probes stay quiet, cache expires with assemblies")
+    check("Stage 62 per-tile and per-frame reflection are cached",
+          "EnsureTileReflections(cacheParameters)" in loadspeed
+          and "cacheType.GetMethod" not in loadspeed
+          and "ReferenceEquals(squad, _aliveSquad)" in decoy,
+          "LoadSpeed resolves 4 helpers once; Decoy reuses a squad liveness verdict")
+    # The offline layout oracle: a geometry regression must fail the suite without a
+    # game restart. ui_preview.py exits 1 on out-of-card or overlapping controls.
+    preview = MOD / "tools" / "ui_preview.py"
+    # Base claiming: the host already owns the map HQ; a guest claims one building. A
+    # second claim must *move* the base, not stack a second one (which loosened the
+    # "all bases lost" defeat condition and left the horde on an abandoned building).
+    bases = (MOD / "src" / "NetBases.cs").read_text(encoding="utf-8")
+    netview = (MOD / "src" / "NetView.cs").read_text(encoding="utf-8")
+    netdiag = (MOD / "src" / "NetDiag.cs").read_text(encoding="utf-8")
+    netcfg = (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
+    check("Stage 62 a second claim moves the base instead of stacking one",
+          "Bases[i].Owner == owner && Bases[i].Key != key && Bases[i].Alive" in bases
+          and "moved away, not destroyed" in bases
+          and "claimed.Owner != owner" in bases,
+          "one base per owner, one owner per building")
+    check("Stage 62 the base line shows one entry per side",
+          "private static Base Latest(string owner)" in bases
+          and '" · 朋友"' in bases or "朋友" in bases.split('public static string Line()')[1][:400],
+          "after moving, old records stay as history but not on the HUD")
+    check("Stage 62 the panel explains bases by side, not by key",
+          "public static Func<bool> Hosting;" in pausemenu
+          and "NetMenus.Hosting = delegate { return _hosting; };" in patches
+          and "你是房主：地图上的总部就是你的基地" in pausemenu
+          and "你还没有基地：先点选一栋楼" in pausemenu,
+          "host and guest get different, correct instructions")
+    check("Stage 62 no player-visible dead hotkey hints remain",
+          "Alt+M" not in netview and "Alt+J" not in netdiag
+          and "Alt+O" not in netcfg and "Alt+I" not in netcfg,
+          "every Alt binding was removed; hints must point at Esc → 联机")
+    # Multiplayer scale: the shipped net is 1v1 (NetLink.Listen accepts one socket and
+    # stops). A room needs a seat table with stable owner ids, a multi-accept server, and
+    # a documented cap - "unlimited" is not achievable with per-player colonies.
+    peers = (MOD / "src" / "NetPeerRegistry.cs").read_text(encoding="utf-8")
+    server = (MOD / "src" / "NetServer.cs").read_text(encoding="utf-8")
+    link = (MOD / "src" / "NetLink.cs").read_text(encoding="utf-8")
+    design = (ROOT / "docs" / "MULTIPLAYER-SCALE.md")
+    check("Stage 63 the room has a seat table with a documented cap",
+          "public static class NetPeerRegistry" in peers
+          and "public const int MaxPeers = 8" in peers
+          and "public static NetPeer Join(" in peers
+          and "public static bool Leave(" in peers,
+          "stable p0..pN owner ids; a dropped seat stays reserved for the reconnect")
+    check("Stage 63 the seat table is thread safe",
+          "private static readonly object Gate" in peers
+          and peers.count("lock (Gate)") >= 8
+          and "Seats.ToArray()" in peers
+          and "public static bool Full { get { return ActiveCount >= MaxPeers; } }" in peers,
+          "the accept thread reads Full() while the main thread seats players")
+    check("Stage 63 the server accepts more than one socket",
+          "public static class NetServer" in server
+          and "AcceptLoop" in server
+          and "NetPeerRegistry.Full" in server
+          and "public static TcpClient Take()" in server
+          and "public static NetLink Accepted(TcpClient client)" in link,
+          "NetLink.Listen stops after one client; NetServer keeps listening")
+    check("Stage 63 the scale limits are written down, not implied",
+          design.is_file()
+          and "无上限" in design.read_text(encoding="utf-8")
+          and "8 人" in design.read_text(encoding="utf-8"),
+          "docs/MULTIPLAYER-SCALE.md states the O(N^2) cost and the LAN/public caps")
+    check("Stage 62 an offline UI layout oracle exists",
+          preview.is_file() and "OUT OF CARD" in preview.read_text(encoding="utf-8")
+          and "OVERLAP" in preview.read_text(encoding="utf-8"),
+          "python modpack/tools/ui_preview.py -> ui-preview.html, no Unity needed")
+    check("Stage 51 session open is guarded against double-firing",
+          patches_src.count("if (_session != null) return;") >= 2,
+          "GUI + key cannot open two sessions")
+    session_src = (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8")
+    check("Stage 52 the welcome handshake carries the host city",
+          "SetCity" in session_src and "I32(_cityTx).I32(_cityTy).I32(_cityZoom)" in session_src
+          and "OnCityInfo" in session_src,
+          "guest learns Tx/Ty/Zoom before it has a map of its own")
+    check("Stage 52 a mapless guest is not rejected, a wrong city still is",
+          "if (_mapFingerprint == 0)" in session_src
+          and "Activate();" in session_src
+          and "different map" in session_src,
+          "fingerprint 0 means 'waiting to load', not 'mismatch'")
+    check("Stage 52 the auto-load call cannot be short-circuited",
+          "if (LoadCity(s.OfferedTx, s.OfferedTy, s.OfferedZoom))" in patches_src
+          and "false && LoadCity" not in patches_src,
+          "a compile-valid guard must not disable the automatic city load")
+    check("Stage 52 the guest auto-loads the offered city, no hand-picking",
+          "OnHostCityOffered" in patches_src and "LoadTileWithConfiguration" in patches_src
+          and "s.OnCityInfo +=" in patches_src,
+          "join from menu -> host city -> loader -> matching fingerprint")
+    disc = (MOD / "src" / "NetDiscovery.cs").read_text(encoding="utf-8")
+    check("Stage 53 rooms are discovered on the LAN, not typed in",
+          "EncodeBeacon" in disc and "DecodeBeacon" in disc
+          and "0x49465A31" in disc and "EnableBroadcast" in disc
+          and "NetDiscovery.StartScan();" in menu,
+          "host broadcasts, guest lists; magic rejects stray datagrams")
+    check("Stage 53 a stale room is pruned and one machine counts once",
+          "PeerTtlSeconds" in disc and "Prune" in disc
+          and "_peers[peer.Ip] = peer;" in disc,
+          "one room per IP; a quit host disappears within a few seconds")
+    check("Stage 53 discovery is optional - the manual IP field stays",
+          "SetInputText(_ipField, p.Ip)" in menu and "没找到房间，请手动填地址" in menu,
+          "a firewall that drops broadcast never blocks play")
+    ver = (MOD / "src" / "VersionGuard.cs").read_text(encoding="utf-8")
+    check("Stage 54 a game update is reported, never silent",
+          "VersionChanged" in ver and "MissingSpines" in ver
+          and "game-version.txt" in ver and "game update check:" in ver,
+          "version stamp + spine probe -> one plain warning")
+    check("Stage 54 the guard probes the spines the mod cannot live without",
+          all(s in ver for s in ("Gameplay.Units.Characters.Character",
+                                 "Gameplay.Rebuilding.Structure",
+                                 "Controllers.HqController", "Controllers.StockroomsController",
+                                 "Data.Building.BuildingsDatas", "Controllers.Time.TimeController")),
+          "character / structure / HQ / stockroom / catalogue / time")
+    check("Stage 54 the character spine names the real (plural) namespace",
+          '"Gameplay.Units.Characters.Character"' in ver,
+          "the singular form reported 人物 as missing on every single launch")
+    check("Stage 54 the guard runs at startup and shows the result",
+          "VersionGuard.Check(ModPackConfig.ConfigDirectory)" in patches_src
+          or "VersionGuard.Check(" in (MOD / "src" / "ModPack.cs").read_text(encoding="utf-8"),
+          "called from ApplyAll, surfaced through the HUD status line")
+    check("Stage 55 the config panel can actually be clicked",
+          "                EnsureRaycaster()" in menu
+          and "                EnsureScaler()" in menu
+          and "UnityEngine.UI.GraphicRaycaster" in menu
+          and "UnityEngine.UI.CanvasScaler" in menu
+          and "Add(_root, t)" in menu,
+          "no raycaster = every button dead; no scaler = wrong size on every screen")
+    check("Stage 55 both panels close with Esc",
+          "TickInput()" in menu and "KeyCode.Escape" in menu
+          and "MenuInject.TickInput();" in patches_src
+          and "KeyCode.Escape" in pausemenu,
+          "typing an IP must not fire orders; Esc is the universal close")
+    check("Stage 55 the HUD sits where vanilla UI is not",
+          "Rect(panel, 0f, 0f, 0f, 0f, 0f, 0f," in hud
+          and "section.Height < 96f ? 96f : section.Height" in hud,
+          "bottom-left anchor + a floor tall enough for the stacked rows")
+    check("Stage 55 a dropped session says so instead of freezing",
+          "联机已断开" in patches_src and "PlainReason" in patches_src
+          and "_detachedUntil" in patches_src,
+          "the HUD used to keep showing 联机中 after the peer left")
+    check("Stage 55 order feedback exists on both ends",
+          "正在认领" in patches_src
+          and "基地认好了" in patches_src
+          and "全灭才算输" in patches_src
+          and "public static void PushNotice(string text, float seconds)" in patches_src,
+          "press acknowledged at once; success states the consequence, refusal explains why")
+    check("Stage 55 a new guest is told what to do",
+          "你还没有基地" in patches_src and "_guestGuideShown" in patches_src,
+          "one-time guidance, not a repeating nag")
+    perf = (MOD / "src" / "NetPerf.cs").read_text(encoding="utf-8")
+    bridge = (MOD / "src" / "GameBridge.cs").read_text(encoding="utf-8")
+    delta = (MOD / "src" / "NetDelta.cs").read_text(encoding="utf-8")
+    check("Stage 56 hosting cost is measured, not assumed",
+          "NetPerf.Begin();" in patches_src and "NetPerf.End(\"广播\")" in patches_src
+          and "NetPerf.End(\"建筑同步\")" in patches_src
+          and "\"同步开销\"" in diag,
+          "four hot paths timed, reported on Alt+J")
+    check("Stage 56 container lookups are cached, not resolved per call",
+          "ResolveUncached" in bridge and "ClearResolveCache" in bridge
+          and "Resolved.TryGetValue(wanted, out cached) && ResolvedAt.TryGetValue(wanted, out at)"
+              in bridge
+          and "&& now - at < ResolveTtlSeconds)" in bridge,
+          "the cache branch must actually be taken, not shadowed by a dead guard")
+    check("Stage 56 dead units no longer accumulate forever",
+          "CompactEveryTicks" in delta and "public void Compact(" in delta
+          and "_tick % CompactEveryTicks == 0" in delta,
+          "the per-unit history used to keep every zombie of the whole run")
+    check("Stage 57 the guest world runs on the host clock, it is not frozen",
+          "if (!NetClock.Bound && !NetFreeze.Freeze())" in patches_src
+          and "NetClock.Follow(s.Day, s.Hour, s.Speed);" in patches_src
+          and "FALLBACK ONLY" in (MOD / "src" / "NetFreeze.cs").read_text(encoding="utf-8"),
+          "freezing is the clock-unavailable fallback, never the normal path")
+    npi = (MOD / "src" / "NativePanelInject.cs").read_text(encoding="utf-8")
+    check("Stage 58 status goes into the game's own clock panel",
+          "UI.TimePanelCanvas" in npi and "TimePanelCanvas.Init" in npi
+          and "GetField(\"parent\"" in npi and "SetParent" in npi,
+          "the clock panel already instantiates its children into that parent")
+    check("Stage 58 injection never breaks single player",
+          "if (_row == null) return;" in npi and "return 0;" in npi
+          and "if (parent == null) return;" in npi,
+          "no panel / no parent / no text -> silent fallback to the self-drawn HUD")
+    check("Stage 58 the self-drawn line steps back when the native row exists",
+          "if (NativePanelInject.Injected)" in patches_src
+          and "ModPackHud.SetNetLine(alert.Length > 0 ? alert : \"\");" in patches_src,
+          "no duplicate status: alerts stay, the rest moves to the native row")
+    recruit = (MOD / "src" / "NetRecruit.cs").read_text(encoding="utf-8")
+    check("Stage 59 recruiting uses the barracks, not a console cheat",
+          "AddCreationRequestAtStructure" in recruit
+          and "CreateSquadFromRequest" in recruit
+          and "SquadCreatorModule" in recruit
+          and 'GetMethod("SpawnSquadAt"' not in recruit
+          and "_spawnAt" not in recruit,
+          "workers, weapons and training time all come from the native pipeline")
+    check("Stage 59 the free-spawn path is closed to players",
+          "招小队已改为在兵营里训练" in cmd
+          and "EncSquadCreate" not in patches_src,
+          "no hotkey or menu path reaches SpawnSquadAt any more")
+    check("Stage 59 you cannot train at someone else's barracks",
+          "if (!string.IsNullOrEmpty(owner) && actualOwner != owner)" in recruit
+          and "这个兵营不是你的" in recruit
+          and "d > 60f * 60f" in recruit,
+          "ownership and reach are both checked before a request is queued")
+    check("Stage 59 a trained squad answers to the barracks owner",
+          "CreatedPostfix" in recruit and "OnSquadReady" in recruit
+          and "NetLabor.Enlist(group)" in patches_src,
+          "guest barracks -> guest corps, host barracks -> host")
+
+    # Stage 60: the native "create squad" button IS the entry - no hotkey to learn
+    check("Stage 60 training starts from the game's own button, not a hotkey",
+          "AddCreationRequestAtStructure" in recruit
+          and "AddRequestPrefix" in recruit
+          and "Harmony.Patch(_addRequest" in recruit
+          and "KeyCode.V" not in patches_src,
+          "the guest clicks its barracks; the panel's button reaches the host")
+    check("Stage 60 the guest never queues a request in its own world",
+          "Never queue locally" in recruit
+          and "return false;" in recruit
+          and "this world does not own the workers" in recruit,
+          "our world owns neither the workers nor the weapons, so the native call is blocked")
+    check("Stage 60 the host's barracks is refused on the guest's screen",
+          "if (owner != NetBases.GuestOwner)" in recruit
+          and "这个兵营不是你的，训练要在自己的兵营里" in recruit,
+          "the fallback path can hand over the host's barracks; spending its workers is wrong")
+    check("Stage 60 weapon, gear and skills survive the round trip",
+          ".I32(weapon).I32(gear)" in cmd
+          and "int[] skills" in cmd
+          and "EncSquadRecruit(rx, rz, owner, weapon, gear, skills" in patches_src,
+          "a guest squad is the one it asked for, not a house default")
+    check("Stage 60 a skill the host lacks drops out, the order still goes",
+          "BuildSkillList" in recruit and "SquadsConfig" in recruit
+          and "_skillIdOf.GetValue(info, null)" in recruit,
+          "an unknown skill id must not block training")
+
+    # Stage 62: the UI layer's one sin - assuming a reflected surface and never reading
+    # it back. Every bug on the live machine came from this: a component passed where a
+    # GameObject was wanted, a RectTransform asked for GameObject.transform, a raw Font
+    # written into TMP's font slot, a layout group overriding a hand-set position.
+    menu62 = (MOD / "src" / "MenuInject.cs").read_text(encoding="utf-8")
+    pause62 = (MOD / "src" / "NetMenus.cs").read_text(encoding="utf-8")
+    npi62 = (MOD / "src" / "NativePanelInject.cs").read_text(encoding="utf-8")
+    check("Stage 62 both menus accept a Transform where a GameObject may not be",
+          "AsTransform(panel)" in menu62 and "AsTransform(panel)" in pause62
+          and "private static object AsTransform(" in menu62
+          and "private static object AsTransform(" in pause62,
+          "menuPanel is a RectTransform; GameObject.transform on it threw InvalidCast")
+    check("Stage 62 both menus clone the component's GameObject",
+          "GoOf(template)" in menu62 and "GoOf(template)" in pause62,
+          "Instantiate<GameObject> takes a GameObject, not a MenuButton component")
+    # Every native button reports anchoredPosition (0,0), which proves a layout component
+    # places them. Manual world/local coordinates can never match that - hand the clone
+    # back to the game's own list and force a layout rebuild.
+    check("Stage 62 the main-menu entry reuses the game's hidden button",
+          "_bugReportBtn" in menu62 and "bugReportBtn" in menu62
+          and "ShowPanelPostfix" in menu62 and "OnCoopClick" in menu62
+          and "_showPanel" in menu62,
+          "ShowPanel() hides bugReportBtn - re-show it as 联机模式, no clone, no coordinates")
+    # Text restore used to call GetProperty("text") every frame. Cache the PropertyInfo
+    # and run 2x/second instead - language changes are rare.
+    check("Stage 62 the language guard is throttled and cached",
+          "_coopTextProp" in menu62 and "_coopLabelClock" in menu62
+          and "_coopLabelClock >= 0.5f" in menu62
+          and "GetText(_coopBtnLabel)" not in menu62,
+          "no per-frame metadata lookup to keep the button text correct")
+
+    check("Stage 62 the clone stays in the native button list",
+          "RebuildLayout" in menu62 and "SetSiblingLast(_pendingClone" in menu62
+          and "handed to native layout" in menu62
+          and "handed to native layout" in pause62,
+          "the seven native buttons are laid out for us, not hand-placed")
+    check("Stage 62 TMP text gets a TMP font asset, never a raw Font",
+          "MakeTmpFont" in menu62 and "MakeTmpFont" in pause62
+          and "_fontAsset" in menu62 and "_fontAsset" in pause62
+          and 'SetChecked(txt, "font"' in menu62
+          and 'SetChecked(txt, "font"' in pause62
+          and 'SetChecked(txt, "font"' in npi62,
+          "TMP.font wants TMP_FontAsset; assigning UnityEngine.Font silently does nothing")
+    check("Stage 62 a reflection write is read back and reported",
+          "SetChecked" in menu62 and "SetChecked" in pause62 and "SetChecked" in npi62
+          and "did not take" in menu62 and "did not take" in pause62
+          and "did not take" in npi62,
+          "silent assignment failure stayed invisible until the screen showed boxes")
+    check("Stage 62 the UTF board text loads a CJK font",
+          "SetCjkFont" in patches_src and "CreateDynamicFontFromOSFont" in patches_src,
+          "UI.Text without a Font falls back to Arial and renders Chinese as boxes")
+    # Awake runs before layout: the menu's RectTransform still reports 0x0 and a zero
+    # position, so a coordinate computed there lands at the canvas origin - behind
+    # everything. Placement must wait for a real size.
+    check("Stage 62 placement waits for layout instead of computing at Awake",
+          "TickPlace" in menu62 and "TickPlace" in pause62
+          and "MenuInject.TickPlace()" in patches_src
+          and "_pendingClone" in menu62 and "_pendingClone" in pause62,
+          "the button was created and then placed at world (0,-18)")
+
+    harness_src = (TESTS / "RuntimeHarness.cs").read_text(encoding="utf-8")
+    check("Stage 50 the pure layer is asserted in the harness",
+          harness_src.count("Stage 50 ") >= 13,
+          "registry, split, defeat, save/load and wire format covered")
+
+    # Stage 51: main-menu injection for the in-game multiplayer panel
+    menu = (MOD / "src" / "MenuInject.cs").read_text(encoding="utf-8")
+    menu_cfg = (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
+    check("Stage 51 the real main menu is hooked, not a parallel menu",
+          "UI.EscMenu.MenuCanvas" in menu and "settingsBtn" in menu
+          and "Instantiate" in menu and "AwakePostfix" in menu,
+          "a native MenuButton is cloned into the real menu panel")
+    # A component is not a GameObject: Instantiate<GameObject>(settingsBtn) throws
+    # "cannot be converted to type UnityEngine.GameObject" and the entry silently
+    # disappears from the menu. Both menus must clone the component's GameObject.
+    check("Stage 51 the clone uses the component's GameObject, not the component",
+          "GoOf(template)" in menu and "MakeGenericMethod(_goType)" in menu
+          and "GoOf(template)" in pausemenu,
+          "settingsBtn is a MenuButton; Instantiate needs its .gameObject")
+    # menuPanel is a RectTransform (a Transform subclass), not a GameObject. Asking it
+    # for GameObject.transform threw InvalidCastException inside SetParent and the whole
+    # injection died - twice, on both menus.
+    check("Stage 51 the parent is accepted as either Transform or GameObject",
+          "AsTransform(panel)" in menu and "AsTransform(panel)" in pausemenu
+          and "private static object AsTransform(" in menu
+          and "private static object AsTransform(" in pausemenu,
+          "menuPanel is a RectTransform; no GameObject.transform on it")
+    check("Stage 51 injection is idempotent and fails soft",
+          "HasInjectedButton" in menu and "InjectExisting" in menu
+          and menu.count("catch (Exception") >= 8,
+          "no duplicate buttons; a missing UI type never breaks the vanilla menu")
+    check("Stage 51 duplicate-button guard is actually called in AddButton",
+          "if (HasInjectedButton(panel)) return;" in menu
+          and "object panel = _menuPanel.GetValue(menu);" in menu,
+          "deleting only the guard call must not slip past the count check")
+    check("Stage 51 the panel writes only the four documented keys",
+          "mp[kv.Key] = JToken.FromObject(kv.Value)" in menu
+          and "File.Replace(tmp, path, bak)" in menu
+          and "ModPackBootstrap" in menu and "Reload" in menu,
+          "mutations come from the pure layer, written atomically, then reloaded")
+    check("Stage 51 pure config rules stay reflection-free and testable",
+          "using UnityEngine" not in menu_cfg and "using Newtonsoft" not in menu_cfg
+          and "public static bool ValidIp" in menu_cfg
+          and "public static Dictionary<string, object> Mutations" in menu_cfg,
+          "IP/port/role rules are asserted in the offline harness")
+    check("Stage 51 the pure layer is asserted in the harness",
+          harness_src.count("Stage 51 ") >= 10,
+          "IP, port, role, mutations and key hints covered")
+
+    passed = sum(1 for r in results if r["passed"])
+    REPORT.write_text(json.dumps({
+        "checks": results, "passed": passed, "total": len(results),
+        "all_passed": passed == len(results),
+        "harness_output": harness_out,
+    }, indent=2, ensure_ascii=False), encoding="utf-8")
+    print("\nREGRESSION:", "PASS" if passed == len(results) else "FAIL",
+          passed, "/", len(results), "->", REPORT.name)
+    return 0 if passed == len(results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

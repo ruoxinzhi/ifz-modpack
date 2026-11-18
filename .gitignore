@@ -1,0 +1,26 @@
+# ── third-party read-only corpus (regenerable from the game install) ──
+decompiled/
+binaries/
+index/
+tools/
+
+# ── build outputs ──
+modpack/bin/
+modpack/tests/bin/
+modpack/tests/obj/
+**/__pycache__/
+*.pyc
+*.pdb
+
+# ── large re-downloadable reference assemblies ──
+modpack/deps/ref472/
+
+# ── runtime artifacts ──
+*.log
+modpack/tests/regression-report.json
+IFZ.ModPack/
+
+# ── audit scratch (keep plan.json / findings.json / reports) ──
+.hunt/scratch/
+.hunt/history/
+.hunt/evidence/*.out

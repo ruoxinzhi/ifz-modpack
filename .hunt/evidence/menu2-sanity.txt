@@ -1,0 +1,4 @@
+M45 auto-open tick removed | caught | FAIL  Stage 51 the GUI queues a session that auto-opens on map load | no Alt key: menu click ->
+M46 join button does not start session | caught | FAIL  Stage 51 the start buttons save config and queue the session | start buttons defined befo
+restored=True
+final=REGRESSION: PASS 160 / 160 -> regression-report.json

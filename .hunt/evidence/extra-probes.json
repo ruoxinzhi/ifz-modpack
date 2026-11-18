@@ -1,0 +1,461 @@
+{
+  "total_probes": 76,
+  "details": [
+    {
+      "cell": "user_visible/runtime",
+      "probe": "user sees a log file at persistentDataPath",
+      "ok": true,
+      "detail": "ModPack.cs:219-222 LogPath = Application.persistentDataPath/IFZ.ModPack.log"
+    },
+    {
+      "cell": "user_visible/runtime",
+      "probe": "bootstrap writes an INFO line",
+      "ok": true,
+      "detail": "ModPack.cs:23 ModPackLog.Info(bootstrap...)"
+    },
+    {
+      "cell": "user_visible/runtime",
+      "probe": "per-override change logged only at Verbose",
+      "ok": true,
+      "detail": "ConfigOverrideEngine.cs:106 ModPackLog.VerboseInfo; VerboseLog default false"
+    },
+    {
+      "cell": "user_visible/runtime",
+      "probe": "Reload prints a success line regardless of engines skipped",
+      "ok": true,
+      "detail": "ModPack.cs:158 'configuration reloaded and re-applied'"
+    },
+    {
+      "cell": "user_visible/runtime",
+      "probe": "quality settings silently change visuals",
+      "ok": true,
+      "detail": "PerformanceEngine.cs:30-35 QualitySettings writes with no user opt-in beyond Enabled=true"
+    },
+    {
+      "cell": "user_visible/runtime",
+      "probe": "disabled-by-config path is silent to the user",
+      "ok": true,
+      "detail": "ModPack.cs:167-170 logs only, no on-screen notice"
+    },
+    {
+      "cell": "wiring_reach/runtime",
+      "probe": "RuntimeInitializeOnLoadMethod attribute present",
+      "ok": true,
+      "detail": "ModPack.cs:16 [RuntimeInitializeOnLoadMethod(AfterSceneLoad)]"
+    },
+    {
+      "cell": "wiring_reach/runtime",
+      "probe": "manifest-injected Init entry targets the same class",
+      "ok": true,
+      "detail": "install.py:28-35 assemblyName=IFZ.ModPack / className=ModPackBootstrap / methodName=Init"
+    },
+    {
+      "cell": "wiring_reach/runtime",
+      "probe": "BepInEx fallback adapter calls Init",
+      "ok": true,
+      "detail": "optional/BepInExEntry.cs.example:16 IFZ.ModPack.ModPackBootstrap.Init();"
+    },
+    {
+      "cell": "wiring_reach/runtime",
+      "probe": "Configs type resolved by full name via AppDomain scan",
+      "ok": true,
+      "detail": "ConfigOverrideEngine.cs:17,154-159; ReflectionUtil.FindType :162-173"
+    },
+    {
+      "cell": "wiring_reach/runtime",
+      "probe": "all 7 patch Type strings resolve in decompiled sources",
+      "ok": true,
+      "detail": "verified: 5x Gameplay.Laws.LawsController, Game.FoodConsumingConfig, global AstarPath"
+    },
+    {
+      "cell": "wiring_reach/runtime",
+      "probe": "Reload reachable from the game's debug console",
+      "ok": true,
+      "detail": "ModPack.cs:34-39 public static Reload() + FindObjectOfType<ModPackRunner>()"
+    },
+    {
+      "cell": "timing_concurrency/runtime",
+      "probe": "Boot is a coroutine (StartCoroutine)",
+      "ok": true,
+      "detail": "ModPack.cs:149-152"
+    },
+    {
+      "cell": "timing_concurrency/runtime",
+      "probe": "30-frame defer before touching Configs",
+      "ok": true,
+      "detail": "ModPack.cs:164"
+    },
+    {
+      "cell": "timing_concurrency/runtime",
+      "probe": "Configs readiness poll 60 x 0.2s",
+      "ok": true,
+      "detail": "ModPack.cs:175-180"
+    },
+    {
+      "cell": "timing_concurrency/runtime",
+      "probe": "delayed retry after 20s when 0 overrides applied",
+      "ok": true,
+      "detail": "ModPack.cs:183-189"
+    },
+    {
+      "cell": "timing_concurrency/runtime",
+      "probe": "Reapply loop is an unbounded while(true)",
+      "ok": true,
+      "detail": "ModPack.cs:191-199"
+    },
+    {
+      "cell": "timing_concurrency/runtime",
+      "probe": "log writes serialized by static lock(Gate)",
+      "ok": true,
+      "detail": "ModPack.cs:217,240"
+    },
+    {
+      "cell": "timing_concurrency/runtime",
+      "probe": "Harmony Rules/Clocks dictionaries have no lock",
+      "ok": true,
+      "detail": "BehaviourPatches.cs:16-20 (Unity main thread makes this moot in practice)"
+    },
+    {
+      "cell": "data_flow/installer",
+      "probe": "PROFILE_FILES maps 4 names to real files",
+      "ok": true,
+      "detail": "install.py:36-41; all 4 exist=True"
+    },
+    {
+      "cell": "data_flow/installer",
+      "probe": "read_json tolerates UTF-8 BOM",
+      "ok": true,
+      "detail": "install.py:67 encoding='utf-8-sig'"
+    },
+    {
+      "cell": "data_flow/installer",
+      "probe": "write_json emits compact separators",
+      "ok": true,
+      "detail": "install.py:70-75"
+    },
+    {
+      "cell": "data_flow/installer",
+      "probe": "actions record kind/dst/backup/existed",
+      "ok": true,
+      "detail": "install.py:112,128,140,151,166"
+    },
+    {
+      "cell": "data_flow/installer",
+      "probe": "manifest stores installed_at/profile/game_root/actions",
+      "ok": true,
+      "detail": "install.py:173-180"
+    },
+    {
+      "cell": "data_flow/installer",
+      "probe": "verify report field set",
+      "ok": true,
+      "detail": "install.py:214-223: dlls, scripting_entries, types_aligned, bootstrap_entry, config"
+    },
+    {
+      "cell": "state_lifecycle/installer",
+      "probe": "second install refused when manifest exists",
+      "ok": true,
+      "detail": "install.py:89-91"
+    },
+    {
+      "cell": "state_lifecycle/installer",
+      "probe": "--force calls uninstall before install",
+      "ok": true,
+      "detail": "install.py:248-250"
+    },
+    {
+      "cell": "state_lifecycle/installer",
+      "probe": "backup dir created before any write",
+      "ok": true,
+      "detail": "install.py:101-103"
+    },
+    {
+      "cell": "state_lifecycle/installer",
+      "probe": "config survives uninstall via keep_on_uninstall",
+      "ok": true,
+      "detail": "install.py:151-152 / 195-196"
+    },
+    {
+      "cell": "state_lifecycle/installer",
+      "probe": "uninstall deletes its own manifest",
+      "ok": true,
+      "detail": "install.py:204"
+    },
+    {
+      "cell": "state_lifecycle/installer",
+      "probe": "dry-run writes nothing",
+      "ok": true,
+      "detail": "install.py:169-171 returns before write_json"
+    },
+    {
+      "cell": "chain_contract/installer",
+      "probe": "names/types length parity in shipped manifest",
+      "ok": true,
+      "detail": "183/183"
+    },
+    {
+      "cell": "chain_contract/installer",
+      "probe": "appended DLL names use .dll suffix like shipped entries",
+      "ok": true,
+      "detail": "install.py:120-122 dll.name='IFZ.ModPack.dll'; shipped sample=UnityEngine.dll"
+    },
+    {
+      "cell": "chain_contract/installer",
+      "probe": "INIT_ENTRY key set matches shipped entries",
+      "ok": true,
+      "detail": "keys=['assemblyName', 'className', 'isUnityClass', 'loadTypes', 'methodName', 'nameSpace']"
+    },
+    {
+      "cell": "chain_contract/installer",
+      "probe": "cfg_dst equals ModPackConfig.ConfigDirectory/ConfigPath",
+      "ok": true,
+      "detail": "install.py:147 <game>/IFZ.ModPack/modpack.json vs ModPack.cs:109-121"
+    },
+    {
+      "cell": "chain_contract/installer",
+      "probe": "backup rel paths resolve under the game mod dir",
+      "ok": true,
+      "detail": "install.py:54 backup=<game>/IFZ.ModPack/backup; rel Managed/ Biomes/ json"
+    },
+    {
+      "cell": "chain_contract/installer",
+      "probe": "verify reads the same two manifests install edits",
+      "ok": true,
+      "detail": "install.py:212-213 vs 116,133"
+    },
+    {
+      "cell": "error_path/installer",
+      "probe": "require_game rejects an invalid tree",
+      "ok": true,
+      "detail": "install.py:59-63"
+    },
+    {
+      "cell": "error_path/installer",
+      "probe": "missing DLL build output is a hard error",
+      "ok": true,
+      "detail": "install.py:95-97"
+    },
+    {
+      "cell": "error_path/installer",
+      "probe": "unknown profile rejected by argparse choices",
+      "ok": true,
+      "detail": "install.py:237"
+    },
+    {
+      "cell": "error_path/installer",
+      "probe": "uninstall without manifest is a hard error",
+      "ok": true,
+      "detail": "install.py:188-189"
+    },
+    {
+      "cell": "error_path/installer",
+      "probe": "missing backup falls into the unlink branch",
+      "ok": true,
+      "detail": "install.py:198-203; reproduced in repro-output.txt Probe A"
+    },
+    {
+      "cell": "error_path/installer",
+      "probe": "malformed game JSON raises uncaught ValueError",
+      "ok": true,
+      "detail": "install.py:212-213 read_json has no try/except"
+    },
+    {
+      "cell": "user_visible/installer",
+      "probe": "install prints per-step OK/DRY/KEEP/SKIP lines",
+      "ok": true,
+      "detail": "install.py:113,129-130,141,143,153,155,167"
+    },
+    {
+      "cell": "user_visible/installer",
+      "probe": "verify prints PASS or INCOMPLETE with exit 2",
+      "ok": true,
+      "detail": "install.py:230-231"
+    },
+    {
+      "cell": "user_visible/installer",
+      "probe": "rollback prints a count that can be misleading",
+      "ok": true,
+      "detail": "install.py:205 'ROLLED BACK n/m' -- reproduced 25/26 while deleting 2 originals"
+    },
+    {
+      "cell": "user_visible/installer",
+      "probe": "post-install hint names the runtime log path",
+      "ok": true,
+      "detail": "install.py:182"
+    },
+    {
+      "cell": "user_visible/installer",
+      "probe": "fallback hint printed when log missing",
+      "ok": true,
+      "detail": "install.py:183"
+    },
+    {
+      "cell": "user_visible/installer",
+      "probe": "backup retained message on uninstall",
+      "ok": true,
+      "detail": "install.py:206"
+    },
+    {
+      "cell": "wiring_reach/installer",
+      "probe": "--dry-run / --verify / --uninstall / --force / --profile / --game all wired",
+      "ok": true,
+      "detail": "install.py:236-241"
+    },
+    {
+      "cell": "wiring_reach/installer",
+      "probe": "main() dispatches uninstall/verify/install",
+      "ok": true,
+      "detail": "install.py:243-250"
+    },
+    {
+      "cell": "wiring_reach/installer",
+      "probe": "install.cmd invokes install.py",
+      "ok": true,
+      "detail": "modpack/install/install.cmd references %~dp0..\\install.py"
+    },
+    {
+      "cell": "wiring_reach/installer",
+      "probe": "selftest.py drives install.py with --game",
+      "ok": true,
+      "detail": "selftest.py builds a synthetic tree and calls install/uninstall/verify"
+    },
+    {
+      "cell": "wiring_reach/installer",
+      "probe": "DLLS list matches the compiled artifacts",
+      "ok": true,
+      "detail": "IFZ.ModPack.dll + 0Harmony.dll both exist=True"
+    },
+    {
+      "cell": "wiring_reach/installer",
+      "probe": "__main__ guard present",
+      "ok": true,
+      "detail": "install.py:254-255"
+    },
+    {
+      "cell": "timing_concurrency/installer",
+      "probe": "single-process CLI, no threads/async",
+      "ok": true,
+      "detail": "no threading/multiprocessing/asyncio imports in install.py"
+    },
+    {
+      "cell": "timing_concurrency/installer",
+      "probe": "actions appended in write order",
+      "ok": true,
+      "detail": "install.py:99-166"
+    },
+    {
+      "cell": "timing_concurrency/installer",
+      "probe": "uninstall iterates reversed(actions)",
+      "ok": true,
+      "detail": "install.py:193"
+    },
+    {
+      "cell": "timing_concurrency/installer",
+      "probe": "shutil.copy2 is not atomic but no concurrent writer exists",
+      "ok": true,
+      "detail": "install.py:111,150,165,199"
+    },
+    {
+      "cell": "timing_concurrency/installer",
+      "probe": "no lock around manifest read-modify-write",
+      "ok": true,
+      "detail": "install.py:173-180; two simultaneous installs are not guarded"
+    },
+    {
+      "cell": "timing_concurrency/installer",
+      "probe": "verify does not mutate state",
+      "ok": true,
+      "detail": "install.py:209-231 read-only"
+    },
+    {
+      "cell": "state_lifecycle/builder",
+      "probe": "profile files regenerate on every run",
+      "ok": true,
+      "detail": "build_presets.py:222-225 writes modpack.json + 3 profiles unconditionally"
+    },
+    {
+      "cell": "state_lifecycle/builder",
+      "probe": "overlay dirs are not cleaned before regeneration",
+      "ok": true,
+      "detail": "build_presets.py:191-194 mkdir(exist_ok=True) only; stale files from removed biomes persist"
+    },
+    {
+      "cell": "state_lifecycle/builder",
+      "probe": "data/manifest.json versions rebuilt from this run only",
+      "ok": true,
+      "detail": "build_presets.py:246-250 rows come from the current loop"
+    },
+    {
+      "cell": "chain_contract/builder",
+      "probe": "installer profile default matches completed config name",
+      "ok": true,
+      "detail": "install.py:237 default='complete'; build_presets writes config/modpack.json as complete"
+    },
+    {
+      "cell": "chain_contract/builder",
+      "probe": "compile.py emits the DLL the installer expects",
+      "ok": true,
+      "detail": "compile.py:17 OUT == install.py:25 DLLS[0]"
+    },
+    {
+      "cell": "error_path/builder",
+      "probe": "generator does not detect the trailing-comma loss",
+      "ok": true,
+      "detail": "no count assertion: 21 written vs 22 density-bearing real files"
+    },
+    {
+      "cell": "error_path/builder",
+      "probe": "extract_fields.py skips unreadable .cs silently",
+      "ok": true,
+      "detail": "extract_fields.py:29-30 except OSError: continue"
+    },
+    {
+      "cell": "user_visible/builder",
+      "probe": "manifest advertises every shipped biome reduced",
+      "ok": true,
+      "detail": "build_presets.py:192 docstring 'every shipped biome' vs 22 density-bearing files"
+    },
+    {
+      "cell": "user_visible/builder",
+      "probe": "manifest.json counts don't state the skipped files",
+      "ok": true,
+      "detail": "build_manifest.py:57-58 counts overlay files only"
+    },
+    {
+      "cell": "wiring_reach/builder",
+      "probe": "install.cmd is not covered by any tools script",
+      "ok": true,
+      "detail": "tools/*.py never reads install/install.cmd"
+    },
+    {
+      "cell": "state_lifecycle/installer",
+      "probe": "real --dry-run leaves tree untouched",
+      "ok": true,
+      "detail": "exit=0 mod_dir_created=False"
+    },
+    {
+      "cell": "user_visible/installer",
+      "probe": "real --verify on clean tree is INCOMPLETE",
+      "ok": true,
+      "detail": "exit=2 verdict=VERIFY: INCOMPLETE"
+    },
+    {
+      "cell": "chain_contract/installer",
+      "probe": "real install writes manifest with actions",
+      "ok": true,
+      "detail": "exit=0 actions=26"
+    },
+    {
+      "cell": "data_flow/installer",
+      "probe": "real --verify after install is PASS",
+      "ok": true,
+      "detail": "exit=0 verdict=VERIFY: PASS"
+    },
+    {
+      "cell": "error_path/installer",
+      "probe": "real --uninstall with intact backups restores originals",
+      "ok": true,
+      "detail": "exit=0 sa_byte_identical=True"
+    }
+  ]
+}

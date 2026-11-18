@@ -1,0 +1,283 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Reflection;
+
+namespace IFZ.ModPack
+{
+    /// <summary>One person's authoritative position, as the host sees it.</summary>
+    public sealed class UnitState
+    {
+        public string Id;      // Character.Id - stable across a shared save
+        public float X, Z;
+    }
+
+    /// <summary>
+    /// Makes the guest show the host's people instead of its own drifting ones.
+    ///
+    /// Verified surfaces (corpus):
+    ///   Character.Id => _characterInfo.CharacterId      (Character.cs:499)
+    ///   Character.Position / transform.position
+    ///   CitizensController.Citizens => List&lt;Character&gt;  (CitizensController.cs:76)
+    ///   WorkersController.Workers  => IReadOnlyList&lt;Character&gt; (WorkersController.cs:71)
+    ///
+    /// The guest looks each reported id up in its own world - both machines loaded the
+    /// same save, so the same person has the same id - and writes that person's
+    /// position. No look-alike copies, no duplicate bodies: the same individual moves
+    /// on both screens.
+    ///
+    /// Bandwidth is bounded: the host sends at most MaxPerTick people per tick, walking
+    /// the roster in a ring, so every person is refreshed several times per second
+    /// without one frame carrying thousands of records.
+    /// </summary>
+    public static class NetUnits
+    {
+        /// <summary>People per message. 400 x ~14 bytes ≈ 5.6 kB per tick.</summary>
+        public static int MaxPerTick = 400;
+
+        private static Type _characterType;
+        private static PropertyInfo _id;           // Character.Id
+        private static PropertyInfo _position;     // Character.Position (Vector3)
+        private static PropertyInfo _transform;
+        private static PropertyInfo _citizens;     // CitizensController.Citizens
+        private static PropertyInfo _workers;      // WorkersController.Workers
+        private static bool _bound;
+        private static string _why = "not bound";
+
+        private static readonly Dictionary<string, object> Index = new Dictionary<string, object>();
+        private static int _cursor;
+        private static int _driven;
+        private static int _missing;
+
+        public static bool Bound { get { return _bound; } }
+        public static string Unavailable { get { return _why; } }
+        public static int Driven { get { return _driven; } }
+        public static int Missing { get { return _missing; } }
+        public static int Indexed { get { return Index.Count; } }
+
+        public static bool Bind()
+        {
+            _why = "";
+            try
+            {
+                _characterType = ReflectionUtil.FindType("Gameplay.Units.Characters.Character")
+                                 ?? ReflectionUtil.FindType("Gameplay.Units.Character");
+                if (_characterType == null) { _why = "no Character type"; return false; }
+                _id = _characterType.GetProperty("Id", BindingFlags.Public | BindingFlags.Instance);
+                _position = _characterType.GetProperty("Position",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                Type component = ReflectionUtil.FindType("UnityEngine.Component");
+                if (component != null)
+                {
+                    _transform = component.GetProperty("transform", BindingFlags.Public | BindingFlags.Instance);
+                    if (_transform != null)
+                    {
+                        // transform.position is the writable one; Character.Position may be
+                        // a read-only view of it
+                        _position = _transform.PropertyType.GetProperty("position",
+                            BindingFlags.Public | BindingFlags.Instance);
+                    }
+                }
+                Type citizens = ReflectionUtil.FindType("Controllers.CharacterLogic.CitizensController");
+                if (citizens != null)
+                    _citizens = citizens.GetProperty("Citizens",
+                        BindingFlags.Public | BindingFlags.Instance);
+                Type workers = ReflectionUtil.FindType(
+                    "Gameplay.Units.Player.Workers.WorkersController");
+                if (workers != null)
+                    _workers = workers.GetProperty("Workers",
+                        BindingFlags.Public | BindingFlags.Instance);
+
+                _bound = _id != null && _position != null
+                         && (_citizens != null || _workers != null);
+                if (!_bound) _why = "character spine incomplete";
+                return _bound;
+            }
+            catch (Exception e)
+            {
+                _why = e.Message;
+                return false;
+            }
+        }
+
+        public static void Unbind()
+        {
+            _bound = false;
+            Index.Clear();
+            _cursor = 0;
+            _driven = _missing = 0;
+            _why = "unbound";
+        }
+
+        // ------------------------------------------------------------- host side
+
+        /// <summary>
+        /// The next slice of people for the wire. A ring over the roster keeps one
+        /// message small while still refreshing everybody several times a second.
+        /// </summary>
+        public static List<UnitState> Collect()
+        {
+            var result = new List<UnitState>();
+            if (!_bound) return result;
+            List<object> all = Gather();
+            if (all.Count == 0) return result;
+            int start, take;
+            NextWindow(all.Count, _cursor, MaxPerTick, out start, out take);
+            _cursor = (start + take) % all.Count;
+            for (int i = 0; i < take; i++)
+            {
+                object character = all[(start + i) % all.Count];
+                if (character == null) continue;
+                UnitState state = Describe(character);
+                if (state != null) result.Add(state);
+            }
+            return result;
+        }
+
+        private static List<object> Gather()
+        {
+            var all = new List<object>();
+            AddFrom(_citizens, "Controllers.CharacterLogic.CitizensController", all);
+            AddFrom(_workers, "Gameplay.Units.Player.Workers.WorkersController", all);
+            return all;
+        }
+
+        private static void AddFrom(PropertyInfo prop, string typeName, List<object> into)
+        {
+            if (prop == null) return;
+            try
+            {
+                object controller = GameBridge.Resolve(typeName);
+                if (controller == null) return;
+                IEnumerable list = prop.GetValue(controller, null) as IEnumerable;
+                if (list == null) return;
+                foreach (object item in list)
+                    if (item != null) into.Add(item);
+            }
+            catch (Exception) { }
+        }
+
+        private static UnitState Describe(object character)
+        {
+            try
+            {
+                string id = _id.GetValue(character, null) as string;
+                if (string.IsNullOrEmpty(id)) return null;
+                float x, z;
+                if (!ReadPosition(character, out x, out z)) return null;
+                return new UnitState { Id = id, X = x, Z = z };
+            }
+            catch (Exception) { return null; }
+        }
+
+        private static bool ReadPosition(object character, out float x, out float z)
+        {
+            x = z = 0f;
+            try
+            {
+                object v = _position.GetValue(character, null);
+                if (v == null) return false;
+                UnityEngine.Vector3 p = (UnityEngine.Vector3)v;
+                x = p.x;
+                z = p.z;
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        // ------------------------------------------------------------ guest side
+
+        /// <summary>
+        /// Write the host's positions onto our own copy of the same people. Returns
+        /// how many were driven; unknown ids are counted (those are people the host
+        /// recruited after we joined - they need to be spawned, P2.1d).
+        /// </summary>
+        public static int Apply(List<UnitState> units)
+        {
+            if (!_bound || units == null) return 0;
+            if (Index.Count == 0) RebuildIndex();
+            int applied = 0;
+            for (int i = 0; i < units.Count; i++)
+            {
+                UnitState state = units[i];
+                if (state == null || string.IsNullOrEmpty(state.Id)) continue;
+                object character;
+                if (!Index.TryGetValue(state.Id, out character) || character == null)
+                {
+                    _missing++;
+                    continue;
+                }
+                if (WritePosition(character, state.X, state.Z)) applied++;
+            }
+            _driven = applied;
+            return applied;
+        }
+
+        private static bool WritePosition(object character, float x, float z)
+        {
+            try
+            {
+                object transform = _transform == null ? null : _transform.GetValue(character, null);
+                if (transform != null)
+                {
+                    object current = _position.GetValue(transform, null);
+                    UnityEngine.Vector3 now = current == null
+                        ? new UnityEngine.Vector3(0f, 0f, 0f) : (UnityEngine.Vector3)current;
+                    _position.SetValue(transform, new UnityEngine.Vector3(x, now.y, z), null);
+                    return true;
+                }
+                object v = _position.GetValue(character, null);
+                if (v == null) return false;
+                UnityEngine.Vector3 self = (UnityEngine.Vector3)v;
+                _position.SetValue(character, new UnityEngine.Vector3(x, self.y, z), null);
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        /// <summary>Re-read the local roster; people are born and die between sessions.</summary>
+        public static void RebuildIndex()
+        {
+            Index.Clear();
+            if (!_bound) return;
+            List<object> all = Gather();
+            for (int i = 0; i < all.Count; i++)
+            {
+                object character = all[i];
+                if (character == null) continue;
+                try
+                {
+                    string id = _id.GetValue(character, null) as string;
+                    if (string.IsNullOrEmpty(id)) continue;
+                    Index[id] = character;
+                }
+                catch (Exception) { }
+            }
+        }
+
+        // ---------------------------------------------------------------- shared
+
+        /// <summary>
+        /// Ring window over <paramref name="total"/> items: start at the cursor and take
+        /// up to <paramref name="max"/>, wrapping. Pure, so the slicing is asserted
+        /// offline instead of trusted.
+        /// </summary>
+        public static void NextWindow(int total, int cursor, int max,
+                                      out int start, out int take)
+        {
+            start = 0;
+            take = 0;
+            if (total <= 0 || max <= 0) return;
+            if (cursor < 0 || cursor >= total) cursor = 0;
+            start = cursor;
+            take = Math.Min(total, max);
+        }
+
+        public static string Line()
+        {
+            if (!_bound) return "";
+            return "镜像 " + _driven + " 人"
+                   + (_missing > 0 ? "（" + _missing + " 人本机没有）" : "");
+        }
+    }
+}
