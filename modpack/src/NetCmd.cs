@@ -282,7 +282,8 @@ namespace IFZ.ModPack
                 w.Text(g.Id ?? "").Text(g.Draft ?? "")
                  .I32(NetFixed.FromMeters(g.X)).I32(NetFixed.FromMeters(g.Z))
                  .U16((ushort)Math.Max(0, g.Members))
-                 .I32(g.Handle);
+                 .I32(g.Handle)
+                 .U8(NetPeerRegistry.SlotOf(g.Owner));
             }
             return new NetMessage(NetMsg.Groups, w.Build());
         }
@@ -301,8 +302,41 @@ namespace IFZ.ModPack
                     X = NetFixed.ToMeters(r.I32()),
                     Z = NetFixed.ToMeters(r.I32()),
                     Members = r.U16(),
-                    Handle = r.I32()
+                    Handle = r.I32(),
+                    Owner = NetPeerRegistry.OwnerAtSlot(r.U8())
                 });
+            }
+            return list;
+        }
+
+        public static NetMessage EncRoster(List<NetPeer> peers)
+        {
+            NetWriter w = new NetWriter();
+            int count = peers == null ? 0 : peers.Count;
+            w.U8((byte)Math.Min(255, count));
+            for (int i = 0; i < count && i < 255; i++)
+            {
+                NetPeer p = peers[i];
+                if (p == null) { w.Text("").Text("").Bool(false); continue; }
+                w.Text(p.Owner ?? "").Text(p.Name ?? "").Bool(p.Active);
+            }
+            return new NetMessage(NetMsg.Roster, w.Build());
+        }
+
+        public static List<NetPeer> DecRoster(byte[] payload)
+        {
+            var list = new List<NetPeer>();
+            NetReader r = new NetReader(payload);
+            int count = r.U8();
+            for (int i = 0; i < count && r.HasMore(); i++)
+            {
+                NetPeer p = new NetPeer
+                {
+                    Owner = r.Text(),
+                    Name = r.Text(),
+                    Active = r.Bool()
+                };
+                if (!string.IsNullOrEmpty(p.Owner)) list.Add(p);
             }
             return list;
         }
@@ -316,7 +350,8 @@ namespace IFZ.ModPack
             {
                 UnitState u = units[i];
                 w.Text(u.Id ?? "")
-                 .I32(NetFixed.FromMeters(u.X)).I32(NetFixed.FromMeters(u.Z));
+                 .I32(NetFixed.FromMeters(u.X)).I32(NetFixed.FromMeters(u.Z))
+                 .U8(NetPeerRegistry.SlotOf(u.Owner));
             }
             return new NetMessage(NetMsg.Units, w.Build());
         }
@@ -332,7 +367,8 @@ namespace IFZ.ModPack
                 {
                     Id = r.Text(),
                     X = NetFixed.ToMeters(r.I32()),
-                    Z = NetFixed.ToMeters(r.I32())
+                    Z = NetFixed.ToMeters(r.I32()),
+                    Owner = NetPeerRegistry.OwnerAtSlot(r.U8())
                 });
             }
             return list;
@@ -538,7 +574,7 @@ namespace IFZ.ModPack
                         {
                             float rx = NetFixed.ToMeters(r.I32());
                             float rz = NetFixed.ToMeters(r.I32());
-                            string owner = r.Text();
+                            r.Text();          // legacy owner field: the seat is authoritative
                             int weapon = r.I32();
                             int gear = r.I32();
                             int count = r.U8();
@@ -546,6 +582,9 @@ namespace IFZ.ModPack
                             int[] skills = count == 0 ? null : new int[count];
                             for (int i = 0; i < count; i++) skills[i] = r.I32();
                             if (env.Recruit == null) return EncResult(id, false, "招兵未就绪");
+                            // Owned by the sender, never by whatever the payload claims.
+                            string owner = NetCoop.CurrentOwner;
+                            if (string.IsNullOrEmpty(owner)) return EncResult(id, false, "没有座位");
                             string refusal = env.Recruit(rx, rz, owner, weapon, gear, skills);
                             return refusal == null
                                 ? EncResult(id, true, "squad training queued")
@@ -555,8 +594,12 @@ namespace IFZ.ModPack
                         {
                             float cx = NetFixed.ToMeters(r.I32());
                             float cz = NetFixed.ToMeters(r.I32());
-                            string owner = r.Text();
+                            r.Text();          // legacy owner field: the seat is authoritative
                             float partial = r.F32();
+                            // The base belongs to whoever sent the order. Trusting the
+                            // payload let one player claim a building in another's name.
+                            string owner = NetCoop.CurrentOwner;
+                            if (string.IsNullOrEmpty(owner)) return EncResult(id, false, "没有座位");
                             if (env.ClaimBase == null) return EncResult(id, false, "no claim channel");
                             string refusal = env.ClaimBase(cx, cz, owner, partial);
                             return refusal == null

@@ -798,9 +798,13 @@ def main():
           "a local economy would be a second, unarbitrated answer")
     check("Stage 44 the host handle travels with the group",
           'Handle = NetHost.HandleOf(group)' in squads2
-          and '.I32(g.Handle);' in cmd2 and 'Handle = r.I32()' in cmd2
+          and '.I32(g.Handle)' in cmd2 and 'Handle = r.I32()' in cmd2
           and 'IndexHandle(state.Handle, state.Id, group)' in squads2,
           "so the guest can find its own copy of the group the host means")
+    check("Stage 44 the group also carries its owner seat",
+          '.U8(NetPeerRegistry.SlotOf(g.Owner))' in cmd2
+          and 'Owner = NetPeerRegistry.OwnerAtSlot(r.U8())' in cmd2,
+          "a seat id on every group: the guest needs it to name players and to fight the right one")
     check("Stage 44 our own order is not undone by the stream",
           'public static void RememberTarget' in squads2
           and 'NetCmd.PeekMove(cmd.Payload, out handle, out mx, out mz)' in patches
@@ -1046,10 +1050,11 @@ def main():
           and "moved away, not destroyed" in bases
           and "claimed.Owner != owner" in bases,
           "one base per owner, one owner per building")
-    check("Stage 62 the base line shows one entry per side",
+    check("Stage 62 the base line names every living seat",
           "private static Base Latest(string owner)" in bases
-          and '" · 朋友"' in bases or "朋友" in bases.split('public static string Line()')[1][:400],
-          "after moving, old records stay as history but not on the HUD")
+          and 'NetPeerRegistry.NameOf(owners[i]) + "在"' in bases
+          and "朋友" not in bases,
+          "after moving, old records stay as history; the HUD names each seated owner")
     check("Stage 62 the panel explains bases by side, not by key",
           "public static Func<bool> Hosting;" in pausemenu
           and "NetMenus.Hosting = delegate { return _hosting; };" in patches
@@ -1118,7 +1123,8 @@ def main():
           "colony and purse move together, or one seat spends another's supplies")
     check("Stage 63 any seat owns a base and waves split across all",
           "public static List<string> AliveOwners()" in bases
-          and "if (slot < hostBand) return HostOwner;" in bases
+          and "string host = HostSeat;" in bases
+          and "if (slot < hostBand) return host;" in bases
           and "int pick = ((slot - hostBand) * guests.Count) / band;" in bases,
           "N bases, not two")
     check("Stage 63 every seat gets its own native purse",
@@ -1290,7 +1296,7 @@ def main():
           and "this world does not own the workers" in recruit,
           "our world owns neither the workers nor the weapons, so the native call is blocked")
     check("Stage 60 the host's barracks is refused on the guest's screen",
-          "if (owner != NetBases.GuestOwner)" in recruit
+          "owner != mine" in recruit and "public static Func<string> MySeat;" in recruit
           and "这个兵营不是你的，训练要在自己的兵营里" in recruit,
           "the fallback path can hand over the host's barracks; spending its workers is wrong")
     check("Stage 60 weapon, gear and skills survive the round trip",

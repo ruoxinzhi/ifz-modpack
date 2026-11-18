@@ -34,10 +34,19 @@ namespace IFZ.ModPack
         // Guest: city announced by the host when we joined without a map yet.
         private bool _cityOffered;
         private int _offeredTx, _offeredTy, _offeredZoom, _offeredFingerprint;
+        private string _myOwner = "";
 
         public NetPhase Phase { get { return _phase; } }
         public NetRole Role { get { return _role; } }
         public string PeerName { get { return _peerName; } }
+        /// <summary>
+        /// This connection's seat id ("p0".."p7"). Host: filled when the guest is seated
+        /// during Hello. Guest: told by the host inside Welcome. Everything that has to be
+        /// attributed - a base, a squad, a truce - keys off this, not off "am I the host".
+        /// </summary>
+        public string MyOwner { get { return _myOwner; } }
+        /// <summary>Host: seat a joining peer. Returning null refuses the connection.</summary>
+        public Func<string, string> SeatFor;
         public string Reason { get { return _reason; } }
         public float RttMs { get { return _link == null ? -1f : _link.RttMs; } }
         public bool Active { get { return _phase == NetPhase.Active; } }
@@ -63,6 +72,7 @@ namespace IFZ.ModPack
         public Action<NetMessage> OnUnits;             // per-person positions for the peer's world
         public Action<NetMessage> OnGroups;            // squad destinations for the peer's world
         public Action<NetMessage> OnWave;              // a wave the host rolled
+        public Action<NetMessage> OnRoster;            // who is seated (names, online state)
         public Action<NetMessage> OnCommand;           // client intent (host side)
         public Action<NetMessage> OnCmdResult;         // host ack (client side)
         public Action<string> OnPeerLeft;              // graceful or dropped
@@ -157,10 +167,26 @@ namespace IFZ.ModPack
                 return;
             }
             _peerName = string.IsNullOrEmpty(name) ? "peer" : name;
+            string seat = "";
+            Func<string, string> seatFor = SeatFor;
+            if (seatFor != null)
+            {
+                seat = seatFor(_peerName) ?? "";
+                if (seat.Length == 0)
+                {
+                    // No seat left. Say why and close, instead of letting the guest sit in
+                    // a handshake that will never finish.
+                    Send(Msg(NetMsg.Bye, new NetWriter().Text("room full").Build()));
+                    Fail("room full");
+                    return;
+                }
+            }
+            _myOwner = seat;
             Send(Msg(NetMsg.Welcome, new NetWriter()
                 .I32(_mapFingerprint)
                 .Text(PlayerLabel())
                 .I32(_cityTx).I32(_cityTy).I32(_cityZoom)
+                .Text(seat)
                 .Build()));
             Activate();
         }
@@ -172,6 +198,8 @@ namespace IFZ.ModPack
             int tx = 0, ty = 0, zoom = 0;
             try { tx = r.I32(); ty = r.I32(); zoom = r.I32(); }
             catch (Exception) { }   // host from an older build: no city tail
+            try { if (r.HasMore()) _myOwner = r.Text(); }
+            catch (Exception) { }   // ditto for the seat tail
             _peerName = string.IsNullOrEmpty(name) ? "peer" : name;
 
             if (_mapFingerprint == 0)
@@ -352,6 +380,12 @@ namespace IFZ.ModPack
                 case NetMsg.CmdResult:
                     {
                         Action<NetMessage> h = OnCmdResult;
+                        if (h != null) h(msg);
+                        break;
+                    }
+                case NetMsg.Roster:
+                    {
+                        Action<NetMessage> h = OnRoster;
                         if (h != null) h(msg);
                         break;
                     }

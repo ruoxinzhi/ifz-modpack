@@ -56,6 +56,8 @@ namespace IFZ.ModPack
         public static Func<bool> GuestMode;
         /// <summary>Sends a recruit order to the host: x, z, owner, weapon, gear, skills.</summary>
         public static Action<float, float, string, int, int, int[]> SendRecruit;
+        /// <summary>This machine's seat id, so "my barracks" is a real comparison, not a role.</summary>
+        public static Func<string> MySeat;
         /// <summary>One line for the player, so a press is never silently swallowed.</summary>
         public static Action<string> Notify;
 
@@ -186,7 +188,8 @@ namespace IFZ.ModPack
                 if (structure == null) return true;
 
                 string owner = OwnerOf == null ? null : OwnerOf(structure);
-                if (owner != NetBases.GuestOwner)
+                string mine = MySeat == null ? null : MySeat();
+                if (owner == null || mine == null || owner != mine)
                 {
                     // The fallback path hands over the first barracks in the world, which is
                     // normally the host's. Training there would spend the host's workers

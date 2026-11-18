@@ -30,6 +30,12 @@ namespace IFZ.ModPack
         private static NetSession _session;
         private static readonly NetDelta _delta = new NetDelta();
         private static bool _hosting;
+        /// <summary>
+        /// This machine's seat in the room. The host owns p0; a guest learns its own seat
+        /// from Welcome. Everything attributed to "me" reads this instead of assuming
+        /// host-vs-guest, which stopped being a complete answer once a room had three.
+        /// </summary>
+        private static string _mySeat = "p0";
         private static float _deltaClock;
         private static float _sinceDelta;
         private static float _autosaveClock;
@@ -155,8 +161,16 @@ namespace IFZ.ModPack
             NetRecruit.OnSquadReady = delegate(object group, string owner)
             {
                 if (group == null) return;
-                if (owner == NetBases.GuestOwner || owner == null) NetLabor.Enlist(group);
+                // The barracks decides the squad's seat. Unknown barracks means the host's
+                // own build, which is exactly the p0 fallback.
+                string seat = string.IsNullOrEmpty(owner) ? _mySeat : owner;
+                int handle = _hosting ? NetHost.HandleOf(group) : 0;
+                if (handle != 0) NetCoop.BindSquad(handle, seat);
+                // Only this machine's own squads enter this machine's labour corps; a
+                // guest's squad showing up in the host's corps was a 1v1 relic.
+                if (string.Equals(seat, _mySeat, StringComparison.Ordinal)) NetLabor.Enlist(group);
             };
+            NetRecruit.MySeat = delegate { return _mySeat; };
             // The guest presses the game's own "create squad" button; the order is carried
             // to the world that actually owns the workers and the weapons.
             NetRecruit.GuestMode = delegate { return SessionActive && !_hosting; };
@@ -182,6 +196,7 @@ namespace IFZ.ModPack
             // Session commands live in the pause menu, not on Alt+ letters.
             NetMenus.SessionActive = delegate { return SessionActive; };
             NetMenus.Hosting = delegate { return _hosting; };
+            NetMenus.MySeat = delegate { return _mySeat; };
             NetMenus.StatusLine = delegate
             {
                 return NetView.HudLine(SessionActive, PeerName,
@@ -251,7 +266,9 @@ namespace IFZ.ModPack
                     return;
                 }
                 PushNotice("正在认领…");
-                Issue(NetCmd.EncClaimBase(bx, bz, NetBases.GuestOwner, 1f, NextId()));
+                // The host attributes the claim to the sending seat; the field stays for
+                // the wire format, not for authority.
+                Issue(NetCmd.EncClaimBase(bx, bz, _mySeat, 1f, NextId()));
             };
             NetMenus.Leave = delegate { Leave("left by player"); };
             int pickHooks = NetPick.Apply();
@@ -285,6 +302,7 @@ namespace IFZ.ModPack
             NetRecruit.OnSquadReady = null;
             NetRecruit.GuestMode = null;
             NetRecruit.SendRecruit = null;
+            NetRecruit.MySeat = null;
             NetRecruit.Notify = null;
             NetRecruit.RemoveAll();
             NetOrders.GuestMode = null;
@@ -442,7 +460,7 @@ namespace IFZ.ModPack
                 NetClock.Apply();
                 NetPredict.Tick(Time.unscaledDeltaTime);
                 // First time in a session: tell the guest the one thing they must do.
-                if (!_guestGuideShown && NetBases.Of(NetBases.GuestOwner) == null)
+                if (!_guestGuideShown && NetBases.Of(_mySeat) == null)
                 {
                     _guestGuideShown = true;
                     PushNotice("你还没有基地。地图上的总部是房主的，你需要认领一栋楼当自己的："
@@ -634,7 +652,8 @@ namespace IFZ.ModPack
             NetPeerRegistry.Reset();
             string myName = _s == null || string.IsNullOrEmpty(_s.PlayerName)
                 ? "房主" : _s.PlayerName;
-            NetPeerRegistry.Join(myName);
+            NetPeer hostSeat = NetPeerRegistry.Join(myName);
+            _mySeat = hostSeat == null ? "p0" : hostSeat.Owner;
 
             // One listener for the whole room. The old single-session path could not do
             // this: NetLink.Listen accepts one socket and stops listening.
@@ -676,6 +695,13 @@ namespace IFZ.ModPack
                 NetLink link = NetLink.Accepted(client);
                 NetSession s = new NetSession(NetRole.Host, ModVersion());
                 Wire(s);
+                // Seat the peer while it says Hello: Welcome has to carry its owner id, and
+                // a full room must be refused before any world state is shipped.
+                s.SeatFor = delegate(string name)
+                {
+                    NetPeer peer = NetPeerRegistry.Join(name);
+                    return peer == null ? null : peer.Owner;
+                };
                 if (_hostCityZoom != 0) s.SetCity(_hostCityTx, _hostCityTy, _hostCityZoom);
                 s.HostOn(link, _hostFingerprint);
                 // The first connection is "the session" for every single-peer code path;
@@ -884,25 +910,23 @@ namespace IFZ.ModPack
                 catch (Exception) { }
                 if (_hosting)
                 {
-                    // Seat the guest and remember which socket carries that seat. In a 1v1
-                    // room this is exactly one entry; the broadcast paths above already
-                    // iterate it, so adding a second guest needs no change down there.
-                    NetPeer seated = NetPeerRegistry.Join(s.PeerName);
-                    if (seated != null)
-                    {
-                        NetRoom.Add(seated.Owner, s);
-                        ModPackLog.Info("seated " + seated.Owner + " as " + seated.Name);
-                    }
-                    else
+                    // The seat was taken during Hello, because Welcome has to tell the guest
+                    // which owner id it is. Here we only bind the socket to that seat.
+                    string owner = s.MyOwner;
+                    if (string.IsNullOrEmpty(owner))
                     {
                         // No seat left: tell the peer why instead of leaving it hanging.
                         PushNotice("房间已满（" + NetPeerRegistry.MaxPeers + " 人）", 8f);
                         s.SendChat("房间已满");
                         ModPackLog.Warn("guest refused: room full");
+                        return;
                     }
+                    NetRoom.Add(owner, s);
+                    ModPackLog.Info("seated " + owner + " as " + s.PeerName);
                     RegisterHostBase();
                     s.SendTo(_delta.BuildSnapshot());
                     SendBuildingBaseline(s);
+                    BroadcastRoster();
                     // we roll the waves and report them; the guest rebuilds them exactly
                     NetHorde.OnWaveSpawned = delegate(WaveState wave)
                     {
@@ -912,6 +936,10 @@ namespace IFZ.ModPack
                 }
                 else
                 {
+                    // Welcome carried our seat id; without it every attribution on this
+                    // machine would fall back to "guest" and three players would collide.
+                    string mine = s.MyOwner;
+                    if (!string.IsNullOrEmpty(mine)) _mySeat = mine;
                     // the guest runs on the host's clock - that is what gives it native
                     // walking, attacks and day/night. Only if the clock cannot be driven
                     // do we fall back to stopping the copy outright.
@@ -934,6 +962,14 @@ namespace IFZ.ModPack
                 _sinceDelta = 0f;      // restart the interpolation window
             };
             s.OnBuildings += ApplyBuildings;
+            // The roster is what lets a guest name other players, know which squad belongs
+            // to whom, and express a truce with a third seat. Without it every guest sees
+            // one anonymous "对手".
+            s.OnRoster += delegate(NetMessage m)
+            {
+                NetPeerRegistry.ApplyRoster(NetCmd.DecRoster(m.Payload));
+                ModPackLog.Info("roster: " + NetPeerRegistry.Line());
+            };
             s.OnUnits += delegate(NetMessage m)
             {
                 // squads walk by destination; teleporting their members would fight the
@@ -994,6 +1030,14 @@ namespace IFZ.ModPack
                 {
                     NetRoom.Remove(owner);
                     NetPeerRegistry.Leave(owner);
+                    // A seat that walked away must stop being a target and stop carrying
+                    // promises: otherwise the horde keeps hitting an empty base and the
+                    // "every base is gone" defeat check can never fire.
+                    int gone = NetBases.Abandon(owner);
+                    int pacts = NetPact.Forget(owner);
+                    ModPackLog.Info("seat left: " + owner
+                                    + " bases retired=" + gone + " pacts dropped=" + pacts);
+                    BroadcastRoster();
                 }
                 if (NetRoom.Count == 0) Leave(reason);
             };
@@ -1010,6 +1054,13 @@ namespace IFZ.ModPack
         /// and defeat verdict have a starting point. The guest base is added when its
         /// claim order arrives.
         /// </summary>
+        /// <summary>Tell every guest who is seated. Cheap, and only on membership changes.</summary>
+        private static void BroadcastRoster()
+        {
+            if (!_hosting || NetRoom.Count == 0) return;
+            NetRoom.Broadcast(NetCmd.EncRoster(NetPeerRegistry.Snapshot()));
+        }
+
         private static void RegisterHostBase()
         {
             try
@@ -1026,7 +1077,7 @@ namespace IFZ.ModPack
                 }
                 NetWorld.HqPosition(out x, out z);
                 if (string.IsNullOrEmpty(id)) id = "host@" + x.ToString("0") + "," + z.ToString("0");
-                NetBases.Register(id, NetBases.HostOwner, x, z, hq);
+                NetBases.Register(id, _mySeat, x, z, hq);
                 ModPackLog.Info("two-base: host base registered " + id);
             }
             catch (Exception e) { ModPackLog.Warn("two-base: register host failed: " + e.Message); }

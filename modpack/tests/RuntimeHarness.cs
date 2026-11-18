@@ -4647,11 +4647,14 @@ public static class Program
                 wpn59 = weapon; gr59 = gear; sk59 = skills;
                 return "这附近没有兵营（要先盖一个带训练模块的建筑）";
             };
+            // Commands are attributed to the sending seat, not to a role string.
+            NetCoop.Enter("p1");
             NetMessage res59 = NetCmd.Execute(
                 NetCmd.EncSquadRecruit(5f, 6f, "guest", 7, 8, new[] { 3, 4 }, 603), env59);
+            NetCoop.Exit();
             Check("Stage 59 the host runs the native recruit path with the real point",
                   asked59 && Math.Abs(ax59 - 5f) < 0.02f && Math.Abs(az59 - 6f) < 0.02f
-                  && who59 == "guest",
+                  && who59 == "p1",
                   "x=" + ax59 + " z=" + az59 + " owner=" + who59);
             Check("Stage 59 weapon, gear and skills survive the wire",
                   wpn59 == 7 && gr59 == 8 && sk59 != null && sk59.Length == 2
@@ -4673,12 +4676,13 @@ public static class Program
 
             var sent60 = new System.Collections.Generic.List<string>();
             NetRecruit.GuestMode = delegate { return true; };
-            NetRecruit.OwnerOf = delegate(object s) { return NetBases.GuestOwner; };
+            NetRecruit.MySeat = delegate { return "p1"; };
+            NetRecruit.OwnerOf = delegate(object s) { return "p1"; };
             NetRecruit.Notify = delegate(string t) { sent60.Add("notice:" + t); };
             NetRecruit.SendRecruit = delegate(float x, float z, string owner,
                                               int weapon, int gear, int[] skills)
             {
-                sent60.Add("send:" + x + "," + z + "," + owner + "," + weapon + "," + gear
+                sent60.Add("send:" + x.ToString("0.##") + "," + z.ToString("0.##") + "," + owner + "," + weapon + "," + gear
                            + "," + (skills == null ? "none" : string.Join("/", skills)));
             };
             var barracks60 = new UnityEngine.Component();
@@ -4689,14 +4693,14 @@ public static class Program
             Check("Stage 60 the guest never queues a request in its own world",
                   !local60, "the authoritative world is the host's, not ours");
             Check("Stage 60 the order carries the panel's point, weapon, gear and skills",
-                  sent60.Exists(s => s == "send:12,-7,guest,11,13,2/5"),
+                  sent60.Exists(s => s == "send:12,-7,p1,11,13,2/5"),
                   string.Join(" | ", sent60));
             Check("Stage 60 the player is told what happened, not left guessing",
                   sent60.Exists(s => s.StartsWith("notice:")),
                   "a press must never look dead");
 
             sent60.Clear();
-            NetRecruit.OwnerOf = delegate(object s) { return NetBases.HostOwner; };
+            NetRecruit.OwnerOf = delegate(object s) { return "p0"; };
             bool local60b = NetRecruit.AddRequestPrefix(
                 new object[] { null, 11, 13, barracks60 });
             Check("Stage 60 the host's barracks is not trained from the guest's screen",
@@ -4706,6 +4710,7 @@ public static class Program
 
             NetRecruit.GuestMode = null;
             NetRecruit.OwnerOf = null;
+            NetRecruit.MySeat = null;
             NetRecruit.Notify = null;
             NetRecruit.SendRecruit = null;
 

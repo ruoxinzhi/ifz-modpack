@@ -23,6 +23,7 @@ namespace IFZ.ModPack
         public const byte Units = 14;       // per-person position, ring-sampled
         public const byte Groups = 15;      // squad destinations + composition
         public const byte Wave = 16;        // host-rolled wave, rebuilt by the guest
+        public const byte Roster = 17;      // who is seated: owner id, name, online
     }
 
     /// <summary>Immutable received message; payload is still wire bytes.</summary>

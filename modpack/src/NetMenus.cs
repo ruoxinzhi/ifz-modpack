@@ -27,6 +27,8 @@ namespace IFZ.ModPack
         public static Func<bool> SessionActive;
         /// <summary>True on the machine that hosts. Drives the base guidance text.</summary>
         public static Func<bool> Hosting;
+        /// <summary>This machine's seat id. "Do I have a base" is a question about me, not about the role.</summary>
+        public static Func<string> MySeat;
         public static Func<string> StatusLine;
         public static Action ShowDiag;
         public static Action ShowBoard;
@@ -636,7 +638,9 @@ namespace IFZ.ModPack
                 bool hosting = h();
                 if (hosting)
                     return "你是房主：地图上的总部就是你的基地，不用认领。";
-                if (NetBases.Of(NetBases.GuestOwner) != null)
+                Func<string> seatOf = MySeat;
+                string mine = seatOf == null ? null : seatOf();
+                if (mine != null && NetBases.Of(mine) != null)
                     return "已认领基地 · " + NetBases.Line() + " · 想换：先点选另一栋楼再认领";
                 return "你还没有基地：先点选一栋楼，再点上面的「认领」。";
             }

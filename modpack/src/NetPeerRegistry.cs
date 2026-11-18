@@ -178,9 +178,101 @@ namespace IFZ.ModPack
             lock (Gate)
             {
                 List<string> list = new List<string>();
-                for (int i = 0; i < Seats.Count; i++)
-                    if (Seats[i].Active) list.Insert(0, Seats[i].Owner);
+                for (int i = Seats.Count - 1; i >= 0; i--)
+                    if (Seats[i].Active) list.Add(Seats[i].Owner);
                 return list;
+            }
+        }
+
+        /// <summary>
+        /// Wire form of an owner: seat slot plus one, 0 meaning "no seat". A byte keeps
+        /// the per-group headers small; the slot is stable for the life of the room, so a
+        /// name change or a reconnect cannot silently re-point it.
+        /// </summary>
+        public static byte SlotOf(string owner)
+        {
+            if (string.IsNullOrEmpty(owner)) return 0;
+            lock (Gate)
+            {
+                for (int i = 0; i < Seats.Count; i++)
+                    if (Seats[i].Owner == owner)
+                    {
+                        int slot = ParseSlot(Seats[i].Owner);
+                        if (slot >= 0 && slot < 254) return (byte)(slot + 1);
+                    }
+            }
+            return 0;
+        }
+
+        /// <summary>Owner for a wire slot byte; null for 0 or an unknown slot.</summary>
+        public static string OwnerAtSlot(byte slot)
+        {
+            if (slot == 0) return null;
+            string owner = "p" + (slot - 1);
+            lock (Gate)
+            {
+                for (int i = 0; i < Seats.Count; i++)
+                    if (Seats[i].Owner == owner) return owner;
+            }
+            return null;
+        }
+
+        private static int ParseSlot(string owner)
+        {
+            if (string.IsNullOrEmpty(owner) || owner.Length < 2) return -1;
+            int n = 0;
+            for (int i = 1; i < owner.Length; i++)
+            {
+                char c = owner[i];
+                if (c < '0' || c > '9') return -1;
+                n = n * 10 + (c - '0');
+            }
+            return n;
+        }
+
+        /// <summary>Display name for a seat, falling back to the raw owner id.</summary>
+        public static string NameOf(string owner)
+        {
+            NetPeer peer = Of(owner);
+            return peer == null || string.IsNullOrEmpty(peer.Name) ? (owner ?? "?") : peer.Name;
+        }
+
+        /// <summary>Copy of the table for the wire (host side).</summary>
+        public static List<NetPeer> Snapshot()
+        {
+            List<NetPeer> list = new List<NetPeer>();
+            lock (Gate)
+            {
+                for (int i = 0; i < Seats.Count; i++)
+                    list.Add(new NetPeer
+                    {
+                        Owner = Seats[i].Owner,
+                        Name = Seats[i].Name,
+                        Active = Seats[i].Active,
+                        JoinedAt = Seats[i].JoinedAt,
+                        Drops = Seats[i].Drops
+                    });
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// Install the host's table on a guest. The guest never seats anybody itself, so its
+        /// local table is a mirror: without it a guest cannot name other players, cannot
+        /// tell whose squad is whose, and cannot express a truce with a third seat.
+        /// </summary>
+        public static void ApplyRoster(List<NetPeer> peers)
+        {
+            if (peers == null) return;
+            lock (Gate)
+            {
+                Seats.Clear();
+                for (int i = 0; i < peers.Count; i++)
+                {
+                    NetPeer p = peers[i];
+                    if (p == null || string.IsNullOrEmpty(p.Owner)) continue;
+                    Seats.Add(p);
+                }
             }
         }
 

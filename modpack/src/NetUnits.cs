@@ -10,6 +10,7 @@ namespace IFZ.ModPack
     {
         public string Id;      // Character.Id - stable across a shared save
         public float X, Z;
+        public string Owner;   // seat this person's squad belongs to (null = NPC / horde)
     }
 
     /// <summary>

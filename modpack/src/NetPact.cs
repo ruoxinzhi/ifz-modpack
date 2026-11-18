@@ -157,6 +157,53 @@ namespace IFZ.ModPack
 
         public static int PairCount { get { return TrucePairs.Count; } }
 
+        /// <summary>
+        /// The one question combat asks: may these two seats hurt each other?
+        /// Empty owners (hordes, wildlife, unclaimed squads) are never players, so they
+        /// stay on the vanilla faction rules and this returns false for them.
+        /// </summary>
+        public static bool CanFight(string a, string b)
+        {
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
+            if (string.Equals(a, b, StringComparison.Ordinal)) return false;
+            return !TruceBetween(a, b);
+        }
+
+        /// <summary>Plain words for the panel: what these two seats are to each other.</summary>
+        public static string RelationLine(string a, string b)
+        {
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return "未知";
+            if (string.Equals(a, b, StringComparison.Ordinal)) return "自己";
+            return TruceBetween(a, b) ? "和平" : "交战";
+        }
+
+        /// <summary>Snapshot of the table for the save file.</summary>
+        public static List<string> ExportPairs()
+        {
+            return new List<string>(TrucePairs);
+        }
+
+        /// <summary>
+        /// Restore a saved table. Malformed entries are dropped rather than throwing: a
+        /// hand-edited or half-written save must not keep the room from loading.
+        /// </summary>
+        public static int ImportPairs(List<string> pairs)
+        {
+            TrucePairs.Clear();
+            if (pairs == null) return 0;
+            for (int i = 0; i < pairs.Count; i++)
+            {
+                string key = pairs[i];
+                if (string.IsNullOrEmpty(key)) continue;
+                string[] parts = key.Split('|');
+                if (parts.Length != 2) continue;
+                if (string.IsNullOrEmpty(parts[0]) || string.IsNullOrEmpty(parts[1])) continue;
+                if (parts[0] == parts[1]) continue;
+                TrucePairs.Add(PairKey(parts[0], parts[1]));
+            }
+            return TrucePairs.Count;
+        }
+
         /// <summary>Reset after a run or a disconnect.</summary>
         public static void Reset()
         {

@@ -129,17 +129,51 @@ namespace IFZ.ModPack
             _waveCounter = 0;
         }
 
+        /// <summary>
+        /// A seat left the room. Its base stops counting as standing - otherwise the horde
+        /// would keep attacking an empty shell forever and the "every base is gone" defeat
+        /// check would never fire. The record stays so a reconnecting player can reclaim
+        /// the same building and so the status line can say what happened.
+        /// </summary>
+        public static int Abandon(string owner)
+        {
+            if (string.IsNullOrEmpty(owner)) return 0;
+            int n = 0;
+            for (int i = 0; i < Bases.Count; i++)
+                if (Bases[i].Owner == owner && Bases[i].Alive)
+                {
+                    Bases[i].Alive = false;
+                    Bases[i].FallenDay = -1;   // walked away, not destroyed
+                    n++;
+                }
+            return n;
+        }
+
         /// <summary>Owners with at least one standing base, host first.</summary>
         public static List<string> AliveOwners()
         {
             List<string> list = new List<string>();
+            string host = HostSeat;
             for (int i = 0; i < Bases.Count; i++)
                 if (Bases[i].Alive && !list.Contains(Bases[i].Owner))
                 {
-                    if (Bases[i].Owner == HostOwner) list.Insert(0, Bases[i].Owner);
+                    if (host != null && Bases[i].Owner == host) list.Insert(0, Bases[i].Owner);
                     else list.Add(Bases[i].Owner);
                 }
             return list;
+        }
+
+        /// <summary>
+        /// Seat that owns the host machine. Base owners are seat ids (p0..p7) now, so the
+        /// old "host" constant only survives as a save-file migration alias.
+        /// </summary>
+        public static string HostSeat
+        {
+            get
+            {
+                NetPeer host = NetPeerRegistry.Host;
+                return host == null ? null : host.Owner;
+            }
         }
 
         /// <summary>
@@ -156,18 +190,21 @@ namespace IFZ.ModPack
             if (alive.Count == 0) return null;
             if (alive.Count == 1) return alive[0];
 
+            string host = HostSeat;
+            if (host == null || !alive.Contains(host)) host = alive[0];
+
             float share = GuestShare;
             if (share < 0f) share = 0.5f;
             if (share > 1f) share = 1f;
 
             int slot = ((index + _waveCounter) * 37) % 100;
             int hostBand = (int)((1f - share) * 100f);
-            if (slot < hostBand) return HostOwner;
+            if (slot < hostBand) return host;
 
             List<string> guests = new List<string>();
             for (int i = 0; i < alive.Count; i++)
-                if (alive[i] != HostOwner) guests.Add(alive[i]);
-            if (guests.Count == 0) return HostOwner;
+                if (alive[i] != host) guests.Add(alive[i]);
+            if (guests.Count == 0) return host;
             int band = 100 - hostBand;
             if (band <= 0) return guests[0];
             int pick = ((slot - hostBand) * guests.Count) / band;
@@ -237,17 +274,25 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
-        /// One entry per side, not one per claim: after moving a base the old records stay
-        /// in the list (they are history), but the HUD must show where each side stands now.
+        /// One entry per living seat, named - not one per side. The 1v1 wording (host /
+        /// guest) lied as soon as a third player claimed a building.
         /// </summary>
         public static string Line()
         {
             if (Bases.Count == 0) return "无基地";
-            Base h = Of(HostOwner) ?? Latest(HostOwner);
-            Base g = Of(GuestOwner) ?? Latest(GuestOwner);
-            string s = "房主" + (h == null ? "—" : (h.Alive ? "在" : "失守"));
-            s += " · 朋友" + (g == null ? "—" : (g.Alive ? "在" : "失守"));
-            return s + "（" + AliveCount + " 座在守）";
+            List<string> owners = AliveOwners();
+            if (owners.Count == 0)
+            {
+                Base last = Latest(HostOwner);
+                return last == null ? "无基地" : "全部失守（" + Bases.Count + " 座记录）";
+            }
+            string s = "";
+            for (int i = 0; i < owners.Count; i++)
+            {
+                if (i > 0) s += " · ";
+                s += NetPeerRegistry.NameOf(owners[i]) + "在";
+            }
+            return s + "（" + owners.Count + " 座在守）";
         }
     }
 }

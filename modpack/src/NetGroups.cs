@@ -13,6 +13,7 @@ namespace IFZ.ModPack
         public float X, Z;
         public int Members;
         public int Handle;        // the host's order handle: lets the guest act at once
+        public string Owner;      // seat that owns this squad (null = unclaimed / horde)
     }
 
     /// <summary>

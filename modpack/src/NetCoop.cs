@@ -60,6 +60,15 @@ namespace IFZ.ModPack
             new Dictionary<string, Colony>();
         private static string _current = DefaultOwner;
 
+        /// <summary>
+        /// Squad handle -> the seat that owns it. Kept beside the colonies because the
+        /// handle is a host-side number that outlives the colony record and is what every
+        /// wire order carries. Without it a room of N cannot answer "whose squad is this",
+        /// which is the question behind both order validation and player-vs-player
+        /// targeting.
+        /// </summary>
+        private static readonly Dictionary<int, string> SquadOwner = new Dictionary<int, string>();
+
         /// <summary>Owner whose colony the next call operates on. Host switches this per command.</summary>
         public static string CurrentOwner { get { return _current; } }
 
@@ -328,12 +337,54 @@ namespace IFZ.ModPack
         public static void RegisterSquad(int handle)
         {
             if (!C.SquadHandles.Contains(handle)) C.SquadHandles.Add(handle);
+            SquadOwner[handle] = _current;
             C.Dirty = true;
         }
+
+        /// <summary>Attribute a squad to the seat that paid for it (barracks ownership).</summary>
+        public static void BindSquad(int handle, string owner)
+        {
+            if (handle == 0) return;
+            string seat = string.IsNullOrEmpty(owner) ? DefaultOwner : owner;
+            SquadOwner[handle] = seat;
+            string keep = _current;
+            Enter(seat);
+            if (!C.SquadHandles.Contains(handle)) C.SquadHandles.Add(handle);
+            C.Dirty = true;
+            _current = keep;
+            NetTreasury.Enter(keep);
+        }
+
+        /// <summary>The seat a squad belongs to, or null when this handle is unknown.</summary>
+        public static string OwnerOfSquad(int handle)
+        {
+            string owner;
+            return SquadOwner.TryGetValue(handle, out owner) ? owner : null;
+        }
+
+        /// <summary>True when the handle exists and belongs to <paramref name="seat"/>.</summary>
+        public static bool OwnsSquad(string seat, int handle)
+        {
+            string owner = OwnerOfSquad(handle);
+            return owner != null && string.Equals(owner, seat, StringComparison.Ordinal);
+        }
+
+        public static List<int> SquadsOf(string owner)
+        {
+            List<int> list = new List<int>();
+            if (string.IsNullOrEmpty(owner)) return list;
+            foreach (KeyValuePair<int, string> kv in SquadOwner)
+                if (string.Equals(kv.Value, owner, StringComparison.Ordinal)) list.Add(kv.Key);
+            return list;
+        }
+
+        /// <summary>Squads whose seat is gone: retained for the record, never targeted.</summary>
+        public static int SquadCount { get { return SquadOwner.Count; } }
 
         public static void ForgetSquad(int handle)
         {
             C.SquadHandles.Remove(handle);
+            SquadOwner.Remove(handle);
         }
 
         // ------------------------------------------------------ persistence
@@ -417,13 +468,15 @@ namespace IFZ.ModPack
                     paper = only == null ? new CoopSave { Ledger = new Dictionary<string, float>() }
                                          : PackSeat(DefaultOwner, only);
                     paper.Bases = NetBases.Export();
+                    paper.Pacts = NetPact.ExportPairs();
                 }
                 else
                 {
                     paper = new CoopSave
                     {
                         Seats = new Dictionary<string, CoopSave>(),
-                        Bases = NetBases.Export()
+                        Bases = NetBases.Export(),
+                        Pacts = NetPact.ExportPairs()
                     };
                     foreach (KeyValuePair<string, Colony> kv in Colonies)
                         paper.Seats[kv.Key] = PackSeat(kv.Key, kv.Value);
@@ -466,6 +519,7 @@ namespace IFZ.ModPack
                     UnpackSeat(DefaultOwner, paper);
                 }
                 NetBases.Import(paper.Bases);
+                NetPact.ImportPairs(paper.Pacts);
             }
             catch (Exception e)
             {
@@ -480,6 +534,7 @@ namespace IFZ.ModPack
             // Every seat, not just the one the context happens to point at: leaving a
             // stale colony behind would hand a reconnecting player someone else's queue.
             Colonies.Clear();
+            SquadOwner.Clear();
             _current = DefaultOwner;
             NetTreasury.Reset();
             NetBuild.Reset();
@@ -499,6 +554,9 @@ namespace IFZ.ModPack
             // existing at once (a 1v1 save read by a room build) are handled in Load.
             public Dictionary<string, CoopSave> Seats;
             public string Owner;
+            // Peace table. Saved with the colony file because a truce is a property of the
+            // room, not of the running process: a reload used to put everyone back to war.
+            public List<string> Pacts;
         }
 
         private sealed class CoopJob
