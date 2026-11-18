@@ -361,6 +361,23 @@ namespace IFZ.ModPack
                 else PushNotice("已捐 " + amount.ToString("0") + " 给联合订单", 6f);
             };
             NetMenus.ObjectiveLine = delegate { return NetObjective.Line(); };
+            // One string a player can paste into Discord. Steam id when Steam is on,
+            // ip:port otherwise - the two ways this room can be reached.
+            NetMenus.RoomCode = delegate
+            {
+                if (_hosting && SteamBridge.Available && SteamBridge.MySteamId != 0)
+                    return SteamBridge.MySteamIdText;
+                if (_hosting) return _s == null ? "" : _s.HostIp + ":" + _s.Port;
+                return _session == null ? "" : NetPeerRegistry.NameOf(_session.MyOwner);
+            };
+            NetMenus.CopyRoomCode = delegate
+            {
+                Func<string> code = NetMenus.RoomCode;
+                string text = code == null ? "" : code();
+                if (string.IsNullOrEmpty(text)) { PushNotice("还没有房间号"); return; }
+                if (CopyToClipboard(text)) PushNotice("已复制：" + text, 6f);
+                else PushNotice("房间号：" + text, 8f);
+            };
             NetMenus.ScoreLine = delegate { return NetWar.ScoreLine(); };
             NetMenus.SendConvoy = delegate
             {
@@ -580,6 +597,10 @@ namespace IFZ.ModPack
             NetMenus.SendConvoy = null;
             NetMenus.ContributeObjective = null;
             NetMenus.ObjectiveLine = null;
+            NetMenus.RoomCode = null;
+            NetMenus.CopyRoomCode = null;
+            NetMenus.RoomCode = null;
+            NetMenus.CopyRoomCode = null;
             NetMenus.ScoreLine = null;
             NetMenus.AttackNearest = null;
             NetMenus.RaidNearest = null;
@@ -1365,6 +1386,22 @@ namespace IFZ.ModPack
         /// and defeat verdict have a starting point. The guest base is added when its
         /// claim order arrives.
         /// </summary>
+        /// <summary>Put text on the OS clipboard through Unity, without a compile-time
+        /// dependency on UnityEngine.GUIUtility.</summary>
+        private static bool CopyToClipboard(string text)
+        {
+            try
+            {
+                Type t = ReflectionUtil.FindType("UnityEngine.GUIUtility");
+                PropertyInfo p = t == null ? null : t.GetProperty("systemCopyBuffer",
+                    BindingFlags.Public | BindingFlags.Static);
+                if (p == null || !p.CanWrite) return false;
+                p.SetValue(null, text, null);
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
         /// <summary>Tell every guest who is seated. Cheap, and only on membership changes.</summary>
         /// <summary>Plain name for a resource id. The panel never shows res_* to a player.</summary>
         private static string ResourceName(string id)

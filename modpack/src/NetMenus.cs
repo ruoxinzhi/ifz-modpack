@@ -48,6 +48,9 @@ namespace IFZ.ModPack
         public static Action ContributeObjective;
         public static Func<string> ObjectiveLine;
         public static Func<string> ScoreLine;
+        /// <summary>This room's join code (Steam id or ip:port), for copy/paste invites.</summary>
+        public static Func<string> RoomCode;
+        public static Action CopyRoomCode;
         /// <summary>Host moderation, addressed by seat id.</summary>
         public static Action<string> Kick;
         public static Action<string> Ban;
@@ -652,8 +655,13 @@ namespace IFZ.ModPack
         {
             Func<string> seatOf = MySeat;
             string mine = seatOf == null ? null : seatOf();
+            Func<string> code = RoomCode;
+            string join = code == null ? "" : code();
             Text(panel, mine == null ? "房间号：未知" : "我的座位：" + NetPeerRegistry.NameOf(mine),
                  14, 0, 196, 520, 32);
+            Text(panel, join.Length == 0 ? "房间号：未就绪" : "房间号 " + join,
+                 13, -60, 168, 420, 28);
+            Button(panel, "复制房间号", 190, 168, 150, 36, delegate { Run(CopyRoomCode); });
             Text(panel, "基地 " + NetBases.Line(), 13, 0, 166, 540, 28);
             Text(panel, mine == null ? "辖区：未定" : NetRegions.Line(mine), 13, 0, 136, 540, 28);
 
