@@ -193,6 +193,10 @@ namespace IFZ.ModPack
 
         public static void AwakePostfix(object __instance)
         {
+            // Capture before the _hasButton guard: a new scene rebuilds the native menu,
+            // so every Awake is a chance to refresh material destroyed by the old scene.
+            try { NativeSkin.Ensure(__instance); }
+            catch (Exception) { }
             try { AddButton(__instance); }
             catch (Exception e)
             {

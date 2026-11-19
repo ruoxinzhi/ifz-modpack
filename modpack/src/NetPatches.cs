@@ -662,6 +662,10 @@ namespace IFZ.ModPack
             _diagClock = 0f;
             BoardPanel.Hide();
             NativePanelInject.RemoveAll();
+            // Drop borrowed font/sprite references on teardown. A saved UnityEngine.Object
+            // is a C# non-null but engine-destroyed "fake null" after a scene change;
+            // reusing it would skin new controls with dead assets.
+            NativeSkin.Reset();
             NetRecruit.OwnerOf = null;
             NetRecruit.OnSquadReady = null;
             NetRecruit.GuestMode = null;

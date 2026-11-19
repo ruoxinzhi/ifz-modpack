@@ -32,11 +32,50 @@ namespace IFZ.ModPack
         private static bool _tried;
         private static bool _sliceButtons;  // true only when the captured sprite has a border
         private static bool _slicePanel;
+        private static float _buttonBorderV; // vertical border sum (top+bottom) in pixels
+        private static float _panelBorderV;
 
         public static bool Captured { get { return _captured; } }
-        public static bool HasFont { get { return _font != null; } }
-        public static bool HasButtonSprite { get { return _buttonSprite != null; } }
-        public static bool HasPanelSprite { get { return _panelSprite != null; } }
+        public static bool HasFont { get { return Alive(_font); } }
+        public static bool HasButtonSprite { get { return Alive(_buttonSprite); } }
+        public static bool HasPanelSprite { get { return Alive(_panelSprite); } }
+
+        /// <summary>
+        /// One line for the self-check page: what was captured and whether any reference
+        /// has since been destroyed. Without this a player cannot tell whether the skin
+        /// is active, and neither can we from a bug report.
+        /// </summary>
+        public static string Diagnostics()
+        {
+            return "skin=" + (_captured ? "on" : "off")
+                   + " font=" + Alive(_font)
+                   + " btn=" + Alive(_buttonSprite)
+                   + " panel=" + Alive(_panelSprite)
+                   + " sliceBtn=" + _sliceButtons + "/" + _slicePanel;
+        }
+
+        /// <summary>
+        /// UnityEngine.Object overloads == so a destroyed object still has a non-null C#
+        /// reference ("fake null"). A plain `x != null` therefore lies across a scene
+        /// change. Check through the engine's own implicit bool conversion via reflection;
+        /// on the offline host (no such type) every captured reference is a plain object.
+        /// </summary>
+        private static bool Alive(object o)
+        {
+            if (o == null) return false;
+            try
+            {
+                Type objType = ReflectionUtil.FindType("UnityEngine.Object");
+                if (objType == null || !objType.IsInstanceOfType(o)) return true;
+                // Object.op_Implicit(Object) -> bool is the engine's truth test.
+                MethodInfo op = objType.GetMethod("op_Implicit",
+                    BindingFlags.Public | BindingFlags.Static, null,
+                    new[] { objType }, null);
+                if (op == null || op.ReturnType != typeof(bool)) return true;
+                return (bool)op.Invoke(null, new object[] { o });
+            }
+            catch (Exception) { return false; }
+        }
 
         public static void Reset()
         {
@@ -46,6 +85,8 @@ namespace IFZ.ModPack
             _tried = false;
             _sliceButtons = false;
             _slicePanel = false;
+            _buttonBorderV = 0f;
+            _panelBorderV = 0f;
         }
 
         /// <summary>
@@ -53,9 +94,35 @@ namespace IFZ.ModPack
         /// (they expose settingsBtn) or a MenuButton / Image directly. Call once, early,
         /// from the native Awake/ShowPanel hook so a template exists before our panel opens.
         /// </summary>
+        /// <summary>
+        /// Re-capture when a scene change destroyed the borrowed objects. Called from the
+        /// panel-open path so a fresh native menu is available; _tried is reset by Reset()
+        /// on RemoveAll and by Invalidate() on a detected loss.
+        /// </summary>
+        public static bool Ensure(object nativeMenu)
+        {
+            if (nativeMenu == null) return _captured;
+            if (_captured && Alive(_font) && Alive(_buttonSprite) && Alive(_panelSprite))
+                return true;
+            return Capture(nativeMenu);
+        }
+
+        /// <summary>
+        /// Drop references the engine has destroyed. Called by the session teardown and by
+        /// any Skin call that finds a destroyed object, so the next Ensure() re-captures.
+        /// </summary>
+        public static void Invalidate()
+        {
+            Reset();
+        }
+
         public static bool Capture(object nativeMenu)
         {
-            if (_captured || nativeMenu == null) return _captured;
+            if (nativeMenu == null) return _captured;
+            // Once captured we do not re-read a live menu: it may be a different scene.
+            // Ensure() decides when a re-capture is needed; a direct Capture is one-shot
+            // per lifecycle so repeated Awake hooks cannot overwrite good material.
+            if (_captured) return _captured;
             _tried = true;
             try
             {
@@ -114,9 +181,13 @@ namespace IFZ.ModPack
                 // a dedicated native field sprite can replace it later without touching panel.
                 if (_inputSprite == null) _inputSprite = _panelSprite;
 
-                // Only slice sprites that actually declare a border.
-                _sliceButtons = HasBorder(_buttonSprite);
-                _slicePanel = HasBorder(_panelSprite);
+                // Only slice sprites that actually declare a border. Record the vertical
+                // border too: a sprite whose top+bottom exceeds a small control's height
+                // would have its corners swallow the whole button and squeeze the label.
+                _buttonBorderV = BorderVertical(_buttonSprite);
+                _panelBorderV = BorderVertical(_panelSprite);
+                _sliceButtons = _buttonBorderV > 0.01f;
+                _slicePanel = _panelBorderV > 0.01f;
 
                 _captured = _font != null || _buttonSprite != null || _panelSprite != null;
                 if (_captured)
@@ -136,14 +207,14 @@ namespace IFZ.ModPack
         /// <summary>Apply the captured TMP font to one of our labels. False = caller fallback.</summary>
         public static bool SkinLabel(object text)
         {
-            if (text == null || _font == null) return false;
+            if (text == null || !Alive(_font)) return false;
             return Set(text, "font", _font);
         }
 
         /// <summary>Apply the captured native label tint.</summary>
         public static bool SkinTextColor(object text)
         {
-            if (text == null || _textColor == null) return false;
+            if (text == null || !Alive(_textColor)) return false;
             return Set(text, "color", _textColor);
         }
 
@@ -155,10 +226,15 @@ namespace IFZ.ModPack
         /// </summary>
         public static bool SkinButtonImage(object image)
         {
-            if (image == null || _buttonSprite == null) return false;
+            if (image == null || !Alive(_buttonSprite))
+            {
+                if (_buttonSprite != null) Reset();   // destroyed by a scene change
+                return false;
+            }
             Set(image, "sprite", _buttonSprite);
-            if (_buttonColor != null) Set(image, "color", _buttonColor);
-            SetEnum(image, "type", _sliceButtons ? "Sliced" : "Simple");
+            if (Alive(_buttonColor)) Set(image, "color", _buttonColor);
+            bool sliced = _sliceButtons && SlicingSafe(image, _buttonBorderV);
+            SetEnum(image, "type", sliced ? "Sliced" : "Simple");
             Set(image, "raycastTarget", true);
             return true;
         }
@@ -166,10 +242,15 @@ namespace IFZ.ModPack
         /// <summary>Skin the card/panel background with the native sprite and tint.</summary>
         public static bool SkinPanelImage(object image)
         {
-            if (image == null || _panelSprite == null) return false;
+            if (image == null || !Alive(_panelSprite))
+            {
+                if (_panelSprite != null) Reset();
+                return false;
+            }
             Set(image, "sprite", _panelSprite);
-            if (_panelColor != null) Set(image, "color", _panelColor);
-            SetEnum(image, "type", _slicePanel ? "Sliced" : "Simple");
+            if (Alive(_panelColor)) Set(image, "color", _panelColor);
+            bool sliced = _slicePanel && SlicingSafe(image, _panelBorderV);
+            SetEnum(image, "type", sliced ? "Sliced" : "Simple");
             Set(image, "raycastTarget", true);
             return true;
         }
@@ -177,15 +258,20 @@ namespace IFZ.ModPack
         /// <summary>Skin an input field background; falls back to the panel sprite.</summary>
         public static bool SkinInputImage(object image)
         {
-            if (image == null || _inputSprite == null) return false;
+            if (image == null || !Alive(_inputSprite))
+            {
+                if (_inputSprite != null) Reset();
+                return false;
+            }
             Set(image, "sprite", _inputSprite);
-            SetEnum(image, "type", _slicePanel ? "Sliced" : "Simple");
+            bool sliced = _slicePanel && SlicingSafe(image, _panelBorderV);
+            SetEnum(image, "type", sliced ? "Sliced" : "Simple");
             Set(image, "raycastTarget", true);
             return true;
         }
 
         /// <summary>Expose the captured font so existing BorrowFont paths can share it.</summary>
-        public static object Font { get { return _font; } }
+        public static object Font { get { return Alive(_font) ? _font : null; } }
 
         // ---- reflection helpers, no uGUI types in signatures ----------------------
 
@@ -214,20 +300,57 @@ namespace IFZ.ModPack
         /// <summary>True when a Sprite declares a nine-slice border (any component > 0).</summary>
         private static bool HasBorder(object sprite)
         {
-            if (sprite == null) return false;
+            return BorderVertical(sprite) > 0.01f || BorderHorizontal(sprite) > 0.01f;
+        }
+
+        /// <summary>top + bottom border of a Sprite (Vector4.y + Vector4.w), in pixels.</summary>
+        private static float BorderVertical(object sprite)
+        {
+            object border = BorderOf(sprite);
+            if (border == null) return 0f;
+            return Field(border, "y") + Field(border, "w");
+        }
+
+        private static float BorderHorizontal(object sprite)
+        {
+            object border = BorderOf(sprite);
+            if (border == null) return 0f;
+            return Field(border, "x") + Field(border, "z");
+        }
+
+        private static object BorderOf(object sprite)
+        {
+            if (sprite == null) return null;
+            try { return FindMember(sprite, "border"); }
+            catch (Exception) { return null; }
+        }
+
+        private static float Field(object target, string name)
+        {
+            object v = FindMember(target, name);
+            return v == null ? 0f : Convert.ToSingle(v);
+        }
+
+        /// <summary>
+        /// Nine-slicing needs room: if the sprite's vertical border does not fit inside
+        /// the control with margin for a label, the corners would eat the text. Read the
+        /// Image's RectTransform height; when unknown (offline host) keep the safe Simple.
+        /// </summary>
+        private static bool SlicingSafe(object image, float borderV)
+        {
+            if (borderV <= 0.01f) return false;
             try
             {
-                object border = FindMember(sprite, "border");
-                if (border == null) return false;
-                string[] parts = { "x", "y", "z", "w" };
-                for (int i = 0; i < parts.Length; i++)
-                {
-                    object v = FindMember(border, parts[i]);
-                    if (v != null && Convert.ToSingle(v) > 0.01f) return true;
-                }
+                object t = ComponentOf(image, "UnityEngine.RectTransform");
+                if (t == null) t = FindMember(image, "rectTransform");
+                object size = FindMember(t, "rect");
+                float h = Field(size, "height");
+                if (h <= 0f) h = Field(FindMember(t, "sizeDelta"), "y");
+                if (h <= 0f) return false;
+                // Leave at least 8 px of unsliced middle for legible text.
+                return h >= borderV + 8f;
             }
-            catch (Exception) { }
-            return false;
+            catch (Exception) { return false; }
         }
 
         /// <summary>

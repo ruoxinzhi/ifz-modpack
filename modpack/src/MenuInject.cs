@@ -306,6 +306,10 @@ namespace IFZ.ModPack
 
         public static void AwakePostfix(object __instance)
         {
+            // Refresh borrowed material on every native menu wake (including scene reloads),
+            // independent of the one-shot button injection below.
+            try { NativeSkin.Ensure(__instance); }
+            catch (Exception) { }
             try { AddButton(__instance); }
             catch (Exception e) { ModPackLog.Warn("menu button add failed: " + ModPackLog.Detail(e)); }
         }

@@ -1501,14 +1501,27 @@ def main():
           and "FindMember(graphic, \"sprite\")" in skin_src,
           "sprite/font/tints come off settingsBtn, not an external prefab that cannot load")
     check("Stage 70 a borderless sprite is never sliced",
-          "private static bool HasBorder(object sprite)" in skin_src
-          and "_sliceButtons = HasBorder(_buttonSprite)" in skin_src
-          and '"Sliced" : "Simple"' in skin_src,
-          "slicing a sprite with no border renders wrong; fall back to Simple")
+          "private static float BorderVertical(object sprite)" in skin_src
+          and "private static bool SlicingSafe(object image, float borderV)" in skin_src
+          and "_buttonBorderV = BorderVertical(_buttonSprite)" in skin_src
+          and "sliced ? \"Sliced\" : \"Simple\"" in skin_src,
+          "no border -> never slice; a thin control whose height cannot fit the border also stays Simple")
     check("Stage 70 a missing sprite keeps the flat-colour fallback",
-          skin_src.count("if (image == null || _buttonSprite == null) return false;") == 1
-          and skin_src.count("if (image == null || _panelSprite == null) return false;") == 1,
+          skin_src.count("if (image == null || !Alive(_buttonSprite))") == 1
+          and skin_src.count("if (image == null || !Alive(_panelSprite))") == 1
+          and skin_src.count("if (image == null || !Alive(_inputSprite))") == 1,
           "an Image with no sprite and skipped fallback would be invisible")
+    check("Stage 70 destroyed (fake-null) assets are detected and re-captured",
+          "private static bool Alive(object o)" in skin_src
+          and "public static bool Ensure(object nativeMenu)" in skin_src
+          and "NativeSkin.Ensure(__instance)" in pausemenu
+          and "NativeSkin.Ensure(__instance)" in menu
+          and any(l.strip() == "NativeSkin.Reset();" for l in patches_src.split("\n")),
+          "Unity overloads == so a scene-changed object is C# non-null but engine-dead")
+    check("Stage 70 a thin button never lets the nine-slice eat its label",
+          "return h >= borderV + 8f;" in skin_src
+          and "SlicingSafe(image, _buttonBorderV)" in skin_src,
+          "vertical border + 8px of middle is required before slicing a control")
     check("Stage 70 both self-drawn panels borrow the native font",
           "NativeSkin.Font ?? MakeTmpFont()" in pausemenu
           and "NativeSkin.Font ?? MakeTmpFont()" in menu,
@@ -1535,27 +1548,6 @@ def main():
           and "FindMember(menuButton, \"buttonText\")" in skin_src
           and "FindMember(graphic, \"sprite\")" in skin_src,
           "sprite/font/tints come off settingsBtn, not an external prefab that cannot load")
-    check("Stage 70 a borderless sprite is never sliced",
-          "private static bool HasBorder(object sprite)" in skin_src
-          and "_sliceButtons = HasBorder(_buttonSprite)" in skin_src
-          and '"Sliced" : "Simple"' in skin_src,
-          "slicing a sprite with no border renders wrong; fall back to Simple")
-    check("Stage 70 a missing sprite keeps the flat-colour fallback",
-          skin_src.count("if (image == null || _buttonSprite == null) return false;") == 1
-          and skin_src.count("if (image == null || _panelSprite == null) return false;") == 1,
-          "an Image with no sprite and skipped fallback would be invisible")
-    check("Stage 70 both self-drawn panels borrow the native font",
-          "NativeSkin.Font ?? MakeTmpFont()" in pausemenu
-          and "NativeSkin.Font ?? MakeTmpFont()" in menu,
-          "CJK text uses the game's own TMP asset before any OS-font rebuild")
-    check("Stage 70 buttons, cards and inputs are skinned in both panels",
-          pausemenu.count("NativeSkin.SkinButtonImage(img)") >= 2
-          and menu.count("NativeSkin.SkinButtonImage(img)") >= 2
-          and "NativeSkin.SkinPanelImage(img)" in pausemenu
-          and "NativeSkin.SkinPanelImage(img)" in menu
-          and "NativeSkin.SkinInputImage(img)" in menu,
-          "every self-drawn control takes the native sprite first, colour second")
-
     check("Stage 62 an offline UI layout oracle exists",
           preview.is_file() and "OUT OF CARD" in preview.read_text(encoding="utf-8")
           and "OVERLAP" in preview.read_text(encoding="utf-8"),
