@@ -200,3 +200,21 @@ Steam 大厅的"好友列表一键加入"（当前用房间号/Steam 号手动�
 - **房间结局**：原版只有失败状态，竞品没有公开结局。本作房间目标 =
   守住 21 天 + 完成 3 轮联合订单 → 全房胜利；全部基地失守 → 全房失败。
   结果通过 `NetMsg.Ending=19` 广播并写进存档。
+
+---
+
+## 九、哪些 mod UI 伪装成原版、何时可见（2026-11-19 核查）
+
+玩家实际配置 `Multiplayer.Enabled=true`。逐条核对可见性：
+
+| 元素 | 伪装载体 | 出现时机 | 是否受 Multiplayer.Enabled 控制 |
+|---|---|---|---|
+| 主菜单「联机模式」按钮 | 接管原版被隐藏的 bugReportBtn（原版 MenuButton 外观/字体/交互） | 打开主菜单即可见 | **否** — MenuInject.Apply() 无条件 |
+| 暂停菜单「联机」按钮 | 克隆原版 settingsBtn | 游戏内 Esc | 是（在 NetPatches.Apply 内） |
+| 时钟面板下的联机状态行 | 注入原生 TimePanelCanvas 的 parent | 联机中、Init 成功后 | 是（NetPatches 写 line） |
+| 两个联机面板 | 挂进原生 panelsParent，用 NativeSkin 的原版 sprite/字体/配色 | 点按钮才创建，默认不存在 | 是 |
+| 自建 HUD（节气/警告） | 无伪装，自绘 ScreenSpaceOverlay | 进游戏且 Hud.Enabled | 否（独立开关） |
+
+**已修正（用户决定，commit 见 Stage 72）**：主菜单按钮现在跟随 Multiplayer.Enabled。
+关掉时 MenuInject.Apply(false) 完全不 patch，原版 ShowPanel() 会隐藏 bugReportBtn，视觉彻底消失；
+RemoveAll 还会把借用的按钮文字还原成 prefab 原文并 SetActive(false)，热重载也不残留。

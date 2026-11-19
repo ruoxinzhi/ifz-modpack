@@ -1624,6 +1624,30 @@ def main():
           "NativeMount.Reset();" in patches_src,
           "a reload must forget the old menu reference")
 
+    runner_src72 = (MOD / "src" / "ModPack.cs").read_text(encoding="utf-8")
+    # ---- Stage 72: main-menu entry follows the multiplayer switch -----------------
+    check("Stage 72 the menu entry obeys Multiplayer.Enabled",
+          "public static int Apply(bool enabled)" in menu
+          and "if (!enabled) { ModPackLog.Info(\"menu inject skipped: multiplayer disabled\"); return 0; }" in menu
+          and "MenuInject.Apply(coopOn)" in runner_src72,
+          "off means no patch at all: the game hides bugReportBtn itself")
+    check("Stage 72 ModPack passes the actual switch, null-safe",
+          "bool coopOn = _config != null && _config.Multiplayer != null && _config.Multiplayer.Enabled;" in runner_src72,
+          "a missing config section means off, never a crash")
+    check("Stage 72 disabling restores the native button, not just unpatching",
+          "RestoreNativeButton();" in menu
+          and "private static void RestoreNativeButton()" in menu
+          and "SetActive(_takenGo, false);" in menu
+          and "_originalText" in menu,
+          "the borrowed button keeps its prefab text and goes back to hidden")
+    check("Stage 72 the original text is captured before our overwrite",
+          menu.find("_originalText = _coopTextProp") >= 0
+          and menu.find("_originalText = _coopTextProp") < menu.find('SetText(label, "联机模式")'),
+          "restoring needs the exact string the prefab shipped")
+    check("Stage 72 Apply() keeps the old implicit-on entry point",
+          "public static int Apply()" in menu and "return Apply(true);" in menu,
+          "existing callers and tests that patch unconditionally still work")
+
     check("Stage 62 an offline UI layout oracle exists",
           preview.is_file() and "OUT OF CARD" in preview.read_text(encoding="utf-8")
           and "OVERLAP" in preview.read_text(encoding="utf-8"),

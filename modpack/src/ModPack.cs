@@ -553,7 +553,10 @@ namespace IFZ.ModPack
             int trade = TradePatches.Apply(_config);
             int net = NetPatches.Apply(_config);
             int nativePanel = NativePanelInject.Apply();
-            int menuBtn = MenuInject.Apply();
+            // The main-menu entry follows the multiplayer switch: with it off we do not
+            // patch, so the game hides its own bugReportBtn and the button disappears.
+            bool coopOn = _config != null && _config.Multiplayer != null && _config.Multiplayer.Enabled;
+            int menuBtn = MenuInject.Apply(coopOn);
             if (menuBtn > 0) MenuInject.InjectExisting();
             // Game-update guard: report a version change and any spine a patch renamed,
             // so an update shows up as a clear warning instead of silent failure.

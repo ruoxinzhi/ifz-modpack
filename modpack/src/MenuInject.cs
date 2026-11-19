@@ -23,6 +23,10 @@ namespace IFZ.ModPack
         private const string HarmonyId = "ifz.modpack.menu";
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
         private static bool _applied;
+        // Remember what we overwrote so disabling co-op restores the game's own button.
+        private static object _takenButton;     // bugReportBtn MenuButton component
+        private static object _takenGo;         // its GameObject
+        private static string _originalText;    // prefab text before we wrote "联机模式"
 
         private static Type _menuType, _menuButtonType, _goType, _canvasType;
         private static Type _imageType, _textType, _inputType, _buttonType, _transformType;
@@ -138,7 +142,18 @@ namespace IFZ.ModPack
 
         public static int Apply()
         {
+            return Apply(true);
+        }
+
+        /// <summary>
+        /// When co-op is disabled we do not patch the menu at all: the game's own
+        /// ShowPanel() hides bugReportBtn, so the entry vanishes completely. Apply always
+        /// starts with RemoveAll, which restores a previously borrowed button first.
+        /// </summary>
+        public static int Apply(bool enabled)
+        {
             RemoveAll();
+            if (!enabled) { ModPackLog.Info("menu inject skipped: multiplayer disabled"); return 0; }
             if (!Bind()) return 0;
             int applied = 0;
             try
@@ -178,10 +193,30 @@ namespace IFZ.ModPack
             try { Harmony.UnpatchAll(HarmonyId); }
             catch (Exception) { }
             Hide();
+            // Hand the native button back: restore its prefab text and hide it, which is
+            // exactly what the game's own ShowPanel() does on the Steam build. Without
+            // this, disabling co-op left a live "联机模式" button on the main menu.
+            RestoreNativeButton();
             _coopBtnLabel = null;
             _coopTextProp = null;
             _coopLabelClock = 0f;
             _applied = false;
+        }
+
+        /// <summary>Return the borrowed bugReportBtn to its original, hidden state.</summary>
+        private static void RestoreNativeButton()
+        {
+            try
+            {
+                if (_takenButton != null && _originalText != null)
+                    SetText(_buttonText == null ? null : _buttonText.GetValue(_takenButton),
+                            _originalText);
+                if (_takenGo != null) SetActive(_takenGo, false);
+            }
+            catch (Exception e) { ModPackLog.Warn("menu button restore failed: " + e.Message); }
+            _takenButton = null;
+            _takenGo = null;
+            _originalText = null;
         }
 
         // --------------------------------------------------------------- hook
@@ -264,6 +299,15 @@ namespace IFZ.ModPack
                 _coopTextProp = label == null ? null : label.GetType().GetProperty("text",
                     BindingFlags.Public | BindingFlags.Instance);
                 _coopLabelClock = 0f;
+                // Save the prefab's own text once, before our first overwrite, so RemoveAll
+                // can hand the button back exactly as the game shipped it.
+                if (_takenButton == null)
+                {
+                    _takenButton = btn;
+                    _takenGo = go;
+                    _originalText = _coopTextProp == null ? null
+                        : _coopTextProp.GetValue(label, null) as string;
+                }
                 SetText(label, "联机模式");
                 BorrowFont(label);
 
