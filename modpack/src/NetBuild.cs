@@ -217,8 +217,27 @@ namespace IFZ.ModPack
             }
             catch (Exception e)
             {
+                // The native structure already exists at this point. Leaving it behind
+                // produced a building with no site, no job and no refund record - the
+                // player saw "开工失败" and the map still grew a house.
+                TryDestroyStructure(structure);
                 return "开工失败：" + e.Message;
             }
+        }
+
+        /// <summary>Best-effort removal of a structure we just created.</summary>
+        private static void TryDestroyStructure(object structure)
+        {
+            if (structure == null) return;
+            try
+            {
+                Type objectType = ReflectionUtil.FindType("UnityEngine.Object");
+                MethodInfo destroy = objectType == null ? null
+                    : objectType.GetMethod("Destroy", BindingFlags.Public | BindingFlags.Static,
+                        null, new[] { objectType }, null);
+                if (destroy != null) destroy.Invoke(null, new[] { structure });
+            }
+            catch (Exception) { }
         }
 
         private static object CreateStructure(string draftId, string kind, float x, float z,

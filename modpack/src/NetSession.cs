@@ -322,6 +322,12 @@ namespace IFZ.ModPack
             Send(msg);
         }
 
+        /// <summary>Encode-only form, so the host can broadcast it to every seat.</summary>
+        public static NetMessage EncSaveNotice(bool begin)
+        {
+            return new NetMessage(NetMsg.SaveNotice, new NetWriter().Bool(begin).Build());
+        }
+
         public void SendSaveNotice(bool begin)
         {
             if (!Active) return;

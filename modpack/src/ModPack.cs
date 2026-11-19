@@ -386,7 +386,8 @@ namespace IFZ.ModPack
             {
                 SolarTermPatches.Tick();
                 if (Time.frameCount % 30 == 0 && _config != null
-                    && _config.Hud != null && _config.Hud.ShowModStatus)
+                    && _config.Hud != null && _config.Hud.ShowModStatus
+                    && !ModPackHud.StatusHeld)
                     ModPackHud.SetStatus(ModPackHud.StatusLine(
                         WeatherPatches.Applied, LogisticsPatches.Applied,
                         SecurityControl.Security, FrameBudget.Scale));
@@ -562,7 +563,8 @@ namespace IFZ.ModPack
             // so an update shows up as a clear warning instead of silent failure.
             string updateWarning = VersionGuard.Check(ModPackConfig.ConfigDirectory);
             if (!string.IsNullOrEmpty(updateWarning))
-                ModPackHud.SetStatus(updateWarning);
+                // Long enough that the player actually sees it after the city loads.
+                ModPackHud.SetStatus(updateWarning, 25f);
             int disturbance = DisturbancePatches.Apply(_config);
             int contracts = ContractPatches.Apply(_config);
             int perf = PerformanceEngine.Apply(_config.Performance, true);

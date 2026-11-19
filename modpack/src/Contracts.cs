@@ -180,7 +180,7 @@ namespace IFZ.ModPack
                 Body = success
                     ? c.Title + "，办妥了。" + c.RewardText
                     : c.Title + "，期限过了。这回没拿到东西，下回再来。",
-                Hint = "按住 Alt 按 1 收下。",
+                Hint = "奖励已经进库房，按住 Alt 按 1 知道了。",
                 ExpiresOnDay = _lastDay + 2,
                 Options = { new DecisionOption { Label = "知道了" } }
             });

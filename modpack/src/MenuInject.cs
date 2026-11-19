@@ -27,6 +27,9 @@ namespace IFZ.ModPack
         private static object _takenButton;     // bugReportBtn MenuButton component
         private static object _takenGo;         // its GameObject
         private static string _originalText;    // prefab text before we wrote "联机模式"
+        // The click handler is appended by AddClickListener; re-binding on every
+        // ShowPanel piled up one extra listener per menu open.
+        private static object _listenerTarget;
 
         private static Type _menuType, _menuButtonType, _goType, _canvasType;
         private static Type _imageType, _textType, _inputType, _buttonType, _transformType;
@@ -199,6 +202,7 @@ namespace IFZ.ModPack
             RestoreNativeButton();
             _coopBtnLabel = null;
             _coopTextProp = null;
+            _listenerTarget = null;
             _coopLabelClock = 0f;
             _applied = false;
         }
@@ -320,13 +324,16 @@ namespace IFZ.ModPack
                     if (m.Name == "AddClickListener" && m.GetParameters().Length == 1)
                     { add = m; break; }
                 }
-                if (add != null)
+                if (add != null && !ReferenceEquals(_listenerTarget, btn))
                 {
+                    // Only a button we have not bound yet gets another listener; the
+                    // native table survives until the scene rebuilds it.
                     Type listenerType = add.GetParameters()[0].ParameterType;
                     MethodInfo handler = typeof(MenuInject).GetMethod("OnCoopClick",
                         BindingFlags.Public | BindingFlags.Static);
                     Delegate d = Delegate.CreateDelegate(listenerType, null, handler);
                     add.Invoke(btn, new object[] { d });
+                    _listenerTarget = btn;
                 }
                 else if (_onClickAction != null)
                 {

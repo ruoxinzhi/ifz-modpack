@@ -105,12 +105,9 @@ namespace IFZ.ModPack
                 .U16(cmdId).U8(Raid).I32(groupHandle).Build());
         }
 
-        public static NetMessage EncStrike(int groupHandle, float x, float z, ushort cmdId)
-        {
-            return new NetMessage(NetMsg.Command, new NetWriter()
-                .U16(cmdId).U8(Strike).I32(groupHandle)
-                .I32(NetFixed.FromMeters(x)).I32(NetFixed.FromMeters(z)).Build());
-        }
+        // EncStrike was removed: nothing in the UI ever produced it, and the host env
+        // deliberately leaves ResolveStructureNear null, so the case below can only
+        // answer "not available". The wire id stays reserved.
 
         public static NetMessage EncContribute(float amount, ushort cmdId)
         {
@@ -652,18 +649,10 @@ namespace IFZ.ModPack
                         }
                     case Strike:
                         {
-                            int handle = r.I32();
-                            float x = ClampWorld(NetFixed.ToMeters(r.I32()));
-                            float z = ClampWorld(NetFixed.ToMeters(r.I32()));
-                            string wrong = NotMine(handle);
-                            if (wrong != null) return EncResult(id, false, wrong);
-                            object group = GroupOrThrow(env, handle);
-                            object structure = env.ResolveStructureNear != null
-                                ? env.ResolveStructureNear(x, z) : null;
-                            if (structure == null)
-                                return EncResult(id, false, "nothing to strike there");
-                            env.OrderTarget(group, structure, false, true);
-                            return EncResult(id, true, Name(Strike));
+                            // Reserved verb with no player path and no host resolver.
+                            // Answer explicitly instead of pretending the order failed for
+                            // a local reason the player could act on.
+                            return EncResult(id, false, "这个指令还没开放");
                         }
                     case Tide:
                         {

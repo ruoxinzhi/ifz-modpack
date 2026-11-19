@@ -171,9 +171,12 @@ namespace IFZ.ModPack
 
             try
             {
-                if (!NetBuild.AttachPurse(building)) return "接管失败：钱包无法接入";
+                // Resolve before mutating: a missing controller used to be discovered
+                // after the purse had already been injected, leaving a half-claimed
+                // building the protocol knew nothing about.
                 object adapt = GameBridge.Resolve("Controllers.AdaptController");
                 if (adapt == null) return "接管失败：适配控制器不在场景里";
+                if (!NetBuild.AttachPurse(building)) return "接管失败：钱包无法接入";
                 _startFullAdapt.Invoke(adapt, new[] { building, draft });
 
                 object work = _buildWork.GetValue(building, null);

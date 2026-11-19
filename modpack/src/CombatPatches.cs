@@ -376,7 +376,10 @@ namespace IFZ.ModPack
             // 1. aimed shots -> real damage multipliers
             MethodInfo getDamage = fightHandler.GetMethod("GetDamage",
                 BindingFlags.NonPublic | BindingFlags.Instance);
-            if ((section.HitLocations || section.AmbushHeadChanceMultiplier > 0f) && getDamage != null)
+            // The postfix returns immediately when HitLocations is off, so installing it
+            // for the ambush multiplier alone produced a "hook" that could never fire -
+            // a config knob that silently did nothing.
+            if (section.HitLocations && getDamage != null)
             {
                 Harmony.Patch(getDamage, null, new HarmonyMethod(
                     typeof(CombatPatches).GetMethod("GetDamagePostfix", BindingFlags.Public | BindingFlags.Static)));

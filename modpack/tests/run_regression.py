@@ -1716,6 +1716,67 @@ def main():
           and "lock (Gate)" in discovery_src,
           "the scan thread wrote the Dictionary while the UI thread enumerated it")
 
+    # ---- Stage 74: the seven deferred audit items --------------------------------
+    hud_src = (MOD / "src" / "ModPackHud.cs").read_text(encoding="utf-8")
+    build_src = (MOD / "src" / "NetBuild.cs").read_text(encoding="utf-8")
+    adopt_src = (MOD / "src" / "NetAdopt.cs").read_text(encoding="utf-8")
+    session_src74 = (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8")
+    cfg_json = (MOD / "config" / "modpack.json").read_text(encoding="utf-8")
+
+    check("Stage 74 multiplayer ships enabled so a fresh install can find the entry",
+          "public bool Enabled = true;" in patches_src
+          and '"Enabled": true' in cfg_json
+          and "menu inject skipped: multiplayer disabled" in menu,
+          "entry gated on the switch + switch shipped off = no entry at all")
+    check("Stage 74 peer-left cleanup runs on the main thread",
+          "ConcurrentQueue<Action> _mainThreadWork" in patches_src
+          and "Post(delegate { HandlePeerLeft(s, reason); });" in patches_src
+          and "private static void HandlePeerLeft(NetSession s, string reason)" in patches_src
+          and "DrainMainThreadWork();" in patches_src,
+          "the socket read loop used to run registry/base/Leave inline, touching Unity off-thread")
+    check("Stage 74 a failed site start removes the structure it created",
+          "TryDestroyStructure(structure);" in build_src
+          and "private static void TryDestroyStructure(object structure)" in build_src,
+          "a throw after CreateStructure left an untracked building on the map")
+    check("Stage 74 adopt resolves the controller before touching the building",
+          adopt_src.index("GameBridge.Resolve(\"Controllers.AdaptController\")")
+          < adopt_src.index("NetBuild.AttachPurse(building)"),
+          "a missing controller was discovered after the purse had been injected")
+    check("Stage 74 the chore hint no longer promises a claim",
+          "奖励已经进库房" in contracts_src
+          and "按住 Alt 按 1 收下" not in contracts_src,
+          "the payout is automatic; the old hint told the player to collect it")
+    check("Stage 74 a held status line survives the routine refresh",
+          "public static bool StatusHeld" in hud_src
+          and "&& !ModPackHud.StatusHeld" in runner_src72
+          and "ModPackHud.SetStatus(updateWarning, 25f);" in runner_src72,
+          "the update warning was overwritten within 30 frames, before the HUD existed")
+    check("Stage 74 the decoy verb is announced once",
+          "DecoyHintTick();" in patches_src
+          and "Alt+D：让选中的小队当诱饵" in patches_src,
+          "the feature worked but nothing ever told the player the verb existed")
+    check("Stage 74 the reserved strike verb answers explicitly",
+          "这个指令还没开放" in cmd_src
+          and "public static NetMessage EncStrike" not in cmd_src,
+          "an encoder nobody called plus a host resolver hard-wired to null")
+    check("Stage 74 a save is announced to the guests",
+          "NetSession.EncSaveNotice(true)" in patches_src
+          and "NetSession.EncSaveNotice(false)" in patches_src
+          and "房主正在存档" in patches_src
+          and "public static NetMessage EncSaveNotice(bool begin)" in session_src74,
+          "the message type existed on both ends and was never sent")
+    check("Stage 74 a guest with a city refuses a different map",
+          "myFingerprint != s.OfferedFingerprint" in patches_src
+          and "Leave(\"different map\");" in patches_src,
+          "OfferedFingerprint was recorded and never compared")
+    check("Stage 74 the menu click handler binds once per button instance",
+          "!ReferenceEquals(_listenerTarget, btn)" in menu
+          and "_listenerTarget = btn;" in menu,
+          "AddClickListener appended one more handler on every menu open")
+    check("Stage 74 the ambush hook is only installed when it can fire",
+          "if (section.HitLocations && getDamage != null)" in combat_src,
+          "the postfix returns early without HitLocations, so the ambush knob was dead")
+
     check("Stage 62 an offline UI layout oracle exists",
           preview.is_file() and "OUT OF CARD" in preview.read_text(encoding="utf-8")
           and "OVERLAP" in preview.read_text(encoding="utf-8"),

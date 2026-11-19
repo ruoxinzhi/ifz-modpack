@@ -37,6 +37,7 @@ namespace IFZ.ModPack
         private const float DecisionBaseY = 170f;
         private static string _line1 = "";
         private static string _line2 = "";
+        private static float _holdUntil;
         private static string _line3 = "";
         private static string _netLine = "";
         private static string _decision = "";
@@ -47,7 +48,23 @@ namespace IFZ.ModPack
         public static string DecisionText { get { return _decision; } }
 
         public static void SetSolarTerm(string line) { _line1 = line ?? ""; Refresh(); }
-        public static void SetStatus(string line) { _line2 = line ?? ""; Refresh(); }
+        public static void SetStatus(string line) { _line2 = line ?? ""; _holdUntil = 0f; Refresh(); }
+
+        /// <summary>The same line, protected from the routine 30-frame refresh for a while.
+        /// The update warning used to be overwritten within half a second, before the HUD
+        /// was even built.</summary>
+        public static void SetStatus(string line, float holdSeconds)
+        {
+            _line2 = line ?? "";
+            _holdUntil = holdSeconds > 0f ? UnityEngine.Time.unscaledTime + holdSeconds : 0f;
+            Refresh();
+        }
+
+        /// <summary>True while a held line must not be replaced by the routine refresh.</summary>
+        public static bool StatusHeld
+        {
+            get { return _holdUntil > 0f && UnityEngine.Time.unscaledTime < _holdUntil; }
+        }
         /// <summary>Third line: transient layer state (decoy countdown). Empty clears it.</summary>
         public static void SetDecoyLine(string line) { _line3 = line ?? ""; Refresh(); }
 

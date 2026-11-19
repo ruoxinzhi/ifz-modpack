@@ -5,10 +5,14 @@ using UnityEngine;
 
 namespace IFZ.ModPack
 {
-    /// <summary>Config block. Ships disabled everywhere - joining is an explicit act.</summary>
+    /// <summary>
+    /// Config block. Ships enabled: with the entry gated on this switch, shipping it off
+    /// meant a fresh install had no way to open the co-op panel at all. Setting it false
+    /// still hides the menu button completely (the game then hides its own button).
+    /// </summary>
     public class MultiplayerSection
     {
-        public bool Enabled = false;
+        public bool Enabled = true;
         public int Port = 7777;
         public string HostIp = "127.0.0.1";
         public string PlayerName = "";
@@ -787,8 +791,64 @@ namespace IFZ.ModPack
 
         // ----------------------------------------------------------- tick
 
+        // Work handed over from a socket read thread. Unity objects may only be touched
+        // on the main thread; the old code ran the whole peer-left cleanup (registry,
+        // bases, roster, even Leave) inline on the reader thread.
+        private static readonly System.Collections.Concurrent.ConcurrentQueue<Action> _mainThreadWork =
+            new System.Collections.Concurrent.ConcurrentQueue<Action>();
+
+        /// <summary>Queue work to run on the next main-thread tick. Safe from any thread.</summary>
+        public static void Post(Action work)
+        {
+            if (work != null) _mainThreadWork.Enqueue(work);
+        }
+
+        private static float _decoyHintAt = -1f;
+        private static bool _decoyHinted;
+
+        /// <summary>
+        /// One-shot hint for the decoy verb. The feature worked but nothing in the game
+        /// ever mentioned Alt+D, so a player who did not read the source never found it.
+        /// </summary>
+        private static void DecoyHintTick()
+        {
+            try
+            {
+                if (!DecoyPatches.Applied) return;
+                float now = UnityEngine.Time.unscaledTime;
+                if (!_decoyHinted)
+                {
+                    if (GameBridge.Day < 2) return;      // give them time to train a squad
+                    _decoyHinted = true;
+                    _decoyHintAt = now + 45f;
+                    ModPackHud.SetDecoyLine("Alt+D：让选中的小队当诱饵");
+                    return;
+                }
+                if (DecoyControl.Active) { _decoyHintAt = -1f; return; }
+                if (_decoyHintAt > 0f && now > _decoyHintAt)
+                {
+                    _decoyHintAt = -1f;
+                    ModPackHud.SetDecoyLine("");
+                }
+            }
+            catch (Exception) { }
+        }
+
+        private static void DrainMainThreadWork()
+        {
+            Action work;
+            int n = 0;
+            while (n++ < 32 && _mainThreadWork.TryDequeue(out work))
+            {
+                try { work(); }
+                catch (Exception e) { ModPackLog.Warn("posted work failed: " + e.Message); }
+            }
+        }
+
         public static void Tick()
         {
+            DrainMainThreadWork();
+            DecoyHintTick();
             if (!_applied || _s == null) return;
             try { TickInner(); }
             catch (Exception e) { ModPackLog.Warn("net tick: " + e.Message); }
@@ -922,7 +982,11 @@ namespace IFZ.ModPack
                 if (NetCoop.Dirty && _autosaveClock >= 45f)
                 {
                     _autosaveClock = 0f;
+                    // The notice existed but nobody ever sent it: a guest saw the world
+                    // hitch for a second with no explanation.
+                    if (NetRoom.Count > 0) NetRoom.Broadcast(NetSession.EncSaveNotice(true));
                     NetCoop.Save(AssetDir());
+                    if (NetRoom.Count > 0) NetRoom.Broadcast(NetSession.EncSaveNotice(false));
                 }
             }
             else
@@ -1298,6 +1362,18 @@ namespace IFZ.ModPack
             if (haveCity && myTx == s.OfferedTx && myTy == s.OfferedTy
                 && myZoom == s.OfferedZoom) return;   // already on the same city
 
+            // Same coordinates are not the same world: the fingerprint covers the actual
+            // bounds and building count. OfferedFingerprint was recorded and never read,
+            // so a version mismatch silently joined a diverging world.
+            int myFingerprint = MapFingerprint();
+            if (haveCity && myFingerprint != 0 && s.OfferedFingerprint != 0
+                && myFingerprint != s.OfferedFingerprint)
+            {
+                PushNotice("房主的地图和你的不是同一张（游戏版本或城市不同），已断开", 20f);
+                Leave("different map");
+                return;
+            }
+
             ModPackLog.Info("auto-loading host city " + s.OfferedTx + ","
                             + s.OfferedTy + "@" + s.OfferedZoom);
             PushNotice("正在加载房主的城市，请稍等（可能要几分钟）…", 180f);
@@ -1474,6 +1550,16 @@ namespace IFZ.ModPack
             s.OnSnapshot += delegate(NetMessage m)
             {
                 if (m.Type == NetMsg.Snapshot) _delta.ApplySnapshot(m);
+                else if (m.Type == NetMsg.SaveNotice)
+                {
+                    // Only the "begin" half is worth a line; the end would be noise.
+                    try
+                    {
+                        NetReader r = new NetReader(m.Payload);
+                        if (r.Bool()) PushNotice("房主正在存档，世界会停顿一下…", 4f);
+                    }
+                    catch (Exception) { }
+                }
             };
             s.OnSlowState += delegate(NetMessage m) { ApplySlowState(m); };
             s.OnCommand += delegate(NetMessage m)
@@ -1516,9 +1602,19 @@ namespace IFZ.ModPack
             s.OnPeerLeft += delegate(string reason)
             {
                 ModPackLog.Warn("peer left: " + reason);
+                // Raised from the socket read loop; hand the cleanup to the main thread.
+                Post(delegate { HandlePeerLeft(s, reason); });
+            };
+        }
+
+        /// <summary>Main-thread half of a peer drop.</summary>
+        private static void HandlePeerLeft(NetSession s, string reason)
+        {
+            try
+            {
                 // Drop the seat that left, not the room. A 1v1 room still ends when its
                 // only guest goes; a bigger room keeps serving the remaining guests.
-                string owner = NetRoom.OwnerOf(s);
+                string owner = s == null ? null : NetRoom.OwnerOf(s);
                 if (owner != null)
                 {
                     NetRoom.Remove(owner);
@@ -1533,7 +1629,8 @@ namespace IFZ.ModPack
                     BroadcastRoster();
                 }
                 if (NetRoom.Count == 0) Leave(reason);
-            };
+            }
+            catch (Exception e) { ModPackLog.Warn("peer-left handling failed: " + e.Message); }
         }
 
         private static string ModVersion()
