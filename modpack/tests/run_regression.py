@@ -1548,6 +1548,82 @@ def main():
           and "FindMember(menuButton, \"buttonText\")" in skin_src
           and "FindMember(graphic, \"sprite\")" in skin_src,
           "sprite/font/tints come off settingsBtn, not an external prefab that cannot load")
+    # ---- Stage 71: native UI tree mounting ----------------------------------------
+    mount_src = (MOD / "src" / "NativeMount.cs").read_text(encoding="utf-8")
+    check("Stage 71 panels grow the game's own UI tree",
+          "public static class NativeMount" in mount_src
+          and 'mt.GetField("panelsParent"' in mount_src
+          and "setParent.Invoke(rootTransform, new object[] { parent, false })" in mount_src
+          and "NativeMount.Mount(GetTransform(_root), _setParent)" in pausemenu
+          and "NativeMount.Mount(GetTransform(_root), _setParent)" in menu,
+          "a child of panelsParent inherits native canvas order, scaler and raycaster")
+    check("Stage 71 mounting leaves the native child-panel state machine alone",
+          not any("_isChildPanelOpen" in l.strip().lstrip("/") and not l.strip().startswith("///")
+                  for l in mount_src.split("\n"))
+          and not any("ShowChildPanel" in l and not l.strip().startswith("///")
+                      for l in mount_src.split("\n")),
+          "touching the game's flag would make its settings window fight our panel")
+    check("Stage 71 the native menu remembers its live instance",
+          "NativeMount.Remember(__instance)" in pausemenu
+          and "NativeMount.Remember(__instance)" in menu
+          and "object menu = Alive(_lastMenu) ? _lastMenu : null;" in mount_src,
+          "every menu wake refreshes the reference; a destroyed one is not reused")
+    check("Stage 71 native mount keeps our panel above the menu column",
+          'rootTransform.GetType().GetMethod("SetAsLastSibling")' in mount_src
+          and "last.Invoke(rootTransform, null)" in mount_src,
+          "otherwise the native button list can cover the co-op controls")
+    check("Stage 71 a private canvas remains the fallback",
+          "bool native = NativeMount.Mount(GetTransform(_root), _setParent);" in pausemenu
+          and "if (!native)" in pausemenu and "if (!native)" in menu
+          and 'Set(canvas, "sortingOrder", 2500);' in pausemenu,
+          "a scene without a resolvable menu still gets a working panel")
+    check("Stage 71 a scene-changed root is rebuilt, not 'reused'",
+          "if (_root != null && !NativeMount.Alive(_root)) _root = null;" in pausemenu
+          and "if (_root != null && !NativeMount.Alive(_root)) _root = null;" in menu
+          and "public static bool Alive(object o)" in mount_src,
+          "Unity fake-null: a destroyed object is C# non-null, so an Open would show nothing")
+    check("Stage 71 mount state is reset on teardown",
+          "NativeMount.Reset();" in patches_src,
+          "a reload must forget the old menu reference")
+
+    # ---- Stage 71: native UI tree mounting ----------------------------------------
+    mount_src = (MOD / "src" / "NativeMount.cs").read_text(encoding="utf-8")
+    check("Stage 71 panels grow the game's own UI tree",
+          "public static class NativeMount" in mount_src
+          and 'mt.GetField("panelsParent"' in mount_src
+          and "setParent.Invoke(rootTransform, new object[] { parent, false })" in mount_src
+          and "NativeMount.Mount(GetTransform(_root), _setParent)" in pausemenu
+          and "NativeMount.Mount(GetTransform(_root), _setParent)" in menu,
+          "a child of panelsParent inherits native canvas order, scaler and raycaster")
+    check("Stage 71 mounting leaves the native child-panel state machine alone",
+          not any("_isChildPanelOpen" in l.strip().lstrip("/") and not l.strip().startswith("///")
+                  for l in mount_src.split("\n"))
+          and not any("ShowChildPanel" in l and not l.strip().startswith("///")
+                      for l in mount_src.split("\n")),
+          "touching the game's flag would make its settings window fight our panel")
+    check("Stage 71 the native menu remembers its live instance",
+          "NativeMount.Remember(__instance)" in pausemenu
+          and "NativeMount.Remember(__instance)" in menu
+          and "object menu = Alive(_lastMenu) ? _lastMenu : null;" in mount_src,
+          "every menu wake refreshes the reference; a destroyed one is not reused")
+    check("Stage 71 native mount keeps our panel above the menu column",
+          'rootTransform.GetType().GetMethod("SetAsLastSibling")' in mount_src
+          and "last.Invoke(rootTransform, null)" in mount_src,
+          "otherwise the native button list can cover the co-op controls")
+    check("Stage 71 a private canvas remains the fallback",
+          "bool native = NativeMount.Mount(GetTransform(_root), _setParent);" in pausemenu
+          and "if (!native)" in pausemenu and "if (!native)" in menu
+          and 'Set(canvas, "sortingOrder", 2500);' in pausemenu,
+          "a scene without a resolvable menu still gets a working panel")
+    check("Stage 71 a scene-changed root is rebuilt, not 'reused'",
+          "if (_root != null && !NativeMount.Alive(_root)) _root = null;" in pausemenu
+          and "if (_root != null && !NativeMount.Alive(_root)) _root = null;" in menu
+          and "public static bool Alive(object o)" in mount_src,
+          "Unity fake-null: a destroyed object is C# non-null, so an Open would show nothing")
+    check("Stage 71 mount state is reset on teardown",
+          "NativeMount.Reset();" in patches_src,
+          "a reload must forget the old menu reference")
+
     check("Stage 62 an offline UI layout oracle exists",
           preview.is_file() and "OUT OF CARD" in preview.read_text(encoding="utf-8")
           and "OVERLAP" in preview.read_text(encoding="utf-8"),

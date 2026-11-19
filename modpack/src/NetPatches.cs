@@ -666,6 +666,7 @@ namespace IFZ.ModPack
             // is a C# non-null but engine-destroyed "fake null" after a scene change;
             // reusing it would skin new controls with dead assets.
             NativeSkin.Reset();
+            NativeMount.Reset();
             NetRecruit.OwnerOf = null;
             NetRecruit.OnSquadReady = null;
             NetRecruit.GuestMode = null;

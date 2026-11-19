@@ -310,6 +310,8 @@ namespace IFZ.ModPack
             // independent of the one-shot button injection below.
             try { NativeSkin.Ensure(__instance); }
             catch (Exception) { }
+            try { NativeMount.Remember(__instance); }
+            catch (Exception) { }
             try { AddButton(__instance); }
             catch (Exception e) { ModPackLog.Warn("menu button add failed: " + ModPackLog.Detail(e)); }
         }
@@ -642,14 +644,21 @@ namespace IFZ.ModPack
 
         public static void Show()
         {
+            if (_root != null && !NativeMount.Alive(_root)) _root = null;
             if (_root != null) { SetActive(_root, true); Refresh(); return; }
             if (_canvasType == null || _textType == null) return;
             try
             {
                 _root = _addComponent == null ? null : NewGo("IFZ.ModPack.NetMenu", null);
-                object canvas = Add(_root, _canvasType);
-                SetEnum(canvas, "renderMode", "ScreenSpaceOverlay");
-                Set(canvas, "sortingOrder", 2000);
+                // Grow the main menu's own tree when possible; a private overlay canvas is
+                // only the fallback for a scene without a resolvable native menu.
+                bool native = NativeMount.Mount(GetTransform(_root), _setParent);
+                if (!native)
+                {
+                    object canvas = Add(_root, _canvasType);
+                    SetEnum(canvas, "renderMode", "ScreenSpaceOverlay");
+                    Set(canvas, "sortingOrder", 2000);
+                }
                 DontDestroy(_root);
                 EnsureScaler();
                 EnsureRaycaster();

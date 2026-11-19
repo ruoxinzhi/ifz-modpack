@@ -197,6 +197,8 @@ namespace IFZ.ModPack
             // so every Awake is a chance to refresh material destroyed by the old scene.
             try { NativeSkin.Ensure(__instance); }
             catch (Exception) { }
+            try { NativeMount.Remember(__instance); }
+            catch (Exception) { }
             try { AddButton(__instance); }
             catch (Exception e)
             {
@@ -555,6 +557,9 @@ namespace IFZ.ModPack
         public static void Open()
         {
             bool live = IsSessionLive();
+            // A scene change destroys the root while its C# reference stays non-null.
+            // Without this check Open() would "reuse" a dead object and show nothing.
+            if (_root != null && !NativeMount.Alive(_root)) _root = null;
             if (_root != null)
             {
                 // The panel's contents depend on whether a session is running; a panel
@@ -575,11 +580,18 @@ namespace IFZ.ModPack
             try
             {
                 _root = NewGo("IFZ.ModPack.CoopPanel", null);
-                object canvas = Add(_root, _canvasType);
-                SetEnum(canvas, "renderMode", "ScreenSpaceOverlay");
-                Set(canvas, "sortingOrder", 2500);
-                EnsureScaler();
-                EnsureRaycaster();
+                // Prefer growing the game's own UI tree: parent under the live menu's
+                // panelsParent, so native canvas order/scaler/raycaster apply. Only fall
+                // back to a private overlay canvas when no native menu is available.
+                bool native = NativeMount.Mount(GetTransform(_root), _setParent);
+                if (!native)
+                {
+                    object canvas = Add(_root, _canvasType);
+                    SetEnum(canvas, "renderMode", "ScreenSpaceOverlay");
+                    Set(canvas, "sortingOrder", 2500);
+                    EnsureScaler();
+                    EnsureRaycaster();
+                }
 
                 object panel = NewGo("Panel", _root);
                 if (_imageType != null)
