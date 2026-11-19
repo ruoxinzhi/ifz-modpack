@@ -25,6 +25,8 @@ modpack/tests/regression-report.json
 IFZ.ModPack/
 
 # ── audit scratch (keep plan.json / findings.json / reports) ──
+# The per-run ledger is a working state directory, not source; reports get copied to docs/.
+modpack/.hunt/
 .hunt/scratch/
 .hunt/history/
 .hunt/evidence/*.out

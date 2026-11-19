@@ -29,10 +29,15 @@ namespace IFZ.ModPack
 
         private readonly Dictionary<int, UnitSample> _last = new Dictionary<int, UnitSample>();
         /// <summary>How often the per-unit history is purged of units that no longer exist.</summary>
-        public const int CompactEveryTicks = 300;   // 10 Hz -> every 30 s
+        // 10 Hz -> every 3 s. This is also how often dead units are announced, and a
+        // ghost marker used to sit on a guest's map for the rest of the session.
+        public const int CompactEveryTicks = 30;
         /// <summary>Records dropped by the last Compact(), for the self-check page.</summary>
         public static int LastCompacted;
         private int _tick;                             // sender clock, one per SendInterval
+        // Ids that left the world but have not been announced yet (capped per message).
+        private readonly List<int> _goneBacklog = new List<int>();
+        private const int GonePerMessage = 512;
 
         /// <summary>
         /// Hard ceiling on one delta. A hundred-group city plus a wave can otherwise build
@@ -64,7 +69,11 @@ namespace IFZ.ModPack
             // _last only ever grew: every enemy that died stayed in it for the whole
             // run, so a couple of zombie waves left thousands of dead records behind.
             // Compacting against the live set is memory hygiene, not correctness.
-            if (_tick % CompactEveryTicks == 0) Compact(current);
+            if (_tick % CompactEveryTicks == 0)
+            {
+                List<int> gone = Compact(current);
+                if (gone != null && gone.Count > 0) _goneBacklog.AddRange(gone);
+            }
             List<UnitSample> moved = new List<UnitSample>();
             int total = current.Count;
             int start = total == 0 ? 0 : _cursor % total;
@@ -97,6 +106,13 @@ namespace IFZ.ModPack
                 w.I32(u.Id).U8(u.Kind).I32(NetFixed.FromMeters(u.X))
                  .I32(NetFixed.FromMeters(u.Z)).U8(u.Count);
             }
+            // Tail: units that no longer exist. Capped so one big wipe cannot build a
+            // packet the socket cannot carry; the rest goes out on later ticks.
+            int goneCount = _goneBacklog.Count;
+            if (goneCount > GonePerMessage) goneCount = GonePerMessage;
+            w.Var((uint)goneCount);
+            for (int i = 0; i < goneCount; i++) w.I32(_goneBacklog[i]);
+            if (goneCount > 0) _goneBacklog.RemoveRange(0, goneCount);
             return new NetMessage(NetMsg.Delta, w.Build());
         }
 
@@ -155,6 +171,17 @@ namespace IFZ.ModPack
                 byte count = r.U8();
                 Apply(id, kind, x, z, count, tick);
             }
+            // Units that left the world. An older host sends nothing here, which simply
+            // means the marker lingers - exactly the behaviour before this tail existed.
+            try
+            {
+                if (r.HasMore())
+                {
+                    int gone = (int)r.Var();
+                    for (int i = 0; i < gone && r.HasMore(); i++) _tracks.Remove(r.I32());
+                }
+            }
+            catch (Exception) { }
         }
 
         public void ApplySnapshot(NetMessage msg)
@@ -262,22 +289,30 @@ namespace IFZ.ModPack
         /// from the live sample instead of walking and removing, which is both simpler and
         /// allocation-free in steady state.
         /// </summary>
-        public void Compact(List<UnitSample> current)
+        /// <summary>
+        /// Drop history for units no longer in the world and return their ids, so the
+        /// delta can tell peers to forget them. Without this a dead squad's marker stayed
+        /// on every guest's map until the next full snapshot (which only happens on join).
+        /// </summary>
+        public List<int> Compact(List<UnitSample> current)
         {
-            int before = _last.Count;
             var keep = new Dictionary<int, UnitSample>(current.Count);
             for (int i = 0; i < current.Count; i++)
                 keep[current[i].Id] = current[i];
+            var gone = new List<int>();
+            foreach (int id in _last.Keys)
+                if (!keep.ContainsKey(id)) gone.Add(id);
             _last.Clear();
             foreach (KeyValuePair<int, UnitSample> kv in keep) _last[kv.Key] = kv.Value;
-            // Only a shrink counts as "dropped": filling an empty history is not a drop.
-            LastCompacted = before > _last.Count ? before - _last.Count : 0;
+            LastCompacted = gone.Count;
+            return gone;
         }
 
         public void Clear()
         {
             _tracks.Clear();
             _last.Clear();
+            _goneBacklog.Clear();
             _latestTick = -1;
             _tick = 0;
         }

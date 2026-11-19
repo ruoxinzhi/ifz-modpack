@@ -398,6 +398,7 @@ namespace IFZ.ModPack
                     WantResource = c.WantResource, WantAmount = c.WantAmount,
                     ToX = c.ToX, ToZ = c.ToZ, Leg = c.Leg, State = c.State,
                     BornAt = c.BornAt, AmbushAt = c.AmbushAt, Raids = c.Raids,
+                    RaiderOwner = c.RaiderOwner,
                     Cargo = new Dictionary<string, float>(c.Cargo)
                 };
                 list.Add(copy);

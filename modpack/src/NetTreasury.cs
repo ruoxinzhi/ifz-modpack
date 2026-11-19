@@ -562,6 +562,32 @@ namespace IFZ.ModPack
             try
             {
                 Directory.CreateDirectory(directory);
+                // One file per seat. The old single purse.txt only ever described the
+                // *current* seat, so every other player's stock reverted to the starting
+                // values after a restart - a saved game quietly losing money.
+                foreach (KeyValuePair<string, Seat> kv in Purses)
+                {
+                    if (string.IsNullOrEmpty(kv.Key)) continue;
+                    WritePurse(Path.Combine(directory, SeatPurseFile(kv.Key)), kv.Key);
+                }
+                // Legacy file: an older build reads only this one, and it is the seat that
+                // was active when the save happened. Keeps downgrades from seeing nothing.
+                WritePurse(Path.Combine(directory, PurseFile), _current);
+            }
+            catch (Exception e) { ModPackLog.Warn("purse save failed: " + e.Message); }
+        }
+
+        private static string SeatPurseFile(string owner)
+        {
+            return "purse." + owner + ".txt";
+        }
+
+        private static void WritePurse(string path, string owner)
+        {
+            string keep = _current;
+            try
+            {
+                Enter(owner);
                 var sb = new System.Text.StringBuilder();
                 sb.AppendLine("native=" + (P.Native ? "1" : "0"));
                 var seen = new HashSet<string>();
@@ -575,10 +601,9 @@ namespace IFZ.ModPack
                     if (seen.Contains(kv.Key)) continue;
                     sb.AppendLine(kv.Key + "=" + kv.Value.ToString("0.##", CultureInfo.InvariantCulture));
                 }
-                File.WriteAllText(Path.Combine(directory, PurseFile), sb.ToString(),
-                    System.Text.Encoding.UTF8);
+                File.WriteAllText(path, sb.ToString(), System.Text.Encoding.UTF8);
             }
-            catch (Exception e) { ModPackLog.Warn("purse save failed: " + e.Message); }
+            finally { Enter(keep); }
         }
 
         public static void Load(string directory)
@@ -586,8 +611,31 @@ namespace IFZ.ModPack
             if (string.IsNullOrEmpty(directory)) return;
             try
             {
-                string path = Path.Combine(directory, PurseFile);
-                if (!File.Exists(path)) return;
+                // Legacy single file first: it describes the seat that was active at save.
+                string legacy = Path.Combine(directory, PurseFile);
+                if (File.Exists(legacy)) ReadPurse(legacy, _current);
+
+                // Then every per-seat file, so all purses come back, not just one.
+                foreach (string path in Directory.GetFiles(directory, "purse.*.txt"))
+                {
+                    string name = Path.GetFileName(path);
+                    const string head = "purse.";
+                    const string tail = ".txt";
+                    if (name.Length <= head.Length + tail.Length) continue;
+                    string owner = name.Substring(head.Length, name.Length - head.Length - tail.Length);
+                    if (string.IsNullOrEmpty(owner)) continue;
+                    ReadPurse(path, owner);
+                }
+            }
+            catch (Exception e) { ModPackLog.Warn("purse load failed: " + e.Message); }
+        }
+
+        private static void ReadPurse(string path, string owner)
+        {
+            string keep = _current;
+            try
+            {
+                Enter(owner);
                 foreach (string line in File.ReadAllLines(path, System.Text.Encoding.UTF8))
                 {
                     int eq = line.IndexOf('=');
@@ -601,7 +649,7 @@ namespace IFZ.ModPack
                     Set(key, value);
                 }
             }
-            catch (Exception e) { ModPackLog.Warn("purse load failed: " + e.Message); }
+            finally { Enter(keep); }
         }
 
         private static object Res(string resource)

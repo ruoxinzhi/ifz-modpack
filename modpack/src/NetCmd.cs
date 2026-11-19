@@ -498,6 +498,12 @@ namespace IFZ.ModPack
             public int Food, Ammo, Wood, Fuel, Drugs;
             public int Day, Hour;
             public float Speed;
+            // The shared room order. Guests need it to show progress and to know how
+            // much is still missing before they press 捐.
+            public int ObjId;
+            public string ObjResource = "";
+            public float ObjGoal, ObjPool;
+            public int ObjStart, ObjEnd, ObjDone;
         }
 
         public static NetMessage EncSlowState(SlowState s)
@@ -507,7 +513,9 @@ namespace IFZ.ModPack
                 .I32(NetFixed.FromMeters(s.HqX)).I32(NetFixed.FromMeters(s.HqZ))
                 .F32(s.Tide).Bool(s.Truce)
                 .I32(s.Food).I32(s.Ammo).I32(s.Wood).I32(s.Fuel).I32(s.Drugs)
-                .I32(s.Day).I32(s.Hour).F32(s.Speed).Build());
+                .I32(s.Day).I32(s.Hour).F32(s.Speed)
+                .I32(s.ObjId).Text(s.ObjResource ?? "").F32(s.ObjGoal).F32(s.ObjPool)
+                .I32(s.ObjStart).I32(s.ObjEnd).I32(s.ObjDone).Build());
         }
 
         public static SlowState DecSlowState(byte[] payload)
@@ -526,6 +534,18 @@ namespace IFZ.ModPack
             s.Day = r.I32();
             s.Hour = r.I32();
             s.Speed = r.F32();
+            // Tail added with the shared order; an older host simply has nothing left.
+            try
+            {
+                if (r.HasMore()) s.ObjId = r.I32();
+                if (r.HasMore()) s.ObjResource = r.Text();
+                if (r.HasMore()) s.ObjGoal = r.F32();
+                if (r.HasMore()) s.ObjPool = r.F32();
+                if (r.HasMore()) s.ObjStart = r.I32();
+                if (r.HasMore()) s.ObjEnd = r.I32();
+                if (r.HasMore()) s.ObjDone = r.I32();
+            }
+            catch (Exception) { }
             return s;
         }
 

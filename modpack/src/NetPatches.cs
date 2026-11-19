@@ -73,6 +73,8 @@ namespace IFZ.ModPack
         private static bool _syncSeeded;
         private static List<WorldBuilding> _baseSnapshot;   // world as it was when we started hosting
         private static List<WorldBuilding> _lastSnapshot;   // last diffed state
+        // Building ops the per-message cap pushed out; owed to the peers next tick.
+        private static readonly List<BuildingOp> _carriedOps = new List<BuildingOp>();
         private static float _slowClock;
         private static ushort _cmdId;
         private static string _detachedNotice = "";
@@ -275,9 +277,12 @@ namespace IFZ.ModPack
                     PushNotice("先在「关系」页选一个对手，再宣战或停战");
                     return;
                 }
-                // Rooms start at peace; this button now means "declare war" the first
-                // time and "make peace" the second, with the target's name in the notice.
-                bool peace = NetPact.TruceBetween(_mySeat, who);
+                // Rooms start at peace; this button toggles. Critically, the value we
+                // send is the TARGET state (!current), not the current one: SetTruce's
+                // truce=true means "remove the war pair", so writing the current state
+                // back left every room peaceful forever and locked PvP out entirely.
+                bool peaceNow = NetPact.TruceBetween(_mySeat, who);
+                bool peace = !peaceNow;
                 if (_hosting)
                 {
                     NetPact.SetTruce(_mySeat, who, peace);
@@ -758,6 +763,7 @@ namespace IFZ.ModPack
             _lastSnapshot = null;
             _baseSnapshot = null;
             _syncSeeded = false;
+            _carriedOps.Clear();
             _syncClock = 0f;
             NetLabor.Unbind();
             NetCatalogue.Unload();
@@ -1356,6 +1362,10 @@ namespace IFZ.ModPack
             NetAdmin.Save(AssetDir());  // moderation outlives the session
             _pendingSession = null;
             _guestGuideShown = false;
+            // The ending is per-room. Without this the result stayed 1 or 2 forever and
+            // Tick() short-circuits on !Running, so a second game in the same process
+            // could never produce a verdict again.
+            NetEnding.Reset();
             NetPerf.Reset();
             NativePanelInject.SetLine("");
             _detachedNotice = "联机已断开：" + PlainReason(reason);
@@ -1609,8 +1619,12 @@ namespace IFZ.ModPack
                 if (result == null) return null;
                 NetReader r = new NetReader(result.Payload);
                 r.U16();
-                r.Bool();
-                return r.Text();
+                bool ok = r.Bool();
+                string detail = r.Text();
+                // Callers read a non-null string as "the reason it failed". Returning the
+                // success token made the host see "convoy sent" instead of the Chinese
+                // notice written for exactly that moment.
+                return ok ? null : detail;
             }
             catch (Exception e) { return "执行失败：" + e.Message; }
             finally { NetCoop.Exit(); }
@@ -1749,7 +1763,14 @@ namespace IFZ.ModPack
                 Drugs = (int)NetTreasury.Get("res_drugs"),
                 Day = NetClock.LocalDay(),
                 Hour = NetClock.LocalHour(),
-                Speed = NetClock.LocalSpeed()
+                Speed = NetClock.LocalSpeed(),
+                ObjId = NetObjective.Current == null ? 0 : NetObjective.Current.Id,
+                ObjResource = NetObjective.Current == null ? "" : NetObjective.Current.Resource,
+                ObjGoal = NetObjective.Current == null ? 0f : NetObjective.Current.Goal,
+                ObjPool = NetObjective.Current == null ? 0f : NetObjective.Current.Pool,
+                ObjStart = NetObjective.Current == null ? 0 : NetObjective.Current.StartHour,
+                ObjEnd = NetObjective.Current == null ? 0 : NetObjective.Current.EndHour,
+                ObjDone = NetObjective.Current != null && NetObjective.Current.Done ? 1 : 0
             });
         }
 
@@ -1796,6 +1817,11 @@ namespace IFZ.ModPack
             // real numbers there - otherwise it shows a stock nobody spends
             NetMirror.Mirror(s.Food, s.Ammo, s.Wood, s.Fuel, s.Drugs);
             NetClock.Follow(s.Day, s.Hour, s.Speed);
+            // A guest cannot run the order clock (only the host owns it), but it must see
+            // the same order and be able to contribute into it.
+            if (!_hosting)
+                NetObjective.ApplyRemote(s.ObjId, s.ObjResource, s.ObjGoal, s.ObjPool,
+                                         s.ObjStart, s.ObjEnd, s.ObjDone != 0);
         }
 
         // ------------------------------------------------- host exec env
@@ -1878,10 +1904,28 @@ namespace IFZ.ModPack
                 ModPackLog.Info("world sync: baseline " + now.Count + " structures");
                 return;
             }
-            List<BuildingOp> ops = NetSync.Diff(_lastSnapshot, now);
+            List<BuildingOp> dropped;
+            List<BuildingOp> ops = NetSync.Diff(_lastSnapshot, now, out dropped);
             _lastSnapshot = now;
-            if (ops.Count == 0) return;
-            NetRoom.Broadcast(NetCmd.EncBuildings(ops));
+
+            // Anything the cap pushed out is still owed to the peers. Send it first next
+            // time; otherwise a busy frame silently desynced every guest forever.
+            var send = new List<BuildingOp>();
+            if (_carriedOps.Count > 0) { send.AddRange(_carriedOps); _carriedOps.Clear(); }
+            send.AddRange(ops);
+            if (dropped != null && dropped.Count > 0) _carriedOps.AddRange(dropped);
+            if (send.Count > NetSync.MaxOpsPerMessage)
+            {
+                _carriedOps.AddRange(send.GetRange(NetSync.MaxOpsPerMessage,
+                                                   send.Count - NetSync.MaxOpsPerMessage));
+                send.RemoveRange(NetSync.MaxOpsPerMessage,
+                                 send.Count - NetSync.MaxOpsPerMessage);
+            }
+            // Bound the backlog; a runaway queue would itself become the stall.
+            int cap = NetSync.MaxOpsPerMessage * 8;
+            if (_carriedOps.Count > cap) _carriedOps.RemoveRange(cap, _carriedOps.Count - cap);
+            if (send.Count == 0) return;
+            NetRoom.Broadcast(NetCmd.EncBuildings(send));
         }
 
         /// <summary>
@@ -1891,7 +1935,10 @@ namespace IFZ.ModPack
         private static void SendBuildingBaseline(NetSession s)
         {
             if (!_syncSeeded || _baseSnapshot == null || _lastSnapshot == null) return;
-            List<BuildingOp> diff = NetSync.Diff(_baseSnapshot, _lastSnapshot);
+            List<BuildingOp> baseDropped;
+            List<BuildingOp> diff = NetSync.Diff(_baseSnapshot, _lastSnapshot, out baseDropped);
+            if (baseDropped != null && baseDropped.Count > 0)
+                diff.AddRange(baseDropped);   // a late joiner must get the whole world
             var creates = new List<BuildingOp>();
             for (int i = 0; i < diff.Count; i++)
                 if (diff[i].Op == BuildingOp.OpCreate) creates.Add(diff[i]);

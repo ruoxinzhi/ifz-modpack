@@ -76,36 +76,49 @@ namespace IFZ.ModPack
         /// </summary>
         public sealed class PeerBook
         {
+            // The scan thread adds, the UI thread prunes and enumerates. Without a lock a
+            // beacon arriving mid-enumeration threw "Collection was modified" and the whole
+            // frame's co-op work was skipped, which looked like the room list freezing.
+            private readonly object Gate = new object();
             private readonly Dictionary<string, Peer> _peers = new Dictionary<string, Peer>();
             private readonly Dictionary<string, float> _seen = new Dictionary<string, float>();
 
-            public int Count { get { return _peers.Count; } }
+            public int Count { get { lock (Gate) { return _peers.Count; } } }
 
             public void Add(Peer peer, float now)
             {
                 if (peer == null || string.IsNullOrEmpty(peer.Ip)) return;
-                _peers[peer.Ip] = peer;
-                _seen[peer.Ip] = now;
+                lock (Gate)
+                {
+                    _peers[peer.Ip] = peer;
+                    _seen[peer.Ip] = now;
+                }
             }
 
             public int Prune(float now)
             {
-                var dead = new List<string>();
-                foreach (KeyValuePair<string, float> kv in _seen)
-                    if (now - kv.Value > PeerTtlSeconds) dead.Add(kv.Key);
-                for (int i = 0; i < dead.Count; i++) { _peers.Remove(dead[i]); _seen.Remove(dead[i]); }
-                return dead.Count;
+                lock (Gate)
+                {
+                    var dead = new List<string>();
+                    foreach (KeyValuePair<string, float> kv in _seen)
+                        if (now - kv.Value > PeerTtlSeconds) dead.Add(kv.Key);
+                    for (int i = 0; i < dead.Count; i++) { _peers.Remove(dead[i]); _seen.Remove(dead[i]); }
+                    return dead.Count;
+                }
             }
 
             public List<Peer> List()
             {
-                var list = new List<Peer>(_peers.Values);
-                list.Sort(delegate(Peer a, Peer b)
-                { return string.Compare(a.Room, b.Room, StringComparison.Ordinal); });
-                return list;
+                lock (Gate)
+                {
+                    var list = new List<Peer>(_peers.Values);
+                    list.Sort(delegate(Peer a, Peer b)
+                    { return string.Compare(a.Room, b.Room, StringComparison.Ordinal); });
+                    return list;
+                }
             }
 
-            public void Clear() { _peers.Clear(); _seen.Clear(); }
+            public void Clear() { lock (Gate) { _peers.Clear(); _seen.Clear(); } }
         }
 
         // ---------------------------------------------------------- socket shell

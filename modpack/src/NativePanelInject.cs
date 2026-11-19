@@ -25,6 +25,7 @@ namespace IFZ.ModPack
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
         private static bool _applied;
         private static bool _tried;
+        private static int _tries;
 
         private static Type _timePanelType;
         private static Type _textType;
@@ -100,6 +101,7 @@ namespace IFZ.ModPack
             _rowRoot = null;
             _applied = false;
             _tried = false;
+            _tries = 0;
         }
 
         /// <summary>Postfix on TimePanelCanvas.Init: the panel now has its parent transform.</summary>
@@ -111,8 +113,10 @@ namespace IFZ.ModPack
 
         private static void Attach(object panel)
         {
-            if (panel == null || _row != null || _tried) return;
-            _tried = true;
+            // A transient miss (parent not built yet) used to burn the only attempt,
+            // disabling the native status row for the whole session. Retry a few times.
+            if (panel == null || _row != null || _tries >= 3) return;
+            _tries++;
             object parent = _parentField.GetValue(panel);
             if (parent == null) return;
             object go = Activator.CreateInstance(_goType, new object[] { "IFZ.ModPack.NetStatus" });

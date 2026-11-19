@@ -159,6 +159,30 @@ namespace IFZ.ModPack
             return 1;
         }
 
+        /// <summary>
+        /// Guest side: adopt the host's order verbatim. The host owns the clock and the
+        /// pool; a guest only mirrors them. Without this the guest's Current stayed null,
+        /// so 捐 computed "already full" and the button could never send anything.
+        /// </summary>
+        public static void ApplyRemote(int id, string resource, float goal, float pool,
+                                       int startHour, int endHour, bool done)
+        {
+            if (id <= 0 || string.IsNullOrEmpty(resource)) { _current = null; return; }
+            State s = _current;
+            if (s == null || s.Id != id)
+            {
+                s = new State();
+                _current = s;
+            }
+            s.Id = id;
+            s.Resource = resource;
+            s.Goal = goal;
+            s.Pool = pool;
+            s.StartHour = startHour;
+            s.EndHour = endHour;
+            s.Done = done;
+        }
+
         public static string Line()
         {
             State s = _current;

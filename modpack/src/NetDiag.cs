@@ -50,7 +50,9 @@ namespace IFZ.ModPack
             items.Add(new Item
             {
                 Label = "房间人数",
-                Ok = !NetPeerRegistry.Full,
+                // Full is the healthy end of capacity, not a failure; an empty seat table
+                // is the state worth flagging.
+                Ok = NetPeerRegistry.ActiveCount > 0,
                 Detail = Safe(NetPeerRegistry.Line())
             });
 

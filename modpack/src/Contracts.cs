@@ -141,7 +141,7 @@ namespace IFZ.ModPack
                 Baseline = bases[slot],
                 Progress = 0f,
                 Title = TitleFor(kind, targets[slot]),
-                RewardText = RewardTextFor(s.RewardAmount),
+                RewardText = RewardTextFor(RewardResourceFor(kind), s.RewardAmount),
                 RewardResource = RewardResourceFor(kind),
                 RewardAmount = s.RewardAmount
             };
@@ -227,9 +227,25 @@ namespace IFZ.ModPack
             }
         }
 
-        private static string RewardTextFor(float amount)
+        private static string RewardTextFor(string resource, float amount)
         {
-            return "库房里多了 " + amount.ToString("0") + " 份补给。";
+            // "多了 N 份补给" left the player guessing; the reward deliberately differs
+            // from the resource the chore asked for, so name it.
+            return "库房里多了 " + amount.ToString("0") + " 份" + Word(resource) + "。";
+        }
+
+        /// <summary>Player-facing name for a resource id (no res_ prefix ever shown).</summary>
+        private static string Word(string resource)
+        {
+            switch (resource)
+            {
+                case "res_food_rations": return "口粮";
+                case "res_ammo": return "弹药";
+                case "res_wood": return "木料";
+                case "res_fuel": return "燃料";
+                case "res_drugs": return "药品";
+                default: return "补给";
+            }
         }
 
         private static string RewardResourceFor(ContractKind kind)

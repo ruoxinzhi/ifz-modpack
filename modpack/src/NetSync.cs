@@ -215,6 +215,20 @@ namespace IFZ.ModPack
         /// </summary>
         public static List<BuildingOp> Diff(List<WorldBuilding> before, List<WorldBuilding> after)
         {
+            List<BuildingOp> dropped;
+            return Diff(before, after, out dropped);
+        }
+
+        /// <summary>
+        /// Same diff, but tells the caller which operations the per-message cap forced
+        /// out. Dropping them silently used to be permanent: the caller advanced its
+        /// baseline immediately, so a truncated removal never came back and the guest
+        /// kept a building the host had already demolished.
+        /// </summary>
+        public static List<BuildingOp> Diff(List<WorldBuilding> before, List<WorldBuilding> after,
+                                           out List<BuildingOp> dropped)
+        {
+            dropped = null;
             var ops = new List<BuildingOp>();
             Dictionary<string, WorldBuilding> old = Index(before);
             Dictionary<string, WorldBuilding> now = Index(after);
@@ -257,8 +271,32 @@ namespace IFZ.ModPack
                     ops.Add(new BuildingOp { Op = BuildingOp.OpRemove, Key = kv.Key });
 
             if (ops.Count <= MaxOpsPerMessage) return ops;
-            ops.RemoveRange(MaxOpsPerMessage, ops.Count - MaxOpsPerMessage);
-            return ops;
+            // Order by consequence before cutting: a lost removal is a ghost building
+            // forever, a lost completion leaves a finished site looking unfinished, and a
+            // lost progress tick is merely stale until the next change.
+            var ordered = new List<BuildingOp>(ops.Count);
+            for (int pass = 0; pass < 4; pass++)
+            {
+                byte want = pass == 0 ? BuildingOp.OpRemove
+                          : pass == 1 ? BuildingOp.OpComplete
+                          : pass == 2 ? BuildingOp.OpCreate
+                          : BuildingOp.OpProgress;
+                for (int i = 0; i < ops.Count; i++)
+                    if (ops[i].Op == want) ordered.Add(ops[i]);
+            }
+            // Any op kind not covered above (Adopted) still has to go out.
+            for (int i = 0; i < ops.Count; i++)
+            {
+                byte k = ops[i].Op;
+                if (k != BuildingOp.OpRemove && k != BuildingOp.OpComplete
+                    && k != BuildingOp.OpCreate && k != BuildingOp.OpProgress)
+                    ordered.Add(ops[i]);
+            }
+            if (ordered.Count <= MaxOpsPerMessage) return ordered;
+            dropped = new List<BuildingOp>(
+                ordered.GetRange(MaxOpsPerMessage, ordered.Count - MaxOpsPerMessage));
+            ordered.RemoveRange(MaxOpsPerMessage, ordered.Count - MaxOpsPerMessage);
+            return ordered;
         }
 
         public static Dictionary<string, WorldBuilding> Index(List<WorldBuilding> list)

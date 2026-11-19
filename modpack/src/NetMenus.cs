@@ -223,6 +223,17 @@ namespace IFZ.ModPack
         {
             TickPlace();
             TickFlashes();
+            // A scene change destroys the cloned button together with the old pause menu,
+            // but this flag used to survive: the new menu then got no button and the flag
+            // blocked every re-inject. Detect the dead clone and re-arm.
+            if (_hasButton && !NativeMount.Alive(_pendingClone))
+            {
+                _hasButton = false;
+                _pendingClone = null;
+                _pendingPanel = null;
+                _pendingFrames = 0;
+                _injectClock = 0f;
+            }
             if (_hasButton)
             {
                 TickInput();
@@ -690,7 +701,7 @@ namespace IFZ.ModPack
             string mine = seatOf == null ? null : seatOf();
             Func<string> code = RoomCode;
             string join = code == null ? "" : code();
-            Text(panel, mine == null ? "房间号：未知" : "我的座位：" + NetPeerRegistry.NameOf(mine),
+            Text(panel, mine == null ? "我的座位：未知" : "我的座位：" + NetPeerRegistry.NameOf(mine),
                  14, 0, 196, 520, 32);
             Text(panel, join.Length == 0 ? "房间号：未就绪" : "房间号 " + join,
                  13, -60, 168, 420, 28);

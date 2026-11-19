@@ -1648,6 +1648,74 @@ def main():
           "public static int Apply()" in menu and "return Apply(true);" in menu,
           "existing callers and tests that patch unconditionally still work")
 
+    # ---- Stage 73: player-visible defects fixed after the full audit ---------------
+    events_src = (MOD / "src" / "NetEvents.cs").read_text(encoding="utf-8")
+    contracts_src = (MOD / "src" / "Contracts.cs").read_text(encoding="utf-8")
+    diag_src = (MOD / "src" / "NetDiag.cs").read_text(encoding="utf-8")
+    sync_src = (MOD / "src" / "NetSync.cs").read_text(encoding="utf-8")
+    treasury_src73 = (MOD / "src" / "NetTreasury.cs").read_text(encoding="utf-8")
+    obj_src73 = (MOD / "src" / "NetObjective.cs").read_text(encoding="utf-8")
+    discovery_src = (MOD / "src" / "NetDiscovery.cs").read_text(encoding="utf-8")
+    panel_src = (MOD / "src" / "NativePanelInject.cs").read_text(encoding="utf-8")
+
+    check("Stage 73 the war button toggles instead of writing the current state back",
+          "bool peaceNow = NetPact.TruceBetween(_mySeat, who);" in patches_src
+          and any(l.strip() == "bool peace = !peaceNow;" for l in patches_src.split("\n")),
+          "SetTruce(true) removes the war pair, so echoing the current state froze every room at peace")
+    check("Stage 73 a scene change re-arms the pause menu button",
+          "if (_hasButton && !NativeMount.Alive(_pendingClone))" in pausemenu
+          and any(l.strip() == "_hasButton = false;" for l in pausemenu.split("\n")),
+          "the cloned button dies with the old menu; a surviving flag meant no button and no re-inject")
+    check("Stage 73 guests receive and can contribute to the shared order",
+          "public static void ApplyRemote(" in obj_src73
+          and any(l.strip().startswith("NetObjective.ApplyRemote(s.ObjId, s.ObjResource")
+                  for l in patches_src.split("\n"))
+          and "public int ObjId;" in cmd_src
+          and ".I32(s.ObjId).Text(s.ObjResource ?? \"\")" in cmd_src,
+          "a guest's Current stayed null, so 捐 computed 'already full' and never sent")
+    check("Stage 73 every seat's purse is saved, not just the active one",
+          "foreach (KeyValuePair<string, Seat> kv in Purses)" in treasury_src73
+          and any(l.strip() == "WritePurse(Path.Combine(directory, SeatPurseFile(kv.Key)), kv.Key);"
+                  for l in treasury_src73.split("\n"))
+          and "foreach (string path in Directory.GetFiles(directory, \"purse.*.txt\"))" in treasury_src73,
+          "one purse.txt only ever described the current seat; reload reset the others")
+    check("Stage 73 a host-side success is not reported as a refusal",
+          "return ok ? null : detail;" in patches_src,
+          "returning the success token made the host read 'convoy sent' instead of the Chinese notice")
+    check("Stage 73 a full room is not flagged as a self-check failure",
+          "Ok = NetPeerRegistry.ActiveCount > 0," in diag_src,
+          "Full is the healthy end of capacity, not a fault")
+    check("Stage 73 the chore reward names the supply it actually gave",
+          "private static string RewardTextFor(string resource, float amount)" in contracts_src
+          and "RewardTextFor(RewardResourceFor(kind), s.RewardAmount)" in contracts_src,
+          "'多了 N 份补给' left the player guessing which resource arrived")
+    check("Stage 73 a returning convoy reads as returning",
+          'item.Detail == "回程带货"' in events_src
+          and "的车队回程了" in events_src,
+          "the return leg delivers home; reusing the outbound line sent everyone to the buyer")
+    check("Stage 73 the seat row does not claim to be the room code",
+          '"我的座位：未知"' in pausemenu,
+          "the null-seat branch printed 房间号：未知 on the seat row")
+    check("Stage 73 the native status row retries instead of dying on one miss",
+          "if (panel == null || _row != null || _tries >= 3) return;" in panel_src
+          and "_tries++;" in panel_src,
+          "a transient null parent burned the only attempt for the whole session")
+    check("Stage 73 a truncated building diff is carried, not lost",
+          "out List<BuildingOp> dropped" in sync_src
+          and "_carriedOps.AddRange(dropped);" in patches_src
+          and "for (int pass = 0; pass < 4; pass++)" in sync_src,
+          "removals were appended last and cut first, and the baseline advanced anyway")
+    check("Stage 73 a convoy remembers who ambushed it across a save",
+          "RaiderOwner = c.RaiderOwner," in trade_src,
+          "RaiderOwner was the only Convoy field the export dropped")
+    check("Stage 73 leaving a room clears the room-level verdict",
+          "NetEnding.Reset();" in patches_src,
+          "a finished room never ended again in the same process")
+    check("Stage 73 the LAN room list is safe across threads",
+          "private readonly object Gate = new object();" in discovery_src
+          and "lock (Gate)" in discovery_src,
+          "the scan thread wrote the Dictionary while the UI thread enumerated it")
+
     check("Stage 62 an offline UI layout oracle exists",
           preview.is_file() and "OUT OF CARD" in preview.read_text(encoding="utf-8")
           and "OVERLAP" in preview.read_text(encoding="utf-8"),
@@ -1749,9 +1817,15 @@ def main():
           and "&& now - at < ResolveTtlSeconds)" in bridge,
           "the cache branch must actually be taken, not shadowed by a dead guard")
     check("Stage 56 dead units no longer accumulate forever",
-          "CompactEveryTicks" in delta and "public void Compact(" in delta
+          "CompactEveryTicks" in delta and "public List<int> Compact(" in delta
           and "_tick % CompactEveryTicks == 0" in delta,
           "the per-unit history used to keep every zombie of the whole run")
+    check("Stage 56 a dead unit is announced, not left as a ghost marker",
+          "List<int> gone = Compact(current);" in delta
+          and "_goneBacklog.AddRange(gone)" in delta
+          and "w.Var((uint)goneCount);" in delta
+          and "for (int i = 0; i < gone && r.HasMore(); i++) _tracks.Remove(r.I32());" in delta,
+          "a guest used to keep a blip for a unit that no longer exists")
     check("Stage 57 the guest world runs on the host clock, it is not frozen",
           "if (!NetClock.Bound && !NetFreeze.Freeze())" in patches_src
           and "NetClock.Follow(s.Day, s.Hour, s.Speed);" in patches_src

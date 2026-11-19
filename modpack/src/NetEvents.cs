@@ -125,7 +125,12 @@ namespace IFZ.ModPack
                 case Raid: return who + " 抢了 " + Name(item.Target) + "：" + item.Detail;
                 case Ambush: return who + " 伏击了 " + Name(item.Target) + " 的车队：" + item.Detail;
                 case ConvoySent: return Name(item.Actor) + " 派车队去 " + Name(item.Target);
-                case ConvoyDelivered: return Name(item.Actor) + " 的车队到了 " + Name(item.Target);
+                case ConvoyDelivered:
+                    // The return leg delivers to the sender's own base; reusing the
+                    // outbound wording told everyone the carts had gone to the buyer.
+                    return item.Detail == "回程带货"
+                        ? Name(item.Actor) + " 的车队回程了"
+                        : Name(item.Actor) + " 的车队到了 " + Name(item.Target);
                 case WarDeclared: return who + " 向 " + Name(item.Target) + " 宣战";
                 case Peace: return who + " 与 " + Name(item.Target) + " 停战";
                 case Capture: return who + " 夺下了 " + Name(item.Target) + " 的总部";
