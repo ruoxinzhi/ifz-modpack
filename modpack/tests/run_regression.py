@@ -1486,6 +1486,76 @@ def main():
           and "NetMenus.CycleEscort" in patches_src,
           "the player picks what goes in the carts and which squad walks with it")
 
+    # ---- Stage 70: native UI material skin ---------------------------------------
+    skin_src = (MOD / "src" / "NativeSkin.cs").read_text(encoding="utf-8")
+    check("Stage 70 the skin layer is reflection-only",
+          "public static class NativeSkin" in skin_src
+          and "UnityEngine.UI.Image" not in skin_src.replace('"UnityEngine.UI.Image"', '')
+          and "object _font;" in skin_src
+          and "Component.GetComponent(Type) via reflection" in skin_src,
+          "no uGUI/TMP/Color/Sprite type in a signature: the offline host compiles too")
+    check("Stage 70 material is captured from a live native menu",
+          "NativeSkin.Capture(menu)" in pausemenu
+          and "NativeSkin.Capture(menu)" in menu
+          and "FindMember(menuButton, \"buttonText\")" in skin_src
+          and "FindMember(graphic, \"sprite\")" in skin_src,
+          "sprite/font/tints come off settingsBtn, not an external prefab that cannot load")
+    check("Stage 70 a borderless sprite is never sliced",
+          "private static bool HasBorder(object sprite)" in skin_src
+          and "_sliceButtons = HasBorder(_buttonSprite)" in skin_src
+          and '"Sliced" : "Simple"' in skin_src,
+          "slicing a sprite with no border renders wrong; fall back to Simple")
+    check("Stage 70 a missing sprite keeps the flat-colour fallback",
+          skin_src.count("if (image == null || _buttonSprite == null) return false;") == 1
+          and skin_src.count("if (image == null || _panelSprite == null) return false;") == 1,
+          "an Image with no sprite and skipped fallback would be invisible")
+    check("Stage 70 both self-drawn panels borrow the native font",
+          "NativeSkin.Font ?? MakeTmpFont()" in pausemenu
+          and "NativeSkin.Font ?? MakeTmpFont()" in menu,
+          "CJK text uses the game's own TMP asset before any OS-font rebuild")
+    check("Stage 70 buttons, cards and inputs are skinned in both panels",
+          pausemenu.count("NativeSkin.SkinButtonImage(img)") >= 2
+          and menu.count("NativeSkin.SkinButtonImage(img)") >= 2
+          and "NativeSkin.SkinPanelImage(img)" in pausemenu
+          and "NativeSkin.SkinPanelImage(img)" in menu
+          and "NativeSkin.SkinInputImage(img)" in menu,
+          "every self-drawn control takes the native sprite first, colour second")
+
+    # ---- Stage 70: native UI material skin ---------------------------------------
+    skin_src = (MOD / "src" / "NativeSkin.cs").read_text(encoding="utf-8")
+    check("Stage 70 the skin layer is reflection-only",
+          "public static class NativeSkin" in skin_src
+          and "UnityEngine.UI.Image" not in skin_src.replace('"UnityEngine.UI.Image"', '')
+          and "object _font;" in skin_src
+          and "Component.GetComponent(Type) via reflection" in skin_src,
+          "no uGUI/TMP/Color/Sprite type in a signature: the offline host compiles too")
+    check("Stage 70 material is captured from a live native menu",
+          "NativeSkin.Capture(menu)" in pausemenu
+          and "NativeSkin.Capture(menu)" in menu
+          and "FindMember(menuButton, \"buttonText\")" in skin_src
+          and "FindMember(graphic, \"sprite\")" in skin_src,
+          "sprite/font/tints come off settingsBtn, not an external prefab that cannot load")
+    check("Stage 70 a borderless sprite is never sliced",
+          "private static bool HasBorder(object sprite)" in skin_src
+          and "_sliceButtons = HasBorder(_buttonSprite)" in skin_src
+          and '"Sliced" : "Simple"' in skin_src,
+          "slicing a sprite with no border renders wrong; fall back to Simple")
+    check("Stage 70 a missing sprite keeps the flat-colour fallback",
+          skin_src.count("if (image == null || _buttonSprite == null) return false;") == 1
+          and skin_src.count("if (image == null || _panelSprite == null) return false;") == 1,
+          "an Image with no sprite and skipped fallback would be invisible")
+    check("Stage 70 both self-drawn panels borrow the native font",
+          "NativeSkin.Font ?? MakeTmpFont()" in pausemenu
+          and "NativeSkin.Font ?? MakeTmpFont()" in menu,
+          "CJK text uses the game's own TMP asset before any OS-font rebuild")
+    check("Stage 70 buttons, cards and inputs are skinned in both panels",
+          pausemenu.count("NativeSkin.SkinButtonImage(img)") >= 2
+          and menu.count("NativeSkin.SkinButtonImage(img)") >= 2
+          and "NativeSkin.SkinPanelImage(img)" in pausemenu
+          and "NativeSkin.SkinPanelImage(img)" in menu
+          and "NativeSkin.SkinInputImage(img)" in menu,
+          "every self-drawn control takes the native sprite first, colour second")
+
     check("Stage 62 an offline UI layout oracle exists",
           preview.is_file() and "OUT OF CARD" in preview.read_text(encoding="utf-8")
           and "OVERLAP" in preview.read_text(encoding="utf-8"),

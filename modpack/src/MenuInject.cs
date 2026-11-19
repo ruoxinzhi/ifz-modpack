@@ -319,6 +319,8 @@ namespace IFZ.ModPack
                 object template = _sourceButton.GetValue(menu);
                 if (template == null) { ModPackLog.Warn("menu inject: settingsBtn is null"); return; }
                 BorrowFont(_buttonText.GetValue(template));
+                // Borrow the game's own font/sprites/tints while the live menu is here.
+                NativeSkin.Capture(menu);
                 // settingsBtn is a MenuButton *component*; Instantiate<GameObject> needs the
                 // GameObject that carries it. Passing the component threw
                 // "cannot be converted to type UnityEngine.GameObject".
@@ -663,8 +665,11 @@ namespace IFZ.ModPack
                 if (_imageType != null)
                 {
                     object img = Add(panel, _imageType);
-                    SetColor(img, "color", 0.07f, 0.09f, 0.12f, 0.985f);
-                    Set(img, "raycastTarget", true);
+                    if (!NativeSkin.SkinPanelImage(img))
+                    {
+                        SetColor(img, "color", 0.07f, 0.09f, 0.12f, 0.985f);
+                        Set(img, "raycastTarget", true);
+                    }
                 }
                 Rect(panel, 0f, 0f, 680f, 620f);
 
@@ -1146,7 +1151,7 @@ namespace IFZ.ModPack
             // TMP's font slot wants a TMP_FontAsset, not a UnityEngine.Font. Assigning the
             // OS font silently failed and every CJK glyph rendered as a box. Borrow the
             // asset the game's own menu already uses - it definitely has Chinese in it.
-            object font = _fontAsset ?? MakeTmpFont();
+            object font = _fontAsset ?? NativeSkin.Font ?? MakeTmpFont();
             if (font == null)
                 ModPackLog.Warn("ui: no TMP font asset - CJK will render as boxes");
             else
@@ -1324,8 +1329,11 @@ namespace IFZ.ModPack
             if (_imageType != null)
             {
                 img = Add(go, _imageType);
-                SetColor(img, "color", 0.10f, 0.13f, 0.17f, 0.9f);
-                Set(img, "raycastTarget", true);
+                if (!NativeSkin.SkinButtonImage(img))
+                {
+                    SetColor(img, "color", 0.10f, 0.13f, 0.17f, 0.9f);
+                    Set(img, "raycastTarget", true);
+                }
             }
             Rect(go, x, y, w, h);
             Text(go, title, 20, 0f, 18f, w - 10f, 34);
@@ -1341,8 +1349,11 @@ namespace IFZ.ModPack
             if (_imageType != null)
             {
                 object img = Add(go, _imageType);
-                SetColor(img, "color", 0.16f, 0.28f, 0.42f, 1f);
-                Set(img, "raycastTarget", true);
+                if (!NativeSkin.SkinButtonImage(img))
+                {
+                    SetColor(img, "color", 0.16f, 0.28f, 0.42f, 1f);
+                    Set(img, "raycastTarget", true);
+                }
             }
             Rect(go, x, y, 160, 44);
             Text(go, label, 15, 0, 0, 156, 42);
@@ -1359,8 +1370,11 @@ namespace IFZ.ModPack
             if (_imageType != null)
             {
                 img = Add(go, _imageType);
-                SetColor(img, "color", 0.04f, 0.06f, 0.09f, 1f);
-                Set(img, "raycastTarget", true);
+                if (!NativeSkin.SkinInputImage(img))
+                {
+                    SetColor(img, "color", 0.04f, 0.06f, 0.09f, 1f);
+                    Set(img, "raycastTarget", true);
+                }
             }
             Rect(go, x, y, w, 40);
 
@@ -1405,7 +1419,7 @@ namespace IFZ.ModPack
         /// <summary>Apply the same CJK-safe font setup to a TMP label.</summary>
         private static void ApplyFont(object txt, int size)
         {
-            object font = _fontAsset ?? MakeTmpFont();
+            object font = _fontAsset ?? NativeSkin.Font ?? MakeTmpFont();
             if (font != null) SetChecked(txt, "font", font, "input font");
             SetChecked(txt, "fontSize", (float)size, "input size");
         }

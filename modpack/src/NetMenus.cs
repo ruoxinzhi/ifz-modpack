@@ -290,6 +290,10 @@ namespace IFZ.ModPack
                 if (template == null) { ModPackLog.Warn("pause inject: settingsBtn is null"); return; }
                 if (panel == null) { ModPackLog.Warn("pause inject: menuPanel is null"); return; }
                 BorrowFont(_buttonText.GetValue(template));
+                // Capture the whole native look (font, button/panel sprites, tints) while
+                // the live menu is here. Our own panels then borrow these instead of
+                // drawing flat rectangles that never match the game.
+                NativeSkin.Capture(menu);
                 // settingsBtn is a MenuButton component; Instantiate needs its GameObject.
                 step = "gameObject";
                 object templateGo = GoOf(template);
@@ -577,8 +581,11 @@ namespace IFZ.ModPack
                 if (_imageType != null)
                 {
                     object img = Add(panel, _imageType);
-                    SetColor(img, "color", 0.04f, 0.06f, 0.09f, 0.97f);
-                    Set(img, "raycastTarget", true);
+                    if (!NativeSkin.SkinPanelImage(img))
+                    {
+                        SetColor(img, "color", 0.04f, 0.06f, 0.09f, 0.97f);
+                        Set(img, "raycastTarget", true);
+                    }
                 }
                 Rect(panel, 0f, 0f, 620f, 780f);
 
@@ -1057,8 +1064,9 @@ namespace IFZ.ModPack
             SetText(txt, content);
             SetChecked(txt, "fontSize", size, "label size");
             // TMP needs a TMP_FontAsset; a raw UnityEngine.Font silently does nothing and
-            // every Chinese glyph comes out as a box.
-            object font = _fontAsset ?? MakeTmpFont();
+            // every Chinese glyph comes out as a box. Prefer the game's own font asset,
+            // borrowed off a native MenuButton at bind time, over an OS-font rebuild.
+            object font = _fontAsset ?? NativeSkin.Font ?? MakeTmpFont();
             if (font == null)
                 ModPackLog.Warn("ui: no TMP font asset - CJK will render as boxes");
             else
@@ -1165,8 +1173,11 @@ namespace IFZ.ModPack
             if (_imageType != null)
             {
                 object img = Add(go, _imageType);
-                SetColor(img, "color", 0.14f, 0.20f, 0.28f, 1f);
-                Set(img, "raycastTarget", true);
+                if (!NativeSkin.SkinButtonImage(img))
+                {
+                    SetColor(img, "color", 0.14f, 0.20f, 0.28f, 1f);
+                    Set(img, "raycastTarget", true);
+                }
             }
             Rect(go, x, y, w, h);
             object txt = Text(go, label, 12, 0, 0, w - 8f, h - 4f);
@@ -1193,8 +1204,11 @@ namespace IFZ.ModPack
             if (_imageType != null)
             {
                 object img = Add(go, _imageType);
-                SetColor(img, "color", 0.16f, 0.28f, 0.42f, 1f);
-                Set(img, "raycastTarget", true);
+                if (!NativeSkin.SkinButtonImage(img))
+                {
+                    SetColor(img, "color", 0.16f, 0.28f, 0.42f, 1f);
+                    Set(img, "raycastTarget", true);
+                }
             }
             Rect(go, x, y, w, h);
             object txt = Text(go, label, 15, 0, 0, w - 12f, h - 4f);
