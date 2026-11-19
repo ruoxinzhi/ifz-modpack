@@ -2379,7 +2379,7 @@ public static class Program
                 Faction = new FactionSection { Enabled = false },
                 Build = new BuildSection { Enabled = false },
                 Decoy = new DecoySection { Enabled = false },
-                LoadSpeed = new LoadSpeedSection { Enabled = true, ParallelDiskLoad = true },
+                LoadSpeed = new LoadSpeedSection { Enabled = true, ParallelDiskLoad = true, FastCityPicker = false },
                 Hud = new HudSection { Enabled = false },
             };
             int loadHooks = LoadSpeedPatches.Apply(loadCfg);
@@ -2458,7 +2458,7 @@ public static class Program
             ModPackConfig plCfg = new ModPackConfig
             {
                 Enabled = true,
-                LoadSpeed = new LoadSpeedSection { Enabled = true, ParallelDiskLoad = true },
+                LoadSpeed = new LoadSpeedSection { Enabled = true, ParallelDiskLoad = true, FastCityPicker = false },
             };
             int plHooks = LoadSpeedPatches.Apply(plCfg);
             Check("Stage 24 the parallel loader arms both hooks on the stub chain",
@@ -5764,6 +5764,61 @@ public static class Program
                   "result=" + NetEnding.Current.Result);
             NetBases.Reset();
             NetEnding.Reset();
+
+            // ---------------- Stage 76: the city picker stops paying the throttle
+            // The game caches CompilationVersionChecker.IsValid() inside two downloaders.
+            // When it is false (not under steamapps/common, or a *.exe.bak next to the exe)
+            // every map tile waits 10 s, the stats pass waits another 1 s per tile, and the
+            // server list is cut to a single URL with MaxRequests = 1. The layer flips only
+            // those three consumers, so the picker streams instead of crawling.
+            LoadSpeedSection pickerSection = new LoadSpeedSection();
+            pickerSection.SkipIntro = false;
+            pickerSection.ParallelDiskLoad = false;
+            pickerSection.FastCityPicker = true;
+            pickerSection.CityPickerConcurrency = 12;
+            ModPackConfig pickerCfg = new ModPackConfig();
+            pickerCfg.LoadSpeed = pickerSection;
+            int pickerHooks = LoadSpeedPatches.Apply(pickerCfg);
+            Check("Stage 76 all three throttle consumers are bound",
+                  LoadSpeedPatches.PickerReady && pickerHooks >= 3,
+                  "hooks=" + pickerHooks + " ready=" + LoadSpeedPatches.PickerReady);
+
+            TilesGraphicManager pickerTiles = new TilesGraphicManager();
+            LoadSpeedPatches.TilesCtorPostfix(pickerTiles);
+            Check("Stage 76 a tile grid stops paying 10 s per tile",
+                  pickerTiles.CompilationVersionIsValid,
+                  "IsValid() is false on this install, so vanilla slept 10 s per tile");
+
+            MapTiler.TilesStatsManager pickerStats = new MapTiler.TilesStatsManager();
+            LoadSpeedPatches.StatsAwakePostfix(pickerStats);
+            Check("Stage 76 the stats pass stops paying 1 s per tile",
+                  pickerStats.CompilationVersionIsValid,
+                  "the info panel waited tiles x 1 s before it could render");
+
+            Check("Stage 76 the server list is not cut down to one request",
+                  !LoadSpeedPatches.SkipServerTrimPrefix(),
+                  "MaxRequests=1 is what serialised every tile");
+            Check("Stage 76 the request cap follows the config",
+                  TilesGraphicManager.MaxDownloadTiles == 12,
+                  "cap=" + TilesGraphicManager.MaxDownloadTiles);
+            Check("Stage 76 a typo cannot open a hundred sockets",
+                  LoadSpeedPatches.ClampConcurrency(0) == 0
+                  && LoadSpeedPatches.ClampConcurrency(1) == 4
+                  && LoadSpeedPatches.ClampConcurrency(400) == 64
+                  && LoadSpeedPatches.ClampConcurrency(30) == 30, "");
+
+            // Off switch: the very same calls must leave vanilla timing in place.
+            pickerSection.FastCityPicker = false;
+            TilesGraphicManager quietTiles = new TilesGraphicManager();
+            LoadSpeedPatches.TilesCtorPostfix(quietTiles);
+            MapTiler.TilesStatsManager quietStats = new MapTiler.TilesStatsManager();
+            LoadSpeedPatches.StatsAwakePostfix(quietStats);
+            Check("Stage 76 with the option off vanilla timing stays",
+                  !quietTiles.CompilationVersionIsValid && !quietStats.CompilationVersionIsValid
+                  && LoadSpeedPatches.SkipServerTrimPrefix(),
+                  "the switch must be a real off, not a cosmetic one");
+            LoadSpeedPatches.RemoveAll();
+            TilesGraphicManager.MaxDownloadTiles = 30;
 
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");

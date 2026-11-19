@@ -49,6 +49,27 @@ namespace IFZ.ModPack
         /// mod fault degrades to vanilla's own failure path instead of stalling the screen.
         /// </summary>
         public bool ParallelDiskLoad = true;
+        /// <summary>
+        /// Lift the three delays the game applies to installs it does not recognise
+        /// (CompilationVersionChecker.IsValid() == false: the folder is not under
+        /// steamapps/common, or a *.exe.bak / Icon.ico / _Redist sits next to the exe).
+        ///
+        /// While that flag is false the city picker pays a fixed 10 s wait for every map
+        /// tile, TilesStatsManager pays another 1 s x tile-count before the info panel can
+        /// appear, and MaxServerRequestsValidator collapses the server list to one URL with
+        /// MaxRequests = 1 - so tiles are fetched strictly one at a time. On this machine
+        /// the folder is D:\games\... and Infection Free Zone.exe.bak exists, so all three
+        /// fire and the picker crawls.
+        ///
+        /// We flip only the three consumers above. IsValid() itself is untouched, so the
+        /// analytics, console and version-text paths keep the game's own verdict.
+        /// </summary>
+        public bool FastCityPicker = true;
+        /// <summary>
+        /// Map tiles in flight while the picker streams. 0 keeps the game's own 30; the
+        /// clamp is 4..64 so a typo cannot open a hundred sockets.
+        /// </summary>
+        public int CityPickerConcurrency = 30;
     }
 
     public static class LoadSpeedPatches
@@ -59,6 +80,9 @@ namespace IFZ.ModPack
         private static LoadSpeedSection _s;
 
         public static bool Applied { get { return _applied; } }
+
+        /// <summary>True when the three city-picker throttle consumers were bound.</summary>
+        public static bool PickerReady { get { return _pickerReady; } }
 
         public static int Apply(ModPackConfig cfg)
         {
@@ -112,10 +136,15 @@ namespace IFZ.ModPack
                 ModPackLog.Warn("load-speed: parallel disk load unavailable, vanilla loader stays");
             }
 
+            // 3. city picker / map download: the delays the game adds to unrecognised installs.
+            if (section.FastCityPicker) applied += ApplyCityPicker(section);
+
             _applied = applied > 0;
             ModPackLog.Info("load-speed layer armed | hooks=" + applied
                             + " skipIntro=" + section.SkipIntro
-                            + " parallelDisk=" + (section.ParallelDiskLoad && _diskReady));
+                            + " parallelDisk=" + (section.ParallelDiskLoad && _diskReady)
+                            + " pickerFast=" + (section.FastCityPicker && _pickerReady)
+                            + " pickerConcurrency=" + ClampConcurrency(section.CityPickerConcurrency));
             return applied;
         }
 
@@ -126,6 +155,219 @@ namespace IFZ.ModPack
             _applied = false;
             _s = null;
             _diskReady = false;
+            _pickerReady = false;
+            _throttleField = null;
+            _statsThrottleField = null;
+        }
+
+        // ---- hook 3: city picker / map download throttle -------------------------
+
+        private static bool _pickerReady;
+        private static FieldInfo _throttleField;
+        private static FieldInfo _statsThrottleField;
+        private static int _pickerQueued;
+        private static readonly System.Diagnostics.Stopwatch PickerClock =
+            new System.Diagnostics.Stopwatch();
+
+        /// <summary>0 means "leave the game's own 30 alone"; anything else clamps to 4..64.</summary>
+        public static int ClampConcurrency(int requested)
+        {
+            if (requested <= 0) return 0;
+            if (requested < 4) return 4;
+            if (requested > 64) return 64;
+            return requested;
+        }
+
+        private static int ApplyCityPicker(LoadSpeedSection section)
+        {
+            int applied = 0;
+            Type tiles = ReflectionUtil.FindType("TilesGraphicManager");
+            if (tiles != null)
+            {
+                ConstructorInfo ctor = null;
+                foreach (ConstructorInfo candidate in tiles.GetConstructors(
+                    BindingFlags.Public | BindingFlags.Instance))
+                {
+                    if (candidate.GetParameters().Length == 4) { ctor = candidate; break; }
+                }
+                if (ctor != null && ThrottleField(tiles) != null)
+                {
+                    Harmony.Patch(ctor, null, new HarmonyMethod(typeof(LoadSpeedPatches)
+                        .GetMethod("TilesCtorPostfix", BindingFlags.Public | BindingFlags.Static)));
+                    applied++;
+                }
+                else
+                {
+                    ModPackLog.Warn("city-picker: TilesGraphicManager changed shape, the 10 s tile wait stays");
+                }
+
+                int concurrency = ClampConcurrency(section.CityPickerConcurrency);
+                FieldInfo maxTiles = tiles.GetField("MaxDownloadTiles",
+                    BindingFlags.Public | BindingFlags.Static);
+                if (concurrency > 0 && maxTiles != null)
+                {
+                    try { maxTiles.SetValue(null, concurrency); }
+                    catch (Exception e)
+                    {
+                        ModPackLog.Warn("city-picker concurrency not applied: " + e.Message);
+                    }
+                }
+            }
+
+            Type stats = ReflectionUtil.FindType("MapTiler.TilesStatsManager");
+            if (stats != null)
+            {
+                MethodInfo awake = stats.GetMethod("Awake",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                if (awake != null && ThrottleField(stats) != null)
+                {
+                    Harmony.Patch(awake, null, new HarmonyMethod(typeof(LoadSpeedPatches)
+                        .GetMethod("StatsAwakePostfix", BindingFlags.Public | BindingFlags.Static)));
+                    applied++;
+                }
+                // ProjectContext may have built it before this plugin woke up: flip the live one.
+                object live = FindLive(stats);
+                if (live != null) DisableThrottle(live, ref _statsThrottleField, "stats manager");
+            }
+
+            Type limiter = ReflectionUtil.FindType("MaxServerRequestsValidator");
+            if (limiter != null)
+            {
+                MethodInfo validate = limiter.GetMethod("Validate",
+                    BindingFlags.Public | BindingFlags.Static);
+                if (validate != null)
+                {
+                    Harmony.Patch(validate, new HarmonyMethod(typeof(LoadSpeedPatches)
+                        .GetMethod("SkipServerTrimPrefix", BindingFlags.Public | BindingFlags.Static)), null);
+                    applied++;
+                }
+            }
+
+            // Probes: the picker used to sit silent for minutes, so leave a timing trail.
+            Type picker = ReflectionUtil.FindType("TilesGridController");
+            if (picker != null)
+            {
+                MethodInfo init = picker.GetMethod("Init",
+                    BindingFlags.Public | BindingFlags.Instance);
+                if (init != null)
+                {
+                    Harmony.Patch(init, new HarmonyMethod(typeof(LoadSpeedPatches)
+                        .GetMethod("PickerInitPrefix", BindingFlags.Public | BindingFlags.Static)), null);
+                }
+                MethodInfo start = picker.GetMethod("LoadTile",
+                    BindingFlags.Public | BindingFlags.Instance);
+                if (start != null)
+                {
+                    Harmony.Patch(start, new HarmonyMethod(typeof(LoadSpeedPatches)
+                        .GetMethod("PickerStartPrefix", BindingFlags.Public | BindingFlags.Static)), null);
+                }
+            }
+            if (tiles != null)
+            {
+                MethodInfo queue = tiles.GetMethod("AddToQueue",
+                    BindingFlags.Public | BindingFlags.Instance);
+                if (queue != null)
+                {
+                    Harmony.Patch(queue, null, new HarmonyMethod(typeof(LoadSpeedPatches)
+                        .GetMethod("PickerQueuePostfix", BindingFlags.Public | BindingFlags.Static)));
+                }
+            }
+
+            _pickerReady = applied > 0;
+            if (_pickerReady)
+            {
+                ModPackLog.Info("city-picker speed armed | hooks=" + applied
+                                + " tileWait=off statsWait=off serverTrim=off"
+                                + " concurrency=" + ClampConcurrency(section.CityPickerConcurrency));
+            }
+            return applied;
+        }
+
+        private static FieldInfo ThrottleField(Type type)
+        {
+            if (type == null) return null;
+            return type.GetField("_compilationVersionIsValid",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+        }
+
+        /// <summary>
+        /// Both classes cache IsValid() in a plain instance field at construction. Flipping the
+        /// field - not the static verdict - leaves analytics, console and version text alone.
+        /// </summary>
+        private static void DisableThrottle(object instance, ref FieldInfo cache, string label)
+        {
+            if (_s == null || !_s.FastCityPicker || instance == null) return;
+            try
+            {
+                if (cache == null) cache = ThrottleField(instance.GetType());
+                if (cache == null) return;
+                object current = cache.GetValue(instance);
+                if (current is bool && (bool)current) return;   // nothing to lift
+                cache.SetValue(instance, true);
+                ModPackLog.Info("city-picker throttle lifted | " + label
+                                + " (10 s per tile / 1 s x tiles / one request at a time)");
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("city-picker throttle not lifted (" + label + "): " + e.Message);
+            }
+        }
+
+        private static object FindLive(Type type)
+        {
+            try
+            {
+                MethodInfo find = typeof(UnityEngine.Object).GetMethod("FindObjectOfType",
+                    BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(Type) }, null);
+                if (find == null) return null;
+                return find.Invoke(null, new object[] { type });
+            }
+            catch (Exception) { return null; }
+        }
+
+        public static void TilesCtorPostfix(object __instance)
+        {
+            DisableThrottle(__instance, ref _throttleField, "tile grid");
+        }
+
+        public static void StatsAwakePostfix(object __instance)
+        {
+            DisableThrottle(__instance, ref _statsThrottleField, "tile stats");
+        }
+
+        public static bool SkipServerTrimPrefix()
+        {
+            if (_s == null || !_s.FastCityPicker) return true;
+            // keep every mirror and MaxRequests exactly as authored
+            return false;
+        }
+
+        public static void PickerInitPrefix()
+        {
+            if (_s == null || !_s.FastCityPicker) return;
+            _pickerQueued = 0;
+            PickerClock.Reset();
+            PickerClock.Start();
+            ModPackLog.Info("city picker opened | streaming starts");
+        }
+
+        public static void PickerQueuePostfix()
+        {
+            if (_s == null || !_s.FastCityPicker) return;
+            _pickerQueued++;
+            if (_pickerQueued == 1 || _pickerQueued % 25 == 0)
+            {
+                ModPackLog.Info("city picker tiles queued=" + _pickerQueued
+                                + " elapsed=" + PickerClock.ElapsedMilliseconds + "ms");
+            }
+        }
+
+        public static void PickerStartPrefix()
+        {
+            if (_s == null || !_s.FastCityPicker) return;
+            PickerClock.Stop();
+            ModPackLog.Info("city picker confirmed | tiles=" + _pickerQueued
+                            + " in " + PickerClock.ElapsedMilliseconds + "ms");
         }
 
         // ---- hook 1: intro -------------------------------------------------------

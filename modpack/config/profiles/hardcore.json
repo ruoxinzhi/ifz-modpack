@@ -952,7 +952,9 @@
   "LoadSpeed": {
     "Enabled": true,
     "SkipIntro": true,
-    "ParallelDiskLoad": true
+    "ParallelDiskLoad": true,
+    "FastCityPicker": true,
+    "CityPickerConcurrency": 30
   },
   "DownloadRetry": {
     "Enabled": true,
@@ -994,7 +996,7 @@
     "RewardAmount": 40.0
   },
   "Multiplayer": {
-    "Enabled": false,
+    "Enabled": true,
     "Port": 7777,
     "HostIp": "127.0.0.1",
     "PlayerName": "",

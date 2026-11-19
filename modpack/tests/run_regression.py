@@ -504,12 +504,18 @@ def main():
                                     'SafeTick("net"', 'NetPatches.Apply(_config)',
                                     'NetPatches.RemoveAll()', '" net=" + net')),
           "same Apply/Tick/RemoveAll symmetry every other layer follows")
-    check("Stage 31 every profile ships the net layer disabled",
+    # The generated profiles used to say Enabled = false while the C# field defaults to
+    # true. A fresh install copies the profile, so the menu entry vanished and co-op was
+    # unreachable - the generator, not the runtime, decided whether the feature existed.
+    check("Stage 31 the shipped default profile matches the runtime default",
           all(json.loads(((MOD / "config" / "modpack.json") if pr == "complete"
               else (MOD / "config" / "profiles" / (pr + ".json"))).read_text(
-              encoding="utf-8")).get("Multiplayer", {}).get("Enabled") is False
-              for pr in ("complete", "hardcore", "performance-first", "vanilla-plus")),
-          "joining is never a config default; the connection is the player's act")
+              encoding="utf-8")).get("Multiplayer", {}).get("Enabled") is True
+              for pr in ("complete", "hardcore", "performance-first"))
+          and "public bool Enabled = true;" in net
+          and json.loads((MOD / "config" / "profiles" / "vanilla-plus.json").read_text(
+              encoding="utf-8"))["Multiplayer"]["Enabled"] is False,
+          "the default profile must not hide the entry the C# default exposes")
     check("Stage 31 the wire format is framed, varint-symmetric, fixed-point",
           'MaxFrameBytes' in link and '_w.Write((byte)(x | 0x80))' in proto
           and 'result |= (uint)(b & 0x7F) << shift' in proto
@@ -2077,6 +2083,47 @@ def main():
     check("Stage 51 the pure layer is asserted in the harness",
           harness_src.count("Stage 51 ") >= 10,
           "IP, port, role, mutations and key hints covered")
+
+    # ---- Stage 76: the city picker's three artificial delays -------------------------
+    # On this install CompilationVersionChecker.IsValid() is false (the folder is not under
+    # steamapps/common and Infection Free Zone.exe.bak sits next to the exe), so the game
+    # pays 10 s per map tile, 1 s x tile-count before the info panel, and cuts every server
+    # to MaxRequests = 1. The layer must flip the two cached fields and skip the trim - and
+    # must NOT touch IsValid() itself, which also gates analytics and the console.
+    loadspeed76 = (MOD / "src" / "LoadSpeed.cs").read_text(encoding="utf-8")
+    ls_lines = [l.strip() for l in loadspeed76.splitlines()]
+
+    def ls_has(text):
+        return any(l == text for l in ls_lines)
+
+    check("Stage 76 the two cached throttle flags are flipped, not the global verdict",
+          ls_has("cache.SetValue(instance, true);")
+          and loadspeed76.count("_compilationVersionIsValid") == 1
+          and 'FindType("CompilationVersionChecker")' not in loadspeed76,
+          "IsValid() also gates analytics/console; forcing it would change far more")
+    check("Stage 76 all three throttle consumers are bound by name",
+          ls_has("Harmony.Patch(ctor, null, new HarmonyMethod(typeof(LoadSpeedPatches)")
+          and ls_has("Harmony.Patch(awake, null, new HarmonyMethod(typeof(LoadSpeedPatches)")
+          and ls_has("Harmony.Patch(validate, new HarmonyMethod(typeof(LoadSpeedPatches)"),
+          "tile 10 s wait / stats 1 s x tiles / MaxRequests = 1")
+    check("Stage 76 the off switch is a real off",
+          ls_has("if (_s == null || !_s.FastCityPicker) return true;")
+          and ls_has("if (_s == null || !_s.FastCityPicker) return;")
+          and "keep every mirror and MaxRequests exactly as authored" in loadspeed76,
+          "with the option off the postfixes must leave vanilla timing in place")
+    check("Stage 76 the request cap is clamped, never trusted raw",
+          "public static int ClampConcurrency(int requested)" in loadspeed76
+          and "if (requested > 64) return 64;" in loadspeed76
+          and "MaxDownloadTiles" in loadspeed76,
+          "a typo in config must not open a hundred sockets")
+    cfg76 = json.loads((MOD / "config" / "modpack.json").read_text(encoding="utf-8"))
+    check("Stage 76 the shipped config exposes the picker switch",
+          cfg76["LoadSpeed"].get("FastCityPicker") is True
+          and cfg76["LoadSpeed"].get("CityPickerConcurrency") == 30,
+          "default on for a normal install, 30 keeps the game's own concurrency")
+    check("Stage 76 the harness asserts the flip and the off switch",
+          harness_src.count("Stage 76 ") >= 7,
+          "source shape alone would not catch a reflection write that silently fails")
 
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({

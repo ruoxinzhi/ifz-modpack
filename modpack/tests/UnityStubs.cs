@@ -936,3 +936,48 @@ namespace Gameplay.Rebuilding.Towers
         }
     }
 }
+
+// --- Stage 76: the city picker's three throttled consumers -------------------------
+// Real shapes (global namespace unless noted):
+//   TilesGraphicManager   - ctor caches IsValid() in _compilationVersionIsValid,
+//                           Download() then awaits Task.Delay(10000) per tile;
+//                           MaxDownloadTiles is the in-flight cap.
+//   MapTiler.TilesStatsManager - Awake caches the same flag, Download() awaits
+//                           1000 ms x tile-count before the info panel can render.
+//   MaxServerRequestsValidator.Validate - with the flag false it throws away every
+//                           mirror and sets MaxRequests = 1, so requests go one by one.
+public class TilesGraphicManager
+{
+    public static int MaxDownloadTiles = 30;
+
+    private bool _compilationVersionIsValid;
+
+    public TilesGraphicManager() { }
+
+    // The picker's ctor takes four arguments; the mod binds the postfix by arity.
+    public TilesGraphicManager(object dispatcher, object graphicConfig,
+        object controller, object tilesManager) { }
+
+    public bool CompilationVersionIsValid { get { return _compilationVersionIsValid; } }
+
+    public void AddToQueue(int tile) { }
+}
+
+namespace MapTiler
+{
+    public class TilesStatsManager
+    {
+        private bool _compilationVersionIsValid;
+
+        private void Awake() { }
+
+        public bool CompilationVersionIsValid { get { return _compilationVersionIsValid; } }
+    }
+}
+
+public static class MaxServerRequestsValidator
+{
+    public static int Calls;
+
+    public static void Validate(object serversConfig) { Calls++; }
+}

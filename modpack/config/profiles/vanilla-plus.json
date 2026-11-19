@@ -952,7 +952,9 @@
   "LoadSpeed": {
     "Enabled": false,
     "SkipIntro": false,
-    "ParallelDiskLoad": false
+    "ParallelDiskLoad": false,
+    "FastCityPicker": false,
+    "CityPickerConcurrency": 0
   },
   "DownloadRetry": {
     "Enabled": false,

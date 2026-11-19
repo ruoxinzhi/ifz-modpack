@@ -520,10 +520,14 @@ DECOY = {
 # downloads. The generator switches that change what the map looks like ride along in the
 # loadspeed override group and only switch on in the performance profile.
 LOADSPEED = {
-    "complete": dict(Enabled=True, SkipIntro=True, ParallelDiskLoad=True),
-    "hardcore": dict(Enabled=True, SkipIntro=True, ParallelDiskLoad=True),
-    "performance-first": dict(Enabled=True, SkipIntro=True, ParallelDiskLoad=True),
-    "vanilla-plus": dict(Enabled=False, SkipIntro=False, ParallelDiskLoad=False),
+    "complete": dict(Enabled=True, SkipIntro=True, ParallelDiskLoad=True,
+                     FastCityPicker=True, CityPickerConcurrency=30),
+    "hardcore": dict(Enabled=True, SkipIntro=True, ParallelDiskLoad=True,
+                     FastCityPicker=True, CityPickerConcurrency=30),
+    "performance-first": dict(Enabled=True, SkipIntro=True, ParallelDiskLoad=True,
+                              FastCityPicker=True, CityPickerConcurrency=40),
+    "vanilla-plus": dict(Enabled=False, SkipIntro=False, ParallelDiskLoad=False,
+                         FastCityPicker=False, CityPickerConcurrency=0),
 }
 
 # Stage 25: time-spaced retries around the game's download funnel. The vanilla failover
@@ -573,12 +577,16 @@ DISTURBANCE = {
 
 # Stage 31: peer-to-peer multiplayer (same map, two colonies). Ships disabled
 # everywhere - hosting or joining is an explicit player act at runtime.
+# The runtime default is Enabled = true (MultiplayerSection), so the playable profiles
+# must ship true as well - a generated config that says false would hide the menu entry
+# on a fresh install and the feature would be unreachable. vanilla-plus is the opt-out
+# profile and keeps it off.
 MULTIPLAYER = {
-    "complete": dict(Enabled=False, Port=7777, HostIp="127.0.0.1",
+    "complete": dict(Enabled=True, Port=7777, HostIp="127.0.0.1",
                      PlayerName="", CommandedFraction="Bandits", TideStep=0.25),
-    "hardcore": dict(Enabled=False, Port=7777, HostIp="127.0.0.1",
+    "hardcore": dict(Enabled=True, Port=7777, HostIp="127.0.0.1",
                      PlayerName="", CommandedFraction="Bandits", TideStep=0.25),
-    "performance-first": dict(Enabled=False, Port=7777, HostIp="127.0.0.1",
+    "performance-first": dict(Enabled=True, Port=7777, HostIp="127.0.0.1",
                      PlayerName="", CommandedFraction="Bandits", TideStep=0.25),
     "vanilla-plus": dict(Enabled=False, Port=7777, HostIp="127.0.0.1",
                      PlayerName="", CommandedFraction="Bandits", TideStep=0.25),
@@ -690,6 +698,9 @@ DECOY_TARGETS = [
 LOADSPEED_TARGETS = [
     ("LoadingScreenCanvas.cs", "PlayIntro", "the intro video's fixed play time"),
     ("MapData.cs", "LoadFromFile", "per-tile sequential disk reads in the foreach"),
+    ("TilesGraphicManager.cs", "Download", "the fixed 10 s wait each map tile pays"),
+    ("TilesStatsManager.cs", "Download", "1 s x tile-count before the info panel renders"),
+    ("MaxServerRequestsValidator.cs", "Validate", "cuts every server to MaxRequests = 1"),
 ]
 
 DOWNLOADRETRY_TARGETS = [
