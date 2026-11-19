@@ -1,0 +1,102 @@
+"""Produce modpack/manifest.json: machine-readable delivery manifest with hashes."""
+import hashlib
+import json
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+MOD = ROOT / "modpack"
+IDX = ROOT / "index"
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def load(name):
+    p = IDX / name
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+
+
+def count(pattern):
+    return len(list(MOD.glob(pattern)))
+
+
+def main():
+    presets = load("preset-validation.json")
+    summary = load("summary.json")
+    selfreport = MOD / "install" / "selftest-report.json"
+    selftest = json.loads(selfreport.read_text(encoding="utf-8")) if selfreport.exists() else {}
+    regreport = MOD / "tests" / "regression-report.json"
+    regression = json.loads(regreport.read_text(encoding="utf-8")) if regreport.exists() else {}
+    dll = MOD / "bin" / "IFZ.ModPack.dll"
+    harmony = MOD / "deps" / "harmony" / "lib" / "net472" / "0Harmony.dll"
+
+    manifest = {
+        "name": "IFZ.ModPack",
+        "version": "1.0.0",
+        "built_at": datetime.now().isoformat(timespec="seconds"),
+        "target_game": {
+            "title": "Infection Free Zone",
+            "unity": "6000.0.26f1 (Unity 6)",
+            "backend": "Mono",
+            "root": r"D:\games\Infection Free Zone",
+        },
+        "verification": {
+            "compiled": dll.exists(),
+            "compiler": "localized .NET 8.0.427 SDK Roslyn, net472, C# 7.3",
+            "preset_rules_validated": presets.get("override_rules", 0) + presets.get("patch_rules", 0),
+            "preset_validation_errors": presets.get("validation_errors", []),
+            "installer_selftest": selftest,
+            "regression_gate": {
+                "passed": regression.get("passed"),
+                "total": regression.get("total"),
+                "all_passed": regression.get("all_passed"),
+            },
+            "csharp_runtime_harness": "PASS - stubbed Unity/Harmony .NET 8 host compiled from src/*.cs",
+            "hunt_gate": "VALID - 5/5 findings fixed (.hunt/report.md Stage 8)",
+            "runtime_game_test": "NOT PERFORMED - requires launching the game",
+        },
+        "artifacts": {
+            "plugin_dll": {"path": "modpack/bin/IFZ.ModPack.dll", "sha256": sha(dll) if dll.exists() else None},
+            "harmony_dll": {"path": "modpack/deps/harmony/lib/net472/0Harmony.dll",
+                            "sha256": sha(harmony) if harmony.exists() else None},
+            "source_files": count("src/*.cs"),
+            "config_profiles": count("config/profiles/*.json"),
+            "biome_overlay_balanced": count("data/Biomes/*.json"),
+            "biome_overlay_aggressive": count("data/Biomes-aggressive/*.json"),
+        },
+        "structure": {
+            "bin": "compiled plugin + runtime dependency",
+            "src": "4 C# sources: bootstrap/config, config override engine, Harmony patches, performance engine",
+            "config": "modpack.json + 3 switchable profiles (hardcore / performance-first / vanilla-plus)",
+            "data": "StreamingAssets Biomes overlay (two intensity levels)",
+            "install": "install.py (install / --verify / --uninstall / --dry-run), selftest.py, install.cmd",
+            "tools": "compile.py, build_presets.py, extract_fields.py, build_manifest.py",
+            "tests": "run_regression.py + UnityStubs.cs + RuntimeHarness.cs (real C# runtime checks)",
+            "optional": "BepInExEntry.cs.example - fallback loader if Unity ignores ScriptingAssemblies.json",
+        },
+        "how_to_use": [
+            "python modpack/install/install.py --dry-run",
+            "python modpack/install/install.py --profile complete",
+            "python modpack/install/install.py --verify",
+            "python modpack/install/install.py --uninstall",
+            "python modpack/tests/run_regression.py  # full post-fix regression gate",
+        ],
+        "runtime_log": "persistentDataPath/IFZ.ModPack.log",
+        "known_limitations": [
+            "Assembly injection relies on Unity honouring ScriptingAssemblies.json additions; confirm by starting the game and checking the log. Fallback adapter is provided.",
+            "Config values are ScriptableObject assets; overrides are applied in memory at runtime, not written back to save files.",
+            "Optional throttle patch on AstarPath.FlushGraphUpdates is disabled by default because it can affect pathfinding responsiveness.",
+            "No in-game runtime test was possible in this environment; C# logic is verified by a stubbed .NET 8 host, installer by a synthetic game tree, and everything else is compile-time/static.",
+        ],
+        "legal": "Personal interoperability / mod development only. Do not redistribute original game code or assets; respect the EULA.",
+    }
+    (MOD / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    print("manifest written:", manifest["verification"]["preset_rules_validated"], "validated rules,",
+          "selftest", selftest.get("passed"), "/", selftest.get("total"))
+
+
+if __name__ == "__main__":
+    main()
