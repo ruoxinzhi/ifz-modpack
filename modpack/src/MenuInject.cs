@@ -207,6 +207,50 @@ namespace IFZ.ModPack
             _applied = false;
         }
 
+        /// <summary>The live main-menu instance, or null when we are in a run.</summary>
+        private static object FindLiveMainMenu()
+        {
+            if (_menuType == null) return null;
+            try
+            {
+                Type objType = ReflectionUtil.FindType("UnityEngine.Object");
+                MethodInfo find = objType == null ? null : objType.GetMethod(
+                    "FindObjectsOfType", BindingFlags.Public | BindingFlags.Static,
+                    null, new[] { typeof(Type) }, null);
+                Array found = find == null ? null : find.Invoke(null, new object[] { _menuType }) as Array;
+                if (found == null || found.Length == 0) return null;
+                return found.GetValue(0);
+            }
+            catch (Exception) { return null; }
+        }
+
+        /// <summary>
+        /// Hand the player to the game's own city picker - the exact entry the native
+        /// 新游戏 button uses (MenuCanvas.ShowCitySearch: earth view, map canvases, the
+        /// city-select keyboard controller). Returns false when no main menu is alive.
+        /// Our panel lives under panelsParent, which ShowCitySearch does not know about,
+        /// so it is hidden here first.
+        /// </summary>
+        private static bool OpenCityPicker()
+        {
+            try
+            {
+                object menu = FindLiveMainMenu();
+                if (menu == null) return false;
+                MethodInfo pick = menu.GetType().GetMethod("ShowCitySearch",
+                    BindingFlags.Public | BindingFlags.Instance);
+                if (pick == null) return false;
+                Hide();
+                pick.Invoke(menu, null);
+                return true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("city picker failed: " + e.Message);
+                return false;
+            }
+        }
+
         /// <summary>Return the borrowed bugReportBtn to its original, hidden state.</summary>
         private static void RestoreNativeButton()
         {
@@ -1014,13 +1058,25 @@ namespace IFZ.ModPack
                 : np.GetMethod("RequestSession", BindingFlags.Public | BindingFlags.Static);
             if (req != null) req.Invoke(null, new object[] { role });
 
-            // Keep the panel open and show the *next step*. Silently closing left the
-            // player staring at the main menu with no idea anything was queued.
             string next = role == NetMenuConfig.RoleHost
                 ? "开房已就绪。现在关掉本窗口，点主菜单的「新游戏」选一座城；\n进图后房间自动开好。"
                 : role == NetMenuConfig.RoleJoin
                     ? "加入已就绪。现在关掉本窗口，点主菜单的「新游戏」选和房主相同的城；\n进图后自动连上。"
                     : "已设为单机，联机关闭。";
+
+            // Pressing 开始联机 means "start a game", so hand the player to the game's
+            // own city picker. The old path closed the panel (WriteConfig -> Reload ->
+            // RemoveAll -> Hide) and then wrote the next-step text into the hidden panel,
+            // so the button looked dead.
+            if (OpenCityPicker())
+            {
+                ModPackLog.Info("menu start mode=" + role + " -> city picker");
+                return null;
+            }
+
+            // No live main menu (already in a run) or the method moved: keep the panel
+            // open and say what to click rather than failing silently.
+            if (_root != null) SetActive(_root, true);
             if (_status != null) SetStatus(next);
             ModPackLog.Info("menu start mode=" + role + " (session queued, waiting for city)");
             return null;

@@ -1777,6 +1777,22 @@ def main():
           "if (section.HitLocations && getDamage != null)" in combat_src,
           "the postfix returns early without HitLocations, so the ambush knob was dead")
 
+    # ---- Stage 75: 开始联机 goes straight to the city picker ---------------------
+    check("Stage 75 starting a session opens the game's own city picker",
+          "if (OpenCityPicker())" in menu
+          and "private static bool OpenCityPicker()" in menu
+          and 'GetMethod("ShowCitySearch"' in menu,
+          "ShowCitySearch is the exact entry the native 新游戏 button uses")
+    check("Stage 75 our panel is hidden before the native picker takes over",
+          menu.index("Hide();") > 0
+          and menu.index("Hide();", menu.index("private static bool OpenCityPicker()"))
+              < menu.index("pick.Invoke(menu, null);"),
+          "our panel hangs under panelsParent, which ShowCitySearch does not touch")
+    check("Stage 75 a missing main menu falls back to the written next step",
+          "if (_root != null) SetActive(_root, true);" in menu
+          and menu.index("if (OpenCityPicker())") < menu.index("if (_root != null) SetActive(_root, true);"),
+          "never close the panel without leaving the player a next step")
+
     check("Stage 62 an offline UI layout oracle exists",
           preview.is_file() and "OUT OF CARD" in preview.read_text(encoding="utf-8")
           and "OVERLAP" in preview.read_text(encoding="utf-8"),
