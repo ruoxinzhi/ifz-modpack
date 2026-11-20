@@ -49,6 +49,8 @@ namespace IFZ.ModPack
         public static Func<string> PvpLine;
         /// <summary>Send the drafted consignment to the selected trade target.</summary>
         public static Action SendConvoy;
+        /// <summary>Turn my most recent outbound convoy around.</summary>
+        public static Action RecallConvoy;
         public static Action CycleGive, CycleAmount, CycleWant, CycleEscort, CycleTradeTarget;
         public static Func<string> TradeDraftLine;
         public static Func<string> NetWarSiegeLine;
@@ -783,7 +785,9 @@ namespace IFZ.ModPack
                    delegate { Run(SendConvoy); Refresh(); });
             Text(panel, "在途 " + NetTrade.Count + " · 送达 " + NetTrade.Delivered
                        + " · 被劫 " + NetTrade.Raided + " · 丢失 " + NetTrade.Lost,
-                 12, 0, -42, 540, 26);
+                 12, -70, -42, 380, 26);
+            SmallButton(panel, "召回车队", 190, -42, 130, 26,
+                        delegate { Run(RecallConvoy); Refresh(); });
             Text(panel, "房里刚发生的事：", 12, 0, -78, 540, 24);
             Text(panel, NetEvents.Lines(4), 12, 0, -146, 540, 110);
         }
@@ -820,12 +824,14 @@ namespace IFZ.ModPack
                 NetPeer p = peers[i];
                 if (p == null || p.Owner == mine) continue;
                 Text(panel, p.Name + " · " + NetPact.RelationLine(mine, p.Owner),
-                     13, -130, y, 340, 28);
+                     13, -120, y, 280, 28);
                 string who = p.Owner;
-                SmallButton(panel, "和战", 78, y, 70, 26,
+                SmallButton(panel, "和战", 30, y, 56, 26,
                             delegate { Run(delegate { SelectWarTarget(who); CycleTruce(); }); });
-                SmallButton(panel, "贸易", 158, y, 70, 26,
+                SmallButton(panel, "贸易", 92, y, 56, 26,
                             delegate { Run(delegate { SelectTradeTarget(who); }); });
+                SmallButton(panel, "赠粮", 154, y, 56, 26, delegate { Run(GiftFood); });
+                SmallButton(panel, "赠弹", 216, y, 56, 26, delegate { Run(GiftAmmo); });
                 y -= 36f;
                 shown++;
             }

@@ -374,13 +374,9 @@ namespace IFZ.ModPack
 
         private static string Friendly(string id)
         {
-            if (string.IsNullOrEmpty(id)) return "物资";
-            if (id.IndexOf("food", StringComparison.OrdinalIgnoreCase) >= 0) return "口粮";
-            if (id.IndexOf("ammo", StringComparison.OrdinalIgnoreCase) >= 0) return "弹药";
-            if (id.IndexOf("wood", StringComparison.OrdinalIgnoreCase) >= 0) return "木材";
-            if (id.IndexOf("fuel", StringComparison.OrdinalIgnoreCase) >= 0) return "燃料";
-            if (id.IndexOf("med", StringComparison.OrdinalIgnoreCase) >= 0) return "药品";
-            return "物资";
+            // One canonical name table for every player-facing panel - the old substring
+            // matching called res_canned_food "口粮" here and "罐头" in the stockroom.
+            return NetTreasury.Word(id);
         }
 
         // ------------------------------------------------------------ persistence

@@ -375,6 +375,7 @@ namespace IFZ.ModPack
             if (effects == null) return 0;
             DisturbanceSection s = _s;
             int applied = 0;
+            bool shortfall = false;
             for (int i = 0; i < effects.Length; i++)
             {
                 NightEffect e = effects[i];
@@ -383,9 +384,14 @@ namespace IFZ.ModPack
                 {
                     bool take = e.Kind == NightEffectKind.TakeFood || e.Kind == NightEffectKind.TakeWood
                                 || e.Kind == NightEffectKind.TakeAmmo || e.Kind == NightEffectKind.TakeFuel;
+                    if (shortfall) continue;   // no free goods after a failed payment
                     bool ok = take ? GameBridge.ConsumeResource(resource, e.Amount)
                                    : GameBridge.AddResource(resource, e.Amount);
-                    if (!ok) ModPackLog.Warn("night effect could not move " + resource);
+                    if (!ok)
+                    {
+                        if (take) shortfall = true;
+                        ModPackLog.Warn("night effect could not move " + resource);
+                    }
                     else applied++;
                 }
                 else if (IsTimed(e.Kind))
@@ -395,6 +401,7 @@ namespace IFZ.ModPack
                 }
                 if (EffectSink != null) EffectSink(e.Kind, e.Amount);
             }
+            if (shortfall) ModPackHud.SetStatus("手里东西不够，这次交换没做成", 25f);
             return applied;
         }
 

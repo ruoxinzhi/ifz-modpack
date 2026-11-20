@@ -339,13 +339,19 @@ namespace IFZ.ModPack
             string resource = FactionMath.DemandResourceId(f);
             float cost = FactionMath.DemandCost(f, s);
             bool paid = GameBridge.ConsumeResource(resource, cost);
-            st.Loyalty = FactionMath.AfterConcede(st.Loyalty, s);
             if (!paid)
             {
-                st.Loyalty = FactionMath.Clamp01(st.Loyalty - s.ConcedeGain * 0.5f);
-                ModPackLog.Warn("faction concession not fully paid | " + f
+                // A paid option that silently fails is worse than a disabled one: the panel
+                // closes and the player believes the deal went through.
+                ModPackHud.SetStatus("让步没成：库房里不够 " + cost.ToString("0")
+                                     + " " + NetTreasury.Word(resource), 25f);
+                ModPackLog.Warn("faction concession not paid | " + f
                                 + " wanted " + cost.ToString("0") + " " + resource);
+                _conceded++;
+                ClearDemand();
+                return;
             }
+            st.Loyalty = FactionMath.AfterConcede(st.Loyalty, s);
             _conceded++;
             ClearDemand();
         }

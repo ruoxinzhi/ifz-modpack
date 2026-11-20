@@ -2977,6 +2977,19 @@ public static class Program
                   eff < 0.95f && food > 1.05f && hordeSize > 110f,
                   "eff=" + eff + " food=" + food + " aggro=" + aggro);
 
+            object box30 = typeof(GameBridge).GetMethod("Container",
+                BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, null);
+            if (box30 != null)
+            {
+                Type bt = box30.GetType();
+                PropertyInfo rp = bt.GetProperty("Resources");
+                FieldInfo rf = bt.GetField("Resources");
+                object bag = rp != null ? rp.GetValue(box30, null)
+                           : (rf != null ? rf.GetValue(box30) : null);
+                IDictionary d30 = bag as IDictionary;
+                if (d30 != null)
+                    d30[Gameplay.GameResources.ResourceID.res_food_rations] = 100f;
+            }
             List<string> seen = new List<string>();
             DisturbancePatches.EffectSink = delegate(NightEffectKind k, float a) {
                 seen.Add(k + ":" + a.ToString("0")); };
@@ -5864,6 +5877,44 @@ public static class Program
             seedFlag.SetValue(null, false);
             seedCtrl.SetValue(null, null);
             SecurityControl.Reset();
+
+            // ---- Stage 80: the remaining confirmed gameplay defects ----------------
+            Check("Stage 80 all panels use one canonical resource name",
+                  NetRegions.Friendly("res_canned_food") == NetTreasury.Word("res_canned_food")
+                  && NetRegions.Friendly("res_wood_planks") == NetTreasury.Word("res_wood_planks")
+                  && NetRegions.Friendly("res_drugs") == NetTreasury.Word("res_drugs"),
+                  "canned=" + NetRegions.Friendly("res_canned_food"));
+            Check("Stage 80 a zero contract target is shown as the clamped one",
+                  ContractBoard.TitleFor(ContractKind.StoreFood, 0f).Contains("1")
+                  && !ContractBoard.TitleFor(ContractKind.StoreFood, 0f).Contains(" 0 "),
+                  ContractBoard.TitleFor(ContractKind.StoreFood, 0f));
+
+            // Empty the stockroom first so the payment step really fails.
+            object box80 = typeof(GameBridge).GetMethod("Container",
+                BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, null);
+            if (box80 != null)
+            {
+                Type boxType = box80.GetType();
+                PropertyInfo resProp = boxType.GetProperty("Resources");
+                FieldInfo resField = boxType.GetField("Resources");
+                object bag = resProp != null ? resProp.GetValue(box80, null)
+                           : (resField != null ? resField.GetValue(box80) : null);
+                IDictionary bag80 = bag as IDictionary;
+                if (bag80 != null)
+                    bag80[Gameplay.GameResources.ResourceID.res_food_rations] = 0f;
+            }
+            List<string> tradeFx = new List<string>();
+            DisturbancePatches.EffectSink = delegate(NightEffectKind k, float a) {
+                tradeFx.Add(k.ToString()); };
+            DisturbancePatches.ApplyEffects(new[]
+            {
+                new NightEffect(NightEffectKind.TakeFood, 100000f),
+                new NightEffect(NightEffectKind.GiveAmmo, 25f)
+            }, 100f);
+            Check("Stage 80 a failed night trade never hands out free goods",
+                  tradeFx.Count == 1 && tradeFx[0].StartsWith("TakeFood"),
+                  string.Join(",", tradeFx.ToArray()));
+            DisturbancePatches.EffectSink = null;
 
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");

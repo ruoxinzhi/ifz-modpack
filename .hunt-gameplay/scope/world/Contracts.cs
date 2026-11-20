@@ -140,7 +140,7 @@ namespace IFZ.ModPack
                 Target = Math.Max(1f, targets[slot]),
                 Baseline = bases[slot],
                 Progress = 0f,
-                Title = TitleFor(kind, targets[slot]),
+                Title = TitleFor(kind, Math.Max(1f, targets[slot])),
                 RewardText = RewardTextFor(RewardResourceFor(kind), s.RewardAmount),
                 RewardResource = RewardResourceFor(kind),
                 RewardAmount = s.RewardAmount
@@ -215,7 +215,9 @@ namespace IFZ.ModPack
 
         public static string TitleFor(ContractKind kind, float target)
         {
-            string n = target.ToString("0");
+            // Same floor as ContractBoard.Issue's Target - the title and the completion
+            // check must never disagree after a user edits a target below 1.
+            string n = Math.Max(1f, target).ToString("0");
             switch (kind)
             {
                 case ContractKind.StoreFood: return "再攒 " + n + " 份口粮";

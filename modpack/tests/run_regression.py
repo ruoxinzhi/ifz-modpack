@@ -2155,6 +2155,55 @@ def main():
           and harness_src.count("Stage 79 ") >= 2,
           "0 is a valid saved count; only -1 may mean 'probe failed, retry next tick'")
 
+    # ---- Stage 80: the remaining confirmed gameplay defects -------------------------
+    s80 = {
+        "infection": (MOD / "src" / "InfectionSystem.cs").read_text(encoding="utf-8"),
+        "contracts": (MOD / "src" / "Contracts.cs").read_text(encoding="utf-8"),
+        "decoy": (MOD / "src" / "DecoySystem.cs").read_text(encoding="utf-8"),
+        "faction": (MOD / "src" / "FactionSystem.cs").read_text(encoding="utf-8"),
+        "night": (MOD / "src" / "NightEvents.cs").read_text(encoding="utf-8"),
+        "menus": (MOD / "src" / "NetMenus.cs").read_text(encoding="utf-8"),
+        "patches": (MOD / "src" / "NetPatches.cs").read_text(encoding="utf-8"),
+        "trade": (MOD / "src" / "NetTrade.cs").read_text(encoding="utf-8"),
+        "regions": (MOD / "src" / "NetRegions.cs").read_text(encoding="utf-8"),
+    }
+    inf80_lines = [l.strip() for l in s80["infection"].splitlines()]
+    check("Stage 80 first drug check uses the same floor as the rest",
+          any(l == "NextDrugCheck = now + Mathf.Max(0.5f, s.DrugCheckHours)"
+              for l in inf80_lines),
+          "a 0.2h setting used to burn the first dose 2.5x early; the later check "
+          "contains the same substring, so match the exact assignment")
+    check("Stage 80 both resource-name helpers delegate to the canonical table",
+          s80["trade"].count("return NetTreasury.Word(id);") == 1
+          and "return NetTreasury.Word(id);" in s80["regions"],
+          "substring matching called res_canned_food two different names")
+    check("Stage 80 the contract title clamps the same value as the goal",
+          'string n = Math.Max(1f, target).ToString("0");' in s80["contracts"],
+          "title said 0 while the player still had to deliver 1")
+    check("Stage 80 the decoy no longer promises hours it cannot pay for",
+          "_hoursLeft = Mathf.Min(s.DurationHours, affordable);" in s80["decoy"],
+          "8 rounds used to show 6.0 hours and stop after one")
+    check("Stage 80 an unpaid faction concession is visible and costs no loyalty",
+          "让步没成：" in s80["faction"]
+          and "st.Loyalty = FactionMath.AfterConcede" in s80["faction"]
+          and s80["faction"].index("让步没成：") < s80["faction"].index(
+              "st.Loyalty = FactionMath.AfterConcede"),
+          "the failure branch returns before the loyalty gain")
+    check("Stage 80 a failed night payment suppresses the give leg",
+          "if (shortfall) continue;" in s80["night"]
+          and "这次交换没做成" in s80["night"],
+          "TakeFood used to fail silently while GiveAmmo still landed")
+    check("Stage 80 the gift delegates finally have buttons",
+          '"赠粮"' in s80["menus"] and '"赠弹"' in s80["menus"]
+          and "Run(GiftFood)" in s80["menus"] and "Run(GiftAmmo)" in s80["menus"],
+          "both delegates were assigned in Apply and never invoked")
+    check("Stage 80 the convoy recall has a button, a delegate and a real Cancel call",
+          '"召回车队"' in s80["menus"]
+          and "NetMenus.RecallConvoy = delegate" in s80["patches"]
+          and "NetTrade.Cancel(_mySeat, pick.Id)" in s80["patches"]
+          and "NetMenus.RecallConvoy = null;" in s80["patches"],
+          "Cancel used to be declared with a Recall comment and zero callers")
+
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({
         "checks": results, "passed": passed, "total": len(results),

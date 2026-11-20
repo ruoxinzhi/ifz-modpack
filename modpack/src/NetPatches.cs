@@ -478,6 +478,24 @@ namespace IFZ.ModPack
                 PushNotice(res != null && res.Length > 0 ? res
                     : "车队出发 → " + who, 10f);
             };
+            NetMenus.RecallConvoy = delegate
+            {
+                if (!_hosting) { PushNotice("召回要先由房主确认，客机请用贸易页另派车队", 8f); return; }
+                IReadOnlyList<NetTrade.Convoy> list = NetTrade.All;
+                NetTrade.Convoy pick = null;
+                for (int i = list.Count - 1; i >= 0; i--)
+                {
+                    NetTrade.Convoy c = list[i];
+                    if (c != null && c.State == 0 && (c.Owner == _mySeat || c.Target == _mySeat))
+                    {
+                        pick = c;
+                        break;
+                    }
+                }
+                if (pick == null) { PushNotice("没有可召回的在途车队", 6f); return; }
+                PushNotice(NetTrade.Cancel(_mySeat, pick.Id)
+                    ? "车队已掉头回家" : "这车队不归你，召回失败", 8f);
+            };
             NetMenus.Kick = delegate(string owner)
             {
                 if (!_hosting) { PushNotice("只有房主能踢人"); return; }
@@ -721,6 +739,7 @@ namespace IFZ.ModPack
             NetMenus.TradeTarget = null;
             NetMenus.WarTarget = null;
             NetMenus.SendConvoy = null;
+            NetMenus.RecallConvoy = null;
             NetMenus.CycleGive = null;
             NetMenus.CycleAmount = null;
             NetMenus.CycleWant = null;

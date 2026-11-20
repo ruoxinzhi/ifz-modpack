@@ -82,7 +82,9 @@ namespace IFZ.ModPack
 
             _squad = squad;
             _startedAt = now;
-            _hoursLeft = s.DurationHours;
+            // The status line must not promise six hours when the squad only carries one.
+            float affordable = s.AmmoPerHour > 0f ? ammoStock / s.AmmoPerHour : s.DurationHours;
+            _hoursLeft = Mathf.Min(s.DurationHours, affordable);
             float hour = GameBridge.HourSeconds;
             if (hour <= 0f) hour = 60f;
             _hourCursor = now + hour;

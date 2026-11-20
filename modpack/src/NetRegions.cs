@@ -198,13 +198,8 @@ namespace IFZ.ModPack
 
         public static string Friendly(string id)
         {
-            if (string.IsNullOrEmpty(id)) return "物资";
-            if (id.IndexOf("food", StringComparison.OrdinalIgnoreCase) >= 0) return "口粮";
-            if (id.IndexOf("ammo", StringComparison.OrdinalIgnoreCase) >= 0) return "弹药";
-            if (id.IndexOf("wood", StringComparison.OrdinalIgnoreCase) >= 0) return "木材";
-            if (id.IndexOf("fuel", StringComparison.OrdinalIgnoreCase) >= 0) return "燃料";
-            if (id.IndexOf("med", StringComparison.OrdinalIgnoreCase) >= 0) return "药品";
-            return "物资";
+            // Shared with the stockroom/contract panels so one id never gets two names.
+            return NetTreasury.Word(id);
         }
     }
 }

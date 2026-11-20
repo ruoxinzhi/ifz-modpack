@@ -97,7 +97,8 @@ namespace IFZ.ModPack
                 Health = health,
                 Severity = Mathf.Clamp(severity, 0.01f, 0.99f),
                 SymptomaticAt = now + incubationSeconds,
-                NextDrugCheck = now + s.DrugCheckHours * (hourSeconds > 0f ? hourSeconds : 60f),
+                NextDrugCheck = now + Mathf.Max(0.5f, s.DrugCheckHours)
+                                    * (hourSeconds > 0f ? hourSeconds : 60f),
             };
             _infected++;
             return true;
