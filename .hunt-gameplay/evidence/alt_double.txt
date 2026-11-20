@@ -1,0 +1,19 @@
+# legacy Alt guard -- modpack/src/DecisionPanel.cs
+75: // Plain 1-9 is bound to GetGroup1-9 / SaveGroup1-9 in the game's Rewired map.
+76: // Requiring Alt keeps the answer from also selecting (or saving) a squad group.
+77: bool alt = UnityEngine.Input.GetKey(KeyCode.LeftAlt)
+78: || UnityEngine.Input.GetKey(KeyCode.RightAlt);
+79: if (!alt) return;
+80: if (UnityEngine.Input.GetKeyDown(KeyCode.Alpha1)) Choose(0);
+81: else if (UnityEngine.Input.GetKeyDown(KeyCode.Alpha2)) Choose(1);
+82: else if (UnityEngine.Input.GetKeyDown(KeyCode.Alpha3)) Choose(2);
+83: else if (UnityEngine.Input.GetKeyDown(KeyCode.Alpha4)) Choose(3);
+
+# Rewired GetGroupN -- decompiled/Ifz/Controllers/GameKeysController.cs
+257: else if (_player.GetButtonDown("GetGroup1"))
+258: {
+259: OnGroupInvoked?.Invoke(1, arg2: false);
+267: else if (_player.GetButtonDown("GetGroup3"))
+268: {
+269: OnGroupInvoked?.Invoke(3, arg2: false);
+270: Debug.Log("Player Action - Pressed Button Action: GetGroup3 - " + TrainerMonitor.PrintResult());

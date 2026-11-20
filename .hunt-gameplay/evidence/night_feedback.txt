@@ -1,0 +1,19 @@
+# swap effects -- modpack/src/NightEvents.cs
+103: OptionA = "拿 20 份口粮换 25 发子弹",
+125: OptionA = "收留他们（拿 25 份口粮，换回 2 份药）",
+381: string resource = ResourceFor(e.Kind);
+382: if (resource != null)
+383: {
+384: bool take = e.Kind == NightEffectKind.TakeFood || e.Kind == NightEffectKind.TakeWood
+385: || e.Kind == NightEffectKind.TakeAmmo || e.Kind == NightEffectKind.TakeFuel;
+386: bool ok = take ? GameBridge.ConsumeResource(resource, e.Amount)
+387: : GameBridge.AddResource(resource, e.Amount);
+388: if (!ok) ModPackLog.Warn("night effect could not move " + resource);
+389: else applied++;
+390: }
+391: else if (IsTimed(e.Kind))
+392: {
+393: DisturbanceDeck.MarkTimed(e.Kind, now, s == null ? 12f : s.EffectHours);
+394: applied++;
+395: }
+396: if (EffectSink != null) EffectSink(e.Kind, e.Amount);

@@ -1192,8 +1192,9 @@ namespace IFZ.ModPack
             _mySeat = hostSeat == null ? "p0" : hostSeat.Owner;
             // Moderation survives a restart; a ban list that forgets is theatre.
             NetAdmin.Load(AssetDir());
-            // Moderation survives a restart; a ban list that forgets is theatre.
-            NetAdmin.Load(AssetDir());
+            // The shared ledger is saved on every autosave - and used to be never read back.
+            // Restore purses, bases, convoys, pacts and the ending before peers rejoin.
+            NetCoop.Load(AssetDir());
 
             // One listener for the whole room. The old single-session path could not do
             // this: NetLink.Listen accepts one socket and stops listening.

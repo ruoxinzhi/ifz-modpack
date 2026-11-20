@@ -1,0 +1,596 @@
+PASS  EmbeddedResources releases config from embedded resource
+PASS  EmbeddedResources releases HUD art from embedded resource
+PASS  EmbeddedResources never overwrites an existing config | USER_EDITED
+PASS  EmbeddedResources ignores missing resources (no throw, no file)
+PASS  ConfigUpgrade keys absent from the old file use the new DLL defaults | loadSpeed=True/True
+PASS  ConfigUpgrade keys present in the old file keep their file values | perf=False file={"Enabled":true,"Performance":{"Enabled":false}}
+PASS  F-003 Reload runs config + Harmony + performance engines | log lines: 41
+PASS  F-002 first apply = 100 x 1.25 | value=125
+PASS  add / set modes work | days=12 medicines=5
+PASS  F-005 unknown Mode warns and skips (no silent multiply) | vaccine=8
+PASS  F-005 set without Value warns and skips | warn recorded
+PASS  config overrides applied: 3/5
+PASS  Harmony patches active = 2 | active=2
+PASS  post-processing component disabled | enabled=False
+REPLAY after 1 re-applies: 125.00
+REPLAY after 2 re-applies: 125.00
+REPLAY after 3 re-applies: 125.00
+REPLAY after 10 re-applies: 125.00
+REPLAY after 60 re-applies: 125.00
+PASS  F-002 60x Reload keeps 125.00 (no exponential compounding) | value=125
+PASS  F-003 60x Reload does not stack Harmony patches | active=2
+PASS  factor change uses pristine baseline (100 x 0.5) | value=50
+PASS  F-003 Enabled=false restores config baselines | value=100 days=10
+PASS  F-003 Enabled=false removes Harmony patches | active=0
+PASS  F-003 Enabled=false restores quality + re-enables component | fog=True lodBias=1.5 fps=-1
+PASS  re-enable re-applies exactly once (100 x 1.25) | value=125
+PASS  60x direct ConfigOverrideEngine.Apply stays 125.00 | value=125
+PASS  Stage 9 all 6 previously-unresolved rules apply | applied=6 missing=0
+PASS  Stage 9 no skipped-rule warnings
+PASS  Stage 9 generator assets found via Resources/container | storm=0.97499996 instantiate=32
+PASS  Stage 9 nested struct array written back | v0=1.38 v1=1.7249999
+PASS  Stage 9 nested List<class> elements patched | v0=12
+PASS  Stage 9 repeated Apply idempotent incl. struct array | v0=1.38
+PASS  Stage 9 Restore reverts generator assets and nested members | storm=0.75
+PASS  Stage 11 night window wraps midnight
+PASS  Stage 11 first hour tick only sets the baseline
+PASS  Stage 11 night raid fires after MinHoursBetweenRaids
+PASS  Stage 11 quiet escalation after 36h of peace
+PASS  Stage 11 daytime with a recent spawn stays quiet
+PASS  Stage 11 night raid respects the chance roll
+PASS  Stage 11 GameplayPatches arms both hooks | applied=2
+PASS  Stage 11 baseline tick spawns nothing | spawns=0
+PASS  Stage 11 night raid creates a real swarm via reflection | spawns=1
+PASS  Stage 11 teardown disarms the director
+PASS  Stage 11 frame budget runs on every Nth frame
+PASS  Stage 11 frame-budget hook attaches to a real method | hooks=1
+PASS  Stage 11 frame-budget teardown clears hooks
+PASS  Stage 12 combat layer arms all hooks | hooks=7
+PASS  Stage 12 hit-zone thresholds
+PASS  Stage 12 range and melee shift the head chance
+PASS  Stage 12 headshot raises real damage | dmg=220
+PASS  Stage 12 limb hit lowers real damage | dmg=75
+PASS  Stage 12 body hit leaves damage alone | dmg=100
+PASS  Stage 12 melee hits limbs where a rifle would hit the head | ranged=220 melee=75
+PASS  Stage 12 weapon hit opens a bleeding wound | wounds=1
+PASS  Stage 12 ranged fire registers suppression | pending=1
+PASS  Stage 12 bleeding keeps damaging after the hit | hp=90
+PASS  Stage 12 suppression costs exactly one attack tick
+PASS  Stage 12 empty magazine gates attacks
+PASS  Stage 12 reload completes and attacks resume
+PASS  Stage 12 last stand leaves the soldier at 1 hp | dmg=19
+PASS  Stage 12 last stand will not fire twice in its cooldown | dmg=50
+PASS  Stage 12 horde grows with colony age (postfix, F-006) | aggro=201.49998
+PASS  Stage 12 escalation is capped
+PASS  Stage 12 teardown clears hooks and combat state
+PASS  Stage 13 gunfire builds heat | heat=12
+PASS  Stage 13 heat converts to a capped swarm-size bonus | x=1.5
+PASS  Stage 13 heat is capped | heat=20
+PASS  Stage 13 raid chance bonus is capped | bonus=0.19999999
+PASS  Stage 13 heat decays per game hour | heat=16
+PASS  Stage 13 a bite opens an infection | count=1
+PASS  Stage 13 infection incubates without symptoms
+PASS  Stage 13 symptomatic infection worsens hourly | severity=0.6
+PASS  Stage 13 fever slows the victim's work | eff=0.76
+PASS  Stage 13 untreated infection kills at full severity | deaths=1
+PASS  Stage 13 light infections can burn out on their own | cured=1
+PASS  Stage 13 drugs shorten an active infection | severity=0.3
+PASS  Stage 13 rank thresholds
+PASS  Stage 13 kills promote a veteran | rankDmg=1.1
+PASS  Stage 13 wounds at full stress trigger shell shock
+PASS  Stage 13 stress lowers damage output | dmg=0.836
+PASS  Stage 13 rest burns stress off | stress=50.000004
+PASS  Stage 13 stress also slows work | eff=0.9
+PASS  Stage 13 ration tiers follow the food buffer
+PASS  Stage 13 ration tiers cut consumption and work
+PASS  Stage 13 food days per citizen
+PASS  Stage 13 event deck is weighted and deterministic
+PASS  Stage 13 event delay stays inside its window
+PASS  Stage 13 director schedules the next card | next=13
+PASS  Stage 13 nothing fires before the scheduled day
+PASS  Stage 13 nothing fires outside the event hour
+PASS  Stage 13 a card resolves on schedule | card=ColdSnap
+PASS  Stage 13 cold snap slows work and raises food burn
+PASS  Stage 13 cold snap expires
+PASS  Stage 13 reprieve blocks night raids | raid=NightRaid suppressed=None
+PASS  Stage 13 new systems arm their Harmony hooks | noise=2 infection=1 veterancy=4 ration=2 events=3
+PASS  Stage 13 new systems tear down cleanly
+PASS  Stage 14 cleared lairs build a capped security rating | one=0.3 capped=1
+PASS  Stage 14 a strong rating shrinks hordes and speeds up work | aggro=0.55
+PASS  Stage 14 a raid that lands erodes the rating
+PASS  Stage 14 cleared ground goes stale over days
+PASS  Stage 14 call-off chance scales with the rating
+PASS  Stage 14 a patrolled colony absorbs a raid and spends rating on it | rating=0.75
+PASS  Stage 14 no rating means no free call-off
+PASS  Stage 14 decay only happens when the day actually changes | sameDay=0.3 later=0.10000001
+PASS  Stage 14 roles come from what the colonist actually did
+PASS  Stage 14 a sharpshooter trades the scrum for reach
+PASS  Stage 14 breachers hit harder and anchors soak damage
+PASS  Stage 14 mixed squads get a capped synergy bonus
+PASS  Stage 14 kills promote a specialist exactly once | role=1
+PASS  Stage 14 wounds alone are enough to make an anchor | before=0 after=3
+PASS  Stage 14 squad synergy is read from the live group | bonus=0.05
+PASS  Stage 14 teardown clears the conduct ledger
+PASS  Stage 14 new layers arm their Harmony hooks | security=3 spec=3
+PASS  Stage 14 new layers tear down cleanly
+PASS  Stage 15 cold ramps from the threshold to full saturation | cold(6)=-0 cold(-14)=1
+PASS  Stage 15 heat ramps the other way
+PASS  Stage 15 a storm damps the horde while wind carries the report | storm=0.7 wind=1.1800001
+PASS  Stage 15 heating fuel buys the cold work penalty back | cold=0.8
+PASS  Stage 15 wet cold raises the infection risk | risk=1.5500001
+PASS  Stage 15 regime names follow the real weather
+PASS  Stage 15 heating demand runs from the threshold to saturation
+PASS  Stage 15 heat spoils food while cold preserves it
+PASS  Stage 15 weather + logistics arm their Harmony hooks | weather=3 logistics=1
+PASS  Stage 15 the model reads the live weather controller | regime=blizzard temp=-15
+PASS  Stage 15 heating burns real fuel when it is cold | fuel=0.45 heat=1
+PASS  Stage 15 an empty fuel store leaves the colony cold and slow | heat=0 work=0.8
+PASS  Stage 15 a heatwave rots stored rations | left=99.75
+PASS  Stage 15 a blizzard can jam a shot | allowed=False
+PASS  Stage 15 weather + logistics tear down cleanly
+PASS  F-008 supply clock survives a GameplayTime rewind | heating keeps settling after an older save is loaded | before=0.45/1 after=2.70/6
+PASS  F-008 daily security decay survives a day-counter rewind | seed=1.00 before=0.95 after=0.90
+PASS  F-009 disabling the supply layer keeps the cold penalty alive | no settlement = no heat | coverage=0.00 work=0.80
+PASS  Stage 17 priority 0 layers never back off while cosmetic layers multiply | baseline scale=1
+PASS  Stage 17 budget scale stretches normal and cosmetic intervals differently | scale=3
+PASS  Stage 17 the budget raises the scale under load and lowers it again | underLoad=4 recovered=1 frameMs=5.3
+PASS  Stage 17 a frameCount rewind re-anchors instead of freezing the scheduler | rewinds=1 samples=85 before=80
+PASS  Stage 17 the official unit divider is written and fully restored | applied=30 restored=15
+PASS  Stage 17 the render-component rescan re-anchors after a clock rewind | rewind=90.0 beforeInterval=90.0 afterInterval=101.0
+PASS  Stage 17 the A* repath debounce attaches to the real Movement.Repath | pathHooks=1
+PASS  Stage 17 duplicate repaths are suppressed and a save rewind re-anchors | first=True dup=False later=True rewind=True
+PASS  Stage 17 performance teardown clears both Harmony ids
+PASS  Stage 18 24 terms map onto the game's 365-day calendar | day108=���� day0=����
+PASS  Stage 18 agronomy has two sowing windows, a summer peak and a heat-wave dip | winter=0.20 spring=1.15 summer=1.25 heat=0.80 autumn=1.10
+PASS  Stage 18 a cold snap really cuts the harvest, mild weather does not | mild=0.30 frost=0.12
+PASS  Stage 18 the live 365-day calendar is read through the real reflection path | day=108 temp=15.0
+PASS  Stage 18 both postfixes attach to real production methods | hooks=2 term=����
+PASS  Stage 18 growth hits farmland only; workshops and greenhouses are exempt | farm=1.20 workshop=1.00 greenhouse=1.00
+PASS  Stage 18 harvest scales crops only, leaving ammunition production untouched | grain=11.00 ammo=8.00
+PASS  Stage 18 a calendar rewind re-anchors instead of freezing the term | summer=True winter=True now=����
+PASS  Stage 18 HUD text composes the term and live mod state | text=���� ���� / ���� | �������˶��� �� �ⷿ������ �� ҹ���е㶯�� �� �����Խ�
+PASS  Stage 18 a missing PNG degrades quietly instead of throwing
+PASS  Stage 18 teardown clears the harmony id and the HUD text
+PASS  Stage 19 depth is measured in 2-tile steps and capped | d0=0 d4=2
+PASS  Stage 19 deeper tiles add horde chance and size, weather stacks | chance=0.24 size=1.6
+PASS  Stage 19 a bigger squad sweeps faster, a storm slows it down | solo=1.1 trio=0.968
+PASS  Stage 19 deeper pays better, bad weather cuts the haul | loot=1.4
+PASS  Stage 19 veterans come home cleaner than rookies | rookie=0.18 veteran=0.06000001
+PASS  Stage 19 the session ledger records the loop and resets cleanly | stats=expedition | tiles=1 forced=1 sweeps=1 injuries=1 infections=1 loot=1.40x depth=3.0
+PASS  Stage 19 reset clears the ledger
+PASS  Stage 19 without the game assemblies the layer skips instead of throwing | hooks=0
+PASS  Stage 19 teardown is idempotent
+PASS  Stage 19 the enter prefix receives the tile, not the spawner | param=tile
+PASS  Stage 19 tile size is read per map, not cached | first=500 second=1200
+PASS  Stage 20 citizens split into workers, soldiers and old-timers | classify
+PASS  Stage 20 concede/refuse/suppress move loyalty; recovery is slow | loyalty
+PASS  Stage 20 a disloyal bloc works slower; compliance buys a holiday | efficiency
+PASS  Stage 20 each bloc demands a real resource and shows a human name | demand resources
+PASS  Stage 20 the popup eases out, slides 26px and scales 0.96->1 without bounce | enter=0.24s exit=0.18s
+PASS  Stage 20 every bloc starts at the configured loyalty | factions | w=0.60 s=0.60 o=0.60 demands=0 strikeDays=0
+PASS  Stage 20 a demand appears with three-level hierarchy: bold title, amber numbers, muted footer | text=<b>�����ˡ��������</b> / �������ס�����Ҫ��ÿ�˶�һ�ݣ���������û���Ϲ��� / <color=#E8C47A>1</color> �ò����� 15 ���������Ļ�ůһЩ / <color=#E8C47A>2</color> �ܾ������������Ļ���һ�� / <color=#E8C47A>3</color> ѹ�£�5 ���ڲ���ͣ����ֻ��Թ������ / <color=#8FA3B0>��ס Alt ������ѡ�����Ų��ܣ������ӾͰ����鷳�������㡣</color>
+PASS  Stage 20 the demand keys require Alt so they do not select squads | footer=<b>�����ˡ��������</b> / �������ס�����Ҫ��ÿ�˶�һ�ݣ���������û���Ϲ��� / <color=#E8C47A>1</color> �ò����� 15 ���������Ļ�ůһЩ / <color=#E8C47A>2</color> �ܾ������������Ļ���һ�� / <color=#E8C47A>3</color> ѹ�£�5 ���ڲ���ͣ����ֻ��Թ������ / <color=#8FA3B0>��ס Alt ������ѡ�����Ų��ܣ������ӾͰ����鷳�������㡣</color>
+PASS  Stage 20 suppressing drops loyalty but stops the strike for a few days | loyalty=0.43 compliant=True
+PASS  Stage 20 refusing costs loyalty and closes the demand | loyalty=0.56
+PASS  Stage 20 an ignored demand expires as a refusal | refused=1
+PASS  Stage 20 a day rewind re-anchors instead of freezing the ledger | before=0.65000004 after=0.66
+PASS  Stage 20 the faction layer attaches only to methods that exist | hooks=1
+PASS  Stage 20 teardown clears the ledger and the decision queue
+PASS  Stage 21 design limits lift, physical limits do not | slope/spacing/depleted on; water/road/inside/overlap off
+PASS  Stage 21 a road-only overlap passes, a building under the footprint does not | roadOnly must come from real collider layers, not from the flag alone
+PASS  Stage 21 water and interiors stay blocked unless the player opts in
+PASS  Stage 21 trees and NPC planting never inherit the player's freedom | only ValidatableStructure subjects are affected
+PASS  Stage 21 a hand-drawn building keeps its shape rules | only slope / collision / ground position are configurable
+PASS  Stage 21 wall runs are freed only on request
+PASS  Stage 21 vanilla still refuses a steep slope | reason=InvalidSlope
+PASS  Stage 21 the structure hook lifts the slope and clears the reason | reason=None
+PASS  Stage 21 all five placement validators are patched | hooks=5
+PASS  Stage 21 leaving the map is never lifted, not even by the validator hook | reason=OutsideOfMap
+PASS  Stage 21 water stays refused under the default profile | reason=InWater
+PASS  Stage 21 the outer 2.5% ring uses RawBound, not the shrunk Bound | ranOriginal=False inBound=True
+PASS  Stage 21 teardown removes every build hook | active=0
+PASS  Stage 22 the decoy radius is a real distance test
+PASS  Stage 22 a decoy refuses to start without a squad or ammunition
+PASS  Stage 22 a squad with ammunition becomes the decoy | hours=6
+PASS  Stage 22 starting a second decoy while one runs is refused
+PASS  Stage 22 one hour of decoy burns one hour of ammunition | burned=8 hours=5
+PASS  Stage 22 an empty stockroom stops the decoy and starts a cooldown | reason=��ҩ�ľ�
+PASS  Stage 22 the cooldown blocks an immediate restart
+PASS  Stage 22 a GameplayTime rewind re-anchors instead of freezing | still active after rewind
+PASS  Stage 22 a destroyed squad ends its own decoy | reason=С������ɢ
+PASS  Stage 22 the decoy layer patches exactly the two target hooks | hooks=2
+PASS  Stage 22 vanilla first aims the new member at the HQ
+PASS  Stage 22 the join hook re-aims a member inside the radius at the decoy | redirects=1
+PASS  Stage 22 the periodic HQ re-target is hijacked while the decoy holds
+PASS  Stage 22 outside the radius the vanilla re-target runs untouched
+PASS  Stage 22 teardown drops the hooks and the decoy state | active=0
+PASS  Stage 22 the load-speed layer arms the intro hook and the parallel loader | hooks=2
+PASS  Stage 22 the intro prefix flips the game's own skip switch | skipCalls=1
+PASS  Stage 22 a prelude failure falls back to the vanilla loader | fallback=True
+PASS  Stage 22 load-speed teardown clears its hooks
+PASS  Stage 22 the HUD carries the decoy on a third line
+PASS  Stage 23 the HUD stays off while the game has not started | created=False text=���� ����
+PASS  Stage 23 GameStarted mirrors the game's own switch
+PASS  Stage 23 once the game starts, the deferred hook calls Apply | text=
+PASS  Stage 23 returning to the main menu tears the HUD down | created=False text=
+PASS  Stage 24 the parallel loader arms both hooks on the stub chain | hooks=2
+PASS  Stage 24 the loader takes over and completes true like vanilla | fellBack=False faulted=False ok=True added=4
+PASS  Stage 24 the prelude mirrors vanilla (fresh IdAssigner, ObjectsInTiles wiped) | cleared=1 creations=1 inTiles=0
+PASS  Stage 24 reads ran in parallel and byte/json serializers split the tiles | reads=4 byte=3 json=1
+PASS  Stage 24 progress mirrors vanilla (per tile over TilesCount) | n=4 last=1
+PASS  Stage 24 a failed read completes `false` like vanilla - never a faulted task | fellBack=False faulted=False ok=False added=0
+PASS  Stage 24 a failed deserialize completes `false` via the per-tile catch | fellBack=False faulted=False ok=False added=0
+PASS  Stage 24 an unexpected failure still completes `false` via the outer guard | fellBack=False faulted=False ok=False added=0
+PASS  Stage 24 loader teardown drops every hook
+PASS  Stage 25 the download retry arms its funnel hook | hooks=1
+PASS  Stage 25 a transient download failure is retried to success | calls=3 faulted=False
+PASS  Stage 25 a dead network faults after exactly MaxAttempts tries | calls=3 faulted=True
+PASS  Stage 25 cancellation is never retried | calls=1 faulted=True
+PASS  Stage 25 a re-entered request is left unwrapped
+PASS  Stage 25 the unwrapped inner task still completes like vanilla | calls=1 faulted=False
+PASS  Stage 25 the disabled layer keeps the vanilla single-attempt behavior | calls=1 faulted=True
+PASS  Stage 25 download retry teardown drops its hook
+PASS  Stage 26 the overwatch layer arms its view hook | hooks=1
+PASS  Stage 26 daytime rooftop bonus applies to a garrisoned soldier | day=162.5 base=130
+PASS  Stage 26 the night bonus is stronger (high ground matters in the dark) | night=195 base=130
+PASS  Stage 26 a non-soldier gains nothing | worker=130
+PASS  Stage 26 a shed is not an observation post | low=130
+PASS  Stage 26 a soldier in the street gains nothing | street=130
+PASS  Stage 26 the disabled layer is a passthrough | disabled=130
+PASS  Stage 26 overwatch teardown drops its hook
+PASS  Stage 27 combat arms the damage + receive + attack hooks | hooks=4
+PASS  Stage 27 garrison cover reduces incoming ranged damage | dmg=85
+PASS  Stage 27 a melee breach ignores cover | dmg=100
+PASS  Stage 27 a character in the street has no cover | dmg=100
+PASS  Stage 27 the ambush shot aims for the head | ambush=0.15 base=0.1
+PASS  Stage 27 the cooldown gates the next shot | base=0.1
+PASS  Stage 27 ambush damage result is untouched (chance-only) | shot=40
+PASS  Stage 27 the tower doctrine extends reach | view=120.00001
+PASS  Stage 27 the projectile zero-radius case stays zero | view=0
+PASS  Stage 28 the trade pricing layer arms its funnel hook | hooks=1
+PASS  Stage 28 vendor-stocked goods buy less | vanilla=Acceptable adjusted=Unacceptable ratio=0.6666666
+PASS  Stage 28 unstocked goods earn a premium | vanilla=Acceptable adjusted=Generous ratio=1.5625
+PASS  Stage 28 the disabled layer is a passthrough | adjusted=Acceptable
+PASS  Stage 28 trade pricing teardown drops its hook
+PASS  Stage 30 every night card is plain language with a real consequence | cards=8
+PASS  Stage 30 card pick is deterministic and bounded
+PASS  Stage 30 no card before the scheduled day and hour
+PASS  Stage 30 a card is drawn on its day at the morning hour
+PASS  Stage 30 a rewind drops stale penalties and the deck keeps working | slowed=0.9 after=1
+PASS  Stage 30 the three hooks move real vanilla numbers | eff=0.9 food=1.12 aggro=201.49998
+PASS  Stage 30 a trade card moves two real resources | TakeFood:20,GiveAmmo:25
+PASS  Stage 30 answering a card settles it through the existing panel | TakeFood:8
+PASS  Stage 30 a chore is issued from live readings | chore=��� 4 ����Ѩ
+PASS  Stage 30 unknown probes can only issue a day-based chore | kind=HoldNights
+PASS  Stage 30 finishing a chore pays a real reward | reward=res_ammo:30
+PASS  Stage 30 an overdue chore fails without paying | failed=1
+PASS  Stage 30 player-facing lines hide internal vocabulary | chore=���ղ��� �� ��� 4 ����Ѩ������ 4 �� �� ʣ 3 �� | idle=���� | �������˶��� �� �ⷿ������ �� ҹ���е㶯�� �� ����˳��
+PASS  Stage 31 F-003 cards expire without the faction layer | expired=1
+PASS  Stage 31 F-004a the deck resumes right after a rewind | first=6
+PASS  Stage 31 F-004b chores re-arm on the new timeline | baseline=100 issued=10
+PASS  Stage 31 F-005 the daily reading renders without an active chore | idle=���� | �������˶��� �� �ⷿ������ �� ҹ���е㶯�� �� ����˳��
+PASS  Stage 31 handshake reaches active over real TCP | host=Active client=Active peer=True
+PASS  Stage 31 a version mismatch kills the session | phase=Dropped reason=peer left: version mismatch: vXX vs v31
+PASS  Stage 31 a different map is refused | reason=peer is playing a different map
+PASS  Stage 31 a delta carries a moving group to the far end | x=10 z=20
+PASS  Stage 31 the render clock starts one tick behind the newest sample | x=10
+PASS  Stage 31 the interpolation moves toward the newest sample | x=15
+PASS  Stage 31 unknown ids and stale tracks report gone
+PASS  Stage 31 a snapshot seeds the full board
+PASS  Stage 31 orders land on the real world through the bridge | raid=1 tide=2.5 truce=True clear=1
+PASS  Stage 31 the pact switch routes through its environment
+PASS  Stage 31 the session paper round trips beside the save
+PASS  Stage 31 the battle board renders both sides around the HQ
+PASS  Stage 31 chat reaches the board in plain words
+PASS  Stage 31 horde pressure stays vanilla when offline | factor=1.15
+PASS  Stage 32 the purse starts stocked for a fresh colony
+PASS  Stage 32 spending more than B owns is refused
+PASS  Stage 32 a valid spend moves the ledger
+PASS  Stage 32 an affordable site starts and pays the ledger | err=
+PASS  Stage 32 an unaffordable site refunds the first draw | err=not enough ammo
+PASS  Stage 32 a site completes after its game-hours and calls the world once | built=bld_farm@12,30
+PASS  Stage 32 a rewind does not fast-forward construction | done=1
+PASS  Stage 32 a host gift pulls from the stockroom into B's purse
+PASS  Stage 32 a B gift lands in the host stockroom atomically | delta=40
+PASS  Stage 32 the colony file round trips beside the save
+PASS  Stage 32 colony commands execute through the same bridge
+PASS  Stage 33 the purse seeds a fresh colony and names resources in plain words | native=False line=B �ⷿ ���� 200 �� ��ҩ 120 �� ľ�� 150
+PASS  Stage 33 the purse refuses an overdraft and keeps the balance | wood=150
+PASS  Stage 33 a payout lands in the purse
+PASS  Stage 33 the colony and the purse are one money | ammo=100
+PASS  Stage 33 reset restores the opening stock
+PASS  Stage 33 the purse survives a save and load | wood=175
+PASS  Stage 33 an unloaded catalogue says so instead of pretending | line=����Ŀ¼δ���루not loaded��
+PASS  Stage 33 catalogue lookups are safe on an empty list
+PASS  Stage 33 no site means no site line and no progress
+PASS  Stage 33 a restored native site is tracked as a job | handle=1
+PASS  Stage 33 an unrelated handle leaves the job alone | jobs=1
+PASS  Stage 33 the finished handle retires the job | jobs=0
+PASS  Stage 34 the kinds table matches what the vanilla menu can place | city buildings are adopted, not built - same as single player
+PASS  Stage 34 every placeable kind has exactly one creation path
+PASS  Stage 34 menu sections read as plain words
+PASS  Stage 34 a steady world produces no traffic | c=1 p=1 f=0 r=0
+PASS  Stage 34 finishing a site becomes one complete op | ops=3
+PASS  Stage 34 a demolished building removes itself on the far screen | ops=3
+PASS  Stage 34 the building batch survives the wire
+PASS  Stage 34 a host id maps to one local replica
+PASS  Stage 34 a removed replica forgets its host id
+PASS  Stage 34 B's warehouses only join when the game is running | native=False
+PASS  Stage 35 adoption is unavailable without the game, and says why | why=unbound
+PASS  Stage 35 a refused adoption reports the reason, never a fake success | refusal=�ӹ�δ������unbound
+PASS  Stage 35 applying a claim fails loudly on this side too | err=�ӹ�δ������unbound
+PASS  Stage 35 the claim notice carries the building and its blueprint
+PASS  Stage 35 adoption state resets cleanly
+PASS  Stage 36 the freeze needs the game's clock and says so offline | why=not bound
+PASS  Stage 36 thaw and guard are safe when nothing was frozen
+PASS  Stage 36 only world-changing cursors are refused
+PASS  Stage 36 the input guard does not arm itself offline
+PASS  Stage 36 uninstall is safe when nothing was patched
+PASS  Stage 36 the host hands the guest its real purse and the pact
+PASS  Stage 37 the clock cannot follow a host offline, and says so | why=unbound
+PASS  Stage 37 applying an unfollowed clock is a no-op
+PASS  Stage 37 a followed clock shows the host's date and hour | ����ʱ�� ��12�� 09:00
+PASS  Stage 37 a paused host reads as paused on the guest | ����ʱ�� ��12�� 09:00����ͣ��
+PASS  Stage 37 the clock is corrected only when the drift would be seen
+PASS  Stage 37 the clock forgets the host when the session ends
+PASS  Stage 37 the heartbeat carries the host's date, hour and speed
+PASS  Stage 38 people cannot be mirrored offline, and it says so | why=unbound
+PASS  Stage 38 the ring window starts where the cursor is | 8/4
+PASS  Stage 38 a stale cursor falls back to the head of the roster | 0/3
+PASS  Stage 38 an empty roster yields an empty window | 0/0
+PASS  Stage 38 one message never carries more than the cap | take=400
+PASS  Stage 38 identity and position survive the wire
+PASS  Stage 39 squads cannot be driven offline, and it says so | why=unbound
+PASS  Stage 39 a squad with no orders yet is always sent somewhere
+PASS  Stage 39 small drifts do not restart the walk cycle
+PASS  Stage 39 a real move is ordered again
+PASS  Stage 39 a squad travels with its identity, look and strength
+PASS  Stage 39 squad state resets cleanly
+PASS  Stage 40 nothing can be guessed without a world | why=no local site
+PASS  Stage 40 a confirmation lands on the site we already drew | idx=0
+PASS  Stage 40 the nearest guess wins when two are close
+PASS  Stage 40 a different blueprint is never adopted
+PASS  Stage 40 a site too far from the guess is a separate building
+PASS  Stage 40 a non-create op can never confirm a guess | ignored=2
+PASS  Stage 40 ticking with nothing waiting does nothing
+PASS  Stage 40 prediction state resets cleanly
+PASS  Stage 41 only a joined guest stops rolling waves
+PASS  Stage 41 the hourly roll runs until it is suppressed
+PASS  Stage 41 a suppressed guest says who owns the waves | ʬ�����ɷ���ͳһ�·�
+PASS  Stage 41 ending the session gives the roll back
+PASS  Stage 41 reset clears suppression and history
+PASS  Stage 41 a wave travels with its exact composition
+PASS  Stage 41 without the game a wave is remembered, not faked | applied=0
+PASS  Stage 41 the same wave is never rebuilt twice
+PASS  Stage 42 only the people the host has lost are taken away
+PASS  Stage 42 a wiped squad is trimmed in slices, not one frame
+PASS  Stage 42 an unknown host strength never kills anyone
+PASS  Stage 42 a refused order is shown, not just logged | ! ľ�ϲ���
+PASS  Stage 42 the notice goes away on its own
+PASS  Stage 43 the native bridge cannot hook anything offline, and says so | why=unbound
+PASS  Stage 43 nothing is forwarded without a structure or on a cancel | skipped=2
+PASS  Stage 43 a host keeps its own placement | skipped=3
+PASS  Stage 43 cancelling on a guest is still not an order | skipped=4 failed=0
+PASS  Stage 43 a structure we cannot read is refused, never half-sent | why=�ṹû����ͼ
+PASS  Stage 43 an adaptation with no target is ignored
+PASS  Stage 43 the host's confirmation lands on the site we already placed | handle=77
+PASS  Stage 43 a site placed elsewhere is not adopted by mistake
+PASS  Stage 43 no local site handle is invented offline
+PASS  Stage 43 the native menu is allowed through the guard
+PASS  Stage 43 only flows that cannot be forwarded stay refused | partial adapt, custom buildings and splitting are local-only
+PASS  Stage 44 the guest carries out its own orders
+PASS  Stage 44 nothing that decides life, money or ownership runs locally
+PASS  Stage 44 the command kind is read off the wire
+PASS  Stage 44 a move order can be read back for local bookkeeping
+PASS  Stage 44 the host's handle points at our own copy of that group | handles=1
+PASS  Stage 44 our own order is not undone by the next host update | last=30,-4
+PASS  Stage 44 an unknown handle cannot poison the destination memory
+PASS  Stage 44 the guest's own copy takes the order without the host | moved=1 x=61
+PASS  Stage 44 an order we cannot apply here is not counted as applied | local=0
+PASS  Stage 45 every layer reports in, offline or not | items=20
+PASS  Stage 45 the page covers every layer, with its own words | missing one of the nineteen
+PASS  Stage 45 a layer that is down still says something | every row has a detail, even offline
+PASS  Stage 45 offline the check is honest about being broken | problems=15 line=�Լ� 15 ���쳣��Esc �� ���� �� �Լ죩
+PASS  Stage 45 each role reads its own page | guest/host pages differ where they should
+PASS  Stage 45 the page says which row is not needed | dash = not used by this role, bang = down
+PASS  Stage 45 the page never leaks internals at the player | no resource ids, no exception type names, no empty placeholders
+PASS  Stage 45 the page always ends with what to do next
+PASS  Stage 46 a gap smaller than the threshold is left alone
+PASS  Stage 46 a real gap becomes a write in the right direction
+PASS  Stage 46 an unreadable stock is never guessed
+PASS  Stage 46 the host's number lands where the panel reads | wood=14
+PASS  Stage 46 a smaller real number is taken back out | wood=9
+PASS  Stage 46 one heartbeat fills the whole purse | written=4
+PASS  Stage 46 a steady purse writes nothing on the next beat | written=0
+PASS  Stage 46 a refused write is reported, not hidden | reason=д�뱻�ܣ�res_food_rations
+PASS  Stage 46 the mirror reports itself in one line | �Ѿ��� 6 �� �� ʧ�� 1
+PASS  Stage 46 resetting forgets the run
+PASS  Stage 47 a dragged share travels with its building and style | draft=bld_factory building=42 share=0.42
+PASS  Stage 47 a partial order is recognisable on the wire | kind=12
+PASS  Stage 47 a different command is never read as a partial claim
+PASS  Stage 47 an extra claim is marked as such
+PASS  Stage 47 the host side cannot run here, and says why
+PASS  Stage 47 a release with no cursor is ignored | skipped=6
+PASS  Stage 47 the drag cursors pass the guard once they are forwarded | only what cannot be forwarded stays refused
+PASS  Stage 50 an empty registry loses and has no target | line=�޻���
+PASS  Stage 50 the first base registers and owns its place | count=1
+PASS  Stage 50 a second owner gets a separate living base | line=host�� �� guest�ڣ�2 �����أ�
+PASS  Stage 50 re-registering the same key refreshes, never duplicates | count=2
+PASS  Stage 50 hordes split between both bases | host=50 guest=50
+PASS  Stage 50 every base gets its own equal horde quota | host=10 guest=10
+PASS  Stage 50 one base falling is not a loss and everything retargets | line=host�ڣ�1 �����أ�
+PASS  Stage 50 a fallen owner can claim another building | line=host�� �� guest�ڣ�2 �����أ�
+PASS  Stage 50 only the last base falling ends the run | line=ȫ��ʧ�أ�3 ����¼��
+PASS  Stage 50 export persists every base including status | count=3
+PASS  Stage 50 import restores bases without live objects | count=3
+PASS  Stage 50 a claim order is recognisable on the wire | kind=13
+PASS  Stage 50 the pure layer needs no hooks to answer | offline host installs no Harmony patches
+PASS  Stage 51 a well-formed IPv4 is accepted | three valid forms
+PASS  Stage 51 bad IPs are refused | octet range, count and numeric-only
+PASS  Stage 51 port range is enforced | 1..65535
+PASS  Stage 51 a guest draft with a valid IP is committable | accepted
+PASS  Stage 51 a guest with a bad IP is refused in plain words | ������ַ���ԣ��� IP��������� Steam �ţ�
+PASS  Stage 51 a host needs no guest IP | host ignores HostIp
+PASS  Stage 51 host mode only flips the keys it needs | keys=Enabled,Port,Password,SteamId,PlayerName
+PASS  Stage 51 a guest writes a trimmed IP and no host-only field | ip=10.0.0.7
+PASS  Stage 51 single-player mode disables multiplayer | off never rewrites the guest IP
+PASS  Stage 51 the panel points at the real entry, not a dead key | no hotkey exists; the session opens itself once a city loads
+PASS  Stage 51 no session is queued before the player asks | pending=
+PASS  Stage 51 a host request is queued for auto-open | pending=host
+PASS  Stage 51 a new request replaces the old one | pending=join
+PASS  Stage 51 an unknown role is ignored, never queued | pending=join
+PASS  Stage 51 a queued session can be cancelled | cleared
+PASS  Stage 51 config path is under the game mod folder | D://games//IFZ\IFZ.ModPack\modpack.json
+PASS  Stage 52 a guest with no city still connects | guest=Active reason=
+PASS  Stage 52 the host city travels in the welcome handshake | offered=9404,12519@15
+PASS  Stage 52 a different loaded city is still refused | reason=peer is playing a different map
+PASS  Stage 53 a room beacon round-trips | room=С�� �ķ���
+PASS  Stage 53 foreign or broken datagrams are ignored | a random UDP packet must never show up as a room
+PASS  Stage 53 a beacon with an impossible port is refused | port 0
+PASS  Stage 53 a well-formed packet from another program is refused | magic is the only thing separating us from stray traffic
+PASS  Stage 53 two machines are two rooms | count=2
+PASS  Stage 53 one machine never shows twice | count=2
+PASS  Stage 53 a host that stops broadcasting disappears | pruned=2
+PASS  Stage 53 a fresh beacon keeps the room listed | short gap keeps it
+PASS  Stage 54 the first run never warns | no previous stamp means nothing to compare
+PASS  Stage 54 the same version stays quiet | whitespace is not a version change
+PASS  Stage 54 an actual update is flagged | any change in the version string counts
+PASS  Stage 54 an unchanged, healthy game says nothing | seed=""
+PASS  Stage 54 an update produces one plain warning | ��Ϸ�汾�Ѹ��£�1.2.3 �� 1.3.0��
+PASS  Stage 54 a renamed spine is named, not hidden | ��Ϸ�汾�Ѹ��£�1.2.3 �� 1.3.0��������ģ�����ʧЧ���������
+PASS  Stage 54 no stamp on a fresh install | null before first write
+PASS  Stage 54 the stamp round-trips | 1.2.3
+PASS  Stage 54 a missing spine is always reported, never swallowed | missing=2
+PASS  Stage 55 the link line names your side | ����[����] С�� �� ��ս �� �ӳ� 32ms �� ���� ������ �� ������
+PASS  Stage 55 a guest sees �ͻ�, not a bare name | ����[�ͻ�] С�� �� ��ս �� �ӳ� 32ms �� ���� ������
+PASS  Stage 55 the base situation rides on the same line | ����[����] С�� �� ��ս �� �ӳ� 32ms �� ���� ������ �� ������
+PASS  Stage 55 a dead link draws nothing at all | no session = no line
+PASS  Stage 55 the old 4-arg overload still compiles for callers | back-compat overload
+PASS  Stage 55 a claim is acknowledged before the round trip | no guest base yet -> the guide fires once
+PASS  Stage 56 a fresh window reports nothing | ��û�⵽
+PASS  Stage 56 a sampled path reports its cost | �㲥 ��13.41ms ��13.41ms
+PASS  Stage 56 repeated samples accumulate calls | �ۼ� 13.4ms / 2 ��
+PASS  Stage 56 reset clears the window | ��û�⵽
+PASS  Stage 56 compaction keeps the living set | first compact from empty drops nothing, dropped=0
+PASS  Stage 56 compaction is idempotent on a steady set | no churn when nothing died
+PASS  Stage 58 nothing is injected offline | no game panel here, so the fallback must be what runs
+PASS  Stage 58 writing to a missing row is harmless | SetLine must never throw
+PASS  Stage 58 clearing an absent row is harmless | empty line, still no row
+PASS  Stage 58 removal is safe before any injection | idempotent teardown
+PASS  Stage 59 a recruit order is recognisable on the wire | kind=14
+PASS  Stage 59 the old cheat order is still answered, not silently ignored | old clients get a refusal instead of a free squad
+PASS  Stage 59 the host runs the native recruit path with the real point | x=5 z=6 owner=p1
+PASS  Stage 59 weapon, gear and skills survive the wire | weapon=7 gear=8 skills=3,4
+PASS  Stage 59 a missing barracks is explained, not swallowed | refusal travels back to the player
+PASS  Stage 60 single player and host are never intercepted | no session -> native method runs untouched
+PASS  Stage 60 the guest never queues a request in its own world | the authoritative world is the host's, not ours
+PASS  Stage 60 the order carries the panel's point, weapon, gear and skills | send:12,-7,p1,11,13,2/5 | notice:���µ������Լ��ı�Ӫ��ʼѵ������ɺ�С�ӹ���
+PASS  Stage 60 the player is told what happened, not left guessing | a press must never look dead
+PASS  Stage 60 the host's barracks is not trained from the guest's screen | the fallback path can hand over the host's barracks; it must be refused
+PASS  Stage 59 no barracks offline means an honest refusal | offline has no game types, so it must refuse rather than invent a squad
+PASS  Stage 61 only squads the host knows are forwarded | n=2 sent=7@3,-4|7@3,-4
+PASS  Stage 61 an empty selection sends nothing at all | no squads selected is not an error
+PASS  Stage 61 an unbound hook lets the native move run | the guest's click must still move its own squad when nothing is bound
+PASS  Stage 61 the order layer is inert offline | no SquadsController here, so nothing is patched
+PASS  Stage 61 the picked building degrades to false, never throws | no selection -> no claim, and no exception
+PASS  Stage 61 the pick layer is inert offline | no info panels here, so nothing is patched
+PASS  Stage 61 a stray panel postfix records nothing | only structure panels are remembered
+PASS  Stage 61 the pause-menu entry is inert offline | no EscMenuCanvas here, so the vanilla menu is untouched
+PASS  Stage 61 ticking and closing without a menu is harmless | a missing menu must never break the frame
+PASS  Stage 61 the pause-menu layer reports what it patched | no menu type -> nothing installed, no exception
+PASS  Stage 63 an empty room has no seats | �����
+PASS  Stage 63 seats get stable owner ids in join order | owners=p0,p1,p2
+PASS  Stage 63 the host owns p0 | host=p0
+PASS  Stage 63 a dropped seat stays reserved | count=3 active=2
+PASS  Stage 63 rejoining takes the same seat back | rejoined=p1
+PASS  Stage 63 a full room refuses the next player | active=8/8
+PASS  Stage 63 the seat cap is the documented one | multi-colony cap; see docs/MULTIPLAYER-SCALE.md
+PASS  Stage 63 the join clock never runs backwards | clock guarded
+PASS  Stage 63 reset clears every seat | reset leaves no ghost seat
+PASS  Stage 63 the server accepts two sockets at once | started=True port=51648 accepted=2
+PASS  Stage 63 a full room refuses the next socket | refused=1
+PASS  Stage 63 the room has a multi-accept server | NetServer accepts N sockets; NetLink.Accepted wraps one
+PASS  Stage 64 each seat keeps its own purse | p1=300 p2before=200 p2after=202
+PASS  Stage 64 spending on one seat leaves the other alone | after p2 spent, default seat still has its own balance
+PASS  Stage 64 reset drops every seat | owners after reset=0
+PASS  Stage 64 an empty room broadcasts to nobody | broadcast on an empty room is a no-op
+PASS  Stage 64 any seat can own a base | owners=3
+PASS  Stage 64 waves reach every standing base | host=34 p1=33 p2=33
+PASS  Stage 64 moving a base retires the old one | count=4 alive=3
+PASS  Stage 64 a seat never fights itself | self pair is peaceful by definition
+PASS  Stage 64 a room starts at peace | co-op is the default; war is an explicit act
+PASS  Stage 64 a declared war holds in both directions | pairs=1
+PASS  Stage 64 leaving clears that seat's wars | forgotten=1
+PASS  Stage 65 difficulty grows with the room | solo=1 eight=4
+PASS  Stage 65 scaling never shrinks a squad | size=10 amount=5
+PASS  Stage 65 a squad knows its seat | handles are attributed, not guessed
+PASS  Stage 65 another seat's squad cannot be ordered | accepted moves=2
+PASS  Stage 65 an absurd coordinate is clamped to the map | x=-4000 z=-4000
+PASS  Stage 65 pacts survive a save and a reload | pairs=1
+PASS  Stage 65 a malformed pact row is dropped, not fatal | kept=1
+PASS  Stage 65 a raid moves stock between colonies | victim 300->291 raider 210->219
+PASS  Stage 65 one raid tick is capped | moved=5
+PASS  Stage 65 a peaceful room has no PvP targets | co-op players cannot accidentally fight each other
+PASS  Stage 65 PvP finds the nearest enemy squad | enemy=p0
+PASS  Stage 65 making peace removes the target | peace table consulted before targeting
+PASS  Stage 65 standing next to an enemy base loots it | raids=1 victim 300->291
+PASS  Stage 65 a rewound clock does not pay a second raid | load writes the clock back to zero
+PASS  Stage 65 an empty room never scans the world | no second seat, no raid pass
+PASS  Stage 65 the roster carries seats and pacts | seats=2 pacts=1
+PASS  Stage 65 a seat that left stops defending its base | alive=1
+PASS  Stage 65 far-away units are streamed at a lower rate | ticks=1/0/1 (player every tick, wave every third)
+PASS  Stage 65 one delta never exceeds its cap | cap is enforced inside BuildDelta
+PASS  Stage 66 the room password is hashed, not compared as text | sha256 length=64
+PASS  Stage 66 a ban prefers the Steam id over the display name | key=steam:76561198000000001
+PASS  Stage 66 a TCP-only peer is banned by name | key=name:���ҵ�
+PASS  Stage 66 the ban list outlives the session | loaded=2
+PASS  Stage 66 unban removes exactly one entry | remaining=1
+PASS  Stage 66 a large frame is split into several packets | packets=2
+PASS  Stage 66 chunks reassemble into the original frame | type=4 len=49652
+PASS  Stage 66 a frame arriving out of order still reassembles | len=49652
+PASS  Stage 66 joining by Steam id does not require an IP | the id is the route, the IP is only a fallback
+PASS  Stage 67 a district is decided by where you built | same 25 m cell = same district; every district is reachable
+PASS  Stage 67 every district gives one thing and needs another | no district is self-sufficient, which is what makes a market
+PASS  Stage 67 an hour in your district pays its specialty | ҩƷ 10->12
+PASS  Stage 67 a rewound clock does not pay a storm of hours | rewind paid 0, the next hour paid 1
+PASS  Stage 67 dispatching a convoy loads it and walks it out | refusal=none loaded=20
+PASS  Stage 67 a convoy cannot be loaded with goods you do not have | the purse is checked, not assumed
+PASS  Stage 67 goods arrive and the return half is loaded | leg=1 events=2 p2food=200->220 p2ammo=120->110 cargo=10
+PASS  Stage 67 the return leg pays the sender | state=1
+PASS  Stage 67 a truce partner does not touch your carts | cargo=100
+PASS  Stage 67 a hostile squad on the road takes a cut | cargo=70 raids=1
+PASS  Stage 67 a wiped-out convoy loses the cargo | state=2
+PASS  Stage 67 convoys survive a save and a reload | count=1
+PASS  Stage 68 a shared order scales with the room | solo=40 four=160
+PASS  Stage 68 the order asks for one named resource | goal=80
+PASS  Stage 68 a contribution leaves the purse and fills the pool | pool=50
+PASS  Stage 68 finishing the order pays every seated player | done=True p0 wood=180
+PASS  Stage 68 a finished order cannot be paid into again | no double reward
+PASS  Stage 68 a closed window starts the next order | id=1
+PASS  Stage 68 a rewound clock does not roll a hundred orders | a load rewinds the hour key
+PASS  Stage 68 hostile acts build a war score | ս������ 14 �� �� 3
+PASS  Stage 68 a truce partner cannot take your headquarters | captures=0
+PASS  Stage 68 walking away resets the siege | half=100 after=0
+PASS  Stage 68 holding the ground takes the base | captures=1 owner=p1
+PASS  Stage 68 a capture is worth more than a raid | score=64
+PASS  Stage 69 an event keeps its actor across the wire | �� ������ �� �ĳ��ӣ����� ��7
+PASS  Stage 69 the feed keeps the latest events first | count=1
+PASS  Stage 69 both sides can see the siege and its number | attack=������Χ�� �ף�120/300 �� | defend=������ �� Χ����120/300 ��
+PASS  Stage 69 the attacker is named, not anonymous | attacker=p1
+PASS  Stage 69 a bigger room raises the wave each base receives | solo=1 four=7 eight=12
+PASS  Stage 69 the five districts form a closed supply ring | every shortage has exactly one supplier district
+PASS  Stage 69 the hint names the district and the player who has it | ȱҩƷ �� ҽҩ������
+PASS  Stage 69 each district has a single-letter map glyph | F/D
+PASS  Stage 69 a room ends only at the shared goal | ����Ŀ�꣺�� 21 �� + ��� 3 �����϶������� 5/21 �죬1/3 ����
+PASS  Stage 69 surviving the goal wins for the whole room | ȫ��ʤ��
+PASS  Stage 69 the verdict reaches every guest | day=21 orders=3
+PASS  Stage 69 losing every base ends the room | result=2
+PASS  Stage 76 all three throttle consumers are bound | hooks=3 ready=True
+PASS  Stage 76 a tile grid stops paying 10 s per tile | IsValid() is false on this install, so vanilla slept 10 s per tile
+PASS  Stage 76 the stats pass stops paying 1 s per tile | the info panel waited tiles x 1 s before it could render
+PASS  Stage 76 the server list is not cut down to one request | MaxRequests=1 is what serialised every tile
+PASS  Stage 76 the request cap follows the config | cap=12
+PASS  Stage 76 a typo cannot open a hundred sockets
+PASS  Stage 76 with the option off vanilla timing stays | the switch must be a real off, not a cosmetic one
+FAIL  PROBE-REWIND night raids re-anchor after an older save is loaded | decision after GameplayTime 72000 -> 0 = None
+HARNESS: FAIL (1 failures)

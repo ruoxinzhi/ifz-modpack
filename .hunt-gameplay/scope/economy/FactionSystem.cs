@@ -1,0 +1,530 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using HarmonyLib;
+
+namespace IFZ.ModPack
+{
+    /// <summary>
+    /// Faction politics: the colony is not one happy family. Named citizens belong to three
+    /// blocs (workers, soldiers, old-timers). Every few days the unhappiest bloc raises a
+    /// demand; the player concedes (pays real resources), refuses (loyalty), or suppresses
+    /// (loyalty, but a short strike holiday). Low loyalty makes that bloc work slower, and the
+    /// soldiers may refuse to fire. Nothing here exists in vanilla: vanilla has laws, but no
+    /// factions, no demands, no strikes, no internal legitimacy.
+    ///
+    /// Verified consumers: Character.WorkerEfficiencyModifier (work speed), Character.Name /
+    /// CharacterInfo.Age / IsSoldier / IsChild (bloc membership), CharacterFightHandler.
+    /// CanAttackThisFrame (soldier refusal), StockroomsController.TryRemoveResource (concessions).
+    /// </summary>
+    [Serializable]
+    public class FactionSection
+    {
+        public bool Enabled = true;
+        public float InitialLoyalty = 0.60f;
+        public int DaysBetweenDemands = 8;
+        public int DemandExpiryDays = 3;
+        public float ConcedeGain = 0.15f;
+        public float RefuseLoss = 0.12f;
+        public float SuppressLoss = 0.25f;
+        public int SuppressComplianceDays = 5;
+        public float RecoveryPerDay = 0.01f;
+        public float StrikeThreshold = 0.30f;
+        public float StrikeEfficiency = 0.70f;
+        public float HighLoyaltyThreshold = 0.80f;
+        public float HighLoyaltyBonus = 0.05f;
+        public float SoldierRefusalChance = 0.35f;
+        public int OldTimerAge = 45;
+        public float WorkerFoodCost = 15f;
+        public float SoldierAmmoCost = 25f;
+        public float OldTimerFuelCost = 12f;
+    }
+
+    public enum Faction { None = 0, Workers = 1, Soldiers = 2, OldTimers = 3 }
+
+    /// <summary>Pure loyalty math, no Unity objects.</summary>
+    public static class FactionMath
+    {
+        public static float Clamp01(float v)
+        {
+            if (v < 0f) return 0f;
+            return v > 1f ? 1f : v;
+        }
+
+        public static Faction Classify(bool isSoldier, bool isChild, int age, int oldTimerAge)
+        {
+            if (isChild) return Faction.None;
+            if (isSoldier) return Faction.Soldiers;
+            if (age > 0 && age >= oldTimerAge) return Faction.OldTimers;
+            return Faction.Workers;
+        }
+
+        public static float AfterConcede(float loyalty, FactionSection s)
+        {
+            if (s == null) return loyalty;
+            return Clamp01(loyalty + s.ConcedeGain);
+        }
+
+        public static float AfterRefuse(float loyalty, FactionSection s)
+        {
+            if (s == null) return loyalty;
+            return Clamp01(loyalty - s.RefuseLoss);
+        }
+
+        public static float AfterSuppress(float loyalty, FactionSection s)
+        {
+            if (s == null) return loyalty;
+            return Clamp01(loyalty - s.SuppressLoss);
+        }
+
+        public static float AfterRecovery(float loyalty, int days, FactionSection s)
+        {
+            if (s == null || days <= 0) return loyalty;
+            return Clamp01(loyalty + s.RecoveryPerDay * days);
+        }
+
+        public static bool Striking(float loyalty, bool compliant, FactionSection s)
+        {
+            if (s == null || compliant) return false;
+            return loyalty < s.StrikeThreshold;
+        }
+
+        public static float EfficiencyMultiplier(float loyalty, bool compliant, FactionSection s)
+        {
+            if (s == null) return 1f;
+            if (Striking(loyalty, compliant, s)) return s.StrikeEfficiency;
+            if (loyalty >= s.HighLoyaltyThreshold) return 1f + s.HighLoyaltyBonus;
+            return 1f;
+        }
+
+        public static string FactionName(Faction f)
+        {
+            switch (f)
+            {
+                case Faction.Workers: return "工人";
+                case Faction.Soldiers: return "士兵";
+                case Faction.OldTimers: return "老住户";
+                default: return "无人";
+            }
+        }
+
+        /// <summary>Internal resource id used for the actual stockroom withdrawal.</summary>
+        public static string DemandResourceId(Faction f)
+        {
+            switch (f)
+            {
+                case Faction.Soldiers: return "res_ammo";
+                case Faction.OldTimers: return "res_fuel";
+                default: return "res_food_rations";
+            }
+        }
+
+        /// <summary>Player-facing name; the raw resource id never appears in the prompt.</summary>
+        public static string DemandResourceName(Faction f)
+        {
+            switch (f)
+            {
+                case Faction.Soldiers: return "弹药";
+                case Faction.OldTimers: return "燃料";
+                default: return "口粮";
+            }
+        }
+
+        public static float DemandCost(Faction f, FactionSection s)
+        {
+            if (s == null) return 0f;
+            switch (f)
+            {
+                case Faction.Soldiers: return s.SoldierAmmoCost;
+                case Faction.OldTimers: return s.OldTimerFuelCost;
+                default: return s.WorkerFoodCost;
+            }
+        }
+    }
+
+    public sealed class FactionState
+    {
+        public Faction Faction;
+        public float Loyalty;
+        public int ComplianceUntilDay;
+    }
+
+    /// <summary>Colony-wide faction ledger. Single instance, reset on reload/uninstall.</summary>
+    public static class FactionControl
+    {
+        private static readonly Dictionary<Faction, FactionState> States =
+            new Dictionary<Faction, FactionState>();
+
+        private static int _lastDay = -1;
+        private static int _lastDemandDay = -1;
+        private static Faction _demandFaction = Faction.None;
+        private static int _conceded, _refused, _suppressed, _strikeDays;
+
+        public static int Conceded { get { return _conceded; } }
+        public static int Refused { get { return _refused; } }
+        public static int Suppressed { get { return _suppressed; } }
+        public static int StrikeDays { get { return _strikeDays; } }
+        public static bool HasDemand { get { return _demandFaction != Faction.None; } }
+        public static Faction DemandFaction { get { return _demandFaction; } }
+
+        public static void Reset()
+        {
+            States.Clear();
+            _lastDay = -1;
+            _lastDemandDay = -1;
+            _demandFaction = Faction.None;
+            _conceded = _refused = _suppressed = _strikeDays = 0;
+        }
+
+        public static void Seed(FactionSection s)
+        {
+            if (s == null) return;
+            Ensure(Faction.Workers, s);
+            Ensure(Faction.Soldiers, s);
+            Ensure(Faction.OldTimers, s);
+        }
+
+        private static FactionState Ensure(Faction f, FactionSection s)
+        {
+            FactionState st;
+            if (!States.TryGetValue(f, out st))
+            {
+                st = new FactionState
+                {
+                    Faction = f,
+                    Loyalty = s == null ? 0.6f : s.InitialLoyalty,
+                };
+                States[f] = st;
+            }
+            return st;
+        }
+
+        public static float Loyalty(Faction f)
+        {
+            FactionState st;
+            return States.TryGetValue(f, out st) ? st.Loyalty : 0f;
+        }
+
+        public static bool IsCompliant(Faction f, int day)
+        {
+            FactionState st;
+            return States.TryGetValue(f, out st) && st.ComplianceUntilDay > day;
+        }
+
+        /// <summary>Which bloc a named citizen belongs to right now.</summary>
+        public static Faction FactionOf(object character, FactionSection s)
+        {
+            if (character == null || s == null) return Faction.None;
+            if (GameBridge.CharacterTypeOf(character) != 0) return Faction.None; // human only
+            bool soldier = IsTrue(GameBridge.Member(character, "IsSoldier"));
+            bool child = IsTrue(GameBridge.Member(character, "IsChild"));
+            int age = AgeOf(character);
+            return FactionMath.Classify(soldier, child, age, s.OldTimerAge);
+        }
+
+        /// <summary>Work-speed multiplier from the citizen's bloc loyalty.</summary>
+        public static float EfficiencyMultiplier(object character, int day, FactionSection s)
+        {
+            if (s == null) return 1f;
+            Faction f = FactionOf(character, s);
+            if (f == Faction.None) return 1f;
+            FactionState st = Ensure(f, s);
+            return FactionMath.EfficiencyMultiplier(st.Loyalty, st.ComplianceUntilDay > day, s);
+        }
+
+        /// <summary>Deterministic per-soldier refusal roll; no per-frame randomness.</summary>
+        public static bool SoldierRefuses(object character, int day, FactionSection s)
+        {
+            if (s == null || character == null) return false;
+            if (!IsTrue(GameBridge.Member(character, "IsSoldier"))) return false;
+            FactionState st = Ensure(Faction.Soldiers, s);
+            if (st.ComplianceUntilDay > day) return false;
+            if (st.Loyalty >= s.StrikeThreshold) return false;
+            float chance = s.SoldierRefusalChance * (1f - st.Loyalty);
+            if (chance <= 0f) return false;
+            return StableBucket(character) < (int)(chance * 100f);
+        }
+
+        /// <summary>Advances recovery, counts strike-days and raises one demand when due.</summary>
+        public static void OnDay(int day, FactionSection s)
+        {
+            if (s == null || day <= 0) return;
+            if (_lastDay < 0)
+            {
+                _lastDay = day;
+                _lastDemandDay = day;
+                Seed(s);
+                return;
+            }
+            // F-008: a loaded save rewinds the day counter. Re-anchor instead of freezing.
+            if (day < _lastDay)
+            {
+                _lastDay = day;
+                _lastDemandDay = day;
+                return;
+            }
+            if (day == _lastDay) return;
+
+            int elapsed = day - _lastDay;
+            _lastDay = day;
+            foreach (FactionState st in States.Values)
+                st.Loyalty = FactionMath.AfterRecovery(st.Loyalty, elapsed, s);
+
+            bool anyStrike = false;
+            foreach (FactionState st in States.Values)
+                if (st.Loyalty < s.StrikeThreshold && st.ComplianceUntilDay <= day) anyStrike = true;
+            if (anyStrike) _strikeDays++;
+
+            if (_demandFaction == Faction.None && day - _lastDemandDay >= s.DaysBetweenDemands)
+                StartDemand(day, s);
+        }
+
+        private static void StartDemand(int day, FactionSection s)
+        {
+            Faction f = LowestFaction(s);
+            Ensure(f, s);
+            _demandFaction = f;
+            _lastDemandDay = day;
+
+            Decision d = new Decision
+            {
+                Id = "faction_" + f + "_" + day,
+                Title = "【" + FactionMath.FactionName(f) + "】提出诉求",
+                Body = DemandBody(f),
+                ExpiresOnDay = day + s.DemandExpiryDays,
+                OnExpire = delegate { ResolveRefuse(f, s); }
+            };
+            d.Options.Add(new DecisionOption
+            {
+                Label = "让步：给 " + FactionMath.DemandCost(f, s).ToString("0") + " "
+                        + FactionMath.DemandResourceName(f) + "，人心会暖一些",
+                Resolve = delegate { ResolveConcede(f, s); }
+            });
+            d.Options.Add(new DecisionOption
+            {
+                Label = "拒绝：不给，人心会冷一截",
+                Resolve = delegate { ResolveRefuse(f, s); }
+            });
+            d.Options.Add(new DecisionOption
+            {
+                Label = "压下：" + s.SuppressComplianceDays + " 天内不会停工，只是怨气更重",
+                Resolve = delegate { ResolveSuppress(f, s); }
+            });
+            DecisionPanel.Push(d);
+            ModPackLog.Info("faction demand | " + f + " | day=" + day
+                            + " | loyalty=" + Loyalty(f).ToString("0.00"));
+        }
+
+        private static Faction LowestFaction(FactionSection s)
+        {
+            Faction best = Faction.Workers;
+            float lowest = float.MaxValue;
+            Faction[] all = { Faction.Workers, Faction.Soldiers, Faction.OldTimers };
+            for (int i = 0; i < all.Length; i++)
+            {
+                FactionState st = Ensure(all[i], s);
+                if (st.Loyalty < lowest)
+                {
+                    lowest = st.Loyalty;
+                    best = all[i];
+                }
+            }
+            return best;
+        }
+
+        public static void ResolveConcede(Faction f, FactionSection s)
+        {
+            if (s == null || f == Faction.None) return;
+            FactionState st = Ensure(f, s);
+            string resource = FactionMath.DemandResourceId(f);
+            float cost = FactionMath.DemandCost(f, s);
+            bool paid = GameBridge.ConsumeResource(resource, cost);
+            st.Loyalty = FactionMath.AfterConcede(st.Loyalty, s);
+            if (!paid)
+            {
+                st.Loyalty = FactionMath.Clamp01(st.Loyalty - s.ConcedeGain * 0.5f);
+                ModPackLog.Warn("faction concession not fully paid | " + f
+                                + " wanted " + cost.ToString("0") + " " + resource);
+            }
+            _conceded++;
+            ClearDemand();
+        }
+
+        public static void ResolveRefuse(Faction f, FactionSection s)
+        {
+            if (s == null || f == Faction.None) return;
+            FactionState st = Ensure(f, s);
+            st.Loyalty = FactionMath.AfterRefuse(st.Loyalty, s);
+            _refused++;
+            ClearDemand();
+        }
+
+        public static void ResolveSuppress(Faction f, FactionSection s)
+        {
+            if (s == null || f == Faction.None) return;
+            FactionState st = Ensure(f, s);
+            st.Loyalty = FactionMath.AfterSuppress(st.Loyalty, s);
+            int today = _lastDay > 0 ? _lastDay : GameBridge.Day;
+            st.ComplianceUntilDay = today + s.SuppressComplianceDays;
+            _suppressed++;
+            ClearDemand();
+        }
+
+        private static void ClearDemand()
+        {
+            _demandFaction = Faction.None;
+        }
+
+        public static string StatsLine()
+        {
+            return "factions | w=" + Loyalty(Faction.Workers).ToString("0.00")
+                   + " s=" + Loyalty(Faction.Soldiers).ToString("0.00")
+                   + " o=" + Loyalty(Faction.OldTimers).ToString("0.00")
+                   + " demands=" + (_conceded + _refused + _suppressed)
+                   + " strikeDays=" + _strikeDays;
+        }
+
+        private static bool IsTrue(object value)
+        {
+            return value is bool && (bool)value;
+        }
+
+        private static int AgeOf(object character)
+        {
+            object info = GameBridge.Member(character, "CharacterInfo");
+            if (info == null) return -1;
+            object age = GameBridge.Member(info, "Age");
+            return age is int ? (int)age : -1;
+        }
+
+        private static int StableBucket(object character)
+        {
+            object id = GameBridge.Member(character, "Id");
+            string key = id as string;
+            if (string.IsNullOrEmpty(key))
+            {
+                object name = GameBridge.Member(character, "Name");
+                key = name as string;
+            }
+            if (string.IsNullOrEmpty(key)) key = "citizen";
+            int hash = 17;
+            for (int i = 0; i < key.Length; i++) hash = hash * 31 + key[i];
+            int bucket = hash % 100;
+            return bucket < 0 ? -bucket : bucket;
+        }
+
+        private static string DemandBody(Faction f)
+        {
+            switch (f)
+            {
+                case Faction.Soldiers:
+                    return "弹药见底。士兵要求补一批，否则下次尸潮他们不出墙。";
+                case Faction.OldTimers:
+                    return "天冷了。老住户要求先给他们那几栋楼供暖，否则他们要搬走。";
+                default:
+                    return "口粮见底。工人要求每人多一份，否则明天没人上工。";
+            }
+        }
+    }
+
+    public static class FactionPatches
+    {
+        private const string HarmonyId = "ifz.modpack.faction";
+        private static readonly Harmony Harmony = new Harmony(HarmonyId);
+        private static bool _applied;
+        private static FactionSection _s;
+
+        public static bool Applied { get { return _applied; } }
+
+        public static int Apply(ModPackConfig cfg)
+        {
+            RemoveAll();
+            if (cfg == null || !cfg.Enabled) return 0;
+            FactionSection section = cfg.Faction;
+            if (section == null || !section.Enabled)
+            {
+                ModPackLog.VerboseInfo("faction layer disabled by config");
+                return 0;
+            }
+
+            Type character = ReflectionUtil.FindType("Gameplay.Units.Characters.Character");
+            Type fightHandler = ReflectionUtil.FindType("Gameplay.Units.Characters.CharacterFightHandler");
+            if (character == null || fightHandler == null)
+            {
+                ModPackLog.Warn("faction layer skipped: Character/CharacterFightHandler not found");
+                return 0;
+            }
+
+            _s = section;
+            FactionControl.Seed(section);
+            int applied = 0;
+
+            // 1. a striking bloc works slower.
+            PropertyInfo efficiency = character.GetProperty("WorkerEfficiencyModifier",
+                BindingFlags.Public | BindingFlags.Instance);
+            MethodInfo efficiencyGet = efficiency == null ? null : efficiency.GetGetMethod();
+            if (efficiencyGet != null)
+            {
+                Harmony.Patch(efficiencyGet, null, new HarmonyMethod(typeof(FactionPatches)
+                    .GetMethod("EfficiencyPostfix", BindingFlags.Public | BindingFlags.Static)));
+                applied++;
+            }
+
+            // 2. a disloyal soldier may refuse to fire.
+            MethodInfo canAttack = fightHandler.GetMethod("CanAttackThisFrame",
+                BindingFlags.Public | BindingFlags.Instance);
+            if (canAttack != null)
+            {
+                Harmony.Patch(canAttack, new HarmonyMethod(typeof(FactionPatches)
+                    .GetMethod("RefusePrefix", BindingFlags.Public | BindingFlags.Static)), null);
+                applied++;
+            }
+
+            _applied = applied > 0;
+            ModPackLog.Info("faction layer armed | hooks=" + applied
+                            + " demandEvery=" + section.DaysBetweenDemands + "d"
+                            + " strike<" + section.StrikeThreshold
+                            + " oldTimerAge=" + section.OldTimerAge);
+            return applied;
+        }
+
+        public static void RemoveAll()
+        {
+            try { Harmony.UnpatchAll(HarmonyId); }
+            catch (Exception e) { ModPackLog.Warn("faction unpatch failed: " + e.Message); }
+            _applied = false;
+            _s = null;
+            FactionControl.Reset();
+            DecisionPanel.Reset();
+        }
+
+        public static void Tick()
+        {
+            // DecisionPanel.Expire is the ONLY auto-settle driver for every card
+            // (faction demands, night cards, chore results). It must run for all
+            // of them regardless of which gameplay layers are armed - audit F-003.
+            if (_applied && _s != null)
+            {
+                int day = GameBridge.Day;
+                FactionControl.OnDay(day, _s);
+            }
+            DecisionPanel.Expire(GameBridge.Day);
+            DecisionPanel.Tick();
+        }
+
+        public static void EfficiencyPostfix(object __instance, ref float __result)
+        {
+            if (!_applied || _s == null) return;
+            float m = FactionControl.EfficiencyMultiplier(__instance, GameBridge.Day, _s);
+            if (m > 1.0001f || m < 0.9999f) __result *= m;
+        }
+
+        public static bool RefusePrefix(object __instance)
+        {
+            if (!_applied || _s == null) return true;
+            object owner = GameBridge.OwnerOf(__instance);
+            if (owner == null) return true;
+            return !FactionControl.SoldierRefuses(owner, GameBridge.Day, _s);
+        }
+    }
+}

@@ -1,0 +1,9 @@
+CODE GRAPH  C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\modpack\src   files=90   edges=0   cross-area seams=0
+DEPENDENCY map, not a call graph. An edge means coupled, not buggy; read the bodies.
+
+HUBS (high fan-in: a defect here propagates to many modules)  top 40
+
+CROSS-AREA SEAMS (business chains cross here; trace these first)  top 40
+  (none: all edges stay inside one top-level area; use the hub list + edges)
+
+EXTERNAL deps (outside corpus = blind spots for chain tracing)  top 15

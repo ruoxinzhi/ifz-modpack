@@ -2125,6 +2125,36 @@ def main():
           harness_src.count("Stage 76 ") >= 7,
           "source shape alone would not catch a reflection write that silently fails")
 
+    # ---- Stage 77: night raids survive a GameplayTime rewind ------------------------
+    gameplay77 = (MOD / "src" / "GameplayPatches.cs").read_text(encoding="utf-8")
+    g77_lines = [l.strip() for l in gameplay77.splitlines()]
+    check("Stage 77 the raid clock re-anchors before any absolute-time comparison",
+          any(l == "if (_lastSpawnTime >= 0f && (now < _lastSpawnTime || now < _lastRaidTime))"
+              for l in g77_lines)
+          and any(l == "_suppressUntil = -1f;" for l in g77_lines)
+          and "Stage 77 a save rewind re-anchors" in harness_src,
+          "an older save resets GameplayTime to 0; the stale cursor froze night raids for the session")
+
+    # ---- Stage 78: the host load hook restores the co-op ledger ---------------------
+    np78 = (MOD / "src" / "NetPatches.cs").read_text(encoding="utf-8")
+    np78_lines = [l.strip() for l in np78.splitlines()]
+    check("Stage 78 the host load hook restores the ledger, not the ban list twice",
+          any(l == "NetCoop.Load(AssetDir());" for l in np78_lines)
+          and sum(1 for l in np78_lines if l == "NetAdmin.Load(AssetDir());") == 1,
+          "two identical NetAdmin.Load lines meant coop.json / purse files were never read")
+
+    # ---- Stage 79: failed security seeding is retryable ------------------------------
+    sec79 = (MOD / "src" / "SecuritySystem.cs").read_text(encoding="utf-8")
+    s79_lines = [l.strip() for l in sec79.splitlines()]
+    check("Stage 79 a failed hideouts probe is distinguishable from zero cleared lairs",
+          all(line in s79_lines for line in (
+              "if (controller == null) return -1;",
+              "if (m == null) return -1;",
+              "if (cleared >= 0)",
+              "if (SecurityControl.LairsCleared != 0)"))
+          and harness_src.count("Stage 79 ") >= 2,
+          "0 is a valid saved count; only -1 may mean 'probe failed, retry next tick'")
+
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({
         "checks": results, "passed": passed, "total": len(results),

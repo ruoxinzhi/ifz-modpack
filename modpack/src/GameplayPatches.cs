@@ -93,6 +93,17 @@ namespace IFZ.ModPack
             if (!Armed || cfg == null || !cfg.Enabled) return RaidDecision.None;
             if (hourSeconds <= 0f) return RaidDecision.None;
 
+            // F-008: loading an older save resets GameplayTime to 0. Re-anchor BEFORE any
+            // absolute-time comparison, otherwise the negative deltas and a stale reprieve
+            // from the old timeline freeze the director for the rest of the session.
+            if (_lastSpawnTime >= 0f && (now < _lastSpawnTime || now < _lastRaidTime))
+            {
+                _lastSpawnTime = now;
+                _lastRaidTime = now;
+                _suppressUntil = -1f;
+                return RaidDecision.None;
+            }
+
             // A reprieve (event card or a repelled horde) stops all organized attacks.
             if (IsSuppressed(now)) return RaidDecision.None;
 

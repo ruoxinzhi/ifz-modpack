@@ -1,0 +1,16 @@
+=== C10 gift delegate invocations ===
+modpack/src/NetMenus.cs:67:        public static Action GiftFood;
+modpack/src/NetMenus.cs:68:        public static Action GiftAmmo;
+modpack/src/NetPatches.cs:348:            NetMenus.GiftFood = delegate
+modpack/src/NetPatches.cs:352:            NetMenus.GiftAmmo = delegate
+modpack/src/NetPatches.cs:741:            NetMenus.GiftFood = null;
+modpack/src/NetPatches.cs:742:            NetMenus.GiftAmmo = null;
+Binary file modpack/tests/bin/Release/net8.0/IFZ.ModPack.Tests.dll matches
+Binary file modpack/tests/obj/Release/net8.0/IFZ.ModPack.Tests.dll matches
+Binary file modpack/tests/obj/Release/net8.0/ref/IFZ.ModPack.Tests.dll matches
+Binary file modpack/tests/obj/Release/net8.0/refint/IFZ.ModPack.Tests.dll matches
+=== C11 recall commands ===
+modpack/src/NetTrade.cs:168:        public static bool Cancel(string owner, int id)
+=== C12 coop.json readers ===
+modpack/src/NetCoop.cs:511:        private const string CoopFile = "coop.json";
+=== C13 objective restore ===

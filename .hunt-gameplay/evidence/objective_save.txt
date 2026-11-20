@@ -1,0 +1,13 @@
+# save-survival claim -- modpack/src/NetObjective.cs
+17: /// the clock that already exist, and it survives a save.
+
+# paper shape/restoration -- modpack/src/NetCoop.cs
+647: NetEnding.Import(paper.Ending);
+670: private sealed class CoopSave
+687: public NetEnding.Paper Ending;
+
+# max merge -- modpack/src/NetEnding.cs
+71: if (ordersCompleted > s.Orders) s.Orders = ordersCompleted;
+
+# reset -- modpack/src/NetPatches.cs
+691: NetObjective.Reset();

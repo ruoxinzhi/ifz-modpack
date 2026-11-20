@@ -332,32 +332,47 @@ namespace IFZ.ModPack
                 if (day <= 0) return;
                 if (!_seeded)
                 {
-                    _seeded = true;
                     // A loaded save already has cleared lairs; without seeding the rating would
-                    // restart at zero every session.
+                    // restart at zero every session. Latching before the probe succeeds used to
+                    // burn the one attempt when the controller was not ready yet.
                     if (_controller == null)
                         _controller = GameBridge.Resolve("Gameplay.Units.Enemy.Hideouts.HideoutsController");
-                    if (SecurityControl.LairsCleared == 0)
-                        SecurityControl.SeedFromCleared(SavedClearedLairs(), _s);
+                    if (SecurityControl.LairsCleared != 0)
+                    {
+                        _seeded = true;
+                    }
+                    else
+                    {
+                        int cleared = SavedClearedLairs();
+                        if (cleared >= 0)
+                        {
+                            SecurityControl.SeedFromCleared(cleared, _s);
+                            _seeded = true;
+                        }
+                    }
                 }
                 SecurityControl.DecayToDay(day, _s);
             }
             catch (Exception e) { ModPackLog.VerboseInfo("security tick: " + e.Message); }
         }
 
-        /// <summary>Loaded saves already have cleared lairs; seed the rating so it is not reset.</summary>
+        /// <summary>
+        /// Loaded saves already have cleared lairs; seed the rating so it is not reset.
+        /// -1 means "probe failed, retry next tick" - 0 is a valid saved count and must
+        /// remain distinguishable from an unready controller or a reflection miss.
+        /// </summary>
         private static int SavedClearedLairs()
         {
             try
             {
                 object controller = _controller;
-                if (controller == null) return 0;
+                if (controller == null) return -1;
                 MethodInfo m = GameBridge.Method(controller.GetType(), "GetAllClearedHideoutsCount");
-                if (m == null) return 0;
+                if (m == null) return -1;
                 object total = m.Invoke(controller, null);
-                return total is int ? (int)total : 0;
+                return total is int ? (int)total : -1;
             }
-            catch (Exception) { return 0; }
+            catch (Exception) { return -1; }
         }
 
         private static object _controller;

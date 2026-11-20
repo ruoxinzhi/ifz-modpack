@@ -5820,6 +5820,51 @@ public static class Program
             LoadSpeedPatches.RemoveAll();
             TilesGraphicManager.MaxDownloadTiles = 30;
 
+            // ---- Stage 77: the night-raid clock survives a save rewind ------------
+            ThreatDirector.Arm(new GameplaySection());
+            ThreatDirector.Evaluate(72000f, 2, 10f, 0f);       // baseline
+            ThreatDirector.OnSwarmSpawned(72000f);
+            ThreatDirector.Suppress(72000f, 600f);              // reprieve from the old timeline
+            RaidDecision raidAfterRewind = ThreatDirector.Evaluate(0f, 2, 10f, 0f);
+            Check("Stage 77 a save rewind re-anchors the raid clock and drops stale reprieve",
+                  raidAfterRewind == RaidDecision.None && !ThreatDirector.IsSuppressed(0f),
+                  "decision=" + raidAfterRewind + " suppressed=" + ThreatDirector.IsSuppressed(0f));
+            RaidDecision raidResumed = ThreatDirector.Evaluate(30f, 2, 10f, 0f);
+            Check("Stage 77 night raids resume on the new timeline",
+                  raidResumed == RaidDecision.NightRaid, "decision=" + raidResumed);
+            ThreatDirector.Reset();
+
+            // ---- Stage 79: a failed hideouts probe must not burn the seed ----------
+            SecurityControl.Reset();
+            Type secPatch = typeof(SecurityPatches);
+            const BindingFlags seedFlags = BindingFlags.NonPublic | BindingFlags.Static;
+            FieldInfo seedApplied = secPatch.GetField("_applied", seedFlags);
+            FieldInfo seedSection = secPatch.GetField("_s", seedFlags);
+            FieldInfo seedFlag = secPatch.GetField("_seeded", seedFlags);
+            FieldInfo seedCtrl = secPatch.GetField("_controller", seedFlags);
+            seedApplied.SetValue(null, true);
+            seedSection.SetValue(null, new SecuritySection());
+            seedFlag.SetValue(null, false);
+            seedCtrl.SetValue(null, new object());          // controller without the probe method
+            Controllers.Time.TimeController.Day = 3;
+            Controllers.Time.TimeController.IsPaused = false;
+            SecurityPatches.Tick();
+            Check("Stage 79 a failed hideouts probe keeps the seed pending",
+                  !(bool)seedFlag.GetValue(null) && SecurityControl.Security == 0f,
+                  "seeded=" + seedFlag.GetValue(null) + " rating=" + SecurityControl.Security);
+            seedCtrl.SetValue(null, new Gameplay.Units.Enemy.Hideouts.HideoutsController
+            {
+                ClearedCount = 5
+            });
+            SecurityPatches.Tick();
+            Check("Stage 79 a later successful probe seeds the earned rating",
+                  (bool)seedFlag.GetValue(null) && SecurityControl.Security > 0.5f,
+                  "seeded=" + seedFlag.GetValue(null) + " rating=" + SecurityControl.Security);
+            seedApplied.SetValue(null, false);
+            seedFlag.SetValue(null, false);
+            seedCtrl.SetValue(null, null);
+            SecurityControl.Reset();
+
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");
             return _failures == 0 ? 0 : 1;

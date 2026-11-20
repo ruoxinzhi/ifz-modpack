@@ -1,0 +1,45 @@
+WIRING SWEEP  C:\Users\Administrator\WorkBuddy\2026-11-10-20-39-38\ifz-mod-dev\modpack\src   scanned 90 files   (leads: 170)
+LEADS, NOT FINDINGS. Confirm by reading the site; kill any lead that has a dynamic/reflection explanation.
+
+[no_parity] 0 leads  (0 -- scanner may not cover this stack; absence is NOT proof of health)
+
+[dom_parity] 0 leads  (0 -- scanner may not cover this stack; absence is NOT proof of health)
+
+[swallowed_error] 153 leads
+  CombatPatches.cs:580  empty catch block
+  ExpeditionSystem.cs:476  empty catch block
+  GameBridge.cs:79  empty catch block
+  LoadSpeed.cs:751  empty catch block
+  MenuInject.cs:197  empty catch block
+  ModPackHud.cs:299  empty catch block
+  ... 147 more in [swallowed_error] (--check swallowed_error --per 40)
+
+[trivial_stub] 0 leads  (0 -- scanner may not cover this stack; absence is NOT proof of health)
+
+[fire_forget] 0 leads  (0 -- scanner may not cover this stack; absence is NOT proof of health)
+
+[dead_knob] 0 leads  (0 -- scanner may not cover this stack; absence is NOT proof of health)
+
+[config_parity] 0 leads  (0 -- scanner may not cover this stack; absence is NOT proof of health)
+
+[i18n_parity] 0 leads  (0 -- scanner may not cover this stack; absence is NOT proof of health)
+
+[multi_handler] 0 leads  (0 -- scanner may not cover this stack; absence is NOT proof of health)
+
+[orphan_file] 17 leads
+  BuildFreedom.cs:1  nothing imports, links, or mentions 'buildfreedom': file is unreachable by static wiring
+  ColonyEvents.cs:1  nothing imports, links, or mentions 'colonyevents': file is unreachable by static wiring
+  DecoySystem.cs:1  nothing imports, links, or mentions 'decoysystem': file is unreachable by static wiring
+  ExpeditionSystem.cs:1  nothing imports, links, or mentions 'expeditionsystem': file is unreachable by static wiring
+  FactionSystem.cs:1  nothing imports, links, or mentions 'factionsystem': file is unreachable by static wiring
+  InfectionSystem.cs:1  nothing imports, links, or mentions 'infectionsystem': file is unreachable by static wiring
+  ... 11 more in [orphan_file] (--check orphan_file --per 40)
+
+[dead_symbol] 0 leads  (0 -- scanner may not cover this stack; absence is NOT proof of health)
+
+[assert_in_prod] 0 leads  (0 -- scanner may not cover this stack; absence is NOT proof of health)
+
+[stale_marker] 0 leads  (0 -- scanner may not cover this stack; absence is NOT proof of health)
+
+[suppression] 0 leads  (0 -- scanner may not cover this stack; absence is NOT proof of health)
+

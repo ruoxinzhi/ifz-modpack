@@ -1,0 +1,16 @@
+# start gate vs displayed duration -- modpack/src/DecoySystem.cs
+78: if (squad == null) return "未选择小队";
+79: if (Active) return "已有一个诱饵在运作";
+80: if (now < _cooldownUntil) return "诱饵冷却中";
+81: if (s.AmmoPerHour > 0f && ammoStock < s.AmmoPerHour) return "弹药不足";
+82: 
+83: _squad = squad;
+84: _startedAt = now;
+85: _hoursLeft = s.DurationHours;
+114: while (DecoyMath.SettlementDue(now, _hourCursor, hour) && Active)
+124: }
+150: public static string StatusLine()
+151: {
+152: if (!Active) return "";
+153: return "诱饵还撑 " + _hoursLeft.ToString("0.0") + " 小时，已经引走 " + _redirects + " 波";
+154: }

@@ -1,0 +1,70 @@
+=== TimeController.Init (game assembly, real IL decompiled) ===
+	public void Init(TimeData timeData, GeoCoordinate geoCoordinate)
+	{
+		_geoCoordinate = geoCoordinate;
+		ClockSecondsToGameplaySecondsRatio = 86400 / DayLengthInSeconds;
+		SetCurrentDayGts(timeData.GameplaySeconds);
+		DaysPerYear = _gameConfig.daysPerYear;
+		SetDayOfYearInGame(timeData.DayOfYearInGame);
+		UpdateSunHours();
+		GameplayTime = 0f;
+		Character.LastTimeWorkersAttacked = -100f;
+=== ThreatDirector cursor declaration / baseline / update ===
+        private static float _lastSpawnTime = -1f;
+        private static float _lastRaidTime = -1f;
+        private static int _nightRaids;
+        private static int _forcedRaids;
+        private static float _suppressUntil = -1f;
+
+        public static int NightRaids { get { return _nightRaids; } }
+        public static int ForcedRaids { get { return _forcedRaids; } }
+
+        public static void Reset()
+        {
+            _lastSpawnTime = -1f;
+            _lastRaidTime = -1f;
+            _nightRaids = 0;
+        /// <summary>Called whenever any swarm is created (ours or the game's own).</summary>
+        public static void OnSwarmSpawned(float now)
+        {
+            _lastSpawnTime = now;
+            _lastRaidTime = now;
+        }
+
+            if (_lastSpawnTime < 0f)
+            {
+                _lastSpawnTime = now;
+                _lastRaidTime = now;
+                return RaidDecision.None;
+            }
+
+            float sinceSpawn = now - _lastSpawnTime;
+            if (cfg.QuietEscalation && sinceSpawn >= cfg.QuietHoursBeforeForcedRaid * hourSeconds)
+                return RaidDecision.QuietEscalation;
+
+            if (cfg.NightRaids && IsNight(hour, cfg.NightStartHour, cfg.NightEndHour))
+            {
+                float sinceRaid = now - _lastRaidTime;
+                // Gunfire is loud: heat from the noise layer raises the nightly chance.
+                float chance = cfg.RaidChancePerHour + NoiseHeat.RaidChanceBonus;
+                if (chance > 1f) chance = 1f;
+=== all callers of ThreatDirector.Reset / OnSwarmSpawned ===
+modpack/src/GameplayPatches.cs:215:            ThreatDirector.OnSwarmSpawned(Now());
+modpack/src/GameplayPatches.cs:228:                ThreatDirector.OnSwarmSpawned(Now());
+modpack/src/GameplayPatches.cs:256:                ThreatDirector.OnSwarmSpawned(now);
+=== F-008 contract scope ===
+                    "VeterancySystem.cs", "RationingSystem.cs", "LogisticsSystem.cs"]
+    cursor_src = {f: (MOD / "src" / f).read_text(encoding="utf-8") for f in cursor_files}
+    security_src = (MOD / "src" / "SecuritySystem.cs").read_text(encoding="utf-8")
+    check("F-008 every per-hour cursor re-anchors when GameplayTime rewinds",
+          all("if (dt <= 0f) return;" not in s for s in cursor_src.values())
+          and all(re.search(r"if \(dt <= 0f\) \{ _last\w+ = now; return; \}", s)
+                  for s in cursor_src.values())
+          and "if (day < _lastDecayDay) { _lastDecayDay = day; return; }" in security_src,
+=== sibling guard (CombatPatches:684-689) ===
+            float dt = now - _lastTick;
+            // F-008: loading an older save resets GameplayTime to 0. Re-anchor the cursor instead
+            // of returning early, otherwise every later delta stays negative and bleeding stops
+            // for the whole session.
+            if (dt <= 0f) { _lastTick = now; return; }
+            _lastTick = now;
