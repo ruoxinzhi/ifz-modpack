@@ -848,9 +848,16 @@ namespace IFZ.ModPack
                    delegate { Run(CycleTruce); Refresh(); });
         }
 
+        /// <summary>
+        /// Set by a delegate that refused the command (no target, not host, nothing to
+        /// recall). Run() must not report success just because nothing threw.
+        /// </summary>
+        public static bool ActionFailed;
+
         private static bool Run(Action action)
         {
-            try { if (action != null) action(); return true; }
+            ActionFailed = false;
+            try { if (action != null) action(); return !ActionFailed; }
             catch (Exception e) { ModPackLog.Warn("coop action: " + ModPackLog.Detail(e)); return false; }
         }
 

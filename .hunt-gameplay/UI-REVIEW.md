@@ -25,7 +25,9 @@
 | U-2 Alt+数字与原生热键冲突 | **REAL_BUG / needs-review**（与 F-004 同源） | UI 文案（`DecisionPanel.cs:146`）明确要求 Alt+数字，但 Alt 守卫只加在 legacy `UnityEngine.Input` 侧（`:77`）；Rewired 的 `GetGroupN`（GameKeysController.cs:257-261）无 Alt 过滤。同帧两次副作用成立，是否实际触发取决于 Rewired 键位表的修饰键配置——需实机按键确认。 |
 | U-3 被拒绝的命令仍闪成功 | **REAL_BUG**（minor） | `NetMenus.cs:1253` 的 `bool ok = Run(onClick)` 只表示「委托没抛异常」。例如 `NetPatches.cs:464-468` 的 `SendConvoy` 在没有收货人时 `PushNotice(...)` 后直接 `return`，委托没有失败返回通道，于是按钮照常写「✓ 已发送」。同型入口还有 `:481-497` 等。修法：把委托统一改成 `Func<bool>` 或在 PushNotice 拒绝路径上设置共享的「上次动作结果」供按钮读取。 |
 
-**结论：UI 复查只有 1 条静态可确认的缺陷（U-3）、1 条与 F-004 同源待实机（U-2）、1 条不可用静态证据坐实（U-1）。** 本轮不改代码。
+**结论：UI 复查只有 1 条静态可确认的缺陷（U-3）、1 条与 F-004 同源待实机（U-2）、1 条不可用静态证据坐实（U-1）。**
+
+**修复状态（2026-11-20 续）**：U-3 已修——`NetMenus.ActionFailed` + `NetPatches.Refuse(...)`，被拒绝的委托现在会让按钮显示「✕ 没发出去」；Stage 81 新增 2 条宿主断言 + 1 条契约，回归 368/368。U-2 仍与 F-004 一起等实机确认；U-1 仍为 NEEDS_REPRO。
 
 ## 盲点
 - 无真机 Unity 渲染验证：原生克隆按钮的实际布局层次、TMP sprite/字体在用户机器上的表现只能靠反射契约与 `ui_preview.py` 静态检查（当前 43 controls / 0 issues）。

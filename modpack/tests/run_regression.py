@@ -2204,6 +2204,27 @@ def main():
           and "NetMenus.RecallConvoy = null;" in s80["patches"],
           "Cancel used to be declared with a Recall comment and zero callers")
 
+    # ---- Stage 81: UI review + regional-specialty fixes -----------------------------
+    nv81 = (MOD / "src" / "NetView.cs").read_text(encoding="utf-8")
+    nm81 = (MOD / "src" / "NetMenus.cs").read_text(encoding="utf-8")
+    np81 = (MOD / "src" / "NetPatches.cs").read_text(encoding="utf-8")
+    check("Stage 81 the tactical legend stops reusing O for two things",
+          "O 别的玩家" not in nv81
+          and "P 你的小队 · B 被指挥小队 · Z 尸群 · H 主基地" in nv81
+          and "辖区 F农 O油 W林 M工 D医" in nv81,
+          "O was both the oil district and 'another player', which the renderer never draws")
+    check("Stage 81 the cargo cursor compares want and give in the same coordinates",
+          "_wantIndex - 1 == _giveIndex" in np81
+          and "if (_giveIndex == _wantIndex)" not in np81
+          and "回程货不能和装车货是同一种" in np81,
+          "want index 0 means none, n means CargoIds[n-1] - the old check was one slot off")
+    check("Stage 81 a refused button does not flash success",
+          "public static bool ActionFailed;" in nm81
+          and "return !ActionFailed;" in nm81
+          and "NetMenus.ActionFailed = true;" in np81
+          and "Refuse(" in np81,
+          "Run(Action) used to treat 'did not throw' as 'command sent'")
+
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({
         "checks": results, "passed": passed, "total": len(results),

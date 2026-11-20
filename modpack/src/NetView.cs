@@ -82,7 +82,7 @@ namespace IFZ.ModPack
                 for (int c = 0; c < BoardCols; c++) sb.Append(grid[r, c]);
                 sb.Append('\n');
             }
-            sb.Append("P 你的小队 · O 别的玩家 · Z 尸群 · H 主基地");
+            sb.Append("P 你的小队 · B 被指挥小队 · Z 尸群 · H 主基地");
             sb.Append("\n辖区 F农 O油 W林 M工 D医");
             if (!string.IsNullOrEmpty(districtHint)) sb.Append("\n").Append(Escape(districtHint));
             if (_chatHold > 0f && _chat.Length > 0)

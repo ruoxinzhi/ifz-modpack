@@ -5916,6 +5916,19 @@ public static class Program
                   string.Join(",", tradeFx.ToArray()));
             DisturbancePatches.EffectSink = null;
 
+            // ---- Stage 81: a refused action must not look sent --------------------
+            MethodInfo run81 = typeof(NetMenus).GetMethod("Run",
+                BindingFlags.NonPublic | BindingFlags.Static);
+            bool refusedOk = (bool)run81.Invoke(null, new object[]
+            {
+                (Action)delegate { NetMenus.ActionFailed = true; }
+            });
+            Check("Stage 81 a refused action is not reported as sent", !refusedOk,
+                  "Run returned " + refusedOk + " when the delegate refused");
+            bool silentOk = (bool)run81.Invoke(null, new object[] { (Action)delegate { } });
+            Check("Stage 81 a silent action still reports success", silentOk,
+                  "Run returned " + silentOk);
+
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");
             return _failures == 0 ? 0 : 1;

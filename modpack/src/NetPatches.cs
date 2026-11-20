@@ -60,6 +60,16 @@ namespace IFZ.ModPack
         };
         private static readonly float[] CargoAmounts = { 10f, 20f, 50f, 100f };
         private static int _giveIndex = 0, _amountIndex = 1, _wantIndex = 0, _escortIndex = 0;
+
+        /// <summary>
+        /// _wantIndex is 0 = "no return cargo", n = CargoIds[n-1]. Compared with the give
+        /// index it sits one slot to the right, which the old check forgot.
+        /// </summary>
+        private static void AvoidSameCargo()
+        {
+            if (_wantIndex != 0 && _wantIndex - 1 == _giveIndex)
+                _wantIndex = (_wantIndex + 1) % (CargoIds.Length + 1);
+        }
         /// <summary>Anything within this radius of a base is streamed at full rate.</summary>
         private const float InterestRadius = 300f;
         /// <summary>Last GameplayTime the siege clock saw (-1 = none yet).</summary>
@@ -278,7 +288,7 @@ namespace IFZ.ModPack
                 string who = _warCursor;
                 if (string.IsNullOrEmpty(who) || who == _mySeat)
                 {
-                    PushNotice("先在「关系」页选一个对手，再宣战或停战");
+                    Refuse("先在「关系」页选一个对手，再宣战或停战");
                     return;
                 }
                 // Rooms start at peace; this button toggles. Critically, the value we
@@ -322,7 +332,7 @@ namespace IFZ.ModPack
                 NetPvp.Pair pair;
                 if (!NetPvp.TryFindTarget(_mySeat, out pair))
                 {
-                    PushNotice("附近没有可以打的玩家小队");
+                    Refuse("附近没有可以打的玩家小队");
                     return;
                 }
                 NetMessage cmd = NetCmd.EncSquadAttack(pair.Mine, pair.Theirs, NextId());
@@ -337,7 +347,7 @@ namespace IFZ.ModPack
                 float x, z;
                 if (!NetPvp.TryFindRaidTarget(_mySeat, out handle, out x, out z))
                 {
-                    PushNotice("附近没有可抢的基地（先在地图上靠近对方基地）");
+                    Refuse("附近没有可抢的基地（先在地图上靠近对方基地）");
                     return;
                 }
                 NetMessage cmd = NetCmd.EncSquadMove(handle, x, z, NextId());
@@ -359,19 +369,19 @@ namespace IFZ.ModPack
             {
                 if (_hosting)
                 {
-                    PushNotice("你是房主：地图上的总部就是你的基地，不用认领。这个按钮给客机用。", 8f);
+                    Refuse("你是房主：地图上的总部就是你的基地，不用认领。这个按钮给客机用。", 8f);
                     return;
                 }
                 object structure = NetPick.Last;
                 if (structure == null)
                 {
-                    PushNotice("先关掉这个面板，在游戏里点选一栋楼，再回这里点「认领」。", 10f);
+                    Refuse("先关掉这个面板，在游戏里点选一栋楼，再回这里点「认领」。", 10f);
                     return;
                 }
                 float bx, bz;
                 if (!NetPick.PositionOf(structure, out bx, out bz))
                 {
-                    PushNotice("这栋楼的位置没读出来，换一栋试试");
+                    Refuse("这栋楼的位置没读出来，换一栋试试");
                     return;
                 }
                 PushNotice("正在认领…");
@@ -418,7 +428,7 @@ namespace IFZ.ModPack
             NetMenus.CycleGive = delegate
             {
                 _giveIndex = (_giveIndex + 1) % CargoIds.Length;
-                if (_giveIndex == _wantIndex) _wantIndex = (_wantIndex + 1) % (CargoIds.Length + 1);
+                AvoidSameCargo();
                 NetMenus.Redraw();
             };
             NetMenus.CycleAmount = delegate
@@ -429,6 +439,7 @@ namespace IFZ.ModPack
             NetMenus.CycleWant = delegate
             {
                 _wantIndex = (_wantIndex + 1) % (CargoIds.Length + 1);
+                AvoidSameCargo();
                 NetMenus.Redraw();
             };
             NetMenus.CycleEscort = delegate
@@ -463,24 +474,29 @@ namespace IFZ.ModPack
             {
                 if (string.IsNullOrEmpty(_tradeCursor) || _tradeCursor == _mySeat)
                 {
-                    PushNotice("先在「贸易」页选一个收货人");
+                    Refuse("先在「贸易」页选一个收货人");
                     return;
                 }
                 List<int> escortList = NetCoop.SquadsOf(_mySeat);
                 int escort = escortList.Count == 0 ? 0 : escortList[_escortIndex % escortList.Count];
                 string want = _wantIndex == 0 ? "" : CargoIds[_wantIndex - 1];
+                if (want == CargoIds[_giveIndex])
+                {
+                    Refuse("回程货不能和装车货是同一种");
+                    return;
+                }
                 NetMessage cmd = NetCmd.EncTrade(_tradeCursor,
                     CargoIds[_giveIndex], CargoAmounts[_amountIndex],
                     want, want == "" ? 0f : 10f, escort, NextId());
                 string res = _hosting ? RunLocal(cmd) : null;
                 if (!_hosting) Issue(cmd);
                 string who = NetPeerRegistry.NameOf(_tradeCursor);
-                PushNotice(res != null && res.Length > 0 ? res
-                    : "车队出发 → " + who, 10f);
+                if (!string.IsNullOrEmpty(res)) { Refuse(res, 10f); return; }
+                PushNotice("车队出发 → " + who, 10f);
             };
             NetMenus.RecallConvoy = delegate
             {
-                if (!_hosting) { PushNotice("召回要先由房主确认，客机请用贸易页另派车队", 8f); return; }
+                if (!_hosting) { Refuse("召回要先由房主确认，客机请用贸易页另派车队", 8f); return; }
                 IReadOnlyList<NetTrade.Convoy> list = NetTrade.All;
                 NetTrade.Convoy pick = null;
                 for (int i = list.Count - 1; i >= 0; i--)
@@ -492,15 +508,15 @@ namespace IFZ.ModPack
                         break;
                     }
                 }
-                if (pick == null) { PushNotice("没有可召回的在途车队", 6f); return; }
+                if (pick == null) { Refuse("没有可召回的在途车队", 6f); return; }
                 PushNotice(NetTrade.Cancel(_mySeat, pick.Id)
                     ? "车队已掉头回家" : "这车队不归你，召回失败", 8f);
             };
             NetMenus.Kick = delegate(string owner)
             {
-                if (!_hosting) { PushNotice("只有房主能踢人"); return; }
+                if (!_hosting) { Refuse("只有房主能踢人"); return; }
                 NetSession guest = NetRoom.SessionOf(owner);
-                if (guest == null) { PushNotice("这个人已经不在房间里了"); return; }
+                if (guest == null) { Refuse("这个人已经不在房间里了"); return; }
                 string name = NetPeerRegistry.NameOf(owner);
                 NetAdmin.NoteKick(owner, name);
                 PushNotice("已移出：" + name, 6f);
@@ -517,12 +533,12 @@ namespace IFZ.ModPack
             };
             NetMenus.Ban = delegate(string owner)
             {
-                if (!_hosting) { PushNotice("只有房主能封禁"); return; }
+                if (!_hosting) { Refuse("只有房主能封禁"); return; }
                 NetSession guest = NetRoom.SessionOf(owner);
                 string steamId = guest == null ? "" : guest.PeerSteamId;
                 string name = NetPeerRegistry.NameOf(owner);
                 string stored = NetAdmin.Ban(steamId, name);
-                if (stored == null) { PushNotice("没拿到可封禁的身份"); return; }
+                if (stored == null) { Refuse("没拿到可封禁的身份"); return; }
                 NetAdmin.Save(AssetDir());
                 PushNotice("已封禁：" + name + "（" + stored + "）", 8f);
                 NetMenus.Kick(owner);
@@ -1978,6 +1994,13 @@ namespace IFZ.ModPack
         }
 
         /// <summary>Show a line for a few seconds - a refused order must not vanish.</summary>
+        /// <summary>Refuse an action and tell the button, so it cannot flash success.</summary>
+        private static void Refuse(string text, float seconds = 6f)
+        {
+            NetMenus.ActionFailed = true;
+            PushNotice(text, seconds);
+        }
+
         public static void PushNotice(string text)
         {
             PushNotice(text, 6f);
