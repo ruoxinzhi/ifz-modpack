@@ -2225,6 +2225,70 @@ def main():
           and "Refuse(" in np81,
           "Run(Action) used to treat 'did not throw' as 'command sent'")
 
+    # ---- Stage 82: game 0.26.10.21 compatibility -------------------------------------
+    t82 = (MOD / "src" / "NetTreasury.cs").read_text(encoding="utf-8")
+    r82 = (MOD / "src" / "NetRecruit.cs").read_text(encoding="utf-8")
+    c82 = (MOD / "src" / "NetCmd.cs").read_text(encoding="utf-8")
+    p82 = (MOD / "src" / "NetPatches.cs").read_text(encoding="utf-8")
+    s82 = (MOD / "src" / "SolarTermPatches.cs").read_text(encoding="utf-8")
+    e82 = (MOD / "src" / "EnvironmentModel.cs").read_text(encoding="utf-8")
+    b82 = (MOD / "src" / "BuildFreedom.cs").read_text(encoding="utf-8")
+    v82 = (MOD / "src" / "VersionGuard.cs").read_text(encoding="utf-8")
+    check("Stage 82 the purse no longer builds containers positionally",
+          "Activator.CreateInstance(containerType" not in t82
+          and "BindArgs(c.GetParameters(), ContainerArg, out missing)" in t82
+          and "CompleteShell(_stockroomsType, s.Controller)" in t82
+          and "SelfTest(s.Controller)" in t82 and "DetachContainer(" in t82,
+          "0.26.10 inserted EconomyConfig; the shell also needs _workersConfig")
+    check("Stage 82 the purse only uses ResourceIDs the game has",
+          '"res_medicines"' not in p82
+          and '"res_medicines"' not in (MOD / "src" / "NetRegions.cs").read_text(encoding="utf-8")
+          and '{ "res_medicines", "res_drugs" }' in t82,
+          "res_medicines is kept only as a legacy alias for old save files")
+    check("Stage 82 recruiting fills the native call by meaning and forwards the training flag",
+          "BuildRequestArgs(_addRequestParams" in r82
+          and "new object[] { skillList, selectedWeapon, selectedGear, structure }" not in r82
+          and "SendRecruitEx" in r82 and "NetRecruit.SendRecruitEx = delegate" in p82
+          and "NetRecruit.SendRecruitEx = null;" in p82
+          and "if (r.HasMore()) training = r.U8() != 0 ? 1 : 0;" in c82,
+          "AddCreationRequestAtStructure(.., bool duringTraining) since 0.26.10")
+    check("Stage 82 a mixed game version cannot share a room",
+          'VersionGuard.GameVersion()' in p82 and '" | game "' in p82,
+          "the handshake carries the game build next to the mod build")
+    check("Stage 82 the season never trips the native farm stop or alerts",
+          "KeepRunning(vanilla, vanilla * factor)" in s82
+          and '"IsTooColdToFarm", "IsTooHotToFarm"' in s82
+          and "_alertProbe > 0" in s82 and "PairCtor(item.GetType())" in s82,
+          "CanExecute stops below 0.001; winter/drought alerts keep their vanilla meaning")
+    check("Stage 82 temperature is read where the game reads it",
+          '"CurrentTemperature"' in e82 and "LiveTemperature(controller, weather)" in e82,
+          "WeatherController.CurrentTemperature eases across a weather change")
+    check("Stage 82 open water is its own opt-in",
+          "IgnoreDeepWater = false" in b82 and "InOpenWater(__instance)" in b82
+          and '"IsInWater"' in b82,
+          "the 0.26.10 physics water check reports the same InWater reason")
+    check("Stage 82 the update guard probes member shapes on every launch",
+          "NetTreasury.ProbeSurface" in v82 and "NetRecruit.ProbeSurface" in v82
+          and "BrokenSurfaces()" in v82 and "TestedGameVersions" in v82,
+          "type-level spines all resolved while the purse and recruiting were broken")
+    dead82 = {"NetSync.cs": "Gameplay.ObjectsSearching.IObjectsContainer",
+              "NetInputGuard.cs": "GameInput.Interfaces.ICursor",
+              "NetWorld.cs": "Gameplay.Vehicles.VehicleType",
+              "TradePatches.cs": "Gameplay.Trading.VendorConfig",
+              "LoadSpeed.cs": "MapTiler.TilesGridController"}
+    check("Stage 82 type names that never existed are replaced by the real ones",
+          all(('FindType("%s")' % real) in (MOD / "src" / f).read_text(encoding="utf-8")
+              for f, real in dead82.items()),
+          "structure sync, input guard, trade pricing and picker probes never bound before")
+
+    # The compatibility gate reads the game's own assemblies: a member the sources use that
+    # changed shape since compat-baseline.json fails here, before anything is installed.
+    p = run([sys.executable, str(MOD / "tools" / "compat_check.py")])
+    co = (p.stdout or "") + (p.stderr or "")
+    check("game API compatibility gate (compat_check.py)",
+          p.returncode == 0 and "COMPAT: PASS" in co,
+          ([l for l in co.splitlines() if l.startswith(("COMPAT:", "FAIL", "game build:"))] or ["no output"])[-1])
+
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({
         "checks": results, "passed": passed, "total": len(results),

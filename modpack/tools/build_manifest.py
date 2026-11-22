@@ -34,13 +34,16 @@ def main():
 
     manifest = {
         "name": "IFZ.ModPack",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "built_at": datetime.now().isoformat(timespec="seconds"),
         "target_game": {
             "title": "Infection Free Zone",
             "unity": "6000.0.26f1 (Unity 6)",
             "backend": "Mono",
-            "root": r"D:\games\Infection Free Zone",
+            "root": r"D:\SteamLibrary\steamapps\common\Infection Free Zone",
+            # the build this delivery was checked against (signature diff + compat gate)
+            "verified_build": "0.26.10.21 11 BETA",
+            "compat_gate": "python modpack/tools/compat_check.py",
         },
         "verification": {
             "compiled": dll.exists(),
@@ -72,7 +75,8 @@ def main():
             "config": "modpack.json + 3 switchable profiles (hardcore / performance-first / vanilla-plus)",
             "data": "StreamingAssets Biomes overlay (two intensity levels)",
             "install": "install.py (install / --verify / --uninstall / --dry-run), selftest.py, install.cmd",
-            "tools": "compile.py, build_presets.py, extract_fields.py, build_manifest.py",
+            "tools": "compile.py, build_presets.py, extract_fields.py, build_manifest.py, "
+                     "compat_check.py (game-update gate); ../tools/refresh_game.py syncs a new game build",
             "tests": "run_regression.py + UnityStubs.cs + RuntimeHarness.cs (real C# runtime checks)",
             "optional": "BepInExEntry.cs.example - fallback loader if Unity ignores ScriptingAssemblies.json",
         },

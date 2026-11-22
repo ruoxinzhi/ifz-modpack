@@ -40,7 +40,7 @@ namespace IFZ.ModPack
         {
             new District { Key = "farm", Name = "农业区", Glyph = 'F',
                            Gives = "res_food_rations", GiveRate = 8f,
-                           Wants = "res_medicines", WantRate = 2f },
+                           Wants = "res_drugs", WantRate = 2f },
             new District { Key = "oil",  Name = "油料区", Glyph = 'O',
                            Gives = "res_fuel", GiveRate = 5f,
                            Wants = "res_food_rations", WantRate = 3f },
@@ -51,7 +51,7 @@ namespace IFZ.ModPack
                            Gives = "res_ammo", GiveRate = 6f,
                            Wants = "res_wood", WantRate = 3f },
             new District { Key = "med",  Name = "医药区", Glyph = 'D',
-                           Gives = "res_medicines", GiveRate = 2f,
+                           Gives = "res_drugs", GiveRate = 2f,
                            Wants = "res_ammo", WantRate = 2f }
         };
 

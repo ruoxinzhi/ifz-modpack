@@ -41,7 +41,7 @@ namespace IFZ.ModPack
 
     public static class ModPackInfo
     {
-        public const string Version = "1.0.0";
+        public const string Version = "1.1.0";
         public const string ConfigFolder = "IFZ.ModPack";
         public const string ConfigFile = "modpack.json";
     }
@@ -205,6 +205,12 @@ namespace IFZ.ModPack
         public float MaxFrostPenalty = 0.6f;
         public bool GreenhouseImmune = true;
         public List<string> CropResourceIds = new List<string> { "res_grain", "res_vegetables" };
+        /// <summary>
+        /// 0.26.10 raises native "too cold / too hot to farm" notifications from the same
+        /// efficiency the season scales. False (default): those alerts keep the game's own
+        /// meaning and the season shows on the HUD only. True: the season counts towards them.
+        /// </summary>
+        public bool AffectNativeFarmAlerts = false;
     }
 
     /// <summary>Runtime uGUI overlay. Created by reflection; no packed prefab required.</summary>

@@ -98,7 +98,10 @@ namespace IFZ.ModPack
                         BindingFlags.Public | BindingFlags.Instance);
                 if (_resourcesMember == null) return false;
 
-                Type vendorConfig = ReflectionUtil.FindType("Trade.VendorConfig");
+                // Real home: Gameplay.Trading.VendorConfig. "Trade.VendorConfig" never existed,
+                // so trade pricing silently stayed vanilla on every build before this fix.
+                Type vendorConfig = (ReflectionUtil.FindType("Gameplay.Trading.VendorConfig")
+                                     ?? ReflectionUtil.FindType("Trade.VendorConfig"));
                 if (vendorConfig == null) return false;
                 _getOfferType = vendorConfig.GetMethod("GetOfferType",
                     BindingFlags.Public | BindingFlags.Instance);

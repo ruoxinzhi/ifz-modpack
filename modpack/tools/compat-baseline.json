@@ -1,0 +1,3262 @@
+{
+ "field_shapes": {
+  "Controllers.StockroomsController": {
+   "<Container>k__BackingField": "Gameplay.GameResources.MainResourcesContainer",
+   "<VirtualResourcesContainer>k__BackingField": "Gameplay.GameResources.MainResourcesContainer",
+   "_researchController": "Gameplay.Research.ResearchController",
+   "_resourcesBuffer": "System.Collections.Generic.Dictionary`2<Gameplay.GameResources.ResourceID,float>",
+   "_signalBus": "Zenject.SignalBus",
+   "_stockrooms": "System.Collections.Generic.HashSet`1<Gameplay.Rebuilding.Structure>",
+   "_workersConfig": "Gameplay.Units.Workers.WorkersConfig"
+  },
+  "Gameplay.GameResources.MainResourcesContainer": {
+   "_corpsesQuantityPerShelfTime": "float[]",
+   "_foodQuantityPerShelfTime": "float[]",
+   "_lowStockOverflowThreshold": "float",
+   "_meatQuantityPerShelfTime": "float[]",
+   "_resourcesProducedInLast24H": "System.Collections.Generic.Dictionary`2<Gameplay.GameResources.ResourceID,float>",
+   "_resourcesProducedPreviousDay": "System.Collections.Generic.Dictionary`2<Gameplay.GameResources.ResourceID,float>",
+   "_resourcesScavengedInLast24H": "System.Collections.Generic.Dictionary`2<Gameplay.GameResources.ResourceID,float>",
+   "_resourcesScavengedPreviousDay": "System.Collections.Generic.Dictionary`2<Gameplay.GameResources.ResourceID,float>",
+   "_resourcesUsedInLast24H": "System.Collections.Generic.Dictionary`2<Gameplay.GameResources.ResourceID,float>",
+   "_resourcesUsedPreviousDay": "System.Collections.Generic.Dictionary`2<Gameplay.GameResources.ResourceID,float>"
+  }
+ },
+ "game_version": "0.26.10.21 11 BETA",
+ "members": {
+  "Commands.GameConsoleCommandHandler::Instance": {
+   "kind": "property",
+   "owner": "Commands.GameConsoleCommandHandler",
+   "type": "Commands.GameConsoleCommandHandler"
+  },
+  "Commands.GameConsoleCommandHandler::SpawnSquadAt": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "position",
+      "count",
+      "vehicleType"
+     ],
+     "params": [
+      "UnityEngine.Vector3",
+      "int",
+      "Gameplay.Vehicles.VehicleType"
+     ],
+     "returns": "Gameplay.Units.Group",
+     "static": false
+    }
+   ],
+   "owner": "Commands.GameConsoleCommandHandler"
+  },
+  "Commands.MenuConsoleCommandsHandler::LoadTileWithConfiguration": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "x",
+      "y",
+      "zoom",
+      "padding",
+      "expeditionSize",
+      "offset",
+      "fromSuggestedCitiesList",
+      "cacheParameters",
+      "saveFolderPath",
+      "hqPosition",
+      "convoyID"
+     ],
+     "params": [
+      "int",
+      "int",
+      "int",
+      "int",
+      "int",
+      "UnityEngine.Vector2Int",
+      "bool",
+      "MapOperator.Runtime.Configs.Parameters.CacheParameters",
+      "string",
+      "UnityEngine.Vector2",
+      "string"
+     ],
+     "returns": "void",
+     "static": true
+    }
+   ],
+   "owner": "Commands.MenuConsoleCommandsHandler"
+  },
+  "Controllers.AdaptController::CanBeFullyAdapted": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "building"
+     ],
+     "params": [
+      "Gameplay.Buildings.Building"
+     ],
+     "returns": "bool",
+     "static": false
+    }
+   ],
+   "owner": "Controllers.AdaptController"
+  },
+  "Controllers.AdaptController::CurrentDraft": {
+   "kind": "property",
+   "owner": "Controllers.AdaptController",
+   "type": "PlaceableObjectDraft"
+  },
+  "Controllers.AdaptController::StartFullAdapt": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "building",
+      "draft"
+     ],
+     "params": [
+      "Gameplay.Buildings.Building",
+      "PlaceableObjectDraft"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Controllers.AdaptController"
+  },
+  "Controllers.BuildingsController::Buildings": {
+   "kind": "property",
+   "owner": "Controllers.BuildingsController",
+   "type": "System.Collections.Generic.List`1<Gameplay.Buildings.Building>"
+  },
+  "Controllers.BuildingsController::GetBuildingsByPosition": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "position",
+      "radius"
+     ],
+     "params": [
+      "UnityEngine.Vector3",
+      "float"
+     ],
+     "returns": "System.Collections.Generic.List`1<Gameplay.Buildings.Building>",
+     "static": false
+    }
+   ],
+   "owner": "Controllers.BuildingsController"
+  },
+  "Controllers.CharacterLogic.CitizensController::Citizens": {
+   "kind": "property",
+   "owner": "Controllers.CharacterLogic.CitizensController",
+   "type": "System.Collections.Generic.List`1<Gameplay.Units.Characters.Character>"
+  },
+  "Controllers.GameOverController::HandleHqFallen": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "fraction"
+     ],
+     "params": [
+      "Gameplay.Units.Fraction"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Controllers.GameOverController"
+  },
+  "Controllers.HqController::MainHeadquarter": {
+   "kind": "property",
+   "owner": "Controllers.HqController",
+   "type": "Gameplay.Rebuilding.Structure"
+  },
+  "Controllers.HqController::MainHq": {
+   "kind": "property",
+   "owner": "Controllers.HqController",
+   "type": "Gameplay.Rebuilding.Structure"
+  },
+  "Controllers.StockroomsController::.ctor": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "buildingsController",
+      "convoyStructureController",
+      "foodConfig",
+      "charactersConfig",
+      "economyConfig"
+     ],
+     "params": [
+      "Controllers.BuildingsController",
+      "Gameplay.Rebuilding.Towers.ConvoyStructureController",
+      "Game.FoodConsumingConfig",
+      "Gameplay.Units.Characters.CharactersConfig",
+      "Gameplay.EconomyConfig"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Controllers.StockroomsController"
+  },
+  "Controllers.StockroomsController::CanStoreResource": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "resourceID",
+      "quantity"
+     ],
+     "params": [
+      "Gameplay.GameResources.ResourceID",
+      "float"
+     ],
+     "returns": "bool",
+     "static": false
+    },
+    {
+     "names": [
+      "resourceID",
+      "quantity",
+      "pendingQuantity"
+     ],
+     "params": [
+      "Gameplay.GameResources.ResourceID",
+      "float",
+      "float"
+     ],
+     "returns": "bool",
+     "static": false
+    }
+   ],
+   "owner": "Controllers.StockroomsController"
+  },
+  "Controllers.StockroomsController::Container": {
+   "kind": "property",
+   "owner": "Controllers.StockroomsController",
+   "type": "Gameplay.GameResources.MainResourcesContainer"
+  },
+  "Controllers.StockroomsController::GetResourceQuantity": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "resourceType"
+     ],
+     "params": [
+      "Gameplay.GameResources.ResourceID"
+     ],
+     "returns": "float",
+     "static": false
+    }
+   ],
+   "owner": "Controllers.StockroomsController"
+  },
+  "Controllers.StockroomsController::TryAddStockroom": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "structure"
+     ],
+     "params": [
+      "Gameplay.Rebuilding.Structure"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Controllers.StockroomsController"
+  },
+  "Controllers.StockroomsController::VirtualResourcesContainer": {
+   "kind": "property",
+   "owner": "Controllers.StockroomsController",
+   "type": "Gameplay.GameResources.MainResourcesContainer"
+  },
+  "Controllers.StockroomsController::_resourcesBuffer": {
+   "kind": "field",
+   "owner": "Controllers.StockroomsController",
+   "type": "System.Collections.Generic.Dictionary`2<Gameplay.GameResources.ResourceID,float>"
+  },
+  "Controllers.StockroomsController::_stockrooms": {
+   "kind": "field",
+   "owner": "Controllers.StockroomsController",
+   "type": "System.Collections.Generic.HashSet`1<Gameplay.Rebuilding.Structure>"
+  },
+  "Controllers.Time.TimeChangerController::SetSpeedMultiplier": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "timeSpeedType"
+     ],
+     "params": [
+      "Controllers.Time.TimeSpeedType"
+     ],
+     "returns": "void",
+     "static": false
+    },
+    {
+     "names": [
+      "speed",
+      "shouldPlaySound"
+     ],
+     "params": [
+      "float",
+      "bool"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Controllers.Time.TimeChangerController"
+  },
+  "Controllers.Time.TimeController::Day": {
+   "kind": "property",
+   "owner": "Controllers.Time.TimeController",
+   "type": "int"
+  },
+  "Controllers.Time.TimeController::DayLengthInSeconds": {
+   "kind": "property",
+   "owner": "Controllers.Time.TimeController",
+   "type": "int"
+  },
+  "Controllers.Time.TimeController::GameplayTime": {
+   "kind": "property",
+   "owner": "Controllers.Time.TimeController",
+   "type": "float"
+  },
+  "Controllers.Time.TimeController::HourInt": {
+   "kind": "property",
+   "owner": "Controllers.Time.TimeController",
+   "type": "int"
+  },
+  "Controllers.Time.TimeController::HourLengthInGts": {
+   "kind": "property",
+   "owner": "Controllers.Time.TimeController",
+   "type": "int"
+  },
+  "Controllers.Time.TimeController::IsNight": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "bool",
+     "static": true
+    }
+   ],
+   "owner": "Controllers.Time.TimeController"
+  },
+  "Controllers.Time.TimeController::IsPaused": {
+   "kind": "property",
+   "owner": "Controllers.Time.TimeController",
+   "type": "bool"
+  },
+  "Controllers.Time.TimeController::OnHourChanged": {
+   "kind": "field",
+   "owner": "Controllers.Time.TimeController",
+   "type": "System.Action"
+  },
+  "Controllers.Time.TimeController::SetDay": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "dayValue"
+     ],
+     "params": [
+      "int"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Controllers.Time.TimeController"
+  },
+  "Controllers.Time.TimeController::SetHour": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "hour"
+     ],
+     "params": [
+      "int"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Controllers.Time.TimeController"
+  },
+  "Controllers.Time.TimeController::SpeedMultiplier": {
+   "kind": "property",
+   "owner": "Controllers.Time.TimeController",
+   "type": "float"
+  },
+  "Controllers.Time.TimeController::SunriseHour": {
+   "kind": "property",
+   "owner": "Controllers.Time.TimeController",
+   "type": "float"
+  },
+  "Controllers.Time.TimeController::SunsetHour": {
+   "kind": "property",
+   "owner": "Controllers.Time.TimeController",
+   "type": "float"
+  },
+  "Controllers.Weather.WeatherController::CurrentSeason": {
+   "kind": "property",
+   "owner": "Controllers.Weather.WeatherController",
+   "type": "Controllers.Weather.Season"
+  },
+  "Controllers.Weather.WeatherController::CurrentTemperature": {
+   "kind": "property",
+   "owner": "Controllers.Weather.WeatherController",
+   "type": "float"
+  },
+  "Controllers.Weather.WeatherController::CurrentWeather": {
+   "kind": "property",
+   "owner": "Controllers.Weather.WeatherController",
+   "type": "Controllers.Weather.WeatherState"
+  },
+  "Controllers.Weather.WeatherController::Update": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Controllers.Weather.WeatherController"
+  },
+  "Controllers.Weather.WeatherController::get_CurrentTemperature": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "float",
+     "static": false
+    }
+   ],
+   "owner": "Controllers.Weather.WeatherController"
+  },
+  "Controllers.Weather.WeatherController::rain": {
+   "kind": "field",
+   "owner": "Controllers.Weather.WeatherController",
+   "type": "Controllers.Weather.PrecipitationController"
+  },
+  "Controllers.Weather.WeatherController::snow": {
+   "kind": "field",
+   "owner": "Controllers.Weather.WeatherController",
+   "type": "Controllers.Weather.PrecipitationController"
+  },
+  "Data.Building.BuildingsDatas::BuildingMenuSectionCount": {
+   "kind": "property",
+   "owner": "Data.Building.BuildingsDatas",
+   "type": "int"
+  },
+  "Data.Building.BuildingsDatas::GetBuildingMenuSection": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "index"
+     ],
+     "params": [
+      "int"
+     ],
+     "returns": "BuildingMenu.BuildingMenuSection",
+     "static": false
+    }
+   ],
+   "owner": "Data.Building.BuildingsDatas"
+  },
+  "Data.Building.BuildingsDatas::GetPlaceableObjectDraftById": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "id"
+     ],
+     "params": [
+      "string"
+     ],
+     "returns": "PlaceableObjectDraft",
+     "static": false
+    }
+   ],
+   "owner": "Data.Building.BuildingsDatas"
+  },
+  "Data.Building.BuildingsDatas::Instance": {
+   "kind": "property",
+   "owner": "Data.Building.BuildingsDatas",
+   "type": "Data.Building.BuildingsDatas"
+  },
+  "Data.Resorces.ResourceData::BaseTradeValue": {
+   "kind": "property",
+   "owner": "Data.Resorces.ResourceData",
+   "type": "float"
+  },
+  "Data.Resorces.ResourcesDataContainer::GetResourceDataByType": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "resourceType"
+     ],
+     "params": [
+      "Gameplay.GameResources.ResourceID"
+     ],
+     "returns": "Data.Resorces.ResourceData",
+     "static": false
+    }
+   ],
+   "owner": "Data.Resorces.ResourcesDataContainer"
+  },
+  "Data.Resorces.ResourcesDataContainer::Resources": {
+   "kind": "property",
+   "owner": "Data.Resorces.ResourcesDataContainer",
+   "type": "Data.Resorces.ResourceData[]"
+  },
+  "Expedition.ExpeditionConfig::GetRandomHordeMembersCount": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "int",
+     "static": false
+    }
+   ],
+   "owner": "Expedition.ExpeditionConfig"
+  },
+  "Expedition.ExpeditionConfig::SpawnHorde": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "buildingsCount"
+     ],
+     "params": [
+      "int"
+     ],
+     "returns": "bool",
+     "static": false
+    }
+   ],
+   "owner": "Expedition.ExpeditionConfig"
+  },
+  "Expedition.ExpeditionGrid::TileWorldSize": {
+   "kind": "property",
+   "owner": "Expedition.ExpeditionGrid",
+   "type": "float"
+  },
+  "Expedition.ExpeditionHordeSpawner::OnSquadEnterTile": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "tile"
+     ],
+     "params": [
+      "Expedition.ExpeditionTilerTile"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Expedition.ExpeditionHordeSpawner"
+  },
+  "Expedition.ExpeditionTilerTile::AddResourceWithIcon": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "resource",
+      "amount"
+     ],
+     "params": [
+      "Gameplay.GameResources.ResourceID",
+      "float"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Expedition.ExpeditionTilerTile"
+  },
+  "Expedition.ExpeditionTilerTile::CharactersInside": {
+   "kind": "property",
+   "owner": "Expedition.ExpeditionTilerTile",
+   "type": "System.Collections.Generic.IReadOnlyList`1<Gameplay.Units.Virtual.ICharacter>"
+  },
+  "Expedition.ExpeditionTilerTile::GetScavengeWorkVolume": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "float",
+     "static": false
+    }
+   ],
+   "owner": "Expedition.ExpeditionTilerTile"
+  },
+  "Expedition.ExpeditionTilerTile::OnScavengeFinished": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Expedition.ExpeditionTilerTile"
+  },
+  "Expedition.ExpeditionTilerTile::Position": {
+   "kind": "property",
+   "owner": "Expedition.ExpeditionTilerTile",
+   "type": "UnityEngine.Vector3"
+  },
+  "FpsHandler::SetTargetFrameRate": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "targetFrameRate",
+      "save"
+     ],
+     "params": [
+      "int",
+      "bool"
+     ],
+     "returns": "void",
+     "static": true
+    }
+   ],
+   "owner": "FpsHandler"
+  },
+  "GameInput.CursorsManager::SelectCursor": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "cursor",
+      "closeCurrentInfoPanel"
+     ],
+     "params": [
+      "GameInput.Interfaces.ICursor",
+      "bool"
+     ],
+     "returns": "void",
+     "static": true
+    }
+   ],
+   "owner": "GameInput.CursorsManager"
+  },
+  "Gameplay.Buildings.Building::AdaptImmediately": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "placeableObjectDraft",
+      "adaptationStyle",
+      "partialValue",
+      "showProgress",
+      "force"
+     ],
+     "params": [
+      "PlaceableObjectDraft",
+      "Gameplay.Buildings.AdaptationStyle",
+      "float",
+      "bool",
+      "bool"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Buildings.Building"
+  },
+  "Gameplay.Buildings.Building::BuildWork": {
+   "kind": "property",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "Gameplay.Units.Workers.WorkSystem.Works.BuildStructureWork"
+  },
+  "Gameplay.Buildings.Building::BuildingMaterialChanger": {
+   "kind": "field",
+   "owner": "Gameplay.Buildings.Building",
+   "type": "Gameplay.Buildings.BuildingMaterialChanger"
+  },
+  "Gameplay.Buildings.Building::CanAdapt": {
+   "kind": "property",
+   "owner": "Gameplay.Buildings.Building",
+   "type": "bool"
+  },
+  "Gameplay.Buildings.Building::Draft": {
+   "kind": "property",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "PlaceableObjectDraft"
+  },
+  "Gameplay.Buildings.Building::GetId": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "string",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Rebuilding.Structure"
+  },
+  "Gameplay.Buildings.Building::IsClaimedByPlayer": {
+   "kind": "property",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "bool"
+  },
+  "Gameplay.Buildings.Building::IsDemolished": {
+   "kind": "property",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "bool"
+  },
+  "Gameplay.Buildings.Building::IsDone": {
+   "kind": "property",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "bool"
+  },
+  "Gameplay.Buildings.Building::IsRuined": {
+   "kind": "property",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "bool"
+  },
+  "Gameplay.Buildings.Building::IsStanding": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "bool",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Buildings.Building"
+  },
+  "Gameplay.Buildings.Building::MarkAsClaimedByPlayer": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Rebuilding.Structure"
+  },
+  "Gameplay.Buildings.Building::PartialBuildingHandler": {
+   "kind": "property",
+   "owner": "Gameplay.Buildings.Building",
+   "type": "Gameplay.Rebuilding.PartialBuildingHandler"
+  },
+  "Gameplay.Buildings.Building::Position": {
+   "kind": "property",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "UnityEngine.Vector3"
+  },
+  "Gameplay.Buildings.Building::SquadCreatorModule": {
+   "kind": "field",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "Gameplay.Units.SquadCreatorModule"
+  },
+  "Gameplay.Buildings.Building::StartAdapt": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "placeableObjectDraft"
+     ],
+     "params": [
+      "PlaceableObjectDraft"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Buildings.Building"
+  },
+  "Gameplay.Buildings.Building::StartExtraAdapt": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Buildings.Building"
+  },
+  "Gameplay.GameResources.MainResourcesContainer::.ctor": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "charactersConfig",
+      "foodConfig",
+      "economyConfig",
+      "capacity",
+      "blockCapacity"
+     ],
+     "params": [
+      "Gameplay.Units.Characters.CharactersConfig",
+      "Game.FoodConsumingConfig",
+      "Gameplay.EconomyConfig",
+      "int",
+      "bool"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.GameResources.MainResourcesContainer"
+  },
+  "Gameplay.GameResources.MainResourcesContainer::AddResource": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "resourceID",
+      "quantity",
+      "addReason"
+     ],
+     "params": [
+      "Gameplay.GameResources.ResourceID",
+      "float",
+      "Gameplay.GameResources.ResourceAddReason"
+     ],
+     "returns": "bool",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.GameResources.ResourcesContainer"
+  },
+  "Gameplay.GameResources.MainResourcesContainer::ForceAddResource": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "resourceID",
+      "quantity",
+      "addReason"
+     ],
+     "params": [
+      "Gameplay.GameResources.ResourceID",
+      "float",
+      "Gameplay.GameResources.ResourceAddReason"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.GameResources.MainResourcesContainer"
+  },
+  "Gameplay.GameResources.MainResourcesContainer::GetResourceQuantity": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "resourceID"
+     ],
+     "params": [
+      "Gameplay.GameResources.ResourceID"
+     ],
+     "returns": "float",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.GameResources.ResourcesContainer"
+  },
+  "Gameplay.GameResources.MainResourcesContainer::SpaceLeftInCrates": {
+   "kind": "property",
+   "owner": "Gameplay.GameResources.ResourcesContainer",
+   "type": "int"
+  },
+  "Gameplay.GameResources.MainResourcesContainer::TryRemoveResource": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "resourceID",
+      "quantity",
+      "removeAllIfNeed"
+     ],
+     "params": [
+      "Gameplay.GameResources.ResourceID",
+      "float",
+      "bool"
+     ],
+     "returns": "bool",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.GameResources.MainResourcesContainer"
+  },
+  "Gameplay.GameResources.ResourceAddReason::None": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceAddReason",
+   "type": "Gameplay.GameResources.ResourceAddReason"
+  },
+  "Gameplay.GameResources.ResourceID::None": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::eq_basic_melee_weapon": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::eq_wear_default": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::res_adv_tool": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::res_ammo": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::res_basic_tool": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::res_beverages": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::res_bricks": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::res_cans": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::res_drugs": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::res_electronics": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::res_explosives": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::res_fertiliser": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::res_food_rations": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::res_fuel": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::res_grain": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::res_grenades": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::res_meat": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::res_metal": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::res_mines": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::res_planks": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::res_scientificmaterial": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::res_vegetables": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourceID::res_wood": {
+   "kind": "field",
+   "owner": "Gameplay.GameResources.ResourceID",
+   "type": "Gameplay.GameResources.ResourceID"
+  },
+  "Gameplay.GameResources.ResourcesContainer::Resources": {
+   "kind": "property",
+   "owner": "Gameplay.GameResources.ResourcesContainer",
+   "type": "System.Collections.Generic.IReadOnlyDictionary`2<Gameplay.GameResources.ResourceID,float>"
+  },
+  "Gameplay.Laws.LawsController::GetConsumptionModifier": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "float",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Laws.LawsController"
+  },
+  "Gameplay.Mood.MoodController::GetCurrentWorkersEfficiencyModifier": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "float",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Mood.MoodController"
+  },
+  "Gameplay.ObjectOnMap.MapObjectValidator::GetBoundingBox": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "Utilities.ValueTypes.BoundingBox",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.ObjectOnMap.MapObjectValidator"
+  },
+  "Gameplay.ObjectOnMap.MapObjectValidator::GetOverlappedCollider": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "overlappedObjectsCount"
+     ],
+     "params": [
+      "int&"
+     ],
+     "returns": "UnityEngine.Collider[]",
+     "static": false
+    },
+    {
+     "names": [
+      "overlappedObjectsCount",
+      "layerMask"
+     ],
+     "params": [
+      "int&",
+      "UnityEngine.LayerMask"
+     ],
+     "returns": "UnityEngine.Collider[]",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.ObjectOnMap.MapObjectValidator"
+  },
+  "Gameplay.ObjectOnMap.MapObjectValidator::IsInMapBound": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "boundingBox"
+     ],
+     "params": [
+      "Utilities.ValueTypes.BoundingBox"
+     ],
+     "returns": "bool",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.ObjectOnMap.MapObjectValidator"
+  },
+  "Gameplay.ObjectOnMap.MapObjectValidator::IsInValidPosition": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "buildBlockReason",
+      "exclude"
+     ],
+     "params": [
+      "Gameplay.Rebuilding.BuildBlockReason&",
+      "System.Collections.Generic.List`1<UnityEngine.Collider>"
+     ],
+     "returns": "bool",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.ObjectOnMap.MapObjectValidator"
+  },
+  "Gameplay.ObjectOnMap.MapObjectValidator::IsInWater": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "boundingBox"
+     ],
+     "params": [
+      "Utilities.ValueTypes.BoundingBox"
+     ],
+     "returns": "bool",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.ObjectOnMap.MapObjectValidator"
+  },
+  "Gameplay.ObjectOnMap.MapObjectValidator::_subject": {
+   "kind": "field",
+   "owner": "Gameplay.ObjectOnMap.MapObjectValidator",
+   "type": "Gameplay.ObjectOnMap.IValidationSubject"
+  },
+  "Gameplay.ObjectOnMap.PlaceableObjectsController::ClayPitStructureController": {
+   "kind": "field",
+   "owner": "Gameplay.ObjectOnMap.PlaceableObjectsController",
+   "type": "Gameplay.Rebuilding.StructuresController`1<Gameplay.Rebuilding.Farmlands.ClayPit>"
+  },
+  "Gameplay.ObjectOnMap.PlaceableObjectsController::FarmlandsController": {
+   "kind": "field",
+   "owner": "Gameplay.ObjectOnMap.PlaceableObjectsController",
+   "type": "Gameplay.Rebuilding.Farmlands.FarmlandsController"
+  },
+  "Gameplay.ObjectOnMap.PlaceableObjectsController::FishermanStructureController": {
+   "kind": "field",
+   "owner": "Gameplay.ObjectOnMap.PlaceableObjectsController",
+   "type": "FishermanStructureController"
+  },
+  "Gameplay.ObjectOnMap.PlaceableObjectsController::GatesController": {
+   "kind": "field",
+   "owner": "Gameplay.ObjectOnMap.PlaceableObjectsController",
+   "type": "Gameplay.Rebuilding.Gates.GatesController"
+  },
+  "Gameplay.ObjectOnMap.PlaceableObjectsController::MinefieldController": {
+   "kind": "field",
+   "owner": "Gameplay.ObjectOnMap.PlaceableObjectsController",
+   "type": "Gameplay.Rebuilding.Farmlands.MinefieldController"
+  },
+  "Gameplay.ObjectOnMap.PlaceableObjectsController::TowersController": {
+   "kind": "field",
+   "owner": "Gameplay.ObjectOnMap.PlaceableObjectsController",
+   "type": "Gameplay.Rebuilding.Towers.TowersController"
+  },
+  "Gameplay.ObjectOnMap.PlaceableObjectsController::WallsController": {
+   "kind": "field",
+   "owner": "Gameplay.ObjectOnMap.PlaceableObjectsController",
+   "type": "Gameplay.Rebuilding.Walls.WallsController"
+  },
+  "Gameplay.ObjectsSearching.IObjectsContainer::Objects": {
+   "kind": "property",
+   "owner": "Gameplay.ObjectsSearching.IObjectsContainer",
+   "type": "System.Collections.Generic.IReadOnlyList`1<Gameplay.ObjectsSearching.ISearchableObject>"
+  },
+  "Gameplay.Production.ProductionWork::GetCurrentTemperatureEfficiency": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "float",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Production.ProductionWork"
+  },
+  "Gameplay.Production.ProductionWork::IsTooColdToFarm": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "bool",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Production.ProductionWork"
+  },
+  "Gameplay.Production.ProductionWork::IsTooHotToFarm": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "bool",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Production.ProductionWork"
+  },
+  "Gameplay.Production.ProductionWork::ProductionData": {
+   "kind": "property",
+   "owner": "Gameplay.Production.ProductionWork",
+   "type": "ProductionData"
+  },
+  "Gameplay.Production.ProductionWork::Structure": {
+   "kind": "property",
+   "owner": "Gameplay.Production.ProductionWork",
+   "type": "Gameplay.Rebuilding.Structure"
+  },
+  "Gameplay.Rebuilding.CustomBuildings.CustomBuildingData::InValidReason": {
+   "kind": "property",
+   "owner": "Gameplay.Rebuilding.CustomBuildings.CustomBuildingData",
+   "type": "Gameplay.Rebuilding.CustomBuildings.InvalidReason"
+  },
+  "Gameplay.Rebuilding.CustomBuildings.CustomBuildingData::IsValid": {
+   "kind": "property",
+   "owner": "Gameplay.Rebuilding.CustomBuildings.CustomBuildingData",
+   "type": "bool"
+  },
+  "Gameplay.Rebuilding.CustomBuildings.CustomBuildingData::TestIsValid": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Rebuilding.CustomBuildings.CustomBuildingData"
+  },
+  "Gameplay.Rebuilding.PlaceableObject::Draft": {
+   "kind": "property",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "PlaceableObjectDraft"
+  },
+  "Gameplay.Rebuilding.PlaceableObject::GetId": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "string",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Rebuilding.Structure"
+  },
+  "Gameplay.Rebuilding.PlaceableObject::Id": {
+   "kind": "property",
+   "owner": "Gameplay.Rebuilding.PlaceableStructure",
+   "type": "string"
+  },
+  "Gameplay.Rebuilding.PlaceableObject::OnCursorReleased": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "placeObject"
+     ],
+     "params": [
+      "bool"
+     ],
+     "returns": "Gameplay.Units.Workers.AggregatableWork",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Rebuilding.PlaceableObject"
+  },
+  "Gameplay.Rebuilding.PlaceableObject::OnReleasedPrimary": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "cursor"
+     ],
+     "params": [
+      "!!0"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Rebuilding.Structure"
+  },
+  "Gameplay.Rebuilding.StateMachine.StructureStateType::None": {
+   "kind": "field",
+   "owner": "Gameplay.Rebuilding.StateMachine.StructureStateType",
+   "type": "Gameplay.Rebuilding.StateMachine.StructureStateType"
+  },
+  "Gameplay.Rebuilding.Structure::BuildImmediately": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Rebuilding.Structure"
+  },
+  "Gameplay.Rebuilding.Structure::BuildWork": {
+   "kind": "property",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "Gameplay.Units.Workers.WorkSystem.Works.BuildStructureWork"
+  },
+  "Gameplay.Rebuilding.Structure::Collider": {
+   "kind": "property",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "UnityEngine.Collider"
+  },
+  "Gameplay.Rebuilding.Structure::Draft": {
+   "kind": "property",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "PlaceableObjectDraft"
+  },
+  "Gameplay.Rebuilding.Structure::Enterable": {
+   "kind": "property",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "Gameplay.Core.EnterableSystem.IEnterable"
+  },
+  "Gameplay.Rebuilding.Structure::GetHeight": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "float",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Rebuilding.Structure"
+  },
+  "Gameplay.Rebuilding.Structure::GetId": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "string",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Rebuilding.Structure"
+  },
+  "Gameplay.Rebuilding.Structure::IsClaimedByPlayer": {
+   "kind": "property",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "bool"
+  },
+  "Gameplay.Rebuilding.Structure::IsDemolished": {
+   "kind": "property",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "bool"
+  },
+  "Gameplay.Rebuilding.Structure::IsDone": {
+   "kind": "property",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "bool"
+  },
+  "Gameplay.Rebuilding.Structure::IsRuined": {
+   "kind": "property",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "bool"
+  },
+  "Gameplay.Rebuilding.Structure::MarkAsClaimedByPlayer": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Rebuilding.Structure"
+  },
+  "Gameplay.Rebuilding.Structure::OnReleasedPrimary": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "cursor"
+     ],
+     "params": [
+      "!!0"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Rebuilding.Structure"
+  },
+  "Gameplay.Rebuilding.Structure::Position": {
+   "kind": "property",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "UnityEngine.Vector3"
+  },
+  "Gameplay.Rebuilding.Structure::ProductionWork": {
+   "kind": "field",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "Gameplay.Production.ProductionWork"
+  },
+  "Gameplay.Rebuilding.Structure::SquadCreatorModule": {
+   "kind": "field",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "Gameplay.Units.SquadCreatorModule"
+  },
+  "Gameplay.Rebuilding.Structure::StateMachine": {
+   "kind": "field",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "Gameplay.Rebuilding.StateMachine.StructureStateMachine"
+  },
+  "Gameplay.Rebuilding.Towers.StructureDefenceModule::UpdateFieldOfView": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Rebuilding.Towers.StructureDefenceModule"
+  },
+  "Gameplay.Rebuilding.Towers.StructureDefenceModule::collisionDetector": {
+   "kind": "field",
+   "owner": "Gameplay.Rebuilding.Towers.StructureDefenceModule",
+   "type": "Gameplay.CollisionDetections.CollisionDetector"
+  },
+  "Gameplay.Rebuilding.Towers.StructureDefenceModule::fieldOfViewVisualizer": {
+   "kind": "field",
+   "owner": "Gameplay.Rebuilding.Towers.StructureDefenceModule",
+   "type": "Gameplay.Units.LineOfSlight.FieldOfViewVisualizer"
+  },
+  "Gameplay.Rebuilding.ValidatableStructure::GetOverlappedCollider": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "overlappedObjectsCount",
+      "layerMask"
+     ],
+     "params": [
+      "int&",
+      "UnityEngine.LayerMask"
+     ],
+     "returns": "UnityEngine.Collider[]",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Rebuilding.ValidatableStructure"
+  },
+  "Gameplay.Rebuilding.ValidatableStructure::IsInValidPosition": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "buildBlockReason",
+      "exclude"
+     ],
+     "params": [
+      "Gameplay.Rebuilding.BuildBlockReason&",
+      "System.Collections.Generic.List`1<UnityEngine.Collider>"
+     ],
+     "returns": "bool",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Rebuilding.ValidatableStructure"
+  },
+  "Gameplay.Rebuilding.ValidatableStructure::Position": {
+   "kind": "property",
+   "owner": "Gameplay.Rebuilding.Structure",
+   "type": "UnityEngine.Vector3"
+  },
+  "Gameplay.Rebuilding.Walls.WallConstructor::IsValid": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "bool",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Rebuilding.Walls.WallConstructor"
+  },
+  "Gameplay.Rebuilding.Walls.WallFactory::Create": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "prefab",
+      "position",
+      "rotation",
+      "isGenerated"
+     ],
+     "params": [
+      "UnityEngine.GameObject",
+      "UnityEngine.Vector3",
+      "UnityEngine.Quaternion",
+      "bool"
+     ],
+     "returns": "Gameplay.Rebuilding.Walls.Wall",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Rebuilding.Walls.WallFactory"
+  },
+  "Gameplay.Simulators.Fight.FightSimulator::Attack": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "character"
+     ],
+     "params": [
+      "Gameplay.Units.Virtual.ICharacter"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Simulators.Fight.FightSimulator"
+  },
+  "Gameplay.Trading.VendorConfig::GetOfferType": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "ratio"
+     ],
+     "params": [
+      "float"
+     ],
+     "returns": "Trade.OfferType",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Trading.VendorConfig"
+  },
+  "Gameplay.Units.AffiliationProvider::Set": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "affiliations"
+     ],
+     "params": [
+      "System.Collections.Generic.Dictionary`2<Gameplay.Units.Fraction,Gameplay.Units.Affiliation>"
+     ],
+     "returns": "void",
+     "static": false
+    },
+    {
+     "names": [
+      "fraction",
+      "affiliation"
+     ],
+     "params": [
+      "Gameplay.Units.Fraction",
+      "Gameplay.Units.Affiliation"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.AffiliationProvider"
+  },
+  "Gameplay.Units.Characters.Character::CalculateViewRange": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "terrainBonus",
+      "skillModiferBonus"
+     ],
+     "params": [
+      "float",
+      "float"
+     ],
+     "returns": "float",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Characters.Character"
+  },
+  "Gameplay.Units.Characters.Character::CharacterInfo": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Characters.Character",
+   "type": "Controllers.CharacterLogic.CharacterInfo"
+  },
+  "Gameplay.Units.Characters.Character::Clear": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": true
+    }
+   ],
+   "owner": "Gameplay.Units.Characters.Character"
+  },
+  "Gameplay.Units.Characters.Character::Enterable": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Characters.Character",
+   "type": "Gameplay.Core.EnterableSystem.IEnterable"
+  },
+  "Gameplay.Units.Characters.Character::FightModule": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Characters.Character",
+   "type": "Gameplay.Units.Characters.CharacterFightHandler"
+  },
+  "Gameplay.Units.Characters.Character::Fraction": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Characters.Character",
+   "type": "Gameplay.Units.Fraction"
+  },
+  "Gameplay.Units.Characters.Character::Health": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Characters.Character",
+   "type": "Gameplay.Units.Health"
+  },
+  "Gameplay.Units.Characters.Character::IGroup": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Characters.Character",
+   "type": "Gameplay.Units.Interfaces.IGroup"
+  },
+  "Gameplay.Units.Characters.Character::Id": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Characters.Character",
+   "type": "string"
+  },
+  "Gameplay.Units.Characters.Character::IsChild": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Characters.Character",
+   "type": "bool"
+  },
+  "Gameplay.Units.Characters.Character::IsSoldier": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Characters.Character",
+   "type": "bool"
+  },
+  "Gameplay.Units.Characters.Character::Kill": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "reason"
+     ],
+     "params": [
+      "Gameplay.Units.SubtractionHpReason"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Characters.Character"
+  },
+  "Gameplay.Units.Characters.Character::Movement": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Characters.Character",
+   "type": "Gameplay.Units.Movements.Movement"
+  },
+  "Gameplay.Units.Characters.Character::Name": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Characters.Character",
+   "type": "string"
+  },
+  "Gameplay.Units.Characters.Character::Position": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Characters.Character",
+   "type": "UnityEngine.Vector3"
+  },
+  "Gameplay.Units.Characters.Character::ReceiveDamage": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "attackedWith",
+      "dmg",
+      "reason",
+      "damageApplier"
+     ],
+     "params": [
+      "Gameplay.Units.Equipment.Weapon",
+      "float",
+      "Gameplay.Units.SubtractionHpReason",
+      "Gameplay.Units.Interfaces.IDamageApplier"
+     ],
+     "returns": "bool",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Characters.Character"
+  },
+  "Gameplay.Units.Characters.Character::Sickness": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Characters.Character",
+   "type": "Controllers.Sickness.CharacterSickness"
+  },
+  "Gameplay.Units.Characters.Character::SubtractHp": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "amount",
+      "deathReason",
+      "weapon"
+     ],
+     "params": [
+      "float",
+      "Gameplay.Units.SubtractionHpReason",
+      "Gameplay.Units.Equipment.Weapon"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Characters.Character"
+  },
+  "Gameplay.Units.Characters.Character::Type": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Characters.Character",
+   "type": "Gameplay.Units.CharacterType"
+  },
+  "Gameplay.Units.Characters.Character::ViewRadius": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Characters.Character",
+   "type": "float"
+  },
+  "Gameplay.Units.Characters.Character::WorkerEfficiencyModifier": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Characters.Character",
+   "type": "float"
+  },
+  "Gameplay.Units.Characters.CharacterFightHandler::Attack": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "opponent",
+      "raycast",
+      "checkIfCanAttack",
+      "checkRange"
+     ],
+     "params": [
+      "Gameplay.Units.Interfaces.IAttackable",
+      "bool",
+      "bool",
+      "bool"
+     ],
+     "returns": "bool",
+     "static": false
+    },
+    {
+     "names": [
+      "opponent",
+      "attackPoint",
+      "raycast",
+      "checkIfCanAttack",
+      "checkRange"
+     ],
+     "params": [
+      "Gameplay.Units.Interfaces.IAttackable",
+      "UnityEngine.Vector3",
+      "bool",
+      "bool",
+      "bool"
+     ],
+     "returns": "bool",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Characters.CharacterFightHandler"
+  },
+  "Gameplay.Units.Characters.CharacterFightHandler::CanAttackThisFrame": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "target",
+      "raycast",
+      "checkRange",
+      "targetPosition",
+      "weapon"
+     ],
+     "params": [
+      "Gameplay.Units.Interfaces.IAttackable",
+      "bool",
+      "bool",
+      "System.Nullable`1<UnityEngine.Vector3>",
+      "Gameplay.Units.Equipment.Weapon"
+     ],
+     "returns": "bool",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Characters.CharacterFightHandler"
+  },
+  "Gameplay.Units.Characters.CharacterFightHandler::Enemy": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Characters.CharacterFightHandler",
+   "type": "Gameplay.Units.Interfaces.IAttackable"
+  },
+  "Gameplay.Units.Characters.CharacterFightHandler::GetDamage": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "weapon",
+      "opponent"
+     ],
+     "params": [
+      "Gameplay.Units.Equipment.Weapon",
+      "Gameplay.Units.Interfaces.IAttackable"
+     ],
+     "returns": "float",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Characters.CharacterFightHandler"
+  },
+  "Gameplay.Units.Characters.CharacterFightHandler::LastUsedWeapon": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Characters.CharacterFightHandler",
+   "type": "Gameplay.Units.Equipment.Weapon"
+  },
+  "Gameplay.Units.Characters.CharacterFightHandler::OnSuccessfulAttack": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "opponent",
+      "weaponToUse"
+     ],
+     "params": [
+      "Gameplay.Units.Interfaces.IAttackable",
+      "Gameplay.Units.Equipment.Weapon"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Characters.CharacterFightHandler"
+  },
+  "Gameplay.Units.Characters.CharacterFightHandler::TryRemoveAmmo": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "weapon"
+     ],
+     "params": [
+      "Gameplay.Units.Equipment.Weapon"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Characters.CharacterFightHandler"
+  },
+  "Gameplay.Units.Characters.CharacterFightHandler::_character": {
+   "kind": "field",
+   "owner": "Gameplay.Units.Characters.CharacterFightHandler",
+   "type": "Gameplay.Units.Virtual.ICharacter"
+  },
+  "Gameplay.Units.Characters.CharactersConfig::CalculateViewRange": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "character",
+      "terrainBonus",
+      "skillModifer"
+     ],
+     "params": [
+      "Gameplay.Units.Characters.Character",
+      "float",
+      "float"
+     ],
+     "returns": "float",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Characters.CharactersConfig"
+  },
+  "Gameplay.Units.Characters.UpdateFrameProvider::MaxFrames": {
+   "kind": "field",
+   "owner": "Gameplay.Units.Characters.UpdateFrameProvider",
+   "type": "int"
+  },
+  "Gameplay.Units.EnemiesProvider::IsEnemy": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "c"
+     ],
+     "params": [
+      "Gameplay.Units.Characters.Character"
+     ],
+     "returns": "bool",
+     "static": false
+    },
+    {
+     "names": [
+      "g"
+     ],
+     "params": [
+      "Gameplay.Units.Interfaces.IGroup"
+     ],
+     "returns": "bool",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.EnemiesProvider"
+  },
+  "Gameplay.Units.EnemiesProvider::_group": {
+   "kind": "field",
+   "owner": "Gameplay.Units.EnemiesProvider",
+   "type": "Gameplay.Units.Interfaces.IGroup"
+  },
+  "Gameplay.Units.Enemy.GroupsConfig::GetDraftByName": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "draftName"
+     ],
+     "params": [
+      "string"
+     ],
+     "returns": "Gameplay.Units.GroupDraft",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Enemy.GroupsConfig"
+  },
+  "Gameplay.Units.Enemy.GroupsController::Groups": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Enemy.GroupsController",
+   "type": "System.Collections.Generic.IReadOnlyList`1<Gameplay.Units.Group>"
+  },
+  "Gameplay.Units.Enemy.Hideouts.HideoutsController::GetAllClearedHideoutsCount": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "int",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Enemy.Hideouts.HideoutsController"
+  },
+  "Gameplay.Units.Enemy.Hideouts.HideoutsController::OnHideoutClearedOut": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "hideout"
+     ],
+     "params": [
+      "Gameplay.Units.Enemy.Hideouts.Hideout"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Enemy.Hideouts.HideoutsController"
+  },
+  "Gameplay.Units.Enemy.TargetHandler::SetTarget": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "value",
+      "temporary",
+      "canBeInterrupt"
+     ],
+     "params": [
+      "Gameplay.Units.Interfaces.ITargetable",
+      "bool",
+      "bool"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Enemy.TargetHandler"
+  },
+  "Gameplay.Units.Group::AffiliationProvider": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Group",
+   "type": "Gameplay.Units.AffiliationProvider"
+  },
+  "Gameplay.Units.Group::Characters": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Group",
+   "type": "System.Collections.Generic.IReadOnlyList`1<Gameplay.Units.Characters.Character>"
+  },
+  "Gameplay.Units.Group::Fraction": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Group",
+   "type": "Gameplay.Units.Fraction"
+  },
+  "Gameplay.Units.Group::Id": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Group",
+   "type": "string"
+  },
+  "Gameplay.Units.Group::IsEmpty": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "bool",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Group"
+  },
+  "Gameplay.Units.Group::KillAllCharacters": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "reason"
+     ],
+     "params": [
+      "Gameplay.Units.SubtractionHpReason"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Group"
+  },
+  "Gameplay.Units.Group::MoveTo": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "position"
+     ],
+     "params": [
+      "UnityEngine.Vector3"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Group"
+  },
+  "Gameplay.Units.Group::Position": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Group",
+   "type": "UnityEngine.Vector3"
+  },
+  "Gameplay.Units.Group::RemoveCharacter": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "character",
+      "silent",
+      "ignoreEmpty"
+     ],
+     "params": [
+      "Gameplay.Units.Characters.Character",
+      "bool",
+      "bool"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Group"
+  },
+  "Gameplay.Units.Group::StateMachine": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Group",
+   "type": "Core.States.StateMachine"
+  },
+  "Gameplay.Units.Group::TargetHandler": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Group",
+   "type": "Gameplay.Units.Enemy.TargetHandler"
+  },
+  "Gameplay.Units.Group::Type": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Group",
+   "type": "string"
+  },
+  "Gameplay.Units.GroupBuilder::Build": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "groupDraft"
+     ],
+     "params": [
+      "Gameplay.Units.GroupDraft"
+     ],
+     "returns": "Gameplay.Units.Group",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.GroupBuilder"
+  },
+  "Gameplay.Units.GroupBuilder::Clear": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "Gameplay.Units.GroupBuilder",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.GroupBuilder"
+  },
+  "Gameplay.Units.GroupBuilder::SetCharactersCountToCreate": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "charactersCount"
+     ],
+     "params": [
+      "int"
+     ],
+     "returns": "Gameplay.Units.GroupBuilder",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.GroupBuilder"
+  },
+  "Gameplay.Units.GroupBuilder::SetPosition": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "position"
+     ],
+     "params": [
+      "UnityEngine.Vector3"
+     ],
+     "returns": "Gameplay.Units.GroupBuilder",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.GroupBuilder"
+  },
+  "Gameplay.Units.Health::Hp": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Health",
+   "type": "float"
+  },
+  "Gameplay.Units.Health::Kill": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "reason"
+     ],
+     "params": [
+      "Gameplay.Units.SubtractionHpReason"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Health"
+  },
+  "Gameplay.Units.Health::MaxHp": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Health",
+   "type": "float"
+  },
+  "Gameplay.Units.Health::SubtractHp": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "amount",
+      "subtractionReason",
+      "damageWeapon",
+      "shouldInvokeOnDeath"
+     ],
+     "params": [
+      "float",
+      "Gameplay.Units.SubtractionHpReason",
+      "Gameplay.Units.Equipment.Weapon",
+      "bool"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Health"
+  },
+  "Gameplay.Units.Movements.Movement::Repath": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Movements.Movement"
+  },
+  "Gameplay.Units.Player.SquadsConfig::SkillsForTraining": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Player.SquadsConfig",
+   "type": "Gameplay.Units.Skills.StaticSkillInfo[]"
+  },
+  "Gameplay.Units.Player.Workers.WorkSystem.WorkBase::IsDone": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Player.Workers.WorkSystem.WorkBase",
+   "type": "bool"
+  },
+  "Gameplay.Units.Player.Workers.WorkSystem.WorkBase::MaxWorkers": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Player.Workers.WorkSystem.WorkBase",
+   "type": "int"
+  },
+  "Gameplay.Units.Player.Workers.WorkSystem.WorkBase::Progress": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Player.Workers.WorkSystem.WorkBase",
+   "type": "float"
+  },
+  "Gameplay.Units.Player.Workers.WorkSystem.WorkBase::RemoveAllWorkers": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Player.Workers.WorkSystem.WorkBase"
+  },
+  "Gameplay.Units.Player.Workers.WorkSystem.WorkBase::SetProgress": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "progress",
+      "silent"
+     ],
+     "params": [
+      "float",
+      "bool"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Player.Workers.WorkSystem.WorkBase"
+  },
+  "Gameplay.Units.Player.Workers.WorkersController::Workers": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Player.Workers.WorkersController",
+   "type": "System.Collections.Generic.IReadOnlyList`1<Gameplay.Units.Characters.Character>"
+  },
+  "Gameplay.Units.Skills.StaticSkillInfo::SkillId": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Skills.StaticSkillInfo",
+   "type": "Gameplay.Units.Skills.SkillId"
+  },
+  "Gameplay.Units.Spawning.SwarmDefinition/GroupAmount::Amount": {
+   "kind": "field",
+   "owner": "Gameplay.Units.Spawning.SwarmDefinition/GroupAmount",
+   "type": "UnityEngine.Vector2Int"
+  },
+  "Gameplay.Units.Spawning.SwarmDefinition/GroupAmount::Draft": {
+   "kind": "field",
+   "owner": "Gameplay.Units.Spawning.SwarmDefinition/GroupAmount",
+   "type": "Gameplay.Units.GroupDraft"
+  },
+  "Gameplay.Units.Spawning.SwarmDefinition/GroupAmount::Size": {
+   "kind": "field",
+   "owner": "Gameplay.Units.Spawning.SwarmDefinition/GroupAmount",
+   "type": "UnityEngine.Vector2Int"
+  },
+  "Gameplay.Units.Spawning.SwarmSpawner::CreateSwarm": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "groups"
+     ],
+     "params": [
+      "System.Collections.Generic.IList`1<Gameplay.Units.Spawning.SwarmDefinition/GroupAmount>"
+     ],
+     "returns": "Gameplay.Units.Swarms.Swarm",
+     "static": false
+    },
+    {
+     "names": [
+      "id"
+     ],
+     "params": [
+      "string"
+     ],
+     "returns": "Gameplay.Units.Swarms.Swarm",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Spawning.SwarmSpawner"
+  },
+  "Gameplay.Units.Spawning.SwarmSpawner::GetAggroPoints": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "float",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Spawning.SwarmSpawner"
+  },
+  "Gameplay.Units.Spawning.SwarmSpawner::OnHourChanged": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Spawning.SwarmSpawner"
+  },
+  "Gameplay.Units.Spawning.SwarmSpawner::OnSwarmDestroyed": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "obj"
+     ],
+     "params": [
+      "UnityEngine.GameObject"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Spawning.SwarmSpawner"
+  },
+  "Gameplay.Units.Spawning.SwarmSpawner::SpawnSwarm": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "additionalSwarmId"
+     ],
+     "params": [
+      "string"
+     ],
+     "returns": "Gameplay.Units.Swarms.Swarm",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Spawning.SwarmSpawner"
+  },
+  "Gameplay.Units.SquadCreatorController::AddCreationRequestAtStructure": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "staticSkillInfos",
+      "selectedWeapon",
+      "selectedGear",
+      "structure",
+      "duringTraining"
+     ],
+     "params": [
+      "System.Collections.Generic.List`1<Gameplay.Units.Skills.StaticSkillInfo>",
+      "Gameplay.GameResources.ResourceID",
+      "Gameplay.GameResources.ResourceID",
+      "Gameplay.Rebuilding.Structure",
+      "bool"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.SquadCreatorController"
+  },
+  "Gameplay.Units.SquadCreatorController::StructuresWithSquadCreator": {
+   "kind": "field",
+   "owner": "Gameplay.Units.SquadCreatorController",
+   "type": "System.Collections.Generic.List`1<Gameplay.Rebuilding.Structure>"
+  },
+  "Gameplay.Units.SquadCreatorModule::Requests": {
+   "kind": "property",
+   "owner": "Gameplay.Units.SquadCreatorModule",
+   "type": "System.Collections.Generic.List`1<Gameplay.Units.SquadCreationRequest>"
+  },
+  "Gameplay.Units.SquadCreatorModule::Structure": {
+   "kind": "property",
+   "owner": "Gameplay.Units.SquadCreatorModule",
+   "type": "Gameplay.Rebuilding.Structure"
+  },
+  "Gameplay.Units.SquadsController::MoveSelectedTo": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "target"
+     ],
+     "params": [
+      "UnityEngine.Vector3"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.SquadsController"
+  },
+  "Gameplay.Units.SquadsController::SelectedSquads": {
+   "kind": "property",
+   "owner": "Gameplay.Units.SquadsController",
+   "type": "System.Collections.Generic.IReadOnlyList`1<Gameplay.Units.Group>"
+  },
+  "Gameplay.Units.SquadsController::Squads": {
+   "kind": "property",
+   "owner": "Gameplay.Units.SquadsController",
+   "type": "System.Collections.Generic.IReadOnlyList`1<Gameplay.Units.Group>"
+  },
+  "Gameplay.Units.SquadsController::_selectedSquads": {
+   "kind": "field",
+   "owner": "Gameplay.Units.SquadsController",
+   "type": "System.Collections.Generic.List`1<Gameplay.Units.Group>"
+  },
+  "Gameplay.Units.SquadsCreator::CreateSquadFromRequest": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "structure",
+      "request"
+     ],
+     "params": [
+      "Gameplay.Rebuilding.Structure",
+      "Gameplay.Units.SquadCreationRequest"
+     ],
+     "returns": "Gameplay.Units.Group",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.SquadsCreator"
+  },
+  "Gameplay.Units.Swarms.Swarm::Add": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "group"
+     ],
+     "params": [
+      "Gameplay.Units.Group"
+     ],
+     "returns": "void",
+     "static": false
+    },
+    {
+     "names": [
+      "group"
+     ],
+     "params": [
+      "Gameplay.Units.Virtual.VirtualGroup"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Swarms.Swarm"
+  },
+  "Gameplay.Units.Swarms.Swarm::Groups": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Swarms.Swarm",
+   "type": "System.Collections.Generic.IReadOnlyList`1<Gameplay.Units.Group>"
+  },
+  "Gameplay.Units.Swarms.Swarm::Id": {
+   "kind": "property",
+   "owner": "Gameplay.Units.Swarms.Swarm",
+   "type": "string"
+  },
+  "Gameplay.Units.Swarms.Swarm::IsEmpty": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "bool",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Swarms.Swarm"
+  },
+  "Gameplay.Units.Swarms.Swarm::StartAttackingHq": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "Gameplay.Units.Swarms.Swarm"
+  },
+  "Gameplay.Units.Swarms.Swarm::_groups": {
+   "kind": "field",
+   "owner": "Gameplay.Units.Swarms.Swarm",
+   "type": "System.Collections.Generic.List`1<Gameplay.Units.Group>"
+  },
+  "Gameplay.Vehicles.VehicleType::None": {
+   "kind": "field",
+   "owner": "Gameplay.Vehicles.VehicleType",
+   "type": "Gameplay.Vehicles.VehicleType"
+  },
+  "JutsuGamesConfig.Runtime.Configs::GetConfig": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "!!0",
+     "static": true
+    }
+   ],
+   "owner": "JutsuGamesConfig.Runtime.Configs"
+  },
+  "JutsuGamesConfig.Runtime.Configs::GetConfigs": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "System.Collections.Generic.IEnumerable`1<JutsuGamesConfig.Runtime.Config>",
+     "static": true
+    }
+   ],
+   "owner": "JutsuGamesConfig.Runtime.Configs"
+  },
+  "JutsuGamesConfig.Runtime.Configs::IsInitialized": {
+   "kind": "field",
+   "owner": "JutsuGamesConfig.Runtime.Configs",
+   "type": "bool"
+  },
+  "MapOperator.Runtime.Data.IdAssigner::GetHighestId": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "dataTile"
+     ],
+     "params": [
+      "MapOperator.Runtime.Data.Dto/DataTile"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "MapOperator.Runtime.Data.IdAssigner"
+  },
+  "MapOperator.Runtime.Data.MapData::Add": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "osmObject"
+     ],
+     "params": [
+      "!!0"
+     ],
+     "returns": "void",
+     "static": false
+    },
+    {
+     "names": [
+      "dataTile"
+     ],
+     "params": [
+      "MapOperator.Runtime.Data.Dto/DataTile"
+     ],
+     "returns": "void",
+     "static": false
+    },
+    {
+     "names": [
+      "osmObject",
+      "replace",
+      "merge"
+     ],
+     "params": [
+      "!!0",
+      "bool",
+      "bool"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "MapOperator.Runtime.Data.MapData"
+  },
+  "MapOperator.Runtime.Data.MapData::Clear": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "MapOperator.Runtime.Data.MapData"
+  },
+  "MapOperator.Runtime.Data.MapData::IdAssigner": {
+   "kind": "property",
+   "owner": "MapOperator.Runtime.Data.MapData",
+   "type": "MapOperator.Runtime.Data.IdAssigner"
+  },
+  "MapOperator.Runtime.Data.MapData::LoadFromFile": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "tile",
+      "cacheParameters",
+      "cancellationToken"
+     ],
+     "params": [
+      "MapOperator.Runtime.Geography.Tiles.GoogleTile",
+      "MapOperator.Runtime.Configs.Parameters.CacheParameters",
+      "System.Threading.CancellationToken"
+     ],
+     "returns": "System.Threading.Tasks.Task`1<MapOperator.Runtime.Data.Dto/DataTile>",
+     "static": false
+    },
+    {
+     "names": [
+      "tileGrid",
+      "cacheParameters",
+      "token",
+      "reassignID",
+      "progressUpdated"
+     ],
+     "params": [
+      "MapOperator.Runtime.Geography.Tiles.TileGrid",
+      "MapOperator.Runtime.Configs.Parameters.CacheParameters",
+      "System.Threading.CancellationToken",
+      "bool",
+      "System.Action`1<float>"
+     ],
+     "returns": "System.Threading.Tasks.Task`1<bool>",
+     "static": false
+    }
+   ],
+   "owner": "MapOperator.Runtime.Data.MapData"
+  },
+  "MapOperator.Runtime.Data.MapData::ObjectsInTiles": {
+   "kind": "field",
+   "owner": "MapOperator.Runtime.Data.MapData",
+   "type": "System.Collections.Generic.Dictionary`2<MapOperator.Runtime.Geography.Coordinates.GoogleGeoTileCoordinate,MapOperator.Runtime.MapEditor.DataTileBuilder>"
+  },
+  "MapOperator.Runtime.Data.MapData::TileGrid": {
+   "kind": "property",
+   "owner": "MapOperator.Runtime.Data.MapData",
+   "type": "MapOperator.Runtime.Geography.Tiles.TileGrid"
+  },
+  "MapOperator.Runtime.Data.MapData::_byteDataTileSerializer": {
+   "kind": "field",
+   "owner": "MapOperator.Runtime.Data.MapData",
+   "type": "MapOperator.Runtime.Serializers.IDataTileSerializer"
+  },
+  "MapOperator.Runtime.Data.MapData::_jsonDataTileSerializer": {
+   "kind": "field",
+   "owner": "MapOperator.Runtime.Data.MapData",
+   "type": "MapOperator.Runtime.Serializers.IDataTileSerializer"
+  },
+  "MapOperator.Runtime.Geography.Tiles.UnityTile::GoogleTile": {
+   "kind": "property",
+   "owner": "MapOperator.Runtime.Geography.Tiles.UnityTile",
+   "type": "MapOperator.Runtime.Geography.Tiles.GoogleTile"
+  },
+  "MapOperator.Runtime.Providers.Downloaders.RequestsDispatcher::GetResponse": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "request",
+      "token"
+     ],
+     "params": [
+      "MapOperator.Runtime.Providers.Downloaders.URLRequest",
+      "System.Threading.CancellationToken"
+     ],
+     "returns": "System.Threading.Tasks.Task`1<MapOperator.Runtime.Providers.Downloaders.Response>",
+     "static": false
+    }
+   ],
+   "owner": "MapOperator.Runtime.Providers.Downloaders.RequestsDispatcher"
+  },
+  "MapOperator.Runtime.Providers.IO.FileReader::LoadFromDiskAsync": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "cache",
+      "fileName",
+      "token"
+     ],
+     "params": [
+      "MapOperator.Runtime.Configs.Parameters.CacheParameters",
+      "string",
+      "System.Threading.CancellationToken"
+     ],
+     "returns": "System.Threading.Tasks.Task`1<byte[]>",
+     "static": true
+    }
+   ],
+   "owner": "MapOperator.Runtime.Providers.IO.FileReader"
+  },
+  "MapTiler.TilesGridController::Awake": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "MapTiler.TilesGridController"
+  },
+  "MapTiler.TilesGridController::Init": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "coords",
+      "startZoom",
+      "blockSelector",
+      "selectCurrentTile",
+      "loadedFromSuggestedList",
+      "mapPadding",
+      "expeditionSize",
+      "hqCoordinate",
+      "convoyId"
+     ],
+     "params": [
+      "MapOperator.Runtime.Geography.Coordinates.GoogleGeoTileCoordinate",
+      "int",
+      "bool",
+      "bool",
+      "bool",
+      "int",
+      "int",
+      "MapOperator.Runtime.Geography.Coordinates.GeoCoordinate",
+      "string"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "MapTiler.TilesGridController"
+  },
+  "MapTiler.TilesGridController::LoadTile": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "MapTiler.TilesGridController"
+  },
+  "MapTiler.TilesGridController::Validate": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "coord"
+     ],
+     "params": [
+      "MapOperator.Runtime.Geography.Coordinates.GoogleGeoTileCoordinate"
+     ],
+     "returns": "System.Threading.Tasks.Task",
+     "static": false
+    }
+   ],
+   "owner": "MapTiler.TilesGridController"
+  },
+  "MapTiler.TilesStatsManager::Awake": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "MapTiler.TilesStatsManager"
+  },
+  "MapTiler.TilesStatsManager::_compilationVersionIsValid": {
+   "kind": "field",
+   "owner": "MapTiler.TilesStatsManager",
+   "type": "bool"
+  },
+  "MaxServerRequestsValidator::Validate": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "config"
+     ],
+     "params": [
+      "MapOperator.Runtime.Configs.ServersConfig"
+     ],
+     "returns": "void",
+     "static": true
+    }
+   ],
+   "owner": "MaxServerRequestsValidator"
+  },
+  "PlaceableObjectType::Building": {
+   "kind": "field",
+   "owner": "PlaceableObjectType",
+   "type": "PlaceableObjectType"
+  },
+  "ProductionData::GetProfitPairs": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "System.Collections.Generic.List`1<System.Collections.Generic.KeyValuePair`2<Data.Resorces.ResourceData,float>>",
+     "static": false
+    }
+   ],
+   "owner": "ProductionData"
+  },
+  "TilesGraphicManager::AddToQueue": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "tile"
+     ],
+     "params": [
+      "MapOperator.Runtime.Geography.Coordinates.GoogleGeoTileCoordinate"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "TilesGraphicManager"
+  },
+  "TilesGraphicManager::MaxDownloadTiles": {
+   "kind": "field",
+   "owner": "TilesGraphicManager",
+   "type": "int"
+  },
+  "TilesGraphicManager::_compilationVersionIsValid": {
+   "kind": "field",
+   "owner": "TilesGraphicManager",
+   "type": "bool"
+  },
+  "Trade.TradeHelper::GetAttractiveness": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "player",
+      "contractor"
+     ],
+     "params": [
+      "Gameplay.GameResources.ResourcesContainer",
+      "Gameplay.GameResources.ResourcesContainer"
+     ],
+     "returns": "Trade.OfferType",
+     "static": false
+    }
+   ],
+   "owner": "Trade.TradeHelper"
+  },
+  "Trade.TradeHelper::_resourcesDataContainer": {
+   "kind": "field",
+   "owner": "Trade.TradeHelper",
+   "type": "Data.Resorces.ResourcesDataContainer"
+  },
+  "Trade.TradeHelper::_vendorConfig": {
+   "kind": "field",
+   "owner": "Trade.TradeHelper",
+   "type": "Gameplay.Trading.VendorConfig"
+  },
+  "UI.EscMenu.MenuButton::AddClickListener": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "listener"
+     ],
+     "params": [
+      "System.Action`1<UnityEngine.EventSystems.PointerEventData>"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "UI.EscMenu.MenuButton"
+  },
+  "UI.EscMenu.MenuButton::Awake": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "UI.EscMenu.MenuButton"
+  },
+  "UI.EscMenu.MenuButton::Button": {
+   "kind": "property",
+   "owner": "UI.EscMenu.MenuButton",
+   "type": "UnityEngine.UI.Button"
+  },
+  "UI.EscMenu.MenuButton::Destroy": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "UI.BaseButtonUI"
+  },
+  "UI.EscMenu.MenuButton::_onClickListener": {
+   "kind": "field",
+   "owner": "UI.EscMenu.MenuButton",
+   "type": "System.Action`1<UnityEngine.EventSystems.PointerEventData>"
+  },
+  "UI.EscMenu.MenuButton::buttonText": {
+   "kind": "field",
+   "owner": "UI.EscMenu.MenuButton",
+   "type": "TMPro.TextMeshProUGUI"
+  },
+  "UI.EscMenu.MenuCanvas::Awake": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "UI.EscMenu.MenuCanvas"
+  },
+  "UI.EscMenu.MenuCanvas::ShowBugReporter": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "UI.EscMenu.MenuCanvas"
+  },
+  "UI.EscMenu.MenuCanvas::ShowCitySearch": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "UI.EscMenu.MenuCanvas"
+  },
+  "UI.EscMenu.MenuCanvas::ShowPanel": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "UI.EscMenu.MenuCanvas"
+  },
+  "UI.EscMenu.MenuCanvas::bugReportBtn": {
+   "kind": "field",
+   "owner": "UI.EscMenu.MenuCanvas",
+   "type": "UI.EscMenu.MenuButton"
+  },
+  "UI.EscMenu.MenuCanvas::exitBtn": {
+   "kind": "field",
+   "owner": "UI.EscMenu.MenuCanvas",
+   "type": "UI.EscMenu.MenuButton"
+  },
+  "UI.EscMenu.MenuCanvas::menuPanel": {
+   "kind": "field",
+   "owner": "UI.EscMenu.MenuCanvas",
+   "type": "UnityEngine.RectTransform"
+  },
+  "UI.EscMenu.MenuCanvas::panelsParent": {
+   "kind": "field",
+   "owner": "UI.EscMenu.MenuCanvas",
+   "type": "UnityEngine.RectTransform"
+  },
+  "UI.EscMenu.MenuCanvas::settingsBtn": {
+   "kind": "field",
+   "owner": "UI.EscMenu.MenuCanvas",
+   "type": "UI.EscMenu.MenuButton"
+  },
+  "UI.EscMenuCanvas::Awake": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "UI.EscMenuCanvas"
+  },
+  "UI.EscMenuCanvas::exitBtn": {
+   "kind": "field",
+   "owner": "UI.EscMenuCanvas",
+   "type": "UI.EscMenu.MenuButton"
+  },
+  "UI.EscMenuCanvas::menuPanel": {
+   "kind": "field",
+   "owner": "UI.EscMenuCanvas",
+   "type": "UnityEngine.RectTransform"
+  },
+  "UI.EscMenuCanvas::panelsParent": {
+   "kind": "field",
+   "owner": "UI.EscMenuCanvas",
+   "type": "UnityEngine.RectTransform"
+  },
+  "UI.EscMenuCanvas::settingsBtn": {
+   "kind": "field",
+   "owner": "UI.EscMenuCanvas",
+   "type": "UI.EscMenu.MenuButton"
+  },
+  "UI.InfoPanels.NewStructurePanelInfo::PreparePanel": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "structure",
+      "transformToCenterCam"
+     ],
+     "params": [
+      "Gameplay.Rebuilding.Structure",
+      "UnityEngine.Transform"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "UI.InfoPanels.NewStructurePanelInfo"
+  },
+  "UI.InfoPanels.SpecificPanelInfo::PreparePanel": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "structure",
+      "transformToCenterCam"
+     ],
+     "params": [
+      "Gameplay.Rebuilding.Structure",
+      "UnityEngine.Transform"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "UI.InfoPanels.SpecificPanelInfo"
+  },
+  "UI.LoadingScreenCanvas::Awake": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "UI.LoadingScreenCanvas"
+  },
+  "UI.LoadingScreenCanvas::MarkIntroToBeSkipped": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "UI.LoadingScreenCanvas"
+  },
+  "UI.LoadingScreenCanvas::PlayIntro": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "onFinish"
+     ],
+     "params": [
+      "System.Action"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "UI.LoadingScreenCanvas"
+  },
+  "UI.PartialAdaptCursor::AdaptValue": {
+   "kind": "property",
+   "owner": "UI.PartialAdaptCursor",
+   "type": "float"
+  },
+  "UI.PartialAdaptCursor::Building": {
+   "kind": "property",
+   "owner": "UI.PartialAdaptCursor",
+   "type": "Gameplay.Buildings.Building"
+  },
+  "UI.PartialAdaptCursor::IsExtraAdapt": {
+   "kind": "property",
+   "owner": "UI.PartialAdaptCursor",
+   "type": "bool"
+  },
+  "UI.PartialAdaptCursor::OnReleasedPrimary": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [
+      "holdTime"
+     ],
+     "params": [
+      "float"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "UI.PartialAdaptCursor"
+  },
+  "UI.TimePanelCanvas::Init": {
+   "kind": "method",
+   "overloads": [
+    {
+     "names": [],
+     "params": [],
+     "returns": "void",
+     "static": false
+    },
+    {
+     "names": [
+      "timeController",
+      "weatherController",
+      "pauseController",
+      "timeChangerController",
+      "timeSpeedSetter",
+      "uiConfig"
+     ],
+     "params": [
+      "Controllers.Time.TimeController",
+      "Controllers.Weather.WeatherController",
+      "Controllers.Pausing.PauseController",
+      "Controllers.Time.TimeChangerController",
+      "UI.Clock.TimeSpeedSetter",
+      "UIConfig"
+     ],
+     "returns": "void",
+     "static": false
+    }
+   ],
+   "owner": "UI.TimePanelCanvas"
+  },
+  "UI.TimePanelCanvas::parent": {
+   "kind": "field",
+   "owner": "UI.TimePanelCanvas",
+   "type": "UnityEngine.Transform"
+  },
+  "ZenjectExtensions.Installers.GameInitializer::IsGameStarted": {
+   "kind": "field",
+   "owner": "ZenjectExtensions.Installers.GameInitializer",
+   "type": "bool"
+  }
+ }
+}

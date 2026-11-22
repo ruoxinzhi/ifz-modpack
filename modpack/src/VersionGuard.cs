@@ -41,6 +41,78 @@ namespace IFZ.ModPack
             "人物", "建筑", "基地", "库房", "资源", "建筑目录", "时间"
         };
 
+        /// <summary>
+        /// Game builds this mod was checked against, member by member (signature diff of
+        /// Ifz.dll + targeted runtime probes). Anything else still runs, with a notice.
+        /// </summary>
+        public static readonly string[] TestedGameVersions = { "0.26.10.21" };
+
+        /// <summary>
+        /// Members whose shape the mod depends on beyond "the type exists". A type-level
+        /// spine survives a renamed or re-signed method, which is exactly how 0.26.10 broke
+        /// the purse and recruiting while every spine still resolved. Each probe returns
+        /// null when the mod can drive the member, otherwise a short reason.
+        /// </summary>
+        private static readonly KeyValuePair<string, Func<string>>[] SurfaceProbes =
+        {
+            new KeyValuePair<string, Func<string>>("联机钱包", NetTreasury.ProbeSurface),
+            new KeyValuePair<string, Func<string>>("联机招兵", NetRecruit.ProbeSurface),
+            new KeyValuePair<string, Func<string>>("节气农业", delegate
+            {
+                return MemberProbe("Gameplay.Production.ProductionWork",
+                                   "GetCurrentTemperatureEfficiency", 0);
+            }),
+            new KeyValuePair<string, Func<string>>("天气", delegate
+            {
+                Type w = ReflectionUtil.FindType("Controllers.Weather.WeatherController");
+                if (w == null) return "WeatherController 不存在";
+                const BindingFlags any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                return w.GetProperty("CurrentWeather", any) != null || w.GetField("CurrentWeather", any) != null
+                    ? null : "CurrentWeather 不存在";
+            })
+        };
+
+        /// <summary>Null when type.method exists with exactly that many parameters.</summary>
+        public static string MemberProbe(string typeName, string method, int parameters)
+        {
+            Type t = ReflectionUtil.FindType(typeName);
+            if (t == null) return typeName + " 不存在";
+            foreach (MethodInfo m in t.GetMethods(BindingFlags.Public | BindingFlags.NonPublic
+                                                  | BindingFlags.Instance | BindingFlags.Static))
+                if (m.Name == method && m.GetParameters().Length == parameters) return null;
+            return method + "(" + parameters + " 个参数) 不存在";
+        }
+
+        /// <summary>
+        /// Run every surface probe. Returns "label（reason）" for each one that fails; a probe
+        /// that throws counts as failed.
+        /// </summary>
+        public static List<string> BrokenSurfaces()
+        {
+            List<string> broken = new List<string>();
+            for (int i = 0; i < SurfaceProbes.Length; i++)
+            {
+                string why;
+                try { why = SurfaceProbes[i].Value(); }
+                catch (Exception e) { why = e.GetType().Name + ": " + e.Message; }
+                if (!string.IsNullOrEmpty(why)) broken.Add(SurfaceProbes[i].Key + "（" + why + "）");
+            }
+            return broken;
+        }
+
+        /// <summary>True when the running game is one this build was verified on.</summary>
+        public static bool IsTested(string version)
+        {
+            if (string.IsNullOrEmpty(version)) return false;
+            string v = version.Trim();
+            for (int i = 0; i < TestedGameVersions.Length; i++)
+            {
+                string tested = TestedGameVersions[i];
+                if (v == tested || v.StartsWith(tested + " ", StringComparison.Ordinal)) return true;
+            }
+            return false;
+        }
+
         /// <summary>Compare two version strings: true when the game changed under us.</summary>
         public static bool VersionChanged(string last, string now)
         {
@@ -69,16 +141,36 @@ namespace IFZ.ModPack
         /// <summary>One line for the log/HUD: empty when everything is fine.</summary>
         public static string Summary(string lastVersion, string nowVersion, List<string> missing)
         {
+            return Summary(lastVersion, nowVersion, missing, null);
+        }
+
+        /// <summary>
+        /// Same, plus the surface probes. A broken surface is reported on every launch, not
+        /// only on the launch where the version changed - the stamp is rewritten on that
+        /// first launch, and a warning that shows once and then vanishes is how a broken
+        /// layer went unnoticed after 0.26.10.
+        /// </summary>
+        public static string Summary(string lastVersion, string nowVersion, List<string> missing,
+                                     List<string> brokenSurfaces)
+        {
             bool changed = VersionChanged(lastVersion, nowVersion);
             bool broken = missing != null && missing.Count > 0;
-            if (!changed && !broken) return "";
+            bool surfaces = brokenSurfaces != null && brokenSurfaces.Count > 0;
+            if (!changed && !broken && !surfaces) return "";
             string s = "";
             if (changed)
                 s = "游戏版本已更新（" + (lastVersion ?? "?") + " → " + (nowVersion ?? "?") + "）";
+            if (changed && !string.IsNullOrEmpty(nowVersion) && !IsTested(nowVersion))
+                s += "，此版本未经 mod 验证（已验证：" + string.Join("、", TestedGameVersions) + "）";
             if (broken)
             {
                 if (s.Length > 0) s += "；";
                 s += "以下模块可能失效：" + string.Join("、", missing.ToArray());
+            }
+            if (surfaces)
+            {
+                if (s.Length > 0) s += "；";
+                s += "接口已变化：" + string.Join("、", brokenSurfaces.ToArray());
             }
             return s;
         }
@@ -128,7 +220,10 @@ namespace IFZ.ModPack
             string now = GameVersion();
             string last = ReadStamp(directory);
             List<string> missing = MissingSpines();
-            string line = Summary(last, now, missing);
+            List<string> surfaces = BrokenSurfaces();
+            string line = Summary(last, now, missing, surfaces);
+            ModPackLog.Info("game build " + (string.IsNullOrEmpty(now) ? "?" : now)
+                            + (IsTested(now) ? " (verified)" : " (not verified by this mod build)"));
             if (!string.IsNullOrEmpty(line))
                 ModPackLog.Warn("game update check: " + line);
             if (VersionChanged(last, now) || string.IsNullOrEmpty(last))

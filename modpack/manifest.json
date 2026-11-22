@@ -1,12 +1,14 @@
 {
   "name": "IFZ.ModPack",
-  "version": "1.0.0",
-  "built_at": "2026-11-16T20:10:24",
+  "version": "1.1.0",
+  "built_at": "2026-11-22T10:18:59",
   "target_game": {
     "title": "Infection Free Zone",
     "unity": "6000.0.26f1 (Unity 6)",
     "backend": "Mono",
-    "root": "D:\\games\\Infection Free Zone"
+    "root": "D:\\SteamLibrary\\steamapps\\common\\Infection Free Zone",
+    "verified_build": "0.26.10.21 11 BETA",
+    "compat_gate": "python modpack/tools/compat_check.py"
   },
   "verification": {
     "compiled": true,
@@ -19,8 +21,8 @@
       "all_passed": true
     },
     "regression_gate": {
-      "passed": 151,
-      "total": 151,
+      "passed": 378,
+      "total": 378,
       "all_passed": true
     },
     "csharp_runtime_harness": "PASS - stubbed Unity/Harmony .NET 8 host compiled from src/*.cs",
@@ -30,13 +32,13 @@
   "artifacts": {
     "plugin_dll": {
       "path": "modpack/bin/IFZ.ModPack.dll",
-      "sha256": "7e5246e61911427789ff67444d022840f174f2a9326d3ed71c078194d9f110d0"
+      "sha256": "c48481e5405b85cb4cf213227eed2a04b67c90def1e44ce5c40738aee7d577b7"
     },
     "harmony_dll": {
       "path": "modpack/deps/harmony/lib/net472/0Harmony.dll",
       "sha256": "8ac54fdf0fab257148d68bc744d67609b74554ee72a4f3452e32030eaad009c6"
     },
-    "source_files": 64,
+    "source_files": 90,
     "config_profiles": 3,
     "biome_overlay_balanced": 22,
     "biome_overlay_aggressive": 22
@@ -47,7 +49,7 @@
     "config": "modpack.json + 3 switchable profiles (hardcore / performance-first / vanilla-plus)",
     "data": "StreamingAssets Biomes overlay (two intensity levels)",
     "install": "install.py (install / --verify / --uninstall / --dry-run), selftest.py, install.cmd",
-    "tools": "compile.py, build_presets.py, extract_fields.py, build_manifest.py",
+    "tools": "compile.py, build_presets.py, extract_fields.py, build_manifest.py, compat_check.py (game-update gate); ../tools/refresh_game.py syncs a new game build",
     "tests": "run_regression.py + UnityStubs.cs + RuntimeHarness.cs (real C# runtime checks)",
     "optional": "BepInExEntry.cs.example - fallback loader if Unity ignores ScriptingAssemblies.json"
   },

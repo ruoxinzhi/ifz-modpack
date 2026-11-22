@@ -47,6 +47,13 @@ namespace IFZ.ModPack
         // ---- physical limits: opt-in only ------------------------------------
         public bool IgnoreRoad = false;
         public bool IgnoreWater = false;
+        /// <summary>
+        /// 0.26.10 added a physics check for real water bodies (MapObjectValidator.IsInWater,
+        /// LayersUtils.WaterMask) on top of the old "water area on the ground" test, and both
+        /// report the same InWater reason. IgnoreWater keeps its old meaning - shallow/marked
+        /// water ground - and this separate switch is needed to also build on open water.
+        /// </summary>
+        public bool IgnoreDeepWater = false;
         public bool IgnoreInsideBuilding = false;
         public bool IgnoreOverlap = false;
         public bool IgnoreWallObstacles = false;
@@ -89,6 +96,16 @@ namespace IFZ.ModPack
             }
         }
 
+        /// <summary>
+        /// Second gate for an InWater verdict that AllowForValidator already let through:
+        /// open water (the 0.26.10 physics check) needs IgnoreDeepWater as well.
+        /// </summary>
+        public static bool AllowWater(bool openWater, BuildSection s)
+        {
+            if (s == null || !s.Enabled || !s.IgnoreWater) return false;
+            return !openWater || s.IgnoreDeepWater;
+        }
+
         public static bool AllowWall(bool valid, BuildSection s)
         {
             return !valid && s != null && s.Enabled && s.IgnoreWallObstacles;
@@ -116,6 +133,8 @@ namespace IFZ.ModPack
         private static FieldInfo _subjectField;
         private static Type _structureType;
         private static MethodInfo _getOverlapped;
+        private static MethodInfo _getBoundingBox;   // MapObjectValidator.GetBoundingBox()
+        private static MethodInfo _isInWater;        // MapObjectValidator.IsInWater(BoundingBox), 0.26.10+
         private static PropertyInfo _invalidReasonProp;
         private static int _roadLayer = -1;
         private static int _blockadeLayer = -1;
@@ -171,6 +190,12 @@ namespace IFZ.ModPack
                 _getOverlapped = validator.GetMethod("GetOverlappedCollider",
                     BindingFlags.Public | BindingFlags.Instance, null,
                     new Type[] { typeof(int).MakeByRefType() }, null);
+                _getBoundingBox = validator.GetMethod("GetBoundingBox",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                    null, Type.EmptyTypes, null);
+                _isInWater = _getBoundingBox == null ? null : validator.GetMethod("IsInWater",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                    null, new Type[] { _getBoundingBox.ReturnType }, null);
 
                 // 3. outer 2.5% ring: Bound is RawBound * 0.95, so building stops short of it.
                 MethodInfo inBound = validator.GetMethod("IsInMapBound",
@@ -263,6 +288,8 @@ namespace IFZ.ModPack
                             && _s.IgnoreRoad && !_s.IgnoreOverlap
                             && OnlyRoadOverlap(__instance);
             if (!BuildFreedomMath.AllowForValidator(buildBlockReason, true, roadOnly, _s)) return;
+            if (buildBlockReason == BuildBlockReason.InWater
+                && !BuildFreedomMath.AllowWater(InOpenWater(__instance), _s)) return;
             __result = true;
             buildBlockReason = BuildBlockReason.None;
             _overrides++;
@@ -312,6 +339,22 @@ namespace IFZ.ModPack
         }
 
         // ---- helpers ----------------------------------------------------------
+
+        /// <summary>True when the footprint touches a real water body (0.26.10 physics check).</summary>
+        private static bool InOpenWater(MapObjectValidator validator)
+        {
+            if (_isInWater == null || _getBoundingBox == null) return false;   // older game
+            try
+            {
+                object box = _getBoundingBox.Invoke(validator, null);
+                object hit = box == null ? null : _isInWater.Invoke(validator, new[] { box });
+                return hit is bool && (bool)hit;
+            }
+            catch (Exception)
+            {
+                return true;   // unknown: keep the vanilla verdict rather than build in a lake
+            }
+        }
 
         private static bool OnlyRoadOverlap(MapObjectValidator validator)
         {

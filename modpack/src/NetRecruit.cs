@@ -33,6 +33,7 @@ namespace IFZ.ModPack
         private static Type _moduleType;
         private static Type _resourceIdType;
         private static MethodInfo _addRequest;         // AddCreationRequestAtStructure
+        private static ParameterInfo[] _addRequestParams;
         private static Type _squadsCreatorType;
         private static MethodInfo _createSquad;        // SquadsCreator.CreateSquadFromRequest
         private static FieldInfo _moduleField;         // Structure.SquadCreatorModule
@@ -56,6 +57,13 @@ namespace IFZ.ModPack
         public static Func<bool> GuestMode;
         /// <summary>Sends a recruit order to the host: x, z, owner, weapon, gear, skills.</summary>
         public static Action<float, float, string, int, int, int[]> SendRecruit;
+        /// <summary>
+        /// Same, plus the panel's training flag (1 = skill-training confirm, 0 = basic create,
+        /// -1 = unknown). Preferred over <see cref="SendRecruit"/> when set: 0.26.10 added
+        /// AddCreationRequestAtStructure(.., bool duringTraining) and the host should replay
+        /// exactly what the guest pressed.
+        /// </summary>
+        public static Action<float, float, string, int, int, int[], int> SendRecruitEx;
         /// <summary>This machine's seat id, so "my barracks" is a real comparison, not a role.</summary>
         public static Func<string> MySeat;
         /// <summary>One line for the player, so a press is never silently swallowed.</summary>
@@ -83,8 +91,17 @@ namespace IFZ.ModPack
                     ModPackLog.Warn("recruit layer skipped: squad creator types missing");
                     return false;
                 }
-                _addRequest = _controllerType.GetMethod("AddCreationRequestAtStructure",
-                    BindingFlags.Public | BindingFlags.Instance);
+                _addRequest = ReflectionUtil.FindMethod(_controllerType, "AddCreationRequestAtStructure");
+                _addRequestParams = _addRequest == null ? null : _addRequest.GetParameters();
+                string unmapped = _addRequestParams == null ? null : RequestShapeProblem(_addRequestParams);
+                if (unmapped != null)
+                {
+                    // Never call a native method whose arguments we would have to guess.
+                    ModPackLog.Warn("recruit: AddCreationRequestAtStructure has a parameter the "
+                                    + "mod cannot supply (" + unmapped + "); recruiting disabled");
+                    _addRequest = null;
+                    _addRequestParams = null;
+                }
                 _moduleField = _structureType.GetField("SquadCreatorModule",
                     BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Public);
                 _requestsProp = _moduleType.GetProperty("Requests",
@@ -208,13 +225,18 @@ namespace IFZ.ModPack
                 int weapon = ArgInt(__args[1], -1);
                 int gear = ArgInt(__args[2], -1);
                 int[] skills = SkillIdsOf(__args[0]);
+                // 0.26.10: the fifth argument says which button was pressed.
+                int training = __args.Length > 4 && __args[4] is bool
+                    ? ((bool)__args[4] ? 1 : 0) : -1;
+                Action<float, float, string, int, int, int[], int> sendEx = SendRecruitEx;
                 Action<float, float, string, int, int, int[]> send = SendRecruit;
-                if (send == null)
+                if (sendEx == null && send == null)
                 {
                     Say("联机通道未就绪，训练没发出去");
                     return false;
                 }
-                send(x, z, owner, weapon, gear, skills);
+                if (sendEx != null) sendEx(x, z, owner, weapon, gear, skills, training);
+                else send(x, z, owner, weapon, gear, skills);
                 Say("已下单：你自己的兵营开始训练，完成后小队归你");
                 // Never queue locally: this world does not own the workers or the weapons.
                 return false;
@@ -273,6 +295,16 @@ namespace IFZ.ModPack
         public static string RecruitAt(float x, float z, string owner,
                                        int weapon, int gear, int[] skills)
         {
+            return RecruitAt(x, z, owner, weapon, gear, skills, -1);
+        }
+
+        /// <summary>
+        /// Same, with the panel's training flag: 1 = the skill-training confirm, 0 = the basic
+        /// create button, -1 = unknown (an older guest): inferred from the choices instead.
+        /// </summary>
+        public static string RecruitAt(float x, float z, string owner,
+                                       int weapon, int gear, int[] skills, int training)
+        {
             if (_addRequest == null) return "招兵接口未就绪";
             object structure = FindBarracksNear(x, z);
             if (structure == null) return "这附近没有兵营（要先盖一个带训练模块的建筑）";
@@ -289,7 +321,13 @@ namespace IFZ.ModPack
                 object selectedWeapon = PickResource(weapon, "eq_basic_melee_weapon");
                 object selectedGear = PickResource(gear, "eq_wear_default");
                 if (skillList == null) return "技能列表构造失败";
-                _addRequest.Invoke(Controller(), new object[] { skillList, selectedWeapon, selectedGear, structure });
+                bool duringTraining = training >= 0 ? training != 0
+                    : InferTraining(selectedWeapon, selectedGear, skills);
+                string problem;
+                object[] args = BuildRequestArgs(_addRequestParams, skillList, selectedWeapon,
+                                                 selectedGear, structure, duringTraining, out problem);
+                if (args == null) return "招兵接口参数对不上：" + problem;
+                _addRequest.Invoke(Controller(), args);
 
                 int after = CountRequests(module);
                 if (after <= queued)
@@ -299,10 +337,128 @@ namespace IFZ.ModPack
                                 + " skills=" + (skills == null ? 0 : skills.Length));
                 return null;
             }
+            catch (TargetInvocationException e)
+            {
+                return "招兵失败：" + (e.InnerException ?? e).Message;
+            }
             catch (Exception e)
             {
                 return "招兵失败：" + e.Message;
             }
+        }
+
+        // ------------------------------------------------------ argument mapping
+
+        private enum Slot { Skills, Weapon, Gear, Structure, Training, Default, Unknown }
+
+        /// <summary>
+        /// What a parameter of AddCreationRequestAtStructure is for, decided by its type
+        /// and name rather than its position - the game has already inserted a parameter
+        /// once (0.26.10 duringTraining) and may again.
+        /// </summary>
+        private static Slot SlotOf(ParameterInfo p, int resourceIndex)
+        {
+            Type t = p.ParameterType;
+            string n = (p.Name ?? "").ToLowerInvariant();
+            if (t == typeof(bool)) return n.Contains("train") ? Slot.Training : Slot.Default;
+            if (t.IsEnum && t.Name == "ResourceID")
+            {
+                if (n.Contains("weapon")) return Slot.Weapon;
+                if (n.Contains("gear")) return Slot.Gear;
+                return resourceIndex == 0 ? Slot.Weapon : resourceIndex == 1 ? Slot.Gear : Slot.Unknown;
+            }
+            if (t.Name == "Structure" || n == "structure"
+                || (t.IsClass && t.FullName != null && t.FullName.StartsWith("Gameplay.Rebuilding.")))
+                return Slot.Structure;
+            if (typeof(IEnumerable).IsAssignableFrom(t) && t != typeof(string)) return Slot.Skills;
+            if (p.IsOptional || t.IsValueType) return Slot.Default;
+            return Slot.Unknown;
+        }
+
+        /// <summary>Null when every parameter has a meaning; otherwise the first one that does not.</summary>
+        public static string RequestShapeProblem(ParameterInfo[] ps)
+        {
+            if (ps == null) return "no method";
+            bool skills = false, weapon = false, gear = false, structure = false;
+            int resources = 0;
+            for (int i = 0; i < ps.Length; i++)
+            {
+                Slot s = SlotOf(ps[i], resources);
+                if (ps[i].ParameterType.IsEnum && ps[i].ParameterType.Name == "ResourceID") resources++;
+                switch (s)
+                {
+                    case Slot.Skills: skills = true; break;
+                    case Slot.Weapon: weapon = true; break;
+                    case Slot.Gear: gear = true; break;
+                    case Slot.Structure: structure = true; break;
+                    case Slot.Unknown: return ps[i].ParameterType.Name + " " + ps[i].Name;
+                }
+            }
+            if (!skills) return "skill list";
+            if (!weapon) return "weapon";
+            if (!gear) return "gear";
+            if (!structure) return "structure";
+            return null;
+        }
+
+        /// <summary>
+        /// Argument array for AddCreationRequestAtStructure, filled by meaning. Null (with
+        /// the reason) when the method has a parameter we cannot honestly supply.
+        /// </summary>
+        public static object[] BuildRequestArgs(ParameterInfo[] ps, object skillList, object weapon,
+                                                object gear, object structure, bool duringTraining,
+                                                out string problem)
+        {
+            problem = RequestShapeProblem(ps);
+            if (problem != null) return null;
+            object[] args = new object[ps.Length];
+            int resources = 0;
+            for (int i = 0; i < ps.Length; i++)
+            {
+                Type t = ps[i].ParameterType;
+                switch (SlotOf(ps[i], resources))
+                {
+                    case Slot.Skills: args[i] = skillList; break;
+                    case Slot.Weapon: args[i] = weapon; break;
+                    case Slot.Gear: args[i] = gear; break;
+                    case Slot.Structure: args[i] = structure; break;
+                    case Slot.Training: args[i] = duringTraining; break;
+                    default:
+                        args[i] = ps[i].HasDefaultValue && !(ps[i].DefaultValue is DBNull)
+                                  && ps[i].DefaultValue != null
+                            ? ps[i].DefaultValue
+                            : (t.IsValueType ? Activator.CreateInstance(t) : null);
+                        break;
+                }
+                if (t.IsEnum && t.Name == "ResourceID") resources++;
+            }
+            return args;
+        }
+
+        /// <summary>
+        /// An older guest does not send the training flag. The basic create button always
+        /// sends the default weapon/gear and no skills (NewStructurePanelInfo.
+        /// HandleCreateSquadClicked), so anything else came from the training confirm.
+        /// </summary>
+        public static bool InferTraining(object weapon, object gear, int[] skills)
+        {
+            if (skills != null && skills.Length > 0) return true;
+            string w = weapon == null ? "" : weapon.ToString();
+            string g = gear == null ? "" : gear.ToString();
+            bool basicWeapon = w.Length == 0 || w == "eq_basic_melee_weapon";
+            bool basicGear = g.Length == 0 || g == "eq_wear_default";
+            return !(basicWeapon && basicGear);
+        }
+
+        /// <summary>Null when this game's recruit entry point can be driven by the mod.</summary>
+        public static string ProbeSurface()
+        {
+            Type controller = ReflectionUtil.FindType("Gameplay.Units.SquadCreatorController");
+            if (controller == null) return "兵营控制器缺失";
+            MethodInfo m = ReflectionUtil.FindMethod(controller, "AddCreationRequestAtStructure");
+            if (m == null) return "AddCreationRequestAtStructure 不存在";
+            string problem = RequestShapeProblem(m.GetParameters());
+            return problem == null ? null : "无法提供参数 " + problem;
         }
 
         /// <summary>

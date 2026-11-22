@@ -56,7 +56,7 @@ namespace IFZ.ModPack
         // rather than in the drawing code. The panel only cycles these values.
         private static readonly string[] CargoIds =
         {
-            "res_food_rations", "res_ammo", "res_wood", "res_fuel", "res_medicines"
+            "res_food_rations", "res_ammo", "res_wood", "res_fuel", "res_drugs"
         };
         private static readonly float[] CargoAmounts = { 10f, 20f, 50f, 100f };
         private static int _giveIndex = 0, _amountIndex = 1, _wantIndex = 0, _escortIndex = 0;
@@ -220,6 +220,11 @@ namespace IFZ.ModPack
                                               int weapon, int gear, int[] skills)
             {
                 Issue(NetCmd.EncSquadRecruit(rx, rz, owner, weapon, gear, skills, NextId()));
+            };
+            NetRecruit.SendRecruitEx = delegate(float rx, float rz, string owner,
+                                                int weapon, int gear, int[] skills, int training)
+            {
+                Issue(NetCmd.EncSquadRecruit(rx, rz, owner, weapon, gear, skills, training, NextId()));
             };
             NetRecruit.Notify = PushNotice;
             int recruitHooks = NetRecruit.Apply();
@@ -714,6 +719,7 @@ namespace IFZ.ModPack
             NetRecruit.OnSquadReady = null;
             NetRecruit.GuestMode = null;
             NetRecruit.SendRecruit = null;
+            NetRecruit.SendRecruitEx = null;
             NetRecruit.MySeat = null;
             NetPvp.OnRaid = null;
             NetPvp.Snapshot = null;
@@ -1312,7 +1318,8 @@ namespace IFZ.ModPack
             if (r.IndexOf("different map", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "两边城市不一样";
             if (r.IndexOf("version", StringComparison.OrdinalIgnoreCase) >= 0)
-                return "两边 mod 版本不同，需装同一个版本";
+                // Mod build or game build (the handshake carries both since 0.26.10).
+                return "两边版本不同：mod 和游戏都要更新到同一个版本";
             if (r.IndexOf("left by player", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "你主动退出了";
             return r;
@@ -1669,9 +1676,17 @@ namespace IFZ.ModPack
             catch (Exception e) { ModPackLog.Warn("peer-left handling failed: " + e.Message); }
         }
 
+        /// <summary>
+        /// What both sides must agree on before they share a world: the mod build AND the
+        /// game build. Two game versions generate different worlds and run different
+        /// rules (0.26.10 changed the stockroom, recruiting and farming code), so a mixed
+        /// room would desync silently; the handshake now refuses it with both versions named.
+        /// </summary>
         private static string ModVersion()
         {
-            return "IFZ.ModPack 1.0.0";
+            string game = VersionGuard.GameVersion();
+            return "IFZ.ModPack " + ModPackInfo.Version
+                   + (string.IsNullOrEmpty(game) ? "" : " | game " + game.Trim());
         }
 
         /// <summary>Coarse identity of the loaded world: bounds + building count.</summary>
@@ -1988,6 +2003,11 @@ namespace IFZ.ModPack
                 Recruit = delegate(float rx, float rz, string owner, int weapon, int gear, int[] skills)
                 {
                     return NetRecruit.RecruitAt(rx, rz, owner, weapon, gear, skills);
+                },
+                RecruitEx = delegate(float rx, float rz, string owner, int weapon, int gear,
+                                     int[] skills, int training)
+                {
+                    return NetRecruit.RecruitAt(rx, rz, owner, weapon, gear, skills, training);
                 },
                 GetTruce = delegate { return NetPact.Truce; }
             };

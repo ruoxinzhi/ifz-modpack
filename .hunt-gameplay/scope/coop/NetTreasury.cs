@@ -34,8 +34,26 @@ namespace IFZ.ModPack
         /// <summary>Starting stock of a fresh colony, in native units.</summary>
         private static readonly string[] Ids =
         {
-            "res_food_rations", "res_ammo", "res_wood", "res_fuel", "res_medicines"
+            "res_food_rations", "res_ammo", "res_wood", "res_fuel", "res_drugs"
         };
+
+        /// <summary>
+        /// Ids written by older builds that the game never had. "res_medicines" is not a
+        /// ResourceID (the enum calls it res_drugs), so a native purse could not hold it and
+        /// silently fell back to the ledger for that one line. Old saves are read through this.
+        /// </summary>
+        private static readonly Dictionary<string, string> LegacyIds = new Dictionary<string, string>
+        {
+            { "res_medicines", "res_drugs" }
+        };
+
+        /// <summary>Map a saved/legacy id onto the game's real ResourceID name.</summary>
+        public static string CanonicalId(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return id;
+            string real;
+            return LegacyIds.TryGetValue(id, out real) ? real : id;
+        }
         private static readonly float[] Start = { 200f, 120f, 150f, 60f, 10f };
 
         /// <summary>The resources a colony can hold. Raiding walks this list.</summary>
@@ -137,8 +155,6 @@ namespace IFZ.ModPack
         private static bool _typesResolved;
         private static Type _stockroomsType;
         private static Type _containerType;
-        private static Type _charsCfgType;
-        private static Type _foodCfgType;
 
         public static bool Bind()
         {
@@ -167,16 +183,12 @@ namespace IFZ.ModPack
                 _containerType = ReflectionUtil.FindType(
                     "Gameplay.GameResources.MainResourcesContainer");
                 _resourceIdType = ReflectionUtil.FindType("Gameplay.GameResources.ResourceID");
-                _charsCfgType = FindType(new[]
-                {
-                    "CharactersConfig", "Gameplay.Units.CharactersConfig",
-                    "JutsuGamesConfig.Runtime.CharactersConfig"
-                });
-                _foodCfgType = FindType(new[]
-                {
-                    "FoodConsumingConfig", "Gameplay.GameResources.FoodConsumingConfig",
-                    "JutsuGamesConfig.Runtime.FoodConsumingConfig"
-                });
+                // The configs the container needs are no longer looked up by guessed type
+                // names (the old guesses - "CharactersConfig", "Gameplay.Units.CharactersConfig"
+                // - never matched the game's Gameplay.Units.Characters.CharactersConfig, so the
+                // native purse could not be built on any version). NewContainer reads them off
+                // the constructor's own parameter list instead.
+                _canStore = FindCanStore(_stockroomsType);
                 if (_stockroomsType == null || _containerType == null
                     || _resourceIdType == null)
                     return false;
@@ -217,28 +229,46 @@ namespace IFZ.ModPack
             }
             try
             {
-                object cc = _charsCfgType == null ? null : Config(_charsCfgType);
-                object fc = _foodCfgType == null ? null : Config(_foodCfgType);
-                if (cc == null || fc == null)
-                {
-                    s.Why = "configs unavailable";
-                    return false;
-                }
-                s.Container = NewContainer(_containerType, cc, fc);
-                s.Virtual = NewContainer(_containerType, cc, fc);
+                string why;
+                s.Container = NewContainer(_containerType, out why);
+                s.Virtual = s.Container == null ? null : NewContainer(_containerType, out why);
                 if (s.Container == null || s.Virtual == null)
                 {
-                    s.Why = "container construction failed";
+                    DetachContainer(s.Container);
+                    s.Container = null;
+                    s.Why = "container construction failed: " + why;
+                    ModPackLog.Warn("treasury: " + s.Why);
                     return false;
                 }
                 s.Controller = FormatterServices.GetUninitializedObject(_stockroomsType);
                 SetBacking(s.Controller, "Container", s.Container);
                 SetBacking(s.Controller, "VirtualResourcesContainer", s.Virtual);
                 PrepareCollections(_stockroomsType, s.Controller);
+                // GetUninitializedObject skips the constructor, so every injected config is
+                // null. 0.26.10 reads _workersConfig in CanStoreResource, which production,
+                // collecting and disassembly all call before they run - a null there stalls
+                // every building that pays from this purse.
+                List<string> unset = CompleteShell(_stockroomsType, s.Controller);
+                if (unset.Count > 0)
+                    ModPackLog.VerboseInfo("treasury: shell fields left unset (not needed by "
+                                           + "the purse): " + string.Join(", ", unset.ToArray()));
                 s.Native = _getQuantity != null && _tryRemove != null && _add != null;
                 if (!s.Native)
                 {
                     s.Why = "container API incomplete";
+                    DetachSeat(s);
+                    return false;
+                }
+                string probe = SelfTest(s.Controller);
+                if (probe != null)
+                {
+                    // A shell that throws inside the game's own work checks is worse than no
+                    // purse at all: it would stall the guest's buildings with an exception
+                    // every frame. Refuse it and say why.
+                    s.Native = false;
+                    s.Why = "purse self-test failed: " + probe;
+                    ModPackLog.Warn("treasury: " + s.Why);
+                    DetachSeat(s);
                     return false;
                 }
                 s.Why = "";
@@ -250,8 +280,253 @@ namespace IFZ.ModPack
             {
                 s.Why = e.Message;
                 s.Native = false;
+                DetachSeat(s);
                 return false;
             }
+        }
+
+        // ------------------------------------------------- constructor binder
+
+        /// <summary>
+        /// Ask a constructor parameter for its value. Returns false when the parameter cannot
+        /// be supplied. Exposed so the harness and the version guard can check a signature
+        /// without a live game.
+        /// </summary>
+        public delegate bool ArgSource(ParameterInfo parameter, out object value);
+
+        /// <summary>
+        /// Fill a constructor's arguments by what each parameter IS, not by position:
+        /// configs come from the game's config registry, the crate count goes to the
+        /// capacity int, every bool is false. 0.26.10 inserted EconomyConfig in the middle
+        /// of MainResourcesContainer(..); a positional call broke on that, this does not.
+        /// Returns null and names the first parameter it could not satisfy otherwise.
+        /// </summary>
+        public static object[] BindArgs(ParameterInfo[] ps, ArgSource source, out string missing)
+        {
+            missing = null;
+            if (ps == null) { missing = "no parameters"; return null; }
+            object[] args = new object[ps.Length];
+            for (int i = 0; i < ps.Length; i++)
+            {
+                object value;
+                if (source == null || !source(ps[i], out value))
+                {
+                    missing = ps[i].ParameterType.Name + " " + ps[i].Name;
+                    return null;
+                }
+                args[i] = value;
+            }
+            return args;
+        }
+
+        /// <summary>The purse's own answer for one MainResourcesContainer parameter.</summary>
+        private static bool ContainerArg(ParameterInfo p, out object value)
+        {
+            value = null;
+            Type t = p.ParameterType;
+            if (t == typeof(int)) { value = CapacityCrates; return true; }
+            if (t == typeof(bool)) { value = false; return true; }
+            if (t == typeof(float)) { value = 0f; return true; }
+            if (t.IsValueType) { value = Activator.CreateInstance(t); return true; }
+            if (!IsConfigType(t)) return false;
+            value = Config(t);
+            return value != null;
+        }
+
+        /// <summary>Type-level version of <see cref="ContainerArg"/>: no config is fetched.</summary>
+        private static bool ContainerArgShape(ParameterInfo p, out object value)
+        {
+            value = null;
+            Type t = p.ParameterType;
+            return t.IsValueType || IsConfigType(t);
+        }
+
+        /// <summary>
+        /// Constructors to try, richest first: the native one takes every config the game
+        /// injects, so it is the one that leaves no field half-initialised.
+        /// </summary>
+        private static ConstructorInfo[] Candidates(Type containerType)
+        {
+            ConstructorInfo[] all = containerType.GetConstructors(
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            Array.Sort(all, delegate(ConstructorInfo a, ConstructorInfo b)
+            {
+                return b.GetParameters().Length.CompareTo(a.GetParameters().Length);
+            });
+            return all;
+        }
+
+        /// <summary>
+        /// Null when this game's MainResourcesContainer can be built by the purse; otherwise
+        /// the reason. Static check only (no config is fetched) - used by the version guard.
+        /// </summary>
+        public static string ProbeSurface()
+        {
+            Type container = ReflectionUtil.FindType("Gameplay.GameResources.MainResourcesContainer");
+            Type rooms = ReflectionUtil.FindType("Controllers.StockroomsController");
+            if (container == null || rooms == null) return "库房类型缺失";
+            string last = "没有构造函数";
+            foreach (ConstructorInfo c in Candidates(container))
+            {
+                string missing;
+                if (BindArgs(c.GetParameters(), ContainerArgShape, out missing) != null) return null;
+                last = "构造参数无法提供：" + missing;
+            }
+            return last;
+        }
+
+        private static object NewContainer(Type containerType, out string why)
+        {
+            why = "no constructor";
+            if (containerType == null) { why = "container type missing"; return null; }
+            foreach (ConstructorInfo c in Candidates(containerType))
+            {
+                string missing;
+                object[] args = BindArgs(c.GetParameters(), ContainerArg, out missing);
+                if (args == null)
+                {
+                    why = "cannot supply " + missing + " for " + Signature(c);
+                    continue;
+                }
+                try { return c.Invoke(args); }
+                catch (TargetInvocationException e)
+                {
+                    why = Signature(c) + " threw " + (e.InnerException ?? e).Message;
+                }
+                catch (Exception e) { why = Signature(c) + " failed: " + e.Message; }
+            }
+            return null;
+        }
+
+        private static string Signature(ConstructorInfo c)
+        {
+            ParameterInfo[] ps = c.GetParameters();
+            string[] names = new string[ps.Length];
+            for (int i = 0; i < ps.Length; i++) names[i] = ps[i].ParameterType.Name;
+            return c.DeclaringType.Name + "(" + string.Join(", ", names) + ")";
+        }
+
+        /// <summary>JutsuGamesConfig.Runtime.Config and everything derived from it.</summary>
+        public static bool IsConfigType(Type t)
+        {
+            for (Type b = t; b != null; b = b.BaseType)
+                if (b.FullName == "JutsuGamesConfig.Runtime.Config") return true;
+            return false;
+        }
+
+        /// <summary>
+        /// Give the uninitialised controller every config the real constructor/injector would
+        /// have given it. The host's live controller is the preferred source (same profile,
+        /// same overrides); the config registry is the fallback. Returns the reference fields
+        /// that stay null, for the log.
+        /// </summary>
+        private static List<string> CompleteShell(Type type, object shell)
+        {
+            List<string> unset = new List<string>();
+            object host = GameBridge.Stockrooms();
+            if (host != null && !type.IsInstanceOfType(host)) host = null;
+            for (Type t = type; t != null && t != typeof(object); t = t.BaseType)
+            {
+                foreach (FieldInfo f in t.GetFields(BindingFlags.Instance | BindingFlags.Public
+                                                    | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                {
+                    if (f.FieldType.IsValueType) continue;
+                    object current;
+                    try { current = f.GetValue(shell); }
+                    catch (Exception) { continue; }
+                    if (current != null) continue;
+                    if (!IsConfigType(f.FieldType))
+                    {
+                        unset.Add(f.Name);
+                        continue;
+                    }
+                    object value = null;
+                    try { value = host == null ? null : f.GetValue(host); }
+                    catch (Exception) { value = null; }
+                    if (value == null) value = Config(f.FieldType);
+                    if (value == null) { unset.Add(f.Name); continue; }
+                    try { f.SetValue(shell, value); }
+                    catch (Exception) { unset.Add(f.Name); }
+                }
+            }
+            return unset;
+        }
+
+        private static MethodInfo _canStore;
+
+        /// <summary>StockroomsController.CanStoreResource(ResourceID, float), 0.26.10+.</summary>
+        private static MethodInfo FindCanStore(Type stockrooms)
+        {
+            if (stockrooms == null || _resourceIdType == null) return null;
+            try
+            {
+                return stockrooms.GetMethod("CanStoreResource",
+                    BindingFlags.Public | BindingFlags.Instance, null,
+                    new[] { _resourceIdType, typeof(float) }, null);
+            }
+            catch (Exception) { return null; }
+        }
+
+        /// <summary>
+        /// Run the calls the game itself makes on a purse before any work starts. Null when
+        /// they all answer; otherwise what threw.
+        /// </summary>
+        private static string SelfTest(object controller)
+        {
+            object wood;
+            try { wood = Res("res_wood"); }
+            catch (Exception) { return null; }        // no ResourceID to test with
+            try
+            {
+                if (_canStore != null) _canStore.Invoke(controller, new[] { wood, (object)1f });
+                object container = GameBridge.Member(controller, "Container");
+                if (container == null) return "Container is null";
+                _getQuantity.Invoke(container, new[] { wood });
+                return null;
+            }
+            catch (TargetInvocationException e)
+            {
+                Exception inner = e.InnerException ?? e;
+                return inner.GetType().Name + ": " + inner.Message;
+            }
+            catch (Exception e) { return e.GetType().Name + ": " + e.Message; }
+        }
+
+        // ----------------------------------------------------- teardown
+
+        /// <summary>
+        /// The real MainResourcesContainer constructor subscribes to the static
+        /// TimeController.OnTimeOfDayChanged (shelf life / daily stats). A static event keeps
+        /// a dropped purse alive and ticking forever, so every container we built is taken
+        /// off every static event of TimeController before it is let go.
+        /// </summary>
+        private static void DetachContainer(object container)
+        {
+            if (container == null) return;
+            Type time = ReflectionUtil.FindType("Controllers.Time.TimeController");
+            if (time == null) return;
+            try
+            {
+                foreach (FieldInfo f in time.GetFields(BindingFlags.Static | BindingFlags.Public
+                                                       | BindingFlags.NonPublic))
+                {
+                    if (!typeof(Delegate).IsAssignableFrom(f.FieldType)) continue;
+                    Delegate d = f.GetValue(null) as Delegate;
+                    if (d == null) continue;
+                    Delegate kept = d;
+                    foreach (Delegate part in d.GetInvocationList())
+                        if (ReferenceEquals(part.Target, container)) kept = Delegate.Remove(kept, part);
+                    if (!ReferenceEquals(kept, d)) f.SetValue(null, kept);
+                }
+            }
+            catch (Exception e) { ModPackLog.VerboseInfo("treasury detach: " + e.Message); }
+        }
+
+        private static void DetachSeat(Seat s)
+        {
+            if (s == null) return;
+            DetachContainer(s.Container);
+            DetachContainer(s.Virtual);
         }
 
         /// <summary>
@@ -305,30 +580,58 @@ namespace IFZ.ModPack
 
         public static void Unbind()
         {
-            P.Native = false;
-            P.Controller = P.Container = P.Virtual = null;
+            // Every seat, not just the current one: the method handles below are shared, so a
+            // seat left "native" after they are cleared would silently fall back to its ledger.
+            foreach (KeyValuePair<string, Seat> kv in Purses)
+            {
+                Seat s = kv.Value;
+                DetachSeat(s);
+                s.Native = false;
+                s.Controller = s.Container = s.Virtual = null;
+                s.Why = "unbound";
+            }
             _getQuantity = _tryRemove = _add = _forceAdd = null;
             _spaceLeft = null;
             _tryAddStockroom = null;
-            P.Why = "unbound";
+            _canStore = null;
+            // Resolve again on the next Bind. Keeping the flag set made ResolveTypes answer
+            // "resolved" with every handle null, so a purse could never be rebuilt in the same
+            // process (scene reload, a second session).
+            _typesResolved = false;
+            ConfigCache.Clear();
         }
 
-        private static object NewContainer(Type containerType, object cc, object fc)
+        private static readonly Dictionary<Type, object> ConfigCache = new Dictionary<Type, object>();
+
+        /// <summary>
+        /// Configs.GetConfig&lt;T&gt;() when present; otherwise a scan of GetConfigs(); otherwise
+        /// the loaded ScriptableObject assets. Cached per type for the session.
+        /// </summary>
+        private static object Config(Type wanted)
+        {
+            if (wanted == null) return null;
+            object cached;
+            if (ConfigCache.TryGetValue(wanted, out cached) && cached != null) return cached;
+            object found = ConfigFromRegistry(wanted) ?? ConfigFromAssets(wanted);
+            if (found != null) ConfigCache[wanted] = found;
+            return found;
+        }
+
+        private static object ConfigFromAssets(Type wanted)
         {
             try
             {
-                return Activator.CreateInstance(containerType,
-                    new[] { cc, fc, (object)CapacityCrates, (object)false });
+                System.Collections.IEnumerable all =
+                    UnityEngine.Resources.FindObjectsOfTypeAll(wanted) as System.Collections.IEnumerable;
+                if (all == null) return null;
+                foreach (object item in all)
+                    if (item != null && wanted.IsInstanceOfType(item)) return item;
+                return null;
             }
-            catch (Exception)
-            {
-                try { return Activator.CreateInstance(containerType, new[] { cc, fc }); }
-                catch (Exception) { return null; }
-            }
+            catch (Exception) { return null; }
         }
 
-        /// <summary>Configs.GetConfig&lt;T&gt;() when present; otherwise a scan of GetConfigs().</summary>
-        private static object Config(Type wanted)
+        private static object ConfigFromRegistry(Type wanted)
         {
             try
             {
@@ -402,6 +705,7 @@ namespace IFZ.ModPack
         public static float Get(string resource)
         {
             if (string.IsNullOrEmpty(resource)) return 0f;
+            resource = CanonicalId(resource);
             if (P.Native && _getQuantity != null)
             {
                 try
@@ -419,6 +723,7 @@ namespace IFZ.ModPack
         public static bool TrySpend(string resource, float amount)
         {
             if (string.IsNullOrEmpty(resource) || amount <= 0f) return false;
+            resource = CanonicalId(resource);
             if (P.Native && _tryRemove != null)
             {
                 try
@@ -439,6 +744,7 @@ namespace IFZ.ModPack
         public static bool Gain(string resource, float amount)
         {
             if (string.IsNullOrEmpty(resource) || amount <= 0f) return false;
+            resource = CanonicalId(resource);
             if (P.Native && _add != null)
             {
                 try
@@ -479,13 +785,21 @@ namespace IFZ.ModPack
             { "res_gear", "齿轮" }, { "res_concrete", "水泥" },
             { "res_scrap", "废料" }, { "res_cloth", "布料" },
             { "res_canned_food", "罐头" }, { "res_water", "水" },
-            { "res_coal", "煤" }, { "res_wood_planks", "木板" }
+            { "res_coal", "煤" }, { "res_wood_planks", "木板" },
+            // Real ResourceID names (0.26.10) that the table above did not cover.
+            { "res_cans", "罐头" }, { "res_planks", "木板" }, { "res_bricks", "砖" },
+            { "res_electronics", "电子元件" }, { "res_vegetables", "蔬菜" },
+            { "res_grain", "谷物" }, { "res_meat", "肉" }, { "res_explosives", "炸药" },
+            { "res_fertiliser", "化肥" }, { "res_basic_tool", "基础工具" },
+            { "res_adv_tool", "高级工具" }, { "res_scientificmaterial", "科研材料" },
+            { "res_beverages", "饮料" }, { "res_grenades", "手雷" }, { "res_mines", "地雷" }
         };
 
         /// <summary>Player-facing resource name; never leaks res_* ids.</summary>
         public static string Word(string id)
         {
             string w;
+            id = CanonicalId(id);
             if (Words.TryGetValue(id ?? "", out w)) return w;
             string raw = (id ?? "").StartsWith("res_") ? id.Substring(4) : (id ?? "");
             return raw.Replace('_', ' ');
@@ -524,7 +838,9 @@ namespace IFZ.ModPack
                 }
                 kv.Value.Ledger.Clear();
             }
+            foreach (KeyValuePair<string, Seat> kv in Purses) DetachSeat(kv.Value);
             Purses.Clear();
+            ConfigCache.Clear();
             _current = NetCoop.DefaultOwner;
             // Seed the default seat so a fresh colony opens stocked, as before.
             for (int i = 0; i < Ids.Length && i < Start.Length; i++)
@@ -550,6 +866,7 @@ namespace IFZ.ModPack
         public static void Set(string resource, float value)
         {
             if (string.IsNullOrEmpty(resource)) return;
+            resource = CanonicalId(resource);
             if (value < 0f) value = 0f;
             float current = Get(resource);
             if (value > current) Gain(resource, value - current);
@@ -640,7 +957,7 @@ namespace IFZ.ModPack
                 {
                     int eq = line.IndexOf('=');
                     if (eq <= 0) continue;
-                    string key = line.Substring(0, eq).Trim();
+                    string key = CanonicalId(line.Substring(0, eq).Trim());
                     if (key == "native") continue;
                     float value;
                     if (!float.TryParse(line.Substring(eq + 1).Trim(),
@@ -654,7 +971,7 @@ namespace IFZ.ModPack
 
         private static object Res(string resource)
         {
-            return Enum.Parse(_resourceIdType, resource);
+            return Enum.Parse(_resourceIdType, CanonicalId(resource));
         }
     }
 }

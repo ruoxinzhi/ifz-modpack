@@ -219,6 +219,17 @@ namespace IFZ.ModPack
         public static NetMessage EncSquadRecruit(float x, float z, string owner,
             int weapon, int gear, int[] skills, ushort cmdId)
         {
+            return EncSquadRecruit(x, z, owner, weapon, gear, skills, -1, cmdId);
+        }
+
+        /// <summary>
+        /// Same, plus the panel's training flag (1 = skill-training confirm, 0 = basic create).
+        /// It travels as one trailing byte after the skill list, so a host from the previous
+        /// build reads the order exactly as before; -1 (unknown) writes nothing at all.
+        /// </summary>
+        public static NetMessage EncSquadRecruit(float x, float z, string owner,
+            int weapon, int gear, int[] skills, int training, ushort cmdId)
+        {
             NetWriter w = new NetWriter()
                 .U16(cmdId).U8(SquadRecruit)
                 .I32(NetFixed.FromMeters(x)).I32(NetFixed.FromMeters(z))
@@ -228,6 +239,7 @@ namespace IFZ.ModPack
             if (count > 32) count = 32;          // the panel never offers more than a handful
             w.U8((byte)count);
             for (int i = 0; i < count; i++) w.I32(skills[i]);
+            if (training >= 0) w.U8((byte)(training != 0 ? 1 : 0));
             return new NetMessage(NetMsg.Command, w.Build());
         }
 
@@ -585,6 +597,8 @@ namespace IFZ.ModPack
             public Func<float, float, string, float, string> ClaimBase;
             /// <summary>Queue a native squad training at the barracks near a point.</summary>
             public Func<float, float, string, int, int, int[], string> Recruit;
+            /// <summary>Same, with the training flag (1/0, or -1 when the guest did not send it).</summary>
+            public Func<float, float, string, int, int, int[], int, string> RecruitEx;
         }
 
         /// <summary>
@@ -681,11 +695,17 @@ namespace IFZ.ModPack
                             if (count > 32) count = 32;
                             int[] skills = count == 0 ? null : new int[count];
                             for (int i = 0; i < count; i++) skills[i] = r.I32();
-                            if (env.Recruit == null) return EncResult(id, false, "招兵未就绪");
+                            // Trailing training flag (0.26.10 builds); absent from older guests.
+                            int training = -1;
+                            if (r.HasMore()) training = r.U8() != 0 ? 1 : 0;
+                            if (env.Recruit == null && env.RecruitEx == null)
+                                return EncResult(id, false, "招兵未就绪");
                             // Owned by the sender, never by whatever the payload claims.
                             string owner = NetCoop.CurrentOwner;
                             if (string.IsNullOrEmpty(owner)) return EncResult(id, false, "没有座位");
-                            string refusal = env.Recruit(rx, rz, owner, weapon, gear, skills);
+                            string refusal = env.RecruitEx != null
+                                ? env.RecruitEx(rx, rz, owner, weapon, gear, skills, training)
+                                : env.Recruit(rx, rz, owner, weapon, gear, skills);
                             return refusal == null
                                 ? EncResult(id, true, "squad training queued")
                                 : EncResult(id, false, refusal);

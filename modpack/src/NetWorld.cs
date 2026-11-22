@@ -163,7 +163,8 @@ namespace IFZ.ModPack
             {
                 object handler = GameBridge.Resolve("Commands.GameConsoleCommandHandler");
                 if (handler == null) return 0;
-                Type vehicleEnum = ReflectionUtil.FindType("Gameplay.Units.VehicleType");
+                Type vehicleEnum = (ReflectionUtil.FindType("Gameplay.Vehicles.VehicleType")
+                                    ?? ReflectionUtil.FindType("Gameplay.Units.VehicleType"));
                 if (vehicleEnum == null) return 0;
                 object none = Enum.Parse(vehicleEnum, "None");
                 object group = _spawnAt.Invoke(handler, new[]

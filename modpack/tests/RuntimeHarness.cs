@@ -5929,6 +5929,144 @@ public static class Program
             Check("Stage 81 a silent action still reports success", silentOk,
                   "Run returned " + silentOk);
 
+            // ---- Stage 82: game 0.26.10.21 compatibility --------------------------------
+            // The purse binds MainResourcesContainer(..) by what each parameter is, so the
+            // EconomyConfig that 0.26.10 inserted in the middle no longer breaks it.
+            ConstructorInfo ctor82 = typeof(Compat82.ContainerV2).GetConstructors()[0];
+            NetTreasury.ArgSource src82 = delegate(ParameterInfo arg82, out object val82)
+            {
+                val82 = null;
+                if (arg82.ParameterType == typeof(int)) { val82 = 16; return true; }
+                if (arg82.ParameterType == typeof(bool)) { val82 = false; return true; }
+                if (arg82.ParameterType == typeof(Compat82.MissingConfig)) return false;
+                val82 = Activator.CreateInstance(arg82.ParameterType);
+                return true;
+            };
+            string miss82;
+            object[] args82 = NetTreasury.BindArgs(ctor82.GetParameters(), src82, out miss82);
+            Compat82.ContainerV2 built82 = args82 == null ? null : (Compat82.ContainerV2)ctor82.Invoke(args82);
+            Check("Stage 82 the purse container is bound by parameter meaning, not position",
+                  built82 != null && built82.Capacity == 16 && built82.Economy != null && miss82 == null,
+                  "args=" + (args82 == null ? "null" : args82.Length.ToString()) + " missing=" + miss82);
+            string missB82;
+            object[] none82 = NetTreasury.BindArgs(
+                typeof(Compat82.ContainerNeedsMissing).GetConstructors()[0].GetParameters(), src82, out missB82);
+            Check("Stage 82 an unsuppliable constructor is refused and named",
+                  none82 == null && missB82 != null && missB82.Contains("MissingConfig"),
+                  "missing=" + missB82);
+            Check("Stage 82 legacy purse ids map onto real ResourceIDs",
+                  NetTreasury.CanonicalId("res_medicines") == "res_drugs"
+                  && NetTreasury.CanonicalId("res_wood") == "res_wood"
+                  && NetTreasury.Word("res_medicines") == NetTreasury.Word("res_drugs"),
+                  "res_medicines never existed in ResourceID");
+
+            // Recruiting: AddCreationRequestAtStructure gained bool duringTraining.
+            MethodInfo add82 = typeof(Compat82.SquadCreator).GetMethod("AddCreationRequestAtStructure");
+            Compat82.Structure barracks82 = new Compat82.Structure();
+            List<string> skills82 = new List<string> { "aim" };
+            string why82;
+            object[] req82 = NetRecruit.BuildRequestArgs(add82.GetParameters(), skills82,
+                Compat82.ResourceID.eq_pistol, Compat82.ResourceID.eq_wear_default, barracks82, true, out why82);
+            Check("Stage 82 the recruit call carries all five arguments in the right slots",
+                  req82 != null && req82.Length == 5 && ReferenceEquals(req82[0], skills82)
+                  && (Compat82.ResourceID)req82[1] == Compat82.ResourceID.eq_pistol
+                  && (Compat82.ResourceID)req82[2] == Compat82.ResourceID.eq_wear_default
+                  && ReferenceEquals(req82[3], barracks82) && (bool)req82[4],
+                  "problem=" + why82);
+            Check("Stage 82 a parameter the mod cannot honestly supply disables the call",
+                  NetRecruit.RequestShapeProblem(typeof(Compat82.SquadCreator)
+                      .GetMethod("Unknown").GetParameters()) != null
+                  && NetRecruit.RequestShapeProblem(add82.GetParameters()) == null,
+                  "never guess a native argument");
+            Check("Stage 82 an older guest's order still trains the right way",
+                  !NetRecruit.InferTraining(Compat82.ResourceID.eq_basic_melee_weapon,
+                                            Compat82.ResourceID.eq_wear_default, null)
+                  && NetRecruit.InferTraining(Compat82.ResourceID.eq_pistol,
+                                              Compat82.ResourceID.eq_wear_default, null)
+                  && NetRecruit.InferTraining(Compat82.ResourceID.eq_basic_melee_weapon,
+                                              Compat82.ResourceID.eq_wear_default, new[] { 3 }),
+                  "basic button = default weapon/gear and no skills");
+
+            NetCmd.Env env82 = new NetCmd.Env();
+            int training82 = -9;
+            env82.RecruitEx = delegate(float rx82, float rz82, string ro82, int rw82, int rg82,
+                                       int[] rk82, int rt82)
+            {
+                training82 = rt82;
+                return null;
+            };
+            NetCoop.Enter("p1");
+            NetCmd.Execute(NetCmd.EncSquadRecruit(1f, 2f, "g", 7, 8, null, 1, 801), env82);
+            int sentFlag82 = training82;
+            NetCmd.Execute(NetCmd.EncSquadRecruit(1f, 2f, "g", 7, 8, null, 802), env82);
+            int legacyFlag82 = training82;
+            NetCoop.Exit();
+            Check("Stage 82 the training flag rides the wire; an old order reads as unknown",
+                  sentFlag82 == 1 && legacyFlag82 == -1,
+                  "sent=" + sentFlag82 + " legacy=" + legacyFlag82);
+
+            var sent82 = new List<string>();
+            NetRecruit.GuestMode = delegate { return true; };
+            NetRecruit.MySeat = delegate { return "p1"; };
+            NetRecruit.OwnerOf = delegate(object os82) { return "p1"; };
+            NetRecruit.Notify = delegate(string nm82) { };
+            NetRecruit.SendRecruitEx = delegate(float sx82, float sz82, string so82, int sw82, int sg82,
+                                                int[] sk82, int st82)
+            {
+                sent82.Add("ex:" + sw82 + "," + sg82 + "," + st82);
+            };
+            var gate82 = new UnityEngine.Component();
+            gate82.transform = new UnityEngine.Transform();
+            gate82.transform.position = new UnityEngine.Vector3(3f, 0f, 4f);
+            bool local82 = NetRecruit.AddRequestPrefix(new object[] { null, 11, 13, gate82, true });
+            Check("Stage 82 the guest forwards which button was pressed",
+                  !local82 && sent82.Count == 1 && sent82[0] == "ex:11,13,1",
+                  string.Join(" | ", sent82));
+            NetRecruit.GuestMode = null;
+            NetRecruit.MySeat = null;
+            NetRecruit.OwnerOf = null;
+            NetRecruit.Notify = null;
+            NetRecruit.SendRecruitEx = null;
+
+            // Farming: 0.26.10 stops a field below 0.001 efficiency; the season never does.
+            Check("Stage 82 the season slows a field but never switches it off by itself",
+                  SolarTermPatches.KeepRunning(0.002f, 0.0008f) >= SolarTermPatches.NativeStopEfficiency
+                  && SolarTermPatches.KeepRunning(0f, 0f) == 0f
+                  && Math.Abs(SolarTermPatches.KeepRunning(1f, 0.4f) - 0.4f) < 1e-6f
+                  && SolarTermPatches.KeepRunning(0.5f, -1f) >= 0f,
+                  "frost penalty is a slowdown, the game owns the stop");
+            Check("Stage 82 temperature follows the game's eased CurrentTemperature when it exists",
+                  Math.Abs(EnvironmentModel.LiveTemperature(new Compat82.WeatherV2 { CurrentTemperature = -3f },
+                                                            new Compat82.WeatherState { temperature = 7f }) + 3f) < 0.001f
+                  && Math.Abs(EnvironmentModel.LiveTemperature(new Compat82.WeatherState(),
+                                                               new Compat82.WeatherState { temperature = 7f }) - 7f) < 0.001f,
+                  "older builds fall back to CurrentWeather.temperature");
+
+            // Building: open water needs its own switch since the physics check joined InWater.
+            BuildSection water82 = new BuildSection { IgnoreWater = true };
+            Check("Stage 82 open water stays blocked unless IgnoreDeepWater is on",
+                  !BuildFreedomMath.AllowWater(true, water82) && BuildFreedomMath.AllowWater(false, water82)
+                  && BuildFreedomMath.AllowWater(true, new BuildSection { IgnoreWater = true, IgnoreDeepWater = true })
+                  && !BuildFreedomMath.AllowWater(false, new BuildSection { IgnoreWater = false }),
+                  "IgnoreWater keeps its pre-0.26.10 meaning");
+
+            // Update guard: a broken surface is reported on every launch, not once.
+            List<string> spines82 = new List<string>();
+            List<string> broken82 = new List<string> { "联机招兵（无法提供参数 x）" };
+            string every82 = VersionGuard.Summary("0.26.10.21 11 BETA", "0.26.10.21 11 BETA", spines82, broken82);
+            string untested82 = VersionGuard.Summary("0.26.10.21 11 BETA", "0.27.0.1 BETA", spines82, null);
+            Check("Stage 82 a changed member signature is named on every launch",
+                  every82.Contains("接口已变化") && every82.Contains("联机招兵"),
+                  every82);
+            Check("Stage 82 an unverified game build says so",
+                  VersionGuard.IsTested("0.26.10.21 11 BETA") && !VersionGuard.IsTested("0.27.0.1 BETA")
+                  && untested82.Contains("未经"),
+                  untested82);
+            Check("Stage 82 member probes check the parameter count, not just the name",
+                  VersionGuard.MemberProbe("Compat82.SquadCreator", "AddCreationRequestAtStructure", 5) == null
+                  && VersionGuard.MemberProbe("Compat82.SquadCreator", "AddCreationRequestAtStructure", 4) != null,
+                  "a re-signed method is a broken surface");
+
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");
             return _failures == 0 ? 0 : 1;
@@ -5948,4 +6086,49 @@ namespace Expedition
     {
         public static float TileWorldSize { get; set; } = 950f;
     }
+}
+
+// Stage 82 stand-ins: the 0.26.10.21 shapes the compatibility fixes bind against.
+namespace Compat82
+{
+    public class CharactersCfg { }
+    public class FoodCfg { }
+    public class EconomyCfg { }
+    public class MissingConfig { }
+
+    public class ContainerV2
+    {
+        public readonly int Capacity;
+        public readonly EconomyCfg Economy;
+
+        public ContainerV2(CharactersCfg charactersConfig, FoodCfg foodConfig, EconomyCfg economyConfig,
+                           int capacity, bool blockCapacity)
+        {
+            Economy = economyConfig;
+            Capacity = capacity;
+        }
+    }
+
+    public class ContainerNeedsMissing
+    {
+        public ContainerNeedsMissing(CharactersCfg charactersConfig, MissingConfig missing) { }
+    }
+
+    public class Structure { }
+
+    public enum ResourceID { eq_basic_melee_weapon, eq_wear_default, eq_pistol }
+
+    public class SquadCreator
+    {
+        public void AddCreationRequestAtStructure(List<string> staticSkillInfos, ResourceID selectedWeapon,
+                                                  ResourceID selectedGear, Structure structure,
+                                                  bool duringTraining) { }
+
+        public void Unknown(List<string> staticSkillInfos, ResourceID selectedWeapon, ResourceID selectedGear,
+                            Structure structure, System.Uri strange) { }
+    }
+
+    public class WeatherState { public float temperature = 10f; }
+
+    public class WeatherV2 { public float CurrentTemperature { get; set; } }
 }

@@ -938,6 +938,7 @@
     "RaiseMapBound": false,
     "IgnoreRoad": false,
     "IgnoreWater": false,
+    "IgnoreDeepWater": false,
     "IgnoreInsideBuilding": false,
     "IgnoreOverlap": false,
     "IgnoreWallObstacles": false
@@ -1035,7 +1036,8 @@
     "CropResourceIds": [
       "res_grain",
       "res_vegetables"
-    ]
+    ],
+    "AffectNativeFarmAlerts": false
   },
   "Hud": {
     "Enabled": false,

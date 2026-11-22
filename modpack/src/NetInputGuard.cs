@@ -31,7 +31,8 @@ namespace IFZ.ModPack
             try
             {
                 Type manager = ReflectionUtil.FindType("GameInput.CursorsManager");
-                Type cursor = ReflectionUtil.FindType("GameInput.ICursor");
+                Type cursor = (ReflectionUtil.FindType("GameInput.Interfaces.ICursor")
+                              ?? ReflectionUtil.FindType("GameInput.ICursor"));
                 if (manager == null || cursor == null) return false;
                 MethodInfo target = manager.GetMethod("SelectCursor",
                     BindingFlags.Public | BindingFlags.Static, null,

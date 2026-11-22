@@ -80,7 +80,10 @@ namespace IFZ.ModPack
             try
             {
                 _structureType = ReflectionUtil.FindType("Gameplay.Rebuilding.Structure");
-                Type objectsContainer = ReflectionUtil.FindType("Gameplay.ObjectOnMap.IObjectsContainer");
+                // The interface lives in Gameplay.ObjectsSearching; the ObjectOnMap name never
+                // matched any build, which left structure sync unbound on every version.
+                Type objectsContainer = (ReflectionUtil.FindType("Gameplay.ObjectsSearching.IObjectsContainer")
+                    ?? ReflectionUtil.FindType("Gameplay.ObjectOnMap.IObjectsContainer"));
                 if (_structureType == null) { _why = "no Structure"; return false; }
                 _objects = objectsContainer == null ? null
                     : objectsContainer.GetProperty("Objects", BindingFlags.Public | BindingFlags.Instance);

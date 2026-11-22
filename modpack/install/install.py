@@ -8,18 +8,42 @@ The script NEVER runs automatically. All products stay in the workspace until yo
   python modpack/install/install.py --uninstall
   python modpack/install/install.py --force --sync-config   # update rules after a rebuild
 
-Optional: --game "D:\\games\\Infection Free Zone" --force
+Optional: --game "D:\\SteamLibrary\\steamapps\\common\\Infection Free Zone" --force
+Without --game the installer uses %IFZ_GAME%, then the first Steam library that has the game.
 """
 import argparse
 import base64
 import json
+import os
 import shutil
 import sys
 from datetime import datetime
 from pathlib import Path
 
 MOD = Path(__file__).resolve().parents[1]
-DEFAULT_GAME = Path(r"D:\games\Infection Free Zone")
+PLUGIN = "IFZ.ModPack 1.1.0"
+GAME_FOLDER = "Infection Free Zone"
+# Where Steam usually puts the game; the first one that exists wins.
+GAME_CANDIDATES = [
+    Path(r"D:\SteamLibrary\steamapps\common") / GAME_FOLDER,
+    Path(r"C:\Program Files (x86)\Steam\steamapps\common") / GAME_FOLDER,
+    Path(r"E:\SteamLibrary\steamapps\common") / GAME_FOLDER,
+    Path(r"D:\games") / GAME_FOLDER,
+]
+
+
+def detect_game():
+    """%IFZ_GAME% first, then the usual Steam libraries; falls back to the first candidate."""
+    env = os.environ.get("IFZ_GAME", "").strip().strip('"')
+    if env:
+        return Path(env)
+    for candidate in GAME_CANDIDATES:
+        if (candidate / DATA_DIR).is_dir():
+            return candidate
+    return GAME_CANDIDATES[0]
+
+
+DEFAULT_GAME = None  # resolved lazily by detect_game(); kept for importers
 DATA_DIR = "Infection Free Zone_Data"
 MANIFEST = "install-manifest.json"
 
@@ -235,7 +259,7 @@ def install(args):
         "installed_at": datetime.now().isoformat(timespec="seconds"),
         "profile": args.profile,
         "game_root": str(p["game"]),
-        "plugin": "IFZ.ModPack 1.0.0",
+        "plugin": PLUGIN,
         "actions": actions,
     }
     write_json(p["manifest"], manifest, compact=False)
@@ -289,7 +313,7 @@ def install_bepinex(args, p):
         "profile": args.profile,
         "game_root": str(p["game"]),
         "loader": "bepinex",
-        "plugin": "IFZ.ModPack 1.0.0",
+        "plugin": PLUGIN,
         "actions": actions,
     }
     write_json(p["plugins_manifest"], manifest, compact=False)
@@ -425,7 +449,8 @@ def verify(args):
 
 def main():
     ap = argparse.ArgumentParser(description="IFZ.ModPack installer")
-    ap.add_argument("--game", type=Path, default=DEFAULT_GAME)
+    ap.add_argument("--game", type=Path, default=None,
+                    help="game folder (default: %%IFZ_GAME%% or the Steam library that has it)")
     ap.add_argument("--profile", default="complete", choices=sorted(PROFILE_FILES))
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--force", action="store_true")
@@ -438,6 +463,9 @@ def main():
                    help="load via BepInEx/plugins (industry standard): only copies the two "
                         "DLLs into BepInEx/plugins/IFZ.ModPack, no Managed/JSON edits")
     args = ap.parse_args()
+    if args.game is None:
+        args.game = detect_game()
+        print("game folder:", args.game)
     if args.uninstall:
         if args.bepinex:
             uninstall_bepinex(args)

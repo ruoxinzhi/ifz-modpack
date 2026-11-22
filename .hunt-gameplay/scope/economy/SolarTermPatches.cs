@@ -31,11 +31,32 @@ namespace IFZ.ModPack
         private static int _forcedDay = -1;
         private static long _growthAdjusted;
         private static long _harvestAdjusted;
+        private static long _stopsPrevented;
+
+        /// <summary>
+        /// ProductionWork.CanExecute (0.26.10) refuses to run when the temperature efficiency is
+        /// below this value. The frost penalty is meant to slow a field, never to switch it
+        /// off on its own, so a field the game itself would run is kept just above it.
+        /// </summary>
+        public const float NativeStopEfficiency = 0.001f;
+
+        /// <summary>
+        /// &gt; 0 while the game's own IsTooColdToFarm / IsTooHotToFarm is asking. Those drive
+        /// the native winter/drought notifications; they keep their vanilla meaning unless
+        /// SolarTermSection.AffectNativeFarmAlerts says otherwise. Reset every Tick, so an
+        /// exception inside the game can never leave the probe stuck.
+        /// </summary>
+        private static int _alertProbe;
+
+        private static readonly Dictionary<Type, bool> FarmlandTypes = new Dictionary<Type, bool>();
+        private static readonly Dictionary<Type, ConstructorInfo> PairCtors =
+            new Dictionary<Type, ConstructorInfo>();
 
         public static bool Applied { get { return _applied; } }
         public static SolarTerm Current { get { return _current; } }
         public static long GrowthAdjusted { get { return _growthAdjusted; } }
         public static long HarvestAdjusted { get { return _harvestAdjusted; } }
+        public static long StopsPrevented { get { return _stopsPrevented; } }
 
         /// <summary>Test seam: drive the calendar without a live TimeController.</summary>
         public static void ForceDayForTest(int dayOfYear) { _forcedDay = dayOfYear; }
@@ -86,6 +107,25 @@ namespace IFZ.ModPack
             }
             else ModPackLog.Warn("solar terms skipped: ProductionWork.GetCurrentTemperatureEfficiency not found");
 
+            // 0.26.10 notifications: winter / drought ask the same efficiency. Keep them on
+            // the game's own reading unless the profile wants the season to count too.
+            if (efficiency != null && !section.AffectNativeFarmAlerts)
+            {
+                MethodInfo enter = typeof(SolarTermPatches).GetMethod(
+                    "AlertProbePrefix", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo leave = typeof(SolarTermPatches).GetMethod(
+                    "AlertProbePostfix", BindingFlags.Public | BindingFlags.Static);
+                string[] alerts = { "IsTooColdToFarm", "IsTooHotToFarm" };
+                for (int i = 0; i < alerts.Length; i++)
+                {
+                    MethodInfo alert = work.GetMethod(alerts[i], BindingFlags.Public | BindingFlags.Instance,
+                                                      null, Type.EmptyTypes, null);
+                    if (alert == null) continue;          // older game: no such alert
+                    Harmony.Patch(alert, new HarmonyMethod(enter), new HarmonyMethod(leave));
+                    applied++;
+                }
+            }
+
             MethodInfo profit = typeof(SolarTermPatches).GetMethod(
                 "ProfitPostfix", BindingFlags.Public | BindingFlags.Static);
             Type data = ReflectionUtil.FindType("ProductionData");
@@ -120,6 +160,9 @@ namespace IFZ.ModPack
             _current = null;
             _lastDay = -1;
             _forcedDay = -1;
+            _alertProbe = 0;
+            FarmlandTypes.Clear();
+            PairCtors.Clear();
             ModPackHud.SetSolarTerm("");
         }
 
@@ -127,6 +170,7 @@ namespace IFZ.ModPack
         public static void Tick()
         {
             if (!_applied || _s == null) return;
+            _alertProbe = 0;
             int day = DayOfYear();
             if (day == _lastDay) return;
             _lastDay = day;                       // F-008: always re-anchor, including a rewind
@@ -170,8 +214,13 @@ namespace IFZ.ModPack
         private static bool IsFarmland(object structure)
         {
             if (structure == null) return false;
-            string name = structure.GetType().FullName;
-            return name != null && name.IndexOf("Farmland", StringComparison.Ordinal) >= 0;
+            Type type = structure.GetType();
+            bool known;
+            if (FarmlandTypes.TryGetValue(type, out known)) return known;
+            string name = type.FullName;
+            known = name != null && name.IndexOf("Farmland", StringComparison.Ordinal) >= 0;
+            FarmlandTypes[type] = known;
+            return known;
         }
 
         /// <summary>GreenhouseAppearance derives from FarmlandAppearance; a greenhouse ignores seasons.</summary>
@@ -199,10 +248,27 @@ namespace IFZ.ModPack
             return null;
         }
 
+        public static void AlertProbePrefix() { _alertProbe++; }
+
+        public static void AlertProbePostfix() { if (_alertProbe > 0) _alertProbe--; }
+
+        /// <summary>
+        /// Season-adjusted efficiency that never switches a running field off by itself:
+        /// if the game would run it (vanilla &gt;= the stop line), the result stays above the
+        /// line; if the game already stops it, the season does not bring it back.
+        /// </summary>
+        public static float KeepRunning(float vanilla, float adjusted)
+        {
+            if (adjusted < 0f) adjusted = 0f;
+            if (vanilla >= NativeStopEfficiency && adjusted < NativeStopEfficiency)
+                return NativeStopEfficiency * 1.5f;
+            return adjusted;
+        }
+
         /// <summary>Postfix on ProductionWork.GetCurrentTemperatureEfficiency().</summary>
         public static void GrowthPostfix(object __instance, ref float __result)
         {
-            if (!_applied || _s == null) return;
+            if (!_applied || _s == null || _alertProbe > 0) return;
             try
             {
                 object structure = GameBridge.Member(__instance, "Structure");
@@ -210,7 +276,10 @@ namespace IFZ.ModPack
                 if (_s.GreenhouseImmune && IsGreenhouse(structure)) return;
                 float factor = GrowthFactor();
                 if (Mathf.Abs(factor - 1f) < 0.001f) return;
-                __result = Mathf.Max(0f, __result * factor);
+                float vanilla = __result;
+                float adjusted = KeepRunning(vanilla, vanilla * factor);
+                if (adjusted > vanilla * factor + 1e-6f) _stopsPrevented++;
+                __result = adjusted;
                 _growthAdjusted++;
             }
             catch (Exception e) { ModPackLog.VerboseInfo("solar term growth: " + e.Message); }
@@ -240,11 +309,24 @@ namespace IFZ.ModPack
                     if (key == null || value == null) continue;
                     if (!IsCrop(GameBridge.Member(key, "ResourceType"))) continue;
                     float amount = Convert.ToSingle(value) * factor;
-                    list[i] = Activator.CreateInstance(item.GetType(), new object[] { key, amount });
+                    // 0.26.10 also calls GetProfitPairs from CanExecute / CanStoreProductionProfit
+                    // every work tick, so the pair constructor is looked up once per type.
+                    list[i] = PairCtor(item.GetType()).Invoke(new object[] { key, amount });
                     _harvestAdjusted++;
                 }
             }
             catch (Exception e) { ModPackLog.VerboseInfo("solar term harvest: " + e.Message); }
+        }
+
+        private static ConstructorInfo PairCtor(Type pairType)
+        {
+            ConstructorInfo ctor;
+            if (PairCtors.TryGetValue(pairType, out ctor)) return ctor;
+            Type[] args = pairType.IsGenericType ? pairType.GetGenericArguments() : Type.EmptyTypes;
+            ctor = args.Length == 2 ? pairType.GetConstructor(args) : null;
+            if (ctor == null) throw new MissingMethodException(pairType.FullName, ".ctor(key, value)");
+            PairCtors[pairType] = ctor;
+            return ctor;
         }
     }
 }

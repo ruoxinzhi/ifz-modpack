@@ -244,7 +244,8 @@ namespace IFZ.ModPack
             }
 
             // Probes: the picker used to sit silent for minutes, so leave a timing trail.
-            Type picker = ReflectionUtil.FindType("TilesGridController");
+            Type picker = (ReflectionUtil.FindType("MapTiler.TilesGridController")
+                          ?? ReflectionUtil.FindType("TilesGridController"));
             if (picker != null)
             {
                 MethodInfo init = picker.GetMethod("Init",

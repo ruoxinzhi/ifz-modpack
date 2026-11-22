@@ -202,7 +202,12 @@ namespace IFZ.ModPack
             if (weather == null) { _current.Valid = false; return; }
 
             EnvSnapshot snap = new EnvSnapshot();
-            snap.Temperature = Read(weather, "temperature", 10f);
+            // 0.26.10: WeatherController.CurrentTemperature is the temperature the game itself
+            // farms by - it eases from the old weather's value to the new one over the
+            // transition (ChangeWeatherState), while CurrentWeather.temperature jumps to the
+            // target at once. Reading the same number keeps frost, heating and spoilage in
+            // step with the native "too cold to farm" logic. Older builds: fall back.
+            snap.Temperature = LiveTemperature(controller, weather);
             snap.Precipitation = Read(weather, "precipitation", 0f);
             snap.Clouds = Read(weather, "clouds", 0f);
             snap.Wind = Read(weather, "windStrength", 0f);
@@ -219,6 +224,32 @@ namespace IFZ.ModPack
                                          snap.Cold, snap.Heat, snap.Storm, s.MinPrecipitation);
             snap.Valid = true;
             _current = snap;
+        }
+
+        private static PropertyInfo _pCurrentTemperature;
+        private static Type _temperatureOwner;
+
+        /// <summary>The game's own current temperature, or the weather state's on older builds.</summary>
+        public static float LiveTemperature(object controller, object weather)
+        {
+            if (controller != null)
+            {
+                Type type = controller.GetType();
+                if (type != _temperatureOwner)
+                {
+                    _temperatureOwner = type;
+                    _pCurrentTemperature = type.GetProperty("CurrentTemperature",
+                        BindingFlags.Public | BindingFlags.Instance);
+                    if (_pCurrentTemperature != null && _pCurrentTemperature.PropertyType != typeof(float))
+                        _pCurrentTemperature = null;
+                }
+                if (_pCurrentTemperature != null)
+                {
+                    try { return (float)_pCurrentTemperature.GetValue(controller, null); }
+                    catch (Exception) { }
+                }
+            }
+            return Read(weather, "temperature", 10f);
         }
 
         public static float EfficiencyFactor(float heatingCoverage)
