@@ -98,6 +98,9 @@ namespace IFZ.ModPack
             _current = null;
             _text = "";
             ModPackHud.SetDecision("");
+            // The window may still be open (or queued inside the game's controller);
+            // leaving it up would let the player answer a question that no longer exists.
+            CloseNative();
             try { if (expired.OnExpire != null) expired.OnExpire(); }
             catch (Exception e) { ModPackLog.Warn("decision expire failed: " + e.Message); }
             Advance();
