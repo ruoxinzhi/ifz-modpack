@@ -166,10 +166,18 @@ namespace IFZ.ModPack
         {
             if (role != "host" && role != "join") return;
             _pendingSession = role;
+            _pendingSince = 0f;
+            _pendingWarned = false;
+            ModPackHud.SetNetLine(role == "host" ? "准备开房：进图后自动开始" : "准备加入：进图后自动连接");
             ModPackLog.Info("session requested from menu: " + role);
         }
 
-        public static void CancelPendingSession() { _pendingSession = null; }
+        public static void CancelPendingSession()
+        {
+            _pendingSession = null;
+            _pendingSince = 0f;
+            _pendingWarned = false;
+        }
 
         public static string PeerName
         {
@@ -298,9 +306,15 @@ namespace IFZ.ModPack
             NetMenus.MySeat = delegate { return _mySeat; };
             NetMenus.StatusLine = delegate
             {
-                return NetView.HudLine(SessionActive, PeerName,
+                string live = NetView.HudLine(SessionActive, PeerName,
                     _session == null ? -1f : _session.RttMs, NetPact.Truce,
                     _hosting, NetBases.Count > 0 ? NetBases.Line() : "");
+                if (!string.IsNullOrEmpty(live)) return live;
+                // Not connected yet: say which stage we are at instead of a bare 未连接.
+                if (_pendingSession == "host") return "等待开局（房主）· 进图后自动开房";
+                if (_pendingSession == "join") return "等待开局（客机）· 进图后自动连接";
+                if (_hosting) return "已在监听：端口 " + (_s == null ? 0 : _s.Port) + " · 还没人进来";
+                return "未联机";
             };
             NetMenus.ShowDiag = delegate { ToggleDiag(); };
             NetMenus.ShowBoard = delegate
@@ -1086,12 +1100,30 @@ namespace IFZ.ModPack
         /// Fire a queued GUI session request once the map is live. Called every frame from
         /// the DontDestroy runner so it survives the main-menu -> city scene change.
         /// </summary>
+        private static float _pendingSince;
+        private static bool _pendingWarned;
+
         private static void TryPendingSession()
         {
             if (_pendingSession == null || !GameStarted()) return;
-            if (MapFingerprint() == 0) return;      // city not generated yet
+            if (MapFingerprint() == 0)
+            {
+                // The city is not identifiable yet. Say so after ten seconds instead of
+                // leaving the player staring at a panel that never changes.
+                _pendingSince += Time.unscaledDeltaTime;
+                if (!_pendingWarned && _pendingSince > 10f)
+                {
+                    _pendingWarned = true;
+                    PushNotice("城市还没准备好，联机暂时开不了。等这一局加载完，或退回主菜单重进。", 20f);
+                    ModPackHud.SetNetLine("联机等待中：城市未就绪");
+                    ModPackLog.Warn("pending session stuck: city fingerprint is 0");
+                }
+                return;
+            }
             string role = _pendingSession;
             _pendingSession = null;
+            _pendingSince = 0f;
+            _pendingWarned = false;
             if (role == "host") HostRoom();
             else if (role == "join") JoinRoom();
         }
@@ -1294,6 +1326,8 @@ namespace IFZ.ModPack
                 delegate { return NetPeerRegistry.ActiveCount; });
             ModPackLog.Info("hosting on port " + _s.Port
                             + " | seats=" + NetPeerRegistry.MaxPeers);
+            PushNotice("房间开好了：端口 " + _s.Port
+                       + " · 按 Esc →「联机」可以复制房间号发给朋友", 15f);
         }
 
         /// <summary>
@@ -1840,16 +1874,28 @@ namespace IFZ.ModPack
             catch (Exception e) { ModPackLog.Warn("two-base: register host failed: " + e.Message); }
         }
 
+        private static bool _fingerprintWarned;
+
+        /// <summary>
+        /// Identity of the loaded city. Map.Coordinate and Map.Bound are STATIC members of
+        /// MapEssentials.Map (Map.cs:211/225), so this needs no container lookup. The old
+        /// lookup used the type name "Gameplay.Map", which resolves to nothing in 0.26.10 -
+        /// every value came back 0 and a queued session could never open, with no error to
+        /// show for it.
+        /// </summary>
         private static int MapFingerprint()
         {
             try
             {
-                object map = GameBridge.Resolve("Gameplay.Map");
-                if (map == null) return 0;
-                // Prefer the city's tile coordinate. The old fingerprint used only Map.Bound
-                // size, which is identical for many cities and let mismatched peers connect
-                // into a visually corrupt shared world. Tx/Ty/Zoom identify the actual city.
-                PropertyInfo coord = map.GetType().GetProperty("Coordinate",
+                Type mapType = ReflectionUtil.FindType("MapEssentials.Map")
+                               ?? ReflectionUtil.FindType("Gameplay.Map");
+                if (mapType == null)
+                {
+                    WarnFingerprint("MapEssentials.Map missing");
+                    return 0;
+                }
+
+                PropertyInfo coord = mapType.GetProperty("Coordinate",
                     BindingFlags.Public | BindingFlags.Static);
                 if (coord != null)
                 {
@@ -1870,21 +1916,45 @@ namespace IFZ.ModPack
                         }
                     }
                 }
-                PropertyInfo bound = map.GetType().GetProperty("Bound",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                object b = bound == null ? null : bound.GetValue(map, null);
-                if (b == null) return 0;
-                PropertyInfo size = b.GetType().GetProperty("Size",
-                    BindingFlags.Public | BindingFlags.Instance);
-                object sz = size == null ? null : size.GetValue(b, null);
-                if (sz == null) return 0;
-                UnityEngine.Vector3 v = (UnityEngine.Vector3)sz;
-                return (int)(v.x * 7f + v.y * 13f + v.z * 29f) ^ (int)v.x;
+
+                // Rect.width/height, not a Size property: Bound is a UnityEngine.Rect.
+                PropertyInfo bound = mapType.GetProperty("Bound",
+                    BindingFlags.Public | BindingFlags.Static);
+                object b = bound == null ? null : bound.GetValue(null, null);
+                if (b == null)
+                {
+                    WarnFingerprint("Map has neither Coordinate nor Bound");
+                    return 0;
+                }
+                PropertyInfo w = b.GetType().GetProperty("width", BindingFlags.Public | BindingFlags.Instance);
+                PropertyInfo h = b.GetType().GetProperty("height", BindingFlags.Public | BindingFlags.Instance);
+                if (w == null || h == null)
+                {
+                    WarnFingerprint("Map.Bound is not a Rect");
+                    return 0;
+                }
+                float bw = Convert.ToSingle(w.GetValue(b, null));
+                float bh = Convert.ToSingle(h.GetValue(b, null));
+                if (bw <= 0f || bh <= 0f)
+                {
+                    WarnFingerprint("city not generated yet");
+                    return 0;
+                }
+                return unchecked((int)(bw * 7f + bh * 13f)) ^ (int)bw;
             }
-            catch (Exception)
+            catch (Exception e)
             {
+                WarnFingerprint(e.Message);
                 return 0;
             }
+        }
+
+        private static void WarnFingerprint(string why)
+        {
+            if (_fingerprintWarned) return;
+            _fingerprintWarned = true;
+            ModPackLog.Warn("city fingerprint unavailable: " + why
+                            + " - a queued online session cannot start");
         }
 
         // ------------------------------------------------- host broadcast

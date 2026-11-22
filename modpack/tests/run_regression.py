@@ -978,8 +978,11 @@ def main():
           "RequestSession" in patches_src
           and "TryPendingSession" in patches_src
           and "TryPendingSession();" in patches_src
-          and "if (MapFingerprint() == 0) return;" in patches_src,
-          "no Alt key: menu click -> pending -> session opens when city is live")
+          and "MapEssentials.Map" in patches_src
+          and "city fingerprint unavailable: " in patches_src
+          and "城市还没准备好" in patches_src,
+          "the type name was Gameplay.Map, which resolves to nothing: fingerprint 0 "
+          "kept every queued session from ever opening, silently")
     check("Stage 51 the start button saves config and queues the session",
           "StartMode(_draft.Role" in menu
           and "RequestSession" in menu
@@ -1672,9 +1675,11 @@ def main():
           and any(l.strip() == "bool peace = !peaceNow;" for l in patches_src.split("\n")),
           "SetTruce(true) removes the war pair, so echoing the current state froze every room at peace")
     check("Stage 73 a scene change re-arms the pause menu button",
-          "if (_hasButton && !NativeMount.Alive(_pendingClone))" in pausemenu
+          "object live = _placedClone != null ? _placedClone : _pendingClone;" in pausemenu
+          and "_placedClone = _pendingClone;" in pausemenu
           and any(l.strip() == "_hasButton = false;" for l in pausemenu.split("\n")),
-          "the cloned button dies with the old menu; a surviving flag meant no button and no re-inject")
+          "the liveness check used a field that placement had already cleared, so the "
+          "button was re-injected every three seconds in the live log")
     check("Stage 73 guests receive and can contribute to the shared order",
           "public static void ApplyRemote(" in obj_src73
           and any(l.strip().startswith("NetObjective.ApplyRemote(s.ObjId, s.ObjResource")
@@ -2421,6 +2426,38 @@ def main():
           and "NetMenus.CycleTradeTargetBack = null;" in patch89,
           "one-way cycling made an overshoot cost a full lap")
 
+
+    # Stage 90: everything here came out of one real launch log.
+    #   bootstrap 1.2.3, host clicked at 16:45:47, city loaded 16:49 - and no "hosting on
+    #   port" line ever appeared, because the fingerprint looked up "Gameplay.Map" (a type
+    #   that does not exist) and returned 0 for ever. Meanwhile the site spine reported
+    #   "incomplete" every two seconds, the pause button was re-injected every three, and
+    #   the native status row printed boxes.
+    build90 = (MOD / "src" / "NetBuild.cs").read_text(encoding="utf-8")
+    panel90 = (MOD / "src" / "NativePanelInject.cs").read_text(encoding="utf-8")
+    check("Stage 90 the city fingerprint reads MapEssentials.Map's static members",
+          "ReflectionUtil.FindType(\"MapEssentials.Map\")" in patches_src
+          and patches_src.find('FindType("MapEssentials.Map")')
+              < (patches_src.find('FindType("Gameplay.Map")') if 'FindType("Gameplay.Map")' in patches_src else 1 << 30)
+          and "BindingFlags.Public | BindingFlags.Static" in patches_src
+          and "city fingerprint unavailable: " in patches_src
+          and "城市还没准备好" in patches_src,
+          "a wrong type name meant fingerprint 0: a queued room never opened, silently")
+
+    check("Stage 90 the site spine reads StateMachine as a field",
+          '_structureType.GetField("StateMachine"' in build90
+          and "GetProperty(\"StateMachine\"" not in build90
+          and "_stateMachine.FieldType" in build90
+          and "_stateMachine.GetValue(structure)" in build90
+          and "private static void AdjustTerrain(object structure)" in build90
+          and "t.GetMethod(\"AdjustToTerrain\"" in build90,
+          "GetProperty on a field kept Bound false, so every B-side build was refused")
+
+    check("Stage 90 the clock row gets a real font and a float size",
+          'SetChecked(txt, "fontSize", 14f, "clock row size");' in panel90
+          and "FontFromPanel(panel) ?? Font()" in panel90
+          and "GetComponentsInChildren" in panel90,
+          "an int size failed the assignment and no TMP asset meant boxes for CJK")
 
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({

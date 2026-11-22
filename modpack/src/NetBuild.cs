@@ -54,11 +54,12 @@ namespace IFZ.ModPack
         private static PropertyInfo _datasInstance;
         private static MethodInfo _draftById;
         private static Type _structureType;
-        private static PropertyInfo _stateMachine;
+        private static FieldInfo _stateMachine;          // Structure.StateMachine (a FIELD)
         private static PropertyInfo _buildWork;
         private static PropertyInfo _transform;
         private static PropertyInfo _position;
-        private static MethodInfo _adjustTerrain;
+        private static readonly Dictionary<Type, MethodInfo> AdjustCache =
+            new Dictionary<Type, MethodInfo>();
         private static MethodInfo _changeTo;
         private static PropertyInfo _maxWorkers;
         private static PropertyInfo _progress;
@@ -97,22 +98,25 @@ namespace IFZ.ModPack
                     BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
                 _draftById = datas.GetMethod("GetPlaceableObjectDraftById",
                     BindingFlags.Public | BindingFlags.Instance);
-                _stateMachine = _structureType.GetProperty("StateMachine",
+                // StateMachine is a public FIELD (Structure.cs:100); GetProperty returned
+                // null, so the spine reported "incomplete" and never bound.
+                _stateMachine = _structureType.GetField("StateMachine",
                     BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 _buildWork = _structureType.GetProperty("BuildWork",
                     BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                _adjustTerrain = _structureType.GetMethod("AdjustToTerrain",
-                    BindingFlags.Public | BindingFlags.Instance);
+                // AdjustToTerrain is declared on PlaceableProductionObject only, so it is
+                // resolved from the instance's real type at the call site.
 
-                Type machineType = _stateMachine == null ? null : _stateMachine.PropertyType;
+                Type machineType = _stateMachine == null ? null : _stateMachine.FieldType;
                 if (machineType != null)
                     foreach (MethodInfo m in machineType.GetMethods(BindingFlags.Public | BindingFlags.Instance))
-                        if (m.Name == "ChangeTo" && m.GetParameters().Length == 1
-                            && m.GetParameters()[0].ParameterType.IsEnum)
-                        {
-                            _changeTo = m;
-                            break;
-                        }
+                    {
+                        if (m.Name != "ChangeTo") continue;
+                        // ChangeTo(StructureStateType, bool silently = false): two parameters,
+                        // and reflection does not honour the default.
+                        ParameterInfo[] ps = m.GetParameters();
+                        if (ps.Length >= 1 && ps[0].ParameterType.IsEnum) { _changeTo = m; break; }
+                    }
 
                 Type workType = ReflectionUtil.FindType(
                     "Gameplay.Units.Player.Workers.WorkSystem.WorkBase");
@@ -149,7 +153,7 @@ namespace IFZ.ModPack
                 _bound = _datasInstance != null && _draftById != null && _changeTo != null
                          && _stateMachine != null && _buildWork != null
                          && _transform != null && _position != null
-                         && _adjustTerrain != null && _progress != null && _isDone != null;
+                         && _progress != null && _isDone != null;
                 if (!_bound) _why = "incomplete native site spine";
                 return _bound;
             }
@@ -191,7 +195,7 @@ namespace IFZ.ModPack
                 object transform = _transform.GetValue(structure, null);
                 if (transform == null) return "没有位置";
                 _position.SetValue(transform, NewVector(x, 0f, z), null);
-                _adjustTerrain.Invoke(structure, null);
+                AdjustTerrain(structure);
 
                 InjectPurse(structure);
                 ChangeTo(structure, "Constructing");
@@ -413,7 +417,7 @@ namespace IFZ.ModPack
         /// <summary>Point the already-built Constructing state at B's purse.</summary>
         private static void InjectPurse(object structure)
         {
-            object machine = _stateMachine.GetValue(structure, null);
+            object machine = _stateMachine.GetValue(structure);
             if (machine == null) throw new InvalidOperationException("no state machine");
             object state = FindState(machine);
             if (state == null) throw new InvalidOperationException("no Constructing state");
@@ -458,11 +462,34 @@ namespace IFZ.ModPack
             return null;
         }
 
+        /// <summary>Farms, mines and towers fit the ground; walls and buildings have no such method.</summary>
+        private static void AdjustTerrain(object structure)
+        {
+            if (structure == null) return;
+            try
+            {
+                Type t = structure.GetType();
+                MethodInfo m;
+                if (!AdjustCache.TryGetValue(t, out m))
+                {
+                    m = t.GetMethod("AdjustToTerrain", BindingFlags.Public | BindingFlags.Instance);
+                    AdjustCache[t] = m;
+                }
+                if (m != null) m.Invoke(structure, null);
+            }
+            catch (Exception)
+            {
+                // a structure that cannot fit the ground is still a valid structure
+            }
+        }
+
         private static void ChangeTo(object structure, string stateName)
         {
-            object machine = _stateMachine.GetValue(structure, null);
+            object machine = _stateMachine.GetValue(structure);
             object state = Enum.Parse(_changeTo.GetParameters()[0].ParameterType, stateName);
-            _changeTo.Invoke(machine, new[] { state });
+            ParameterInfo[] ps = _changeTo.GetParameters();
+            _changeTo.Invoke(machine, ps.Length >= 2
+                ? new object[] { state, true } : new object[] { state });
         }
 
         /// <summary>Keep the host's worker assignment off B's site.</summary>
@@ -621,7 +648,7 @@ namespace IFZ.ModPack
             {
                 object transform = _transform.GetValue(structure, null);
                 if (transform != null) _position.SetValue(transform, NewVector(x, 0f, z), null);
-                if (_adjustTerrain != null) _adjustTerrain.Invoke(structure, null);
+                AdjustTerrain(structure);
                 InjectPurse(structure);
                 ChangeTo(structure, "Constructing");
                 object work = _buildWork.GetValue(structure, null);

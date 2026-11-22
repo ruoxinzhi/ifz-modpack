@@ -80,7 +80,10 @@ namespace IFZ.ModPack
 
         public static bool Bound { get { return _bound; } }
         public static bool Installed { get { return _harmony != null; } }
-        public static string Unavailable { get { return _why; } }
+        public static string Unavailable
+        {
+            get { return string.IsNullOrEmpty(_why) ? "not installed" : _why; }
+        }
         public static int HookCount { get { return PlacementHooks.Count; } }
 
         /// <summary>True when the drag-a-floor flow is forwarded too.</summary>

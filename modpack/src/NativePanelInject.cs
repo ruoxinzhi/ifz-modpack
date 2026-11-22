@@ -137,8 +137,12 @@ namespace IFZ.ModPack
 
             object txt = _addComponent.Invoke(go, new object[] { _textType });
             if (txt == null) return;
-            SetChecked(txt, "fontSize", 14, "clock row size");
-            object font = Font();
+            // TMP's fontSize is a float; passing an int made the assignment fail with
+            // "fontSize <- Int32, got Single" and left the row at the default size.
+            SetChecked(txt, "fontSize", 14f, "clock row size");
+            // Borrow the font the panel is already drawing with: it is the only asset we
+            // can be sure has the glyphs this language needs.
+            object font = FontFromPanel(panel) ?? Font();
             if (font == null)
                 ModPackLog.Warn("ui: no TMP font asset for the clock row - CJK will be boxes");
             else
@@ -182,6 +186,33 @@ namespace IFZ.ModPack
         /// A TMP font asset built from an installed OS font. The row is a TextMeshProUGUI,
         /// so handing it a UnityEngine.Font does nothing and every Chinese glyph is a box.
         /// </summary>
+        /// <summary>
+        /// The TMP font asset a live native text is using. Building one from an OS font at
+        /// runtime failed here ("no TMP font asset"), and a fresh asset would still miss the
+        /// game's glyph coverage; the panel's own text has both.
+        /// </summary>
+        private static object FontFromPanel(object panelComponent)
+        {
+            if (panelComponent == null || _textType == null) return null;
+            try
+            {
+                Type comp = ReflectionUtil.FindType("UnityEngine.Component");
+                if (comp == null) return null;
+                MethodInfo all = comp.GetMethod("GetComponentsInChildren",
+                    new[] { typeof(Type), typeof(bool) });
+                if (all == null) return null;
+                Array found = all.Invoke(panelComponent, new object[] { _textType, true }) as Array;
+                if (found == null) return null;
+                for (int i = 0; i < found.Length; i++)
+                {
+                    object f = Get(found.GetValue(i), "font");
+                    if (f != null) return f;
+                }
+            }
+            catch (Exception e) { ModPackLog.VerboseInfo("clock row font: " + e.Message); }
+            return null;
+        }
+
         private static object Font()
         {
             try

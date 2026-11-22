@@ -1,7 +1,7 @@
 {
   "name": "IFZ.ModPack",
-  "version": "1.2.3",
-  "built_at": "2026-11-22T16:11:29",
+  "version": "1.2.4",
+  "built_at": "2026-11-22T17:07:34",
   "target_game": {
     "title": "Infection Free Zone",
     "unity": "6000.0.26f1 (Unity 6)",
@@ -21,8 +21,8 @@
       "all_passed": true
     },
     "regression_gate": {
-      "passed": 387,
-      "total": 387,
+      "passed": 390,
+      "total": 390,
       "all_passed": true
     },
     "csharp_runtime_harness": "PASS - stubbed Unity/Harmony .NET 8 host compiled from src/*.cs",
@@ -32,7 +32,7 @@
   "artifacts": {
     "plugin_dll": {
       "path": "modpack/bin/IFZ.ModPack.dll",
-      "sha256": "e9b6ce51964f779d2bdfdf710960eea38888a3c9cb755c5e7dd9338d40a267ac"
+      "sha256": "9530f5abf41a28e14ea6829fa2ada20e97ee48ab033fb759c632524afecc68f3"
     },
     "harmony_dll": {
       "path": "modpack/deps/harmony/lib/net472/0Harmony.dll",

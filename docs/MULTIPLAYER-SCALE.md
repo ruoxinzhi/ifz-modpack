@@ -301,3 +301,32 @@ RemoveAll 还会把借用的按钮文字还原成 prefab 原文并 SetActive(fal
 
 回归：Stage 89 六条（宿主 4 条：看板单字母表/弹窗文案无键位/按默认处理生效/环绕取模；
 契约 2 条：无按键读取 + 双向选择器）。全量 **387/387**。
+
+---
+
+## 十四、第一次实机日志暴露的四个问题（1.2.4）
+
+2026-11-22 16:42 的一次真实启动（bootstrap 1.2.3）留下的日志，每条问题都有时间戳可查：
+
+1. **点「开始联机」之后什么也没发生。** 16:45:47 队列了 host 会话，16:49 城市加载完，
+   但日志里始终没有 `hosting on port 7777`。根因：`MapFingerprint()` 用
+   `FindType("Gameplay.Map")` 找地图，而真实类型是 **`MapEssentials.Map`**，取不到实例就返回 0，
+   而 `TryPendingSession` 用 `MapFingerprint() == 0` 当"城市还没生成"，于是永远等下去，且**一声不吭**。
+   现在直接读 `MapEssentials.Map` 的**静态** `Coordinate` / `Bound`（`Map.cs:211/225`），
+   不需要容器解析；并且排队超过 10 秒会明确提示"城市还没准备好"，不再让玩家干等。
+2. **工地脊柱一直 `incomplete`，每 2 秒重绑一次。** `NetBuild.Bind()` 把 `Structure.StateMachine`
+   当属性取（它是字段）、把 `AdjustToTerrain` 在基类上取（它只在 `PlaceableProductionObject`）、
+   按"参数个数 == 1"找 `ChangeTo`（实际两个参数）。三条都让 `_bound` 为假 → B 侧工地全部被拒。
+   与 1.2.1 修 `NetWorld` 时是同一族错误，这次把 `NetBuild` 补齐（含按实例类型解析地形贴合）。
+3. **暂停菜单的「联机」按钮每 3 秒被重新注入一次。** `TickPlace()` 把 `_pendingClone` 置空后，
+   存活检查 `Alive(_pendingClone)` 得到 null → 认为按钮死了 → 重新注入。现在把已入位的克隆记在
+   `_placedClone`，存活检查读它。
+4. **原生时钟行是方块字，字号也没生效。** 日志两条：`fontSize <- Int32, got Single`（TMP 的
+   fontSize 是 float，传了 int）和 `no TMP font asset`（运行时 `CreateFontAsset` 构造失败）。
+   改成 14f，并优先**借用同一面板里原生文本的字体资产**——那才是确定含本语言字形的资产。
+
+顺带把面板状态行补成"等待开局（房主）/已在监听：端口 N · 还没人进来"，不再只有一句"未连接"。
+
+回归：Stage 90 三条契约（指纹走静态成员且新名优先、工地按字段读状态机、时钟行 float 字号 + 借字体），
+全量 **390/390**，兼容门禁 PASS。变异：把指纹换回旧类型名 → 兼容门禁与契约变红；把
+`StateMachine` 退回 `GetProperty` → Stage 90 变红。均逐字节还原。

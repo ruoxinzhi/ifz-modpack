@@ -90,6 +90,9 @@ namespace IFZ.ModPack
         private static float _openClock;
         private static bool _builtForLive;
         private static object _pendingClone, _pendingPanel;
+        // The clone outlives placement; keeping it separately is what stops the 3s
+        // re-inject loop that ticked 'pause menu button added' forever in the live log.
+        private static object _placedClone;
         private static int _pendingFrames;
 
         public static bool Installed { get { return _hasButton; } }
@@ -132,6 +135,10 @@ namespace IFZ.ModPack
             try { Harmony.UnpatchAll(HarmonyId); }
             catch (Exception) { }
             _hasButton = false;
+            _placedClone = null;
+            _pendingClone = null;
+            _pendingPanel = null;
+            _pendingFrames = 0;
             _root = null;
             _statusLabel = null;
             _builtForLive = false;
@@ -232,10 +239,15 @@ namespace IFZ.ModPack
             // A scene change destroys the cloned button together with the old pause menu,
             // but this flag used to survive: the new menu then got no button and the flag
             // blocked every re-inject. Detect the dead clone and re-arm.
-            if (_hasButton && !NativeMount.Alive(_pendingClone))
+            //
+            // TickPlace used to clear _pendingClone once it had placed the button, so this
+            // check looked at null and re-injected every three seconds forever.
+            object live = _placedClone != null ? _placedClone : _pendingClone;
+            if (_hasButton && !NativeMount.Alive(live))
             {
                 _hasButton = false;
                 _pendingClone = null;
+                _placedClone = null;
                 _pendingPanel = null;
                 _pendingFrames = 0;
                 _injectClock = 0f;
@@ -284,6 +296,7 @@ namespace IFZ.ModPack
                 ModPackLog.Warn("pause inject: layout rebuild: " + ModPackLog.Detail(e));
             }
             ModPackLog.Info("pause inject: handed to native layout");
+            _placedClone = _pendingClone;
             _pendingClone = null;
             _pendingPanel = null;
         }
