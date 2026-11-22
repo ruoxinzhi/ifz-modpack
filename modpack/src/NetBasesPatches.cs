@@ -327,6 +327,9 @@ namespace IFZ.ModPack
                     object th = _targetHandlerProp.GetValue(group, null);
                     if (th != null && _setTarget != null) _setTarget.Invoke(th, new object[] { target, false });
                 }
+                // The spawn-time report had no targets yet; send the aimed wave now so
+                // every guest rebuilds the same split instead of aiming at its own HQ.
+                NetHorde.Report(__instance);
                 return false;
             }
             catch (Exception e)

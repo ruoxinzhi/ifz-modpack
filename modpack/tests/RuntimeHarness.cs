@@ -125,6 +125,8 @@ namespace Gameplay.Units
         {
             SetHp(_hp - amount);
         }
+
+        public void Kill(SubtractionHpReason reason = SubtractionHpReason.None) { SetHp(0f); }
     }
 }
 
@@ -158,6 +160,7 @@ namespace Gameplay.Units.Characters
     public class Character
     {
         public Gameplay.Units.Health Health { get; private set; }
+        public string Id { get; set; }
         public string Fraction { get; private set; }
 
         // Stage 26 overwatch: the postfix reflects IsSoldier/Enterable on the character.
@@ -6066,6 +6069,86 @@ public static class Program
                   VersionGuard.MemberProbe("Compat82.SquadCreator", "AddCreationRequestAtStructure", 5) == null
                   && VersionGuard.MemberProbe("Compat82.SquadCreator", "AddCreationRequestAtStructure", 4) != null,
                   "a re-signed method is a broken surface");
+
+            // ---- Stage 83: wounds cross the wire, not the local dice ---------------
+            NetCombat.Reset();
+            Check("Stage 83 combat sync binds to the character health spine",
+                  NetCombat.Bind(), NetCombat.Unavailable);
+            Gameplay.Units.Characters.Character cwA =
+                new Gameplay.Units.Characters.Character { Id = "combat-a" };
+            Gameplay.Units.Characters.Character cwB =
+                new Gameplay.Units.Characters.Character { Id = "combat-b" };
+            cwA.Health.SetHp(100f);
+            cwB.Health.SetHp(100f);
+            List<object> cwRoster = new List<object> { cwA, cwB };
+            List<CombatState> cwFirst = NetCombat.CollectFrom(cwRoster);
+            Check("Stage 83 the first pass reports the whole roster",
+                  cwFirst.Count == 2, "count=" + cwFirst.Count);
+            Check("Stage 83 unchanged wounds are not resent",
+                  NetCombat.CollectFrom(cwRoster).Count == 0, "");
+            cwA.Health.SubtractHp(50f, Gameplay.Units.SubtractionHpReason.Enemy);
+            List<CombatState> cwChanged = NetCombat.CollectFrom(cwRoster);
+            Check("Stage 83 a wound is reported with its new ratio",
+                  cwChanged.Count == 1 && Math.Abs(cwChanged[0].Hp01 - 0.5f) < 0.02f,
+                  cwChanged.Count == 0 ? "none" : "hp=" + cwChanged[0].Hp01);
+
+            Gameplay.Units.Characters.Character cwMirror =
+                new Gameplay.Units.Characters.Character { Id = "combat-a" };
+            cwMirror.Health.SetHp(100f);
+            int cwTouched = NetCombat.ApplyTo(cwChanged, delegate(string id)
+            {
+                return id == "combat-a" ? cwMirror : null;
+            });
+            Check("Stage 83 the guest writes the host's wound",
+                  cwTouched == 1 && cwMirror.Health.Hp <= 50.5f,
+                  "hp=" + cwMirror.Health.Hp);
+            List<CombatState> cwDeath = new List<CombatState>
+            {
+                new CombatState { Id = "combat-b", Hp01 = 0f, Dead = true }
+            };
+            int cwKilled = NetCombat.ApplyTo(cwDeath, delegate(string id)
+            {
+                return id == "combat-b" ? cwB : null;
+            });
+            Check("Stage 83 a death is replayed through the game's own Kill",
+                  cwKilled == 1 && cwB.Health.Hp <= 0.01f, "hp=" + cwB.Health.Hp);
+            NetCombat.Reset();
+
+            // ---- Stage 84: a wave carries which seat each group is aimed at ---------
+            NetPeerRegistry.Reset();
+            NetPeerRegistry.Join("房主");
+            NetPeerRegistry.Join("客机");
+            WaveState aimed = new WaveState { Id = "wave-aim-1" };
+            aimed.Groups.Add(new WaveGroup
+            {
+                HostGroupId = "g-1", Draft = "d", X = 1f, Z = 2f, Members = 3,
+                TargetOwner = "p1"
+            });
+            WaveState decodedWave = NetCmd.DecWave(NetCmd.EncWave(aimed).Payload);
+            Check("Stage 84 a wave carries the seat each group attacks",
+                  decodedWave.Groups.Count == 1
+                  && decodedWave.Groups[0].TargetOwner == "p1"
+                  && decodedWave.Groups[0].Members == 3,
+                  decodedWave.Groups.Count == 0 ? "none" : decodedWave.Groups[0].TargetOwner);
+            NetBases.Reset();
+            object baseStructure = new object();
+            NetBases.Register("aim-base", "p0", 10f, 20f, baseStructure);
+            Check("Stage 84 a structure maps back to the seat that owns it",
+                  NetBases.OwnerOfStructure(baseStructure) == "p0"
+                  && NetBases.OwnerOfStructure(new object()) == null,
+                  "owner=" + NetBases.OwnerOfStructure(baseStructure));
+            NetBases.Reset();
+            NetPeerRegistry.Reset();
+
+            // ---- Stage 85: per-seat work is attributed, not repeated ---------------
+            NetBuild.Reset();
+            NetAdopt.Reset();
+            Check("Stage 85 an empty room has no per-seat site work",
+                  NetBuild.PendingFor("p0") == 0 && NetAdopt.PendingFor("p0") == 0
+                  && NetBuild.PendingFor(null) == 0 && NetAdopt.PendingFor(null) == 0, "");
+            NetLabor.BeginFrame();
+            Check("Stage 85 a frame snapshot costs nothing without a labour corps",
+                  NetLabor.FrameCount == 0 && NetLabor.Near(0f, 0f, 34f).Length == 0, "");
 
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");

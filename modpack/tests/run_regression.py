@@ -2289,6 +2289,47 @@ def main():
           p.returncode == 0 and "COMPAT: PASS" in co,
           ([l for l in co.splitlines() if l.startswith(("COMPAT:", "FAIL", "game build:"))] or ["no output"])[-1])
 
+    # ---- Stage 83-85: combat sync, wave targets, per-seat batching ------------------
+    proto83 = (MOD / "src" / "NetProto.cs").read_text(encoding="utf-8")
+    cmd83 = (MOD / "src" / "NetCmd.cs").read_text(encoding="utf-8")
+    sess83 = (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8")
+    patch83 = (MOD / "src" / "NetPatches.cs").read_text(encoding="utf-8")
+    combat83 = (MOD / "src" / "NetCombat.cs").read_text(encoding="utf-8")
+    check("Stage 83 wounds have a message, a handler and an authoritative writer",
+          "Combat = 20" in proto83
+          and "EncCombat" in cmd83 and "DecCombat" in cmd83
+          and "OnCombat" in sess83 and "case NetMsg.Combat:" in sess83
+          and "NetCombat.Bind()" in patch83 and "NetCombat.Unbind()" in patch83
+          and "NetCombat.Collect()" in patch83
+          and "NetCombat.Apply(NetCmd.DecCombat" in patch83
+          and "_combatClock >= 0.2f" in patch83
+          and "SubtractHp" in combat83 and "_kill.Invoke" in combat83,
+          "positions crossed the wire but health did not; guests guessed their own wounds")
+
+    horde84 = (MOD / "src" / "NetHorde.cs").read_text(encoding="utf-8")
+    bases84 = (MOD / "src" / "NetBases.cs").read_text(encoding="utf-8")
+    basesPatch84 = (MOD / "src" / "NetBasesPatches.cs").read_text(encoding="utf-8")
+    check("Stage 84 a wave carries the seat each group attacks",
+          "TargetOwner" in horde84
+          and "SlotOf(g.TargetOwner)" in cmd83 and "OwnerAtSlot" in cmd83
+          and "OwnerOfStructure" in bases84 and "OwnerOfTarget" in horde84
+          and "AimAt(" in horde84 and "AimWave(" in horde84
+          and "NetHorde.Report(__instance);" in basesPatch84,
+          "the host split groups per base but the guest rebuilt them without a target")
+
+    build85 = (MOD / "src" / "NetBuild.cs").read_text(encoding="utf-8")
+    adopt85 = (MOD / "src" / "NetAdopt.cs").read_text(encoding="utf-8")
+    labor85 = (MOD / "src" / "NetLabor.cs").read_text(encoding="utf-8")
+    check("Stage 85 per-seat site work is attributed and the roster is scanned once",
+          "Owner = NetCoop.CurrentOwner" in build85
+          and "site.Owner != seat" in build85 and "PendingFor(string owner)" in build85
+          and "Owner = NetCoop.CurrentOwner" in adopt85
+          and "claim.Owner != seat" in adopt85 and "PendingFor(string owner)" in adopt85
+          and "public static void BeginFrame()" in labor85
+          and "if (_frameReady)" in labor85
+          and "NetLabor.BeginFrame();" in patch83,
+          "every seat used to tick every site, and Near() rescanned the corps per query")
+
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({
         "checks": results, "passed": passed, "total": len(results),

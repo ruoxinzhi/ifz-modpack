@@ -33,6 +33,8 @@ namespace IFZ.ModPack
             public string DraftId;
             public float X, Z;
             public int Builders;
+            /// <summary>Seat that ordered the takeover; the tick only advances its own.</summary>
+            public string Owner;
         }
 
         private static readonly List<Claim> Claims = new List<Claim>();
@@ -189,7 +191,8 @@ namespace IFZ.ModPack
                     Work = work,
                     DraftId = draftId,
                     X = x,
-                    Z = z
+                    Z = z,
+                    Owner = NetCoop.CurrentOwner
                 };
                 Claims.Add(claim);
                 handle = claim.Handle;
@@ -300,9 +303,11 @@ namespace IFZ.ModPack
         {
             var finished = new List<BuildingOp>();
             if (!_bound || Claims.Count == 0) return finished;
+            string seat = NetCoop.CurrentOwner;
             for (int i = Claims.Count - 1; i >= 0; i--)
             {
                 Claim claim = Claims[i];
+                if (!string.IsNullOrEmpty(claim.Owner) && claim.Owner != seat) continue;
                 try
                 {
                     if (claim.Work == null) claim.Work = _buildWork.GetValue(claim.Building, null);
@@ -419,6 +424,16 @@ namespace IFZ.ModPack
         }
 
         /// <summary>Is a partial adaptation something this build can carry out?</summary>
+        /// <summary>Takeovers a seat still has in flight (diagnostics, regression).</summary>
+        public static int PendingFor(string owner)
+        {
+            if (string.IsNullOrEmpty(owner)) return 0;
+            int n = 0;
+            for (int i = 0; i < Claims.Count; i++)
+                if (Claims[i] != null && Claims[i].Owner == owner) n++;
+            return n;
+        }
+
         public static bool PartialReady { get { return BindPartial(); } }
 
         /// <summary>

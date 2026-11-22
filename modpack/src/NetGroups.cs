@@ -439,6 +439,14 @@ namespace IFZ.ModPack
             LastTarget[id] = new[] { x, z };
         }
 
+        /// <summary>Our own copy of a group the host names by its stable group id.</summary>
+        public static object ByHostId(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return null;
+            object group;
+            return Index.TryGetValue(id, out group) ? group : null;
+        }
+
         /// <summary>Our own copy of the group the host calls <paramref name="handle"/>.</summary>
         public static object ByHandle(int handle)
         {

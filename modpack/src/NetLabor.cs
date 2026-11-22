@@ -23,6 +23,8 @@ namespace IFZ.ModPack
         private static readonly List<object> Corps = new List<object>();
         private static PropertyInfo _characters;      // Group.Characters
         private static PropertyInfo _position;        // Character.Position
+        private static readonly List<NearEntry> Frame = new List<NearEntry>();
+        private static bool _frameReady;
         private static bool _bound;
         private static string _why = "not bound";
 
@@ -31,6 +33,12 @@ namespace IFZ.ModPack
 
         /// <summary>How close a builder has to be to the site to work it (metres).</summary>
         public static float Reach = 34f;
+
+        private sealed class NearEntry
+        {
+            public object Character;
+            public float X, Z;
+        }
 
         public static bool Bound { get { return _bound; } }
         public static string Unavailable { get { return _why; } }
@@ -99,12 +107,46 @@ namespace IFZ.ModPack
             return n;
         }
 
+        /// <summary>
+        /// Snapshot every worker's position once per frame. Near() used to reflect each
+        /// character again for every site and every seat; an 8-seat room paid the same
+        /// roster N times per frame.
+        /// </summary>
+        public static void BeginFrame()
+        {
+            Frame.Clear();
+            if (!_bound) { _frameReady = false; return; }
+            foreach (object character in All())
+            {
+                if (character == null) continue;
+                float cx, cz;
+                if (!PositionOf(character, out cx, out cz)) continue;
+                Frame.Add(new NearEntry { Character = character, X = cx, Z = cz });
+            }
+            _frameReady = true;
+        }
+
+        public static int FrameCount { get { return Frame.Count; } }
+
         /// <summary>Builders within reach of a site, capped per site.</summary>
         public static object[] Near(float x, float z, float radius)
         {
             if (!_bound) return new object[0];
             var found = new List<object>();
             float limit = radius * radius;
+            if (_frameReady)
+            {
+                for (int i = 0; i < Frame.Count; i++)
+                {
+                    NearEntry e = Frame[i];
+                    float dx = e.X - x;
+                    float dz = e.Z - z;
+                    if (dx * dx + dz * dz > limit) continue;
+                    found.Add(e.Character);
+                    if (found.Count >= MaxPerSite) break;
+                }
+                return found.ToArray();
+            }
             foreach (object character in All())
             {
                 if (character == null) continue;

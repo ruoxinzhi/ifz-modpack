@@ -18,6 +18,8 @@ namespace IFZ.ModPack
         public string Draft;
         public float X, Z;
         public int Members;
+        /// <summary>Seat whose base this group was aimed at ("" = the main HQ).</summary>
+        public string TargetOwner;
     }
 
     /// <summary>
@@ -55,6 +57,9 @@ namespace IFZ.ModPack
         private static Type _groupType;
         private static PropertyInfo _groupTypeProp;
         private static PropertyInfo _groupChars;
+        private static PropertyInfo _targetHandler;
+        private static PropertyInfo _handlerTarget;
+        private static MethodInfo _setGroupTarget;
         private static PropertyInfo _groupTransform;
         private static PropertyInfo _groupPosition;
         private static MethodInfo _getDraftByName;
@@ -181,8 +186,17 @@ namespace IFZ.ModPack
         /// <summary>Postfix on SpawnSwarm: read the wave we just made and report it.</summary>
         private static void SpawnedPostfix(object __result)
         {
-            if (__result == null || OnWaveSpawned == null) return;
-            WaveState wave = Describe(__result);
+            Report(__result);
+        }
+
+        /// <summary>
+        /// Broadcast the wave again after the host has aimed its groups at their bases.
+        /// The first report (at spawn) has no targets yet; this one carries the owners.
+        /// </summary>
+        public static void Report(object swarm)
+        {
+            if (swarm == null || OnWaveSpawned == null) return;
+            WaveState wave = Describe(swarm);
             if (wave == null || wave.Groups.Count == 0) return;
             try { OnWaveSpawned(wave); }
             catch (Exception e) { ModPackLog.Warn("horde report: " + e.Message); }
@@ -227,7 +241,8 @@ namespace IFZ.ModPack
                         Draft = draft,
                         X = x,
                         Z = z,
-                        Members = members
+                        Members = members,
+                        TargetOwner = OwnerOfTarget(group)
                     });
                 }
                 return wave;
@@ -241,7 +256,13 @@ namespace IFZ.ModPack
         public static bool ApplyWave(WaveState wave)
         {
             if (wave == null || string.IsNullOrEmpty(wave.Id)) return false;
-            if (Seen.ContainsKey(wave.Id)) return false;      // the same wave twice
+            if (Seen.ContainsKey(wave.Id))
+            {
+                // A later report of the same wave carries the owners the host chose
+                // after spawning; aim our rebuilt groups instead of ignoring it.
+                AimWave(wave);
+                return false;
+            }
             Seen[wave.Id] = wave;
 
             object swarm = null;
@@ -259,6 +280,7 @@ namespace IFZ.ModPack
                 built++;
                 if (!string.IsNullOrEmpty(g.HostGroupId))
                     NetGroups.Register(g.HostGroupId, group);
+                if (!string.IsNullOrEmpty(g.TargetOwner)) AimAt(group, g.TargetOwner);
                 if (swarm != null && _swarmAdd != null)
                 {
                     try { _swarmAdd.Invoke(swarm, new[] { group }); }
@@ -292,6 +314,47 @@ namespace IFZ.ModPack
             {
                 ModPackLog.Warn("wave group: " + e.Message);
                 return null;
+            }
+        }
+
+        /// <summary>Which seat's base this group is currently chewing on (null = main HQ).</summary>
+        private static string OwnerOfTarget(object group)
+        {
+            if (group == null || _targetHandler == null || _handlerTarget == null) return null;
+            try
+            {
+                object handler = _targetHandler.GetValue(group, null);
+                object target = handler == null ? null : _handlerTarget.GetValue(handler, null);
+                return NetBases.OwnerOfStructure(target);
+            }
+            catch (Exception) { return null; }
+        }
+
+        /// <summary>Aim a rebuilt group at the same seat's base as the host's group.</summary>
+        private static bool AimAt(object group, string owner)
+        {
+            if (group == null || string.IsNullOrEmpty(owner) || _setGroupTarget == null) return false;
+            NetBases.Base b = NetBases.Of(owner);
+            object structure = b == null ? null : b.Structure;
+            if (structure == null) return false;
+            try
+            {
+                object handler = _targetHandler == null ? null : _targetHandler.GetValue(group, null);
+                if (handler == null) return false;
+                _setGroupTarget.Invoke(handler, new[] { structure, (object)false });
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        private static void AimWave(WaveState wave)
+        {
+            if (wave == null) return;
+            for (int i = 0; i < wave.Groups.Count; i++)
+            {
+                WaveGroup g = wave.Groups[i];
+                if (string.IsNullOrEmpty(g.HostGroupId) || string.IsNullOrEmpty(g.TargetOwner)) continue;
+                AimAt(NetGroups.ByHostId(g.HostGroupId), g.TargetOwner);
             }
         }
 
@@ -333,6 +396,16 @@ namespace IFZ.ModPack
                 if (_groupType != null)
                 {
                     _groupTypeProp = _groupType.GetProperty("Type", BindingFlags.Public | BindingFlags.Instance);
+                    _targetHandler = _groupType.GetProperty("TargetHandler",
+                        BindingFlags.Public | BindingFlags.Instance);
+                    if (_targetHandler != null)
+                    {
+                        Type handler = _targetHandler.PropertyType;
+                        _handlerTarget = handler.GetProperty("Target",
+                            BindingFlags.Public | BindingFlags.Instance);
+                        _setGroupTarget = handler.GetMethod("SetTarget",
+                            BindingFlags.Public | BindingFlags.Instance);
+                    }
                     _groupChars = _groupType.GetProperty("Characters",
                         BindingFlags.Public | BindingFlags.Instance);
                     Component();

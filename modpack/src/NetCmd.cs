@@ -290,7 +290,8 @@ namespace IFZ.ModPack
                 WaveGroup g = wave.Groups[i];
                 w.Text(g.HostGroupId ?? "").Text(g.Draft ?? "")
                  .I32(NetFixed.FromMeters(g.X)).I32(NetFixed.FromMeters(g.Z))
-                 .U16((ushort)Math.Max(0, g.Members));
+                 .U16((ushort)Math.Max(0, g.Members))
+                 .U8(NetPeerRegistry.SlotOf(g.TargetOwner));
             }
             return new NetMessage(NetMsg.Wave, w.Build());
         }
@@ -308,7 +309,8 @@ namespace IFZ.ModPack
                     Draft = r.Text(),
                     X = NetFixed.ToMeters(r.I32()),
                     Z = NetFixed.ToMeters(r.I32()),
-                    Members = r.U16()
+                    Members = r.U16(),
+                    TargetOwner = NetPeerRegistry.OwnerAtSlot(r.U8())
                 });
             }
             return wave;
@@ -429,6 +431,38 @@ namespace IFZ.ModPack
                     X = NetFixed.ToMeters(r.I32()),
                     Z = NetFixed.ToMeters(r.I32()),
                     Owner = NetPeerRegistry.OwnerAtSlot(r.U8())
+                });
+            }
+            return list;
+        }
+
+        public static NetMessage EncCombat(List<CombatState> states)
+        {
+            NetWriter w = new NetWriter();
+            int count = states == null ? 0 : states.Count;
+            w.U16((ushort)count);
+            for (int i = 0; i < count; i++)
+            {
+                CombatState s = states[i];
+                byte flags = s.Dead ? (byte)1 : (byte)0;
+                w.Text(s.Id ?? "").U8((byte)Math.Round(Math.Max(0f, Math.Min(1f, s.Hp01)) * 255f))
+                 .U8(flags);
+            }
+            return new NetMessage(NetMsg.Combat, w.Build());
+        }
+
+        public static List<CombatState> DecCombat(byte[] payload)
+        {
+            var list = new List<CombatState>();
+            NetReader r = new NetReader(payload);
+            int count = r.U16();
+            for (int i = 0; i < count; i++)
+            {
+                list.Add(new CombatState
+                {
+                    Id = r.Text(),
+                    Hp01 = r.U8() / 255f,
+                    Dead = (r.U8() & 1) != 0
                 });
             }
             return list;

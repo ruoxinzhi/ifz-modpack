@@ -40,6 +40,8 @@ namespace IFZ.ModPack
             public object Work;
             public float LastProgress;
             public int Builders;
+            /// <summary>Seat that ordered this site; the tick only advances its own.</summary>
+            public string Owner;
         }
 
         private static readonly List<Site> Sites = new List<Site>();
@@ -206,7 +208,8 @@ namespace IFZ.ModPack
                     Z = z,
                     Structure = structure,
                     Work = work,
-                    LastProgress = 0f
+                    LastProgress = 0f,
+                    Owner = NetCoop.CurrentOwner
                 };
                 Sites.Add(site);
                 handle = site.Handle;
@@ -513,9 +516,11 @@ namespace IFZ.ModPack
         {
             var finished = new System.Collections.Generic.List<int>();
             if (!_bound || Sites.Count == 0) return finished;
+            string seat = NetCoop.CurrentOwner;
             for (int i = Sites.Count - 1; i >= 0; i--)
             {
                 Site site = Sites[i];
+                if (!string.IsNullOrEmpty(site.Owner) && site.Owner != seat) continue;
                 try
                 {
                     if (site.Work == null) site.Work = _buildWork.GetValue(site.Structure, null);
@@ -621,7 +626,8 @@ namespace IFZ.ModPack
                     Z = z,
                     Structure = structure,
                     Work = work,
-                    Replica = true
+                    Replica = true,
+                    Owner = NetCoop.CurrentOwner
                 };
                 Sites.Add(site);
                 return site.Handle;
@@ -737,6 +743,16 @@ namespace IFZ.ModPack
         public static void Unkey(string key)
         {
             if (key != null) Keys.Remove(key);
+        }
+
+        /// <summary>Sites a seat still has on the ground (diagnostics, regression).</summary>
+        public static int PendingFor(string owner)
+        {
+            if (string.IsNullOrEmpty(owner)) return 0;
+            int n = 0;
+            for (int i = 0; i < Sites.Count; i++)
+                if (Sites[i] != null && Sites[i].Owner == owner) n++;
+            return n;
         }
 
         public static float HeadProgress()

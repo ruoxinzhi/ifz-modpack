@@ -103,6 +103,7 @@ namespace IFZ.ModPack
         public Action<NetMessage> OnSlowState;         // 1 Hz resources / holds / pact
         public Action<NetMessage> OnBuildings;         // structure lifecycle for the peer's world
         public Action<NetMessage> OnUnits;             // per-person positions for the peer's world
+        public Action<NetMessage> OnCombat;            // changed wounds/deaths for the peer's world
         public Action<NetMessage> OnGroups;            // squad destinations for the peer's world
         public Action<NetMessage> OnWave;              // a wave the host rolled
         public Action<NetMessage> OnRoster;            // who is seated (names, online state)
@@ -448,6 +449,12 @@ namespace IFZ.ModPack
                 case NetMsg.Units:
                     {
                         Action<NetMessage> h = OnUnits;
+                        if (h != null) h(msg);
+                        break;
+                    }
+                case NetMsg.Combat:
+                    {
+                        Action<NetMessage> h = OnCombat;
                         if (h != null) h(msg);
                         break;
                     }

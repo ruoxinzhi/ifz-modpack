@@ -83,6 +83,7 @@ namespace IFZ.ModPack
         private static float _noticeUntil;
         private static float _groupClock;
         private static float _unitClock;
+        private static float _combatClock;
         private static float _syncClock;
         private static bool _syncSeeded;
         private static List<WorldBuilding> _baseSnapshot;   // world as it was when we started hosting
@@ -150,6 +151,7 @@ namespace IFZ.ModPack
             NetAdopt.Bind();
             NetClock.Bind();
             NetUnits.Bind();
+            NetCombat.Bind();
             NetGroups.Bind();
             NetHorde.Bind();
             NetNative.Bind();
@@ -798,6 +800,7 @@ namespace IFZ.ModPack
             NetAdopt.Unbind();
             NetClock.Unbind();
             NetUnits.Unbind();
+            NetCombat.Unbind();
             NetGroups.Unbind();
             NetHorde.OnWaveSpawned = null;
             NetHorde.Uninstall();
@@ -810,6 +813,7 @@ namespace IFZ.ModPack
             _syncSeeded = false;
             _carriedOps.Clear();
             _syncClock = 0f;
+            _combatClock = 0f;
             NetLabor.Unbind();
             NetCatalogue.Unload();
             NetTreasury.Unbind();
@@ -948,6 +952,9 @@ namespace IFZ.ModPack
                 // own colony; the finally is what keeps one seat's spend out of the next.
                 // Adopted buildings are collected and shipped as one message: N separate
                 // broadcasts per frame told every guest about every other guest's claim.
+                // One position snapshot for every seat's sites: the roster scan used to be
+                // repeated once per site per seat.
+                NetLabor.BeginFrame();
                 List<string> seats = NetRoom.Owners;
                 List<BuildingOp> adoptedAll = null;
                 for (int seat = 0; seat < seats.Count; seat++)
@@ -1588,6 +1595,7 @@ namespace IFZ.ModPack
                 // walk cycle, so per-person writes only happen when group driving is off
                 if (!NetGroups.Bound) NetUnits.Apply(NetCmd.DecUnits(m.Payload));
             };
+            s.OnCombat += delegate(NetMessage m) { NetCombat.Apply(NetCmd.DecCombat(m.Payload)); };
             s.OnGroups += delegate(NetMessage m) { NetGroups.Apply(NetCmd.DecGroups(m.Payload)); };
             s.OnWave += delegate(NetMessage m) { NetHorde.ApplyWave(NetCmd.DecWave(m.Payload)); };
             s.OnSnapshot += delegate(NetMessage m)
@@ -1876,6 +1884,15 @@ namespace IFZ.ModPack
                     List<UnitState> people = NetUnits.Collect();
                     if (people.Count > 0) NetRoom.Broadcast(NetCmd.EncUnits(people));
                 }
+            }
+            // wounds: only what changed, 5 Hz. The guest's own fight sim must not decide
+            // whether the person it sees is bleeding.
+            _combatClock += dt;
+            if (_combatClock >= 0.2f)
+            {
+                _combatClock -= 0.2f;
+                List<CombatState> wounds = NetCombat.Collect();
+                if (wounds.Count > 0) NetRoom.Broadcast(NetCmd.EncCombat(wounds));
             }
             _deltaClock += dt;
             if (_deltaClock >= NetDelta.SendInterval)

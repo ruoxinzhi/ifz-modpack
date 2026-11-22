@@ -26,6 +26,7 @@ namespace IFZ.ModPack
         public const byte Roster = 17;      // who is seated: owner id, name, online
         public const byte Event = 18;       // named room event (raid, siege, capture...)
         public const byte Ending = 19;      // host's room verdict, shown to every seat
+        public const byte Combat = 20;      // changed wounds/deaths, host-authoritative
     }
 
     /// <summary>Immutable received message; payload is still wire bytes.</summary>

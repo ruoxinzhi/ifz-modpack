@@ -218,3 +218,36 @@ Steam 大厅的"好友列表一键加入"（当前用房间号/Steam 号手动�
 **已修正（用户决定，commit 见 Stage 72）**：主菜单按钮现在跟随 Multiplayer.Enabled。
 关掉时 MenuInject.Apply(false) 完全不 patch，原版 ShowPanel() 会隐藏 bugReportBtn，视觉彻底消失；
 RemoveAll 还会把借用的按钮文字还原成 prefab 原文并 SetActive(false)，热重载也不残留。
+
+---
+
+## 十、战斗表现同步 / 多基地波次 / 每座位批量化（2026-11-22）
+
+### P2.2 战斗表现一致
+
+新增 `NetMsg.Combat=20`（`NetCombat.cs`）。主机以 5 Hz 发送**变化过**的伤口，满量 96 条/包：
+角色 id + `hp/maxHp`（1 byte）+ 死亡位。未变化的角色不发，因此带宽跟交火走，不跟人口走；
+每 8 个游戏秒做一次全量校正，防止丢包后永久漂移。
+
+客机按同一 `Character.Id` 找本地角色：掉血走游戏自己的 `Health.SubtractHp`（保留受击表现），
+回血走 `SetHp`，死亡走 `Health.Kill`（保留死亡动画与掉落）。主机仍是唯一权威，
+客机本地战斗模拟的误差会在下一次同步被覆盖，不再出现「一边流血一边满血」或尸体站着不动。
+
+### P3 多基地尸潮统一结算
+
+`WaveGroup` 增加 `TargetOwner`，随 `NetMsg.Wave` 按座位槽位下发。主机在
+`StartAttackingHqPrefix` 把每组指向各自基地后，**再次广播同一波**（`NetHorde.Report`）；
+客机 `ApplyWave` 对已见过的波次不再丢弃，而是按 `TargetOwner` 用 `TargetHandler.SetTarget`
+把重建的组指向同一个座位基地。这样多基地房间的「谁挨打」由主机统一决定，
+不会出现客机把尸潮拉回自己总部的分叉。
+
+### 每座位批量化
+
+- `NetBuild.Site` / `NetAdopt.Claim` 增加 `Owner`，`Tick` 只推进当前座位自己的工地/接管。
+  之前每个座位都会遍历全部工地，8 人房等于同一工地被推进 8 次；现在一次只算一次。
+- `NetLabor.BeginFrame()` 每帧只反射一次工人位置，`Near()` 改用这份快照。
+  过去每个工地 × 每个座位都要重新扫描一遍工人名单，8 人房是 N×S 次反射；现在每帧 1 次。
+- `PendingFor(owner)` 供自检/诊断读取每个座位在途的工地与接管数。
+
+回归：Stage 83（战斗同步 6 条）、Stage 84（波次 owner 2 条 + 契约）、Stage 85（批量化 2 条 + 契约），
+全量 **381/381**；`compat_check.py` 对 0.26.10.21 通过。

@@ -258,6 +258,66 @@ namespace IFZ.ModPack
 
         // ---------------------------------------------------------------- shared
 
+        /// <summary>The local roster, for layers that need the same people (combat sync).</summary>
+        public static List<object> Roster()
+        {
+            return _bound ? Gather() : new List<object>();
+        }
+
+        /// <summary>
+        /// Everyone whose health matters in a fight: citizens, workers and the people
+        /// inside player/enemy groups. Positions still use Roster(); a wave's people are
+        /// driven by their group, but their wounds must reach both screens.
+        /// </summary>
+        public static List<object> CombatRoster()
+        {
+            List<object> all = Roster();
+            var seen = new HashSet<object>();
+            for (int i = 0; i < all.Count; i++) seen.Add(all[i]);
+            AddGroupCharacters("Gameplay.Units.Enemy.GroupsController", "Groups", all, seen);
+            AddGroupCharacters("Gameplay.Units.SquadsController", "Squads", all, seen);
+            return all;
+        }
+
+        private static void AddGroupCharacters(string controllerName, string listName,
+                                               List<object> into, HashSet<object> seen)
+        {
+            try
+            {
+                Type controller = ReflectionUtil.FindType(controllerName);
+                Type group = ReflectionUtil.FindType("Gameplay.Units.Group");
+                if (controller == null || group == null) return;
+                PropertyInfo listProp = controller.GetProperty(listName,
+                    BindingFlags.Public | BindingFlags.Instance);
+                PropertyInfo chars = group.GetProperty("Characters",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                object instance = GameBridge.Resolve(controllerName);
+                IEnumerable groups = listProp == null || instance == null
+                    ? null : listProp.GetValue(instance, null) as IEnumerable;
+                if (groups == null || chars == null) return;
+                foreach (object g in groups)
+                {
+                    if (g == null) continue;
+                    IEnumerable people = chars.GetValue(g, null) as IEnumerable;
+                    if (people == null) continue;
+                    foreach (object person in people)
+                        if (person != null && seen.Add(person)) into.Add(person);
+                }
+            }
+            catch (Exception) { }
+        }
+
+        /// <summary>Local character by the game's stable id, or null.</summary>
+        public static object Find(string id)
+        {
+            if (!_bound || string.IsNullOrEmpty(id)) return null;
+            if (Index.Count == 0) RebuildIndex();
+            object character;
+            return Index.TryGetValue(id, out character) ? character : null;
+        }
+
+        public static Type CharacterType { get { return _characterType; } }
+
         /// <summary>
         /// Ring window over <paramref name="total"/> items: start at the cursor and take
         /// up to <paramref name="max"/>, wrapping. Pure, so the slicing is asserted

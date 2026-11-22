@@ -137,6 +137,18 @@ namespace IFZ.ModPack
         }
 
         /// <summary>The one base belonging to an owner, if it is still standing.</summary>
+        /// <summary>Which seat a structure belongs to; null when it is not a registered base.</summary>
+        public static string OwnerOfStructure(object structure)
+        {
+            if (structure == null) return null;
+            for (int i = 0; i < Bases.Count; i++)
+            {
+                Base b = Bases[i];
+                if (b != null && b.Alive && ReferenceEquals(b.Structure, structure)) return b.Owner;
+            }
+            return null;
+        }
+
         public static Base Of(string owner)
         {
             for (int i = 0; i < Bases.Count; i++)

@@ -1,0 +1,305 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+
+namespace IFZ.ModPack
+{
+    /// <summary>One person's authoritative wound state, as the host sees it.</summary>
+    public sealed class CombatState
+    {
+        public string Id;
+        public float Hp01;   // 0..1 of MaxHp
+        public bool Dead;
+    }
+
+    /// <summary>
+    /// Makes the guest show the host's wounds instead of its own guess.
+    ///
+    /// Positions and group destinations already cross the wire, but health did not: a
+    /// guest's local fight simulation rolls its own hits, so the same person could be
+    /// bleeding on one screen and untouched on the other, and a corpse could keep
+    /// standing until the next group count arrived. This layer sends only what changed
+    /// (hp delta >= 1% or a death), so the cost follows the fighting, not the roster.
+    ///
+    /// The host remains authoritative. The guest applies the absolute value: a drop uses
+    /// the game's own SubtractHp so the hit reaction plays, a rise uses SetHp, and a death
+    /// uses Health.Kill so the death animation and drop are the game's.
+    /// </summary>
+    public static class NetCombat
+    {
+        /// <summary>Entries per message. A big fight is spread over a few ticks.</summary>
+        public static int MaxPerTick = 96;
+        /// <summary>Ignore rounding noise; 1% of max hp is one visible pixel on the bar.</summary>
+        public static float ChangeEpsilon = 0.01f;
+        /// <summary>Correct any drift with a full pass this often (game seconds).</summary>
+        public static float FullResyncSeconds = 8f;
+
+        private static Type _characterType;
+        private static PropertyInfo _health;
+        private static PropertyInfo _id;
+        private static PropertyInfo _hp;
+        private static PropertyInfo _maxHp;
+        private static MethodInfo _setHp;
+        private static MethodInfo _subtractHp;
+        private static MethodInfo _kill;
+        private static object _reasonEnemy;
+        private static object _reasonNone;
+
+        private static readonly Dictionary<string, float> LastHp = new Dictionary<string, float>();
+        private static readonly HashSet<string> LastDead = new HashSet<string>();
+
+        private static bool _bound;
+        private static string _why = "not bound";
+        private static int _cursor;
+        private static int _sent;
+        private static int _applied;
+        private static int _deaths;
+        private static float _lastFull = -999f;
+
+        public static bool Bound { get { return _bound; } }
+        public static string Unavailable { get { return _why; } }
+        public static int Sent { get { return _sent; } }
+        public static int Applied { get { return _applied; } }
+        public static int Deaths { get { return _deaths; } }
+
+        public static bool Bind()
+        {
+            _why = "";
+            try
+            {
+                _characterType = NetUnits.CharacterType
+                                 ?? ReflectionUtil.FindType("Gameplay.Units.Characters.Character");
+                if (_characterType == null) { _why = "no Character type"; return false; }
+                _health = _characterType.GetProperty("Health",
+                    BindingFlags.Public | BindingFlags.Instance);
+                _id = _characterType.GetProperty("Id",
+                    BindingFlags.Public | BindingFlags.Instance);
+                Type health = _health == null ? null : _health.PropertyType;
+                if (health == null) { _why = "character has no Health"; return false; }
+
+                _hp = health.GetProperty("Hp", BindingFlags.Public | BindingFlags.Instance);
+                _maxHp = health.GetProperty("MaxHp", BindingFlags.Public | BindingFlags.Instance);
+                _setHp = health.GetMethod("SetHp", BindingFlags.Public | BindingFlags.Instance,
+                    null, new[] { typeof(float) }, null);
+                _subtractHp = FindSubtractHp(health);
+                _kill = health.GetMethod("Kill", BindingFlags.Public | BindingFlags.Instance,
+                    null, new[] { ReflectionUtil.FindType("Gameplay.Units.SubtractionHpReason") }, null)
+                        ?? health.GetMethod("Kill", BindingFlags.Public | BindingFlags.Instance,
+                            null, Type.EmptyTypes, null);
+
+                Type reason = ReflectionUtil.FindType("Gameplay.Units.SubtractionHpReason");
+                _reasonEnemy = reason == null ? null : Enum.ToObject(reason, 1);
+                _reasonNone = reason == null ? null : Enum.ToObject(reason, 0);
+
+                _bound = _id != null && _hp != null && _maxHp != null
+                         && _setHp != null && _kill != null;
+                if (!_bound) _why = "health spine incomplete";
+                return _bound;
+            }
+            catch (Exception e)
+            {
+                _why = e.Message;
+                return false;
+            }
+        }
+
+        private static MethodInfo FindSubtractHp(Type health)
+        {
+            foreach (MethodInfo m in health.GetMethods(BindingFlags.Public | BindingFlags.Instance))
+            {
+                if (m.Name != "SubtractHp") continue;
+                int n = m.GetParameters().Length;
+                if (n == 4 || n == 2) return m;
+            }
+            return null;
+        }
+
+        public static void Unbind()
+        {
+            _bound = false;
+            Reset();
+            _why = "unbound";
+        }
+
+        public static void Reset()
+        {
+            LastHp.Clear();
+            LastDead.Clear();
+            _cursor = 0;
+            _sent = _applied = _deaths = 0;
+            _lastFull = -999f;
+        }
+
+        // ------------------------------------------------------------- host side
+
+        /// <summary>
+        /// Changed wounds only. A full pass every <see cref="FullResyncSeconds"/> repairs a
+        /// dropped packet; the ring cursor keeps one enormous fight from stalling a frame.
+        /// </summary>
+        public static List<CombatState> Collect()
+        {
+            return CollectFrom(NetUnits.CombatRoster());
+        }
+
+        /// <summary>Same walk over an explicit roster; the host passes the live one.</summary>
+        public static List<CombatState> CollectFrom(IList<object> all)
+        {
+            var result = new List<CombatState>();
+            if (!_bound || all == null) return result;
+            if (all.Count == 0) return result;
+
+            float now = GameBridge.Now;
+            bool full = now - _lastFull >= FullResyncSeconds || now < _lastFull;
+            if (full)
+            {
+                _lastFull = now;
+                _cursor = 0;
+            }
+
+            int start = _cursor;
+            int examined = 0;
+            for (; examined < all.Count && result.Count < MaxPerTick; examined++)
+            {
+                CombatState state = Describe(all[(start + examined) % all.Count]);
+                if (state == null) continue;
+
+                float last;
+                bool had = LastHp.TryGetValue(state.Id, out last);
+                bool wasDead = LastDead.Contains(state.Id);
+                bool changed = full || !had
+                               || Math.Abs(last - state.Hp01) >= ChangeEpsilon
+                               || wasDead != state.Dead;
+                if (!changed) continue;
+
+                LastHp[state.Id] = state.Hp01;
+                if (state.Dead) LastDead.Add(state.Id); else LastDead.Remove(state.Id);
+                result.Add(state);
+            }
+            _cursor = (start + examined) % all.Count;
+            _sent += result.Count;
+            return result;
+        }
+
+        private static CombatState Describe(object character)
+        {
+            try
+            {
+                string id = _id.GetValue(character, null) as string;
+                if (string.IsNullOrEmpty(id)) return null;
+                object health = _health.GetValue(character, null);
+                if (health == null) return null;
+                float max = Convert.ToSingle(_maxHp.GetValue(health, null));
+                float hp = Convert.ToSingle(_hp.GetValue(health, null));
+                if (max <= 0f) return null;
+                float ratio = hp / max;
+                if (ratio < 0f) ratio = 0f;
+                if (ratio > 1f) ratio = 1f;
+                return new CombatState
+                {
+                    Id = id,
+                    Hp01 = ratio,
+                    Dead = hp <= 0.01f
+                };
+            }
+            catch (Exception) { return null; }
+        }
+
+        // ------------------------------------------------------------ guest side
+
+        /// <summary>
+        /// Write the host's wounds onto our copy of the same people. Returns how many
+        /// characters were touched.
+        /// </summary>
+        public static int Apply(List<CombatState> states)
+        {
+            return ApplyTo(states, NetUnits.Find);
+        }
+
+        /// <summary>Same write with an explicit lookup; the guest passes the live roster.</summary>
+        public static int ApplyTo(List<CombatState> states, Func<string, object> lookup)
+        {
+            if (!_bound || states == null || lookup == null) return 0;
+            int touched = 0;
+            for (int i = 0; i < states.Count; i++)
+            {
+                CombatState state = states[i];
+                if (state == null || string.IsNullOrEmpty(state.Id)) continue;
+                object character = lookup(state.Id);
+                if (character == null) continue;
+                object health;
+                float local, max;
+                try
+                {
+                    health = _health.GetValue(character, null);
+                    if (health == null) continue;
+                    max = Convert.ToSingle(_maxHp.GetValue(health, null));
+                    local = Convert.ToSingle(_hp.GetValue(health, null));
+                }
+                catch (Exception) { continue; }
+                if (max <= 0f) continue;
+
+                if (state.Dead)
+                {
+                    if (local > 0.01f && Kill(health)) _deaths++;
+                    touched++;
+                    continue;
+                }
+
+                float want = state.Hp01 * max;
+                if (local > want + 0.5f)
+                    Damage(health, local - want);
+                else if (want > local + 0.5f)
+                    Set(health, want);
+                else
+                {
+                    _applied++;
+                    continue;
+                }
+                _applied++;
+                touched++;
+            }
+            return touched;
+        }
+
+        private static bool Kill(object health)
+        {
+            try
+            {
+                if (_kill.GetParameters().Length == 0) _kill.Invoke(health, null);
+                else _kill.Invoke(health, new[] { _reasonNone });
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        private static void Damage(object health, float amount)
+        {
+            try
+            {
+                if (_subtractHp == null)
+                {
+                    _setHp.Invoke(health, new object[] { 0f });
+                    return;
+                }
+                if (_subtractHp.GetParameters().Length == 2)
+                    _subtractHp.Invoke(health, new object[] { amount, _reasonEnemy });
+                else
+                    _subtractHp.Invoke(health, new object[] { amount, _reasonEnemy, null, true });
+            }
+            catch (Exception) { }
+        }
+
+        private static void Set(object health, float hp)
+        {
+            try { _setHp.Invoke(health, new object[] { hp }); }
+            catch (Exception) { }
+        }
+
+        public static string Line()
+        {
+            if (!_bound) return "";
+            return "战斗同步 " + _applied + " 人"
+                   + (_deaths > 0 ? "（" + _deaths + " 死）" : "");
+        }
+    }
+}
