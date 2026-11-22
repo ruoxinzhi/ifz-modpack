@@ -2416,7 +2416,9 @@ def main():
           and "Wrap(_giveIndex + dir, CargoIds.Length)" in patch89
           and "Wrap(at + dir * step, others.Count)" in patch89
           and "SmallButton(panel, \"◀\"" in menus89
-          and "SmallButton(panel, \"▶\"" in menus89,
+          and "SmallButton(panel, \"▶\"" in menus89
+          and "NetMenus.CycleGiveBack = null;" in patch89
+          and "NetMenus.CycleTradeTargetBack = null;" in patch89,
           "one-way cycling made an overshoot cost a full lap")
 
 

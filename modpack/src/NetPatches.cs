@@ -790,10 +790,15 @@ namespace IFZ.ModPack
             NetMenus.SendConvoy = null;
             NetMenus.RecallConvoy = null;
             NetMenus.CycleGive = null;
+            NetMenus.CycleGiveBack = null;
             NetMenus.CycleAmount = null;
+            NetMenus.CycleAmountBack = null;
             NetMenus.CycleWant = null;
+            NetMenus.CycleWantBack = null;
             NetMenus.CycleEscort = null;
+            NetMenus.CycleEscortBack = null;
             NetMenus.CycleTradeTarget = null;
+            NetMenus.CycleTradeTargetBack = null;
             NetMenus.TradeDraftLine = null;
             NetMenus.NetWarSiegeLine = null;
             NetMenus.ContributeObjective = null;
