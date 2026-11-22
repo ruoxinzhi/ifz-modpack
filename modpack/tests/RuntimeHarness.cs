@@ -119,14 +119,26 @@ namespace Gameplay.Units
         private float _hp = 100f;
         public float Hp { get { return _hp; } }
         public float MaxHp { get { return 100f; } }
+        // Stage 86: the medkit consumer listens to OnHealthSubtracted and the death log
+        // reads LastDeathReason. A bleed tick is neither, so count both here.
+        public int HealthSubtractedCalls;
+        public SubtractionHpReason LastDeathReason;
+        public bool DeathFlag;
         public void SetHp(float value) { _hp = UnityEngine.Mathf.Clamp(value, 0f, MaxHp); }
         public void SubtractHp(float amount, SubtractionHpReason reason,
                                object damageWeapon = null, bool shouldInvokeOnDeath = true)
         {
+            HealthSubtractedCalls++;
+            LastDeathReason = reason;
             SetHp(_hp - amount);
         }
 
-        public void Kill(SubtractionHpReason reason = SubtractionHpReason.None) { SetHp(0f); }
+        public void Kill(SubtractionHpReason reason = SubtractionHpReason.None)
+        {
+            DeathFlag = true;
+            LastDeathReason = reason;
+            SetHp(0f);
+        }
     }
 }
 
@@ -6149,6 +6161,38 @@ public static class Program
             NetLabor.BeginFrame();
             Check("Stage 85 a frame snapshot costs nothing without a labour corps",
                   NetLabor.FrameCount == 0 && NetLabor.Near(0f, 0f, 34f).Length == 0, "");
+
+            // ---- Stage 86: a bleed tick is not a hit --------------------------------
+            // Health.SubtractHp unconditionally fires OnHealthSubtracted (the medkit
+            // consumer) and rewrites LastDeathReason/LastDamageDealingWeapon, so the
+            // per-frame bleed tick must go through SetHp instead. Driven directly:
+            // Apply was already run in Stage 12, so the reflection handles are bound.
+            Gameplay.Units.Health bleeder = new Gameplay.Units.Health();
+            CombatPatches.ApplyBleed(bleeder, 10f);
+            Check("Stage 86 a bleed tick drains hp without firing OnHealthSubtracted",
+                  Math.Abs(bleeder.Hp - 90f) < 0.01f
+                  && bleeder.HealthSubtractedCalls == 0
+                  && bleeder.LastDeathReason == Gameplay.Units.SubtractionHpReason.None
+                  && !bleeder.DeathFlag,
+                  "hp=" + bleeder.Hp + " subtracted=" + bleeder.HealthSubtractedCalls
+                  + " reason=" + bleeder.LastDeathReason);
+
+            Gameplay.Units.Health bleedToDeath = new Gameplay.Units.Health();
+            CombatPatches.ApplyBleed(bleedToDeath, 400f);
+            Check("Stage 86 a lethal bleed tick still kills through the native path",
+                  bleedToDeath.Hp <= 0f && bleedToDeath.DeathFlag
+                  && bleedToDeath.HealthSubtractedCalls == 0,
+                  "hp=" + bleedToDeath.Hp + " dead=" + bleedToDeath.DeathFlag);
+
+            // Inversion: going through SubtractHp is exactly what the fix avoids, and the
+            // two side effects it causes are why.
+            Gameplay.Units.Health directHit = new Gameplay.Units.Health();
+            directHit.SubtractHp(10f, Gameplay.Units.SubtractionHpReason.Enemy, null, true);
+            Check("Stage 86 SubtractHp still feeds the medkit consumer and the death log",
+                  directHit.HealthSubtractedCalls == 1
+                  && directHit.LastDeathReason == Gameplay.Units.SubtractionHpReason.Enemy,
+                  "subtracted=" + directHit.HealthSubtractedCalls
+                  + " reason=" + directHit.LastDeathReason);
 
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");

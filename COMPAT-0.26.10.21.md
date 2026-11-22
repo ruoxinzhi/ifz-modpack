@@ -62,3 +62,32 @@ python modpack\install\install.py --force    # 安装（自动找到 Steam 库�
 - 客机在自己的兵营分别按"创建小队"和"技能训练确认"，房主那边都能排上训练；
 - 冬天/霜冻时农田不会因为 mod 停工，原生的"太冷无法耕种"提示和不装 mod 时一致；
 - 交易界面的报价（交易定价层第一次生效）。
+
+## 六、升级复核发现的既有缺陷（1.2.1 修）
+
+升级复核用的是新版 DLL 元数据 + 重新反编译的语料（`decompiled/` 之前误留旧快照，
+本次已归档为 `decompiled-stale-0.26.7/` 并重跑 `tools/decompile_all.py`，6342 个 .cs）。
+下面四条都不是 0.26.10.21 引入的回归，而是复核时顺带坐实的既有缺陷：
+
+1. **失血 tick 走原生 `Health.SubtractHp`** → 每帧触发 `OnHealthSubtracted`，
+   `MedkitConsumer.HandleHpSubtracted` 没有冷却，持续流血时几秒内抽干小队 `res_drugs`，
+   同时把 `LastDeathReason` / `LastDamageDealingWeapon` 覆写成 Enemy/null，
+   污染成就、埋点、事件目标计数与随身掉落判定。
+   改为 `Health.SetHp` 写血量，归零时 `Health.Kill(reason)`，两者都不触发上述副作用。
+2. **`Structure.StateMachine` 是字段**（`Structure.cs:100`），代码用 `GetProperty` 取 → 恒为 null，
+   客机建好的建筑永远停在 Constructing。改为 `GetField`。
+3. **`AdjustToTerrain` 只声明在 `PlaceableProductionObject`**（`:109`），
+   在基类 `Structure` 上 `GetMethod` 恒为 null → 客机建的农田/矿场/塔楼不贴地形。
+   改为按工厂返回实例的真实类型解析。
+4. **状态枚举里没有 `Constructed`**，真实成员是 `Completed`；且
+   `ChangeTo(StructureStateType, bool silently = false)` 有两个参数，反射不吃默认值。
+   旧代码按「参数个数 == 1」匹配 → 永远绑定不到，即使绑定也会在 `Enum.Parse` 抛异常
+   被 catch 成 `build failed` 提示。改为按首参类型匹配、传 `silently: true`、用 `Completed`。
+
+另外：`NetLabor` 用旧名字 `Gameplay.Units.Character`（新版是复数
+`Gameplay.Units.Characters.Character`）且无回退，`Bind()` 直接失败，
+工人查找恒为空 → 工地永远没有进度。`compat_check.py` 过去把「首选 FindType 名解析不到」
+只当 warn，且 fallback 按名字全局豁免，正好把这个裸用一起放过；现在两条都改成计入错误。
+
+回归 Stage 86（宿主 3 条，直接驱动一次失血 tick）+ Stage 87（源码契约 2 条），
+全量 384/384。

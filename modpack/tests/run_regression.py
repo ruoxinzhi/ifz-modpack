@@ -2330,6 +2330,44 @@ def main():
           and "NetLabor.BeginFrame();" in patch83,
           "every seat used to tick every site, and Near() rescanned the corps per query")
 
+    # Stage 86: the compat gate must treat a dead *primary* FindType as fatal, and the
+    # labour scan must bind the 0.26.10 plural Character namespace first. A name that
+    # resolves only as somebody else's fallback is not a license to use it standalone.
+    labor86 = (MOD / "src" / "NetLabor.cs").read_text(encoding="utf-8")
+    gate86 = (MOD / "tools" / "compat_check.py").read_text(encoding="utf-8")
+    check("Stage 86 primary FindType misses fail the compat gate, and NetLabor binds the new namespace",
+          'Type character = ReflectionUtil.FindType("Gameplay.Units.Characters.Character")' in labor86
+          and '?? ReflectionUtil.FindType("Gameplay.Units.Character")' in labor86
+          and "(fallbacks if m.group(1) else primaries).add(name)" in gate86
+          and "primary = [n for n in unresolved if n in primaries]" in gate86
+          and "unresolved primary FindType: " in gate86
+          and "errors.extend(" in gate86,
+          "one good fallback used to mask a bare dead name; the worker scan silently never bound")
+
+    # Stage 87: one bleed tick is not a hit. Health.SubtractHp fires OnHealthSubtracted
+    # (the medkit consumer) and rewrites the death log on every call, so the per-frame
+    # bleed must write the value instead. NetWorld had three reflection mistakes of the
+    # same family: a field read as a property, a derived-only method looked up on the
+    # base, and an enum member that does not exist.
+    combat87 = (MOD / "src" / "CombatPatches.cs").read_text(encoding="utf-8")
+    world87 = (MOD / "src" / "NetWorld.cs").read_text(encoding="utf-8")
+    check("Stage 87 a bleed tick writes hp instead of calling SubtractHp",
+          '_setHp.Invoke(health, new object[] { left });' in combat87
+          and '_kill.Invoke(health, new object[] { _enemyReason });' in combat87
+          and '_subtractHp.Invoke(health' not in combat87
+          and 'health.GetMethod("SetHp", BindingFlags.Public | BindingFlags.Instance)' in combat87,
+          "SubtractHp fires the medkit consumer with no cooldown and clobbers LastDeathReason")
+
+    check("Stage 87 the guest structure reaches the finished state",
+          "_stateMachine = structure.GetField(\"StateMachine\"" in world87
+          and 'GetProperty("StateMachine"' not in world87
+          and 'structure.GetType().GetMethod("AdjustToTerrain"' in world87
+          and 'Enum.Parse(_changeTo.GetParameters()[0].ParameterType, "Completed")' in world87
+          and ', "Constructed")' not in world87
+          and "ps[0].ParameterType == stateType" in world87,
+          "the state field was read as a property, AdjustToTerrain only exists on the "
+          "production subtype, and StructureStateType has Completed, not Constructed")
+
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({
         "checks": results, "passed": passed, "total": len(results),

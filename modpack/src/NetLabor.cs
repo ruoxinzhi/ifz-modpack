@@ -49,7 +49,11 @@ namespace IFZ.ModPack
             try
             {
                 Type group = ReflectionUtil.FindType("Gameplay.Units.Group");
-                Type character = ReflectionUtil.FindType("Gameplay.Units.Character");
+                // 0.26.10 moved Character into Gameplay.Units.Characters. The old singular
+                // name still exists here only as a fallback for older builds; using it as
+                // the sole lookup left the whole worker scan unbound on the new game.
+                Type character = ReflectionUtil.FindType("Gameplay.Units.Characters.Character")
+                                 ?? ReflectionUtil.FindType("Gameplay.Units.Character");
                 if (group == null || character == null) { _why = "no group/character types"; return false; }
                 _characters = group.GetProperty("Characters",
                     BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);

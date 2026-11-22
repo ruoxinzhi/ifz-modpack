@@ -7,7 +7,7 @@ namespace IFZ.ModPack
     /// Game-side world bridge for player B's colony. Every path here has an
     /// official or NPC precedent in the corpus:
     /// - buildings: StructuresController.CreateStructure(draft) -> position ->
-    ///   AdjustToTerrain -> Structure.BuildImmediately() -> Constructed
+    ///   AdjustToTerrain -> Structure.BuildImmediately() -> ChangeTo(Completed)
     ///   (NpcZoneController:418-426 runs the identical triple for NPC camps)
     /// - squads: GameConsoleCommandHandler.SpawnSquadAt (line 857) ->
     ///   _groupBuilder...Build(draft) - the official runtime group builder
@@ -22,9 +22,9 @@ namespace IFZ.ModPack
         private static MethodInfo _createStructure;      // StructuresController<T>.CreateStructure
         private static PropertyInfo _transform;          // Component.transform
         private static PropertyInfo _position;           // Transform.position
-        private static MethodInfo _adjustTerrain;        // Structure.AdjustToTerrain
+        private static MethodInfo _adjustTerrain;        // resolved per instance (production subtype)
         private static MethodInfo _buildNow;             // Structure.BuildImmediately
-        private static PropertyInfo _stateMachine;       // Structure.StateMachine
+        private static FieldInfo _stateMachine;          // Structure.StateMachine (field, not property)
         private static MethodInfo _changeTo;             // StateMachine.ChangeTo(type)
         private static MethodInfo _spawnAt;              // GameConsoleCommandHandler.SpawnSquadAt
         private static MethodInfo _moveTo;               // Group.MoveTo
@@ -52,11 +52,14 @@ namespace IFZ.ModPack
                 Type structure = ReflectionUtil.FindType("Gameplay.Rebuilding.Structure");
                 if (structure != null)
                 {
-                    _adjustTerrain = structure.GetMethod("AdjustToTerrain",
-                        BindingFlags.Public | BindingFlags.Instance);
+                    // AdjustToTerrain is declared on the production subtype, not on Structure,
+                    // so GetMethod on the base silently returned null and buildings just
+                    // floated on uneven ground. Resolve it from the built object's real type.
                     _buildNow = structure.GetMethod("BuildImmediately",
                         BindingFlags.Public | BindingFlags.Instance);
-                    _stateMachine = structure.GetProperty("StateMachine",
+                    // StateMachine is a FIELD on Structure (not a property). GetProperty
+                    // always returned null, so the post-build "Constructed" transition never ran.
+                    _stateMachine = structure.GetField("StateMachine",
                         BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 }
                 Type component = ReflectionUtil.FindType("UnityEngine.Component");
@@ -72,11 +75,21 @@ namespace IFZ.ModPack
                     "Gameplay.Rebuilding.StateMachine.StructureStateType");
                 if (_stateMachine != null && stateType != null)
                 {
-                    MethodInfo[] methods = _stateMachine.PropertyType.GetMethods(
+                    MethodInfo[] methods = _stateMachine.FieldType.GetMethods(
                         BindingFlags.Public | BindingFlags.Instance);
                     foreach (MethodInfo m in methods)
-                        if (m.Name == "ChangeTo" && m.GetParameters().Length == 1)
+                    {
+                        if (m.Name != "ChangeTo") continue;
+                        // ChangeTo(StructureStateType, bool silently = false). Looking for a
+                        // one-parameter overload never matched, so the built structure kept
+                        // its Constructing state on the guest.
+                        ParameterInfo[] ps = m.GetParameters();
+                        if (ps.Length >= 1 && ps[0].ParameterType == stateType)
+                        {
                             _changeTo = m;
+                            break;
+                        }
+                    }
                 }
                 Type handler = ReflectionUtil.FindType("Commands.GameConsoleCommandHandler");
                 if (handler != null)
@@ -138,14 +151,25 @@ namespace IFZ.ModPack
                 object transform = _transform.GetValue(structure, null);
                 if (transform == null) return "no transform";
                 _position.SetValue(transform, NewVector(x, 0f, z), null);
-                if (_adjustTerrain != null) _adjustTerrain.Invoke(structure, null);
+                // AdjustToTerrain lives on PlaceableProductionObject (farms, mines, towers).
+                // Resolve it from the instance actually returned by the factory; base-type
+                // lookup silently skipped it for exactly the structures that need it.
+                MethodInfo adjust = structure.GetType().GetMethod("AdjustToTerrain",
+                    BindingFlags.Public | BindingFlags.Instance);
+                if (adjust != null) adjust.Invoke(structure, null);
                 if (_buildNow != null) _buildNow.Invoke(structure, null);
                 if (_changeTo != null && _stateMachine != null)
                 {
-                    object machine = _stateMachine.GetValue(structure, null);
-                    object state = Enum.Parse(_changeTo.GetParameters()[0].ParameterType, "Constructed");
+                    object machine = _stateMachine.GetValue(structure);
+                    // The finished state is "Completed"; the old "Constructed" made Enum.Parse
+                    // throw, which the catch below turned into a bogus "build failed" notice.
+                    object state = Enum.Parse(_changeTo.GetParameters()[0].ParameterType, "Completed");
                     if (machine != null && state != null)
-                        _changeTo.Invoke(machine, new[] { state });
+                    {
+                        ParameterInfo[] ps = _changeTo.GetParameters();
+                        _changeTo.Invoke(machine, ps.Length >= 2
+                            ? new object[] { state, true } : new object[] { state });
+                    }
                 }
                 return null;
             }

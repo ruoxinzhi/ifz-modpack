@@ -315,6 +315,8 @@ namespace IFZ.ModPack
         private static float _lastStatsLog = -1f;
 
         private static MethodInfo _subtractHp;
+        private static MethodInfo _setHp;
+        private static MethodInfo _kill;
         private static object _enemyReason;
         private static PropertyInfo _hp;
         private static PropertyInfo _maxHp;
@@ -367,6 +369,13 @@ namespace IFZ.ModPack
                 return 0;
             }
             _subtractHp = health.GetMethod("SubtractHp", BindingFlags.Public | BindingFlags.Instance);
+            // A bleed tick is not a hit. Health.SubtractHp fires OnHealthSubtracted (the
+            // medkit consumer spends res_drugs on it) and overwrites LastDeathReason, so
+            // every bleeding second silently drained the group's medicine and made the
+            // death log blame bleeding for shots that actually killed. SetHp/Kill write
+            // the same wound state without those side effects.
+            _setHp = health.GetMethod("SetHp", BindingFlags.Public | BindingFlags.Instance);
+            _kill = health.GetMethod("Kill", BindingFlags.Public | BindingFlags.Instance);
             _hp = health.GetProperty("Hp", BindingFlags.Public | BindingFlags.Instance);
             _maxHp = health.GetProperty("MaxHp", BindingFlags.Public | BindingFlags.Instance);
             _enemyReason = EnumValue(_subtractHp, 1, "Enemy");
@@ -710,16 +719,25 @@ namespace IFZ.ModPack
                    || Reloads > 0 || Saves > 0 || Escalations > 0 || WoundSystem.Count > 0;
         }
 
-        private static void ApplyBleed(object health, float damage)
+        /// <summary>
+        /// One bleed tick. Internal so the harness can drive a single tick without
+        /// standing up a whole combat scene.
+        /// </summary>
+        internal static void ApplyBleed(object health, float damage)
         {
-            if (health == null || _subtractHp == null) return;
+            if (health == null || _setHp == null) return;
             float hp = ReadFloat(_hp, health, 0f);
             if (hp <= 0f)
             {
                 WoundSystem.Remove(health);
                 return;
             }
-            _subtractHp.Invoke(health, new object[] { damage, _enemyReason, null, true });
+            float left = hp - damage;
+            // SetHp does not emit OnHealthSubtracted: bleeding must not consume the
+            // group's medkits, and must not rewrite the death reason of a real hit.
+            _setHp.Invoke(health, new object[] { left });
+            if (left <= 0f && _kill != null)
+                _kill.Invoke(health, new object[] { _enemyReason });
         }
 
         public static string StatsLine()

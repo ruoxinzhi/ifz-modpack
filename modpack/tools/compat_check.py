@@ -330,16 +330,22 @@ def source_literals():
 
 
 def find_type_literals():
-    """FindType("X") names -> files. Names written as a `?? FindType("old")` fallback are
-    reported under their own key so a dead fallback is not mistaken for a broken lookup."""
-    out, fallbacks = {}, set()
+    """FindType("X") names -> files, split by *call site*, not by name.
+
+    A name used as `?? FindType("old")` is a fallback and may legitimately be dead on a new
+    build. The same name used as the only lookup somewhere else is NOT covered by that
+    exemption. Tracking the two per-site avoids one good fallback masking one bad primary
+    (0.26.10: NetUnits fell back to Gameplay.Units.Character while NetLabor used it alone,
+    leaving NetLabor.Bind() permanently unbound and the compat gate silently green).
+    """
+    out, fallbacks, primaries = {}, set(), set()
     for f in sorted(SRC.glob("*.cs")):
         text = f.read_text(encoding="utf-8", errors="replace")
         for m in re.finditer(r'(\?\?\s*)?(?:ReflectionUtil\.)?FindType\(\s*"([^"]+)"\s*\)', text):
-            out.setdefault(m.group(2), set()).add(f.name)
-            if m.group(1):
-                fallbacks.add(m.group(2))
-    return out, fallbacks
+            name = m.group(2)
+            out.setdefault(name, set()).add(f.name)
+            (fallbacks if m.group(1) else primaries).add(name)
+    return out, fallbacks, primaries
 
 
 def member_of(api, type_name, member):
@@ -556,17 +562,20 @@ def main(argv=None):
     else:
         print("no baseline yet - run with --update-baseline once the build is verified")
 
-    literals, fallbacks = find_type_literals()
+    literals, fallbacks, primaries = find_type_literals()
     unresolved = sorted(n for n in literals if n not in type_names
                         and n.replace("+", "/") not in api
                         and not n.startswith(("Ifz.", "IFZ.ModPack.")))
-    primary = [n for n in unresolved if n not in fallbacks]
+    primary = [n for n in unresolved if n in primaries]
     if primary:
-        print("warn: %d FindType names resolve in no assembly of this build "
+        print("FAIL: %d primary FindType names resolve in no assembly of this build "
               "(the code behind them does not run):" % len(primary))
         for n in primary:
             print("    %s  <- %s" % (n, ", ".join(sorted(literals[n]))))
-    dead = [n for n in unresolved if n in fallbacks]
+        # A primary lookup that never resolves is a silent feature kill at runtime, not a
+        # cosmetic warning: refuse to call the tree compatible until it is fixed or guarded.
+        errors.extend("unresolved primary FindType: " + n for n in primary)
+    dead = [n for n in unresolved if n in fallbacks and n not in primaries]
     if dead:
         print("info: %d legacy fallback names do not resolve (expected): %s"
               % (len(dead), ", ".join(dead)))
