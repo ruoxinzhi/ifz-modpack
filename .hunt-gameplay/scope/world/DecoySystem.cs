@@ -345,6 +345,9 @@ namespace IFZ.ModPack
             _groupPosition = null;
             _targetHandlerProp = null;
             DecoyControl.Reset();
+            // The verb is a HUD button now: unmounting the layer must take it away,
+            // otherwise a disabled feature keeps a clickable button on screen.
+            ModPackHud.HideAction();
         }
 
         /// <summary>Per-frame: input, hourly burn, expiry, HUD line.</summary>
