@@ -2320,11 +2320,11 @@ def main():
     build85 = (MOD / "src" / "NetBuild.cs").read_text(encoding="utf-8")
     adopt85 = (MOD / "src" / "NetAdopt.cs").read_text(encoding="utf-8")
     labor85 = (MOD / "src" / "NetLabor.cs").read_text(encoding="utf-8")
-    check("Stage 85 per-seat site work is attributed and the roster is scanned once",
+    check("Stage 85 site work carries its owner and the roster is scanned once",
           "Owner = NetCoop.CurrentOwner" in build85
-          and "site.Owner != seat" in build85 and "PendingFor(string owner)" in build85
+          and "PendingFor(string owner)" in build85
           and "Owner = NetCoop.CurrentOwner" in adopt85
-          and "claim.Owner != seat" in adopt85 and "PendingFor(string owner)" in adopt85
+          and "PendingFor(string owner)" in adopt85
           and "public static void BeginFrame()" in labor85
           and "if (_frameReady)" in labor85
           and "NetLabor.BeginFrame();" in patch83,
@@ -2367,6 +2367,23 @@ def main():
           and "ps[0].ParameterType == stateType" in world87,
           "the state field was read as a property, AdjustToTerrain only exists on the "
           "production subtype, and StructureStateType has Completed, not Constructed")
+
+    # Stage 88: the build/adopt tick is one pass for the whole room. The per-seat filter
+    # was a correctness fix (a site advanced once, not N times) that left the scan at
+    # O(seats x rows); the single pass removes the seat dimension entirely, which means a
+    # completion arrives with no seat context and must be retired wherever it lives.
+    build88 = (MOD / "src" / "NetBuild.cs").read_text(encoding="utf-8")
+    adopt88 = (MOD / "src" / "NetAdopt.cs").read_text(encoding="utf-8")
+    coop88 = (MOD / "src" / "NetCoop.cs").read_text(encoding="utf-8")
+    patch88 = (MOD / "src" / "NetPatches.cs").read_text(encoding="utf-8")
+    check("Stage 88 the build tick scans once for the room, not once per seat",
+          "site.Owner != seat" not in build88
+          and "claim.Owner != seat" not in adopt88
+          and "List<int> finishedSites = NetBuild.Tick(Time.unscaledDeltaTime);" in patch88
+          and "if (NetCoop.HasPendingJobs)" in patch88
+          and "try { NetCoop.TickJobs(GameBridge.Now, CoopEnv()); }" in patch88
+          and "foreach (Colony colony in Colonies.Values)" in coop88,
+          "8 seats used to walk the same site list 8 times a frame")
 
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({

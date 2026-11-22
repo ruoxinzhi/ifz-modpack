@@ -516,11 +516,14 @@ namespace IFZ.ModPack
         {
             var finished = new System.Collections.Generic.List<int>();
             if (!_bound || Sites.Count == 0) return finished;
-            string seat = NetCoop.CurrentOwner;
+            // One pass over every site, not one pass per seat. The per-seat loop used to
+            // let each seat skip other seats' rows, which fixed the *work* (a site advanced
+            // once, not N times) but still scanned the whole list N times per frame.
+            string fallback = NetCoop.CurrentOwner;
             for (int i = Sites.Count - 1; i >= 0; i--)
             {
                 Site site = Sites[i];
-                if (!string.IsNullOrEmpty(site.Owner) && site.Owner != seat) continue;
+                string seat = string.IsNullOrEmpty(site.Owner) ? fallback : site.Owner;
                 try
                 {
                     if (site.Work == null) site.Work = _buildWork.GetValue(site.Structure, null);
@@ -532,7 +535,13 @@ namespace IFZ.ModPack
                     if ((bool)_isDone.GetValue(site.Work, null))
                     {
                         RebindProduction(site.Structure);
-                        NetTreasury.AdoptStockroom(site.Structure);
+                        // The stockroom joins the purse of the seat that ordered the build,
+                        // so switch purses for this one call and put the previous seat back:
+                        // the caller may be inside a seat context of its own.
+                        string prev = NetTreasury.CurrentOwner;
+                        NetTreasury.Enter(seat);
+                        try { NetTreasury.AdoptStockroom(site.Structure); }
+                        finally { NetTreasury.Enter(prev); }
                         Sites.RemoveAt(i);
                         finished.Add(site.Handle);
                         ModPackLog.Info("site finished: " + site.DraftId);

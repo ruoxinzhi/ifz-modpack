@@ -6194,6 +6194,28 @@ public static class Program
                   "subtracted=" + directHit.HealthSubtractedCalls
                   + " reason=" + directHit.LastDeathReason);
 
+            // ---- Stage 88: one pass for the whole room -------------------------------
+            // The build/adopt tick used to run once per seat with other seats' rows
+            // skipped: correct work, but the list was scanned N times a frame. The tick
+            // is now single-pass, so a completion arrives with no seat context - the job
+            // record has to be retired wherever it lives.
+            NetCoop.Reset();
+            NetCoop.Arm();
+            NetCoop.Enter("p1");
+            int job1 = NetCoop.RegisterNativeJob("draft-a", "farm", 0f, 0f, 6f);
+            NetCoop.Enter("p2");
+            int job2 = NetCoop.RegisterNativeJob("draft-b", "farm", 0f, 0f, 6f);
+            Check("Stage 88 an idle room still knows it has work queued",
+                  NetCoop.HasPendingJobs, "pending=" + NetCoop.HasPendingJobs);
+            NetCoop.Enter("p0");                       // a third seat, owning neither job
+            NetCoop.CompleteNative(new[] { job1, job2 });
+            Check("Stage 88 a finished site retires its job in whichever colony owns it",
+                  !NetCoop.HasPendingJobs, "pending=" + NetCoop.HasPendingJobs);
+            NetCoop.Enter("p1");
+            Check("Stage 88 nothing leaks into an unrelated seat",
+                  NetCoop.NativeJobCount == 0, "p1 jobs=" + NetCoop.NativeJobCount);
+            NetCoop.Reset();
+
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");
             return _failures == 0 ? 0 : 1;

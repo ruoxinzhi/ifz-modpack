@@ -947,35 +947,30 @@ namespace IFZ.ModPack
                 SyncBuildings(Time.unscaledDeltaTime);
                 NetPerf.End("建筑同步");
 
-                // Per-seat work. A 1v1 room has exactly one guest, so this loop runs once
-                // and behaves like the old single-colony code. Each iteration enters its
-                // own colony; the finally is what keeps one seat's spend out of the next.
-                // Adopted buildings are collected and shipped as one message: N separate
-                // broadcasts per frame told every guest about every other guest's claim.
-                // One position snapshot for every seat's sites: the roster scan used to be
-                // repeated once per site per seat.
+                // One pass for the whole room. Each site and claim carries its owner, so the
+                // tick no longer has to be run once per seat with the rest filtered out -
+                // that was O(seats x rows) even after the filtering fix.
                 NetLabor.BeginFrame();
-                List<string> seats = NetRoom.Owners;
-                List<BuildingOp> adoptedAll = null;
-                for (int seat = 0; seat < seats.Count; seat++)
-                {
-                    NetCoop.Enter(seats[seat]);
-                    try
-                    {
-                        NetPerf.Begin();
-                        List<int> finishedSites = NetBuild.Tick(Time.unscaledDeltaTime);
-                        if (finishedSites.Count > 0) NetCoop.CompleteNative(finishedSites);
-                        NetCoop.TickJobs(GameBridge.Now, CoopEnv());
-                        NetPerf.End("工地");
+                NetPerf.Begin();
+                List<int> finishedSites = NetBuild.Tick(Time.unscaledDeltaTime);
+                if (finishedSites.Count > 0) NetCoop.CompleteNative(finishedSites);
+                NetPerf.End("工地");
 
-                        List<BuildingOp> adopted = NetAdopt.Tick(Time.unscaledDeltaTime);
-                        if (adopted.Count > 0)
-                        {
-                            if (adoptedAll == null) adoptedAll = new List<BuildingOp>();
-                            adoptedAll.AddRange(adopted);
-                        }
+                NetPerf.Begin();
+                List<BuildingOp> adoptedAll = NetAdopt.Tick(Time.unscaledDeltaTime);
+                NetPerf.End("接管");
+
+                // Job queues are per colony and usually empty; only pay the seat switch
+                // when somebody is actually waiting on a job.
+                if (NetCoop.HasPendingJobs)
+                {
+                    List<string> seats = NetRoom.Owners;
+                    for (int seat = 0; seat < seats.Count; seat++)
+                    {
+                        NetCoop.Enter(seats[seat]);
+                        try { NetCoop.TickJobs(GameBridge.Now, CoopEnv()); }
+                        finally { NetCoop.Exit(); }
                     }
-                    finally { NetCoop.Exit(); }
                 }
                 if (adoptedAll != null && adoptedAll.Count > 0)
                     NetRoom.Broadcast(NetCmd.EncBuildings(adoptedAll));

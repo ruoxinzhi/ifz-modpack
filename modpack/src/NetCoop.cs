@@ -312,21 +312,42 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
+        /// True when any seat still has a job in flight. The per-frame loop only pays the
+        /// colony switch when this is set; an idle room costs one dictionary walk.
+        /// </summary>
+        public static bool HasPendingJobs
+        {
+            get
+            {
+                foreach (Colony c in Colonies.Values)
+                    if (c != null && c.Jobs.Count > 0) return true;
+                return false;
+            }
+        }
+
+        /// <summary>
         /// Native sites that finished this frame (reported by NetBuild.Tick). Their
         /// completion already happened inside the game, so all that is left is to
         /// retire the job record.
+        ///
+        /// The build tick now runs once for every seat, so the handle no longer arrives
+        /// inside a seat context: look through the colonies and retire it wherever it is.
         /// </summary>
         public static void CompleteNative(System.Collections.Generic.IList<int> handles)
         {
             if (handles == null || handles.Count == 0) return;
-            for (int i = C.Jobs.Count - 1; i >= 0; i--)
+            foreach (Colony colony in Colonies.Values)
             {
-                BuildJob job = C.Jobs[i];
-                if (!job.Native) continue;
-                if (!handles.Contains(job.Handle)) continue;
-                ModPackLog.Info("coop building completed: " + job.DraftId);
-                C.Jobs.RemoveAt(i);
-                C.Dirty = true;
+                if (colony == null || colony.Jobs.Count == 0) continue;
+                for (int i = colony.Jobs.Count - 1; i >= 0; i--)
+                {
+                    BuildJob job = colony.Jobs[i];
+                    if (!job.Native) continue;
+                    if (!handles.Contains(job.Handle)) continue;
+                    ModPackLog.Info("coop building completed: " + job.DraftId);
+                    colony.Jobs.RemoveAt(i);
+                    colony.Dirty = true;
+                }
             }
         }
 

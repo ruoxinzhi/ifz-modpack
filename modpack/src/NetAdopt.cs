@@ -303,11 +303,11 @@ namespace IFZ.ModPack
         {
             var finished = new List<BuildingOp>();
             if (!_bound || Claims.Count == 0) return finished;
-            string seat = NetCoop.CurrentOwner;
+            // One pass for every seat: the old per-seat call filtered other seats' rows but
+            // still walked the whole list once per seat, so an 8-seat room scanned it 8x.
             for (int i = Claims.Count - 1; i >= 0; i--)
             {
                 Claim claim = Claims[i];
-                if (!string.IsNullOrEmpty(claim.Owner) && claim.Owner != seat) continue;
                 try
                 {
                     if (claim.Work == null) claim.Work = _buildWork.GetValue(claim.Building, null);
