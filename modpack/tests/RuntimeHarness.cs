@@ -2024,9 +2024,12 @@ public static class Program
                   && DecisionPanel.Text.Contains("<color=#8FA3B0>"),
                   "text=" + DecisionPanel.Text.Replace("\n", " / "));
 
-            Check("Stage 20 the demand keys require Alt so they do not select squads",
-                  DecisionPanel.Text.Contains("Alt")
-                  && DecisionPanel.Text.Contains("<color=#8FA3B0>"),
+            // The answer is a button in the game's own decision popup now. No key is read
+            // at all, so nothing can leak into squad selection.
+            Check("Stage 20 the demand prompt no longer asks for a key",
+                  !DecisionPanel.Text.Contains("Alt")
+                  && DecisionPanel.Text.Contains("<color=#8FA3B0>")
+                  && DecisionPanel.Text.Contains("按默认处理"),
                   "footer=" + DecisionPanel.Text.Replace("\n", " / "));
 
             DecisionPanel.Choose(2);                // suppress: loyalty down, compliance bought
@@ -6215,6 +6218,64 @@ public static class Program
             Check("Stage 88 nothing leaks into an unrelated seat",
                   NetCoop.NativeJobCount == 0, "p1 jobs=" + NetCoop.NativeJobCount);
             NetCoop.Reset();
+
+            // ---- Stage 89: the screen tells the player, and the buttons carry the verbs --
+            NetBases.Reset();
+            object hq89 = new object();
+            NetBases.Register("base-89", "p1", 120f, 80f, hq89);
+            List<NetView.Blip> blips89 = new List<NetView.Blip>();
+            string board89 = NetView.BoardText(blips89, true, 0f, 0f, false, 1.4f, 30f,
+                                               NetBases.All);
+            // Count '#' only on grid rows: the header carries rich-text colour codes
+            // (<color=#E24B4A>) and the legend spells the symbol out in words.
+            bool gridHash = false;
+            foreach (string row in board89.Split('\n'))
+            {
+                // Skip the header (colour codes contain '#') and the legend, which spells
+                // the symbol out by definition. Only a grid row proves the marker is drawn.
+                if (row.Contains("<color") || row.Contains("别人的基地")) continue;
+                if (row.Contains("#")) { gridHash = true; break; }
+            }
+            Check("Stage 89 the board uses one alphabet and spells districts out",
+                  gridHash
+                  && board89.Contains("别人的基地")
+                  && board89.Contains("辖区 ·")
+                  && !board89.Contains("F农 O油")
+                  && board89.Contains("开局 1.0"),
+                  board89.Replace("\n", " / "));
+            NetBases.Reset();
+
+            // The question goes to the game's own popup, so the text carries no key and
+            // no numbered list to type: the buttons are the list.
+            bool expired89 = false;
+            DecisionPanel.Reset();
+            DecisionPanel.Push(new Decision
+            {
+                Id = "s89", Title = "测试", Body = "选一个",
+                ExpiresOnDay = 12,
+                Options =
+                {
+                    new DecisionOption { Label = "答应" },
+                    new DecisionOption { Label = "拒绝" }
+                },
+                OnExpire = delegate { expired89 = true; }
+            });
+            DecisionPanel.Tick();
+            string plain89 = DecisionPanel.Plain(DecisionPanel.Current);
+            Check("Stage 89 the question text leaves the answers to the buttons",
+                  plain89.Contains("第 12 天还没定")
+                  && !plain89.Contains("Alt")
+                  && !plain89.Contains("<color="),
+                  plain89.Replace("\n", " / "));
+            Check("Stage 89 按默认处理 runs the expiry rule instead of a fake answer",
+                  DecisionPanel.ExpireNow() && expired89 && !DecisionPanel.Active,
+                  "expired=" + expired89 + " active=" + DecisionPanel.Active);
+            DecisionPanel.Reset();
+
+            Check("Stage 89 the back arrow wraps instead of clamping",
+                  NetPatches.Wrap(-1, 5) == 4 && NetPatches.Wrap(5, 5) == 0
+                  && NetPatches.Wrap(0, 0) == 0,
+                  "wrap(-1,5)=" + NetPatches.Wrap(-1, 5));
 
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");

@@ -389,14 +389,17 @@ def main():
           "res_food_rations" in faction and "res_ammo" in faction and "res_fuel" in faction
           and "GameBridge.ConsumeResource" in faction,
           "concessions hit the stockroom")
-    check("Stage 20 the decision panel is non-blocking and expires",
-          "DecisionPanel" in decision and "GetKeyDown(KeyCode.Alpha1)" in decision
-          and "GetKey(KeyCode.LeftAlt)" in decision
+    check("Stage 20 the decision prompt answers through the game's own popup",
+          "DecisionPanel" in decision
+          and "DecisionPopup.DecisionPopupController" in decision
+          and "PopupButtonSettings" in decision
+          and "GetKeyDown(KeyCode.Alpha" not in decision
+          and "GetKey(KeyCode.LeftAlt)" not in decision
           and "ExpiresOnDay" in decision and "OnExpire" in decision
           and "ModPackHud.SetDecision" in decision
           and "<b>" in decision and "<color=#E8C47A>" in decision
           and "<color=#8FA3B0>" in decision,
-          "Alt+1-4 (plain 1-9 is bound to squad groups), no pause, default refusal; 3-level hierarchy")
+          "no key is read at all: the popup's own buttons carry the answers")
     check("Stage 20 the popup has an ease-out-expo entrance, not a snap",
           "CreateDecisionPanel" in hud and "_decisionText" in hud
           and "HudMotion" in hud and "EaseOutExpo" in hud
@@ -1064,7 +1067,7 @@ def main():
     check("Stage 62 the panel explains bases by side, not by key",
           "public static Func<bool> Hosting;" in pausemenu
           and "NetMenus.Hosting = delegate { return _hosting; };" in patches
-          and "你是房主：地图上的总部就是你的基地" in pausemenu
+          and "你是房主：复制房间号发给朋友" in pausemenu
           and "你还没有基地：先点选一栋楼" in pausemenu,
           "host and guest get different, correct instructions")
     check("Stage 62 no player-visible dead hotkey hints remain",
@@ -1480,10 +1483,10 @@ def main():
           and "return alive[slot];" in bases,
           "splitting one wave made big rooms safer; now the wave is duplicated per base")
 
-    check("Stage 69 districts form a ring and show up on the map",
+    check("Stage 69 districts form a ring and are spelled out on the board",
           "public static District PartnerFor(District d)" in region_src
           and "public static string TradeHintLine(string owner)" in region_src
-          and "辖区 F农 O油 W林 M工 D医" in (MOD / "src" / "NetView.cs").read_text(encoding="utf-8")
+          and "DistrictWords(bases)" in (MOD / "src" / "NetView.cs").read_text(encoding="utf-8")
           and "NetRegions.TradeHintLine(_mySeat)" in patches_src,
           "a shortage names the supplier district and the seated player who owns it")
     check("Stage 69 convoys carry a drafted cargo and a chosen escort",
@@ -1757,9 +1760,10 @@ def main():
           and "&& !ModPackHud.StatusHeld" in runner_src72
           and "ModPackHud.SetStatus(updateWarning, 25f);" in runner_src72,
           "the update warning was overwritten within 30 frames, before the HUD existed")
-    check("Stage 74 the decoy verb is announced once",
+    check("Stage 74 the decoy verb is announced once, as a button",
           "DecoyHintTick();" in patches_src
-          and "Alt+D：让选中的小队当诱饵" in patches_src,
+          and "点左下角的「布诱饵」" in patches_src
+          and "Alt+D：" not in patches_src,
           "the feature worked but nothing ever told the player the verb existed")
     check("Stage 74 the reserved strike verb answers explicitly",
           "这个指令还没开放" in cmd_src
@@ -2208,11 +2212,12 @@ def main():
     nv81 = (MOD / "src" / "NetView.cs").read_text(encoding="utf-8")
     nm81 = (MOD / "src" / "NetMenus.cs").read_text(encoding="utf-8")
     np81 = (MOD / "src" / "NetPatches.cs").read_text(encoding="utf-8")
-    check("Stage 81 the tactical legend stops reusing O for two things",
+    check("Stage 81 the board carries one alphabet, not two",
           "O 别的玩家" not in nv81
-          and "P 你的小队 · B 被指挥小队 · Z 尸群 · H 主基地" in nv81
-          and "辖区 F农 O油 W林 M工 D医" in nv81,
-          "O was both the oil district and 'another player', which the renderer never draws")
+          and "P 你的小队 · B 被指挥小队 · Z 尸群 · H 你的基地 · # 别人的基地" in nv81
+          and "F农 O油 W林 M工 D医" not in nv81
+          and "开局 1.0" in nv81,
+          "district letters shared the grid with unit letters; districts are words now")
     check("Stage 81 the cargo cursor compares want and give in the same coordinates",
           "_wantIndex - 1 == _giveIndex" in np81
           and "if (_giveIndex == _wantIndex)" not in np81
@@ -2384,6 +2389,36 @@ def main():
           and "try { NetCoop.TickJobs(GameBridge.Now, CoopEnv()); }" in patch88
           and "foreach (Colony colony in Colonies.Values)" in coop88,
           "8 seats used to walk the same site list 8 times a frame")
+
+    # Stage 89: comprehension fixes. Answers come from the game's own popup buttons, trade
+    # selectors step both ways, the board carries one alphabet, and the decoy verb is a
+    # button on the HUD instead of a key the game never mentioned.
+    decision89 = (MOD / "src" / "DecisionPanel.cs").read_text(encoding="utf-8")
+    menus89 = (MOD / "src" / "NetMenus.cs").read_text(encoding="utf-8")
+    patch89 = (MOD / "src" / "NetPatches.cs").read_text(encoding="utf-8")
+    decoy89 = (MOD / "src" / "DecoySystem.cs").read_text(encoding="utf-8")
+    hud89 = (MOD / "src" / "ModPackHud.cs").read_text(encoding="utf-8")
+    check("Stage 89 answers are buttons, not keys",
+          "ReflectionUtil.FindType(\"DecisionPopup.DecisionPopupController\")" in decision89
+          and "PopupButtonSettings" in decision89
+          and "public static bool ExpireNow()" in decision89
+          and "GetKeyDown(KeyCode.Alpha" not in decision89
+          and "GetKeyDown(KeyCode.D" not in decoy89
+          and "public static void Poll(DecoySection s)" in decoy89
+          and "ModPackHud.SetAction(\"布诱饵\"" in decoy89
+          and "public static void SetAction(string label, Action onClick)" in hud89
+          and "BindClick(button, new Action(Relay.Fire));" in hud89,
+          "a hotkey nobody could discover, on a modifier the game already uses")
+
+    check("Stage 89 trade selectors step both ways",
+          "CycleGiveBack" in menus89 and "CycleGiveBack" in patch89
+          and "CycleTradeTargetBack" in menus89
+          and "Wrap(_giveIndex + dir, CargoIds.Length)" in patch89
+          and "Wrap(at + dir * step, others.Count)" in patch89
+          and "SmallButton(panel, \"◀\"" in menus89
+          and "SmallButton(panel, \"▶\"" in menus89,
+          "one-way cycling made an overshoot cost a full lap")
+
 
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using UnityEngine;
 
 namespace IFZ.ModPack
@@ -53,6 +54,20 @@ namespace IFZ.ModPack
             _current = null;
             _text = "";
             ModPackHud.SetDecision("");
+            CloseNative();
+        }
+
+        /// <summary>Tear the native window down when the room or the run ends.</summary>
+        private static void CloseNative()
+        {
+            if (_popup == null) return;
+            try
+            {
+                MethodInfo reset = _popup.GetType().GetMethod("ResetPopup",
+                    BindingFlags.Public | BindingFlags.Instance);
+                if (reset != null) reset.Invoke(_popup, null);
+            }
+            catch (Exception e) { ModPackLog.VerboseInfo("decision popup close: " + e.Message); }
         }
 
         public static void Push(Decision decision)
@@ -70,17 +85,9 @@ namespace IFZ.ModPack
                 Queue.RemoveAt(0);
                 Show();
             }
-            if (_current == null) return;
-
-            // Plain 1-9 is bound to GetGroup1-9 / SaveGroup1-9 in the game's Rewired map.
-            // Requiring Alt keeps the answer from also selecting (or saving) a squad group.
-            bool alt = UnityEngine.Input.GetKey(KeyCode.LeftAlt)
-                       || UnityEngine.Input.GetKey(KeyCode.RightAlt);
-            if (!alt) return;
-            if (UnityEngine.Input.GetKeyDown(KeyCode.Alpha1)) Choose(0);
-            else if (UnityEngine.Input.GetKeyDown(KeyCode.Alpha2)) Choose(1);
-            else if (UnityEngine.Input.GetKeyDown(KeyCode.Alpha3)) Choose(2);
-            else if (UnityEngine.Input.GetKeyDown(KeyCode.Alpha4)) Choose(3);
+            // No key handling here on purpose. Answers come from the game's own decision
+            // popup (DecisionPopup.DecisionPopupController): real buttons, mouse or the
+            // game's own number handler, and nothing else on the keyboard gets stolen.
         }
 
         /// <summary>Called once per game day by the owning layer.</summary>
@@ -123,7 +130,143 @@ namespace IFZ.ModPack
         private static void Show()
         {
             _text = Compose(_current);
+            if (ShowNative(_current))
+            {
+                // The native window carries the question and the buttons; the HUD copy
+                // would only repeat it behind the blur.
+                ModPackHud.SetDecision("");
+                return;
+            }
             ModPackHud.SetDecision(_text);
+        }
+
+        /// <summary>Answer with the decision's own expiry rule, right now.</summary>
+        public static bool ExpireNow()
+        {
+            if (_current == null) return false;
+            Decision expired = _current;
+            _current = null;
+            _text = "";
+            ModPackHud.SetDecision("");
+            try { if (expired.OnExpire != null) expired.OnExpire(); }
+            catch (Exception e) { ModPackLog.Warn("decision default failed: " + e.Message); }
+            Advance();
+            return true;
+        }
+
+        // ------------------------------------------------- native answer buttons
+
+        private static object _popup;
+        private static Type _settingsType;
+        private static MethodInfo _popupShow, _settingsText, _settingsAction;
+        private static int _bindFailures;
+
+        /// <summary>True once the game's own popup answered a prompt.</summary>
+        public static bool UsesNativePopup { get { return _popup != null; } }
+
+        private static bool BindPopup()
+        {
+            if (_popup != null) return true;
+            if (_bindFailures >= 3) return false;
+            try
+            {
+                Type popupType = ReflectionUtil.FindType("DecisionPopup.DecisionPopupController");
+                _settingsType = ReflectionUtil.FindType("DecisionPopup.PopupButtonSettings");
+                if (popupType == null || _settingsType == null)
+                {
+                    _bindFailures = 3;
+                    ModPackLog.Warn("decision popup types missing; prompts stay text-only");
+                    return false;
+                }
+                _popupShow = popupType.GetMethod("Show",
+                    new[] { typeof(string), _settingsType.MakeArrayType(), typeof(string) });
+                _settingsText = _settingsType.GetMethod("SetText", new[] { typeof(string) });
+                _settingsAction = _settingsType.GetMethod("SetAction", new[] { typeof(Action) });
+                if (_popupShow == null || _settingsText == null || _settingsAction == null)
+                {
+                    _bindFailures = 3;
+                    ModPackLog.Warn("decision popup shape changed; prompts stay text-only");
+                    return false;
+                }
+                object controller = GameBridge.ResolveType(popupType);
+                if (controller == null)
+                {
+                    // The controller is bound NonLazy by DecisionPopupInstaller, so it is
+                    // already in the scene even when the container does not expose it.
+                    MethodInfo find = typeof(UnityEngine.Object).GetMethod(
+                        "FindObjectOfType", new[] { typeof(Type) });
+                    if (find != null) controller = find.Invoke(null, new object[] { popupType });
+                }
+                if (controller == null)
+                {
+                    _bindFailures++;
+                    return false;
+                }
+                _popup = controller;
+                ModPackLog.Info("decisions answered with the game's own popup");
+                return true;
+            }
+            catch (Exception e)
+            {
+                _bindFailures++;
+                ModPackLog.Warn("decision popup bind failed: " + e.Message);
+                return false;
+            }
+        }
+
+        private static bool ShowNative(Decision d)
+        {
+            if (d == null || !BindPopup()) return false;
+            try
+            {
+                List<object> made = new List<object>();
+                for (int i = 0; i < d.Options.Count; i++)
+                {
+                    DecisionOption option = d.Options[i];
+                    if (option == null) continue;
+                    object settings = Activator.CreateInstance(_settingsType);
+                    _settingsText.Invoke(settings, new object[]
+                    {
+                        option.Label + (option.Enabled ? "" : "（现在不行）")
+                    });
+                    int index = i;
+                    _settingsAction.Invoke(settings, new object[]
+                    {
+                        (Action)delegate { Choose(index); }
+                    });
+                    made.Add(settings);
+                }
+                if (d.OnExpire != null)
+                {
+                    // The old prompt could be ignored until it expired. Say so on a button
+                    // instead of in a threat, and let the player take that path knowingly.
+                    object skip = Activator.CreateInstance(_settingsType);
+                    _settingsText.Invoke(skip, new object[] { "按默认处理" });
+                    _settingsAction.Invoke(skip, new object[] { (Action)delegate { ExpireNow(); } });
+                    made.Add(skip);
+                }
+                if (made.Count == 0) return false;
+                Array buttons = Array.CreateInstance(_settingsType, made.Count);
+                for (int i = 0; i < made.Count; i++) buttons.SetValue(made[i], i);
+                _popupShow.Invoke(_popup, new object[] { Plain(d), buttons, "你的决定" });
+                return true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("decision popup failed: " + e.Message);
+                return false;
+            }
+        }
+
+        /// <summary>Question text for the native popup: no numbers, the buttons carry those.</summary>
+        public static string Plain(Decision d)
+        {
+            if (d == null) return "";
+            string text = d.Title;
+            if (!string.IsNullOrEmpty(d.Body)) text += "\n" + d.Body;
+            if (d.ExpiresOnDay >= 0)
+                text += "\n第 " + d.ExpiresOnDay + " 天还没定，就按默认处理。";
+            return text;
         }
 
         public static string Compose(Decision d)
@@ -143,7 +286,7 @@ namespace IFZ.ModPack
             if (d.ExpiresOnDay >= 0)
             {
                 string hint = string.IsNullOrEmpty(d.Hint)
-                    ? "按住 Alt 按数字选；放着不管，到日子就按最麻烦的那种算。"
+                    ? "第 " + d.ExpiresOnDay + " 天还没定就按默认处理。"
                     : d.Hint;
                 text += "\n<color=#8FA3B0>" + hint + "</color>";
             }

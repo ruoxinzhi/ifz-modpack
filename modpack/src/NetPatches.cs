@@ -65,6 +65,56 @@ namespace IFZ.ModPack
         /// _wantIndex is 0 = "no return cargo", n = CargoIds[n-1]. Compared with the give
         /// index it sits one slot to the right, which the old check forgot.
         /// </summary>
+        internal static int Wrap(int value, int count)
+        {
+            if (count <= 0) return 0;
+            int v = value % count;
+            return v < 0 ? v + count : v;
+        }
+
+        private static void StepGive(int dir)
+        {
+            _giveIndex = Wrap(_giveIndex + dir, CargoIds.Length);
+            AvoidSameCargo();
+            NetMenus.Redraw();
+        }
+
+        private static void StepAmount(int dir)
+        {
+            _amountIndex = Wrap(_amountIndex + dir, CargoAmounts.Length);
+            NetMenus.Redraw();
+        }
+
+        private static void StepWant(int dir)
+        {
+            _wantIndex = Wrap(_wantIndex + dir, CargoIds.Length + 1);
+            AvoidSameCargo();
+            NetMenus.Redraw();
+        }
+
+        private static void StepEscort(int dir)
+        {
+            List<int> mine = NetCoop.SquadsOf(_mySeat);
+            if (mine.Count > 0) _escortIndex = Wrap(_escortIndex + dir, mine.Count);
+            NetMenus.Redraw();
+        }
+
+        private static void StepTradeTarget(int dir)
+        {
+            List<string> others = NetPeerRegistry.ActiveOwners();
+            if (others.Count <= 1) return;
+            int at = others.IndexOf(_tradeCursor);
+            if (at < 0) at = dir > 0 ? -1 : 0;
+            for (int step = 1; step <= others.Count; step++)
+            {
+                string candidate = others[Wrap(at + dir * step, others.Count)];
+                if (candidate == _mySeat) continue;
+                NetMenus.SelectTradeTarget(candidate);
+                NetMenus.Redraw();
+                return;
+            }
+        }
+
         private static void AvoidSameCargo()
         {
             if (_wantIndex != 0 && _wantIndex - 1 == _giveIndex)
@@ -432,43 +482,18 @@ namespace IFZ.ModPack
                 else PushNotice("房间号：" + text, 8f);
             };
             NetMenus.ScoreLine = delegate { return NetWar.ScoreLine(); };
-            NetMenus.CycleGive = delegate
-            {
-                _giveIndex = (_giveIndex + 1) % CargoIds.Length;
-                AvoidSameCargo();
-                NetMenus.Redraw();
-            };
-            NetMenus.CycleAmount = delegate
-            {
-                _amountIndex = (_amountIndex + 1) % CargoAmounts.Length;
-                NetMenus.Redraw();
-            };
-            NetMenus.CycleWant = delegate
-            {
-                _wantIndex = (_wantIndex + 1) % (CargoIds.Length + 1);
-                AvoidSameCargo();
-                NetMenus.Redraw();
-            };
-            NetMenus.CycleEscort = delegate
-            {
-                List<int> mine = NetCoop.SquadsOf(_mySeat);
-                if (mine.Count > 0) _escortIndex = (_escortIndex + 1) % mine.Count;
-                NetMenus.Redraw();
-            };
-            NetMenus.CycleTradeTarget = delegate
-            {
-                List<string> others = NetPeerRegistry.ActiveOwners();
-                if (others.Count <= 1) return;
-                int at = others.IndexOf(_tradeCursor);
-                for (int step = 1; step <= others.Count; step++)
-                {
-                    string candidate = others[(at + step + others.Count) % others.Count];
-                    if (candidate == _mySeat) continue;
-                    NetMenus.SelectTradeTarget(candidate);
-                    NetMenus.Redraw();
-                    return;
-                }
-            };
+            // Both directions for every selector, so overshooting costs one click, not a
+            // full lap through the list. The button pair is wired in NetMenus.
+            NetMenus.CycleGive = delegate { StepGive(1); };
+            NetMenus.CycleGiveBack = delegate { StepGive(-1); };
+            NetMenus.CycleAmount = delegate { StepAmount(1); };
+            NetMenus.CycleAmountBack = delegate { StepAmount(-1); };
+            NetMenus.CycleWant = delegate { StepWant(1); };
+            NetMenus.CycleWantBack = delegate { StepWant(-1); };
+            NetMenus.CycleEscort = delegate { StepEscort(1); };
+            NetMenus.CycleEscortBack = delegate { StepEscort(-1); };
+            NetMenus.CycleTradeTarget = delegate { StepTradeTarget(1); };
+            NetMenus.CycleTradeTargetBack = delegate { StepTradeTarget(-1); };
             NetMenus.NetWarSiegeLine = delegate { return NetWar.SiegeLine(_mySeat); };
             NetMenus.TradeDraftLine = delegate
             {
@@ -852,8 +877,9 @@ namespace IFZ.ModPack
         private static bool _decoyHinted;
 
         /// <summary>
-        /// One-shot hint for the decoy verb. The feature worked but nothing in the game
-        /// ever mentioned Alt+D, so a player who did not read the source never found it.
+        /// One-shot hint for the decoy verb. It used to say "Alt+D", which taught a key
+        /// the game never mentioned; the verb is a button on the HUD now, so the hint
+        /// points at the button instead.
         /// </summary>
         private static void DecoyHintTick()
         {
@@ -866,7 +892,7 @@ namespace IFZ.ModPack
                     if (GameBridge.Day < 2) return;      // give them time to train a squad
                     _decoyHinted = true;
                     _decoyHintAt = now + 45f;
-                    ModPackHud.SetDecoyLine("Alt+D：让选中的小队当诱饵");
+                    ModPackHud.SetDecoyLine("想引开尸潮？选一支小队，点左下角的「布诱饵」");
                     return;
                 }
                 if (DecoyControl.Active) { _decoyHintAt = -1f; return; }

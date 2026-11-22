@@ -52,6 +52,10 @@ namespace IFZ.ModPack
         /// <summary>Turn my most recent outbound convoy around.</summary>
         public static Action RecallConvoy;
         public static Action CycleGive, CycleAmount, CycleWant, CycleEscort, CycleTradeTarget;
+        // One-way cycling meant that overshooting the value you wanted cost a full lap.
+        // Each selector has a back arrow now.
+        public static Action CycleGiveBack, CycleAmountBack, CycleWantBack;
+        public static Action CycleEscortBack, CycleTradeTargetBack;
         public static Func<string> TradeDraftLine;
         public static Func<string> NetWarSiegeLine;
         public static Func<string> EndingLine;
@@ -705,8 +709,9 @@ namespace IFZ.ModPack
             string join = code == null ? "" : code();
             Text(panel, mine == null ? "我的座位：未知" : "我的座位：" + NetPeerRegistry.NameOf(mine),
                  14, 0, 196, 520, 32);
-            Text(panel, join.Length == 0 ? "房间号：未就绪" : "房间号 " + join,
-                 13, -60, 168, 420, 28);
+            Text(panel, join.Length == 0 ? "房间号：未就绪"
+                                        : "房间号 " + join + "（复制后发给朋友）",
+                 13, -95, 168, 350, 28);
             Button(panel, "复制房间号", 190, 168, 150, 36, delegate { Run(CopyRoomCode); });
             Text(panel, "基地 " + NetBases.Line(), 13, 0, 166, 540, 28);
             Text(panel, mine == null ? "辖区：未定" : NetRegions.Line(mine), 13, 0, 136, 540, 28);
@@ -770,26 +775,33 @@ namespace IFZ.ModPack
         {
             Text(panel, "车队贸易", 14, 0, 200, 520, 30);
             Func<string> draft = TradeDraftLine;
-            _draftLabel = Text(panel, draft == null ? "" : draft(), 13, 0, 168, 540, 30);
-            Button(panel, "货物：点我换", -130, 118, 250, 40,
-                   delegate { Run(CycleGive); Refresh(); });
-            Button(panel, "数量：点我换", 130, 118, 250, 40,
-                   delegate { Run(CycleAmount); Refresh(); });
-            Button(panel, "回程：点我换", -130, 66, 250, 40,
-                   delegate { Run(CycleWant); Refresh(); });
-            Button(panel, "护送：点我换", 130, 66, 250, 40,
-                   delegate { Run(CycleEscort); Refresh(); });
-            Button(panel, "收货人：点我换", -130, 14, 250, 40,
-                   delegate { Run(CycleTradeTarget); Refresh(); });
-            Button(panel, "派车队", 130, 14, 250, 40,
-                   delegate { Run(SendConvoy); Refresh(); });
+            _draftLabel = Text(panel, draft == null ? "" : draft(), 13, 0, 170, 540, 30);
+
+            // Each row: one wide selector plus a back and a forward arrow. Cycling used
+            // to be one-way, so passing the value you wanted cost a full lap.
+            SelectorRow(panel, "货物", 132, CycleGiveBack, CycleGive);
+            SelectorRow(panel, "数量", 84, CycleAmountBack, CycleAmount);
+            SelectorRow(panel, "回程", 36, CycleWantBack, CycleWant);
+            SelectorRow(panel, "护送", -12, CycleEscortBack, CycleEscort);
+            SelectorRow(panel, "收货人", -60, CycleTradeTargetBack, CycleTradeTarget);
+
+            Button(panel, "派车队", -85, -118, 270, 44, delegate { Run(SendConvoy); Refresh(); });
+            Button(panel, "召回车队", 148, -118, 150, 44, delegate { Run(RecallConvoy); Refresh(); });
+
             Text(panel, "在途 " + NetTrade.Count + " · 送达 " + NetTrade.Delivered
                        + " · 被劫 " + NetTrade.Raided + " · 丢失 " + NetTrade.Lost,
-                 12, -70, -42, 380, 26);
-            SmallButton(panel, "召回车队", 190, -42, 130, 26,
-                        delegate { Run(RecallConvoy); Refresh(); });
-            Text(panel, "房里刚发生的事：", 12, 0, -78, 540, 24);
-            Text(panel, NetEvents.Lines(4), 12, 0, -146, 540, 110);
+                 12, 0, -160, 540, 26);
+            Text(panel, "房里刚发生的事：", 12, 0, -190, 540, 24);
+            Text(panel, NetEvents.Lines(4), 12, 0, -262, 540, 104);
+        }
+
+        /// <summary>One trade selector: label on the left, ◀ value ▶ on the right.</summary>
+        private static void SelectorRow(object panel, string label, float y,
+                                        Action back, Action forward)
+        {
+            Button(panel, label, -180, y, 210, 40, forward);
+            SmallButton(panel, "◀", 90, y, 56, 40, delegate { if (back != null) back(); });
+            SmallButton(panel, "▶", 152, y, 56, 40, delegate { if (forward != null) forward(); });
         }
 
         private static void BuildAdmin(object panel)
@@ -904,7 +916,10 @@ namespace IFZ.ModPack
                 if (h == null) return "";
                 bool hosting = h();
                 if (hosting)
-                    return "你是房主：地图上的总部就是你的基地，不用认领。";
+                    // The empty-state guide vanishes the moment a room is live, which is
+                    // exactly when a first-time host needs the next step.
+                    return "你是房主：复制房间号发给朋友，他们在主菜单「联机模式」里加入。"
+                         + "地图上的总部就是你的基地，不用认领。";
                 Func<string> seatOf = MySeat;
                 string mine = seatOf == null ? null : seatOf();
                 if (mine != null && NetBases.Of(mine) != null)

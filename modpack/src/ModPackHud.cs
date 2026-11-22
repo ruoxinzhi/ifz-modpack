@@ -132,6 +132,13 @@ namespace IFZ.ModPack
 
                 MethodInfo add = goType.GetMethod("AddComponent", new Type[] { typeof(Type) });
                 if (add == null) { WarnOnce("GameObject.AddComponent(Type) unavailable"); return; }
+                _uiGoType = goType;
+                _uiTextType = textType;
+                _uiImageType = ReflectionUtil.FindType("UnityEngine.UI.Image");
+                _uiAdd = add;
+                _uiButtonType = ReflectionUtil.FindType("UnityEngine.UI.Button");
+                _fontName = section.FontName;
+                _fontSize = section.FontSize;
 
                 _root = Activator.CreateInstance(goType, new object[] { "IFZ.ModPack.HUD" });
                 object canvas = add.Invoke(_root, new object[] { canvasType });
@@ -288,6 +295,119 @@ namespace IFZ.ModPack
                 SetAnchoredPosition(_decisionRoot, 0f, DecisionBaseY);
                 SetLocalScale(_decisionRoot, 1f);
             }
+        }
+
+        // ------------------------------------------------------------ action button
+        // Verbs that used to live on a hotkey (the decoy was Alt+D) belong on a button.
+        // This is a real uGUI Button parented to the HUD canvas: the mouse always reaches
+        // it while no menu is open, and it costs no keyboard binding at all.
+        private static Type _uiGoType, _uiImageType, _uiTextType, _uiButtonType;
+        private static MethodInfo _uiAdd;
+        private static string _fontName = "Microsoft YaHei";
+        private static int _fontSize = 15;
+        private static object _actionRoot, _actionLabel;
+        private static string _actionText;
+
+        private sealed class ActionRelay
+        {
+            public Action Handler;
+            public void Fire() { Action h = Handler; if (h != null) h(); }
+        }
+
+        private static readonly ActionRelay Relay = new ActionRelay();
+
+        /// <summary>True while a verb button is on screen.</summary>
+        public static bool HasAction { get { return _actionRoot != null && _actionText != null; } }
+
+        /// <summary>Show (or relabel) the verb button. Null label hides it.</summary>
+        public static void SetAction(string label, Action onClick)
+        {
+            if (string.IsNullOrEmpty(label) || onClick == null) { HideAction(); return; }
+            if (!EnsureAction()) return;
+            Relay.Handler = onClick;
+            if (!string.Equals(_actionText, label, StringComparison.Ordinal))
+            {
+                _actionText = label;
+                Set(_actionLabel, "text", label);
+            }
+            SetObjectActive(_actionRoot, true);
+        }
+
+        public static void HideAction()
+        {
+            if (_actionRoot == null) return;
+            _actionText = null;
+            Relay.Handler = null;
+            SetObjectActive(_actionRoot, false);
+        }
+
+        private static bool EnsureAction()
+        {
+            if (_actionRoot != null) return true;
+            if (_uiGoType == null || _uiAdd == null || _uiImageType == null
+                || _uiTextType == null || _uiButtonType == null || _root == null) return false;
+            try
+            {
+                _actionRoot = Activator.CreateInstance(_uiGoType, new object[] { "IFZ.ModPack.Action" });
+                Parent(_actionRoot, _root);
+                // Just above the text panel (12 px from the left edge, 116 px up), so it
+                // never covers a HUD row or the vanilla bottom bar.
+                Rect(_actionRoot, 0f, 0f, 0f, 0f, 0f, 0f, 12f, 116f, 150f, 30f);
+
+                object image = _uiAdd.Invoke(_actionRoot, new object[] { _uiImageType });
+                Set(image, "raycastTarget", true);
+                SetColor(image, "color", 0.16f, 0.28f, 0.42f, 0.95f);
+
+                object label = Activator.CreateInstance(_uiGoType, new object[] { "Label" });
+                Parent(label, _actionRoot);
+                _actionLabel = _uiAdd.Invoke(label, new object[] { _uiTextType });
+                SetFont(_actionLabel, _fontName, _fontSize);
+                SetColor(_actionLabel, "color", 0.93f, 0.95f, 0.88f, 1f);
+                Set(_actionLabel, "raycastTarget", false);
+                Set(_actionLabel, "supportRichText", false);
+                SetEnum(_actionLabel, "alignment", "MiddleCenter");
+                SetEnum(_actionLabel, "horizontalOverflow", "Overflow");
+                SetEnum(_actionLabel, "verticalOverflow", "Truncate");
+                Rect(label, 0f, 0f, 1f, 1f, 0.5f, 0.5f, 0f, 0f, -10f, -6f);
+
+                object button = _uiAdd.Invoke(_actionRoot, new object[] { _uiButtonType });
+                BindClick(button, new Action(Relay.Fire));
+                SetObjectActive(_actionRoot, false);
+                return true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.VerboseInfo("hud action button: " + e.Message);
+                _actionRoot = null;
+                return false;
+            }
+        }
+
+        private static void SetObjectActive(object go, bool active)
+        {
+            try
+            {
+                MethodInfo set = go.GetType().GetMethod("SetActive", new Type[] { typeof(bool) });
+                if (set != null) set.Invoke(go, new object[] { active });
+            }
+            catch (Exception) { }
+        }
+
+        private static void BindClick(object button, Action onClick)
+        {
+            try
+            {
+                PropertyInfo onClickProp = button.GetType().GetProperty("onClick",
+                    BindingFlags.Public | BindingFlags.Instance);
+                object evt = onClickProp == null ? null : onClickProp.GetValue(button, null);
+                if (evt == null) return;
+                MethodInfo add = evt.GetType().GetMethod("AddListener");
+                if (add == null) return;
+                Delegate d = Delegate.CreateDelegate(add.GetParameters()[0].ParameterType,
+                                                     onClick.Target, onClick.Method);
+                add.Invoke(evt, new object[] { d });
+            }
+            catch (Exception e) { ModPackLog.VerboseInfo("hud button bind: " + e.Message); }
         }
 
         private static void SetAnchoredPosition(object go, float x, float y)

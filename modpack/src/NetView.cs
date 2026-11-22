@@ -53,15 +53,15 @@ namespace IFZ.ModPack
 
             if (hasHq) Put(grid, hqX, hqZ, hqX, hqZ, 'H');
 
-            // District glyphs sit on the map, so a glance at the board shows who is
-            // standing in which economy. Without this the five districts were text only.
+            // Other bases are one symbol, not five. The district used to be a second
+            // alphabet on the same grid (F/O/W/M/D) that shared letters with nothing the
+            // player could act on; the districts are spelled out in words below instead.
             if (bases != null)
                 for (int i = 0; i < bases.Count; i++)
                 {
                     NetBases.Base b = bases[i];
                     if (b == null || !b.Alive) continue;
-                    NetRegions.District d = NetRegions.ProfileFor(b.X, b.Z);
-                    if (d != null) Put(grid, b.X, b.Z, hqX, hqZ, d.Glyph);
+                    Put(grid, b.X, b.Z, hqX, hqZ, '#');
                 }
 
             for (int i = 0; i < blips.Count; i++)
@@ -74,7 +74,9 @@ namespace IFZ.ModPack
             StringBuilder sb = new StringBuilder();
             sb.Append("<b>战场态势</b>");
             sb.Append(truce ? " · <color=#9FE1CB>休战</color>" : " · <color=#E24B4A>交战</color>");
-            sb.Append(" · 尸潮压力 x").Append(tide.ToString("0.0"));
+            // "x1.4" without a baseline reads like a score. It is a room dial that
+            // starts at 1.0, and the host owns it.
+            sb.Append(" · 尸潮压力 ").Append(tide.ToString("0.0")).Append(" 倍（开局 1.0）");
             if (rttMs >= 0f) sb.Append(" · 延迟 ").Append(rttMs.ToString("0")).Append("ms");
             sb.Append('\n');
             for (int r = 0; r < BoardRows; r++)
@@ -82,12 +84,30 @@ namespace IFZ.ModPack
                 for (int c = 0; c < BoardCols; c++) sb.Append(grid[r, c]);
                 sb.Append('\n');
             }
-            sb.Append("P 你的小队 · B 被指挥小队 · Z 尸群 · H 主基地");
-            sb.Append("\n辖区 F农 O油 W林 M工 D医");
+            sb.Append("P 你的小队 · B 被指挥小队 · Z 尸群 · H 你的基地 · # 别人的基地");
+            string districts = DistrictWords(bases);
+            if (districts.Length > 0) sb.Append("\n辖区 · ").Append(districts);
             if (!string.IsNullOrEmpty(districtHint)) sb.Append("\n").Append(Escape(districtHint));
             if (_chatHold > 0f && _chat.Length > 0)
                 sb.Append("\n<color=#E8C47A>房里说：").Append(Escape(_chat)).Append("</color>");
             return sb.ToString();
+        }
+
+        /// <summary>Who sits in which economy, in words: the letters are gone.</summary>
+        private static string DistrictWords(IReadOnlyList<NetBases.Base> bases)
+        {
+            if (bases == null || bases.Count == 0) return "";
+            string s = "";
+            for (int i = 0; i < bases.Count; i++)
+            {
+                NetBases.Base b = bases[i];
+                if (b == null || !b.Alive) continue;
+                NetRegions.District d = NetRegions.ProfileFor(b.X, b.Z);
+                if (d == null) continue;
+                if (s.Length > 0) s += " · ";
+                s += NetPeerRegistry.NameOf(b.Owner) + "=" + d.Name;
+            }
+            return s;
         }
 
         private static void Put(char[,] grid, float x, float z, float hqX, float hqZ, char ch)

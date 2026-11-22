@@ -21,7 +21,7 @@ from datetime import datetime
 from pathlib import Path
 
 MOD = Path(__file__).resolve().parents[1]
-PLUGIN = "IFZ.ModPack 1.2.2"
+PLUGIN = "IFZ.ModPack 1.2.3"
 GAME_FOLDER = "Infection Free Zone"
 # Where Steam usually puts the game; the first one that exists wins.
 GAME_CANDIDATES = [

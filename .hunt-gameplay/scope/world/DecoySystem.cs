@@ -168,7 +168,11 @@ namespace IFZ.ModPack
         }
     }
 
-    /// <summary>Alt+D toggles the currently selected squad as the decoy.</summary>
+    /// <summary>
+    /// The decoy verb is a button on the HUD, not a hotkey: the player selects a squad,
+    /// and the button appears next to the HUD with the same name as the feature.
+    /// </summary>
+
     public static class DecoyInput
     {
         private static PropertyInfo _selectedSquads;
@@ -181,23 +185,48 @@ namespace IFZ.ModPack
                     BindingFlags.Public | BindingFlags.Instance);
         }
 
-        /// <summary>Call once per frame from the runner. Returns a toggle message for the log.</summary>
-        public static string Tick(DecoySection s)
+        private static DecoySection _section;
+        private static Action _startAction, _stopAction;
+
+        /// <summary>
+        /// Keeps the clickable verb in sync with what the player can do right now:
+        /// a squad is selected -> 布诱饵, a decoy is running -> 撤销诱饵, otherwise no button.
+        /// </summary>
+        public static void Poll(DecoySection s)
         {
-            if (s == null || !s.Enabled) return null;
+            if (s == null || !s.Enabled) { ModPackHud.HideAction(); return; }
+            _section = s;
             try
             {
-                if (!Input.GetKey(KeyCode.LeftAlt) && !Input.GetKey(KeyCode.RightAlt)) return null;
-                if (!Input.GetKeyDown(KeyCode.D)) return null;
-                return Toggle(s);
+                if (_startAction == null)
+                {
+                    _startAction = delegate { Use(); };
+                    _stopAction = delegate { Use(); };
+                }
+                if (DecoyControl.Active)
+                {
+                    ModPackHud.SetAction("撤销诱饵", _stopAction);
+                    return;
+                }
+                if (FirstSelectedSquad() == null) { ModPackHud.HideAction(); return; }
+                ModPackHud.SetAction("布诱饵", _startAction);
             }
             catch (Exception)
             {
-                return null; // input/squad resolution is best-effort, never break the frame
+                ModPackHud.HideAction();
             }
         }
 
-        private static string Toggle(DecoySection s)
+        /// <summary>Click handler: toggle the decoy on the selected squad.</summary>
+        public static string Use()
+        {
+            if (_section == null) return null;
+            string result = ToggleNow(_section);
+            if (!string.IsNullOrEmpty(result)) ModPackLog.Info(result);
+            return result;
+        }
+
+        public static string ToggleNow(DecoySection s)
         {
             if (DecoyControl.Active)
             {
@@ -324,7 +353,8 @@ namespace IFZ.ModPack
             if (_s == null || !_s.Enabled) return;
             try
             {
-                string toggle = DecoyInput.Tick(_s);
+                DecoyInput.Poll(_s);
+                string toggle = null;
                 if (toggle != null) ModPackLog.Info(toggle);
 
                 DecoyControl.Tick(_s, GameBridge.Now, SquadAlive(),
