@@ -9,6 +9,12 @@ namespace IFZ.ModPack
         /// <summary>Stable owner id ("p0", "p1", ...). Never reused while the seat exists.</summary>
         public string Owner;
         public string Name;
+        /// <summary>
+        /// Who this seat belongs to: a Steam id, or a generated per-install id when the
+        /// game runs without Steam. Name is a label; Key is the identity. Empty only for
+        /// a seat created before its peer ever presented one.
+        /// </summary>
+        public string Key;
         public bool Active;
         public float JoinedAt;
         public int Drops;
@@ -85,24 +91,51 @@ namespace IFZ.ModPack
         {
             lock (Gate)
             {
-                return JoinLocked(name);
+                return JoinLocked(name, null);
             }
         }
 
-        private static NetPeer JoinLocked(string name)
+        /// <summary>
+        /// Seat a player, reclaiming the old seat by identity rather than by name.
+        /// </summary>
+        public static NetPeer Join(string name, string key)
+        {
+            lock (Gate)
+            {
+                return JoinLocked(name, key);
+            }
+        }
+
+        private static NetPeer JoinLocked(string name, string key)
         {
             string clean = string.IsNullOrEmpty(name) ? "玩家" : name.Trim();
-            // Reuse a seat only when it is OFFLINE. Two live players with the same
-            // display name (production defaults everybody to "survivor") must never
-            // collapse into one - the second arrival used to inherit the first one's
-            // owner id, wallet and base, and NetRoom replace-in-place kicked the first
-            // player offline. A disconnected name still reclaims its old seat.
-            for (int i = 0; i < Seats.Count; i++)
-                if (!Seats[i].Active && Seats[i].Name == clean)
-                {
-                    Seats[i].Active = true;
-                    return Seats[i];
-                }
+            string id = string.IsNullOrEmpty(key) ? "" : key.Trim();
+            // 1. Same identity = same person: take the old seat back, even after a
+            //    rename. This is the only path allowed to reclaim an occupied seat, so
+            //    a newcomer who happens to share a name can never inherit a colony.
+            if (id.Length > 0)
+            {
+                for (int i = 0; i < Seats.Count; i++)
+                    if (Seats[i].Key == id)
+                    {
+                        Seats[i].Active = true;
+                        Seats[i].Name = clean;
+                        return Seats[i];
+                    }
+            }
+            // 2. Fallback for a peer that presented no identity at all: reuse an
+            //    OFFLINE seat, by name, and only when that seat is ownerless too. An
+            //    owned seat stays reserved for its owner even while they are away.
+            if (id.Length == 0)
+            {
+                for (int i = 0; i < Seats.Count; i++)
+                    if (!Seats[i].Active && Seats[i].Name == clean
+                        && string.IsNullOrEmpty(Seats[i].Key))
+                    {
+                        Seats[i].Active = true;
+                        return Seats[i];
+                    }
+            }
             if (Full) return null;
             int slot = 0;
             while (slot < MaxPeers)
@@ -118,6 +151,7 @@ namespace IFZ.ModPack
             {
                 Owner = "p" + slot,
                 Name = clean,
+                Key = id,
                 Active = true,
                 JoinedAt = _clock
             };
@@ -253,6 +287,7 @@ namespace IFZ.ModPack
                     {
                         Owner = Seats[i].Owner,
                         Name = Seats[i].Name,
+                        Key = Seats[i].Key,
                         Active = Seats[i].Active,
                         JoinedAt = Seats[i].JoinedAt,
                         Drops = Seats[i].Drops

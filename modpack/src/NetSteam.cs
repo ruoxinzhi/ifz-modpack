@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
 
 namespace IFZ.ModPack
@@ -71,6 +72,50 @@ namespace IFZ.ModPack
                 ulong id = MySteamId;
                 return id == 0 ? "" : id.ToString();
             }
+        }
+
+        /// <summary>
+        /// Stable identity for reclaiming a seat. A display name is only a label: two
+        /// players can both be "survivor", and a newcomer must never inherit a
+        /// disconnected player's colony just because the names match. The key is the
+        /// identity - the Steam id when the game runs under Steam, otherwise a generated
+        /// id persisted next to the mod data so a reconnect still lands on the same seat.
+        /// </summary>
+        public static string Identity(string directory)
+        {
+            string steam = MySteamIdText;
+            if (!string.IsNullOrEmpty(steam)) return steam;
+            return LocalId(directory);
+        }
+
+        private static string _localId;
+
+        private static string LocalId(string directory)
+        {
+            if (!string.IsNullOrEmpty(_localId)) return _localId;
+            string path = string.IsNullOrEmpty(directory)
+                ? "" : Path.Combine(directory, "client-id.txt");
+            try
+            {
+                if (path.Length > 0 && File.Exists(path))
+                {
+                    string read = File.ReadAllText(path).Trim();
+                    if (read.Length > 0) { _localId = read; return _localId; }
+                }
+            }
+            catch (Exception) { }
+            string id = "c" + Guid.NewGuid().ToString("N");
+            try
+            {
+                if (path.Length > 0)
+                {
+                    Directory.CreateDirectory(directory);
+                    File.WriteAllText(path, id);
+                }
+            }
+            catch (Exception) { }
+            _localId = id;
+            return _localId;
         }
 
         private static ulong IdValue(object csteamId)

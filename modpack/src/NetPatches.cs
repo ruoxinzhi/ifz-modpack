@@ -1318,7 +1318,7 @@ namespace IFZ.ModPack
             NetPeerRegistry.Reset();
             string myName = _s == null || string.IsNullOrEmpty(_s.PlayerName)
                 ? "房主" : _s.PlayerName;
-            NetPeer hostSeat = NetPeerRegistry.Join(myName);
+            NetPeer hostSeat = NetPeerRegistry.Join(myName, SteamBridge.Identity(AssetDir()));
             _mySeat = hostSeat == null ? "p0" : hostSeat.Owner;
             // Moderation survives a restart; a ban list that forgets is theatre.
             NetAdmin.Load(AssetDir());
@@ -1442,9 +1442,9 @@ namespace IFZ.ModPack
                 Wire(s);
                 // Seat the peer while it says Hello: Welcome has to carry its owner id, and
                 // a full room must be refused before any world state is shipped.
-                s.SeatFor = delegate(string name)
+                s.SeatFor = delegate(string name, string identity)
                 {
-                    NetPeer peer = NetPeerRegistry.Join(name);
+                    NetPeer peer = NetPeerRegistry.Join(name, identity);
                     return peer == null ? null : peer.Owner;
                 };
                 if (_hostCityZoom != 0) s.SetCity(_hostCityTx, _hostCityTy, _hostCityZoom);
@@ -1462,6 +1462,10 @@ namespace IFZ.ModPack
             int fingerprint = MapFingerprint();  // 0 = joining from main menu, no city yet
             NetSession s = new NetSession(NetRole.Client, ModVersion());
             Wire(s);
+            // What this machine presents as its seat identity: the Steam id, or a
+            // generated per-install id on a build without Steam. Without it the host
+            // would have only a display name - and every guest defaults to "survivor".
+            s.ClientKey = SteamBridge.Identity(AssetDir());
             s.OnCityInfo += delegate { OnHostCityOffered(s); };
             s.Join(_s.HostIp, _s.Port, fingerprint);
             _session = s;

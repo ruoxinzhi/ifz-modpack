@@ -4927,6 +4927,37 @@ public static class Program
                            + (twinB68 == null ? "null" : twinB68.Owner));
             NetPeerRegistry.Reset();
 
+            // Identity, not the name, decides seat reclaim: a newcomer must not inherit
+            // a disconnected player's colony just because both are called "survivor",
+            // while the same identity must land on the same seat even after a rename.
+            NetPeerRegistry.Reset();
+            NetPeer alice63 = NetPeerRegistry.Join("survivor", "steam-alice");
+            NetPeerRegistry.Leave(alice63.Owner);
+            NetPeer stranger63 = NetPeerRegistry.Join("survivor", "steam-stranger");
+            Check("Stage 63 a same-named newcomer cannot inherit a disconnected seat",
+                  stranger63 != null && stranger63.Owner != alice63.Owner
+                  && NetPeerRegistry.Count == 2,
+                  "alice=" + alice63.Owner + " newcomer="
+                  + (stranger63 == null ? "null" : stranger63.Owner));
+            NetPeer aliceBack63 = NetPeerRegistry.Join("survivor", "steam-alice");
+            Check("Stage 63 the same identity reclaims its seat after a rename",
+                  aliceBack63 != null && aliceBack63.Owner == alice63.Owner
+                  && aliceBack63.Active && NetPeerRegistry.Count == 2,
+                  "back=" + (aliceBack63 == null ? "null" : aliceBack63.Owner));
+            NetPeerRegistry.Reset();
+
+            NetPeerRegistry.Join("甲", "key-jia");
+            NetPeerRegistry.Join("乙", "key-yi");
+            NetCmd.RoomState wireRoom63 = NetCmd.DecRoster(
+                NetCmd.EncRoster(NetPeerRegistry.Snapshot(), new List<string>()).Payload);
+            Check("Stage 63 the roster carries each seat identity over the wire",
+                  wireRoom63.Seats.Count == 2
+                  && wireRoom63.Seats[0].Key == "key-jia"
+                  && wireRoom63.Seats[1].Key == "key-yi",
+                  "keys=" + (wireRoom63.Seats.Count < 2 ? "short"
+                      : wireRoom63.Seats[0].Key + "," + wireRoom63.Seats[1].Key));
+            NetPeerRegistry.Reset();
+
             // Real sockets: prove the room server accepts more than one connection. This
             // is the one assertion that would have caught the shipped 1v1 limit directly -
             // NetLink.Listen stops listening after its first accept.

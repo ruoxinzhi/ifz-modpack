@@ -376,6 +376,14 @@ namespace IFZ.ModPack
             int pairs = pacts == null ? 0 : Math.Min(4096, pacts.Count);
             w.U16((ushort)pairs);
             for (int i = 0; i < pairs; i++) w.Text(pacts[i] ?? "");
+            // Identity tail: appended after the pact block so a build that predates it
+            // simply stops reading. The guest seats nobody, but it needs the keys so its
+            // seat mirror matches the host and the UI can tell two "survivor"s apart.
+            for (int i = 0; i < count; i++)
+            {
+                NetPeer p = peers == null || i >= peers.Count ? null : peers[i];
+                w.Text(p == null ? "" : (p.Key ?? ""));
+            }
             return new NetMessage(NetMsg.Roster, w.Build());
         }
 
@@ -383,16 +391,18 @@ namespace IFZ.ModPack
         {
             var state = new RoomState();
             NetReader r = new NetReader(payload);
+            // Read every wire entry first, so the optional identity tail stays aligned
+            // even when an entry is later dropped for having no owner.
+            List<NetPeer> wire = new List<NetPeer>();
             int count = r.U8();
             for (int i = 0; i < count && r.HasMore(); i++)
             {
-                NetPeer p = new NetPeer
+                wire.Add(new NetPeer
                 {
                     Owner = r.Text(),
                     Name = r.Text(),
                     Active = r.Bool()
-                };
-                if (!string.IsNullOrEmpty(p.Owner)) state.Seats.Add(p);
+                });
             }
             try
             {
@@ -400,6 +410,13 @@ namespace IFZ.ModPack
                 for (int i = 0; i < pairs && r.HasMore(); i++) state.Pacts.Add(r.Text());
             }
             catch (Exception) { }   // a build that predates pacts in the roster
+            // Identity tail (optional: a build that predates it sends nothing).
+            for (int i = 0; i < wire.Count && r.HasMore(); i++)
+            {
+                try { wire[i].Key = r.Text(); } catch (Exception) { break; }
+            }
+            for (int i = 0; i < wire.Count; i++)
+                if (!string.IsNullOrEmpty(wire[i].Owner)) state.Seats.Add(wire[i]);
             return state;
         }
 

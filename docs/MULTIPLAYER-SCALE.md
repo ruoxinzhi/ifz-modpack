@@ -499,3 +499,29 @@ quick tunnel（临时 URL）重启即失效，最终实测 HTTP 000 死亡。nam
 避免多次启动叠加造成假绿。默认路径 `%USERPROFILE%\AppData\LocalLow\JutsuGames\Infection Free Zone\IFZ.ModPack.log`
 （Unity persistentDataPath 在 LocalLow，不是 LOCALAPPDATA）。支持 `--log/--expect/--role host|guest|solo`；
 大厅项缺失标注"环境未就绪，非代码 bug"。已双向验证（旧日志报红、合成 1.2.7 日志报绿）。
+
+## 十九、座位绑定身份，不再按名字认人（1.2.8，2026-11-23）
+
+**问题**：座位表只按显示名字复用。生产环境 `NetSession.PlayerLabelSource` 从未赋值，所有客人都叫
+`survivor`。两个真人在线时第二个会顶掉第一个（已由「只复用离线座位」堵住）；但只要有人掉线，
+下一个同名新人仍会接手他的钱包、基地和兵，掉线者回来反而被分配到新座位。
+
+**修法**：座位除名字外再记一个 `Key`（稳定身份）。
+
+- `SteamBridge.Identity(dir)`：有 Steam id 就用 Steam id；没有（离线或非 Steam 启动）就在
+  `IFZ.ModPack/client-id.txt` 生成并持久化一个 `c<guid>`，重连读回同一个值。
+- `NetSession.Hello` 尾部追加 `ClientKey`；主机 `HandleHello` 优先取 steamId、否则取 clientId，
+  作为 `SeatFor(name, identity)` 的第二个参数。
+- `NetPeerRegistry.JoinLocked` 只按 `Key` 认人：同 Key 回原位（允许改名）；完全没有 Key 的老客户端
+  才退回「离线且无主」的同名座位。带 Key 的新人永远拿新座位。
+- `NetCmd.EncRoster` 在停战对之后追加一段座位 `Key`；`DecRoster` 先按 wire 顺序读完全部条目再过滤
+  空位，避免尾部错位。旧版本读到这里就停，本身不会错位，但版本号升到 **1.2.8** 强制两端一致，
+  防止不带身份的旧客机混进房间。
+
+**验证**：宿主新增三条断言——新人不能继承掉线座位（变异后报 `alice=p0 newcomer=p0`）、
+同身份改名重连回原位（变异后报 `back=p2`）、roster 往返保留 Key（变异后报 `keys=,`）。
+契约四条覆盖 SeatFor 签名 / Hello 尾部 / roster 尾部 / 版本号。回归 **419/419**。
+新 DLL md5 `8eff0f439d931185cc9a48a9c8e32357`，已手动部署到游戏目录并复核一致。
+
+**仍未覆盖**：完全没有 Steam、且 `IFZ.ModPack` 目录不可写时，`Identity` 退化为进程内随机 id，
+该次会话重连会拿新座位——但不会串到别人家当。

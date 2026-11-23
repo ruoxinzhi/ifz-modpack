@@ -2626,9 +2626,38 @@ def main():
           and "if (id <= 0 || string.IsNullOrEmpty(resource))" not in objective_src,
           "id 0 is a real delivery; id<=0 made the guest drop the first 72-hour order")
     check("Stage 95 two live guests sharing a name keep separate seats",
-          "if (!Seats[i].Active && Seats[i].Name == clean)" in peers_src
-          and "if (Seats[i].Name == clean)" not in peers_src,
+          "Seats[i].Key == id" in peers_src
+          and "string.IsNullOrEmpty(Seats[i].Key)" in peers_src
+          and "Seats[i].Name == clean" in peers_src,
           "production names every guest survivor; name-only reuse collapses their wallets")
+    steam_src = (MOD / "src" / "NetSteam.cs").read_text(encoding="utf-8")
+    session_src = (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8")
+    cmd_src = (MOD / "src" / "NetCmd.cs").read_text(encoding="utf-8")
+    check("Stage 95 a seat is bound to an identity, not to a display name",
+          "public Func<string, string, string> SeatFor;" in session_src
+          and "seatFor(_peerName, identity)" in session_src
+          and "public static string Identity(string directory)" in steam_src
+          and "NetPeerRegistry.Join(name, identity)" in patches,
+          "two guests called survivor must never share one colony")
+    check("Stage 95 a build without Steam still presents a stable identity",
+          'Path.Combine(directory, "client-id.txt")' in steam_src
+          and 'Guid.NewGuid().ToString("N")' in steam_src
+          and "s.ClientKey = SteamBridge.Identity(AssetDir());" in patches,
+          "offline installs need a persistent id or a reconnect cannot find its seat")
+    check("Stage 95 the guest announces its identity in Hello",
+          '.Text(ClientKey ?? "")' in session_src
+          and "if (r.HasMore()) clientId = r.Text();" in session_src
+          and "string identity = string.IsNullOrEmpty(steamId) ? clientId : steamId;"
+          in session_src,
+          "a Hello without the new tail leaves the host with a display name only")
+    check("Stage 95 the roster carries seat identities to the guest",
+          "public string Key;" in peers_src
+          and 'w.Text(p == null ? "" : (p.Key ?? ""));' in cmd_src
+          and "wire[i].Key = r.Text();" in cmd_src,
+          "the guest mirror must not silently drop who owns which seat")
+    check("Stage 95 the wire change is versioned so both ends agree",
+          '"1.2.8"' in modpack_src and "IFZ.ModPack/1.2.8" in lobby_src,
+          "old builds must be refused instead of misreading the new tails")
     check("Stage 95 a host with no guest still tears the room down",
           "if (_session == null && !_hosting && _lobbyReg == null && !NetServer.Running)"
           in patches

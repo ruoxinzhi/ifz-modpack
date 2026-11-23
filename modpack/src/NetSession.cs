@@ -46,8 +46,17 @@ namespace IFZ.ModPack
         /// attributed - a base, a squad, a truce - keys off this, not off "am I the host".
         /// </summary>
         public string MyOwner { get { return _myOwner; } }
-        /// <summary>Host: seat a joining peer. Returning null refuses the connection.</summary>
-        public Func<string, string> SeatFor;
+        /// <summary>
+        /// Host: seat a joining peer. (display name, stable identity) -> owner, or null
+        /// to refuse. The identity is the Steam id when present, otherwise a generated
+        /// per-install id; a display name alone must never decide whose colony a seat is.
+        /// </summary>
+        public Func<string, string, string> SeatFor;
+        /// <summary>
+        /// Guest: the identity this machine presents in Hello. Filled from
+        /// SteamBridge.Identity before the link comes up.
+        /// </summary>
+        public string ClientKey = "";
         /// <summary>Host: SHA-256 of the room password, empty = open room.</summary>
         public string RequiredPasswordHash = "";
         /// <summary>Host: refuse a peer before it is seated. (steamId, name) -> banned?</summary>
@@ -186,6 +195,7 @@ namespace IFZ.ModPack
                     .Text(PlayerLabel())
                     .Text(_passwordHash ?? "")
                     .Text(SteamBridge.MySteamIdText)
+                    .Text(ClientKey ?? "")
                     .Build()));
         }
 
@@ -205,10 +215,12 @@ namespace IFZ.ModPack
             string name = r.Text();
             string passwordHash = "";
             string steamId = "";
+            string clientId = "";
             try
             {
                 if (r.HasMore()) passwordHash = r.Text();
                 if (r.HasMore()) steamId = r.Text();
+                if (r.HasMore()) clientId = r.Text();
             }
             catch (Exception) { }        // a peer from the previous build
             if (proto != ProtoVersion || modVer != _modVersion)
@@ -237,10 +249,14 @@ namespace IFZ.ModPack
             PeerSteamId = steamId ?? "";
             _peerName = string.IsNullOrEmpty(name) ? "peer" : name;
             string seat = "";
-            Func<string, string> seatFor = SeatFor;
+            Func<string, string, string> seatFor = SeatFor;
             if (seatFor != null)
             {
-                seat = seatFor(_peerName) ?? "";
+                // Prefer the Steam id; a build without Steam presents a generated id
+                // instead, so a seat is still tied to one installation rather than to a
+                // display name two people can share.
+                string identity = string.IsNullOrEmpty(steamId) ? clientId : steamId;
+                seat = seatFor(_peerName, identity) ?? "";
                 if (seat.Length == 0)
                 {
                     // No seat left. Say why and close, instead of letting the guest sit in
