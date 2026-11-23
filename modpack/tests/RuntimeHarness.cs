@@ -4430,9 +4430,11 @@ public static class Program
 
             Dictionary<string, object> mut51 = NetMenuConfig.Mutations(draft51);
             Check("Stage 51 host mode only flips the keys it needs",
-                  mut51.Count == 5 && (bool)mut51["Enabled"]
+                  mut51.Count == 6 && (bool)mut51["Enabled"]
+                  && (string)mut51["Role"] == NetMenuConfig.RoleHost
                   && mut51.ContainsKey("Port") && mut51.ContainsKey("PlayerName")
                   && mut51.ContainsKey("RoomName") && mut51.ContainsKey("LobbyEnabled")
+                  && !mut51.ContainsKey("HostIp")
                   && !mut51.ContainsKey("Password") && !mut51.ContainsKey("SteamId")
                   && !mut51.ContainsKey("CommandedFraction") && !mut51.ContainsKey("LobbyUrl"),
                   "keys=" + string.Join(",", new List<string>(mut51.Keys).ToArray()));

@@ -24,7 +24,9 @@ namespace IFZ.ModPack
             // Host is the common case and matches the 开始联机 action. Defaulting to Off
             // while the action silently forced Host made the panel lie about the outcome.
             public string Role = RoleHost;
-            public string HostIp = "127.0.0.1";
+            // Empty, not 127.0.0.1: a guest who left the address blank used to pass the
+            // format check and then dial their own machine, which looks like "联机坏了".
+            public string HostIp = "";
             public int Port = 7777;
             public string PlayerName = "";
             /// <summary>房间名：开房时注册到大厅，别人按它搜索。留空用默认名。</summary>
@@ -70,6 +72,10 @@ namespace IFZ.ModPack
             // The room code a host shares is ip:port. Anything else cannot be dialed.
             if (d.Role == RoleJoin && !ValidIp(d.HostIp))
                 return "房主地址不对（填 192.168.x.x 这种 IP，或用「用找到的房间」自动填）";
+            // Loopback is a valid address but never the host: dialing it connects the
+            // guest to their own machine. Say so instead of letting them guess.
+            if (d.Role == RoleJoin && d.HostIp.Trim() == "127.0.0.1")
+                return "127.0.0.1 是这台电脑自己，要填房主给你的 IP";
             if (!ValidPort(d.Port)) return "端口不对（1 到 65535）";
             // Empty room name is allowed (a default is generated). A non-empty one must
             // obey the same rule the lobby server enforces, or registration would fail.
@@ -90,6 +96,9 @@ namespace IFZ.ModPack
             var m = new Dictionary<string, object>();
             if (d == null) return m;
             m["Enabled"] = d.Role != RoleOff;
+            // Persist the choice itself: Enabled alone cannot tell 开房 from 加入, so the
+            // panel could not restore what the player picked last time.
+            m["Role"] = d.Role;
             if (d.Role == RoleJoin) m["HostIp"] = d.HostIp.Trim();
             m["Port"] = d.Port;
             if (d.PlayerName != null) m["PlayerName"] = d.PlayerName.Trim();

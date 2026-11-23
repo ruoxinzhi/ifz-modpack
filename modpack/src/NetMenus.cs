@@ -70,6 +70,8 @@ namespace IFZ.ModPack
         /// <summary>Host moderation, addressed by seat id.</summary>
         public static Action<string> Kick;
         public static Action<string> Ban;
+        /// <summary>Host-only: lift one ban and persist the list.</summary>
+        public static Action<string> Unban;
         public static Action GiftFood;
         public static Action GiftAmmo;
         public static Action ClaimBase;
@@ -255,6 +257,7 @@ namespace IFZ.ModPack
             if (_hasButton)
             {
                 TickInput();
+                TickRefresh(dt);
                 return;
             }
             _injectClock += dt;
@@ -580,7 +583,14 @@ namespace IFZ.ModPack
 
         private static bool IsSessionLive()
         {
-            try { return SessionActive != null && SessionActive(); }
+            // A host with no guest is still a room: the beacon and the lobby lease are
+            // live and the player needs the room code and the close button. Only the
+            // connection object is null until somebody joins.
+            try
+            {
+                if (SessionActive != null && SessionActive()) return true;
+                return Hosting != null && Hosting();
+            }
             catch (Exception) { return false; }
         }
 
@@ -636,7 +646,7 @@ namespace IFZ.ModPack
                 Rect(panel, 0f, 0f, 620f, 780f);
 
                 Text(panel, "联  机", 30, 0, 340, 560, 46);
-                _statusLabel = Text(panel, "", 15, 0, 280, 560, 58);
+                _statusLabel = Text(panel, "", 15, 0, 280, 560, 80);
 
                 // Single player sees a short explanation, not eight dead buttons.
                 if (!live)
@@ -729,13 +739,16 @@ namespace IFZ.ModPack
             string join = code == null ? "" : code();
             if (hosting)
             {
-                Text(panel, join.Length == 0 ? "房间号：还没开好，稍等"
+                _roomCodeLabel = Text(panel, join.Length == 0 ? "房间号：还没开好，稍等"
                                             : "房间号 " + join + "（复制后发给朋友）",
                      13, -95, 168, 350, 28);
                 Button(panel, "复制房间号", 190, 168, 150, 36, delegate { Run(CopyRoomCode); });
             }
             else
+            {
+                _roomCodeLabel = null;
                 Text(panel, "你是加入者：房间号向房主要，不用复制", 13, -95, 168, 350, 28);
+            }
 
             Text(panel, "基地 " + NetBases.Line(), 13, 0, 140, 540, 28);
             Text(panel, mine == null ? "辖区：未定" : NetRegions.Line(mine), 13, 0, 112, 540, 28);
@@ -755,7 +768,7 @@ namespace IFZ.ModPack
             // the click with a paragraph of explanation.
             if (!hosting)
                 Button(panel, "认领选中的楼 · 作为我的基地", 0, -40, 480, 46,
-                       delegate { Run(ClaimBase); });
+                       delegate { Run(ClaimBase); Refresh(); });
             Button(panel, "离开联机", 0, -96, 480, 46, delegate { Run(Leave); Close(); });
 
             Func<string> order = ObjectiveLine;
@@ -763,7 +776,7 @@ namespace IFZ.ModPack
             Button(panel, "捐 10 给联合订单", 0, -194, 480, 44,
                    delegate { Run(ContributeObjective); Refresh(); });
             Func<string> over = EndingLine;
-            Text(panel, over == null ? "" : over(), 12, -90, -248, 420, 26);
+            Text(panel, over == null ? "" : over(), 12, -90, -248, 420, 40);
             if (ShowEnding != null)
                 SmallButton(panel, "看结局", 230, -248, 80, 26, delegate { Run(ShowEnding); });
         }
@@ -788,8 +801,10 @@ namespace IFZ.ModPack
                 if (hosting && p.Owner != mine)
                 {
                     string owner = p.Owner;
-                    SmallButton(panel, "踢", 190, y, 56, 28, delegate { Run(delegate { Kick(owner); }); });
-                    SmallButton(panel, "封", 250, y, 56, 28, delegate { Run(delegate { Ban(owner); }); });
+                    SmallButton(panel, "踢", 190, y, 56, 28,
+                                delegate { Run(delegate { Kick(owner); }); Refresh(); });
+                    SmallButton(panel, "封", 250, y, 56, 28,
+                                delegate { Run(delegate { Ban(owner); }); Refresh(); });
                 }
                 y -= 40f;
                 shown++;
@@ -802,6 +817,8 @@ namespace IFZ.ModPack
         private static void BuildTrade(object panel)
         {
             Text(panel, "车队贸易", 14, 0, 200, 520, 30);
+            bool hosting = false;
+            try { if (Hosting != null) hosting = Hosting(); } catch (Exception) { }
             Func<string> draft = TradeDraftLine;
             _draftLabel = Text(panel, draft == null ? "" : draft(), 13, 0, 170, 540, 30);
 
@@ -814,7 +831,9 @@ namespace IFZ.ModPack
             SelectorRow(panel, "收货人", -60, CycleTradeTargetBack, CycleTradeTarget);
 
             Button(panel, "派车队", -85, -118, 270, 44, delegate { Run(SendConvoy); Refresh(); });
-            Button(panel, "召回车队", 148, -118, 150, 44, delegate { Run(RecallConvoy); Refresh(); });
+            // Recall is a host action; offering it to a guest only produced a refusal.
+            if (hosting)
+                Button(panel, "召回车队", 148, -118, 150, 44, delegate { Run(RecallConvoy); Refresh(); });
 
             Text(panel, "在途 " + NetTrade.Count + " · 送达 " + NetTrade.Delivered
                        + " · 被劫 " + NetTrade.Raided + " · 丢失 " + NetTrade.Lost,
@@ -835,6 +854,15 @@ namespace IFZ.ModPack
         private static void BuildAdmin(object panel)
         {
             Text(panel, "房间管理", 14, 0, 196, 520, 30);
+            // Banning is a host power. A guest used to get the page, press 解封 and watch
+            // the button flash success while editing only their own local file.
+            bool hosting = false;
+            try { if (Hosting != null) hosting = Hosting(); } catch (Exception) { }
+            if (!hosting)
+            {
+                Text(panel, "封禁名单由房主管理。", 13, 0, 120, 520, 28);
+                return;
+            }
             Text(panel, NetAdmin.Line(), 13, 0, 160, 540, 28);
             List<string> keys = NetAdmin.Keys();
             float y = 118f;
@@ -843,7 +871,7 @@ namespace IFZ.ModPack
                 string key = keys[i];
                 Text(panel, key, 12, -80, y, 400, 26);
                 SmallButton(panel, "解封", 230, y, 80, 26,
-                            delegate { Run(delegate { NetAdmin.Unban(key); }); });
+                            delegate { Run(delegate { if (Unban != null) Unban(key); }); Refresh(); });
                 y -= 34f;
             }
             if (keys.Count == 0) Text(panel, "封禁名单是空的。", 12, 0, 80, 520, 26);
@@ -870,8 +898,15 @@ namespace IFZ.ModPack
                             delegate { Run(delegate { SelectWarTarget(who); }); });
                 SmallButton(panel, "贸易", 92, y, 56, 26,
                             delegate { Run(delegate { SelectTradeTarget(who); }); });
-                SmallButton(panel, "赠粮", 154, y, 56, 26, delegate { Run(GiftFood); });
-                SmallButton(panel, "赠弹", 216, y, 56, 26, delegate { Run(GiftAmmo); });
+                // Gifts go to the host by protocol - the command carries no target, the
+                // host credits the sender's purse. Hanging the button on every row sent
+                // supplies to the host no matter which row was clicked; it now appears
+                // only on the host's row and says what it does.
+                if (p.Owner == "p0")
+                {
+                    SmallButton(panel, "送粮", 154, y, 56, 26, delegate { Run(GiftFood); });
+                    SmallButton(panel, "送弹", 216, y, 56, 26, delegate { Run(GiftAmmo); });
+                }
                 y -= 36f;
                 shown++;
             }
@@ -931,6 +966,19 @@ namespace IFZ.ModPack
                 if (_draftLabel != null && draft != null) SetText(_draftLabel, draft());
             }
             catch (Exception) { }
+            // The room code arrives asynchronously from the lobby; the row is built before
+            // it exists, so it has to be refreshed here or it stays on "稍等" forever.
+            if (_roomCodeLabel != null && RoomCode != null)
+            {
+                try
+                {
+                    string code = RoomCode() ?? "";
+                    SetText(_roomCodeLabel, code.Length == 0
+                        ? "房间号：还没开好，稍等"
+                        : "房间号 " + code + "（复制后发给朋友）");
+                }
+                catch (Exception) { }
+            }
         }
 
         /// <summary>
@@ -1304,8 +1352,10 @@ namespace IFZ.ModPack
             {
                 // Feedback must follow the action, not precede it: a refused command used
                 // to flash "✓ 已发送" anyway, so players pressed again and re-spent supplies.
+                // The word is generic because the same helper also drives copy/close/diag,
+                // where "sent" was simply wrong.
                 bool ok = Run(onClick);
-                SetText(txt, ok ? "✓ 已发送" : "✕ 没发出去");
+                SetText(txt, ok ? "✓ 已执行" : "✕ 没成功");
                 _flashes.Add(new FlashEntry
                 {
                     Label = txt,
@@ -1325,6 +1375,23 @@ namespace IFZ.ModPack
                 SetText(_flashes[i].Label, _flashes[i].Text);
                 _flashes.RemoveAt(i);
             }
+        }
+
+        private static float _refreshClock;
+        private static object _roomCodeLabel;
+
+        /// <summary>
+        /// An open panel is a live view of the room, not a snapshot. Without this the room
+        /// code stayed on "稍等" forever and the status line froze until the tab was reopened.
+        /// Full text rebuilds stay on open; this refreshes the rows that change by themselves.
+        /// </summary>
+        private static void TickRefresh(float dt)
+        {
+            if (!PanelOpen) { _refreshClock = 0f; return; }
+            _refreshClock += dt;
+            if (_refreshClock < 1f) return;
+            _refreshClock = 0f;
+            Refresh();
         }
 
         private static void Rect(object go, float x, float y, float w, float h)

@@ -808,7 +808,7 @@ namespace IFZ.ModPack
         /// <summary>One-line purse for the HUD.</summary>
         public static string Line()
         {
-            return "B 库房 " + Word("res_food_rations") + " " + Math.Round(Get("res_food_rations"))
+            return "库房 " + Word("res_food_rations") + " " + Math.Round(Get("res_food_rations"))
                    + " · " + Word("res_ammo") + " " + Math.Round(Get("res_ammo"))
                    + " · " + Word("res_wood") + " " + Math.Round(Get("res_wood"))
                    + (FreeCrates() >= 0 ? " · 空格 " + FreeCrates() : "");

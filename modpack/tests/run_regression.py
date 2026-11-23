@@ -1033,7 +1033,8 @@ def main():
           "all hotkeys were removed; notices must point at the panel buttons")
     check("Stage 62 gift feedback reports real result",
           'bool ok = Run(onClick)' in pausemenu
-          and '"✕ 没发出去"' in pausemenu
+          and '"✕ 没成功"' in pausemenu
+          and '"✓ 已执行"' in pausemenu
           and "口粮不够，送不了" in patches,
           "a refused command no longer flashes success")
     check("Stage 62 integer overrides round away from zero like enums",
@@ -1655,9 +1656,10 @@ def main():
           and "if (!enabled) { ModPackLog.Info(\"menu inject skipped: multiplayer disabled\"); return 0; }" in menu
           and "MenuInject.Apply(coopOn)" in runner_src72,
           "off means no patch at all: the game hides bugReportBtn itself")
-    check("Stage 72 ModPack passes the actual switch, null-safe",
-          "bool coopOn = _config != null && _config.Multiplayer != null && _config.Multiplayer.Enabled;" in runner_src72,
-          "a missing config section means off, never a crash")
+    check("Stage 72 the coop entry stays reachable after choosing 单机",
+          "bool coopOn = true;" in runner_src72
+          and "coopOn = _config != null && _config.Multiplayer != null" not in runner_src72,
+          "hiding the entry after 单机 left modpack.json as the only way back")
     check("Stage 72 disabling restores the native button, not just unpatching",
           "RestoreNativeButton();" in menu
           and "private static void RestoreNativeButton()" in menu
@@ -2215,9 +2217,10 @@ def main():
           and "这次交换没做成" in s80["night"],
           "TakeFood used to fail silently while GiveAmmo still landed")
     check("Stage 80 the gift delegates finally have buttons",
-          '"赠粮"' in s80["menus"] and '"赠弹"' in s80["menus"]
-          and "Run(GiftFood)" in s80["menus"] and "Run(GiftAmmo)" in s80["menus"],
-          "both delegates were assigned in Apply and never invoked")
+          '"送粮"' in s80["menus"] and '"送弹"' in s80["menus"]
+          and "Run(GiftFood)" in s80["menus"] and "Run(GiftAmmo)" in s80["menus"]
+          and 'p.Owner == "p0"' in s80["menus"],
+          "both delegates were assigned in Apply and never invoked; the gift goes to the host")
     check("Stage 80 the convoy recall has a button, a delegate and a real Cancel call",
           '"召回车队"' in s80["menus"]
           and "NetMenus.RecallConvoy = delegate" in s80["patches"]
@@ -2674,6 +2677,65 @@ def main():
     check("Stage 95 an in-flight heartbeat is joined before the room is deleted",
           "t.Join(200)" in lobby_src,
           "a slow POST landing after the DELETE resurrects a ghost room")
+
+    # Stage 96: the 2026-11-23 co-op UI pass. One contract per fixed symptom, so a later
+    # refactor cannot quietly bring the dead ends back.
+    diag_src = (MOD / "src" / "NetDiag.cs").read_text(encoding="utf-8")
+    hud_src = (MOD / "src" / "ModPackHud.cs").read_text(encoding="utf-8")
+    check("Stage 96 a host waiting alone still gets the room screen",
+          "return Hosting != null && Hosting();" in pausemenu,
+          "SessionActive is false until a guest joins; the code row and close button vanished")
+    check("Stage 96 the ending page can be closed again",
+          "NetMenus.ShowEnding = delegate { ToggleEnding(); };" in patches
+          and "private static void ToggleEnding()" in patches
+          and "_endingOpen = false;" in patches,
+          "a page with no dismiss path is a trap")
+    check("Stage 96 the self-check page is tall enough for its own verdict",
+          "620f, 520f" in patches,
+          "15 rows plus the closing advice did not fit in 340px")
+    check("Stage 96 the open coop panel refreshes once a second",
+          "private static void TickRefresh(float dt)" in pausemenu
+          and "TickRefresh(dt);" in pausemenu
+          and "_roomCodeLabel" in pausemenu,
+          "the room code stayed on 稍等 and counters froze")
+    check("Stage 96 trade rows speak the player's words",
+          "NetRegions.Friendly(CargoIds[_giveIndex])" in patches
+          and "不回程" in patches
+          and '"第 " + ((_escortIndex % list.Count) + 1) + " 支"' in patches,
+          "res_ ids and squad handles leaked into the draft row")
+    check("Stage 96 button feedback is not always 已发送",
+          '"✓ 已执行"' in pausemenu and '"✕ 没成功"' in pausemenu,
+          "copy/close/diag are not sends")
+    check("Stage 96 only the host sees the ban page and unban persists",
+          "封禁名单由房主管理" in pausemenu
+          and "NetMenus.Unban = delegate" in patches
+          and "NetAdmin.Save(AssetDir());" in patches,
+          "a guest could unban locally; the host's list came back after a restart")
+    check("Stage 96 lobby failure is not reported as an empty result",
+          'public static string LastError = "";' in lobby_src
+          and "大厅连不上" in menu
+          and "_roomFeedbackUntil" in menu,
+          "offline and no-rooms used to read the same")
+    check("Stage 96 the lobby rows only offer a live target",
+          "_lobbyButtons[i] = SmallButton" in menu
+          and "SetActive(_lobbyButtons[i], false)" in menu,
+          "five dead 选 buttons were always visible")
+    check("Stage 96 a guest cannot commit a blank or loopback address",
+          'public string HostIp = "";' in netcfg_src
+          and "127.0.0.1 是这台电脑自己" in netcfg_src,
+          "blank passed the format check and dialed the guest's own machine")
+    check("Stage 96 the panel restores the saved choice",
+          "private static void LoadDraft()" in menu
+          and "LoadDraft();" in menu
+          and 'm["Role"] = d.Role;' in netcfg_src,
+          "reopening showed a fresh host draft and overwrote the saved join config")
+    check("Stage 96 a host waiting alone is not counted as a fault",
+          "NotNeeded = hosting && !NetPatches.SessionActive," in diag_src
+          and "!items[i].NotNeeded && !items[i].Ok" in diag_src,
+          "the HUD said 自检 N 项异常 while the room was simply empty")
+    check("Stage 96 the HUD font list has fallbacks",
+          "Noto Sans CJK SC" in hud_src and "Microsoft YaHei" in hud_src,
+          "a laptop without YaHei rendered every Chinese glyph as a box")
 
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({

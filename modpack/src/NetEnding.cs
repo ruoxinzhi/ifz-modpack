@@ -59,7 +59,7 @@ namespace IFZ.ModPack
             return title + "\n\n守住了 " + s.Day + " 天 · 联合订单 "
                    + s.Orders + "/" + GoalOrders + "\n" + best
                    + "\n" + (string.IsNullOrEmpty(s.Reason) ? "" : s.Reason)
-                   + "\n\nEsc → 联机 → 房间 可以查看最终状态";
+                   + "\n\nEsc → 联机 → 房间 → 再点一次「看结局」关闭本页";
         }
 
         /// <summary>Host only. Returns true when the room just ended.</summary>

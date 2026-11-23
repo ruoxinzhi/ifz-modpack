@@ -45,7 +45,7 @@ namespace IFZ.ModPack
         private static object _root, _ipField, _portField, _status, _roomLabel;
         private static object _ipRow, _portRow, _findRow;  // role-visible containers
         // 联机大厅：房主填房间名，客人搜房间名/房间号，列表点选后自动填地址。
-        private static object _roomRow, _roomField, _roomCodeText;
+        private static object _roomRow, _roomField, _roomCodeText, _roomCodeGo;
         private static object _searchRow, _searchField, _lobbyList;
         private static readonly object[] _lobbyButtons = new object[5];
         private static readonly object[] _lobbyLabels = new object[5];
@@ -743,6 +743,37 @@ namespace IFZ.ModPack
 
         // --------------------------------------------------------------- panel
 
+        /// <summary>
+        /// Restore the saved choices into the panel. Reopening used to show a fresh 开房
+        /// draft and then overwrite the join settings the player had saved last time.
+        /// </summary>
+        private static void LoadDraft()
+        {
+            try
+            {
+                string path = NetMenuConfig.ConfigPath(EmbeddedResources.GameRoot());
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+                JObject root = JObject.Parse(File.ReadAllText(path));
+                JObject mp = root["Multiplayer"] as JObject;
+                if (mp == null) return;
+                string role = (string)mp["Role"];
+                if (role == NetMenuConfig.RoleHost || role == NetMenuConfig.RoleJoin
+                    || role == NetMenuConfig.RoleOff)
+                    _draft.Role = role;
+                else if (mp["Enabled"] != null)
+                    _draft.Role = (bool)mp["Enabled"]
+                        ? NetMenuConfig.RoleHost : NetMenuConfig.RoleOff;
+                string ip = (string)mp["HostIp"];
+                if (!string.IsNullOrEmpty(ip)) _draft.HostIp = ip;
+                if (mp["Port"] != null) _draft.Port = (int)mp["Port"];
+                string player = (string)mp["PlayerName"];
+                if (!string.IsNullOrEmpty(player)) _draft.PlayerName = player;
+                string room = (string)mp["RoomName"];
+                if (!string.IsNullOrEmpty(room)) _draft.RoomName = room;
+            }
+            catch (Exception e) { ModPackLog.Warn("net menu draft load: " + e.Message); }
+        }
+
         public static void Show()
         {
             if (_root != null && !NativeMount.Alive(_root)) _root = null;
@@ -819,6 +850,9 @@ namespace IFZ.ModPack
 
                 // 房主专属：大厅分配到的房间号，开房成功后回填
                 _roomCodeText = Text(panel, "", 14, -150f, -70f, 490f, 28f);
+                // SetActive lives on the GameObject, not on the Text component; the old
+                // call silently did nothing and the code row stayed visible for guests.
+                _roomCodeGo = _roomCodeText == null ? null : Get(_roomCodeText, "gameObject");
 
                 // 大厅搜索：房间名或房间号都能搜
                 _searchRow = NewRectGo("SearchRow", panel);
@@ -834,9 +868,12 @@ namespace IFZ.ModPack
                 for (int i = 0; i < _lobbyButtons.Length; i++)
                 {
                     int idx = i;
-                    _lobbyLabels[i] = Text(_lobbyList, "", 13, -150f, -94f - i * 18f, 430f, 18f);
-                    SmallButton(_lobbyList, "选", 190f, -94f - i * 18f, 150f, 18f,
+                    _lobbyLabels[i] = Text(_lobbyList, "", 13, -150f, -94f - i * 34f, 430f, 30f);
+                    _lobbyButtons[i] = SmallButton(_lobbyList, "选", 190f, -94f - i * 34f, 150f, 30f,
                                 delegate { PickLobbyRoom(idx); });
+                    // A row with no room behind it must not look clickable: the button used
+                    // to exist from the start and silently did nothing until a search filled it.
+                    if (_lobbyButtons[i] != null) SetActive(_lobbyButtons[i], false);
                 }
 
                 // 同一 WiFi 的局域网发现作为兜底
@@ -856,6 +893,10 @@ namespace IFZ.ModPack
                 SmallButton(panel, "取消", 160f, -272f, 160f, 60f, delegate { Hide(); });
                 Text(panel, "Esc 也可以关闭", 12, 0f, -302f, 300f, 24);
 
+                LoadDraft();
+                SetInputText(_ipField, _draft.HostIp);
+                SetInputText(_portField, _draft.Port.ToString());
+                SetInputText(_roomField, _draft.RoomName);
                 Refresh();
                 _openClock = 0f;
                 ModPackLog.Info("net menu panel opened");
@@ -977,7 +1018,9 @@ namespace IFZ.ModPack
         public static string SearchLobby()
         {
             string q = _searchField == null ? "" : GetInput(_searchField, "").Trim();
+            NetLobby.LastError = "";
             List<NetLobby.Room> found = NetLobby.Search(LobbyUrl(), q);
+            bool offline = !string.IsNullOrEmpty(NetLobby.LastError);
             _lobbyRooms.Clear();
             _lobbyRooms.AddRange(found);
             for (int i = 0; i < _lobbyLabels.Length; i++)
@@ -988,10 +1031,16 @@ namespace IFZ.ModPack
                 if (_lobbyButtons[i] != null) SetActive(_lobbyButtons[i], live);
             }
             if (_roomLabel != null)
-                SetText(_roomLabel, found.Count == 0
-                    ? "没搜到房间：可以手动填地址，或用同一 WiFi 里的房间"
-                    : "搜到 " + found.Count + " 个房间，点「选」自动填地址和端口");
-            ModPackLog.Info("lobby search q=" + q + " hits=" + found.Count);
+                SetText(_roomLabel, offline
+                    ? "大厅连不上：检查网络，或直接手动填房主地址"
+                    : found.Count == 0
+                        ? "没搜到房间：可以手动填地址，或用同一 WiFi 里的房间"
+                        : "搜到 " + found.Count + " 个房间，点「选」自动填地址和端口");
+            // The discovery line rewrites this label once a second; hold the result long
+            // enough for a human to read it.
+            _roomFeedbackUntil = UnityEngine.Time.unscaledTime + 4f;
+            ModPackLog.Info("lobby search q=" + q + " hits=" + found.Count
+                            + (offline ? " (offline)" : ""));
             return null;
         }
 
@@ -1004,6 +1053,7 @@ namespace IFZ.ModPack
             SetInputText(_portField, r.Port.ToString());
             if (_roomLabel != null)
                 SetText(_roomLabel, "已选 " + r.Code + " " + r.Name + "（" + r.Address + "）");
+            _roomFeedbackUntil = UnityEngine.Time.unscaledTime + 4f;
             ModPackLog.Info("lobby room picked: " + r.Code + " " + r.Address);
         }
 
@@ -1111,9 +1161,14 @@ namespace IFZ.ModPack
             }
         }
 
+        private static float _roomFeedbackUntil;
+
         public static void TickRooms(float dt)
         {
             if (_root == null || _roomLabel == null) return;
+            // A search result or a picked room must stay readable; the discovery line used
+            // to overwrite it within one second.
+            if (UnityEngine.Time.unscaledTime < _roomFeedbackUntil) return;
             _roomClock += dt;
             if (_roomClock < 1f) return;
             _roomClock = 0f;
@@ -1241,7 +1296,7 @@ namespace IFZ.ModPack
             bool host = role == NetMenuConfig.RoleHost;
             SetActive(_ipRow, join);
             SetActive(_roomRow, host);
-            SetActive(_roomCodeText, host);
+            SetActive(_roomCodeGo, host);
             SetActive(_searchRow, join);
             SetActive(_lobbyList, join);
             SetActive(_findRow, join);
@@ -1521,7 +1576,7 @@ namespace IFZ.ModPack
         }
 
         /// <summary>Compact secondary button.</summary>
-        private static void SmallButton(object parent, string label, float x, float y,
+        private static object SmallButton(object parent, string label, float x, float y,
                                         float w, float h, Action onClick)
         {
             object go = NewGo("SmallButton", parent);
@@ -1536,6 +1591,7 @@ namespace IFZ.ModPack
             Text(go, label, 14, 0, 0, w - 8f, h - 4f);
             object btn = Add(go, _buttonType);
             if (btn != null) { if (btnImg != null) Set(btn, "targetGraphic", btnImg); BindClick(btn, onClick); }
+            return go;
         }
 
         /// <summary>

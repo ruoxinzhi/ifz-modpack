@@ -335,6 +335,7 @@ namespace IFZ.ModPack
                 // must also retire the self-check page, otherwise its 1Hz RefreshDiag
                 // re-shows over the board every second and neither can be dismissed.
                 if (_diagOpen) { _diagOpen = false; _diagClock = 0f; BoardPanel.Hide(); }
+                _endingOpen = false;
                 if (_hosting) { PushNotice("房主不需要态势板：世界就在这台机器上"); return; }
                 NetView.SetBoardOpen(!NetView.BoardOpen);
                 if (!NetView.BoardOpen) BoardPanel.Hide();
@@ -535,9 +536,11 @@ namespace IFZ.ModPack
             NetMenus.NetWarSiegeLine = delegate { return NetWar.SiegeLine(_mySeat); };
             NetMenus.TradeDraftLine = delegate
             {
-                string want = _wantIndex == 0 ? "" : CargoIds[_wantIndex - 1];
-                return "装 " + CargoIds[_giveIndex] + " ×" + CargoAmounts[_amountIndex].ToString("0")
-                       + " · 回程 " + NetRegions.Friendly(want)
+                string want = _wantIndex == 0
+                    ? "不回程" : NetRegions.Friendly(CargoIds[_wantIndex - 1]);
+                return "装 " + NetRegions.Friendly(CargoIds[_giveIndex])
+                       + " ×" + CargoAmounts[_amountIndex].ToString("0")
+                       + " · 回程 " + want
                        + " · 护送 " + EscortLabel() + " · 收 " + TradeTargetLabel();
             };
             NetMenus.SendConvoy = delegate
@@ -613,6 +616,13 @@ namespace IFZ.ModPack
                 PushNotice("已封禁：" + name + "（" + stored + "）", 8f);
                 NetMenus.Kick(owner);
             };
+            NetMenus.Unban = delegate(string key)
+            {
+                if (!_hosting) { Refuse("只有房主能管理封禁名单"); return; }
+                NetAdmin.Unban(key);
+                // Unban used to be memory-only: the entry came back after a restart.
+                NetAdmin.Save(AssetDir());
+            };
 
             // Bandwidth: player squads and anything near a standing base go out every
             // tick; a wave walking the far side of the map goes out every third tick.
@@ -682,12 +692,16 @@ namespace IFZ.ModPack
             NetEnding.OnEnd = delegate(NetEnding.State state)
             {
                 NetRoom.Broadcast(NetEnding.Encode(state));
+                _diagOpen = false;
+                _endingOpen = true;
                 BoardPanel.Show(NetEnding.Summary());
                 PushNotice(NetEnding.Line(), 30f);
                 NetAdmin.Save(AssetDir());
             };
             NetMenus.EndingLine = delegate { return NetEnding.Line(); };
-            NetMenus.ShowEnding = delegate { BoardPanel.Show(NetEnding.Summary()); };
+            // Toggle, not show: a page that can only be opened is a page that cannot be
+            // dismissed. Clicking 看结局 again closes it, and opening the board closes it.
+            NetMenus.ShowEnding = delegate { ToggleEnding(); };
             NetObjective.OnComplete = delegate(NetObjective.State state)
             {
                 NetEvents.Emit(NetEvents.OrderComplete, "", "",
@@ -820,6 +834,7 @@ namespace IFZ.ModPack
             NetMenus.TideDown = null;
             NetMenus.Kick = null;
             NetMenus.Ban = null;
+            NetMenus.Unban = null;
             NetMenus.CycleTruce = null;
             NetMenus.SelectTradeTarget = null;
             NetMenus.SelectWarTarget = null;
@@ -963,6 +978,14 @@ namespace IFZ.ModPack
         {
             DrainMainThreadWork();
             DecoyHintTick();
+            // UI keeps ticking even when the world is not bound: the self-check page and
+            // the coop panel are exactly what a player opens when something is wrong, so
+            // freezing them behind the _applied gate defeated their purpose.
+            MenuInject.TickRooms(Time.unscaledDeltaTime);
+            MenuInject.TickInput();
+            MenuInject.TickPlace();
+            NetMenus.Tick(Time.unscaledDeltaTime);
+            RefreshDiag(Time.unscaledDeltaTime);
             if (!_applied || _s == null) return;
             try { TickInner(); }
             catch (Exception e) { ModPackLog.Warn("net tick: " + e.Message); }
@@ -972,12 +995,7 @@ namespace IFZ.ModPack
         {
             TryPendingSession();
             ServiceAccepts();
-            MenuInject.TickRooms(Time.unscaledDeltaTime);
-            MenuInject.TickInput();
-            MenuInject.TickPlace();
             LateBind(Time.unscaledDeltaTime);
-            NetMenus.Tick(Time.unscaledDeltaTime);
-            RefreshDiag(Time.unscaledDeltaTime);
 
             // Every guest session needs its heartbeat/handshake tick, not just the first.
             if (_session != null) _session.Tick(Time.unscaledDeltaTime);
@@ -1203,6 +1221,7 @@ namespace IFZ.ModPack
         private static void ToggleDiag()
         {
             _diagOpen = !_diagOpen;
+            _endingOpen = false;
             _diagClock = 0f;
             if (_diagOpen) BoardPanel.Show(NetDiag.Page(_hosting));
             else BoardPanel.Hide();
@@ -1217,6 +1236,17 @@ namespace IFZ.ModPack
         // ---- self-check page state (opened from 联机 in the pause menu, redrawn 1 Hz) ----
         private static bool _diagOpen;
         private static float _diagClock;
+        // The ending page shares the same overlay; only one may be open at a time.
+        private static bool _endingOpen;
+
+        private static void ToggleEnding()
+        {
+            _endingOpen = !_endingOpen;
+            _diagOpen = false;
+            _diagClock = 0f;
+            if (_endingOpen) BoardPanel.Show(NetEnding.Summary());
+            else BoardPanel.Hide();
+        }
 
         /// <summary>The mod asset folder next to the save (AssetPath precedent).</summary>
         private static string AssetDir()
@@ -1908,7 +1938,8 @@ namespace IFZ.ModPack
         {
             List<int> list = NetCoop.SquadsOf(_mySeat);
             if (list.Count == 0) return "自动";
-            return "小队 #" + list[_escortIndex % list.Count];
+            // A squad handle is an internal id; the player counts squads, not handles.
+            return "第 " + ((_escortIndex % list.Count) + 1) + " 支";
         }
 
         private static string TradeTargetLabel()
@@ -2437,8 +2468,8 @@ namespace IFZ.ModPack
 
         private static string GuestPurseLine()
         {
-            if (!_purseSeen) return "B 库房 等待房主";
-            return "B 库房 " + NetTreasury.Word("res_food_rations") + " " + _food
+            if (!_purseSeen) return "库房 等待房主";
+            return "库房 " + NetTreasury.Word("res_food_rations") + " " + _food
                    + " · " + NetTreasury.Word("res_ammo") + " " + _ammo
                    + " · " + NetTreasury.Word("res_wood") + " " + _wood;
         }
@@ -2532,7 +2563,9 @@ namespace IFZ.ModPack
             Set(_text, "supportRichText", true);
             Set(_text, "raycastTarget", false);
             SetColor(_text, "color", 0.92f, 0.95f, 0.88f, 0.9f);
-            Rect(label, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0f, 40f, 620f, 340f);
+            // 15 checks + title + closing advice at 15px need ~450px; the old 340px box
+            // truncated exactly the verdict and the "how to close" line.
+            Rect(label, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0f, 40f, 620f, 520f);
         }
 
         /// <summary>

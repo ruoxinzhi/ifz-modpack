@@ -185,12 +185,20 @@ namespace IFZ.ModPack
 
         // ---------------------------------------------------------- HTTP 调用（短超时 / fail-open）
 
+        /// <summary>
+        /// Why the last request failed, or empty on success. The UI needs this to tell
+        /// "the lobby is unreachable" from "the lobby answered and has no such room" -
+        /// both used to render as the same "no rooms found" line.
+        /// </summary>
+        public static string LastError = "";
+
         private static string Request(string url, string method, string body)
         {
-            if (string.IsNullOrEmpty(url)) return null;
+            if (string.IsNullOrEmpty(url)) { LastError = "no lobby url"; return null; }
             HttpWebRequest req = null;
             try
             {
+                LastError = "";
                 req = (HttpWebRequest)WebRequest.Create(url);
                 req.Method = method;
                 req.Timeout = 2000;
@@ -210,6 +218,7 @@ namespace IFZ.ModPack
             catch (Exception e)
             {
                 // 大厅不可达是常态（离线 / 服务器维护），只记一行日志，不打断游戏。
+                LastError = e.Message;
                 ModPackLog.Warn("lobby request failed: " + e.Message);
                 return null;
             }

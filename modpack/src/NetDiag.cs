@@ -39,9 +39,13 @@ namespace IFZ.ModPack
             {
                 Label = "会话",
                 Ok = NetPatches.SessionActive,
+                // A host waiting alone has no connection by design; that is not a fault.
+                // A guest with no connection after loading a city is - so only the host
+                // side is excused.
+                NotNeeded = hosting && !NetPatches.SessionActive,
                 Detail = NetPatches.SessionActive
                     ? (hosting ? "房主 · 对面 " : "客机 · 房主 ") + Safe(NetPatches.PeerName)
-                    : "未连接"
+                    : (hosting ? "还没人进来（房间已开）" : "未连接")
             });
 
             // Seats are the room's capacity model. Today the shipped link still carries one
@@ -51,10 +55,11 @@ namespace IFZ.ModPack
             {
                 Label = "房间人数",
                 // Full is the healthy end of capacity, not a failure; an empty seat table
-                // is the state worth flagging. "含你" stops the host reading 1/8 as one
-                // stranger sitting across from them.
+                // is the state worth flagging. Counts only, because the seat list already
+                // says "无玩家" when the host is alone and the old line contradicted itself.
                 Ok = NetPeerRegistry.ActiveCount > 0,
-                Detail = Safe(NetPeerRegistry.Line()) + "（含你）"
+                Detail = "已就座 " + NetPeerRegistry.ActiveCount + "/" + NetPeerRegistry.MaxPeers
+                         + "（含你）"
             });
 
             items.Add(GuestOnly(hosting, "世界时钟",
@@ -239,7 +244,10 @@ namespace IFZ.ModPack
             List<Item> items = Collect(hosting);
             int n = 0;
             for (int i = 0; i < items.Count; i++)
-                if (!items[i].Ok) n++;
+                // A row the current role does not need must not be counted as a fault:
+                // "会话" is excused for a host waiting alone, and role-only layers are
+                // already marked NotNeeded where they are built.
+                if (!items[i].NotNeeded && !items[i].Ok) n++;
             return n;
         }
 

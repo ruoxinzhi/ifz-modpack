@@ -589,7 +589,23 @@ namespace IFZ.ModPack
                 MethodInfo create = fontType == null ? null : fontType.GetMethod(
                     "CreateDynamicFontFromOSFont", BindingFlags.Public | BindingFlags.Static,
                     null, new Type[] { typeof(string), typeof(int) }, null);
-                if (create != null) Set(target, "font", create.Invoke(null, new object[] { osFont, size }));
+                // One font name is a bet; a laptop without YaHei fell back to Arial and
+                // every Chinese glyph became a box. Try the panel's own list in order.
+                if (create != null)
+                {
+                    string[] names = { osFont, "Microsoft YaHei", "微软雅黑", "SimHei",
+                                       "SimSun", "Noto Sans CJK SC", "Arial Unicode MS" };
+                    for (int i = 0; i < names.Length; i++)
+                    {
+                        if (string.IsNullOrEmpty(names[i])) continue;
+                        object font = null;
+                        try { font = create.Invoke(null, new object[] { names[i], size }); }
+                        catch (Exception) { }
+                        if (font == null) continue;
+                        Set(target, "font", font);
+                        break;
+                    }
+                }
                 Set(target, "fontSize", size);
             }
             catch (Exception) { }

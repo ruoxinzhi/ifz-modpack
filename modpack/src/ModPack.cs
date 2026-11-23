@@ -563,9 +563,11 @@ namespace IFZ.ModPack
             int trade = TradePatches.Apply(_config);
             int net = NetPatches.Apply(_config);
             int nativePanel = NativePanelInject.Apply();
-            // The main-menu entry follows the multiplayer switch: with it off we do not
-            // patch, so the game hides its own bugReportBtn and the button disappears.
-            bool coopOn = _config != null && _config.Multiplayer != null && _config.Multiplayer.Enabled;
+            // The main-menu entry must stay reachable: choosing 单机 used to write
+            // Enabled=false, after which the button vanished and the only way back was
+            // editing modpack.json by hand. Whether a session actually starts is decided
+            // by Multiplayer.Role once a city loads, not by hiding the entry.
+            bool coopOn = true;
             int menuBtn = MenuInject.Apply(coopOn);
             if (menuBtn > 0) MenuInject.InjectExisting();
             // Game-update guard: report a version change and any spine a patch renamed,
