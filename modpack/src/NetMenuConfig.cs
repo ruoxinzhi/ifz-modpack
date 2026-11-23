@@ -78,6 +78,20 @@ namespace IFZ.ModPack
         public static bool ValidPort(int port) { return port >= 1 && port <= 65535; }
 
         /// <summary>
+        /// 6 位、与大厅房间号同一套字符表。地址栏填它 = 走服务器中转：
+        /// 没有 Steam、房主也不能开端口时的兜底，4 人以内。
+        /// </summary>
+        public static bool IsRelayCode(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            string t = text.Trim().ToUpperInvariant();
+            if (t.Length != NetLobby.CodeLength) return false;
+            for (int i = 0; i < t.Length; i++)
+                if (NetLobby.CodeChars.IndexOf(t[i]) < 0) return false;
+            return true;
+        }
+
+        /// <summary>
         /// A draft is committable when a role is chosen and, for a guest, the host address
         /// is a valid IPv4 literal. Host/off need no address: a host only listens on a port.
         /// </summary>
@@ -85,10 +99,10 @@ namespace IFZ.ModPack
         {
             if (d == null) return "没有配置";
             if (d.Role != RoleHost && d.Role != RoleJoin && d.Role != RoleOff) return "没选模式";
-            // The join box takes an IPv4 or a Steam id; a Steam id means a zero-config
-            // room (Steam punches/relays, the host needs no port forward).
-            if (d.Role == RoleJoin && !ValidIp(d.HostIp) && !IsSteamId(d.HostIp))
-                return "房主地址不对（填 IP 或房主给的 Steam 号，也可以用「用找到的房间」自动填）";
+            // The join box takes an IPv4, a Steam id, or a 6-character relay code.
+            if (d.Role == RoleJoin && !ValidIp(d.HostIp) && !IsSteamId(d.HostIp)
+                && !IsRelayCode(d.HostIp))
+                return "房主地址不对（填 IP、Steam 号或 6 位房间号，也可以用「用找到的房间」自动填）";
             // Loopback is a valid address but never the host: dialing it connects the
             // guest to their own machine. Say so instead of letting them guess.
             if (d.Role == RoleJoin && d.HostIp.Trim() == "127.0.0.1")

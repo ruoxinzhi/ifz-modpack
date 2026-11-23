@@ -6477,6 +6477,76 @@ public static class Program
                   && !NetLobby.DialableIp(""),
                   "the tunnel arrives from loopback, so an undeclared room would point every guest at themselves");
 
+            // ---------------- Stage 99: relay tunnel handshake and framing
+            // The real join path dials the lobby box and asks for a CONNECT tunnel. This
+            // exercises that exact handshake against a local fake, so the byte-at-a-time
+            // response read (which must stop right after the blank line) is proven.
+            {
+                System.Net.Sockets.TcpListener probe =
+                    new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+                probe.Start();
+                int probePort = ((System.Net.IPEndPoint)probe.LocalEndpoint).Port;
+                string seenHead = null;
+                System.Threading.Thread relayThread = new System.Threading.Thread(delegate()
+                {
+                    try
+                    {
+                        System.Net.Sockets.TcpClient c = probe.AcceptTcpClient();
+                        System.Net.Sockets.NetworkStream ns = c.GetStream();
+                        System.Text.StringBuilder head = new System.Text.StringBuilder();
+                        byte[] one = new byte[1];
+                        while (head.Length < 1024)
+                        {
+                            int n = ns.Read(one, 0, 1);
+                            if (n <= 0) break;
+                            head.Append((char)one[0]);
+                            if (head.Length >= 4
+                                && head[head.Length - 1] == '\n'
+                                && head[head.Length - 2] == '\r'
+                                && head[head.Length - 3] == '\n'
+                                && head[head.Length - 4] == '\r')
+                                break;
+                        }
+                        seenHead = head.ToString();
+                        byte[] ok = System.Text.Encoding.ASCII.GetBytes(
+                            "HTTP/1.1 200 Connection Established\r\n\r\n");
+                        ns.Write(ok, 0, ok.Length);
+                        ns.Flush();
+                        byte[] buf = new byte[64];
+                        int got = ns.Read(buf, 0, buf.Length);
+                        if (got > 0) { ns.Write(buf, 0, got); ns.Flush(); }
+                        c.Close();
+                    }
+                    catch (Exception) { }
+                });
+                relayThread.IsBackground = true;
+                relayThread.Start();
+                string tunnelError;
+                NetLink tunnel = NetLink.TunnelSync("127.0.0.1", probePort,
+                    "CONNECT /relay?room=TEST23&role=guest HTTP/1.1", 3000, out tunnelError);
+                Check("Stage 99 the relay handshake yields a usable link",
+                      tunnel != null && tunnel.Connected && seenHead != null
+                      && seenHead.StartsWith("CONNECT /relay?room=TEST23&role=guest HTTP/1.1",
+                                             StringComparison.Ordinal),
+                      "err=" + (tunnelError ?? "none"));
+                if (tunnel != null)
+                {
+                    tunnel.Send(new NetMessage(77, new byte[] { 1, 2, 3 }));
+                    NetMessage echoed = null;
+                    for (int i = 0; i < 80 && echoed == null; i++)
+                    {
+                        System.Threading.Thread.Sleep(20);
+                        tunnel.TryReceive(out echoed);
+                    }
+                    Check("Stage 99 frames cross the tunnel unchanged",
+                          echoed != null && echoed.Type == 77
+                          && echoed.Payload != null && echoed.Payload.Length == 3,
+                          echoed == null ? "no frame" : "type=" + echoed.Type);
+                    tunnel.Dispose();
+                }
+                probe.Stop();
+            }
+
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");
             return _failures == 0 ? 0 : 1;

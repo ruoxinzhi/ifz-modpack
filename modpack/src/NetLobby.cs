@@ -48,11 +48,25 @@ namespace IFZ.ModPack
             /// reason a Steam game's "open room" works without router setup.
             /// </summary>
             public string SteamId = "";
+            /// <summary>
+            /// 房主的中转码。没有 Steam、也不能开端口时的兜底：数据经大厅服务器转发，
+            /// 4 人以内可用。代价是多绕一程，所以排在 Steam 之后、IP 之前。
+            /// </summary>
+            public string Relay = "";
 
             public string Address { get { return Ip + ":" + Port; } }
             public bool HasSteam { get { return !string.IsNullOrEmpty(SteamId); } }
-            /// <summary>Best dial string: Steam id first (zero config), else ip:port.</summary>
-            public string DialTarget { get { return HasSteam ? SteamId : Address; } }
+            public bool HasRelay { get { return !string.IsNullOrEmpty(Relay); } }
+            /// <summary>Best dial string: Steam id, then the relay code, then ip:port.</summary>
+            public string DialTarget
+            {
+                get
+                {
+                    if (HasSteam) return SteamId;
+                    if (HasRelay) return Relay;
+                    return Address;
+                }
+            }
             /// <summary>一行玩家可读的列表项。</summary>
             public string Line
             {
@@ -60,7 +74,7 @@ namespace IFZ.ModPack
                 {
                     return Code + "  " + Name + "  (" + Players + "人"
                         + (string.IsNullOrEmpty(City) ? "" : " · " + City)
-                        + (HasSteam ? " · Steam 直连" : "") + ")";
+                        + (HasSteam ? " · Steam" : (HasRelay ? " · 可中转" : "")) + ")";
                 }
             }
         }
@@ -73,6 +87,8 @@ namespace IFZ.ModPack
             public int Port;
             /// <summary>Steam id the room was registered with, when it had one.</summary>
             public string SteamId = "";
+            /// <summary>Relay code the room was registered with, when it had one.</summary>
+            public string Relay = "";
         }
 
         // ---------------------------------------------------------- 纯函数（离线断言）
@@ -165,6 +181,7 @@ namespace IFZ.ModPack
                         r.Port = o.Value<int>("port");
                         r.City = o.Value<string>("city") ?? "";
                         r.SteamId = o.Value<string>("steam") ?? "";
+                        r.Relay = o.Value<string>("relay") ?? "";
                         r.Players = o.Value<int>("players");
                         r.Age = o.Value<int>("age");
                         if (!ValidCode(r.Code) || r.Port < 1 || r.Port > 65535) continue;
@@ -217,7 +234,7 @@ namespace IFZ.ModPack
                 req.Timeout = 2000;
                 req.ReadWriteTimeout = 2000;
                 req.ContentType = "application/json; charset=utf-8";
-                req.UserAgent = "IFZ.ModPack/1.2.8";
+                req.UserAgent = "IFZ.ModPack/1.2.9";
                 if (!string.IsNullOrEmpty(body))
                 {
                     byte[] data = Encoding.UTF8.GetBytes(body);
@@ -249,7 +266,7 @@ namespace IFZ.ModPack
         }
 
         public static Registration Register(string url, string name, int port, string city,
-                                            int players, string ip, string steamId)
+                                            int players, string ip, string steamId, string relayCode)
         {
             if (!ValidRoomName(name) || port < 1 || port > 65535) return null;
             JObject payload = new JObject();
@@ -262,6 +279,8 @@ namespace IFZ.ModPack
             if (DialableIp(ip)) payload["ip"] = ip;
             // Steam id 让客人走 Steam P2P（打洞/中继），不用房主开端口。
             if (!string.IsNullOrEmpty(steamId)) payload["steam"] = steamId;
+            // 中转码：没有 Steam 也能零配置，代价是数据经大厅服务器转发。
+            if (!string.IsNullOrEmpty(relayCode)) payload["relay"] = relayCode;
             string json = Request(BuildApi(url, "/api/room"), "POST", payload.ToString());
             return ParseRegistration(json);
         }

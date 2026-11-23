@@ -2613,7 +2613,7 @@ def main():
     check("Stage 94 a tunneled host declares its own dialable address",
           'payload["ip"] = ip;' in lobby_src
           and "public static bool DialableIp" in lobby_src
-          and "LanAddress(), SteamP2P.MyId);" in patches,
+          and "SteamP2P.MyId, _relayCode);" in patches,
           "the tunnel arrives from loopback; without a declared address every room would point at 127.0.0.1")
     lobby_cfg = json.loads((MOD / "config" / "modpack.json").read_text(encoding="utf-8"))
     check("Stage 94 the shipped config exposes the lobby switches",
@@ -2659,7 +2659,7 @@ def main():
           and "wire[i].Key = r.Text();" in cmd_src,
           "the guest mirror must not silently drop who owns which seat")
     check("Stage 95 the wire change is versioned so both ends agree",
-          '"1.2.8"' in modpack_src and "IFZ.ModPack/1.2.8" in lobby_src,
+          '"1.2.9"' in modpack_src and "IFZ.ModPack/1.2.9" in lobby_src,
           "old builds must be refused instead of misreading the new tails")
     check("Stage 95 a host with no guest still tears the room down",
           "if (_session == null && !_hosting && _lobbyReg == null && !NetServer.Running)"
@@ -2765,10 +2765,47 @@ def main():
           and '"steam": r.get("steam", ""),' in server_src
           and "def _clean_steam" in server_src,
           "a room the lobby cannot describe as Steam is one guests can only try by IP")
-    check("Stage 97 picking a lobby room prefers the Steam path",
+    check("Stage 97 picking a lobby room prefers a zero-config route",
           "bool steam = r.HasSteam && SteamBridge.Available;" in menu
-          and "SetInputText(_ipField, steam ? r.SteamId : r.Ip);" in menu,
-          "the address box got the IP even when a zero-config route existed")
+          and "SetInputText(_ipField, steam ? r.SteamId : (relay ? r.Relay : r.Ip));"
+          in menu,
+          "the address box got the IP even when Steam or the relay was available")
+
+    # Stage 98: the 4-player relay. This box exposes one port, so an HTTP CONNECT tunnel
+    # is the only way game frames can leave it; these contracts also protect the handshake.
+    link_src = (MOD / "src" / "NetLink.cs").read_text(encoding="utf-8")
+    check("Stage 98 the server exposes a CONNECT relay with three seats",
+          "def do_CONNECT(self)" in server_src
+          and "MAX_RELAY_GUESTS = 3" in server_src
+          and '"/relay"' in server_src
+          and "def _relay_pair" in server_src
+          and "def _relay_pump" in server_src,
+          "without slots, three guests would collide on one host tunnel")
+    check("Stage 98 a leaving peer wakes the other side",
+          "shutdown(socket.SHUT_RDWR)" in server_src,
+          "close() alone does not wake a blocked recv on Linux")
+    check("Stage 98 the client can tunnel through CONNECT",
+          "public static NetLink Tunnel(" in link_src
+          and "public static NetLink TunnelSync(" in link_src
+          and "Proxy-Connection: keep-alive" in link_src,
+          "a raw TCP link is the only transport this box allows out")
+    check("Stage 98 the host reserves three seat tunnels",
+          "private static readonly NetLink[] _relayHosts = new NetLink[3];" in patches
+          and "private static void OpenRelay()" in patches
+          and "ServiceRelayHosts();" in patches
+          and "s.HostOn(link, _hostFingerprint);" in patches,
+          "each tunnel is one guest, so seating and broadcast stay unchanged")
+    check("Stage 98 a six-character code in the address box takes the relay",
+          "public static bool IsRelayCode(string text)" in netcfg_src
+          and "NetMenuConfig.IsRelayCode(_s.HostIp)" in patches
+          and "NetLink.TunnelSync(relayHost, relayPort" in patches
+          and "s.JoinOn(relayLink, fingerprint);" in patches,
+          "the join box must be able to say yes to a relay code")
+    check("Stage 98 the lobby advertises the relay code",
+          'payload["relay"] = relayCode;' in lobby_src
+          and '"relay": r.get("relay", ""),' in server_src
+          and "def _clean_relay" in server_src,
+          "a room the lobby cannot describe as relay is one guests cannot reach")
 
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({

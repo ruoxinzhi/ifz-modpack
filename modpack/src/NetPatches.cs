@@ -500,8 +500,11 @@ namespace IFZ.ModPack
                 // 大厅房间号优先：朋友在联机页搜这个号就能找到，不用抄 IP。
                 if (_lobbyReg != null && !string.IsNullOrEmpty(_lobbyReg.Code))
                     return _lobbyReg.Code;
-                // No lobby lease: a Steam id is still a zero-config address. ip:port only
-                // works when the host is reachable, which most home connections are not.
+                // No lobby lease: the relay code works even when the guest has no Steam,
+                // which a Steam id does not.
+                if (!string.IsNullOrEmpty(_relayCode)) return _relayCode;
+                // A Steam id is still a zero-config address. ip:port only works when the
+                // host is reachable, which most home connections are not.
                 string steamId = SteamP2P.MyId;
                 if (!string.IsNullOrEmpty(steamId)) return steamId;
                 string ip = LanAddress();
@@ -520,9 +523,12 @@ namespace IFZ.ModPack
                 }
                 if (CopyToClipboard(text))
                 {
-                    if (NetMenuConfig.IsSteamId(text))
+                    if (NetMenuConfig.IsRelayCode(text))
+                        PushNotice("已复制中转码 " + text
+                                   + "（朋友填进地址栏，4 人以内，不用你开端口）", 10f);
+                    else if (NetMenuConfig.IsSteamId(text))
                         PushNotice("已复制 Steam 号 " + text
-                                   + "（朋友填进「地址 / Steam 号」，不用你开端口）", 10f);
+                                   + "（朋友填进地址栏，不用你开端口）", 10f);
                     else
                         PushNotice(_lobbyReg != null
                             ? "已复制房间号 " + text + "（发给朋友，让他在联机大厅搜这个号）"
@@ -1009,6 +1015,7 @@ namespace IFZ.ModPack
             TryPendingSession();
             ServiceAccepts();
             ServiceSteamAccepts();
+            ServiceRelayHosts();
             LateBind(Time.unscaledDeltaTime);
 
             // Every guest session needs its heartbeat/handshake tick, not just the first.
@@ -1351,6 +1358,11 @@ namespace IFZ.ModPack
         private static int _hostPort;
         private static int _hostFingerprint;
         private static int _hostCityTx, _hostCityTy, _hostCityZoom;
+        // 中继：房主预留 3 条隧道（=3 个客人座位），客人用同一个码按顺序配对。
+        // 服务端一条隧道只服务一个人，所以客户端不需要多路复用。
+        private static readonly NetLink[] _relayHosts = new NetLink[3];
+        private static readonly bool[] _relayHostBound = new bool[3];
+        private static string _relayCode = "";
 
         private static void HostRoom()
         {
@@ -1405,20 +1417,27 @@ namespace IFZ.ModPack
             ModPackLog.Info("hosting on port " + _s.Port
                             + " | seats=" + NetPeerRegistry.MaxPeers);
 
+            // 先生成中转码并预留 3 条座位隧道，再登记大厅：大厅要把它一起公布。
+            OpenRelay();
             // 把房间登记到联机大厅：朋友不用问 IP，搜房间名或房间号就能找到。
             LobbyRegister();
 
             bool steamReady = SteamP2P.Available;
+            bool relayReady = !string.IsNullOrEmpty(_relayCode);
             if (_lobbyReg == null)
-                PushNotice(steamReady
-                    ? "房间开好了：把 Steam 号 " + SteamP2P.MyId
-                      + " 发给朋友（Steam 直连，不用你开端口）"
-                    : "房间开好了：端口 " + _s.Port + " · 把 IP 和端口发给朋友（大厅暂时没连上）",
-                    15f);
+                PushNotice(relayReady
+                    ? "房间开好了：把中转码 " + _relayCode
+                      + " 发给朋友（4 人以内，不用你开端口）"
+                    : (steamReady
+                        ? "房间开好了：把 Steam 号 " + SteamP2P.MyId
+                          + " 发给朋友（Steam 直连，不用你开端口）"
+                        : "房间开好了：端口 " + _s.Port
+                          + " · 把 IP 和端口发给朋友（大厅暂时没连上）"), 15f);
             else
                 PushNotice("房间开好了：房间号 " + _lobbyReg.Code
                     + (steamReady ? " · 朋友搜这个号就行（Steam 直连，不用你开端口）"
-                                  : " · 让朋友在联机大厅搜这个号或房间名"), 15f);
+                        : relayReady ? " · 朋友搜这个号就行（4 人以内，可走服务器中转）"
+                            : " · 让朋友在联机大厅搜这个号或房间名"), 15f);
         }
 
         /// <summary>
@@ -1437,7 +1456,8 @@ namespace IFZ.ModPack
             {
                 string url = MenuInject.LobbyUrl();
                 _lobbyReg = NetLobby.Register(url, name, _s.Port,
-                    CityName(), NetPeerRegistry.ActiveCount, LanAddress(), SteamP2P.MyId);
+                    CityName(), NetPeerRegistry.ActiveCount, LanAddress(),
+                    SteamP2P.MyId, _relayCode);
                 if (_lobbyReg == null)
                 {
                     ModPackLog.Warn("lobby register failed; room still open on LAN");
@@ -1449,6 +1469,107 @@ namespace IFZ.ModPack
                 SetMenuRoomCode(_lobbyReg.Code);
             }
             catch (Exception e) { ModPackLog.Warn("lobby register error: " + e.Message); }
+        }
+
+        /// <summary>
+        /// 开房时预留 3 条中转隧道（3 个客人座位）。没有 Steam、房主也不能开端口时的
+        /// 兜底：数据经大厅服务器转发，4 人以内。失败只写日志，不影响直连与 Steam。
+        /// </summary>
+        private static void OpenRelay()
+        {
+            string host;
+            int port;
+            string scheme;
+            if (!ParseLobbyEndpoint(out host, out port, out scheme)) return;
+            if (string.IsNullOrEmpty(_relayCode)) _relayCode = NewRelayCode();
+            for (int i = 0; i < _relayHosts.Length; i++)
+            {
+                if (_relayHosts[i] != null) continue;
+                _relayHosts[i] = NetLink.Tunnel(host, port,
+                    "CONNECT /relay?room=" + _relayCode + "&role=host HTTP/1.1");
+                _relayHostBound[i] = false;
+            }
+            ModPackLog.Info("relay: reserved " + _relayHosts.Length + " seat tunnels at "
+                            + host + ":" + port + " room=" + _relayCode);
+        }
+
+        private static string NewRelayCode()
+        {
+            System.Random rng = new System.Random();
+            char[] chars = new char[NetLobby.CodeLength];
+            for (int i = 0; i < chars.Length; i++)
+                chars[i] = NetLobby.CodeChars[rng.Next(NetLobby.CodeChars.Length)];
+            return new string(chars);
+        }
+
+        /// <summary>把大厅 URL 拆成隧道需要的 host:port；路径固定 /relay。</summary>
+        private static bool ParseLobbyEndpoint(out string host, out int port, out string scheme)
+        {
+            host = "";
+            port = 0;
+            scheme = "";
+            string url = MenuInject.LobbyUrl();
+            if (string.IsNullOrEmpty(url)) return false;
+            int sep = url.IndexOf("://", StringComparison.Ordinal);
+            if (sep >= 0)
+            {
+                scheme = url.Substring(0, sep);
+                url = url.Substring(sep + 3);
+            }
+            int slash = url.IndexOf('/');
+            if (slash >= 0) url = url.Substring(0, slash);
+            int colon = url.LastIndexOf(':');
+            if (colon <= 0) return false;
+            host = url.Substring(0, colon);
+            if (!int.TryParse(url.Substring(colon + 1), out port)) return false;
+            return !string.IsNullOrEmpty(host) && port > 0 && port <= 65535;
+        }
+
+        /// <summary>
+        /// 每条中转隧道就位后包成一个 session，和 TCP accept / Steam pending 同级。
+        /// 一条隧道只服务一个客人，所以座位分配和广播都不用改。
+        /// </summary>
+        private static void ServiceRelayHosts()
+        {
+            if (!_hosting) return;
+            for (int i = 0; i < _relayHosts.Length; i++)
+            {
+                NetLink link = _relayHosts[i];
+                if (link == null || _relayHostBound[i]) continue;
+                if (!link.Connected)
+                {
+                    if (!string.IsNullOrEmpty(link.LastError))
+                    {
+                        ModPackLog.Warn("relay seat " + i + ": " + link.LastError);
+                        link.Dispose();
+                        _relayHosts[i] = null;
+                    }
+                    continue;
+                }
+                NetSession s = new NetSession(NetRole.Host, ModVersion());
+                Wire(s);
+                s.SeatFor = SeatForPeer;
+                if (_hostCityZoom != 0) s.SetCity(_hostCityTx, _hostCityTy, _hostCityZoom);
+                s.HostOn(link, _hostFingerprint);
+                if (_session == null) _session = s;
+                _relayHostBound[i] = true;
+                ModPackLog.Info("relay: seat " + i + " bound to a session");
+            }
+        }
+
+        /// <summary>关掉房主预留的座位隧道，中转码作废。</summary>
+        private static void CloseRelay()
+        {
+            for (int i = 0; i < _relayHosts.Length; i++)
+            {
+                if (_relayHosts[i] != null)
+                {
+                    try { _relayHosts[i].Dispose(); } catch (Exception) { }
+                    _relayHosts[i] = null;
+                }
+                _relayHostBound[i] = false;
+            }
+            _relayCode = "";
         }
 
         /// <summary>关房时注销大厅房间，不留幽灵条目；心跳一起停。</summary>
@@ -1543,6 +1664,38 @@ namespace IFZ.ModPack
             // would have only a display name - and every guest defaults to "survivor".
             s.ClientKey = SteamBridge.Identity(AssetDir());
             s.OnCityInfo += delegate { OnHostCityOffered(s); };
+            // 6 位房间号 = 走服务器中转：没有 Steam、房主也不能开端口时的兜底。
+            // 一条隧道只服务一个人，所以对上层来说和直连没有区别。
+            if (NetMenuConfig.IsRelayCode(_s.HostIp))
+            {
+                string relayHost;
+                int relayPort;
+                string scheme;
+                string relayError = null;
+                if (ParseLobbyEndpoint(out relayHost, out relayPort, out scheme))
+                {
+                    NetLink relayLink = NetLink.TunnelSync(relayHost, relayPort,
+                        "CONNECT /relay?room=" + _s.HostIp.Trim().ToUpperInvariant()
+                        + "&role=guest HTTP/1.1", 5000, out relayError);
+                    if (relayLink != null)
+                    {
+                        s.JoinOn(relayLink, fingerprint);
+                        _session = s;
+                        _hosting = false;
+                        ModPackLog.Info("joining relay " + _s.HostIp + " via "
+                                        + relayHost + ":" + relayPort);
+                        return;
+                    }
+                    ModPackLog.Warn("relay join failed: " + relayError);
+                    PushNotice("中转连不上：" + relayError
+                               + "。让房主确认房间还开着，或改用 IP / Steam 号。", 12f);
+                }
+                else
+                {
+                    PushNotice("大厅地址不对，走不了中转。检查 modpack.json 里的 LobbyUrl。", 12f);
+                }
+                return;
+            }
             // A Steam id in the address box means "use Steam P2P": Steam punches the hole
             // and relays when it cannot, so the host needs no port forward. Anything else
             // stays TCP, which is also the only path on a build without Steam.
@@ -1777,6 +1930,7 @@ namespace IFZ.ModPack
             NetDiscovery.StopBeacon();
             LobbyUnregister();          // 大厅里也下架，别留搜得到却连不上的幽灵房间
             NetServer.Stop();           // stop accepting new TCP guests
+            CloseRelay();               // 房主预留的 3 条座位隧道一起关掉
             SteamP2P.Reset();          // and forget every Steam peer
             NetRoom.Reset();            // every guest socket is gone with the session
             NetPeerRegistry.Reset();   // leaving the room frees every seat

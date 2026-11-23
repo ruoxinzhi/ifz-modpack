@@ -17,7 +17,7 @@ check_live_log.py — 实机日志一键验收(问题 2)。
 用法:
     python check_live_log.py                       # 自动找默认日志路径
     python check_live_log.py --log "路径/IFZ.ModPack.log"
-    python check_live_log.py --expect 1.2.8        # 覆盖期望版本
+    python check_live_log.py --expect 1.2.9        # 覆盖期望版本
     python check_live_log.py --role host           # host=按开房流程验收(默认)
     python check_live_log.py --role guest          # guest=按加入流程验收
     python check_live_log.py --role solo           # solo=只看启动, 不要求开房信号
@@ -35,9 +35,9 @@ DEFAULT_LOG = os.path.join(
 )
 
 # 源码里 ModPack.cs 的版本常量才是 DLL 真正会打印的值。
-# 已统一为 1.2.8; 若以后又改常量, 这里要同步。
-SOURCE_VERSION = "1.2.8"
-DOC_VERSION = "1.2.8"
+# 已统一为 1.2.9; 若以后又改常量, 这里要同步。
+SOURCE_VERSION = "1.2.9"
+DOC_VERSION = "1.2.9"
 
 # 每条判据: (key, 大白话标题, 匹配用的子串(可多个或), 分类, 角色门槛)
 # 分类 core/net/lobby 仅用于分组显示。

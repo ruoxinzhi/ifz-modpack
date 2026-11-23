@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
 using System.Threading;
 
 namespace IFZ.ModPack
@@ -131,6 +132,70 @@ namespace IFZ.ModPack
             return link;
         }
 
+        /// <summary>
+        /// Same relay handshake, but on the calling thread. Join runs from the game tick,
+        /// and a bounded block here is simpler than teaching NetSession to wait for a link.
+        /// </summary>
+        public static NetLink TunnelSync(string host, int port, string requestLine,
+                                         int timeoutMs, out string error)
+        {
+            error = null;
+            NetLink link = new NetLink();
+            TcpClient client = null;
+            try
+            {
+                client = new TcpClient();
+                IAsyncResult ar = client.BeginConnect(host, port, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(timeoutMs))
+                {
+                    error = "timeout";
+                    client.Close();
+                    return null;
+                }
+                client.EndConnect(ar);
+                client.NoDelay = true;
+                NetworkStream stream = client.GetStream();
+                stream.ReadTimeout = timeoutMs;
+                byte[] req = Encoding.ASCII.GetBytes(
+                    requestLine + "\r\nHost: " + host + ":" + port
+                    + "\r\nProxy-Connection: keep-alive\r\n\r\n");
+                stream.Write(req, 0, req.Length);
+                stream.Flush();
+                StringBuilder head = new StringBuilder();
+                byte[] one = new byte[1];
+                while (head.Length < 2048)
+                {
+                    int n = stream.Read(one, 0, 1);
+                    if (n <= 0) break;
+                    head.Append((char)one[0]);
+                    if (head.Length >= 4
+                        && head[head.Length - 1] == '\n'
+                        && head[head.Length - 2] == '\r'
+                        && head[head.Length - 3] == '\n'
+                        && head[head.Length - 4] == '\r')
+                        break;
+                }
+                string text = head.ToString();
+                if (text.IndexOf(" 200", StringComparison.Ordinal) < 0)
+                {
+                    int nl = text.IndexOf('\r');
+                    error = text.Length == 0 ? "relay closed the connection"
+                        : (nl > 0 ? text.Substring(0, nl) : text.Trim());
+                    client.Close();
+                    return null;
+                }
+                stream.ReadTimeout = -1;
+                link.Attach(client);
+                return link;
+            }
+            catch (Exception e)
+            {
+                error = e.Message;
+                if (client != null) { try { client.Close(); } catch (Exception) { } }
+                return null;
+            }
+        }
+
         private void Attach(TcpClient client)
         {
             _client = client;
@@ -139,6 +204,65 @@ namespace IFZ.ModPack
             _reader = new Thread(ReadLoop);
             _reader.IsBackground = true;
             _reader.Start();
+        }
+
+        /// <summary>
+        /// Client role: dial a relay and ask it to tunnel this connection into a room.
+        /// The handshake is one HTTP CONNECT line; after the 200 the socket carries the
+        /// exact same frames as a direct link, so nothing above transport changes. Used by
+        /// the 4-player fallback when neither Steam nor a router port is available.
+        /// </summary>
+        public static NetLink Tunnel(string host, int port, string requestLine)
+        {
+            NetLink link = new NetLink();
+            Thread t = new Thread(delegate()
+            {
+                try
+                {
+                    TcpClient client = new TcpClient();
+                    client.Connect(host, port);
+                    client.NoDelay = true;
+                    NetworkStream stream = client.GetStream();
+                    byte[] req = Encoding.ASCII.GetBytes(
+                        requestLine + "\r\nHost: " + host + ":" + port
+                        + "\r\nProxy-Connection: keep-alive\r\n\r\n");
+                    stream.Write(req, 0, req.Length);
+                    stream.Flush();
+                    // Read the response head byte by byte: a fixed-size read would swallow
+                    // the first frames if the relay starts forwarding immediately.
+                    StringBuilder head = new StringBuilder();
+                    byte[] one = new byte[1];
+                    while (head.Length < 2048)
+                    {
+                        int n = stream.Read(one, 0, 1);
+                        if (n <= 0) break;
+                        head.Append((char)one[0]);
+                        if (head.Length >= 4
+                            && head[head.Length - 1] == '\n'
+                            && head[head.Length - 2] == '\r'
+                            && head[head.Length - 3] == '\n'
+                            && head[head.Length - 4] == '\r')
+                            break;
+                    }
+                    string text = head.ToString();
+                    if (text.IndexOf(" 200", StringComparison.Ordinal) < 0)
+                    {
+                        int nl = text.IndexOf('\r');
+                        link.Fail("relay refused: "
+                                  + (nl > 0 ? text.Substring(0, nl) : text.Trim()));
+                        client.Close();
+                        return;
+                    }
+                    link.Attach(client);
+                }
+                catch (Exception e)
+                {
+                    link.Fail("relay connect: " + e.Message);
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+            return link;
         }
 
         private void Fail(string reason)

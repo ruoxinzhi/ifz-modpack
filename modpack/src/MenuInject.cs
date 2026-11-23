@@ -843,8 +843,8 @@ namespace IFZ.ModPack
                 Text(panel, "开房填房间名，加入填地址或搜房间", 12, 95f, 50f, 360f, 24);
                 _portRow = InputRow(panel, "端口（一般不用改）", "7777", 190f, -8f, 150f,
                                     out _portField);
-                _ipRow = InputRow(panel, "地址 / Steam 号", "IP 或 17 位 Steam 号", -150f, -8f, 300f,
-                                  out _ipField);
+                _ipRow = InputRow(panel, "IP / Steam / 房间号", "IP、Steam 号或 6 位房间号",
+                                  -150f, -8f, 300f, out _ipField);
                 _roomRow = InputRow(panel, "房间名（朋友在联机大厅搜这个）", "我的守城房",
                                     -150f, -8f, 300f, out _roomField);
 
@@ -1049,14 +1049,15 @@ namespace IFZ.ModPack
         {
             if (idx < 0 || idx >= _lobbyRooms.Count) return;
             NetLobby.Room r = _lobbyRooms[idx];
-            // Prefer the host Steam id when this machine also has Steam: that path needs no
-            // port forward at all. A build without Steam falls back to ip:port.
+            // Fastest zero-config route first: Steam P2P, then the server relay, then ip:port.
             bool steam = r.HasSteam && SteamBridge.Available;
-            SetInputText(_ipField, steam ? r.SteamId : r.Ip);
+            bool relay = !steam && r.HasRelay;
+            SetInputText(_ipField, steam ? r.SteamId : (relay ? r.Relay : r.Ip));
             SetInputText(_portField, r.Port.ToString());
             if (_roomLabel != null)
-                SetText(_roomLabel, "已选 " + r.Code + " " + r.Name
-                    + "（" + (steam ? "Steam 直连，不用开端口" : r.Address) + "）");
+                SetText(_roomLabel, "已选 " + r.Code + " " + r.Name + "（"
+                    + (steam ? "Steam 直连，不用开端口"
+                        : relay ? "走服务器中转，4 人以内" : r.Address) + "）");
             _roomFeedbackUntil = UnityEngine.Time.unscaledTime + 4f;
             ModPackLog.Info("lobby room picked: " + r.Code
                             + (steam ? " steam=" + r.SteamId : " " + r.Address));

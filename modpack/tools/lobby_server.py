@@ -21,6 +21,7 @@
 import json
 import os
 import secrets
+import socket
 import sys
 import threading
 import time
@@ -37,8 +38,12 @@ MAX_NAME = 24
 CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 CODE_LEN = 6
 
+MAX_RELAY_GUESTS = 3      # 房主 + 3 = 4 人；再多会超这台机器的下行带宽
+
 _lock = threading.RLock()
-_rooms = {}      # code -> {name, token, ip, port, city, players, updated}
+_rooms = {}      # code -> {name, token, ip, port, city, players, updated, steam, relay}
+_relay_rooms = {}          # relay 码 -> {"hosts":[3 个房主隧道], "pairs":[(host,guest)], "created":ts}
+_relay_lock = threading.Lock()
 
 
 def _now():
@@ -112,6 +117,101 @@ def _clean_steam(value):
     if not s.isdigit() or not (15 <= len(s) <= 20):
         return ""
     return s
+
+
+def _clean_relay(value):
+    """房主的中转码（6 位、与房间号同一套字符表）。留空表示不开中继。
+
+    有它，四个人以内的房间可以在没有 Steam、也不开端口的情况下直连：数据一律经
+    这台机器转发。代价是多绕一程，且本机下行 8Mbps 只够 4 个人。
+    """
+    if not isinstance(value, str):
+        return ""
+    code = value.strip().upper()
+    if len(code) != CODE_LEN or any(ch not in CODE_CHARS for ch in code):
+        return ""
+    return code
+
+
+class RelayPeer:
+    """一条隧道端点。房主预留 3 条，每条对应一个座位；客人连上来按顺序配对。"""
+
+    __slots__ = ("conn", "addr", "role", "room", "paired", "ready", "write_lock", "partner")
+
+    def __init__(self, conn, addr, role, room):
+        self.conn = conn
+        self.addr = addr
+        self.role = role
+        self.room = room
+        self.paired = False
+        self.ready = threading.Event()
+        self.write_lock = threading.Lock()
+        self.partner = None
+
+    def send(self, data):
+        try:
+            with self.write_lock:
+                self.conn.sendall(data)
+        except Exception:
+            pass
+
+    def close_quiet(self):
+        # shutdown 唤醒另一端阻塞中的 recv，close 才真正生效；只 close 的话，
+        # 正在 recv 的线程在 Linux 上不一定醒，客人会一直挂着等房主。
+        try:
+            self.conn.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+
+    def wait_pairing(self, timeout=300):
+        """房主侧：等一个客人来配对。返回 False 表示等超时了。"""
+        self.ready.wait(timeout)
+        return self.paired
+
+    def leave(self):
+        self.close_quiet()
+        with _relay_lock:
+            st = _relay_rooms.get(self.room)
+            if st is None:
+                return
+            for i in range(len(st["hosts"])):
+                if st["hosts"][i] is self:
+                    st["hosts"][i] = None
+            st["pairs"] = [(h, g) for (h, g) in st["pairs"]
+                           if h is not self and g is not self]
+            if all(h is None for h in st["hosts"]) and not st["pairs"]:
+                _relay_rooms.pop(self.room, None)
+                print("[relay] room %s closed" % self.room, flush=True)
+
+
+def _relay_pump(src, dst):
+    """单向搬运，任一端断开就把两端一起关掉。跑在 do_CONNECT 的线程里，
+    所以 handler 不会返回、socket 不会被 http.server 的 finish() 关掉。"""
+    try:
+        while True:
+            data = src.conn.recv(65536)
+            if not data:
+                break
+            dst.send(data)
+    except Exception:
+        pass
+    finally:
+        src.close_quiet()
+        dst.close_quiet()
+        src.leave()
+        dst.leave()
+
+
+def _relay_pair(host_peer, guest_peer):
+    host_peer.partner = guest_peer
+    guest_peer.partner = host_peer
+    host_peer.paired = True
+    guest_peer.paired = True
+    host_peer.ready.set()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -193,6 +293,7 @@ class Handler(BaseHTTPRequestHandler):
                         "port": r["port"],
                         "city": r.get("city", ""),
                         "steam": r.get("steam", ""),
+                        "relay": r.get("relay", ""),
                         "players": r.get("players", 1),
                         "age": int(_now() - r["updated"]),
                     })
@@ -229,6 +330,7 @@ class Handler(BaseHTTPRequestHandler):
                     "port": port,
                     "city": _clean_name(body.get("city"))[:24],
                     "steam": _clean_steam(body.get("steam")),
+                    "relay": _clean_relay(body.get("relay")),
                     "players": body.get("players") if isinstance(body.get("players"), int) else 1,
                     "updated": _now(),
                 }
@@ -253,6 +355,85 @@ class Handler(BaseHTTPRequestHandler):
             return self._send({"ok": True, "code": code})
 
         return self._send({"ok": False, "error": "not found"}, 404)
+
+    def do_CONNECT(self):
+        # 游戏数据的中转隧道。HTTP CONNECT 只是握手，之后这条 socket 就是裸 TCP。
+        # 房主开房时预留 3 条（3 个座位），客人按顺序配对，一条隧道只服务一个人。
+        u = urlparse(self.path)
+        if u.path != "/relay":
+            self.send_error(404, "no tunnel here")
+            return
+        qs = parse_qs(u.query)
+        room = (qs.get("room", [""])[0] or "").strip().upper()
+        role = (qs.get("role", [""])[0] or "").strip().lower()
+        if _clean_relay(room) != room:
+            self.send_error(400, "bad room code")
+            return
+        if role not in ("host", "guest"):
+            self.send_error(400, "bad role")
+            return
+        with _relay_lock:
+            st = _relay_rooms.get(room)
+            if role == "host":
+                if st is None:
+                    st = {"hosts": [None] * MAX_RELAY_GUESTS,
+                          "pairs": [], "created": _now()}
+                    _relay_rooms[room] = st
+                if all(h is not None for h in st["hosts"]):
+                    self.send_error(409, "no free host slot")
+                    return
+            else:
+                if st is None:
+                    self.send_error(404, "room has no host")
+                    return
+                if not any(h is not None and not h.paired for h in st["hosts"]):
+                    self.send_error(404, "no host waiting")
+                    return
+        self.send_response(200, "Connection Established")
+        self.end_headers()
+        self.wfile.flush()
+        peer = RelayPeer(self.connection, self.client_address, role, room)
+        if role == "host":
+            with _relay_lock:
+                st = _relay_rooms.get(room)
+                if st is None:
+                    peer.close_quiet()
+                    return
+                slot = -1
+                for i in range(len(st["hosts"])):
+                    if st["hosts"][i] is None:
+                        slot = i
+                        break
+                if slot < 0:
+                    peer.close_quiet()
+                    return
+                st["hosts"][slot] = peer
+            print("[relay] host slot %d ready in %s from %s"
+                  % (slot, room, self.client_address[0]), flush=True)
+            if not peer.wait_pairing():
+                peer.leave()
+                return
+            _relay_pump(peer, peer.partner)
+            return
+        with _relay_lock:
+            st = _relay_rooms.get(room)
+            host_peer = None
+            slot = -1
+            if st is not None:
+                for i in range(len(st["hosts"])):
+                    h = st["hosts"][i]
+                    if h is not None and not h.paired:
+                        host_peer = h
+                        slot = i
+                        break
+            if host_peer is None:
+                peer.close_quiet()
+                return
+            st["pairs"].append((host_peer, peer))
+        _relay_pair(host_peer, peer)
+        print("[relay] guest paired slot %d in %s from %s"
+              % (slot, room, self.client_address[0]), flush=True)
+        _relay_pump(peer, peer.partner)
 
     def do_DELETE(self):
         u = urlparse(self.path)
