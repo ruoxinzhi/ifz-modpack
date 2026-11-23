@@ -167,7 +167,10 @@ namespace IFZ.ModPack
         public static void ApplyRemote(int id, string resource, float goal, float pool,
                                        int startHour, int endHour, bool done)
         {
-            if (id <= 0 || string.IsNullOrEmpty(resource)) { _current = null; return; }
+            // Id 0 is a real order (the first one). Only a negative id or a missing
+            // resource means "no order" - rejecting id<=0 made the guest drop the very
+            // first delivery for its whole 72-hour window.
+            if (id < 0 || string.IsNullOrEmpty(resource)) { _current = null; return; }
             State s = _current;
             if (s == null || s.Id != id)
             {

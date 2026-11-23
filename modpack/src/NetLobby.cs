@@ -193,8 +193,8 @@ namespace IFZ.ModPack
             {
                 req = (HttpWebRequest)WebRequest.Create(url);
                 req.Method = method;
-                req.Timeout = 5000;
-                req.ReadWriteTimeout = 5000;
+                req.Timeout = 2000;
+                req.ReadWriteTimeout = 2000;
                 req.ContentType = "application/json; charset=utf-8";
                 req.UserAgent = "IFZ.ModPack/1.2.7";
                 if (!string.IsNullOrEmpty(body))
@@ -308,8 +308,15 @@ namespace IFZ.ModPack
         public static void StopHeartbeat()
         {
             _hbRunning = false;
+            Thread t = _hbThread;
             _hbThread = null;
             _hbLastError = "";
+            // Let an in-flight POST finish before the caller DELETEs the room; otherwise
+            // a slow heartbeat can land after the delete and resurrect a ghost room.
+            if (t != null && t != Thread.CurrentThread)
+            {
+                try { t.Join(200); } catch (Exception) { }
+            }
         }
 
         private static void HeartbeatLoop()

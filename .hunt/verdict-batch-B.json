@@ -1,0 +1,280 @@
+[
+  {
+    "id": 1,
+    "verdict": "NOT_A_BUG",
+    "title": "房主赠礼路由：客人『送口粮/送弹药』正确路由到房主，并从客人自己的钱包扣除；命令不带 owner 是安全设计而非缺陷",
+    "analysis": "静态全链追踪：按钮→Issue→主机 OnCommand→Execute(Gift)→NetCoop.Gift→NetTreasury，四层均落地。(1) 按钮绑定 NetMenus.cs:873-874 只触发 GiftFood/GiftAmmo；NetPatches.cs:441-448 二者调用 EncGift 并 Issue，hostToClient=false 即『客人→房主』方向。(2) EncGift 负载确无 owner 字段（NetCmd.cs:252-255 只有 resource/amount/hostToClient），但这是刻意的：owner 由连接身份给出，客户端无法伪造。Issue (NetPatches.cs:1249-1257) → TryLocalOrder 对 Gift 立即早退（NetCmd.cs:70-73 IsLocalSafe 只含 SquadMove/Recall），故客人本机不会扣钱、不会重复执行；随后 _session.SendCommand 把命令送到房主。(3) 房主的 Wire(s).OnCommand (NetPatches.cs:1802-1813) 用 NetRoom.OwnerOf(s) 从 socket 反查座位，NetCoop.Enter(owner) 同时切换 NetCoop._current 与 NetTreasury._current，finally 中 NetCoop.Exit() 复位；注释明确点出『charge the next player's supplies』的防泄漏意图。NetRoom.OwnerOf (NetRoom.cs:96-105) 按 ReferenceEquals 精确匹配 NetRoom.Add(owner,s) 登记的会话，因此房主执行时用的是发件客人座位，不是 p1 默认钱包。(4) Execute 的 Gift 分支 (NetCmd.cs:786-802) 校验金额/资源 id 后调用 NetCoop.Gift；hostToClient=false 分支 (NetCoop.cs:177-184) 先 TrySpend 从当前座位（即客人）钱包扣，再 GameBridge.AddResource 入房主世界，失败则回滚 Gain。NetTreasury.P (NetTreasury.cs:109-127) 与 TrySpend (723-741) 均以 _current 为键。结论：不存在扣错人；『命令不带 owner』反而是防伪造的正确实现。唯一理论边界是 OnCommand 的 `?? NetCoop.DefaultOwner` 回退，但 Guest 的 SessionActive 需在 Welcome 之后才为真，而 Welcome 由房主 OnActivated/NetRoom.Add 发出，命令不可能早于座位登记，故不可达。",
+    "evidence": [
+      {
+        "file": "src/NetMenus.cs",
+        "line": 873,
+        "quote": "SmallButton(panel, \"赠粮\", 154, y, 56, 26, delegate { Run(GiftFood); });"
+      },
+      {
+        "file": "src/NetMenus.cs",
+        "line": 874,
+        "quote": "SmallButton(panel, \"赠弹\", 216, y, 56, 26, delegate { Run(GiftAmmo); });"
+      },
+      {
+        "file": "src/NetPatches.cs",
+        "line": 443,
+        "quote": "Issue(NetCmd.EncGift(\"res_food_rations\", 10f, false, NextId()));",
+        "note": "false = 客人→房主方向；按钮无 _hosting 分支，均交给 Issue。"
+      },
+      {
+        "file": "src/NetPatches.cs",
+        "line": 447,
+        "quote": "Issue(NetCmd.EncGift(\"res_ammo\", 10f, false, NextId()));"
+      },
+      {
+        "file": "src/NetCmd.cs",
+        "line": 255,
+        "quote": ".U16(cmdId).U8(Gift).Text(resource ?? \"\").F32(amount).Bool(hostToClient).Build());",
+        "note": "负载只有 resource/amount/hostToClient，无 owner 字段——owner 由 socket 身份给出。"
+      },
+      {
+        "file": "src/NetCmd.cs",
+        "line": 72,
+        "quote": "return kind == SquadMove || kind == Recall;",
+        "note": "Gift 不在 IsLocalSafe，客人 Issue 时 TryLocalOrder 不执行任何扣钱。"
+      },
+      {
+        "file": "src/NetPatches.cs",
+        "line": 1256,
+        "quote": "_session.SendCommand(cmd);",
+        "note": "Issue 的终点：命令只发往房主。"
+      },
+      {
+        "file": "src/NetPatches.cs",
+        "line": 1808,
+        "quote": "string owner = NetRoom.OwnerOf(s) ?? NetCoop.DefaultOwner;",
+        "note": "房主用发件连接的座位，而非命令负载或默认座位。"
+      },
+      {
+        "file": "src/NetPatches.cs",
+        "line": 1810,
+        "quote": "NetCoop.Enter(owner);"
+      },
+      {
+        "file": "src/NetPatches.cs",
+        "line": 1812,
+        "quote": "finally { NetCoop.Exit(); }",
+        "note": "finally 退出上下文，防止串到下一个玩家钱包。"
+      },
+      {
+        "file": "src/NetRoom.cs",
+        "line": 102,
+        "quote": "if (ReferenceEquals(Guests[i].Session, session)) return Guests[i].Owner;",
+        "note": "会话→座位精确映射，来源 NetRoom.Add(owner,s)。"
+      },
+      {
+        "file": "src/NetCmd.cs",
+        "line": 799,
+        "quote": "bool ok = NetCoop.Gift(resource, amount, toClient);"
+      },
+      {
+        "file": "src/NetCoop.cs",
+        "line": 177,
+        "quote": "if (!TrySpend(resource, amount)) return false;",
+        "note": "hostToClient=false 分支：从『当前座位』（客人）钱包扣。"
+      },
+      {
+        "file": "src/NetCoop.cs",
+        "line": 178,
+        "quote": "if (!GameBridge.AddResource(resource, amount))",
+        "note": "扣客人钱包后入房主原生世界，失败回滚。"
+      },
+      {
+        "file": "src/NetCoop.cs",
+        "line": 95,
+        "quote": "NetTreasury.Enter(_current);",
+        "note": "Enter 让 Coop 与 Treasury 两个静态上下文同步切换。"
+      },
+      {
+        "file": "src/NetTreasury.cs",
+        "line": 114,
+        "quote": "if (!Purses.TryGetValue(_current, out p))",
+        "note": "钱包按 _current 分账，故扣的是客人那一份。"
+      }
+    ],
+    "severity": "none",
+    "reachability": "not_applicable：嫌疑链路（路由错人/扣错钱包）在当前源码不成立。客人 Issue 只上行；房主 OnCommand 以连接身份 Enter 客人座位；Gift 的 hostToClient=false 分支 TrySpend 命中客人钱包；finally Exit 复位。命令不带 owner 是防冒用的正确设计。"
+  },
+  {
+    "id": 2,
+    "verdict": "NOT_A_BUG",
+    "title": "horde fallback：房主广播/客人重建的稳定性由 Swarm.Id + Seen 去重 + 无 wave 对象仍建组三重兜底保证；owner 分流无遗漏",
+    "analysis": "逐条核实候选点：(1) OnWaveSpawned 为空——Report (NetHorde.cs:198) 在 `OnWaveSpawned == null` 时早退，这是未入会话时的正常态；它在客人入房时被赋值（NetPatches.cs:1723-1726），此后每次 SpawnSwarm 与 two-base split（NetBasesPatches.cs:332）都会广播。唯一置空点是 RemoveAll 全量卸载（NetPatches.cs:873），客人离线 HandlePeerLeft (1848-1871) 不触碰它，故多人房中一人离开不会让其余客人收不到尸潮。(2) 元数据缺失导致『重复』——Describe (NetHorde.cs:210-211) 的 Id 回退 `\"wave-\"+Ticks` 仅在 `Swarm.Id` 绑定不到时触发；tools/compat-baseline.json:2534-2538 记录真游戏存在 `Swarm::Id` (string property)，同一 wave 的两次 Report 得到同一 Id；客人 ApplyWave (256-266) 以 Seen[Id] 去重，第二次只 AimWave 重瞄不再建组。离线契约 RuntimeHarness.cs:3886-3887 也断言同波不重建两次。(3) 元数据缺失导致『凭空消失』——真正兜底在 ApplyWave:284-294：即使 Swarm.Factory.Create 失败使 swarm==null，代码仍逐组 BuildGroup 并 _groupsBuilt++，只记警告，不会整波消失。draft 为空才跳过单组（BuildGroup:302-304），但 compat-baseline.json:2133-2137 记录 `Group::Type` (string) 存在，Describe:228 由它取 draft，正常路径不为空；Group::Id/TargetHandler/Characters 亦都在基线中。(4) owner 分流——EncWave/DecWave 用 SlotOf/OwnerAtSlot (NetCmd.cs:294,313)；SlotOf(null)=0、OwnerAtSlot(0)=null (NetPeerRegistry.cs:194,210)，null owner 正确往返，不会误指座位；AimWave (NetHorde.cs:350-358) 遍历所有同时有 HostGroupId 与 TargetOwner 的组重瞄，首次建组时 ApplyWave:283 直接 AimAt，覆盖首报无 owner、次报补 owner 的两阶段设计。综上，候选提及的三个 fallback 均有正确兜底或不可达，无静态可证的僵尸消失/重复/分流遗漏。",
+    "evidence": [
+      {
+        "file": "src/NetHorde.cs",
+        "line": 198,
+        "quote": "if (swarm == null || OnWaveSpawned == null) return;",
+        "note": "未联机时早退；广播槽在客人入房时安装。"
+      },
+      {
+        "file": "src/NetPatches.cs",
+        "line": 1723,
+        "quote": "NetHorde.OnWaveSpawned = delegate(WaveState wave)"
+      },
+      {
+        "file": "src/NetPatches.cs",
+        "line": 1725,
+        "quote": "NetRoom.Broadcast(NetCmd.EncWave(wave));"
+      },
+      {
+        "file": "src/NetPatches.cs",
+        "line": 873,
+        "quote": "NetHorde.OnWaveSpawned = null;",
+        "note": "位于 RemoveAll 全量卸载；HandlePeerLeft 不置空，单人离房不影响其余客人。"
+      },
+      {
+        "file": "src/NetHorde.cs",
+        "line": 211,
+        "quote": "wave.Id = id == null ? \"wave-\" + DateTime.UtcNow.Ticks : id.ToString();",
+        "note": "Ticks 回退仅在 Swarm.Id 缺失时发生；真游戏存在该属性。"
+      },
+      {
+        "file": "tools/compat-baseline.json",
+        "line": 2534,
+        "quote": "\"Gameplay.Units.Swarms.Swarm::Id\": {",
+        "note": "行 2534-2538：kind=property，type=string，证明 _swarmId 能绑定且为稳定 Id。"
+      },
+      {
+        "file": "src/NetHorde.cs",
+        "line": 259,
+        "quote": "if (Seen.ContainsKey(wave.Id))"
+      },
+      {
+        "file": "src/NetHorde.cs",
+        "line": 263,
+        "quote": "AimWave(wave);",
+        "note": "同 Id 的第二次报告只重瞄目标，不重建组。"
+      },
+      {
+        "file": "src/NetHorde.cs",
+        "line": 292,
+        "quote": "if (swarm == null)",
+        "note": "无 wave 对象时的兜底：组已在前文逐组建好。"
+      },
+      {
+        "file": "src/NetHorde.cs",
+        "line": 293,
+        "quote": "ModPackLog.Warn(\"wave \" + wave.Id + \": rebuilt groups without a wave object\");",
+        "note": "仅告警，不丢弃整波。"
+      },
+      {
+        "file": "src/NetCmd.cs",
+        "line": 313,
+        "quote": "TargetOwner = NetPeerRegistry.OwnerAtSlot(r.U8())"
+      },
+      {
+        "file": "src/NetPeerRegistry.cs",
+        "line": 194,
+        "quote": "if (string.IsNullOrEmpty(owner)) return 0;",
+        "note": "SlotOf(null)=0，OwnerAtSlot(0)=null（210 行），元数据缺失不会误指座位。"
+      },
+      {
+        "file": "src/NetHorde.cs",
+        "line": 283,
+        "quote": "if (!string.IsNullOrEmpty(g.TargetOwner)) AimAt(group, g.TargetOwner);",
+        "note": "首次建组即瞄目标；owner 分流不遗漏。"
+      },
+      {
+        "file": "src/NetHorde.cs",
+        "line": 357,
+        "quote": "AimAt(NetGroups.ByHostId(g.HostGroupId), g.TargetOwner);",
+        "note": "次报补 owner 时对全部有 id 的组重瞄。"
+      }
+    ],
+    "severity": "none",
+    "reachability": "not_applicable：候选列出的 fallback 路径均有兜底或不可达。Swarm.Id 在真游戏基线中存在，双报告共用同一 Id 被 Seen 去重；swarm 创建失败仍逐组建组；null owner 经 SlotOf/OwnerAtSlot 往返为 null，AimAt/AimWave 覆盖两阶段目标。"
+  },
+  {
+    "id": 3,
+    "verdict": "NOT_A_BUG",
+    "title": "diag 假阳性：未启用层已用 GuestOnly/HostOnly 标 NotNeeded 且 Ok=true；全局 Truce 误用已在当前源码全面改为 AtPeace",
+    "analysis": "两项逐一核实。(A)『未启用某层误报为断了』：NetDiag.Collect 中所有角色专属层均走 GuestOnly/HostOnly (NetDiag.cs:60-149,193-199)，二者对非本角色层返回 `Ok = true, NotNeeded = true`（205-231），Page:265 用『－』渲染、Problems:237-244 只数 !Ok，因此不会计入异常。历史误报『满房间=失败』已修：NetDiag.cs:50-58 由 `Ok = !NetPeerRegistry.Full` 改为 `Ok = NetPeerRegistry.ActiveCount > 0`（commit 91345e8）。(B)『把全局 Truce 当成 AtPeace』：NetDiag.cs 全文件无 Truce/AtPeace 引用；NetPatches.cs 中所有玩家可见自检/状态行——StatusLine:322、SlowState 发送:2145、RefreshHud:2398、BoardText:2447——当前均为 NetPact.AtPeace；git show 6cbee0e 证实这四处正是由 NetPact.Truce 逐一改过来，即记忆中的修复已真实落地。NetPact.cs:52-58 定义 AtPeace = WarPairs.Count==0 并写明旧代码读全局开关导致两位朋友刚连上就被显示『交战』的假阳性。全仓仅剩两处 NetPact.Truce（NetPatches.cs:2198、2251），都位于 ApplySlowState/BuildEnv 的命令执行环境，是全局阵营开关的合法用途，不属于自检判定。故两项假阳性均不成立。",
+    "evidence": [
+      {
+        "file": "src/NetDiag.cs",
+        "line": 205,
+        "quote": "private static Item GuestOnly(bool hosting, string label, bool ok, string detail,",
+        "note": "行 208-216：非本角色层返回 Ok=true, NotNeeded=true。"
+      },
+      {
+        "file": "src/NetDiag.cs",
+        "line": 213,
+        "quote": "Ok = true,"
+      },
+      {
+        "file": "src/NetDiag.cs",
+        "line": 220,
+        "quote": "private static Item HostOnly(bool hosting, string label, bool ok, string detail,",
+        "note": "行 223-231：同理，客机端房主专属层不算异常。"
+      },
+      {
+        "file": "src/NetDiag.cs",
+        "line": 242,
+        "quote": "if (!items[i].Ok) n++;",
+        "note": "Problems 只统计 Ok=false；NotNeeded 项 Ok=true 不计入。"
+      },
+      {
+        "file": "src/NetDiag.cs",
+        "line": 265,
+        "quote": "sb.Append(item.NotNeeded ? \"－ \" : (item.Ok ? \"✓ \" : \"！ \"));",
+        "note": "自检页用『－』标注本角色不用，不显示成『！』断裂。"
+      },
+      {
+        "file": "src/NetDiag.cs",
+        "line": 56,
+        "quote": "Ok = NetPeerRegistry.ActiveCount > 0,",
+        "note": "满房间不再被误报为失败（原 !Full，commit 91345e8 修复）。"
+      },
+      {
+        "file": "src/NetPatches.cs",
+        "line": 322,
+        "quote": "_session == null ? -1f : _session.RttMs, NetPact.AtPeace,",
+        "note": "状态行用 AtPeace，非全局 Truce。"
+      },
+      {
+        "file": "src/NetPatches.cs",
+        "line": 2145,
+        "quote": "Truce = NetPact.AtPeace,",
+        "note": "SlowState 发送改用 AtPeace（commit 6cbee0e）。"
+      },
+      {
+        "file": "src/NetPatches.cs",
+        "line": 2398,
+        "quote": "_session == null ? -1f : _session.RttMs, NetPact.AtPeace,",
+        "note": "RefreshHud 用 AtPeace。"
+      },
+      {
+        "file": "src/NetPatches.cs",
+        "line": 2447,
+        "quote": "NetPact.AtPeace, NetPact.Tide, _session == null ? -1f : _session.RttMs,",
+        "note": "BoardText 用 AtPeace。"
+      },
+      {
+        "file": "src/NetPact.cs",
+        "line": 58,
+        "quote": "public static bool AtPeace { get { return WarPairs.Count == 0; } }",
+        "note": "行 52-58 注释：旧代码读全局开关（默认 false）误报『交战』，已由 AtPeace 修正。"
+      },
+      {
+        "file": "src/NetPatches.cs",
+        "line": 2198,
+        "quote": "if (s.Truce != NetPact.Truce) NetPact.SetPact(s.Truce, null);",
+        "note": "全仓仅存两处全局 Truce 之一，属命令执行/阵营开关，非自检行。"
+      },
+      {
+        "file": "src/NetPatches.cs",
+        "line": 2251,
+        "quote": "GetTruce = delegate { return NetPact.Truce; }",
+        "note": "第二处，位于 BuildEnv，非自检行。"
+      }
+    ],
+    "severity": "none",
+    "reachability": "not_applicable：两项假阳性在当前源码均已消除。角色专属层由 GuestOnly/HostOnly 标 NotNeeded=true+Ok=true，Problems/Page 不会计为断裂；所有自检/状态行使用 NetPact.AtPeace，git 历史证实 6cbee0e 已把四处 NetPact.Truce 全部替换。剩余两处 NetPact.Truce 在命令执行环境，与自检无关。"
+  }
+]

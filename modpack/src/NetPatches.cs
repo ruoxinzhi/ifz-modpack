@@ -1325,6 +1325,10 @@ namespace IFZ.ModPack
             // The shared ledger is saved on every autosave - and used to be never read back.
             // Restore purses, bases, convoys, pacts and the ending before peers rejoin.
             NetCoop.Load(AssetDir());
+            // A finished room was saved with Result=1/2 and Tick() short-circuits on
+            // !Running. Without this, reopening after a win could never end again.
+            // An unfinished save keeps its day/order progress on purpose.
+            if (!NetEnding.Running) NetEnding.Reset();
 
             // One listener for the whole room. The old single-session path could not do
             // this: NetLink.Listen accepts one socket and stops listening.
@@ -1655,7 +1659,11 @@ namespace IFZ.ModPack
 
         private static void Leave(string reason)
         {
-            if (_session == null) return;
+            // A host with no guest yet has _session == null but the beacon and the lobby
+            // lease are already live. The old early return skipped every cleanup below,
+            // leaving a ghost room in the lobby and never resetting the ending.
+            if (_session == null && !_hosting && _lobbyReg == null && !NetServer.Running)
+                return;
             _session.Dispose();
             _session = null;
             _hosting = false;

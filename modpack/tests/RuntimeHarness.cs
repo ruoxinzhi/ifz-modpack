@@ -4913,6 +4913,20 @@ public static class Program
                   NetPeerRegistry.Count == 0 && NetPeerRegistry.ActiveCount == 0,
                   "reset leaves no ghost seat");
 
+            // Production leaves PlayerLabelSource at "survivor", so two real guests
+            // arrive with the same name. They must not collapse into one seat: the old
+            // name-only reuse handed the second player the first one's wallet and base.
+            NetPeerRegistry.Reset();
+            NetPeer twinA68 = NetPeerRegistry.Join("survivor");
+            NetPeer twinB68 = NetPeerRegistry.Join("survivor");
+            Check("Stage 63 two live guests sharing a name keep separate seats",
+                  twinA68 != null && twinB68 != null
+                  && twinA68.Owner != twinB68.Owner
+                  && NetPeerRegistry.ActiveCount == 2,
+                  "owners=" + (twinA68 == null ? "null" : twinA68.Owner) + ","
+                           + (twinB68 == null ? "null" : twinB68.Owner));
+            NetPeerRegistry.Reset();
+
             // Real sockets: prove the room server accepts more than one connection. This
             // is the one assertion that would have caught the shipped 1v1 limit directly -
             // NetLink.Listen stops listening after its first accept.
@@ -5584,6 +5598,14 @@ public static class Program
             NetCoop.Arm();
             NetCoop.Gain("res_food_rations", 200f);
             NetCoop.Exit();
+            // The first order is id 0. A guest mirroring it must keep it: the old
+            // ApplyRemote guard treated id<=0 as "no order" and dropped it for 72h.
+            NetObjective.ApplyRemote(0, "res_food_rations", 80f, 0f, 100, 172, false);
+            Check("Stage 68 a guest keeps the first order whose id is zero",
+                  NetObjective.Current != null && NetObjective.Current.Id == 0
+                  && Math.Abs(NetObjective.Current.Goal - 80f) < 0.01f,
+                  "current=" + (NetObjective.Current == null
+                      ? "none" : NetObjective.Current.Id.ToString()));
             NetObjective.Begin(100, 2, 0);
             Check("Stage 68 the order asks for one named resource",
                   NetObjective.Current != null
@@ -5791,6 +5813,16 @@ public static class Program
                   && decodedEnd.Orders == NetEnding.GoalOrders,
                   "day=" + decodedEnd.Day + " orders=" + decodedEnd.Orders);
             NetEnding.Reset();
+            // A stored verdict must not poison the next room in the same process.
+            NetEnding.Import(new NetEnding.Paper
+            {
+                Result = 1, Day = 25, Orders = 4, Reason = "stored win"
+            });
+            bool staleVerdict69 = !NetEnding.Running;
+            NetEnding.Reset();
+            Check("Stage 69 a stored verdict is cleared before a new room",
+                  staleVerdict69 && NetEnding.Running && NetEnding.Current.Day == 0,
+                  "stale=" + staleVerdict69 + " fresh=" + NetEnding.Running);
             NetBases.Reset();
             NetBases.Register("e1", "p0", 0f, 0f, null);
             NetBases.Fallen("e1", 9);

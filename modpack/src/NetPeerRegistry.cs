@@ -92,10 +92,15 @@ namespace IFZ.ModPack
         private static NetPeer JoinLocked(string name)
         {
             string clean = string.IsNullOrEmpty(name) ? "玩家" : name.Trim();
+            // Reuse a seat only when it is OFFLINE. Two live players with the same
+            // display name (production defaults everybody to "survivor") must never
+            // collapse into one - the second arrival used to inherit the first one's
+            // owner id, wallet and base, and NetRoom replace-in-place kicked the first
+            // player offline. A disconnected name still reclaims its old seat.
             for (int i = 0; i < Seats.Count; i++)
-                if (Seats[i].Name == clean)
+                if (!Seats[i].Active && Seats[i].Name == clean)
                 {
-                    if (!Seats[i].Active) Seats[i].Active = true;
+                    Seats[i].Active = true;
                     return Seats[i];
                 }
             if (Full) return null;

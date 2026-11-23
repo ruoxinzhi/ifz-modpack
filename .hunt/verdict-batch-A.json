@@ -1,0 +1,195 @@
+[
+  {
+    "id": "NET-ENDING-STATE-CROSS-ROUND",
+    "verdict": {
+      "label": "真实可达 bug (REAL_BUG)",
+      "claim": "NetEnding 结局状态跨局残留：Reset() 只在 Leave() 调用，开局路径不重置，且存档 Import 会把已结束状态重新灌回静态字段",
+      "evidence": [
+        {
+          "file": "src/NetEnding.cs:33",
+          "quote": "private static State _state = new State();",
+          "note": "_state 是进程级静态字段，跨局共享。"
+        },
+        {
+          "file": "src/NetEnding.cs:37",
+          "quote": "public static bool Running { get { return _state.Result == 0; } }",
+          "note": "Running 直接取 Result。"
+        },
+        {
+          "file": "src/NetEnding.cs:39-42",
+          "quote": "public static void Reset() { _state = new State(); }",
+          "note": "Reset 的唯一实现。"
+        },
+        {
+          "file": "src/NetEnding.cs:68",
+          "quote": "if (!Running) return false;",
+          "note": "Tick() 在 Result 非 0 时短路，第二局再无结局。"
+        },
+        {
+          "file": "src/NetPatches.cs:1680",
+          "quote": "NetEnding.Reset();",
+          "note": "全仓 grep 只此一处调用点，且位于 Leave() 尾部（1677-1680 注释明确承认该 bug）。"
+        },
+        {
+          "file": "src/NetPatches.cs:1658",
+          "quote": "if (_session == null) return;",
+          "note": "Leave() 开头早退：_session 为空时连 Reset() 都到不了。"
+        },
+        {
+          "file": "src/NetPatches.cs:1450",
+          "quote": "if (_session == null) _session = s;",
+          "note": "HostRoom() 不设 _session；只有客人真正连进来（ServiceAccepts）才赋值（1450 行）。"
+        },
+        {
+          "file": "src/NetPatches.cs:1311-1367",
+          "quote": "private static void HostRoom() { ... NetCoop.Load(AssetDir()); ... }",
+          "note": "Host 开局路径（1311-1367）无 NetEnding.Reset()。"
+        },
+        {
+          "file": "src/NetPatches.cs:1327",
+          "quote": "NetCoop.Load(AssetDir());",
+          "note": "Host 开局反而走存档导入。"
+        },
+        {
+          "file": "src/NetCoop.cs:668",
+          "quote": "NetEnding.Import(paper.Ending);",
+          "note": "读档路径直接覆盖 _state，把已结束的 Result=1/2 重新灌回。"
+        },
+        {
+          "file": "src/NetCoop.cs:613 / 623",
+          "quote": "paper.Ending = NetEnding.Export();  /  Ending = NetEnding.Export()",
+          "note": "存档会写出已结束的 ending。"
+        },
+        {
+          "file": "src/NetPatches.cs:1100",
+          "quote": "NetCoop.Save(AssetDir());",
+          "note": "45s 自动存档（1094-1100）会在结局后把 Result=1/2 固化进同一固定目录（AssetDir():1222-1227 固定为 ../IFZ.ModPack）。"
+        },
+        {
+          "file": "src/NetPatches.cs:1455-1466",
+          "quote": "private static void JoinRoom() { ... s.Join(_s.HostIp, _s.Port, fingerprint); ... }",
+          "note": "Join 开局路径无 Reset；客人结局仅靠 OnEnding 广播（1761-1769）。"
+        },
+        {
+          "file": "src/ModPack.cs:536",
+          "quote": "private int ApplyAll()",
+          "note": "ApplyAll 是配置/补丁安装，不触碰 NetEnding。"
+        }
+      ]
+    },
+    "severity": "high",
+    "reachability": "高。正常复玩链：赢/输一局 → Result=1/2 被自动存档 → 点离开（Leave 触发 Reset）→ 再次开房 HostRoom() → NetCoop.Load() → NetEnding.Import() 把 Result=1/2 灌回 → Tick() 因 !Running 永久短路，第二局再无结局。另有 Leave() 早退（_session==null，即房主未等客人加入就离开）连 Reset() 都跳过。候选原描述'不点离开直接开第二局'这一具体触发被 HostRoom/JoinRoom 的 _session 非空门控（1313/1457）部分挡住，但'存档 Import 覆盖读档路径'确实成立且构成真实可达缺陷。"
+  },
+  {
+    "id": "LOBBY-SYNC-HTTP-FREEZE",
+    "verdict": {
+      "label": "真实可达 bug (REAL_BUG)，但性质是'有界 5 秒主线程卡顿'而非永久死锁",
+      "claim": "NetLobby Register/Heartbeat/Unregister/Query 使用同步 WebRequest 阻塞调用线程；主线程调用点确实存在",
+      "evidence": [
+        {
+          "file": "src/NetLobby.cs:188-216",
+          "quote": "using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse()) using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF)) return sr.ReadToEnd();",
+          "note": "Request() 是同步阻塞 I/O，非 .Result/.Wait，故不会异步死锁，但会阻塞调用线程直到响应或超时。"
+        },
+        {
+          "file": "src/NetLobby.cs:196-197",
+          "quote": "req.Timeout = 5000;  req.ReadWriteTimeout = 5000;",
+          "note": "有 5s 超时：单次阻塞有上界，不是无限卡死。"
+        },
+        {
+          "file": "src/NetLobby.cs:210-215",
+          "quote": "catch (Exception e) { ModPackLog.Warn(\"lobby request failed: \" + e.Message); return null; }",
+          "note": "Request 层 catch-all + fail-open 异常隔离；ParseRooms/IsOk/ParseRegistration 亦各有 try/catch。"
+        },
+        {
+          "file": "src/NetLobby.cs:241-242 / 252-254 / 262 / 269",
+          "quote": "string json = Request(BuildApi(url, \"/api/room\"), \"POST\", payload.ToString()); ... return IsOk(Request(..., \"DELETE\", null)); ... return ParseRooms(Request(..., \"GET\", null));",
+          "note": "Register/Heartbeat/Unregister/Search 全部同步走 Request()。"
+        },
+        {
+          "file": "src/NetPatches.cs:1384 / 1361 / 1151",
+          "quote": "_lobbyReg = NetLobby.Register(url, name, _s.Port, ...);",
+          "note": "Register 在 LobbyRegister() 内，由 HostRoom():1361 调用，而 HostRoom 由 TryPendingSession():1151（主线程 Update，使用 Time.unscaledDeltaTime）触发 → 开房按钮会同步阻塞主线程最多约 5s。"
+        },
+        {
+          "file": "src/MenuInject.cs:828-829 / 980",
+          "quote": "SmallButton(_searchRow, \"搜索房间\", 190f, -62f, 150f, 32f, delegate { SearchLobby(); }); ... List<NetLobby.Room> found = NetLobby.Search(LobbyUrl(), q);",
+          "note": "'搜索房间'按钮的 onClick 直接同步调 Search() → 主线程卡顿。"
+        },
+        {
+          "file": "src/NetPatches.cs:1405 / 1669",
+          "quote": "NetLobby.Unregister(MenuInject.LobbyUrl(), _lobbyReg.Code, _lobbyReg.Token);",
+          "note": "Unregister 在 Leave() 路径（主线程）同步执行。"
+        },
+        {
+          "file": "src/NetLobby.cs:302-304",
+          "quote": "_hbThread = new Thread(HeartbeatLoop); _hbThread.IsBackground = true; _hbThread.Start();",
+          "note": "关键反面证据：Heartbeat() 只在后台线程 HeartbeatLoop 里调用（325 行），不阻塞主线程；心跳不是冻结源。"
+        }
+      ]
+    },
+    "severity": "medium",
+    "reachability": "中-高。点'开房'（Register）、'搜索房间'（Search）、'离开联机'（Unregister）时主线程确实同步阻塞，网络差/服务器不可达时最多约 5s UI 卡住（Timeout+ReadWriteTimeout 各 5s，且异常被隔离不会崩溃）。候选所说'永久卡死/死锁'被 5s 超时与异常隔离证伪；真正的心跳在独立后台线程，不受影响。"
+  },
+  {
+    "id": "BEACON-HEARTBEAT-UNGHOST-RACE",
+    "verdict": {
+      "label": "真实可达 bug (REAL_BUG)",
+      "claim": "房主开房后无客人时离开（或 mod reload），Leave() 早退导致 LobbyUnregister/StopBeacon 不执行，心跳线程永久续租 → 幽灵房间；另 StopHeartbeat 不 join，存在在途心跳超过注销请求的竞态，且 token 过期无重注册",
+      "evidence": [
+        {
+          "file": "src/NetPatches.cs:1353-1361",
+          "quote": "_hosting = true;  NetDiscovery.StartBeacon(...);  LobbyRegister();",
+          "note": "HostRoom() 在没有任何客人时就启动了 beacon 和 lobby 注册/心跳。"
+        },
+        {
+          "file": "src/NetPatches.cs:1376 / 1384 / 1391",
+          "quote": "NetLobby.StopHeartbeat(); ... _lobbyReg = NetLobby.Register(...); ... NetLobby.StartHeartbeat(url, _lobbyReg, ...);",
+          "note": "LobbyRegister() 启动心跳线程。"
+        },
+        {
+          "file": "src/NetPatches.cs:1450",
+          "quote": "if (_session == null) _session = s;",
+          "note": "HostRoom 全程未给 _session 赋值；_session 只在 ServiceAccepts 收到第一个客人连接时才设。"
+        },
+        {
+          "file": "src/NetPatches.cs:1658",
+          "quote": "if (_session == null) return;",
+          "note": "决定性证据：无客人房主点'离开联机'→ Leave() 在此早退，其后的 1668 StopBeacon / 1669 LobbyUnregister / 1680 Reset 全部不执行。"
+        },
+        {
+          "file": "src/NetPatches.cs:1668-1669",
+          "quote": "NetDiscovery.StopBeacon();  LobbyUnregister();",
+          "note": "这两个'去幽灵'清理调用位于早退之后，早退时不可达。"
+        },
+        {
+          "file": "src/NetPatches.cs:1400-1410",
+          "quote": "private static void LobbyUnregister() { NetLobby.StopHeartbeat(); if (_lobbyReg != null) { NetLobby.Unregister(...); _lobbyReg = null; } }",
+          "note": "StopHeartbeat 只在 LobbyUnregister（且仅被 Leave:1669 调用）与 LobbyRegister:1376 里出现，早退时二者都不触发。"
+        },
+        {
+          "file": "src/NetLobby.cs:308-313",
+          "quote": "public static void StopHeartbeat() { _hbRunning = false; _hbThread = null; _hbLastError = \"\"; }",
+          "note": "全仓无 Thread.Join()：StopHeartbeat 只置 volatile 标志，不等待在途 HTTP。竞态窗口：在 Heartbeat():325 的 POST（最长 5s）进行中调用 StopHeartbeat，该 POST 仍会在 DELETE 注销之后落地，可能把房间重新续租。"
+        },
+        {
+          "file": "src/NetLobby.cs:322-330",
+          "quote": "while (_hbRunning) { ... bool ok = Heartbeat(_hbUrl, _hbCode, _hbToken, players); _hbLastError = ok ? \"\" : \"暂时联系不上大厅（会重试）\"; ... }",
+          "note": "token 过期/服务端拒绝时 ok=false，仅记错误并用同一 token 无限重试；全仓 Register 只在 NetPatches.cs:1384 一处，无任何心跳失败后的重注册路径 → 房间静默从大厅消失且永不恢复。"
+        },
+        {
+          "file": "src/NetDiscovery.cs:166-170 / 179-190",
+          "quote": "public static void StopBeacon() { _beaconRunning = false; _beaconThread = null; } ... while (_beaconRunning) { ... udp.Send(payload, payload.Length, target); ... Thread.Sleep(1000); }",
+          "note": "beacon 停止同样不 join：StopBeacon 后循环仍可能在下一次检查前多发一帧广播（最长约 1s），客人端 PeerTtlSeconds=4.5s 会短暂保留幽灵 LAN 房间。"
+        },
+        {
+          "file": "src/NetPatches.cs:771-772",
+          "quote": "Leave(\"mod reloading\");  NetDiscovery.Reset();",
+          "note": "RemoveAll() 同样调 Leave()：无客人时早退 → 心跳线程（IsBackground）不会被停；NetDiscovery.Reset() 只清 LAN beacon，不清 lobby 心跳。"
+        }
+      ]
+    },
+    "severity": "high",
+    "reachability": "高。主链：开房 → 等待期间无客人加入 → 点'离开联机'（NetMenus.cs:759 按钮始终存在）→ Leave() 在 1658 早退 → 心跳线程带着 _hbRunning=true 继续每 30s 续租 → 大厅里留下一个搜得到但连不上的幽灵房间，直到进程退出。辅链：StopHeartbeat 无 join 造成在途心跳晚于 DELETE 落地；token 过期无重注册造成房间静默掉线。"
+  }
+]

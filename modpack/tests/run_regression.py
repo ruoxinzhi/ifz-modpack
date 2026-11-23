@@ -2572,12 +2572,13 @@ def main():
     lobby_src = (MOD / "src" / "NetLobby.cs").read_text(encoding="utf-8")
     lobby_srv = (MOD / "tools" / "lobby_server.py").read_text(encoding="utf-8")
     netcfg_src = (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
-    check("Stage 94 lobby client fails open, never blocks the game",
+    check("Stage 94 lobby client fails open with a bounded request",
           "HttpWebRequest" in lobby_src
-          and "req.Timeout = 5000" in lobby_src
+          and "req.Timeout = 2000" in lobby_src
+          and "req.ReadWriteTimeout = 2000" in lobby_src
           and lobby_src.count("catch (Exception") >= 5
           and 'ModPackLog.Warn("lobby request failed' in lobby_src,
-          "a lobby outage must never take down an otherwise healthy room")
+          "a dead lobby costs at most two seconds per click, never a freeze")
     check("Stage 94 lobby server is a directory with expiry and ownership",
           "IFZ_LOBBY_PORT" in lobby_srv
           and "IFZ_LOBBY_TTL" in lobby_srv
@@ -2615,6 +2616,30 @@ def main():
     check("Stage 94 the shipped config exposes the lobby switches",
           all(k in lobby_cfg["Multiplayer"] for k in ("RoomName", "LobbyEnabled", "LobbyUrl")),
           "a fresh install must be able to reach the lobby without recompiling")
+
+    # Stage 95: the 2026-11-23 hidden-bug-hunt fixes. Every contract below is a
+    # guard against reverting the specific source line that caused the defect.
+    objective_src = (MOD / "src" / "NetObjective.cs").read_text(encoding="utf-8")
+    peers_src = (MOD / "src" / "NetPeerRegistry.cs").read_text(encoding="utf-8")
+    check("Stage 95 the guest keeps the first order whose id is zero",
+          "if (id < 0 || string.IsNullOrEmpty(resource))" in objective_src
+          and "if (id <= 0 || string.IsNullOrEmpty(resource))" not in objective_src,
+          "id 0 is a real delivery; id<=0 made the guest drop the first 72-hour order")
+    check("Stage 95 two live guests sharing a name keep separate seats",
+          "if (!Seats[i].Active && Seats[i].Name == clean)" in peers_src
+          and "if (Seats[i].Name == clean)" not in peers_src,
+          "production names every guest survivor; name-only reuse collapses their wallets")
+    check("Stage 95 a host with no guest still tears the room down",
+          "if (_session == null && !_hosting && _lobbyReg == null && !NetServer.Running)"
+          in patches
+          and "if (_session == null) return;\n            _session.Dispose();" not in patches,
+          "an early return left the beacon and the lobby lease live after closing an empty room")
+    check("Stage 95 a stored verdict cannot poison the next room",
+          "if (!NetEnding.Running) NetEnding.Reset();" in patches,
+          "a saved Result=1/2 makes NetEnding.Tick short-circuit forever")
+    check("Stage 95 an in-flight heartbeat is joined before the room is deleted",
+          "t.Join(200)" in lobby_src,
+          "a slow POST landing after the DELETE resurrects a ghost room")
 
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({
