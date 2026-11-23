@@ -2751,7 +2751,7 @@ def main():
           and "s.HostOn(link, _hostFingerprint);" in patches,
           "the host must wrap pending Steam links or nobody can join")
     check("Stage 97 a Steam id in the address box switches the transport",
-          "NetMenuConfig.IsSteamId(_s.HostIp)" in patches
+          "if (SteamP2P.Available && NetMenuConfig.IsSteamId(_s.HostIp)" in patches
           and "SteamP2P.Connect(steamId)" in patches
           and "s.JoinOn(steamLink, fingerprint);" in patches,
           "the join box used to dial ip:port only")
