@@ -525,3 +525,39 @@ quick tunnel（临时 URL）重启即失效，最终实测 HTTP 000 死亡。nam
 
 **仍未覆盖**：完全没有 Steam、且 `IFZ.ModPack` 目录不可写时，`Identity` 退化为进程内随机 id，
 该次会话重连会拿新座位——但不会串到别人家当。
+
+## 二十、Steam P2P 接线：开房不再需要端口映射（1.2.8，2026-11-23）
+
+**背景**：联机大厅只做地址簿，数据是客机直连房主。房主在 NAT 后面又没做端口映射时，客人进不来——
+这就是"有大厅为什么还要配 NAT"的答案。主流游戏"开房即连"靠的不是大厅，而是中继/打洞：
+Steam 游戏用的是 Valve 的 SDR，主机不用碰路由器。
+
+**零件本来就有，只是没接**：`SteamBridge`（反射绑定 Steamworks 的 P2P API）、
+`SteamP2P`（分块/重组/心跳/RTT/按 SteamID 分发）、`SteamLink : INetLink`，
+并且 `AllowP2PPacketRelay(true)` 已开——打洞失败会自动走 Valve 中继。但 `HostRoom` 只监听 TCP、
+`JoinRoom` 只拨 ip:port，所以这套代码一直是死代码，表现为"必须配端口映射"。
+
+**接线**：
+
+- `NetPatches.Tick` 每帧 `SteamP2P.Pump()`，两个角色都要（链路超时和 RTT 都靠它）。
+- `ServiceSteamAccepts()`：主机把 `TakePending()` 拿到的 Steam 链路包成 `NetSession`，
+  与 TCP accept 共用同一套座位分配（`SeatForPeer`）。
+- `JoinRoom`：地址栏是 SteamID（15~20 位数字）且 Steam 可用 → `SteamP2P.Connect` + `JoinOn`；
+  否则仍走 TCP，Steam 不可用或连接失败时自动回退。
+- 大厅：注册带 `steam` 字段（服务端 `_clean_steam` 校验），搜索返回；点「选」时若本机也有 Steam，
+  优先填 SteamID 而不是 IP。
+- 地址栏接受 IP 或 SteamID，仍拒绝 `127.0.0.1` 和垃圾输入。
+
+**效果**：双方都是正版 Steam 时，房主开房后朋友在联机大厅搜到、点「选」、进游戏即连，
+房主不用在路由器上开端口。Steam 打洞失败时自动走 Valve 中继（延迟略高但能连）。
+
+**限制（必须说清）**：
+
+- 只对 Steam 版有效。盗版/离线启动 `SteamBridge.Available=false`，仍走 TCP，需要端口映射或同一局域网。
+- 双方都要有 Steam 且已登录。
+- 中继流量走 Valve 的免费网络，极少数情况下会被限速。
+
+**验证**：回归 **439/439**；`Stage 97` 六条契约钉住 Pump / accept / join / relay / lobby / UI 六处接线，
+并用变异测试确认（断开任一处，对应契约变红）。服务端已部署到 `sg-sgp12.tryaltare.ai:31531`
+（md5 `962110e22f5e5fe71fbf6b4c982f0535`），公网 E2E：注册带 steam → 搜索返回 steam →
+乱填 steam 被丢弃 → 删除，全过。
