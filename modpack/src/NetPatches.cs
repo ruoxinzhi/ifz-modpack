@@ -1668,7 +1668,10 @@ namespace IFZ.ModPack
             // leaving a ghost room in the lobby and never resetting the ending.
             if (_session == null && !_hosting && _lobbyReg == null && !NetServer.Running)
                 return;
-            _session.Dispose();
+            // The host can be alone: _hosting is true while no guest ever connected, so
+            // _session is null here. Disposing it unconditionally threw and aborted the
+            // rest of the teardown (including the mod-reload path).
+            if (_session != null) _session.Dispose();
             _session = null;
             _hosting = false;
             NetFreeze.Thaw();

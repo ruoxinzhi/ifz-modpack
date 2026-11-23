@@ -2663,6 +2663,11 @@ def main():
           in patches
           and "if (_session == null) return;\n            _session.Dispose();" not in patches,
           "an early return left the beacon and the lobby lease live after closing an empty room")
+    check("Stage 95 closing a room with no guest does not dereference a null session",
+          "if (_session != null) _session.Dispose();" in patches
+          and "            _session.Dispose();\n            _session = null;\n            _hosting = false;"
+          not in patches,
+          "the host has no _session until a guest arrives; an unconditional dispose threw")
     check("Stage 95 a stored verdict cannot poison the next room",
           "if (!NetEnding.Running) NetEnding.Reset();" in patches,
           "a saved Result=1/2 makes NetEnding.Tick short-circuit forever")
