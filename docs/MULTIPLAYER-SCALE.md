@@ -446,9 +446,56 @@ tmux `ifz-lobby`。服务器 8080 被平台 HTTPS/Bearer 网关占用（HTTP 400
 
 **验收**：回归 **409/409**（新增 Stage 94 共 15 条）；公网端到端 10 步全过
 （注册→按名字搜→按号码搜→心跳→人数/城市更新→错误 token 拒绝→注销→列表清空）；
+> **后续更新**：quick tunnel 已死亡，2026-11-23 改用平台分配的固定端口直连，见第十八节。
+> 本节的 Cloudflare URL 与 8080 网关说明已过时，仅供历史追溯。
+
 变异测试两处（回环校验、地址上报）共 3 条断言变红后逐字节还原。
 **另一个坑**：`config/modpack.json` 是 `build_presets.py` 生成的，回归每次都会重新生成，
 手改模板必被覆盖。正确修法是改生成器 `MULTIPLAYER` 字典（四个 profile 都加
 `RoomName`/`LobbyEnabled`/`LobbyUrl`），并加契约断言防回退；改完配置**必须重编译**，
 因为配置是 DLL 嵌入资源。最终 DLL md5 `52aea5503de0d81b771bae990fbc08dc`，游戏目录与 `bin/` 完全一致。
 按用户意图删除了 `lan-backup` 的 `Taixu-SG` profile，备份只保留本地 `C:\\backup`。
+
+## 十八、固定端口直连大厅（1.2.7，2026-11-23）
+
+quick tunnel（临时 URL）重启即失效，最终实测 HTTP 000 死亡。named tunnel 需要账号证书，
+且 Cloudflare 免费域名在国内有 DNS 污染，部分玩家不开加速器就到不了。改走**平台分配的固定端口**。
+
+**沙箱真相**：这台服务器不是普通云主机，而是 proot 沙箱 + 自定义 `altare-sshd`
+（`/etc/hosts` 为 `sandbox`，内网 `172.18.x`，公网 `109.122.207.140`）。关键机制：
+- `SERVER_PORT` 环境变量决定 SSH 监听端口，是**建实例/重启时才写入**；面板"网络"页改主端口后
+  **必须重启实例**才生效（改完立刻查 env/进程仍是旧端口，不是缓存，是没重启）。
+- 面板只能分配"对外门牌"，**没有**"外部端口→内部目标端口"的配置项。
+- 8080 被平台 HTTPS 网关占用；新端口在未放行前返回 `upstream connect failed ... os error 10061`。
+
+**突破**：用户把主端口从 31531 改到 28401 并重启实例后，`SERVER_PORT=28401`，SSH 迁到 28401，
+**31531 空出来且网关直通**。实测在 31531 起 HTTP 服务，外网 `http://sg-sgp12.tryaltare.ai:31531/`
+与 `http://109.122.207.140:31531/` 都直接命中内部服务。于是大厅服务改用
+`IFZ_LOBBY_PORT=31531 python3 /root/ifz-lobby/lobby_server.py`，tmux `ifz-lobby`，
+对外固定 URL = `http://sg-sgp12.tryaltare.ai:31531`（**注意是 http，不是 https**）。
+
+**公网端到端全过**：注册（返回房间号）→ 按号搜 → 心跳（body 带 token，人数 1→3 更新）
+→ 删除 → 列表清空 → health。服务端 `lobby_server.py` md5 与本地一致
+（`d3f2eadd5fa906f07db93cce0f9d56f7`）。中文房间名用 Windows curl 直发会失败（GBK 编码），
+游戏客户端走 UTF-8 不受影响。
+
+**配置与 DLL 同步**：大厅 URL 三处改动——`NetLobby.DefaultUrl`、`build_presets.py` 的
+`LOBBY_URL`、游戏目录 `IFZ.ModPack/modpack.json`；版本号 `ModPackInfo.Version` 统一为 1.2.7
+（原源码 1.2.5 与文档 1.2.7 不一致，验收脚本会报出来）。回归 **409/409** 全绿
+（Stage 94 URL 断言从旧 Cloudflare URL 改为新固定 URL）；新 DLL md5
+`4cca20b52129d23b49ad8767bea5fb90`，游戏目录与 `bin/` 一致。
+
+**重大部署坑（务必记住）**：`install.py --force --sync-config --verify` 报 `VERIFY: PASS`，
+但游戏目录 DLL 与配置**根本没被覆盖**（md5 仍是旧值、URL 仍是死的 Cloudflare）。
+提权重跑也一样——不是沙箱写重定向。根因在 install.py 的 `--force` 分支：先 `uninstall(args)`
+还原旧文件，再 `install(args)`，但 copy 未真正生效。**最终用手动 `cp -f` 才同步成功**。
+结论：`--verify PASS` 后**必须 md5 复核**，不一致就直接手动 copy DLL + 同步 `modpack.json`。
+此 bug 待修。
+
+**沙箱无开机自启**：tini + entrypoint，无 cron/systemd/rc.local，服务器重启后大厅服务不会自动拉起。
+重启后需手动执行 `IFZ_LOBBY_PORT=31531 python3 /root/ifz-lobby/lobby_server.py`。
+
+**验收脚本**：`modpack/tools/check_live_log.py` 只读日志、只看最后一次 bootstrap 之后的信号，
+避免多次启动叠加造成假绿。默认路径 `%USERPROFILE%\AppData\LocalLow\JutsuGames\Infection Free Zone\IFZ.ModPack.log`
+（Unity persistentDataPath 在 LocalLow，不是 LOCALAPPDATA）。支持 `--log/--expect/--role host|guest|solo`；
+大厅项缺失标注"环境未就绪，非代码 bug"。已双向验证（旧日志报红、合成 1.2.7 日志报绿）。

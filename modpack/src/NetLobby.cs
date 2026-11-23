@@ -25,7 +25,7 @@ namespace IFZ.ModPack
     public static class NetLobby
     {
         /// <summary>大厅地址。可在 modpack.json 的 Multiplayer.LobbyUrl 覆盖。</summary>
-        public const string DefaultUrl = "https://forgotten-bacterial-dealers-person.trycloudflare.com";
+        public const string DefaultUrl = "http://sg-sgp12.tryaltare.ai:31531";
         /// <summary>房主保活间隔（秒）。服务端 TTL 默认 90 秒，留 3 倍余量。</summary>
         public const int HeartbeatSeconds = 30;
         /// <summary>房间号字符表，去掉 O/0/I/1 等易混字符，与服务端一致。</summary>

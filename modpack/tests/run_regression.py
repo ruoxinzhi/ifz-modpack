@@ -2601,7 +2601,7 @@ def main():
           and "SetActive(_roomRow, host)" in menu,
           "guests search a name or code; the returned address still dials peer to peer")
     check("Stage 94 lobby url is configurable, with one documented default",
-          "https://forgotten-bacterial-dealers-person.trycloudflare.com" in lobby_src
+          "public const string DefaultUrl = \"http://sg-sgp12.tryaltare.ai:31531\";" in lobby_src
           and "public string LobbyUrl = NetLobby.DefaultUrl;" in patches
           and "public static string LobbyUrl()" in menu
           and           "RoomName" in netcfg_src,

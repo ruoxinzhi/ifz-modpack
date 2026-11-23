@@ -35,8 +35,8 @@ DEFAULT_LOG = os.path.join(
 )
 
 # 源码里 ModPack.cs 的版本常量才是 DLL 真正会打印的值。
-# 文档/git 叫 1.2.7, 但源码常量目前是 1.2.5, 这个不一致脚本会报出来。
-SOURCE_VERSION = "1.2.5"
+# 已统一为 1.2.7; 若以后又改常量, 这里要同步。
+SOURCE_VERSION = "1.2.7"
 DOC_VERSION = "1.2.7"
 
 # 每条判据: (key, 大白话标题, 匹配用的子串(可多个或), 分类, 角色门槛)
