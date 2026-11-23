@@ -16,6 +16,12 @@ namespace IFZ.ModPack
         public int Port = 7777;
         public string HostIp = "127.0.0.1";
         public string PlayerName = "";
+        /// <summary>房间名，注册到联机大厅供别人搜索；留空则用默认名。</summary>
+        public string RoomName = "";
+        /// <summary>是否把房间登记到联机大厅。关掉仍可用局域网发现 / 手动 IP。</summary>
+        public bool LobbyEnabled = true;
+        /// <summary>大厅地址；指向自建服务器，默认 sg-sgp12.tryaltare.ai:8080。</summary>
+        public string LobbyUrl = NetLobby.DefaultUrl;
         public string CommandedFraction = "Bandits";
         public float TideStep = 0.25f;
         /// <summary>Seats are hostile to each other unless a truce is set.</summary>
@@ -40,6 +46,8 @@ namespace IFZ.ModPack
         private static NetSession _session;
         private static readonly NetDelta _delta = new NetDelta();
         private static bool _hosting;
+        /// <summary>联机大厅注册信息；只有房主注册成功才非空。</summary>
+        private static NetLobby.Registration _lobbyReg;
         /// <summary>
         /// This machine's seat in the room. The host owns p0; a guest learns its own seat
         /// from Welcome. Everything attributed to "me" reads this instead of assuming
@@ -306,8 +314,12 @@ namespace IFZ.ModPack
             NetMenus.MySeat = delegate { return _mySeat; };
             NetMenus.StatusLine = delegate
             {
+                // A refused action or a failed host bind is the one thing the player
+                // needs to see next. The bare stage line used to overwrite it.
+                try { string alert = NoticeLine(); if (alert.Length > 0) return alert; }
+                catch (Exception) { }
                 string live = NetView.HudLine(SessionActive, PeerName,
-                    _session == null ? -1f : _session.RttMs, NetPact.Truce,
+                    _session == null ? -1f : _session.RttMs, NetPact.AtPeace,
                     _hosting, NetBases.Count > 0 ? NetBases.Line() : "");
                 if (!string.IsNullOrEmpty(live)) return live;
                 // Not connected yet: say which stage we are at instead of a bare 未连接.
@@ -478,21 +490,33 @@ namespace IFZ.ModPack
                 else PushNotice("已捐 " + amount.ToString("0") + " 给联合订单", 6f);
             };
             NetMenus.ObjectiveLine = delegate { return NetObjective.Line(); };
-            // One string a player can paste into Discord. Steam id when Steam is on,
-            // ip:port otherwise - the two ways this room can be reached.
+            // The room code is ip:port - the only string the join fields can dial.
+            // The old code shared a Steam id (never used to route a TCP connection) or
+            // 127.0.0.1 (loops back on the guest), so "send to a friend" could not work.
             NetMenus.RoomCode = delegate
             {
-                if (_hosting && SteamBridge.Available && SteamBridge.MySteamId != 0)
-                    return SteamBridge.MySteamIdText;
-                if (_hosting) return _s == null ? "" : _s.HostIp + ":" + _s.Port;
-                return _session == null ? "" : NetPeerRegistry.NameOf(_session.MyOwner);
+                if (!_hosting) return "";   // a guest has no room to hand out
+                // 大厅房间号优先：朋友在联机页搜这个号就能找到，不用抄 IP。
+                if (_lobbyReg != null && !string.IsNullOrEmpty(_lobbyReg.Code))
+                    return _lobbyReg.Code;
+                string ip = LanAddress();
+                if (string.IsNullOrEmpty(ip)) ip = _s == null ? "" : _s.HostIp;
+                if (string.IsNullOrEmpty(ip) || ip == "127.0.0.1") return "";
+                return ip + ":" + (_s == null ? 7777 : _s.Port);
             };
             NetMenus.CopyRoomCode = delegate
             {
                 Func<string> code = NetMenus.RoomCode;
                 string text = code == null ? "" : code();
-                if (string.IsNullOrEmpty(text)) { PushNotice("还没有房间号"); return; }
-                if (CopyToClipboard(text)) PushNotice("已复制：" + text, 6f);
+                if (string.IsNullOrEmpty(text))
+                {
+                    PushNotice(_hosting ? "房间还没开好，稍等再复制" : "房间号请向房主要", 6f);
+                    return;
+                }
+                if (CopyToClipboard(text))
+                    PushNotice(_lobbyReg != null
+                        ? "已复制房间号 " + text + "（发给朋友，让他在联机大厅搜这个号）"
+                        : "已复制：" + text + "（发给朋友，IP 和端口分开填）", 8f);
                 else PushNotice("房间号：" + text, 8f);
             };
             NetMenus.ScoreLine = delegate { return NetWar.ScoreLine(); };
@@ -1306,8 +1330,14 @@ namespace IFZ.ModPack
             // this: NetLink.Listen accepts one socket and stops listening.
             if (!NetServer.Start(_s.Port))
             {
+                // The player picked "host" and would otherwise sit in front of a room that
+                // never existed: say it, and say what to do about it.
                 ModPackLog.Warn("host: cannot listen on port " + _s.Port
                                 + " (" + NetServer.LastError + ")");
+                PushNotice("端口 " + _s.Port + " 没开成（可能被占用）。换一个端口，"
+                           + "或关掉占用它的程序再试。", 20f);
+                ModPackHud.SetNetLine("开房失败：端口 " + _s.Port + " 被占用");
+                _pendingSession = null;
                 return;
             }
             _hostPort = _s.Port;
@@ -1326,8 +1356,70 @@ namespace IFZ.ModPack
                 delegate { return NetPeerRegistry.ActiveCount; });
             ModPackLog.Info("hosting on port " + _s.Port
                             + " | seats=" + NetPeerRegistry.MaxPeers);
-            PushNotice("房间开好了：端口 " + _s.Port
-                       + " · 按 Esc →「联机」可以复制房间号发给朋友", 15f);
+
+            // 把房间登记到联机大厅：朋友不用问 IP，搜房间名或房间号就能找到。
+            LobbyRegister();
+
+            PushNotice(_lobbyReg == null
+                ? "房间开好了：端口 " + _s.Port + " · 把 IP 和端口发给朋友（大厅暂时没连上）"
+                : "房间开好了：房间号 " + _lobbyReg.Code
+                  + " · 让朋友在联机大厅搜这个号或房间名", 15f);
+        }
+
+        /// <summary>
+        /// 房主开房后把房间登记到联机大厅。失败只写日志：局域网发现与手动 IP 仍然可用，
+        /// 大厅是增强不是前置条件。
+        /// </summary>
+        private static void LobbyRegister()
+        {
+            _lobbyReg = null;
+            NetLobby.StopHeartbeat();
+            if (_s == null || !_s.LobbyEnabled) return;
+            string name = _s.RoomName;
+            if (string.IsNullOrEmpty(name)) name = PlayerLabelForRoom();
+            if (string.IsNullOrEmpty(name)) name = "IFZ 房间";
+            try
+            {
+                string url = MenuInject.LobbyUrl();
+                _lobbyReg = NetLobby.Register(url, name, _s.Port,
+                    CityName(), NetPeerRegistry.ActiveCount, LanAddress());
+                if (_lobbyReg == null)
+                {
+                    ModPackLog.Warn("lobby register failed; room still open on LAN");
+                    return;
+                }
+                NetLobby.StartHeartbeat(url, _lobbyReg,
+                    delegate { return NetPeerRegistry.ActiveCount; });
+                ModPackLog.Info("lobby registered | code=" + _lobbyReg.Code + " name=" + name);
+                SetMenuRoomCode(_lobbyReg.Code);
+            }
+            catch (Exception e) { ModPackLog.Warn("lobby register error: " + e.Message); }
+        }
+
+        /// <summary>关房时注销大厅房间，不留幽灵条目；心跳一起停。</summary>
+        private static void LobbyUnregister()
+        {
+            NetLobby.StopHeartbeat();
+            if (_lobbyReg != null)
+            {
+                NetLobby.Unregister(MenuInject.LobbyUrl(), _lobbyReg.Code, _lobbyReg.Token);
+                ModPackLog.Info("lobby unregistered | code=" + _lobbyReg.Code);
+                _lobbyReg = null;
+            }
+            SetMenuRoomCode("");
+        }
+
+        /// <summary>主菜单面板可能已关闭；反射调用，找不到就默默跳过。</summary>
+        private static void SetMenuRoomCode(string code)
+        {
+            try
+            {
+                Type mi = ReflectionUtil.FindType("IFZ.ModPack.MenuInject");
+                MethodInfo set = mi == null ? null
+                    : mi.GetMethod("SetRoomCode", BindingFlags.Public | BindingFlags.Static);
+                if (set != null) set.Invoke(null, new object[] { code });
+            }
+            catch (Exception) { }
         }
 
         /// <summary>
@@ -1379,7 +1471,9 @@ namespace IFZ.ModPack
             if (string.IsNullOrEmpty(reason)) return "连接结束";
             string r = reason;
             if (r.IndexOf("connection lost", StringComparison.OrdinalIgnoreCase) >= 0)
-                return "和对方的连接断了，检查网络后重新开房";
+                return _hosting
+                    ? "有客人掉线了，房间还在，等他重连"
+                    : "和房主的连接断了，检查网络后回主菜单重新加入房间";
             if (r.IndexOf("could not reach", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "连不上对方，确认地址对、防火墙放行";
             if (r.IndexOf("different map", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -1403,6 +1497,31 @@ namespace IFZ.ModPack
                 return gid == null ? null : gid.Invoke(structure, null) as string;
             }
             catch (Exception) { return null; }
+        }
+
+        /// <summary>
+        /// First non-loopback IPv4 of this machine. The host's room code must be an
+        /// address a friend can actually dial: 127.0.0.1 loops back on THEIR machine,
+        /// and a Steam id is not a route at all in this build.
+        /// </summary>
+        private static string LanAddress()
+        {
+            try
+            {
+                System.Net.IPAddress[] addrs = System.Net.Dns.GetHostAddresses(
+                    System.Net.Dns.GetHostName());
+                for (int i = 0; i < addrs.Length; i++)
+                {
+                    if (addrs[i].AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+                        continue;
+                    string s = addrs[i].ToString();
+                    if (s == "127.0.0.1" || s.StartsWith("169.254.", StringComparison.Ordinal))
+                        continue;
+                    return s;
+                }
+            }
+            catch (Exception) { }
+            return "";
         }
 
         private static string PlayerLabelForRoom()
@@ -1489,7 +1608,13 @@ namespace IFZ.ModPack
             PushNotice("正在加载房主的城市，请稍等（可能要几分钟）…", 180f);
             if (LoadCity(s.OfferedTx, s.OfferedTy, s.OfferedZoom))
                 ModPackLog.Info("host city load requested");
-            else ModPackLog.Warn("host city load failed - please pick the city manually");
+            else
+            {
+                // The player was told "loading, please wait" - silence here left them
+                // staring at that line forever with no way to proceed.
+                ModPackLog.Warn("host city load failed - please pick the city manually");
+                PushNotice("没能自动进房主的城市。请回主菜单手动选和房主一样的城市再进图。", 20f);
+            }
         }
 
         /// <summary>Invoke the game's public city loader by reflection.</summary>
@@ -1541,7 +1666,8 @@ namespace IFZ.ModPack
             _delta.Clear();
             NetView.SetBoardOpen(false);
             NetDiscovery.StopBeacon();
-            NetServer.Stop();          // stop accepting new TCP guests
+            LobbyUnregister();          // 大厅里也下架，别留搜得到却连不上的幽灵房间
+            NetServer.Stop();           // stop accepting new TCP guests
             SteamP2P.Reset();          // and forget every Steam peer
             NetRoom.Reset();            // every guest socket is gone with the session
             NetPeerRegistry.Reset();   // leaving the room frees every seat
@@ -2016,7 +2142,7 @@ namespace IFZ.ModPack
                 HqX = hx,
                 HqZ = hz,
                 Tide = NetPact.Tide,
-                Truce = NetPact.Truce,
+                Truce = NetPact.AtPeace,
                 Food = (int)NetTreasury.Get("res_food_rations"),
                 Ammo = (int)NetTreasury.Get("res_ammo"),
                 Wood = (int)NetTreasury.Get("res_wood"),
@@ -2269,7 +2395,7 @@ namespace IFZ.ModPack
             // link is, and how the bases stand. Diagnostics live on Alt+J; a real problem
             // (order refused, link dropped, a layer dead) gets its own line below.
             string line = NetView.HudLine(SessionActive, PeerName,
-                _session == null ? -1f : _session.RttMs, NetPact.Truce,
+                _session == null ? -1f : _session.RttMs, NetPact.AtPeace,
                 _hosting, NetBases.Count > 0 ? NetBases.Line() : "");
             if (NetCoop.Armed) line += " · " + (_hosting ? NetTreasury.Line() : GuestPurseLine());
             if (NetBuild.SiteCount > 0) line += " · 工地 " + NetBuild.SiteCount;
@@ -2318,7 +2444,7 @@ namespace IFZ.ModPack
                 });
             }
             string text = NetView.BoardText(blips, _hasHq, _hqX, _hqZ,
-                NetPact.Truce, NetPact.Tide, _session == null ? -1f : _session.RttMs,
+                NetPact.AtPeace, NetPact.Tide, _session == null ? -1f : _session.RttMs,
                 NetBases.All, NetRegions.TradeHintLine(_mySeat));
             BoardPanel.Show(text);
         }

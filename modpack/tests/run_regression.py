@@ -825,7 +825,7 @@ def main():
     diag = (MOD / "src" / "NetDiag.cs").read_text(encoding="utf-8")
     check("Stage 45 the self-check covers every layer",
           all(name in diag for name in (
-              "\"会话\"", "\"世界时钟\"", "\"B 的钱袋\"", "\"建筑目录\"", "\"工地\"",
+              "\"会话\"", "\"世界时钟\"", "\"钱袋\"", "\"建筑目录\"", "\"工地\"",
               "\"施工队\"", "\"建筑同步\"", "\"建筑接管\"", "\"人员镜像\"", "\"队伍\"",
               "\"尸潮\"", "\"原生建造菜单\"", "\"输入守卫\"", "\"本地先执行\"")),
           "eleven reflection spines, eleven rows")
@@ -991,7 +991,7 @@ def main():
     check("Stage 51 panel labels stay inside the 680px card",
           'Text(panel, "1  选玩法", 17, -235f' in menu
           and 'Text(panel, "2  连接设置", 17, -210f' in menu
-          and '"正在找同一WiFi里的房间…", 13, -100f, -116f, 420f' in menu
+          and '"正在找同一WiFi里的房间…", 13, -100f, -182f, 420f' in menu
           and "搜索中…（也可以手动填地址）" not in menu,
           "left-aligned text is centered at -340 + width/2, not at the old -268")
     check("Stage 51 the IP field is a wired TMP_InputField",
@@ -1003,6 +1003,14 @@ def main():
     check("Stage 51 every custom button sets its targetGraphic",
           menu.count('Set(btn, "targetGraphic"') >= 3,
           "without targetGraphic the Button reads as inert")
+    check("Stage 51 the host sees no guest fields and discovery fills both halves",
+          "SetActive(_ipRow, join)" in menu
+          and "SetActive(_findRow, join)" in menu
+          and "SetActive(_portRow, join || host)" in menu
+          and "SetInputText(_portField, p.Port.ToString());" in menu
+          and "开房填房间名，加入填地址或搜房间" in menu,
+          "a host used to stare at IP, password and Steam boxes that did nothing; "
+          "one beacon click now fills IP and port together")
     check("Stage 51 starting a session shows the next step",
           'if (_status != null) SetStatus(next)' in menu
           and "开房已就绪" in menu and "加入已就绪" in menu,
@@ -1267,12 +1275,14 @@ def main():
           and "NetMenus.Ban = delegate(string owner)" in patches_src
           and "guest.Dispose();" in patches_src,
           "kick closes the socket, ban also writes the list")
-    check("Stage 66 joining by Steam id is offered next to the IP field",
-          "public static bool ValidSteamId(string text)" in
-          (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
-          and "m[\"SteamId\"]" in (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
-          and "房主 Steam 号" in menu,
-          "the id is the route; the IP stays as the LAN fallback")
+    check("Stage 66 dead password/Steam inputs are gone from the join panel",
+          "房主 Steam 号" not in menu
+          and "房间密码（可空）" not in menu
+          and "ValidSteamId" not in (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
+          and "m[\"SteamId\"]" not in (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
+          and "m[\"Password\"]" not in (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8"),
+          "JoinRoom dials HostIp:Port over TCP and no code calls SetPassword; "
+          "collecting either field only lied to the player")
 
     # ---- Stage 66: transport abstraction, password, moderation -----------------
     steam_src = (MOD / "src" / "NetSteam.cs").read_text(encoding="utf-8")
@@ -1305,12 +1315,14 @@ def main():
           and "NetMenus.Ban = delegate(string owner)" in patches_src
           and "guest.Dispose();" in patches_src,
           "kick closes the socket, ban also writes the list")
-    check("Stage 66 joining by Steam id is offered next to the IP field",
-          "public static bool ValidSteamId(string text)" in
-          (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
-          and "m[\"SteamId\"]" in (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
-          and "房主 Steam 号" in menu,
-          "the id is the route; the IP stays as the LAN fallback")
+    check("Stage 66 dead password/Steam inputs are gone from the join panel",
+          "房主 Steam 号" not in menu
+          and "房间密码（可空）" not in menu
+          and "ValidSteamId" not in (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
+          and "m[\"SteamId\"]" not in (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
+          and "m[\"Password\"]" not in (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8"),
+          "JoinRoom dials HostIp:Port over TCP and no code calls SetPassword; "
+          "collecting either field only lied to the player")
 
     # ---- Stage 67: districts and physical trade ---------------------------------
     trade_src = (MOD / "src" / "NetTrade.cs").read_text(encoding="utf-8")
@@ -2458,6 +2470,151 @@ def main():
           and "FontFromPanel(panel) ?? Font()" in panel90
           and "GetComponentsInChildren" in panel90,
           "an int size failed the assignment and no TMP asset meant boxes for CJK")
+
+    # Stage 91: the rest of the live log. A protected member asked for as public killed a
+    # whole layer; an int size on a TMP label was refused; a failed listen left the player
+    # with no explanation; and the HUD announced 交战 to a room where nobody was fighting.
+    over91 = (MOD / "src" / "OverwatchSystem.cs").read_text(encoding="utf-8")
+    pact91 = (MOD / "src" / "NetPact.cs").read_text(encoding="utf-8")
+    check("Stage 91 the overwatch layer can actually bind",
+          'GetMethod("GetHeight",\n                    BindingFlags.Public | BindingFlags.NonPublic'
+          in over91
+          and "public static bool AtPeace" in pact91,
+          "GetHeight is protected: a public-only lookup returned null and every "
+          "day/night view-range bonus stayed inert")
+
+    check("Stage 91 the room reads as peace until somebody declares war",
+          patches_src.count("NetPact.AtPeace") == 4
+          and "NetPact.Truce, NetPact.Tide" not in patches_src
+          and "Truce = NetPact.AtPeace," in patches_src,
+          "the HUD used the global switch, which starts false, so two friends were "
+          "told they were at war while the pair matrix was empty")
+
+    check("Stage 91 a refused label size and a refused port are both visible",
+          'SetChecked(txt, "fontSize", (float)size, "label size");' in menus89
+          and "端口 \" + _s.Port + \" 没开成" in patches_src
+          and "开房失败：端口 " in patches_src,
+          "the coop panel kept the default font size, and a busy port looked like a "
+          "room that simply never appeared")
+
+    check("Stage 93 the room code is a dialable address, not a Steam id or own seat",
+          "private static string LanAddress()" in patches_src
+          and 'if (!_hosting) return "";   // a guest has no room to hand out' in patches_src
+          and "return ip + \":\" + (_s == null ? 7777 : _s.Port);" in patches_src
+          and "NetPeerRegistry.NameOf(_session.MyOwner)" not in patches_src
+          and "SteamBridge.MySteamIdText" not in patches_src,
+          "a guest copied their own seat and a host copied a Steam id or 127.0.0.1; "
+          "none of those could be dialed by a friend")
+    check("Stage 93 misleading room/status text is gone from the pause menu",
+          '"和战", 30, y, 56, 26' not in pausemenu
+          and '"选为对手", 30, y, 72, 26' in pausemenu
+          and "点行不会立刻开战" in pausemenu
+          and '"扫描中"' not in diag
+          and '"句柄 " +' not in diag
+          and '"B 的钱袋"' not in diag
+          and "－ 号项本角色不用" in diag,
+          "a row click used to declare war immediately, and the self-check leaked "
+          "internal handles while showing a placeholder scan status")
+    check("Stage 93 a failed city load and a guest disconnect say what to do",
+          "没能自动进房主的城市" in patches_src
+          and "检查网络后回主菜单重新加入房间" in patches_src
+          and '"和对方的连接断了，检查网络后重新开房"' not in patches_src,
+          "the guest was told to re-host a room they cannot host, and a failed "
+          "auto-load left them waiting forever")
+
+    # Stage 92: NPC AI refinement hooks must bind to real 0.26.10.21 consumers. A
+    # wrong type/method name makes Harmony silently skip the patch and every rule
+    # becomes a placebo, so assert the exact names the decompiled corpus uses.
+    npcai = (MOD / "src" / "NpcAiSystem.cs").read_text(encoding="utf-8")
+    modpack_src = (MOD / "src" / "ModPack.cs").read_text(encoding="utf-8")
+    corpus_selector = (ROOT / "decompiled" / "Ifz" / "Gameplay" / "Units" /
+                       "Characters" / "OpponentSelector.cs").read_text(encoding="utf-8")
+    corpus_target = (ROOT / "decompiled" / "Ifz" / "Gameplay" / "Units" /
+                     "Enemy" / "TargetSelector.cs").read_text(encoding="utf-8")
+    corpus_char = (ROOT / "decompiled" / "Ifz" / "Gameplay" / "Units" /
+                   "Characters" / "Character.cs").read_text(encoding="utf-8")
+    corpus_worker = (MOD.parent / "decompiled" / "Ifz" / "Gameplay" / "Units" /
+                     "Workers" / "AI" / "WorkerBehaviour.cs")
+    check("Stage 92 soldier return-fire binds the real auto-fire target picker",
+          "Gameplay.Units.Characters.OpponentSelector" in npcai
+          and '"SelectTarget"' in npcai and '"_targetCharacter"' in npcai
+          and "public ICharacter SelectTarget(IGroup nearestEnemy)" in corpus_selector
+          and "character.OpponentSelector.SelectTarget(group)" in
+              (ROOT / "decompiled" / "Ifz" / "Gameplay" / "Units" / "States" /
+               "IdleState.cs").read_text(encoding="utf-8"),
+          "the real consumer is IdleState.Execute -> OpponentSelector.SelectTarget")
+    check("Stage 92 horde focus binds the real public appetite scorer",
+          "Gameplay.Units.Enemy.TargetSelector" in npcai
+          and '"GetTargetAppetite"' in npcai
+          and "public float GetTargetAppetite(ITargetable target, bool areInSameBuilding)" in corpus_target
+          and "Player" not in npcai.split("GetTargetAppetite")[0][-40:],
+          "GetTargetAppetite is public and returns the score we multiply")
+    check("Stage 92 worker flee binds the real visibility gate used only by workers",
+          "Gameplay.Units.Characters.Character" in npcai
+          and '"IsVisibleByEnemiesThatCanAttack"' in npcai
+          and "public bool IsVisibleByEnemiesThatCanAttack()" in corpus_char
+          and corpus_worker.exists()
+          and "_character.IsVisibleByEnemiesThatCanAttack()" in corpus_worker.read_text(encoding="utf-8"),
+          "the only consumer of the visibility gate is WorkerBehaviour.RunAwayFromEnemy")
+    check("Stage 92 the layer is wired into config, apply, teardown and the ready log",
+          "public NpcAiSection NpcAi = new NpcAiSection();" in modpack_src
+          and "NpcAiPatches.Apply(_config)" in modpack_src
+          and "NpcAiPatches.RemoveAll()" in modpack_src
+          and '" npcai=" + npcai' in modpack_src,
+          "a new Harmony id must be applied and torn down like every other layer")
+    check("Stage 92 every hook fails open on a reflection miss",
+          npcai.count("catch (Exception") >= 6
+          and "if (attacker == null || ReferenceEquals(attacker, __result)) return;" in npcai
+          and "__result <= float.MinValue + 1f" in npcai,
+          "a broken spine must leave vanilla behaviour, never crash or revive a sentinel")
+
+    # Stage 94: 联机大厅 —— 只做房间登记与搜索，游戏数据仍端到端直连。
+    lobby_src = (MOD / "src" / "NetLobby.cs").read_text(encoding="utf-8")
+    lobby_srv = (MOD / "tools" / "lobby_server.py").read_text(encoding="utf-8")
+    netcfg_src = (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
+    check("Stage 94 lobby client fails open, never blocks the game",
+          "HttpWebRequest" in lobby_src
+          and "req.Timeout = 5000" in lobby_src
+          and lobby_src.count("catch (Exception") >= 5
+          and 'ModPackLog.Warn("lobby request failed' in lobby_src,
+          "a lobby outage must never take down an otherwise healthy room")
+    check("Stage 94 lobby server is a directory with expiry and ownership",
+          "IFZ_LOBBY_PORT" in lobby_srv
+          and "IFZ_LOBBY_TTL" in lobby_srv
+          and "secrets.token_hex(16)" in lobby_srv
+          and "def _prune_locked" in lobby_srv
+          and "q not in code.lower()" in lobby_srv
+          and "GET  /api/rooms?q=<关键词>" in lobby_srv,
+          "the server maps name -> address, expires stale rooms and guards takeover")
+    check("Stage 94 host registers and unregisters around the session",
+          "LobbyRegister();" in patches
+          and "LobbyUnregister();" in patches
+          and "NetLobby.StartHeartbeat" in patches
+          and "lobby registered | code=" in patches
+          and "lobby unregistered | code=" in patches,
+          "a room shown in the lobby must disappear when its host leaves")
+    check("Stage 94 the shared code is a searchable room number, not a raw IP",
+          "_lobbyReg.Code" in patches
+          and 'if (!_hosting) return "";   // a guest has no room to hand out' in patches
+          and "NetLobby.Search" in menu
+          and "PickLobbyRoom" in menu
+          and "SetActive(_roomRow, host)" in menu,
+          "guests search a name or code; the returned address still dials peer to peer")
+    check("Stage 94 lobby url is configurable, with one documented default",
+          "https://forgotten-bacterial-dealers-person.trycloudflare.com" in lobby_src
+          and "public string LobbyUrl = NetLobby.DefaultUrl;" in patches
+          and "public static string LobbyUrl()" in menu
+          and           "RoomName" in netcfg_src,
+          "a custom lobby server must be possible without recompiling")
+    check("Stage 94 a tunneled host declares its own dialable address",
+          'payload["ip"] = ip;' in lobby_src
+          and "public static bool DialableIp" in lobby_src
+          and "LanAddress());" in patches,
+          "the tunnel arrives from loopback; without a declared address every room would point at 127.0.0.1")
+    lobby_cfg = json.loads((MOD / "config" / "modpack.json").read_text(encoding="utf-8"))
+    check("Stage 94 the shipped config exposes the lobby switches",
+          all(k in lobby_cfg["Multiplayer"] for k in ("RoomName", "LobbyEnabled", "LobbyUrl")),
+          "a fresh install must be able to reach the lobby without recompiling")
 
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({

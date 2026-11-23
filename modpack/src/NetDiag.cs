@@ -51,9 +51,10 @@ namespace IFZ.ModPack
             {
                 Label = "房间人数",
                 // Full is the healthy end of capacity, not a failure; an empty seat table
-                // is the state worth flagging.
+                // is the state worth flagging. "含你" stops the host reading 1/8 as one
+                // stranger sitting across from them.
                 Ok = NetPeerRegistry.ActiveCount > 0,
-                Detail = Safe(NetPeerRegistry.Line())
+                Detail = Safe(NetPeerRegistry.Line()) + "（含你）"
             });
 
             items.Add(GuestOnly(hosting, "世界时钟",
@@ -63,7 +64,7 @@ namespace IFZ.ModPack
 
             items.Add(new Item
             {
-                Label = "B 的钱袋",
+                Label = "钱袋",
                 Ok = NetTreasury.Native,
                 Detail = NetTreasury.Native ? Safe(NetTreasury.Line()) : Safe(NetTreasury.Unavailable)
             });
@@ -95,7 +96,7 @@ namespace IFZ.ModPack
 
             items.Add(HostOnly(hosting, "建筑同步",
                 NetSync.Bound,
-                "扫描中",
+                "已接管原版建造层",
                 Safe(NetSync.Unavailable)));
 
             items.Add(new Item
@@ -117,7 +118,7 @@ namespace IFZ.ModPack
                 Label = "队伍",
                 Ok = NetGroups.Bound,
                 Detail = NetGroups.Bound
-                    ? Safe(NetGroups.Line()) + " · 句柄 " + NetGroups.HandleCount
+                    ? Safe(NetGroups.Line())
                     : Safe(NetGroups.Unavailable)
             });
 
@@ -256,7 +257,7 @@ namespace IFZ.ModPack
             List<Item> items = Collect(hosting);
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("联机自检　" + (hosting ? "房主" : "客机")
-                          + "（斜杠项本角色不用）");
+                          + "（－ 号项本角色不用）");
             sb.AppendLine();
             for (int i = 0; i < items.Count; i++)
             {

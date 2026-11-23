@@ -3305,7 +3305,7 @@ public static class Program
             NetView.ShowChat("借个火");
             string chat31 = NetView.BoardText(blips31, true, 0f, 0f, true, 1.5f, 42f);
             Check("Stage 31 chat reaches the board in plain words",
-                  chat31.Contains("房里说：借个火") && chat31.Contains("休战"), "");
+                  chat31.Contains("房里说：借个火") && chat31.Contains("和平"), "");
             NetView.ShowChat("");
             NetView.Reset();
 
@@ -4094,7 +4094,7 @@ public static class Program
             bool labels45 = true;
             string[] wanted45 =
             {
-                "会话", "世界时钟", "B 的钱袋", "建筑目录", "工地", "施工队", "建筑同步",
+                "会话", "世界时钟", "钱袋", "建筑目录", "工地", "施工队", "建筑同步",
                 "建筑接管", "人员镜像", "队伍", "尸潮", "原生建造菜单", "输入守卫",
                 "本地先执行", "库房镜像", "兵营训练", "双基地", "同步开销", "本机时钟"
             };
@@ -4432,8 +4432,9 @@ public static class Program
             Check("Stage 51 host mode only flips the keys it needs",
                   mut51.Count == 5 && (bool)mut51["Enabled"]
                   && mut51.ContainsKey("Port") && mut51.ContainsKey("PlayerName")
-                  && mut51.ContainsKey("Password") && mut51.ContainsKey("SteamId")
-                  && !mut51.ContainsKey("CommandedFraction"),
+                  && mut51.ContainsKey("RoomName") && mut51.ContainsKey("LobbyEnabled")
+                  && !mut51.ContainsKey("Password") && !mut51.ContainsKey("SteamId")
+                  && !mut51.ContainsKey("CommandedFraction") && !mut51.ContainsKey("LobbyUrl"),
                   "keys=" + string.Join(",", new List<string>(mut51.Keys).ToArray()));
             draft51.Role = NetMenuConfig.RoleJoin;
             draft51.HostIp = " 10.0.0.7 ";
@@ -5387,19 +5388,23 @@ public static class Program
                   "len=" + (ok66b ? got66b.Payload.Length.ToString() : "0"));
             steam66b.Dispose();
 
-            // The config gate: a Steam id replaces the IP requirement, but must be digits.
-            Check("Stage 66 joining by Steam id does not require an IP",
-                  NetMenuConfig.ValidSteamId("76561198000000001")
-                  && !NetMenuConfig.ValidSteamId("7656119800000000x")
-                  && !NetMenuConfig.ValidSteamId("123")
+            // The join gate is honest: the only dialable address is IP:port. A Steam id
+            // cannot stand in for an IP because JoinRoom always dials HostIp:Port over TCP
+            // and no code calls SetPassword. Both old inputs were placebo fields.
+            Check("Stage 66 the join gate cannot be bypassed by a dead field",
+                  NetMenuConfig.Refusal(new NetMenuConfig.Draft
+                  {
+                      Role = NetMenuConfig.RoleJoin,
+                      HostIp = "76561198000000001",
+                      Port = 7777
+                  }) != null
                   && NetMenuConfig.Refusal(new NetMenuConfig.Draft
                   {
                       Role = NetMenuConfig.RoleJoin,
-                      HostIp = "not an ip",
-                      SteamId = "76561198000000001",
+                      HostIp = "10.0.0.7",
                       Port = 7777
                   }) == null,
-                  "the id is the route, the IP is only a fallback");
+                  "a Steam id is not an address; the gate must refuse it");
 
             // ---------------- Stage 67: districts, convoys and the road between them
             // A district is derived, not stored: the same building is always the same
@@ -6276,6 +6281,109 @@ public static class Program
                   NetPatches.Wrap(-1, 5) == 4 && NetPatches.Wrap(5, 5) == 0
                   && NetPatches.Wrap(0, 0) == 0,
                   "wrap(-1,5)=" + NetPatches.Wrap(-1, 5));
+
+            // ---- Stage 91: a fresh room is peaceful, and it says so ------------------
+            NetPact.Reset();
+            Check("Stage 91 a fresh room reads as peace, not war",
+                  NetPact.AtPeace && !NetPact.Truce,
+                  "matrix=" + NetPact.PairCount + " switch=" + NetPact.Truce);
+            NetPact.SetTruce("p0", "p1", false);
+            Check("Stage 91 declaring war flips the reading",
+                  !NetPact.AtPeace && NetPact.PairCount == 1
+                  && !NetPact.TruceBetween("p0", "p1"),
+                  "pairs=" + NetPact.PairCount);
+            NetPact.SetTruce("p0", "p1", true);
+            Check("Stage 91 making peace clears it again",
+                  NetPact.AtPeace && NetPact.PairCount == 0
+                  && NetPact.TruceBetween("p0", "p1"), "");
+            NetPact.Reset();
+
+            // ---- Stage 92: NPC AI decisions are smarter, still bounded ----------------
+            Check("Stage 92 a soldier returns fire at a nearby attacker",
+                  NpcAiMath.PreferThreat(true, 8f, 10f, 0.15f)
+                  && !NpcAiMath.PreferThreat(false, 8f, 10f, 0.15f),
+                  "attacker 8m vs target 10m");
+            Check("Stage 92 a much farther attacker is ignored, tolerance is a band",
+                  !NpcAiMath.PreferThreat(true, 20f, 10f, 0.15f)
+                  && NpcAiMath.PreferThreat(true, 20f, 10f, 1.5f)
+                  && NpcAiMath.PreferThreat(true, 10f, 10f, 0f),
+                  "far attacker kept only inside tolerance");
+            Check("Stage 92 a wounded target pulls horde focus, bounded and never revived",
+                  NpcAiMath.WoundedAppetite(2f, 10f, 100f, 0.6f, 0.95f) > 2f
+                  && NpcAiMath.WoundedAppetite(2f, 100f, 100f, 0.6f, 0.95f) == 2f
+                  && NpcAiMath.WoundedAppetite(2f, 0f, 100f, 0.6f, 0.95f) <= 2f * 1.6f
+                  && NpcAiMath.WoundedAppetite(2f, 200f, 100f, 0.6f, 0.95f) == 2f,
+                  "hp 10/100 lifts, full/over-heal does not, cap holds");
+            Check("Stage 92 workers ignore a distant threat but flee a close one",
+                  !NpcAiMath.ShouldFlee(true, 40f, 10f, 3f)
+                  && NpcAiMath.ShouldFlee(true, 20f, 10f, 3f)
+                  && !NpcAiMath.ShouldFlee(false, 5f, 10f, 3f)
+                  && NpcAiMath.ShouldFlee(true, -1f, 10f, 3f),
+                  "near<=30m flees, far/ unknown keeps vanilla, not-visible never flees");
+
+            // ---- Stage 94: 联机大厅是目录服务，纯函数与 fail-open ------------
+            Check("Stage 94 room name validation matches the lobby rule",
+                  NetLobby.ValidRoomName("守城小队")
+                  && !NetLobby.ValidRoomName("")
+                  && !NetLobby.ValidRoomName("   ")
+                  && !NetLobby.ValidRoomName(new string('x', 25))
+                  && !NetLobby.ValidRoomName("a\nb"),
+                  "empty / too long / control chars must be refused");
+            Check("Stage 94 room code rejects confusable and lowercase characters",
+                  NetLobby.ValidCode("QTDYF2")
+                  && !NetLobby.ValidCode("QTDYF0")
+                  && !NetLobby.ValidCode("QTDYFI")
+                  && !NetLobby.ValidCode("QTDYF")
+                  && !NetLobby.ValidCode("qtdyf2"),
+                  "0/O/1/I and lowercase are not dialable codes");
+            Check("Stage 94 api url builder tolerates trailing slashes",
+                  NetLobby.BuildApi("http://x:8080/", "/api/rooms") == "http://x:8080/api/rooms"
+                  && NetLobby.BuildApi("http://x:8080", "api/rooms") == "http://x:8080/api/rooms"
+                  && NetLobby.BuildApi("", "/api/rooms") == "",
+                  "a double slash would 404 against the lobby");
+            string rooms94 = "{\"ok\":true,\"rooms\":["
+                + "{\"code\":\"QTDYF2\",\"name\":\"灰堡守夜\",\"ip\":\"203.0.113.9\","
+                + "\"port\":7777,\"city\":\"灰堡\",\"players\":3,\"age\":2},"
+                + "{\"code\":\"BAD000\",\"name\":\"坏房间\",\"ip\":\"1.2.3.4\","
+                + "\"port\":0,\"city\":\"\",\"players\":1,\"age\":0}]}";
+            List<NetLobby.Room> lobby94 = NetLobby.ParseRooms(rooms94);
+            Check("Stage 94 room list parse drops malformed rows",
+                  lobby94.Count == 1 && lobby94[0].Code == "QTDYF2"
+                  && lobby94[0].Players == 3
+                  && lobby94[0].Address == "203.0.113.9:7777",
+                  "bad code / port 0 rows must never reach the UI");
+            Check("Stage 94 search finds a room by name or code, case-insensitively",
+                  NetLobby.Filter(lobby94, "灰堡").Count == 1
+                  && NetLobby.Filter(lobby94, "qtdyf2").Count == 1
+                  && NetLobby.Filter(lobby94, "不存在").Count == 0
+                  && NetLobby.Filter(lobby94, "").Count == 1,
+                  "a guest looks for a name, not an IP");
+            Check("Stage 94 registration parse refuses incomplete replies",
+                  NetLobby.ParseRegistration("{\"ok\":true,\"code\":\"QTDYF2\","
+                      + "\"token\":\"abc\",\"ip\":\"1.2.3.4\",\"port\":7777}") != null
+                  && NetLobby.ParseRegistration("{\"ok\":false,\"code\":\"QTDYF2\","
+                      + "\"token\":\"abc\",\"port\":7777}") == null
+                  && NetLobby.ParseRegistration("{\"ok\":true,\"code\":\"000000\","
+                      + "\"token\":\"abc\",\"port\":7777}") == null
+                  && NetLobby.ParseRegistration("garbage") == null,
+                  "a malformed register reply must not fake a room number");
+            Check("Stage 94 ok flag is strict - missing is not success",
+                  NetLobby.IsOk("{\"ok\":true}") && !NetLobby.IsOk("{\"ok\":false}")
+                  && !NetLobby.IsOk("{}") && !NetLobby.IsOk(null),
+                  "an empty reply must not look like a successful heartbeat");
+            Check("Stage 94 a room row is player readable",
+                  lobby94[0].Line.Contains("QTDYF2")
+                  && lobby94[0].Line.Contains("灰堡守夜")
+                  && lobby94[0].Line.Contains("3人")
+                  && !lobby94[0].Line.Contains("<color"),
+                  "the row must say code, name and headcount");
+            Check("Stage 94 a tunneled host declares a dialable address of its own",
+                  NetLobby.DialableIp("203.0.113.9")
+                  && !NetLobby.DialableIp("127.0.0.1")
+                  && !NetLobby.DialableIp("::1")
+                  && !NetLobby.DialableIp("192.168.1.1x")
+                  && !NetLobby.DialableIp(""),
+                  "the tunnel arrives from loopback, so an undeclared room would point every guest at themselves");
 
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");

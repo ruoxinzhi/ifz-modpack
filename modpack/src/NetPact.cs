@@ -48,6 +48,14 @@ namespace IFZ.ModPack
         private static MethodInfo _affSetFraction;
 
         public static bool Truce { get { return _truce; } }
+
+        /// <summary>
+        /// Room-level peace, derived from the pair matrix rather than from the global
+        /// switch. The matrix starts empty, so a fresh room is peaceful; the HUD used to
+        /// read the switch (default false) and announced 交战 to two friends who had just
+        /// connected, while nothing was actually fighting.
+        /// </summary>
+        public static bool AtPeace { get { return WarPairs.Count == 0; } }
         public static float Tide { get { return _tide; } }
 
         // ------------------------------------------------------------ bind

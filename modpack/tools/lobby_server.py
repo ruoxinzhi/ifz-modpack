@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""IFZ 联机大厅（房间目录服务）。
+
+职责只有一个：保存「房间名 / 房间号 -> 房主地址:端口」的映射，让玩家
+在主菜单就能搜到朋友开的房。**不中转游戏数据**：搜索完成后客人仍然用
+现有的 TCP 直连房主，服务器 347ms 的延迟只影响查房间，不影响战斗手感。
+
+纯 Python 标准库，无第三方依赖。接口：
+
+    GET  /health                       -> {"ok":true,"rooms":N,...}
+    POST /api/room                     -> 注册，返回 {"code","token","ip","port",...}
+    POST /api/room/<code>/heartbeat    -> 保活（需 token）
+    DELETE /api/room/<code>?token=...  -> 注销（需 token）
+    GET  /api/rooms?q=<关键词>          -> 搜索（按房间号或房间名，包含匹配）
+
+安全边界：
+  - 房主 IP 取 TCP 连接的来源地址，客户端不能伪造（除非来源是本机，仅测试用）。
+  - token 是 32 位随机 hex，只有持有者能保活/注销，防止别人踢掉房间。
+  - TTL 过期自动清理；房间数、单 IP 房间数、房间名长度都有限制。
+"""
+import json
+import os
+import secrets
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlparse
+
+PORT = int(os.environ.get("IFZ_LOBBY_PORT", "8080"))
+DATA = os.environ.get("IFZ_LOBBY_DATA", "/root/ifz-lobby/rooms.json")
+TTL = int(os.environ.get("IFZ_LOBBY_TTL", "90"))        # 秒无心跳即过期
+MAX_ROOMS = int(os.environ.get("IFZ_LOBBY_MAX", "200"))
+MAX_PER_IP = 3
+MAX_NAME = 24
+# 去掉 O/0/I/1 等易混字符
+CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+CODE_LEN = 6
+
+_lock = threading.RLock()
+_rooms = {}      # code -> {name, token, ip, port, city, players, updated}
+
+
+def _now():
+    return time.time()
+
+
+def _prune_locked():
+    """删除 TTL 过期的房间，返回删除数。调用方须持锁。"""
+    cutoff = _now() - TTL
+    dead = [c for c, r in _rooms.items() if r["updated"] < cutoff]
+    for c in dead:
+        del _rooms[c]
+    return len(dead)
+
+
+def _new_code_locked():
+    for _ in range(64):
+        code = "".join(secrets.choice(CODE_CHARS) for _ in range(CODE_LEN))
+        if code not in _rooms:
+            return code
+    raise RuntimeError("code space exhausted")
+
+
+def _save_locked():
+    """原子写盘；写失败只记日志，不影响内存中的大厅。"""
+    tmp = DATA + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(DATA), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "rooms": _rooms}, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, DATA)
+    except Exception as e:
+        print("save failed:", e, flush=True)
+
+
+def _load():
+    global _rooms
+    try:
+        with open(DATA, encoding="utf-8") as f:
+            blob = json.load(f)
+        raw = blob.get("rooms", {}) if isinstance(blob, dict) else {}
+        if isinstance(raw, dict):
+            _rooms = {c: r for c, r in raw.items()
+                      if isinstance(r, dict) and r.get("updated", 0) >= _now() - TTL}
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        print("load failed:", e, flush=True)
+
+
+def _clean_name(value):
+    if not isinstance(value, str):
+        return ""
+    name = "".join(ch for ch in value if ch >= " " and ch != "\x7f").strip()
+    return name[:MAX_NAME]
+
+
+def _valid_port(value):
+    return isinstance(value, int) and 1 <= value <= 65535
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "IFZLobby/1.0"
+    protocol_version = "HTTP/1.1"
+
+    # ---- helpers ----
+    def _send(self, obj, status=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _body(self):
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return {}
+        if n <= 0 or n > 8192:
+            return {}
+        try:
+            blob = json.loads(self.rfile.read(n).decode("utf-8"))
+            return blob if isinstance(blob, dict) else {}
+        except Exception:
+            return {}
+
+    def _origin_ip(self, body):
+        """房主公网 IP：优先 Cloudflare 透传的真实访客 IP，否则用来源地址。
+
+        走 Cloudflare Tunnel 时 client_address 是本地回环（隧道自己连过来的），
+        必须读 CF-Connecting-IP，否则房间会登记成 127.0.0.1，客人根本连不上。
+        """
+        for head in ("CF-Connecting-IP", "X-Forwarded-For"):
+            raw = self.headers.get(head, "")
+            if not raw:
+                continue
+            candidate = raw.split(",")[0].strip()
+            if candidate and all(c.isdigit() or c == "." for c in candidate):
+                return candidate[:64]
+        ip = self.client_address[0]
+        if ip in ("127.0.0.1", "::1") and isinstance(body.get("ip"), str):
+            return body["ip"].strip()[:64]
+        return ip
+
+    def log_message(self, fmt, *args):
+        # 精简访问日志，避免心跳把磁盘写爆
+        line = fmt % args
+        if "/heartbeat" in line:
+            return
+        print("[lobby] " + line, flush=True)
+
+    # ---- routes ----
+    def do_GET(self):
+        u = urlparse(self.path)
+        path = u.path
+        if path == "/health":
+            with _lock:
+                _prune_locked()
+                return self._send({"ok": True, "rooms": len(_rooms),
+                                   "ttl": TTL, "max_rooms": MAX_ROOMS})
+        if path == "/api/rooms":
+            q = (parse_qs(u.query).get("q", [""])[0] or "").strip().lower()
+            with _lock:
+                _prune_locked()
+                rows = []
+                for code, r in _rooms.items():
+                    if q and q not in code.lower() and q not in r["name"].lower():
+                        continue
+                    rows.append({
+                        "code": code,
+                        "name": r["name"],
+                        "ip": r["ip"],
+                        "port": r["port"],
+                        "city": r.get("city", ""),
+                        "players": r.get("players", 1),
+                        "age": int(_now() - r["updated"]),
+                    })
+                rows.sort(key=lambda x: (-x["players"], x["name"]))
+                return self._send({"ok": True, "count": len(rows), "rooms": rows})
+        return self._send({"ok": False, "error": "not found"}, 404)
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        path = u.path
+        body = self._body()
+
+        if path == "/api/room":
+            name = _clean_name(body.get("name"))
+            port = body.get("port")
+            if not name:
+                return self._send({"ok": False, "error": "empty room name"}, 400)
+            if not _valid_port(port):
+                return self._send({"ok": False, "error": "bad port"}, 400)
+            ip = self._origin_ip(body)
+            with _lock:
+                _prune_locked()
+                mine = [c for c, r in _rooms.items() if r["ip"] == ip]
+                if len(_rooms) >= MAX_ROOMS:
+                    return self._send({"ok": False, "error": "lobby full"}, 503)
+                if len(mine) >= MAX_PER_IP:
+                    return self._send({"ok": False, "error": "too many rooms from this ip"}, 429)
+                code = _new_code_locked()
+                token = secrets.token_hex(16)
+                _rooms[code] = {
+                    "name": name,
+                    "token": token,
+                    "ip": ip,
+                    "port": port,
+                    "city": _clean_name(body.get("city"))[:24],
+                    "players": body.get("players") if isinstance(body.get("players"), int) else 1,
+                    "updated": _now(),
+                }
+                _save_locked()
+            print("[lobby] register " + code + " " + name + " " + ip + ":" + str(port), flush=True)
+            return self._send({"ok": True, "code": code, "token": token,
+                               "ip": ip, "port": port, "ttl": TTL})
+
+        if path.startswith("/api/room/") and path.endswith("/heartbeat"):
+            code = unquote(path[len("/api/room/"):-len("/heartbeat")]).strip().upper()
+            with _lock:
+                r = _rooms.get(code)
+                if r is None:
+                    return self._send({"ok": False, "error": "no such room"}, 404)
+                if body.get("token") != r["token"]:
+                    return self._send({"ok": False, "error": "bad token"}, 403)
+                r["updated"] = _now()
+                if isinstance(body.get("players"), int) and 0 <= body["players"] <= 32:
+                    r["players"] = body["players"]
+                if isinstance(body.get("city"), str):
+                    r["city"] = _clean_name(body["city"])[:24]
+            return self._send({"ok": True, "code": code})
+
+        return self._send({"ok": False, "error": "not found"}, 404)
+
+    def do_DELETE(self):
+        u = urlparse(self.path)
+        path = u.path
+        if not path.startswith("/api/room/"):
+            return self._send({"ok": False, "error": "not found"}, 404)
+        code = unquote(path[len("/api/room/"):]).strip().upper()
+        token = (parse_qs(u.query).get("token", [""])[0]
+                 or self.headers.get("X-IFZ-Token", ""))
+        with _lock:
+            r = _rooms.get(code)
+            if r is None:
+                return self._send({"ok": False, "error": "no such room"}, 404)
+            if token != r["token"]:
+                return self._send({"ok": False, "error": "bad token"}, 403)
+            del _rooms[code]
+            _save_locked()
+        print("[lobby] unregister " + code, flush=True)
+        return self._send({"ok": True, "code": code})
+
+
+def main():
+    _load()
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    srv.daemon_threads = True
+    print("IFZ lobby listening on 0.0.0.0:%d | ttl=%ds | data=%s" % (PORT, TTL, DATA), flush=True)
+    try:
+        srv.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1001,6 +1001,9 @@
     "Port": 7777,
     "HostIp": "127.0.0.1",
     "PlayerName": "",
+    "RoomName": "",
+    "LobbyEnabled": true,
+    "LobbyUrl": "https://forgotten-bacterial-dealers-person.trycloudflare.com",
     "CommandedFraction": "Bandits",
     "TideStep": 0.25
   },

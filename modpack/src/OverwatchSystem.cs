@@ -242,8 +242,11 @@ namespace IFZ.ModPack
                         BindingFlags.Public | BindingFlags.Instance);
                 _structureType = ReflectionUtil.FindType("Gameplay.Rebuilding.Structure");
                 if (_isSoldier == null || _enterable == null || _structureType == null) return false;
+                // GetHeight is protected virtual (Structure.cs:771): asking for public
+                // members only returned null, and that one miss switched off the whole
+                // layer - day/night view range and tower reach never armed at all.
                 _getHeight = _structureType.GetMethod("GetHeight",
-                    BindingFlags.Public | BindingFlags.Instance);
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 if (_getHeight == null) return false;
 
                 Type timeController = ReflectionUtil.FindType("Controllers.Time.TimeController");

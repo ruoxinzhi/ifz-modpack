@@ -330,3 +330,125 @@ RemoveAll 还会把借用的按钮文字还原成 prefab 原文并 SetActive(fal
 回归：Stage 90 三条契约（指纹走静态成员且新名优先、工地按字段读状态机、时钟行 float 字号 + 借字体），
 全量 **390/390**，兼容门禁 PASS。变异：把指纹换回旧类型名 → 兼容门禁与契约变红；把
 `StateMachine` 退回 `GetProperty` → Stage 90 变红。均逐字节还原。
+
+---
+
+## 十五、同一份日志里另外四处（1.2.5）
+
+1. **俯瞰/塔楼视距整层是死的。** 日志 `overwatch unavailable: view-range consumer not found`。
+   根因不在"消费者"：`OverwatchSystem` 用 `GetMethod("GetHeight", Public|Instance)` 找
+   `Structure.GetHeight()`，而它是 **protected virtual**（`Structure.cs:771`）→ 返回 null →
+   `PrepareMembers()` 为假 → 白昼/夜间视距加成和塔楼加成从未挂上。
+   改成 `Public|NonPublic|Instance`，整层才能 armed。
+2. **联机面板所有文字都是默认字号。** 日志 `ui: label size did not take | fontSize <- Int32, got Single`。
+   `NetMenus` 给 TMP 的 `fontSize` 传了 int（`MenuInject` 早就转了 float，这里漏了）。
+3. **一进房就被宣布"交战"。** HUD 和态势板读的是 `NetPact.Truce`（全局开关，默认 false），
+   而真正的判定是配对矩阵 `WarPairs`（默认为空 = 和平）。于是两个朋友刚连上就看到"交战"，
+   实际上互不攻击。新增 `NetPact.AtPeace`（矩阵为空），HUD 改读它。
+4. **开房失败没有任何反馈。** 端口被占用时只写一行 WARN 就 return，玩家以为"点了没反应"。
+   现在弹提示「端口 N 没开成（可能被占用）」并更新状态行。
+
+另外把 `ready` 行里的 `hud=0` 改成 `hud=pending/on`：HUD 是在进图后才创建的，
+原来那行会让日志读起来像"HUD 没起来"。
+
+Stage 91：宿主 3 条（新房间=和平 / 宣战翻转 / 恢复和平）+ 契约 2 条（俯瞰绑定可见性、
+面板字号与开房失败提示、HUD 读矩阵）。全量 **393/393**。变异：`GetHeight` 退回 public-only、
+HUD 退回全局开关，两次都变红后还原。
+
+---
+
+## 十六、把联机配置砍到最少，并修掉一批"看着能用其实骗人"的 UI（1.2.6）
+
+用户反馈：开房和加入都太复杂，联机 UI 还有误导。查下来不是"步骤多"，而是**收集了四个输入框，
+其中两个根本没有消费者**：
+
+1. **房间密码是 placebo。** `NetSession` 有 `RequiredPasswordHash` / "wrong password" 的协议结构，
+   但全工程没有任何 `SetPassword()` 调用链。玩家填了密码，房间其实谁都能进。
+2. **房主 Steam 号是 placebo。** `NetMenuConfig.Refusal()` 还会因为填了 Steam 号就**豁免 IP 校验**，
+   可 `JoinRoom()` 永远 `NetSession.Join(HostIp, Port)` 走 TCP。填了合法 Steam 号的玩家会被放行，
+   然后连到默认的 `127.0.0.1`——自己的机器，必然连不上。
+3. **房主分享的"房间号"根本 dial 不通。** 有 Steam 时给 Steam id（不是地址）；没 Steam 时给
+   `HostIp:Port`，而 `HostIp` 默认 `127.0.0.1`（在客人机器上是回环）。主菜单和暂停菜单都写着
+   「复制房间号发给朋友」，这句话从一开始就是假的。
+4. **客人看到的"房间号"是自己的座位名。** `RoomCode` 在非房主分支返回
+   `NetPeerRegistry.NameOf(_session.MyOwner)`，客人复制自己的名字发给朋友，当然进不来。
+
+修法不是加说明，是删掉假能力：
+
+- `NetMenuConfig.Draft` 删除 `Password` / `SteamId`，删除 `ValidSteamId()`；
+  `Refusal()` 对加入一律要求合法 IPv4；`Mutations()` 只写 `Enabled` / `HostIp`（客人）/ `Port` /
+  `PlayerName`。游戏配置里残留的两个死键也已清掉（备份 `modpack.json.pre-simplify`）。
+- `MenuInject`：面板从四个输入框减到两个，且**按角色显隐**——开房只看到端口（一般不用改），
+  加入才看到地址与局域网发现。给出的提示就是「开房不用填，只有加入时才需要」。
+  「用找到的房间」现在**一次填入 IP 和端口**（原来只填 IP，端口还得手填）。
+- `NetPatches.RoomCode`：房主用 `Dns.GetHostAddresses` 取首个非回环 IPv4，拼成 `IP:端口`；
+  客人直接返回空，暂停菜单改为「你是加入者：房间号向房主要，不用复制」。
+
+同批修掉的其他误导：
+
+- 态势板/HUD 的"和平"不再写成"休战"（新房间不是停战，是本来就没打）；态势板也改读
+  `NetPact.AtPeace`，不再用默认 false 的全局开关，单人房不会显示"交战"。
+- 客人掉线提示由「检查网络后重新开房」改为「回主菜单重新加入房间」——客人本来就不能开房。
+- 自动加载房主城市失败时补提示，不再让玩家对着「正在加载…」一直等。
+- 自检页：静态占位「扫描中」改为「已接管原版建造层」；删掉内部代号「B 的钱袋」「句柄 N」；
+  人数补「（含你）」；「斜杠项」改为与实际符号一致的「－ 号项」。
+- 暂停菜单房间页原来「基地」和「房间号」两行几乎重叠，重排了行距；房主不再显示会被拒绝的
+  「态势板」和「认领」按钮；关系页行内按钮由「和战」（点一下直接宣战）改为「选为对手」
+  （只选中），宣战/停战统一由下方按钮执行。
+- 任何 `PushNotice`（含开房失败）现在也会出现在联机面板的状态行，不再被阶段状态覆盖。
+
+回归：新增 Stage 51 一条（按角色显隐 + 发现填两边）、Stage 66 两条（死字段不得回来）、
+Stage 93 三条（房间号可 dial、误导文案清除、加载失败/掉线提示）。改写 Stage 45/31/51/66/91
+中受影响的旧断言。全量 **402/402**，HARNESS PASS，兼容门禁 PASS。
+
+变异测试（每项都先变红再逐字节还原）：
+
+| 变异 | 变红的断言 |
+| --- | --- |
+| `Mutations()` 重新写回 `Password`/`SteamId` | Stage 51 mut51 + Stage 66 ×2 + harness，共 4 条 |
+| `Refresh()` 不再按角色隐藏字段 | Stage 51「host sees no guest fields」 |
+| `RoomCode` 退回 Steam id / 自己座位名 | Stage 93「room code is dialable」 |
+| 态势板退回 `NetPact.Truce` | Stage 91「room reads as peace」 |
+| `NetView` 退回「休战」 | harness Stage 31 |
+
+部署：`--force` 重装的 DLL md5 由 `0b6b6863` 变为 `55c89b53`（与 `bin/` 一致），
+`--verify PASS`，配置 `NpcAi` 段保留、Multiplayer 只剩 6 个有效键。
+
+---
+
+## 十七、把服务器从备份盘改成联机大厅（1.2.7）
+
+用户诉求：那台海外服务器不再用来备份；开房后给一个房间号/房间名，客人打开联机页能直接搜到并加入。
+
+**架构**：服务器只做目录，不中转游戏数据。`POST /api/room` 存「房间名/房间号 → 房主地址:端口」，
+`GET /api/rooms?q=` 供客人搜索；客人拿到地址后仍走原有 TCP 直连房主。服务器 347ms 延迟只影响查房，
+不影响战斗手感。TTL 90 秒 + 30 秒心跳保活，token 防别人踢房，每 IP 最多 3 房。
+
+**部署**：`modpack/tools/lobby_server.py`（纯 Python 标准库）→ 服务器 `/root/ifz-lobby/`，
+tmux `ifz-lobby`。服务器 8080 被平台 HTTPS/Bearer 网关占用（HTTP 400/401），
+改用出站 `cloudflared tunnel --url http://127.0.0.1:8080`，tmux `ifz-tunnel`，
+公网地址 `https://forgotten-bacterial-dealers-person.trycloudflare.com`。
+这是 **quick tunnel 临时 URL，重启可能变化**；长期稳定需要 named tunnel/固定域名。
+
+**客户端**：`modpack/src/NetLobby.cs` 负责注册/搜索/心跳/注销，全程 fail-open；
+`MenuInject` 加入房间名输入、房间号显示、搜索框和 5 行房间列表；
+`NetPatches` 在开房成功后注册、关房时注销。配置 `Multiplayer.RoomName` / `LobbyEnabled` / `LobbyUrl`
+可覆盖大厅地址，无需重编译。
+
+**本轮实测的关键坑**：quick tunnel **不透传 `CF-Connecting-IP`**，服务端看到的来源是 `127.0.0.1`，
+导致所有房间都登记成回环地址，客人搜到后连的是自己。修法是客户端上报自己首个非回环 IPv4
+（`NetLobby.DialableIp(LanAddress())`），服务端仅在来源为回环时采信 `body.ip`
+（正常直连的来源地址仍不可伪造）。本地带 header 测试曾返回正确公网 IP，但经隧道无效，
+所以不能依赖 Cloudflare 头。
+
+**边界**：大厅只告诉客人房主地址；房主在 NAT 后且未做端口映射时，客人仍无法直连。
+彻底解决需要 relay 或 STUN/TURN，当前未做。配置默认值即语义，大厅不可达时房间仍可在局域网被发现。
+
+**验收**：回归 **409/409**（新增 Stage 94 共 15 条）；公网端到端 10 步全过
+（注册→按名字搜→按号码搜→心跳→人数/城市更新→错误 token 拒绝→注销→列表清空）；
+变异测试两处（回环校验、地址上报）共 3 条断言变红后逐字节还原。
+**另一个坑**：`config/modpack.json` 是 `build_presets.py` 生成的，回归每次都会重新生成，
+手改模板必被覆盖。正确修法是改生成器 `MULTIPLAYER` 字典（四个 profile 都加
+`RoomName`/`LobbyEnabled`/`LobbyUrl`），并加契约断言防回退；改完配置**必须重编译**，
+因为配置是 DLL 嵌入资源。最终 DLL md5 `52aea5503de0d81b771bae990fbc08dc`，游戏目录与 `bin/` 完全一致。
+按用户意图删除了 `lan-backup` 的 `Taixu-SG` profile，备份只保留本地 `C:\\backup`。

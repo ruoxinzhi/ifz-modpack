@@ -73,7 +73,7 @@ namespace IFZ.ModPack
 
             StringBuilder sb = new StringBuilder();
             sb.Append("<b>战场态势</b>");
-            sb.Append(truce ? " · <color=#9FE1CB>休战</color>" : " · <color=#E24B4A>交战</color>");
+            sb.Append(truce ? " · <color=#9FE1CB>和平</color>" : " · <color=#E24B4A>交战</color>");
             // "x1.4" without a baseline reads like a score. It is a room dial that
             // starts at 1.0, and the host owns it.
             sb.Append(" · 尸潮压力 ").Append(tide.ToString("0.0")).Append(" 倍（开局 1.0）");
@@ -144,7 +144,7 @@ namespace IFZ.ModPack
         {
             if (!active) return "";
             string link = rttMs < 0f ? "连接中" : rttMs.ToString("0") + "ms";
-            string state = truce ? "休战" : "交战";
+            string state = truce ? "和平" : "交战";
             string role = hosting ? "房主" : "客机";
             string head = "联机[" + role + "] " + peer;
             if (_chatHold > 0f && _chat.Length > 0)

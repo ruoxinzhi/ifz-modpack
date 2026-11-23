@@ -18,7 +18,7 @@ namespace IFZ.ModPack
         public const string RoleJoin = "join";
         public const string RoleOff = "off";
 
-        /// <summary>What the panel collects: role, guest's host IP, port, player name.</summary>
+        /// <summary>What the panel collects: role, guest's host IP and port, player name, room name.</summary>
         public sealed class Draft
         {
             // Host is the common case and matches the 开始联机 action. Defaulting to Off
@@ -27,21 +27,15 @@ namespace IFZ.ModPack
             public string HostIp = "127.0.0.1";
             public int Port = 7777;
             public string PlayerName = "";
-            /// <summary>Empty = open room.</summary>
-            public string Password = "";
-            /// <summary>Host's Steam id. Present = join over Steam P2P, no port forwarding.</summary>
-            public string SteamId = "";
+            /// <summary>房间名：开房时注册到大厅，别人按它搜索。留空用默认名。</summary>
+            public string RoomName = "";
         }
 
-        /// <summary>SteamID64 as printed by Steam: 17 digits, nothing else.</summary>
-        public static bool ValidSteamId(string text)
-        {
-            string t = (text ?? "").Trim();
-            if (t.Length < 15 || t.Length > 20) return false;
-            for (int i = 0; i < t.Length; i++)
-                if (t[i] < '0' || t[i] > '9') return false;
-            return true;
-        }
+        // Password and Steam id were collected here but had no consumer: JoinRoom always
+        // dials HostIp:Port over TCP, and no code ever calls NetSession.SetPassword. A
+        // player who typed a Steam id had the IP requirement waived and then connected to
+        // 127.0.0.1, and a player who typed a password believed the room was protected
+        // when it was not. Both fields were removed rather than left as placebo inputs.
 
         /// <summary>Validate four IPv4 octets, each 0..255. No DNS, no ranges.</summary>
         public static bool ValidIp(string text)
@@ -60,35 +54,36 @@ namespace IFZ.ModPack
             return true;
         }
 
+        /// <summary>房间名校验复用协议层，保持 UI 与服务器同一套规则。</summary>
+        public static bool ValidRoomName(string name) { return NetLobby.ValidRoomName(name); }
+
         public static bool ValidPort(int port) { return port >= 1 && port <= 65535; }
 
         /// <summary>
-        /// A draft is committable when the role is chosen and, for a guest, the IP is valid.
-        /// Host/off need no IP (a host uses whatever the field says but it is irrelevant).
+        /// A draft is committable when a role is chosen and, for a guest, the host address
+        /// is a valid IPv4 literal. Host/off need no address: a host only listens on a port.
         /// </summary>
         public static string Refusal(Draft d)
         {
             if (d == null) return "没有配置";
             if (d.Role != RoleHost && d.Role != RoleJoin && d.Role != RoleOff) return "没选模式";
-            if (d.Role == RoleJoin)
-            {
-                // A Steam id makes the IP irrelevant: Steam routes the packets.
-                bool bySteam = !string.IsNullOrEmpty((d.SteamId ?? "").Trim());
-                if (bySteam)
-                {
-                    if (!ValidSteamId(d.SteamId)) return "Steam 号不对（17 位数字，个人资料里能看到）";
-                }
-                else if (!ValidIp(d.HostIp))
-                    return "房主地址不对（填 IP，或填房主的 Steam 号）";
-            }
+            // The room code a host shares is ip:port. Anything else cannot be dialed.
+            if (d.Role == RoleJoin && !ValidIp(d.HostIp))
+                return "房主地址不对（填 192.168.x.x 这种 IP，或用「用找到的房间」自动填）";
             if (!ValidPort(d.Port)) return "端口不对（1 到 65535）";
+            // Empty room name is allowed (a default is generated). A non-empty one must
+            // obey the same rule the lobby server enforces, or registration would fail.
+            if (d.Role == RoleHost && !string.IsNullOrEmpty(d.RoomName)
+                && !ValidRoomName(d.RoomName))
+                return "房间名最多 24 个字，且不能有换行等控制字符";
             return null;
         }
 
         /// <summary>
         /// Produce the exact mutations to apply to the Multiplayer section. Only Enabled,
-        /// HostIp, Port and PlayerName are touched; every other field is left as-is by the
-        /// shell. Returned dictionary holds the keys to write.
+        /// HostIp (guests), Port, PlayerName, and for hosts RoomName/LobbyEnabled are written.
+        /// Dead keys (Password/SteamId) are gone: writing them made the config look richer
+        /// than the code that reads it. LobbyUrl is left alone so a custom server survives.
         /// </summary>
         public static Dictionary<string, object> Mutations(Draft d)
         {
@@ -97,9 +92,12 @@ namespace IFZ.ModPack
             m["Enabled"] = d.Role != RoleOff;
             if (d.Role == RoleJoin) m["HostIp"] = d.HostIp.Trim();
             m["Port"] = d.Port;
-            m["Password"] = (d.Password ?? "").Trim();
-            m["SteamId"] = (d.SteamId ?? "").Trim();
             if (d.PlayerName != null) m["PlayerName"] = d.PlayerName.Trim();
+            if (d.Role == RoleHost)
+            {
+                m["RoomName"] = (d.RoomName ?? "").Trim();
+                m["LobbyEnabled"] = true;
+            }
             return m;
         }
 
@@ -107,10 +105,10 @@ namespace IFZ.ModPack
         public static string Summary(Draft d)
         {
             if (d == null) return "";
-            if (d.Role == RoleOff) return "单机模式：联机已关闭";
+            if (d.Role == RoleOff) return "单机：不开联机，正常玩。";
             // No hotkeys exist: the session opens by itself once a city is loaded.
-            if (d.Role == RoleHost) return "开房模式：等朋友连入，进游戏后自动开好房间";
-            return "加入模式：连到 " + d.HostIp + ":" + d.Port + "，进游戏后自动连上";
+            if (d.Role == RoleHost) return "开房：进游戏后自动开好房间，房间号登记到联机大厅，朋友搜名字或号码就能找到。";
+            return "加入：在联机大厅搜房间名或房间号；也能填朋友给的地址，进游戏后自动连上。";
         }
 
         /// <summary>Where the panel writes. Same folder the mod already loads from.</summary>

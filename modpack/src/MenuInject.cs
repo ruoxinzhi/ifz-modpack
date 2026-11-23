@@ -43,7 +43,13 @@ namespace IFZ.ModPack
         private static PropertyInfo _anchoredPos, _pivot, _anchorMin, _anchorMax;
 
         private static object _root, _ipField, _portField, _status, _roomLabel;
-        private static object _passField, _steamField;
+        private static object _ipRow, _portRow, _findRow;  // role-visible containers
+        // 联机大厅：房主填房间名，客人搜房间名/房间号，列表点选后自动填地址。
+        private static object _roomRow, _roomField, _roomCodeText;
+        private static object _searchRow, _searchField, _lobbyList;
+        private static readonly object[] _lobbyButtons = new object[5];
+        private static readonly object[] _lobbyLabels = new object[5];
+        private static readonly List<NetLobby.Room> _lobbyRooms = new List<NetLobby.Room>();
         private static object _hostCard, _joinCard, _offCard;   // mode-card Image objects
         private static float _roomClock;
         private static float _openClock;
@@ -784,7 +790,7 @@ namespace IFZ.ModPack
                 // ---- header ----
                 Text(panel, "联机", 34, -270f, 262f, 120f, 46);
                 Text(panel, "和朋友一起守同一座城", 16, 40f, 264f, 260f, 40);
-                Text(panel, "三步：选玩法 → 点开始 → 用游戏本来方式进一局，进图后自动连上",
+                Text(panel, "选玩法 → 点开始 → 用游戏本来方式进一局，进图后自动连上",
                      14, 0f, 224f, 620f, 30);
                 Rule(panel, 0f, 202f, 620f);
 
@@ -800,27 +806,55 @@ namespace IFZ.ModPack
                     delegate { _draft.Role = NetMenuConfig.RoleOff; Refresh(); });
 
                 // ---- step 2: connection details ----
+                // The section title stays (contract). Only a guest needs an address; the
+                // hint says so instead of leaving a host staring at four dead boxes.
                 Text(panel, "2  连接设置", 17, -210f, 48f, 240f, 30);
-                _ipField = Input(panel, "房主 IP 地址", "192.168.1.10", -150f, -8f, 300f);
-                _portField = Input(panel, "端口", "7777", 190f, -8f, 150f);
+                Text(panel, "开房填房间名，加入填地址或搜房间", 12, 95f, 50f, 360f, 24);
+                _portRow = InputRow(panel, "端口（一般不用改）", "7777", 190f, -8f, 150f,
+                                    out _portField);
+                _ipRow = InputRow(panel, "房主地址", "192.168.1.10", -150f, -8f, 300f,
+                                  out _ipField);
+                _roomRow = InputRow(panel, "房间名（朋友在联机大厅搜这个）", "我的守城房",
+                                    -150f, -8f, 300f, out _roomField);
 
-                // Two ways in: a Steam id (no port forwarding, works across the internet)
-                // and the plain IP above (LAN, or when Steam is not running).
-                _passField = Input(panel, "房间密码（可空）", "留空=谁都能进", -200f, -66f, 190f);
-                _steamField = Input(panel, "房主 Steam 号", "对方开房后告诉你", 95f, -66f, 380f);
+                // 房主专属：大厅分配到的房间号，开房成功后回填
+                _roomCodeText = Text(panel, "", 14, -150f, -70f, 490f, 28f);
 
-                _roomLabel = Text(panel, "正在找同一WiFi里的房间…", 13, -100f, -116f, 420f, 26);
-                SmallButton(panel, "用找到的房间", 190f, -116f, 150f, 32f, delegate { UseFoundRoom(); });
+                // 大厅搜索：房间名或房间号都能搜
+                _searchRow = NewRectGo("SearchRow", panel);
+                Rect(_searchRow, 0f, 0f, 680f, 620f);
+                Text(_searchRow, "搜房间名或房间号", 13, -210f, -70f, 150f, 24f);
+                _searchField = InputBox(_searchRow, "例如 灰堡 或 QTDYF2", -150f, -62f, 300f);
+                SmallButton(_searchRow, "搜索房间", 190f, -62f, 150f, 32f,
+                            delegate { SearchLobby(); });
+
+                // 房间列表：点「选」自动把 IP 和端口填进上面的输入框
+                _lobbyList = NewRectGo("LobbyList", panel);
+                Rect(_lobbyList, 0f, 0f, 680f, 620f);
+                for (int i = 0; i < _lobbyButtons.Length; i++)
+                {
+                    int idx = i;
+                    _lobbyLabels[i] = Text(_lobbyList, "", 13, -150f, -94f - i * 18f, 430f, 18f);
+                    SmallButton(_lobbyList, "选", 190f, -94f - i * 18f, 150f, 18f,
+                                delegate { PickLobbyRoom(idx); });
+                }
+
+                // 同一 WiFi 的局域网发现作为兜底
+                _findRow = NewRectGo("FindRow", panel);
+                Rect(_findRow, 0f, 0f, 680f, 620f);
+                _roomLabel = Text(_findRow, "正在找同一WiFi里的房间…", 13, -100f, -182f, 420f, 26);
+                SmallButton(_findRow, "用找到的房间", 190f, -182f, 150f, 32f,
+                            delegate { UseFoundRoom(); });
                 NetDiscovery.StartScan();
 
-                _status = Text(panel, "", 15, 0f, -162f, 620f, 44);
-                Rule(panel, 0f, -196f, 620f);
+                _status = Text(panel, "", 15, 0f, -210f, 620f, 44);
+                Rule(panel, 0f, -240f, 620f);
 
                 // ---- actions ----
-                BigButton(panel, "开始联机", -165f, -248f, 280f, 60f,
+                BigButton(panel, "开始联机", -165f, -272f, 280f, 60f,
                     delegate { StartMode(_draft.Role); });
-                SmallButton(panel, "取消", 160f, -248f, 160f, 60f, delegate { Hide(); });
-                Text(panel, "Esc 也可以关闭", 12, 0f, -286f, 300f, 24);
+                SmallButton(panel, "取消", 160f, -272f, 160f, 60f, delegate { Hide(); });
+                Text(panel, "Esc 也可以关闭", 12, 0f, -302f, 300f, 24);
 
                 Refresh();
                 _openClock = 0f;
@@ -912,11 +946,73 @@ namespace IFZ.ModPack
             List<NetDiscovery.Peer> peers = NetDiscovery.Peers();
             if (peers.Count == 0) { SetText(_roomLabel, "没找到房间，请手动填地址"); return "no room"; }
             NetDiscovery.Peer p = peers[0];
+            // Fill both halves of the room code: ip:port is what the host shares.
             SetInputText(_ipField, p.Ip);
+            SetInputText(_portField, p.Port.ToString());
             SetText(_roomLabel, "已填入 " + p.Room + "（" + p.Ip + ":" + p.Port + "）"
                               + (string.IsNullOrEmpty(p.City) ? "" : " 城市 " + p.City));
             ModPackLog.Info("room picked: " + p.Room + " " + p.Ip + ":" + p.Port);
             return null;
+        }
+
+        /// <summary>
+        /// 联机大厅地址。配置里可指向自建服务器；没配就用默认大厅。
+        /// 公开给 NetPatches 复用，避免两处读配置不一致。
+        /// </summary>
+        public static string LobbyUrl()
+        {
+            try
+            {
+                string path = NetMenuConfig.ConfigPath(EmbeddedResources.GameRoot());
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return NetLobby.DefaultUrl;
+                JObject root = JObject.Parse(File.ReadAllText(path));
+                JObject mp = root["Multiplayer"] as JObject;
+                string url = mp == null ? null : (string)mp["LobbyUrl"];
+                return string.IsNullOrEmpty(url) ? NetLobby.DefaultUrl : url;
+            }
+            catch (Exception) { return NetLobby.DefaultUrl; }
+        }
+
+        /// <summary>按房间名或房间号搜索大厅，把结果填进列表行。</summary>
+        public static string SearchLobby()
+        {
+            string q = _searchField == null ? "" : GetInput(_searchField, "").Trim();
+            List<NetLobby.Room> found = NetLobby.Search(LobbyUrl(), q);
+            _lobbyRooms.Clear();
+            _lobbyRooms.AddRange(found);
+            for (int i = 0; i < _lobbyLabels.Length; i++)
+            {
+                bool live = i < _lobbyRooms.Count;
+                if (_lobbyLabels[i] != null)
+                    SetText(_lobbyLabels[i], live ? _lobbyRooms[i].Line : "");
+                if (_lobbyButtons[i] != null) SetActive(_lobbyButtons[i], live);
+            }
+            if (_roomLabel != null)
+                SetText(_roomLabel, found.Count == 0
+                    ? "没搜到房间：可以手动填地址，或用同一 WiFi 里的房间"
+                    : "搜到 " + found.Count + " 个房间，点「选」自动填地址和端口");
+            ModPackLog.Info("lobby search q=" + q + " hits=" + found.Count);
+            return null;
+        }
+
+        /// <summary>点房间列表的一行：把该房间的 IP 和端口填进输入框。</summary>
+        private static void PickLobbyRoom(int idx)
+        {
+            if (idx < 0 || idx >= _lobbyRooms.Count) return;
+            NetLobby.Room r = _lobbyRooms[idx];
+            SetInputText(_ipField, r.Ip);
+            SetInputText(_portField, r.Port.ToString());
+            if (_roomLabel != null)
+                SetText(_roomLabel, "已选 " + r.Code + " " + r.Name + "（" + r.Address + "）");
+            ModPackLog.Info("lobby room picked: " + r.Code + " " + r.Address);
+        }
+
+        /// <summary>开房成功后由 NetPatches 回填大厅房间号。</summary>
+        public static void SetRoomCode(string code)
+        {
+            if (_roomCodeText == null) return;
+            SetText(_roomCodeText, string.IsNullOrEmpty(code)
+                ? "" : "大厅房间号 " + code + "（朋友搜这个号或房间名）");
         }
 
         /// <summary>
@@ -1042,8 +1138,7 @@ namespace IFZ.ModPack
         public static string StartMode(string role)
         {
             _draft.HostIp = GetInput(_ipField, _draft.HostIp);
-            _draft.Password = GetInput(_passField, _draft.Password);
-            _draft.SteamId = GetInput(_steamField, _draft.SteamId);
+            _draft.RoomName = GetInput(_roomField, _draft.RoomName);
             string portText = GetInput(_portField, _draft.Port.ToString());
             int port;
             if (!int.TryParse(portText, out port)) port = -1;
@@ -1087,8 +1182,7 @@ namespace IFZ.ModPack
             try
             {
                 _draft.HostIp = GetInput(_ipField, _draft.HostIp);
-                _draft.Password = GetInput(_passField, _draft.Password);
-                _draft.SteamId = GetInput(_steamField, _draft.SteamId);
+                _draft.RoomName = GetInput(_roomField, _draft.RoomName);
                 string portText = GetInput(_portField, _draft.Port.ToString());
                 int port;
                 if (!int.TryParse(portText, out port)) port = -1;
@@ -1140,13 +1234,20 @@ namespace IFZ.ModPack
             SetCard(_hostCard, role == NetMenuConfig.RoleHost);
             SetCard(_joinCard, role == NetMenuConfig.RoleJoin);
             SetCard(_offCard, role == NetMenuConfig.RoleOff);
+
+            // Show only what this role actually uses. A host staring at an IP box, a
+            // password box and a Steam-id box could not tell which one mattered.
+            bool join = role == NetMenuConfig.RoleJoin;
+            bool host = role == NetMenuConfig.RoleHost;
+            SetActive(_ipRow, join);
+            SetActive(_roomRow, host);
+            SetActive(_roomCodeText, host);
+            SetActive(_searchRow, join);
+            SetActive(_lobbyList, join);
+            SetActive(_findRow, join);
+            SetActive(_portRow, join || host);
+
             string status = NetMenuConfig.Summary(_draft);
-            if (role == NetMenuConfig.RoleHost)
-                status = "开房：会把地址告诉朋友，进游戏后你建房间";
-            else if (role == NetMenuConfig.RoleJoin)
-                status = "加入：填朋友的 IP，进游戏后会连到他";
-            else
-                status = "当前是单机：点“开始联机”或选一种玩法";
             SetStatus(status);
         }
 
@@ -1481,10 +1582,24 @@ namespace IFZ.ModPack
             if (btn != null) BindClick(btn, onClick);
         }
 
-        private static object Input(object parent, string label, string placeholder,
-                                    float x, float y, float w)
+        /// <summary>
+        /// One labelled field inside a container, so Refresh() can hide it by role.
+        /// The row sits at (x,y) with the label above the box; children use row-local
+        /// coordinates, which keeps the old panel positions exactly.
+        /// </summary>
+        private static object InputRow(object parent, string label, string placeholder,
+                                       float x, float y, float w, out object input)
         {
-            Text(parent, label, 13, x, y + 26, w, 22);
+            object row = NewRectGo("FieldRow", parent);
+            Rect(row, x, y, w, 70f);
+            Text(row, label, 13, 0f, 26f, w, 22f);
+            input = InputBox(row, placeholder, 0f, 0f, w);
+            return row;
+        }
+
+        private static object InputBox(object parent, string placeholder,
+                                       float x, float y, float w)
+        {
             object go = NewRectGo("Input", parent);
             object img = null;
             if (_imageType != null)

@@ -718,30 +718,45 @@ namespace IFZ.ModPack
         {
             Func<string> seatOf = MySeat;
             string mine = seatOf == null ? null : seatOf();
-            Func<string> code = RoomCode;
-            string join = code == null ? "" : code();
+            bool hosting = false;
+            try { if (Hosting != null) hosting = Hosting(); } catch (Exception) { }
             Text(panel, mine == null ? "我的座位：未知" : "我的座位：" + NetPeerRegistry.NameOf(mine),
                  14, 0, 196, 520, 32);
-            Text(panel, join.Length == 0 ? "房间号：未就绪"
-                                        : "房间号 " + join + "（复制后发给朋友）",
-                 13, -95, 168, 350, 28);
-            Button(panel, "复制房间号", 190, 168, 150, 36, delegate { Run(CopyRoomCode); });
-            Text(panel, "基地 " + NetBases.Line(), 13, 0, 166, 540, 28);
-            Text(panel, mine == null ? "辖区：未定" : NetRegions.Line(mine), 13, 0, 136, 540, 28);
 
-            Button(panel, "自检（哪一环断了）", -85, 88, 270, 46, delegate
+            // Only the host hands out a room code. The guest used to see their OWN seat
+            // name here, which they copied and sent to a friend who could never join.
+            Func<string> code = RoomCode;
+            string join = code == null ? "" : code();
+            if (hosting)
+            {
+                Text(panel, join.Length == 0 ? "房间号：还没开好，稍等"
+                                            : "房间号 " + join + "（复制后发给朋友）",
+                     13, -95, 168, 350, 28);
+                Button(panel, "复制房间号", 190, 168, 150, 36, delegate { Run(CopyRoomCode); });
+            }
+            else
+                Text(panel, "你是加入者：房间号向房主要，不用复制", 13, -95, 168, 350, 28);
+
+            Text(panel, "基地 " + NetBases.Line(), 13, 0, 140, 540, 28);
+            Text(panel, mine == null ? "辖区：未定" : NetRegions.Line(mine), 13, 0, 112, 540, 28);
+
+            Button(panel, "自检（哪一环断了）", -85, 70, 270, 46, delegate
             { Close(); Run(ShowDiag); });
-            Button(panel, "态势板", 148, 88, 150, 46, delegate
-            { Close(); Run(ShowBoard); });
+            // The host already sees the whole world; the board refused them at click time
+            // after looking like an available button. Do not offer it in the first place.
+            if (!hosting)
+                Button(panel, "态势板", 148, 70, 150, 46, delegate
+                { Close(); Run(ShowBoard); });
 
-            Button(panel, "尸潮压力 +", -85, 30, 270, 46, delegate { Run(TideUp); Refresh(); });
-            Button(panel, "尸潮压力 −", 148, 30, 150, 46, delegate { Run(TideDown); Refresh(); });
+            Button(panel, "尸潮压力 +", -85, 14, 270, 46, delegate { Run(TideUp); Refresh(); });
+            Button(panel, "尸潮压力 −", 148, 14, 150, 46, delegate { Run(TideDown); Refresh(); });
 
-            // No native "make this my HQ" exists, so the building you last had open is
-            // the subject. Selecting a building is already a native action.
-            Button(panel, "认领选中的楼 · 作为我的基地（客机用）", 0, -30, 480, 46,
-                   delegate { Run(ClaimBase); });
-            Button(panel, "离开联机", 0, -90, 480, 46, delegate { Run(Leave); Close(); });
+            // Claiming a base is a guest action. Hiding it for the host beats refusing
+            // the click with a paragraph of explanation.
+            if (!hosting)
+                Button(panel, "认领选中的楼 · 作为我的基地", 0, -40, 480, 46,
+                       delegate { Run(ClaimBase); });
+            Button(panel, "离开联机", 0, -96, 480, 46, delegate { Run(Leave); Close(); });
 
             Func<string> order = ObjectiveLine;
             Text(panel, order == null ? "联合订单：等待开局" : order(), 13, 0, -146, 540, 28);
@@ -851,8 +866,8 @@ namespace IFZ.ModPack
                 Text(panel, p.Name + " · " + NetPact.RelationLine(mine, p.Owner),
                      13, -120, y, 280, 28);
                 string who = p.Owner;
-                SmallButton(panel, "和战", 30, y, 56, 26,
-                            delegate { Run(delegate { SelectWarTarget(who); CycleTruce(); }); });
+                SmallButton(panel, "选为对手", 30, y, 72, 26,
+                            delegate { Run(delegate { SelectWarTarget(who); }); });
                 SmallButton(panel, "贸易", 92, y, 56, 26,
                             delegate { Run(delegate { SelectTradeTarget(who); }); });
                 SmallButton(panel, "赠粮", 154, y, 56, 26, delegate { Run(GiftFood); });
@@ -867,7 +882,8 @@ namespace IFZ.ModPack
             Text(panel, siege == null ? "" : siege(), 13, 0, -130, 540, 26);
             Func<string> score = ScoreLine;
             Text(panel, score == null ? "战功：还没有人动手" : score(), 13, 0, -172, 540, 26);
-            Text(panel, "和战：点一行的「和战」选中对手，随后该按钮立即宣战或停战。",
+            Text(panel, "先点一行的「选为对手」，再用下面的按钮宣战或停战；"
+                        + "点行不会立刻开战。",
                  12, 0, -214, 540, 28);
             Button(panel, "向选中者宣战 / 停战", 0, -272, 480, 44,
                    delegate { Run(CycleTruce); Refresh(); });
@@ -1130,7 +1146,9 @@ namespace IFZ.ModPack
             object go = NewGo("Label", parent);
             object txt = Add(go, _textType);
             SetText(txt, content);
-            SetChecked(txt, "fontSize", size, "label size");
+            // TMP fontSize is a float. MenuInject already cast here; this panel did not,
+            // so every label kept the default size and the log said "did not take".
+            SetChecked(txt, "fontSize", (float)size, "label size");
             // TMP needs a TMP_FontAsset; a raw UnityEngine.Font silently does nothing and
             // every Chinese glyph comes out as a box. Prefer the game's own font asset,
             // borrowed off a native MenuButton at bind time, over an OS-font rebuild.

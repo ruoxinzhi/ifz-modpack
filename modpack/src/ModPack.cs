@@ -41,7 +41,7 @@ namespace IFZ.ModPack
 
     public static class ModPackInfo
     {
-        public const string Version = "1.2.4";
+        public const string Version = "1.2.5";
         public const string ConfigFolder = "IFZ.ModPack";
         public const string ConfigFile = "modpack.json";
     }
@@ -258,6 +258,7 @@ namespace IFZ.ModPack
         public FactionSection Faction = new FactionSection();
         public BuildSection Build = new BuildSection();
         public DecoySection Decoy = new DecoySection();
+        public NpcAiSection NpcAi = new NpcAiSection();
         public LoadSpeedSection LoadSpeed = new LoadSpeedSection();
         public DownloadRetrySection DownloadRetry = new DownloadRetrySection();
         public OverwatchSection Overwatch = new OverwatchSection();
@@ -462,6 +463,7 @@ namespace IFZ.ModPack
                 FactionPatches.RemoveAll();
                 BuildPatches.RemoveAll();
                 DecoyPatches.RemoveAll();
+                NpcAiPatches.RemoveAll();
                 LoadSpeedPatches.RemoveAll();
                 DownloadRetryPatches.RemoveAll();
                 OverwatchPatches.RemoveAll();
@@ -554,6 +556,7 @@ namespace IFZ.ModPack
             int faction = FactionPatches.Apply(_config);
             int build = BuildPatches.Apply(_config);
             int decoy = DecoyPatches.Apply(_config);
+            int npcai = NpcAiPatches.Apply(_config);
             int loadspeed = LoadSpeedPatches.Apply(_config);
             int download = DownloadRetryPatches.Apply(_config);
             int overwatch = OverwatchPatches.Apply(_config);
@@ -590,14 +593,14 @@ namespace IFZ.ModPack
                             + " events=" + events + " security=" + security + " spec=" + spec
                             + " weather=" + weather + " logistics=" + logistics
                             + " expedition=" + expedition + " faction=" + faction
-                            + " build=" + build + " decoy=" + decoy
+                            + " build=" + build + " decoy=" + decoy + " npcai=" + npcai
                             + " load=" + loadspeed + " download=" + download
                             + " overwatch=" + overwatch + " trade=" + trade
                             + " night=" + disturbance + " chores=" + contracts
                             + " net=" + net
                             + " perf=" + perf + " frameHooks=" + frameHooks
                             + " pathHooks=" + PerformanceHooks.PathHookCount
-                            + " solar=" + solar + " hud=" + (ModPackHud.Created ? 1 : 0)
+                            + " solar=" + solar + " hud=" + (ModPackHud.Created ? "on" : "pending")
                             + " budget=" + (_config.Performance != null && _config.Performance.AdaptiveFrameBudget
                                             ? "adaptive" : "fixed")
                             + " profile=" + _config.Profile);

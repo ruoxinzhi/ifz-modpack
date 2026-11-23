@@ -581,15 +581,20 @@ DISTURBANCE = {
 # must ship true as well - a generated config that says false would hide the menu entry
 # on a fresh install and the feature would be unreachable. vanilla-plus is the opt-out
 # profile and keeps it off.
+LOBBY_URL = "https://forgotten-bacterial-dealers-person.trycloudflare.com"
 MULTIPLAYER = {
     "complete": dict(Enabled=True, Port=7777, HostIp="127.0.0.1",
-                     PlayerName="", CommandedFraction="Bandits", TideStep=0.25),
+                     PlayerName="", RoomName="", LobbyEnabled=True, LobbyUrl=LOBBY_URL,
+                     CommandedFraction="Bandits", TideStep=0.25),
     "hardcore": dict(Enabled=True, Port=7777, HostIp="127.0.0.1",
-                     PlayerName="", CommandedFraction="Bandits", TideStep=0.25),
+                     PlayerName="", RoomName="", LobbyEnabled=True, LobbyUrl=LOBBY_URL,
+                     CommandedFraction="Bandits", TideStep=0.25),
     "performance-first": dict(Enabled=True, Port=7777, HostIp="127.0.0.1",
-                     PlayerName="", CommandedFraction="Bandits", TideStep=0.25),
+                     PlayerName="", RoomName="", LobbyEnabled=True, LobbyUrl=LOBBY_URL,
+                     CommandedFraction="Bandits", TideStep=0.25),
     "vanilla-plus": dict(Enabled=False, Port=7777, HostIp="127.0.0.1",
-                     PlayerName="", CommandedFraction="Bandits", TideStep=0.25),
+                     PlayerName="", RoomName="", LobbyEnabled=True, LobbyUrl=LOBBY_URL,
+                     CommandedFraction="Bandits", TideStep=0.25),
 }
 
 CONTRACTS = {
