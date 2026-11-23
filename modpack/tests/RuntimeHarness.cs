@@ -4424,6 +4424,21 @@ public static class Program
                   NetMenuConfig.Refusal(draft51) != null
                   && NetMenuConfig.Refusal(draft51).Contains("地址"),
                   NetMenuConfig.Refusal(draft51) ?? "");
+            Check("Stage 51 a Steam id is accepted where a host address is expected",
+                  NetMenuConfig.IsSteamId("76561198000000000")
+                  && !NetMenuConfig.IsSteamId("192.168.10.8")
+                  && !NetMenuConfig.IsSteamId("")
+                  && !NetMenuConfig.IsSteamId("123")
+                  && !NetMenuConfig.IsSteamId("7656119800000000a"),
+                  "a Steam id is 15-20 digits; an IPv4 is not");
+            draft51.HostIp = "76561198000000000";
+            Check("Stage 51 a guest may join a zero-config Steam room",
+                  NetMenuConfig.Refusal(draft51) == null,
+                  NetMenuConfig.Refusal(draft51) ?? "accepted");
+            draft51.HostIp = "127.0.0.1";
+            Check("Stage 51 loopback is refused as a host address",
+                  NetMenuConfig.Refusal(draft51) != null,
+                  NetMenuConfig.Refusal(draft51) ?? "");
             draft51.Role = NetMenuConfig.RoleHost;
             Check("Stage 51 a host needs no guest IP",
                   NetMenuConfig.Refusal(draft51) == null, "host ignores HostIp");
@@ -5438,20 +5453,32 @@ public static class Program
             // The join gate is honest: the only dialable address is IP:port. A Steam id
             // cannot stand in for an IP because JoinRoom always dials HostIp:Port over TCP
             // and no code calls SetPassword. Both old inputs were placebo fields.
-            Check("Stage 66 the join gate cannot be bypassed by a dead field",
+            Check("Stage 66 the join gate only accepts an address that can be dialed",
                   NetMenuConfig.Refusal(new NetMenuConfig.Draft
                   {
                       Role = NetMenuConfig.RoleJoin,
-                      HostIp = "76561198000000001",
+                      HostIp = "76561198000000001",   // Steam id: dialable over Steam P2P
                       Port = 7777
-                  }) != null
+                  }) == null
                   && NetMenuConfig.Refusal(new NetMenuConfig.Draft
                   {
                       Role = NetMenuConfig.RoleJoin,
                       HostIp = "10.0.0.7",
                       Port = 7777
-                  }) == null,
-                  "a Steam id is not an address; the gate must refuse it");
+                  }) == null
+                  && NetMenuConfig.Refusal(new NetMenuConfig.Draft
+                  {
+                      Role = NetMenuConfig.RoleJoin,
+                      HostIp = "not-an-address",
+                      Port = 7777
+                  }) != null
+                  && NetMenuConfig.Refusal(new NetMenuConfig.Draft
+                  {
+                      Role = NetMenuConfig.RoleJoin,
+                      HostIp = "127.0.0.1",
+                      Port = 7777
+                  }) != null,
+                  "ip or steam id only; junk and loopback are refused");
 
             // ---------------- Stage 67: districts, convoys and the road between them
             // A district is derived, not stored: the same building is always the same

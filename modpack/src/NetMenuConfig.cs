@@ -59,6 +59,22 @@ namespace IFZ.ModPack
         /// <summary>房间名校验复用协议层，保持 UI 与服务器同一套规则。</summary>
         public static bool ValidRoomName(string name) { return NetLobby.ValidRoomName(name); }
 
+        /// <summary>
+        /// A join box accepts either an IPv4 literal or a SteamID (15-20 digits). A Steam id
+        /// means the guest tries Steam P2P first: Steam punches the hole and relays when it
+        /// cannot, so the host needs no port forward.
+        /// </summary>
+        public static bool IsSteamId(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            string t = text.Trim();
+            if (t.Length < 15 || t.Length > 20) return false;
+            for (int i = 0; i < t.Length; i++)
+                if (t[i] < '0' || t[i] > '9') return false;
+            ulong parsed;
+            return ulong.TryParse(t, out parsed) && parsed != 0;
+        }
+
         public static bool ValidPort(int port) { return port >= 1 && port <= 65535; }
 
         /// <summary>
@@ -69,9 +85,10 @@ namespace IFZ.ModPack
         {
             if (d == null) return "没有配置";
             if (d.Role != RoleHost && d.Role != RoleJoin && d.Role != RoleOff) return "没选模式";
-            // The room code a host shares is ip:port. Anything else cannot be dialed.
-            if (d.Role == RoleJoin && !ValidIp(d.HostIp))
-                return "房主地址不对（填 192.168.x.x 这种 IP，或用「用找到的房间」自动填）";
+            // The join box takes an IPv4 or a Steam id; a Steam id means a zero-config
+            // room (Steam punches/relays, the host needs no port forward).
+            if (d.Role == RoleJoin && !ValidIp(d.HostIp) && !IsSteamId(d.HostIp))
+                return "房主地址不对（填 IP 或房主给的 Steam 号，也可以用「用找到的房间」自动填）";
             // Loopback is a valid address but never the host: dialing it connects the
             // guest to their own machine. Say so instead of letting them guess.
             if (d.Role == RoleJoin && d.HostIp.Trim() == "127.0.0.1")
@@ -116,8 +133,8 @@ namespace IFZ.ModPack
             if (d == null) return "";
             if (d.Role == RoleOff) return "单机：不开联机，正常玩。";
             // No hotkeys exist: the session opens by itself once a city is loaded.
-            if (d.Role == RoleHost) return "开房：进游戏后自动开好房间，房间号登记到联机大厅，朋友搜名字或号码就能找到。";
-            return "加入：在联机大厅搜房间名或房间号；也能填朋友给的地址，进游戏后自动连上。";
+            if (d.Role == RoleHost) return "开房：进游戏后自动开好房间；有 Steam 时朋友用 Steam 直连，不用你开端口。";
+            return "加入：在联机大厅搜房间号，或填房主给的 IP / Steam 号，进游戏后自动连上。";
         }
 
         /// <summary>Where the panel writes. Same folder the mod already loads from.</summary>

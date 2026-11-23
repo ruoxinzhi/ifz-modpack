@@ -500,6 +500,10 @@ namespace IFZ.ModPack
                 // 大厅房间号优先：朋友在联机页搜这个号就能找到，不用抄 IP。
                 if (_lobbyReg != null && !string.IsNullOrEmpty(_lobbyReg.Code))
                     return _lobbyReg.Code;
+                // No lobby lease: a Steam id is still a zero-config address. ip:port only
+                // works when the host is reachable, which most home connections are not.
+                string steamId = SteamP2P.MyId;
+                if (!string.IsNullOrEmpty(steamId)) return steamId;
                 string ip = LanAddress();
                 if (string.IsNullOrEmpty(ip)) ip = _s == null ? "" : _s.HostIp;
                 if (string.IsNullOrEmpty(ip) || ip == "127.0.0.1") return "";
@@ -515,9 +519,15 @@ namespace IFZ.ModPack
                     return;
                 }
                 if (CopyToClipboard(text))
-                    PushNotice(_lobbyReg != null
-                        ? "已复制房间号 " + text + "（发给朋友，让他在联机大厅搜这个号）"
-                        : "已复制：" + text + "（发给朋友，IP 和端口分开填）", 8f);
+                {
+                    if (NetMenuConfig.IsSteamId(text))
+                        PushNotice("已复制 Steam 号 " + text
+                                   + "（朋友填进「地址 / Steam 号」，不用你开端口）", 10f);
+                    else
+                        PushNotice(_lobbyReg != null
+                            ? "已复制房间号 " + text + "（发给朋友，让他在联机大厅搜这个号）"
+                            : "已复制：" + text + "（发给朋友，IP 和端口分开填）", 8f);
+                }
                 else PushNotice("房间号：" + text, 8f);
             };
             NetMenus.ScoreLine = delegate { return NetWar.ScoreLine(); };
@@ -977,6 +987,9 @@ namespace IFZ.ModPack
         public static void Tick()
         {
             DrainMainThreadWork();
+            // Steam packets must be drained every frame in both roles: the links time out
+            // and measure RTT here, and the host turns unknown senders into pending links.
+            SteamP2P.Pump();
             DecoyHintTick();
             // UI keeps ticking even when the world is not bound: the self-check page and
             // the coop panel are exactly what a player opens when something is wrong, so
@@ -995,6 +1008,7 @@ namespace IFZ.ModPack
         {
             TryPendingSession();
             ServiceAccepts();
+            ServiceSteamAccepts();
             LateBind(Time.unscaledDeltaTime);
 
             // Every guest session needs its heartbeat/handshake tick, not just the first.
@@ -1394,10 +1408,17 @@ namespace IFZ.ModPack
             // 把房间登记到联机大厅：朋友不用问 IP，搜房间名或房间号就能找到。
             LobbyRegister();
 
-            PushNotice(_lobbyReg == null
-                ? "房间开好了：端口 " + _s.Port + " · 把 IP 和端口发给朋友（大厅暂时没连上）"
-                : "房间开好了：房间号 " + _lobbyReg.Code
-                  + " · 让朋友在联机大厅搜这个号或房间名", 15f);
+            bool steamReady = SteamP2P.Available;
+            if (_lobbyReg == null)
+                PushNotice(steamReady
+                    ? "房间开好了：把 Steam 号 " + SteamP2P.MyId
+                      + " 发给朋友（Steam 直连，不用你开端口）"
+                    : "房间开好了：端口 " + _s.Port + " · 把 IP 和端口发给朋友（大厅暂时没连上）",
+                    15f);
+            else
+                PushNotice("房间开好了：房间号 " + _lobbyReg.Code
+                    + (steamReady ? " · 朋友搜这个号就行（Steam 直连，不用你开端口）"
+                                  : " · 让朋友在联机大厅搜这个号或房间名"), 15f);
         }
 
         /// <summary>
@@ -1416,7 +1437,7 @@ namespace IFZ.ModPack
             {
                 string url = MenuInject.LobbyUrl();
                 _lobbyReg = NetLobby.Register(url, name, _s.Port,
-                    CityName(), NetPeerRegistry.ActiveCount, LanAddress());
+                    CityName(), NetPeerRegistry.ActiveCount, LanAddress(), SteamP2P.MyId);
                 if (_lobbyReg == null)
                 {
                     ModPackLog.Warn("lobby register failed; room still open on LAN");
@@ -1472,17 +1493,42 @@ namespace IFZ.ModPack
                 Wire(s);
                 // Seat the peer while it says Hello: Welcome has to carry its owner id, and
                 // a full room must be refused before any world state is shipped.
-                s.SeatFor = delegate(string name, string identity)
-                {
-                    NetPeer peer = NetPeerRegistry.Join(name, identity);
-                    return peer == null ? null : peer.Owner;
-                };
+                s.SeatFor = SeatForPeer;
                 if (_hostCityZoom != 0) s.SetCity(_hostCityTx, _hostCityTy, _hostCityZoom);
                 s.HostOn(link, _hostFingerprint);
                 // The first connection is "the session" for every single-peer code path;
                 // the rest live in NetRoom and are reached through Broadcast.
                 if (_session == null) _session = s;
                 ModPackLog.Info("accepted a guest connection (pending handshake)");
+            }
+        }
+
+        /// <summary>One seat allocator for both transports: TCP and Steam look identical.</summary>
+        private static string SeatForPeer(string name, string identity)
+        {
+            NetPeer peer = NetPeerRegistry.Join(name, identity);
+            return peer == null ? null : peer.Owner;
+        }
+
+        /// <summary>
+        /// Host side: wrap every freshly seen Steam peer in a session, exactly like the TCP
+        /// accept queue. Steam has already punched the hole (or fallen back to its relay),
+        /// so a room opened this way is joinable without any router configuration.
+        /// </summary>
+        private static void ServiceSteamAccepts()
+        {
+            if (!_hosting || !SteamP2P.Available) return;
+            int guard = 0;
+            SteamLink link;
+            while (guard++ < 4 && (link = SteamP2P.TakePending()) != null)
+            {
+                NetSession s = new NetSession(NetRole.Host, ModVersion());
+                Wire(s);
+                s.SeatFor = SeatForPeer;
+                if (_hostCityZoom != 0) s.SetCity(_hostCityTx, _hostCityTy, _hostCityZoom);
+                s.HostOn(link, _hostFingerprint);
+                if (_session == null) _session = s;
+                ModPackLog.Info("accepted a Steam peer (pending handshake)");
             }
         }
 
@@ -1497,6 +1543,24 @@ namespace IFZ.ModPack
             // would have only a display name - and every guest defaults to "survivor".
             s.ClientKey = SteamBridge.Identity(AssetDir());
             s.OnCityInfo += delegate { OnHostCityOffered(s); };
+            // A Steam id in the address box means "use Steam P2P": Steam punches the hole
+            // and relays when it cannot, so the host needs no port forward. Anything else
+            // stays TCP, which is also the only path on a build without Steam.
+            ulong steamId;
+            if (SteamP2P.Available && NetMenuConfig.IsSteamId(_s.HostIp)
+                && ulong.TryParse(_s.HostIp.Trim(), out steamId))
+            {
+                SteamLink steamLink = SteamP2P.Connect(steamId);
+                if (steamLink != null)
+                {
+                    s.JoinOn(steamLink, fingerprint);
+                    _session = s;
+                    _hosting = false;
+                    ModPackLog.Info("joining Steam " + steamId);
+                    return;
+                }
+                ModPackLog.Warn("steam connect failed; falling back to tcp");
+            }
             s.Join(_s.HostIp, _s.Port, fingerprint);
             _session = s;
             _hosting = false;

@@ -2613,7 +2613,7 @@ def main():
     check("Stage 94 a tunneled host declares its own dialable address",
           'payload["ip"] = ip;' in lobby_src
           and "public static bool DialableIp" in lobby_src
-          and "LanAddress());" in patches,
+          and "LanAddress(), SteamP2P.MyId);" in patches,
           "the tunnel arrives from loopback; without a declared address every room would point at 127.0.0.1")
     lobby_cfg = json.loads((MOD / "config" / "modpack.json").read_text(encoding="utf-8"))
     check("Stage 94 the shipped config exposes the lobby switches",
@@ -2736,6 +2736,39 @@ def main():
     check("Stage 96 the HUD font list has fallbacks",
           "Noto Sans CJK SC" in hud_src and "Microsoft YaHei" in hud_src,
           "a laptop without YaHei rendered every Chinese glyph as a box")
+
+    # Stage 97: Steam P2P is the zero-config path. The transport was fully implemented
+    # (chunking, reassembly, RTT, relay) but never wired into host/join; these contracts
+    # keep it wired, because an unwired transport is indistinguishable from no feature.
+    server_src = (MOD / "tools" / "lobby_server.py").read_text(encoding="utf-8")
+    check("Stage 97 Steam packets are pumped every frame in both roles",
+          "SteamP2P.Pump();" in patches,
+          "links time out and measure RTT in Pump; skipping it disconnects silently")
+    check("Stage 97 a Steam peer becomes a session like a TCP accept",
+          "private static void ServiceSteamAccepts()" in patches
+          and "ServiceSteamAccepts();" in patches
+          and "SteamP2P.TakePending()" in patches
+          and "s.HostOn(link, _hostFingerprint);" in patches,
+          "the host must wrap pending Steam links or nobody can join")
+    check("Stage 97 a Steam id in the address box switches the transport",
+          "NetMenuConfig.IsSteamId(_s.HostIp)" in patches
+          and "SteamP2P.Connect(steamId)" in patches
+          and "s.JoinOn(steamLink, fingerprint);" in patches,
+          "the join box used to dial ip:port only")
+    check("Stage 97 Steam relay is explicitly allowed",
+          "AllowP2PPacketRelay" in steam_src
+          and "_allowRelay.Invoke(null, new object[] { true });" in steam_src,
+          "without relay, symmetric NATs still fail; relay is what makes it zero-config")
+    check("Stage 97 the lobby carries the host Steam id",
+          'payload["steam"] = steamId;' in lobby_src
+          and "SteamP2P.MyId" in patches
+          and '"steam": r.get("steam", ""),' in server_src
+          and "def _clean_steam" in server_src,
+          "a room the lobby cannot describe as Steam is one guests can only try by IP")
+    check("Stage 97 picking a lobby room prefers the Steam path",
+          "bool steam = r.HasSteam && SteamBridge.Available;" in menu
+          and "SetInputText(_ipField, steam ? r.SteamId : r.Ip);" in menu,
+          "the address box got the IP even when a zero-config route existed")
 
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({

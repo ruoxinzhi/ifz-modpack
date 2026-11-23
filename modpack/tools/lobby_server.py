@@ -100,6 +100,20 @@ def _valid_port(value):
     return isinstance(value, int) and 1 <= value <= 65535
 
 
+def _clean_steam(value):
+    """房主 SteamID（17 位数字）。留空表示只能 TCP 直连。
+
+    有这个字段，客人拿到房间就能走 Steam P2P：Steam 自己打洞，打不通走 Valve 中继，
+    房主不需要在路由器上开端口。盗版/离线启动没有 Steam，字段为空，仍走 TCP。
+    """
+    if not isinstance(value, str):
+        return ""
+    s = value.strip()
+    if not s.isdigit() or not (15 <= len(s) <= 20):
+        return ""
+    return s
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "IFZLobby/1.0"
     protocol_version = "HTTP/1.1"
@@ -178,6 +192,7 @@ class Handler(BaseHTTPRequestHandler):
                         "ip": r["ip"],
                         "port": r["port"],
                         "city": r.get("city", ""),
+                        "steam": r.get("steam", ""),
                         "players": r.get("players", 1),
                         "age": int(_now() - r["updated"]),
                     })
@@ -213,6 +228,7 @@ class Handler(BaseHTTPRequestHandler):
                     "ip": ip,
                     "port": port,
                     "city": _clean_name(body.get("city"))[:24],
+                    "steam": _clean_steam(body.get("steam")),
                     "players": body.get("players") if isinstance(body.get("players"), int) else 1,
                     "updated": _now(),
                 }

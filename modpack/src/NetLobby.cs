@@ -42,15 +42,25 @@ namespace IFZ.ModPack
             public string City = "";
             public int Players;
             public int Age;
+            /// <summary>
+            /// Host SteamID when the room can be reached over Steam P2P. Steam punches the
+            /// hole and relays when it cannot, so the host needs no port forward - the same
+            /// reason a Steam game's "open room" works without router setup.
+            /// </summary>
+            public string SteamId = "";
 
             public string Address { get { return Ip + ":" + Port; } }
+            public bool HasSteam { get { return !string.IsNullOrEmpty(SteamId); } }
+            /// <summary>Best dial string: Steam id first (zero config), else ip:port.</summary>
+            public string DialTarget { get { return HasSteam ? SteamId : Address; } }
             /// <summary>一行玩家可读的列表项。</summary>
             public string Line
             {
                 get
                 {
                     return Code + "  " + Name + "  (" + Players + "人"
-                        + (string.IsNullOrEmpty(City) ? "" : " · " + City) + ")";
+                        + (string.IsNullOrEmpty(City) ? "" : " · " + City)
+                        + (HasSteam ? " · Steam 直连" : "") + ")";
                 }
             }
         }
@@ -61,6 +71,8 @@ namespace IFZ.ModPack
             public string Token = "";
             public string Ip = "";
             public int Port;
+            /// <summary>Steam id the room was registered with, when it had one.</summary>
+            public string SteamId = "";
         }
 
         // ---------------------------------------------------------- 纯函数（离线断言）
@@ -152,6 +164,7 @@ namespace IFZ.ModPack
                         r.Ip = o.Value<string>("ip") ?? "";
                         r.Port = o.Value<int>("port");
                         r.City = o.Value<string>("city") ?? "";
+                        r.SteamId = o.Value<string>("steam") ?? "";
                         r.Players = o.Value<int>("players");
                         r.Age = o.Value<int>("age");
                         if (!ValidCode(r.Code) || r.Port < 1 || r.Port > 65535) continue;
@@ -236,7 +249,7 @@ namespace IFZ.ModPack
         }
 
         public static Registration Register(string url, string name, int port, string city,
-                                            int players, string ip)
+                                            int players, string ip, string steamId)
         {
             if (!ValidRoomName(name) || port < 1 || port > 65535) return null;
             JObject payload = new JObject();
@@ -247,6 +260,8 @@ namespace IFZ.ModPack
             // 走隧道时来源地址是回环，服务端靠这个字段拿房主地址；
             // 它只在来源为回环时采信，不会覆盖真实直连的访客地址。
             if (DialableIp(ip)) payload["ip"] = ip;
+            // Steam id 让客人走 Steam P2P（打洞/中继），不用房主开端口。
+            if (!string.IsNullOrEmpty(steamId)) payload["steam"] = steamId;
             string json = Request(BuildApi(url, "/api/room"), "POST", payload.ToString());
             return ParseRegistration(json);
         }
