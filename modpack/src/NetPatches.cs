@@ -1363,7 +1363,7 @@ namespace IFZ.ModPack
         }
         private static readonly List<RelaySeat> _relaySeats = new List<RelaySeat>();
         /// <summary>每台服务器预留几个客人座位，和服务端的 IFZ_RELAY_SEATS 对齐。</summary>
-        private const int RelaySeatsPerServer = 4;
+        private const int RelaySeatsPerServer = 7;
         private static string _relayCode = "";
 
         private static void HostRoom()

@@ -2578,11 +2578,14 @@ def main():
     netcfg_src = (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
     check("Stage 94 lobby client fails open with a bounded request",
           "HttpWebRequest" in lobby_src
-          and "req.Timeout = 2000" in lobby_src
-          and "req.ReadWriteTimeout = 2000" in lobby_src
+          and "req.Timeout = timeoutMs" in lobby_src
+          and "req.ReadWriteTimeout = timeoutMs" in lobby_src
+          and "int timeoutMs = 4000" in lobby_src
+          and "GET\", null, 2000)" in lobby_src
           and lobby_src.count("catch (Exception") >= 5
           and 'ModPackLog.Warn("lobby request failed' in lobby_src,
-          "a dead lobby costs at most two seconds per click, never a freeze")
+          "a dead lobby costs a few seconds per click, never a freeze; the seat probe "
+          "gets a shorter budget because it only affects ranking")
     check("Stage 94 lobby server is a directory with expiry and ownership",
           "IFZ_LOBBY_PORT" in lobby_srv
           and "IFZ_LOBBY_TTL" in lobby_srv
@@ -2779,7 +2782,7 @@ def main():
     link_src = (MOD / "src" / "NetLink.cs").read_text(encoding="utf-8")
     check("Stage 98 the server exposes a CONNECT relay with seat slots",
           "def do_CONNECT(self)" in server_src
-          and 'IFZ_RELAY_SEATS", "4"' in server_src
+          and 'IFZ_RELAY_SEATS", "7"' in server_src
           and '"/relay"' in server_src
           and "def _relay_pair" in server_src
           and "def _relay_pump" in server_src,
@@ -2797,7 +2800,7 @@ def main():
           and "if self.ready.wait(1.0):" in server_src,
           "waiting on the pairing event alone kept a dead host's seat for the full timeout")
     check("Stage 98 the host reserves a seat group per lobby host",
-          "RelaySeatsPerServer = 4" in patches
+          "RelaySeatsPerServer = 7" in patches
           and "private static readonly List<RelaySeat> _relaySeats" in patches
           and "private static void OpenRelay()" in patches
           and "ServiceRelayHosts();" in patches

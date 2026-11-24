@@ -42,8 +42,10 @@ CODE_LEN = 6
 # 每台服务器为同一个房间预留几个客人座位。
 # 座位是「一条隧道服务一个客人」的 slot 模型，房主开房时一次性建满，所以这个数
 # 决定单台能接几个客人。两台一起跑时由房主在两台上各建一组，客人按空闲座位分流。
-# 4 座位 × 每客人约 56KB/s 峰值 ≈ 1.8Mbps 下行，仍在单台出口能力内。
-MAX_RELAY_GUESTS = int(os.environ.get("IFZ_RELAY_SEATS", "4"))
+# 7 座位 = 房主 + 7 个客人 = MaxPeers 的满员；单台就能带满一个 8 人房。
+# 7 × 56KB/s ≈ 3.1Mbps 下行，仍在单台出口能力内。两台一起跑时各开 7 条，
+# 多出来的那组是冗余：任意一台挂掉，另一台仍然接得下整房。
+MAX_RELAY_GUESTS = int(os.environ.get("IFZ_RELAY_SEATS", "7"))
 
 _lock = threading.RLock()
 _rooms = {}      # code -> {name, token, ip, port, city, players, updated, steam, relay}

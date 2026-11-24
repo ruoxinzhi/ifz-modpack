@@ -227,7 +227,12 @@ namespace IFZ.ModPack
         /// </summary>
         public static string LastError = "";
 
-        private static string Request(string url, string method, string body)
+        /// <summary>
+        /// timeoutMs 是这条请求最多等多久。默认 4 秒：跨境到新加坡实测在 1.1~2.1 秒之间
+        /// 波动，原来卡 2 秒会让晚高峰的注册和搜索偶发失败——玩家看到的是「大厅连不上」，
+        /// 而不是「有点慢」。只有空位查询会传更短的值，因为它只是排序参考。
+        /// </summary>
+        private static string Request(string url, string method, string body, int timeoutMs = 4000)
         {
             if (string.IsNullOrEmpty(url)) { LastError = "no lobby url"; return null; }
             HttpWebRequest req = null;
@@ -236,8 +241,8 @@ namespace IFZ.ModPack
                 LastError = "";
                 req = (HttpWebRequest)WebRequest.Create(url);
                 req.Method = method;
-                req.Timeout = 2000;
-                req.ReadWriteTimeout = 2000;
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
                 req.ContentType = "application/json; charset=utf-8";
                 req.UserAgent = "IFZ.ModPack/1.3.0";
                 if (!string.IsNullOrEmpty(body))
@@ -326,7 +331,9 @@ namespace IFZ.ModPack
         {
             if (string.IsNullOrEmpty(url) || string.IsNullOrEmpty(room)) return -1;
             string path = "/api/relay?room=" + Uri.EscapeDataString(room.Trim().ToUpperInvariant());
-            string json = Request(BuildApi(url, path), "GET", null);
+            // 只用来排序：宁可这台上报「问不到」也不要让加入流程等四秒。
+            // 问不到会排到最后，但仍然会被试一次。
+            string json = Request(BuildApi(url, path), "GET", null, 2000);
             if (string.IsNullOrEmpty(json)) return -1;
             try
             {
