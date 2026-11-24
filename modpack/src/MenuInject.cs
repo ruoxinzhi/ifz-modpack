@@ -997,30 +997,61 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
-        /// 联机大厅地址。配置里可指向自建服务器；没配就用默认大厅。
-        /// 公开给 NetPatches 复用，避免两处读配置不一致。
+        /// 联机大厅地址列表。配置里可以用逗号或分号写多台，例如
+        /// "http://a:31531,http://b:26055"。房主会往每台都登记、并在每台预留中转座位；
+        /// 客人先问每台剩几个座位，再挑空位多的那台走中转。第一台仍然是「默认」。
+        /// 一台挂了不影响另一台：搜索会合并，注册会各自独立。
         /// </summary>
-        public static string LobbyUrl()
+        public static List<string> LobbyUrls()
         {
+            List<string> list = new List<string>();
             try
             {
+                string raw = null;
                 string path = NetMenuConfig.ConfigPath(EmbeddedResources.GameRoot());
-                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return NetLobby.DefaultUrl;
-                JObject root = JObject.Parse(File.ReadAllText(path));
-                JObject mp = root["Multiplayer"] as JObject;
-                string url = mp == null ? null : (string)mp["LobbyUrl"];
-                return string.IsNullOrEmpty(url) ? NetLobby.DefaultUrl : url;
+                if (!string.IsNullOrEmpty(path) && File.Exists(path))
+                {
+                    JObject root = JObject.Parse(File.ReadAllText(path));
+                    JObject mp = root["Multiplayer"] as JObject;
+                    raw = mp == null ? null : (string)mp["LobbyUrl"];
+                }
+                if (!string.IsNullOrEmpty(raw))
+                {
+                    string[] parts = raw.Split(new char[] { ',', ';' });
+                    for (int i = 0; i < parts.Length; i++)
+                    {
+                        string one = parts[i].Trim().TrimEnd('/');
+                        if (one.Length > 0 && !list.Contains(one)) list.Add(one);
+                    }
+                }
             }
-            catch (Exception) { return NetLobby.DefaultUrl; }
+            catch (Exception) { }
+            if (list.Count == 0) list.Add(NetLobby.DefaultUrl);
+            return list;
+        }
+
+        /// <summary>兼容旧调用：配置里的第一台。新代码应当用 LobbyUrls()。</summary>
+        public static string LobbyUrl()
+        {
+            List<string> all = LobbyUrls();
+            return all.Count == 0 ? NetLobby.DefaultUrl : all[0];
         }
 
         /// <summary>按房间名或房间号搜索大厅，把结果填进列表行。</summary>
         public static string SearchLobby()
         {
             string q = _searchField == null ? "" : GetInput(_searchField, "").Trim();
-            NetLobby.LastError = "";
-            List<NetLobby.Room> found = NetLobby.Search(LobbyUrl(), q);
-            bool offline = !string.IsNullOrEmpty(NetLobby.LastError);
+            List<string> urls = LobbyUrls();
+            List<NetLobby.Room> found = new List<NetLobby.Room>();
+            int answered = 0;
+            for (int u = 0; u < urls.Count; u++)
+            {
+                NetLobby.LastError = "";
+                List<NetLobby.Room> one = NetLobby.Search(urls[u], q);
+                if (string.IsNullOrEmpty(NetLobby.LastError)) answered++;
+                for (int i = 0; i < one.Count; i++) MergeRoom(found, one[i]);
+            }
+            bool offline = answered == 0;
             _lobbyRooms.Clear();
             _lobbyRooms.AddRange(found);
             for (int i = 0; i < _lobbyLabels.Length; i++)
@@ -1035,13 +1066,34 @@ namespace IFZ.ModPack
                     ? "大厅连不上：检查网络，或直接手动填房主地址"
                     : found.Count == 0
                         ? "没搜到房间：可以手动填地址，或用同一 WiFi 里的房间"
-                        : "搜到 " + found.Count + " 个房间，点「选」自动填地址和端口");
+                        : "在 " + urls.Count + " 台大厅里搜到 " + found.Count
+                          + " 个房间（" + answered + " 台在线），点「选」自动填地址");
             // The discovery line rewrites this label once a second; hold the result long
             // enough for a human to read it.
             _roomFeedbackUntil = UnityEngine.Time.unscaledTime + 4f;
             ModPackLog.Info("lobby search q=" + q + " hits=" + found.Count
-                            + (offline ? " (offline)" : ""));
+                            + " answered=" + answered + "/" + urls.Count);
             return null;
+        }
+
+        /// <summary>
+        /// 同一个房主会在每台大厅各注册一条，房间号也不同。按「房间名 + 房主地址」
+        /// 认成同一个房间，优先保留能走中转的那条（否则保留人数多的），
+        /// 免得列表里同一个房出现两行、点哪行还得靠猜。
+        /// </summary>
+        private static void MergeRoom(List<NetLobby.Room> into, NetLobby.Room r)
+        {
+            for (int i = 0; i < into.Count; i++)
+            {
+                NetLobby.Room o = into[i];
+                if (o.Name != r.Name || o.Ip != r.Ip || o.Port != r.Port) continue;
+                bool oldHasRelay = !string.IsNullOrEmpty(o.Relay);
+                bool newHasRelay = !string.IsNullOrEmpty(r.Relay);
+                if ((!oldHasRelay && newHasRelay) || (oldHasRelay == newHasRelay && r.Players > o.Players))
+                    into[i] = r;
+                return;
+            }
+            into.Add(r);
         }
 
         /// <summary>点房间列表的一行：把该房间的 IP 和端口填进输入框。</summary>
@@ -1057,7 +1109,7 @@ namespace IFZ.ModPack
             if (_roomLabel != null)
                 SetText(_roomLabel, "已选 " + r.Code + " " + r.Name + "（"
                     + (steam ? "Steam 直连，不用开端口"
-                        : relay ? "走服务器中转，4 人以内" : r.Address) + "）");
+                        : relay ? "走服务器中转，最多 8 人" : r.Address) + "）");
             _roomFeedbackUntil = UnityEngine.Time.unscaledTime + 4f;
             ModPackLog.Info("lobby room picked: " + r.Code
                             + (steam ? " steam=" + r.SteamId : " " + r.Address));

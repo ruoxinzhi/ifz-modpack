@@ -38,11 +38,15 @@ MAX_NAME = 24
 CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 CODE_LEN = 6
 
-MAX_RELAY_GUESTS = 3      # 房主 + 3 = 4 人；再多会超这台机器的下行带宽
+# 每台服务器为同一个房间预留几个客人座位。
+# 座位是「一条隧道服务一个客人」的 slot 模型，房主开房时一次性建满，所以这个数
+# 决定单台能接几个客人。两台一起跑时由房主在两台上各建一组，客人按空闲座位分流。
+# 4 座位 × 每客人约 56KB/s 峰值 ≈ 1.8Mbps 下行，仍在单台出口能力内。
+MAX_RELAY_GUESTS = int(os.environ.get("IFZ_RELAY_SEATS", "4"))
 
 _lock = threading.RLock()
 _rooms = {}      # code -> {name, token, ip, port, city, players, updated, steam, relay}
-_relay_rooms = {}          # relay 码 -> {"hosts":[3 个房主隧道], "pairs":[(host,guest)], "created":ts}
+_relay_rooms = {}          # relay 码 -> {"hosts":[MAX_RELAY_GUESTS 个房主隧道], "pairs":[(host,guest)], "created":ts}
 _relay_lock = threading.Lock()
 
 
@@ -278,6 +282,25 @@ class Handler(BaseHTTPRequestHandler):
                 _prune_locked()
                 return self._send({"ok": True, "rooms": len(_rooms),
                                    "ttl": TTL, "max_rooms": MAX_ROOMS})
+        if path == "/api/relay":
+            # 客人选台用：这个房间在本台还有几个空座位。只读，不加锁住状态。
+            room = (parse_qs(u.query).get("room", [""])[0] or "").strip().upper()
+            if _clean_relay(room) != room:
+                return self._send({"ok": False, "error": "bad room code"}, 400)
+            with _relay_lock:
+                st = _relay_rooms.get(room)
+                if st is None:
+                    hosts = 0
+                    guests = 0
+                    free = 0
+                else:
+                    hosts = sum(1 for h in st["hosts"] if h is not None)
+                    guests = len(st["pairs"])
+                    free = sum(1 for h in st["hosts"]
+                               if h is not None and not h.paired)
+            return self._send({"ok": True, "room": room, "hosts": hosts,
+                               "guests": guests, "free": free,
+                               "seats": MAX_RELAY_GUESTS})
         if path == "/api/rooms":
             q = (parse_qs(u.query).get("q", [""])[0] or "").strip().lower()
             with _lock:

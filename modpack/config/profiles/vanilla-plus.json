@@ -1003,7 +1003,7 @@
     "PlayerName": "",
     "RoomName": "",
     "LobbyEnabled": true,
-    "LobbyUrl": "http://sg-sgp12.tryaltare.ai:31531",
+    "LobbyUrl": "http://sg-sgp12.tryaltare.ai:31531,http://se3.nodaroo.fun:26055",
     "CommandedFraction": "Bandits",
     "TideStep": 0.25
   },

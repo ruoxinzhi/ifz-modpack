@@ -25,7 +25,12 @@ namespace IFZ.ModPack
     public static class NetLobby
     {
         /// <summary>大厅地址。可在 modpack.json 的 Multiplayer.LobbyUrl 覆盖。</summary>
-        public const string DefaultUrl = "http://sg-sgp12.tryaltare.ai:31531";
+        /// <summary>
+        /// 默认大厅：两台同时在线，房主往两台都登记，客人按空位和往返自动分流。
+        /// 一台挂了不影响另一台。配置里的 LobbyUrl 可以用逗号写自己的组合，覆盖这里。
+        /// </summary>
+        public const string DefaultUrl =
+            "http://sg-sgp12.tryaltare.ai:31531,http://se3.nodaroo.fun:26055";
         /// <summary>房主保活间隔（秒）。服务端 TTL 默认 90 秒，留 3 倍余量。</summary>
         public const int HeartbeatSeconds = 30;
         /// <summary>房间号字符表，去掉 O/0/I/1 等易混字符，与服务端一致。</summary>
@@ -50,7 +55,7 @@ namespace IFZ.ModPack
             public string SteamId = "";
             /// <summary>
             /// 房主的中转码。没有 Steam、也不能开端口时的兜底：数据经大厅服务器转发，
-            /// 4 人以内可用。代价是多绕一程，所以排在 Steam 之后、IP 之前。
+            /// 一台 4 个座位，两台一起跑能到 8 人。代价是多绕一程，所以排在 Steam 之后、IP 之前。
             /// </summary>
             public string Relay = "";
 
@@ -312,40 +317,91 @@ namespace IFZ.ModPack
             return ParseRooms(Request(BuildApi(url, "/api/rooms?q=" + q), "GET", null));
         }
 
+        /// <summary>
+        /// 这个中转码在某台大厅上还剩几个空座位。返回 -1 表示这台问不到
+        /// （离线、版本太老、房间还没起来），调用方应当把它当成「别选它」。
+        /// 客人选台靠这个数：两台都问，谁空位多就去谁那儿，满了自动换台。
+        /// </summary>
+        public static int RelaySeats(string url, string room)
+        {
+            if (string.IsNullOrEmpty(url) || string.IsNullOrEmpty(room)) return -1;
+            string path = "/api/relay?room=" + Uri.EscapeDataString(room.Trim().ToUpperInvariant());
+            string json = Request(BuildApi(url, path), "GET", null);
+            if (string.IsNullOrEmpty(json)) return -1;
+            try
+            {
+                JObject o = JObject.Parse(json);
+                if (o["ok"] == null || !(bool)o["ok"]) return -1;
+                return o["free"] == null ? -1 : (int)o["free"];
+            }
+            catch (Exception) { return -1; }
+        }
+
         // ---------------------------------------------------------- 后台心跳
 
         private static Thread _hbThread;
         private static volatile bool _hbRunning;
-        private static string _hbUrl = "", _hbCode = "", _hbToken = "";
+        private static readonly List<Lease> _hbLeases = new List<Lease>();
         private static Func<int> _hbPlayers;
         private static volatile string _hbLastError = "";
+        private static volatile string _hbCodes = "";
+
+        /// <summary>
+        /// 一条大厅租约。房间号和 token 都是那一台服务器发的，跨台不能混用，
+        /// 所以每台各存一份；两台都在时房间会在两个列表里各出现一次。
+        /// </summary>
+        public sealed class Lease
+        {
+            public string Url = "";
+            public string Code = "";
+            public string Token = "";
+            public Lease() { }
+            public Lease(string url, string code, string token)
+            {
+                Url = url;
+                Code = code;
+                Token = token;
+            }
+        }
 
         /// <summary>当前心跳状态行，给状态栏/自检页显示。</summary>
         public static string HeartbeatLine
         {
             get
             {
-                if (!_hbRunning || string.IsNullOrEmpty(_hbCode)) return "大厅：未注册";
-                return "大厅：房间号 " + _hbCode
+                if (!_hbRunning || _hbLeases.Count == 0) return "大厅：未注册";
+                string where = _hbLeases.Count > 1
+                    ? _hbLeases.Count + " 台 · " + _hbCodes
+                    : "房间号 " + _hbCodes;
+                return "大厅：" + where
                     + (string.IsNullOrEmpty(_hbLastError) ? " · 保活正常" : " · " + _hbLastError);
             }
         }
 
-        public static void StartHeartbeat(string url, Registration reg, Func<int> players)
+        public static void StartHeartbeat(List<Lease> leases, Func<int> players)
         {
             StopHeartbeat();
-            if (reg == null || string.IsNullOrEmpty(reg.Code)
-                || string.IsNullOrEmpty(reg.Token) || string.IsNullOrEmpty(url)) return;
-            _hbUrl = url;
-            _hbCode = reg.Code;
-            _hbToken = reg.Token;
+            if (leases == null || leases.Count == 0) return;
+            _hbLeases.Clear();
+            List<string> codes = new List<string>();
+            for (int i = 0; i < leases.Count; i++)
+            {
+                Lease l = leases[i];
+                if (l == null || string.IsNullOrEmpty(l.Url)
+                    || string.IsNullOrEmpty(l.Code) || string.IsNullOrEmpty(l.Token)) continue;
+                _hbLeases.Add(l);
+                if (!codes.Contains(l.Code)) codes.Add(l.Code);
+            }
+            if (_hbLeases.Count == 0) return;
+            _hbCodes = string.Join("/", codes.ToArray());
             _hbPlayers = players;
             _hbLastError = "";
             _hbRunning = true;
             _hbThread = new Thread(HeartbeatLoop);
             _hbThread.IsBackground = true;
             _hbThread.Start();
-            ModPackLog.Info("lobby heartbeat started | code=" + reg.Code);
+            ModPackLog.Info("lobby heartbeat started | " + _hbLeases.Count
+                            + " lease(s) codes=" + _hbCodes);
         }
 
         public static void StopHeartbeat()
@@ -354,12 +410,14 @@ namespace IFZ.ModPack
             Thread t = _hbThread;
             _hbThread = null;
             _hbLastError = "";
+            _hbCodes = "";
             // Let an in-flight POST finish before the caller DELETEs the room; otherwise
             // a slow heartbeat can land after the delete and resurrect a ghost room.
             if (t != null && t != Thread.CurrentThread)
             {
                 try { t.Join(200); } catch (Exception) { }
             }
+            _hbLeases.Clear();
         }
 
         private static void HeartbeatLoop()
@@ -372,8 +430,17 @@ namespace IFZ.ModPack
             while (_hbRunning)
             {
                 int players = _hbPlayers == null ? 1 : _hbPlayers();
-                bool ok = Heartbeat(_hbUrl, _hbCode, _hbToken, players);
-                _hbLastError = ok ? "" : "暂时联系不上大厅（会重试）";
+                Lease[] snapshot = _hbLeases.ToArray();
+                int ok = 0;
+                for (int i = 0; i < snapshot.Length && _hbRunning; i++)
+                {
+                    if (Heartbeat(snapshot[i].Url, snapshot[i].Code, snapshot[i].Token, players)) ok++;
+                }
+                // 一台掉线不等于房间没了：另一台还在列表里，客人照样找得到。
+                _hbLastError = snapshot.Length == 0 || ok == snapshot.Length
+                    ? ""
+                    : (ok == 0 ? "暂时联系不上大厅（会重试）"
+                               : (snapshot.Length - ok) + "/" + snapshot.Length + " 台掉线（会重试）");
                 for (int tick = 0; tick < HeartbeatSeconds && _hbRunning; tick++)
                 {
                     for (int s = 0; s < 10 && _hbRunning; s++) Thread.Sleep(100);

@@ -2594,8 +2594,8 @@ def main():
           "LobbyRegister();" in patches
           and "LobbyUnregister();" in patches
           and "NetLobby.StartHeartbeat" in patches
-          and "lobby registered | code=" in patches
-          and "lobby unregistered | code=" in patches,
+          and "lobby registered at " in patches
+          and "lobby unregistered | " in patches,
           "a room shown in the lobby must disappear when its host leaves")
     check("Stage 94 the shared code is a searchable room number, not a raw IP",
           "_lobbyReg.Code" in patches
@@ -2604,8 +2604,10 @@ def main():
           and "PickLobbyRoom" in menu
           and "SetActive(_roomRow, host)" in menu,
           "guests search a name or code; the returned address still dials peer to peer")
-    check("Stage 94 lobby url is configurable, with one documented default",
-          "public const string DefaultUrl = \"http://sg-sgp12.tryaltare.ai:31531\";" in lobby_src
+    check("Stage 94 lobby url is configurable, with documented defaults",
+          "public const string DefaultUrl =" in lobby_src
+          and "http://sg-sgp12.tryaltare.ai:31531" in lobby_src
+          and "http://se3.nodaroo.fun:26055" in lobby_src
           and "public string LobbyUrl = NetLobby.DefaultUrl;" in patches
           and "public static string LobbyUrl()" in menu
           and           "RoomName" in netcfg_src,
@@ -2774,13 +2776,13 @@ def main():
     # Stage 98: the 4-player relay. This box exposes one port, so an HTTP CONNECT tunnel
     # is the only way game frames can leave it; these contracts also protect the handshake.
     link_src = (MOD / "src" / "NetLink.cs").read_text(encoding="utf-8")
-    check("Stage 98 the server exposes a CONNECT relay with three seats",
+    check("Stage 98 the server exposes a CONNECT relay with seat slots",
           "def do_CONNECT(self)" in server_src
-          and "MAX_RELAY_GUESTS = 3" in server_src
+          and 'IFZ_RELAY_SEATS", "4"' in server_src
           and '"/relay"' in server_src
           and "def _relay_pair" in server_src
           and "def _relay_pump" in server_src,
-          "without slots, three guests would collide on one host tunnel")
+          "without slots, guests would collide on one host tunnel")
     check("Stage 98 a leaving peer wakes the other side",
           "shutdown(socket.SHUT_RDWR)" in server_src,
           "close() alone does not wake a blocked recv on Linux")
@@ -2789,8 +2791,9 @@ def main():
           and "public static NetLink TunnelSync(" in link_src
           and "Proxy-Connection: keep-alive" in link_src,
           "a raw TCP link is the only transport this box allows out")
-    check("Stage 98 the host reserves three seat tunnels",
-          "private static readonly NetLink[] _relayHosts = new NetLink[3];" in patches
+    check("Stage 98 the host reserves a seat group per lobby host",
+          "RelaySeatsPerServer = 4" in patches
+          and "private static readonly List<RelaySeat> _relaySeats" in patches
           and "private static void OpenRelay()" in patches
           and "ServiceRelayHosts();" in patches
           and "s.HostOn(link, _hostFingerprint);" in patches,
@@ -2806,6 +2809,39 @@ def main():
           and '"relay": r.get("relay", ""),' in server_src
           and "def _clean_relay" in server_src,
           "a room the lobby cannot describe as relay is one guests cannot reach")
+
+    # ---- Stage 100: two lobby hosts, guests split by free seats ----
+    check("Stage 100 the lobby url takes a comma separated list",
+          "public static List<string> LobbyUrls()" in menu
+          and "parts = raw.Split(new char[] { ',', ';' });" in menu,
+          "one url per build meant the second server could never be used")
+    check("Stage 100 the guest asks every host how many seats are free",
+          "public static int RelaySeats(string url, string room)" in lobby_src
+          and '"/api/relay?room="' in lobby_src
+          and 'if path == "/api/relay":' in server_src,
+          "picking a host blindly sends everyone to whichever url came first")
+    check("Stage 100 the ranking is free seats first, then round trip",
+          "free[j] > free[j - 1]" in patches
+          and "(free[j] == free[j - 1] && rtt[j] < rtt[j - 1])" in patches,
+          "a fast host with no seats is worse than a slower one with seats")
+    check("Stage 100 the guest tries every host before giving up",
+          "List<string> targets = RankRelayHosts(code);" in patches
+          and "for (int t = 0; t < targets.Count; t++)" in patches
+          and "台都试过了" in patches,
+          "one dead host must not take the whole relay path down")
+    check("Stage 100 the host opens seats on every lobby host",
+          "List<string> urls = MenuInject.LobbyUrls();" in patches
+          and "if (!ParseLobbyEndpoint(urls[u], out host, out port, out scheme))" in patches,
+          "reserving seats only on the first host leaves the second one idle")
+    check("Stage 100 registration and heartbeat cover every host",
+          "_lobbyLeases.Add(new NetLobby.Lease(urls[i], reg.Code, reg.Token));" in patches
+          and "NetLobby.StartHeartbeat(_lobbyLeases," in patches
+          and "Lease[] snapshot = _hbLeases.ToArray();" in lobby_src,
+          "a room registered on one host vanishes from the other on heartbeat")
+    check("Stage 100 search merges duplicate rooms across hosts",
+          "private static void MergeRoom(List<NetLobby.Room> into, NetLobby.Room r)" in menu
+          and "if (o.Name != r.Name || o.Ip != r.Ip || o.Port != r.Port) continue;" in menu,
+          "the same room appeared twice, with two different codes")
 
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({

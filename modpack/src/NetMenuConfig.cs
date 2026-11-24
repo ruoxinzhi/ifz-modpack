@@ -79,7 +79,7 @@ namespace IFZ.ModPack
 
         /// <summary>
         /// 6 位、与大厅房间号同一套字符表。地址栏填它 = 走服务器中转：
-        /// 没有 Steam、房主也不能开端口时的兜底，4 人以内。
+        /// 没有 Steam、房主也不能开端口时的兜底：每台大厅 4 个座位，两台一起最多 8 人。
         /// </summary>
         public static bool IsRelayCode(string text)
         {
