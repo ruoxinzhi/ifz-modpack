@@ -2831,6 +2831,7 @@ def main():
           "one dead host must not take the whole relay path down")
     check("Stage 100 the host opens seats on every lobby host",
           "List<string> urls = MenuInject.LobbyUrls();" in patches
+          and "for (int u = 0; u < urls.Count; u++)" in patches
           and "if (!ParseLobbyEndpoint(urls[u], out host, out port, out scheme))" in patches,
           "reserving seats only on the first host leaves the second one idle")
     check("Stage 100 registration and heartbeat cover every host",
