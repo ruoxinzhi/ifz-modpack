@@ -490,7 +490,7 @@ namespace IFZ.ModPack
                 string res = _hosting ? RunLocal(cmd) : null;
                 if (!_hosting) Issue(cmd);
                 if (!string.IsNullOrEmpty(res)) PushNotice(res);
-                else PushNotice("已捐 " + amount.ToString("0") + " 给联合订单", 6f);
+                else PushNotice("已捐 " + amount.ToString("0") + " 给全房任务", 6f);
             };
             NetMenus.ObjectiveLine = delegate { return NetObjective.Line(); };
             // The room code is ip:port - the only string the join fields can dial.
@@ -707,15 +707,9 @@ namespace IFZ.ModPack
                 BroadcastRoster();
             };
             NetWar.OnScore = delegate(string owner, int points) { };
-            NetEnding.OnEnd = delegate(NetEnding.State state)
-            {
-                NetRoom.Broadcast(NetEnding.Encode(state));
-                _diagOpen = false;
-                _endingOpen = true;
-                BoardPanel.Show(NetEnding.Summary());
-                PushNotice(NetEnding.Line(), 30f);
-                NetAdmin.Save(AssetDir());
-            };
+            // 结局交给原版：NetBasesPatches 已经把「HQ 失守」放宽成「最后一个基地失守」，
+            // 全灭/饥饿/暗杀也都由 GameOverController 自己走。这里不再自造胜利条件，
+            // 也不广播结局页——只保留战绩统计，供「战报」页查看。
             NetMenus.EndingLine = delegate { return NetEnding.Line(); };
             // Toggle, not show: a page that can only be opened is a page that cannot be
             // dismissed. Clicking 看结局 again closes it, and opening the board closes it.
@@ -724,7 +718,7 @@ namespace IFZ.ModPack
             {
                 NetEvents.Emit(NetEvents.OrderComplete, "", "",
                                NetRegions.Friendly(state.Resource));
-                PushNotice("联合订单完成：全房都收到了一份补给", 12f);
+                PushNotice("全房任务完成：每人一份补给", 12f);
             };
             NetObjective.OnContribute = delegate(string owner, float amount) { };
             // Convoys read the same view and drive squads through the same native move.
@@ -828,7 +822,6 @@ namespace IFZ.ModPack
             NetObjective.Reset();
             NetWar.Reset();
             NetEvents.Reset();
-            NetEnding.OnEnd = null;
             NetMenus.EndingLine = null;
             NetMenus.ShowEnding = null;
             _warClock = -1f;
@@ -1100,7 +1093,7 @@ namespace IFZ.ModPack
                 NetPerf.Begin();
                 NetObjective.Tick(GameBridge.Day * 24 + GameBridge.Hour,
                                   NetPeerRegistry.ActiveCount);
-                NetPerf.End("联合订单");
+                NetPerf.End("全房任务");
                 NetPerf.Begin();
                 // Capture pressure counts game seconds, not wall clock: pausing the game
                 // must pause a siege as well.
@@ -1109,8 +1102,7 @@ namespace IFZ.ModPack
                 if (warDt < 0f) warDt = 0f;
                 _warClock = warNow;
                 NetWar.Tick(warDt);
-                if (NetEnding.Tick(GameBridge.Day, NetObjective.Completed))
-                    NetEnding.Save(AssetDir());
+                NetEnding.Track(GameBridge.Day, NetObjective.Completed);
                 if (warNow - _eventClock >= 5f)
                 {
                     _eventClock = warNow;
@@ -2123,12 +2115,9 @@ namespace IFZ.ModPack
             s.OnEvent += delegate(NetMessage m) { NetEvents.Apply(m); };
             s.OnEnding += delegate(NetMessage m)
             {
+                // 1.3.0 起房主不再发这条，留着只为兼容旧房间的收尾消息：只更新战绩，
+                // 不弹页面——结局页归原版。
                 NetEnding.Apply(m);
-                if (!NetEnding.Running)
-                {
-                    BoardPanel.Show(NetEnding.Summary());
-                    PushNotice(NetEnding.Line(), 30f);
-                }
             };
             s.OnRoster += delegate(NetMessage m)
             {

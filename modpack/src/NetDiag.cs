@@ -259,27 +259,48 @@ namespace IFZ.ModPack
             return "自检 " + problems + " 项异常（Esc → 联机 → 自检）";
         }
 
-        /// <summary>The page shown from Esc → 联机 → 自检. Plain words only, no ids, no enum names.</summary>
+        /// <summary>
+        /// The page shown from Esc → 联机 → 自检.
+        ///
+        /// It lists only what is broken. A healthy room used to print twenty rows of
+        /// internals - "建筑目录 ✓ 工地 ✓ 施工队 ✓" - which reads as a checklist the
+        /// player is somehow responsible for. Normal is now one line; details appear
+        /// exactly when there is something to act on.
+        /// </summary>
         public static string Page(bool hosting)
         {
             List<Item> items = Collect(hosting);
-            StringBuilder sb = new StringBuilder();
-            sb.AppendLine("联机自检　" + (hosting ? "房主" : "客机")
-                          + "（－ 号项本角色不用）");
-            sb.AppendLine();
+            List<Item> broken = new List<Item>();
+            int fine = 0;
             for (int i = 0; i < items.Count; i++)
             {
                 Item item = items[i];
-                sb.Append(item.NotNeeded ? "－ " : (item.Ok ? "✓ " : "！ "));
-                sb.Append(Pad(Safe(item.Label), 7));
+                if (item.NotNeeded) { fine++; continue; }
+                if (item.Ok) { fine++; continue; }
+                broken.Add(item);
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("联机自检　" + (hosting ? "房主" : "客机"));
+            sb.AppendLine();
+            if (broken.Count == 0)
+            {
+                sb.AppendLine("✓ 全部就绪，可以放心玩。");
+                sb.AppendLine();
+                sb.AppendLine("再点一次「自检」关闭这一页。");
+                return sb.ToString();
+            }
+            sb.AppendLine("！有 " + broken.Count + " 项没起来：");
+            sb.AppendLine();
+            for (int i = 0; i < broken.Count; i++)
+            {
+                sb.Append("！ ");
+                sb.Append(Pad(Safe(broken[i].Label), 7));
                 sb.Append("　");
-                sb.AppendLine(Safe(item.Detail));
+                sb.AppendLine(Safe(broken[i].Detail));
             }
             sb.AppendLine();
-            int problems = Problems(hosting);
-            sb.AppendLine(problems == 0
-                ? "全部就绪。再点一次「自检」即可关闭"
-                : "有 " + problems + " 项没起来，把这一页发给我就能定位。再点一次「自检」即可关闭");
+            sb.AppendLine("其余 " + fine + " 项正常。把这一页发给我就能定位；"
+                          + "再点一次「自检」关闭。");
             return sb.ToString();
         }
 

@@ -1006,11 +1006,11 @@ def main():
     check("Stage 51 the host sees no guest fields and discovery fills both halves",
           "SetActive(_ipRow, join)" in menu
           and "SetActive(_findRow, join)" in menu
-          and "SetActive(_portRow, join || host)" in menu
+          and "SetActive(_portRow, (join || host) && _advanced)" in menu
           and "SetInputText(_portField, p.Port.ToString());" in menu
           and "开房填房间名，加入填地址或搜房间" in menu,
-          "a host used to stare at IP, password and Steam boxes that did nothing; "
-          "one beacon click now fills IP and port together")
+          "a host used to stare at IP and Steam boxes that did nothing; the port box is "
+          "folded behind 高级 because almost nobody needs to change it")
     check("Stage 51 starting a session shows the next step",
           'if (_status != null) SetStatus(next)' in menu
           and "开房已就绪" in menu and "加入已就绪" in menu,
@@ -1469,24 +1469,24 @@ def main():
           and "_pactCursor" not in patches_src,
           "buying from somebody must never change who you are at war with")
 
-    check("Stage 69 a room has a shared ending, not only failure states",
-          "public const int GoalDays = 21;" in (MOD / "src" / "NetEnding.cs").read_text(encoding="utf-8")
-          and "public const byte Ending = 19;" in proto_src
-          and "NetEnding.Tick(GameBridge.Day, NetObjective.Completed)" in patches_src
-          and "ShowEnding" in pausemenu,
-          "the base game only knows how to lose; a co-op room needs a finish line")
+    check("Stage 69 the room ends the way the base game ends it",
+          "GoalDays" not in (MOD / "src" / "NetEnding.cs").read_text(encoding="utf-8")
+          and "NetEnding.Track(GameBridge.Day, NetObjective.Completed)" in patches_src
+          and "NetEnding.OnEnd = " not in patches_src
+          and "HandleHqFallenPrefix" in (MOD / "src" / "NetBasesPatches.cs").read_text(encoding="utf-8"),
+          "a self-made 21-day victory had replaced the game's own ending")
     check("Stage 69 named events and sieges are visible in the hub",
           "NetEvents.Lines(4)" in pausemenu
           and "NetWarSiegeLine" in pausemenu
           and "NetEvents.Emit(NetEvents.Ambush, c.RaiderOwner" in patches_src,
           "a raid names who took it; a siege shows the 0/300 progress")
 
-    check("Stage 69 a room has a shared ending, not only failure states",
-          "public const int GoalDays = 21;" in (MOD / "src" / "NetEnding.cs").read_text(encoding="utf-8")
-          and "public const byte Ending = 19;" in proto_src
-          and "NetEnding.Tick(GameBridge.Day, NetObjective.Completed)" in patches_src
-          and "ShowEnding" in pausemenu,
-          "the base game only knows how to lose; a co-op room needs a finish line")
+    check("Stage 69 the room ends the way the base game ends it",
+          "GoalDays" not in (MOD / "src" / "NetEnding.cs").read_text(encoding="utf-8")
+          and "NetEnding.Track(GameBridge.Day, NetObjective.Completed)" in patches_src
+          and "NetEnding.OnEnd = " not in patches_src
+          and "HandleHqFallenPrefix" in (MOD / "src" / "NetBasesPatches.cs").read_text(encoding="utf-8"),
+          "a self-made 21-day victory had replaced the game's own ending")
     check("Stage 69 named events and sieges are visible in the hub",
           "NetEvents.Lines(4)" in pausemenu
           and "NetWarSiegeLine" in pausemenu
@@ -1722,8 +1722,9 @@ def main():
           and "的车队回程了" in events_src,
           "the return leg delivers home; reusing the outbound line sent everyone to the buyer")
     check("Stage 73 the seat row does not claim to be the room code",
-          '"我的座位：未知"' in pausemenu,
-          "the null-seat branch printed 房间号：未知 on the seat row")
+          '"你是谁：还没就座"' in pausemenu
+          and '"房间号：未知"' not in pausemenu,
+          "the null-seat branch once printed 房间号：未知 on the seat row")
     check("Stage 73 the native status row retries instead of dying on one miss",
           "if (panel == null || _row != null || _tries >= 3) return;" in panel_src
           and "_tries++;" in panel_src,
@@ -2515,9 +2516,9 @@ def main():
           and '"扫描中"' not in diag
           and '"句柄 " +' not in diag
           and '"B 的钱袋"' not in diag
-          and "－ 号项本角色不用" in diag,
+          and "项没起来" in diag,
           "a row click used to declare war immediately, and the self-check leaked "
-          "internal handles while showing a placeholder scan status")
+          "internal handles while printing a checklist nobody asked for")
     check("Stage 93 a failed city load and a guest disconnect say what to do",
           "没能自动进房主的城市" in patches_src
           and "检查网络后回主菜单重新加入房间" in patches_src
@@ -2673,9 +2674,9 @@ def main():
           and "            _session.Dispose();\n            _session = null;\n            _hosting = false;"
           not in patches,
           "the host has no _session until a guest arrives; an unconditional dispose threw")
-    check("Stage 95 a stored verdict cannot poison the next room",
+    check("Stage 95 a stored scoreboard cannot bleed into the next room",
           "if (!NetEnding.Running) NetEnding.Reset();" in patches,
-          "a saved Result=1/2 makes NetEnding.Tick short-circuit forever")
+          "last room's day count and orders would show up in a fresh room")
     check("Stage 95 an in-flight heartbeat is joined before the room is deleted",
           "t.Join(200)" in lobby_src,
           "a slow POST landing after the DELETE resurrects a ghost room")
@@ -2847,6 +2848,41 @@ def main():
           "private static void MergeRoom(List<NetLobby.Room> into, NetLobby.Room r)" in menu
           and "if (o.Name != r.Name || o.Ip != r.Ip || o.Port != r.Port) continue;" in menu,
           "the same room appeared twice, with two different codes")
+
+    # ---- Stage 101: fewer things to misunderstand ----
+    check("Stage 101 the port box is folded behind 高级",
+          "SetActive(_portRow, (join || host) && _advanced)" in menu
+          and '"高级", 268f, 48f, 62f, 24f' in menu,
+          "a field almost nobody changes sat in the middle of the form")
+    check("Stage 101 the address box asks one question, not three",
+          '"朋友的房间"' in menu and '"房间号 / Steam 号 / IP 都行"' in menu,
+          "IP / Steam / room code as three parallel labels made players choose "
+          "before they knew the difference")
+    check("Stage 101 tabs only exist when they have content",
+          "private static int[] VisibleTabs(out string[] labels)" in pausemenu
+          and "if (hosting) { ids.Add(3); names.Add(TabNames[3]); }" in pausemenu
+          and "NetPeerRegistry.ActiveCount >= 3" in pausemenu,
+          "guests were shown an admin tab that only ever said 'hosts only'")
+    check("Stage 101 a changing tab set rebuilds the panel",
+          "if (TabSignature() != _tabSig)" in pausemenu
+          and "private static void RebuildPanel()" in pausemenu,
+          "a third player joined and the relationship tab never appeared")
+    check("Stage 101 the self-check lists only what is broken",
+          "if (item.Ok) { fine++; continue; }" in diag
+          and "全部就绪，可以放心玩" in diag
+          and "－ 号项本角色不用" not in diag,
+          "twenty ✓ rows read as chores the player is responsible for")
+    check("Stage 101 the HUD says only what the player can act on",
+          '"天气有人盯着"' not in hud and '"夜里安稳"' in hud,
+          "the status line announced that systems exist instead of what to watch tonight")
+    check("Stage 101 the room task speaks plainly",
+          "全房任务：凑 " in obj_src,
+          "联合订单 told the player nothing about what to do")
+    check("Stage 101 the ending belongs to the game",
+          "GoalDays" not in (MOD / "src" / "NetEnding.cs").read_text(encoding="utf-8")
+          and "public static void Track(int day, int ordersCompleted)"
+          in (MOD / "src" / "NetEnding.cs").read_text(encoding="utf-8"),
+          "a self-made 21-day victory had replaced the campaign's own ending")
 
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({

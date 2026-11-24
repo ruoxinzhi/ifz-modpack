@@ -4123,14 +4123,14 @@ public static class Program
             string pageGuest = NetDiag.Page(false);
             string pageHost = NetDiag.Page(true);
             Check("Stage 45 each role reads its own page",
-                  pageGuest.Contains("客机") && pageHost.Contains("房主")
-                  && pageGuest.Contains("客机不用") && pageHost.Contains("房主不用"),
+                  pageGuest.Contains("客机") && pageHost.Contains("房主"),
                   "guest/host pages differ where they should");
 
-            Check("Stage 45 the page says which row is not needed",
-                  pageGuest.Contains("－ ") && pageGuest.Contains("！ ")
-                  && pageHost.Contains("－ "),
-                  "dash = not used by this role, bang = down");
+            Check("Stage 45 the page only lists what is broken",
+                  !pageGuest.Contains("－ ")
+                  && !pageGuest.Contains("✓ 会话")
+                  && (pageGuest.Contains("全部就绪") || pageGuest.Contains("项没起来")),
+                  "a healthy room must not print twenty ✓ rows the player thinks they must fix");
 
             Check("Stage 45 the page never leaks internals at the player",
                   pageGuest.IndexOf("res_", StringComparison.Ordinal) < 0
@@ -4139,8 +4139,9 @@ public static class Program
                   && pageGuest.IndexOf("—") < 0,
                   "no resource ids, no exception type names, no empty placeholders");
 
-            Check("Stage 45 the page always ends with what to do next",
-                  pageGuest.Contains("再点一次「自检」即可关闭"), "");
+            Check("Stage 45 the page says what to do next",
+                  pageGuest.Contains("再点一次「自检」关闭"),
+                  "a page with no exit hint is a page the player gets stuck on");
 
             // ---------------- Stage 46: the panel shows B's real numbers ----------------
             // The game's own resource panel reads this machine's container. On a guest that
@@ -5856,40 +5857,39 @@ public static class Program
             NetBases.Reset();
             NetPeerRegistry.Reset();
 
-            // ---------------- Stage 69: a room-level ending
+            // ---------------- Stage 69: a room keeps score, the game ends the room
             NetEnding.Reset();
-            bool earlyEnd = NetEnding.Tick(5, 1);
-            Check("Stage 69 a room ends only at the shared goal",
-                  !earlyEnd && NetEnding.Running && NetEnding.Line().Contains("21"),
+            NetEnding.Track(5, 1);
+            Check("Stage 69 the scoreboard tracks days and orders without ending the room",
+                  NetEnding.Running && NetEnding.Line().Contains("第 5 天")
+                  && NetEnding.Line().Contains("1 单"),
                   NetEnding.Line());
-            bool wonEnd = NetEnding.Tick(NetEnding.GoalDays, NetEnding.GoalOrders);
-            Check("Stage 69 surviving the goal wins for the whole room",
-                  wonEnd && NetEnding.Current.Result == 1
-                  && NetEnding.Summary().Contains("全房胜利"),
-                  NetEnding.Summary().Split('\n')[0]);
+            NetEnding.Track(21, 3);
+            Check("Stage 69 reaching day 21 no longer wins the room",
+                  NetEnding.Running && NetEnding.Current.Result == 0
+                  && !NetEnding.Summary().Contains("胜利"),
+                  "result=" + NetEnding.Current.Result);
             NetEnding.State decodedEnd = NetEnding.Decode(NetEnding.Encode(NetEnding.Current).Payload);
-            Check("Stage 69 the verdict reaches every guest",
-                  decodedEnd.Result == 1 && decodedEnd.Day == NetEnding.GoalDays
-                  && decodedEnd.Orders == NetEnding.GoalOrders,
+            Check("Stage 69 the scoreboard survives the wire",
+                  decodedEnd.Day == 21 && decodedEnd.Orders == 3,
                   "day=" + decodedEnd.Day + " orders=" + decodedEnd.Orders);
             NetEnding.Reset();
-            // A stored verdict must not poison the next room in the same process.
+            // A stored scoreboard must not poison the next room in the same process.
             NetEnding.Import(new NetEnding.Paper
             {
                 Result = 1, Day = 25, Orders = 4, Reason = "stored win"
             });
             bool staleVerdict69 = !NetEnding.Running;
             NetEnding.Reset();
-            Check("Stage 69 a stored verdict is cleared before a new room",
+            Check("Stage 69 a stored scoreboard is cleared before a new room",
                   staleVerdict69 && NetEnding.Running && NetEnding.Current.Day == 0,
                   "stale=" + staleVerdict69 + " fresh=" + NetEnding.Running);
             NetBases.Reset();
             NetBases.Register("e1", "p0", 0f, 0f, null);
             NetBases.Fallen("e1", 9);
-            bool lostEnd = NetEnding.Tick(9, 0);
-            Check("Stage 69 losing every base ends the room",
-                  lostEnd && NetEnding.Current.Result == 2,
-                  "result=" + NetEnding.Current.Result);
+            Check("Stage 69 the last base falling is what hands the ending to the game",
+                  NetBases.ShouldLose(),
+                  "ShouldLose=false means HandleHqFallenPrefix would swallow the ending");
             NetBases.Reset();
             NetEnding.Reset();
 

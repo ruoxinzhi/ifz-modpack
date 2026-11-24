@@ -678,20 +678,47 @@ namespace IFZ.ModPack
         }
 
         private static int _tab;
+        private static string _tabSig = "";
         private static object _panel;
 
         private static readonly string[] TabNames = { "房间", "玩家", "贸易", "管理", "关系" };
 
+        /// <summary>
+        /// 只挂当前真有内容的页签。管理页对客人是一屏「只有房主能…」的拒绝，
+        /// 关系页在两个人时没有第三方可谈——挂着它们只会让玩家先学一遍用不上的概念。
+        /// 返回的是页 id，不是下标，这样隐藏页签不会让 _tab 指错页面。
+        /// </summary>
+        private static int[] VisibleTabs(out string[] labels)
+        {
+            List<int> ids = new List<int>();
+            List<string> names = new List<string>();
+            // 房间 / 玩家 / 贸易：所有人都有内容可看
+            for (int i = 0; i < 3; i++) { ids.Add(i); names.Add(TabNames[i]); }
+            bool hosting = Hosting != null && Hosting();
+            if (hosting) { ids.Add(3); names.Add(TabNames[3]); }
+            // 三方以上才谈得上「关系」：自己 + 两个其他座位
+            if (NetPeerRegistry.ActiveCount >= 3) { ids.Add(4); names.Add(TabNames[4]); }
+            labels = names.ToArray();
+            return ids.ToArray();
+        }
+
         private static void BuildTabs(object panel)
         {
             _panel = panel;
-            for (int i = 0; i < TabNames.Length; i++)
+            string[] labels;
+            int[] ids = VisibleTabs(out labels);
+            bool current = false;
+            for (int i = 0; i < ids.Length; i++) if (ids[i] == _tab) current = true;
+            if (!current) _tab = 0;      // 页签被收走时回到房间页，别停在一个不存在的页
+            _tabSig = TabSignature();
+            float step = 560f / Math.Max(1, ids.Length);
+            for (int i = 0; i < ids.Length; i++)
             {
-                int index = i;
-                float x = -224f + i * 112f;
-                object btn = SmallButton(panel, (_tab == i ? "▸ " : "") + TabNames[i],
-                                         x, 236f, 104f, 34f,
-                                         delegate { SwitchTab(index); });
+                int page = ids[i];
+                float x = -280f + step * 0.5f + i * step;
+                object btn = SmallButton(panel, (_tab == page ? "▸ " : "") + labels[i],
+                                         x, 236f, step - 8f, 34f,
+                                         delegate { SwitchTab(page); });
                 if (btn == null) continue;
             }
         }
@@ -730,7 +757,8 @@ namespace IFZ.ModPack
             string mine = seatOf == null ? null : seatOf();
             bool hosting = false;
             try { if (Hosting != null) hosting = Hosting(); } catch (Exception) { }
-            Text(panel, mine == null ? "我的座位：未知" : "我的座位：" + NetPeerRegistry.NameOf(mine),
+            // 「座位」是内部词，玩家只需要知道「我是谁」。
+            Text(panel, mine == null ? "你是谁：还没就座" : "你是：" + NetPeerRegistry.NameOf(mine),
                  14, 0, 196, 520, 32);
 
             // Only the host hands out a room code. The guest used to see their OWN seat
@@ -769,16 +797,16 @@ namespace IFZ.ModPack
             if (!hosting)
                 Button(panel, "认领选中的楼 · 作为我的基地", 0, -40, 480, 46,
                        delegate { Run(ClaimBase); Refresh(); });
-            Button(panel, "离开联机", 0, -96, 480, 46, delegate { Run(Leave); Close(); });
+            Button(panel, "离开联机", 0, -300, 480, 40, delegate { Run(Leave); Close(); });
 
             Func<string> order = ObjectiveLine;
-            Text(panel, order == null ? "联合订单：等待开局" : order(), 13, 0, -146, 540, 28);
-            Button(panel, "捐 10 给联合订单", 0, -194, 480, 44,
+            Text(panel, order == null ? "全房任务：等开局" : order(), 13, 0, -146, 540, 28);
+            Button(panel, "捐 10 份", 0, -194, 480, 44,
                    delegate { Run(ContributeObjective); Refresh(); });
             Func<string> over = EndingLine;
             Text(panel, over == null ? "" : over(), 12, -90, -248, 420, 40);
             if (ShowEnding != null)
-                SmallButton(panel, "看结局", 230, -248, 80, 26, delegate { Run(ShowEnding); });
+                SmallButton(panel, "战报", 230, -248, 80, 26, delegate { Run(ShowEnding); });
         }
 
         private static void BuildPlayers(object panel)
@@ -1391,7 +1419,30 @@ namespace IFZ.ModPack
             _refreshClock += dt;
             if (_refreshClock < 1f) return;
             _refreshClock = 0f;
+            // 人数或角色变了，该出现的页签可能刚出现、该收起的可能刚收起。
+            // 只刷文字不够——页签集合本身变了就得重搭一次，否则玩家要关掉面板再开。
+            if (TabSignature() != _tabSig)
+            {
+                RebuildPanel();
+                return;
+            }
             Refresh();
+        }
+
+        private static string TabSignature()
+        {
+            string[] labels;
+            int[] ids = VisibleTabs(out labels);
+            string s = "";
+            for (int i = 0; i < ids.Length; i++) s += ids[i] + ",";
+            return s + "|" + _tab;
+        }
+
+        private static void RebuildPanel()
+        {
+            if (_root != null) { Destroy(_root); _root = null; }
+            _statusLabel = null;
+            Open();
         }
 
         private static void Rect(object go, float x, float y, float w, float h)

@@ -44,6 +44,11 @@ namespace IFZ.ModPack
 
         private static object _root, _ipField, _portField, _status, _roomLabel;
         private static object _ipRow, _portRow, _findRow;  // role-visible containers
+        /// <summary>
+        /// 端口默认折叠。绝大多数人一辈子不用动它，摊在面上只会让人以为自己漏填了
+        /// 什么；需要改的人（端口被占、要指定固定端口）点一下「高级」就能看到。
+        /// </summary>
+        private static bool _advanced;
         // 联机大厅：房主填房间名，客人搜房间名/房间号，列表点选后自动填地址。
         private static object _roomRow, _roomField, _roomCodeText, _roomCodeGo;
         private static object _searchRow, _searchField, _lobbyList;
@@ -841,9 +846,13 @@ namespace IFZ.ModPack
                 // hint says so instead of leaving a host staring at four dead boxes.
                 Text(panel, "2  连接设置", 17, -210f, 48f, 240f, 30);
                 Text(panel, "开房填房间名，加入填地址或搜房间", 12, 95f, 50f, 360f, 24);
-                _portRow = InputRow(panel, "端口（一般不用改）", "7777", 190f, -8f, 150f,
+                SmallButton(panel, "高级", 268f, 48f, 62f, 24f,
+                            delegate { _advanced = !_advanced; Refresh(); });
+                _portRow = InputRow(panel, "端口", "7777", 190f, -8f, 150f,
                                     out _portField);
-                _ipRow = InputRow(panel, "IP / Steam / 房间号", "IP、Steam 号或 6 位房间号",
+                // 一个框收下三种入口：玩家只需要知道「填朋友的房间信息」，
+                // 不必先分清 IP / Steam 号 / 房间号有什么区别。
+                _ipRow = InputRow(panel, "朋友的房间", "房间号 / Steam 号 / IP 都行",
                                   -150f, -8f, 300f, out _ipField);
                 _roomRow = InputRow(panel, "房间名（朋友在联机大厅搜这个）", "我的守城房",
                                     -150f, -8f, 300f, out _roomField);
@@ -1358,7 +1367,7 @@ namespace IFZ.ModPack
             SetActive(_searchRow, join);
             SetActive(_lobbyList, join);
             SetActive(_findRow, join);
-            SetActive(_portRow, join || host);
+            SetActive(_portRow, (join || host) && _advanced);
 
             string status = NetMenuConfig.Summary(_draft);
             SetStatus(status);

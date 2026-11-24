@@ -106,12 +106,12 @@ namespace IFZ.ModPack
             // exists. Gate on the live chore so the daily reading still renders.
             if (ContractBoard.Armed && ContractBoard.Active != null)
                 return ContractBoard.StatusLine();
-            string sky = weather ? "天气有人盯着" : "天气随它去";
-            string store = logistics ? "库房清点过了" : "库房还没清点";
+            // 只留玩家能行动的那一条：今晚安不安全。天气和库房都是自动跑的层，
+            // 「天气有人盯着 / 库房还没清点」读起来像在等玩家去做点什么。
             string night = security > 0.66f ? "夜里安稳"
                           : (security > 0.33f ? "夜里有点动静" : "今夜难熬");
-            string screen = budgetScale > 1 ? "画面略紧" : "画面顺畅";
-            return "今日 | " + sky + " · " + store + " · " + night + " · " + screen;
+            string screen = budgetScale > 1 ? " · 画面略紧" : "";
+            return "今日 | " + night + screen;
         }
 
         public static void Apply(HudSection section)

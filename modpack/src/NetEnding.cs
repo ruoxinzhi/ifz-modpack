@@ -6,23 +6,19 @@ using System.Text;
 namespace IFZ.ModPack
 {
     /// <summary>
-    /// A finish line for a room.
+    /// Per-run scoreboard for a co-op room.
     ///
-    /// The base game only knows failure states (HQ down, everyone dead, demo over) and the
-    /// public multiplayer mods do not publish an ending at all. A co-op room that can only
-    /// end by losing has no reason to keep going after day three, so this adds one shared
-    /// objective: keep at least one base standing for GoalDays while the room finishes
-    /// GoalOrders joint deliveries. Everyone wins or nobody does - individual score is kept
-    /// for bragging rights, not as a separate victory condition.
+    /// The room ends the way the base game ends it: HQ lost, everyone dead, hunger, or a
+    /// zone cleared. `NetBasesPatches.HandleHqFallenPrefix` already widens "HQ lost" to
+    /// "the last base is gone", so nothing here decides a winner - the game does. This
+    /// type only keeps the running tally (day, joint orders, score) so the board can show
+    /// what the room did after it is over, and so a reload does not lose it.
     /// </summary>
     public static class NetEnding
     {
-        public const int GoalDays = 21;
-        public const int GoalOrders = 3;
-
         public sealed class State
         {
-            /// <summary>0 running, 1 room won, 2 room lost.</summary>
+            /// <summary>0 running, 2 ended. Kept for save compatibility; 1 is retired.</summary>
             public byte Result;
             public int Day;
             public int Orders;
@@ -32,7 +28,6 @@ namespace IFZ.ModPack
 
         private static State _state = new State();
         public static State Current { get { return _state; } }
-        public static Action<State> OnEnd;
 
         public static bool Running { get { return _state.Result == 0; } }
 
@@ -41,54 +36,36 @@ namespace IFZ.ModPack
             _state = new State();
         }
 
+        /// <summary>One line for the room page and the HUD: what the room has done so far.</summary>
         public static string Line()
         {
             State s = _state;
-            if (s.Result == 1) return "本局：全房胜利（第 " + s.Day + " 天）";
-            if (s.Result == 2) return "本局：全房失守（第 " + s.Day + " 天）";
-            return "本局目标：守 " + GoalDays + " 天 + 完成 " + GoalOrders
-                   + " 轮联合订单（现 " + s.Day + "/" + GoalDays
-                   + " 天，" + s.Orders + "/" + GoalOrders + " 单）";
+            if (s.Result == 2) return "本局已结束（第 " + s.Day + " 天）";
+            return "第 " + s.Day + " 天 · 全房任务 " + s.Orders + " 单";
         }
 
         public static string Summary()
         {
             State s = _state;
-            string title = s.Result == 1 ? "全房胜利" : s.Result == 2 ? "全房失守" : "本局仍在进行";
+            string title = s.Result == 2 ? "本局已结束" : "本局战报";
             string best = NetWar.ScoreLine();
-            return title + "\n\n守住了 " + s.Day + " 天 · 联合订单 "
-                   + s.Orders + "/" + GoalOrders + "\n" + best
+            return title + "\n\n第 " + s.Day + " 天 · 全房任务 " + s.Orders + " 单\n" + best
                    + "\n" + (string.IsNullOrEmpty(s.Reason) ? "" : s.Reason)
-                   + "\n\nEsc → 联机 → 房间 → 再点一次「看结局」关闭本页";
+                   + "\n\n结局由游戏自己判定；这里只记战绩。再点一次「战报」关闭本页";
         }
 
-        /// <summary>Host only. Returns true when the room just ended.</summary>
-        public static bool Tick(int day, int ordersCompleted)
+        /// <summary>
+        /// Host only. Records the running tally. It never ends the room: the base game
+        /// decides that (HQ lost / all dead / hunger), and the multi-base layer widens
+        /// "HQ lost" to "no base left" elsewhere.
+        /// </summary>
+        public static void Track(int day, int ordersCompleted)
         {
-            if (!Running) return false;
             State s = _state;
             if (day > s.Day) s.Day = day;
             if (ordersCompleted > s.Orders) s.Orders = ordersCompleted;
             s.Score = NetWar.ScoreOf(NetPeerRegistry.Host == null
                 ? "" : NetPeerRegistry.Host.Owner);
-
-            if (NetBases.All.Count > 0 && NetBases.AliveCount == 0)
-            {
-                s.Result = 2;
-                s.Reason = "所有基地都失守了。";
-            }
-            else if (s.Day >= GoalDays && s.Orders >= GoalOrders)
-            {
-                s.Result = 1;
-                s.Reason = "房间守住了整座城。";
-            }
-            if (s.Result == 0) return false;
-            Action<State> h = OnEnd;
-            if (h != null)
-            {
-                try { h(s); } catch (Exception e) { ModPackLog.Warn("ending notice: " + e.Message); }
-            }
-            return true;
         }
 
         // -------------------------------------------------------------- wire

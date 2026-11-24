@@ -134,7 +134,7 @@ namespace IFZ.ModPack
                 case WarDeclared: return who + " 向 " + Name(item.Target) + " 宣战";
                 case Peace: return who + " 与 " + Name(item.Target) + " 停战";
                 case Capture: return who + " 夺下了 " + Name(item.Target) + " 的总部";
-                case OrderComplete: return "联合订单完成：" + item.Detail;
+                case OrderComplete: return "全房任务完成：" + item.Detail;
                 case Siege: return who + " 正在围攻 " + Name(item.Target) + "：" + item.Detail;
                 default: return item.Detail;
             }

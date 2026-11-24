@@ -82,7 +82,7 @@ namespace IFZ.ModPack
         /// </summary>
         public static string Contribute(string owner, float amount)
         {
-            if (_current == null) return "现在没有联合订单";
+            if (_current == null) return "现在没有全房任务";
             if (_current.Done) return "这一单已经完成了";
             if (string.IsNullOrEmpty(owner)) return "没有座位";
             if (amount <= 0f) return "数量不对";
@@ -189,11 +189,12 @@ namespace IFZ.ModPack
         public static string Line()
         {
             State s = _current;
-            if (s == null) return "联合订单：等待开局";
-            if (s.Done) return "联合订单：已完成（第 " + s.Id + " 单）";
-            return "联合订单：" + NetRegions.Friendly(s.Resource) + " "
-                   + s.Pool.ToString("0") + "/" + s.Goal.ToString("0")
-                   + "（第 " + s.Id + " 单）";
+            // 「全房任务」这个名字要能直接读出该做什么，玩家读不出要做什么。说成「全房任务 + 差多少」，
+            // 一眼就知道该往公共箱里放东西。
+            if (s == null) return "全房任务：等开局";
+            if (s.Done) return "全房任务：已完成 " + s.Id + " 单";
+            return "全房任务：凑 " + NetRegions.Friendly(s.Resource) + " "
+                   + s.Pool.ToString("0") + "/" + s.Goal.ToString("0");
         }
 
         /// <summary>Progress 0..1, for a bar or a colour.</summary>
