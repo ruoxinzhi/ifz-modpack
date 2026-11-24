@@ -2661,7 +2661,7 @@ def main():
           and "wire[i].Key = r.Text();" in cmd_src,
           "the guest mirror must not silently drop who owns which seat")
     check("Stage 95 the wire change is versioned so both ends agree",
-          '"1.2.9"' in modpack_src and "IFZ.ModPack/1.2.9" in lobby_src,
+          '"1.3.0"' in modpack_src and "IFZ.ModPack/1.3.0" in lobby_src,
           "old builds must be refused instead of misreading the new tails")
     check("Stage 95 a host with no guest still tears the room down",
           "if (_session == null && !_hosting && _lobbyReg == null && !NetServer.Running)"
@@ -2791,6 +2791,10 @@ def main():
           and "public static NetLink TunnelSync(" in link_src
           and "Proxy-Connection: keep-alive" in link_src,
           "a raw TCP link is the only transport this box allows out")
+    check("Stage 98 an unpaired host seat notices the host leaving",
+          "socket.MSG_PEEK" in server_src
+          and "if self.ready.wait(1.0):" in server_src,
+          "waiting on the pairing event alone kept a dead host's seat for the full timeout")
     check("Stage 98 the host reserves a seat group per lobby host",
           "RelaySeatsPerServer = 4" in patches
           and "private static readonly List<RelaySeat> _relaySeats" in patches

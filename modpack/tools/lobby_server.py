@@ -21,6 +21,7 @@
 import json
 import os
 import secrets
+import select
 import socket
 import sys
 import threading
@@ -172,8 +173,29 @@ class RelayPeer:
             pass
 
     def wait_pairing(self, timeout=300):
-        """房主侧：等一个客人来配对。返回 False 表示等超时了。"""
-        self.ready.wait(timeout)
+        """房主侧：等一个客人来配对。返回 False 表示超时，或者房主已经走了。
+
+        只等 Event 是不够的：房主在客人来之前关掉游戏时，socket 已经断了，
+        但 Event 永远不会被 set，这个座位就会一直占着到超时为止——
+        表现为「房主早关了，客人还能 200 连进去然后卡死」。所以每秒顺手用
+        MSG_PEEK 看一眼：可读且读到 EOF 就是房主走了，立刻释放座位。
+        """
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.ready.wait(1.0):
+                return self.paired
+            try:
+                ready, _, _ = select.select([self.conn], [], [], 0)
+            except Exception:
+                return False
+            if not ready:
+                continue
+            try:
+                peek = self.conn.recv(1, socket.MSG_PEEK)
+            except Exception:
+                return False
+            if not peek:
+                return False      # 对端关闭：别把座位留给一个已经不在的人
         return self.paired
 
     def leave(self):
@@ -381,7 +403,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_CONNECT(self):
         # 游戏数据的中转隧道。HTTP CONNECT 只是握手，之后这条 socket 就是裸 TCP。
-        # 房主开房时预留 3 条（3 个座位），客人按顺序配对，一条隧道只服务一个人。
+        # 房主开房时按 MAX_RELAY_GUESTS 预留一组（两台一起跑就是两组），
+        # 客人按顺序和未配对的座位配对，一条隧道只服务一个人。
         u = urlparse(self.path)
         if u.path != "/relay":
             self.send_error(404, "no tunnel here")
