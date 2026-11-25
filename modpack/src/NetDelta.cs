@@ -53,8 +53,34 @@ namespace IFZ.ModPack
         /// </summary>
         public Func<UnitSample, bool> Important;
         public int FarEveryTicks = 3;
+        /// <summary>
+        /// 中距离单位多久发一次。近处（Important）每 tick，中距离每 2 tick，
+        /// 其余按 FarEveryTicks。三档比原来的两档更贴近「看得到的地方要顺」。
+        /// </summary>
+        public int MidEveryTicks = 2;
+        /// <summary>
+        /// 距离分档。null = 只有两档（Important / 其它），测试与旧调用保持原行为。
+        /// 返回 0 必发、1 中距离、2 远距离。
+        /// </summary>
+        public Func<UnitSample, int> Tier;
 
         private int _cursor;                           // fairness cursor for the cap
+
+        /// <summary>
+        /// 按当前帧耗时调整发包强度。
+        ///
+        /// 基础频率保持 10 Hz 不动：接收端插值按固定 SendInterval 推算，改了间隔
+        /// 会让预测抖成橡皮筋。能省的是「远处单位多久发一次」和「一包最多几个」，
+        /// 这两项只影响单位集合，不影响时间轴。
+        /// </summary>
+        public void TuneForFrame(float frameMs)
+        {
+            if (frameMs <= 0f) return;
+            if (frameMs > 33f) { FarEveryTicks = 8; MaxUnitsPerMessage = 220; }
+            else if (frameMs > 25f) { FarEveryTicks = 5; MaxUnitsPerMessage = 300; }
+            else if (frameMs > 20f) { FarEveryTicks = 4; MaxUnitsPerMessage = 360; }
+            else { FarEveryTicks = 3; MaxUnitsPerMessage = 400; }
+        }
 
         // ------------------------------------------------------- host side
 
@@ -93,7 +119,16 @@ namespace IFZ.ModPack
                 // consistent world without paying full rate for a wave it cannot see.
                 Func<UnitSample, bool> important = Important;
                 bool mustSend = important == null || FarEveryTicks <= 1 || important(u);
-                if (!mustSend && (_tick % FarEveryTicks) != 0) continue;
+                int every;
+                Func<UnitSample, int> tier = Tier;
+                if (tier != null)
+                {
+                    int t = tier(u);
+                    every = t <= 0 ? 1 : (t == 1 ? MidEveryTicks : FarEveryTicks);
+                }
+                else every = mustSend ? 1 : FarEveryTicks;
+                if (every <= 0) every = 1;
+                if ((_tick % every) != 0) continue;
                 moved.Add(u);
                 _last[u.Id] = u;
                 if (moved.Count >= cap) { scanned++; break; }

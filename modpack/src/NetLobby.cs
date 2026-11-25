@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Text;
@@ -47,6 +48,8 @@ namespace IFZ.ModPack
             public string City = "";
             public int Players;
             public int Age;
+            /// <summary>那次搜索到这台的往返毫秒；-1 = 没量到（局域网信标/旧服务端）。</summary>
+            public int Ping = -1;
             /// <summary>
             /// Host SteamID when the room can be reached over Steam P2P. Steam punches the
             /// hole and relays when it cannot, so the host needs no port forward - the same
@@ -77,7 +80,9 @@ namespace IFZ.ModPack
             {
                 get
                 {
-                    return Code + "  " + Name + "  (" + Players + "人"
+                    string ping = Ping < 0 ? ""
+                        : " · " + Ping + "ms" + (Ping > 200 ? "（慢）" : "");
+                    return Code + "  " + Name + "  (" + Players + "人" + ping
                         + (string.IsNullOrEmpty(City) ? "" : " · " + City)
                         + (HasSteam ? " · Steam" : (HasRelay ? " · 可中转" : "")) + ")";
                 }
@@ -226,6 +231,8 @@ namespace IFZ.ModPack
         /// both used to render as the same "no rooms found" line.
         /// </summary>
         public static string LastError = "";
+        /// <summary>最近一次成功请求的往返毫秒。搜索列表拿它显示延迟。</summary>
+        public static int LastRoundTripMs = -1;
 
         /// <summary>
         /// timeoutMs 是这条请求最多等多久。默认 4 秒：跨境到新加坡实测在 1.1~2.1 秒之间
@@ -239,6 +246,7 @@ namespace IFZ.ModPack
             try
             {
                 LastError = "";
+                Stopwatch watch = Stopwatch.StartNew();
                 req = (HttpWebRequest)WebRequest.Create(url);
                 req.Method = method;
                 req.Timeout = timeoutMs;
@@ -253,7 +261,12 @@ namespace IFZ.ModPack
                 }
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                 using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                    return sr.ReadToEnd();
+                {
+                    string text = sr.ReadToEnd();
+                    watch.Stop();
+                    LastRoundTripMs = (int)watch.ElapsedMilliseconds;
+                    return text;
+                }
             }
             catch (Exception e)
             {
@@ -319,7 +332,12 @@ namespace IFZ.ModPack
         public static List<Room> Search(string url, string query)
         {
             string q = string.IsNullOrEmpty(query) ? "" : Uri.EscapeDataString(query.Trim());
-            return ParseRooms(Request(BuildApi(url, "/api/rooms?q=" + q), "GET", null));
+            LastRoundTripMs = -1;
+            List<Room> rooms = ParseRooms(Request(BuildApi(url, "/api/rooms?q=" + q), "GET", null));
+            // 这次问了多久就写进这批房间：同一台的房间延迟一样，玩家按它挑近的。
+            int ping = LastRoundTripMs;
+            for (int i = 0; i < rooms.Count; i++) rooms[i].Ping = ping;
+            return rooms;
         }
 
         /// <summary>

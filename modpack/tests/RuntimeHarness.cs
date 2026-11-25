@@ -5740,6 +5740,61 @@ public static class Program
                   "sieged=" + siegedLift103 + " now=" + NetTrade.All[0].BesiegedAt
                   + " raids=" + NetTrade.All[0].Raids
                   + " cargo=" + NetTrade.All[0].Cargo["res_food_rations"]);
+            // ---------------- Stage 104: delta 分档与自适应
+            NetDelta tune104 = new NetDelta();
+            tune104.TuneForFrame(10f);
+            bool fast104 = tune104.FarEveryTicks == 3 && tune104.MaxUnitsPerMessage == 400;
+            tune104.TuneForFrame(22f);
+            bool mid104 = tune104.FarEveryTicks == 4 && tune104.MaxUnitsPerMessage == 360;
+            tune104.TuneForFrame(40f);
+            bool slow104 = tune104.FarEveryTicks == 8 && tune104.MaxUnitsPerMessage == 220;
+            Check("Stage 104 delta strength tracks the frame budget",
+                  fast104 && mid104 && slow104,
+                  "fast=" + fast104 + " mid=" + mid104 + " slow=" + slow104);
+
+            // 每 tick 都会动的远处单位：只应在 %FarEveryTicks 的 tick 上出现
+            float wobble104 = 0f;
+            Func<List<UnitSample>> walker = delegate
+            {
+                wobble104 += 10f;
+                return new List<UnitSample>
+                {
+                    new UnitSample { Id = 7, Kind = 1, X = wobble104, Z = 0f, Count = 1 }
+                };
+            };
+            NetDelta far104 = new NetDelta();
+            far104.Source = walker;
+            far104.Important = delegate(UnitSample u) { return false; };
+            far104.Tier = delegate(UnitSample u) { return 2; };
+            far104.FarEveryTicks = 3;
+            int farSent104 = 0;
+            for (int i = 0; i < 6; i++)
+            {
+                NetMessage m = far104.BuildDelta();
+                NetReader rr = new NetReader(m.Payload);
+                rr.I32();
+                if (rr.Var() > 0) farSent104++;
+            }
+            Check("Stage 104 a far unit is sent one tick in three",
+                  farSent104 == 2, "sent=" + farSent104 + "/6 (expect ticks 3 and 6)");
+
+            wobble104 = 0f;
+            NetDelta near104 = new NetDelta();
+            near104.Source = walker;
+            near104.Important = delegate(UnitSample u) { return false; };
+            near104.Tier = delegate(UnitSample u) { return 1; };
+            near104.MidEveryTicks = 2;
+            int midSent104 = 0;
+            for (int i = 0; i < 6; i++)
+            {
+                NetMessage m = near104.BuildDelta();
+                NetReader rr = new NetReader(m.Payload);
+                rr.I32();
+                if (rr.Var() > 0) midSent104++;
+            }
+            Check("Stage 104 a mid-range unit is sent every other tick",
+                  midSent104 == 3, "sent=" + midSent104 + "/6");
+
             Check("Stage 103 an unknown garage never halves trade",
                   Math.Abs(NetTrade.CapacityFor("nobody-at-all") - NetTrade.MaxCargo) < 0.01f,
                   "capacity=" + NetTrade.CapacityFor("nobody-at-all"));

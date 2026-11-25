@@ -132,6 +132,8 @@ namespace IFZ.ModPack
         }
         /// <summary>Anything within this radius of a base is streamed at full rate.</summary>
         private const float InterestRadius = 300f;
+        /// <summary>中距离档的外沿：600 米内每 2 tick 发一次。</summary>
+        private const float MidInterestRadius = 600f;
         /// <summary>Last GameplayTime the siege clock saw (-1 = none yet).</summary>
         private static float _warClock = -1f;
         /// <summary>Last time the room was told about ongoing sieges.</summary>
@@ -153,6 +155,13 @@ namespace IFZ.ModPack
         private static float _slowClock;
         private static ushort _cmdId;
         private static string _detachedNotice = "";
+        // ---- 客人断线自动重连 ----
+        // 主动退出（点「离开联机」）不重连；网络掉的才重连。
+        // 服务端本来就保留断线席位（NetPeerRegistry），缺的只是客户端这一半。
+        private const int MaxReconnectTries = 3;
+        private static bool _reconnectAllowed;
+        private static int _reconnectTries;
+        private static float _reconnectAt;
         private static bool _guestGuideShown;
         private static float _detachedUntil;
         private static bool _applied;
@@ -475,7 +484,7 @@ namespace IFZ.ModPack
                 // the wire format, not for authority.
                 Issue(NetCmd.EncClaimBase(bx, bz, _mySeat, 1f, NextId()));
             };
-            NetMenus.Leave = delegate { Leave("left by player"); };
+            NetMenus.Leave = delegate { Leave("left by player", true); };
             // Moderation: the host removes a seat, optionally keeping it out for good.
             // Both are host-only because only the host owns the sockets.
             // Physical trade with the seat the relation cursor points at. The bundle is
@@ -647,9 +656,10 @@ namespace IFZ.ModPack
 
             // Bandwidth: player squads and anything near a standing base go out every
             // tick; a wave walking the far side of the map goes out every third tick.
-            _delta.Important = delegate(UnitSample u)
+            // 距离最近基地的平方距离，供 Important 与 Tier 共用一次循环。
+            Func<UnitSample, float> nearestBase = delegate(UnitSample u)
             {
-                if (u.Kind == 0) return true;                 // a player's own squad
+                float best = float.MaxValue;
                 IReadOnlyList<NetBases.Base> bases = NetBases.All;
                 for (int i = 0; i < bases.Count; i++)
                 {
@@ -657,9 +667,23 @@ namespace IFZ.ModPack
                     if (b == null || !b.Alive) continue;
                     float dx = u.X - b.X;
                     float dz = u.Z - b.Z;
-                    if (dx * dx + dz * dz <= InterestRadius * InterestRadius) return true;
+                    float d = dx * dx + dz * dz;
+                    if (d < best) best = d;
                 }
-                return false;
+                return best;
+            };
+            _delta.Important = delegate(UnitSample u)
+            {
+                if (u.Kind == 0) return true;                 // a player's own squad
+                return nearestBase(u) <= InterestRadius * InterestRadius;
+            };
+            // 三档：自己的小队/基地附近每 tick，600 米内每 2 tick，更远按帧预算降频。
+            _delta.Tier = delegate(UnitSample u)
+            {
+                if (u.Kind == 0) return 0;
+                float d2 = nearestBase(u);
+                if (d2 <= InterestRadius * InterestRadius) return 0;
+                return d2 <= MidInterestRadius * MidInterestRadius ? 1 : 2;
             };
 
             // Difficulty: waves grow with the number of seated players. The curve lives in
@@ -1073,6 +1097,28 @@ namespace IFZ.ModPack
                 return;
             }
             _detachedNotice = "";
+
+            // 客人断线自动重连：2/4/6 秒退避，最多三次。服务端保留断线席位，
+            // 重连握手会拿回同一个座位号，不用房主重新分配。
+            if (_reconnectAllowed && _session == null && !_hosting)
+            {
+                if (_reconnectTries >= MaxReconnectTries)
+                {
+                    _reconnectAllowed = false;
+                    ModPackHud.SetNetLine("");
+                    PushNotice("重连失败了：网络可能不通，回主菜单再试一次", 12f);
+                    ModPackLog.Warn("reconnect gave up after " + _reconnectTries + " tries");
+                }
+                else if (Time.unscaledTime >= _reconnectAt)
+                {
+                    _reconnectTries++;
+                    ModPackHud.SetNetLine("正在重连（" + _reconnectTries + "/"
+                                          + MaxReconnectTries + "）…");
+                    _reconnectAt = Time.unscaledTime + 2f * _reconnectTries;
+                    ModPackLog.Info("reconnect attempt " + _reconnectTries);
+                    JoinRoom();
+                }
+            }
 
             if (_hosting)
             {
@@ -2048,11 +2094,15 @@ namespace IFZ.ModPack
             }
         }
 
-        private static void Leave(string reason)
+        /// <summary>
+        /// 退出房间。byPlayer=true 表示玩家自己点的「离开联机」——那种不自动重连。
+        /// </summary>
+        private static void Leave(string reason, bool byPlayer = false)
         {
             // A host with no guest yet has _session == null but the beacon and the lobby
             // lease are already live. The old early return skipped every cleanup below,
             // leaving a ghost room in the lobby and never resetting the ending.
+            bool wasHost = _hosting;
             if (_session == null && !_hosting && _lobbyReg == null && !NetServer.Running)
                 return;
             // The host can be alone: _hosting is true while no guest ever connected, so
@@ -2087,6 +2137,20 @@ namespace IFZ.ModPack
             _detachedNotice = "联机已断开：" + PlainReason(reason);
             _detachedUntil = Time.unscaledTime + 12f;
             ModPackLog.Info("session closed: " + reason);
+            // 客人被网络断掉时自动重连；主动退出、换图、mod 重载都不重连。
+            bool guestSession = !wasHost && _s != null && !string.IsNullOrEmpty(_s.HostIp);
+            if (guestSession && !byPlayer && reason != "different map" && reason != "mod reloading")
+            {
+                _reconnectAllowed = true;
+                _reconnectTries = 0;
+                _reconnectAt = Time.unscaledTime + 2f;
+                ModPackHud.SetNetLine("断线了，正在自动重连…");
+                ModPackLog.Info("reconnect armed | tries=0");
+            }
+            else
+            {
+                _reconnectAllowed = false;
+            }
         }
 
         private static void Wire(NetSession s)
@@ -2522,6 +2586,8 @@ namespace IFZ.ModPack
             if (_deltaClock >= NetDelta.SendInterval)
             {
                 _deltaClock -= NetDelta.SendInterval;
+                // 每包之前按当前帧耗时定强度：画面吃紧就少发远处的、一包装少一点。
+                _delta.TuneForFrame(FrameBudget.SmoothedFrameMs);
                 NetRoom.Broadcast(_delta.BuildDelta());
             }
             _slowClock += dt;

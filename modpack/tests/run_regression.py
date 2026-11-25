@@ -2871,6 +2871,76 @@ def main():
           "if (TabSignature() != _tabSig)" in pausemenu
           and "private static void RebuildPanel()" in pausemenu,
           "a third player joined and the relationship tab never appeared")
+    # ---- Stage 104: 联机层四处补强（重连 / 三档 / 自适应 / 延迟） ----
+    check("Stage 104 a dropped guest retries instead of ending the session",
+          "MaxReconnectTries = 3" in patches
+          and "private static void Leave(string reason, bool byPlayer = false)" in patches
+          and "_reconnectAllowed = true;" in patches
+          and "reconnect gave up after" in patches,
+          "losing the network meant quitting to the menu and re-joining by hand")
+    check("Stage 104 leaving on purpose does not fight the player",
+          'Leave("left by player", true)' in patches
+          and 'reason != "different map"' in patches
+          and 'reason != "mod reloading"' in patches,
+          "a reconnect loop must never wrestle the leave button")
+    check("Stage 104 a host is never auto-reconnected",
+          "bool wasHost = _hosting;" in patches
+          and "bool guestSession = !wasHost" in patches,
+          "_hosting is already false by then, so the naive check reconnects the host")
+    check("Stage 104 delta sends near every tick, mid every other, far by budget",
+          "public Func<UnitSample, int> Tier;" in delta_src
+          and "int t = tier(u);" in delta_src
+          and "t == 1 ? MidEveryTicks : FarEveryTicks" in delta_src
+          and "private const float MidInterestRadius = 600f;" in patches,
+          "two tiers made everything past 300m equally slow")
+    check("Stage 104 delta strength follows the frame budget",
+          "public void TuneForFrame(float frameMs)" in delta_src
+          and "frameMs > 33f" in delta_src
+          and "FarEveryTicks = 8" in delta_src
+          and "_delta.TuneForFrame(FrameBudget.SmoothedFrameMs);" in patches,
+          "a stalled frame kept sending the full delta at full rate")
+    check("Stage 104 the lobby row shows the round trip",
+          "public int Ping = -1;" in lobby_src
+          and "LastRoundTripMs = (int)watch.ElapsedMilliseconds;" in lobby_src
+          and "rooms[i].Ping = ping;" in lobby_src
+          and "Ping > 200" in lobby_src,
+          "players picked a room blind and met the latency after connecting")
+
+    # ---- Stage 104: 联机层四处补强（重连 / 三档 / 自适应 / 延迟） ----
+    check("Stage 104 a dropped guest retries instead of ending the session",
+          "MaxReconnectTries = 3" in patches
+          and "private static void Leave(string reason, bool byPlayer = false)" in patches
+          and "_reconnectAllowed = true;" in patches
+          and "reconnect gave up after" in patches,
+          "losing the network meant quitting to the menu and re-joining by hand")
+    check("Stage 104 leaving on purpose does not fight the player",
+          'Leave("left by player", true)' in patches
+          and 'reason != "different map"' in patches
+          and 'reason != "mod reloading"' in patches,
+          "a reconnect loop must never wrestle the leave button")
+    check("Stage 104 a host is never auto-reconnected",
+          "bool wasHost = _hosting;" in patches
+          and "bool guestSession = !wasHost" in patches,
+          "_hosting is already false by then, so the naive check reconnects the host")
+    check("Stage 104 delta sends near every tick, mid every other, far by budget",
+          "public Func<UnitSample, int> Tier;" in delta_src
+          and "int t = tier(u);" in delta_src
+          and "t == 1 ? MidEveryTicks : FarEveryTicks" in delta_src
+          and "private const float MidInterestRadius = 600f;" in patches,
+          "two tiers made everything past 300m equally slow")
+    check("Stage 104 delta strength follows the frame budget",
+          "public void TuneForFrame(float frameMs)" in delta_src
+          and "frameMs > 33f" in delta_src
+          and "FarEveryTicks = 8" in delta_src
+          and "_delta.TuneForFrame(FrameBudget.SmoothedFrameMs);" in patches,
+          "a stalled frame kept sending the full delta at full rate")
+    check("Stage 104 the lobby row shows the round trip",
+          "public int Ping = -1;" in lobby_src
+          and "LastRoundTripMs = (int)watch.ElapsedMilliseconds;" in lobby_src
+          and "rooms[i].Ping = ping;" in lobby_src
+          and "Ping > 200" in lobby_src,
+          "players picked a room blind and met the latency after connecting")
+
     check("Stage 101 the self-check lists only what is broken",
           "if (item.Ok) { fine++; continue; }" in diag
           and "全部就绪，可以放心玩" in diag
