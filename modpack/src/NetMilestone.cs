@@ -87,8 +87,7 @@ namespace IFZ.ModPack
             if (done >= Days.Length) return "里程碑 全部达成";
             // 短句是硬要求：这一行和「全房任务」挤在同一个 540px 的容器里，
             // 加上「（还差 N 天）」会溢出两百多像素。
-            return "里程碑 第 " + Days[done] + " 天"
-                   + (today >= Days[done] ? "（今晚）" : "");
+            return "里程碑 " + Days[done] + "天";
         }
 
         /// <summary>Plain-language copy for the event feed.</summary>

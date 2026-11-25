@@ -877,8 +877,10 @@ namespace IFZ.ModPack
                 for (int i = 0; i < _lobbyButtons.Length; i++)
                 {
                     int idx = i;
-                    _lobbyLabels[i] = Text(_lobbyList, "", 13, -150f, -94f - i * 34f, 430f, 30f);
-                    _lobbyButtons[i] = SmallButton(_lobbyList, "选", 190f, -94f - i * 34f, 150f, 30f,
+                    // 文字与按钮原本重叠 90px（文字右边界 280、按钮左边界 190），
+                    // 加延迟信息后文字更宽，直接盖住「选」。文字收到 [-160, 270]，按钮让到 280。
+                    _lobbyLabels[i] = Text(_lobbyList, "", 13, -160f, -94f - i * 34f, 430f, 30f);
+                    _lobbyButtons[i] = SmallButton(_lobbyList, "选", 280f, -94f - i * 34f, 60f, 30f,
                                 delegate { PickLobbyRoom(idx); });
                     // A row with no room behind it must not look clickable: the button used
                     // to exist from the start and silently did nothing until a search filled it.

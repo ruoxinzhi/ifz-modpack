@@ -160,6 +160,13 @@ namespace IFZ.ModPack
         // 服务端本来就保留断线席位（NetPeerRegistry），缺的只是客户端这一半。
         private const int MaxReconnectTries = 3;
         private static bool _reconnectAllowed;
+        private static string _reconnectReason = "";
+        // ---- 断线宽限 ----
+        // 客人掉线时不能立刻拆他的基地：他九十秒内可能自己接回来，那时座位、
+        // 基地、钱包、停战都必须还在。只有超时才真正清理。
+        private const float ReconnectGrace = 90f;
+        private static readonly Dictionary<string, float> _awaySeats =
+            new Dictionary<string, float>();
         private static int _reconnectTries;
         private static float _reconnectAt;
         private static bool _guestGuideShown;
@@ -1112,17 +1119,27 @@ namespace IFZ.ModPack
                 else if (Time.unscaledTime >= _reconnectAt)
                 {
                     _reconnectTries++;
-                    ModPackHud.SetNetLine("正在重连（" + _reconnectTries + "/"
-                                          + MaxReconnectTries + "）…");
+                    ModPackHud.SetNetLine("断线了（" + _reconnectReason + "），正在重连 "
+                                          + _reconnectTries + "/" + MaxReconnectTries + "…");
                     _reconnectAt = Time.unscaledTime + 2f * _reconnectTries;
                     ModPackLog.Info("reconnect attempt " + _reconnectTries);
                     JoinRoom();
                 }
             }
+            else if (_reconnectAllowed && _session != null)
+            {
+                // 连上了就得把 HUD 那行收掉，否则「正在重连 3/3…」会永久挂在屏幕上。
+                _reconnectAllowed = false;
+                _reconnectReason = "";
+                ModPackHud.SetNetLine("");
+                PushNotice("重连成功，继续", 6f);
+                ModPackLog.Info("reconnect succeeded");
+            }
 
             if (_hosting)
             {
                 NetPerf.Begin();
+                ExpireAwaySeats();
                 HostBroadcast(Time.unscaledDeltaTime);
                 NetPerf.End("广播");
 
@@ -1276,7 +1293,13 @@ namespace IFZ.ModPack
             _pendingSince = 0f;
             _pendingWarned = false;
             if (role == "host") HostRoom();
-            else if (role == "join") JoinRoom();
+            else if (role == "join")
+            {
+                // 玩家自己点「加入」：停掉后台重连循环，别让两条路径同时建会话。
+                _reconnectAllowed = false;
+                _reconnectReason = "";
+                JoinRoom();
+            }
         }
 
         private static float _rebindClock;
@@ -2124,6 +2147,7 @@ namespace IFZ.ModPack
             SteamP2P.Reset();          // and forget every Steam peer
             NetRoom.Reset();            // every guest socket is gone with the session
             NetPeerRegistry.Reset();   // leaving the room frees every seat
+            _awaySeats.Clear();        // 宽限计时也跟着房间一起结束
             NetAdmin.Save(AssetDir());  // moderation outlives the session
             _pendingSession = null;
             _guestGuideShown = false;
@@ -2144,12 +2168,14 @@ namespace IFZ.ModPack
                 _reconnectAllowed = true;
                 _reconnectTries = 0;
                 _reconnectAt = Time.unscaledTime + 2f;
-                ModPackHud.SetNetLine("断线了，正在自动重连…");
+                _reconnectReason = PlainReason(reason);
+                ModPackHud.SetNetLine("断线了（" + _reconnectReason + "），正在自动重连…");
                 ModPackLog.Info("reconnect armed | tries=0");
             }
             else
             {
                 _reconnectAllowed = false;
+                _reconnectReason = "";
             }
         }
 
@@ -2173,6 +2199,9 @@ namespace IFZ.ModPack
                     // The seat was taken during Hello, because Welcome has to tell the guest
                     // which owner id it is. Here we only bind the socket to that seat.
                     string owner = s.MyOwner;
+                    // 他回来了：撤掉宽限计时，基地和停战本来就没动过。
+                    if (!string.IsNullOrEmpty(owner) && _awaySeats.Remove(owner))
+                        ModPackLog.Info("seat " + owner + " reconnected inside the grace window");
                     if (string.IsNullOrEmpty(owner))
                     {
                         // No seat left: tell the peer why instead of leaving it hanging.
@@ -2310,6 +2339,42 @@ namespace IFZ.ModPack
         }
 
         /// <summary>Main-thread half of a peer drop.</summary>
+        /// <summary>连接断了（不是玩家主动走）。</summary>
+        private static bool IsDrop(string reason)
+        {
+            if (string.IsNullOrEmpty(reason)) return false;
+            return reason.StartsWith("connection lost", StringComparison.OrdinalIgnoreCase)
+                   || reason.StartsWith("could not reach peer", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>真正清掉一个座位：基地、停战、席位记录一起走。</summary>
+        private static void RetireSeat(string owner, string why)
+        {
+            _awaySeats.Remove(owner);
+            NetPeerRegistry.Leave(owner);
+            // A seat that walked away must stop being a target and stop carrying
+            // promises: otherwise the horde keeps hitting an empty base and the
+            // "every base is gone" defeat check can never fire.
+            int gone = NetBases.Abandon(owner);
+            int pacts = NetPact.Forget(owner);
+            ModPackLog.Info("seat retired: " + owner + " (" + why + ")"
+                            + " bases=" + gone + " pacts=" + pacts);
+        }
+
+        /// <summary>宽限到期的座位逐个清理；到期前回来的人在 OnActivated 里删掉记录。</summary>
+        private static void ExpireAwaySeats()
+        {
+            if (_awaySeats.Count == 0) return;
+            List<string> keys = new List<string>(_awaySeats.Keys);
+            for (int i = 0; i < keys.Count; i++)
+            {
+                string owner = keys[i];
+                if (_awaySeats[owner] > Time.unscaledTime) continue;
+                RetireSeat(owner, "grace expired");
+                BroadcastRoster();
+            }
+        }
+
         private static void HandlePeerLeft(NetSession s, string reason)
         {
             try
@@ -2320,14 +2385,18 @@ namespace IFZ.ModPack
                 if (owner != null)
                 {
                     NetRoom.Remove(owner);
-                    NetPeerRegistry.Leave(owner);
-                    // A seat that walked away must stop being a target and stop carrying
-                    // promises: otherwise the horde keeps hitting an empty base and the
-                    // "every base is gone" defeat check can never fire.
-                    int gone = NetBases.Abandon(owner);
-                    int pacts = NetPact.Forget(owner);
-                    ModPackLog.Info("seat left: " + owner
-                                    + " bases retired=" + gone + " pacts dropped=" + pacts);
+                    if (IsDrop(reason))
+                    {
+                        // 掉线不是退房：席位和基地留着，等他接回来。
+                        // 客人侧会自己重试三次（见 _reconnectAllowed），九十秒足够。
+                        _awaySeats[owner] = Time.unscaledTime + ReconnectGrace;
+                        ModPackLog.Info("seat " + owner + " dropped, holding "
+                                        + ReconnectGrace + "s | " + reason);
+                    }
+                    else
+                    {
+                        RetireSeat(owner, "left");
+                    }
                     BroadcastRoster();
                 }
                 if (NetRoom.Count == 0) Leave(reason);

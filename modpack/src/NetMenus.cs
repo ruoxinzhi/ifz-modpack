@@ -761,7 +761,10 @@ namespace IFZ.ModPack
             // 「座位」是内部词，玩家只需要知道「我是谁」。
             Func<string> mark = MilestoneLine;
             string markText = mark == null ? "" : mark();
-            Text(panel, (mine == null ? "你是谁：还没就座" : "你是：" + NetPeerRegistry.NameOf(mine))
+            // 名字是玩家自填的：不截断会把「· 里程碑 7天」挤出 520px 的框。
+            string who = mine == null ? "" : NetPeerRegistry.NameOf(mine);
+            if (who != null && who.Length > 6) who = who.Substring(0, 6);
+            Text(panel, (mine == null ? "你是谁：还没就座" : "你是：" + who)
                         + (string.IsNullOrEmpty(markText) ? "" : "　·　" + markText),
                  14, 0, 196, 520, 32);
 

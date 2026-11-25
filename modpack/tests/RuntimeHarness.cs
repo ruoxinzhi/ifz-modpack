@@ -6060,7 +6060,7 @@ public static class Program
             // ---------------- Stage 102: room milestones
             NetMilestone.Reset();
             Check("Stage 102 the first milestone is day 3",
-                  NetMilestone.NextDay == 3 && NetMilestone.Line(1).Contains("第 3 天"),
+                  NetMilestone.NextDay == 3 && NetMilestone.Line(1).Contains("3天"),
                   NetMilestone.Line(1));
             Check("Stage 102 nothing pays before the day arrives",
                   NetMilestone.Tick(2).Count == 0 && NetMilestone.Reached == 0,
@@ -6094,10 +6094,10 @@ public static class Program
             // 客人从不 Tick，_reached 恒为 0，只能按天数推算——否则它一直显示第 3 天
             NetMilestone.Reset();
             Check("Stage 102 a guest still sees the right milestone from the day alone",
-                  NetMilestone.Line(10).Contains("第 14 天")
+                  NetMilestone.Line(10).Contains("14天")
                   && !NetMilestone.Line(10).Contains("还差"),
                   "len=" + NetMilestone.Line(10).Length
-                  + " has14=" + NetMilestone.Line(10).Contains("第 14 天")
+                  + " has14=" + NetMilestone.Line(10).Contains("14天")
                   + " reached=" + NetMilestone.Reached
                   + " days=" + string.Join(",", NetMilestone.Days));
             NetMilestone.Reset();

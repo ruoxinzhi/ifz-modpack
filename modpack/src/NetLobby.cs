@@ -80,11 +80,15 @@ namespace IFZ.ModPack
             {
                 get
                 {
+                    // 5 字封顶：房间名是玩家自填的，不截断会把「选」按钮挤出去。
+                    string name = Name ?? "";
+                    if (name.Length > 4) name = name.Substring(0, 4) + "…";
                     string ping = Ping < 0 ? ""
-                        : " · " + Ping + "ms" + (Ping > 200 ? "（慢）" : "");
-                    return Code + "  " + Name + "  (" + Players + "人" + ping
-                        + (string.IsNullOrEmpty(City) ? "" : " · " + City)
-                        + (HasSteam ? " · Steam" : (HasRelay ? " · 可中转" : "")) + ")";
+                        : " " + Ping + "ms" + (Ping > 200 ? "慢" : "");
+                    // 空格分隔而不是「·」：每去掉一个分隔就省两列，430px 的框装得下
+                    // 「码 名 3人 46ms 中转」这一整行。
+                    return Code + " " + name + " " + Players + "人" + ping
+                        + (HasSteam ? " Steam" : (HasRelay ? " 中转" : ""));
                 }
             }
         }

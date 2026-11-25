@@ -2872,6 +2872,33 @@ def main():
           and "private static void RebuildPanel()" in pausemenu,
           "a third player joined and the relationship tab never appeared")
     # ---- Stage 104: 联机层四处补强（重连 / 三档 / 自适应 / 延迟） ----
+    check("Stage 105 a dropped guest keeps its seat, base and pacts for 90s",
+          "private const float ReconnectGrace = 90f;" in patches
+          and "_awaySeats[owner] = Time.unscaledTime + ReconnectGrace;" in patches
+          and "if (IsDrop(reason))" in patches
+          and "private static void RetireSeat(string owner, string why)" in patches,
+          "tearing the base down on a dropped link made reconnecting pointless")
+    check("Stage 105 the grace expires and the seat is retired",
+          "private static void ExpireAwaySeats()" in patches
+          and "ExpireAwaySeats();" in patches
+          and 'RetireSeat(owner, "grace expired");' in patches,
+          "a seat that never comes back must eventually free its base")
+    check("Stage 105 coming back cancels the grace",
+          "if (!string.IsNullOrEmpty(owner) && _awaySeats.Remove(owner))" in patches,
+          "the seat must not be retired under a guest that already reconnected")
+    check("Stage 105 the reconnect line is cleared once it succeeds",
+          "reconnect succeeded" in patches
+          and "_reconnectReason = \"\";" in patches,
+          "the HUD used to keep saying 正在重连 3/3 forever")
+    check("Stage 105 lobby rows do not overlap the pick button",
+          'Text(_lobbyList, "", 13, -160f' in menu
+          and 'SmallButton(_lobbyList, "选", 280f' in menu,
+          "the row text covered 90px of the button")
+    check("Stage 105 the seat row fits a long name plus the milestone",
+          "who.Length > 6" in pausemenu
+          and '"里程碑 " + Days[done] + "天"' in (MOD / "src" / "NetMilestone.cs").read_text(encoding="utf-8"),
+          "player-chosen names pushed the milestone out of the 520px row")
+
     check("Stage 104 a dropped guest retries instead of ending the session",
           "MaxReconnectTries = 3" in patches
           and "private static void Leave(string reason, bool byPlayer = false)" in patches
