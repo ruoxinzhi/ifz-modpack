@@ -2611,10 +2611,11 @@ def main():
     check("Stage 94 lobby url is configurable, with documented defaults",
           "public const string DefaultUrl =" in lobby_src
           and "http://sg-sgp12.tryaltare.ai:31531" in lobby_src
-          and "http://se3.nodaroo.fun:26055" in lobby_src
+          and "http://au3.nodaroo.fun:25927" in lobby_src
+          and lobby_src.count("http://") >= 2
           and "public string LobbyUrl = NetLobby.DefaultUrl;" in patches
           and "public static string LobbyUrl()" in menu
-          and           "RoomName" in netcfg_src,
+          and "RoomName" in netcfg_src,
           "a custom lobby server must be possible without recompiling")
     check("Stage 94 a tunneled host declares its own dialable address",
           'payload["ip"] = ip;' in lobby_src

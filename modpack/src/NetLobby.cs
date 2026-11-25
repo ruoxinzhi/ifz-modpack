@@ -30,7 +30,7 @@ namespace IFZ.ModPack
         /// 一台挂了不影响另一台。配置里的 LobbyUrl 可以用逗号写自己的组合，覆盖这里。
         /// </summary>
         public const string DefaultUrl =
-            "http://sg-sgp12.tryaltare.ai:31531,http://se3.nodaroo.fun:26055";
+            "http://sg-sgp12.tryaltare.ai:31531,http://au3.nodaroo.fun:25927";
         /// <summary>房主保活间隔（秒）。服务端 TTL 默认 90 秒，留 3 倍余量。</summary>
         public const int HeartbeatSeconds = 30;
         /// <summary>房间号字符表，去掉 O/0/I/1 等易混字符，与服务端一致。</summary>
