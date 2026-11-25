@@ -492,12 +492,10 @@ namespace IFZ.ModPack
                 if (!string.IsNullOrEmpty(res)) PushNotice(res);
                 else PushNotice("已捐 " + amount.ToString("0") + " 给全房任务", 6f);
             };
-            // 任务和里程碑挤在同一行：两者都是「这个房间接下来要做什么」，
-            // 拆成两行会把房间页挤满，而玩家从来不缺一行字看。
-            NetMenus.ObjectiveLine = delegate
-            {
-                return NetObjective.Line() + "　·　" + NetMilestone.Line(GameBridge.Day);
-            };
+            NetMenus.ObjectiveLine = delegate { return NetObjective.Line(); };
+            // 里程碑挂在「你是谁」那一行：任务行和它挤在一起会溢出 540px 的容器
+            // （实测两段合计 689px），而名字那一行有富余。
+            NetMenus.MilestoneLine = delegate { return NetMilestone.Line(GameBridge.Day); };
             // The room code is ip:port - the only string the join fields can dial.
             // The old code shared a Steam id (never used to route a TCP connection) or
             // 127.0.0.1 (loops back on the guest), so "send to a friend" could not work.
@@ -761,6 +759,11 @@ namespace IFZ.ModPack
                         PushNotice(NetPeerRegistry.NameOf(c.Owner)
                                    + " 的车队在你附近被堵了，去接应一下", 10f);
                 }
+                else if (kind == "lifted")
+                {
+                    if (string.Equals(c.Owner, _mySeat, StringComparison.Ordinal))
+                        PushNotice("围堵的人散了，车队继续赶路", 8f);
+                }
                 else if (kind == "rescued")
                 {
                     NetEvents.Emit(NetEvents.Rescued, c.Owner, c.Besieger,
@@ -900,6 +903,7 @@ namespace IFZ.ModPack
             NetMenus.NetWarSiegeLine = null;
             NetMenus.ContributeObjective = null;
             NetMenus.ObjectiveLine = null;
+            NetMenus.MilestoneLine = null;
             NetMenus.RoomCode = null;
             NetMenus.CopyRoomCode = null;
             NetMenus.RoomCode = null;

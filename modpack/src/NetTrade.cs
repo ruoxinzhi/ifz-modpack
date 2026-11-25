@@ -110,7 +110,7 @@ namespace IFZ.ModPack
         private static FieldInfo _vehListField;
         private static MethodInfo _findTypeOf;
         private static PropertyInfo _vehPosProp, _vehOwnerProp;
-        private static bool _vehBound, _vehTried;
+        private static bool _vehBound;
 
         /// <summary>
         /// 基地附近有多少辆能用的车。废弃车（Owner == null）不算——那正是玩家还没
@@ -123,7 +123,6 @@ namespace IFZ.ModPack
         {
             if (!_vehBound)
             {
-                _vehTried = true;
                 try
                 {
                     _vehCtrlType = ReflectionUtil.FindType("Controllers.VehiclesController");
@@ -211,13 +210,6 @@ namespace IFZ.ModPack
             if (giveAmount <= 0f || giveAmount > MaxCargo) return "数量超出范围";
             if (!string.IsNullOrEmpty(wantResource) && !IsResource(wantResource)) return "要换的东西不对";
 
-            // 运力先按车库算：基地旁边有车才能整车拉，没车只能人扛。
-            // 读不到车数（-1）时按整车放行——一次反射失败不该把所有人的贸易砍掉。
-            float capacity = CapacityFor(owner);
-            if (giveAmount > capacity)
-                return capacity < MaxCargo
-                    ? "没有可用的车，一趟最多搬 " + (int)capacity + "；造一辆车，或者分两趟"
-                    : "一辆车最多拉 " + (int)capacity;
             if (wantAmount < 0f || wantAmount > MaxCargo) return "换的数量超出范围";
 
             NetBases.Base dest = NetBases.Of(target);
@@ -243,6 +235,13 @@ namespace IFZ.ModPack
                 if (escort != 0) return "选定的护送小队不在你的控制下或已经不在了";
                 return "没有可用的小队：先在兵营训练一队";
             }
+            // 运力放在「有没有基地/小队」之后：先告诉玩家更根本的缺什么，
+            // 否则一个还没认领基地的人会先被告知「没有车」。
+            float capacity = CapacityFor(owner);
+            if (giveAmount > capacity)
+                return capacity < MaxCargo
+                    ? "没有可用的车，一趟最多搬 " + (int)capacity + "；造一辆车，或者分两趟"
+                    : "一辆车最多拉 " + (int)capacity;
 
             if (NetCoop.Holdings(owner, giveResource) + 0.001f < giveAmount)
                 return "你的" + Friendly(giveResource) + "不够";
@@ -405,6 +404,14 @@ namespace IFZ.ModPack
         {
             if (c.BesiegedAt > -900f)
             {
+                // 围的人走开了，围就不成立。少了这一步，一支被打散的队伍路过一秒
+                // 就能让车队在 45 秒后凭空丢货——玩家看着空地被打劫。
+                if (!HostileNearby(groups, c, mine))
+                {
+                    c.BesiegedAt = -999f;
+                    Report("lifted", c);
+                    return 1;
+                }
                 if (TryRescue(groups, c, mine))
                 {
                     c.BesiegedAt = -999f;
@@ -420,6 +427,25 @@ namespace IFZ.ModPack
                 return Seize(c, now);
             }
             return StartSiege(groups, c, mine, now);
+        }
+
+        /// <summary>此刻还堵在路上的人（或尸群）在不在。判定口径与 StartSiege 一致。</summary>
+        private static bool HostileNearby(List<GroupState> groups, Convoy c, GroupState mine)
+        {
+            for (int i = 0; i < groups.Count; i++)
+            {
+                GroupState other = groups[i];
+                if (other.Handle == c.Handle || other.Members <= 0) continue;
+                float dx = other.X - mine.X;
+                float dz = other.Z - mine.Z;
+                if (dx * dx + dz * dz > AmbushRadius * AmbushRadius) continue;
+                string who = NetCoop.OwnerOfSquad(other.Handle);
+                if (who != null && string.Equals(who, c.Owner, StringComparison.Ordinal)) continue;
+                if (who != null && string.Equals(who, c.Target, StringComparison.Ordinal)) continue;
+                if (who != null && !NetPact.CanFight(c.Owner, who)) continue;
+                return true;
+            }
+            return false;
         }
 
         /// <summary>看路上有没有人堵着。只开围，不动货。</summary>

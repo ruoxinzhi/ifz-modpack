@@ -59,6 +59,7 @@ namespace IFZ.ModPack
         public static Func<string> TradeDraftLine;
         public static Func<string> NetWarSiegeLine;
         public static Func<string> EndingLine;
+        public static Func<string> MilestoneLine;
         public static Action ShowEnding;
         /// <summary>Put ten units into the room's shared order.</summary>
         public static Action ContributeObjective;
@@ -758,7 +759,10 @@ namespace IFZ.ModPack
             bool hosting = false;
             try { if (Hosting != null) hosting = Hosting(); } catch (Exception) { }
             // 「座位」是内部词，玩家只需要知道「我是谁」。
-            Text(panel, mine == null ? "你是谁：还没就座" : "你是：" + NetPeerRegistry.NameOf(mine),
+            Func<string> mark = MilestoneLine;
+            string markText = mark == null ? "" : mark();
+            Text(panel, (mine == null ? "你是谁：还没就座" : "你是：" + NetPeerRegistry.NameOf(mine))
+                        + (string.IsNullOrEmpty(markText) ? "" : "　·　" + markText),
                  14, 0, 196, 520, 32);
 
             // Only the host hands out a room code. The guest used to see their OWN seat

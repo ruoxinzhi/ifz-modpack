@@ -5717,6 +5717,29 @@ public static class Program
                   && NetTrade.All[0].Cargo["res_food_rations"] >= 149f,
                   "rescued=" + NetTrade.All[0].Rescued
                   + " cargo=" + NetTrade.All[0].Cargo["res_food_rations"]);
+            // 围的人走开 → 围解除，不扣货（否则路过一秒就能打劫一整队）
+            NetTrade.Reset();
+            road67.Clear();
+            road67.Add(new GroupState { Handle = 51, X = 0f, Z = 0f, Members = 6 });
+            road67.Add(new GroupState { Handle = 99, X = 20f, Z = 0f, Members = 5 });
+            NetCoop.Enter("p1");
+            NetCoop.Gain("res_food_rations", 300f);
+            NetCoop.Exit();
+            NetTrade.Dispatch("p1", "p2", "res_food_rations", 150f, "", 0f);
+            NetTrade.Tick(600f);   // 基线
+            NetTrade.Tick(601f);
+            NetTrade.Tick(602f);   // 开围
+            bool siegedLift103 = NetTrade.All[0].BesiegedAt > 0f;
+            road67[1] = new GroupState { Handle = 99, X = 500f, Z = 500f, Members = 5 };
+            NetTrade.Tick(603f);   // 敌人走远 → 解围
+            NetTrade.Tick(700f);   // 过了窗口也不该扣货
+            Check("Stage 103 a siege lifts when the road clears",
+                  siegedLift103 && NetTrade.All[0].BesiegedAt < 0f
+                  && NetTrade.All[0].Raids == 0
+                  && NetTrade.All[0].Cargo["res_food_rations"] >= 149f,
+                  "sieged=" + siegedLift103 + " now=" + NetTrade.All[0].BesiegedAt
+                  + " raids=" + NetTrade.All[0].Raids
+                  + " cargo=" + NetTrade.All[0].Cargo["res_food_rations"]);
             Check("Stage 103 an unknown garage never halves trade",
                   Math.Abs(NetTrade.CapacityFor("nobody-at-all") - NetTrade.MaxCargo) < 0.01f,
                   "capacity=" + NetTrade.CapacityFor("nobody-at-all"));
@@ -6013,6 +6036,13 @@ public static class Program
             bool clampedHigh102 = NetMilestone.Reached == NetMilestone.Days.Length;
             NetMilestone.Import(-1);
             bool clampedLow102 = NetMilestone.Reached == 0;
+            // 客人从不 Tick，_reached 恒为 0，只能按天数推算——否则它一直显示第 3 天
+            NetMilestone.Reset();
+            Check("Stage 102 a guest still sees the right milestone from the day alone",
+                  NetMilestone.Line(10).Contains("第 14 天")
+                  && !NetMilestone.Line(10).Contains("还差"),
+                  NetMilestone.Line(10));
+            NetMilestone.Reset();
             Check("Stage 102 a save round trip cannot skip or re-pay",
                   saved102 == 3 && clampedHigh102 && clampedLow102,
                   "saved=" + saved102 + " high=" + clampedHigh102 + " low=" + clampedLow102);

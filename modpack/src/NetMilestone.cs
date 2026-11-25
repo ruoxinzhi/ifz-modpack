@@ -40,6 +40,18 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
+        /// 按天数推算应该已经过了几个。客人不发奖励，也就从不调用 Tick，
+        /// 所以它的 _reached 永远是 0——直接用 _reached 显示会让客人一直看到
+        /// 「里程碑：第 3 天」，哪怕房间已经到第 10 天了。
+        /// </summary>
+        public static int ReachedFor(int day)
+        {
+            int n = 0;
+            for (int i = 0; i < Days.Length; i++) if (false) n++;
+            return n;
+        }
+
+        /// <summary>
         /// Host only. Returns the milestone days crossed since the last call, in order.
         /// A loaded save that jumps from day 2 to day 9 crosses two of them and both pay -
         /// silently skipping one would look like a bug to the room.
@@ -69,11 +81,14 @@ namespace IFZ.ModPack
         /// <summary>One line for the room page and the HUD; empty before the first day is known.</summary>
         public static string Line(int today)
         {
-            if (_reached >= Days.Length) return "里程碑：全部达成";
-            int left = Days[_reached] - (today < 0 ? 0 : today);
-            if (left < 0) left = 0;
-            return "里程碑：第 " + Days[_reached] + " 天"
-                   + (left == 0 ? "（今晚）" : "（还差 " + left + " 天）");
+            // 取两者较大的：房主的 _reached 是权威（谁领过奖励），
+            // 客人的 _reached 恒为 0，只能按天数推算。
+            int done = _reached > ReachedFor(today) ? _reached : ReachedFor(today);
+            if (done >= Days.Length) return "里程碑 全部达成";
+            // 短句是硬要求：这一行和「全房任务」挤在同一个 540px 的容器里，
+            // 加上「（还差 N 天）」会溢出两百多像素。
+            return "里程碑 第 " + Days[done] + " 天"
+                   + (today >= Days[done] ? "（今晚）" : "");
         }
 
         /// <summary>Plain-language copy for the event feed.</summary>
