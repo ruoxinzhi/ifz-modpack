@@ -726,7 +726,7 @@
     "RaidChancePerHour": 0.12,
     "MinHoursBetweenRaids": 3,
     "QuietEscalation": true,
-    "QuietHoursBeforeForcedRaid": 36
+    "QuietHoursBeforeForcedRaid": 48
   },
   "Combat": {
     "Enabled": true,

@@ -170,7 +170,7 @@ PERFORMANCE_TUNING = {
 GAMEPLAY_MECHANICS = {
     "complete": dict(Enabled=True, NightRaids=True, NightStartHour=22, NightEndHour=4,
                      RaidChancePerHour=0.12, MinHoursBetweenRaids=3,
-                     QuietEscalation=True, QuietHoursBeforeForcedRaid=36),
+                     QuietEscalation=True, QuietHoursBeforeForcedRaid=48),
     "hardcore": dict(Enabled=True, NightRaids=True, NightStartHour=21, NightEndHour=5,
                      RaidChancePerHour=0.22, MinHoursBetweenRaids=2,
                      QuietEscalation=True, QuietHoursBeforeForcedRaid=24),

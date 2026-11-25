@@ -10,6 +10,9 @@ files = {
     "port": "modpack/src/MenuInject.cs",
     "diag": "modpack/src/NetDiag.cs",
     "tabs": "modpack/src/NetMenus.cs",
+    "curve": "modpack/src/NetDifficulty.cs",
+    "grace": "modpack/src/GameplayPatches.cs",
+    "milestone": "modpack/src/NetMilestone.cs",
 }
 if what not in files:
     raise SystemExit("unknown mutation " + what)
@@ -32,6 +35,32 @@ elif what == "port":
 elif what == "diag":
     # 自检页重新把所有项都列出来。
     t = s.replace("if (item.Ok) { fine++; continue; }", "if (false) { fine++; continue; }")
+elif what == "curve":
+    # 难度曲线改回旧的陡坡。
+    t = s.replace("public static float PerExtraPlayer = 0.12f;",
+                  "public static float PerExtraPlayer = 0.5f;")
+elif what == "grace":
+    # 取消开局保护。
+    t = s.replace("private const float GraceHours = 48f;",
+                  "private const float GraceHours = 0f;")
+elif what == "milestone":
+    # 里程碑不发奖励（RewardFor 永远返回 null）。
+    t = s.replace("            for (int i = 0; i < Days.Length; i++)\n"
+                  "                if (Days[i] == day) return Rewards[i];",
+                  "            for (int i = 0; i < Days.Length; i++)\n"
+                  "                if (Days[i] == day + 999) return Rewards[i];")
+elif what == "curve":
+    # 难度曲线改回旧的陡坡。
+    t = s.replace("public static float PerExtraPlayer = 0.12f;",
+                  "public static float PerExtraPlayer = 0.5f;")
+elif what == "grace":
+    # 取消开局保护。
+    t = s.replace("private const float GraceHours = 48f;",
+                  "private const float GraceHours = 0f;")
+elif what == "milestone":
+    # 里程碑不发奖励（RewardFor 永远返回 null）。
+    t = s.replace("if (Days[i] == day) return Rewards[i];",
+                  "if (Days[i] == day + 999) return Rewards[i];")
 elif what == "tabs":
     # 管理页对所有人常驻。
     t = s.replace("if (hosting) { ids.Add(3); names.Add(TabNames[3]); }", "")
