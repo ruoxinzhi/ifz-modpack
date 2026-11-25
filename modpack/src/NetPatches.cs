@@ -742,11 +742,38 @@ namespace IFZ.ModPack
             };
             NetTrade.OnEvent = delegate(string kind, NetTrade.Convoy c)
             {
+                string raider = string.IsNullOrEmpty(c.Besieger)
+                    ? "尸群" : NetPeerRegistry.NameOf(c.Besieger);
+                string where = "(" + (int)c.AtX + ", " + (int)c.AtZ + ")";
                 if (kind == "sent")
                     NetEvents.Emit(NetEvents.ConvoySent, c.Owner, c.Target, "在途");
+                else if (kind == "siege")
+                {
+                    // 围困不是结算，是通知：全房都知道哪条路上有人堵着，
+                    // 自己人能赶过去把人打散，货就保住了。
+                    NetEvents.Emit(NetEvents.Besiege, c.Owner, c.Besieger,
+                        NetPeerRegistry.NameOf(c.Owner) + " 的车队被 " + raider
+                        + " 堵在 " + where);
+                    if (string.Equals(c.Owner, _mySeat, StringComparison.Ordinal))
+                        PushNotice("你的车队被 " + raider + " 堵在 " + where
+                                   + "：把一队人带过去就能救下来", 12f);
+                    else if (string.Equals(c.Target, _mySeat, StringComparison.Ordinal))
+                        PushNotice(NetPeerRegistry.NameOf(c.Owner)
+                                   + " 的车队在你附近被堵了，去接应一下", 10f);
+                }
+                else if (kind == "rescued")
+                {
+                    NetEvents.Emit(NetEvents.Rescued, c.Owner, c.Besieger,
+                        NetPeerRegistry.NameOf(c.Owner) + " 的车队赶走了 " + raider
+                        + "，货一件没少");
+                    if (string.Equals(c.Owner, _mySeat, StringComparison.Ordinal))
+                        PushNotice("车队保住了：货一件没少", 10f);
+                    else if (string.Equals(c.Target, _mySeat, StringComparison.Ordinal))
+                        PushNotice(NetPeerRegistry.NameOf(c.Owner) + " 的车队保住了", 8f);
+                }
                 else if (kind == "raided")
                     NetEvents.Emit(NetEvents.Ambush, c.RaiderOwner, c.Owner,
-                                   "损失约三成物资");
+                                   c.EscortGuard ? "护卫顶住了，只丢了一成" : "损失约三成物资");
                 else if (kind == "delivered" || kind == "returned")
                     NetEvents.Emit(NetEvents.ConvoyDelivered, c.Owner, c.Target,
                                    kind == "returned" ? "回程带货" : "货已送到");
@@ -755,7 +782,8 @@ namespace IFZ.ModPack
                     if (string.Equals(c.Owner, _mySeat, StringComparison.Ordinal))
                         PushNotice(kind == "lost"
                             ? "车队被劫了：货全没了"
-                            : "车队被袭击：丢了大约三成货", 10f);
+                            : (c.EscortGuard ? "车队被劫：护卫在场，只丢了一成"
+                                             : "车队被袭击：丢了大约三成货"), 10f);
                     else if (string.Equals(c.Target, _mySeat, StringComparison.Ordinal)
                              && kind == "lost")
                         PushNotice(NetPeerRegistry.NameOf(c.Owner) + " 的货车没能到你这里", 8f);

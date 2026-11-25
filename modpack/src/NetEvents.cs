@@ -24,6 +24,10 @@ namespace IFZ.ModPack
         public const byte Siege = 9;
         /// <summary>全房撑过一个里程碑，detail 已经是完整的一句话。</summary>
         public const byte Milestone = 10;
+        /// <summary>车队被围，detail 是完整一句话（含坐标）。</summary>
+        public const byte Besiege = 11;
+        /// <summary>车队被友军救回来。</summary>
+        public const byte Rescued = 12;
 
         public sealed class Item
         {
@@ -126,6 +130,8 @@ namespace IFZ.ModPack
             {
                 case Raid: return who + " 抢了 " + Name(item.Target) + "：" + item.Detail;
                 case Ambush: return who + " 伏击了 " + Name(item.Target) + " 的车队：" + item.Detail;
+                case Besiege: return item.Detail;
+                case Rescued: return item.Detail;
                 case ConvoySent: return Name(item.Actor) + " 派车队去 " + Name(item.Target);
                 case ConvoyDelivered:
                     // The return leg delivers to the sender's own base; reusing the

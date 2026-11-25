@@ -5619,17 +5619,46 @@ public static class Program
                   && NetTrade.All[0].Raids == 0,
                   "cargo=" + NetTrade.All[0].Cargo["res_food_rations"]);
             NetPact.SetTruce("p1", "p3", false);
-            NetTrade.Tick(240f);
-            NetTrade.Tick(241f);
-            Check("Stage 67 a hostile squad on the road takes a cut",
+            NetTrade.Tick(240f);                       // 敌人靠近：只开围
+            NetTrade.Tick(250f);                       // 还在 45 秒救援窗口内
+            bool held67 = NetTrade.All[0].Cargo["res_food_rations"] >= 99.9f
+                          && NetTrade.All[0].Raids == 0
+                          && NetTrade.All[0].BesiegedAt > 0f;
+            Check("Stage 67 a besieged convoy holds its cargo during the rescue window",
+                  held67,
+                  "cargo=" + NetTrade.All[0].Cargo["res_food_rations"]
+                  + " raids=" + NetTrade.All[0].Raids
+                  + " besieged=" + NetTrade.All[0].BesiegedAt
+                  + " escort=" + NetTrade.All[0].Escort
+                  + " guard=" + NetTrade.All[0].EscortGuard);
+
+            // 派一队自己人赶到 → 破围，货一件没少
+            road67.Add(new GroupState { Handle = 42, X = 3f, Z = 3f, Members = 4 });
+            NetCoop.BindSquad(42, "p1");
+            NetTrade.Tick(255f);
+            Check("Stage 67 a friendly squad breaks the siege and saves the load",
+                  NetTrade.All[0].Raids == 0
+                  && NetTrade.All[0].Rescued == 1
+                  && NetTrade.All[0].Cargo["res_food_rations"] >= 99.9f,
+                  "rescued=" + NetTrade.All[0].Rescued
+                  + " cargo=" + NetTrade.All[0].Cargo["res_food_rations"]);
+
+            // 没人来救：撑过窗口才真扣货
+            road67.RemoveAt(road67.Count - 1);         // 友军撤走
+            NetTrade.Tick(280f);                       // 冷却过后再次被围
+            NetTrade.Tick(330f);                       // 超窗口 → 劫匪拿货
+            Check("Stage 67 without a rescue the raiders take their cut",
                   NetTrade.All[0].Raids >= 1
                   && NetTrade.All[0].Cargo["res_food_rations"] < 100f,
                   "cargo=" + NetTrade.All[0].Cargo["res_food_rations"]
-                  + " raids=" + NetTrade.All[0].Raids);
+                  + " raids=" + NetTrade.All[0].Raids
+                  + " besieged=" + NetTrade.All[0].BesiegedAt
+                  + " escort=" + NetTrade.All[0].Escort
+                  + " guard=" + NetTrade.All[0].EscortGuard);
 
             // A wiped-out carrier loses everything; the convoy is recorded as lost.
             road67[0] = new GroupState { Handle = 41, X = 10f, Z = 0f, Members = 0 };
-            NetTrade.Tick(300f);
+            NetTrade.Tick(340f);   // 必须晚于上一条，否则会被防回退闸门直接 return
             Check("Stage 67 a wiped-out convoy loses the cargo",
                   NetTrade.All[0].State == 2 && NetTrade.Lost >= 1,
                   "state=" + NetTrade.All[0].State);
@@ -5640,6 +5669,57 @@ public static class Program
             NetTrade.Import(paper67);
             Check("Stage 67 convoys survive a save and a reload",
                   NetTrade.Count == paper67.Count, "count=" + NetTrade.Count);
+
+            // ---- Stage 103：围困—救援两段式，以及读不到车库不惩罚 ----
+            NetTrade.Reset();
+            NetBases.Reset();
+            NetBases.Register("h1", "p1", 0f, 0f, null);
+            NetBases.Register("h2", "p2", 400f, 0f, null);
+            road67.Clear();
+            road67.Add(new GroupState { Handle = 51, X = 0f, Z = 0f, Members = 6 });
+            road67.Add(new GroupState { Handle = 99, X = 20f, Z = 0f, Members = 5 });
+            NetCoop.BindSquad(51, "p1");
+            NetCoop.Enter("p1");
+            NetCoop.Gain("res_food_rations", 400f);
+            NetCoop.Exit();
+            Check("Stage 103 a convoy leaves under its own squad",
+                  NetTrade.Dispatch("p1", "p2", "res_food_rations", 200f, "", 0f) == null,
+                  "dispatch refused");
+            NetTrade.Tick(400f);   // 基线
+            NetTrade.Tick(401f);   // 开围
+            Check("Stage 103 a hostile squad opens a siege but takes nothing yet",
+                  NetTrade.All[0].BesiegedAt > 0f && NetTrade.All[0].Raids == 0
+                  && NetTrade.All[0].Cargo["res_food_rations"] >= 199f,
+                  "besieged=" + NetTrade.All[0].BesiegedAt
+                  + " raids=" + NetTrade.All[0].Raids);
+            NetTrade.Tick(460f);
+            Check("Stage 103 nobody coming means the raiders take their cut",
+                  NetTrade.All[0].Raids == 1
+                  && NetTrade.All[0].Cargo["res_food_rations"] <= 141f,
+                  "cargo=" + NetTrade.All[0].Cargo["res_food_rations"]
+                  + " raids=" + NetTrade.All[0].Raids);
+
+            // 第二趟：友军赶到 → 破围，货一件没少
+            NetTrade.Reset();
+            road67.Add(new GroupState { Handle = 52, X = 4f, Z = 4f, Members = 4 });
+            NetCoop.BindSquad(52, "p1");
+            Check("Stage 103 a second convoy leaves",
+                  NetTrade.Dispatch("p1", "p2", "res_food_rations", 150f, "", 0f) == null,
+                  "dispatch refused");
+            NetTrade.Tick(500f);   // 基线
+            NetTrade.Tick(501f);   // 开围
+            Check("Stage 103 the second convoy is besieged too",
+                  NetTrade.All[0].BesiegedAt > 0f && NetTrade.All[0].Raids == 0,
+                  "besieged=" + NetTrade.All[0].BesiegedAt);
+            NetTrade.Tick(510f);
+            Check("Stage 103 a friendly squad breaks the siege and saves the load",
+                  NetTrade.All[0].Rescued == 1 && NetTrade.All[0].Raids == 0
+                  && NetTrade.All[0].Cargo["res_food_rations"] >= 149f,
+                  "rescued=" + NetTrade.All[0].Rescued
+                  + " cargo=" + NetTrade.All[0].Cargo["res_food_rations"]);
+            Check("Stage 103 an unknown garage never halves trade",
+                  Math.Abs(NetTrade.CapacityFor("nobody-at-all") - NetTrade.MaxCargo) < 0.01f,
+                  "capacity=" + NetTrade.CapacityFor("nobody-at-all"));
             NetTrade.Snapshot = null;
             NetTrade.OrderMove = null;
             NetTrade.Reset();

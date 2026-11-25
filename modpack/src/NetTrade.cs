@@ -1,5 +1,7 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.Reflection;
 
 namespace IFZ.ModPack
 {
@@ -28,6 +30,17 @@ namespace IFZ.ModPack
         public const float AmbushShare = 0.30f;
         public const float AmbushCooldown = 30f;
         public const float MaxCargo = 500f;
+        /// <summary>
+        /// 被围之后撑多久货物才开始流失。原来是一见面就扣货——玩家看到提示时
+        /// 已经晚了，只能事后骂一句。给这 45 秒，才有「带人回去救」这回事。
+        /// </summary>
+        public const float RescueWindow = 45f;
+        /// <summary>自己的或接货方的小队进到这个距离就算破围。</summary>
+        public const float RescueRadius = 90f;
+        /// <summary>没有车时一趟能搬多少。有车才谈得上整车运。</summary>
+        public const float FootCapacity = 150f;
+        /// <summary>基地周围多大范围内的车算「你的运力」。</summary>
+        public const float GarageRadius = 150f;
 
         public sealed class Convoy
         {
@@ -52,6 +65,16 @@ namespace IFZ.ModPack
             public int Raids;
             /// <summary>Who attacked us last; the notice needs a name, not just "somebody".</summary>
             public string RaiderOwner = "";
+            /// <summary>被围开始的时刻；-999 表示没被围。</summary>
+            public float BesiegedAt = -999f;
+            /// <summary>此刻堵路的人（"" = 尸群/野兽）。</summary>
+            public string Besieger = "";
+            /// <summary>保留字段（旧存档兼容），新逻辑不再用它参与结算。</summary>
+            public bool EscortGuard;
+            /// <summary>被友军救回来过几次。</summary>
+            public int Rescued;
+            /// <summary>车队此刻的位置，用来告诉队友「去哪儿救」。</summary>
+            public float AtX, AtZ;
         }
 
         private static readonly List<Convoy> Convoys = new List<Convoy>();
@@ -81,6 +104,85 @@ namespace IFZ.ModPack
             Lost = 0;
         }
 
+        // ---------------------------------------------------------------- 运力
+
+        private static Type _vehCtrlType;
+        private static FieldInfo _vehListField;
+        private static MethodInfo _findTypeOf;
+        private static PropertyInfo _vehPosProp, _vehOwnerProp;
+        private static bool _vehBound, _vehTried;
+
+        /// <summary>
+        /// 基地附近有多少辆能用的车。废弃车（Owner == null）不算——那正是玩家还没
+        /// 抢回来的那几辆。
+        ///
+        /// 用「基地周围的车」近似「你的车」：联机下每个座位有自己的基地，不必把
+        /// Group 反查回座位。返回 -1 = 读不到（反射失败或车辆层没加载）。
+        /// </summary>
+        public static int VehiclesNear(float x, float z, float radius)
+        {
+            if (!_vehBound)
+            {
+                _vehTried = true;
+                try
+                {
+                    _vehCtrlType = ReflectionUtil.FindType("Controllers.VehiclesController");
+                    if (_vehCtrlType == null) return -1;
+                    _vehListField = _vehCtrlType.GetField("Vehicles");
+                    if (_vehListField == null) return -1;
+                    _findTypeOf = typeof(UnityEngine.Object).GetMethod("FindObjectOfType",
+                        new[] { typeof(Type) });
+                    if (_findTypeOf == null) return -1;
+                    Type vt = ReflectionUtil.FindType("Gameplay.Vehicles.Vehicle");
+                    if (vt != null)
+                    {
+                        _vehPosProp = vt.GetProperty("Position");
+                        _vehOwnerProp = vt.GetProperty("Owner");
+                    }
+                    _vehBound = true;
+                }
+                catch (Exception) { return -1; }
+            }
+            try
+            {
+                object inst = _findTypeOf.Invoke(null, new object[] { _vehCtrlType });
+                if (inst == null) return -1;
+                IList list = _vehListField.GetValue(inst) as IList;
+                if (list == null) return -1;
+                float r2 = radius * radius;
+                int n = 0;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    object v = list[i];
+                    if (v == null) continue;
+                    if (_vehOwnerProp != null && _vehOwnerProp.GetValue(v, null) == null) continue;
+                    if (_vehPosProp == null) { n++; continue; }
+                    object pos = _vehPosProp.GetValue(v, null);
+                    if (pos == null) { n++; continue; }
+                    Type pt = pos.GetType();
+                    float vx = Convert.ToSingle(pt.GetProperty("x").GetValue(pos, null));
+                    float vz = Convert.ToSingle(pt.GetProperty("z").GetValue(pos, null));
+                    float dx = vx - x, dz = vz - z;
+                    if (dx * dx + dz * dz <= r2) n++;
+                }
+                return n;
+            }
+            catch (Exception) { return -1; }
+        }
+
+        /// <summary>
+        /// 这个座位一趟能拉多少。读不到车库就按整车放行——一个读不到的数字不该
+        /// 把所有人的贸易砍成徒步。
+        /// </summary>
+        public static float CapacityFor(string owner)
+        {
+            NetBases.Base home = NetBases.Of(owner);
+            if (home == null) return MaxCargo;
+            int cars = VehiclesNear(home.X, home.Z, GarageRadius);
+            if (cars < 0) return MaxCargo;
+            return cars > 0 ? MaxCargo : FootCapacity;
+        }
+
         // ------------------------------------------------------------- dispatch
 
         /// <summary>
@@ -108,6 +210,14 @@ namespace IFZ.ModPack
             if (!IsResource(giveResource)) return "要送的东西不对";
             if (giveAmount <= 0f || giveAmount > MaxCargo) return "数量超出范围";
             if (!string.IsNullOrEmpty(wantResource) && !IsResource(wantResource)) return "要换的东西不对";
+
+            // 运力先按车库算：基地旁边有车才能整车拉，没车只能人扛。
+            // 读不到车数（-1）时按整车放行——一次反射失败不该把所有人的贸易砍掉。
+            float capacity = CapacityFor(owner);
+            if (giveAmount > capacity)
+                return capacity < MaxCargo
+                    ? "没有可用的车，一趟最多搬 " + (int)capacity + "；造一辆车，或者分两趟"
+                    : "一辆车最多拉 " + (int)capacity;
             if (wantAmount < 0f || wantAmount > MaxCargo) return "换的数量超出范围";
 
             NetBases.Base dest = NetBases.Of(target);
@@ -216,7 +326,9 @@ namespace IFZ.ModPack
                     events++;
                     continue;
                 }
-                if (Ambush(groups, c, mine, now)) events++;
+                c.AtX = mine.X;
+                c.AtZ = mine.Z;
+                events += UpdateSiege(groups, c, mine, now);
                 if (c.State != 0) continue;
 
                 float dx = mine.X - c.ToX;
@@ -283,12 +395,37 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
-        /// Somebody who is not at peace with the owner is standing on the road. Rival
-        /// players and the horde both count; a truce partner does not.
+        /// 一段车队在路上只会经历两种状态：没被围，和被围。
+        ///
+        /// 没被围时看路上有没有敌对小队，有就开围（只提示，不动货）。
+        /// 被围时先看有没有友军赶到——赶到就破围保货；没人来，撑过 RescueWindow
+        /// 才真扣货。原来一见面就扣，玩家除了事后清路没有任何选择。
         /// </summary>
-        private static bool Ambush(List<GroupState> groups, Convoy c, GroupState mine, float now)
+        private static int UpdateSiege(List<GroupState> groups, Convoy c, GroupState mine, float now)
         {
-            if (now - c.AmbushAt < AmbushCooldown) return false;
+            if (c.BesiegedAt > -900f)
+            {
+                if (TryRescue(groups, c, mine))
+                {
+                    c.BesiegedAt = -999f;
+                    // Besieger 留着不清：紧接着的 rescued 事件要靠它说清「赶走了谁」。
+                    // 下次被围时 StartSiege 会覆盖它。
+                    c.Rescued++;
+                    NetWar.Award(c.Owner, 6);
+                    Report("rescued", c);
+                    return 1;
+                }
+                if (now - c.BesiegedAt < RescueWindow) return 0;
+                c.BesiegedAt = -999f;
+                return Seize(c, now);
+            }
+            return StartSiege(groups, c, mine, now);
+        }
+
+        /// <summary>看路上有没有人堵着。只开围，不动货。</summary>
+        private static int StartSiege(List<GroupState> groups, Convoy c, GroupState mine, float now)
+        {
+            if (now - c.AmbushAt < AmbushCooldown) return 0;
             for (int i = 0; i < groups.Count; i++)
             {
                 GroupState other = groups[i];
@@ -305,36 +442,74 @@ namespace IFZ.ModPack
                 if (who != null && string.Equals(who, c.Target, StringComparison.Ordinal)) continue;
                 if (who != null && !NetPact.CanFight(c.Owner, who)) continue;
 
+                c.BesiegedAt = now;
+                c.Besieger = who ?? "";
                 c.AmbushAt = now;
-                c.Raids++;
-                c.RaiderOwner = who ?? "";
-                Raided++;
-                int lost = 0;
-                List<string> keys = new List<string>(c.Cargo.Keys);
-                for (int k = 0; k < keys.Count; k++)
-                {
-                    string id = keys[k];
-                    float have = c.Cargo[id];
-                    float take = (float)Math.Floor(have * AmbushShare);
-                    if (take < 1f && have > 1f) take = 1f;
-                    if (take <= 0f) continue;
-                    c.Cargo[id] = have - take;
-                    lost += (int)take;
-                }
-                // An ambush is a hostile act worth war score. The horde does not get any.
-                if (who != null) NetWar.Award(who, 8);
-                Report("raided", c);
-                ModPackLog.Info("convoy " + c.Id + " ambushed by "
-                                + (who ?? "the horde") + " lost=" + lost);
-                if (TotalCargo(c) <= 0.01f)
-                {
-                    c.State = 2;
-                    Lost++;
-                    Report("lost", c);
-                }
-                return true;
+                Report("siege", c);
+                ModPackLog.Info("convoy " + c.Id + " besieged by "
+                                + (who ?? "the horde") + " escort=" + c.Escort);
+                return 1;
+            }
+            return 0;
+        }
+
+        /// <summary>
+        /// 自己的或接货方的小队靠近到救援半径，就算破围。
+        ///
+        /// 车队自己不算；护送队就是运输队本身，不需要再排除一次。
+        /// </summary>
+        private static bool TryRescue(List<GroupState> groups, Convoy c, GroupState mine)
+        {
+            for (int i = 0; i < groups.Count; i++)
+            {
+                GroupState g = groups[i];
+                if (g.Handle == c.Handle || g.Members <= 0) continue;
+                string who = NetCoop.OwnerOfSquad(g.Handle);
+                if (who == null) continue;
+                bool friendly = string.Equals(who, c.Owner, StringComparison.Ordinal)
+                                || string.Equals(who, c.Target, StringComparison.Ordinal);
+                if (!friendly) continue;
+                float dx = g.X - mine.X;
+                float dz = g.Z - mine.Z;
+                if (dx * dx + dz * dz <= RescueRadius * RescueRadius) return true;
             }
             return false;
+        }
+
+        /// <summary>撑过救援窗口，劫匪按比例拿货。有护卫在场时拿得少。</summary>
+        private static int Seize(Convoy c, float now)
+        {
+            string who = string.IsNullOrEmpty(c.Besieger) ? null : c.Besieger;
+            c.Raids++;
+            c.RaiderOwner = who ?? "";
+            Raided++;
+            // 保护来自「另派一队去接应」，不是来自某个减免系数：
+            // 没人来救就是实打实的三成。
+            float share = AmbushShare;
+            int lost = 0;
+            List<string> keys = new List<string>(c.Cargo.Keys);
+            for (int k = 0; k < keys.Count; k++)
+            {
+                string id = keys[k];
+                float have = c.Cargo[id];
+                float take = (float)Math.Floor(have * share);
+                if (take < 1f && have > 1f) take = 1f;
+                if (take <= 0f) continue;
+                c.Cargo[id] = have - take;
+                lost += (int)take;
+            }
+            // An ambush is a hostile act worth war score. The horde does not get any.
+            if (who != null) NetWar.Award(who, 8);
+            Report("raided", c);
+            ModPackLog.Info("convoy " + c.Id + " seized by " + (who ?? "the horde")
+                            + " lost=" + lost + " share=" + share);
+            if (TotalCargo(c) <= 0.01f)
+            {
+                c.State = 2;
+                Lost++;
+                Report("lost", c);
+            }
+            return 1;
         }
 
         private static float TotalCargo(Convoy c)
@@ -395,6 +570,11 @@ namespace IFZ.ModPack
                     ToX = c.ToX, ToZ = c.ToZ, Leg = c.Leg, State = c.State,
                     BornAt = c.BornAt, AmbushAt = c.AmbushAt, Raids = c.Raids,
                     RaiderOwner = c.RaiderOwner,
+                    // 被围状态要跟着存档走：读档回来时如果还在救援窗口里，
+                    // 玩家应该还有机会赶过去，而不是凭空变成「已扣货」。
+                    BesiegedAt = c.BesiegedAt, Besieger = c.Besieger,
+                    EscortGuard = c.EscortGuard, Rescued = c.Rescued,
+                    AtX = c.AtX, AtZ = c.AtZ,
                     Cargo = new Dictionary<string, float>(c.Cargo)
                 };
                 list.Add(copy);
