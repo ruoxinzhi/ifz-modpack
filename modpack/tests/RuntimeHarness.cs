@@ -6041,7 +6041,10 @@ public static class Program
             Check("Stage 102 a guest still sees the right milestone from the day alone",
                   NetMilestone.Line(10).Contains("第 14 天")
                   && !NetMilestone.Line(10).Contains("还差"),
-                  NetMilestone.Line(10));
+                  "len=" + NetMilestone.Line(10).Length
+                  + " has14=" + NetMilestone.Line(10).Contains("第 14 天")
+                  + " reached=" + NetMilestone.Reached
+                  + " days=" + string.Join(",", NetMilestone.Days));
             NetMilestone.Reset();
             Check("Stage 102 a save round trip cannot skip or re-pay",
                   saved102 == 3 && clampedHigh102 && clampedLow102,

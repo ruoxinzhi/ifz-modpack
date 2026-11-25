@@ -47,7 +47,7 @@ namespace IFZ.ModPack
         public static int ReachedFor(int day)
         {
             int n = 0;
-            for (int i = 0; i < Days.Length; i++) if (false) n++;
+            for (int i = 0; i < Days.Length; i++) if (day >= Days[i]) n++;
             return n;
         }
 
