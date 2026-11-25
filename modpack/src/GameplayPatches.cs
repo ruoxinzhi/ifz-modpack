@@ -36,6 +36,11 @@ namespace IFZ.ModPack
         private static int _nightRaids;
         private static int _forcedRaids;
         private static float _suppressUntil = -1f;
+        /// <summary>
+        /// 本局开头多少游戏小时不主动来夜袭。原版和 mod 都会在第一天就压上来，
+        /// 而玩家连墙都没修完——「难度过高」有一半是这个体感。两天足够立起第一道防线。
+        /// </summary>
+        private const float GraceHours = 48f;
 
         public static int NightRaids { get { return _nightRaids; } }
         public static int ForcedRaids { get { return _forcedRaids; } }
@@ -114,6 +119,10 @@ namespace IFZ.ModPack
                 _lastRaidTime = now;
                 return RaidDecision.None;
             }
+
+            // 开局保护：游戏时间头两天不排夜袭，也不强制补一波。now 是本局累计秒数，
+            // 所以读档到第 5 天不会重新获得缓冲，只有真的从开局玩起才有。
+            if (now < hourSeconds * GraceHours) return RaidDecision.None;
 
             float sinceSpawn = now - _lastSpawnTime;
             if (cfg.QuietEscalation && sinceSpawn >= cfg.QuietHoursBeforeForcedRaid * hourSeconds)

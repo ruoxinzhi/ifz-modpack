@@ -723,8 +723,8 @@
     "NightRaids": true,
     "NightStartHour": 22,
     "NightEndHour": 4,
-    "RaidChancePerHour": 0.12,
-    "MinHoursBetweenRaids": 3,
+    "RaidChancePerHour": 0.08,
+    "MinHoursBetweenRaids": 4,
     "QuietEscalation": true,
     "QuietHoursBeforeForcedRaid": 48
   },
@@ -763,8 +763,8 @@
     "MaxHeat": 80.0,
     "AggroBonusPerHeat": 0.01,
     "MaxAggroBonus": 0.9,
-    "RaidChanceBonusPerHeat": 0.003,
-    "MaxRaidChanceBonus": 0.2
+    "RaidChanceBonusPerHeat": 0.002,
+    "MaxRaidChanceBonus": 0.15
   },
   "Infection": {
     "Enabled": true,

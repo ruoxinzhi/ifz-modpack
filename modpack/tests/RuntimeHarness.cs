@@ -765,7 +765,7 @@ public static class Program
             {
                 Enabled = true, NightRaids = true, NightStartHour = 22, NightEndHour = 4,
                 RaidChancePerHour = 0.5f, MinHoursBetweenRaids = 2,
-                QuietEscalation = true, QuietHoursBeforeForcedRaid = 36,
+                QuietEscalation = true, QuietHoursBeforeForcedRaid = 100,
             };
             ThreatDirector.Arm(mech);
             Check("Stage 11 night window wraps midnight",
@@ -773,16 +773,19 @@ public static class Program
                   && !ThreatDirector.IsNight(4, 22, 4) && !ThreatDirector.IsNight(12, 22, 4), "");
             Check("Stage 11 first hour tick only sets the baseline",
                   ThreatDirector.Evaluate(0f, 23, 60f, 0f) == RaidDecision.None, "");
+            // 开局保护 48 游戏小时（1 小时 = 60 秒 → 2880 秒），所以时间轴从 3000 起算。
+            Check("Stage 11 nothing raids during the opening grace window",
+                  ThreatDirector.Evaluate(2000f, 23, 60f, 0f) == RaidDecision.None, "");
             Check("Stage 11 night raid fires after MinHoursBetweenRaids",
-                  ThreatDirector.Evaluate(200f, 23, 60f, 0f) == RaidDecision.NightRaid, "");
-            ThreatDirector.OnSwarmSpawned(200f);
-            Check("Stage 11 quiet escalation after 36h of peace",
-                  ThreatDirector.Evaluate(200f + 36f * 60f + 1f, 12, 60f, 1f)
+                  ThreatDirector.Evaluate(3000f, 23, 60f, 0f) == RaidDecision.NightRaid, "");
+            ThreatDirector.OnSwarmSpawned(3000f);
+            Check("Stage 11 quiet escalation after the configured stretch of peace",
+                  ThreatDirector.Evaluate(3000f + 100f * 60f + 1f, 12, 60f, 1f)
                   == RaidDecision.QuietEscalation, "");
             Check("Stage 11 daytime with a recent spawn stays quiet",
-                  ThreatDirector.Evaluate(210f, 12, 60f, 0f) == RaidDecision.None, "");
+                  ThreatDirector.Evaluate(3010f, 12, 60f, 0f) == RaidDecision.None, "");
             Check("Stage 11 night raid respects the chance roll",
-                  ThreatDirector.Evaluate(400f, 23, 60f, 0.9f) == RaidDecision.None, "");
+                  ThreatDirector.Evaluate(3200f, 23, 60f, 0.9f) == RaidDecision.None, "");
 
             Gameplay.Units.Spawning.SwarmSpawner spawner = new Gameplay.Units.Spawning.SwarmSpawner();
             Controllers.Time.TimeController.HourLengthInGts = 60;
@@ -805,7 +808,7 @@ public static class Program
             GameplayPatches.HourChangedPostfix(spawner);
             Check("Stage 11 baseline tick spawns nothing", spawner.SpawnCount == 0,
                   "spawns=" + spawner.SpawnCount);
-            Controllers.Time.TimeController.GameplayTime = 200f;
+            Controllers.Time.TimeController.GameplayTime = 3000f;   // 推过开局保护
             UnityEngine.Random.Value = 0f;
             GameplayPatches.HourChangedPostfix(spawner);
             Check("Stage 11 night raid creates a real swarm via reflection",
@@ -1131,10 +1134,10 @@ public static class Program
                 QuietEscalation = false, QuietHoursBeforeForcedRaid = 999,
             };
             ThreatDirector.Arm(raidCfg);
-            ThreatDirector.Evaluate(1000f, 23, 60f, 0f);                       // baseline
-            RaidDecision raid = ThreatDirector.Evaluate(1300f, 23, 60f, 0f);
-            ThreatDirector.Suppress(1300f, 600f);
-            RaidDecision suppressed = ThreatDirector.Evaluate(1400f, 23, 60f, 0f);
+            ThreatDirector.Evaluate(3000f, 23, 60f, 0f);                       // baseline
+            RaidDecision raid = ThreatDirector.Evaluate(3100f, 23, 60f, 0f);
+            ThreatDirector.Suppress(3100f, 600f);
+            RaidDecision suppressed = ThreatDirector.Evaluate(3200f, 23, 60f, 0f);
             Check("Stage 13 reprieve blocks night raids",
                   raid == RaidDecision.NightRaid && suppressed == RaidDecision.None,
                   "raid=" + raid + " suppressed=" + suppressed);
@@ -5140,13 +5143,18 @@ public static class Program
 
             // ---------------- Stage 65: difficulty, ownership, pacts, PvP, bandwidth
             // More seats must mean a harder world, on a curve that can be argued with.
-            Check("Stage 65 difficulty grows with the room",
+            Check("Stage 65 difficulty grows with the room, gently",
                   Math.Abs(NetDifficulty.MultiplierFor(1) - 1f) < 0.001f
-                  && Math.Abs(NetDifficulty.MultiplierFor(2) - 1.5f) < 0.001f
-                  && Math.Abs(NetDifficulty.MultiplierFor(4) - 2.5f) < 0.001f
-                  && Math.Abs(NetDifficulty.MultiplierFor(8) - NetDifficulty.MaxMultiplier) < 0.001f,
+                  && Math.Abs(NetDifficulty.MultiplierFor(2) - 1.12f) < 0.001f
+                  && Math.Abs(NetDifficulty.MultiplierFor(4) - 1.36f) < 0.001f
+                  && Math.Abs(NetDifficulty.MultiplierFor(8) - 1.84f) < 0.001f,
                   "solo=" + NetDifficulty.MultiplierFor(1)
                   + " eight=" + NetDifficulty.MultiplierFor(8));
+            Check("Stage 65 a full room meets at most 2.6x a solo wave per base",
+                  NetDifficulty.AmountMultiplier(4, 4) / 4f * NetDifficulty.MultiplierFor(4) < 1.7f
+                  && NetDifficulty.AmountMultiplier(8, 8) / 8f * NetDifficulty.MultiplierFor(8) < 2.6f,
+                  "four=" + (NetDifficulty.AmountMultiplier(4, 4) / 4f * NetDifficulty.MultiplierFor(4))
+                  + " eight=" + (NetDifficulty.AmountMultiplier(8, 8) / 8f * NetDifficulty.MultiplierFor(8)));
             Check("Stage 65 scaling never shrinks a squad",
                   NetDifficulty.ScaleSize(4, 1f) == 4
                   && NetDifficulty.ScaleSize(4, 2.5f) == 10
@@ -5807,8 +5815,8 @@ public static class Program
             // More seats must mean more bodies per base, not a bigger pot divided further.
             Check("Stage 69 a bigger room raises the wave each base receives",
                   Math.Abs(NetDifficulty.AmountMultiplier(1, 1) - 1f) < 0.01f
-                  && Math.Abs(NetDifficulty.AmountMultiplier(4, 4) - 7f) < 0.01f
-                  && NetDifficulty.AmountMultiplier(8, 8) <= 12f
+                  && Math.Abs(NetDifficulty.AmountMultiplier(4, 4) - 4.6f) < 0.01f
+                  && Math.Abs(NetDifficulty.AmountMultiplier(8, 8) - 10.8f) < 0.01f
                   && NetDifficulty.ScaleGroupCount(3, 2f) == 6,
                   "solo=" + NetDifficulty.AmountMultiplier(1, 1)
                   + " four=" + NetDifficulty.AmountMultiplier(4, 4)
@@ -5890,6 +5898,45 @@ public static class Program
             Check("Stage 69 the last base falling is what hands the ending to the game",
                   NetBases.ShouldLose(),
                   "ShouldLose=false means HandleHqFallenPrefix would swallow the ending");
+
+            // ---------------- Stage 102: room milestones
+            NetMilestone.Reset();
+            Check("Stage 102 the first milestone is day 3",
+                  NetMilestone.NextDay == 3 && NetMilestone.Line(1).Contains("第 3 天"),
+                  NetMilestone.Line(1));
+            Check("Stage 102 nothing pays before the day arrives",
+                  NetMilestone.Tick(2).Count == 0 && NetMilestone.Reached == 0,
+                  "reached=" + NetMilestone.Reached);
+            List<int> hit3 = NetMilestone.Tick(3);
+            Check("Stage 102 day 3 pays exactly once",
+                  hit3.Count == 1 && hit3[0] == 3
+                  && NetMilestone.Tick(3).Count == 0
+                  && NetMilestone.Reached == 1,
+                  "hits=" + hit3.Count + " reached=" + NetMilestone.Reached);
+            // A save that jumps several days must pay every crossing, in order.
+            List<int> jump = NetMilestone.Tick(15);
+            Check("Stage 102 a jump from 3 to 15 pays 7 and 14",
+                  jump.Count == 2 && jump[0] == 7 && jump[1] == 14,
+                  "count=" + jump.Count);
+            Check("Stage 102 every milestone has a payable reward",
+                  NetMilestone.RewardFor(3) != null && NetMilestone.RewardFor(7) != null
+                  && NetMilestone.RewardFor(14) != null && NetMilestone.RewardFor(21) != null
+                  && NetMilestone.RewardFor(3).Length % 2 == 0
+                  && NetMilestone.RewardFor(5) == null,
+                  "pairs must be resource/amount");
+            Check("Stage 102 the notice names the day and the supply",
+                  NetMilestone.NoticeText(3).Contains("第 3 天")
+                  && NetMilestone.NoticeText(3).Contains("口粮"),
+                  NetMilestone.NoticeText(3));
+            int saved102 = NetMilestone.Export();
+            NetMilestone.Import(9);
+            bool clampedHigh102 = NetMilestone.Reached == NetMilestone.Days.Length;
+            NetMilestone.Import(-1);
+            bool clampedLow102 = NetMilestone.Reached == 0;
+            Check("Stage 102 a save round trip cannot skip or re-pay",
+                  saved102 == 3 && clampedHigh102 && clampedLow102,
+                  "saved=" + saved102 + " high=" + clampedHigh102 + " low=" + clampedLow102);
+            NetMilestone.Reset();
             NetBases.Reset();
             NetEnding.Reset();
 
@@ -5949,7 +5996,13 @@ public static class Program
             TilesGraphicManager.MaxDownloadTiles = 30;
 
             // ---- Stage 77: the night-raid clock survives a save rewind ------------
-            ThreatDirector.Arm(new GameplaySection());
+            // 显式关掉「安静太久就强制来一波」，否则这条测的是强制补位而不是夜袭。
+            ThreatDirector.Arm(new GameplaySection
+            {
+                Enabled = true, NightRaids = true, NightStartHour = 22, NightEndHour = 4,
+                RaidChancePerHour = 1f, MinHoursBetweenRaids = 1,
+                QuietEscalation = false, QuietHoursBeforeForcedRaid = 999,
+            });
             ThreatDirector.Evaluate(72000f, 2, 10f, 0f);       // baseline
             ThreatDirector.OnSwarmSpawned(72000f);
             ThreatDirector.Suppress(72000f, 600f);              // reprieve from the old timeline
@@ -5957,7 +6010,7 @@ public static class Program
             Check("Stage 77 a save rewind re-anchors the raid clock and drops stale reprieve",
                   raidAfterRewind == RaidDecision.None && !ThreatDirector.IsSuppressed(0f),
                   "decision=" + raidAfterRewind + " suppressed=" + ThreatDirector.IsSuppressed(0f));
-            RaidDecision raidResumed = ThreatDirector.Evaluate(30f, 2, 10f, 0f);
+            RaidDecision raidResumed = ThreatDirector.Evaluate(600f, 2, 10f, 0f);
             Check("Stage 77 night raids resume on the new timeline",
                   raidResumed == RaidDecision.NightRaid, "decision=" + raidResumed);
             ThreatDirector.Reset();

@@ -22,6 +22,8 @@ namespace IFZ.ModPack
         public const byte Capture = 7;
         public const byte OrderComplete = 8;
         public const byte Siege = 9;
+        /// <summary>全房撑过一个里程碑，detail 已经是完整的一句话。</summary>
+        public const byte Milestone = 10;
 
         public sealed class Item
         {

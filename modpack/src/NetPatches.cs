@@ -492,7 +492,12 @@ namespace IFZ.ModPack
                 if (!string.IsNullOrEmpty(res)) PushNotice(res);
                 else PushNotice("已捐 " + amount.ToString("0") + " 给全房任务", 6f);
             };
-            NetMenus.ObjectiveLine = delegate { return NetObjective.Line(); };
+            // 任务和里程碑挤在同一行：两者都是「这个房间接下来要做什么」，
+            // 拆成两行会把房间页挤满，而玩家从来不缺一行字看。
+            NetMenus.ObjectiveLine = delegate
+            {
+                return NetObjective.Line() + "　·　" + NetMilestone.Line(GameBridge.Day);
+            };
             // The room code is ip:port - the only string the join fields can dial.
             // The old code shared a Steam id (never used to route a TCP connection) or
             // 127.0.0.1 (loops back on the guest), so "send to a friend" could not work.
@@ -1103,6 +1108,17 @@ namespace IFZ.ModPack
                 _warClock = warNow;
                 NetWar.Tick(warDt);
                 NetEnding.Track(GameBridge.Day, NetObjective.Completed);
+                // 里程碑：撑过第 3/7/14/21 天，全房每人一份补给。房主判定并广播，
+                // 读档跨了多天就逐个补发（跳过任何一个都像是漏了）。
+                List<int> reachedMarks = NetMilestone.Tick(GameBridge.Day);
+                for (int mi = 0; mi < reachedMarks.Count; mi++)
+                {
+                    int hitDay = reachedMarks[mi];
+                    PayMilestone(NetMilestone.RewardFor(hitDay));
+                    string markText = NetMilestone.NoticeText(hitDay);
+                    NetEvents.Emit(NetEvents.Milestone, "", "", markText);
+                    PushNotice(markText, 20f);
+                }
                 if (warNow - _eventClock >= 5f)
                 {
                     _eventClock = warNow;
@@ -2033,6 +2049,7 @@ namespace IFZ.ModPack
             // Tick() short-circuits on !Running, so a second game in the same process
             // could never produce a verdict again.
             NetEnding.Reset();
+            NetMilestone.Reset();
             NetPerf.Reset();
             NativePanelInject.SetLine("");
             _detachedNotice = "联机已断开：" + PlainReason(reason);
@@ -2606,6 +2623,33 @@ namespace IFZ.ModPack
         }
 
         /// <summary>Show a line for a few seconds - a refused order must not vanish.</summary>
+        /// <summary>
+        /// 全房每人一份里程碑补给。走的是全房任务同一条发放路径（NetCoop.Gain），
+        /// 不另养一套经济代码——多一套就多一处会算错的地方。
+        /// </summary>
+        private static void PayMilestone(string[] pairs)
+        {
+            if (pairs == null || pairs.Length < 2) return;
+            List<string> owners = NetPeerRegistry.ActiveOwners();
+            for (int i = 0; i < owners.Count; i++)
+            {
+                NetCoop.Enter(owners[i]);
+                try
+                {
+                    for (int p = 0; p + 1 < pairs.Length; p += 2)
+                    {
+                        float amount;
+                        if (!float.TryParse(pairs[p + 1], out amount)) continue;
+                        if (amount <= 0f) continue;
+                        NetCoop.Gain(pairs[p], amount);
+                    }
+                }
+                finally { NetCoop.Exit(); }
+            }
+            ModPackLog.Info("milestone paid | seats=" + owners.Count
+                            + " pairs=" + (pairs.Length / 2));
+        }
+
         /// <summary>Refuse an action and tell the button, so it cannot flash success.</summary>
         private static void Refuse(string text, float seconds = 6f)
         {

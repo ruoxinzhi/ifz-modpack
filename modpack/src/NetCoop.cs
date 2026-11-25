@@ -611,6 +611,7 @@ namespace IFZ.ModPack
                     paper.Pacts = NetPact.ExportPairs();
                     paper.Convoys = NetTrade.Export();
                     paper.Ending = NetEnding.Export();
+                    paper.Milestone = NetMilestone.Export();
                 }
                 else
                 {
@@ -620,7 +621,8 @@ namespace IFZ.ModPack
                         Bases = NetBases.Export(),
                         Pacts = NetPact.ExportPairs(),
                         Convoys = NetTrade.Export(),
-                        Ending = NetEnding.Export()
+                        Ending = NetEnding.Export(),
+                        Milestone = NetMilestone.Export()
                     };
                     foreach (KeyValuePair<string, Colony> kv in Colonies)
                         paper.Seats[kv.Key] = PackSeat(kv.Key, kv.Value);
@@ -666,6 +668,7 @@ namespace IFZ.ModPack
                 NetPact.ImportPairs(paper.Pacts);
                 NetTrade.Import(paper.Convoys);
                 NetEnding.Import(paper.Ending);
+                NetMilestone.Import(paper.Milestone);
             }
             catch (Exception e)
             {
@@ -706,6 +709,8 @@ namespace IFZ.ModPack
             // Convoys in flight: cargo that is neither in a purse nor delivered yet.
             public List<NetTrade.Convoy> Convoys;
             public NetEnding.Paper Ending;
+            // 已领到第几个全房里程碑。不存档就能靠读档反复领补给。
+            public int Milestone;
         }
 
         private sealed class CoopJob

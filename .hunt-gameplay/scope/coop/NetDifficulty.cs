@@ -29,10 +29,18 @@ namespace IFZ.ModPack
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
         private static bool _applied;
 
-        /// <summary>Growth per extra seat. 0.5 means four players face 2.5x the bodies.</summary>
-        public static float PerExtraPlayer = 0.5f;
-        /// <summary>Ceiling, so an 8-player room does not turn into a slideshow.</summary>
-        public static float MaxMultiplier = 4f;
+        /// <summary>
+        /// Growth per extra seat, applied to squad SIZE. 0.12 means four players face
+        /// 1.36x the bodies per squad.
+        ///
+        /// This used to be 0.5, which stacked with the per-base wave duplication below:
+        /// four players over two bases met 2.5 x 3.5 = 8.75x a solo wave, and the room
+        /// stopped being winnable somewhere around day 6. Co-op should be about coverage
+        /// and coordination, not about the same fight with nine times the bodies.
+        /// </summary>
+        public static float PerExtraPlayer = 0.12f;
+        /// <summary>Ceiling on squad size scaling, so an 8-player room stays playable.</summary>
+        public static float MaxMultiplier = 2.2f;
 
         private static Type _spawnerType;
         private static MethodInfo _createSwarm;
@@ -71,15 +79,16 @@ namespace IFZ.ModPack
         public static float Multiplier { get { return MultiplierFor(Seats); } }
 
         /// <summary>
-        /// Groups per base. The old code divided one wave between all bases, so a big
-        /// room made every individual base safer. We now duplicate the wave per base and
-        /// cap the total so eight players do not turn one night into a slideshow.
+        /// Groups per base. Every base gets its own wave (a room of eight should threaten
+        /// eight places, not one shared pile), but the per-base growth has to stay small:
+        /// this multiplies with the size curve above, so 0.05 + 0.12 keeps a full room at
+        /// roughly 2.5x a solo wave per base instead of the old 4.6x.
         /// </summary>
         public static float AmountMultiplier(int seats, int bases)
         {
             int n = bases < 1 ? 1 : bases;
-            float perBase = 1f + 0.25f * ((seats < 1 ? 1 : seats) - 1);
-            if (perBase > 3f) perBase = 3f;
+            float perBase = 1f + 0.05f * ((seats < 1 ? 1 : seats) - 1);
+            if (perBase > 1.5f) perBase = 1.5f;
             float total = n * perBase;
             return total > 12f ? 12f : total;
         }
