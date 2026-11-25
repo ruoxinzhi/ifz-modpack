@@ -13,7 +13,7 @@ import time
 import urllib.request
 
 A = ("sg-sgp12.tryaltare.ai", 31531)
-B = ("se3.nodaroo.fun", 26055)
+B = ("au3.nodaroo.fun", 25927)
 ROOM = "DUAL23"   # 字符集去掉了 O/0/I/1，用它们换来的码会被服务端判成 bad room code
 fails = []
 
