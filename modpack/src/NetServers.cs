@@ -80,7 +80,17 @@ namespace IFZ.ModPack
         {
             if (cachePath != null && cachePath != _path)
             {
-                lock (_lock) { _path = cachePath; _known = null; _knownAt = 0; }
+                lock (_lock)
+                {
+                    // 只在拿到真实路径时丢掉内存里那份：启动早期游戏根目录可能还取不到，
+                    // 传进来一个空串不该把刚拉到的列表扔了（扔了要等 60 秒才重试）。
+                    if (!string.IsNullOrEmpty(cachePath))
+                    {
+                        _known = null;
+                        _knownAt = 0;
+                    }
+                    _path = cachePath;
+                }
             }
             long now = Now();
             List<string> answer;
