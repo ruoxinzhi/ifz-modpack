@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -3302,6 +3303,80 @@ def main():
           "if (!Telemetry.Booted) return;" in notice
           and "public static bool Booted { get { return _booted; } }" in tele_src,
           "配置没读进来时 Enabled 恒为 false，旧代码顺手置位 _done，这一次运行就再也不弹了")
+
+    # Stage 120: 回归自己不许往生产大厅发遥测。
+    # 2026-11-28 实测：跑一次 --harness-only，服务端就多 1 个会话 17 条事件
+    # （/api/telemetry/stats 从 26/404 变成 27/421）。机理是 harness 里真的调了
+    # ModPackBootstrap.Reload()，那条路径会 Telemetry.Boot(NetLobby.LobbyUrls(), ...)。
+    check("Stage 120 the offline harness never posts telemetry to a live lobby",
+          "private static void SilenceTelemetry()" in harness_src
+          and "SilenceTelemetry();" in harness_src             # Main 里的那次调用
+          and '"_booted"' in harness_src
+          and '"_enabled"' in harness_src
+          and '"Endpoints"' in harness_src
+          and "private static bool _booted;" in tele_src
+          and "private static bool _enabled;" in tele_src
+          and "private static readonly List<string> Endpoints" in tele_src,
+          "harness 跑的是真实启动路径，不掐掉的话每次回归都污染生产遥测")
+
+    # Stage 121: 发布包必须自带 Harmony。
+    # 1.3.2 的发布包只有 6 个文件，DLL 引用的 0Harmony 2.4.3 既不在原版游戏里、
+    # 也没打进包。玩家干净机器上 Unity 直接不加载，主菜单没有联机模式，
+    # 而当时的自检全绿——因为那份自检的假游戏目录里预先塞了 0Harmony.dll。
+    release_ps1 = (MOD / "install" / "release" / "install.ps1").read_text(encoding="utf-8-sig")
+    build_src = (MOD / "tools" / "build_release.py").read_text(encoding="utf-8")
+    try:
+        sys.path.insert(0, str(MOD / "tools"))
+        import build_release  # noqa: E402
+        expected = ["IFZ.ModPack.dll", "0Harmony.dll", "modpack.json", "README.txt",
+                    "install.cmd", "uninstall.cmd", "install.ps1"]
+        build_release.verify_dependencies(MOD / "bin" / "IFZ.ModPack.dll", expected)
+        deps_ok = True
+    except SystemExit:
+        deps_ok = False
+    check("Stage 121 every assembly the dll references ships or is vanilla", deps_ok,
+          "0Harmony 2.4.3 是硬引用，缺了 Unity 不加载整个模组")
+
+    p = run([sys.executable, str(MOD / "install" / "selftest_release.py")])
+    rs = (p.stdout or "") + (p.stderr or "")
+    tail = [l for l in rs.splitlines() if l.startswith("RELEASE SELFTEST:")]
+    check("Stage 121 clean-machine installer test (no harmony in the tree)",
+          p.returncode == 0 and "RELEASE SELFTEST: PASS" in rs,
+          tail[-1] if tail else "no RELEASE SELFTEST line")
+
+    # 打包产物本身也要过一遍：玩家拿来双击的就是这个 zip，不是仓库里的脚本。
+    ver_m = re.search(r'public const string Version = "([^"]+)"', runner)
+    ver = ver_m.group(1) if ver_m else ""
+    zip_path = ROOT / "dist" / ("IFZ.ModPack-v%s.zip" % ver)
+    if zip_path.is_file():
+        p = run([sys.executable, str(MOD / "install" / "selftest_release.py"),
+                 "--zip", str(zip_path)])
+        zs = (p.stdout or "") + (p.stderr or "")
+        ztail = [l for l in zs.splitlines() if l.startswith("RELEASE SELFTEST:")]
+        check("Stage 121 the released zip installs on a clean machine",
+              p.returncode == 0 and "RELEASE SELFTEST: PASS" in zs,
+              ztail[-1] if ztail else "no RELEASE SELFTEST line")
+        with zipfile.ZipFile(zip_path) as zf:
+            names = zf.namelist()
+        check("Stage 121 the zip carries both assemblies",
+              "0Harmony.dll" in names and "IFZ.ModPack.dll" in names
+              and len(names) == 7,
+              "entries=%d" % len(names))
+
+    check("Stage 121 the release installer copies and registers harmony",
+          "$HarmonySrc" in release_ps1 and "Copy-Item $HarmonySrc $harmonyDst" in release_ps1
+          and "foreach ($name in @($DllName, $HarmonyName))" in release_ps1,
+          "两个程序集都要登记，只登记本体等于白装")
+    check("Stage 121 uninstall removes only a harmony it installed",
+          "$mf.harmony.installed" in release_ps1 and "$mf.harmony.replaced" in release_ps1
+          and "0Harmony.dll.orig" in release_ps1,
+          "玩家自己的 BepInEx Harmony 不能被顺手删掉")
+    check("Stage 121 the installer reports what it did",
+          "install-report.txt" in release_ps1 and "结论: OK" in release_ps1,
+          "玩家看不出装没装好，只能靠猜——这就是「只装了个 modpack」的来源")
+    check("Stage 121 packaging refuses a build with an unbacked reference",
+          "verify_dependencies(" in build_src and '"0Harmony.dll"' in build_src
+          and "打包缺依赖" in build_src)
 
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({

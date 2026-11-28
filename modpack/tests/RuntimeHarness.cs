@@ -823,8 +823,27 @@ public static class Program
         };
     }
 
+    /// <summary>
+    /// 掐掉遥测的对外发送。harness 会跑真实的 ModPackBootstrap.Reload()，那条路径
+    /// 会 Boot 遥测并带上 NetLobby.DefaultUrl——不掐的话，每跑一次回归就往生产大厅
+    /// 塞一条假 boot 会话。2026-11-28 实测：服务端当天 32 个会话里 29 个是这么来的
+    /// （17 条事件、t 全是 0、层钩子全 0、还带着 F-005 用例的 bogus 规则），
+    /// 只有 3 个是真机跑游戏留下的。
+    /// 只动私有字段、不改生产代码：已发布的 1.3.2 必须和源码逐字节对得上。
+    /// </summary>
+    private static void SilenceTelemetry()
+    {
+        BindingFlags priv = BindingFlags.NonPublic | BindingFlags.Static;
+        // _booted=true 让 ModPack 那次 Boot 直接返回：不建端点、不建会话、不发 boot.start。
+        typeof(Telemetry).GetField("_booted", priv).SetValue(null, true);
+        typeof(Telemetry).GetField("_enabled", priv).SetValue(null, false);
+        object eps = typeof(Telemetry).GetField("Endpoints", priv).GetValue(null);
+        if (eps != null) ((List<string>)eps).Clear();
+    }
+
     public static int Main()
     {
+        SilenceTelemetry();
         string root = Path.Combine(Path.GetTempPath(), "ifz-harness-" + Guid.NewGuid().ToString("N"));
         string data = Path.Combine(root, "Infection Free Zone_Data");
         string cfgDir = Path.Combine(root, "IFZ.ModPack");

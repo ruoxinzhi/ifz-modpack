@@ -1,7 +1,7 @@
 ﻿# IFZ.ModPack 安装器（无需 Python / 无需 BepInEx）
 #
-# 做的事：复制 DLL、注册启动钩子、铺配置。
-# 改任何文件前都会备份成 .ifz-backup，卸载时原样恢复。
+# 做的事：复制两个 DLL（模组本体 + Harmony 依赖）、注册启动钩子、铺配置、写自检报告。
+# 改任何文件前都会备份，卸载时原样恢复。
 #
 # 用法：双击 install.cmd，或
 #       powershell -ExecutionPolicy Bypass -File install.ps1 -GamePath "D:\...\Infection Free Zone"
@@ -14,13 +14,32 @@ param(
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 
-$ModName = "IFZ.ModPack"
-$DllName = "IFZ.ModPack.dll"
-$Here    = Split-Path -Parent $MyInvocation.MyCommand.Path
-$DllSrc  = Join-Path $Here $DllName
-$CfgSrc  = Join-Path $Here "modpack.json"
+$ModName     = "IFZ.ModPack"
+$DllName     = "IFZ.ModPack.dll"
+$HarmonyName = "0Harmony.dll"
+$Here        = Split-Path -Parent $MyInvocation.MyCommand.Path
+$DllSrc      = Join-Path $Here $DllName
+$HarmonySrc  = Join-Path $Here $HarmonyName
+$CfgSrc      = Join-Path $Here "modpack.json"
 
 function Say($t) { Write-Host $t }
+
+function Sha256($path) {
+    return (Get-FileHash -Algorithm SHA256 -Path $path).Hash.ToLower()
+}
+
+function Read-JsonFile($path) {
+    return (Get-Content $path -Raw -Encoding UTF8 | ConvertFrom-Json)
+}
+
+function Write-Json($path, $obj) {
+    $json = $obj | ConvertTo-Json -Depth 100 -Compress
+    [IO.File]::WriteAllText($path, $json, (New-Object Text.UTF8Encoding($false)))
+}
+
+function Write-Text($path, $text) {
+    [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding($false)))
+}
 
 function Find-Game {
     param([string]$Hint)
@@ -50,11 +69,6 @@ function Backup-Once($path) {
     }
 }
 
-function Write-Json($path, $obj) {
-    $json = $obj | ConvertTo-Json -Depth 100 -Compress
-    [IO.File]::WriteAllText($path, $json, (New-Object Text.UTF8Encoding($false)))
-}
-
 $game = Find-Game $GamePath
 if (-not $game) {
     Say ""
@@ -74,17 +88,56 @@ if (-not (Test-Path (Join-Path $data "Managed\Assembly-CSharp.dll"))) {
     throw "这个目录下没有 Infection Free Zone_Data\Managed，可能选错文件夹了。"
 }
 
-$managed  = Join-Path $data "Managed"
-$saPath   = Join-Path $data "ScriptingAssemblies.json"
-$initPath = Join-Path $data "RuntimeInitializeOnLoads.json"
-$modDir   = Join-Path $game "IFZ.ModPack"
-$dllDst   = Join-Path $managed $DllName
+$managed      = Join-Path $data "Managed"
+$saPath       = Join-Path $data "ScriptingAssemblies.json"
+$initPath     = Join-Path $data "RuntimeInitializeOnLoads.json"
+$modDir       = Join-Path $game "IFZ.ModPack"
+$backupDir    = Join-Path $modDir "backup"
+$dllDst       = Join-Path $managed $DllName
+$harmonyDst   = Join-Path $managed $HarmonyName
+$manifestPath = Join-Path $modDir "install-record.json"
+$reportPath   = Join-Path $modDir "install-report.txt"
 
 if ($Uninstall) {
     Say "  正在卸载…"
     if (Test-Path $dllDst) { Remove-Item $dllDst -Force; Say "  已删除 $DllName" }
 
-    # 有备份就整份还原；没有备份（用旧安装器装的）就主动把条目摘掉。
+    # Harmony 有三种来历：我们装的（可以删）、我们替换掉的别人的（要还原）、
+    # 玩家自己或 BepInEx 本来就有的（绝对不许碰）。只有 manifest 记过才动它。
+    $harmonyNote = "未动"
+    $mf = $null
+    if (Test-Path $manifestPath) {
+        try { $mf = Read-JsonFile $manifestPath } catch { $mf = $null }
+    }
+    # 兼容用早期版本装过的：那时台账还叫 install-manifest.json（和开发安装器同名，
+    # 两边会互相覆盖，所以分开了）。
+    if (-not $mf) {
+        $legacy = Join-Path $modDir "install-manifest.json"
+        if (Test-Path $legacy) {
+            try {
+                $probe = Read-JsonFile $legacy
+                if ($probe.harmony) { $mf = $probe }
+            } catch { $mf = $null }
+        }
+    }
+    if ($mf -and $mf.harmony) {
+        if ($mf.harmony.installed -eq $true) {
+            if (Test-Path $harmonyDst) { Remove-Item $harmonyDst -Force }
+            $harmonyNote = "已删除（本安装器装的）"
+        } elseif ($mf.harmony.replaced -eq $true) {
+            $saved = Join-Path $backupDir "0Harmony.dll.orig"
+            if (Test-Path $saved) {
+                Copy-Item $saved $harmonyDst -Force
+                Remove-Item $saved -Force
+                $harmonyNote = "已还原成原来的版本"
+            } else {
+                $harmonyNote = "缺少备份，保留原样"
+            }
+        }
+    }
+    Say ("  Harmony：" + $harmonyNote)
+
+    # 有备份就整份还原；没有备份（旧安装器装的）就主动把条目摘掉。
     # 否则：DLL 删了、启动钩子还在，Unity 会去找一个不存在的程序集。
     foreach ($j in @($saPath, $initPath)) {
         if (Test-Path "$j.ifz-backup") {
@@ -94,10 +147,10 @@ if ($Uninstall) {
         }
         if (-not (Test-Path $j)) { continue }
         if ($j -eq $saPath) {
-            $sa = Get-Content $j -Raw | ConvertFrom-Json
+            $sa = Read-JsonFile $j
             $kn = @(); $kt = @()
             for ($i = 0; $i -lt $sa.names.Count; $i++) {
-                if ($sa.names[$i] -ne $DllName) {
+                if ($sa.names[$i] -ne $DllName -and $sa.names[$i] -ne $HarmonyName) {
                     $kn += $sa.names[$i]
                     $kt += $sa.types[$i]
                 }
@@ -109,7 +162,7 @@ if ($Uninstall) {
                 Say "  已注销程序集"
             }
         } else {
-            $init = Get-Content $j -Raw | ConvertFrom-Json
+            $init = Read-JsonFile $j
             $kept = @($init.root | Where-Object { $_.assemblyName -ne $ModName })
             if ($kept.Count -ne @($init.root).Count) {
                 $init.root = $kept
@@ -118,45 +171,122 @@ if ($Uninstall) {
             }
         }
     }
+    if (Test-Path $manifestPath) { Remove-Item $manifestPath -Force }
+    if (Test-Path $reportPath) { Remove-Item $reportPath -Force }
     Say "  配置目录保留在 $modDir（要彻底清掉请自行删除）"
     Say "  卸载完成。"
     exit 0
 }
 
-if (-not (Test-Path $DllSrc)) { throw "安装包不完整：找不到 $DllName" }
+# Harmony 是硬依赖：DLL 里写着 0Harmony 2.4.3.0，缺了它 Unity 根本不会加载模组，
+# 玩家看到的就是「装了跟没装一样，主菜单没有联机模式」。所以两个文件都必须有。
+$missing = @()
+if (-not (Test-Path $DllSrc)) { $missing += $DllName }
+if (-not (Test-Path $HarmonySrc)) { $missing += $HarmonyName }
+if ($missing.Count -gt 0) {
+    throw ("安装包不完整：缺少 " + ($missing -join "、") + "。请重新下载完整压缩包，不要只解出其中一个文件。")
+}
 
 Say "  正在安装…"
 
-# 1) DLL
-if ($DryRun) {
-    Say "  [预演] 复制 $DllName"
-} else {
-    Copy-Item $DllSrc $dllDst -Force
-    Say ("  已复制 " + $DllName + "（" + (Get-Item $dllDst).Length + " 字节）")
-}
+$report = New-Object System.Collections.ArrayList
+[void]$report.Add("IFZ.ModPack 安装报告")
+[void]$report.Add("时间: " + (Get-Date -Format "yyyy-MM-dd HH:mm:ss"))
+[void]$report.Add("游戏目录: " + $game)
+[void]$report.Add("")
 
-# 2) ScriptingAssemblies.json
-if (Test-Path $saPath) {
-    $sa = Get-Content $saPath -Raw | ConvertFrom-Json
-    if ($sa.names -notcontains $DllName) {
-        if (-not $DryRun) {
-            Backup-Once $saPath
-            $sa.names += $DllName
-            $sa.types += 16
-            Write-Json $saPath $sa
-        }
-        Say "  已注册程序集"
+$script:failures = 0
+function Report-Line($ok, $text) {
+    if ($ok) {
+        [void]$report.Add("[OK]   " + $text)
+        Say ("  [OK] " + $text)
     } else {
-        Say "  程序集已注册，跳过"
+        [void]$report.Add("[FAIL] " + $text)
+        Say ("  [FAIL] " + $text)
+        $script:failures++
     }
 }
 
-# 3) RuntimeInitializeOnLoads.json —— Unity 靠这条调用 ModPackBootstrap.Init
+# 1) 模组本体
+if ($DryRun) {
+    Say "  [预演] 复制 $DllName / $HarmonyName"
+} else {
+    Copy-Item $DllSrc $dllDst -Force
+    Report-Line (Test-Path $dllDst) ($DllName + " -> Managed（" + (Get-Item $dllDst).Length + " 字节, sha256 " + (Sha256 $dllDst).Substring(0,16) + "）")
+}
+
+# 2) Harmony 依赖：没有就装，版本不一样就备份后替换，一样就不动
+$harmonyInstalled = $false
+$harmonyReplaced = $false
+$harmonyKept = $false
+if (-not $DryRun) {
+    $srcHash = Sha256 $HarmonySrc
+    if (-not (Test-Path $harmonyDst)) {
+        Copy-Item $HarmonySrc $harmonyDst -Force
+        $harmonyInstalled = $true
+        Report-Line (Test-Path $harmonyDst) ($HarmonyName + " -> Managed（" + (Get-Item $harmonyDst).Length + " 字节, sha256 " + $srcHash.Substring(0,16) + "）")
+    } else {
+        $dstHash = Sha256 $harmonyDst
+        if ($dstHash -eq $srcHash) {
+            $harmonyKept = $true
+            Report-Line $true ($HarmonyName + " 已存在且版本一致，跳过")
+        } else {
+            if (-not (Test-Path $backupDir)) { New-Item -ItemType Directory $backupDir -Force | Out-Null }
+            $saved = Join-Path $backupDir "0Harmony.dll.orig"
+            if (-not (Test-Path $saved)) { Copy-Item $harmonyDst $saved -Force }
+            Copy-Item $HarmonySrc $harmonyDst -Force
+            $harmonyReplaced = $true
+            Report-Line $true ($HarmonyName + " 版本不一致，已备份原文件并替换（卸载会还原）")
+        }
+    }
+}
+
+# 重装时不能把上一次的「这个 Harmony 是我们装的」记账弄丢，否则卸载会漏删/漏还原。
+$prevManifest = $null
+if (Test-Path $manifestPath) {
+    try { $prevManifest = Read-JsonFile $manifestPath } catch { $prevManifest = $null }
+}
+if ($prevManifest -and $prevManifest.harmony) {
+    if ($prevManifest.harmony.installed -eq $true -and -not $harmonyReplaced) { $harmonyInstalled = $true }
+    if ($prevManifest.harmony.replaced -eq $true -and -not $harmonyInstalled) { $harmonyReplaced = $true }
+}
+
+# 3) ScriptingAssemblies.json —— 两个程序集都要登记，漏一个 Unity 就不认
+if (Test-Path $saPath) {
+    $sa = Read-JsonFile $saPath
+    $sa.names = @($sa.names)
+    $sa.types = @($sa.types)
+    $added = @()
+    foreach ($name in @($DllName, $HarmonyName)) {
+        if ($sa.names -notcontains $name) {
+            if (-not $DryRun) {
+                $sa.names += $name
+                $sa.types += 16
+            }
+            $added += $name
+        }
+    }
+    if ($DryRun) {
+        if ($added.Count -gt 0) { Say ("  [预演] 将注册: " + ($added -join ", ")) }
+    } else {
+        if ($added.Count -gt 0) { Backup-Once $saPath; Write-Json $saPath $sa }
+        $chk = Read-JsonFile $saPath
+        $both = ($chk.names -contains $DllName) -and ($chk.names -contains $HarmonyName)
+        $aligned = (@($chk.names).Count -eq @($chk.types).Count)
+        Report-Line ($both -and $aligned) ("ScriptingAssemblies.json 两个程序集均已登记（" + @($chk.names).Count + " 项）")
+    }
+} else {
+    Report-Line $false "找不到 ScriptingAssemblies.json，这个游戏目录可能不完整"
+}
+
+# 4) RuntimeInitializeOnLoads.json —— Unity 靠这条调用 ModPackBootstrap.Init
 if (Test-Path $initPath) {
-    $init = Get-Content $initPath -Raw | ConvertFrom-Json
+    $init = Read-JsonFile $initPath
     $has = @($init.root | Where-Object { $_.assemblyName -eq $ModName })
     if ($has.Count -eq 0) {
-        if (-not $DryRun) {
+        if ($DryRun) {
+            Say "  [预演] 将注册启动钩子"
+        } else {
             Backup-Once $initPath
             $entry = [PSCustomObject]@{
                 assemblyName = $ModName
@@ -168,26 +298,63 @@ if (Test-Path $initPath) {
             }
             $init.root += $entry
             Write-Json $initPath $init
+            $chk = Read-JsonFile $initPath
+            Report-Line (@($chk.root | Where-Object { $_.assemblyName -eq $ModName }).Count -gt 0) "RuntimeInitializeOnLoads.json 已注册启动钩子"
         }
-        Say "  已注册启动钩子"
     } else {
-        Say "  启动钩子已注册，跳过"
+        Report-Line $true "启动钩子已注册，跳过"
     }
+} else {
+    Report-Line $false "找不到 RuntimeInitializeOnLoads.json，这个游戏目录可能不完整"
 }
 
-# 4) 配置：已存在就不动，别覆盖玩家的设置
+# 5) 配置：已存在就不动，别覆盖玩家的设置
 if (-not $DryRun) {
-    if (-not (Test-Path $modDir)) { New-Item -ItemType Directory $modDir | Out-Null }
+    if (-not (Test-Path $modDir)) { New-Item -ItemType Directory $modDir -Force | Out-Null }
     $cfgDst = Join-Path $modDir "modpack.json"
     if (-not (Test-Path $cfgDst)) {
         Copy-Item $CfgSrc $cfgDst -Force
-        Say "  已铺默认配置（modpack.json）"
+        Report-Line (Test-Path $cfgDst) "已铺默认配置（modpack.json）"
     } else {
-        Say "  配置已存在，保留你的设置"
+        Report-Line $true "配置已存在，保留你的设置"
     }
 }
 
+# 6) 记账：卸载靠它判断 Harmony 该删还是该还原
+if (-not $DryRun) {
+    $mf = [PSCustomObject]@{
+        version   = "1.3.3"
+        installed = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
+        game      = $game
+        harmony   = [PSCustomObject]@{
+            installed = $harmonyInstalled
+            replaced  = $harmonyReplaced
+            kept      = $harmonyKept
+            sha256    = (Sha256 $HarmonySrc)
+        }
+        dll_sha256 = (Sha256 $DllSrc)
+    }
+    Write-Json $manifestPath $mf
+
+    if ($script:failures -eq 0) {
+        [void]$report.Add("")
+        [void]$report.Add("结论: OK —— 启动游戏后主菜单应出现「联机模式」。")
+        [void]$report.Add("没出现的话，把这个文件连同游戏根目录的 IFZ.ModPack.log 一起发给作者。")
+    } else {
+        [void]$report.Add("")
+        [void]$report.Add("结论: FAIL —— 上面有几项没通过，模组很可能不会加载。")
+    }
+    Write-Text $reportPath ($report -join "`r`n")
+}
+
 Say ""
-Say "  完成。启动游戏即可。"
+if ($script:failures -eq 0) {
+    Say "  完成。启动游戏即可。"
+} else {
+    Say "  安装有问题，详见 IFZ.ModPack\install-report.txt"
+}
 Say "  日志：$game\IFZ.ModPack.log"
+Say "  自检报告：$reportPath"
 Say "  卸载：双击 uninstall.cmd"
+
+if ($script:failures -gt 0) { exit 2 }

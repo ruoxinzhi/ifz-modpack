@@ -8,6 +8,8 @@
     uninstall.cmd      双击卸载
     install.ps1        实际逻辑
     IFZ.ModPack.dll    模组本体
+    0Harmony.dll       Harmony 依赖 —— 原版游戏不自带，DLL 里硬引用它，
+                       漏了这个玩家装完就是「装了跟没装一样」（1.3.2 的教训）
     modpack.json       默认配置
     README.txt         三步说明
 
@@ -27,6 +29,7 @@ MOD = HERE.parent
 ROOT = MOD.parent
 DIST = ROOT / "dist"
 BIN = MOD / "bin" / "IFZ.ModPack.dll"
+HARMONY = MOD / "deps" / "harmony" / "lib" / "net472" / "0Harmony.dll"
 RELEASE_SRC = MOD / "install" / "release"
 CFG = MOD / "config" / "modpack.json"
 INFO = MOD / "src" / "ModPack.cs"
@@ -37,10 +40,22 @@ README_TXT = """IFZ.ModPack —— 安装说明
   1. 先退出游戏（Steam 里也要退）
   2. 双击 install.cmd
   3. 如果没自动找到游戏目录，把 Infection Free Zone 文件夹拖进窗口回车
-  4. 看到「完成」后启动游戏
+  4. 看到「完成」后启动游戏，主菜单右侧会多出「联机模式」
+
+  装完可以打开 游戏目录\\IFZ.ModPack\\install-report.txt 看自检结果。
+  里面每一条都应该是 [OK]，最后一行是「结论: OK」。
+  如果哪里不对，把这份报告发给我，不用你自己猜。
+
+  文件装在哪（省得你翻不到）：
+    Infection Free Zone_Data\\Managed\\IFZ.ModPack.dll   模组本体
+    Infection Free Zone_Data\\Managed\\0Harmony.dll      Harmony 依赖（原版游戏没有）
+    IFZ.ModPack\\modpack.json                            你的设置
+  「IFZ.ModPack」文件夹里只有配置文件是正常的，模组本体不在那儿。
 
 二、卸载
-  双击 uninstall.cmd，会把游戏目录里改动过的文件还原。
+  双击 uninstall.cmd。会删掉上面两个 DLL、还原游戏原本的两个启动清单，
+  你改过的 modpack.json 会留着。如果这两个 DLL 本来就是你自己的（比如装过
+  BepInEx），卸载会把它们还原成原样，不会顺手吃掉。
 
 三、更新
   装好之后不用再手动下包。主菜单起来几秒会自己问一次有没有新版本，
@@ -48,9 +63,14 @@ README_TXT = """IFZ.ModPack —— 安装说明
   不想更就点「这个版本先不更新」；想彻底关掉，把
   IFZ.ModPack/modpack.json 里 Update 的 Enabled 改成 false。
 
+  注意：1.3.2 及更早的版本漏了 Harmony 依赖，装完主菜单不会有联机模式，
+  而且它自己修不好（代码根本没跑起来，更新器也没机会运行）。
+  装过老版本的，请手动跑一次新的 install.cmd，双击就行，设置会保留。
+
 四、日志与反馈
   日志在 游戏目录/IFZ.ModPack.log
-  遇到问题请把这份日志发给作者，它已经做过脱敏。
+  遇到问题请把这份日志和 IFZ.ModPack/install-report.txt 一起发给作者，
+  两份都做过脱敏。
 
 五、隐私
   本模组会收集运行日志（错误、联机状态、环境信息）用于排查问题。
@@ -67,6 +87,55 @@ def version():
     text = INFO.read_text(encoding="utf-8")
     m = re.search(r'public const string Version = "([^"]+)"', text)
     return m.group(1) if m else "0.0.0"
+
+
+# 框架程序集由 Unity 的 Mono 自带，不用放进包里。
+FRAMEWORK = {
+    "mscorlib.dll", "system.dll", "system.core.dll", "system.xml.dll",
+    "system.drawing.dll", "system.net.http.dll", "system.runtime.dll",
+    "system.runtime.serialization.dll", "system.configuration.dll",
+    "system.security.dll", "system.transactions.dll", "system.numerics.dll",
+    "system.data.dll", "system.xml.linq.dll", "system.componentmodel.dll",
+}
+
+
+def assembly_refs(dll):
+    """DLL 里引用了哪些程序集。拿不到就返回 None（下面会退化成只报警不拦截）。"""
+    ps = shutil.which("powershell") or shutil.which("pwsh")
+    if not ps:
+        return None
+    script = ("[Reflection.Assembly]::ReflectionOnlyLoadFrom('%s')"
+              ".GetReferencedAssemblies() | ForEach-Object { $_.Name }" % str(dll))
+    r = subprocess.run([ps, "-NoProfile", "-Command", script],
+                       capture_output=True, text=True, errors="replace")
+    if r.returncode != 0:
+        return None
+    return [line.strip() for line in (r.stdout or "").splitlines() if line.strip()]
+
+
+def verify_dependencies(dll, packaged):
+    """每个 AssemblyRef 必须有落点：要么原版游戏自带，要么我们打进包里。
+
+    1.3.2 就是漏了这一条：DLL 引用 0Harmony 2.4.3，原版没有、包里也没打，
+    玩家装完 DLL 根本不加载，主菜单没有联机模式，而所有测试都是绿的。
+    """
+    refs = assembly_refs(dll)
+    if refs is None:
+        print("[release] 警告：读不出程序集引用，跳过依赖校验")
+        return []
+    vanilla = {p.name.lower() for p in (ROOT / "binaries" / "managed").glob("*.dll")}
+    shipped = {name.lower() for name in packaged}
+    gaps = []
+    for name in refs:
+        f = (name if name.lower().endswith(".dll") else name + ".dll").lower()
+        if f in shipped or f in vanilla or f in FRAMEWORK:
+            continue
+        gaps.append(name)
+    if gaps:
+        raise SystemExit("[release] 打包缺依赖：%s —— 玩家干净机器上不会加载。"
+                         "补进 stage 再打。" % ", ".join(sorted(gaps)))
+    print("[release] 依赖校验通过：%d 个引用全部有落点" % len(refs))
+    return refs
 
 
 def build():
@@ -86,6 +155,8 @@ def main():
         build()
     if not BIN.is_file():
         raise SystemExit("缺少 %s" % BIN)
+    if not HARMONY.is_file():
+        raise SystemExit("缺少 Harmony 依赖 %s" % HARMONY)
 
     ver = version()
     DIST.mkdir(exist_ok=True)
@@ -100,10 +171,24 @@ def main():
     stage.mkdir()
 
     shutil.copy2(BIN, stage / "IFZ.ModPack.dll")
+    shutil.copy2(HARMONY, stage / "0Harmony.dll")
     shutil.copy2(CFG, stage / "modpack.json")
     for name in ("install.cmd", "uninstall.cmd", "install.ps1"):
         shutil.copy2(RELEASE_SRC / name, stage / name)
+
+    # 安装器里写死的版本号（install-record.json 用），跟着源码走，别手改两处。
+    ps1 = stage / "install.ps1"
+    ps1_text = ps1.read_text(encoding="utf-8-sig")
+    ps1_text, n_sub = re.subn(r'version\s*=\s*"[^"]*"', 'version   = "%s"' % ver,
+                              ps1_text, count=1)
+    if n_sub != 1:
+        raise SystemExit("install.ps1 里找不到 version = \"...\"，无法同步版本号")
+    ps1.write_text(ps1_text, encoding="utf-8-sig")
+
     (stage / "README.txt").write_text(README_TXT, encoding="utf-8-sig", newline="\r\n")
+
+    packaged = [p.name for p in stage.iterdir()] + ["README.txt"]
+    verify_dependencies(stage / "IFZ.ModPack.dll", packaged)
 
     zip_path = DIST / ("IFZ.ModPack-v%s.zip" % ver)
     if zip_path.exists():
@@ -114,9 +199,9 @@ def main():
     shutil.rmtree(stage)
 
     size = zip_path.stat().st_size
-    print("[release] %s  (%.1f KB, %d 个文件)" % (zip_path.name, size / 1024.0, 6))
+    print("[release] %s  (%.1f KB, %d 个文件)" % (zip_path.name, size / 1024.0, 7))
     print("[release] 内容: install.cmd / uninstall.cmd / install.ps1 / "
-          "IFZ.ModPack.dll / modpack.json / README.txt")
+          "IFZ.ModPack.dll / 0Harmony.dll / modpack.json / README.txt")
 
     # 裸 DLL 一起放进 dist：游戏内更新器优先拉它（不用解包），README 里也让人能
     # 手动替换。发布时两个附件都传上去。
