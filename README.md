@@ -41,13 +41,15 @@
 **脱敏在客户端完成**：用户目录、IP 只留前两段、Steam ID 全部替换，发出去之前就擦掉，
 不依赖服务器再处理。
 
-**关闭方式**：`游戏目录/IFZ.ModPack/modpack.json`
+**关闭方式**：在 Steam 游戏库里右键《Infection Free Zone》→ 管理 → 浏览本地文件，
+打开 `IFZ.ModPack/modpack.json`，把：
 
 ```json
 "Telemetry": { "Enabled": false, "Endpoint": "" }
 ```
 
-关掉后不再发起任何网络请求，但仍写本地 `IFZ.Telemetry.jsonl` 供你自己取证。
+存盘即可，不用重启游戏。关掉后不再发起任何网络请求，主菜单也不会再弹告知窗口，
+但仍会在本地写 `IFZ.Telemetry.jsonl`，方便你自己取证。
 
 详见 [docs/TELEMETRY.md](docs/TELEMETRY.md)。
 
