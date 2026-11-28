@@ -563,6 +563,14 @@ public static class Program
               && !AutoUpdate.IsTrustedHost("")
               && !AutoUpdate.IsTrustedDownload("not a url"), "");
 
+        // 实测的 302 目的地：漏了它，附件永远下不下来，而日志只会说「不在白名单」。
+        check("Stage 116 the real asset redirect host is allowed",
+              AutoUpdate.IsTrustedDownload(
+                  "https://release-assets.githubusercontent.com/github-production-release-asset/1/x.dll")
+              && !AutoUpdate.IsTrustedHost("someuser.github.io")
+              && !AutoUpdate.IsTrustedHost("githubusercontent.com"), 
+              "附件现在 302 到 release-assets.githubusercontent.com");
+
         byte[] payload = System.Text.Encoding.UTF8.GetBytes(
             "the bytes must come back byte for byte, name aside");
         byte[] stored = Zip(payload, "IFZ.ModPack.dll", 0);

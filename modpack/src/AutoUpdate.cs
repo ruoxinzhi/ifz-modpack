@@ -38,10 +38,19 @@ namespace IFZ.ModPack
         /// <summary>批处理每 3 秒试一次，最长等 6 小时；玩家开着游戏挂机也不会白丢。</summary>
         private const int ScriptRetries = 7200;
 
+        /// <summary>
+        /// 下载链路会经过的域名，逐个列出来而不是后缀匹配——"*.githubusercontent.com"
+        /// 会让任何人的 pages 站点都能塞一个 DLL 进来。2026-11 实测：附件地址是
+        /// github.com/releases/download/…，302 到 release-assets.githubusercontent.com。
+        /// </summary>
         private static readonly string[] DownloadHosts =
         {
-            "github.com", "objects.githubusercontent.com",
-            "codeload.github.com", "raw.githubusercontent.com"
+            "github.com",
+            "api.github.com",
+            "objects.githubusercontent.com",          // 老式附件跳转
+            "release-assets.githubusercontent.com",   // 2025 起的附件跳转，实测走这个
+            "codeload.github.com",
+            "raw.githubusercontent.com"
         };
 
         private static bool _enabled = true;
