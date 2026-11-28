@@ -449,6 +449,225 @@ public static class Program
         }
 
     /// <summary>
+    /// 游戏内浮层的文字预算与弹窗高度。这些都是「内容一长就压到别的东西上」的
+    /// 那类缺陷：静态看坐标没错，只有把真实文案代进去才暴露。
+    /// </summary>
+    private static void OverlayTests(Action<string, bool, string> check)
+    {
+        // ---- Stage 113: 固定矩形里到底放得下几行 ----
+        check("Stage 113 the default HUD still fits five rows",
+              UiText.MaxLines(96f, 15) == 5, "96px / 15pt -> " + UiText.MaxLines(96f, 15));
+        check("Stage 113 a bigger font costs a row instead of clipping one",
+              UiText.MaxLines(96f, 18) == 4, "96px / 18pt -> " + UiText.MaxLines(96f, 18));
+        check("Stage 113 the pause status line fits three rows",
+              UiText.MaxLines(58f, 14) == 3, "58px / 14pt -> " + UiText.MaxLines(58f, 14));
+        check("Stage 113 a tiny box still admits one row",
+              UiText.MaxLines(12f, 15) == 1, "" + UiText.MaxLines(12f, 15));
+
+        string hostHint = "你是房主：复制房间号发给朋友，他们在主菜单「联机模式」里加入。"
+                        + "地图上的总部就是你的基地，不用认领。";
+        string pvp = "你 阿伟 · 小明 和平 · 小红 敌对 · 老王 和平 · 小李 还有 2 人";
+        string raw = "已连接 · 4 人 · 延迟 32ms\n" + pvp + "\n" + hostHint;
+        int rows = raw.Split('\n').Length;
+        string capped = UiText.Cap(raw, 3, 14, 560f);
+        int est = 0;
+        foreach (string r in capped.Split('\n'))
+            est += Math.Max(1, (int)Math.Ceiling(UiText.WidthEm(r) / 40f));
+        int rawEst = 0;
+        foreach (string r in raw.Split('\n'))
+            rawEst += Math.Max(1, (int)Math.Ceiling(UiText.WidthEm(r) / 40f));
+        check("Stage 113 the status cap never returns more rows than the box holds",
+              est <= 3 && rawEst > 3,
+              "原文 " + rows + " 段（估算 " + rawEst + " 行）-> 压到 " + est + " 行");
+        check("Stage 113 the cap keeps the most important first row intact",
+              capped.StartsWith("已连接 · 4 人"), capped.Replace("\n", " | "));
+        check("Stage 113 a truncated row ends with an ellipsis",
+              capped.EndsWith("…"), capped.Replace("\n", " | "));
+        check("Stage 113 text that already fits is returned untouched",
+              UiText.Cap("未连接\n你是房主", 3, 14, 560f) == "未连接\n你是房主", "");
+        check("Stage 113 clipping counts a chinese glyph as one and ascii as 0.55",
+              Math.Abs(UiText.WidthEm("中文") - 2f) < 0.001f
+              && Math.Abs(UiText.WidthEm("ab") - 1.1f) < 0.001f,
+              "中文=" + UiText.WidthEm("中文") + " ab=" + UiText.WidthEm("ab"));
+        check("Stage 113 rich-text tags take no width",
+              UiText.StripTags("<b>标题</b><color=#E8C47A>1</color>") == "标题1",
+              UiText.StripTags("<b>标题</b><color=#E8C47A>1</color>"));
+
+        // ---- Stage 114: 诉求弹窗高度跟着内容长 ----
+        check("Stage 114 a short prompt keeps the compact plate",
+              Math.Abs(ModPackHud.DecisionHeight("就一句话") - 170f) < 0.001f,
+              "" + ModPackHud.DecisionHeight("就一句话"));
+        string eight = "标题\n正文一句\n正文两句\n1 让步\n2 拒绝\n3 压下\n第 12 天按默认\n备注";
+        check("Stage 114 eight rows grow the plate instead of spilling over it",
+              Math.Abs(ModPackHud.DecisionHeight(eight) - 188f) < 0.001f,
+              "8 行 -> " + ModPackHud.DecisionHeight(eight));
+        string many = string.Join("\n", new string[20]);
+        check("Stage 114 the plate stops growing before it covers the screen",
+              Math.Abs(ModPackHud.DecisionHeight(many) - 300f) < 0.001f,
+              "20 行 -> " + ModPackHud.DecisionHeight(many));
+        check("Stage 114 rich-text markup does not inflate the height",
+              Math.Abs(ModPackHud.DecisionHeight("<b>" + eight.Replace("\n", "</b>\n")
+                      + "</b>") - ModPackHud.DecisionHeight(eight)) < 0.001f, "");
+        check("Stage 114 an empty prompt still has a plate",
+              Math.Abs(ModPackHud.DecisionHeight("") - 170f) < 0.001f, "");
+
+        // ---- Stage 115: HUD 的行数上限来自面板而不是常量 ----
+        string six = "节气\n状态\n破损\n士气\n诱饵\n联网";
+        int[] priority = { 6, 1, 3, 5, 4, 2 };
+        string[] lines = six.Split('\n');
+        string four = ModPackHud.Compose(lines, priority, ModPackHud.MaxLines(96f, 18));
+        check("Stage 115 an 18pt HUD drops two rows instead of clipping the last ones",
+              four.Split('\n').Length == 4 && !four.Contains("节气") && !four.Contains("士气"),
+              four.Replace("\n", " | "));
+    }
+
+    /// <summary>
+    /// 自动更新。这里测的全是「不需要网络也能判对错」的部分：版本先后、下载白名单、
+    /// zip 里那一个条目、以及退出后才跑的那段批处理。真正联网的那三段（查 releases、
+    /// 下附件、拉起脚本）靠静态契约和实机日志盯。
+    /// </summary>
+    private static void UpdateTests(Action<string, bool, string> check)
+    {
+        check("Stage 116 a release tag loses its v prefix",
+              AutoUpdate.NormalizeVersion("v1.4.0") == "1.4.0"
+              && AutoUpdate.NormalizeVersion(" V2.0 ") == "2.0"
+              && AutoUpdate.NormalizeVersion("") == ""
+              && AutoUpdate.NormalizeVersion(null) == "",
+              AutoUpdate.NormalizeVersion("v1.4.0"));
+
+        check("Stage 116 a newer release is detected by number, not by string",
+              AutoUpdate.IsNewer("1.3.0", "1.4.0")
+              && AutoUpdate.IsNewer("1.3.9", "1.10.0")
+              && !AutoUpdate.IsNewer("1.4.0", "1.4.0")
+              && !AutoUpdate.IsNewer("1.4.1", "1.4.0"),
+              "1.3.9 -> 1.10.0 = " + AutoUpdate.CompareVersions("1.3.9", "1.10.0")
+              + "（按字符串比会说 1.3.9 更新）");
+
+        check("Stage 116 a missing patch number is not a downgrade",
+              AutoUpdate.CompareVersions("1.3", "1.3.0") == 0
+              && AutoUpdate.CompareVersions("1.3.0.0", "1.3") == 0
+              && AutoUpdate.CompareVersions("1.10.0", "1.9.9") == 1, "");
+
+        check("Stage 116 a prerelease is older than the release it precedes",
+              AutoUpdate.CompareVersions("1.4.0-beta", "1.4.0") == -1
+              && AutoUpdate.CompareVersions("1.4.0", "1.4.0-rc1") == 1
+              && AutoUpdate.CompareVersions("1.4.0+build7", "1.4.0") == 0, "");
+
+        check("Stage 116 only https on a github host may be downloaded",
+              AutoUpdate.IsTrustedDownload("https://github.com/a/b/releases/download/v1/x.dll")
+              && AutoUpdate.IsTrustedDownload("https://objects.githubusercontent.com/x")
+              && AutoUpdate.IsTrustedHost("GitHub.com")
+              && !AutoUpdate.IsTrustedDownload("http://github.com/x")
+              && !AutoUpdate.IsTrustedDownload("https://raw.githubusercontent.com.evil.com/x")
+              && !AutoUpdate.IsTrustedDownload("https://evil.com/github.com/x")
+              && !AutoUpdate.IsTrustedHost("")
+              && !AutoUpdate.IsTrustedDownload("not a url"), "");
+
+        byte[] payload = System.Text.Encoding.UTF8.GetBytes(
+            "the bytes must come back byte for byte, name aside");
+        byte[] stored = Zip(payload, "IFZ.ModPack.dll", 0);
+        byte[] deflated = Zip(payload, "IFZ.ModPack.dll", 8);
+        check("Stage 117 a stored zip entry is read byte for byte",
+              Same(AutoUpdate.ReadZipEntry(stored, "IFZ.ModPack.dll"), payload), "");
+        check("Stage 117 a deflated zip entry is inflated",
+              Same(AutoUpdate.ReadZipEntry(deflated, "IFZ.ModPack.dll"), payload), "");
+
+        check("Stage 117 an entry that merely looks like ours is refused",
+              AutoUpdate.ReadZipEntry(Zip(payload, "../IFZ.ModPack.dll", 8), "IFZ.ModPack.dll") == null
+              && AutoUpdate.ReadZipEntry(Zip(payload, "ifz.modpack.dll", 8), "IFZ.ModPack.dll") == null
+              && AutoUpdate.ReadZipEntry(Zip(payload, "IFZ.ModPack.dll.txt", 8), "IFZ.ModPack.dll") == null,
+              "只认名字精确相等的普通文件");
+
+        check("Stage 117 a broken archive is refused instead of throwing",
+              AutoUpdate.ReadZipEntry(new byte[] { 0x50, 0x4b }, "IFZ.ModPack.dll") == null
+              && AutoUpdate.ReadZipEntry(null, "IFZ.ModPack.dll") == null
+              && AutoUpdate.ReadZipEntry(new byte[64], "IFZ.ModPack.dll") == null
+              && AutoUpdate.ReadZipEntry(new byte[0], "IFZ.ModPack.dll") == null, "");
+
+        string script = AutoUpdate.ApplyScript();
+        bool ascii = true;
+        foreach (char ch in script) if (ch > 127) { ascii = false; break; }
+        check("Stage 117 the swap script is pure ascii",
+              ascii, "非 ASCII 字符会被 ASCIIEncoding 写成 ?，中文路径下批处理直接坏掉");
+        check("Stage 117 the swap script finds the game relative to itself",
+              script.Contains("set \"ROOT=%~dp0..\\..\"")
+              && script.Contains("%~dp0staged")
+              && script.Contains("Infection Free Zone_Data")
+              && script.Contains("*_Data")
+              && script.Contains(":nodst"),
+              "游戏文件夹改过名也得能找到 *_Data\\Managed");
+        check("Stage 117 the swap script waits for the process to exit instead of a timeout",
+              script.Contains("goto retry")
+              && script.Contains("GEQ 7200")
+              && script.Contains("copy /Y")
+              && script.Contains("ping -n 4 127.0.0.1")
+              && !script.Contains("timeout /t"),
+              "timeout 在没有控制台窗口时直接报错，重试循环会变成空转");
+    }
+
+    /// <summary>
+    /// 最小化的单条目 zip 写入器。不能引 System.IO.Compression.ZipFile：mod 本体在
+    /// Mono 下没有那个程序集，测试也就不能靠它来生成样本。
+    /// </summary>
+    private static byte[] Zip(byte[] payload, string name, int method)
+    {
+        byte[] data = payload;
+        if (method == 8)
+        {
+            using (MemoryStream ms = new MemoryStream())
+            {
+                using (System.IO.Compression.DeflateStream ds = new System.IO.Compression.DeflateStream(
+                           ms, System.IO.Compression.CompressionMode.Compress, true))
+                    ds.Write(payload, 0, payload.Length);
+                data = ms.ToArray();
+            }
+        }
+        byte[] nameBytes = System.Text.Encoding.UTF8.GetBytes(name);
+        List<byte> o = new List<byte>();
+        o.AddRange(new byte[] { 0x50, 0x4b, 0x03, 0x04 });
+        o.AddRange(U16(20)); o.AddRange(U16(0)); o.AddRange(U16(method));
+        o.AddRange(U16(0)); o.AddRange(U16(0));
+        o.AddRange(U32(0));                                  // crc：解析器不读
+        o.AddRange(U32((uint)data.Length));
+        o.AddRange(U32((uint)payload.Length));
+        o.AddRange(U16((ushort)nameBytes.Length)); o.AddRange(U16(0));
+        o.AddRange(nameBytes); o.AddRange(data);
+        int cdStart = o.Count;
+        o.AddRange(new byte[] { 0x50, 0x4b, 0x01, 0x02 });
+        o.AddRange(U16(20)); o.AddRange(U16(20)); o.AddRange(U16(0)); o.AddRange(U16(method));
+        o.AddRange(U16(0)); o.AddRange(U16(0));
+        o.AddRange(U32(0));
+        o.AddRange(U32((uint)data.Length));
+        o.AddRange(U32((uint)payload.Length));
+        o.AddRange(U16((ushort)nameBytes.Length)); o.AddRange(U16(0)); o.AddRange(U16(0));
+        o.AddRange(U16(0)); o.AddRange(U16(0));
+        o.AddRange(U32(0));
+        o.AddRange(U32(0));                                  // 本地头就在 0
+        o.AddRange(nameBytes);
+        int cdSize = o.Count - cdStart;
+        o.AddRange(new byte[] { 0x50, 0x4b, 0x05, 0x06 });
+        o.AddRange(U16(0)); o.AddRange(U16(0));
+        o.AddRange(U16(1)); o.AddRange(U16(1));
+        o.AddRange(U32((uint)cdSize)); o.AddRange(U32((uint)cdStart));
+        o.AddRange(U16(0));
+        return o.ToArray();
+    }
+
+    private static byte[] U16(int v) { return new byte[] { (byte)v, (byte)(v >> 8) }; }
+
+    private static byte[] U32(uint v)
+    {
+        return new byte[] { (byte)v, (byte)(v >> 8), (byte)(v >> 16), (byte)(v >> 24) };
+    }
+
+    private static bool Same(byte[] a, byte[] b)
+    {
+        if (a == null || b == null || a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+        return true;
+    }
+
+    /// <summary>
     /// 遥测的脱敏是「发出去就收不回来」的那类代码，必须逐条钉住。
     /// 队列与去重不在这里测：它们依赖运行时钟，静态契约另行断言上限常量。
     /// </summary>
@@ -7019,6 +7238,8 @@ public static class Program
             MoraleBubble.Remove();
             MoraleBubble.Anchor = null;
 
+            OverlayTests(Check);
+            UpdateTests(Check);
             TelemetryTests(Check);
             NetRegressionTests.Run(Check);
 

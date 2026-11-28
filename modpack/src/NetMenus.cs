@@ -1043,11 +1043,17 @@ namespace IFZ.ModPack
                 if (!string.IsNullOrEmpty(extra)) hint = extra + (hint.Length > 0 ? "\n" + hint : "");
             }
             catch (Exception) { }
-            SetText(_statusLabel, hint.Length > 0 ? line + "\n" + hint : line);
+            SetText(_statusLabel, UiText.Cap(
+                hint.Length > 0 ? line + "\n" + hint : line,
+                // 与上面 Text(panel, "", 14, 0, 286, 560, 58) 同一个框：560x58、14pt 只放
+                // 得下三行。房主的引导语本身就有两行，再加 PvP 行就会压到页签上。
+                UiText.MaxLines(58f, 14), 14, 560f));
             try
             {
                 Func<string> draft = TradeDraftLine;
-                if (_draftLabel != null && draft != null) SetText(_draftLabel, draft());
+                if (_draftLabel != null && draft != null)
+                    // 540x30 / 13pt 只有一行。收货人名字长一点就会把整行顶出卡片。
+                    SetText(_draftLabel, UiText.Cap(draft(), UiText.MaxLines(30f, 13), 13, 540f));
             }
             catch (Exception) { }
             // The room code arrives asynchronously from the lobby; the row is built before

@@ -44,6 +44,12 @@ namespace IFZ.ModPack
         private static string _netLine = "";
         private static string _decision = "";
         private static bool _warned;
+        /// <summary>Rows the panel can actually hold. Derived from height and font size in
+        /// Apply(); a config with a taller panel gets more rows, a bigger font fewer.</summary>
+        private static int _maxLines = 5;
+        /// <summary>Last t whose colours/transform were written, so a settled panel stops
+        /// rebuilding Color objects and re-resolving types sixty times a second.</summary>
+        private static float _visualApplied = -1f;
 
         public static bool Created { get { return NativeMount.Alive(_root); } }
         public static string Text { get { return Combine(); } }
@@ -93,17 +99,25 @@ namespace IFZ.ModPack
             _decisionTarget = 1f;
             _decisionT = 0f;                     // a new demand pops in again
             SetPanelActive(true);
+            _visualApplied = -1f;                // 换了一条诉求，旧的缓存值作废
             ApplyDecisionVisual(0f);
             RefreshDecision();
         }
 
         public static string Combine()
         {
-            // 面板默认高度只够五行（见 CreateHud 的 96px 下限）。行数超了会把最后一行
-            // 裁掉、还会顶到上方的动作按钮，所以按紧急度丢：节气最先让位，其次士气。
+            // 面板能放几行，取决于 Height 和 FontSize，不能写死。默认 96px / 15pt 正好
+            // 五行；把字号调大到 18pt 时还塞五行就会被裁掉最后一行——而那通常是联机状态。
             string[] display = { _line1, _line2, _damageLine, _moraleLine, _line3, _netLine };
             int[] priority = { 6, 1, 3, 5, 4, 2 };   // 数字越大越先被丢
-            return Compose(display, priority, 5);
+            return Compose(display, priority, _maxLines);
+        }
+
+        /// <summary>How many rows fit in the panel. Kept as a thin alias so callers and
+        /// tests read the same numbers as the other labels.</summary>
+        internal static int MaxLines(float height, int fontSize)
+        {
+            return UiText.MaxLines(height, fontSize);
         }
 
         /// <summary>按 display 顺序拼接，超过 max 行时丢弃 priority 最大（最不重要）的行。</summary>
@@ -177,6 +191,11 @@ namespace IFZ.ModPack
                 _uiButtonType = ReflectionUtil.FindType("UnityEngine.UI.Button");
                 _fontName = section.FontName;
                 _fontSize = section.FontSize;
+                _visualApplied = -1f;
+                // Several one-line rows stack here (sky, chores, link, alerts). A 56px
+                // panel clipped the lower rows, so enforce a floor tall enough for five.
+                float hudH = section.Height < 96f ? 96f : section.Height;
+                _maxLines = MaxLines(hudH, _fontSize);
 
                 _root = Activator.CreateInstance(goType, new object[] { "IFZ.ModPack.HUD" });
                 object canvas = add.Invoke(_root, new object[] { canvasType });
@@ -198,9 +217,6 @@ namespace IFZ.ModPack
                     Set(_image, "raycastTarget", false);
                     // Bottom-left: the game owns the top-left with its resource and time
                     // panels, so a HUD there sat on top of vanilla UI. Bottom is clear.
-                    // Several one-line rows stack here (sky, chores, link, alerts). A 56px
-                    // panel clipped the lower rows, so enforce a floor tall enough for five.
-                    float hudH = section.Height < 96f ? 96f : section.Height;
                     Rect(panel, 0f, 0f, 0f, 0f, 0f, 0f,
                          section.ScreenX, section.ScreenY, section.Width, hudH);
                     object sprite = string.IsNullOrEmpty(section.IconPng)
@@ -219,7 +235,10 @@ namespace IFZ.ModPack
                 SetFont(_text, section.FontName, section.FontSize);
                 SetColor(_text, "color", 0.93f, 0.95f, 0.88f, 1f);
                 Set(_text, "raycastTarget", false);
-                Rect(label, 0f, 0f, 0f, 1f, 0f, 0.5f, 58f, 0f, 360f, 0f);
+                // 58 是左侧图标留白。（58+360=418 是相对面板的，加 12 的屏边正好顶到
+                // 面板右沿，右边一点余量都没有。）宽度跟着面板走，减 82 给右侧留 12。
+                Rect(label, 0f, 0f, 0f, 1f, 0f, 0.5f, 58f, 0f,
+                     Math.Max(80f, section.Width - 82f), 0f);
                 CreateDecisionPanel(goType, textType, imageType, add, section);
                 Refresh();
                 ModPackLog.Info("HUD overlay created | uGUI runtime, sprites loadable from PNG");
@@ -317,7 +336,12 @@ namespace IFZ.ModPack
 
         private static void ApplyDecisionVisual(float t)
         {
-            if (_decisionRoot == null) return;
+            // Tick 在动画停住以后每帧仍会走到这里。以前每次都重建三个 Color 并重新
+            // FindType，等于弹窗挂着就一直产生 GC。同一个 t 画过一遍就不用再画。
+            // 缓存判断放在存活检查之前：静止时连反射都不用做。
+            if (Math.Abs(_visualApplied - t) < 0.0005f) return;
+            _visualApplied = t;
+            if (!NativeMount.Alive(_decisionRoot)) return;
             float alpha = HudMotion.Alpha(t);
             SetColor(_decisionImage, "color", 0.04f, 0.06f, 0.09f, 0.92f * alpha);
             SetColor(_decisionAccent, "color", 0.93f, 0.70f, 0.36f, alpha);
@@ -574,7 +598,46 @@ namespace IFZ.ModPack
         private static void RefreshDecision()
         {
             if (_decisionText == null) return;
-            try { Set(_decisionText, "text", _decision); }
+            try
+            {
+                Set(_decisionText, "text", _decision);
+                // 固定 170px 装不下折行后的诉求（标题+正文+三个选项+脚注就到了 8 行），
+                // 多出来的字会跑到深色底板外面。高度跟着行数长，上限 300 不挡画面中心。
+                SetSize(_decisionRoot, 760f, DecisionHeight(_decision));
+                _visualApplied = -1f;
+            }
+            catch (Exception) { }
+        }
+
+        internal const float DecisionMinHeight = 170f;
+        internal const float DecisionMaxHeight = 300f;
+        private const float DecisionLineHeight = 20f;
+        private const float DecisionTextWidth = 716f;    // 760 宽减左右各 22 的留白
+        private const float DecisionFontSize = 16f;
+
+        /// <summary>Panel height a prompt needs. Pure, so the 8-row case is asserted offline.</summary>
+        internal static float DecisionHeight(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return DecisionMinHeight;
+            string[] rows = UiText.StripTags(text).Replace("\r", "").Split('\n');
+            float perLine = DecisionTextWidth / DecisionFontSize;   // 以「一个中文字」为单位
+            int lines = 0;
+            for (int i = 0; i < rows.Length; i++)
+            {
+                int need = (int)Math.Ceiling(UiText.WidthEm(rows[i]) / perLine);
+                lines += need < 1 ? 1 : need;
+            }
+            float want = 28f + lines * DecisionLineHeight;
+            if (want < DecisionMinHeight) return DecisionMinHeight;
+            return want > DecisionMaxHeight ? DecisionMaxHeight : want;
+        }
+
+        private static void SetSize(object go, float w, float h)
+        {
+            object rt = Get(go, "transform");
+            Type vec2 = ReflectionUtil.FindType("UnityEngine.Vector2");
+            if (rt == null || vec2 == null) return;
+            try { Set(rt, "sizeDelta", Activator.CreateInstance(vec2, w, h)); }
             catch (Exception) { }
         }
 
@@ -607,6 +670,13 @@ namespace IFZ.ModPack
             _actionRoot = _actionLabel = null;
             _actionText = null;
             Relay.Handler = null;
+            // 第二个动作槽位原来没清：点「一键维修」后如果 HUD 被重建，旧 label 引用还
+            // 挂着，HasAction2 会对着已成废墟的对象返回 true。
+            _actionRoot2 = _actionLabel2 = null;
+            _actionText2 = null;
+            Relay2.Handler = null;
+            _visualApplied = -1f;
+            _maxLines = 5;
         }
 
         private static void Refresh()

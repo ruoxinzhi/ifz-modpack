@@ -83,7 +83,6 @@ namespace IFZ.ModPack
         private static object _cameraTransform;
         private static Type _goType, _canvasType, _imageType, _textType;
         private static MethodInfo _add;
-        private static PropertyInfo _pPosition, _pRotation, _pLocalScale;
         private static bool _built;
         private static bool _warned;
         private static float _lastAlpha = 1f;
@@ -276,11 +275,40 @@ namespace IFZ.ModPack
         {
             object go = Activator.CreateInstance(_goType, new object[] { name });
             Parent(go, _root);
+            // 顺序在这里是致命的：new GameObject 只有普通 Transform，Transform 上没有
+            // sizeDelta / anchoredPosition，赋值会被 Set() 静默丢掉；等 AddComponent<Image>
+            // 因为 [RequireComponent(typeof(RectTransform))] 补上 RectTransform 时，
+            // 尺寸早就过去了，气泡会退回默认的 100x100 方块，文字压在方块外面。
+            Type rectType = ReflectionUtil.FindType("UnityEngine.RectTransform");
+            if (rectType != null)
+            {
+                try { _add.Invoke(go, new object[] { rectType }); }
+                catch (Exception e) { ModPackLog.VerboseInfo("bubble rect: " + e.Message); }
+            }
             object rt = go.GetType().GetProperty("transform").GetValue(go, null);
             Set(rt, "sizeDelta", new Vector2(w, h));
             Set(rt, "anchoredPosition", new Vector2(0f, 0f));
             SetT(go, "localPosition", new Vector3(0f, 0f, 0f));
+            // 写一次读一次：万一引擎还把 Transform 留在原地，至少在日志里留下证据，
+            // 不至于又变成「看起来没坏但就是不对」。
+            VerifySize(rt, w, h);
             return go;
+        }
+
+        private static void VerifySize(object rectTransform, float w, float h)
+        {
+            try
+            {
+                PropertyInfo p = rectTransform.GetType().GetProperty("sizeDelta");
+                if (p == null) return;
+                object back = p.GetValue(rectTransform, null);
+                if (!(back is Vector2)) return;
+                Vector2 v = (Vector2)back;
+                if (Math.Abs(v.x - w) > 0.5f || Math.Abs(v.y - h) > 0.5f)
+                    ModPackLog.Warn("bubble size did not take: want " + w + "x" + h
+                                    + ", got " + v.x + "x" + v.y);
+            }
+            catch (Exception) { }
         }
 
         private static void ApplyFont(object text)

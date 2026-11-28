@@ -26,6 +26,13 @@ namespace IFZ.ModPack
 
         private static float _elapsed;
         private static bool _done;
+        private static bool _showing;
+
+        /// <summary>
+        /// 提示还挂在屏幕上。自动更新拿它当闸门：玩家正在读隐私说明的时候，
+        /// 上面再盖一个「有新版本」既没礼貌也会把说明顶掉。
+        /// </summary>
+        public static bool Pending { get { return _showing; } }
 
         /// <summary>主线程每帧调用。内部只在未完成前做几次廉价判断。</summary>
         public static void Tick()
@@ -38,8 +45,12 @@ namespace IFZ.ModPack
             if (!Telemetry.Enabled) return;
             if (ModPackRunner.GameStarted()) return;
 
-            if (DecisionPanel.ShowMessage(Body, "测试版说明", "我知道了", null))
+            if (DecisionPanel.ShowMessage(Body, "测试版说明", "我知道了",
+                    delegate { _showing = false; }))
+            {
+                _showing = true;
                 ModPackLog.Info("telemetry notice shown on the main menu");
+            }
             else
                 // 弹窗不可用（换版本/换皮肤）时不阻塞，但留痕便于排查「为什么没提示」
                 ModPackLog.Warn("telemetry notice skipped: native popup unavailable");

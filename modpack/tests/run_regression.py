@@ -1124,6 +1124,30 @@ def main():
     check("Stage 62 the layout oracle keeps its coverage",
           pv_controls >= 50,
           "只覆盖到 %d 个控件，低于 50 说明解析漏了（预期 52）" % pv_controls)
+
+    # 游戏内浮层（HUD / 动作按钮 / 诉求弹窗）用的是 Rect(锚点…) 而不是绝对坐标，
+    # ui_preview 的正则看不见它们，所以另有一个按锚点语义算矩形的 oracle。
+    game_preview = MOD / "tools" / "ui_game_preview.py"
+    game_out, game_rc = "", -1
+    try:
+        gp = subprocess.run([sys.executable, str(game_preview)], capture_output=True,
+                            text=True, encoding="utf-8", errors="replace", timeout=120)
+        game_out = ((gp.stdout or "") + (gp.stderr or "")).strip()
+        game_rc = gp.returncode
+    except Exception as e:
+        game_out = "%s: %s" % (type(e).__name__, e)
+    check("Stage 113 the in-game overlay oracle runs clean",
+          game_rc == 0,
+          "ui_game_preview 退出码 %s | %s"
+          % (game_rc, game_out.splitlines()[-1] if game_out else "无输出"))
+    game_overlays = 0
+    go_hit = re.search(r"overlays=(\d+)", game_out or "")
+    if go_hit:
+        game_overlays = int(go_hit.group(1))
+    check("Stage 113 every gameplay overlay is in the oracle",
+          game_overlays >= 11,
+          "只量到 %d 个浮层（预期 11：HUD 底板/文字、诉求底板/竖条/文字、"
+          "两个按钮及其文字、自检页底板/文字）" % game_overlays)
     # Base claiming: the host already owns the map HQ; a guest claims one building. A
     # second claim must *move* the base, not stack a second one (which loosened the
     # "all bases lost" defeat condition and left the horde on an abandoned building).
@@ -2013,9 +2037,11 @@ def main():
           and "GetField(\"parent\"" in npi and "SetParent" in npi,
           "the clock panel already instantiates its children into that parent")
     check("Stage 58 injection never breaks single player",
-          "if (_row == null) return;" in npi and "return 0;" in npi
+          "if (!NativeMount.Alive(_row)) { _row = null;" in npi
+          and "return 0;" in npi
           and "if (parent == null) return;" in npi,
-          "no panel / no parent / no text -> silent fallback to the self-drawn HUD")
+          "no panel / no parent / no text -> silent fallback to the self-drawn HUD；"
+          "已销毁的行要用 op_Implicit 判活，否则换场景后这一行再也回不来")
     check("Stage 58 the self-drawn line steps back when the native row exists",
           "if (NativePanelInject.Injected)" in patches_src
           and "ModPackHud.SetNetLine(alert.Length > 0 ? alert : \"\");" in patches_src,
@@ -2741,8 +2767,11 @@ def main():
           and "wire[i].Key = r.Text();" in cmd_src,
           "the guest mirror must not silently drop who owns which seat")
     check("Stage 95 the wire change is versioned so both ends agree",
-          '"1.3.0"' in modpack_src and "IFZ.ModPack/1.3.0" in lobby_src,
-          "old builds must be refused instead of misreading the new tails")
+          "public const string Version = " in modpack_src
+          and 'req.UserAgent = "IFZ.ModPack/" + ModPackInfo.Version;' in lobby_src
+          and "if (proto != ProtoVersion || modVer != _modVersion)" in session_src,
+          "old builds must be refused instead of misreading the new tails; "
+          "版本号只有一个来源，UA 里再写一份就一定会忘")
     check("Stage 95 a host with no guest still tears the room down",
           "if (_session == null && !_hosting && _lobbyReg == null && !NetServer.Running)"
           in patches
@@ -3074,9 +3103,11 @@ def main():
     check("Stage 108 a healthy mood adds no HUD line",
           'if (!IsLow(level)) return "";' in morale_src
           and "SetMoraleLine" in hud_src and "public static void SetMoraleLine" in hud_src
-          and "Compose(display, priority, 5)" in hud_src
+          and "Compose(display, priority, _maxLines)" in hud_src
+          and "_maxLines = MaxLines(hudH, _fontSize);" in hud_src
           and "int[] priority = { 6, 1, 3, 5, 4, 2 };" in hud_src,
-          "an always-on morale row would become wallpaper; six rows overflow the 96px panel")
+          "an always-on morale row would become wallpaper; 行数上限要跟着面板高度和字号走，"
+          "写死 5 时把字号调到 18pt 会裁掉最后一行")
     check("Stage 108 the native mood panel is extended only after it fills itself",
           'GetMethod("OnPointerEnter"' in morale_src
           and '"_moodDescriptionText"' in morale_src
@@ -3199,6 +3230,49 @@ def main():
           and 'SafeTick("notice", TelemetryNotice.Tick);' in runner
           and "!Telemetry.Enabled" in notice,
           "只在主菜单弹、进程内只弹一次、关掉遥测不弹；测试期每次都提醒")
+
+    # ---- Stage 116: 自动更新 ----
+    # 更新器手里握着的是一条「把别人的 DLL 写进 Managed 目录」的链路，所以每一道
+    # 闸门都要能被静态检查抓到，而不是靠读代码时的心情。
+    upd = (MOD / "src" / "AutoUpdate.cs").read_text(encoding="utf-8")
+    cfg_json = json.loads((MOD / "config" / "modpack.json").read_text(encoding="utf-8"))
+    check("Stage 116 the updater is booted with the config and never runs on defaults",
+          "AutoUpdate.Boot(_config.Update);" in runner
+          and 'SafeTick("update", AutoUpdate.Tick);' in runner
+          and "if (!_booted || !_enabled) return;" in upd
+          and cfg_json.get("Update", {}).get("Enabled") is True,
+          "没读到配置就不该联网：默认值是「开」，会让关掉更新的人白发一次请求")
+    check("Stage 116 updates are only checked on the main menu",
+          "if (ModPackRunner.GameStarted()) return;" in upd
+          and "_offerTried = false;" in upd
+          and "if (!_gameTold)" in upd
+          and "回主菜单再更新" in upd,
+          "在尸潮中间弹更新框，玩家只会点掉，然后抱怨卡了一下；游戏里只留一行 HUD 提示")
+    check("Stage 116 the prompt waits for the privacy notice to close",
+          "TelemetryNotice.Pending" in upd
+          and "DecisionPanel.NativeReady" in upd
+          and "public static bool Pending { get { return _showing; } }" in notice
+          and "public static bool NativeReady { get { return BindPopup(); } }" in dec,
+          "主菜单没有 HUD 画布：弹窗打不开时问题不会显示，只会一直堵在队列里")
+    check("Stage 116 downloads are https-only and host-whitelisted",
+          "uri.Scheme == Uri.UriSchemeHttps && IsTrustedHost(uri.Host)" in upd
+          and "req.AllowAutoRedirect = false;" in upd
+          and "private const long MaxDownloadBytes = 24L * 1024 * 1024;" in upd,
+          "跟着 302 去任何地方、或者被 http 换包，都是把一个 DLL 塞进 Managed 目录")
+    check("Stage 116 the zip reader only takes the one entry it knows",
+          "if (string.Equals(name, entryName, StringComparison.Ordinal))" in upd
+          and "private const long MaxDllBytes = 8L * 1024 * 1024;" in upd
+          and "AssemblyName.GetAssemblyName(path)" in upd,
+          "压缩包里可以有条目叫 ..\\..\\evil.dll，名字必须精确等值，落盘后还要验程序集名")
+    check("Stage 117 the swap script is pure ascii and waits for the real exit",
+          "new ASCIIEncoding()" in upd
+          and 'set \\"STAGE=%~dp0staged' in upd
+          and "ping -n 4 127.0.0.1" in upd
+          and "timeout /t" not in upd,
+          "批处理按本地代码页读文件，中文注释会变乱码；timeout 在没有控制台窗口时直接报错")
+    check("Stage 117 a staged dll from a failed swap is thrown away at boot",
+          "CleanupPreviousRun();" in upd and "丢掉上次没装上的暂存包" in upd,
+          "留着一个几周前的包，下次退出时会偷偷换上一个旧的")
 
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({

@@ -42,17 +42,23 @@ README_TXT = """IFZ.ModPack —— 安装说明
 二、卸载
   双击 uninstall.cmd，会把游戏目录里改动过的文件还原。
 
-三、日志与反馈
+三、更新
+  装好之后不用再手动下包。主菜单起来几秒会自己问一次有没有新版本，
+  有就弹窗问你一句。点了下载，退出游戏时自动替换，下次启动就是新版。
+  不想更就点「这个版本先不更新」；想彻底关掉，把
+  IFZ.ModPack/modpack.json 里 Update 的 Enabled 改成 false。
+
+四、日志与反馈
   日志在 游戏目录/IFZ.ModPack.log
   遇到问题请把这份日志发给作者，它已经做过脱敏。
 
-四、隐私
+五、隐私
   本模组会收集运行日志（错误、联机状态、环境信息）用于排查问题。
   不收集：用户名、完整 IP、Steam ID、房间名、存档内容。
   关闭方式：打开 游戏目录/IFZ.ModPack/modpack.json，
   把 "Telemetry" 里的 "Enabled" 改成 false。
 
-五、授权
+六、授权
   GPL-3.0。源码：https://github.com/ruoxinzhi/ifz-modpack
 """
 
@@ -111,6 +117,13 @@ def main():
     print("[release] %s  (%.1f KB, %d 个文件)" % (zip_path.name, size / 1024.0, 6))
     print("[release] 内容: install.cmd / uninstall.cmd / install.ps1 / "
           "IFZ.ModPack.dll / modpack.json / README.txt")
+
+    # 裸 DLL 一起放进 dist：游戏内更新器优先拉它（不用解包），README 里也让人能
+    # 手动替换。发布时两个附件都传上去。
+    bare = DIST / "IFZ.ModPack.dll"
+    shutil.copy2(BIN, bare)
+    print("[release] %s  (%.1f KB, 更新器直接取这个)"
+          % (bare.name, bare.stat().st_size / 1024.0))
     return 0
 
 

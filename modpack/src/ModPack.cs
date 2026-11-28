@@ -41,7 +41,7 @@ namespace IFZ.ModPack
 
     public static class ModPackInfo
     {
-        public const string Version = "1.3.0";
+        public const string Version = "1.3.1";
         public const string ConfigFolder = "IFZ.ModPack";
         public const string ConfigFile = "modpack.json";
     }
@@ -232,6 +232,21 @@ namespace IFZ.ModPack
         public string IconPng = "";
     }
 
+    /// <summary>
+    /// 自动更新。只在主菜单问一次 GitHub「最新 release 是哪个」，比当前版本新就用游戏
+    /// 自己的弹窗问玩家。下载与替换全在后台，玩家退出游戏的那一刻才真正换 DLL——进程
+    /// 活着的时候文件是锁着的。细节见 AutoUpdate。
+    /// </summary>
+    [Serializable]
+    public class UpdateSection
+    {
+        public bool Enabled = true;
+        /// <summary>GitHub 仓库（owner/name）。下载域名另有白名单，改这里只能换仓库，不能换源。</summary>
+        public string Repo = "ruoxinzhi/ifz-modpack";
+        /// <summary>启动后等几秒再查：主菜单入场动画和隐私提示都在这之前，别叠在一起。</summary>
+        public float DelaySeconds = 6f;
+    }
+
     [Serializable]
     public class ModPackConfig
     {
@@ -268,6 +283,7 @@ namespace IFZ.ModPack
         public ContractSection Contracts = new ContractSection();
         public TelemetrySection Telemetry = new TelemetrySection();
         public HudSection Hud = new HudSection();
+        public UpdateSection Update = new UpdateSection();
 
         public static string ConfigDirectory
         {
@@ -429,6 +445,7 @@ namespace IFZ.ModPack
             SafeTick("net", NetPatches.Tick);
             SafeTick("telemetry", Telemetry.Tick);
             SafeTick("notice", TelemetryNotice.Tick);
+            SafeTick("update", AutoUpdate.Tick);
             SafeTick("hud", delegate
             {
                 MaybeCreateHud(_config);
@@ -519,6 +536,7 @@ namespace IFZ.ModPack
                 NetPatches.RemoveAll();
                 DisturbancePatches.RemoveAll();
                 ContractPatches.RemoveAll();
+                AutoUpdate.Disable();
                 DecisionPanel.Reset();
                 ModPackHud.RemoveAll();
                 PerformanceHooks.RemoveAll();
@@ -593,6 +611,8 @@ namespace IFZ.ModPack
             ModPackLog.Verbose = _config.VerboseLog;
             GameBridge.Reset();
             TickFailures.Clear();
+            // 先启动更新器：ready 行和遥测都要报告它到底开没开，晚一步就只能读到默认值。
+            AutoUpdate.Boot(_config.Update);
             int overrides = ConfigOverrideEngine.Apply(_config);
             int patches = BehaviourPatches.Apply(_config);
             int gameplay = GameplayPatches.Apply(_config);
@@ -661,6 +681,7 @@ namespace IFZ.ModPack
                             + " perf=" + perf + " frameHooks=" + frameHooks
                             + " pathHooks=" + PerformanceHooks.PathHookCount
                             + " solar=" + solar + " hud=" + (ModPackHud.Created ? "on" : "pending")
+                            + " update=" + AutoUpdate.Status
                             + " budget=" + (_config.Performance != null && _config.Performance.AdaptiveFrameBudget
                                             ? "adaptive" : "fixed")
                             + " profile=" + _config.Profile);
@@ -707,6 +728,7 @@ namespace IFZ.ModPack
                 f["pathHooks"] = PerformanceHooks.PathHookCount;
                 f["solar"] = solar;
                 f["menu"] = menuBtn;
+                f["update"] = AutoUpdate.Status;
                 f["hud"] = ModPackHud.Created ? "on" : "pending";
                 if (failures.Length > 0) f["tick_failures"] = failures;
                 if (!string.IsNullOrEmpty(updateWarning)) f["game_update"] = true;

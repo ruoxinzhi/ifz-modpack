@@ -1057,5 +1057,10 @@
     "FontName": "Microsoft YaHei",
     "FontSize": 15,
     "IconPng": ""
+  },
+  "Update": {
+    "Enabled": true,
+    "Repo": "ruoxinzhi/ifz-modpack",
+    "DelaySeconds": 6.0
   }
 }

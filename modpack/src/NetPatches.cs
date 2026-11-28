@@ -3150,12 +3150,22 @@ namespace IFZ.ModPack
     {
         private static object _root;
         private static object _text;
+        private static object _bg;
         private static bool _warned;
 
         public static void Show(string content)
         {
             try
             {
+                // 换场景会连整个自检 Canvas 一起销毁。_root 是 object，对已销毁的
+                // UnityEngine.Object 做 == null 仍是 false，于是「创建」被跳过，
+                // 每次 Show 都在废墟上写 text，异常又被下面的 catch 吞掉——
+                // 表现就是「自检页只在第一局能打开」。
+                if (!NativeMount.Alive(_root))
+                {
+                    _root = _text = _bg = null;
+                    _warned = false;
+                }
                 if (_root == null) Create();
                 if (_text == null) return;
                 Set(_text, "text", content);
@@ -3169,7 +3179,7 @@ namespace IFZ.ModPack
 
         public static void Hide()
         {
-            try { if (_root != null) SetActive(_root, false); }
+            try { if (NativeMount.Alive(_root)) SetActive(_root, false); }
             catch (Exception) { }
         }
 
@@ -3185,6 +3195,7 @@ namespace IFZ.ModPack
             Type goType = ReflectionUtil.FindType("UnityEngine.GameObject");
             Type canvasType = ReflectionUtil.FindType("UnityEngine.Canvas");
             Type textType = ReflectionUtil.FindType("UnityEngine.UI.Text");
+            Type imageType = ReflectionUtil.FindType("UnityEngine.UI.Image");
             if (goType == null || canvasType == null || textType == null) return;
             MethodInfo add = goType.GetMethod("AddComponent", new Type[] { typeof(Type) });
             if (add == null) return;
@@ -3192,7 +3203,20 @@ namespace IFZ.ModPack
             _root = Activator.CreateInstance(goType, "IFZ.ModPack.Board");
             object canvas = add.Invoke(_root, new object[] { canvasType });
             SetEnum(canvas, "renderMode", "ScreenSpaceOverlay");
-            Set(canvas, "sortingOrder", 900);
+            // 自检是「一整页」，不是贴在世界上的浮字：排在 HUD（1000）和诉求弹窗之上，
+            // 否则半透明的两段文字会叠在一起，谁都读不清。
+            Set(canvas, "sortingOrder", 1200);
+
+            // 先建底板再建文字：Canvas 按层级顺序绘制，底板必须在前。
+            if (imageType != null)
+            {
+                object bgGo = Activator.CreateInstance(goType, "BoardBg");
+                Parent(bgGo, _root);
+                _bg = add.Invoke(bgGo, new object[] { imageType });
+                Set(_bg, "raycastTarget", false);
+                SetColor(_bg, "color", 0.04f, 0.06f, 0.09f, 0.90f);
+                Rect(bgGo, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0f, 40f, 652f, 552f);
+            }
 
             object label = Activator.CreateInstance(goType, "BoardText");
             Parent(label, _root);

@@ -18,6 +18,24 @@
 **卸载**：双击 `uninstall.cmd`，它会把改动过的清单还原、删除 DLL。
 配置目录 `IFZ.ModPack/` 会保留（想彻底清掉自己删）。
 
+## 更新
+
+装好之后不用再手动下包。主菜单起来几秒后，模组自己去 GitHub 问一次最新版本，
+有新的就弹窗问一句：
+
+- 点「现在下载」→ 下完校验，**退出游戏时**把新 DLL 换进去，下次启动生效。
+  正在玩的这一局完全不受影响（进程活着的时候 DLL 是锁住的，所以只能在退出时换）
+- 点「这个版本先不更新」→ 这个版本不再打扰，下一版照样会问
+- 只在主菜单检查。开着游戏的时候只会有一行 HUD 提示，不会弹窗打断你
+
+自动更新只换 DLL，配置和安装器脚本不动。**完全关掉**：把 `IFZ.ModPack/modpack.json` 里的
+
+```json
+"Update": { "Enabled": false, "Repo": "ruoxinzhi/ifz-modpack", "DelaySeconds": 6.0 }
+```
+
+`Enabled` 改成 `false` 即可，之后不会再发起版本查询。
+
 ## 联机
 
 1. 主菜单点「联机模式」
@@ -61,6 +79,7 @@
 | 某个功能没反应 | 日志里 `ready \| overrides=… net=…` 那行，对应层的数字是 0 就是没挂上 |
 | 联机连不上 | 日志里找 `net.drop`，它带失败阶段（Linking / Handshaking / Active） |
 | 弹窗没出现 | 日志里 `telemetry notice` 那行，`skipped: native popup unavailable` 表示弹窗接口不可用 |
+| 没提示更新 | 日志里找 `update:`，`弹窗不可用`／`检查失败`／`玩家跳过` 都写在这一行 |
 
 日志默认在游戏目录根下，文件名 `IFZ.ModPack.log`。
 反馈问题时把它一起发来就够了——它已经脱敏。
@@ -70,8 +89,12 @@
 ```bash
 python modpack/tools/compile.py          # 编译出 modpack/bin/IFZ.ModPack.dll
 python modpack/tests/run_regression.py   # 全量回归（需要离线 .NET SDK）
-python modpack/tools/build_release.py    # 打 dist/IFZ.ModPack-v*.zip
+python modpack/tools/build_release.py    # 打 dist/IFZ.ModPack-v*.zip + 裸 DLL
 ```
+
+发布时两个产物都传：[Releases](../../releases) 里的裸 `IFZ.ModPack.dll` 是游戏内更新器优先取的
+（不用解包），zip 留给第一次装的人。仓库改名的话记得同步 `modpack.json` 里的 `Update.Repo`，
+否则更新器会一直查一个不存在的仓库。
 
 离线构建依赖 `modpack/tests/UnityStubs.cs` 里的 Unity 桩，因此不需要安装游戏也能跑测试。
 安装器在 `modpack/install/release/`，打 zip 时会带上。
@@ -91,6 +114,7 @@ docs/              遥测说明、服务器清单
 ## 已知限制
 
 - 联机要求双方 mod 版本与游戏版本**完全一致**，差一个补丁号也会拒绝
+- 自动更新只换 DLL：安装器脚本和默认配置不会跟着变，要那些就重新下 zip 跑一遍 `install.cmd`
 - 中转隧道每条只服务一个人，8 人房在单台服务器上占 8 个座位
 - UI 只有中文
 - 生物群系覆盖只对「性能优先」预设生效，完整预设用原版数据

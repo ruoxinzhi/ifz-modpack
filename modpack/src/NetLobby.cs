@@ -256,7 +256,7 @@ namespace IFZ.ModPack
                 req.Timeout = timeoutMs;
                 req.ReadWriteTimeout = timeoutMs;
                 req.ContentType = "application/json; charset=utf-8";
-                req.UserAgent = "IFZ.ModPack/1.3.0";
+                req.UserAgent = "IFZ.ModPack/" + ModPackInfo.Version;
                 if (!string.IsNullOrEmpty(body))
                 {
                     byte[] data = Encoding.UTF8.GetBytes(body);

@@ -24,7 +24,6 @@ namespace IFZ.ModPack
         private const string HarmonyId = "ifz.modpack.nativepanel";
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
         private static bool _applied;
-        private static bool _tried;
         private static int _tries;
 
         private static Type _timePanelType;
@@ -38,7 +37,7 @@ namespace IFZ.ModPack
         private static string _pending = "";
 
         /// <summary>True when the row exists inside the native clock panel.</summary>
-        public static bool Injected { get { return _row != null; } }
+        public static bool Injected { get { return NativeMount.Alive(_row); } }
 
         public static int Apply()
         {
@@ -100,7 +99,6 @@ namespace IFZ.ModPack
             _row = null;
             _rowRoot = null;
             _applied = false;
-            _tried = false;
             _tries = 0;
         }
 
@@ -113,6 +111,16 @@ namespace IFZ.ModPack
 
         private static void Attach(object panel)
         {
+            // 换场景会把时钟面板连同我们那一行一起销毁，但 _row 是 object 引用：
+            // 对已销毁的 UnityEngine.Object 做 == null 仍然是 false，于是这个守卫
+            // 会一直挡住重注入——回主菜单再开一局，右上角那一行就永远不回来了。
+            // 只有 NativeMount.Alive（走 op_Implicit）才认得出「已销毁」。
+            if (!NativeMount.Alive(_row))
+            {
+                _row = null;
+                _rowRoot = null;
+                _tries = 0;
+            }
             // A transient miss (parent not built yet) used to burn the only attempt,
             // disabling the native status row for the whole session. Retry a few times.
             if (panel == null || _row != null || _tries >= 3) return;
@@ -137,6 +145,9 @@ namespace IFZ.ModPack
 
             object txt = _addComponent.Invoke(go, new object[] { _textType });
             if (txt == null) return;
+            // 先给矩形再接文字：TMP 的布局是挂在 RectTransform 上的，一个裸
+            // GameObject 默认 100x100 居中，会正好压在时钟数字上。
+            PlaceBelowClock(go, txt);
             // TMP's fontSize is a float; passing an int made the assignment fail with
             // "fontSize <- Int32, got Single" and left the row at the default size.
             SetChecked(txt, "fontSize", 14f, "clock row size");
@@ -158,7 +169,9 @@ namespace IFZ.ModPack
         public static void SetLine(string line)
         {
             _pending = line ?? "";
-            if (_row == null) return;
+            // 已销毁的行不能写：属性访问会抛 MissingReferenceException，被下面的
+            // catch 吞掉后看着「没报错」，实际是这一行再也不会更新了。
+            if (!NativeMount.Alive(_row)) { _row = null; _rowRoot = null; return; }
             SetText(_row, _pending);
             // Hide the row entirely when there is nothing to say, so single-player stays clean.
             try
@@ -241,6 +254,40 @@ namespace IFZ.ModPack
                     BindingFlags.Public | BindingFlags.Instance);
                 if (p != null) p.SetValue(target, value, null);
             }
+            catch (Exception) { }
+        }
+
+        /// <summary>
+        /// 把这一行钉在时钟面板容器左下角的外面，宽 260、高 20。
+        /// 不写矩形时它是 100x100 居中，正好盖住时钟；若容器挂了 LayoutGroup，
+        /// 布局组会自己接管位置，这里的值被覆盖也无害。
+        /// </summary>
+        private static void PlaceBelowClock(object go, object txt)
+        {
+            try
+            {
+                object t = go.GetType().GetProperty("transform",
+                    BindingFlags.Public | BindingFlags.Instance).GetValue(go, null);
+                Type vec2 = ReflectionUtil.FindType("UnityEngine.Vector2");
+                if (t == null || vec2 == null) return;
+                Set(t, "anchorMin", Activator.CreateInstance(vec2, 0f, 0f));
+                Set(t, "anchorMax", Activator.CreateInstance(vec2, 0f, 0f));
+                Set(t, "pivot", Activator.CreateInstance(vec2, 0f, 1f));
+                Set(t, "anchoredPosition", Activator.CreateInstance(vec2, 0f, -2f));
+                Set(t, "sizeDelta", Activator.CreateInstance(vec2, 260f, 20f));
+                Align(txt);
+            }
+            catch (Exception e) { ModPackLog.VerboseInfo("clock row rect: " + e.Message); }
+        }
+
+        /// <summary>TMP 默认 TopLeft；这里的行贴在面板左边，需要中线左对齐。</summary>
+        private static void Align(object txt)
+        {
+            PropertyInfo p = txt == null ? null : txt.GetType().GetProperty("alignment",
+                BindingFlags.Public | BindingFlags.Instance);
+            if (p == null) return;
+            string want = p.PropertyType.Name == "TextAnchor" ? "MiddleLeft" : "Left";
+            try { Set(txt, "alignment", Enum.Parse(p.PropertyType, want)); }
             catch (Exception) { }
         }
 

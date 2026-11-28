@@ -66,7 +66,7 @@ namespace IFZ.ModPack
         /// <summary>Tear the native window down when the room or the run ends.</summary>
         private static void CloseNative()
         {
-            if (_popup == null) return;
+            if (!NativeMount.Alive(_popup)) { _popup = null; return; }
             try
             {
                 MethodInfo reset = _popup.GetType().GetMethod("ResetPopup",
@@ -173,6 +173,14 @@ namespace IFZ.ModPack
                 ModPackHud.SetDecision("");
                 return;
             }
+            // 原生弹窗打不开时，HUD 上那串编号看着像能按，实际没有按键处理——键盘
+            // 1-4 是游戏的建造/选人键，这里刻意不抢。不明说的话玩家会一直等一个
+            // 按不出来的菜单，最后只能靠过期结算。
+            _text += "\n<color=#8FA3B0>（游戏弹窗本次没能打开："
+                     + (_current.ExpiresOnDay >= 0
+                        ? "第 " + _current.ExpiresOnDay + " 天还没结果，就按默认处理。"
+                        : "这一条没有期限，会一直挂着，直到本局结束。")
+                     + "）</color>";
             ModPackHud.SetDecision(_text);
         }
 
@@ -191,10 +199,27 @@ namespace IFZ.ModPack
         private static int _bindFailures;
 
         /// <summary>True once the game's own popup answered a prompt.</summary>
-        public static bool UsesNativePopup { get { return _popup != null; } }
+        public static bool UsesNativePopup { get { return NativeMount.Alive(_popup); } }
+
+        /// <summary>
+        /// 主菜单里没有 HUD 画布，问题只能靠游戏自己的弹窗显示。调用方（启动期的
+        /// 提示、自动更新）先问这一句，弹不出来的话就别假装问过了——玩家看不到的
+        /// 问题会一直挂在队列里，把后面真正的诉求堵住。
+        /// </summary>
+        public static bool NativeReady { get { return BindPopup(); } }
 
         private static bool BindPopup()
         {
+            // 换场景会把 DecisionPopupController 一起销毁，但 _popup 声明成 object：
+            // 对已销毁的 UnityEngine.Object 做 != null 仍是 true。于是整局后续的诉求
+            // 都往废墟上调 Show，每次抛 MissingReferenceException 被吞掉，玩家只看到
+            // HUD 上一段点不动的文字。必须用 op_Implicit 判活并重新绑定。
+            if (_popup != null && !NativeMount.Alive(_popup))
+            {
+                ModPackLog.VerboseInfo("decision popup died with its scene; rebinding");
+                _popup = null;
+                _bindFailures = 0;
+            }
             if (_popup != null) return true;
             if (_bindFailures >= 3) return false;
             try
