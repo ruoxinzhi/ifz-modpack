@@ -3243,11 +3243,18 @@ def main():
           and cfg_json.get("Update", {}).get("Enabled") is True,
           "没读到配置就不该联网：默认值是「开」，会让关掉更新的人白发一次请求")
     check("Stage 116 updates are only checked on the main menu",
-          "if (ModPackRunner.GameStarted()) return;" in upd
+          "bool inGame = ModPackRunner.GameStarted();" in upd
+          and "if (inGame) return;" in upd
           and "_offerTried = false;" in upd
           and "if (!_gameTold)" in upd
           and "回主菜单再更新" in upd,
           "在尸潮中间弹更新框，玩家只会点掉，然后抱怨卡了一下；游戏里只留一行 HUD 提示")
+    check("Stage 118 coming back from a run re-arms the check, a staged package does not",
+          "else if (_wasInGame)" in upd
+          and "_wasInGame = true;" in upd
+          and "if (!CanRearm(_state)) return;" in upd
+          and "return state != 2 && state != 3;" in upd,
+          "玩家不重启游戏连着打几局，主菜单里也该看到新版本；但已下载待装那份重查会再下一遍")
     check("Stage 116 the prompt waits for the privacy notice to close",
           "TelemetryNotice.Pending" in upd
           and "DecisionPanel.NativeReady" in upd

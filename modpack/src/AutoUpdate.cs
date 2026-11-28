@@ -63,6 +63,7 @@ namespace IFZ.ModPack
         private static int _state;         // 0 空闲 1 待询问 2 下载中 3 已就绪 4 失败
         private static bool _offerTried;   // 这一轮主菜单里已经问过（或问不出来）
         private static bool _gameTold;     // 游戏里那一行提示只提一次
+        private static bool _wasInGame;    // 上一帧是否在一局里，用来认「刚回到主菜单」
         private static bool _notified;     // 结果已经告知
         private static bool _playerAsked;  // 玩家点过「现在下载」：失败必须告诉他
         private static bool _cleaned;      // 退出收尾只做一次，热重载不能删掉已下载的包
@@ -113,16 +114,30 @@ namespace IFZ.ModPack
             _booted = false;
         }
 
-        /// <summary>配置热重载或换局时清掉一次性状态，但不打断已在跑的下载。</summary>
+        /// <summary>
+        /// 从一局回到主菜单时清掉一次性状态，延迟过后重新查一次。下载中、已下载待装
+        /// 这两种状态直接跳过：staged 里那份已经校验好了，重查只会让它再问一遍、
+        /// 再下一遍，而玩家退出时本来就会装上。
+        /// </summary>
         public static void Reset()
         {
+            if (!CanRearm(_state)) return;
             _elapsed = 0f;
             _checked = false;
             _offerTried = false;
             _gameTold = false;
             _notified = false;
-            if (_state != 2) _state = 0;
+            _state = 0;
             _error = "";
+        }
+
+        /// <summary>
+        /// 下载中（2）和已下载待装（3）不能被重新武装：前者会叠出第二个下载线程，
+        /// 后者会重新问一遍、再下一遍，而 staged 里那一份已经校验好了。
+        /// </summary>
+        internal static bool CanRearm(int state)
+        {
+            return state != 2 && state != 3;
         }
 
         /// <summary>
@@ -164,13 +179,28 @@ namespace IFZ.ModPack
         public static void Tick()
         {
             if (!_booted || !_enabled) return;
+
+            // GameStarted() 是一次反射静态字段读，一帧只取一次，下面各分支共用。
+            bool inGame = ModPackRunner.GameStarted();
+            if (inGame)
+            {
+                _wasInGame = true;
+            }
+            else if (_wasInGame)
+            {
+                // 从一局退回来：重新武装，delay 过后再问一次 GitHub。玩家不重启游戏
+                // 连着打好几局，主菜单里也该看到这期间发出去的新版本。
+                _wasInGame = false;
+                Reset();
+            }
+
             if (!_checked)
             {
                 _elapsed += Time.unscaledDeltaTime;
                 if (_elapsed < _delay) return;
                 _checked = true;
                 // 只在主菜单检查：游戏里弹更新框既打断节奏，也可能在尸潮中间被忽略。
-                if (ModPackRunner.GameStarted()) return;
+                if (inGame) return;
                 StartCheck();
                 return;
             }
@@ -178,7 +208,7 @@ namespace IFZ.ModPack
             {
                 // 玩家没等提示就开打了：算这一轮问过，回到主菜单时再问。
                 // 一个没有期限的问题带进游戏，会把后面真正的诉求堵在队列里。
-                if (ModPackRunner.GameStarted())
+                if (inGame)
                 {
                     _offerTried = false;
                     if (!_gameTold)
@@ -206,7 +236,7 @@ namespace IFZ.ModPack
                 // 下载完成不是问题，是一句通知：玩家在游戏里就别打断他，
                 // 反正退出时会装好，下次启动自然就是新版。
                 _notified = true;
-                if (ModPackRunner.GameStarted())
+                if (inGame)
                 {
                     ModPackHud.SetStatus("v" + _remote + " 已下载 · 退出游戏后自动安装", TellSeconds);
                     return;

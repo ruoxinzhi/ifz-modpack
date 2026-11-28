@@ -571,6 +571,13 @@ public static class Program
               && !AutoUpdate.IsTrustedHost("githubusercontent.com"), 
               "附件现在 302 到 release-assets.githubusercontent.com");
 
+        // 回到主菜单会重新武装一次；但下载中和已下载待装不能被清掉，否则会再问一遍、
+        // 再下一遍，而 staged 里那份已经校验好了。
+        check("Stage 118 returning to the main menu rearms an idle, offered or failed check",
+              AutoUpdate.CanRearm(0) && AutoUpdate.CanRearm(1) && AutoUpdate.CanRearm(4)
+              && !AutoUpdate.CanRearm(2) && !AutoUpdate.CanRearm(3),
+              "0 空闲 / 1 待询问 / 4 失败 可重来；2 下载中 / 3 已就绪 必须保持");
+
         byte[] payload = System.Text.Encoding.UTF8.GetBytes(
             "the bytes must come back byte for byte, name aside");
         byte[] stored = Zip(payload, "IFZ.ModPack.dll", 0);
