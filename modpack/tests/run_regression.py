@@ -3281,6 +3281,28 @@ def main():
           "CleanupPreviousRun();" in upd and "丢掉上次没装上的暂存包" in upd,
           "留着一个几周前的包，下次退出时会偷偷换上一个旧的")
 
+    # ---- Stage 119: 启动期提示的时机与队列归属 ----
+    # 2026-11-28 实测那一局的三个时间戳：bootstrap 16:32:52、更新提示 16:33:36、
+    # 主菜单真正建好 16:34:37。提示比菜单早一分钟，随后被 20 秒补重试的
+    # FactionPatches.Apply -> RemoveAll -> DecisionPanel.Reset 清掉，玩家什么都没看到。
+    faction = (MOD / "src" / "FactionSystem.cs").read_text(encoding="utf-8")
+    menu_src = (MOD / "src" / "MenuInject.cs").read_text(encoding="utf-8")
+    tele_src = (MOD / "src" / "Telemetry.cs").read_text(encoding="utf-8")
+    check("Stage 119 re-applying a layer never wipes the whole prompt queue",
+          "DecisionPanel.Reset();" not in faction
+          and "FactionControl.Reset();" in faction,
+          "Apply 开头就是 RemoveAll，启动的补重试会把别的层刚排上队的诉求一起清掉")
+    check("Stage 119 boot-time prompts count from the main menu, not from the process",
+          "public static float MenuAwakeAt" in menu_src
+          and "UnityEngine.Time.unscaledTime;" in menu_src
+          and "MenuInject.MenuAwakeAt > 0f" in upd
+          and "MenuInject.MenuAwakeAt > 0f" in notice,
+          "慢启动时「几秒后」落在 loading 屏上：弹窗看不见，场景重建还会把它吞掉")
+    check("Stage 119 the privacy notice waits for the config instead of reading it as off",
+          "if (!Telemetry.Booted) return;" in notice
+          and "public static bool Booted { get { return _booted; } }" in tele_src,
+          "配置没读进来时 Enabled 恒为 false，旧代码顺手置位 _done，这一次运行就再也不弹了")
+
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({
         "checks": results, "passed": passed, "total": len(results),

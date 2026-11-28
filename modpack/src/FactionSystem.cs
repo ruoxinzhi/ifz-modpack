@@ -501,7 +501,10 @@ namespace IFZ.ModPack
             _applied = false;
             _s = null;
             FactionControl.Reset();
-            DecisionPanel.Reset();
+            // 这里**不能**调 DecisionPanel.Reset()：Apply 开头就会走 RemoveAll，而启动时
+            // 配置没就绪会 20 秒后补重试一次，把这段窗口里别的层（自动更新、隐私提示）
+            // 刚排上队的诉求一起清掉。2026-11-28 实测：更新提示 16:33:36 弹出，
+            // 16:34:05 补重试一过就没了。关 mod 的那条路径自己会做整面板复位。
         }
 
         public static void Tick()

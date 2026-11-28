@@ -23,6 +23,7 @@ namespace IFZ.ModPack
         private const string HarmonyId = "ifz.modpack.menu";
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
         private static bool _applied;
+        private static float _menuAwakeAt;
         // Remember what we overwrote so disabling co-op restores the game's own button.
         private static object _takenButton;     // bugReportBtn MenuButton component
         private static object _takenGo;         // its GameObject
@@ -63,6 +64,14 @@ namespace IFZ.ModPack
         private static NetMenuConfig.Draft _draft = new NetMenuConfig.Draft();
 
         public static bool Applied { get { return _applied; } }
+
+        /// <summary>
+        /// 最近一次原生主菜单 Awake 的时刻（unscaledTime），0 表示这次运行还没见过菜单。
+        /// 启动期的计时必须以它为起点：从进程起来算的话，慢启动时「6 秒」落在 loading
+        /// 屏上，弹窗要么看不见，要么被随后的场景重建吞掉（2026-11-28 实测：
+        /// bootstrap 16:32:52、提示 16:33:36、菜单真正建好 16:34:37）。
+        /// </summary>
+        public static float MenuAwakeAt { get { return _menuAwakeAt; } }
 
         private static bool Bind()
         {
@@ -412,6 +421,8 @@ namespace IFZ.ModPack
 
         public static void AwakePostfix(object __instance)
         {
+            // 主菜单真正建好的那一刻，启动期计时（隐私提示、更新检查）从这里起算。
+            _menuAwakeAt = UnityEngine.Time.unscaledTime;
             // Refresh borrowed material on every native menu wake (including scene reloads),
             // independent of the one-shot button injection below.
             try { NativeSkin.Ensure(__instance); }

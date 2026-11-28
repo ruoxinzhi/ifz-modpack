@@ -61,6 +61,8 @@ namespace IFZ.ModPack
         private static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
         public static bool Enabled { get { return _enabled; } }
+        /// <summary>配置读过了。没读过之前 Enabled 恒为 false，不能当成「玩家关了」。</summary>
+        public static bool Booted { get { return _booted; } }
         public static string SessionId { get { return _session; } }
         public static int Queued { get { lock (Gate) return Queue.Count; } }
 

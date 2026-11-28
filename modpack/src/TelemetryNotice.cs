@@ -38,12 +38,20 @@ namespace IFZ.ModPack
         public static void Tick()
         {
             if (_done) return;
+            // 配置还没读进来时 Telemetry.Enabled 还是 false。以前这里会被当成
+            // 「玩家关了遥测」，顺手把 _done 置位，于是这一次运行再也不会弹——
+            // 而启动永远超过 2.5 秒，等于这条提示从来没生效过（2026-11-28 实测）。
+            if (!Telemetry.Booted) return;
             _elapsed += Time.unscaledDeltaTime;
-            if (_elapsed < DelaySeconds) return;
-            _done = true;
-
-            if (!Telemetry.Enabled) return;
+            if (!Telemetry.Enabled) { _done = true; return; }
             if (ModPackRunner.GameStarted()) return;
+            // 起点是主菜单真正建好的那一刻：loading 屏上弹出来玩家看不见，
+            // 场景一重建还会把它跟着销毁。
+            float since = MenuInject.MenuAwakeAt > 0f
+                ? Time.unscaledTime - MenuInject.MenuAwakeAt
+                : _elapsed;
+            if (since < DelaySeconds) return;
+            _done = true;
 
             if (DecisionPanel.ShowMessage(Body, "测试版说明", "我知道了",
                     delegate { _showing = false; }))

@@ -196,11 +196,16 @@ namespace IFZ.ModPack
 
             if (!_checked)
             {
-                _elapsed += Time.unscaledDeltaTime;
-                if (_elapsed < _delay) return;
-                _checked = true;
                 // 只在主菜单检查：游戏里弹更新框既打断节奏，也可能在尸潮中间被忽略。
                 if (inGame) return;
+                _elapsed += Time.unscaledDeltaTime;
+                // 起点是主菜单真正建好的那一刻。从进程起来算的话，慢启动时的「6 秒」
+                // 还停在 loading 屏上，弹窗玩家看不见，场景一重建还会把它吞掉。
+                float waited = MenuInject.MenuAwakeAt > 0f
+                    ? Time.unscaledTime - MenuInject.MenuAwakeAt
+                    : _elapsed;
+                if (waited < _delay) return;
+                _checked = true;
                 StartCheck();
                 return;
             }
@@ -387,6 +392,9 @@ namespace IFZ.ModPack
                 Resolve = delegate { Skip(); }
             });
             DecisionPanel.Push(d);
+            // 「弹了没」必须留痕：这一条原来没有日志，出问题时只能从「后面什么都没有」
+            // 反推，分不清是没弹、弹了被清掉、还是弹了没人点。
+            ModPackLog.Info("update: 已弹出更新提示 v" + _remote);
         }
 
         private static void Skip()
