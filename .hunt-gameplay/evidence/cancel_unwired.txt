@@ -1,4 +1,0 @@
-# Cancel declared, documented Recall -- modpack/src/NetTrade.cs
-167: /// <summary>Recall: whatever is still in the carts turns around.</summary>
-168: public static bool Cancel(string owner, int id)
-175: c.Leg = 1;

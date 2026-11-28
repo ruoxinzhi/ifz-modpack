@@ -57,11 +57,13 @@ namespace IFZ.ModPack
     public static class DecoyControl
     {
         private static object _squad;
-        private static float _startedAt;
         private static float _hoursLeft;
-        private static float _hourCursor;      // game-seconds timestamp of the next hourly settlement
-        private static float _lastSample;      // F-008: GameplayTime rewinds on load, re-anchor
-        private static float _cooldownUntil;
+        private static float _paidHoursLeft;
+        private static float _hourSeconds;
+        private static float _ammoPerHour;
+        private static float _lastSample;
+        private static bool _hasSample;
+        private static float _cooldownRemaining;
         private static int _redirects;
         private static string _stopReason = "";
 
@@ -71,58 +73,89 @@ namespace IFZ.ModPack
         public static int Redirects { get { return _redirects; } }
         public static string StopReason { get { return _stopReason; } }
 
-        /// <summary>Starts a decoy. Returns null on success or a human-readable refusal.</summary>
-        public static string TryStart(object squad, DecoySection s, float now, float ammoStock)
+        // A rewind changes the clock origin, never the time still owed. Sample even
+        // while inactive so the cooldown cannot stay anchored to an older save.
+        // A non-positive sample means "the gameplay clock is not readable yet" - anchoring
+        // to it would turn the first real reading into hours of imaginary elapsed time.
+        private static float SampleClock(float now)
+        {
+            if (now <= 0f) return 0f;
+            float elapsed = _hasSample && now > _lastSample ? now - _lastSample : 0f;
+            _lastSample = now;
+            _hasSample = true;
+            _cooldownRemaining = Mathf.Max(0f, _cooldownRemaining - elapsed);
+            return elapsed;
+        }
+
+        /// <summary>
+        /// Prepay at most one hour, then prepay each remaining segment at its boundary.
+        /// A final fractional hour is charged proportionally; expiry never charges again.
+        /// The optional payer lets the offline harness drive the same state machine.
+        /// </summary>
+        public static string TryStart(object squad, DecoySection s, float now, float ammoStock,
+            Func<float, bool> consumeAmmo = null)
         {
             if (s == null || !s.Enabled) return "诱饵未启用";
             if (squad == null) return "未选择小队";
             if (Active) return "已有一个诱饵在运作";
-            if (now < _cooldownUntil) return "诱饵冷却中";
-            if (s.AmmoPerHour > 0f && ammoStock < s.AmmoPerHour) return "弹药不足";
+            SampleClock(now);
+            if (_cooldownRemaining > 0f) return "诱饵冷却中";
+            if (s.DurationHours <= 0f || float.IsNaN(s.DurationHours)
+                || float.IsInfinity(s.DurationHours)) return "诱饵时长无效";
+            if (float.IsNaN(s.AmmoPerHour) || float.IsInfinity(s.AmmoPerHour)) return "弹药消耗无效";
+
+            float firstHours = Mathf.Min(1f, s.DurationHours);
+            if (s.AmmoPerHour > 0f
+                && (float.IsNaN(ammoStock) || ammoStock < s.AmmoPerHour * firstHours)) return "弹药不足";
+            float affordable = s.AmmoPerHour > 0f ? ammoStock / s.AmmoPerHour : s.DurationHours;
+            float hours = Mathf.Min(s.DurationHours, affordable);
+            if (hours <= 0f || float.IsNaN(hours)) return "弹药不足";
+            if (s.AmmoPerHour > 0f && consumeAmmo != null
+                && !consumeAmmo(s.AmmoPerHour * firstHours)) return "弹药不足";
 
             _squad = squad;
-            _startedAt = now;
-            // The status line must not promise six hours when the squad only carries one.
-            float affordable = s.AmmoPerHour > 0f ? ammoStock / s.AmmoPerHour : s.DurationHours;
-            _hoursLeft = Mathf.Min(s.DurationHours, affordable);
-            float hour = GameBridge.HourSeconds;
-            if (hour <= 0f) hour = 60f;
-            _hourCursor = now + hour;
-            _lastSample = now;
+            _hoursLeft = hours;
+            _paidHoursLeft = firstHours;
+            _hourSeconds = GameBridge.HourSeconds;
+            if (_hourSeconds <= 0f) _hourSeconds = 60f;
+            _ammoPerHour = Mathf.Max(0f, s.AmmoPerHour);
             _redirects = 0;
             _stopReason = "";
             return null;
         }
 
-        /// <summary>Hourly ammunition burn, expiry and squad-death checks. Returns the stop reason if it ended.</summary>
+        /// <summary>Advance paid segments, check squad death and charge only future time.</summary>
         public static string Tick(DecoySection s, float now, bool squadAlive,
             Func<float, bool> consumeAmmo)
         {
+            float elapsed = SampleClock(now);
             if (s == null || !Active) return null;
-
-            // F-008: an older save resets GameplayTime to 0. Re-anchor instead of freezing.
-            if (now < _lastSample)
-            {
-                _lastSample = now;
-                _hourCursor = now + GameBridge.HourSeconds;
-                return null;
-            }
-            _lastSample = now;
-
             if (!squadAlive) { Stop("小队已溃散", now, s); return _stopReason; }
 
-            float hour = GameBridge.HourSeconds;
-            if (hour <= 0f) hour = 60f;
-            while (DecoyMath.SettlementDue(now, _hourCursor, hour) && Active)
+            while (Active && elapsed > 0f)
             {
-                _hourCursor += hour;
-                _hoursLeft -= 1f;
-                if (s.AmmoPerHour > 0f)
+                float segmentSeconds = Mathf.Min(_paidHoursLeft, _hoursLeft) * _hourSeconds;
+                float advanced = Mathf.Min(elapsed, segmentSeconds);
+                float hours = advanced / _hourSeconds;
+                elapsed -= advanced;
+                _hoursLeft = Mathf.Max(0f, _hoursLeft - hours);
+                _paidHoursLeft = Mathf.Max(0f, _paidHoursLeft - hours);
+                if (_hoursLeft <= 0.000001f)
                 {
-                    bool paid = consumeAmmo != null ? consumeAmmo(s.AmmoPerHour) : true;
-                    if (!paid) { Stop("弹药耗尽", now, s); return _stopReason; }
+                    Stop("诱饵到期", now, s);
+                    return _stopReason;
                 }
-                if (_hoursLeft <= 0f) { Stop("诱饵到期", now, s); return _stopReason; }
+                if (_paidHoursLeft <= 0.000001f)
+                {
+                    float nextHours = Mathf.Min(1f, _hoursLeft);
+                    if (_ammoPerHour > 0f && consumeAmmo != null
+                        && !consumeAmmo(_ammoPerHour * nextHours))
+                    {
+                        Stop("弹药耗尽", now, s);
+                        return _stopReason;
+                    }
+                    _paidHoursLeft = nextHours;
+                }
             }
             return null;
         }
@@ -130,10 +163,11 @@ namespace IFZ.ModPack
         public static void Stop(string reason, float now, DecoySection s)
         {
             if (!Active) return;
+            SampleClock(now);
             _stopReason = reason;
-            _cooldownUntil = now + (s != null ? s.CooldownHours : 0f) * GameBridge.HourSeconds;
+            _cooldownRemaining = Mathf.Max(0f, s != null ? s.CooldownHours : 0f) * GameBridge.HourSeconds;
             _squad = null;
-            _hoursLeft = 0f;
+            _hoursLeft = _paidHoursLeft = 0f;
         }
 
         /// <summary>The decoy target if the given position is inside the radius, else null.</summary>
@@ -158,11 +192,11 @@ namespace IFZ.ModPack
         public static void Reset()
         {
             _squad = null;
-            _startedAt = 0f;
-            _hoursLeft = 0f;
-            _hourCursor = 0f;
+            _hoursLeft = _paidHoursLeft = 0f;
+            _hourSeconds = _ammoPerHour = 0f;
             _lastSample = 0f;
-            _cooldownUntil = 0f;
+            _hasSample = false;
+            _cooldownRemaining = 0f;
             _redirects = 0;
             _stopReason = "";
         }
@@ -238,11 +272,9 @@ namespace IFZ.ModPack
             if (squad == null) return "decoy: no squad selected";
 
             string refusal = DecoyControl.TryStart(squad, s, GameBridge.Now,
-                GameBridge.ResourceQuantity("res_ammo"));
+                GameBridge.ResourceQuantity("res_ammo"),
+                delegate (float amount) { return GameBridge.ConsumeResource("res_ammo", amount); });
             if (refusal != null) return "decoy: " + refusal;
-
-            // Pay the first hour up front so a start is never free.
-            if (s.AmmoPerHour > 0f) GameBridge.ConsumeResource("res_ammo", s.AmmoPerHour);
             return "decoy: armed";
         }
 
@@ -431,18 +463,12 @@ namespace IFZ.ModPack
             return true;
         }
 
-        private static object _aliveSquad;      // last squad we checked
-        private static bool _aliveCached;
-        private static bool _aliveHasCache;
-
         private static bool SquadAlive()
         {
             object squad = DecoyControl.Squad;
             if (squad == null) return false;
-            // The squad reference is stable across frames; re-running a reflected IsEmpty
-            // plus GameBridge.Alive every frame was pure waste on the decoy hot path.
-            if (_aliveHasCache && ReferenceEquals(squad, _aliveSquad)) return _aliveCached;
-
+            // Membership and Unity native lifetime can change without changing this
+            // managed reference. Cache metadata, never the mutable alive result.
             bool alive = true;
             if (_isEmpty != null)
             {
@@ -454,9 +480,6 @@ namespace IFZ.ModPack
                 catch (Exception) { /* fall through to the null check */ }
             }
             if (alive) alive = GameBridge.Alive(squad);
-            _aliveSquad = squad;
-            _aliveCached = alive;
-            _aliveHasCache = true;
             return alive;
         }
 

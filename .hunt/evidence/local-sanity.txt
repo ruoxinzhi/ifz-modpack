@@ -1,4 +1,0 @@
-M26 every order runs locally | caught | FAIL  Stage 44 nothing that decides life, money or ownership runs locally
-M27 our own destination forgotten | caught | FAIL  Stage 44 our own order is not undone by the next host update | last=0,0
-byte-for-byte restored=True
-final regression = REGRESSION: PASS 123 / 123 -> regression-report.json

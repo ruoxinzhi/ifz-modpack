@@ -1,4 +1,0 @@
-M21 wave strength dropped | caught | FAIL  Stage 41 a wave travels with its exact composition
-M20b suppression has no effect | caught | FAIL  Stage 41 a suppressed guest says who owns the waves | ʬ�����ɷ���ͳһ�·�
-byte-for-byte restored=True
-final regression = REGRESSION: PASS 109 / 109 -> regression-report.json

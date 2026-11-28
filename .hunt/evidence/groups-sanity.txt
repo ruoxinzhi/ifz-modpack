@@ -1,4 +1,0 @@
-M16 re-order every tick | caught | FAIL  Stage 39 small drifts do not restart the walk cycle
-M17 squad strength dropped | caught | FAIL  Stage 39 a squad travels with its identity, look and strength
-byte-for-byte restored=True
-final regression = REGRESSION: PASS 103 / 103 -> regression-report.json

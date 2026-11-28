@@ -15,6 +15,7 @@ namespace IFZ.ModPack
     public static class GameBridge
     {
         private static bool _timeResolved;
+        private static float _lastTimeResolveAttempt = -1f;
         private static Type _timeType;
         private static PropertyInfo _pNow;
         private static PropertyInfo _pHour;
@@ -38,6 +39,7 @@ namespace IFZ.ModPack
         public static void Reset()
         {
             _timeResolved = false;
+            _lastTimeResolveAttempt = -1f;
             _timeType = null;
             _pNow = _pHour = _pDay = _pHourSeconds = _pDaySeconds = _pPaused = null;
             _stockrooms = null;
@@ -54,9 +56,15 @@ namespace IFZ.ModPack
         private static void EnsureTime()
         {
             if (_timeResolved) return;
-            _timeResolved = true;
+            float now;
+            try { now = Time.time; }
+            catch (Exception) { now = 0f; }
+            if (_lastTimeResolveAttempt >= 0f && now >= _lastTimeResolveAttempt &&
+                now - _lastTimeResolveAttempt < 5f) return;
+            _lastTimeResolveAttempt = now;
             _timeType = ReflectionUtil.FindType("Controllers.Time.TimeController");
             if (_timeType == null) return;
+            _timeResolved = true;
             const BindingFlags flags = BindingFlags.Public | BindingFlags.Static;
             // RefCache resolves once, logs a single Warn on a miss and invalidates on
             // assembly change. These six are required: without them every timed system drifts.
@@ -68,6 +76,19 @@ namespace IFZ.ModPack
             _pPaused = RefCache.Property(_timeType, "IsPaused", true);
         }
 
+        /// <summary>True once the game's gameplay clock has been resolved.</summary>
+        public static bool TimeKnown
+        {
+            get { EnsureTime(); return _pNow != null; }
+        }
+
+        /// <summary>
+        /// Gameplay seconds. Returns 0 while the clock type is still missing: Unity's
+        /// Time.time is wall-clock, so mixing it in here made a pause or a speed change
+        /// drift every timed layer, and the switch to the real clock on the next retry
+        /// looked like elapsed time. 0 is the "unknown" sentinel the callers already
+        /// guard with `now <= 0`; a wall clock would silently pass that guard.
+        /// </summary>
         public static float Now
         {
             get
@@ -78,8 +99,7 @@ namespace IFZ.ModPack
                     try { return Convert.ToSingle(_pNow.GetValue(null, null)); }
                     catch (Exception) { }
                 }
-                try { return Time.time; }
-                catch (Exception) { return 0f; }
+                return 0f;
             }
         }
 

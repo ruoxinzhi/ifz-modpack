@@ -13,6 +13,18 @@ namespace IFZ.ModPack
         public float RewardAmount;
     }
 
+    /// <summary>
+    /// 运行时遥测。只收「能判定问题」的字段，不收玩家内容（房间名、聊天、存档）。
+    /// </summary>
+    [Serializable]
+    public class TelemetrySection
+    {
+        /// <summary>上传到大厅服务器。关掉后仍然写本地 IFZ.Telemetry.jsonl，方便现场取证。</summary>
+        public bool Enabled = true;
+        /// <summary>自定义上报地址；留空则用联机大厅的第一个地址。</summary>
+        public string Endpoint = "";
+    }
+
     [Serializable]
     public class ContractSection
     {
@@ -45,6 +57,7 @@ namespace IFZ.ModPack
         public static int NextIssueDay { get; private set; }
 
         private static int _lastDay = -1;
+        private static float _lastNow = -1f;
 
         /// <summary>Test seam: the host asserts payouts without a stockroom.</summary>
         public static Action<string, float> RewardSink;
@@ -56,6 +69,7 @@ namespace IFZ.ModPack
             Active = null;
             Issued = Completed = Failed = 0;
             _lastDay = today;
+            _lastNow = -1f;
             NextIssueDay = Armed ? today + 1 : 0;
         }
 
@@ -70,17 +84,21 @@ namespace IFZ.ModPack
         /// <summary>Readings: food, ammo, wood, lairs. -1 means "probe failed".</summary>
         public static bool OnDay(int day, float food, float ammo, float wood, int lairs)
         {
+            return OnDay(day, food, ammo, wood, lairs, GameBridge.Now);
+        }
+
+        public static bool OnDay(int day, float food, float ammo, float wood, int lairs, float now)
+        {
             ContractSection s = Settings;
             if (!Armed || s == null || !s.Enabled) return false;
-            // F-008: reading an older save rewinds the day counter. Re-anchor and keep running.
-            // audit F-004: drop the stale in-flight chore (its baseline belongs to the
-            // old save) and re-arm the issue schedule on the new timeline.
-            if (day < _lastDay)
+            // 同一天内读档也会使 GameplayTime 回退，必须先于每日去重检测。
+            bool rewound = now < _lastNow || day < _lastDay;
+            _lastNow = now;
+            if (rewound)
             {
                 _lastDay = day;
                 Active = null;
-                if (Settings != null)
-                    NextIssueDay = day + Math.Max(1, Settings.DaysBetween);
+                NextIssueDay = day + Math.Max(1, s.DaysBetween);
                 return false;
             }
             if (day == _lastDay) return false;
@@ -294,11 +312,12 @@ namespace IFZ.ModPack
         {
             if (!_armed || _s == null) return;
             int day = GameBridge.Day;
+            float now = GameBridge.Now;
             float food = GameBridge.ResourceQuantity("res_food_rations");
             float ammo = GameBridge.ResourceQuantity("res_ammo");
             float wood = GameBridge.ResourceQuantity("res_wood");
             int lairs = SecurityControl.LairsCleared;
-            ContractBoard.OnDay(day, food, ammo, wood, lairs);
+            ContractBoard.OnDay(day, food, ammo, wood, lairs, now);
         }
 
         public static void Pay(string resource, float amount)

@@ -1,4 +1,0 @@
-M59 dead units accumulate again | caught | FAIL  Stage 56 dead units no longer accumulate forever | the per-unit history used to keep
-M58c resolve cache disabled | caught | FAIL  Stage 56 container lookups are cached, not resolved per call | the cache branch must
-restored=True
-final=REGRESSION: PASS 179 / 179 -> regression-report.json

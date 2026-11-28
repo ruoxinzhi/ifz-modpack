@@ -442,8 +442,10 @@ def main():
     check("Stage 22 the decoy costs something real and can fail",
           "res_ammo" in decoy and "GameBridge.ConsumeResource" in decoy
           and "CooldownHours" in decoy and "StopReason" in decoy
-          and "now < _lastSample" in decoy,
-          "ammunition per hour, cooldown, squad death, rewind re-anchor (F-008)")
+          and "float elapsed = _hasSample && now > _lastSample ? now - _lastSample : 0f;"
+          in decoy,
+          "ammunition per hour, cooldown, squad death, rewind re-anchor (F-008): "
+          "a backwards clock yields zero elapsed instead of a negative one")
 
     loadspeed = (MOD / "src" / "LoadSpeed.cs").read_text(encoding="utf-8")
     check("Stage 22 load speed cuts waits structurally, no caches",
@@ -472,6 +474,15 @@ def main():
                                     "ContractPatches.RemoveAll()",
                                     "DecisionPanel.Reset()")),
           "hot reload tears the queued cards down too")
+    replay_loop = runner.split("if (_config.ReapplyIntervalSeconds > 0)")[1].split(
+        "private int ApplyAll")[0]
+    check("Stage 30 periodic replay is in-memory, not a file poll",
+          "ConfigOverrideEngine.Apply(_config);" in replay_loop
+          and "PerformanceEngine.Apply(_config.Performance, false);" in replay_loop
+          and "ModPackConfig.Load()" not in replay_loop,
+          "the interval loop keeps already-loaded values applied when the game rewrites "
+          "its own Configs; Reload() is the one path that re-reads modpack.json and "
+          "reapplies every layer")
     check("Stage 30 presets emit both sections per profile",
           all(k in builder for k in ("DISTURBANCE = {", "CONTRACTS = {",
                                      '"Disturbance": DISTURBANCE[profile]',
@@ -483,7 +494,9 @@ def main():
           "all 4 profiles carry both blocks; vanilla-plus keeps them off")
     check("Stage 30 chores read live probes and never pay on an unknown reading",
           "if (eligible == 0) return null;" in chores
-          and "Active = null;" in chores and "NextIssueDay = day + Math.Max(1, Settings.DaysBetween);" in chores
+          and "bool[] ok = { true, food >= 0f, ammo >= 0f, wood >= 0f, lairs >= 0 };" in chores
+          and "Active = null;" in chores
+          and "NextIssueDay = day + Math.Max(1, s.DaysBetween);" in chores
           and "GameBridge.ResourceQuantity" in chores
           and "SecurityControl.LairsCleared" in chores,
           "F-009 safe branch: an unreadable stockroom cannot hand out free supplies")
@@ -989,11 +1002,26 @@ def main():
           and menu.index("StartMode") < menu.index("ApplyAndClose"),
           "one 开始联机 button uses the selected card, then queues the session")
     check("Stage 51 panel labels stay inside the 680px card",
-          'Text(panel, "1  选玩法", 17, -235f' in menu
-          and 'Text(panel, "2  连接设置", 17, -210f' in menu
-          and '"正在找同一WiFi里的房间…", 13, -100f, -182f, 420f' in menu
+          'Text(panel, "1  选玩法", 17, -208f' in menu
+          and 'Text(panel, "2  连接设置", 17, -238f' in menu
+          and '"正在找同一WiFi里的房间…", 13, -108f' in menu
           and "搜索中…（也可以手动填地址）" not in menu,
-          "left-aligned text is centered at -340 + width/2, not at the old -268")
+          "左边界统一到 -308（面板 -340 + 32 内边距）；越界由 ui_preview 兜底")
+    check("Stage 51 TMP labels get an explicit alignment",
+          menu.count("private static void Align(object txt, string name)") == 1
+          and pausemenu.count("private static void Align(object txt, string name)") == 1
+          and 'p.PropertyType.Name == "TextAnchor"' in menu
+          and 'p.PropertyType.Name == "TextAnchor"' in pausemenu
+          and 'SetChecked(txt, "alignment", value, "label align " + name)' in menu
+          and 'SetChecked(txt, "alignment", value, "label align " + name)' in pausemenu,
+          "TMP 默认 TopLeft：不设 alignment，按钮标题会贴在按钮左边缘，"
+          "标着居中的说明文字也会一起偏左")
+    check("Stage 51 every button caption is centred",
+          'Text(go, label, 20, 0, 0, w - 12f, h - 6f, "Center");' in menu
+          and 'Text(go, label, 14, 0, 0, w - 8f, h - 4f, "Center");' in menu
+          and 'Text(go, label, 15, 0, 0, w - 12f, h - 4f, "Center");' in pausemenu
+          and 'Text(go, label, 12, 0, 0, w - 8f, h - 4f, "Center");' in pausemenu,
+          "按钮宽度各不相同，文字不居中时每个按钮的内边距都不一样")
     check("Stage 51 the IP field is a wired TMP_InputField",
           'Set(input, "textComponent", textComp)' in menu
           and 'Set(input, "placeholder", phComp)' in menu
@@ -1054,11 +1082,48 @@ def main():
     check("Stage 62 per-tile and per-frame reflection are cached",
           "EnsureTileReflections(cacheParameters)" in loadspeed
           and "cacheType.GetMethod" not in loadspeed
-          and "ReferenceEquals(squad, _aliveSquad)" in decoy,
-          "LoadSpeed resolves 4 helpers once; Decoy reuses a squad liveness verdict")
+          and "Cache metadata, never the mutable alive result." in decoy
+          and "alive = GameBridge.Alive(squad);" in decoy
+          and "_aliveSquad" not in decoy,
+          "LoadSpeed resolves 4 helpers once; Decoy caches the probe metadata but "
+          "re-reads liveness every tick, so a dead squad cannot stay 'alive'")
+
+    # The gameplay clock is the only time base every timed layer agrees on. Unity's
+    # Time.time ignores pause and the speed multiplier, so using it while the game type
+    # is still missing made the first resolved reading look like elapsed time.
+    bridge = (MOD / "src" / "GameBridge.cs").read_text(encoding="utf-8")
+    now_body = bridge.split("public static float Now")[1].split("public static int Hour")[0]
+    check("Stage 62 an unresolved gameplay clock is unknown, not wall-clock",
+          "public static bool TimeKnown" in bridge
+          and "return 0f;" in now_body
+          and "Time.time" not in now_body,
+          "a pause or a speed change must not drift the clock, and the switch to the "
+          "real clock on the next retry must not look like elapsed time")
     # The offline layout oracle: a geometry regression must fail the suite without a
     # game restart. ui_preview.py exits 1 on out-of-card or overlapping controls.
     preview = MOD / "tools" / "ui_preview.py"
+    # 只断言「文件里出现过 OUT OF CARD 这个词」等于没检查：脚本从没被执行过，
+    # 所以 2026-11-27 那次「按钮文字贴左 / Esc 提示掉出卡片」全都没被拦住。
+    preview_out, preview_rc = "", -1
+    try:
+        pv = subprocess.run([sys.executable, str(preview)], capture_output=True,
+                            text=True, encoding="utf-8", errors="replace", timeout=180)
+        preview_out = ((pv.stdout or "") + (pv.stderr or "")).strip()
+        preview_rc = pv.returncode
+    except Exception as e:
+        preview_out = "%s: %s" % (type(e).__name__, e)
+    check("Stage 62 the offline layout oracle runs clean",
+          preview_rc == 0,
+          "ui_preview 退出码 %s | %s" % (preview_rc, preview_out.splitlines()[-1] if preview_out else "无输出"))
+    # 覆盖率也要守：正则一改就会静默少匹配（BigButton 就因此漏检过一整轮），
+    # 只看 issues==0 会把「什么都没检查」当成「没有问题」。
+    pv_controls = 0
+    pv_hit = re.search(r"controls=(\d+)", preview_out or "")
+    if pv_hit:
+        pv_controls = int(pv_hit.group(1))
+    check("Stage 62 the layout oracle keeps its coverage",
+          pv_controls >= 50,
+          "只覆盖到 %d 个控件，低于 50 说明解析漏了（预期 52）" % pv_controls)
     # Base claiming: the host already owns the map HQ; a guest claims one building. A
     # second claim must *move* the base, not stack a second one (which loosened the
     # "all bases lost" defeat condition and left the horde on an abandoned building).
@@ -1128,10 +1193,14 @@ def main():
           and "NetServer.Take()" in patches_src
           and "ServiceAccepts();" in patches_src,
           "one listener serves every seat; the old path accepted exactly one")
+    net_tests = (TESTS / "NetRegressionTests.cs").read_text(encoding="utf-8")
     check("Stage 63 every guest session is ticked",
-          "NetRoom.Snapshot" in patches_src
-          and "ReferenceEquals(guests[i].Session, _session)" in patches_src,
-          "a second joiner's handshake and heartbeat were never serviced")
+          "NetSession[] sessions = _hostSessions.ToArray();" in patches_src
+          and "session.Tick(dt);" in patches_src
+          and "public static List<Entry> Snapshot" in room_src
+          and "两个待握手连接都进入房间" in net_tests,
+          "a second joiner's handshake and heartbeat were never serviced; the host "
+          "now pumps a snapshot of every tracked session once per frame")
     check("Stage 63 leaving stops the listener",
           "NetServer.Stop();" in patches_src
           and "NetRoom.Reset();" in patches_src,
@@ -2205,8 +2274,11 @@ def main():
           'string n = Math.Max(1f, target).ToString("0");' in s80["contracts"],
           "title said 0 while the player still had to deliver 1")
     check("Stage 80 the decoy no longer promises hours it cannot pay for",
-          "_hoursLeft = Mathf.Min(s.DurationHours, affordable);" in s80["decoy"],
-          "8 rounds used to show 6.0 hours and stop after one")
+          "float hours = Mathf.Min(s.DurationHours, affordable);" in s80["decoy"]
+          and "_hoursLeft = hours;" in s80["decoy"]
+          and "ammoStock < s.AmmoPerHour * firstHours" in s80["decoy"],
+          "8 rounds used to show 6.0 hours and stop after one; the starts now refuse "
+          "up front when even the prepaid first segment is unaffordable")
     check("Stage 80 an unpaid faction concession is visible and costs no loyalty",
           "让步没成：" in s80["faction"]
           and "st.Loyalty = FactionMath.AfterConcede" in s80["faction"]
@@ -2378,11 +2450,13 @@ def main():
     combat87 = (MOD / "src" / "CombatPatches.cs").read_text(encoding="utf-8")
     world87 = (MOD / "src" / "NetWorld.cs").read_text(encoding="utf-8")
     check("Stage 87 a bleed tick writes hp instead of calling SubtractHp",
-          '_setHp.Invoke(health, new object[] { left });' in combat87
-          and '_kill.Invoke(health, new object[] { _enemyReason });' in combat87
+          '_setHp.Invoke(health, new object[] { left > 0f ? left : 0f });' in combat87
+          and '_invokeOnDead.Invoke(health, null);' in combat87
           and '_subtractHp.Invoke(health' not in combat87
           and 'health.GetMethod("SetHp", BindingFlags.Public | BindingFlags.Instance)' in combat87,
-          "SubtractHp fires the medkit consumer with no cooldown and clobbers LastDeathReason")
+          "SubtractHp fires the medkit consumer with no cooldown and clobbers "
+          "LastDeathReason; hp is clamped to zero before the death event, so a "
+          "lethal tick cannot write negative hp and heal on the way through Kill")
 
     check("Stage 87 the guest structure reaches the finished state",
           "_stateMachine = structure.GetField(\"StateMachine\"" in world87
@@ -2511,7 +2585,8 @@ def main():
           "none of those could be dialed by a friend")
     check("Stage 93 misleading room/status text is gone from the pause menu",
           '"和战", 30, y, 56, 26' not in pausemenu
-          and '"选为对手", 30, y, 72, 26' in pausemenu
+          and '"选为对手", 28, y, 72, 26' in pausemenu
+          and "向选中者宣战 / 停战" in pausemenu
           and "点行不会立刻开战" in pausemenu
           and '"扫描中"' not in diag
           and '"句柄 " +' not in diag
@@ -2610,9 +2685,9 @@ def main():
           "guests search a name or code; the returned address still dials peer to peer")
     check("Stage 94 lobby url is configurable, with documented defaults",
           "public const string DefaultUrl =" in lobby_src
-          and "http://sg-sgp12.tryaltare.ai:31531" in lobby_src
-          and "http://au3.nodaroo.fun:25927" in lobby_src
-          and lobby_src.count("http://") >= 2
+          and "http://host.noblehost.cc:30811" in lobby_src
+          and "sg-sgp12.tryaltare.ai" not in lobby_src   # 2026-11-27 厂商故障，已下线
+          and lobby_src.count("http://") >= 1
           and "public string LobbyUrl = NetLobby.DefaultUrl;" in patches
           and "public static string LobbyUrl()" in menu
           and "RoomName" in netcfg_src,
@@ -2856,8 +2931,8 @@ def main():
     # ---- Stage 101: fewer things to misunderstand ----
     check("Stage 101 the port box is folded behind 高级",
           "SetActive(_portRow, (join || host) && _advanced)" in menu
-          and '"高级", 268f, 48f, 62f, 24f' in menu,
-          "a field almost nobody changes sat in the middle of the form")
+          and '"高级"' in menu,
+          "折叠逻辑才是契约；按钮坐标交给 ui_preview 查，别再钉死 268/62/24")
     check("Stage 101 the address box asks one question, not three",
           '"朋友的房间"' in menu and '"房间号 / Steam 号 / IP 都行"' in menu,
           "IP / Steam / room code as three parallel labels made players choose "
@@ -2891,9 +2966,9 @@ def main():
           and "_reconnectReason = \"\";" in patches,
           "the HUD used to keep saying 正在重连 3/3 forever")
     check("Stage 105 lobby rows do not overlap the pick button",
-          'Text(_lobbyList, "", 13, -160f' in menu
+          'Text(_lobbyList, "", 13, -135f' in menu
           and 'SmallButton(_lobbyList, "选", 280f' in menu,
-          "the row text covered 90px of the button")
+          "行文字收到 [-325, 55]：原来 -160/430 的左边界是 -375，直接越出面板 -340")
     check("Stage 105 the seat row fits a long name plus the milestone",
           "who.Length > 6" in pausemenu
           and '"里程碑 " + Days[done] + "天"' in (MOD / "src" / "NetMilestone.cs").read_text(encoding="utf-8"),
@@ -2907,44 +2982,13 @@ def main():
           "losing the network meant quitting to the menu and re-joining by hand")
     check("Stage 104 leaving on purpose does not fight the player",
           'Leave("left by player", true)' in patches
-          and 'reason != "different map"' in patches
-          and 'reason != "mod reloading"' in patches,
-          "a reconnect loop must never wrestle the leave button")
-    check("Stage 104 a host is never auto-reconnected",
-          "bool wasHost = _hosting;" in patches
-          and "bool guestSession = !wasHost" in patches,
-          "_hosting is already false by then, so the naive check reconnects the host")
-    check("Stage 104 delta sends near every tick, mid every other, far by budget",
-          "public Func<UnitSample, int> Tier;" in delta_src
-          and "int t = tier(u);" in delta_src
-          and "t == 1 ? MidEveryTicks : FarEveryTicks" in delta_src
-          and "private const float MidInterestRadius = 600f;" in patches,
-          "two tiers made everything past 300m equally slow")
-    check("Stage 104 delta strength follows the frame budget",
-          "public void TuneForFrame(float frameMs)" in delta_src
-          and "frameMs > 33f" in delta_src
-          and "FarEveryTicks = 8" in delta_src
-          and "_delta.TuneForFrame(FrameBudget.SmoothedFrameMs);" in patches,
-          "a stalled frame kept sending the full delta at full rate")
-    check("Stage 104 the lobby row shows the round trip",
-          "public int Ping = -1;" in lobby_src
-          and "LastRoundTripMs = (int)watch.ElapsedMilliseconds;" in lobby_src
-          and "rooms[i].Ping = ping;" in lobby_src
-          and "Ping > 200" in lobby_src,
-          "players picked a room blind and met the latency after connecting")
-
-    # ---- Stage 104: 联机层四处补强（重连 / 三档 / 自适应 / 延迟） ----
-    check("Stage 104 a dropped guest retries instead of ending the session",
-          "MaxReconnectTries = 3" in patches
-          and "private static void Leave(string reason, bool byPlayer = false)" in patches
-          and "_reconnectAllowed = true;" in patches
-          and "reconnect gave up after" in patches,
-          "losing the network meant quitting to the menu and re-joining by hand")
-    check("Stage 104 leaving on purpose does not fight the player",
-          'Leave("left by player", true)' in patches
-          and 'reason != "different map"' in patches
-          and 'reason != "mod reloading"' in patches,
-          "a reconnect loop must never wrestle the leave button")
+          and 'if (guestSession && !byPlayer && IsDrop(reason))' in patches
+          and 'reason.StartsWith("connection lost", StringComparison.OrdinalIgnoreCase)'
+          in patches
+          and 'reason.StartsWith("could not reach peer", StringComparison.OrdinalIgnoreCase)'
+          in patches,
+          "a reconnect loop must never wrestle the leave button: only a real drop "
+          "reason can arm it, and byPlayer short-circuits it")
     check("Stage 104 a host is never auto-reconnected",
           "bool wasHost = _hosting;" in patches
           and "bool guestSession = !wasHost" in patches,
@@ -2984,6 +3028,177 @@ def main():
           and "public static void Track(int day, int ordersCompleted)"
           in (MOD / "src" / "NetEnding.cs").read_text(encoding="utf-8"),
           "a self-made 21-day victory had replaced the campaign's own ending")
+
+    # ---- Stage 107: 基地受损台账 + 一键维修 + 地雷 ----
+    hud_src = (MOD / "src" / "ModPackHud.cs").read_text(encoding="utf-8")
+    damage_src = (MOD / "src" / "BaseDamageSystem.cs").read_text(encoding="utf-8")
+    mine_src = (MOD / "src" / "MinefieldSystem.cs").read_text(encoding="utf-8")
+    check("Stage 107 the HUD has a second verb slot so repair and decoy coexist",
+          '"IFZ.ModPack.Action2"' in hud_src and "public static void SetAction2" in hud_src
+          and "public static void HideAction2" in hud_src
+          and "12f, 152f, 150f, 30f" in hud_src,
+          "a single slot let whichever system ticked last overwrite the other button")
+    check("Stage 107 damage is read natively and repair goes through StartRepairing",
+          'GetProperty("Health"' in damage_src
+          and 'GetMethod("GetHealthAmount01"' in damage_src
+          and 'GetMethod("StartRepairing"' in damage_src
+          and "SetAction2(\"一键维修（\"" in damage_src
+          and "BaseDamagePatches.Apply(_config)" in runner
+          and 'SafeTick("basedamage"' in runner
+          and "BaseDamagePatches.RemoveAll()" in runner,
+          "no HP writes of our own: the game's own repair entry decides cost and workers")
+    check("Stage 107 a healthy base shows nothing at all",
+          "if (Damaged.Count == 0) return \"\";" in damage_src
+          and "ModPackHud.SetDamageLine(BaseDamageControl.Summary())" in damage_src,
+          "an always-on line would become wallpaper")
+    check("Stage 107 mines reuse the native explosion for visuals, never for damage",
+          "Gameplay.Units.Combat.Projectiles.ExplosionsController" in mine_src
+          and "Gameplay.Units.Interfaces.EmptyDamageAreaApplier" in mine_src
+          and '"CreateExplosion"' in mine_src,
+          "the game's particle/sound/camera are the only explosion art we have")
+    check("Stage 107 the native explosion is visual-only and damage is applied once",
+          "_fRadius.SetValue(settings, 0.01f)" in mine_src
+          and "_fDamage.SetValue(settings, 0f)" in mine_src
+          and "_subtractHp.Invoke(health, new object[] {" in mine_src
+          and "MinefieldControl.Damage, _enemyReason, null, true" in mine_src,
+          "leaving native damage on would double-hit every zombie in the radius")
+    check("Stage 107 mines are wired into apply / tick / teardown",
+          "MinefieldPatches.Apply(_config)" in runner
+          and 'SafeTick("minefield"' in runner
+          and "MinefieldPatches.RemoveAll()" in runner
+          and "MinefieldPatches.PresentPlacement()" in damage_src,
+          "the second slot is arbitrated: repair wins while anything is broken")
+
+    # ---- Stage 108: 士气可见化（HUD + 原生面板） ----
+    morale_src = (MOD / "src" / "MoraleView.cs").read_text(encoding="utf-8")
+    check("Stage 108 a healthy mood adds no HUD line",
+          'if (!IsLow(level)) return "";' in morale_src
+          and "SetMoraleLine" in hud_src and "public static void SetMoraleLine" in hud_src
+          and "Compose(display, priority, 5)" in hud_src
+          and "int[] priority = { 6, 1, 3, 5, 4, 2 };" in hud_src,
+          "an always-on morale row would become wallpaper; six rows overflow the 96px panel")
+    check("Stage 108 the native mood panel is extended only after it fills itself",
+          'GetMethod("OnPointerEnter"' in morale_src
+          and '"_moodDescriptionText"' in morale_src
+          and 'current.Contains("为什么：")' in morale_src,
+          "appending before vanilla writes would be overwritten; appending twice would stack")
+    check("Stage 108 morale is read-only: no mood value is written by us",
+          "_currentMood =" not in morale_src
+          and ".AddModifier(" not in morale_src
+          and "why.Length == 0 && string.IsNullOrEmpty(worstId)" in morale_src,
+          "writing mood directly would double-punish alongside the faction loyalty layer")
+    check("Stage 108 the morale layer is wired into apply / tick / teardown",
+          "MoralePatches.Apply(_config)" in runner
+          and 'SafeTick("morale"' in runner
+          and "MoralePatches.RemoveAll()" in runner
+          and '" morale=" + morale' in runner,
+          "a layer that is never ticked or torn down is invisible or leaks patches")
+
+    # ---- Stage 109: 基地头顶士气气泡（形态 1） ----
+    bubble_src = (MOD / "src" / "MoraleBubble.cs").read_text(encoding="utf-8")
+    check("Stage 109 the bubble is a single world-space canvas anchored on the HQ",
+          'Enum.ToObject(t, 2)' in bubble_src and "WorldSpace" in bubble_src
+          and '"Controllers.HqController"' in bubble_src
+          and '"MainHeadquarter"' in bubble_src
+          and '"IFZ.MoraleBubble"' in bubble_src,
+          "one global bubble: the vanilla mood value is colony-wide, per-unit icons would be fake precision")
+    check("Stage 109 the bubble faces the camera and fades before the horizon",
+          'GetProperty("rotation")' in bubble_src
+          and "MaxDistance = 180f" in bubble_src
+          and "FadeFrom = 120f" in bubble_src
+          and "0.85f + 0.15f * tri" in bubble_src,
+          "a flat canvas seen edge-on disappears; a bubble at 500m is a smudge")
+    check("Stage 109 enum names are translated for TMP, not assumed",
+          'value == "MiddleCenter" ? "Center"' in hud_src
+          and 'p.PropertyType.Name == "TextAlignmentOptions"' in hud_src
+          and 'align.PropertyType.Name == "TextAnchor" ? "MiddleCenter" : "Center"' in bubble_src,
+          "TMP 的枚举里没有 MiddleCenter/UpperLeft，Enum.Parse 失败会被 catch 吞掉，"
+          "文字悄悄退回左上；气泡写死的 4 在 TMP 上也不再是居中")
+    check("Stage 109 the bubble is driven by the morale layer and torn down with it",
+          "MoraleBubble.Tick(_cachedLevel, _cachedEff);" in morale_src
+          and "MoraleBubble.Remove();" in morale_src
+          and "private static void RefreshMood(float now)" in morale_src
+          and "_anchorAt = Time.unscaledTime + AnchorRefresh;" in bubble_src
+          and "if (!MoraleBubbleMath.ShouldShow(level))" in bubble_src,
+          "the mood number is 1 Hz but the billboard must follow the camera every frame; "
+          "removing the mod must not leave a ghost icon over a new map")
+
+    # ---- Stage 110: 运行时遥测 ----
+    # 遥测是「发给别人」的东西，出错一次就是隐私事故或帧率事故，所以每条性质都钉住。
+    tel = (MOD / "src" / "Telemetry.cs").read_text(encoding="utf-8")
+    sess = (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8")
+    check("Stage 110 telemetry uploads off the main thread",
+          "Thread t = new Thread" in tel and "t.IsBackground = true" in tel,
+          "一次 HTTP 超时能把主线程卡掉两秒，那就是一帧 0.5fps")
+    check("Stage 110 telemetry is bounded and de-duplicated",
+          "private const int MaxQueued = 400" in tel
+          and "private const int MaxPerEvent = 3" in tel
+          and "WarnSeen.Count > 200" in tel,
+          "没有上限的话一次尸潮的同步警告就能把队列冲爆，把真正的新问题挤掉")
+    check("Stage 110 scrubbing happens before an event is queued",
+          'f["msg"] = Scrub(Short(message, 320));' in tel
+          and "public static string Scrub(" in tel
+          and "%USERPROFILE%" in tel and "/home/<user>" in tel,
+          "日志一旦发出去就收不回来，脱敏必须在入队前完成")
+    check("Stage 110 upload failure can never recurse into telemetry",
+          "Interlocked.Increment(ref _uploadFails)" in tel
+          and 'ModPackLog.Warn("telemetry upload failed' not in tel,
+          "Warn 会被转发成遥测事件，上传失败再写日志就是自己喂自己")
+    check("Stage 110 error events flush immediately",
+          "Flush(true);          // 错误不等到下一个周期" in tel,
+          "崩溃之后等不到下一个周期，那条错误必须当场发")
+    check("Stage 110 the link layer finally reports its own state",
+          'Telemetry.Event("net", "link.up"' in sess
+          and 'Telemetry.Event("net", "drop"' in sess
+          and 'f["phase"] = phaseName;' in sess,
+          "连接层原来一条日志都没有：连不上时玩家和日志都是黑盒")
+    check("Stage 110 the dropped link is released, not left to GC",
+          "INetLink dead = _link;" in sess and "if (dead != null)" in sess
+          and "if (_closed)" in (MOD / "src" / "NetLink.cs").read_text(encoding="utf-8"),
+          "超时后迟到的 socket 会一直挂着，反复重连能把 fd 用光")
+    check("Stage 110 every layer's hook count is stored structurally",
+          'Telemetry.Event("layer", "applied"' in (MOD / "src" / "ModPack.cs").read_text(encoding="utf-8")
+          and 'f["tick_failures"] = failures;' in (MOD / "src" / "ModPack.cs").read_text(encoding="utf-8"),
+          "ready 行有三十个数字，人眼只能看出「好像有值」，机器才能回答「哪层是 0」")
+    check("Stage 110 the lobby heartbeat failure reaches the player",
+          "public static string HeartbeatProblem" in (MOD / "src" / "NetLobby.cs").read_text(encoding="utf-8")
+          and "NetLobby.HeartbeatProblem" in patches_src,
+          "房间从大厅掉线后朋友搜不到，房主以前只能等投诉")
+
+    check("Stage 111 telemetry survives a network outage",
+          "private static void SavePending" in tel
+          and "private static void LoadPending" in tel
+          and "IFZ.Telemetry.pending.jsonl" in tel
+          and "private const int MaxPendingBytes" in tel,
+          "断网期间的事件必须在下次启动时补回去——那正是最需要排查的时段")
+    check("Stage 111 failed uploads back off instead of hammering",
+          "RetryDelays = { 5f, 15f, 60f, 300f }" in tel
+          and "_retryPending && Now() < _nextRetry" in tel
+          and "if (_retryStep < RetryDelays.Length) _retryStep++;" in tel,
+          "没有退避的话断网时每帧重打，反而把自己拖慢")
+    check("Stage 111 every batch is kept on disk until acknowledged",
+          "SavePending(batch);" in tel and "DeletePending();" in tel,
+          "默认重试队列只活到下一次成功上传，进程一退就没了")
+
+    # ---- Stage 112: 遥测隐私告知 ----
+    notice = (MOD / "src" / "TelemetryNotice.cs").read_text(encoding="utf-8")
+    dec = (MOD / "src" / "DecisionPanel.cs").read_text(encoding="utf-8")
+    runner = (MOD / "src" / "ModPack.cs").read_text(encoding="utf-8")
+    check("Stage 112 telemetry is disclosed through the game's own popup",
+          "public static bool ShowMessage(" in dec
+          and "DecisionPopup.DecisionPopupController" in dec
+          and "mod处于测试阶段" in notice
+          and "一定会做好隐私保护" in notice
+          and "后续正式版将移除相关代码" in notice,
+          "隐私告知必须走游戏原生弹窗，玩家才认得这不是外挂式弹窗")
+    check("Stage 112 the notice shows every launch, once per run",
+          "ModPackRunner.GameStarted()" in notice
+          and "if (_done) return;" in notice
+          and "PlayerPrefs" not in notice      # 测试期每次启动都提醒，不记已读
+          and "private const float DelaySeconds = 2.5f" in notice
+          and 'SafeTick("notice", TelemetryNotice.Tick);' in runner
+          and "!Telemetry.Enabled" in notice,
+          "只在主菜单弹、进程内只弹一次、关掉遥测不弹；测试期每次都提醒")
 
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({

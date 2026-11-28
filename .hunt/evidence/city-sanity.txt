@@ -1,5 +1,0 @@
-M47 city not sent | caught | FAIL  Stage 52 the host city travels in the welcome handshake | offered=0,0@0
-M48 mapless guest rejected again | caught | FAIL  Stage 52 a guest with no city still connects | guest=Dropped reason=peer is playing a dif
-M49 no auto city load | SURVIVED
-restored=True
-final=REGRESSION: PASS 163 / 163 -> regression-report.json

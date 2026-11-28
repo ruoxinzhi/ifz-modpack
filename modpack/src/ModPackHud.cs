@@ -39,11 +39,13 @@ namespace IFZ.ModPack
         private static string _line2 = "";
         private static float _holdUntil;
         private static string _line3 = "";
+        private static string _damageLine = "";
+        private static string _moraleLine = "";
         private static string _netLine = "";
         private static string _decision = "";
         private static bool _warned;
 
-        public static bool Created { get { return _root != null; } }
+        public static bool Created { get { return NativeMount.Alive(_root); } }
         public static string Text { get { return Combine(); } }
         public static string DecisionText { get { return _decision; } }
 
@@ -68,6 +70,13 @@ namespace IFZ.ModPack
         /// <summary>Third line: transient layer state (decoy countdown). Empty clears it.</summary>
         public static void SetDecoyLine(string line) { _line3 = line ?? ""; Refresh(); }
 
+        /// <summary>Damage line: names the worst broken structure. Empty hides it, so a
+        /// healthy base shows nothing at all.</summary>
+        public static void SetDamageLine(string line) { _damageLine = line ?? ""; Refresh(); }
+
+        /// <summary>Morale line: only rendered while the colony is in a low mood tier.</summary>
+        public static void SetMoraleLine(string line) { _moraleLine = line ?? ""; Refresh(); }
+
         /// <summary>Fourth line: multiplayer status (peer, latency, pact, chat). Empty clears.</summary>
         public static void SetNetLine(string line) { _netLine = line ?? ""; Refresh(); }
         public static void SetDecision(string text)
@@ -90,11 +99,39 @@ namespace IFZ.ModPack
 
         public static string Combine()
         {
+            // 面板默认高度只够五行（见 CreateHud 的 96px 下限）。行数超了会把最后一行
+            // 裁掉、还会顶到上方的动作按钮，所以按紧急度丢：节气最先让位，其次士气。
+            string[] display = { _line1, _line2, _damageLine, _moraleLine, _line3, _netLine };
+            int[] priority = { 6, 1, 3, 5, 4, 2 };   // 数字越大越先被丢
+            return Compose(display, priority, 5);
+        }
+
+        /// <summary>按 display 顺序拼接，超过 max 行时丢弃 priority 最大（最不重要）的行。</summary>
+        internal static string Compose(string[] display, int[] priority, int max)
+        {
+            int n = Math.Min(display.Length, priority.Length);
+            var keep = new bool[n];
+            int count = 0;
+            for (int i = 0; i < n; i++)
+            {
+                keep[i] = !string.IsNullOrEmpty(display[i]);
+                if (keep[i]) count++;
+            }
+            while (count > max)
+            {
+                int victim = -1, worst = int.MinValue;
+                for (int i = 0; i < n; i++)
+                {
+                    if (!keep[i]) continue;
+                    if (priority[i] > worst) { worst = priority[i]; victim = i; }
+                }
+                if (victim < 0) break;
+                keep[victim] = false;
+                count--;
+            }
             var lines = new List<string>();
-            if (_line1.Length > 0) lines.Add(_line1);
-            if (_line2.Length > 0) lines.Add(_line2);
-            if (_line3.Length > 0) lines.Add(_line3);
-            if (_netLine.Length > 0) lines.Add(_netLine);
+            for (int i = 0; i < n; i++)
+                if (keep[i]) lines.Add(display[i]);
             return string.Join("\n", lines.ToArray());
         }
 
@@ -116,7 +153,8 @@ namespace IFZ.ModPack
 
         public static void Apply(HudSection section)
         {
-            RemoveAll();
+            RemoveView();
+            _warned = false;
             _decisionAnimated = section == null || section.DecisionAnimations;
             if (section == null || !section.Enabled) return;
             try
@@ -186,10 +224,10 @@ namespace IFZ.ModPack
                 Refresh();
                 ModPackLog.Info("HUD overlay created | uGUI runtime, sprites loadable from PNG");
             }
-            catch (Exception e)
+            catch (Exception)
             {
-                WarnOnce("HUD creation failed: " + e.Message);
-                _root = _text = _image = null;
+                RemoveView();
+                throw;
             }
         }
 
@@ -251,7 +289,7 @@ namespace IFZ.ModPack
             }
             catch (Exception e)
             {
-                ModPackLog.VerboseInfo("decision panel: " + e.Message);
+                throw new InvalidOperationException("决策面板创建失败", e);
             }
         }
 
@@ -317,7 +355,7 @@ namespace IFZ.ModPack
         private static readonly ActionRelay Relay = new ActionRelay();
 
         /// <summary>True while a verb button is on screen.</summary>
-        public static bool HasAction { get { return _actionRoot != null && _actionText != null; } }
+        public static bool HasAction { get { return Created && NativeMount.Alive(_actionRoot) && _actionText != null; } }
 
         /// <summary>Show (or relabel) the verb button. Null label hides it.</summary>
         public static void SetAction(string label, Action onClick)
@@ -343,9 +381,12 @@ namespace IFZ.ModPack
 
         private static bool EnsureAction()
         {
-            if (_actionRoot != null) return true;
+            if (!Created) return false;
+            if (NativeMount.Alive(_actionRoot)) return true;
+            _actionRoot = _actionLabel = null;
+            _actionText = null;
             if (_uiGoType == null || _uiAdd == null || _uiImageType == null
-                || _uiTextType == null || _uiButtonType == null || _root == null) return false;
+                || _uiTextType == null || _uiButtonType == null) return false;
             try
             {
                 _actionRoot = Activator.CreateInstance(_uiGoType, new object[] { "IFZ.ModPack.Action" });
@@ -383,8 +424,90 @@ namespace IFZ.ModPack
             }
         }
 
-        private static void SetObjectActive(object go, bool active)
+        // ------------------------------------------------------- second verb slot
+        // 诱饵和「一键维修」可能同时可用。单槽时后画的会把前一个顶掉，所以给维修
+        // 单独一条，位置在原按钮上方 36px，互不遮挡。
+        private static object _actionRoot2, _actionLabel2;
+        private static string _actionText2;
+
+        private sealed class ActionRelay2
         {
+            public Action Handler;
+            public void Fire() { Action h = Handler; if (h != null) h(); }
+        }
+
+        private static readonly ActionRelay2 Relay2 = new ActionRelay2();
+
+        public static bool HasAction2
+        {
+            get { return Created && NativeMount.Alive(_actionRoot2) && _actionText2 != null; }
+        }
+
+        public static void SetAction2(string label, Action onClick)
+        {
+            if (string.IsNullOrEmpty(label) || onClick == null) { HideAction2(); return; }
+            if (!EnsureAction2()) return;
+            Relay2.Handler = onClick;
+            if (!string.Equals(_actionText2, label, StringComparison.Ordinal))
+            {
+                _actionText2 = label;
+                Set(_actionLabel2, "text", label);
+            }
+            SetObjectActive(_actionRoot2, true);
+        }
+
+        public static void HideAction2()
+        {
+            if (_actionRoot2 == null) return;
+            _actionText2 = null;
+            Relay2.Handler = null;
+            SetObjectActive(_actionRoot2, false);
+        }
+
+        private static bool EnsureAction2()
+        {
+            if (!Created) return false;
+            if (NativeMount.Alive(_actionRoot2)) return true;
+            _actionRoot2 = _actionLabel2 = null;
+            _actionText2 = null;
+            if (_uiGoType == null || _uiAdd == null || _uiImageType == null
+                || _uiTextType == null || _uiButtonType == null) return false;
+            try
+            {
+                _actionRoot2 = Activator.CreateInstance(_uiGoType, new object[] { "IFZ.ModPack.Action2" });
+                Parent(_actionRoot2, _root);
+                Rect(_actionRoot2, 0f, 0f, 0f, 0f, 0f, 0f, 12f, 152f, 150f, 30f);
+
+                object image = _uiAdd.Invoke(_actionRoot2, new object[] { _uiImageType });
+                Set(image, "raycastTarget", true);
+                SetColor(image, "color", 0.30f, 0.22f, 0.16f, 0.95f);
+
+                object label = Activator.CreateInstance(_uiGoType, new object[] { "Label" });
+                Parent(label, _actionRoot2);
+                _actionLabel2 = _uiAdd.Invoke(label, new object[] { _uiTextType });
+                SetFont(_actionLabel2, _fontName, _fontSize);
+                SetColor(_actionLabel2, "color", 0.95f, 0.92f, 0.85f, 1f);
+                Set(_actionLabel2, "raycastTarget", false);
+                Set(_actionLabel2, "supportRichText", false);
+                SetEnum(_actionLabel2, "alignment", "MiddleCenter");
+                SetEnum(_actionLabel2, "horizontalOverflow", "Overflow");
+                SetEnum(_actionLabel2, "verticalOverflow", "Truncate");
+                Rect(label, 0f, 0f, 1f, 1f, 0.5f, 0.5f, 0f, 0f, -10f, -6f);
+
+                object button = _uiAdd.Invoke(_actionRoot2, new object[] { _uiButtonType });
+                BindClick(button, new Action(Relay2.Fire));
+                SetObjectActive(_actionRoot2, false);
+                return true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.VerboseInfo("hud action2 button: " + e.Message);
+                _actionRoot2 = null;
+                return false;
+            }
+        }
+
+        private static void SetObjectActive(object go, bool active)        {
             try
             {
                 MethodInfo set = go.GetType().GetMethod("SetActive", new Type[] { typeof(bool) });
@@ -457,7 +580,14 @@ namespace IFZ.ModPack
 
         public static void RemoveAll()
         {
-            if (_root != null)
+            RemoveView();
+            _line1 = _line2 = _line3 = _netLine = _decision = "";
+            _holdUntil = 0f;
+        }
+
+        internal static void RemoveView()
+        {
+            if (Created)
             {
                 try
                 {
@@ -474,7 +604,9 @@ namespace IFZ.ModPack
             _decisionT = _decisionTarget = 0f;
             _decisionPanelActive = false;
             _decisionSetActive = null;
-            _line1 = _line2 = _line3 = _netLine = _decision = "";
+            _actionRoot = _actionLabel = null;
+            _actionText = null;
+            Relay.Handler = null;
         }
 
         private static void Refresh()
@@ -569,8 +701,23 @@ namespace IFZ.ModPack
             if (target == null) return;
             PropertyInfo p = target.GetType().GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
             if (p == null || !p.CanWrite) return;
-            try { p.SetValue(target, Enum.Parse(p.PropertyType, value), null); }
-            catch (Exception) { }
+            // HUD 用的是 UnityEngine.UI.Text（TextAnchor），所以 "UpperLeft" /
+            // "MiddleCenter" 本来就有效。这里做名字映射只是为了将来换成 TMP 时
+            // 不至于静默退回左上：TMP 的 TextAlignmentOptions 里没有这两个名字，
+            // Enum.Parse 会抛异常并被 catch 吞掉。
+            bool tmp = p.PropertyType.Name == "TextAlignmentOptions";
+            string want = value;
+            if (tmp)
+                want = value == "UpperLeft" ? "TopLeft"
+                     : value == "MiddleCenter" ? "Center"
+                     : value == "MiddleLeft" ? "Left"
+                     : value == "MiddleRight" ? "Right"
+                     : value == "LowerCenter" ? "Bottom" : value;
+            try { p.SetValue(target, Enum.Parse(p.PropertyType, want), null); }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("ui enum " + name + "=" + value + " -> " + want + ": " + e.Message);
+            }
         }
 
         private static void SetColor(object target, string name, float r, float g, float b, float a)

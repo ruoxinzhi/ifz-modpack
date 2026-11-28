@@ -35,3 +35,19 @@ modpack/.hunt/
 .hunt/scratch/
 .hunt/history/
 .hunt/evidence/*.out
+
+# ── internal audit material (never published) ──
+.hunt/
+.hunt-gameplay/
+modpack/install/pre-install-snapshot.json
+modpack/install/install-verification.json
+modpack/install/selftest-report.json
+# local environment paths / scratch
+.tmp-*/
+*.local.json
+
+# ── release staging ──
+dist/
+
+# 运维凭据与服务器清单（本地保留，绝不进公开仓库）
+docs/SERVERS.md

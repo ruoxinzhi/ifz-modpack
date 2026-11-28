@@ -198,6 +198,14 @@ namespace IFZ.ModPack
 
         private void Attach(TcpClient client)
         {
+            // 连接是异步发起的：Linking 阶段 10 秒超时后会话已经判定失败，
+            // 但 OS 层的 TCP 握手可能还要挂几十秒才成功。那种连接必须当场关掉，
+            // 否则就是一个没人收的 socket 泄漏（反复重连会累积）。
+            if (_closed)
+            {
+                try { client.Close(); } catch (Exception) { }
+                return;
+            }
             _client = client;
             _stream = client.GetStream();
             _connected = true;
@@ -376,7 +384,6 @@ namespace IFZ.ModPack
 
         public void Dispose()
         {
-            if (_closed) return;
             _closed = true;
             try
             {

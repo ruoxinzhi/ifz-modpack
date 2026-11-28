@@ -1,3 +1,0 @@
-# delegates declared -- modpack/src/NetMenus.cs
-67: public static Action GiftFood;
-68: public static Action GiftAmmo;

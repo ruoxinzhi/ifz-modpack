@@ -25,6 +25,9 @@ SRC = os.path.join(ROOT, "src")
 
 FLOAT = r"-?\d+(?:\.\d+)?f?"
 NUM = r"(" + FLOAT + r")"
+HOST = r"(?:panel|_searchRow|_lobbyList|_findRow)"
+# 可选的末尾对齐参数：Text(..., "Center")
+ALIGN = r"(?:\s*,\s*\"[A-Za-z]+\")?"
 
 
 def num(s):
@@ -34,24 +37,37 @@ def num(s):
 # Calls we care about; each matcher yields (kind, args, text labels).
 PATTERNS = [
     ("panel",   re.compile(r"Rect\(panel,\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM + r"\)")),
-    ("text",    re.compile(r"Text\(panel,\s*\"((?:[^\"\\]|\\.)*)\",\s*" + NUM + r",\s*"
-                           + NUM + r",\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM + r"\)")),
-    ("rule",    re.compile(r"Rule\(panel,\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM + r"\)")),
-    ("big",     re.compile(r"BigButton\(panel,\s*\"((?:[^\"\\]|\\.)*)\",\s*"
-                           + NUM + r",\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM + r"\)")),
-    ("small",   re.compile(r"SmallButton\(panel,\s*\"((?:[^\"\\]|\\.)*)\",\s*"
-                           + NUM + r",\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM + r"\)")),
-    ("card",    re.compile(r"CardButton\(panel,\s*\"((?:[^\"\\]|\\.)*)\",\s*"
+    ("text",    re.compile(r"Text\(" + HOST + r",\s*\"((?:[^\"\\]|\\.)*)\",\s*" + NUM + r",\s*"
+                           + NUM + r",\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM
+                           + ALIGN + r"\)")),
+    ("rule",    re.compile(r"Rule\(" + HOST + r",\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM + r"\)")),
+    ("big",     re.compile(r"BigButton\(" + HOST + r",\s*\"((?:[^\"\\]|\\.)*)\",\s*"
+                           + NUM + r",\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM
+                           + ALIGN + r"\s*,")),
+    ("small",   re.compile(r"SmallButton\(" + HOST + r",\s*\"((?:[^\"\\]|\\.)*)\",\s*"
+                           + NUM + r",\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM
+                           + ALIGN + r"\s*,")),
+    ("card",    re.compile(r"CardButton\(" + HOST + r",\s*\"((?:[^\"\\]|\\.)*)\",\s*"
                            + r"\"((?:[^\"\\]|\\.)*)\",\s*"
-                           + NUM + r",\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM + r"\)")),
+                           + NUM + r",\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM
+                           + ALIGN + r"\s*,")),
     ("input",   re.compile(r"Input\(panel,\s*\"((?:[^\"\\]|\\.)*)\",\s*"
                            + r"\"((?:[^\"\\]|\\.)*)\",\s*"
                            + NUM + r",\s*" + NUM + r",\s*" + NUM + r"\)")),
     # Generic Button(panel, label, x, y, w, h, onClick) — 4 numbers then the delegate.
-    ("button",  re.compile(r"(?<![A-Za-z])Button\(panel,\s*\"((?:[^\"\\]|\\.)*)\",\s*"
+    ("button",  re.compile(r"(?<![A-Za-z])Button\(" + HOST + r",\s*\"((?:[^\"\\]|\\.)*)\",\s*"
                            + NUM + r",\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM
                            + r"\s*,")),
 ]
+
+
+# InputRow 把标签和输入框放在行内部的固定偏移上；它们不是 Text(panel,...) 调用，
+# 靠通用正则永远查不到。这里按行容器反推两个子控件的矩形。
+# 捕获赋值目标是为了分层：_roomRow 只看开房，_ipRow 只看加入，两者互斥不该算重叠。
+ROW_PAT = re.compile(r"(_roomRow|_ipRow|_portRow)\s*=\s*InputRow\(" + HOST
+                     + r",\s*\"((?:[^\"\\]|\\.)*)\",\s*\"((?:[^\"\\]|\\.)*)\",\s*"
+                     + NUM + r",\s*" + NUM + r",\s*" + NUM)
+ROW_GROUP = {"_roomRow": "host", "_ipRow": "join", "_portRow": None}
 
 
 def cut_offline_branch(body):
@@ -91,6 +107,8 @@ def function_body(src, name):
 
 def parse(source, panel_w, panel_h):
     """Extract controls in source order with absolute (top-left) coordinates."""
+    # 跨行书写的调用（字符串拼接、参数换行）以前一条都匹配不到，等于漏检。
+    source = re.sub(r"\s*\n\s*", " ", source)
     controls = []
     for kind, pat in PATTERNS:
         for m in pat.finditer(source):
@@ -118,6 +136,16 @@ def parse(source, panel_w, panel_h):
             if kind != "panel":
                 c["x"] -= c["w"] / 2
                 c["y"] -= c["h"] / 2
+            # 角色分组：开房行与加入行互斥显示，位置重合是设计而非 bug。
+            # 只看调用本身 + 前 60 字符，足以认出 _roomCodeText / _lobbyList 这类宿主。
+            ctx = m.group(0) + source[max(0, m.start() - 60):m.start()]
+            if "_roomCodeText" in ctx or "_roomRow" in ctx:
+                c["group"] = "host"
+            elif ("_searchRow" in ctx or "_lobbyList" in ctx or "_findRow" in ctx
+                  or "_ipRow" in ctx):
+                c["group"] = "join"
+            else:
+                c["group"] = None
             # Real fallback colour: the SetColor call nearest before this control.
             cols = real_colours(source[:m.start()])
             c["fill"] = rgba(cols[-1]) if cols else None
@@ -125,8 +153,47 @@ def parse(source, panel_w, panel_h):
             # builder, so at runtime they all take the native sprite when available.
             c["skinned"] = kind in ("big", "small", "button", "card", "input", "panel")
             controls.append(c)
+    for m in ROW_PAT.finditer(source):
+        var, label, ph, x, y, w = m.groups()
+        x, y, w = num(x), num(y), num(w)
+        grp = ROW_GROUP.get(var)
+        controls.append(dict(kind="rowlabel", x=x - w / 2, y=y + 30 - 11, w=w, h=22,
+                             label=label, size=13, fill=None, skinned=False, group=grp))
+        controls.append(dict(kind="rowinput", x=x - w / 2, y=y - 8 - 20, w=w, h=40,
+                             label=ph, size=14, fill=None, skinned=True, group=grp))
     controls.sort(key=lambda c: (round(c["y"], 1), round(c["x"], 1)))
     return controls
+
+
+def est_width(text, size):
+    """粗估文本宽度：中文按 1 个字宽，ASCII 按 0.55。TMP 会折行，所以宽度本身
+    不致命；真正会出事的是「折行后高度不够，末行被裁掉」。"""
+    total = 0.0
+    for ch in text:
+        total += size if ord(ch) > 0x2E80 else size * 0.55
+    return total
+
+
+DEFAULT_SIZE = {"big": 20, "small": 14, "button": 15, "card": 20, "text": 14,
+                "rowlabel": 13}
+
+
+def audit_wrap(controls):
+    """折行后装不下就是会被裁掉的字，和越界一样属于玩家可见缺陷。"""
+    import math
+    issues = []
+    for c in controls:
+        label = c.get("label") or ""
+        if not label or "\\n" in label:
+            continue
+        size = c.get("size") or DEFAULT_SIZE.get(c["kind"], 14)
+        avail = max(1.0, c["w"] - 4)
+        lines = max(1, int(math.ceil(est_width(label, size) / avail)))
+        need = lines * size * 1.25
+        if need > c["h"] + 2:
+            issues.append("TEXT OVERFLOW: '%s' %d 行需要 %.0fpx，框只有 %.0fpx"
+                          % (label[:24], lines, need, c["h"]))
+    return issues
 
 
 def audit(controls, panel_w, panel_h):
@@ -143,6 +210,9 @@ def audit(controls, panel_w, panel_h):
     for i in range(len(items)):
         for j in range(i + 1, len(items)):
             a, b = items[i], items[j]
+            ga, gb = a.get("group"), b.get("group")
+            if ga and gb and ga != gb:
+                continue          # 开房行与加入行互斥，位置重合是设计
             ox = min(a["x"] + a["w"], b["x"] + b["w"]) - max(a["x"], b["x"])
             oy = min(a["y"] + a["h"], b["y"] + b["h"]) - max(a["y"], b["y"])
             if ox > 2 and oy > 2:
@@ -242,7 +312,7 @@ def main():
 
     # NetMenus.Open() is only an entry point; the controls are built in Show(live).
     panels = [
-        ("MenuInject.Show / 联机配置面板", function_body(menu, "Show"), 680, 620),
+        ("MenuInject.Show / 联机配置面板", function_body(menu, "Show"), 680, 720),
         ("NetMenus.Open / 暂停联机面板", cut_offline_branch(function_body(pause, "Open")), 620, 780),
         # Tab bodies live in their own methods now; they share the same card coordinates,
         # so they get checked separately instead of being invisible to the oracle.
@@ -262,7 +332,7 @@ def main():
     all_issues = []
     for title, body, w, h in panels:
         cs = parse(body, w, h)
-        issues = audit(cs, w, h)
+        issues = audit(cs, w, h) + audit_wrap(cs)
         all_issues += ["[%s] %s" % (title, i) for i in issues]
         chunks.append("<h2>%s</h2>" % html.escape(title))
         chunks.append(svg_for(cs, title, w, h))

@@ -31,7 +31,7 @@ namespace IFZ.ModPack
         /// 一台挂了不影响另一台。配置里的 LobbyUrl 可以用逗号写自己的组合，覆盖这里。
         /// </summary>
         public const string DefaultUrl =
-            "http://sg-sgp12.tryaltare.ai:31531,http://au3.nodaroo.fun:25927";
+            "http://host.noblehost.cc:30811,http://de3.nodaroo.fun:28068";
         /// <summary>房主保活间隔（秒）。服务端 TTL 默认 90 秒，留 3 倍余量。</summary>
         public const int HeartbeatSeconds = 30;
         /// <summary>房间号字符表，去掉 O/0/I/1 等易混字符，与服务端一致。</summary>
@@ -404,6 +404,20 @@ namespace IFZ.ModPack
                     : "房间号 " + _hbCodes;
                 return "大厅：" + where
                     + (string.IsNullOrEmpty(_hbLastError) ? " · 保活正常" : " · " + _hbLastError);
+            }
+        }
+
+        /// <summary>
+        /// 只在「保活确实出问题」时非空。正常、未注册（玩家关了大厅）都返回空字符串，
+        /// 所以调用方可以无条件追加，不会给单机或正常房间添一行噪音。
+        /// </summary>
+        public static string HeartbeatProblem
+        {
+            get
+            {
+                if (!_hbRunning || _hbLeases.Count == 0) return "";
+                if (string.IsNullOrEmpty(_hbLastError)) return "";
+                return "大厅 " + _hbLastError;
             }
         }
 

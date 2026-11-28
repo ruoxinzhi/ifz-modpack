@@ -1,7 +1,0 @@
-# Target clamp vs title -- modpack/src/Contracts.cs
-138: IssuedDay = day,
-139: DueDay = day + Math.Max(1, s.DueDays),
-140: Target = Math.Max(1f, targets[slot]),
-141: Baseline = bases[slot],
-142: Progress = 0f,
-143: Title = TitleFor(kind, targets[slot]),

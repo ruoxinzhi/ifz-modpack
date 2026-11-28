@@ -22,6 +22,7 @@ namespace IFZ.ModPack
         public const float IdleTimeoutSec = 12f;
 
         private INetLink _link;
+        private volatile string _linkFailure;
         private readonly NetRole _role;
         private NetPhase _phase = NetPhase.Idle;
         private string _peerName = "";
@@ -168,18 +169,36 @@ namespace IFZ.ModPack
             _phaseClock = 0f;
             _reason = "";
             _peerName = "";
-            link.OnDropped += delegate(string r) { Fail(r); };
+            _linkFailure = null;
+            link.OnDropped += delegate(string r)
+            {
+                if (ReferenceEquals(_link, link)) _linkFailure = r;
+            };
         }
 
-        private void Fail(string reason)
+        private void Fail(string reason, bool peerLeft = false)
         {
             if (_phase == NetPhase.Dropped) return;
             bool wasActive = _phase == NetPhase.Active;
+            string phaseName = _phase.ToString();
             _phase = NetPhase.Dropped;
             _reason = reason;
+            Telemetry.Event("net", "drop", delegate(Newtonsoft.Json.Linq.JObject f)
+            {
+                f["role"] = _role == NetRole.Host ? "host" : "guest";
+                f["phase"] = phaseName;
+                f["reason"] = Telemetry.Scrub(Telemetry.Short(reason, 200));
+                f["active"] = wasActive;
+            });
+            // 失败路径原来不释放链路：句柄留到 GC 才收，重连风暴时很容易把 fd 用光。
+            // 这里不发 Bye（对面已经不在了），只关 socket。
+            INetLink dead = _link;
+            _link = null;
+            if (dead != null) { try { dead.Dispose(); } catch (Exception) { } }
             Action<string> left = OnPeerLeft;
             if (left != null)
-                left((wasActive ? "connection lost" : "could not reach peer") + ": " + reason);
+                left(peerLeft ? "peer left: " + reason
+                    : (wasActive ? "connection lost" : "could not reach peer") + ": " + reason);
         }
 
         // ------------------------------------------------------- handshake
@@ -188,6 +207,10 @@ namespace IFZ.ModPack
         {
             _phase = NetPhase.Handshaking;
             _phaseClock = 0f;
+            Telemetry.Event("net", "link.up", delegate(Newtonsoft.Json.Linq.JObject f)
+            {
+                f["role"] = _role == NetRole.Host ? "host" : "guest";
+            });
             if (_role == NetRole.Client)
                 Send(Msg(NetMsg.Hello, new NetWriter()
                     .I32(ProtoVersion)
@@ -295,7 +318,9 @@ namespace IFZ.ModPack
                 _offeredTx = tx; _offeredTy = ty; _offeredZoom = zoom;
                 _offeredFingerprint = fingerprint;
                 ModPackLog.Info("host city offered: " + tx + "," + ty + "@" + zoom);
+                INetLink link = _link;
                 if (_cityOffered && OnCityInfo != null) OnCityInfo();
+                if (!ReferenceEquals(_link, link) || _phase != NetPhase.Handshaking) return;
                 Activate();
                 return;
             }
@@ -384,14 +409,21 @@ namespace IFZ.ModPack
 
             if (_phase == NetPhase.Linking && _link.Connected) OnLinkUp();
 
+            INetLink link = _link;
             NetMessage msg;
-            while (_link.TryReceive(out msg))
+            while (link.TryReceive(out msg))
             {
                 _sinceLastRecv = 0f;
                 switch (msg.Type)
                 {
-                    case NetMsg.Hello: HandleHello(new NetReader(msg.Payload)); break;
-                    case NetMsg.Welcome: HandleWelcome(new NetReader(msg.Payload)); break;
+                    case NetMsg.Hello:
+                        if (_role == NetRole.Host && _phase == NetPhase.Handshaking)
+                            HandleHello(new NetReader(msg.Payload));
+                        break;
+                    case NetMsg.Welcome:
+                        if (_role == NetRole.Client && _phase == NetPhase.Handshaking)
+                            HandleWelcome(new NetReader(msg.Payload));
+                        break;
                     case NetMsg.Ping:
                         Send(NetMessage.Pong(new NetReader(msg.Payload).U16()));
                         break;
@@ -399,14 +431,24 @@ namespace IFZ.ModPack
                         _link.OnPong(new NetReader(msg.Payload).U16());
                         break;
                     case NetMsg.Bye:
-                        Fail("peer left: " + new NetReader(msg.Payload).Text());
+                        Fail(new NetReader(msg.Payload).Text(), true);
                         return;
                     default:
-                        Dispatch(msg);
+                        if (_phase == NetPhase.Active) Dispatch(msg);
                         break;
                 }
+                // 握手拒绝或同步回调离房后，不再处理旧连接队列里的后续消息。
+                if (!ReferenceEquals(_link, link) || _phase == NetPhase.Idle
+                    || _phase == NetPhase.Dropped) return;
             }
 
+            // 先处理收件队列里的 Bye，再处理同次读取之后的 EOF；主动离开不能被抢先归成掉线。
+            string failure = _linkFailure;
+            if (failure != null)
+            {
+                Fail(failure);
+                return;
+            }
             if (_phase == NetPhase.Active) _link.Tick(unscaledDt);
         }
 

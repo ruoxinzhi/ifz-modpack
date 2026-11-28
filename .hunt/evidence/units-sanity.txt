@@ -1,4 +1,0 @@
-M14 message cap removed | caught | FAIL  Stage 38 the ring window starts where the cursor is | 8/10
-M15 X axis dropped | caught | FAIL  Stage 38 identity and position survive the wire
-byte-for-byte restored=True
-final regression = REGRESSION: PASS 100 / 100 -> regression-report.json

@@ -110,8 +110,14 @@ namespace UnityEngine
     {
         public static readonly Dictionary<string, int> Ints = new Dictionary<string, int>();
         public static bool HasKey(string k) { return Ints.ContainsKey(k); }
-        public static int GetInt(string k) { return Ints[k]; }
+        public static int GetInt(string k) { return GetInt(k, 0); }
+        public static int GetInt(string k, int fallback)
+        {
+            int v;
+            return Ints.TryGetValue(k, out v) ? v : fallback;
+        }
         public static void SetInt(string k, int v) { Ints[k] = v; }
+        public static void Save() { }
     }
 
     public static class QualitySettings

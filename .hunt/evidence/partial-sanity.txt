@@ -1,4 +1,0 @@
-M32 drag flow still refused | caught | FAIL  Stage 47 the drag cursors pass the guard once they are forwarded | only what cannot be forwarded stays refused
-M33 building id dropped | caught | FAIL  Stage 47 a dragged share travels with its building and style | draft=bld_factory building= share=0.42
-byte-for-byte restored=True
-final regression = REGRESSION: PASS 135 / 135 -> regression-report.json

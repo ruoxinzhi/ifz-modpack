@@ -581,7 +581,7 @@ DISTURBANCE = {
 # must ship true as well - a generated config that says false would hide the menu entry
 # on a fresh install and the feature would be unreachable. vanilla-plus is the opt-out
 # profile and keeps it off.
-LOBBY_URL = "http://sg-sgp12.tryaltare.ai:31531,http://au3.nodaroo.fun:25927"
+LOBBY_URL = "http://host.noblehost.cc:30811,http://de3.nodaroo.fun:28068"
 MULTIPLAYER = {
     "complete": dict(Enabled=True, Port=7777, HostIp="127.0.0.1",
                      PlayerName="", RoomName="", LobbyEnabled=True, LobbyUrl=LOBBY_URL,
@@ -966,6 +966,12 @@ def make_config(profile):
         "Disturbance": DISTURBANCE[profile],
         "Contracts": CONTRACTS[profile],
         "Multiplayer": MULTIPLAYER[profile],
+        # 运行时遥测：只收脱敏后的诊断事件。玩家可在这里关掉，
+        # 关掉后仍写本地 IFZ.Telemetry.jsonl，方便现场取证。
+        "Telemetry": {
+            "Enabled": True,
+            "Endpoint": "",
+        },
         "Performance": {
             "Enabled": True,
             "TargetFrameRate": 60,

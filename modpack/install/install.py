@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import sys
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -131,22 +132,140 @@ def backup(src, backup_root, rel, dry, actions):
     return str(dst)
 
 
+def validate_boot_json(path, content):
+    value = json.loads(content)
+    if path.name == "ScriptingAssemblies.json":
+        if (not isinstance(value, dict) or not isinstance(value.get("names"), list)
+                or not isinstance(value.get("types"), list)
+                or len(value["names"]) != len(value["types"])):
+            raise ValueError("invalid scripting assemblies: " + str(path))
+    elif (not isinstance(value, dict) or not isinstance(value.get("root"), list)
+          or not all(isinstance(entry, dict) for entry in value["root"])):
+        raise ValueError("invalid runtime initializers: " + str(path))
+    return value
+
+
+def install_inputs(args, p):
+    if args.profile not in PROFILE_FILES:
+        raise SystemExit("unknown profile: " + args.profile)
+    for dll in DLLS:
+        if not dll.is_file():
+            raise SystemExit("missing build output: " + str(dll))
+        dll.read_bytes()
+    if args.bepinex:
+        return [], []
+    cfg = PROFILE_FILES[args.profile]
+    if not cfg.is_file():
+        raise SystemExit("missing profile: " + str(cfg))
+    read_json(cfg)
+    for key in ("scripting", "init"):
+        validate_boot_json(p[key], p[key].read_bytes())
+    overlay = MOD / "data" / ("Biomes-aggressive" if args.profile == "performance-first" else "Biomes")
+    if not overlay.is_dir():
+        raise SystemExit("missing biome overlay: " + str(overlay))
+    files = sorted(overlay.glob("*.json"))
+    for src in files:
+        read_json(src)
+    art_src = MOD / "assets"
+    art_files = sorted(art_src.glob("*.png"))
+    for src in art_files:
+        src.read_bytes()
+    return files, art_files
+
+
+@contextmanager
+def installation_transaction(targets, dry):
+    if dry:
+        yield
+        return
+    originals = {}
+    created_dirs = set()
+    for target in set(targets):
+        originals[target] = (target.read_bytes(), target.stat()) if target.exists() else None
+        parent = target.parent
+        while not parent.exists():
+            created_dirs.add(parent)
+            parent = parent.parent
+    try:
+        yield
+    except BaseException as failure:
+        problems = []
+        for target, original in reversed(list(originals.items())):
+            try:
+                if original is None:
+                    if target.exists():
+                        target.unlink()
+                else:
+                    content, stat = original
+                    if not target.exists() or target.read_bytes() != content:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(content)
+                    current = target.stat()
+                    if current.st_mode != stat.st_mode:
+                        os.chmod(target, stat.st_mode)
+                    if current.st_mtime_ns != stat.st_mtime_ns:
+                        os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            except OSError as exc:
+                problems.append(str(target) + ": " + str(exc))
+        for directory in sorted(created_dirs, key=lambda item: len(item.parts), reverse=True):
+            try:
+                if directory.exists():
+                    directory.rmdir()
+            except OSError as exc:
+                problems.append(str(directory) + ": " + str(exc))
+        if problems:
+            raise RuntimeError("installation failed; rollback incomplete:\n  "
+                               + "\n  ".join(problems)) from failure
+        raise
+
+
 def install(args):
     p = paths(args.game)
     require_game(p)
     if args.bepinex:
-        install_bepinex(args, p)
-        return
-    if p["manifest"].exists() and not args.force and not args.dry_run:
-        raise SystemExit("already installed. Use --force (rolls back first) or --uninstall.\n"
-                         "manifest: " + str(p["manifest"]))
-    if args.profile not in PROFILE_FILES:
-        raise SystemExit("unknown profile: " + args.profile)
-
+        require_bepinex(p)
+    manifest_path = p["plugins_manifest"] if args.bepinex else p["manifest"]
+    if manifest_path.exists() and not args.force and not args.dry_run:
+        raise SystemExit("already installed. Use --force or --uninstall.\nmanifest: " + str(manifest_path))
+    inputs = install_inputs(args, p)
+    rollback = (prepare_uninstall(args) if not args.bepinex and args.force
+                and not args.dry_run and manifest_path.exists() else None)
+    targets = [manifest_path]
     for dll in DLLS:
-        if not dll.exists():
-            raise SystemExit("missing build output: " + str(dll))
+        targets.extend([(p["plugins"] if args.bepinex else p["managed"]) / dll.name,
+                        p["backup"] / ("plugins" if args.bepinex else "Managed") / dll.name])
+    if not args.bepinex:
+        targets.extend([p["scripting"], p["init"], p["backup"] / p["scripting"].name,
+                        p["backup"] / p["init"].name, p["mod_dir"] / "modpack.json",
+                        p["backup"] / "modpack.json"])
+        for src in inputs[0]:
+            targets.extend([p["biomes"] / src.name, p["backup"] / "Biomes" / src.name])
+        for src in inputs[1]:
+            targets.extend([p["mod_dir"] / "assets" / src.name, p["backup"] / "assets" / src.name])
+        if rollback is not None:
+            targets.extend(Path(a["dst"]) for a, _ in rollback[2])
+    with installation_transaction(targets, args.dry_run):
+        if rollback is not None:
+            uninstall(args, rollback)
+        if args.bepinex:
+            install_bepinex(args, p)
+        else:
+            install_user_assemblies(args, p, inputs)
 
+
+def record_boot_json(path, backup_root, dry, actions, already_present):
+    bak = backup_root / path.name
+    if already_present and bak.is_file():
+        original = bak.read_bytes()
+        validate_boot_json(path, original)
+    else:
+        original = path.read_bytes()
+        backup(path, backup_root, path.name, dry, actions)
+    actions.append({"kind": "json", "dst": str(path), "backup": str(bak),
+                    "existed": True, "original_b64": base64.b64encode(original).decode("ascii")})
+
+
+def install_user_assemblies(args, p, inputs):
     actions = []
     dry = args.dry_run
     if not dry:
@@ -167,36 +286,27 @@ def install(args):
     sa = read_json(p["scripting"])
     names, types = sa["names"], sa["types"]
     sa_changed = False
+    already_present = any(dll.name in names for dll in DLLS)
+    record_boot_json(p["scripting"], p["backup"], dry, actions, already_present)
     for dll in DLLS:
         if dll.name not in names:
             names.append(dll.name)
             types.append(16)  # user assembly, matches the shipped list
             sa_changed = True
-    if sa_changed:
-        # Keep the exact original bytes in the manifest as a second restoration source:
-        # if the backup folder is cleaned by antivirus/a user, rollback still works. F-001.
-        original = base64.b64encode(p["scripting"].read_bytes()).decode("ascii") if not dry else None
-        bak = backup(p["scripting"], p["backup"], "ScriptingAssemblies.json", dry, actions)
-        if not dry:
-            write_json(p["scripting"], sa)
-        # These two Unity manifests always pre-exist (require_game checked them).
-        # Record that fact so uninstall can never mistake them for files we created.
-        actions.append({"kind": "json", "dst": str(p["scripting"]), "backup": bak,
-                        "existed": True, "original_b64": original})
+    if sa_changed and not dry:
+        write_json(p["scripting"], sa)
     print(("DRY  " if dry else "OK   ") + "ScriptingAssemblies.json: +2 assemblies"
           + ("" if sa_changed else " (already present)"))
 
     # 3. RuntimeInitializeOnLoads.json
     rio = read_json(p["init"])
     root = rio["root"]
-    if not any(e.get("assemblyName") == "IFZ.ModPack" for e in root):
-        original = base64.b64encode(p["init"].read_bytes()).decode("ascii") if not dry else None
-        bak = backup(p["init"], p["backup"], "RuntimeInitializeOnLoads.json", dry, actions)
+    already_present = any(e.get("assemblyName") == "IFZ.ModPack" for e in root)
+    record_boot_json(p["init"], p["backup"], dry, actions, already_present)
+    if not already_present:
         root.append(INIT_ENTRY)
         if not dry:
             write_json(p["init"], rio)
-        actions.append({"kind": "json", "dst": str(p["init"]), "backup": bak,
-                        "existed": True, "original_b64": original})
         print(("DRY  " if dry else "OK   ") + "RuntimeInitializeOnLoads.json + bootstrap entry")
     else:
         print("SKIP bootstrap entry already present")
@@ -223,8 +333,7 @@ def install(args):
         print("KEEP existing config " + str(cfg_dst))
 
     # 5. StreamingAssets biome overlay
-    overlay = MOD / "data" / ("Biomes-aggressive" if args.profile == "performance-first" else "Biomes")
-    files = sorted(overlay.glob("*.json"))
+    files, art_files = inputs
     for src in files:
         dst = p["biomes"] / src.name
         existed = dst.exists()
@@ -232,12 +341,11 @@ def install(args):
         if not dry:
             shutil.copy2(src, dst)
         actions.append({"kind": "copy", "dst": str(dst), "backup": bak, "existed": existed})
-    print(("DRY  " if dry else "OK   ") + "biome overlay: " + str(len(files)) + " files from " + overlay.name)
+    overlay_name = "Biomes-aggressive" if args.profile == "performance-first" else "Biomes"
+    print(("DRY  " if dry else "OK   ") + "biome overlay: " + str(len(files)) + " files from " + overlay_name)
 
     # 6. HUD art. These are plain PNGs turned into Sprites at runtime by ModPackHud -
     # no game asset is replaced, so rollback is just a file delete.
-    art_src = MOD / "assets"
-    art_files = sorted(art_src.glob("*.png")) if art_src.exists() else []
     if art_files:
         art_dir = p["mod_dir"] / "assets"
         if not dry:
@@ -359,7 +467,7 @@ def uninstall_bepinex(args):
     print("UNINSTALLED (BepInEx mode). BepInEx framework left intact.")
 
 
-def uninstall(args):
+def prepare_uninstall(args):
     p = paths(args.game)
     manifest_path = p["plugins_manifest"] if args.bepinex else p["manifest"]
     if not manifest_path.exists():
@@ -373,17 +481,27 @@ def uninstall(args):
     # touch the game tree - in particular never unlink a pre-existing file just because
     # an old/corrupt manifest forgot its "existed" flag. F-001.
     problems = []
+    prepared = []
     for a in restorable:
         dst = str(a.get("dst", ""))
         bak = a.get("backup")
-        if bak and Path(bak).exists():
-            continue
-        if a.get("original_b64"):
-            continue  # exact original bytes are embedded in the manifest
-        if not bak and not a.get("existed") and dst.lower() not in critical:
-            continue  # a file the installer created - safe to remove
-        problems.append(dst + " -> missing backup " + str(bak or "(none)")
-                        + " and no embedded original")
+        try:
+            original = None
+            if a.get("original_b64") is not None:
+                original = base64.b64decode(a["original_b64"], validate=True)
+                if a.get("kind") == "json" or dst.lower() in critical:
+                    validate_boot_json(Path(dst), original)
+            if bak and Path(bak).is_file():
+                original = Path(bak).read_bytes()
+                if a.get("kind") == "json" or dst.lower() in critical:
+                    validate_boot_json(Path(dst), original)
+            elif original is None:
+                if bak or a.get("existed") or dst.lower() in critical:
+                    raise ValueError("missing backup " + str(bak or "(none)")
+                                     + " and no embedded original")
+            prepared.append((a, original))
+        except (OSError, ValueError, TypeError) as exc:
+            problems.append(dst + " -> " + str(exc))
     if problems:
         raise SystemExit(
             "rollback ABORTED - no file was changed, backup set is incomplete:\n  "
@@ -392,18 +510,19 @@ def uninstall(args):
             + " and retry, or repair the game files manually."
             + "\nRefusing to delete originals (ScriptingAssemblies.json / "
             + "RuntimeInitializeOnLoads.json are required for the game to start).")
+    return manifest_path, actions, prepared
 
+
+def uninstall(args, rollback=None):
+    p = paths(args.game)
+    manifest_path, actions, prepared = rollback if rollback is not None else prepare_uninstall(args)
+    critical = {str(p["scripting"]).lower(), str(p["init"]).lower()}
     restored = 0
-    for a in reversed(restorable):
+    for a, original in reversed(prepared):
         dst = Path(a["dst"])
-        bak = a.get("backup")
-        if bak and Path(bak).exists():
+        if original is not None:
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(bak, dst)
-            restored += 1
-        elif a.get("original_b64"):
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes(base64.b64decode(a["original_b64"]))
+            dst.write_bytes(original)
             restored += 1
         elif not a.get("existed"):
             # Only files the installer created (DLLs / overlays) may be removed, and
@@ -416,8 +535,8 @@ def uninstall(args):
         else:
             raise SystemExit("rollback ABORTED - pre-existing file has no backup: " + str(dst))
     manifest_path.unlink()
-    kept = len(actions) - len(restorable)
-    print("ROLLED BACK " + str(restored) + "/" + str(len(restorable)) + " changes"
+    kept = len(actions) - len(prepared)
+    print("ROLLED BACK " + str(restored) + "/" + str(len(prepared)) + " changes"
           + (" (" + str(kept) + " kept by design)" if kept else "") + ".")
     print("Backup kept at " + str(p["backup"]) + " (user config kept on purpose).")
 
@@ -475,8 +594,6 @@ def main():
     elif args.verify:
         return verify_bepinex(args) if args.bepinex else verify(args)
     else:
-        if not args.bepinex and args.force and not args.dry_run and paths(args.game)["manifest"].exists():
-            uninstall(args)
         install(args)
     return 0
 

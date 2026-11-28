@@ -42,6 +42,9 @@ namespace IFZ.ModPack
         private static readonly List<Decision> Queue = new List<Decision>();
         private static Decision _current;
         private static string _text = "";
+        private static string _failure = "";
+        private static bool _resolving, _refresh;
+        private static int _failedExpiryDay = int.MinValue;
 
         public static bool Active { get { return _current != null; } }
         public static Decision Current { get { return _current; } }
@@ -53,6 +56,9 @@ namespace IFZ.ModPack
             Queue.Clear();
             _current = null;
             _text = "";
+            _failure = "";
+            _resolving = _refresh = false;
+            _failedExpiryDay = int.MinValue;
             ModPackHud.SetDecision("");
             CloseNative();
         }
@@ -79,10 +85,12 @@ namespace IFZ.ModPack
         /// <summary>Called once per frame from ModPackRunner.Update.</summary>
         public static void Tick()
         {
-            if (_current == null && Queue.Count > 0)
+            if (_current == null && Queue.Count > 0) Advance();
+            else if (_current != null && _refresh)
             {
-                _current = Queue[0];
-                Queue.RemoveAt(0);
+                // 原生按钮可能在回调返回后关闭弹窗，下一帧再恢复重试入口。
+                _refresh = false;
+                CloseNative();
                 Show();
             }
             // No key handling here on purpose. Answers come from the game's own decision
@@ -93,18 +101,11 @@ namespace IFZ.ModPack
         /// <summary>Called once per game day by the owning layer.</summary>
         public static bool Expire(int day)
         {
-            if (_current == null || _current.ExpiresOnDay < 0 || day <= _current.ExpiresOnDay) return false;
-            Decision expired = _current;
-            _current = null;
-            _text = "";
-            ModPackHud.SetDecision("");
-            // The window may still be open (or queued inside the game's controller);
-            // leaving it up would let the player answer a question that no longer exists.
-            CloseNative();
-            try { if (expired.OnExpire != null) expired.OnExpire(); }
-            catch (Exception e) { ModPackLog.Warn("decision expire failed: " + e.Message); }
-            Advance();
-            return true;
+            if (_current == null || _current.ExpiresOnDay < 0 || day <= _current.ExpiresOnDay
+                || _failedExpiryDay == day) return false;
+            bool settled = ResolveCurrent(_current.OnExpire, "decision expire failed: ", true);
+            if (!settled && _current != null) _failedExpiryDay = day;
+            return settled;
         }
 
         public static bool Choose(int index)
@@ -113,11 +114,39 @@ namespace IFZ.ModPack
             if (index < 0 || index >= _current.Options.Count) return false;
             DecisionOption option = _current.Options[index];
             if (option == null || !option.Enabled) return false;
+            return ResolveCurrent(option.Resolve, "decision option failed: ", false);
+        }
+
+        private static bool ResolveCurrent(Action resolve, string error, bool closeNative)
+        {
+            if (_current == null || _resolving) return false;
+            Decision decision = _current;
+            _resolving = true;
+            try { if (resolve != null) resolve(); }
+            catch (Exception e)
+            {
+                ModPackLog.Warn(error + e.Message);
+                if (_current == decision)
+                {
+                    _failure = "处理时出了问题，结果可能已部分生效。请先核对，再决定是否重试。";
+                    _text = Compose(decision) + "\n" + _failure;
+                    ModPackHud.SetDecision(_text);
+                    ModPackHud.SetStatus(_failure, 25f);
+                    _failedExpiryDay = GameBridge.Day;
+                    _refresh = true;
+                }
+                return false;
+            }
+            finally { _resolving = false; }
+
+            if (_current != decision) return true;
             _current = null;
             _text = "";
+            _failure = "";
+            _refresh = false;
+            _failedExpiryDay = int.MinValue;
             ModPackHud.SetDecision("");
-            try { if (option.Resolve != null) option.Resolve(); }
-            catch (Exception e) { ModPackLog.Warn("decision option failed: " + e.Message); }
+            if (closeNative) CloseNative();
             Advance();
             return true;
         }
@@ -127,12 +156,16 @@ namespace IFZ.ModPack
             if (Queue.Count == 0) return;
             _current = Queue[0];
             Queue.RemoveAt(0);
+            _failure = "";
+            _refresh = false;
+            _failedExpiryDay = int.MinValue;
             Show();
         }
 
         private static void Show()
         {
             _text = Compose(_current);
+            if (!string.IsNullOrEmpty(_failure)) _text += "\n" + _failure;
             if (ShowNative(_current))
             {
                 // The native window carries the question and the buttons; the HUD copy
@@ -147,14 +180,7 @@ namespace IFZ.ModPack
         public static bool ExpireNow()
         {
             if (_current == null) return false;
-            Decision expired = _current;
-            _current = null;
-            _text = "";
-            ModPackHud.SetDecision("");
-            try { if (expired.OnExpire != null) expired.OnExpire(); }
-            catch (Exception e) { ModPackLog.Warn("decision default failed: " + e.Message); }
-            Advance();
-            return true;
+            return ResolveCurrent(_current.OnExpire, "decision default failed: ", false);
         }
 
         // ------------------------------------------------- native answer buttons
@@ -217,6 +243,33 @@ namespace IFZ.ModPack
             }
         }
 
+        /// <summary>
+        /// 用游戏原生弹窗显示一条只有「知道了」的提示。返回 false 表示弹窗不可用，
+        /// 调用方自行降级。复用已经验证过的绑定，不再重复探测类型。
+        /// </summary>
+        public static bool ShowMessage(string text, string title, string okLabel, Action onOk)
+        {
+            if (!BindPopup() || _popup == null) return false;
+            try
+            {
+                object settings = Activator.CreateInstance(_settingsType);
+                _settingsText.Invoke(settings, new object[] { okLabel });
+                _settingsAction.Invoke(settings, new object[]
+                {
+                    (Action)delegate { if (onOk != null) onOk(); }
+                });
+                Array buttons = Array.CreateInstance(_settingsType, 1);
+                buttons.SetValue(settings, 0);
+                _popupShow.Invoke(_popup, new object[] { text, buttons, title });
+                return true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("native notice failed: " + ModPackLog.Detail(e));
+                return false;
+            }
+        }
+
         private static bool ShowNative(Decision d)
         {
             if (d == null || !BindPopup()) return false;
@@ -235,7 +288,7 @@ namespace IFZ.ModPack
                     int index = i;
                     _settingsAction.Invoke(settings, new object[]
                     {
-                        (Action)delegate { Choose(index); }
+                        (Action)delegate { if (_current == d) Choose(index); }
                     });
                     made.Add(settings);
                 }
@@ -245,13 +298,18 @@ namespace IFZ.ModPack
                     // instead of in a threat, and let the player take that path knowingly.
                     object skip = Activator.CreateInstance(_settingsType);
                     _settingsText.Invoke(skip, new object[] { "按默认处理" });
-                    _settingsAction.Invoke(skip, new object[] { (Action)delegate { ExpireNow(); } });
+                    _settingsAction.Invoke(skip, new object[]
+                    {
+                        (Action)delegate { if (_current == d) ExpireNow(); }
+                    });
                     made.Add(skip);
                 }
                 if (made.Count == 0) return false;
                 Array buttons = Array.CreateInstance(_settingsType, made.Count);
                 for (int i = 0; i < made.Count; i++) buttons.SetValue(made[i], i);
-                _popupShow.Invoke(_popup, new object[] { Plain(d), buttons, "你的决定" });
+                string text = Plain(d);
+                if (!string.IsNullOrEmpty(_failure)) text += "\n" + _failure;
+                _popupShow.Invoke(_popup, new object[] { text, buttons, "你的决定" });
                 return true;
             }
             catch (Exception e)

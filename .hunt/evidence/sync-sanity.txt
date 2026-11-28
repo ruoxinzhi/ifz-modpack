@@ -1,4 +1,0 @@
-M6 completion op dropped | caught=True | FAIL  Stage 34 finishing a site becomes one complete op | ops=0
-M7 progress quantisation broken | caught=True | FAIL  Stage 34 the building batch survives the wire
-byte-for-byte restored=True
-final regression = REGRESSION: PASS 87 / 87 -> regression-report.json

@@ -20,7 +20,7 @@ namespace IFZ.ModPack
         public string RoomName = "";
         /// <summary>是否把房间登记到联机大厅。关掉仍可用局域网发现 / 手动 IP。</summary>
         public bool LobbyEnabled = true;
-        /// <summary>大厅地址；指向自建服务器，默认 sg-sgp12.tryaltare.ai:8080。</summary>
+        /// <summary>大厅地址；逗号分隔多台，默认见 NetLobby.DefaultUrl（新加坡 + NobleHost）。</summary>
         public string LobbyUrl = NetLobby.DefaultUrl;
         public string CommandedFraction = "Bandits";
         public float TideStep = 0.25f;
@@ -44,6 +44,7 @@ namespace IFZ.ModPack
     {
         private static MultiplayerSection _s;
         private static NetSession _session;
+        private static readonly List<NetSession> _hostSessions = new List<NetSession>();
         private static readonly NetDelta _delta = new NetDelta();
         private static bool _hosting;
         /// <summary>联机大厅注册信息；只有房主注册成功才非空。多台时它是第一台成功的那条。</summary>
@@ -175,7 +176,7 @@ namespace IFZ.ModPack
 
         public static bool SessionActive
         {
-            get { return _session != null && _session.Active; }
+            get { return _hosting || (_session != null && _session.Active); }
         }
 
         /// <summary>
@@ -1073,6 +1074,74 @@ namespace IFZ.ModPack
             catch (Exception e) { ModPackLog.Warn("net tick: " + e.Message); }
         }
 
+        private static void TrackHostSession(NetSession session)
+        {
+            _hostSessions.Add(session);
+            if (_session == null) _session = session;
+        }
+
+        private static void PumpSessions(float dt)
+        {
+            if (!_hosting)
+            {
+                if (_session != null) _session.Tick(dt);
+                return;
+            }
+            NetSession[] sessions = _hostSessions.ToArray();
+            for (int i = 0; i < sessions.Length; i++)
+            {
+                NetSession session = sessions[i];
+                if (session.Phase == NetPhase.Idle)
+                {
+                    _hostSessions.Remove(session);
+                    if (ReferenceEquals(_session, session)) _session = null;
+                    continue;
+                }
+                session.Tick(dt);
+            }
+            if (_session == null)
+                for (int i = 0; i < _hostSessions.Count; i++)
+                    if (_hostSessions[i].Phase != NetPhase.Dropped)
+                    { _session = _hostSessions[i]; break; }
+        }
+
+        private static void ServiceReconnect()
+        {
+            if (!_reconnectAllowed || _hosting) return;
+            if (_session != null)
+            {
+                // 建立 socket 还不算成功，必须等 Welcome 通过、会话进入 Active。
+                if (!_session.Active) return;
+                _reconnectAllowed = false;
+                _reconnectReason = "";
+                ModPackHud.SetNetLine("");
+                PushNotice("重连成功，继续", 6f);
+                ModPackLog.Info("reconnect succeeded");
+                Telemetry.Event("net", "reconnect.ok", delegate(Newtonsoft.Json.Linq.JObject f)
+                {
+                    f["tries"] = _reconnectTries;
+                });
+                return;
+            }
+            if (_reconnectTries >= MaxReconnectTries)
+            {
+                _reconnectAllowed = false;
+                ModPackHud.SetNetLine("");
+                PushNotice("重连失败了：网络可能不通，回主菜单再试一次", 12f);
+                ModPackLog.Warn("reconnect gave up after " + _reconnectTries + " tries");
+                NetLinkStat.Fail++;
+            }
+            else if (Time.unscaledTime >= _reconnectAt)
+            {
+                _reconnectTries++;
+                ModPackHud.SetNetLine("断线了（" + _reconnectReason + "），正在重连 "
+                                      + _reconnectTries + "/" + MaxReconnectTries + "…");
+                _reconnectAt = Time.unscaledTime + 2f * (_reconnectTries + 1);
+                ModPackLog.Info("reconnect attempt " + _reconnectTries);
+                JoinRoom();
+            }
+        }
+
         private static void TickInner()
         {
             TryPendingSession();
@@ -1081,22 +1150,15 @@ namespace IFZ.ModPack
             ServiceRelayHosts();
             LateBind(Time.unscaledDeltaTime);
 
-            // Every guest session needs its heartbeat/handshake tick, not just the first.
-            if (_session != null) _session.Tick(Time.unscaledDeltaTime);
-            if (NetRoom.Count > 0)
-            {
-                System.Collections.Generic.List<NetRoom.Entry> guests = NetRoom.Snapshot;
-                for (int i = 0; i < guests.Count; i++)
-                    if (!ReferenceEquals(guests[i].Session, _session))
-                        guests[i].Session.Tick(Time.unscaledDeltaTime);
-            }
+            PumpSessions(Time.unscaledDeltaTime);
             NetView.Tick(Time.unscaledDeltaTime);
+            ServiceReconnect();
 
             if (!SessionActive)
             {
                 // A dropped link used to freeze the HUD on its last frame, so the player
                 // still saw "联机中". Say plainly that the session ended, and why.
-                if (_detachedNotice.Length > 0)
+                if (!_reconnectAllowed && _detachedNotice.Length > 0)
                 {
                     if (Time.unscaledTime > _detachedUntil) { _detachedNotice = ""; ModPackHud.SetNetLine(""); }
                     else ModPackHud.SetNetLine(_detachedNotice);
@@ -1104,37 +1166,6 @@ namespace IFZ.ModPack
                 return;
             }
             _detachedNotice = "";
-
-            // 客人断线自动重连：2/4/6 秒退避，最多三次。服务端保留断线席位，
-            // 重连握手会拿回同一个座位号，不用房主重新分配。
-            if (_reconnectAllowed && _session == null && !_hosting)
-            {
-                if (_reconnectTries >= MaxReconnectTries)
-                {
-                    _reconnectAllowed = false;
-                    ModPackHud.SetNetLine("");
-                    PushNotice("重连失败了：网络可能不通，回主菜单再试一次", 12f);
-                    ModPackLog.Warn("reconnect gave up after " + _reconnectTries + " tries");
-                }
-                else if (Time.unscaledTime >= _reconnectAt)
-                {
-                    _reconnectTries++;
-                    ModPackHud.SetNetLine("断线了（" + _reconnectReason + "），正在重连 "
-                                          + _reconnectTries + "/" + MaxReconnectTries + "…");
-                    _reconnectAt = Time.unscaledTime + 2f * _reconnectTries;
-                    ModPackLog.Info("reconnect attempt " + _reconnectTries);
-                    JoinRoom();
-                }
-            }
-            else if (_reconnectAllowed && _session != null)
-            {
-                // 连上了就得把 HUD 那行收掉，否则「正在重连 3/3…」会永久挂在屏幕上。
-                _reconnectAllowed = false;
-                _reconnectReason = "";
-                ModPackHud.SetNetLine("");
-                PushNotice("重连成功，继续", 6f);
-                ModPackLog.Info("reconnect succeeded");
-            }
 
             if (_hosting)
             {
@@ -1235,6 +1266,7 @@ namespace IFZ.ModPack
                 NetPerf.End("辖区");
                 if (NetBases.All.Count > 0 && NetBases.AliveCount == 0)
                     ModPackLog.Warn("all bases lost");
+                _autosaveClock += Time.unscaledDeltaTime;
                 if (NetCoop.Dirty && _autosaveClock >= 45f)
                 {
                     _autosaveClock = 0f;
@@ -1516,6 +1548,11 @@ namespace IFZ.ModPack
                 PushNotice("端口 " + _s.Port + " 没开成（可能被占用）。换一个端口，"
                            + "或关掉占用它的程序再试。", 20f);
                 ModPackHud.SetNetLine("开房失败：端口 " + _s.Port + " 被占用");
+                Telemetry.Event("net", "host.listen-failed", delegate(Newtonsoft.Json.Linq.JObject f)
+                {
+                    f["port"] = _s.Port;
+                    f["why"] = Telemetry.Scrub(NetServer.LastError);
+                });
                 _pendingSession = null;
                 return;
             }
@@ -1535,6 +1572,14 @@ namespace IFZ.ModPack
                 delegate { return NetPeerRegistry.ActiveCount; });
             ModPackLog.Info("hosting on port " + _s.Port
                             + " | seats=" + NetPeerRegistry.MaxPeers);
+            Telemetry.Event("net", "host.listening", delegate(Newtonsoft.Json.Linq.JObject f)
+            {
+                f["port"] = _s.Port;
+                f["seats"] = NetPeerRegistry.MaxPeers;
+                f["steam"] = SteamP2P.Available;
+                f["lobby_on"] = _s.LobbyEnabled;
+            });
+            NetLinkStat.Reset();
 
             // 先生成中转码并按台预留座位隧道，再登记大厅：大厅要把它一起公布。
             OpenRelay();
@@ -1593,11 +1638,20 @@ namespace IFZ.ModPack
                 if (_lobbyLeases.Count == 0)
                 {
                     ModPackLog.Warn("no lobby accepted the room; LAN and manual IP still work");
+                    Telemetry.Event("lobby", "register.none", delegate(Newtonsoft.Json.Linq.JObject f)
+                    {
+                        f["urls"] = urls.Count;
+                    });
                     return;
                 }
                 NetLobby.StartHeartbeat(_lobbyLeases,
                     delegate { return NetPeerRegistry.ActiveCount; });
                 SetMenuRoomCode(_lobbyReg.Code);
+                Telemetry.Event("lobby", "register.ok", delegate(Newtonsoft.Json.Linq.JObject f)
+                {
+                    f["lobbies"] = _lobbyLeases.Count;      // 几台收下了
+                    f["code_len"] = _lobbyReg.Code.Length;  // 房间号不上报
+                });
             }
             catch (Exception e) { ModPackLog.Warn("lobby register error: " + e.Message); }
         }
@@ -1744,7 +1798,7 @@ namespace IFZ.ModPack
                 s.SeatFor = SeatForPeer;
                 if (_hostCityZoom != 0) s.SetCity(_hostCityTx, _hostCityTy, _hostCityZoom);
                 s.HostOn(link, _hostFingerprint);
-                if (_session == null) _session = s;
+                TrackHostSession(s);
                 seat.Bound = true;
                 ModPackLog.Info("relay: seat " + i + " bound to a session via " + seat.Url);
             }
@@ -1817,9 +1871,8 @@ namespace IFZ.ModPack
                 s.SeatFor = SeatForPeer;
                 if (_hostCityZoom != 0) s.SetCity(_hostCityTx, _hostCityTy, _hostCityZoom);
                 s.HostOn(link, _hostFingerprint);
-                // The first connection is "the session" for every single-peer code path;
-                // the rest live in NetRoom and are reached through Broadcast.
-                if (_session == null) _session = s;
+                // 握手之前还没有 owner，也必须保留连接供下一帧继续泵送。
+                TrackHostSession(s);
                 ModPackLog.Info("accepted a guest connection (pending handshake)");
             }
         }
@@ -1848,7 +1901,7 @@ namespace IFZ.ModPack
                 s.SeatFor = SeatForPeer;
                 if (_hostCityZoom != 0) s.SetCity(_hostCityTx, _hostCityTy, _hostCityZoom);
                 s.HostOn(link, _hostFingerprint);
-                if (_session == null) _session = s;
+                TrackHostSession(s);
                 ModPackLog.Info("accepted a Steam peer (pending handshake)");
             }
         }
@@ -1891,6 +1944,13 @@ namespace IFZ.ModPack
                         _hosting = false;
                         ModPackLog.Info("joining relay " + code + " via "
                                         + relayHost + ":" + relayPort);
+                        NetLinkStat.Relay++;
+                        Telemetry.Event("net", "join.relay", delegate(Newtonsoft.Json.Linq.JObject f)
+                        {
+                            f["code_len"] = code.Length;   // 房间号本身不上报
+                            f["host"] = relayHost;
+                            f["tries"] = t + 1;
+                        });
                         return;
                     }
                     if (string.IsNullOrEmpty(oneError)) oneError = "连不上";
@@ -1898,6 +1958,13 @@ namespace IFZ.ModPack
                                  + relayHost + ": " + oneError;
                     ModPackLog.Warn("relay join via " + relayHost + " failed: " + oneError);
                 }
+                NetLinkStat.Fail++;
+                Telemetry.Event("net", "join.relay-failed", delegate(Newtonsoft.Json.Linq.JObject f)
+                {
+                    f["targets"] = targets.Count;
+                    f["tried"] = tried;
+                    f["why"] = Telemetry.Scrub(Telemetry.Short(relayError, 200));
+                });
                 if (tried)
                     PushNotice("中转连不上（" + targets.Count + " 台都试过了）：" + relayError
                                + "。让房主确认房间还开着；都满员就等有人退出。", 12f);
@@ -1919,14 +1986,23 @@ namespace IFZ.ModPack
                     _session = s;
                     _hosting = false;
                     ModPackLog.Info("joining Steam " + steamId);
+                    NetLinkStat.Steam++;
+                    Telemetry.Event("net", "join.steam");
                     return;
                 }
                 ModPackLog.Warn("steam connect failed; falling back to tcp");
+                NetLinkStat.Fail++;
             }
             s.Join(_s.HostIp, _s.Port, fingerprint);
             _session = s;
             _hosting = false;
             ModPackLog.Info("joining " + _s.HostIp + ":" + _s.Port);
+            NetLinkStat.Direct++;
+            Telemetry.Event("net", "join.direct", delegate(Newtonsoft.Json.Linq.JObject f)
+            {
+                f["addr"] = Telemetry.Scrub(_s.HostIp);   // 只保留前两段，看得出类型
+                f["port"] = _s.Port;
+            });
         }
 
         /// <summary>Turn an internal drop reason into something a player can act on.</summary>
@@ -2126,14 +2202,26 @@ namespace IFZ.ModPack
             // lease are already live. The old early return skipped every cleanup below,
             // leaving a ghost room in the lobby and never resetting the ending.
             bool wasHost = _hosting;
+            bool retrying = _reconnectAllowed;
             if (_session == null && !_hosting && _lobbyReg == null && !NetServer.Running)
+            {
+                if (byPlayer || !IsDrop(reason))
+                {
+                    _reconnectAllowed = false;
+                    _reconnectReason = "";
+                }
                 return;
+            }
             // The host can be alone: _hosting is true while no guest ever connected, so
             // _session is null here. Disposing it unconditionally threw and aborted the
             // rest of the teardown (including the mod-reload path).
             if (_session != null) _session.Dispose();
+            for (int i = 0; i < _hostSessions.Count; i++)
+                if (!ReferenceEquals(_hostSessions[i], _session)) _hostSessions[i].Dispose();
+            _hostSessions.Clear();
             _session = null;
             _hosting = false;
+            _autosaveClock = 0f;
             NetFreeze.Thaw();
             NetInputGuard.Uninstall();
             NetNative.Uninstall();
@@ -2163,14 +2251,14 @@ namespace IFZ.ModPack
             ModPackLog.Info("session closed: " + reason);
             // 客人被网络断掉时自动重连；主动退出、换图、mod 重载都不重连。
             bool guestSession = !wasHost && _s != null && !string.IsNullOrEmpty(_s.HostIp);
-            if (guestSession && !byPlayer && reason != "different map" && reason != "mod reloading")
+            if (guestSession && !byPlayer && IsDrop(reason))
             {
                 _reconnectAllowed = true;
-                _reconnectTries = 0;
-                _reconnectAt = Time.unscaledTime + 2f;
+                if (!retrying) _reconnectTries = 0;
+                _reconnectAt = Time.unscaledTime + 2f * (_reconnectTries + 1);
                 _reconnectReason = PlainReason(reason);
                 ModPackHud.SetNetLine("断线了（" + _reconnectReason + "），正在自动重连…");
-                ModPackLog.Info("reconnect armed | tries=0");
+                ModPackLog.Info("reconnect armed | tries=" + _reconnectTries);
             }
             else
             {
@@ -2209,6 +2297,13 @@ namespace IFZ.ModPack
                         s.SendChat("房间已满");
                         ModPackLog.Warn("guest refused: room full");
                         return;
+                    }
+                    NetSession previous = NetRoom.SessionOf(owner);
+                    if (previous != null && !ReferenceEquals(previous, s))
+                    {
+                        _hostSessions.Remove(previous);
+                        previous.Dispose();
+                        if (ReferenceEquals(_session, previous)) _session = s;
                     }
                     NetRoom.Add(owner, s);
                     ModPackLog.Info("seated " + owner + " as " + s.PeerName);
@@ -2305,6 +2400,12 @@ namespace IFZ.ModPack
                 try { result = NetCmd.Execute(m, BuildEnv()); }
                 finally { NetCoop.Exit(); }
                 s.SendTo(result);
+                if (NetCmd.KindOf(m.Payload) == NetCmd.TruceSeat && result != null)
+                {
+                    NetReader ack = new NetReader(result.Payload);
+                    ack.U16();
+                    if (ack.Bool()) BroadcastRoster();
+                }
             };
             s.OnCmdResult += delegate(NetMessage m)
             {
@@ -2379,12 +2480,28 @@ namespace IFZ.ModPack
         {
             try
             {
-                // Drop the seat that left, not the room. A 1v1 room still ends when its
-                // only guest goes; a bigger room keeps serving the remaining guests.
-                string owner = s == null ? null : NetRoom.OwnerOf(s);
+                // 旧连接的延迟回调不能关闭后来重连的会话或整个主机房间。
+                if (s == null) return;
+                if (!_hosting)
+                {
+                    if (ReferenceEquals(_session, s)) Leave(reason);
+                    return;
+                }
+                if (!_hostSessions.Remove(s)) return;
+                s.Dispose();
+                if (ReferenceEquals(_session, s))
+                {
+                    _session = null;
+                    for (int i = 0; i < _hostSessions.Count; i++)
+                        if (_hostSessions[i].Phase != NetPhase.Dropped
+                            && _hostSessions[i].Phase != NetPhase.Idle)
+                        { _session = _hostSessions[i]; break; }
+                }
+                string owner = NetRoom.OwnerOf(s);
                 if (owner != null)
                 {
                     NetRoom.Remove(owner);
+                    NetPeerRegistry.Leave(owner);
                     if (IsDrop(reason))
                     {
                         // 掉线不是退房：席位和基地留着，等他接回来。
@@ -2399,7 +2516,7 @@ namespace IFZ.ModPack
                     }
                     BroadcastRoster();
                 }
-                if (NetRoom.Count == 0) Leave(reason);
+                // 没有客人时仍监听并推进宽限清理，客人才有机会回到原席位。
             }
             catch (Exception e) { ModPackLog.Warn("peer-left handling failed: " + e.Message); }
         }
@@ -2970,6 +3087,10 @@ namespace IFZ.ModPack
             string selfCheck = NetDiag.Verdict(_hosting);
             if (selfCheck.Length > 0)
                 alert = alert.Length > 0 ? alert + "　" + selfCheck : selfCheck;
+            // 大厅保活断了 = 朋友搜不到这个房间。以前只有日志知道，房主只能等投诉。
+            string heartbeat = NetLobby.HeartbeatProblem;
+            if (heartbeat.Length > 0)
+                alert = alert.Length > 0 ? alert + "　" + heartbeat : heartbeat;
 
             // Prefer the game's own clock panel for the status row: the player already
             // looks there, and a second floating HUD is one more thing to explain.

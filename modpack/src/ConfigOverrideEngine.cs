@@ -47,6 +47,15 @@ namespace IFZ.ModPack
 
             public void Write(object value)
             {
+                // Refresh a boxed struct before each field write so another rule on a
+                // sibling member is not overwritten by an earlier boxed snapshot.
+                if (WriteBack)
+                {
+                    Array sourceArray = Container as Array;
+                    IList sourceList = Container as IList;
+                    if (sourceArray != null) Instance = sourceArray.GetValue(Index);
+                    else if (sourceList != null) Instance = sourceList[Index];
+                }
                 if (Field != null) Field.SetValue(Instance, value);
                 else Property.SetValue(Instance, value, null);
                 if (!WriteBack) return;
@@ -67,17 +76,42 @@ namespace IFZ.ModPack
             public string Mode;
             public Type MemberType;
             public Baseline Baseline;
+            public MemberKey Key;
+        }
+
+        // Key actual members, not rule spelling: aliases and replacement rules must
+        // share one pristine value, while distinct config instances remain independent.
+        private sealed class MemberKey : IEquatable<MemberKey>
+        {
+            public object Owner;
+            public MemberInfo Member;
+            public int Index;
+
+            public bool Equals(MemberKey other)
+            {
+                return other != null && ReferenceEquals(Owner, other.Owner)
+                    && Index == other.Index && Member.Equals(other.Member);
+            }
+
+            public override bool Equals(object other) { return Equals(other as MemberKey); }
+            public override int GetHashCode()
+            {
+                return RuntimeHelpers.GetHashCode(Owner) ^ Member.GetHashCode() ^ Index;
+            }
         }
 
         /// <summary>Pristine value of every member before the modpack ever touched it (F-002).</summary>
-        private static readonly Dictionary<string, Baseline> Baselines =
-            new Dictionary<string, Baseline>(StringComparer.Ordinal);
+        private static readonly Dictionary<MemberKey, Baseline> Baselines =
+            new Dictionary<MemberKey, Baseline>();
 
         /// <summary>
         /// Number of enabled rules whose target instance/member could not be resolved in the
         /// last Apply(). ModPackRunner uses it to retry after late-loading map assets appear.
         /// </summary>
         public static int MissingTargets { get; private set; }
+
+        /// <summary>最近一次恢复中失败、仍保留基线等待重试的成员数。</summary>
+        public static int RestoreFailures { get; private set; }
 
         public static bool IsReady()
         {
@@ -98,11 +132,24 @@ namespace IFZ.ModPack
         public static int Apply(ModPackConfig cfg)
         {
             MissingTargets = 0;
-            if (cfg == null || !cfg.Enabled || cfg.ConfigOverrides == null) return 0;
+            if (cfg == null || !cfg.Enabled || cfg.ConfigOverrides == null)
+            {
+                Restore();
+                return 0;
+            }
             Type configsType = FindConfigsType();
             if (configsType == null)
             {
                 ModPackLog.Warn("Configs type not found - config overrides skipped");
+                Restore();
+                return 0;
+            }
+
+            if (!IsReady())
+            {
+                foreach (ConfigOverride rule in cfg.ConfigOverrides)
+                    if (rule != null && rule.Enabled) MissingTargets++;
+                Restore();
                 return 0;
             }
 
@@ -114,6 +161,7 @@ namespace IFZ.ModPack
                 if (getConfigs == null)
                 {
                     ModPackLog.Warn("Configs.GetConfigs() not found - config overrides skipped");
+                    Restore();
                     return 0;
                 }
                 IEnumerable all = getConfigs.Invoke(null, null) as IEnumerable;
@@ -125,6 +173,7 @@ namespace IFZ.ModPack
             catch (Exception e)
             {
                 ModPackLog.Error("GetConfigs() failed", e);
+                Restore();
                 return 0;
             }
 
@@ -189,12 +238,14 @@ namespace IFZ.ModPack
             // Pass 2: write from baselines. Count rules, not individual member writes, so a
             // collection rule applied to N elements still counts as one rule.
             HashSet<ConfigOverride> succeeded = new HashSet<ConfigOverride>();
+            HashSet<MemberKey> activeMembers = new HashSet<MemberKey>();
             foreach (Prepared p in prepared)
             {
                 try
                 {
                     object value = Compute(p.Rule, p.Mode, p.MemberType, p.Baseline.Value);
                     p.Baseline.Write(value);
+                    activeMembers.Add(p.Key);
                     ModPackLog.VerboseInfo("set " + p.Rule.Type + "." + p.Rule.Field + " -> " + value);
                     succeeded.Add(p.Rule);
                 }
@@ -203,32 +254,48 @@ namespace IFZ.ModPack
                     ModPackLog.Warn("override failed " + p.Rule.Type + "." + p.Rule.Field + " -> " + e.Message);
                 }
             }
+            // Disabled, removed, unresolved or invalid rules no longer own a member.
+            // Keep a baseline while any successfully applied rule still owns it.
+            RestoreInactive(activeMembers);
             int applied = succeeded.Count;
             ModPackLog.Info("config overrides applied: " + applied + "/" + cfg.ConfigOverrides.Count
-                            + " | unresolved rules: " + MissingTargets);
+                            + " | unresolved rules: " + MissingTargets
+                            + " | restore failures: " + RestoreFailures);
             return applied;
         }
 
         /// <summary>Reverts every member to its pristine value; used when the mod is disabled at runtime.</summary>
         public static int Restore()
         {
-            int restored = 0;
-            foreach (Baseline b in Baselines.Values)
+            int restored = RestoreInactive(new HashSet<MemberKey>());
+            ModPackLog.Info("config overrides restored: " + restored
+                            + " | restore failures: " + RestoreFailures);
+            return restored;
+        }
+
+        private static int RestoreInactive(HashSet<MemberKey> activeMembers)
+        {
+            RestoreFailures = 0;
+            List<MemberKey> restored = new List<MemberKey>();
+            foreach (KeyValuePair<MemberKey, Baseline> pair in Baselines)
             {
+                if (activeMembers.Contains(pair.Key)) continue;
                 try
                 {
-                    if (b.Field == null && (b.Property == null || !b.Property.CanWrite)) continue;
-                    b.Write(b.Value);
-                    restored++;
+                    pair.Value.Write(pair.Value.Value);
+                    restored.Add(pair.Key);
                 }
                 catch (Exception e)
                 {
-                    ModPackLog.Warn("baseline restore failed: " + e.Message);
+                    // Preserve a failed restoration for a later retry, including when
+                    // its collection or asset is temporarily unavailable during load.
+                    RestoreFailures++;
+                    ModPackLog.Warn("baseline restore failed " + pair.Key.Member.DeclaringType.FullName
+                                    + "." + pair.Key.Member.Name + ": " + e.Message);
                 }
             }
-            Baselines.Clear();
-            ModPackLog.Info("config overrides restored: " + restored);
-            return restored;
+            foreach (MemberKey key in restored) Baselines.Remove(key);
+            return restored.Count;
         }
 
         private static void AddInstance(Dictionary<string, List<object>> map, object obj)
@@ -337,10 +404,12 @@ namespace IFZ.ModPack
 
             Type memberType = field != null ? field.FieldType : prop.PropertyType;
             object current = field != null ? field.GetValue(target) : prop.GetValue(target, null);
-            string key = target.GetType().FullName + "|" + ov.Field + "|" + (field != null ? "F" : "P");
-            if (container != null)
-                key += "#" + RuntimeHelpers.GetHashCode(container).ToString(CultureInfo.InvariantCulture)
-                       + ":" + index.ToString(CultureInfo.InvariantCulture);
+            MemberKey key = new MemberKey
+            {
+                Owner = writeBack ? container : target,
+                Member = field != null ? (MemberInfo)field : prop,
+                Index = writeBack ? index : -1,
+            };
 
             Baseline baseline;
             if (!Baselines.TryGetValue(key, out baseline))
@@ -354,7 +423,7 @@ namespace IFZ.ModPack
             }
             prepared.Add(new Prepared
             {
-                Rule = ov, Mode = mode, MemberType = memberType, Baseline = baseline,
+                Rule = ov, Mode = mode, MemberType = memberType, Baseline = baseline, Key = key,
             });
         }
 
@@ -389,41 +458,23 @@ namespace IFZ.ModPack
         /// <summary>Relative modes are computed from the pristine baseline, not the live value.</summary>
         private static object Compute(ConfigOverride ov, string mode, Type targetType, object baseline)
         {
-            if (mode == "set")
-            {
-                if (ov.Value == null)
-                {
-                    ModPackLog.Warn("set override without Value: " + ov.Type + "." + ov.Field + " - rule skipped");
-                    return baseline;
-                }
-                return ConvertValue(ov.Value, targetType);
-            }
-            if (targetType == typeof(bool) || targetType == typeof(string)) return baseline;
-            if (baseline == null) return baseline;
+            if (mode == "set") return ConvertValue(ov.Value, targetType);
+            if (targetType == typeof(bool) || targetType == typeof(string) || baseline == null)
+                throw new InvalidOperationException("relative override requires a numeric baseline");
 
-            double cur;
-            try { cur = Convert.ToDouble(baseline, CultureInfo.InvariantCulture); }
-            catch (Exception) { return baseline; }
-
+            double cur = Convert.ToDouble(baseline, CultureInfo.InvariantCulture);
             double next = mode == "add" ? cur + ov.Delta : cur * ov.Factor;
-            try
-            {
-                if (targetType.IsEnum)
-                    return Enum.ToObject(targetType, (int)Math.Round(next, MidpointRounding.AwayFromZero));
-                // Convert.ChangeType(double -> int) uses banker's rounding (ToEven), while
-                // the enum branch above rounds AwayFromZero. A 0.5 boundary on an int
-                // config landed on a different value than the same boundary on an enum.
-                if (targetType == typeof(int) || targetType == typeof(short)
-                    || targetType == typeof(byte) || targetType == typeof(long))
-                    return Convert.ChangeType(Math.Round(next, MidpointRounding.AwayFromZero),
-                        targetType, CultureInfo.InvariantCulture);
-                return Convert.ChangeType(next, targetType, CultureInfo.InvariantCulture);
-            }
-            catch (Exception e)
-            {
-                ModPackLog.Warn("override value out of range " + ov.Type + "." + ov.Field + ": " + e.Message);
-                return baseline;
-            }
+            if (double.IsNaN(next) || double.IsInfinity(next)
+                || (targetType == typeof(float) && Math.Abs(next) > float.MaxValue))
+                throw new OverflowException("override value out of range");
+            if (targetType.IsEnum)
+                return Enum.ToObject(targetType, checked((int)Math.Round(next, MidpointRounding.AwayFromZero)));
+            // 整数和枚举统一使用远离零舍入，避免 0.5 边界出现不同结果。
+            if (targetType == typeof(int) || targetType == typeof(short)
+                || targetType == typeof(byte) || targetType == typeof(long))
+                return Convert.ChangeType(Math.Round(next, MidpointRounding.AwayFromZero),
+                    targetType, CultureInfo.InvariantCulture);
+            return Convert.ChangeType(next, targetType, CultureInfo.InvariantCulture);
         }
 
         private static object ConvertValue(object raw, Type target)

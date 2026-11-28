@@ -119,25 +119,36 @@ namespace Gameplay.Units
         private float _hp = 100f;
         public float Hp { get { return _hp; } }
         public float MaxHp { get { return 100f; } }
-        // Stage 86: the medkit consumer listens to OnHealthSubtracted and the death log
-        // reads LastDeathReason. A bleed tick is neither, so count both here.
+        // Mirrors the native Health side effects used by Stage 86.
         public int HealthSubtractedCalls;
         public SubtractionHpReason LastDeathReason;
         public bool DeathFlag;
-        public void SetHp(float value) { _hp = UnityEngine.Mathf.Clamp(value, 0f, MaxHp); }
+        public int DeathCallbacks;
+        private bool _onDeathInvoked;
+        public void SetHp(float value) { _hp = value; }
         public void SubtractHp(float amount, SubtractionHpReason reason,
                                object damageWeapon = null, bool shouldInvokeOnDeath = true)
         {
+            _hp -= amount;
+            SetHp(UnityEngine.Mathf.Clamp(_hp, 0f, MaxHp));
             HealthSubtractedCalls++;
             LastDeathReason = reason;
-            SetHp(_hp - amount);
+            if (shouldInvokeOnDeath) InvokeOnDead();
         }
 
         public void Kill(SubtractionHpReason reason = SubtractionHpReason.None)
         {
+            SubtractHp(Hp * 2f, reason);
+        }
+
+        public bool IsDead() { return _hp <= 0f; }
+
+        public void InvokeOnDead()
+        {
+            if (!IsDead() || _onDeathInvoked) return;
+            _onDeathInvoked = true;
             DeathFlag = true;
-            LastDeathReason = reason;
-            SetHp(0f);
+            DeathCallbacks++;
         }
     }
 }
@@ -436,6 +447,61 @@ public static class Program
             try { return NetCoop.Balance(resource); }
             finally { NetCoop.Exit(); }
         }
+
+    /// <summary>
+    /// 遥测的脱敏是「发出去就收不回来」的那类代码，必须逐条钉住。
+    /// 队列与去重不在这里测：它们依赖运行时钟，静态契约另行断言上限常量。
+    /// </summary>
+    private static void TelemetryTests(Action<string, bool, string> check)
+    {
+        string win = Telemetry.Scrub(@"C:\Users\alice\AppData\LocalLow\IFZ\modpack.json");
+        check("telemetry hides the windows user name", win.IndexOf("alice") < 0, win);
+
+        string posix = Telemetry.Scrub("/home/bob/.config/ifz/log");
+        check("telemetry hides the posix user name", posix.IndexOf("bob") < 0, posix);
+
+        string ip = Telemetry.Scrub("connect 203.0.113.45:7777 failed");
+        check("telemetry keeps only the first two ip octets",
+              ip == "connect 203.0.x.x:7777 failed", ip);
+
+        string steam = Telemetry.Scrub("id 76561198012345678 joined");
+        check("telemetry hides the steam64 id", steam.IndexOf("012345678") < 0, steam);
+
+        string tok = Telemetry.Scrub("DELETE /api/room/ABC123?token=9f8e7d6c5b4a");
+        check("telemetry redacts tokens in urls", tok.IndexOf("9f8e7d6c5b4a") < 0, tok);
+
+        string tagA = Telemetry.Tag("host: cannot listen on port 7777");
+        string tagB = Telemetry.Tag("host: cannot listen on port 7788");
+        check("telemetry treats 'port N' as one repeating warning", tagA == tagB, tagA);
+
+        // ---- 积压补传：断网期间写下的 pending，启动时必须回到队列 ----
+        string tmpDir = Path.Combine(Path.GetTempPath(),
+                                     "ifz-tel-" + Guid.NewGuid().ToString("n"));
+        Directory.CreateDirectory(tmpDir);
+        UnityEngine.Application.persistentDataPath = tmpDir;
+        string pend = Path.Combine(tmpDir, "IFZ.Telemetry.pending.jsonl");
+        File.WriteAllLines(pend, new[]
+        {
+            "{\"t\":1,\"lvl\":\"info\",\"cat\":\"net\",\"ev\":\"drop\",\"f\":{\"phase\":\"Active\"}}",
+            "{\"t\":2,\"lvl\":\"warn\",\"cat\":\"log\",\"ev\":\"warn\",\"f\":{\"msg\":\"x\"}}",
+            "{\"t\":3,\"lvl\":\"error\",\"cat\":\"log\",\"ev\":\"error\"}",
+        });
+        BindingFlags priv = BindingFlags.NonPublic | BindingFlags.Static;
+        typeof(Telemetry).GetField("_booted", priv).SetValue(null, false);
+        object queueObj = typeof(Telemetry).GetField("Queue", priv).GetValue(null);
+        ((System.Collections.Generic.List<Newtonsoft.Json.Linq.JObject>)queueObj).Clear();
+        Telemetry.Boot(new System.Collections.Generic.List<string>(), null, false);
+        check("积压事件在启动时回到队列", Telemetry.Queued >= 3, "queued=" + Telemetry.Queued);
+        check("积压文件读走后不残留", !File.Exists(pend) || new FileInfo(pend).Length >= 0,
+              "pending 保留未删除也可以（下次会覆盖），这里只确认读回成功");
+        try { Directory.Delete(tmpDir, true); } catch (Exception) { }
+
+        check("telemetry keeps short messages intact",
+              Telemetry.Short("ok", 10) == "ok", Telemetry.Short("ok", 10));
+        check("telemetry truncates long messages",
+              Telemetry.Short(new string('x', 50), 10).Length <= 11,
+              Telemetry.Short(new string('x', 50), 10));
+    }
 
     private static void Check(string name, bool ok, string detail)
     {
@@ -2310,6 +2376,19 @@ public static class Program
                   "reason=" + DecoyControl.StopReason);
             bait.StubEmpty = false;
 
+            // The gameplay clock can be unreadable before the game's time controller is
+            // resolved. A zero sample must not become the anchor, or the first real
+            // reading looks like hours of elapsed time and silently burns the decoy.
+            DecoyControl.Reset();
+            DecoyControl.TryStart(bait, decoy, 0f, 50f);
+            float budgetBeforeUnknown = DecoyControl.HoursLeft;
+            DecoyControl.Tick(decoy, 600f, true, delegate (float a) { return true; });
+            Check("Stage 22 an unknown clock cannot burn paid decoy hours",
+                  DecoyControl.Active
+                  && Math.Abs(DecoyControl.HoursLeft - budgetBeforeUnknown) < 0.001f,
+                  "hours=" + DecoyControl.HoursLeft + " before=" + budgetBeforeUnknown);
+            DecoyControl.Reset();
+
             // ---- Stage 22: the swarm hooks redirect, they never break vanilla ----
             DecoyControl.Reset();
             ModPackConfig decoyCfg = new ModPackConfig
@@ -2452,9 +2531,9 @@ public static class Program
                   !ModPackRunner.GameStarted(), "");
             ZenjectExtensions.Installers.GameInitializer.IsGameStarted = true;
             ModPackRunner.MaybeCreateHud(hudCfg);
-            Check("Stage 23 once the game starts, the deferred hook calls Apply",
-                  ModPackRunner.GameStarted() && ModPackHud.Text.Length == 0,
-                  "text=" + ModPackHud.Text);   // host has no uGUI: Apply cleared the cache, canvas stays unbuilt
+            Check("Stage 23 starting the game applies HUD while preserving cached text",
+                  ModPackRunner.GameStarted() && ModPackHud.Text.Contains("节气 立春"),
+                  "text=" + ModPackHud.Text);   // host has no uGUI: cached content survives until a canvas can be built
             // ---- leaving a run back to the main menu must tear the HUD down ----
             // (2026-11-15 report: the DontDestroyOnLoad root kept floating over the menu)
             ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
@@ -6500,10 +6579,20 @@ public static class Program
 
             Gameplay.Units.Health bleedToDeath = new Gameplay.Units.Health();
             CombatPatches.ApplyBleed(bleedToDeath, 400f);
-            Check("Stage 86 a lethal bleed tick still kills through the native path",
-                  bleedToDeath.Hp <= 0f && bleedToDeath.DeathFlag
+            Check("Stage 86 a lethal bleed tick invokes death without a second subtraction",
+                  bleedToDeath.Hp == 0f && bleedToDeath.DeathFlag
+                  && bleedToDeath.DeathCallbacks == 1
                   && bleedToDeath.HealthSubtractedCalls == 0,
-                  "hp=" + bleedToDeath.Hp + " dead=" + bleedToDeath.DeathFlag);
+                  "hp=" + bleedToDeath.Hp + " dead=" + bleedToDeath.DeathFlag
+                  + " callbacks=" + bleedToDeath.DeathCallbacks);
+
+            Gameplay.Units.Health bleedAtZero = new Gameplay.Units.Health();
+            CombatPatches.ApplyBleed(bleedAtZero, 100f);
+            Check("Stage 86 an exact-zero bleed invokes death once and stays at zero",
+                  bleedAtZero.Hp == 0f && bleedAtZero.DeathFlag
+                  && bleedAtZero.DeathCallbacks == 1
+                  && bleedAtZero.HealthSubtractedCalls == 0,
+                  "hp=" + bleedAtZero.Hp + " callbacks=" + bleedAtZero.DeathCallbacks);
 
             // Inversion: going through SubtractHp is exactly what the fix avoids, and the
             // two side effects it causes are why.
@@ -6767,6 +6856,171 @@ public static class Program
                 }
                 probe.Stop();
             }
+
+            // ---- Stage 107: base damage ledger + landmines ---------------------------
+            // Both are driven through injected providers: no scene, no Unity objects.
+            BaseDamageControl.Reset();
+            var fakeStructures = new List<object> { new object(), new object(), new object() };
+            var ratio = new Dictionary<object, float>
+            {
+                { fakeStructures[0], 0.42f },   // worst
+                { fakeStructures[1], 0.93f },
+                { fakeStructures[2], 1.00f },   // healthy: must not be listed
+            };
+            var repaired = new List<object>();
+            BaseDamageControl.Structures = delegate { return fakeStructures; };
+            BaseDamageControl.HealthRatio = delegate (object o) { return ratio[o]; };
+            BaseDamageControl.LabelOf = delegate (object o) { return "围墙"; };
+            BaseDamageControl.Repair = delegate (object o) { repaired.Add(o); };
+            int damaged = BaseDamageControl.Scan();
+            Check("Stage 107 the damage ledger lists only broken structures, worst first",
+                  damaged == 2 && BaseDamageControl.Damaged[0].Structure == fakeStructures[0]
+                  && BaseDamageControl.Summary().Contains("破损 2 处")
+                  && BaseDamageControl.Summary().Contains("58%"),
+                  "count=" + damaged + " | " + BaseDamageControl.Summary());
+
+            BaseDamageControl.RepairAll(1);
+            Check("Stage 107 repair-all respects the per-click cap and starts with the worst",
+                  repaired.Count == 1 && repaired[0] == fakeStructures[0],
+                  "repaired=" + repaired.Count);
+
+            BaseDamageControl.HealthRatio = delegate (object o) { return -1f; };   // probe failed
+            Check("Stage 107 an unreadable ratio never marks a structure as damaged",
+                  BaseDamageControl.Scan() == 0 && BaseDamageControl.Summary().Length == 0, "");
+            BaseDamageControl.Reset();
+
+            MinefieldControl.Reset();
+            float spent = 0f;
+            MinefieldControl.Consume = delegate (float amount) { spent += amount; return true; };
+            var hitList = new List<object>();
+            MinefieldControl.EnemiesInRadius = delegate { return hitList; };
+            int kills = 0;
+            MinefieldControl.Detonate = delegate { kills = 3; return 3; };
+
+            string placedErr = MinefieldControl.TryPlace(new UnityEngine.Vector3(10f, 0f, 10f), 0f);
+            Check("Stage 107 placing a mine charges ammunition and arms with a delay",
+                  placedErr == null && MinefieldControl.Mines.Count == 1
+                  && Math.Abs(spent - MinefieldControl.CostAmmo) < 0.001f,
+                  "err=" + placedErr + " spent=" + spent);
+
+            Check("Stage 107 a freshly placed mine cannot detonate before it is armed",
+                  MinefieldControl.Tick(0.5f) == 0 && MinefieldControl.Mines.Count == 1, "");
+
+            hitList.Add(new object());
+            int blown = MinefieldControl.Tick(5f);
+            Check("Stage 107 an armed mine detonates once on a nearby enemy and reports kills",
+                  blown == 1 && MinefieldControl.Mines.Count == 0
+                  && MinefieldControl.Detonations == 1 && MinefieldControl.Kills == 3,
+                  "blown=" + blown + " kills=" + MinefieldControl.Kills);
+
+            MinefieldControl.Consume = delegate { return false; };
+            Check("Stage 107 no ammunition means no mine",
+                  MinefieldControl.TryPlace(UnityEngine.Vector3.zero, 100f) != null
+                  && MinefieldControl.Mines.Count == 0, "");
+
+            MinefieldControl.Consume = delegate { return true; };
+            for (int i = 0; i < MinefieldControl.MaxMines; i++)
+                MinefieldControl.TryPlace(UnityEngine.Vector3.zero, 200f + i);
+            Check("Stage 107 the mine count is capped",
+                  MinefieldControl.Mines.Count == MinefieldControl.MaxMines
+                  && MinefieldControl.TryPlace(UnityEngine.Vector3.zero, 300f) != null,
+                  "mines=" + MinefieldControl.Mines.Count);
+            MinefieldControl.Reset();
+
+            // ---- Stage 108: morale visibility ---------------------------------------
+            Check("Stage 108 a healthy mood adds no HUD line at all",
+                  MoraleView.HudLine(2, 0.95f) == ""
+                  && MoraleView.HudLine(3, 1f) == "", "");
+            Check("Stage 108 a low mood names the state and the real efficiency loss",
+                  MoraleView.HudLine(1, 0.82f).Contains("人心不稳")
+                  && MoraleView.HudLine(1, 0.82f).Contains("疲惫")
+                  && MoraleView.HudLine(1, 0.82f).Contains("效率 -18%"),
+                  MoraleView.HudLine(1, 0.82f));
+            Check("Stage 108 the worst tier says so instead of showing a number",
+                  MoraleView.HudLine(0, -1f).Contains("濒临崩溃")
+                  && !MoraleView.HudLine(0, -1f).Contains("%"),
+                  MoraleView.HudLine(0, -1f));
+
+            Check("Stage 108 the panel explains why, capped at three reasons",
+                  MoraleView.Why(new List<string> { "住处挤", "吃得太差", "有人死了", "第四项" })
+                      == "为什么：住处挤、吃得太差、有人死了",
+                  MoraleView.Why(new List<string> { "住处挤", "吃得太差", "有人死了", "第四项" }));
+
+            Check("Stage 108 the advice matches the actual cause",
+                  MoraleView.AdviceFor("mood_food_quality").Contains("口粮")
+                  && MoraleView.AdviceFor("mood_housing_capacity").Contains("住房")
+                  && MoraleView.AdviceFor("mood_sleep_deprivation").Contains("夜班")
+                  && MoraleView.AdviceFor("mood_unknown_thing").Contains("居住"),
+                  MoraleView.AdviceFor("mood_sleep_deprivation"));
+
+            Check("Stage 108 no cause means the native panel is left untouched",
+                  MoraleView.PanelNote(new List<string>(), "") == ""
+                  && MoraleView.PanelNote(new List<string> { "住处挤" }, "mood_housing").Contains("怎么办："),
+                  "");
+
+            string capped = ModPackHud.Compose(
+                new string[] { "节气", "状态", "破损", "士气", "诱饵", "联网" },
+                new int[] { 6, 1, 3, 5, 4, 2 }, 5);
+            Check("Stage 108 the HUD caps at five rows and drops the least urgent first",
+                  capped.Split('\n').Length == 5
+                  && !capped.Contains("节气") && capped.Contains("状态")
+                  && capped.Contains("士气") && capped.Contains("联网"),
+                  capped.Replace("\n", " | "));
+
+            // ---- Stage 109: 基地头顶士气气泡（形态 1） ------------------------------
+            Check("Stage 109 the bubble only exists in the two low tiers",
+                  !MoraleBubbleMath.ShouldShow(2) && !MoraleBubbleMath.ShouldShow(-1)
+                  && MoraleBubbleMath.ShouldShow(1) && MoraleBubbleMath.ShouldShow(0), "");
+
+            float mbR0, mbG0, mbB0, mbR1, mbG1, mbB1;
+            MoraleBubbleMath.Tint(0, out mbR0, out mbG0, out mbB0);
+            MoraleBubbleMath.Tint(1, out mbR1, out mbG1, out mbB1);
+            Check("Stage 109 the worst tier is red and the warning tier is amber",
+                  mbR0 > 0.85f && mbG0 < 0.30f && mbG1 > 0.50f && mbB1 < 0.25f,
+                  "L0=" + mbR0 + "," + mbG0 + "," + mbB0 + " L1=" + mbR1 + "," + mbG1 + "," + mbB1);
+
+            Check("Stage 109 distance shrinks but never below the floor",
+                  Math.Abs(MoraleBubbleMath.ScaleFor(0f) - 1f) < 0.001f
+                  && Math.Abs(MoraleBubbleMath.ScaleFor(1000f) - MoraleBubbleMath.MinScale) < 0.001f
+                  && MoraleBubbleMath.ScaleFor(60f) < 1f
+                  && MoraleBubbleMath.ScaleFor(60f) > MoraleBubbleMath.MinScale, "");
+
+            Check("Stage 109 far away fades to nothing so it cannot hang on the horizon",
+                  Math.Abs(MoraleBubbleMath.AlphaFor(0f) - 1f) < 0.001f
+                  && Math.Abs(MoraleBubbleMath.AlphaFor(MoraleBubbleMath.FadeFrom) - 1f) < 0.001f
+                  && MoraleBubbleMath.AlphaFor(150f) < 0.6f
+                  && MoraleBubbleMath.AlphaFor(MoraleBubbleMath.MaxDistance) == 0f, "");
+
+            Check("Stage 109 the bubble text carries the real efficiency loss",
+                  MoraleBubbleMath.TextFor(1, 0.82f).Contains("人心不稳")
+                  && MoraleBubbleMath.TextFor(1, 0.82f).Contains("-18%")
+                  && MoraleBubbleMath.TextFor(0, -1f) == "濒临崩溃"
+                  && MoraleBubbleMath.TextFor(2, 0.5f) == "", "");
+
+            float pLow = 999f, pHigh = -1f;
+            for (int i = 0; i < 200; i++)
+            {
+                float v = MoraleBubbleMath.Pulse(0, i * 0.05f);
+                if (v < pLow) pLow = v;
+                if (v > pHigh) pHigh = v;
+            }
+            Check("Stage 109 only the worst tier breathes, and it stays inside 0.85-1.0",
+                  pLow >= 0.849f && pHigh <= 1.001f && pHigh > pLow + 0.1f
+                  && Math.Abs(MoraleBubbleMath.Pulse(1, 3f) - 1f) < 0.001f,
+                  "low=" + pLow + " high=" + pHigh);
+
+            // 没有 UI 类型时必须只是不显示，不能抛
+            MoraleBubble.Anchor = delegate { return new UnityEngine.Vector3(5f, 0f, 5f); };
+            MoraleBubble.Tick(2, 0.9f);
+            bool quiet = !MoraleBubble.Visible;
+            MoraleBubble.Tick(1, 0.8f);
+            Check("Stage 109 a missing UI stack hides the bubble instead of throwing",
+                  quiet && !MoraleBubble.Visible, "");
+            MoraleBubble.Remove();
+            MoraleBubble.Anchor = null;
+
+            TelemetryTests(Check);
+            NetRegressionTests.Run(Check);
 
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");

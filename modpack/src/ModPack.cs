@@ -266,6 +266,7 @@ namespace IFZ.ModPack
         public MultiplayerSection Multiplayer = new MultiplayerSection();
         public DisturbanceSection Disturbance = new DisturbanceSection();
         public ContractSection Contracts = new ContractSection();
+        public TelemetrySection Telemetry = new TelemetrySection();
         public HudSection Hud = new HudSection();
 
         public static string ConfigDirectory
@@ -318,6 +319,23 @@ namespace IFZ.ModPack
             StartCoroutine(Boot());
         }
 
+        /// <summary>
+        /// 正常退出时把最后一批事件发出去。崩溃走不到这里，但崩溃之前那些
+        /// level=error 的事件已经在 Telemetry.Error 里各自触发过上传了。
+        /// </summary>
+        private void OnApplicationQuit()
+        {
+            // Info 而不是 Warn：Warn 会被转发成遥测事件，退出时再入队没有意义。
+            try { Telemetry.Shutdown(); }
+            catch (Exception e) { ModPackLog.Info("telemetry shutdown skipped: " + e.Message); }
+        }
+
+        private void OnDestroy()
+        {
+            try { Telemetry.Shutdown(); }
+            catch (Exception e) { ModPackLog.Info("telemetry shutdown skipped: " + e.Message); }
+        }
+
         private static FieldInfo _gameStartedField;
 
         /// <summary>
@@ -338,6 +356,9 @@ namespace IFZ.ModPack
             catch (Exception) { return true; }
         }
 
+        private static ModPackConfig _hudAttemptConfig;
+        private static bool _hudBuildFailed;
+
         /// <summary>
         /// Deferred HUD creation: build the canvas only once the game reports it has started,
         /// so the main menu and the loading screen stay clean. SetSolarTerm/SetStatus cache
@@ -345,18 +366,37 @@ namespace IFZ.ModPack
         /// </summary>
         public static void MaybeCreateHud(ModPackConfig cfg)
         {
-            if (cfg == null || cfg.Hud == null || !cfg.Hud.Enabled) return;
+            if (cfg == null || !cfg.Enabled || cfg.Hud == null || !cfg.Hud.Enabled)
+            {
+                if (ModPackHud.Created) ModPackHud.RemoveAll();
+                _hudAttemptConfig = null;
+                _hudBuildFailed = false;
+                return;
+            }
+            if (!ReferenceEquals(_hudAttemptConfig, cfg))
+            {
+                _hudAttemptConfig = cfg;
+                _hudBuildFailed = false;
+                ModPackHud.RemoveView();
+            }
             if (!GameStarted())
             {
                 // The HUD root is DontDestroyOnLoad, so after leaving a run it would keep
                 // floating over the main menu (2026-11-15 report). Tear it down on the way
                 // out; the drivers re-arm it as soon as a run starts again.
                 if (ModPackHud.Created) ModPackHud.RemoveAll();
+                _hudBuildFailed = false;
                 return;
             }
-            if (ModPackHud.Created) return;
-            try { ModPackHud.Apply(cfg.Hud); }
-            catch (Exception e) { ModPackLog.Error("deferred HUD build failed", e); }
+            if (ModPackHud.Created || _hudBuildFailed) return;
+            // 同一配置失败后等待重新载入或下一局，避免逐帧创建并遗留半成品。
+            _hudBuildFailed = true;
+            try
+            {
+                ModPackHud.Apply(cfg.Hud);
+                _hudBuildFailed = !ModPackHud.Created;
+            }
+            catch (Exception e) { ModPackLog.Error("deferred HUD build failed; reload config to retry", e); }
         }
 
         /// <summary>
@@ -383,7 +423,12 @@ namespace IFZ.ModPack
             SafeTick("disturbance", DisturbancePatches.Tick);
             SafeTick("contracts", ContractPatches.Tick);
             SafeTick("decoy", DecoyPatches.Tick);
+            SafeTick("minefield", MinefieldPatches.Tick);
+            SafeTick("basedamage", BaseDamagePatches.Tick);
+            SafeTick("morale", MoralePatches.Tick);
             SafeTick("net", NetPatches.Tick);
+            SafeTick("telemetry", Telemetry.Tick);
+            SafeTick("notice", TelemetryNotice.Tick);
             SafeTick("hud", delegate
             {
                 MaybeCreateHud(_config);
@@ -463,6 +508,9 @@ namespace IFZ.ModPack
                 FactionPatches.RemoveAll();
                 BuildPatches.RemoveAll();
                 DecoyPatches.RemoveAll();
+                MinefieldPatches.RemoveAll();
+                BaseDamagePatches.RemoveAll();
+                MoralePatches.RemoveAll();
                 NpcAiPatches.RemoveAll();
                 LoadSpeedPatches.RemoveAll();
                 DownloadRetryPatches.RemoveAll();
@@ -522,7 +570,13 @@ namespace IFZ.ModPack
             if (_config.ReapplyIntervalSeconds > 0)
             {
                 WaitForSeconds wait = new WaitForSeconds(_config.ReapplyIntervalSeconds);
-                // Idempotent replay (baseline-based), and it stops as soon as Reload disables the mod.
+                // Idempotent replay from the already-loaded _config. This loop keeps
+                // values applied when the game rewrites its own Configs or quality
+                // settings; it is NOT a file watcher. Re-reading modpack.json here would
+                // add disk I/O to a frame loop and still would not re-arm Harmony layers,
+                // patches or activity state - Reload() is the single disk path and it
+                // reapplies every layer. Keep both layers below in sync if either Apply
+                // starts depending on fresh config.
                 while (_config != null && _config.Enabled)
                 {
                     yield return wait;
@@ -556,6 +610,9 @@ namespace IFZ.ModPack
             int faction = FactionPatches.Apply(_config);
             int build = BuildPatches.Apply(_config);
             int decoy = DecoyPatches.Apply(_config);
+            int damage = BaseDamagePatches.Apply(_config);
+            int mines = MinefieldPatches.Apply(_config);
+            int morale = MoralePatches.Apply(_config);
             int npcai = NpcAiPatches.Apply(_config);
             int loadspeed = LoadSpeedPatches.Apply(_config);
             int download = DownloadRetryPatches.Apply(_config);
@@ -596,6 +653,7 @@ namespace IFZ.ModPack
                             + " weather=" + weather + " logistics=" + logistics
                             + " expedition=" + expedition + " faction=" + faction
                             + " build=" + build + " decoy=" + decoy + " npcai=" + npcai
+                            + " damage=" + damage + " mines=" + mines + " morale=" + morale
                             + " load=" + loadspeed + " download=" + download
                             + " overwatch=" + overwatch + " trade=" + trade
                             + " night=" + disturbance + " chores=" + contracts
@@ -608,6 +666,51 @@ namespace IFZ.ModPack
                             + " profile=" + _config.Profile);
             string failures = TickFailureSummary();
             if (failures.Length > 0) ModPackLog.Warn("tick failures so far: " + failures);
+
+            // 启动遥测。之后每层挂了多少钩子都进结构化日志：文字 ready 行有三十个
+            // 数字，人眼只能看出「好像有值」，机器才能回答「哪一层是 0」。
+            TelemetrySection tel = _config.Telemetry ?? new TelemetrySection();
+            Telemetry.Boot(MenuInject.LobbyUrls(), tel.Endpoint, tel.Enabled);
+            Telemetry.Event("layer", "applied", delegate(Newtonsoft.Json.Linq.JObject f)
+            {
+                f["profile"] = _config.Profile;
+                f["overrides"] = overrides;
+                f["patches"] = patches;
+                f["gameplay"] = gameplay;
+                f["combat"] = combat;
+                f["noise"] = noise;
+                f["infection"] = infection;
+                f["veterancy"] = veterancy;
+                f["rationing"] = rationing;
+                f["events"] = events;
+                f["security"] = security;
+                f["spec"] = spec;
+                f["weather"] = weather;
+                f["logistics"] = logistics;
+                f["expedition"] = expedition;
+                f["faction"] = faction;
+                f["build"] = build;
+                f["decoy"] = decoy;
+                f["npcai"] = npcai;
+                f["damage"] = damage;
+                f["mines"] = mines;
+                f["morale"] = morale;
+                f["load"] = loadspeed;
+                f["download"] = download;
+                f["overwatch"] = overwatch;
+                f["trade"] = trade;
+                f["night"] = disturbance;
+                f["chores"] = contracts;
+                f["net"] = net;
+                f["perf"] = perf;
+                f["frameHooks"] = frameHooks;
+                f["pathHooks"] = PerformanceHooks.PathHookCount;
+                f["solar"] = solar;
+                f["menu"] = menuBtn;
+                f["hud"] = ModPackHud.Created ? "on" : "pending";
+                if (failures.Length > 0) f["tick_failures"] = failures;
+                if (!string.IsNullOrEmpty(updateWarning)) f["game_update"] = true;
+            });
             return overrides;
         }
     }
@@ -623,8 +726,31 @@ namespace IFZ.ModPack
         }
 
         public static void Info(string message) { Write("INFO ", message); }
-        public static void Warn(string message) { Write("WARN ", message); }
-        public static void Error(string message, Exception e) { Write("ERROR", message + ": " + e); }
+
+        /// <summary>
+        /// 警告与错误自动进遥测。这样「哪条错误路径被走到了」不需要在每个 catch
+        /// 里手写埋点——漏埋的那个 catch 恰恰是最容易出问题的那个。
+        /// 去重按消息形状（数字抹平），低频重复不会把上传打满。
+        /// </summary>
+        public static void Warn(string message)
+        {
+            Write("WARN ", message);
+            Telemetry.WarnOnce("warn:" + Telemetry.Tag(message), message);
+        }
+
+        public static void Error(string message, Exception e)
+        {
+            Write("ERROR", message + ": " + e);
+            try
+            {
+                Telemetry.Error("log", "error", e, delegate(Newtonsoft.Json.Linq.JObject f)
+                {
+                    f["msg"] = Telemetry.Scrub(Telemetry.Short(message, 240));
+                });
+            }
+            // 这里必须吞：Error 会转发成遥测事件，再记日志就成环了。
+            catch (Exception) { /* 有意静默：上报失败 → 记日志 → 再上报 */ }
+        }
 
         /// <summary>
         /// One line that names the real cause. Reflection wraps everything in

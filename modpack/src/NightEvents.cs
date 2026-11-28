@@ -101,10 +101,10 @@ namespace IFZ.ModPack
                 Kind = NightCard.Trader, Title = "门口来了辆车",
                 Body = "一支路过的车队愿意换点东西，只停到天亮。",
                 OptionA = "拿 20 份口粮换 25 发子弹",
-                OptionB = "不交易，放他们走",
+                OptionB = "送 4 份口粮作路费，放他们走",
                 A = new[] { new NightEffect(NightEffectKind.TakeFood, 20f),
                             new NightEffect(NightEffectKind.GiveAmmo, 25f) },
-                B = new NightEffect[0] },
+                B = new[] { new NightEffect(NightEffectKind.TakeFood, 4f) } },
             new NightCardSpec {
                 Kind = NightCard.Static, Title = "电台里全是杂音",
                 Body = "值夜班说频段不对劲，像有什么东西在往外挪。",
@@ -256,7 +256,7 @@ namespace IFZ.ModPack
                 Title = card.Title,
                 Body = card.Body,
                 ExpiresOnDay = day + Mathf.Max(1, s.AnswerDays),
-                Hint = "按住 Alt 按数字选；放着不管，就按最麻烦的那种算。"
+                Hint = "点击按钮选择；放着不管，将按「" + card.OptionB + "」处理。"
             };
             d.Options.Add(new DecisionOption
             {

@@ -1,5 +1,0 @@
-M38 defeat on single fall | caught | FAIL  Stage 50 one base falling is not a loss and everything retargets | line=������ �� ����ʧ�أ�1/2��
-M39 no swarm split | caught | FAIL  Stage 50 hordes split between both bases | host=100 guest=0
-M40 swarm hook short-circuited | caught | FAIL  Stage 50 the swarm hook cannot be silently disabled | a compile-valid short-circuit guard must not slip 
-restored=True
-final=REGRESSION: PASS 151 / 151 -> regression-report.json

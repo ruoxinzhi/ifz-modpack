@@ -1,19 +1,25 @@
-"""End-to-end installer test against a synthetic game tree inside the workspace.
+"""End-to-end installer test against an isolated temporary synthetic game tree.
 
 Never touches the real game directory. Verifies install -> verify -> uninstall restores
 every byte of every modified file.
 """
 import hashlib
+import io
 import json
 import shutil
 import subprocess
 import sys
+import tempfile
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
+
+import install as installer
 
 MOD = Path(__file__).resolve().parents[1]
 INSTALL = Path(__file__).resolve().parent / "install.py"
 DATA_NAME = "Infection Free Zone_Data"
-MOCK = Path(__file__).resolve().parent / "_selftest" / "Infection Free Zone"
+MOCK = None  # 仅在 main() 的 TemporaryDirectory 内赋值。
 # Pristine sources are captured in the workspace. Reading the real (now installed) game
 # directory would test an already-injected manifest and an already-scaled biome overlay.
 PRISTINE = Path(__file__).resolve().parent / "_pristine"
@@ -55,7 +61,7 @@ def manifest_hashes(data):
 
 
 def run(*args):
-    proc = subprocess.run([sys.executable, str(INSTALL), "--game", str(MOCK), *args],
+    proc = subprocess.run([sys.executable, "-B", str(INSTALL), "--game", str(MOCK), *args],
                           capture_output=True, text=True, encoding="utf-8", errors="replace")
     return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
@@ -65,7 +71,184 @@ def check(label, condition, detail=""):
     return bool(condition)
 
 
-def main():
+def tree_state():
+    return {str(path.relative_to(MOCK)): sha(path) if path.is_file() else None
+            for path in MOCK.rglob("*")}
+
+
+def run_in_process(*args):
+    output = io.StringIO()
+    with mock.patch.object(sys, "argv", [str(INSTALL), "--game", str(MOCK), *args]):
+        with redirect_stdout(output):
+            try:
+                return installer.main(), output.getvalue()
+            except SystemExit as exc:
+                return exc.code, output.getvalue() + str(exc)
+
+
+def failure_regressions(results):
+    data = build_mock()
+    rc, _ = run("--profile", "complete")
+    results.append(check("force failure fixture installed", rc == 0))
+    before = tree_state()
+    missing = MOCK.parent / "missing-build.dll"
+    with mock.patch.object(installer, "DLLS", [installer.DLLS[0], missing]):
+        rc, out = run_in_process("--force")
+    results.append(check("force missing DLL rejected before uninstall", rc != 0 and "missing build output" in out))
+    results.append(check("force missing DLL preserves complete install", tree_state() == before))
+    with mock.patch.dict(installer.PROFILE_FILES, {"complete": missing}):
+        rc, out = run_in_process("--force")
+    results.append(check("force missing profile preserves complete install",
+                         rc != 0 and "missing profile" in out and tree_state() == before))
+
+    real_copy = shutil.copy2
+    for force in (False, True):
+        data = build_mock()
+        if force:
+            rc, _ = run()
+        else:
+            (data / "Managed" / "0Harmony.dll").write_bytes(b"existing assembly")
+        before = tree_state()
+        saw_partial = []
+
+        def fail_mid_copy(src, dst, *args, **kwargs):
+            dst = Path(dst)
+            if dst.parent == data / "StreamingAssets" / "Biomes":
+                saw_partial.append("IFZ.ModPack.dll" in installer.read_json(data / "ScriptingAssemblies.json")["names"])
+                dst.write_bytes(b"partial overlay")
+                raise OSError("injected install copy failure")
+            return real_copy(src, dst, *args, **kwargs)
+
+        failed = False
+        with mock.patch.object(installer.shutil, "copy2", side_effect=fail_mid_copy):
+            try:
+                run_in_process("--force" if force else "--sync-config")
+            except OSError as exc:
+                failed = "injected" in str(exc)
+        label = "force reinstall" if force else "fresh install"
+        results.append(check(label + " failure injected after boot JSON edits", failed and saw_partial == [True]))
+        results.append(check(label + " failure restores exact target and backup tree", tree_state() == before))
+
+    data = build_mock()
+    locked = data / "Managed" / "0Harmony.dll"
+    locked.write_bytes(b"existing locked assembly")
+    before = tree_state()
+    real_write_bytes = Path.write_bytes
+
+    def fail_locked_copy(src, dst, *args, **kwargs):
+        if Path(dst) == locked:
+            raise PermissionError("injected locked assembly")
+        return real_copy(src, dst, *args, **kwargs)
+
+    def reject_locked_write(path, content):
+        if path == locked:
+            raise PermissionError("rollback must not write unchanged locked assembly")
+        return real_write_bytes(path, content)
+
+    failed = False
+    with mock.patch.object(installer.shutil, "copy2", side_effect=fail_locked_copy):
+        with mock.patch.object(Path, "write_bytes", reject_locked_write):
+            try:
+                run_in_process()
+            except PermissionError as exc:
+                failed = "injected locked" in str(exc)
+    results.append(check("locked unchanged target does not interrupt rollback",
+                         failed and tree_state() == before))
+
+    for mode in ("base64", "base64-missing-backup", "json", "backup-json"):
+        data = build_mock()
+        rc, _ = run()
+        p = installer.paths(MOCK)
+        manifest = installer.read_json(p["manifest"])
+        first_json = next(action for action in manifest["actions"] if action["kind"] == "json")
+        if mode.startswith("base64"):
+            first_json["original_b64"] = "%%%not-base64%%%"
+            if mode == "base64-missing-backup":
+                Path(first_json["backup"]).unlink()
+        elif mode == "json":
+            first_json["original_b64"] = "bm90IGpzb24="
+            Path(first_json["backup"]).unlink()
+        else:
+            Path(first_json["backup"]).write_bytes(b"not json")
+        installer.write_json(p["manifest"], manifest)
+        before = tree_state()
+        rc, out = run("--uninstall")
+        results.append(check("invalid " + mode + " aborts uninstall before any target change",
+                             rc != 0 and "ABORTED" in out and tree_state() == before))
+        writes = []
+        real_write_bytes = Path.write_bytes
+
+        def record_write(path, content):
+            writes.append(path)
+            return real_write_bytes(path, content)
+
+        with mock.patch.object(Path, "write_bytes", record_write):
+            rc, out = run_in_process("--force")
+        results.append(check("invalid " + mode + " rejects force without any write",
+                             rc != 0 and "ABORTED" in out and not writes and tree_state() == before))
+
+    for keep_backup in (False, True):
+        data = build_mock()
+        pristine = manifest_hashes(data)
+        rc, _ = run()
+        p = installer.paths(MOCK)
+        p["manifest"].unlink()
+        if not keep_backup:
+            shutil.rmtree(p["backup"])
+        expected = pristine if keep_backup else manifest_hashes(data)
+        rc, _ = run("--force")
+        manifest = installer.read_json(p["manifest"])
+        json_actions = [action for action in manifest["actions"] if action["kind"] == "json"]
+        recorded = {Path(action["dst"]).name: hashlib.sha256(
+            installer.base64.b64decode(action["original_b64"], validate=True)).hexdigest()
+                    for action in json_actions}
+        label = "with retained backups" if keep_backup else "without backups"
+        results.append(check("missing manifest records both existing boot entries " + label,
+                             rc == 0 and len(json_actions) == 2 and recorded == expected))
+        rc, _ = run("--uninstall")
+        results.append(check("recorded boot originals restored " + label,
+                             rc == 0 and manifest_hashes(data) == expected))
+
+    data = build_mock()
+    pristine = manifest_hashes(data)
+    rc, _ = run()
+    rc_force, _ = run("--force")
+    p = installer.paths(MOCK)
+    json_actions = [action for action in installer.read_json(p["manifest"])["actions"] if action["kind"] == "json"]
+    rc_uninstall, _ = run("--uninstall")
+    results.append(check("force reinstall keeps both JSON actions and original bytes",
+                         rc == rc_force == rc_uninstall == 0 and len(json_actions) == 2
+                         and manifest_hashes(data) == pristine))
+
+    data = build_mock()
+    p = installer.paths(MOCK)
+    p["bepinex_dir"].mkdir()
+    p["bepinex_core"].write_bytes(b"framework")
+    p["doorstop"][0].write_bytes(b"doorstop")
+    for installed in (False, True):
+        if installed:
+            rc, _ = run("--bepinex")
+            results.append(check("BepInEx failure fixture installed", rc == 0))
+        before = tree_state()
+        real_write = installer.write_json
+
+        def fail_manifest(path, value, *args, **kwargs):
+            if path == p["plugins_manifest"]:
+                path.write_bytes(b"partial manifest")
+                raise OSError("injected manifest failure")
+            return real_write(path, value, *args, **kwargs)
+
+        failed = False
+        with mock.patch.object(installer, "write_json", side_effect=fail_manifest):
+            try:
+                run_in_process("--bepinex", "--force")
+            except OSError as exc:
+                failed = "injected" in str(exc)
+        results.append(check("BepInEx manifest failure rolls back " + ("existing" if installed else "fresh") + " install",
+                             failed and tree_state() == before))
+
+
+def run_selftests():
     data = build_mock()
     before = snapshot(data)
     print("mock tree built:", len(before), "tracked files")
@@ -153,12 +336,19 @@ def main():
                              for n in ("ScriptingAssemblies.json", "RuntimeInitializeOnLoads.json"))))
     results.append(check("F-001 manifest preserved for retry", mf.exists()))
 
+    failure_regressions(results)
     report = {"passed": sum(results), "total": len(results), "all_passed": all(results)}
-    (Path(__file__).resolve().parent / "selftest-report.json").write_text(
-        json.dumps(report, indent=2), encoding="utf-8")
+    (MOCK.parent / "selftest-report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print("\nSELFTEST:", "PASS" if all(results) else "FAIL",
           report["passed"], "/", report["total"])
     return 0 if all(results) else 1
+
+
+def main():
+    global MOCK
+    with tempfile.TemporaryDirectory(prefix="ifz-install-selftest-") as temporary:
+        MOCK = Path(temporary) / "Infection Free Zone"
+        return run_selftests()
 
 
 if __name__ == "__main__":

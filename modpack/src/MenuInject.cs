@@ -52,8 +52,8 @@ namespace IFZ.ModPack
         // 联机大厅：房主填房间名，客人搜房间名/房间号，列表点选后自动填地址。
         private static object _roomRow, _roomField, _roomCodeText, _roomCodeGo;
         private static object _searchRow, _searchField, _lobbyList;
-        private static readonly object[] _lobbyButtons = new object[5];
-        private static readonly object[] _lobbyLabels = new object[5];
+        private static readonly object[] _lobbyButtons = new object[4];   // 默认大厅结果不多，4 行够；第 5 行会压住摘要行
+        private static readonly object[] _lobbyLabels = new object[4];
         private static readonly List<NetLobby.Room> _lobbyRooms = new List<NetLobby.Room>();
         private static object _hostCard, _joinCard, _offCard;   // mode-card Image objects
         private static float _roomClock;
@@ -796,6 +796,21 @@ namespace IFZ.ModPack
                     SetEnum(canvas, "renderMode", "ScreenSpaceOverlay");
                     Set(canvas, "sortingOrder", 2000);
                 }
+                else
+                {
+                    // 挂进原版菜单树只保证「在同一个父节点里排最后」，管不了另一个
+                    // Canvas 上的元素：原版按钮的 sortingOrder 更高时会压在半透明
+                    // 遮罩上，露出一个无字按钮块。给 root 套一层 overrideSorting 的
+                    // 嵌套 Canvas，把整块面板顶到所有原版 UI 之上。
+                    // 嵌套 Canvas 不能改 renderMode（继承父级），只覆盖排序。
+                    object canvas = Add(_root, _canvasType);
+                    if (canvas != null)
+                    {
+                        Set(canvas, "overrideSorting", true);
+                        Set(canvas, "sortingOrder", 3000);
+                        EnsureRaycaster();   // 嵌套 Canvas 要自己的 raycaster 才吃点击
+                    }
+                }
                 DontDestroy(_root);
                 EnsureScaler();
                 EnsureRaycaster();
@@ -805,7 +820,7 @@ namespace IFZ.ModPack
                 if (_imageType != null)
                 {
                     object dimg = Add(dim, _imageType);
-                    SetColor(dimg, "color", 0.01f, 0.02f, 0.03f, 0.55f);
+                    SetColor(dimg, "color", 0.01f, 0.02f, 0.03f, 0.70f);
                     Set(dimg, "raycastTarget", true);
                 }
                 RectStretch(dim);
@@ -821,66 +836,67 @@ namespace IFZ.ModPack
                         Set(img, "raycastTarget", true);
                     }
                 }
-                Rect(panel, 0f, 0f, 680f, 620f);
+                Rect(panel, 0f, 0f, 680f, 720f);
 
                 // ---- header ----
-                Text(panel, "联机", 34, -270f, 262f, 120f, 46);
-                Text(panel, "和朋友一起守同一座城", 16, 40f, 264f, 260f, 40);
-                Text(panel, "选玩法 → 点开始 → 用游戏本来方式进一局，进图后自动连上",
-                     14, 0f, 224f, 620f, 30);
-                Rule(panel, 0f, 202f, 620f);
+                // 面板 680 宽 => 内容区 [-308, 308]，所有左边界从这里起算。
+                Text(panel, "联机", 34, -248f, 262f, 120f, 46, "Left");
+                Text(panel, "和朋友一起守同一座城", 16, -26f, 262f, 300f, 24, "Left");
+                Text(panel, "选玩法 → 点开始 → 用游戏原本的方式进一局，进图后自动连上",
+                     14, -8f, 224f, 600f, 30, "Left");
+                Rule(panel, 0f, 202f, 616f);
 
                 // ---- step 1: mode cards ----
                 // Panel is 680 wide => x in [-340,340]. Left-aligned text is placed by its
                 // CENTER (Rect uses anchoredPosition), so center = -340 + width/2.
-                Text(panel, "1  选玩法", 17, -235f, 174f, 200f, 30);
-                _hostCard = CardButton(panel, "开房", "我来建房间，朋友连我", -205f, 116f, 200f, 92f,
+                Text(panel, "1  选玩法", 17, -208f, 176f, 200f, 30, "Left");
+                _hostCard = CardButton(panel, "开房", "我来建房间，朋友连我", -210f, 110f, 200f, 92f,
                     delegate { _draft.Role = NetMenuConfig.RoleHost; Refresh(); });
-                _joinCard = CardButton(panel, "加入", "连朋友开的房间", 5f, 116f, 200f, 92f,
+                _joinCard = CardButton(panel, "加入", "连朋友开的房间", 0f, 110f, 200f, 92f,
                     delegate { _draft.Role = NetMenuConfig.RoleJoin; Refresh(); });
-                _offCard = CardButton(panel, "单机", "先不开联机", 215f, 116f, 200f, 92f,
+                _offCard = CardButton(panel, "单机", "先不开联机", 210f, 110f, 200f, 92f,
                     delegate { _draft.Role = NetMenuConfig.RoleOff; Refresh(); });
 
                 // ---- step 2: connection details ----
                 // The section title stays (contract). Only a guest needs an address; the
                 // hint says so instead of leaving a host staring at four dead boxes.
-                Text(panel, "2  连接设置", 17, -210f, 48f, 240f, 30);
-                Text(panel, "开房填房间名，加入填地址或搜房间", 12, 95f, 50f, 360f, 24);
-                SmallButton(panel, "高级", 268f, 48f, 62f, 24f,
+                Text(panel, "2  连接设置", 17, -238f, 44f, 140f, 30, "Left");
+                Text(panel, "开房填房间名，加入填地址或搜房间", 12, 26f, 46f, 360f, 24, "Left");
+                SmallButton(panel, "高级", 276f, 46f, 64f, 30f,
                             delegate { _advanced = !_advanced; Refresh(); });
-                _portRow = InputRow(panel, "端口", "7777", 190f, -8f, 150f,
+                _portRow = InputRow(panel, "端口", "7777", 190f, -14f, 150f,
                                     out _portField);
                 // 一个框收下三种入口：玩家只需要知道「填朋友的房间信息」，
                 // 不必先分清 IP / Steam 号 / 房间号有什么区别。
                 _ipRow = InputRow(panel, "朋友的房间", "房间号 / Steam 号 / IP 都行",
-                                  -150f, -8f, 300f, out _ipField);
+                                  -150f, -14f, 300f, out _ipField);
                 _roomRow = InputRow(panel, "房间名（朋友在联机大厅搜这个）", "我的守城房",
-                                    -150f, -8f, 300f, out _roomField);
+                                    -150f, -14f, 300f, out _roomField);
 
                 // 房主专属：大厅分配到的房间号，开房成功后回填
-                _roomCodeText = Text(panel, "", 14, -150f, -70f, 490f, 28f);
+                _roomCodeText = Text(panel, "", 14, -93f, -70f, 430f, 28f, "Left");
                 // SetActive lives on the GameObject, not on the Text component; the old
                 // call silently did nothing and the code row stayed visible for guests.
                 _roomCodeGo = _roomCodeText == null ? null : Get(_roomCodeText, "gameObject");
 
                 // 大厅搜索：房间名或房间号都能搜
                 _searchRow = NewRectGo("SearchRow", panel);
-                Rect(_searchRow, 0f, 0f, 680f, 620f);
-                Text(_searchRow, "搜房间名或房间号", 13, -210f, -70f, 150f, 24f);
-                _searchField = InputBox(_searchRow, "例如 灰堡 或 QTDYF2", -150f, -62f, 300f);
-                SmallButton(_searchRow, "搜索房间", 190f, -62f, 150f, 32f,
+                Rect(_searchRow, 0f, 0f, 680f, 720f);
+                Text(_searchRow, "搜房间名或房间号", 13, -233f, -60f, 150f, 24f, "Left");
+                _searchField = InputBox(_searchRow, "例如 灰堡 或 QTDYF2", -150f, -98f, 300f);
+                SmallButton(_searchRow, "搜索房间", 190f, -98f, 150f, 38f,
                             delegate { SearchLobby(); });
 
                 // 房间列表：点「选」自动把 IP 和端口填进上面的输入框
                 _lobbyList = NewRectGo("LobbyList", panel);
-                Rect(_lobbyList, 0f, 0f, 680f, 620f);
+                Rect(_lobbyList, 0f, 0f, 680f, 720f);
                 for (int i = 0; i < _lobbyButtons.Length; i++)
                 {
                     int idx = i;
                     // 文字与按钮原本重叠 90px（文字右边界 280、按钮左边界 190），
                     // 加延迟信息后文字更宽，直接盖住「选」。文字收到 [-160, 270]，按钮让到 280。
-                    _lobbyLabels[i] = Text(_lobbyList, "", 13, -160f, -94f - i * 34f, 430f, 30f);
-                    _lobbyButtons[i] = SmallButton(_lobbyList, "选", 280f, -94f - i * 34f, 60f, 30f,
+                    _lobbyLabels[i] = Text(_lobbyList, "", 13, -135f, -118f - i * 34f, 380f, 30f, "Left");
+                    _lobbyButtons[i] = SmallButton(_lobbyList, "选", 280f, -118f - i * 34f, 60f, 30f,
                                 delegate { PickLobbyRoom(idx); });
                     // A row with no room behind it must not look clickable: the button used
                     // to exist from the start and silently did nothing until a search filled it.
@@ -889,20 +905,22 @@ namespace IFZ.ModPack
 
                 // 同一 WiFi 的局域网发现作为兜底
                 _findRow = NewRectGo("FindRow", panel);
-                Rect(_findRow, 0f, 0f, 680f, 620f);
-                _roomLabel = Text(_findRow, "正在找同一WiFi里的房间…", 13, -100f, -182f, 420f, 26);
-                SmallButton(_findRow, "用找到的房间", 190f, -182f, 150f, 32f,
+                Rect(_findRow, 0f, 0f, 680f, 720f);
+                _roomLabel = Text(_findRow, "正在找同一WiFi里的房间…", 13, -108f, -252f, 440f, 44, "Left");
+                SmallButton(_findRow, "用找到的房间", 190f, -254f, 150f, 34f,
                             delegate { UseFoundRoom(); });
                 NetDiscovery.StartScan();
 
-                _status = Text(panel, "", 15, 0f, -210f, 620f, 44);
-                Rule(panel, 0f, -240f, 620f);
+                // 状态行挪到卡片下方：底部要放结果列表、摘要行、动作按钮和 Esc 提示，四层放不下。
+                _status = Text(panel, "", 14, 120f, 176f, 380f, 38, "Center");
+                Rule(panel, 0f, -284f, 616f);
 
                 // ---- actions ----
-                BigButton(panel, "开始联机", -165f, -272f, 280f, 60f,
+                // 280+20+160=460，居中后占 [-230, 230]；两个按钮同高同基线。
+                BigButton(panel, "开始联机", -90f, -314f, 280f, 56f,
                     delegate { StartMode(_draft.Role); });
-                SmallButton(panel, "取消", 160f, -272f, 160f, 60f, delegate { Hide(); });
-                Text(panel, "Esc 也可以关闭", 12, 0f, -302f, 300f, 24);
+                SmallButton(panel, "取消", 150f, -314f, 160f, 56f, delegate { Hide(); });
+                Text(panel, "Esc 也可以关闭", 11, 284f, -314f, 106f, 22, "Center");
 
                 LoadDraft();
                 SetInputText(_ipField, _draft.HostIp);
@@ -1078,7 +1096,10 @@ namespace IFZ.ModPack
                     : found.Count == 0
                         ? "没搜到房间：可以手动填地址，或用同一 WiFi 里的房间"
                         : "在 " + urls.Count + " 台大厅里搜到 " + found.Count
-                          + " 个房间（" + answered + " 台在线），点「选」自动填地址");
+                          + " 个房间（" + answered + " 台在线）"
+                          + (found.Count > _lobbyButtons.Length
+                              ? "，只列前 " + _lobbyButtons.Length + " 个" : "")
+                          + "，点「选」自动填地址");
             // The discovery line rewrites this label once a second; hold the result long
             // enough for a human to read it.
             _roomFeedbackUntil = UnityEngine.Time.unscaledTime + 4f;
@@ -1489,6 +1510,15 @@ namespace IFZ.ModPack
         private static object Text(object parent, string content, int size,
                                    float x, float y, float w, float h)
         {
+            return Text(parent, content, size, x, y, w, h, null);
+        }
+
+        /// <param name="align">
+        /// TMP 枚举名："Center" / "Left" / "Right"；传 null 保持 TMP 默认（左上）。
+        /// </param>
+        private static object Text(object parent, string content, int size,
+                                   float x, float y, float w, float h, string align)
+        {
             object go = NewGo("Label", parent);
             object txt = Add(go, _textType);
             SetText(txt, content);
@@ -1502,8 +1532,45 @@ namespace IFZ.ModPack
             else
                 SetChecked(txt, "font", font, "label font");
             Set(txt, "raycastTarget", false);
+            if (align != null) Align(txt, align);
             Rect(go, x, y, w, h);
             return txt;
+        }
+
+        /// <summary>
+        /// TMP 的默认对齐是 TopLeft，所以每个标签都贴在自身 rect 的左上角：
+        /// 按钮标题挤在按钮左边缘，"居中"的说明文字也一起偏左。uGUI Text 用的是
+        /// TextAnchor 而不是 TMP 的枚举，所以按类型名映射，不写死数值。
+        /// </summary>
+        private static void Align(object txt, string name)
+        {
+            if (txt == null) return;
+            PropertyInfo p = txt.GetType().GetProperty("alignment",
+                BindingFlags.Public | BindingFlags.Instance);
+            if (p == null) return;
+            string want = name;
+            if (p.PropertyType.Name == "TextAnchor")
+                want = name == "Center" ? "MiddleCenter"
+                     : name == "Left" ? "MiddleLeft"
+                     : name == "Right" ? "MiddleRight" : name;
+            object value = null;
+            try { value = Enum.Parse(p.PropertyType, want); }
+            catch (Exception) { }
+            if (value == null)
+            {
+                // 不同 TMP 版本的枚举名不完全一致，名字对不上就退回位布局值：
+                // 水平 1/2/4 与 垂直 0x100/0x200/0x300 组合，514 = 水平居中 + 垂直中线。
+                int fallback = name == "Center" ? 514 : name == "Left" ? 513 : 516;
+                try { value = Enum.ToObject(p.PropertyType, fallback); }
+                catch (Exception) { }
+            }
+            if (value == null)
+            {
+                ModPackLog.Warn("ui align: no enum value for " + name);
+                return;
+            }
+            // 反射写 TMP 属性静默失败是本文件最贵的坑，所以写一次读一次。
+            SetChecked(txt, "alignment", value, "label align " + name);
         }
 
         /// <summary>The TMP font asset borrowed from a native label, shared by every panel.</summary>
@@ -1639,7 +1706,7 @@ namespace IFZ.ModPack
                 Set(btnImg, "raycastTarget", true);
             }
             Rect(go, x, y, w, h);
-            Text(go, label, 20, 0, 0, w - 12f, h - 6f);
+            Text(go, label, 20, 0, 0, w - 12f, h - 6f, "Center");
             object btn = Add(go, _buttonType);
             if (btn != null) { if (btnImg != null) Set(btn, "targetGraphic", btnImg); BindClick(btn, onClick); }
         }
@@ -1657,7 +1724,7 @@ namespace IFZ.ModPack
                 Set(btnImg, "raycastTarget", true);
             }
             Rect(go, x, y, w, h);
-            Text(go, label, 14, 0, 0, w - 8f, h - 4f);
+            Text(go, label, 14, 0, 0, w - 8f, h - 4f, "Center");
             object btn = Add(go, _buttonType);
             if (btn != null) { if (btnImg != null) Set(btn, "targetGraphic", btnImg); BindClick(btn, onClick); }
             return go;
@@ -1682,8 +1749,8 @@ namespace IFZ.ModPack
                 }
             }
             Rect(go, x, y, w, h);
-            Text(go, title, 20, 0f, 18f, w - 10f, 34);
-            Text(go, hint, 12, 0f, -18f, w - 10f, 30);
+            Text(go, title, 20, 0f, 16f, w - 10f, 30, "Center");
+            Text(go, hint, 12, 0f, -20f, w - 10f, 26, "Center");
             object btn = Add(go, _buttonType);
             if (btn != null) { if (img != null) Set(btn, "targetGraphic", img); BindClick(btn, onClick); }
             return img;
@@ -1702,7 +1769,7 @@ namespace IFZ.ModPack
                 }
             }
             Rect(go, x, y, 160, 44);
-            Text(go, label, 15, 0, 0, 156, 42);
+            Text(go, label, 15, 0, 0, 156, 42, "Center");
             object btn = Add(go, _buttonType);
             if (btn != null) BindClick(btn, onClick);
         }
@@ -1716,9 +1783,9 @@ namespace IFZ.ModPack
                                        float x, float y, float w, out object input)
         {
             object row = NewRectGo("FieldRow", parent);
-            Rect(row, x, y, w, 70f);
-            Text(row, label, 13, 0f, 26f, w, 22f);
-            input = InputBox(row, placeholder, 0f, 0f, w);
+            Rect(row, x, y, w, 76f);                       // 76 = 标签 22 + 间隙 7 + 输入框 40 + 上下 7
+            Text(row, label, 13, 0f, 30f, w, 22f, "Left");  // 局部 [19,41]
+            input = InputBox(row, placeholder, 0f, -8f, w); // 局部 [-28,12]，与标签间距 7
             return row;
         }
 

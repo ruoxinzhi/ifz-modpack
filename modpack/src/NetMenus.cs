@@ -137,13 +137,22 @@ namespace IFZ.ModPack
         {
             try { Harmony.UnpatchAll(HarmonyId); }
             catch (Exception) { }
+            if (_root != null) Destroy(_root);
+            if (_placedClone != null) Destroy(GoOf(_placedClone));
+            if (_pendingClone != null && !ReferenceEquals(_pendingClone, _placedClone))
+                Destroy(GoOf(_pendingClone));
             _hasButton = false;
             _placedClone = null;
             _pendingClone = null;
             _pendingPanel = null;
             _pendingFrames = 0;
-            _root = null;
-            _statusLabel = null;
+            _root = _panel = null;
+            _statusLabel = _draftLabel = _roomCodeLabel = null;
+            _flashes.Clear();
+            _injectClock = _openClock = _refreshClock = 0f;
+            _scalerTried = _raycasterTried = false;
+            Array.Clear(ListPages, 0, ListPages.Length);
+            _tabSig = "";
             _builtForLive = false;
         }
 
@@ -605,7 +614,7 @@ namespace IFZ.ModPack
             {
                 // The panel's contents depend on whether a session is running; a panel
                 // built for one state must not be reused for the other.
-                if (_builtForLive == live)
+                if (_builtForLive == live && (!live || _tabSig == TabSignature()))
                 {
                     SetActive(_root, true);
                     _openClock = 0f;
@@ -617,6 +626,9 @@ namespace IFZ.ModPack
                 _statusLabel = null;
             }
             if (!_bound || _canvasType == null || _textType == null) return;
+            _draftLabel = _roomCodeLabel = null;
+            _scalerTried = _raycasterTried = false;
+            _flashes.Clear();
             _builtForLive = live;
             try
             {
@@ -646,8 +658,8 @@ namespace IFZ.ModPack
                 }
                 Rect(panel, 0f, 0f, 620f, 780f);
 
-                Text(panel, "联  机", 30, 0, 340, 560, 46);
-                _statusLabel = Text(panel, "", 15, 0, 280, 560, 80);
+                Text(panel, "联  机", 30, 0, 344, 560, 44, "Center");
+                _statusLabel = Text(panel, "", 14, 0, 286, 560, 58, "Center");  // 三行：状态 + PvP + 基地提示
 
                 // Single player sees a short explanation, not eight dead buttons.
                 if (!live)
@@ -656,12 +668,13 @@ namespace IFZ.ModPack
                                + "要联机：先回主菜单，点「联机模式」，"
                                + "选开房或加入，再点「开始联机」，然后正常进一局。\n"
                                + "进游戏后这里就会出现联机状态和操作。",
-                         15, 0, 60, 520, 200);
+                         15, 0, 52, 520, 200, "Left");   // 多行说明垂直居中，顶部对齐会整体偏上
                     // "返回" and not a second "关闭": the live panel has its own close
                     // button further down, and two identically named buttons also made
                     // the offline layout oracle report a phantom overlap.
                     Button(panel, "返回", 0, -240, 180, 48, delegate { Close(); });
                     Refresh();
+                    _tabSig = TabSignature();
                     _openClock = 0f;
                     return;
                 }
@@ -673,12 +686,15 @@ namespace IFZ.ModPack
                 BuildFooter(panel);
                 BuildBody(panel);
                 Refresh();
+                _tabSig = TabSignature();
                 _openClock = 0f;
             }
             catch (Exception e) { ModPackLog.Warn("coop panel build failed: " + e.Message); }
         }
 
         private static int _tab;
+        private const int ListPageSize = 6;
+        private static readonly int[] ListPages = new int[5];
         private static string _tabSig = "";
         private static object _panel;
 
@@ -816,20 +832,54 @@ namespace IFZ.ModPack
                 SmallButton(panel, "战报", 230, -248, 80, 26, delegate { Run(ShowEnding); });
         }
 
+        private static List<NetPeer> ListedPeers(bool othersOnly)
+        {
+            IReadOnlyList<NetPeer> peers = NetPeerRegistry.Peers;
+            string mine = MySeat == null ? null : MySeat();
+            List<NetPeer> listed = new List<NetPeer>();
+            for (int i = 0; i < peers.Count; i++)
+                if (peers[i] != null && (!othersOnly || peers[i].Owner != mine))
+                    listed.Add(peers[i]);
+            return listed;
+        }
+
+        private static int BuildListPager(object panel, string title, int count)
+        {
+            int pages = Math.Max(1, (count + ListPageSize - 1) / ListPageSize);
+            int tab = _tab;
+            int page = Math.Max(0, Math.Min(ListPages[tab], pages - 1));
+            ListPages[tab] = page;
+            Text(panel, title, 14, pages > 1 ? -100 : 0, 196, pages > 1 ? 320 : 520, 30);
+            if (pages > 1)
+            {
+                SmallButton(panel, "上一页", 104, 196, 72, 28, delegate
+                {
+                    ListPages[tab] = Math.Max(0, ListPages[tab] - 1);
+                    RebuildPanel();
+                });
+                Text(panel, (page + 1) + "/" + pages, 12, 174, 196, 56, 28);
+                SmallButton(panel, "下一页", 244, 196, 72, 28, delegate
+                {
+                    ListPages[tab] = Math.Min(pages - 1, ListPages[tab] + 1);
+                    RebuildPanel();
+                });
+            }
+            return page * ListPageSize;
+        }
+
         private static void BuildPlayers(object panel)
         {
-            Text(panel, "房间里的人", 14, 0, 196, 520, 30);
-            IReadOnlyList<NetPeer> peers = NetPeerRegistry.Peers;
+            List<NetPeer> peers = ListedPeers(false);
+            int start = BuildListPager(panel, "房间里的人", peers.Count);
             float y = 156f;
             int shown = 0;
             Func<string> seatOf = MySeat;
             string mine = seatOf == null ? null : seatOf();
             bool hosting = false;
             try { if (Hosting != null) hosting = Hosting(); } catch (Exception) { }
-            for (int i = 0; i < peers.Count && shown < 6; i++)
+            for (int i = start; i < peers.Count && shown < ListPageSize; i++)
             {
                 NetPeer p = peers[i];
-                if (p == null) continue;
                 string who = p.Owner == mine ? "你" : p.Name;
                 string rel = p.Owner == mine ? "" : " · " + NetPact.RelationLine(mine, p.Owner);
                 Text(panel, who + (p.Active ? "" : "（离线）") + rel, 13, -90, y, 380, 30);
@@ -888,7 +938,6 @@ namespace IFZ.ModPack
 
         private static void BuildAdmin(object panel)
         {
-            Text(panel, "房间管理", 14, 0, 196, 520, 30);
             // Banning is a host power. A guest used to get the page, press 解封 and watch
             // the button flash success while editing only their own local file.
             bool hosting = false;
@@ -900,8 +949,9 @@ namespace IFZ.ModPack
             }
             Text(panel, NetAdmin.Line(), 13, 0, 160, 540, 28);
             List<string> keys = NetAdmin.Keys();
+            int start = BuildListPager(panel, "房间管理", keys.Count);
             float y = 118f;
-            for (int i = 0; i < keys.Count && i < 6; i++)
+            for (int i = start; i < keys.Count && i < start + ListPageSize; i++)
             {
                 string key = keys[i];
                 Text(panel, key, 12, -80, y, 400, 26);
@@ -916,22 +966,21 @@ namespace IFZ.ModPack
 
         private static void BuildRelations(object panel)
         {
-            Text(panel, "和战关系", 14, 0, 196, 520, 30);
             Func<string> seatOf = MySeat;
             string mine = seatOf == null ? null : seatOf();
-            IReadOnlyList<NetPeer> peers = NetPeerRegistry.Peers;
+            List<NetPeer> peers = ListedPeers(true);
+            int start = BuildListPager(panel, "和战关系", peers.Count);
             float y = 150f;
             int shown = 0;
-            for (int i = 0; i < peers.Count && shown < 6; i++)
+            for (int i = start; i < peers.Count && shown < ListPageSize; i++)
             {
                 NetPeer p = peers[i];
-                if (p == null || p.Owner == mine) continue;
                 Text(panel, p.Name + " · " + NetPact.RelationLine(mine, p.Owner),
-                     13, -120, y, 280, 28);
+                     13, -137, y, 246, 28);
                 string who = p.Owner;
-                SmallButton(panel, "选为对手", 30, y, 72, 26,
+                SmallButton(panel, "选为对手", 28, y, 72, 26,
                             delegate { Run(delegate { SelectWarTarget(who); }); });
-                SmallButton(panel, "贸易", 92, y, 56, 26,
+                SmallButton(panel, "贸易", 95, y, 56, 26,
                             delegate { Run(delegate { SelectTradeTarget(who); }); });
                 // Gifts go to the host by protocol - the command carries no target, the
                 // host credits the sender's purse. Hanging the button on every row sent
@@ -939,15 +988,15 @@ namespace IFZ.ModPack
                 // only on the host's row and says what it does.
                 if (p.Owner == "p0")
                 {
-                    SmallButton(panel, "送粮", 154, y, 56, 26, delegate { Run(GiftFood); });
-                    SmallButton(panel, "送弹", 216, y, 56, 26, delegate { Run(GiftAmmo); });
+                    SmallButton(panel, "送粮", 158, y, 56, 26, delegate { Run(GiftFood); });
+                    SmallButton(panel, "送弹", 221, y, 56, 26, delegate { Run(GiftAmmo); });
                 }
-                y -= 36f;
+                y -= 34f;
                 shown++;
             }
             if (shown == 0) Text(panel, "房间里还没有别人。", 13, 0, 120, 520, 28);
-            Button(panel, "打最近的小队", -85, -60, 270, 46, delegate { Run(AttackNearest); });
-            Button(panel, "抢最近的基地", 148, -60, 150, 46, delegate { Run(RaidNearest); });
+            Button(panel, "打最近的小队", -85, -68, 270, 46, delegate { Run(AttackNearest); });
+            Button(panel, "抢最近的基地", 148, -68, 150, 46, delegate { Run(RaidNearest); });
             Func<string> siege = NetWarSiegeLine;
             Text(panel, siege == null ? "" : siege(), 13, 0, -130, 540, 26);
             Func<string> score = ScoreLine;
@@ -1226,6 +1275,15 @@ namespace IFZ.ModPack
         private static object Text(object parent, string content, int size,
                                    float x, float y, float w, float h)
         {
+            return Text(parent, content, size, x, y, w, h, null);
+        }
+
+        /// <param name="align">
+        /// TMP 枚举名："Center" / "Left" / "Right"；null 保持 TMP 默认（左上）。
+        /// </param>
+        private static object Text(object parent, string content, int size,
+                                   float x, float y, float w, float h, string align)
+        {
             object go = NewGo("Label", parent);
             object txt = Add(go, _textType);
             SetText(txt, content);
@@ -1241,8 +1299,44 @@ namespace IFZ.ModPack
             else
                 SetChecked(txt, "font", font, "label font");
             Set(txt, "raycastTarget", false);
+            if (align != null) Align(txt, align);
             Rect(go, x, y, w, h);
             return txt;
+        }
+
+        /// <summary>
+        /// TMP 默认 TopLeft，所以按钮标题都贴在按钮左边缘。uGUI Text 用 TextAnchor，
+        /// 按类型名映射，不写死枚举数值。
+        /// </summary>
+        private static void Align(object txt, string name)
+        {
+            if (txt == null) return;
+            PropertyInfo p = txt.GetType().GetProperty("alignment",
+                BindingFlags.Public | BindingFlags.Instance);
+            if (p == null) return;
+            string want = name;
+            if (p.PropertyType.Name == "TextAnchor")
+                want = name == "Center" ? "MiddleCenter"
+                     : name == "Left" ? "MiddleLeft"
+                     : name == "Right" ? "MiddleRight" : name;
+            object value = null;
+            try { value = Enum.Parse(p.PropertyType, want); }
+            catch (Exception) { }
+            if (value == null)
+            {
+                // 不同 TMP 版本的枚举名不完全一致，名字对不上就退回位布局值：
+                // 水平 1/2/4 与 垂直 0x100/0x200/0x300 组合，514 = 水平居中 + 垂直中线。
+                int fallback = name == "Center" ? 514 : name == "Left" ? 513 : 516;
+                try { value = Enum.ToObject(p.PropertyType, fallback); }
+                catch (Exception) { }
+            }
+            if (value == null)
+            {
+                ModPackLog.Warn("ui align: no enum value for " + name);
+                return;
+            }
+            // 反射写 TMP 属性静默失败是本文件最贵的坑，所以写一次读一次。
+            SetChecked(txt, "alignment", value, "label align " + name);
         }
 
         /// <summary>Font asset borrowed from a native label - guaranteed to have CJK.</summary>
@@ -1349,7 +1443,7 @@ namespace IFZ.ModPack
                 }
             }
             Rect(go, x, y, w, h);
-            object txt = Text(go, label, 12, 0, 0, w - 8f, h - 4f);
+            object txt = Text(go, label, 12, 0, 0, w - 8f, h - 4f, "Center");
             object btn = Add(go, _buttonType);
             if (btn == null) return go;
             BindClick(btn, delegate
@@ -1380,7 +1474,7 @@ namespace IFZ.ModPack
                 }
             }
             Rect(go, x, y, w, h);
-            object txt = Text(go, label, 15, 0, 0, w - 12f, h - 4f);
+            object txt = Text(go, label, 15, 0, 0, w - 12f, h - 4f, "Center");
             object btn = Add(go, _buttonType);
             if (btn == null) return;
             BindClick(btn, delegate
@@ -1442,7 +1536,33 @@ namespace IFZ.ModPack
             int[] ids = VisibleTabs(out labels);
             string s = "";
             for (int i = 0; i < ids.Length; i++) s += ids[i] + ",";
-            return s + "|" + _tab;
+            s += "|" + _tab + "|" + IsSessionLive();
+            string mine = MySeat == null ? null : MySeat();
+            s += SignaturePart(mine);
+            if (_tab == 1 || _tab == 4)
+            {
+                IReadOnlyList<NetPeer> peers = NetPeerRegistry.Peers;
+                for (int i = 0; i < peers.Count; i++)
+                {
+                    NetPeer peer = peers[i];
+                    if (peer == null) continue;
+                    s += SignaturePart(peer.Owner) + SignaturePart(peer.Name)
+                       + "|" + peer.Active
+                       + SignaturePart(NetPact.RelationLine(mine, peer.Owner));
+                }
+            }
+            if (_tab == 3)
+            {
+                List<string> keys = NetAdmin.Keys();
+                for (int i = 0; i < keys.Count; i++) s += SignaturePart(keys[i]);
+                s += SignaturePart(NetAdmin.Line());
+            }
+            return s;
+        }
+
+        private static string SignaturePart(string value)
+        {
+            return value == null ? "|-1:" : "|" + value.Length + ":" + value;
         }
 
         private static void RebuildPanel()

@@ -70,7 +70,27 @@ namespace IFZ.ModPack
                     return false;
                 }
                 _groupsField = _swarmType.GetField("_groups", BindingFlags.NonPublic | BindingFlags.Instance);
-                _setTarget = _handlerType.GetMethod("SetTarget", BindingFlags.Public | BindingFlags.Instance);
+                Type targetableType = ReflectionUtil.FindType("Gameplay.Units.Interfaces.ITargetable");
+                const BindingFlags targetFlags = BindingFlags.Public | BindingFlags.Instance;
+                _setTarget = null;
+                if (targetableType != null)
+                    _setTarget = _handlerType.GetMethod("SetTarget", targetFlags | BindingFlags.ExactBinding, null,
+                        new Type[] { targetableType, typeof(bool), typeof(bool) }, null);
+                else
+                {
+                    Type targetType = _buildingType ?? typeof(object);
+                    foreach (MethodInfo candidate in _handlerType.GetMethods(targetFlags))
+                    {
+                        if (candidate.Name != "SetTarget") continue;
+                        ParameterInfo[] ps = candidate.GetParameters();
+                        if (ps.Length != 3 || ps[1].ParameterType != typeof(bool) ||
+                            ps[2].ParameterType != typeof(bool) ||
+                            !ps[0].ParameterType.IsAssignableFrom(targetType)) continue;
+                        if (_setTarget != null)
+                            throw new AmbiguousMatchException("multiple compatible SetTarget methods");
+                        _setTarget = candidate;
+                    }
+                }
                 _targetHandlerProp = _groupType.GetProperty("TargetHandler",
                     BindingFlags.Public | BindingFlags.Instance);
 
@@ -325,7 +345,7 @@ namespace IFZ.ModPack
                     object target = owner == null ? null : StructureOf == null ? null : StructureOf(owner);
                     if (target == null) continue;
                     object th = _targetHandlerProp.GetValue(group, null);
-                    if (th != null && _setTarget != null) _setTarget.Invoke(th, new object[] { target, false });
+                    if (th != null && _setTarget != null) _setTarget.Invoke(th, new object[] { target, false, true });
                 }
                 // The spawn-time report had no targets yet; send the aimed wave now so
                 // every guest rebuilds the same split instead of aiming at its own HQ.

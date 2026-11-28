@@ -1,0 +1,100 @@
+# IFZ ModPack
+
+《Infection Free Zone》的整合向模组：把原版偏单调的生存循环补上噪声、感染、士气、契约、天气、
+物流、建设、派系对抗等层次，并附带一套八人联机。
+
+> **需要正版游戏。** 本仓库不包含游戏本体文件、美术资源或反编译源码。
+> 安装器只做三件事：放一个 DLL、往两个清单 JSON 里登记一条、铺一份配置。
+
+## 安装
+
+1. 从 [Releases](../../releases) 下载 `IFZ.ModPack-v*.zip`
+2. 解压，**先退出游戏**
+3. 双击 `install.cmd`
+
+没自动找到游戏目录的话，把 `Infection Free Zone` 文件夹拖进窗口回车即可。
+不需要 Python，不需要 BepInEx，不需要手动改任何文件。
+
+**卸载**：双击 `uninstall.cmd`，它会把改动过的清单还原、删除 DLL。
+配置目录 `IFZ.ModPack/` 会保留（想彻底清掉自己删）。
+
+## 联机
+
+1. 主菜单点「联机模式」
+2. 一方选「开房」，另一方选「加入」
+3. 填房间名或房间号，点「开始联机」，然后正常进一局
+
+大厅服务器是公开的目录服务，不需要自己开端口。没有公网 IP 也能连——走中转隧道。
+最多 8 人（含房主）。
+
+也可以完全不用大厅：同一 WiFi 会被自动发现，或者手填对方 IP + 端口。
+
+## 遥测与隐私
+
+测试期会收集运行日志用于排查问题，启动时弹出的窗口就是告知这件事。
+
+**收集**：错误与警告、各功能层是否挂上、联机各阶段（连接/握手/断线/重连）、
+环境信息（操作系统、CPU 核数、内存、显卡、分辨率、Unity 与游戏版本）。
+
+**不收集**：用户名、电脑名、完整 IP、Steam ID、房间名、存档内容、聊天、任何截图。
+
+**脱敏在客户端完成**：用户目录、IP 只留前两段、Steam ID 全部替换，发出去之前就擦掉，
+不依赖服务器再处理。
+
+**关闭方式**：`游戏目录/IFZ.ModPack/modpack.json`
+
+```json
+"Telemetry": { "Enabled": false, "Endpoint": "" }
+```
+
+关掉后不再发起任何网络请求，但仍写本地 `IFZ.Telemetry.jsonl` 供你自己取证。
+
+详见 [docs/TELEMETRY.md](docs/TELEMETRY.md)。
+
+## 出问题了怎么排查
+
+| 现象 | 先看 |
+|---|---|
+| 游戏起不来 / 没生效 | `游戏目录/IFZ.ModPack.log` 有没有 `bootstrap:` 那行 |
+| 某个功能没反应 | 日志里 `ready \| overrides=… net=…` 那行，对应层的数字是 0 就是没挂上 |
+| 联机连不上 | 日志里找 `net.drop`，它带失败阶段（Linking / Handshaking / Active） |
+| 弹窗没出现 | 日志里 `telemetry notice` 那行，`skipped: native popup unavailable` 表示弹窗接口不可用 |
+
+日志默认在游戏目录根下，文件名 `IFZ.ModPack.log`。
+反馈问题时把它一起发来就够了——它已经脱敏。
+
+## 从源码构建
+
+```bash
+python modpack/tools/compile.py          # 编译出 modpack/bin/IFZ.ModPack.dll
+python modpack/tests/run_regression.py   # 全量回归（需要离线 .NET SDK）
+python modpack/tools/build_release.py    # 打 dist/IFZ.ModPack-v*.zip
+```
+
+离线构建依赖 `modpack/tests/UnityStubs.cs` 里的 Unity 桩，因此不需要安装游戏也能跑测试。
+安装器在 `modpack/install/release/`，打 zip 时会带上。
+
+## 目录
+
+```
+modpack/src/       模组源码（C#，Harmony patch）
+modpack/config/    默认配置与预设
+modpack/data/      生物群系覆盖数据（由游戏配置派生，构建必需）
+modpack/tools/     构建、打包、离线布局预览
+modpack/tests/     离线回归与 UI 布局检查
+modpack/install/   安装器（含 PowerShell 一键安装）
+docs/              遥测说明、服务器清单
+```
+
+## 已知限制
+
+- 联机要求双方 mod 版本与游戏版本**完全一致**，差一个补丁号也会拒绝
+- 中转隧道每条只服务一个人，8 人房在单台服务器上占 8 个座位
+- UI 只有中文
+- 生物群系覆盖只对「性能优先」预设生效，完整预设用原版数据
+
+## 授权
+
+[GPL-3.0](LICENSE)。这意味着：你可以自由使用、修改、分发，但**分发修改版时必须同样开源**。
+
+游戏本体、美术资源与引擎代码版权归原作者所有，不在本许可证范围内。

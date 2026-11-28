@@ -1,4 +1,0 @@
-M60 null-parent guard removed | caught | FAIL  Stage 58 injection never breaks single player | no panel / no parent / no text -> si
-M61 duplicate status on screen | caught | FAIL  Stage 58 the self-drawn line steps back when the native row exists | no duplicate st
-restored=True
-final=REGRESSION: PASS 183 / 183 -> regression-report.json

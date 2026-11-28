@@ -28,6 +28,7 @@ namespace IFZ.ModPack
         public const int ExtrapolateTicks = 2;        // cap for guessing past the last sample
 
         private readonly Dictionary<int, UnitSample> _last = new Dictionary<int, UnitSample>();
+        private readonly HashSet<int> _announced = new HashSet<int>();
         /// <summary>How often the per-unit history is purged of units that no longer exist.</summary>
         // 10 Hz -> every 3 s. This is also how often dead units are announced, and a
         // ghost marker used to sit on a guest's map for the rest of the session.
@@ -131,6 +132,7 @@ namespace IFZ.ModPack
                 if ((_tick % every) != 0) continue;
                 moved.Add(u);
                 _last[u.Id] = u;
+                _announced.Add(u.Id);
                 if (moved.Count >= cap) { scanned++; break; }
             }
             _cursor = total == 0 ? 0 : (start + scanned) % total;
@@ -154,16 +156,14 @@ namespace IFZ.ModPack
         /// <summary>Full state for a freshly joined or reconnected peer.</summary>
         public NetMessage BuildSnapshot()
         {
-            _last.Clear();
             List<UnitSample> current = Sample();
-            _tick++;
             NetWriter w = new NetWriter().I32(_tick).Var((uint)current.Count);
             for (int i = 0; i < current.Count; i++)
             {
                 UnitSample u = current[i];
+                _announced.Add(u.Id);
                 w.I32(u.Id).U8(u.Kind).I32(NetFixed.FromMeters(u.X))
                  .I32(NetFixed.FromMeters(u.Z)).U8(u.Count);
-                _last[u.Id] = u;
             }
             return new NetMessage(NetMsg.Snapshot, w.Build());
         }
@@ -320,25 +320,24 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
-        /// Drop history for units that are no longer in the world. Rebuilds the dictionary
-        /// from the live sample instead of walking and removing, which is both simpler and
-        /// allocation-free in steady state.
-        /// </summary>
-        /// <summary>
         /// Drop history for units no longer in the world and return their ids, so the
         /// delta can tell peers to forget them. Without this a dead squad's marker stayed
         /// on every guest's map until the next full snapshot (which only happens on join).
         /// </summary>
         public List<int> Compact(List<UnitSample> current)
         {
-            var keep = new Dictionary<int, UnitSample>(current.Count);
+            var keep = new HashSet<int>();
             for (int i = 0; i < current.Count; i++)
-                keep[current[i].Id] = current[i];
+                keep.Add(current[i].Id);
             var gone = new List<int>();
-            foreach (int id in _last.Keys)
-                if (!keep.ContainsKey(id)) gone.Add(id);
-            _last.Clear();
-            foreach (KeyValuePair<int, UnitSample> kv in keep) _last[kv.Key] = kv.Value;
+            foreach (int id in _announced)
+                if (!keep.Contains(id)) gone.Add(id);
+            // 存活单位的基线只能在真正发出 delta 时前移，不能吞掉限额或降频留下的更新。
+            for (int i = 0; i < gone.Count; i++)
+            {
+                _last.Remove(gone[i]);
+                _announced.Remove(gone[i]);
+            }
             LastCompacted = gone.Count;
             return gone;
         }
@@ -347,6 +346,7 @@ namespace IFZ.ModPack
         {
             _tracks.Clear();
             _last.Clear();
+            _announced.Clear();
             _goneBacklog.Clear();
             _latestTick = -1;
             _tick = 0;

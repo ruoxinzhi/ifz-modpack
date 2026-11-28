@@ -1,3 +1,0 @@
-# two NextDrugCheck formulas -- modpack/src/InfectionSystem.cs
-100: NextDrugCheck = now + s.DrugCheckHours * (hourSeconds > 0f ? hourSeconds : 60f),
-134: c.NextDrugCheck = now + Mathf.Max(0.5f, s.DrugCheckHours) * hourSeconds;
