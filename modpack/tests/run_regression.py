@@ -2943,11 +2943,13 @@ def main():
           and "for (int t = 0; t < targets.Count; t++)" in patches
           and "台都试过了" in patches,
           "one dead host must not take the whole relay path down")
-    check("Stage 100 the host opens seats on every lobby host",
+    check("Stage 100 the host opens seats on every lobby host, up to a cap",
           "List<string> urls = MenuInject.LobbyUrls();" in patches
-          and "for (int u = 0; u < urls.Count; u++)" in patches
+          and "for (int u = 0; u < urls.Count && u < RelayMaxLobbies; u++)" in patches
+          and "private const int RelayMaxLobbies = 3;" in patches
           and "if (!ParseLobbyEndpoint(urls[u], out host, out port, out scheme))" in patches,
-          "reserving seats only on the first host leaves the second one idle")
+          "只在第一台留座位会让第二台闲着；但列表现在由服务端下发，不封顶等于允许"
+          "别人让房主一次开出几十条跨境 TCP")
     check("Stage 100 registration and heartbeat cover every host",
           "_lobbyLeases.Add(new NetLobby.Lease(urls[i], reg.Code, reg.Token));" in patches
           and "NetLobby.StartHeartbeat(_lobbyLeases," in patches
@@ -3377,6 +3379,127 @@ def main():
     check("Stage 121 packaging refuses a build with an unbacked reference",
           "verify_dependencies(" in build_src and '"0Harmony.dll"' in build_src
           and "打包缺依赖" in build_src)
+
+    # Stage 122: 大厅节点列表下发。加一台服务器不该要求发版，而「配置里有就用配置」
+    # 加上「安装器保留已有配置」这两条叠起来，会让改默认值对老玩家完全无效。
+    servers_src = (MOD / "src" / "NetServers.cs").read_text(encoding="utf-8")
+    check("Stage 122 the lobby publishes a node list of its own",
+          'if path == "/api/servers"' in server_src
+          and "SERVERS_FILE" in server_src
+          and "IFZ_SERVERS_FILE" in server_src
+          and "def _servers_list()" in server_src
+          and "SERVER_LIST_TTL" in server_src,
+          "加一台机器应该是改文件，不是重新编译客户端")
+    check("Stage 122 a broken node list never takes the lobby down",
+          "if not out:\n        out = list(DEFAULT_SERVERS)" in server_src
+          and "except (OSError, ValueError, AttributeError):" in server_src,
+          "下发故障最多让列表旧一点，不能让玩家开不了房")
+    check("Stage 122 the node list lives next to the data, not at a hardcoded path",
+          'os.path.join(os.path.dirname(DATA) or ".", "servers.json")' in server_src,
+          "容器重建后目录会变；写死 /root/... 等于换台机器就丢列表")
+    check("Stage 122 the client validates everything it is handed",
+          "public static readonly string[] AllowedDomains" in servers_src
+          and "public static string Normalize(string raw)" in servers_src
+          and "public static bool ValidHost(string host)" in servers_src
+          and "public const int MaxCount = 8" in servers_src
+          and "public const int MaxUrlLength = 200" in servers_src
+          and "if (!OwnDomain(host)) return null;" in servers_src,
+          "这份列表决定玩家连到哪台机器，等于能改流量去向")
+    check("Stage 122 a poisoned cache file is not trusted either",
+          servers_src.count("string one = Normalize((string)t);") >= 2
+          and "ModPackLog.Warn(\"lobby servers: bad payload: \"" in servers_src,
+          "缓存文件在玩家机器上，磁盘不等于可信")
+    check("Stage 122 fetching the list never blocks the menu",
+          "Thread t = new Thread(RefreshLoop);" in servers_src
+          and "t.IsBackground = true;" in servers_src
+          and "if (_refreshing) return;" in servers_src
+          and "now - _lastTry >= RetryAfterSeconds" in servers_src,
+          "主菜单的点按不能被一次跨境请求拖住，失败也不能每秒重试")
+    check("Stage 122 a background refresh keeps the panel's error state",
+          "internal static string Request(string url, string method, string body," in lobby_src
+          and "bool track = true)" in lobby_src
+          and "if (track) LastError = e.Message;" in lobby_src
+          and "GET\", null, FetchTimeoutMs, false)" in servers_src,
+          "后台刷新写 LastError 会让玩家看到根本不存在的大厅报错")
+    check("Stage 122 the shipped default no longer pins the list",
+          "public static List<string> CustomLobbyUrls()" in menu
+          and "if (NetServers.OwnDomain(one)) continue;" in menu
+          and "NetServers.Resolve(NetServers.CachePath(configPath))" in menu
+          and "if (list.Count == 0) list.Add(NetLobby.DefaultUrl);" not in menu,
+          "配置里写着 LobbyUrl、安装器又保留已有配置，两点叠加让发版对老玩家无效")
+    check("Stage 122 one address literal, two files",
+          'string[] parts = (NetLobby.DefaultUrl ?? "").Split(' in servers_src
+          and "public const string DefaultUrl =" in lobby_src,
+          "内置地址抄成两份，一定会有一份忘了改")
+    check("Stage 122 relay tunnels are bounded per host",
+          "private const int RelayMaxLobbies = 3;" in patches
+          and "for (int u = 0; u < urls.Count && u < RelayMaxLobbies; u++)" in patches,
+          "列表由服务端下发，不设上限就等于允许别人让房主开几十条跨境 TCP")
+
+    # 服务端函数级真跑：导入没有副作用，不起端口、不碰网络。
+    import importlib.util
+    import tempfile
+
+    probe_dir = tempfile.mkdtemp(prefix="ifz-srv-probe-")
+    probe_file = os.path.join(probe_dir, "servers.json")
+    probe_env = ("IFZ_LOBBY_DATA", "IFZ_SERVERS_FILE", "IFZ_LOBBY_PORT")
+    saved_env = {k: os.environ.get(k) for k in probe_env}
+    srv_probe = None
+    probe_err = ""
+    try:
+        os.environ["IFZ_LOBBY_DATA"] = os.path.join(probe_dir, "rooms.json")
+        os.environ.pop("IFZ_SERVERS_FILE", None)
+        spec = importlib.util.spec_from_file_location(
+            "ifz_lobby_probe", MOD / "tools" / "lobby_server.py")
+        srv_probe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(srv_probe)
+
+        def rewrite(payload):
+            with open(probe_file, "w", encoding="utf-8") as f:
+                if isinstance(payload, str):
+                    f.write(payload)
+                else:
+                    json.dump(payload, f)
+            srv_probe._servers_cache["stamp"] = None   # 换台机器就是冷缓存
+            return srv_probe._servers_list()
+
+        seeded = srv_probe._servers_list()
+        check("Stage 122 a fresh server seeds the list it will serve",
+              seeded == srv_probe.DEFAULT_SERVERS and os.path.isfile(probe_file),
+              "运维要有一个现成的位置可以覆盖，不用猜格式")
+
+        got = rewrite({"servers": ["http://evil.test:1", "ftp://x.y",
+                                   "http://ok.nodaroo.fun:1", "http://ok.nodaroo.fun:1",
+                                   123, "", "http://a.b c"]})
+        # 服务端只查语法（它自己的文件，运维可信）；域名白名单是客户端的事——
+        # 响应要走明文网络，能被改的是那一段。所以 evil.test 在这里合法地活着。
+        check("Stage 122 the server serves only what it can parse",
+              got == ["http://evil.test:1", "http://ok.nodaroo.fun:1"], str(got))
+        check("Stage 122 a corrupt file falls back instead of serving junk",
+              rewrite("this is not json at all") == srv_probe.DEFAULT_SERVERS, "回退默认")
+        capped = rewrite({"servers": ["http://n%d.nodaroo.fun:1" % i for i in range(20)]})
+        check("Stage 122 the server caps how many nodes it hands out",
+              len(capped) == srv_probe.MAX_SERVERS == 8, "%d 条" % len(capped))
+        check("Stage 122 a bare array is accepted like the documented shape",
+              rewrite(["http://bare.nodaroo.fun:1", "http://bare2.nodaroo.fun:2"])
+              == ["http://bare.nodaroo.fun:1", "http://bare2.nodaroo.fun:2"],
+              "运维手写一个数组不该被拒")
+
+        default_url = re.search(r'public const string DefaultUrl =\s*\n?\s*"([^"]+)"',
+                                lobby_src)
+        want = [u.strip() for u in (default_url.group(1) if default_url else "").split(",")]
+        check("Stage 122 the client fallback and the server seed agree",
+              want == srv_probe.DEFAULT_SERVERS,
+              "客户端内置 %s / 服务端种子 %s" % (want, srv_probe.DEFAULT_SERVERS))
+    except Exception as exc:                                   # noqa: BLE001
+        probe_err = "%s: %s" % (type(exc).__name__, exc)
+        check("Stage 122 the node list rules can be exercised offline", False, probe_err)
+    finally:
+        for key in probe_env:
+            if saved_env[key] is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = saved_env[key]
 
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({

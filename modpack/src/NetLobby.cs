@@ -242,14 +242,22 @@ namespace IFZ.ModPack
         /// timeoutMs 是这条请求最多等多久。默认 4 秒：跨境到新加坡实测在 1.1~2.1 秒之间
         /// 波动，原来卡 2 秒会让晚高峰的注册和搜索偶发失败——玩家看到的是「大厅连不上」，
         /// 而不是「有点慢」。只有空位查询会传更短的值，因为它只是排序参考。
+        ///
+        /// track=false 是给后台线程用的：LastError / LastRoundTripMs 是面板显示的状态，
+        /// 一个后台的节点列表刷新不该把「刚才搜索失败」的提示抹掉。
         /// </summary>
-        private static string Request(string url, string method, string body, int timeoutMs = 4000)
+        internal static string Request(string url, string method, string body,
+                                       int timeoutMs = 4000, bool track = true)
         {
-            if (string.IsNullOrEmpty(url)) { LastError = "no lobby url"; return null; }
+            if (string.IsNullOrEmpty(url))
+            {
+                if (track) LastError = "no lobby url";
+                return null;
+            }
             HttpWebRequest req = null;
             try
             {
-                LastError = "";
+                if (track) LastError = "";
                 Stopwatch watch = Stopwatch.StartNew();
                 req = (HttpWebRequest)WebRequest.Create(url);
                 req.Method = method;
@@ -268,15 +276,15 @@ namespace IFZ.ModPack
                 {
                     string text = sr.ReadToEnd();
                     watch.Stop();
-                    LastRoundTripMs = (int)watch.ElapsedMilliseconds;
+                    if (track) LastRoundTripMs = (int)watch.ElapsedMilliseconds;
                     return text;
                 }
             }
             catch (Exception e)
             {
                 // 大厅不可达是常态（离线 / 服务器维护），只记一行日志，不打断游戏。
-                LastError = e.Message;
-                ModPackLog.Warn("lobby request failed: " + e.Message);
+                if (track) LastError = e.Message;
+                if (track) ModPackLog.Warn("lobby request failed: " + e.Message);
                 return null;
             }
         }

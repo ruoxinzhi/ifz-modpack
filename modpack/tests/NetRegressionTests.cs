@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
 using System.Net;
 using System.Net.Sockets;
@@ -298,6 +299,96 @@ internal static class NetRegressionTests
             NetPact.Reset();
             UnityEngine.Time.unscaledTime = oldTime;
             UnityEngine.Time.unscaledDeltaTime = oldDt;
+        }
+
+        // ---- 大厅节点列表：远端下发的东西一律从严，坏一条丢一条，坏一份整份放弃 ----
+        check("网络回归：正常节点地址原样接受",
+            NetServers.Normalize("http://host.noblehost.cc:30811") == "http://host.noblehost.cc:30811"
+            && NetServers.Normalize("  https://au3.nodaroo.fun:25927/  ") == "https://au3.nodaroo.fun:25927"
+            && NetServers.Normalize("http://de3.nodaroo.fun") == "http://de3.nodaroo.fun",
+            "尾斜杠与空白要归一化，缺端口也要能用");
+        check("网络回归：非 http 协议一律拒绝",
+            NetServers.Normalize("ftp://host.noblehost.cc") == null
+            && NetServers.Normalize("javascript:alert(1)") == null
+            && NetServers.Normalize("host.noblehost.cc:30811") == null
+            && NetServers.Normalize("//host.noblehost.cc") == null,
+            "只认 http/https 绝对地址");
+        check("网络回归：外来域名一律拒绝",
+            NetServers.Normalize("http://evil.example:30811") == null
+            && NetServers.Normalize("http://noblehost.cc.evil.test") == null
+            && NetServers.Normalize("http://1.2.3.4:30811") == null
+            && NetServers.Normalize("http://nodaroo.fun.evil.test:1") == null,
+            "伪装成后缀的域名（noblehost.cc.evil.test）不能通过");
+        check("网络回归：路径、用户信息与查询串一律拒绝",
+            NetServers.Normalize("http://host.noblehost.cc:30811/api") == null
+            && NetServers.Normalize("http://a:b@host.noblehost.cc:30811") == null
+            && NetServers.Normalize("http://host.noblehost.cc:30811?x=1") == null
+            && NetServers.Normalize("http://host.noblehost.cc:30811#f") == null,
+            "接口地址是拼出来的，不能让一条地址跳出主机范围");
+        check("网络回归：端口必须是 1..65535",
+            NetServers.Normalize("http://host.noblehost.cc:0") == null
+            && NetServers.Normalize("http://host.noblehost.cc:70000") == null
+            && NetServers.Normalize("http://host.noblehost.cc:8o") == null,
+            "非法端口会让 BuildApi 拼出不存在的地址");
+
+        List<string> parsed = NetServers.ParseServers(
+            "{\"ok\":true,\"servers\":[\"http://host.noblehost.cc:30811\","
+            + "\"http://evil.example:1\",\"http://de3.nodaroo.fun:28068\","
+            + "\"http://host.noblehost.cc:30811\",42,null]}");
+        check("网络回归：下发列表只留合格的、去重、保序",
+            parsed.Count == 2 && parsed[0] == "http://host.noblehost.cc:30811"
+            && parsed[1] == "http://de3.nodaroo.fun:28068",
+            "坏一条丢一条，不能因为一条坏就整份不要");
+        check("网络回归：坏 JSON 整份放弃",
+            NetServers.ParseServers("not json").Count == 0
+            && NetServers.ParseServers("{\"ok\":false}").Count == 0
+            && NetServers.ParseServers("{\"servers\":\"http://host.noblehost.cc\"}").Count == 0
+            && NetServers.ParseServers("").Count == 0,
+            "结构不对就当没拿到，回退缓存");
+        List<string> many = new List<string>();
+        for (int i = 0; i < 20; i++) many.Add("\"http://n" + i + ".nodaroo.fun:1\"");
+        check("网络回归：下发条数有上限",
+            NetServers.ParseServers("{\"servers\":[" + string.Join(",", many) + "]}").Count
+                == NetServers.MaxCount,
+            "一份被塞满的列表不该把每台都拨一遍");
+
+        check("网络回归：内置兜底来自唯一那份地址常量",
+            NetServers.Builtin().Count >= 1
+            && NetServers.Builtin()[0] == NetServers.Bootstrap()
+            && NetServers.OwnDomain(NetServers.Bootstrap()),
+            "内置地址自己也得过白名单，否则离线时一个都用不了");
+        check("网络回归：缓存过期后不再代表现状",
+            NetServers.CacheUsableSeconds > NetServers.RefreshAfterSeconds
+            && NetServers.RefreshAfterSeconds >= 60,
+            "缓存要能救急，但不能把一台早就下线的机器一直当成活的");
+
+        // 缓存往返：磁盘上的列表要能被认出来并优先于内置常量（否则每次启动都要重新问，
+        // 而问的那一下正好落在玩家点「开房」的时刻）。
+        string tmpDir = Path.Combine(Path.GetTempPath(),
+            "ifz-servers-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(tmpDir);
+            string cfgPath = Path.Combine(tmpDir, "modpack.json");
+            string cachePath = NetServers.CachePath(cfgPath);
+            check("网络回归：缓存和配置放同一个目录",
+                Path.GetDirectoryName(cachePath) == tmpDir
+                && Path.GetFileName(cachePath) == "lobby-servers.json", cachePath);
+            long stamp = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
+            File.WriteAllText(cachePath,
+                "{\"urls\":[\"http://cached.nodaroo.fun:1\",\"http://evil.test:1\"],"
+                + "\"fetched_at\":" + stamp + "}");
+            NetServers.Reset();
+            List<string> fromDisk = NetServers.Resolve(cachePath);
+            check("网络回归：缓存里的列表优先于内置，且重新过一遍校验",
+                fromDisk.Count == 1 && fromDisk[0] == "http://cached.nodaroo.fun:1",
+                string.Join(",", fromDisk.ToArray()));
+        }
+        finally
+        {
+            NetServers.Reset();
+            try { if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true); }
+            catch (Exception) { }
         }
     }
 }

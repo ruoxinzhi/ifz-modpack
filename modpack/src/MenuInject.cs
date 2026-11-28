@@ -1037,12 +1037,37 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
-        /// 联机大厅地址列表。配置里可以用逗号或分号写多台，例如
-        /// "http://a:31531,http://b:26055"。房主会往每台都登记、并在每台预留中转座位；
-        /// 客人先问每台剩几个座位，再挑空位多的那台走中转。第一台仍然是「默认」。
-        /// 一台挂了不影响另一台：搜索会合并，注册会各自独立。
+        /// 联机大厅地址列表：玩家自己填的（如果有）排前面，后面接远端下发的节点列表。
+        ///
+        /// 为什么不再「配置里有就用配置」：出厂 modpack.json 里就写着 LobbyUrl，而安装器
+        /// 遇到已有配置是「保留你的设置」。于是老玩家永远钉在装机那天的地址上——发表 1.3.4
+        /// 改默认值，他们已经装过的那份配置一个字都不会变，改等于没改。
+        ///
+        /// 现在配置只在**确实改过**（填了不属于我们自己域名的地址）时才算数，其余情况交给
+        /// 远端列表：加一台服务器＝改服务端的一份 JSON，不用发版，也不用管玩家的配置。
+        /// 远端取不到就回退本地缓存，再回退内置常量，永远有得用、永远不阻塞主线程。
         /// </summary>
         public static List<string> LobbyUrls()
+        {
+            List<string> list = new List<string>();
+            List<string> mine = CustomLobbyUrls();
+            for (int i = 0; i < mine.Count; i++)
+                if (!list.Contains(mine[i])) list.Add(mine[i]);
+
+            string configPath = NetMenuConfig.ConfigPath(EmbeddedResources.GameRoot());
+            List<string> shared = NetServers.Resolve(NetServers.CachePath(configPath));
+            for (int i = 0; i < shared.Count; i++)
+                if (!list.Contains(shared[i])) list.Add(shared[i]);
+            return list;
+        }
+
+        /// <summary>
+        /// 配置里 LobbyUrl 填的地址，**只有确实改过才返回非空**。
+        /// 判据是域名：指向我们自己的域名 = 出厂值（不管哪一版发的、几台），指向别处
+        /// = 自己搭的大厅，必须尊重。这样自建服的人不会被远端列表顶掉，而默认值变了
+        /// 又能对所有人立刻生效。
+        /// </summary>
+        public static List<string> CustomLobbyUrls()
         {
             List<string> list = new List<string>();
             try
@@ -1061,12 +1086,13 @@ namespace IFZ.ModPack
                     for (int i = 0; i < parts.Length; i++)
                     {
                         string one = parts[i].Trim().TrimEnd('/');
-                        if (one.Length > 0 && !list.Contains(one)) list.Add(one);
+                        if (one.Length == 0) continue;
+                        if (NetServers.OwnDomain(one)) continue;   // 出厂值，交给远端列表
+                        if (!list.Contains(one)) list.Add(one);
                     }
                 }
             }
             catch (Exception) { }
-            if (list.Count == 0) list.Add(NetLobby.DefaultUrl);
             return list;
         }
 

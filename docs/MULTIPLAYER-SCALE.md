@@ -576,7 +576,9 @@ Steam 游戏用的是 Valve 的 SDR，主机不用碰路由器。
 只能复用 HTTP 的 `CONNECT` 隧道。实测网关放行：`CONNECT /relay?room=CODE&role=host` 返回 200
 之后，这条 socket 就是双向裸 TCP，帧格式与直连完全一致（`NetLink` 原样复用，上层无感）。
 
-**两台一起跑，没有主备**：`LobbyUrl` 现在是逗号分隔的列表（默认新加坡 + 瑞典）。
+**两台一起跑，没有主备**：节点列表由服务端下发（`GET /api/servers` ← `servers.json`），
+客户端只内置一个引导地址。1.3.4 起加机器＝改服务端那份 JSON，**不用发版**；内置
+`NetLobby.DefaultUrl` 只是远端和缓存都拿不到时的兜底。
 
 - 房主往**每一台**都登记房间、在每一台各开一组座位（每台 `IFZ_RELAY_SEATS`，默认 4）。
 - 两台各有一个 relay 房间，但用**同一个中转码**——码由房主生成，不是服务端发的。

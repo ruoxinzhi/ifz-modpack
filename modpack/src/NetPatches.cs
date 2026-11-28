@@ -1513,6 +1513,11 @@ namespace IFZ.ModPack
         private static readonly List<RelaySeat> _relaySeats = new List<RelaySeat>();
         /// <summary>每台服务器预留几个客人座位，和服务端的 IFZ_RELAY_SEATS 对齐。</summary>
         private const int RelaySeatsPerServer = 7;
+        /// <summary>
+        /// 最多往几台大厅开隧道。座位是按台数线性堆的（每台 7 条），列表由服务端下发，
+        /// 不设上限的话别人往 servers.json 里塞八台，房主一开房就是 56 条跨境 TCP。
+        /// </summary>
+        private const int RelayMaxLobbies = 3;
         private static string _relayCode = "";
 
         private static void HostRoom()
@@ -1666,7 +1671,7 @@ namespace IFZ.ModPack
             if (string.IsNullOrEmpty(_relayCode)) _relayCode = NewRelayCode();
             List<string> urls = MenuInject.LobbyUrls();
             int opened = 0;
-            for (int u = 0; u < urls.Count; u++)
+            for (int u = 0; u < urls.Count && u < RelayMaxLobbies; u++)
             {
                 string host;
                 int port;
