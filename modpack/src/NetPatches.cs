@@ -1729,11 +1729,6 @@ namespace IFZ.ModPack
             return !string.IsNullOrEmpty(host) && port > 0 && port <= 65535;
         }
 
-        private static bool ParseLobbyEndpoint(out string host, out int port, out string scheme)
-        {
-            return ParseLobbyEndpoint(MenuInject.LobbyUrl(), out host, out port, out scheme);
-        }
-
         /// <summary>
         /// 给中转目标排序：空位多的优先，同空位按往返快的优先。
         /// 空位查询本身就是一次小 HTTP 请求，它的耗时天然就是这台大厅的往返时间，
