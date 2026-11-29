@@ -59,7 +59,6 @@ namespace IFZ.ModPack
             _failure = "";
             _resolving = _refresh = false;
             _failedExpiryDay = int.MinValue;
-            ModPackHud.SetDecision("");
             CloseNative();
         }
 
@@ -130,8 +129,7 @@ namespace IFZ.ModPack
                 {
                     _failure = "处理时出了问题，结果可能已部分生效。请先核对，再决定是否重试。";
                     _text = Compose(decision) + "\n" + _failure;
-                    ModPackHud.SetDecision(_text);
-                    ModPackHud.SetStatus(_failure, 25f);
+                    ShowMessage(_failure, "处理出错", "知道了", null);
                     _failedExpiryDay = GameBridge.Day;
                     _refresh = true;
                 }
@@ -145,7 +143,6 @@ namespace IFZ.ModPack
             _failure = "";
             _refresh = false;
             _failedExpiryDay = int.MinValue;
-            ModPackHud.SetDecision("");
             if (closeNative) CloseNative();
             Advance();
             return true;
@@ -166,22 +163,11 @@ namespace IFZ.ModPack
         {
             _text = Compose(_current);
             if (!string.IsNullOrEmpty(_failure)) _text += "\n" + _failure;
-            if (ShowNative(_current))
-            {
-                // The native window carries the question and the buttons; the HUD copy
-                // would only repeat it behind the blur.
-                ModPackHud.SetDecision("");
-                return;
-            }
-            // 原生弹窗打不开时，HUD 上那串编号看着像能按，实际没有按键处理——键盘
-            // 1-4 是游戏的建造/选人键，这里刻意不抢。不明说的话玩家会一直等一个
-            // 按不出来的菜单，最后只能靠过期结算。
-            _text += "\n<color=#8FA3B0>（游戏弹窗本次没能打开："
-                     + (_current.ExpiresOnDay >= 0
-                        ? "第 " + _current.ExpiresOnDay + " 天还没结果，就按默认处理。"
-                        : "这一条没有期限，会一直挂着，直到本局结束。")
-                     + "）</color>";
-            ModPackHud.SetDecision(_text);
+            // 官方弹窗是唯一的显示路径。弹不出来就只记日志、让诉求留在队列里等过期，
+            // 不再往屏幕上塞一串按不动的编号——那既不是官方界面，也骗玩家去按键。
+            if (ShowNative(_current)) return;
+            ModPackLog.Warn("decision popup unavailable; prompt queued until its expiry day: "
+                            + (_current.Id ?? "(no id)"));
         }
 
         /// <summary>Answer with the decision's own expiry rule, right now.</summary>

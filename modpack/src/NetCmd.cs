@@ -609,6 +609,29 @@ namespace IFZ.ModPack
             return s;
         }
 
+        /// <summary>
+        /// Pure change test for the slow heartbeat. The guest only needs the purse,
+        /// clock, pact and shared order; if all of those are the same as last time,
+        /// sending the packet again is pure waste. Epsilon keeps a jittering float
+        /// from turning into a once-per-poll stream.
+        /// </summary>
+        public static bool SlowStateChanged(SlowState a, SlowState b)
+        {
+            if (a == null || b == null) return true;
+            if (a.Food != b.Food || a.Ammo != b.Ammo || a.Wood != b.Wood
+                || a.Fuel != b.Fuel || a.Drugs != b.Drugs) return true;
+            if (a.Day != b.Day || a.Hour != b.Hour) return true;
+            if (Math.Abs(a.Speed - b.Speed) > 0.001f) return true;
+            if (a.Truce != b.Truce) return true;
+            if (Math.Abs(a.Tide - b.Tide) > 0.001f) return true;
+            if (Math.Abs(a.HqX - b.HqX) > 0.2f || Math.Abs(a.HqZ - b.HqZ) > 0.2f) return true;
+            if (a.ObjId != b.ObjId || a.ObjDone != b.ObjDone
+                || a.ObjStart != b.ObjStart || a.ObjEnd != b.ObjEnd) return true;
+            if (Math.Abs(a.ObjGoal - b.ObjGoal) > 0.01f
+                || Math.Abs(a.ObjPool - b.ObjPool) > 0.01f) return true;
+            return !string.Equals(a.ObjResource, b.ObjResource, StringComparison.Ordinal);
+        }
+
         public static NetMessage EncResult(ushort cmdId, bool ok, string detail)
         {
             return new NetMessage(NetMsg.CmdResult, new NetWriter()

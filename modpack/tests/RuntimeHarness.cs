@@ -2790,12 +2790,9 @@ public static class Program
             // ---- leaving a run back to the main menu must tear the HUD down ----
             // (2026-11-15 report: the DontDestroyOnLoad root kept floating over the menu)
             ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
-            // host has no uGUI: fake a built root so the teardown branch actually fires
-            typeof(IFZ.ModPack.ModPackHud).GetField("_root", BindingFlags.NonPublic | BindingFlags.Static)
-                .SetValue(null, new object());
             ModPackHud.SetSolarTerm("节气 残留");   // simulate driver text left behind
             ModPackRunner.MaybeCreateHud(hudCfg);
-            Check("Stage 23 returning to the main menu tears the HUD down",
+            Check("Stage 23 returning to the main menu clears cached HUD text",
                   !ModPackHud.Created && ModPackHud.Text.Length == 0,
                   "created=" + ModPackHud.Created + " text=" + ModPackHud.Text);
             ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
@@ -6126,6 +6123,95 @@ public static class Program
             }
             Check("Stage 104 a mid-range unit is sent every other tick",
                   midSent104 == 3, "sent=" + midSent104 + "/6");
+
+            // ---------------- Stage 105: 队伍增量同步，静止的不占带宽
+            GroupState idle105 = new GroupState
+            {
+                Id = "g-105", Draft = "archer", X = 10f, Z = 20f,
+                Members = 5, Handle = 7, Owner = "A"
+            };
+            GroupState jitter105 = new GroupState
+            {
+                Id = "g-105", Draft = "archer", X = 10.05f, Z = 20f,
+                Members = 5, Handle = 7, Owner = "A"
+            };
+            GroupState walked105 = new GroupState
+            {
+                Id = "g-105", Draft = "archer", X = 10.5f, Z = 20f,
+                Members = 5, Handle = 7, Owner = "A"
+            };
+            GroupState resized105 = new GroupState
+            {
+                Id = "g-105", Draft = "archer", X = 10f, Z = 20f,
+                Members = 4, Handle = 7, Owner = "A"
+            };
+            Check("Stage 105 a standing squad is not re-sent on every tick",
+                  !NetGroups.ShouldSend(jitter105, idle105)
+                  && NetGroups.ShouldSend(walked105, idle105)
+                  && NetGroups.ShouldSend(resized105, idle105)
+                  && NetGroups.ShouldSend(idle105, null)
+                  && !NetGroups.ShouldSend(null, idle105),
+                  "jitter=" + NetGroups.ShouldSend(jitter105, idle105)
+                  + " walked=" + NetGroups.ShouldSend(walked105, idle105)
+                  + " resized=" + NetGroups.ShouldSend(resized105, idle105)
+                  + " fresh=" + NetGroups.ShouldSend(idle105, null));
+            // The change filter is global, not per session. A guest that just sat down
+            // must get every squad even when the host's baseline says "nothing moved".
+            Check("Stage 105 a joining guest overrides the change filter",
+                  !NetGroups.ShouldSend(idle105, idle105)
+                  && NetGroups.ShouldSend(idle105, idle105, true)
+                  && NetGroups.ShouldSend(walked105, walked105, true)
+                  && !NetGroups.ShouldSend(null, null, true),
+                  "idle=" + NetGroups.ShouldSend(idle105, idle105)
+                  + " forced=" + NetGroups.ShouldSend(idle105, idle105, true));
+
+            // ---------------- Stage 106: 慢状态只在真的变了时才发
+            NetCmd.SlowState slow106 = new NetCmd.SlowState
+            {
+                HqX = 10f, HqZ = 20f, Tide = 1f, Truce = false,
+                Food = 100, Ammo = 50, Wood = 30, Fuel = 20, Drugs = 5,
+                Day = 3, Hour = 12, Speed = 1f,
+                ObjId = 7, ObjResource = "res_food_rations", ObjGoal = 200f,
+                ObjPool = 100f, ObjStart = 1, ObjEnd = 9, ObjDone = 0
+            };
+            NetCmd.SlowState same106 = new NetCmd.SlowState
+            {
+                HqX = 10f, HqZ = 20f, Tide = 1f, Truce = false,
+                Food = 100, Ammo = 50, Wood = 30, Fuel = 20, Drugs = 5,
+                Day = 3, Hour = 12, Speed = 1f,
+                ObjId = 7, ObjResource = "res_food_rations", ObjGoal = 200f,
+                ObjPool = 100f, ObjStart = 1, ObjEnd = 9, ObjDone = 0
+            };
+            NetCmd.SlowState spent106 = new NetCmd.SlowState
+            {
+                HqX = 10f, HqZ = 20f, Tide = 1f, Truce = false,
+                Food = 99, Ammo = 50, Wood = 30, Fuel = 20, Drugs = 5,
+                Day = 3, Hour = 12, Speed = 1f,
+                ObjId = 7, ObjResource = "res_food_rations", ObjGoal = 200f,
+                ObjPool = 100f, ObjStart = 1, ObjEnd = 9, ObjDone = 0
+            };
+            NetCmd.SlowState noise106 = new NetCmd.SlowState
+            {
+                HqX = 10.05f, HqZ = 20f, Tide = 1f, Truce = false,
+                Food = 100, Ammo = 50, Wood = 30, Fuel = 20, Drugs = 5,
+                Day = 3, Hour = 12, Speed = 1f,
+                ObjId = 7, ObjResource = "res_food_rations", ObjGoal = 200f,
+                ObjPool = 100f, ObjStart = 1, ObjEnd = 9, ObjDone = 0
+            };
+            Check("Stage 106 an unchanged heartbeat is not put on the wire",
+                  !NetCmd.SlowStateChanged(same106, slow106)
+                  && NetCmd.SlowStateChanged(spent106, slow106)
+                  && !NetCmd.SlowStateChanged(noise106, slow106)
+                  && NetCmd.SlowStateChanged(slow106, null),
+                  "same=" + NetCmd.SlowStateChanged(same106, slow106)
+                  + " spent=" + NetCmd.SlowStateChanged(spent106, slow106)
+                  + " noise=" + NetCmd.SlowStateChanged(noise106, slow106));
+            // The filter must never drop a wire round-trip: encode/decode then compare.
+            NetCmd.SlowState wire106 = NetCmd.DecSlowState(NetCmd.EncSlowState(slow106).Payload);
+            Check("Stage 106 a wire round-trip is recognised as unchanged",
+                  !NetCmd.SlowStateChanged(slow106, wire106)
+                  && wire106.Food == 100 && wire106.Day == 3,
+                  "food=" + wire106.Food + " day=" + wire106.Day);
 
             Check("Stage 103 an unknown garage never halves trade",
                   Math.Abs(NetTrade.CapacityFor("nobody-at-all") - NetTrade.MaxCargo) < 0.01f,

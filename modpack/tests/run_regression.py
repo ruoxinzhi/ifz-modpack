@@ -346,12 +346,13 @@ def main():
           and "GreenhouseImmune" in solar and "CropResourceIds" in solar
           and '"SolarTerms":' in builder and '"Hud":' in builder,
           "24 terms, frost, greenhouse immunity, crop-only scaling")
-    check("Stage 18 HUD is runtime uGUI, not a packed prefab | PNG sprites are loadable",
-          "LoadSpriteFromPng" in hud and "TryReplaceSprite" in hud
-          and "UnityEngine.UI.Text" in hud and "ScreenSpaceOverlay" in hud
-          and "CreateDynamicFontFromOSFont" in hud and "Texture2D" in hud
-          and "ModPackHud.Apply" in runner and "ModPackHud.RemoveAll" in runner,
-          "add UI elements + art without replacing any game asset")
+    check("Stage 18 HUD is pure data; every display surface is an official control",
+          "ModPackHud.Apply" in runner and "ModPackHud.RemoveAll" in runner
+          and "ScreenSpaceOverlay" not in hud
+          and "UnityEngine.UI.Text" not in hud
+          and "Activator.CreateInstance" not in hud
+          and "LoadSpriteFromPng" in hud,
+          "no self-built canvas: the game's popup / hover panel / notices carry the text")
     check("Stage 18 HUD art ships as a plain PNG and the installer carries it",
           (MOD / "assets" / "solar-term.png").exists()
           and "HUD art:" in install and 'art_src = MOD / "assets"' in install
@@ -397,18 +398,18 @@ def main():
           and "GetKeyDown(KeyCode.Alpha" not in decision
           and "GetKey(KeyCode.LeftAlt)" not in decision
           and "ExpiresOnDay" in decision and "OnExpire" in decision
-          and "ModPackHud.SetDecision" in decision
+          and "ModPackHud" not in decision
+          and "decision popup unavailable" in decision
           and "<b>" in decision and "<color=#E8C47A>" in decision
           and "<color=#8FA3B0>" in decision,
-          "no key is read at all: the popup's own buttons carry the answers")
-    check("Stage 20 the popup has an ease-out-expo entrance, not a snap",
-          "CreateDecisionPanel" in hud and "_decisionText" in hud
-          and "HudMotion" in hud and "EaseOutExpo" in hud
+          "no keys, no self-built HUD fallback: only the game's own popup carries the answer")
+    check("Stage 20 popup motion belongs to the official window, not a custom canvas",
+          "HudMotion" in hud and "EaseOutExpo" in hud
           and "EnterSeconds = 0.24f" in hud and "ExitSeconds = 0.18f" in hud
-          and "DecisionAnimations" in hud
+          and "CreateDecisionPanel" not in hud
           and "public static void Tick(float dt)" in hud
           and 'SafeTick("hud"' in runner,
-          "240ms in / 180ms out, 26px slide, 0.96->1 scale, no bounce")
+          "the game's own popup owns its entrance; motion math is kept only as a contract")
     check("Stage 20 config schema + presets expose the layer",
           "FactionSection" in runner and "FactionPatches.Apply" in runner
           and "FactionPatches.RemoveAll" in runner
@@ -1145,10 +1146,9 @@ def main():
     go_hit = re.search(r"overlays=(\d+)", game_out or "")
     if go_hit:
         game_overlays = int(go_hit.group(1))
-    check("Stage 113 every gameplay overlay is in the oracle",
-          game_overlays >= 11,
-          "只量到 %d 个浮层（预期 11：HUD 底板/文字、诉求底板/竖条/文字、"
-          "两个按钮及其文字、自检页底板/文字）" % game_overlays)
+    check("Stage 113 no self-built overlay remains in the oracle",
+          game_overlays == 0,
+          "自建浮层应清零，实测 %d 个——官方界面路线不再量自建控件几何" % game_overlays)
     # Base claiming: the host already owns the map HQ; a guest claims one building. A
     # second claim must *move* the base, not stack a second one (which loosened the
     # "all bases lost" defeat condition and left the horde on an abandoned building).
@@ -1986,10 +1986,10 @@ def main():
           and "MenuInject.TickInput();" in patches_src
           and "KeyCode.Escape" in pausemenu,
           "typing an IP must not fire orders; Esc is the universal close")
-    check("Stage 55 the HUD sits where vanilla UI is not",
-          "Rect(panel, 0f, 0f, 0f, 0f, 0f, 0f," in hud
-          and "section.Height < 96f ? 96f : section.Height" in hud,
-          "bottom-left anchor + a floor tall enough for the stacked rows")
+    check("Stage 55 no HUD canvas overlaps the vanilla status row",
+          "Rect(" not in hud and "ScreenSpaceOverlay" not in hud
+          and "public static string Combine()" in hud,
+          "there is no mod canvas at all, so nothing can sit on vanilla UI")
     check("Stage 55 a dropped session says so instead of freezing",
           "联机已断开" in patches_src and "PlainReason" in patches_src
           and "_detachedUntil" in patches_src,
@@ -2143,9 +2143,10 @@ def main():
           and "did not take" in menu62 and "did not take" in pause62
           and "did not take" in npi62,
           "silent assignment failure stayed invisible until the screen showed boxes")
-    check("Stage 62 the UTF board text loads a CJK font",
-          "SetCjkFont" in patches_src and "CreateDynamicFontFromOSFont" in patches_src,
-          "UI.Text without a Font falls back to Arial and renders Chinese as boxes")
+    check("Stage 62 the info board uses the game's own font, not a hand-loaded one",
+          "DecisionPanel.ShowMessage" in patches_src
+          and "SetCjkFont" not in patches_src,
+          "official controls ship their own CJK font; no fallback list to maintain")
     # Awake runs before layout: the menu's RectTransform still reports 0x0 and a zero
     # position, so a coordinate computed there lands at the canvas origin - behind
     # everything. Placement must wait for a real size.
@@ -2427,7 +2428,7 @@ def main():
           and "NetCombat.Bind()" in patch83 and "NetCombat.Unbind()" in patch83
           and "NetCombat.Collect()" in patch83
           and "NetCombat.Apply(NetCmd.DecCombat" in patch83
-          and "_combatClock >= 0.2f" in patch83
+          and "_combatClock >= 0.05f" in patch83
           and "SubtractHp" in combat83 and "_kill.Invoke" in combat83,
           "positions crossed the wire but health did not; guests guessed their own wounds")
 
@@ -2529,8 +2530,9 @@ def main():
           and "public static void Poll(DecoySection s)" in decoy89
           and "ModPackHud.SetAction(\"布诱饵\"" in decoy89
           and "public static void SetAction(string label, Action onClick)" in hud89
-          and "BindClick(button, new Action(Relay.Fire));" in hud89,
-          "a hotkey nobody could discover, on a modifier the game already uses")
+          and "AvailableActions()" in hud89
+          and "BindClick" not in hud89,
+          "verbs are registered for the official popup menu, not drawn as uGUI buttons")
 
     check("Stage 89 trade selectors step both ways",
           "CycleGiveBack" in menus89 and "CycleGiveBack" in patch89
@@ -2802,9 +2804,10 @@ def main():
           and "private static void ToggleEnding()" in patches
           and "_endingOpen = false;" in patches,
           "a page with no dismiss path is a trap")
-    check("Stage 96 the self-check page is tall enough for its own verdict",
-          "620f, 520f" in patches,
-          "15 rows plus the closing advice did not fit in 340px")
+    check("Stage 96 the info page uses the official popup's own layout",
+          "DecisionPanel.ShowMessage" in patches
+          and "620f, 520f" not in patches,
+          "the game's popup sizes itself; no hand-tuned panel height to outgrow")
     check("Stage 96 the open coop panel refreshes once a second",
           "private static void TickRefresh(float dt)" in pausemenu
           and "TickRefresh(dt);" in pausemenu
@@ -2845,9 +2848,10 @@ def main():
           "NotNeeded = hosting && !NetPatches.SessionActive," in diag_src
           and "!items[i].NotNeeded && !items[i].Ok" in diag_src,
           "the HUD said 自检 N 项异常 while the room was simply empty")
-    check("Stage 96 the HUD font list has fallbacks",
-          "Noto Sans CJK SC" in hud_src and "Microsoft YaHei" in hud_src,
-          "a laptop without YaHei rendered every Chinese glyph as a box")
+    check("Stage 96 the mod no longer ships its own font list",
+          "CreateDynamicFontFromOSFont" not in hud_src
+          and "Microsoft YaHei" not in hud_src,
+          "official controls use the game's own font; no fallback list to maintain")
 
     # Stage 97: Steam P2P is the zero-config path. The transport was fully implemented
     # (chunking, reassembly, RTT, relay) but never wired into host/join; these contracts
@@ -3037,6 +3041,42 @@ def main():
           and "FarEveryTicks = 8" in delta_src
           and "_delta.TuneForFrame(FrameBudget.SmoothedFrameMs);" in patches,
           "a stalled frame kept sending the full delta at full rate")
+    # Stage 105: latency/bandwidth budget. Squad orders and wounds are the two
+    # state changes a guest feels directly; both are filtered before serialization.
+    groups105 = (MOD / "src" / "NetGroups.cs").read_text(encoding="utf-8")
+    patches105 = (MOD / "src" / "NetPatches.cs").read_text(encoding="utf-8")
+    check("Stage 105 a standing squad no longer crosses the wire on every tick",
+          "public static bool ShouldSend(GroupState now, GroupState prev)" in groups105
+          and "LastSentState" in groups105
+          and "FullResyncSeconds" in groups105
+          and "if (!ShouldSend(state, prev, full) && had) continue;" in groups105
+          and "_groupClock >= 1f / 30f" in patches105,
+          "all squads were re-encoded four times a second even when nobody moved")
+    check("Stage 105 a wound is caught in the frame it lands",
+          "_combatClock >= 0.05f" in patches105
+          and "LastHp.TryGetValue(state.Id, out last)" in combat83
+          and "if (!changed) continue;" in combat83,
+          "a hit waited a full polling window before the guest could see it")
+    check("Stage 106 the slow heartbeat goes out only when values actually move",
+          "public static bool SlowStateChanged(SlowState a, SlowState b)" in cmd83
+          and "_slowClock >= 0.1f" in patches105
+          and "NetCmd.SlowStateChanged(state, _lastSlow)" in patches105
+          and "NetCmd.EncSlowState(state)" in patches105
+          and "private static NetCmd.SlowState BuildSlowState()" in patches105,
+          "an idle room re-sent the whole purse and clock every second")
+    # The change caches are global, not per session. Without a targeted full snapshot at
+    # seat time a newcomer can watch an empty purse and no squads for up to five seconds.
+    check("Stage 105 a joining guest gets the full initial state immediately",
+          "public static List<GroupState> Collect(bool forceFull)" in groups105
+          and "public static bool ShouldSend(GroupState now, GroupState prev, bool forceFull)" in groups105
+          and "public static List<CombatState> CollectFull()" in combat83
+          and re.search(r"LastSentState\.Clear\(\);[\s\S]*?_why = \"unbound\";", groups105) is not None
+          and "s.SendTo(NetCmd.EncSlowState(BuildSlowState()));" in patches105
+          and "List<GroupState> joinedGroups = NetGroups.Collect(true);" in patches105
+          and "if (joinedGroups.Count > 0) s.SendTo(NetCmd.EncGroups(joinedGroups));" in patches105
+          and "List<CombatState> joinedWounds = NetCombat.CollectFull();" in patches105
+          and "if (joinedWounds.Count > 0) s.SendTo(NetCmd.EncCombat(joinedWounds));" in patches105,
+          "a newcomer waited for the next periodic full resync to see the real state")
     check("Stage 104 the lobby row shows the round trip",
           "public int Ping = -1;" in lobby_src
           and "LastRoundTripMs = (int)watch.ElapsedMilliseconds;" in lobby_src
@@ -3065,11 +3105,12 @@ def main():
     hud_src = (MOD / "src" / "ModPackHud.cs").read_text(encoding="utf-8")
     damage_src = (MOD / "src" / "BaseDamageSystem.cs").read_text(encoding="utf-8")
     mine_src = (MOD / "src" / "MinefieldSystem.cs").read_text(encoding="utf-8")
-    check("Stage 107 the HUD has a second verb slot so repair and decoy coexist",
-          '"IFZ.ModPack.Action2"' in hud_src and "public static void SetAction2" in hud_src
+    check("Stage 107 repair and decoy keep separate verb slots",
+          "public static void SetAction2" in hud_src
           and "public static void HideAction2" in hud_src
-          and "12f, 152f, 150f, 30f" in hud_src,
-          "a single slot let whichever system ticked last overwrite the other button")
+          and "_actions2" in hud_src
+          and "AvailableActions()" in hud_src,
+          "two independent registrations so the later tick cannot overwrite the earlier verb")
     check("Stage 107 damage is read natively and repair goes through StartRepairing",
           'GetProperty("Health"' in damage_src
           and 'GetMethod("GetHealthAmount01"' in damage_src
@@ -3103,14 +3144,13 @@ def main():
 
     # ---- Stage 108: 士气可见化（HUD + 原生面板） ----
     morale_src = (MOD / "src" / "MoraleView.cs").read_text(encoding="utf-8")
-    check("Stage 108 a healthy mood adds no HUD line",
+    check("Stage 108 a healthy mood adds no status line",
           'if (!IsLow(level)) return "";' in morale_src
           and "SetMoraleLine" in hud_src and "public static void SetMoraleLine" in hud_src
           and "Compose(display, priority, _maxLines)" in hud_src
-          and "_maxLines = MaxLines(hudH, _fontSize);" in hud_src
+          and "_maxLines = MaxLines(h, _fontSize);" in hud_src
           and "int[] priority = { 6, 1, 3, 5, 4, 2 };" in hud_src,
-          "an always-on morale row would become wallpaper; 行数上限要跟着面板高度和字号走，"
-          "写死 5 时把字号调到 18pt 会裁掉最后一行")
+          "status text stays data-only; a healthy colony keeps the official panel clean")
     check("Stage 108 the native mood panel is extended only after it fills itself",
           'GetMethod("OnPointerEnter"' in morale_src
           and '"_moodDescriptionText"' in morale_src
@@ -3128,34 +3168,26 @@ def main():
           and '" morale=" + morale' in runner,
           "a layer that is never ticked or torn down is invisible or leaks patches")
 
-    # ---- Stage 109: 基地头顶士气气泡（形态 1） ----
+    # ---- Stage 109: 士气提示（世界气泡已撤，改走官方悬浮面板） ----
     bubble_src = (MOD / "src" / "MoraleBubble.cs").read_text(encoding="utf-8")
-    check("Stage 109 the bubble is a single world-space canvas anchored on the HQ",
-          'Enum.ToObject(t, 2)' in bubble_src and "WorldSpace" in bubble_src
-          and '"Controllers.HqController"' in bubble_src
-          and '"MainHeadquarter"' in bubble_src
-          and '"IFZ.MoraleBubble"' in bubble_src,
-          "one global bubble: the vanilla mood value is colony-wide, per-unit icons would be fake precision")
-    check("Stage 109 the bubble faces the camera and fades before the horizon",
-          'GetProperty("rotation")' in bubble_src
-          and "MaxDistance = 180f" in bubble_src
+    check("Stage 109 the world-space bubble is gone: no self-built canvas in the morale layer",
+          "WorldSpace" not in bubble_src
+          and "Activator.CreateInstance" not in bubble_src
+          and "UnityEngine.UI.Image" not in bubble_src
+          and "MoraleBubble.Tick(_cachedLevel" not in morale_src
+          and "MoraleBubble.Remove();" in morale_src,
+          "a world bubble is a self-built UI; the official hover panel carries the same text")
+    check("Stage 109 the bubble math survives as pure data for the official panel",
+          "MaxDistance = 180f" in bubble_src
           and "FadeFrom = 120f" in bubble_src
-          and "0.85f + 0.15f * tri" in bubble_src,
-          "a flat canvas seen edge-on disappears; a bubble at 500m is a smudge")
-    check("Stage 109 enum names are translated for TMP, not assumed",
-          'value == "MiddleCenter" ? "Center"' in hud_src
-          and 'p.PropertyType.Name == "TextAlignmentOptions"' in hud_src
-          and 'align.PropertyType.Name == "TextAnchor" ? "MiddleCenter" : "Center"' in bubble_src,
-          "TMP 的枚举里没有 MiddleCenter/UpperLeft，Enum.Parse 失败会被 catch 吞掉，"
-          "文字悄悄退回左上；气泡写死的 4 在 TMP 上也不再是居中")
-    check("Stage 109 the bubble is driven by the morale layer and torn down with it",
-          "MoraleBubble.Tick(_cachedLevel, _cachedEff);" in morale_src
-          and "MoraleBubble.Remove();" in morale_src
-          and "private static void RefreshMood(float now)" in morale_src
-          and "_anchorAt = Time.unscaledTime + AnchorRefresh;" in bubble_src
+          and "0.85f + 0.15f * tri" in bubble_src
           and "if (!MoraleBubbleMath.ShouldShow(level))" in bubble_src,
-          "the mood number is 1 Hz but the billboard must follow the camera every frame; "
-          "removing the mod must not leave a ghost icon over a new map")
+          "keep the same tiers and wording, drop only the canvas that drew them")
+    check("Stage 109 morale reads through the game's own hover panel",
+          "EnterPostfix" in morale_src
+          and "_fDescription" in morale_src
+          and "PanelNote" in morale_src,
+          "MoodCanvas.OnPointerEnter postfix appends why / what-to-do on the native panel")
 
     # ---- Stage 110: 运行时遥测 ----
     # 遥测是「发给别人」的东西，出错一次就是隐私事故或帧率事故，所以每条性质都钉住。

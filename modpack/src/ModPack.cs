@@ -374,6 +374,8 @@ namespace IFZ.ModPack
 
         private static ModPackConfig _hudAttemptConfig;
         private static bool _hudBuildFailed;
+        /// <summary>上一帧是否在游戏中。只有从游戏退出时才清状态文字，启动期不清。</summary>
+        private static bool _wasInGame;
 
         /// <summary>
         /// Deferred HUD creation: build the canvas only once the game reports it has started,
@@ -384,7 +386,7 @@ namespace IFZ.ModPack
         {
             if (cfg == null || !cfg.Enabled || cfg.Hud == null || !cfg.Hud.Enabled)
             {
-                if (ModPackHud.Created) ModPackHud.RemoveAll();
+                ModPackHud.RemoveAll();
                 _hudAttemptConfig = null;
                 _hudBuildFailed = false;
                 return;
@@ -397,13 +399,14 @@ namespace IFZ.ModPack
             }
             if (!GameStarted())
             {
-                // The HUD root is DontDestroyOnLoad, so after leaving a run it would keep
-                // floating over the main menu (2026-11-15 report). Tear it down on the way
-                // out; the drivers re-arm it as soon as a run starts again.
-                if (ModPackHud.Created) ModPackHud.RemoveAll();
+                // 只有「从游戏里退出来」才清缓存；启动期还没进过游戏时不清，
+                // 否则加载屏写进去的节气/状态会在真正开局时丢失。
+                if (_wasInGame) ModPackHud.RemoveAll();
+                _wasInGame = false;
                 _hudBuildFailed = false;
                 return;
             }
+            _wasInGame = true;
             if (ModPackHud.Created || _hudBuildFailed) return;
             // 同一配置失败后等待重新载入或下一局，避免逐帧创建并遗留半成品。
             _hudBuildFailed = true;

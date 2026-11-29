@@ -196,13 +196,11 @@ namespace IFZ.ModPack
         {
             if (!Applied) return;
             float now = Time.unscaledTime;
-            // 数值 1Hz 就够，但气泡朝向必须每帧更新，否则转视角时它会僵在半空。
             if (now >= _nextHud)
             {
                 _nextHud = now + 1f;
                 RefreshMood(now);
             }
-            MoraleBubble.Tick(_cachedLevel, _cachedEff);
         }
 
         private static void RefreshMood(float now)

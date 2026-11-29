@@ -43,6 +43,28 @@ namespace IFZ.ModPack
         /// <summary>Groups per message (squads are few; this is a safety cap).</summary>
         public static int MaxPerMessage = 64;
 
+        /// <summary>
+        /// Position change below this (cm) counts as "still in the same place", the
+        /// same tolerance the delta channel uses. A squad standing guard no longer
+        /// puts a full packet on the wire four times a second.
+        /// </summary>
+        public const int MoveEpsilonCm = 20;
+
+        /// <summary>
+        /// Even when nothing changed, re-send the whole roster this often. This heals
+        /// any state drift on a long-running guest without paying for every poll.
+        /// Time-based, not a poll counter: the poll rate can change freely without
+        /// silently turning this into a full packet several times a second.
+        /// </summary>
+        public const float FullResyncSeconds = 5f;
+
+        /// <summary>Last state actually put on the wire, by group id.</summary>
+        private static readonly Dictionary<string, GroupState> LastSentState =
+            new Dictionary<string, GroupState>(StringComparer.Ordinal);
+        private static float _lastFull = -999f;
+        /// <summary>How many groups the last Collect() put on the wire.</summary>
+        public static int LastSent;
+
         private static Type _groupType;
         private static Type _draftType;
         private static Type _configType;
@@ -158,6 +180,11 @@ namespace IFZ.ModPack
             LastTarget.Clear();
             ByHandleMap.Clear();
             HandleIds.Clear();
+            // Match NetCombat.Unbind(): a room that ends must not leave the next room
+            // a change baseline built from the previous run's squads.
+            LastSentState.Clear();
+            _lastFull = -999f;
+            LastSent = 0;
             _driven = _spawned = _ordered = _trimmed = _wiped = 0;
             _why = "unbound";
         }
@@ -168,6 +195,9 @@ namespace IFZ.ModPack
             LastTarget.Clear();
             ByHandleMap.Clear();
             HandleIds.Clear();
+            LastSentState.Clear();
+            _lastFull = -999f;
+            LastSent = 0;
             _driven = _spawned = _ordered = _trimmed = _wiped = 0;
         }
 
@@ -197,16 +227,83 @@ namespace IFZ.ModPack
             return list;
         }
 
+        /// <summary>
+        /// Pure change test for one squad. A group goes on the wire only when something
+        /// a guest can see changed: destination, size, owner, blueprint or handle.
+        /// Position is compared at centimetre resolution so a jittering idle squad
+        /// does not keep the channel busy.
+        /// </summary>
+        public static bool ShouldSend(GroupState now, GroupState prev)
+        {
+            return ShouldSend(now, prev, false);
+        }
+
+        /// <summary>
+        /// forceFull is for one targeted session (a guest just took its seat). The change
+        /// cache is global, not per session: a squad already shown to an older guest looks
+        /// "unchanged" to the newcomer, so the newcomer needs every squad unconditionally.
+        /// </summary>
+        public static bool ShouldSend(GroupState now, GroupState prev, bool forceFull)
+        {
+            if (now == null) return false;
+            if (forceFull || prev == null) return true;
+            if (now.Members != prev.Members || now.Handle != prev.Handle) return true;
+            if (!string.Equals(now.Id, prev.Id, StringComparison.Ordinal)) return true;
+            if (!string.Equals(now.Owner, prev.Owner, StringComparison.Ordinal)) return true;
+            if (!string.Equals(now.Draft, prev.Draft, StringComparison.Ordinal)) return true;
+            return Math.Abs(NetFixed.FromMeters(now.X) - NetFixed.FromMeters(prev.X)) > MoveEpsilonCm
+                || Math.Abs(NetFixed.FromMeters(now.Z) - NetFixed.FromMeters(prev.Z)) > MoveEpsilonCm;
+        }
+
         public static List<GroupState> Collect()
         {
+            return Collect(false);
+        }
+
+        /// <summary>
+        /// Collect(true) bypasses the global change cache once for a joining guest. It still
+        /// refreshes that cache (the state really is on the wire now) but does not move the
+        /// periodic full-resync clock, so seating a guest cannot postpone the next heal.
+        /// </summary>
+        public static List<GroupState> Collect(bool forceFull)
+        {
             var result = new List<GroupState>();
-            if (!_bound) return result;
+            if (!_bound) { LastSent = 0; return result; }
+            float now = GameBridge.Now;
+            bool full = forceFull || now - _lastFull >= FullResyncSeconds || now < _lastFull;
+            if (full && !forceFull) _lastFull = now;
             List<object> all = Gather();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < all.Count && result.Count < MaxPerMessage; i++)
             {
                 GroupState state = Describe(all[i]);
-                if (state != null) result.Add(state);
+                if (state == null || string.IsNullOrEmpty(state.Id)) continue;
+                seen.Add(state.Id);
+                GroupState prev;
+                bool had = LastSentState.TryGetValue(state.Id, out prev);
+                if (!ShouldSend(state, prev, full) && had) continue;
+                result.Add(state);
+                // Store a copy: Describe() hands out a fresh object each collect, and the
+                // cache must not be mutated by the guest-side Apply() path.
+                LastSentState[state.Id] = new GroupState
+                {
+                    Id = state.Id, Draft = state.Draft, X = state.X, Z = state.Z,
+                    Members = state.Members, Handle = state.Handle, Owner = state.Owner
+                };
             }
+            // Groups that disappeared must be forgotten here too, otherwise a group
+            // reborn later with the same id might be suppressed against a stale entry.
+            // A forced join pass walks the same roster but must not claim the periodic
+            // heal's dead-entry cleanup: a MaxPerMessage cut would make an unseen squad
+            // look dead and only cost extra packets on the next normal tick.
+            if (full && !forceFull && LastSentState.Count > 0)
+            {
+                var dead = new List<string>();
+                foreach (KeyValuePair<string, GroupState> kv in LastSentState)
+                    if (!seen.Contains(kv.Key)) dead.Add(kv.Key);
+                for (int i = 0; i < dead.Count; i++) LastSentState.Remove(dead[i]);
+            }
+            LastSent = result.Count;
             return result;
         }
 

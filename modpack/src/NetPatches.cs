@@ -154,6 +154,8 @@ namespace IFZ.ModPack
         // Building ops the per-message cap pushed out; owed to the peers next tick.
         private static readonly List<BuildingOp> _carriedOps = new List<BuildingOp>();
         private static float _slowClock;
+        private static NetCmd.SlowState _lastSlow;
+        private static float _lastSlowFull = -999f;
         private static ushort _cmdId;
         private static string _detachedNotice = "";
         // ---- 客人断线自动重连 ----
@@ -977,6 +979,9 @@ namespace IFZ.ModPack
             _carriedOps.Clear();
             _syncClock = 0f;
             _combatClock = 0f;
+            _slowClock = 0f;
+            _lastSlow = null;
+            _lastSlowFull = -999f;
             NetLabor.Unbind();
             NetCatalogue.Unload();
             NetTreasury.Unbind();
@@ -2310,6 +2315,17 @@ namespace IFZ.ModPack
                     RegisterHostBase();
                     s.SendTo(_delta.BuildSnapshot());
                     SendBuildingBaseline(s);
+                    // The change caches behind the slow heartbeat, squads and wounds are
+                    // global, not per session: whatever an older guest has already seen
+                    // looks "unchanged" to this newcomer, who would otherwise stare at an
+                    // empty purse and no squads until the next five/eight-second heal.
+                    // Targeted full snapshots at seat time close that window, for both the
+                    // first join and an in-grace reconnect (they share this path).
+                    s.SendTo(NetCmd.EncSlowState(BuildSlowState()));
+                    List<GroupState> joinedGroups = NetGroups.Collect(true);
+                    if (joinedGroups.Count > 0) s.SendTo(NetCmd.EncGroups(joinedGroups));
+                    List<CombatState> joinedWounds = NetCombat.CollectFull();
+                    if (joinedWounds.Count > 0) s.SendTo(NetCmd.EncCombat(joinedWounds));
                     BroadcastRoster();
                     // we roll the waves and report them; the guest rebuilds them exactly
                     NetHorde.OnWaveSpawned = delegate(WaveState wave)
@@ -2740,11 +2756,14 @@ namespace IFZ.ModPack
         private static void HostBroadcast(float dt)
         {
             if (_delta.Source == null) _delta.Source = NetHost.CollectUnits;
-            // squads: destinations twice a second; walking is done by the guest's own AI
+            // squads: check every frame, send at most ~30 times a second. Collect() keeps
+            // a baseline and returns only squads that actually changed, so a standing
+            // guard costs nothing and a new destination leaves in the next frame instead
+            // of waiting out a slow polling window.
             _groupClock += dt;
-            if (_groupClock >= 0.5f)
+            if (_groupClock >= 1f / 30f)
             {
-                _groupClock = 0f;
+                _groupClock -= 1f / 30f;
                 List<GroupState> squads = NetGroups.Collect();
                 if (squads.Count > 0) NetRoom.Broadcast(NetCmd.EncGroups(squads));
             }
@@ -2759,12 +2778,13 @@ namespace IFZ.ModPack
                     if (people.Count > 0) NetRoom.Broadcast(NetCmd.EncUnits(people));
                 }
             }
-            // wounds: only what changed, 5 Hz. The guest's own fight sim must not decide
-            // whether the person it sees is bleeding.
+            // wounds: check every frame, send at most 20 times a second. NetCombat keeps
+            // a per-person baseline and rotates through the roster, so a hit is caught in
+            // the frame it lands while a calm room stays silent.
             _combatClock += dt;
-            if (_combatClock >= 0.2f)
+            if (_combatClock >= 0.05f)
             {
-                _combatClock -= 0.2f;
+                _combatClock -= 0.05f;
                 List<CombatState> wounds = NetCombat.Collect();
                 if (wounds.Count > 0) NetRoom.Broadcast(NetCmd.EncCombat(wounds));
             }
@@ -2776,22 +2796,33 @@ namespace IFZ.ModPack
                 _delta.TuneForFrame(FrameBudget.SmoothedFrameMs);
                 NetRoom.Broadcast(_delta.BuildDelta());
             }
+            // slow heartbeat: sample ten times a second, but put it on the wire only
+            // when the purse / clock / pact / order actually moved. A full copy every
+            // five seconds heals any drift so a long room never goes stale.
             _slowClock += dt;
-            if (_slowClock >= 1f)
+            if (_slowClock >= 0.1f)
             {
-                _slowClock -= 1f;
-                NetRoom.Broadcast(BuildSlowState());
+                _slowClock -= 0.1f;
+                NetCmd.SlowState state = BuildSlowState();
+                float now = GameBridge.Now;
+                bool full = now - _lastSlowFull >= 5f || now < _lastSlowFull;
+                if (full || NetCmd.SlowStateChanged(state, _lastSlow))
+                {
+                    NetRoom.Broadcast(NetCmd.EncSlowState(state));
+                    _lastSlow = state;
+                    _lastSlowFull = now;
+                }
             }
         }
 
-        private static NetMessage BuildSlowState()
+        private static NetCmd.SlowState BuildSlowState()
         {
             float hx = 0f, hz = 0f;
             object hq = NetHost.PlayerHq();
             if (hq != null) HqPosition(hq, out hx, out hz);
             // B's purse, not A's stockroom: the guest draws its own numbers on screen
             // and its own copy of the treasury is not the one being spent.
-            return NetCmd.EncSlowState(new NetCmd.SlowState
+            return new NetCmd.SlowState
             {
                 HqX = hx,
                 HqZ = hz,
@@ -2812,7 +2843,7 @@ namespace IFZ.ModPack
                 ObjStart = NetObjective.Current == null ? 0 : NetObjective.Current.StartHour,
                 ObjEnd = NetObjective.Current == null ? 0 : NetObjective.Current.EndHour,
                 ObjDone = NetObjective.Current != null && NetObjective.Current.Done ? 1 : 0
-            });
+            };
         }
 
         private static void HqPosition(object hq, out float x, out float z)
@@ -3142,189 +3173,21 @@ namespace IFZ.ModPack
     }
 
     /// <summary>
-    /// Alt+M board: one uGUI text overlay drawn with the same reflection
-    /// technique as the HUD (object + FindType, no strong uGUI references -
-    /// the offline harness has no UnityEngine.UI). Created lazily on the client.
+    /// <summary>
+    /// 自检 / 结算信息板。2026-11-29 起不再自建 uGUI 画布：
+    /// 整页内容交给游戏自己的 DecisionPopup，文字 + 一个「知道了」按钮。
     /// </summary>
     public static class BoardPanel
     {
-        private static object _root;
-        private static object _text;
-        private static object _bg;
-        private static bool _warned;
-
-        public static void Show(string content)
+        /// <summary>用官方弹窗显示一页信息；弹不出来只记日志，不假装显示过。</summary>
+        public static void Show(string content, string title = "联机信息")
         {
-            try
-            {
-                // 换场景会连整个自检 Canvas 一起销毁。_root 是 object，对已销毁的
-                // UnityEngine.Object 做 == null 仍是 false，于是「创建」被跳过，
-                // 每次 Show 都在废墟上写 text，异常又被下面的 catch 吞掉——
-                // 表现就是「自检页只在第一局能打开」。
-                if (!NativeMount.Alive(_root))
-                {
-                    _root = _text = _bg = null;
-                    _warned = false;
-                }
-                if (_root == null) Create();
-                if (_text == null) return;
-                Set(_text, "text", content);
-                SetActive(_root, true);
-            }
-            catch (Exception e)
-            {
-                if (!_warned) { ModPackLog.Warn("board: " + e.Message); _warned = true; }
-            }
+            if (string.IsNullOrEmpty(content)) return;
+            if (!DecisionPanel.ShowMessage(content, title, "知道了", null))
+                ModPackLog.Warn("board popup unavailable; information was not shown");
         }
 
-        public static void Hide()
-        {
-            try { if (NativeMount.Alive(_root)) SetActive(_root, false); }
-            catch (Exception) { }
-        }
-
-        private static void SetActive(object go, bool on)
-        {
-            MethodInfo m = go.GetType().GetMethod("SetActive",
-                BindingFlags.Public | BindingFlags.Instance);
-            if (m != null) m.Invoke(go, new object[] { on });
-        }
-
-        private static void Create()
-        {
-            Type goType = ReflectionUtil.FindType("UnityEngine.GameObject");
-            Type canvasType = ReflectionUtil.FindType("UnityEngine.Canvas");
-            Type textType = ReflectionUtil.FindType("UnityEngine.UI.Text");
-            Type imageType = ReflectionUtil.FindType("UnityEngine.UI.Image");
-            if (goType == null || canvasType == null || textType == null) return;
-            MethodInfo add = goType.GetMethod("AddComponent", new Type[] { typeof(Type) });
-            if (add == null) return;
-
-            _root = Activator.CreateInstance(goType, "IFZ.ModPack.Board");
-            object canvas = add.Invoke(_root, new object[] { canvasType });
-            SetEnum(canvas, "renderMode", "ScreenSpaceOverlay");
-            // 自检是「一整页」，不是贴在世界上的浮字：排在 HUD（1000）和诉求弹窗之上，
-            // 否则半透明的两段文字会叠在一起，谁都读不清。
-            Set(canvas, "sortingOrder", 1200);
-
-            // 先建底板再建文字：Canvas 按层级顺序绘制，底板必须在前。
-            if (imageType != null)
-            {
-                object bgGo = Activator.CreateInstance(goType, "BoardBg");
-                Parent(bgGo, _root);
-                _bg = add.Invoke(bgGo, new object[] { imageType });
-                Set(_bg, "raycastTarget", false);
-                SetColor(_bg, "color", 0.04f, 0.06f, 0.09f, 0.90f);
-                Rect(bgGo, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0f, 40f, 652f, 552f);
-            }
-
-            object label = Activator.CreateInstance(goType, "BoardText");
-            Parent(label, _root);
-            _text = add.Invoke(label, new object[] { textType });
-            Set(_text, "fontSize", 15);
-            SetCjkFont(_text, 15);
-            Set(_text, "supportRichText", true);
-            Set(_text, "raycastTarget", false);
-            SetColor(_text, "color", 0.92f, 0.95f, 0.88f, 0.9f);
-            // 15 checks + title + closing advice at 15px need ~450px; the old 340px box
-            // truncated exactly the verdict and the "how to close" line.
-            Rect(label, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0f, 40f, 620f, 520f);
-        }
-
-        /// <summary>
-        /// UI.Text needs a real Font object; without one Unity falls back to Arial, which
-        /// has no CJK glyphs, and the whole self-check page renders as boxes.
-        /// </summary>
-        private static void SetCjkFont(object text, int size)
-        {
-            try
-            {
-                Type fontType = ReflectionUtil.FindType("UnityEngine.Font");
-                MethodInfo create = fontType == null ? null : fontType.GetMethod(
-                    "CreateDynamicFontFromOSFont", BindingFlags.Public | BindingFlags.Static,
-                    null, new Type[] { typeof(string), typeof(int) }, null);
-                if (create == null) return;
-                string[] names = { "Microsoft YaHei", "微软雅黑", "SimHei", "SimSun",
-                                   "Noto Sans CJK SC", "Arial Unicode MS" };
-                for (int i = 0; i < names.Length; i++)
-                {
-                    object f = create.Invoke(null, new object[] { names[i], size });
-                    if (f == null) continue;
-                    Set(text, "font", f);
-                    return;
-                }
-                ModPackLog.Warn("ui: no CJK font from the OS - board text will be boxes");
-            }
-            catch (Exception) { }
-        }
-
-        private static void Parent(object child, object parent)
-        {
-            PropertyInfo p = child.GetType().GetProperty("transform",
-                BindingFlags.Public | BindingFlags.Instance);
-            MethodInfo set = p.PropertyType.GetProperty("SetParent",
-                new[] { typeof(Transform) }) != null
-                ? p.PropertyType.GetMethod("SetParent", new[] { typeof(Transform) })
-                : p.PropertyType.GetMethod("SetParent",
-                    new[] { typeof(Transform), typeof(bool) });
-            object t = p.GetValue(child, null);
-            object pt = p.GetValue(parent, null);
-            if (set != null && set.GetParameters().Length == 1)
-                set.Invoke(t, new[] { pt });
-            else if (set != null)
-                set.Invoke(t, new[] { pt, false });
-        }
-
-        private static void Set(object target, string prop, object value)
-        {
-            PropertyInfo p = target.GetType().GetProperty(prop,
-                BindingFlags.Public | BindingFlags.Instance);
-            if (p != null) p.SetValue(target, value, null);
-            else
-            {
-                FieldInfo f = target.GetType().GetField(prop,
-                    BindingFlags.Public | BindingFlags.Instance);
-                if (f != null) f.SetValue(target, value);
-            }
-        }
-
-        private static void SetEnum(object target, string prop, string name)
-        {
-            PropertyInfo p = target.GetType().GetProperty(prop,
-                BindingFlags.Public | BindingFlags.Instance);
-            if (p == null) return;
-            object parsed = Enum.Parse(p.PropertyType, name);
-            p.SetValue(target, parsed, null);
-        }
-
-        private static void SetColor(object target, string prop, float r, float g, float b, float a)
-        {
-            PropertyInfo p = target.GetType().GetProperty(prop,
-                BindingFlags.Public | BindingFlags.Instance);
-            if (p == null) return;
-            Type ct = p.PropertyType;
-            object color = Activator.CreateInstance(ct, r, g, b, a);
-            p.SetValue(target, color, null);
-        }
-
-        private static void Rect(object go, float ax, float ay, float bx, float by,
-                                 float px, float py, float ox, float oy, float w, float h)
-        {
-            PropertyInfo rt = go.GetType().GetProperty("rectTransform",
-                BindingFlags.Public | BindingFlags.Instance);
-            object t = rt == null ? null : rt.GetValue(go, null);
-            if (t == null) return;
-            Set(t, "anchorMin", NewVector(ax, ay));
-            Set(t, "anchorMax", NewVector(bx, by));
-            Set(t, "pivot", NewVector(px, py));
-            Set(t, "anchoredPosition", NewVector(ox, oy));
-            Set(t, "sizeDelta", NewVector(w, h));
-        }
-
-        private static object NewVector(float x, float y)
-        {
-            Type vt = ReflectionUtil.FindType("UnityEngine.Vector2");
-            return Activator.CreateInstance(vt, x, y);
-        }
+        /// <summary>官方弹窗自带关闭按钮，不再需要操作自建对象。</summary>
+        public static void Hide() { }
     }
 }

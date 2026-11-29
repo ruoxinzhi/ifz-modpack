@@ -141,6 +141,32 @@ namespace IFZ.ModPack
             return CollectFrom(NetUnits.CombatRoster());
         }
 
+        /// <summary>
+        /// One-shot full roster for a guest that just took its seat. The wound baseline is
+        /// global, not per session: a hit already shown to an older guest is treated as
+        /// "unchanged" for the newcomer, who would otherwise wait out FullResyncSeconds
+        /// before its bars agree with the host's. Ignores MaxPerTick so the whole roster
+        /// goes in one message, then refreshes the baseline so the next host tick stays
+        /// quiet (the older guests already have these values).
+        /// </summary>
+        public static List<CombatState> CollectFull()
+        {
+            var result = new List<CombatState>();
+            if (!_bound) return result;
+            IList<object> all = NetUnits.CombatRoster();
+            if (all == null) return result;
+            for (int i = 0; i < all.Count; i++)
+            {
+                CombatState state = Describe(all[i]);
+                if (state == null) continue;
+                LastHp[state.Id] = state.Hp01;
+                if (state.Dead) LastDead.Add(state.Id); else LastDead.Remove(state.Id);
+                result.Add(state);
+            }
+            _sent += result.Count;
+            return result;
+        }
+
         /// <summary>Same walk over an explicit roster; the host passes the live one.</summary>
         public static List<CombatState> CollectFrom(IList<object> all)
         {

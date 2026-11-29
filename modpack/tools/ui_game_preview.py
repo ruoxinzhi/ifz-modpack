@@ -189,6 +189,10 @@ def class_block(src, name):
 
 
 def layout(calls, table, screen_w, screen_h):
+    # 2026-11-29: 自建 UI 已全部撤掉，源码里不再有 Rect() 调用。
+    # 没有控件可量时返回空布局，让工具正常出图并报告 0 个浮层。
+    if not calls:
+        return []
     if len(calls) != len(table):
         raise SystemExit("Rect() 调用数变了（%d != %d）——先更新本工具的 LAYOUT 表"
                          % (len(calls), len(table)))
@@ -236,6 +240,9 @@ def audit(nodes, screen_w, screen_h):
     # 子控件必须装在父控件里，否则「看起来没重叠」也可能压在父框外面。
     by_name = {n["name"]: n for n in nodes}
     for child, parent in NESTED:
+        # 官方界面路线下自建浮层已清零，这些嵌套关系不再存在；跳过即可。
+        if child not in by_name or parent not in by_name:
+            continue
         c, p = by_name[child], by_name[parent]
         if c["x"] < p["x"] - 0.5 or c["y"] < p["y"] - 0.5 or \
            c["x"] + c["w"] > p["x"] + p["w"] + 0.5 or c["y"] + c["h"] > p["y"] + p["h"] + 0.5:
@@ -279,10 +286,12 @@ def main():
               "<p>矩形来自 ModPackHud.cs 里真实的 Rect(锚点…) 调用，配置值读 modpack.json。"
               "这里量的是几何，不是贴图：颜色/字体仍需进游戏确认。</p>"]
     all_issues = []
+    overlay_count = 0
     for w, h in ((1280, 720), (1920, 1080)):
         nodes = layout(rect_calls(SRC_TEXT), LAYOUT, w, h)
         nodes += layout(rect_calls(method_body(class_block(PATCHES_TEXT, "BoardPanel"),
                                                "Create")), BOARD_LAYOUT, w, h)
+        overlay_count = len(nodes)
         issues = audit(nodes, w, h)
         all_issues += ["[%dx%d] %s" % (w, h, i) for i in issues]
         chunks.append("<h2>%dx%d</h2>" % (w, h))
@@ -300,7 +309,7 @@ def main():
     for line in all_issues:
         print("LAYOUT " + line)
     print("PREVIEW %s | overlays=%d | issues=%d"
-          % (out, len(LAYOUT) + len(BOARD_LAYOUT), len(all_issues)))
+          % (out, overlay_count, len(all_issues)))
     return 1 if all_issues else 0
 
 
