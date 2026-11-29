@@ -14,6 +14,7 @@ namespace IFZ.ModPack
         public int Members;
         public int Handle;        // the host's order handle: lets the guest act at once
         public string Owner;      // seat that owns this squad (null = unclaimed / horde)
+        public string[] CharacterIds = new string[0];
     }
 
     /// <summary>
@@ -91,6 +92,7 @@ namespace IFZ.ModPack
         private static string _why = "not bound";
 
         private static readonly Dictionary<string, object> Index = new Dictionary<string, object>();
+        private static readonly Dictionary<string, GroupState> PendingGroups = new Dictionary<string, GroupState>();
         private static readonly Dictionary<string, float[]> LastTarget = new Dictionary<string, float[]>();
         private static int _driven;
         private static int _spawned;
@@ -176,6 +178,7 @@ namespace IFZ.ModPack
         public static void Unbind()
         {
             _bound = false;
+            PendingGroups.Clear();
             Index.Clear();
             LastTarget.Clear();
             ByHandleMap.Clear();
@@ -191,6 +194,7 @@ namespace IFZ.ModPack
 
         public static void Reset()
         {
+            PendingGroups.Clear();
             Index.Clear();
             LastTarget.Clear();
             ByHandleMap.Clear();
@@ -251,6 +255,9 @@ namespace IFZ.ModPack
             if (!string.Equals(now.Id, prev.Id, StringComparison.Ordinal)) return true;
             if (!string.Equals(now.Owner, prev.Owner, StringComparison.Ordinal)) return true;
             if (!string.Equals(now.Draft, prev.Draft, StringComparison.Ordinal)) return true;
+            string[] a = now.CharacterIds ?? new string[0], b = prev.CharacterIds ?? new string[0];
+            if (a.Length != b.Length) return true;
+            for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return true;
             return Math.Abs(NetFixed.FromMeters(now.X) - NetFixed.FromMeters(prev.X)) > MoveEpsilonCm
                 || Math.Abs(NetFixed.FromMeters(now.Z) - NetFixed.FromMeters(prev.Z)) > MoveEpsilonCm;
         }
@@ -288,7 +295,8 @@ namespace IFZ.ModPack
                 LastSentState[state.Id] = new GroupState
                 {
                     Id = state.Id, Draft = state.Draft, X = state.X, Z = state.Z,
-                    Members = state.Members, Handle = state.Handle, Owner = state.Owner
+                    Members = state.Members, Handle = state.Handle, Owner = state.Owner,
+                    CharacterIds = (string[])state.CharacterIds.Clone()
                 };
             }
             // Groups that disappeared must be forgotten here too, otherwise a group
@@ -364,6 +372,17 @@ namespace IFZ.ModPack
                 }
                 catch (Exception) { }
                 int handle = NetHost.HandleOf(group);
+                var identities = new List<string>();
+                if (NetCoop.OwnerOfSquad(handle) != null)
+                {
+                    IEnumerable people = _characters.GetValue(group, null) as IEnumerable;
+                    if (people != null)
+                        foreach (object person in people)
+                        {
+                            string identity = GameBridge.Member(person, "Id") as string;
+                            if (!string.IsNullOrEmpty(identity)) identities.Add(identity);
+                        }
+                }
                 return new GroupState
                 {
                     Id = id,
@@ -372,7 +391,7 @@ namespace IFZ.ModPack
                     Z = z,
                     Members = members,
                     Handle = handle,
-                    Owner = NetCoop.OwnerOfSquad(handle)
+                    Owner = NetCoop.OwnerOfSquad(handle), CharacterIds = identities.ToArray()
                 };
             }
             catch (Exception) { return null; }
@@ -397,9 +416,10 @@ namespace IFZ.ModPack
                 if (!Index.TryGetValue(state.Id, out group) || group == null)
                 {
                     group = Spawn(state);
-                    if (group == null) continue;
+                    if (group == null) { PendingGroups[state.Id] = state; continue; }
                     Index[state.Id] = group;
                 }
+                PendingGroups.Remove(state.Id);
                 if (state.Handle != 0)
                 {
                     IndexHandle(state.Handle, state.Id, group);
@@ -408,11 +428,58 @@ namespace IFZ.ModPack
                     if (!string.IsNullOrEmpty(state.Owner))
                         NetCoop.NoteSquadOwner(state.Handle, state.Owner);
                 }
-                Reconcile(state, group);
+                if (!string.IsNullOrEmpty(state.Owner))
+                {
+                    if (!ReconcileMembers(state, group)) { PendingGroups[state.Id] = state; continue; }
+                }
+                else Reconcile(state, group);
                 if (Follow(state)) followed++;
             }
             _driven = followed;
             return followed;
+        }
+
+        public static void ApplyPending()
+        {
+            if (PendingGroups.Count == 0) return;
+            Apply(new List<GroupState>(PendingGroups.Values));
+        }
+
+        private static bool ReconcileMembers(GroupState state, object group)
+        {
+            if (state.CharacterIds == null || state.CharacterIds.Length != state.Members) return false;
+            try
+            {
+                IList list = _characters.GetValue(group, null) as IList;
+                if (list == null) return false;
+                var wanted = new HashSet<object>();
+                foreach (string id in state.CharacterIds)
+                {
+                    object person = NetUnits.Find(id);
+                    if (person == null || !wanted.Add(person)) return false;
+                }
+                var previous = new List<object>();
+                foreach (object person in list) previous.Add(person);
+                // Add replacements before detaching old members so the native group
+                // never becomes empty halfway through a same-size roster change.
+                foreach (object person in wanted)
+                    if (!list.Contains(person)) AssignGroup(person, group);
+                foreach (object person in previous)
+                    if (!wanted.Contains(person)) AssignGroup(person, null);
+                return true;
+            }
+            catch (Exception e)
+            { ModPackLog.Warn("group members: " + (e.InnerException ?? e).Message); return false; }
+        }
+
+        private static void AssignGroup(object person, object group)
+        {
+            MethodInfo assign = person.GetType().GetMethod("AssignGroup", BindingFlags.Instance | BindingFlags.Public);
+            if (assign == null) throw new MissingMethodException("Character.AssignGroup");
+            var args = new object[assign.GetParameters().Length];
+            args[0] = group; args[1] = true;
+            for (int i = 2; i < args.Length; i++) args[i] = assign.GetParameters()[i].DefaultValue;
+            assign.Invoke(person, args);
         }
 
         /// <summary>
@@ -587,17 +654,41 @@ namespace IFZ.ModPack
         /// <summary>Create the same squad on this machine (a person we never had).</summary>
         private static object Spawn(GroupState state)
         {
-            if (_build == null || _groupsConfig == null || _getDraftByName == null) return null;
+            if (_build == null) return null;
+            if (!string.IsNullOrEmpty(state.Owner) && (state.Members <= 0 || state.CharacterIds == null
+                || state.CharacterIds.Length != state.Members)) return null;
             try
             {
-                object draft = string.IsNullOrEmpty(state.Draft)
-                    ? null : _getDraftByName.Invoke(_groupsConfig, new object[] { state.Draft });
+                object draft = null;
+                if (!string.IsNullOrEmpty(state.Owner))
+                {
+                    Type configType = ReflectionUtil.FindType("Gameplay.Units.Player.SquadsConfig");
+                    object config = configType == null ? null : NetTreasury.Config(configType);
+                    draft = GameBridge.Member(config, "GroupDraft");
+                }
+                if (draft == null && !string.IsNullOrEmpty(state.Draft) && _getDraftByName != null && _groupsConfig != null)
+                    draft = _getDraftByName.Invoke(_groupsConfig, new object[] { state.Draft });
                 if (draft == null) return null;
                 object builder = GameBridge.Resolve("Gameplay.Units.GroupBuilder");
                 if (builder == null) return null;
                 Type t = builder.GetType();
                 Call(t, builder, "Clear");
-                Call(t, builder, "SetCharactersCountToCreate", Math.Max(1, state.Members));
+                if (state.CharacterIds != null && state.CharacterIds.Length > 0)
+                {
+                    Type characterType = NetUnits.CharacterType;
+                    if (characterType == null || state.CharacterIds.Length != state.Members) return null;
+                    Array people = Array.CreateInstance(characterType, state.CharacterIds.Length);
+                    for (int i = 0; i < state.CharacterIds.Length; i++)
+                    {
+                        object person = NetUnits.Find(state.CharacterIds[i]);
+                        if (person == null) return null;
+                        people.SetValue(person, i);
+                    }
+                    MethodInfo use = t.GetMethod("SetCharactersToUse", BindingFlags.Public | BindingFlags.Instance);
+                    if (use == null) return null;
+                    use.Invoke(builder, new object[] { people });
+                }
+                else Call(t, builder, "SetCharactersCountToCreate", Math.Max(1, state.Members));
                 Call(t, builder, "SetPosition", NewVector(state.X, 0f, state.Z));
                 object group = _build.Invoke(builder, new[] { draft });
                 if (group == null) return null;

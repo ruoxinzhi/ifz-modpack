@@ -21,6 +21,7 @@ namespace IFZ.ModPack
         private const string HarmonyId = "ifz.modpack.bases";
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
         private static bool _applied;
+        private static int _hookCount;
 
         private static Type _swarmType;
         private static Type _groupType;
@@ -52,7 +53,7 @@ namespace IFZ.ModPack
         public static Func<string, object> StructureOf;
 
         public static bool Applied { get { return _applied; } }
-        public static int HookCount { get { return _applied ? 2 : 0; } }
+        public static int HookCount { get { return _hookCount; } }
 
         public static bool Bind()
         {
@@ -137,7 +138,7 @@ namespace IFZ.ModPack
                 {
                     _transform = component.GetProperty("transform",
                         BindingFlags.Public | BindingFlags.Instance);
-                    if (_transform != null)
+                    if (_transform != null && _getPosition == null)
                         _getPosition = _transform.PropertyType.GetProperty("position",
                             BindingFlags.Public | BindingFlags.Instance).GetGetMethod(true);
                 }
@@ -181,12 +182,22 @@ namespace IFZ.ModPack
                         applied++;
                     }
                 }
+                Type rooms = ReflectionUtil.FindType("Controllers.StockroomsController");
+                MethodInfo addRoom = rooms == null ? null : rooms.GetMethod("TryAddStockroom",
+                    BindingFlags.NonPublic | BindingFlags.Instance);
+                if (addRoom != null)
+                {
+                    Harmony.Patch(addRoom, new HarmonyMethod(typeof(NetBasesPatches)
+                        .GetMethod("StockroomPrefix")), null);
+                    applied++;
+                }
             }
             catch (Exception e)
             {
                 ModPackLog.Warn("two-base patch failed: " + e.Message);
             }
             _applied = applied > 0;
+            _hookCount = applied;
             ModPackLog.Info("two-base layer armed | hooks=" + applied);
             return applied;
         }
@@ -196,6 +207,7 @@ namespace IFZ.ModPack
             try { Harmony.UnpatchAll(HarmonyId); }
             catch (Exception) { }
             _applied = false;
+            _hookCount = 0;
         }
 
         // --------------------------------------------------------------- claim
@@ -208,32 +220,67 @@ namespace IFZ.ModPack
         /// </summary>
         public static string Claim(object building, string owner, float partialValue)
         {
+            return ClaimBuilding(building, owner, partialValue, false);
+        }
+
+        private static string ClaimBuilding(object building, string owner, float partialValue,
+                                            bool horizontal, float length = 0f, float rotation = 0f)
+        {
             if (building == null) return "没有选中建筑";
             if (string.IsNullOrEmpty(owner)) return "没有归属方";
+            if (float.IsNaN(partialValue) || float.IsInfinity(partialValue)
+                || partialValue <= 0f || partialValue > 1f || !ValidGeometry(length, rotation)) return "总部面积无效";
             if (_adaptImmediately == null || _datasType == null)
                 return "认领接口未就绪";
+            string keep = NetCoop.CurrentOwner;
+            NetCoop.Enter(owner);
             try
             {
+                string id = _getId == null ? null : _getId.Invoke(building, null) as string;
+                if (string.IsNullOrEmpty(id)) return "这栋建筑没有有效编号";
+                NetBases.Base existing = NetBases.Find(id);
+                if (existing != null && existing.Owner != owner) return "这座总部属于其他玩家";
+                string assigned = NetCoop.OwnerOfStructure(building);
+                if (assigned != null && assigned != owner) return "这栋建筑属于其他玩家";
+                PropertyInfo isHq = building.GetType().GetProperty("IsHq");
+                bool alreadyHq = isHq != null && (bool)isHq.GetValue(building, null);
+                PropertyInfo claimed = building.GetType().GetProperty("IsClaimedByPlayer");
+                if (claimed != null && (bool)claimed.GetValue(building, null) && !(alreadyHq && assigned == owner))
+                    return "这栋建筑已被占用，请选择一栋空楼";
+                if (!NetTreasury.Native) return "独立库房尚未就绪，请稍后重试";
+                if (!NetBuild.AttachPurse(building)) return "无法接入总部的独立库房";
                 object datas = _datasInstance == null ? null : _datasInstance.GetValue(null, null);
                 object draft = datas == null || _getDraftById == null
                     ? null : _getDraftById.Invoke(datas, new object[] { "bld_hq" });
                 if (draft == null) return "找不到基地蓝图";
 
                 if (_styleEnum == null) return "改造样式接口缺失";
-                object style = Enum.ToObject(_styleEnum, 0); // Vertical
+                object style = Enum.Parse(_styleEnum, horizontal ? "Horizontal" : "Vertical");
                 object[] args = new object[_adaptImmediately.GetParameters().Length];
                 args[0] = draft;
                 args[1] = style;
                 args[2] = partialValue;
                 for (int i = 3; i < args.Length; i++)
                     args[i] = i == 3 ? (object)true : (i == 4 ? (object)true : null);
-                _adaptImmediately.Invoke(building, args);
+                if (!NetCoop.BindStructure(building, owner)) return "总部归属无法登记";
+                if (!alreadyHq)
+                {
+                    ApplyGeometry(building, length, rotation);
+                    _adaptImmediately.Invoke(building, args);
+                }
+                if (isHq == null || !(bool)isHq.GetValue(building, null)) return "原生总部改造未完成";
+                if (!NetBuild.CompleteOwnedStructure(building)) return "总部库房登记失败";
+                string population = NetPopulation.EnsureInitialized(owner, building);
+                if (population != null) return population;
 
-                string id = _getId == null ? null : _getId.Invoke(building, null) as string;
                 float x, z;
                 ReadPosition(building, out x, out z);
-                if (string.IsNullOrEmpty(id)) id = owner + "@" + x.ToString("0") + "," + z.ToString("0");
-                NetBases.Register(id, owner, x, z, building);
+                NetBases.Base registered = NetBases.Register(id, owner, x, z, building);
+                if (registered == null) return "总部登记失败，请重新选择";
+                registered.Partial = partialValue;
+                registered.Horizontal = horizontal;
+                ReadGeometry(building, out registered.Partial, out registered.Horizontal,
+                    out registered.Length, out registered.Rotation);
                 ModPackLog.Info("base claimed: " + owner + " " + id);
                 return null;
             }
@@ -241,6 +288,7 @@ namespace IFZ.ModPack
             {
                 return "认领失败：" + e.Message;
             }
+            finally { NetCoop.Enter(keep); }
         }
 
         /// <summary>
@@ -250,11 +298,13 @@ namespace IFZ.ModPack
         /// </summary>
         public static string ClaimAt(float x, float z, string owner, float partial)
         {
-            if (_getBuildingsByPosition == null || _buildingsInstance == null)
+            if (_getBuildingsByPosition == null)
                 return "找楼接口未就绪";
             try
             {
-                object controller = _buildingsInstance.GetValue(null, null);
+                object controller = GameBridge.Resolve("Controllers.BuildingsController");
+                if (controller == null && _buildingsInstance != null)
+                    controller = _buildingsInstance.GetValue(null, null);
                 if (controller == null) return "没有建筑管理器";
                 object vec = Activator.CreateInstance(ReflectionUtil.FindType("UnityEngine.Vector3"),
                     new object[] { x, 0f, z });
@@ -276,11 +326,143 @@ namespace IFZ.ModPack
             catch (Exception e) { return "认领失败：" + e.Message; }
         }
 
+        public static object FindBuilding(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return null;
+            object controller = GameBridge.Resolve("Controllers.BuildingsController");
+            if (controller == null) return null;
+            PropertyInfo property = controller.GetType().GetProperty("Buildings");
+            IEnumerable buildings = property == null ? null : property.GetValue(controller, null) as IEnumerable;
+            if (buildings == null) return null;
+            foreach (object b in buildings)
+            {
+                if (b == null) continue;
+                MethodInfo method = b.GetType().GetMethod("GetId", Type.EmptyTypes);
+                if (method != null && (string)method.Invoke(b, null) == key) return b;
+            }
+            return null;
+        }
+
+        public static string ClaimSelected(string key, float x, float z, string owner,
+                                            float partial, bool horizontal)
+        {
+            if (string.IsNullOrEmpty(key)) return ClaimAt(x, z, owner, partial);
+            object building = FindBuilding(key);
+            if (building == null) return "房主的地图中找不到选中的楼，请重新选择";
+            return ClaimBuilding(building, owner, partial, horizontal);
+        }
+
+        public static void ReadGeometry(object building, out float partial, out bool horizontal)
+        {
+            float length, rotation;
+            ReadGeometry(building, out partial, out horizontal, out length, out rotation);
+        }
+
+        public static string ClaimSelectedGeometry(string key, float x, float z, string owner,
+            float partial, bool horizontal, float length, float rotation)
+        {
+            object building = FindBuilding(key);
+            return building == null ? "房主的地图中找不到选中的楼"
+                : ClaimBuilding(building, owner, partial, horizontal, length, rotation);
+        }
+
+        public static void ReadGeometry(object building, out float partial, out bool horizontal,
+            out float length, out float rotation)
+        {
+            partial = 1f; horizontal = false;
+            length = rotation = 0f;
+            object handler = GameBridge.Member(building, "PartialBuildingHandler");
+            object value = GameBridge.Member(handler, "CurrentPartialValue");
+            if (value != null)
+            {
+                float share = Convert.ToSingle(value);
+                if (!float.IsNaN(share) && !float.IsInfinity(share) && share > 0f && share <= 1f)
+                    partial = share;
+            }
+            object style = GameBridge.Member(handler, "AdaptationStyle");
+            horizontal = style != null && style.ToString() == "Horizontal";
+            length = Convert.ToSingle(GameBridge.Member(handler, "Lenght") ?? 0f);
+            rotation = Convert.ToSingle(GameBridge.Member(handler, "Rotation") ?? 0f);
+            if (!ValidGeometry(length, rotation)) length = rotation = 0f;
+        }
+
+        public static bool ValidGeometry(float length, float rotation)
+        {
+            return !float.IsNaN(length) && !float.IsInfinity(length) && length >= 0f && length <= 10000f
+                && !float.IsNaN(rotation) && !float.IsInfinity(rotation) && Math.Abs(rotation) <= 36000f;
+        }
+
+        public static void ApplyGeometry(object building, float length, float rotation)
+        {
+            if (!ValidGeometry(length, rotation)) throw new ArgumentException("Invalid adaptation geometry");
+            object material = GameBridge.Member(building, "BuildingMaterialChanger");
+            if (material == null) return;
+            MethodInfo setLength = material.GetType().GetMethod("SetLength");
+            MethodInfo setRotation = material.GetType().GetMethod("SetRotation");
+            if (length > 0f && setLength != null) setLength.Invoke(material, new object[] { length });
+            if (setRotation != null) setRotation.Invoke(material, new object[] { rotation });
+        }
+
+        public static bool BindMirror(NetBases.Base record)
+        {
+            if (record == null || !record.Alive) return true;
+            if (record.Structure == null) record.Structure = FindBuilding(record.Key);
+            if (record.Structure == null) return false;
+            try
+            {
+                PropertyInfo isHq = record.Structure.GetType().GetProperty("IsHq");
+                object purse = NetEconomy.PurseFor(record.Owner);
+                if (purse == null && NetEconomy.Active != null && NetEconomy.Active()) return false;
+                if (purse != null) NetEconomy.BindStructure(record.Structure, purse);
+                float partial, length, rotation; bool horizontal;
+                ReadGeometry(record.Structure, out partial, out horizontal, out length, out rotation);
+                bool matches = Math.Abs(partial-record.Partial) < 0.001f && horizontal == record.Horizontal
+                    && Math.Abs(length-record.Length) < 0.001f && Math.Abs(rotation-record.Rotation) < 0.001f;
+                if (isHq != null && (bool)isHq.GetValue(record.Structure, null) && matches) return true;
+                object datas = _datasInstance == null ? null : _datasInstance.GetValue(null, null);
+                object draft = datas == null || _getDraftById == null ? null
+                    : _getDraftById.Invoke(datas, new object[] { "bld_hq" });
+                if (draft == null || _adaptImmediately == null || _styleEnum == null) return false;
+                ApplyGeometry(record.Structure, record.Length, record.Rotation);
+                ParameterInfo[] ps = _adaptImmediately.GetParameters();
+                object[] args = new object[ps.Length];
+                args[0] = draft;
+                args[1] = Enum.Parse(_styleEnum, record.Horizontal ? "Horizontal" : "Vertical");
+                args[2] = record.Partial;
+                for (int i = 3; i < ps.Length; i++)
+                    args[i] = ps[i].Name == "force" ? (object)true : ps[i].HasDefaultValue ? ps[i].DefaultValue
+                        : ps[i].ParameterType.IsValueType ? Activator.CreateInstance(ps[i].ParameterType) : null;
+                _adaptImmediately.Invoke(record.Structure, args);
+                if (purse != null) NetEconomy.BindStructure(record.Structure, purse);
+                return isHq != null && (bool)isHq.GetValue(record.Structure, null);
+            }
+            catch (Exception e) { ModPackLog.Warn("HQ mirror: " + e.Message); return false; }
+        }
+
+        public static bool StockroomPrefix(object __instance, object __0)
+        {
+            bool economy = NetEconomy.Active != null && NetEconomy.Active();
+            if (!economy && (Active == null || !Active())) return true;
+            string owner = NetCoop.OwnerOfStructure(__0);
+            if (string.IsNullOrEmpty(owner) || owner == NetBases.HostSeat) return true;
+            string keep = NetTreasury.CurrentOwner;
+            try
+            {
+                NetTreasury.Enter(owner);
+                if (ReferenceEquals(__instance, NetTreasury.Purse)) return true;
+                if (!NetTreasury.AdoptStockroom(__0))
+                    ModPackLog.Warn("stockroom registration refused | owner=" + owner);
+                return false;
+            }
+            finally { NetTreasury.Enter(keep); }
+        }
+
         private static void ReadPosition(object structure, out float x, out float z)
         {
             x = z = 0f;
             try
             {
+                if (NetPick.PositionOf(structure, out x, out z)) return;
                 object v = _getPosition == null ? null : _getPosition.Invoke(structure, null);
                 if (v is Vector3) { x = ((Vector3)v).x; z = ((Vector3)v).z; return; }
                 if (_transform != null)

@@ -21,6 +21,7 @@ namespace IFZ.ModPack
     public static class NetLabor
     {
         private static readonly List<object> Corps = new List<object>();
+        private static readonly Dictionary<object, string> WorkerOwners = new Dictionary<object, string>();
         private static PropertyInfo _characters;      // Group.Characters
         private static PropertyInfo _position;        // Character.Position
         private static readonly List<NearEntry> Frame = new List<NearEntry>();
@@ -38,6 +39,7 @@ namespace IFZ.ModPack
         {
             public object Character;
             public float X, Z;
+            public string Owner;
         }
 
         public static bool Bound { get { return _bound; } }
@@ -78,7 +80,7 @@ namespace IFZ.ModPack
         public static void Unbind()
         {
             _bound = false;
-            Corps.Clear();
+            Reset();
             _why = "unbound";
         }
 
@@ -100,6 +102,9 @@ namespace IFZ.ModPack
         public static void Reset()
         {
             Corps.Clear();
+            WorkerOwners.Clear();
+            Frame.Clear();
+            _frameReady = false;
         }
 
         /// <summary>Living characters in B's corps.</summary>
@@ -119,13 +124,16 @@ namespace IFZ.ModPack
         public static void BeginFrame()
         {
             Frame.Clear();
+            WorkerOwners.Clear();
             if (!_bound) { _frameReady = false; return; }
             foreach (object character in All())
             {
                 if (character == null) continue;
                 float cx, cz;
                 if (!PositionOf(character, out cx, out cz)) continue;
-                Frame.Add(new NearEntry { Character = character, X = cx, Z = cz });
+                string owner;
+                WorkerOwners.TryGetValue(character, out owner);
+                Frame.Add(new NearEntry { Character = character, X = cx, Z = cz, Owner = owner });
             }
             _frameReady = true;
         }
@@ -143,6 +151,7 @@ namespace IFZ.ModPack
                 for (int i = 0; i < Frame.Count; i++)
                 {
                     NearEntry e = Frame[i];
+                    if (e.Owner != NetCoop.CurrentOwner) continue;
                     float dx = e.X - x;
                     float dz = e.Z - z;
                     if (dx * dx + dz * dz > limit) continue;
@@ -154,6 +163,8 @@ namespace IFZ.ModPack
             foreach (object character in All())
             {
                 if (character == null) continue;
+                string owner;
+                if (!WorkerOwners.TryGetValue(character, out owner) || owner != NetCoop.CurrentOwner) continue;
                 float cx, cz;
                 if (!PositionOf(character, out cx, out cz)) continue;
                 float dx = cx - x;
@@ -175,7 +186,11 @@ namespace IFZ.ModPack
                 catch (Exception) { list = null; }
                 if (list == null) { Corps.RemoveAt(i); continue; }
                 foreach (object c in list)
-                    if (c != null) yield return c;
+                    if (c != null)
+                    {
+                        WorkerOwners[c] = NetCoop.OwnerOfGroup(group);
+                        yield return c;
+                    }
             }
         }
 

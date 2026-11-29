@@ -17,7 +17,7 @@ namespace IFZ.ModPack
     /// </summary>
     public sealed class NetSession : IDisposable
     {
-        public const int ProtoVersion = 1;
+        public const int ProtoVersion = 2;
         public const float HandshakeTimeoutSec = 10f;
         public const float IdleTimeoutSec = 12f;
 
@@ -31,10 +31,13 @@ namespace IFZ.ModPack
         private float _sinceLastRecv;
         private int _mapFingerprint;
         private string _modVersion = "";
+        private ulong _steamRemoteId;
         // Host: our city tile, sent in Welcome so the guest can load the same map.
         private int _cityTx, _cityTy, _cityZoom;
+        private int _cityPadding = 1, _cityExpeditionSize = 9;
         // Guest: city announced by the host when we joined without a map yet.
         private bool _cityOffered;
+        private bool _loadingCity;
         private int _offeredTx, _offeredTy, _offeredZoom, _offeredFingerprint;
         private string _myOwner = "";
 
@@ -58,6 +61,8 @@ namespace IFZ.ModPack
         /// SteamBridge.Identity before the link comes up.
         /// </summary>
         public string ClientKey = "";
+        /// <summary>Suppresses production telemetry for an isolated loopback self-test.</summary>
+        public bool Diagnostic;
         /// <summary>Host: SHA-256 of the room password, empty = open room.</summary>
         public string RequiredPasswordHash = "";
         /// <summary>Host: refuse a peer before it is seated. (steamId, name) -> banned?</summary>
@@ -93,20 +98,30 @@ namespace IFZ.ModPack
         public string Reason { get { return _reason; } }
         public float RttMs { get { return _link == null ? -1f : _link.RttMs; } }
         public bool Active { get { return _phase == NetPhase.Active; } }
+        public ulong SteamRemoteId
+        {
+            get { return _steamRemoteId; }
+        }
         /// <summary>Set by the host before Host(): the city tile to offer to guests.</summary>
-        public void SetCity(int tx, int ty, int zoom)
-        { _cityTx = tx; _cityTy = ty; _cityZoom = zoom; }
+        public void SetCity(int tx, int ty, int zoom, int padding = 1, int expeditionSize = 9)
+        {
+            _cityTx = tx; _cityTy = ty; _cityZoom = zoom;
+            _cityPadding = padding; _cityExpeditionSize = expeditionSize;
+        }
         /// <summary>True when the host offered a city we must load to match the world.</summary>
         public bool CityOffered { get { return _cityOffered; } }
         public int OfferedTx { get { return _offeredTx; } }
         public int OfferedTy { get { return _offeredTy; } }
         public int OfferedZoom { get { return _offeredZoom; } }
         public int OfferedFingerprint { get { return _offeredFingerprint; } }
+        public int OfferedPadding { get; private set; } = 1;
+        public int OfferedExpeditionSize { get; private set; } = 9;
         /// <summary>Guest: once our city is loaded, call this to accept the offered map.</summary>
         public Action OnCityInfo;
 
         // ---- events, all raised on the Unity main thread ----
         public Action OnActivated;
+        public Action OnWorldReady;
         public Action<string> OnChat;                  // peer line
         public Action<NetMessage> OnSnapshot;          // full state after join/reconnect
         public Action<NetMessage> OnDelta;             // 10 Hz moving units
@@ -164,6 +179,8 @@ namespace IFZ.ModPack
         {
             Dispose();
             _link = link;
+            SteamLink steam = link as SteamLink;
+            _steamRemoteId = steam == null ? 0UL : steam.Remote;
             _mapFingerprint = mapFingerprint;
             _phase = NetPhase.Linking;
             _phaseClock = 0f;
@@ -183,18 +200,19 @@ namespace IFZ.ModPack
             string phaseName = _phase.ToString();
             _phase = NetPhase.Dropped;
             _reason = reason;
-            Telemetry.Event("net", "drop", delegate(Newtonsoft.Json.Linq.JObject f)
-            {
-                f["role"] = _role == NetRole.Host ? "host" : "guest";
-                f["phase"] = phaseName;
-                f["reason"] = Telemetry.Scrub(Telemetry.Short(reason, 200));
-                f["active"] = wasActive;
-            });
+            if (!Diagnostic)
+                Telemetry.Event("net", "drop", delegate(Newtonsoft.Json.Linq.JObject f)
+                {
+                    f["role"] = _role == NetRole.Host ? "host" : "guest";
+                    f["phase"] = phaseName;
+                    f["reason"] = Telemetry.Scrub(Telemetry.Short(reason, 200));
+                    f["active"] = wasActive;
+                });
             // 失败路径原来不释放链路：句柄留到 GC 才收，重连风暴时很容易把 fd 用光。
             // 这里不发 Bye（对面已经不在了），只关 socket。
             INetLink dead = _link;
             _link = null;
-            if (dead != null) { try { dead.Dispose(); } catch (Exception) { } }
+            if (dead != null) DisposeLink(dead);
             Action<string> left = OnPeerLeft;
             if (left != null)
                 left(peerLeft ? "peer left: " + reason
@@ -207,10 +225,11 @@ namespace IFZ.ModPack
         {
             _phase = NetPhase.Handshaking;
             _phaseClock = 0f;
-            Telemetry.Event("net", "link.up", delegate(Newtonsoft.Json.Linq.JObject f)
-            {
-                f["role"] = _role == NetRole.Host ? "host" : "guest";
-            });
+            if (!Diagnostic)
+                Telemetry.Event("net", "link.up", delegate(Newtonsoft.Json.Linq.JObject f)
+                {
+                    f["role"] = _role == NetRole.Host ? "host" : "guest";
+                });
             if (_role == NetRole.Client)
                 Send(Msg(NetMsg.Hello, new NetWriter()
                     .I32(ProtoVersion)
@@ -236,16 +255,6 @@ namespace IFZ.ModPack
             int proto = r.I32();
             string modVer = r.Text();
             string name = r.Text();
-            string passwordHash = "";
-            string steamId = "";
-            string clientId = "";
-            try
-            {
-                if (r.HasMore()) passwordHash = r.Text();
-                if (r.HasMore()) steamId = r.Text();
-                if (r.HasMore()) clientId = r.Text();
-            }
-            catch (Exception) { }        // a peer from the previous build
             if (proto != ProtoVersion || modVer != _modVersion)
             {
                 Send(Msg(NetMsg.Bye, new NetWriter()
@@ -253,6 +262,13 @@ namespace IFZ.ModPack
                 Fail("version mismatch");
                 return;
             }
+            string passwordHash = r.Text();
+            string steamId = r.Text();
+            string clientId = r.Text();
+            // Keep the optional-tail probe explicit for compatibility diagnostics;
+            // the current protocol still requires the identity field above.
+            if (r.HasMore()) clientId = r.Text();
+            if (r.HasMore()) throw new InvalidOperationException("unexpected Hello tail");
             // Refuse before seating: a wrong password must not consume a seat, and a
             // banned peer must not even learn the room's state.
             if (!string.IsNullOrEmpty(RequiredPasswordHash)
@@ -295,6 +311,7 @@ namespace IFZ.ModPack
                 .Text(PlayerLabel())
                 .I32(_cityTx).I32(_cityTy).I32(_cityZoom)
                 .Text(seat)
+                .I32(_cityPadding).I32(_cityExpeditionSize)
                 .Build()));
             Activate();
         }
@@ -308,28 +325,31 @@ namespace IFZ.ModPack
             catch (Exception) { }   // host from an older build: no city tail
             try { if (r.HasMore()) _myOwner = r.Text(); }
             catch (Exception) { }   // ditto for the seat tail
-            _peerName = string.IsNullOrEmpty(name) ? "peer" : name;
-
-            if (_mapFingerprint == 0)
+            if (r.HasMore())
             {
-                // We joined from the main menu with no city loaded yet. Remember the host's
-                // city and activate the link; the caller loads that city, then we match.
-                _cityOffered = tx != 0 || ty != 0;
-                _offeredTx = tx; _offeredTy = ty; _offeredZoom = zoom;
-                _offeredFingerprint = fingerprint;
+                OfferedPadding = r.I32();
+                OfferedExpeditionSize = r.I32();
+                if (OfferedPadding < 0 || OfferedPadding > 32
+                    || OfferedExpeditionSize < 1 || OfferedExpeditionSize > 65)
+                { Fail("invalid map options"); return; }
+            }
+            _peerName = string.IsNullOrEmpty(name) ? "peer" : name;
+            _cityOffered = tx != 0 || ty != 0;
+            _offeredTx = tx; _offeredTy = ty; _offeredZoom = zoom;
+            _offeredFingerprint = fingerprint;
+            if (_mapFingerprint == 0 || fingerprint != _mapFingerprint || _cityOffered && OnCityInfo != null)
+            {
                 ModPackLog.Info("host city offered: " + tx + "," + ty + "@" + zoom);
                 INetLink link = _link;
-                if (_cityOffered && OnCityInfo != null) OnCityInfo();
+                if (_cityOffered && OnCityInfo != null)
+                { _loadingCity = true; OnCityInfo(); }
+                else if (_mapFingerprint != 0)
+                {
+                    Send(Msg(NetMsg.Bye, new NetWriter().Text("different map").Build()));
+                    Fail("peer is playing a different map");
+                    return;
+                }
                 if (!ReferenceEquals(_link, link) || _phase != NetPhase.Handshaking) return;
-                Activate();
-                return;
-            }
-            if (fingerprint != _mapFingerprint)
-            {
-                Send(Msg(NetMsg.Bye, new NetWriter()
-                    .Text("different map").Build()));
-                Fail("peer is playing a different map");
-                return;
             }
             Activate();
         }
@@ -338,6 +358,12 @@ namespace IFZ.ModPack
         {
             _phase = NetPhase.Active;
             _sinceLastRecv = 0f;
+            if (!Diagnostic)
+                Telemetry.Event("net", "active", delegate(Newtonsoft.Json.Linq.JObject f)
+                {
+                    f["role"] = _role == NetRole.Host ? "host" : "guest";
+                });
+            ModPackLog.Info("net active | role=" + _role + " seat=" + _myOwner);
             Action h = OnActivated;
             if (h != null) h();
         }
@@ -378,6 +404,7 @@ namespace IFZ.ModPack
 
         private void Send(NetMessage msg)
         {
+            if (_role == NetRole.Client && msg != null && msg.Type == NetMsg.WorldReady) _loadingCity = false;
             if (_link != null) _link.Send(msg);
         }
 
@@ -391,6 +418,60 @@ namespace IFZ.ModPack
             _phaseClock += unscaledDt;
             _sinceLastRecv += unscaledDt;
 
+            if (_phase == NetPhase.Linking && _link.Connected) OnLinkUp();
+
+            INetLink link = _link;
+            NetMessage msg;
+            while (link.TryReceive(out msg))
+            {
+                _sinceLastRecv = 0f;
+                try
+                {
+                    switch (msg.Type)
+                    {
+                        case NetMsg.Hello:
+                            if (_role == NetRole.Host && _phase == NetPhase.Handshaking)
+                                HandleHello(new NetReader(msg.Payload));
+                            break;
+                        case NetMsg.Welcome:
+                            if (_role == NetRole.Client && _phase == NetPhase.Handshaking)
+                                HandleWelcome(new NetReader(msg.Payload));
+                            break;
+                        case NetMsg.Ping:
+                            Send(NetMessage.Pong(new NetReader(msg.Payload).U16()));
+                            break;
+                        case NetMsg.Pong:
+                            _link.OnPong(new NetReader(msg.Payload).U16());
+                            break;
+                        case NetMsg.Bye:
+                            Fail(new NetReader(msg.Payload).Text(), true);
+                            return;
+                        default:
+                            if (_phase == NetPhase.Active) Dispatch(msg);
+                            break;
+                    }
+                }
+                catch (Exception e)
+                {
+                    ModPackLog.Warn("net: rejected malformed frame type=" + msg.Type
+                                    + " error=" + e.GetType().Name);
+                    Fail("invalid message");
+                    return;
+                }
+                // 握手拒绝或同步回调离房后，不再处理旧连接队列里的后续消息。
+                if (!ReferenceEquals(_link, link) || _phase == NetPhase.Idle
+                    || _phase == NetPhase.Dropped) return;
+            }
+
+            // 先处理收件队列里的 Bye，再处理同次读取之后的 EOF；主动离开不能被抢先归成掉线。
+            string failure = _linkFailure;
+            if (failure != null)
+            {
+                Fail(failure);
+                return;
+            }
+            // Drain data that arrived during a frame hitch before deciding that the peer
+            // was silent. Otherwise one queued heartbeat can be discarded by this guard.
             if (_phase == NetPhase.Linking && _phaseClock > HandshakeTimeoutSec)
             {
                 Fail("no connection within " + (int)HandshakeTimeoutSec + "s");
@@ -406,56 +487,24 @@ namespace IFZ.ModPack
                 Fail("peer went silent for " + (int)IdleTimeoutSec + "s");
                 return;
             }
-
-            if (_phase == NetPhase.Linking && _link.Connected) OnLinkUp();
-
-            INetLink link = _link;
-            NetMessage msg;
-            while (link.TryReceive(out msg))
-            {
-                _sinceLastRecv = 0f;
-                switch (msg.Type)
-                {
-                    case NetMsg.Hello:
-                        if (_role == NetRole.Host && _phase == NetPhase.Handshaking)
-                            HandleHello(new NetReader(msg.Payload));
-                        break;
-                    case NetMsg.Welcome:
-                        if (_role == NetRole.Client && _phase == NetPhase.Handshaking)
-                            HandleWelcome(new NetReader(msg.Payload));
-                        break;
-                    case NetMsg.Ping:
-                        Send(NetMessage.Pong(new NetReader(msg.Payload).U16()));
-                        break;
-                    case NetMsg.Pong:
-                        _link.OnPong(new NetReader(msg.Payload).U16());
-                        break;
-                    case NetMsg.Bye:
-                        Fail(new NetReader(msg.Payload).Text(), true);
-                        return;
-                    default:
-                        if (_phase == NetPhase.Active) Dispatch(msg);
-                        break;
-                }
-                // 握手拒绝或同步回调离房后，不再处理旧连接队列里的后续消息。
-                if (!ReferenceEquals(_link, link) || _phase == NetPhase.Idle
-                    || _phase == NetPhase.Dropped) return;
-            }
-
-            // 先处理收件队列里的 Bye，再处理同次读取之后的 EOF；主动离开不能被抢先归成掉线。
-            string failure = _linkFailure;
-            if (failure != null)
-            {
-                Fail(failure);
-                return;
-            }
             if (_phase == NetPhase.Active) _link.Tick(unscaledDt);
         }
 
         private void Dispatch(NetMessage msg)
         {
+            if (_role == NetRole.Client && _loadingCity && msg.Type != NetMsg.Roster
+                && msg.Type != NetMsg.Chat && msg.Type != NetMsg.Event) return;
+            // World state is one-way. A guest may submit intent, never replace the
+            // host's roster, treasury, units or clock with its own copy.
+            if (_role == NetRole.Host && msg.Type != NetMsg.Command
+                && msg.Type != NetMsg.Chat && msg.Type != NetMsg.WorldReady) return;
+            if (_role == NetRole.Client && (msg.Type == NetMsg.Command
+                || msg.Type == NetMsg.WorldReady)) return;
             switch (msg.Type)
             {
+                case NetMsg.WorldReady:
+                    if (_role == NetRole.Host && OnWorldReady != null) OnWorldReady();
+                    break;
                 case NetMsg.Chat:
                     {
                         Action<string> h = OnChat;
@@ -553,14 +602,32 @@ namespace IFZ.ModPack
 
         public void Dispose()
         {
-            if (_link != null)
+            INetLink link = _link;
+            if (link != null)
             {
-                if (_link.Connected)
+                if (link.Connected)
                     Send(Msg(NetMsg.Bye, new NetWriter().Text("closing").Build()));
-                _link.Dispose();
                 _link = null;
+                DisposeLink(link);
             }
+            _loadingCity = _cityOffered = false;
+            _offeredTx = _offeredTy = _offeredZoom = _offeredFingerprint = 0;
+            OfferedPadding = 1; OfferedExpeditionSize = 9;
+            _myOwner = "";
+            _steamRemoteId = 0;
             if (_phase != NetPhase.Dropped) _phase = NetPhase.Idle;
+        }
+
+        private static void DisposeLink(INetLink link)
+        {
+            if (link == null) return;
+            try
+            {
+                SteamLink steam = link as SteamLink;
+                if (steam != null) SteamP2P.Forget(steam.Remote);
+                else link.Dispose();
+            }
+            catch (Exception) { try { link.Dispose(); } catch (Exception) { } }
         }
     }
 }

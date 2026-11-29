@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 
@@ -139,10 +140,39 @@ namespace IFZ.ModPack
 
         private static void AppendSquads(List<UnitSample> list)
         {
+            AttributePlayerSquads();
             object controller = GameBridge.Resolve("Gameplay.Units.SquadsController");
             object squads = controller == null || _squadGroups == null
                 ? null : _squadGroups.GetValue(controller, null);
             AppendList(squads, 0, list);
+        }
+
+        public static void AttributePlayerSquads()
+        {
+            object controller = GameBridge.Resolve("Gameplay.Units.SquadsController");
+            PropertyInfo property = controller == null ? null : controller.GetType().GetProperty("Squads");
+            IEnumerable squads = property == null ? null : property.GetValue(controller, null) as IEnumerable;
+            if (squads == null) return;
+            foreach (object squad in squads)
+            {
+                if (squad == null) continue;
+                int handle = HandleOf(squad);
+                if (NetCoop.OwnerOfSquad(handle) == null)
+                {
+                    string owner = null; bool mixed = false;
+                    IEnumerable people = GameBridge.Member(squad, "Characters") as IEnumerable;
+                    if (people != null)
+                        foreach (object person in people)
+                        {
+                            string known = NetPopulation.AttributedOwner(person);
+                            if (known == null) continue;
+                            if (owner != null && owner != known) { mixed = true; break; }
+                            owner = known;
+                        }
+                    if (!mixed) NetCoop.BindSquad(handle, owner ?? NetBases.HostSeat ?? "p0");
+                    else ModPackLog.Warn("squad ownership refused: mixed player membership");
+                }
+            }
         }
 
         private static void AppendEnemies(List<UnitSample> list)

@@ -91,8 +91,7 @@ namespace IFZ.ModPack
             if (structure == null) return false;
             try
             {
-                Type building = ReflectionUtil.FindType("Gameplay.Buildings.Building");
-                PropertyInfo pos = building == null ? null : building.GetProperty("Position",
+                PropertyInfo pos = structure.GetType().GetProperty("Position",
                     BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 if (pos != null)
                 {

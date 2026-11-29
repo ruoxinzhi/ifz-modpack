@@ -8,7 +8,7 @@
 using BepInEx;
 using UnityEngine;
 
-[BepInPlugin("ifz.modpack.adapter", "IFZ.ModPack Adapter", "1.2.5")]
+[BepInPlugin("ifz.modpack.adapter", "IFZ.ModPack Adapter", "1.3.5")]
 public class ModPackBepInExEntry : BaseUnityPlugin
 {
     private void Awake()

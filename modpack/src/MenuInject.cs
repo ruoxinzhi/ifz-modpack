@@ -1173,6 +1173,8 @@ namespace IFZ.ModPack
             // Fastest zero-config route first: Steam P2P, then the server relay, then ip:port.
             bool steam = r.HasSteam && SteamBridge.Available;
             bool relay = !steam && r.HasRelay;
+            string target = steam ? r.SteamId : (relay ? r.Relay : r.Ip);
+            NetMenuConfig.RememberLobbyRoute(steam ? target : null, steam ? r.Relay : null);
             SetInputText(_ipField, steam ? r.SteamId : (relay ? r.Relay : r.Ip));
             SetInputText(_portField, r.Port.ToString());
             if (_roomLabel != null)
@@ -1334,6 +1336,18 @@ namespace IFZ.ModPack
             MethodInfo req = np == null ? null
                 : np.GetMethod("RequestSession", BindingFlags.Public | BindingFlags.Static);
             if (req != null) req.Invoke(null, new object[] { role });
+
+            if (role == NetMenuConfig.RoleJoin)
+            {
+                Hide();
+                NetPatches.PushNotice("正在连接房主，连接成功后自动加载房主的城市，无需自己选图。", 20f);
+                if (!DecisionPanel.Active)
+                    DecisionPanel.ShowMessage("正在连接房主。握手成功后会自动加载房主的城市，无需自己选图。",
+                        "加入房间", "知道了", null);
+                ModPackLog.Info("menu start mode=join -> connect before loading a city");
+                return null;
+            }
+            if (role == NetMenuConfig.RoleOff) { Hide(); return null; }
 
             string next = role == NetMenuConfig.RoleHost
                 ? "开房已就绪。现在关掉本窗口，点主菜单的「新游戏」选一座城；\n进图后房间自动开好。"

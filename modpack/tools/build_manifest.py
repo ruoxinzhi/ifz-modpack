@@ -34,7 +34,7 @@ def main():
 
     manifest = {
         "name": "IFZ.ModPack",
-        "version": "1.2.5",
+        "version": "1.3.5",
         "built_at": datetime.now().isoformat(timespec="seconds"),
         "target_game": {
             "title": "Infection Free Zone",

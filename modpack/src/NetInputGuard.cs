@@ -76,6 +76,8 @@ namespace IFZ.ModPack
             bool restricted = Restricted != null ? Restricted() : NetFreeze.Frozen;
             if (!restricted) return true;
             string name = __0 == null ? null : __0.GetType().Name;
+            if (NetHeadquarters.Selecting && (name == "StartAdaptHqCursor"
+                || name == "HorizontalAdaptHqCursor")) return true;
             bool blocked = NetNative.Installed
                 ? BlockedWhenRouting(name, NetNative.PartialLive, NetNative.WallLive)
                 : BlockedName(name);

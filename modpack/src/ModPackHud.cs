@@ -23,14 +23,12 @@ namespace IFZ.ModPack
         private static string _damageLine = "";
         private static string _moraleLine = "";
         private static string _netLine = "";
-        private static string _decision = "";
         private static int _maxLines = 5;
         private static int _fontSize = 15;
 
         /// <summary>自建画布已经撤掉，永远没有 mod 自己的界面浮在游戏上面。</summary>
         public static bool Created { get { return false; } }
         public static string Text { get { return Combine(); } }
-        public static string DecisionText { get { return _decision; } }
 
         public static void SetSolarTerm(string line) { _line1 = line ?? ""; }
         public static void SetStatus(string line) { _line2 = line ?? ""; _holdUntil = 0f; }
@@ -50,7 +48,6 @@ namespace IFZ.ModPack
         public static void SetDamageLine(string line) { _damageLine = line ?? ""; }
         public static void SetMoraleLine(string line) { _moraleLine = line ?? ""; }
         public static void SetNetLine(string line) { _netLine = line ?? ""; }
-        public static void SetDecision(string text) { _decision = text ?? ""; }
 
         public static string Combine()
         {
@@ -116,9 +113,6 @@ namespace IFZ.ModPack
         private static readonly List<ActionEntry> _actions = new List<ActionEntry>();
         private static readonly List<ActionEntry> _actions2 = new List<ActionEntry>();
 
-        public static bool HasAction { get { return _actions.Count > 0; } }
-        public static bool HasAction2 { get { return _actions2.Count > 0; } }
-
         /// <summary>官方弹窗动作菜单读取的可见动作。返回副本，调用方改不到内部状态。</summary>
         public static List<KeyValuePair<string, Action>> AvailableActions()
         {
@@ -171,7 +165,7 @@ namespace IFZ.ModPack
         public static void RemoveAll()
         {
             RemoveView();
-            _line1 = _line2 = _line3 = _netLine = _decision = "";
+            _line1 = _line2 = _line3 = _netLine = "";
             _damageLine = _moraleLine = "";
             _holdUntil = 0f;
         }

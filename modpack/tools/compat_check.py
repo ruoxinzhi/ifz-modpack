@@ -46,6 +46,47 @@ EXTRA_MEMBERS = [
     ("Gameplay.ObjectOnMap.MapObjectValidator", "GetBoundingBox"),
     ("Controllers.Weather.WeatherController", "get_CurrentTemperature"),
 ]
+# These ownership boundaries are mandatory even on the first baseline. A missing
+# reflection target must not silently disappear from the discovered member set.
+REQUIRED_NATIVE_MEMBERS = [
+    ("Controllers.CharacterLogic.CitizensController", "AddCitizen"),
+    ("Controllers.CharacterLogic.CitizensController", "MakeBabies"),
+    ("Controllers.CharacterLogic.CitizensController", "ConsumeMedicine"),
+    ("Controllers.CharacterLogic.CitizensController", "SpawnChild"),
+    ("Gameplay.Units.Player.Workers.WorkersController", "CreateWorker"),
+    ("Gameplay.Units.Player.Workers.WorkersController", "CreateNewWorkers"),
+    ("Gameplay.Units.Characters.CharactersConverter", "ConvertToWorker"),
+    ("Gameplay.Units.Characters.CharactersConverter", "ConvertToSoldier"),
+    ("Gameplay.Units.Characters.CharactersConverter", "_stockroomsController"),
+    ("Gameplay.Units.Workers.WorkSystem.WorkController", "AssignWorker"),
+    ("Gameplay.Units.Workers.WorkSystem.WorkController", "GetWorkerForSquad"),
+    ("Gameplay.Units.Player.Workers.WorkSystem.WorkBase", "AddWorker"),
+    ("Gameplay.Units.Workers.WorkSystem.WorksPriorityManager", "FindWork"),
+    ("Gameplay.Units.Workers.WorkSystem.WorksPriorityManager", "GetLeastNeededWorker"),
+    ("Gameplay.Units.Workers.WorkSystem.WorksPriorityManager", "RealignWorkers"),
+    ("Gameplay.Units.Workers.WorkSystem.WorksPriorityManager", "_prioritiesWorks"),
+    ("Gameplay.Units.Workers.WorkSystem.PriorityWorkGroup", "_works"),
+    ("Gameplay.Units.Workers.WorkSystem.PriorityWorkGroup", "_stockroomsController"),
+    ("Gameplay.Buildings.HouseAssigner", "AssignHouse"),
+    ("Gameplay.Buildings.HouseRequest", "AssignFoundHouse"),
+    ("Gameplay.Buildings.HouseRequest", "_character"),
+    ("Gameplay.Buildings.HouseRequest", "_houseAssigner"),
+    ("Gameplay.Units.Player.HouseData", "AssignHouse"),
+    ("Gameplay.Units.Player.HouseData", "_character"),
+    ("Gameplay.Units.SquadsCreator", "GetCharactersForSquad"),
+    ("Gameplay.Units.SquadsCreator", "GetWorkersForReplenish"),
+    ("Gameplay.Units.SquadsCreator", "SelectBestWorkersToSquad"),
+    ("Gameplay.Units.SquadsCreator", "ReplenishGroup"),
+    ("Gameplay.Units.SquadsCreator", "TransformCiviliansToSquadAtBuilding"),
+    ("Gameplay.Units.FoodConsuming.FoodConsumer", "TryToConsume"),
+    ("Gameplay.Units.FoodConsuming.FoodConsumer", "TryToConsumeVaccine"),
+    ("Gameplay.Units.FoodConsuming.FoodConsumer", "_owner"),
+    ("Controllers.Sickness.CharacterSickness", "TryToConsumeMedicines"),
+    ("Gameplay.Units.Characters.Character", "AssignGroup"),
+    ("Gameplay.Units.Characters.Character", "DestroyCharacter"),
+    ("Gameplay.GameResources.ResourcesContainer", "add_OnResourcesUpdated"),
+    ("Gameplay.GameResources.ResourcesContainer", "remove_OnResourcesUpdated"),
+]
 # Types whose whole instance-field list matters (NetTreasury builds an uninitialised shell
 # of StockroomsController: a new reference field is a new thing that can be null).
 FIELD_SHAPES = ["Controllers.StockroomsController", "Gameplay.GameResources.MainResourcesContainer"]
@@ -371,7 +412,7 @@ def referenced_pairs(api, lits):
     for s, files in lits.items():
         for f in files:
             by_file.setdefault(f, set()).add(s)
-    pairs = set(EXTRA_MEMBERS)
+    pairs = set(EXTRA_MEMBERS + REQUIRED_NATIVE_MEMBERS)
     for f, names in by_file.items():
         types = [n for n in names if n.replace("+", "/") in api]
         members = [n for n in names if "." not in n and "/" not in n]
@@ -380,6 +421,12 @@ def referenced_pairs(api, lits):
                 if member_of(api, t, m) is not None:
                     pairs.add((t.replace("+", "/"), m))
     return sorted(pairs)
+
+
+def check_required_members(api, pairs=None):
+    required = REQUIRED_NATIVE_MEMBERS if pairs is None else pairs
+    return ["required native member missing: " + t + "::" + m
+            for t, m in required if member_of(api, t, m) is None]
 
 
 def snapshot(api, lits):
@@ -542,7 +589,7 @@ def main(argv=None):
     now["game_version"] = version
 
     type_names = all_type_names(managed)
-    errors = check_configs(api, type_names)
+    errors = check_configs(api, type_names) + check_required_members(api)
 
     if args.update_baseline:
         BASELINE.write_text(json.dumps(now, indent=1, ensure_ascii=False, sort_keys=True), encoding="utf-8")

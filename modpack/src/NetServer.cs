@@ -21,6 +21,8 @@ namespace IFZ.ModPack
         private static TcpListener _listener;
         private static Thread _thread;
         private static volatile bool _running;
+        private static int _generation;
+        private static int _acceptLoopCount;
         private static readonly ConcurrentQueue<TcpClient> Pending =
             new ConcurrentQueue<TcpClient>();
         private static int _refused;
@@ -31,6 +33,7 @@ namespace IFZ.ModPack
         /// <summary>Port actually bound (useful when Start was given 0).</summary>
         public static int Port { get { return _port; } }
         public static int PendingCount { get { return Pending.Count; } }
+        internal static int AcceptLoopCount { get { return Volatile.Read(ref _acceptLoopCount); } }
         /// <summary>Connections turned away because every seat was taken.</summary>
         public static int Refused { get { return _refused; } }
         public static string LastError { get { return _lastError; } }
@@ -39,24 +42,29 @@ namespace IFZ.ModPack
         public static bool Start(int port)
         {
             Stop();
+            TcpListener listener = null;
             try
             {
-                _listener = new TcpListener(IPAddress.Any, port);
-                _listener.Server.SetSocketOption(SocketOptionLevel.Socket,
+                listener = new TcpListener(IPAddress.Any, port);
+                listener.Server.SetSocketOption(SocketOptionLevel.Socket,
                     SocketOptionName.ReuseAddress, true);
-                _listener.Start(16);
+                listener.Start(16);
             }
             catch (Exception e)
             {
                 _lastError = "listen: " + e.Message;
                 ModPackLog.Warn("net server: " + _lastError);
+                if (listener != null) try { listener.Stop(); } catch (Exception) { }
                 _listener = null;
                 return false;
             }
-            try { _port = ((IPEndPoint)_listener.LocalEndpoint).Port; }
+            try { _port = ((IPEndPoint)listener.LocalEndpoint).Port; }
             catch (Exception) { _port = port; }
+            _lastError = "";
+            _listener = listener;
+            int generation = Interlocked.Increment(ref _generation);
             _running = true;
-            _thread = new Thread(AcceptLoop);
+            _thread = new Thread(new ThreadStart(delegate { AcceptLoop(listener, generation); }));
             _thread.IsBackground = true;
             _thread.Start();
             ModPackLog.Info("net server listening on " + port
@@ -64,42 +72,54 @@ namespace IFZ.ModPack
             return true;
         }
 
-        private static void AcceptLoop()
+        private static bool IsCurrent(int generation)
         {
-            while (_running)
+            return _running && Volatile.Read(ref _generation) == generation;
+        }
+
+        private static void AcceptLoop(TcpListener listener, int generation)
+        {
+            Interlocked.Increment(ref _acceptLoopCount);
+            try
             {
-                TcpClient client = null;
-                try { client = _listener.AcceptTcpClient(); }
-                catch (Exception e)
+                while (IsCurrent(generation))
                 {
-                    if (!_running) return;
-                    _lastError = "accept: " + e.Message;
-                    // A transient accept error must not spin at 100% CPU.
-                    Thread.Sleep(50);
-                    continue;
-                }
-                if (client == null) continue;
-                try
-                {
-                    client.NoDelay = true;
-                    // Seat check happens here so a full room never reaches the main thread.
-                    if (NetPeerRegistry.Full)
+                    TcpClient client = null;
+                    try { client = listener.AcceptTcpClient(); }
+                    catch (Exception e)
                     {
-                        _refused++;
-                        ModPackLog.Warn("net server: refused a connection, room full ("
-                                        + NetPeerRegistry.ActiveCount + "/"
-                                        + NetPeerRegistry.MaxPeers + ")");
-                        try { client.Close(); } catch (Exception) { }
+                        if (!IsCurrent(generation)) return;
+                        _lastError = "accept: " + e.Message;
+                        // A transient accept error must not spin at 100% CPU.
+                        Thread.Sleep(50);
                         continue;
                     }
-                    Pending.Enqueue(client);
-                }
-                catch (Exception e)
-                {
-                    _lastError = "queue: " + e.Message;
-                    try { client.Close(); } catch (Exception) { }
+                    if (client == null) continue;
+                    try
+                    {
+                        client.NoDelay = true;
+                        // Stop/restart invalidates this accept before it can leak into a
+                        // later room's pending queue.
+                        if (!IsCurrent(generation)) { client.Close(); return; }
+                        if (NetPeerRegistry.Full)
+                        {
+                            Interlocked.Increment(ref _refused);
+                            ModPackLog.Warn("net server: refused a connection, room full ("
+                                            + NetPeerRegistry.ActiveCount + "/"
+                                            + NetPeerRegistry.MaxPeers + ")");
+                            client.Close();
+                            continue;
+                        }
+                        Pending.Enqueue(client);
+                    }
+                    catch (Exception e)
+                    {
+                        _lastError = "queue: " + e.Message;
+                        try { client.Close(); } catch (Exception) { }
+                    }
                 }
             }
+            finally { Interlocked.Decrement(ref _acceptLoopCount); }
         }
 
         /// <summary>
@@ -115,9 +135,19 @@ namespace IFZ.ModPack
         public static void Stop()
         {
             _running = false;
-            try { if (_listener != null) _listener.Stop(); }
-            catch (Exception) { }
+            Interlocked.Increment(ref _generation);
+            TcpListener listener = _listener;
+            Thread thread = _thread;
             _listener = null;
+            _thread = null;
+            try { if (listener != null) listener.Stop(); }
+            catch (Exception) { }
+            try
+            {
+                if (thread != null && thread != Thread.CurrentThread)
+                    thread.Join(1000);
+            }
+            catch (Exception) { }
             TcpClient leftover;
             while (Pending.TryDequeue(out leftover))
                 try { leftover.Close(); } catch (Exception) { }

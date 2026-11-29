@@ -11,6 +11,8 @@ namespace IFZ.ModPack
         public string Id;      // Character.Id - stable across a shared save
         public float X, Z;
         public string Owner;   // seat this person's squad belongs to (null = NPC / horde)
+        public string Info = "";
+        public bool Soldier;
     }
 
     /// <summary>
@@ -46,6 +48,10 @@ namespace IFZ.ModPack
         private static string _why = "not bound";
 
         private static readonly Dictionary<string, object> Index = new Dictionary<string, object>();
+        private static readonly Dictionary<string, float> Definitions = new Dictionary<string, float>();
+        private static readonly Dictionary<string, UnitState> Pending = new Dictionary<string, UnitState>();
+        private static readonly Dictionary<string, bool> Roles = new Dictionary<string, bool>();
+        public static Func<UnitState, object> Spawn;
         private static int _cursor;
         private static int _driven;
         private static int _missing;
@@ -105,6 +111,8 @@ namespace IFZ.ModPack
         {
             _bound = false;
             Index.Clear();
+            Definitions.Clear(); Pending.Clear();
+            Roles.Clear();
             _cursor = 0;
             _driven = _missing = 0;
             _why = "unbound";
@@ -140,7 +148,7 @@ namespace IFZ.ModPack
             var all = new List<object>();
             AddFrom(_citizens, "Controllers.CharacterLogic.CitizensController", all);
             AddFrom(_workers, "Gameplay.Units.Player.Workers.WorkersController", all);
-            return all;
+            return new List<object>(new HashSet<object>(all));
         }
 
         private static void AddFrom(PropertyInfo prop, string typeName, List<object> into)
@@ -158,7 +166,19 @@ namespace IFZ.ModPack
             catch (Exception) { }
         }
 
-        private static UnitState Describe(object character)
+        public static List<UnitState> CollectFull()
+        {
+            var result = new List<UnitState>();
+            if (!_bound) return result;
+            foreach (object character in Gather())
+            {
+                UnitState state = Describe(character, true);
+                if (state != null) result.Add(state);
+            }
+            return result;
+        }
+
+        private static UnitState Describe(object character, bool full = false)
         {
             try
             {
@@ -166,7 +186,17 @@ namespace IFZ.ModPack
                 if (string.IsNullOrEmpty(id)) return null;
                 float x, z;
                 if (!ReadPosition(character, out x, out z)) return null;
-                return new UnitState { Id = id, X = x, Z = z };
+                string info = "";
+                float last;
+                if (full || !Definitions.TryGetValue(id, out last)
+                    || UnityEngine.Time.unscaledTime-last >= 5f || UnityEngine.Time.unscaledTime < last)
+                {
+                    object data = GameBridge.Member(character, "CharacterInfo");
+                    if (data != null) info = Newtonsoft.Json.JsonConvert.SerializeObject(data);
+                    if (!full) Definitions[id] = UnityEngine.Time.unscaledTime;
+                }
+                return new UnitState { Id = id, X = x, Z = z, Owner = NetPopulation.OwnerOf(character),
+                    Info = info, Soldier = Convert.ToBoolean(GameBridge.Member(character, "IsSoldier") ?? false) };
             }
             catch (Exception) { return null; }
         }
@@ -176,7 +206,8 @@ namespace IFZ.ModPack
             x = z = 0f;
             try
             {
-                object v = _position.GetValue(character, null);
+                object target = _transform == null ? character : _transform.GetValue(character, null);
+                object v = target == null ? null : _position.GetValue(target, null);
                 if (v == null) return false;
                 UnityEngine.Vector3 p = (UnityEngine.Vector3)v;
                 x = p.x;
@@ -205,13 +236,43 @@ namespace IFZ.ModPack
                 object character;
                 if (!Index.TryGetValue(state.Id, out character) || character == null)
                 {
-                    _missing++;
-                    continue;
+                    UnitState definition;
+                    if (!string.IsNullOrEmpty(state.Info)) Pending[state.Id] = state;
+                    if (!Pending.TryGetValue(state.Id, out definition)) definition = state;
+                    definition.X = state.X; definition.Z = state.Z;
+                    character = Spawn == null || string.IsNullOrEmpty(definition.Info) ? null : Spawn(definition);
+                    if (character == null) { _missing++; continue; }
+                    Index[state.Id] = character;
+                    Pending.Remove(state.Id);
                 }
-                if (WritePosition(character, state.X, state.Z)) applied++;
+                if (!string.IsNullOrEmpty(state.Owner)) NetPopulation.Bind(character, state.Owner);
+                bool previousRole;
+                if (!Roles.TryGetValue(state.Id, out previousRole))
+                {
+                    bool currentRole = Convert.ToBoolean(GameBridge.Member(character, "IsSoldier") ?? false);
+                    if (currentRole != state.Soldier && !NetPopulation.SyncRole(character, state.Soldier)) continue;
+                    Roles[state.Id] = state.Soldier;
+                }
+                else if (previousRole != state.Soldier)
+                {
+                    if (!NetPopulation.SyncRole(character, state.Soldier)) continue;
+                    Roles[state.Id] = state.Soldier;
+                }
+                // Soldiers walk through the group driver; their definitions still travel
+                // here so the group can reference the same native character identities.
+                if (state.Soldier && NetGroups.Bound || WritePosition(character, state.X, state.Z)) applied++;
             }
             _driven = applied;
             return applied;
+        }
+
+        public static void ApplyPending()
+        {
+            if (Pending.Count == 0) return;
+            var batch = new List<UnitState>();
+            foreach (UnitState state in Pending.Values)
+            { batch.Add(state); if (batch.Count >= MaxPerTick) break; }
+            Apply(batch);
         }
 
         private static bool WritePosition(object character, float x, float z)

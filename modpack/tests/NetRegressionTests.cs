@@ -125,6 +125,70 @@ internal static class NetRegressionTests
             && rejectedCommands == 0, "命令数=" + rejectedCommands);
         rejected.Dispose();
 
+        Link malformedLink = new Link();
+        NetSession malformed = new NetSession(NetRole.Host, "net-regression");
+        int malformedSeatCalls = 0;
+        malformed.SeatFor = delegate { malformedSeatCalls++; return "p1"; };
+        malformed.HostOn(malformedLink, 42);
+        malformedLink.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new byte[0]));
+        bool malformedEscaped = false;
+        try { malformed.Tick(0.01f); }
+        catch (Exception) { malformedEscaped = true; }
+        check("network regression: malformed Hello is contained and closes only its session",
+            !malformedEscaped && malformed.Phase == NetPhase.Dropped && malformedSeatCalls == 0,
+            "no parser exception may escape the network pump or allocate a seat");
+        malformed.Dispose();
+
+        Link missingIdentityLink = new Link();
+        NetSession missingIdentity = new NetSession(NetRole.Host, "net-regression");
+        int missingIdentitySeats = 0;
+        missingIdentity.SeatFor = delegate { missingIdentitySeats++; return "p1"; };
+        missingIdentity.HostOn(missingIdentityLink, 42);
+        missingIdentityLink.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
+            .I32(NetSession.ProtoVersion).Text("net-regression").Text("same-version-old-client").Build()));
+        missingIdentity.Tick(0.01f);
+        check("network regression: current-protocol Hello requires stable identity fields before seating",
+            missingIdentity.Phase == NetPhase.Dropped && missingIdentitySeats == 0,
+            "a current build cannot silently fall back to display-name ownership");
+        missingIdentity.Dispose();
+
+        bool shortStringRejected = false;
+        try { new NetReader(new byte[] { 4, 0, 0, 0, (byte)'x' }).Text(); }
+        catch (System.IO.EndOfStreamException) { shortStringRejected = true; }
+        check("network regression: truncated wire strings are rejected instead of accepted partially",
+            shortStringRejected, "the declared UTF-8 byte length must be present in full");
+        bool oversizedVarRejected = false;
+        try { new NetReader(new byte[] { 0x80, 0x80, 0x80, 0x80, 0x10 }).Var(); }
+        catch (System.IO.IOException) { oversizedVarRejected = true; }
+        check("network regression: over-wide variable integers are rejected",
+            oversizedVarRejected, "a uint32 varint cannot carry bits beyond its fifth byte");
+
+        SteamLink malformedSteam = new SteamLink(77, false);
+        byte[] firstChunk = new byte[] { 0, 0, 0, 9, 0, 0, 0, 2, NetMsg.Snapshot };
+        byte[] mismatchedChunk = new byte[] { 0, 0, 0, 9, 0, 2, 0, 3, 0 };
+        bool steamChunkEscaped = false;
+        try
+        {
+            malformedSteam.Consume(firstChunk, firstChunk.Length);
+            malformedSteam.Consume(mismatchedChunk, mismatchedChunk.Length);
+        }
+        catch (Exception) { steamChunkEscaped = true; }
+        NetMessage malformedFrame;
+        check("network regression: inconsistent Steam chunk metadata is rejected without throwing",
+            !steamChunkEscaped && !malformedSteam.TryReceive(out malformedFrame),
+            "a frame's chunk count cannot change between packets");
+        malformedSteam.Dispose();
+
+        SteamLink emptyFrameSteam = new SteamLink(78, false);
+        byte[] emptyWorldReady = new byte[] { 0, 0, 0, 10, 0, 0, 0, 1, NetMsg.WorldReady };
+        emptyFrameSteam.Consume(emptyWorldReady, emptyWorldReady.Length);
+        NetMessage emptyFrame;
+        bool deliveredEmptyFrame = emptyFrameSteam.TryReceive(out emptyFrame);
+        check("network regression: Steam preserves the zero-payload WorldReady frame",
+            deliveredEmptyFrame && emptyFrame.Type == NetMsg.WorldReady && emptyFrame.Payload.Length == 0,
+            "the world-ready signal is a type-only frame and must request the post-load baseline");
+        emptyFrameSteam.Dispose();
+
         Link callbackLink = new Link();
         NetSession callbackSession = Host(callbackLink, "p1", false);
         callbackSession.OnActivated += delegate { callbackSession.Dispose(); };
@@ -158,6 +222,17 @@ internal static class NetRegressionTests
         check("网络回归：活动会话忽略重复Hello", repeat.Active && activations == 1,
             "激活次数=" + activations);
         repeat.Dispose();
+
+        Link delayedPumpLink = new Link();
+        NetSession delayedPump = Host(delayedPumpLink, "p1", false);
+        delayedPump.Tick(0.01f);
+        delayedPumpLink.Incoming.Enqueue(NetMessage.Ping(77));
+        delayedPump.Tick(NetSession.IdleTimeoutSec + 0.5f);
+        check("network regression: already received heartbeat is drained before idle timeout",
+            delayedPump.Active && delayedPumpLink.Sent.Exists(delegate(NetMessage m)
+                { return m.Type == NetMsg.Pong; }),
+            "a frame hitch cannot discard a queued peer heartbeat");
+        delayedPump.Dispose();
 
         Link cityLink = new Link();
         NetSession city = new NetSession(NetRole.Client, "net-regression");
@@ -199,6 +274,41 @@ internal static class NetRegressionTests
             if (cleanupPeer != null) cleanupPeer.Close();
             cleanupListener.Stop();
             cleanupDropped.Dispose();
+        }
+
+        TcpListener floodListener = new TcpListener(IPAddress.Loopback, 0);
+        TcpClient floodPeer = null, floodAccepted = null;
+        NetLink floodLink = null;
+        ManualResetEvent floodDropped = new ManualResetEvent(false);
+        try
+        {
+            floodListener.Start();
+            floodPeer = new TcpClient();
+            floodPeer.Connect(IPAddress.Loopback, ((IPEndPoint)floodListener.LocalEndpoint).Port);
+            floodAccepted = floodListener.AcceptTcpClient();
+            floodLink = NetLink.Accepted(floodAccepted);
+            floodLink.OnDropped += delegate { floodDropped.Set(); };
+            byte[] tiny = new byte[] { 0, 0, 0, 1, NetMsg.Ping };
+            NetworkStream floodStream = floodPeer.GetStream();
+            for (int i = 0; i < 2000; i++) floodStream.Write(tiny, 0, tiny.Length);
+            bool bounded = floodDropped.WaitOne(3000);
+            PropertyInfo queuedCountProperty = typeof(NetLink).GetProperty("QueuedMessageCount",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            int queuedCount = queuedCountProperty == null ? -1
+                : (int)queuedCountProperty.GetValue(floodLink, null);
+            int queueLimit = (int)(typeof(NetLink).GetField("MaxQueuedMessages",
+                BindingFlags.NonPublic | BindingFlags.Static)?.GetRawConstantValue() ?? 0);
+            check("network regression: TCP receive queue is bounded against a peer flooding frames",
+                bounded && queueLimit > 0 && queuedCount <= queueLimit,
+                "overflow drops the link instead of retaining an unbounded message backlog");
+        }
+        finally
+        {
+            if (floodLink != null) floodLink.Dispose();
+            if (floodAccepted != null) floodAccepted.Close();
+            if (floodPeer != null) floodPeer.Close();
+            floodListener.Stop();
+            floodDropped.Dispose();
         }
 
         float oldTime = UnityEngine.Time.unscaledTime;
@@ -279,6 +389,33 @@ internal static class NetRegressionTests
             graceful.JoinOn(new Link(), 42);
             Set("_session", graceful);
             Call("HandlePeerLeft", graceful, "peer left: closing");
+            MethodInfo rememberRoute = typeof(NetMenuConfig).GetMethod("RememberLobbyRoute");
+            MethodInfo relayFallback = typeof(NetMenuConfig).GetMethod("RelayFallbackFor");
+            string selectedSteam = "76561198000000077";
+            string fallbackCode = "ABC234";
+            bool routeApi = rememberRoute != null && relayFallback != null;
+            string found = "", unrelated = "";
+            if (routeApi)
+            {
+                rememberRoute.Invoke(null, new object[] { selectedSteam, fallbackCode });
+                found = (string)relayFallback.Invoke(null, new object[] { selectedSteam });
+                unrelated = (string)relayFallback.Invoke(null, new object[] { "76561198000000078" });
+                Set("_s", new MultiplayerSection { HostIp = selectedSteam, Port = 7777 });
+                NetSession failedSteam = new NetSession(NetRole.Client, "net-regression");
+                failedSteam.JoinOn(new SteamLink(ulong.Parse(selectedSteam), false), 42);
+                Set("_session", failedSteam);
+                Call("HandlePeerLeft", failedSteam, "could not reach peer: handshake stalled");
+            }
+            MultiplayerSection afterFallback = Get<MultiplayerSection>("_s");
+            check("network regression: failed lobby Steam handshake retries through that room's relay",
+                routeApi && found == fallbackCode && unrelated == "" && afterFallback != null
+                    && afterFallback.HostIp == fallbackCode && Get<bool>("_reconnectAllowed"),
+                "do not repeat a dead Steam route when the selected room advertises a relay");
+            if (rememberRoute != null) rememberRoute.Invoke(null, new object[] { selectedSteam, null });
+            NetSession fallbackSession = Get<NetSession>("_session");
+            if (fallbackSession != null) fallbackSession.Dispose();
+            Set("_session", null);
+            Set("_reconnectAllowed", false);
             check("网络回归：对方主动离开不重连", !Get<bool>("_reconnectAllowed"), "不重试已关房间");
         }
         finally

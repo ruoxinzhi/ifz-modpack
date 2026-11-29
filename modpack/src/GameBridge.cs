@@ -327,6 +327,8 @@ namespace IFZ.ModPack
         {
             Resolved.Clear();
             ResolvedAt.Clear();
+            _stockrooms = _citizens = null;
+            _lastResolveAttempt = -1f;
         }
 
         public static object ResolveType(Type wanted)
@@ -353,22 +355,47 @@ namespace IFZ.ModPack
             try
             {
                 Type pcType = ReflectionUtil.FindType("Zenject.ProjectContext");
-                if (pcType == null) return null;
-                PropertyInfo hasInstance = pcType.GetProperty("HasInstance",
-                    BindingFlags.Public | BindingFlags.Static);
-                if (hasInstance != null && !(bool)hasInstance.GetValue(null, null)) return null;
-                PropertyInfo instance = pcType.GetProperty("Instance",
-                    BindingFlags.Public | BindingFlags.Static);
-                if (instance == null) return null;
-                object context = instance.GetValue(null, null);
-                if (context == null) return null;
-                PropertyInfo container = pcType.GetProperty("Container",
-                    BindingFlags.Public | BindingFlags.Instance);
-                object di = container == null ? null : container.GetValue(context, null);
-                if (di == null) return null;
-                MethodInfo resolve = di.GetType().GetMethod("Resolve", new Type[] { typeof(Type) });
-                if (resolve == null) return null;
-                return resolve.Invoke(di, new object[] { wanted });
+                if (pcType != null)
+                {
+                    PropertyInfo hasInstance = pcType.GetProperty("HasInstance",
+                        BindingFlags.Public | BindingFlags.Static);
+                    if (hasInstance == null || (bool)hasInstance.GetValue(null, null))
+                    {
+                        PropertyInfo instance = pcType.GetProperty("Instance",
+                            BindingFlags.Public | BindingFlags.Static);
+                        object context = instance == null ? null : instance.GetValue(null, null);
+                        object value = ResolveFromContainer(Member(context, "Container"), wanted);
+                        if (value != null) return value;
+                    }
+                }
+            }
+            catch (Exception) { }
+
+            // GameInstaller owns time, groups and stockrooms in a SceneContext. A
+            // project container cannot resolve its children; retry the live scene
+            // containers rather than treating an installed hook as a working bridge.
+            try
+            {
+                Type sceneType = ReflectionUtil.FindType("Zenject.SceneContext");
+                if (sceneType == null) return null;
+                foreach (object scene in UnityEngine.Resources.FindObjectsOfTypeAll(sceneType))
+                {
+                    if (!Alive(scene)) continue;
+                    object value = ResolveFromContainer(Member(scene, "Container"), wanted);
+                    if (value != null) return value;
+                }
+            }
+            catch (Exception) { }
+            return null;
+        }
+
+        private static object ResolveFromContainer(object container, Type wanted)
+        {
+            if (container == null) return null;
+            try
+            {
+                MethodInfo resolve = container.GetType().GetMethod("Resolve", new[] { typeof(Type) });
+                return resolve == null ? null : resolve.Invoke(container, new object[] { wanted });
             }
             catch (Exception) { return null; }
         }

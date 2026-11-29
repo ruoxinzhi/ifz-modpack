@@ -35,6 +35,9 @@ namespace IFZ.ModPack
             public bool Alive = true;
             public object Structure;    // live Structure object (null offline)
             public int FallenDay;       // -1 while alive
+            public float Partial = 1f;
+            public bool Horizontal;
+            public float Length, Rotation;
         }
 
         private static readonly List<Base> Bases = new List<Base>();
@@ -45,6 +48,7 @@ namespace IFZ.ModPack
 
         public static IReadOnlyList<Base> All { get { return Bases; } }
         public static int Count { get { return Bases.Count; } }
+        public static int Revision { get; private set; }
         public static int AliveCount
         {
             get
@@ -82,6 +86,7 @@ namespace IFZ.ModPack
             for (int i = 0; i < Bases.Count; i++)
                 if (Bases[i].Key == key && Bases[i].Owner == owner)
                 {
+                    if (!Bases[i].Alive || Bases[i].X != x || Bases[i].Z != z) Revision++;
                     Bases[i].X = x;
                     Bases[i].Z = z;
                     Bases[i].Structure = structure;
@@ -95,6 +100,7 @@ namespace IFZ.ModPack
                 Structure = structure, Alive = true, FallenDay = -1
             };
             Bases.Add(b);
+            Revision++;
             return b;
         }
 
@@ -105,6 +111,7 @@ namespace IFZ.ModPack
             if (b == null || !b.Alive) return AliveCount == 0;
             b.Alive = false;
             b.FallenDay = day;
+            Revision++;
             return AliveCount == 0;
         }
 
@@ -126,6 +133,7 @@ namespace IFZ.ModPack
                 }
             b.Owner = newOwner;
             b.FallenDay = -1;                     // the world object stays where it is
+            Revision++;
             return true;
         }
 
@@ -160,6 +168,7 @@ namespace IFZ.ModPack
         {
             Bases.Clear();
             _waveCounter = 0;
+            Revision++;
         }
 
         /// <summary>
@@ -179,6 +188,7 @@ namespace IFZ.ModPack
                     Bases[i].FallenDay = -1;   // walked away, not destroyed
                     n++;
                 }
+            if (n > 0) Revision++;
             return n;
         }
 
@@ -252,6 +262,9 @@ namespace IFZ.ModPack
             public float X, Z;
             public bool Alive;
             public int FallenDay;
+            public float Partial = 1f;
+            public bool Horizontal;
+            public float Length, Rotation;
         }
 
         public static List<SaveData> Export()
@@ -263,7 +276,8 @@ namespace IFZ.ModPack
                 list.Add(new SaveData
                 {
                     Key = b.Key, Owner = b.Owner, X = b.X, Z = b.Z,
-                    Alive = b.Alive, FallenDay = b.FallenDay
+                    Alive = b.Alive, FallenDay = b.FallenDay,
+                    Partial = b.Partial, Horizontal = b.Horizontal, Length = b.Length, Rotation = b.Rotation
                 });
             }
             return list;
@@ -280,7 +294,13 @@ namespace IFZ.ModPack
                 SaveData s = list[i];
                 if (s == null || string.IsNullOrEmpty(s.Key)) continue;
                 Base b = Register(s.Key, s.Owner, s.X, s.Z, null);
-                if (b != null) { b.Alive = s.Alive; b.FallenDay = s.FallenDay; }
+                if (b != null)
+                {
+                    b.Alive = s.Alive; b.FallenDay = s.FallenDay;
+                    b.Partial = s.Partial > 0f && s.Partial <= 1f ? s.Partial : 1f;
+                    b.Horizontal = s.Horizontal;
+                    b.Length = s.Length; b.Rotation = s.Rotation;
+                }
             }
         }
 

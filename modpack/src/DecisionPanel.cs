@@ -281,6 +281,60 @@ namespace IFZ.ModPack
             }
         }
 
+        /// <summary>
+        /// 用官方弹窗展示一组当前可执行的动作：每个动作就是一个原生按钮，
+        /// 没有自建菜单、没有键盘抢占。超过 6 个只显示前 6 个，避免把原生弹窗撑破。
+        /// 返回 false 表示弹窗不可用或没有动作，调用方可以降级。
+        /// </summary>
+        public static bool ShowActions(string text, string title,
+                                       List<KeyValuePair<string, Action>> actions,
+                                       Action onClose)
+        {
+            if (actions == null || actions.Count == 0) return false;
+            if (!BindPopup() || _popup == null) return false;
+            try
+            {
+                // 与官方弹窗正文同一套行宽模型：716px / 16px ≈ 44.8em 一行。
+                string body = UiText.Cap(text ?? "", 12, 16, 716f);
+                var made = new List<object>();
+                int limit = Math.Min(actions.Count, 6);
+                for (int i = 0; i < limit; i++)
+                {
+                    KeyValuePair<string, Action> item = actions[i];
+                    if (string.IsNullOrEmpty(item.Key) || item.Value == null) continue;
+                    object settings = Activator.CreateInstance(_settingsType);
+                    _settingsText.Invoke(settings, new object[] { UiText.Clip(item.Key, 20f) });
+                    Action handler = item.Value;
+                    _settingsAction.Invoke(settings, new object[] { (Action)delegate
+                    {
+                        try { handler(); }
+                        catch (Exception e) { ModPackLog.Warn("mod action failed: " + e.Message); }
+                        if (onClose != null) onClose();
+                        CloseNative();
+                    } });
+                    made.Add(settings);
+                }
+                object close = Activator.CreateInstance(_settingsType);
+                _settingsText.Invoke(close, new object[] { "关闭" });
+                _settingsAction.Invoke(close, new object[] { (Action)delegate
+                {
+                    if (onClose != null) onClose();
+                    CloseNative();
+                } });
+                made.Add(close);
+
+                Array buttons = Array.CreateInstance(_settingsType, made.Count);
+                for (int i = 0; i < made.Count; i++) buttons.SetValue(made[i], i);
+                _popupShow.Invoke(_popup, new object[] { body, buttons, title ?? "操作" });
+                return true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("native action popup failed: " + ModPackLog.Detail(e));
+                return false;
+            }
+        }
+
         private static bool ShowNative(Decision d)
         {
             if (d == null || !BindPopup()) return false;

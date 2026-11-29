@@ -14,6 +14,8 @@ namespace IFZ.ModPack
     /// </summary>
     public static class NetMenuConfig
     {
+        private static readonly Dictionary<string, string> LobbyRelayFallbacks =
+            new Dictionary<string, string>(StringComparer.Ordinal);
         public const string RoleHost = "host";
         public const string RoleJoin = "join";
         public const string RoleOff = "off";
@@ -89,6 +91,22 @@ namespace IFZ.ModPack
             for (int i = 0; i < t.Length; i++)
                 if (NetLobby.CodeChars.IndexOf(t[i]) < 0) return false;
             return true;
+        }
+
+        /// <summary>Remember the relay advertised by the room row selected for this Steam id.</summary>
+        public static void RememberLobbyRoute(string steamId, string relayCode)
+        {
+            if (string.IsNullOrEmpty(steamId)) return;
+            if (string.IsNullOrEmpty(relayCode)) LobbyRelayFallbacks.Remove(steamId.Trim());
+            else LobbyRelayFallbacks[steamId.Trim()] = relayCode.Trim().ToUpperInvariant();
+        }
+
+        /// <summary>Return the selected room's relay fallback, never another room's.</summary>
+        public static string RelayFallbackFor(string steamId)
+        {
+            if (string.IsNullOrEmpty(steamId)) return "";
+            string relay;
+            return LobbyRelayFallbacks.TryGetValue(steamId.Trim(), out relay) ? relay : "";
         }
 
         /// <summary>

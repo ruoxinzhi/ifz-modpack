@@ -1,0 +1,394 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Reflection;
+using IFZ.ModPack;
+
+internal static class PopulationRegressionTests
+{
+    private static Type Population { get { return typeof(NetPatches).Assembly.GetType("IFZ.ModPack.NetPopulation"); } }
+    private static object Call(string name, params object[] args)
+    {
+        Type type = Population;
+        MethodInfo method = type == null ? null : type.GetMethod(name, BindingFlags.Public | BindingFlags.Static);
+        return method == null ? null : method.Invoke(null, args);
+    }
+    public sealed class Home
+    {
+        private readonly string _id;
+        public Home(string id) { _id = id; }
+        public string GetId() { return _id; }
+        public UnityEngine.Vector3 Position { get; set; } = new UnityEngine.Vector3(10, 0, 20);
+    }
+    public sealed class Housing { public object HouseValue; public object House { get { return HouseValue; } set { HouseValue = value; } } }
+    public sealed class Resident
+    {
+        public string Id { get; set; }
+        public bool IsChild { get; set; }
+        public bool IsSick { get; set; }
+        public bool IsUnderSquadProduction { get; set; }
+        public bool IsSoldier { get; set; }
+        public object CharacterInfo { get; set; }
+        public bool TextureApplied, ModelScaled;
+        public Housing HouseData { get; } = new Housing();
+        public UnityEngine.Vector3 Position { get; set; } = new UnityEngine.Vector3(10, 0, 20);
+        public float GetSquadCreationPriority() { return Id == "host-person" ? 1000 : 1; }
+    }
+    public sealed class NativeTransform { public UnityEngine.Vector3 position { get; set; } }
+    public sealed class NativeResident
+    {
+        public string Id { get; set; }
+        public NativeTransform transform { get; } = new NativeTransform();
+        public object CharacterInfo { get; } = new { CharacterId = "position-person", Age = 25 };
+        public bool IsSoldier { get; set; }
+    }
+    public sealed class CitizenRegistry
+    {
+        public readonly List<Resident> People = new List<Resident>();
+        public List<Resident> CitizensList { get { return People; } }
+        public IEnumerable Citizens { get { return People; } }
+        public void MakeBabies(int count, bool newborns)
+        { for (int i = 0; i < count; i++) People.Add(new Resident { Id = "child-" + People.Count, IsChild = true }); }
+    }
+    public sealed class Workers
+    {
+        private readonly CitizenRegistry _citizens;
+        public Workers(CitizenRegistry citizens) { _citizens = citizens; }
+        public Resident[] CreateNewWorkers(int amount, UnityEngine.Vector3 position)
+        {
+            var result = new Resident[amount];
+            for (int i = 0; i < amount; i++)
+            { result[i] = new Resident { Id = "worker-" + _citizens.People.Count }; _citizens.People.Add(result[i]); }
+            return result;
+        }
+    }
+    public sealed class Work
+    {
+        private readonly Home _home;
+        public Work(Home home) { _home = home; }
+        public List<Resident> Workers = new List<Resident>();
+        public object GetRelatedStructure() { return _home; }
+    }
+    public sealed class PriorityGroup { public List<Work> _works = new List<Work>(); }
+    public sealed class PriorityManager
+    {
+        public PriorityGroup[] _prioritiesWorks = { new PriorityGroup(), new PriorityGroup() };
+        public bool FindWork(Resident person)
+        {
+            for (int i = _prioritiesWorks.Length-1; i >= 0; i--)
+                foreach (var work in _prioritiesWorks[i]._works)
+                { work.Workers.Add(person); return true; }
+            return false;
+        }
+    }
+    public static void Run(Action<string, bool, string> check)
+    {
+        string owner = NetCoop.CurrentOwner;
+        var citizens = new CitizenRegistry();
+        var host = new Resident { Id = "host-person" };
+        citizens.People.Add(host);
+        var home = new Home("population-home");
+        var workers = new Workers(citizens);
+        try
+        {
+            Call("Reset");
+            NetCoop.BindStructure(home, "p1");
+            Call("Bind", host, "p0");
+            object refusal = Call("Seed", "p1", home, workers, citizens, 4, 2);
+            int adults = 0, children = 0;
+            foreach (var person in citizens.People)
+                if (string.Equals(Call("OwnerOf", person) as string, "p1", StringComparison.Ordinal))
+                { if (person.IsChild) children++; else adults++; }
+            check("独立居民：认领后按开局配置生成自己的成人和儿童",
+                Population != null && refusal == null && adults == 4 && children == 2
+                    && citizens.People.Count == 7 && ReferenceEquals(citizens.People[0], host),
+                "房主原有人口必须保留，新增居民归客人");
+            Call("Seed", "p1", home, workers, citizens, 4, 2);
+            check("独立居民：重试和更换总部不重复赠送人口", citizens.People.Count == 7,
+                "初始化完成状态属于玩家而不是每次认领请求");
+            bool housed = citizens.People.Count == 7;
+            foreach (var person in citizens.People)
+                if (!ReferenceEquals(person, host)) housed &= ReferenceEquals(person.HouseData.House, home);
+            check("独立居民：开局居民住进自己的总部", housed && host.HouseData.House == null,
+                "不能使用全局MainHeadquarter把客人居民送回房主基地");
+            var selected = Call("SelectRecruitWorkers", citizens.People, 4, "p1") as Array;
+            bool owned = selected != null && selected.Length == 4;
+            if (selected != null)
+                foreach (var person in selected)
+                    owned &= !ReferenceEquals(person, host) && !((Resident)person).IsChild;
+            check("独立居民：招募不会取走优先级更高的房主居民或儿童", owned,
+                "原生取人前必须按玩家归属筛选");
+            if (Population != null)
+            {
+                Population.GetField("Active").SetValue(null, (Func<bool>)(() => true));
+                Population.GetField("GuestMode").SetValue(null, (Func<bool>)(() => false));
+            }
+            var task = new Work(home);
+            object[] deniedArgs = { task, host, false };
+            object denied = Call("AssignmentPrefix", deniedArgs);
+            object allowed = citizens.People.Count > 1
+                ? Call("AssignmentPrefix", new object[] { task, citizens.People[1], false }) : null;
+            check("独立居民：生产和施工不能派入其他玩家的人",
+                denied is bool && !(bool)denied && allowed is bool && (bool)allowed,
+                "归属约束要在原生AddWorker边界执行");
+            object snapshot = Call("Export");
+            Call("Reset"); Call("Import", snapshot);
+            var restored = new Resident { Id = citizens.People.Count > 1 ? citizens.People[1].Id : "missing" };
+            check("独立居民：持久化按稳定人物ID恢复归属",
+                (Call("OwnerOf", restored) as string) == "p1", "不能依赖进程内对象地址");
+            var groups = new Gameplay.Units.SquadsController();
+            var squad = new OwnedSquad { Characters = new object[] { restored } };
+            groups.StubSquads.Add(squad);
+            var scene = new Zenject.SceneContext();
+            scene.Container.Values[typeof(Gameplay.Units.SquadsController)] = groups;
+            UnityEngine.Object[] oldScenes;
+            UnityEngine.Resources.All.TryGetValue(typeof(Zenject.SceneContext), out oldScenes);
+            try
+            {
+                UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = new UnityEngine.Object[] { scene };
+                GameBridge.ClearResolveCache(); NetHost.AttributePlayerSquads();
+                check("独立居民：新小队按成员归属登记而不是先误标成房主",
+                    NetCoop.OwnerOfSquad(NetHost.HandleOf(squad)) == "p1",
+                    "原生创建回调可能先于招募完成回调运行");
+            }
+            finally
+            {
+                if (oldScenes == null) UnityEngine.Resources.All.Remove(typeof(Zenject.SceneContext));
+                else UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = oldScenes;
+                GameBridge.ClearResolveCache();
+            }
+        }
+        finally
+        {
+            Call("Reset");
+            if (Population != null)
+            { Population.GetField("Active").SetValue(null, null); Population.GetField("GuestMode").SetValue(null, null); }
+            NetCoop.Enter(owner);
+        }
+        MirrorIdentity(check);
+        PriorityAssignment(check);
+        NativeCreation(check);
+    }
+
+    public sealed class OwnedSquad : Gameplay.Units.Group { public object[] Characters { get; set; } }
+
+    private static void PriorityAssignment(Action<string, bool, string> check)
+    {
+        var home = new Home("priority-owned-home"); var other = new Home("priority-other-home");
+        NetCoop.BindStructure(home, "p1"); NetCoop.BindStructure(other, "p0");
+        var person = new Resident { Id = "priority-person" }; NetPopulation.Bind(person, "p1");
+        var manager = new PriorityManager(); var mine = new Work(home); var theirs = new Work(other);
+        manager._prioritiesWorks[1]._works.Add(theirs); manager._prioritiesWorks[0]._works.Add(mine);
+        var oldActive = NetPopulation.Active; var oldGuest = NetPopulation.GuestMode;
+        var prefix = typeof(NetPopulation).GetMethod("PriorityPrefix");
+        var finalizer = typeof(NetPopulation).GetMethod("PriorityFinalizer");
+        try
+        {
+            NetPopulation.Active = () => true; NetPopulation.GuestMode = () => false;
+            object[] args = { manager, new object[] { person }, null };
+            if (prefix != null) prefix.Invoke(null, args);
+            bool assigned = manager.FindWork(person);
+            var error = new InvalidOperationException("priority failure");
+            object propagated = finalizer == null ? null : finalizer.Invoke(null, new[] { error, args[2] });
+            check("独立居民：自动优先级派工先筛选本人工作再选择",
+                assigned && mine.Workers.Count == 1 && theirs.Workers.Count == 0,
+                "仅在AddWorker末端拒绝会让原生优先级管理器误以为已经派工");
+            check("独立居民：嵌套优先级上下文在异常后恢复完整任务表",
+                ReferenceEquals(propagated, error) && manager._prioritiesWorks[1]._works.Count == 1
+                    && ReferenceEquals(manager._prioritiesWorks[1]._works[0], theirs),
+                "临时过滤不能永久丢失其他玩家的任务");
+        }
+        finally { NetPopulation.Active = oldActive; NetPopulation.GuestMode = oldGuest; }
+    }
+
+    private static void MirrorIdentity(Action<string, bool, string> check)
+    {
+        var state = new UnitState { Id = "citizen-stable-id", Owner = "p1", X = 12, Z = 34 };
+        var info = typeof(UnitState).GetField("Info");
+        const string metadata = "{\"CharacterId\":\"citizen-stable-id\",\"Name\":\"citizen\",\"Age\":25}";
+        if (info != null) info.SetValue(state, metadata);
+        var copy = NetCmd.DecUnits(NetCmd.EncUnits(new List<UnitState> { state }).Payload)[0];
+        check("居民镜像：网络保留原生人物身份和创建信息",
+            info != null && (string)info.GetValue(copy) == metadata,
+            "新居民不能只发送坐标而让客机永久报告找不到人物");
+        var group = new GroupState { Id = "owned-squad", Members = 2 };
+        var members = typeof(GroupState).GetField("CharacterIds");
+        if (members != null) members.SetValue(group, new[] { "citizen-a", "citizen-b" });
+        var groupCopy = NetCmd.DecGroups(NetCmd.EncGroups(new List<GroupState> { group }).Payload)[0];
+        var ids = members == null ? null : members.GetValue(groupCopy) as string[];
+        check("居民镜像：小队引用同一批人物身份而不是再造人数相同的副本",
+            ids != null && ids.Length == 2 && ids[0] == "citizen-a" && ids[1] == "citizen-b",
+            "小队快照必须保留原生CharacterId列表");
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Static;
+        var saved = new Dictionary<FieldInfo, object>();
+        Action<string, object> set = (name, value) =>
+        { var f = typeof(NetUnits).GetField(name, flags); if (!saved.ContainsKey(f)) saved[f] = f.GetValue(null); f.SetValue(null, value); };
+        var spawn = typeof(NetUnits).GetField("Spawn");
+        object oldSpawn = spawn == null ? null : spawn.GetValue(null);
+        try
+        {
+            NetUnits.Unbind();
+            set("_bound", true); set("_id", typeof(Resident).GetProperty("Id"));
+            set("_position", typeof(Resident).GetProperty("Position")); set("_transform", null);
+            if (spawn != null) spawn.SetValue(null, (Func<UnitState, object>)(s => new Resident { Id = s.Id }));
+            int applied = NetUnits.Apply(new List<UnitState> { copy });
+            object first = NetUnits.Find(copy.Id);
+            copy.X = 56; copy.Z = 78;
+            NetUnits.Apply(new List<UnitState> { copy });
+            var resident = NetUnits.Find(copy.Id) as Resident;
+            check("居民镜像：缺失人物创建一次后按稳定ID复用并更新位置",
+                applied == 1 && resident != null && ReferenceEquals(first, resident)
+                    && resident.Position.x == 56 && resident.Position.z == 78 && NetUnits.Indexed == 1,
+                "不能每帧生成新身体，也不能只增加missing计数");
+            var groupBound = typeof(NetGroups).GetField("_bound", flags);
+            object oldBound = groupBound.GetValue(null);
+            try
+            {
+                groupBound.SetValue(null, true);
+                using (var session = new NetSession(NetRole.Client, "unit-channel"))
+                {
+                    typeof(NetPatches).GetMethod("Wire", flags).Invoke(null, new object[] { session });
+                    session.OnUnits(NetCmd.EncUnits(new List<UnitState> {
+                        new UnitState { Id = "second-person", Owner = "p1", Info = "{}", X = 90, Z = 91 } }));
+                    check("居民镜像：小队同步启用时仍接收新人物创建资料",
+                        NetUnits.Find("second-person") != null,
+                        "小队身份引用依赖人物包，不能把整个通道关闭");
+                }
+            }
+            finally { groupBound.SetValue(null, oldBound); }
+            set("_id", typeof(NativeResident).GetProperty("Id"));
+            set("_transform", typeof(NativeResident).GetProperty("transform"));
+            set("_position", typeof(NativeTransform).GetProperty("position"));
+            var native = new NativeResident { Id = "position-person" };
+            native.transform.position = new UnityEngine.Vector3(31, 5, 47);
+            var described = typeof(NetUnits).GetMethod("Describe", flags).Invoke(null, new object[] { native, true }) as UnitState;
+            check("居民镜像：发送端从人物的Transform读取位置",
+                described != null && described.Id == "position-person" && described.X == 31 && described.Z == 47,
+                "Transform.position不能以Character为反射调用目标");
+            RoleChanges(check, set);
+        }
+        finally
+        {
+            NetUnits.Unbind(); foreach (var item in saved) item.Key.SetValue(null, item.Value);
+            if (spawn != null) spawn.SetValue(null, oldSpawn);
+        }
+    }
+
+    private static void RoleChanges(Action<string, bool, string> check, Action<string, object> set)
+    {
+        var scene = new Zenject.SceneContext();
+        var converter = new Gameplay.Units.Characters.CharactersConverter();
+        scene.Container.Values[typeof(Gameplay.Units.Characters.CharactersConverter)] = converter;
+        UnityEngine.Object[] oldScenes;
+        UnityEngine.Resources.All.TryGetValue(typeof(Zenject.SceneContext), out oldScenes);
+        try
+        {
+            UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = new UnityEngine.Object[] { scene };
+            GameBridge.ClearResolveCache(); NetUnits.Unbind();
+            set("_bound", true); set("_id", typeof(Resident).GetProperty("Id"));
+            set("_position", typeof(Resident).GetProperty("Position")); set("_transform", null);
+            var state = new UnitState { Id = "changing-role", Owner = "p1", Info = "{}", Soldier = true };
+            NetUnits.Apply(new List<UnitState> { state });
+            NetUnits.Apply(new List<UnitState> { state });
+            var person = NetUnits.Find(state.Id) as Resident;
+            check("居民镜像：招募后原有人物转为士兵且不重复移出工人表",
+                person != null && person.IsSoldier && converter.Soldiers == 1,
+                "人物坐标同步之外必须同步角色生命周期");
+            state.Soldier = false;
+            NetUnits.Apply(new List<UnitState> { state });
+            NetUnits.Apply(new List<UnitState> { state });
+            check("居民镜像：解散后原人物转回工人且只注册一次",
+                person != null && !person.IsSoldier && converter.Workers == 1,
+                "不能杀死解散成员或每包重复AddWorker");
+            converter.Soldiers = converter.Workers = 0; converter.DelayGroup = true;
+            state.Id = "role-before-group"; state.Soldier = true;
+            NetUnits.Apply(new List<UnitState> { state });
+            state.Soldier = false; NetUnits.Apply(new List<UnitState> { state });
+            check("居民镜像：编组包到达前解散也能恢复工人注册",
+                converter.Soldiers == 1 && converter.Workers == 1,
+                "原生IsSoldier依赖已入组，不能把未入组误当成已经恢复工人");
+        }
+        finally
+        {
+            if (oldScenes == null) UnityEngine.Resources.All.Remove(typeof(Zenject.SceneContext));
+            else UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = oldScenes;
+            GameBridge.ClearResolveCache();
+        }
+    }
+
+    private static void NativeCreation(Action<string, bool, string> check)
+    {
+        var bases = NetBases.Export();
+        UnityEngine.Object[] oldScenes;
+        UnityEngine.Resources.All.TryGetValue(typeof(Zenject.SceneContext), out oldScenes);
+        try
+        {
+            var scene = new Zenject.SceneContext();
+            var citizens = new Controllers.CharacterLogic.CitizensController();
+            var workers = new Gameplay.Units.Player.Workers.WorkersController();
+            scene.Container.Values[typeof(Controllers.CharacterLogic.CitizensController)] = citizens;
+            scene.Container.Values[typeof(Gameplay.Units.Player.Workers.WorkersController)] = workers;
+            UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = new UnityEngine.Object[] { scene };
+            GameBridge.ClearResolveCache();
+            NetBases.Register("mirror-native-home", "p1", 0, 0, new Home("mirror-native-home"));
+            var adult = NetPopulation.SpawnMirror(new UnitState { Id = "native-adult", Owner = "p1",
+                Info = "{\"CharacterId\":\"native-adult\",\"Age\":38,\"IsChild\":false}" }) as Resident;
+            var child = NetPopulation.SpawnMirror(new UnitState { Id = "native-child", Owner = "p1",
+                Info = "{\"CharacterId\":\"native-child\",\"Age\":5,\"IsChild\":true}" }) as Resident;
+            check("居民镜像：成人和儿童复用完整原生创建入口",
+                adult != null && adult.Id == "native-adult" && adult.TextureApplied
+                    && Convert.ToInt32(GameBridge.Member(adult.CharacterInfo, "Age")) == 38
+                    && child != null && child.IsChild && child.TextureApplied && child.ModelScaled,
+                "只调Factory会漏掉纹理、儿童缩放及原生注册步骤");
+        }
+        finally
+        {
+            NetBases.Import(bases);
+            if (oldScenes == null) UnityEngine.Resources.All.Remove(typeof(Zenject.SceneContext));
+            else UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = oldScenes;
+            GameBridge.ClearResolveCache();
+        }
+    }
+}
+
+namespace Gameplay.Units.Characters
+{
+    internal sealed class CharactersConverter
+    {
+        public int Soldiers, Workers;
+        public bool DelayGroup;
+        public void ConvertToSoldier(PopulationRegressionTests.Resident person) { person.IsSoldier = !DelayGroup; Soldiers++; }
+        public void ConvertToWorker(PopulationRegressionTests.Resident person) { person.IsSoldier = false; Workers++; }
+    }
+}
+
+namespace Controllers.CharacterLogic
+{
+    internal sealed class CharacterInfo
+    {
+        public string CharacterId { get; set; }
+        public int Age;
+        public bool IsChild;
+    }
+    internal sealed class CitizensController
+    {
+        public List<PopulationRegressionTests.Resident> Citizens { get; } = new List<PopulationRegressionTests.Resident>();
+        private void SpawnChild(CharacterInfo info)
+        { Citizens.Add(new PopulationRegressionTests.Resident { Id = info.CharacterId, IsChild = true,
+            CharacterInfo = info, TextureApplied = true, ModelScaled = true }); }
+    }
+}
+
+namespace Gameplay.Units.Player.Workers
+{
+    internal sealed class WorkersController
+    {
+        public List<PopulationRegressionTests.Resident> Workers { get; } = new List<PopulationRegressionTests.Resident>();
+        public PopulationRegressionTests.Resident CreateWorker(Controllers.CharacterLogic.CharacterInfo info)
+        {
+            var person = new PopulationRegressionTests.Resident { Id = info.CharacterId, TextureApplied = true,
+                CharacterInfo = new Controllers.CharacterLogic.CharacterInfo { CharacterId = info.CharacterId, Age = 99 } };
+            Workers.Add(person); return person;
+        }
+    }
+}

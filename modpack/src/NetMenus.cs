@@ -31,7 +31,10 @@ namespace IFZ.ModPack
         public static Func<string> MySeat;
         public static Func<string> StatusLine;
         public static Action ShowDiag;
+        public static Action RunSelfTest;
         public static Action ShowBoard;
+        /// <summary>Esc 菜单里的「Mod 操作」入口，交给官方弹窗呈现动作按钮。</summary>
+        public static Action ShowModActions;
         public static Action TideUp;
         public static Action TideDown;
         /// <summary>Flip the relation with the selected war target (default peace).</summary>
@@ -96,6 +99,7 @@ namespace IFZ.ModPack
         // The clone outlives placement; keeping it separately is what stops the 3s
         // re-inject loop that ticked 'pause menu button added' forever in the live log.
         private static object _placedClone;
+        private static object _pendingAnchor;
         private static int _pendingFrames;
 
         public static bool Installed { get { return _hasButton; } }
@@ -122,6 +126,10 @@ namespace IFZ.ModPack
                         new HarmonyMethod(typeof(NetMenus)
                             .GetMethod("AwakePostfix", BindingFlags.Public | BindingFlags.Static)));
                 }
+                MethodInfo show = t.GetMethod("ShowPanel", BindingFlags.Public | BindingFlags.Instance);
+                if (show != null)
+                    Harmony.Patch(show, null, new HarmonyMethod(typeof(NetMenus)
+                        .GetMethod("AwakePostfix", BindingFlags.Public | BindingFlags.Static)));
                 InjectExisting();
                 ModPackLog.Info("pause menu hook armed（联机入口在 Esc 菜单里）");
                 return 1;
@@ -145,6 +153,7 @@ namespace IFZ.ModPack
             _placedClone = null;
             _pendingClone = null;
             _pendingPanel = null;
+            _pendingAnchor = null;
             _pendingFrames = 0;
             _root = _panel = null;
             _statusLabel = _draftLabel = _roomCodeLabel = null;
@@ -291,6 +300,8 @@ namespace IFZ.ModPack
                 _setParent.Invoke(_pendingClone, new object[] { panelT, false });
             MethodInfo last = _pendingClone.GetType().GetMethod("SetAsLastSibling");
             if (last != null) last.Invoke(_pendingClone, null);
+            if (panelT != null && !HasLayoutGroup(panelT) && _pendingAnchor != null)
+                PlaceUnderList(_pendingClone, _pendingAnchor);
             object go = getMember(_pendingClone, "gameObject");
             if (go != null) SetActive(go, true);
             try
@@ -312,6 +323,7 @@ namespace IFZ.ModPack
             _placedClone = _pendingClone;
             _pendingClone = null;
             _pendingPanel = null;
+            _pendingAnchor = null;
         }
 
         private static object FindLiveMenu()
@@ -359,14 +371,10 @@ namespace IFZ.ModPack
                 // menuPanel is the whole left column (full screen height); settingsBtn's
                 // parent is the actual button list, which is what we want to sit under.
                 object templateT = AsTransform(templateGo);
-                object listT = GetParent(templateT);
-                if (listT == null
-                    || Comp(getMember(listT, "rect"), "height")
-                       > Comp(getMember(panelT, "rect"), "height") - 1f)
-                    listT = panelT;
+                object listT = ButtonParent(templateT, panelT);
                 // Leave the clone in the game's own list: the native layout component
                 // places the seven buttons, so manual coordinates can never match.
-                object hostT = panelT;
+                object hostT = listT;
                 if (_setParent != null) _setParent.Invoke(cloneT, new object[] { hostT, false });
                 SetName(clone, "IFZ.ModPack.CoopButton");
 
@@ -379,7 +387,8 @@ namespace IFZ.ModPack
 
                 step = "click";
                 object unityBtn = _buttonProp == null ? null : _buttonProp.GetValue(menuBtn, null);
-                if (!BindClick(unityBtn, delegate { Open(); }))
+                if (!BindNativeMenuClick(menuBtn)
+                    && !BindClick(unityBtn, delegate { Open(); }))
                 {
                     ModPackLog.Warn("pause button click binding unavailable");
                     Destroy(clone);
@@ -390,7 +399,9 @@ namespace IFZ.ModPack
                 // Deferred, because Awake runs before the menu has a real rect.
                 step = "layout";
                 _pendingClone = cloneT;
-                _pendingPanel = panelT;
+                _pendingPanel = hostT;
+                _pendingAnchor = AsTransform(GoOf(_exitButton == null
+                    ? template : (_exitButton.GetValue(menu) ?? template)));
                 _pendingFrames = 0;
                 _hasButton = true;
                 ModPackLog.Info("pause menu button added: 联机");
@@ -411,6 +422,33 @@ namespace IFZ.ModPack
                 catch (Exception) { }
             }
         }
+
+        private static object ButtonParent(object templateTransform, object fallback)
+        {
+            return GetParent(templateTransform) ?? fallback;
+        }
+
+        private static bool BindNativeMenuClick(object menuButton)
+        {
+            if (menuButton == null) return false;
+            try
+            {
+                MethodInfo add = menuButton.GetType().GetMethod("AddClickListener");
+                if (add == null || add.GetParameters().Length != 1) return false;
+                MethodInfo handler = typeof(NetMenus).GetMethod("OnNativeCoopClick",
+                    BindingFlags.Public | BindingFlags.Static);
+                Delegate action = Delegate.CreateDelegate(add.GetParameters()[0].ParameterType, handler);
+                add.Invoke(menuButton, new object[] { action });
+                return true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("pause native click binding failed: " + ModPackLog.Detail(e));
+                return false;
+            }
+        }
+
+        public static void OnNativeCoopClick(object unused) { Open(); }
 
         /// <summary>Plain button for when the game's own MenuButton cannot be cloned.</summary>
         private static bool AddFallback(object panelT)
@@ -742,6 +780,14 @@ namespace IFZ.ModPack
 
         private static void BuildFooter(object panel)
         {
+            // 「Mod 操作」用官方 DecisionPopup 的按钮承载诱饵/地雷/维修；
+            // 自建 HUD 撤掉后，这是这三个动作唯一的可达入口。
+            Button(panel, "Mod 操作", -190, -350, 180, 48, delegate
+            {
+                Close();   // 官方弹窗是模态的，先收起自建面板，免得两层叠在一起
+                try { if (ShowModActions != null) ShowModActions(); }
+                catch (Exception e) { ModPackLog.Warn("mod actions entry failed: " + e.Message); }
+            });
             Button(panel, "关闭", 0, -350, 180, 48, delegate { Close(); });
         }
 
@@ -806,9 +852,12 @@ namespace IFZ.ModPack
 
             Button(panel, "自检（哪一环断了）", -85, 70, 270, 46, delegate
             { Close(); Run(ShowDiag); });
-            // The host already sees the whole world; the board refused them at click time
-            // after looking like an available button. Do not offer it in the first place.
-            if (!hosting)
+            if (hosting)
+                Button(panel, "模拟客机自检", 148, 70, 150, 46, delegate
+                { Close(); Run(RunSelfTest); });
+            else
+                // The host already sees the whole world; the board refused them at click
+                // time after looking available. Do not offer it in the first place.
                 Button(panel, "态势板", 148, 70, 150, 46, delegate
                 { Close(); Run(ShowBoard); });
 
@@ -818,7 +867,7 @@ namespace IFZ.ModPack
             // Claiming a base is a guest action. Hiding it for the host beats refusing
             // the click with a paragraph of explanation.
             if (!hosting)
-                Button(panel, "认领选中的楼 · 作为我的基地", 0, -40, 480, 46,
+                Button(panel, "选择或更换我的总部", 0, -40, 480, 46,
                        delegate { Run(ClaimBase); Refresh(); });
             Button(panel, "离开联机", 0, -300, 480, 40, delegate { Run(Leave); Close(); });
 
@@ -1090,8 +1139,8 @@ namespace IFZ.ModPack
                 Func<string> seatOf = MySeat;
                 string mine = seatOf == null ? null : seatOf();
                 if (mine != null && NetBases.Of(mine) != null)
-                    return NetRegions.Line(mine) + " · 想换基地：点选另一栋楼再认领";
-                return "你还没有基地：先点选一栋楼，再点上面的「认领」。";
+                    return NetRegions.Line(mine) + " · 可在这里重新选择总部";
+                return "你还没有基地：加载完成后选择并确认自己的总部。";
             }
             catch (Exception) { return ""; }
         }

@@ -146,6 +146,14 @@ def parse(source, panel_w, panel_h):
                 c["group"] = "join"
             else:
                 c["group"] = None
+            # Keep mutually exclusive if/else arms distinct in the offline oracle.
+            before = source[max(0, m.start() - 220):m.start()]
+            if re.search(r"\bif\s*\(hosting\)\s*$", before):
+                c["branch"] = "hosting"
+            elif re.search(r"\belse\b[^{}]{0,220}$", before):
+                c["branch"] = "guest-hosting-else"
+            else:
+                c["branch"] = None
             # Real fallback colour: the SetColor call nearest before this control.
             cols = real_colours(source[:m.start()])
             c["fill"] = rgba(cols[-1]) if cols else None
@@ -213,6 +221,9 @@ def audit(controls, panel_w, panel_h):
             ga, gb = a.get("group"), b.get("group")
             if ga and gb and ga != gb:
                 continue          # 开房行与加入行互斥，位置重合是设计
+            ba, bb = a.get("branch"), b.get("branch")
+            if ba and bb and ba != bb:
+                continue
             ox = min(a["x"] + a["w"], b["x"] + b["w"]) - max(a["x"], b["x"])
             oy = min(a["y"] + a["h"], b["y"] + b["h"]) - max(a["y"], b["y"])
             if ox > 2 and oy > 2:

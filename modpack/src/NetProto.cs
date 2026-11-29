@@ -27,6 +27,7 @@ namespace IFZ.ModPack
         public const byte Event = 18;       // named room event (raid, siege, capture...)
         public const byte Ending = 19;      // host's room verdict, shown to every seat
         public const byte Combat = 20;      // changed wounds/deaths, host-authoritative
+        public const byte WorldReady = 21;  // guest scene loaded: request authoritative baseline again
     }
 
     /// <summary>Immutable received message; payload is still wire bytes.</summary>
@@ -115,9 +116,15 @@ namespace IFZ.ModPack
         {
             uint result = 0;
             int shift = 0;
-            while (true)
+            for (int index = 0; index < 5; index++)
             {
                 byte b = _r.ReadByte();
+                // A uint32 LEB128 value has at most five bytes.  The fifth
+                // byte contributes only four payload bits; accepting more
+                // would wrap the shift and turn malformed wire data into a
+                // valid value.
+                if (index == 4 && ((b & 0x80) != 0 || (b & 0x7F) > 0x0F))
+                    throw new IOException("over-wide variable integer");
                 result |= (uint)(b & 0x7F) << shift;
                 if ((b & 0x80) == 0) break;
                 shift += 7;
@@ -128,7 +135,9 @@ namespace IFZ.ModPack
         {
             int len = _r.ReadInt32();
             if (len < 0 || len > 64 * 1024) throw new IOException("bad string length " + len);
-            return Encoding.UTF8.GetString(_r.ReadBytes(len));
+            byte[] bytes = _r.ReadBytes(len);
+            if (bytes.Length != len) throw new EndOfStreamException("truncated string payload");
+            return Encoding.UTF8.GetString(bytes);
         }
 
         public bool HasMore()

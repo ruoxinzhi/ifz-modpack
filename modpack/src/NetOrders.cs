@@ -30,6 +30,16 @@ namespace IFZ.ModPack
     /// </summary>
     public static class NetOrders
     {
+        public const byte Enter = 1, AttackBuilding = 2, AttackGroup = 3, Follow = 4,
+            Disband = 5, ReturnHome = 6;
+        public sealed class Intent
+        {
+            public byte Kind;
+            public int Handle, TargetHandle;
+            public string StructureKey = "";
+            public float X, Z;
+            public bool Queued;
+        }
         private const string HarmonyId = "ifz.modpack.orders";
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
 
@@ -41,10 +51,12 @@ namespace IFZ.ModPack
 
         /// <summary>True while this machine is a guest in a live session.</summary>
         public static Func<bool> GuestMode;
+        public static Func<object, bool> CanControl;
         /// <summary>Group -> wire handle, 0 when the group is not one we sync.</summary>
         public static Func<object, int> HandleOf;
         /// <summary>Send one squad's destination to the host.</summary>
         public static Action<int, float, float> SendMove;
+        public static Action<Intent> SendIntent;
         /// <summary>One line for the player.</summary>
         public static Action<string> Say;
 
@@ -101,6 +113,29 @@ namespace IFZ.ModPack
                         .GetMethod("MoveSelectedPrefix", BindingFlags.Public | BindingFlags.Static)),
                     null);
                 applied++;
+                foreach (MethodInfo method in _squadsControllerType.GetMethods(
+                    BindingFlags.Public | BindingFlags.Instance))
+                {
+                    if (method.Name != "MoveSelected" && method.Name != "AttackGroupSelected"
+                        && method.Name != "AttackBuildingSelected" && method.Name != "FollowWithSelected"
+                        && method.Name != "DisbandAllSquads" && method.Name != "MoveToHqAllSquads") continue;
+                    Harmony.Patch(method, new HarmonyMethod(typeof(NetOrders)
+                        .GetMethod("IntentPrefix")), null);
+                    applied++;
+                }
+                MethodInfo allHome = _squadsControllerType.GetMethod("ReturnAllToHq");
+                if (allHome != null)
+                {
+                    Harmony.Patch(allHome, new HarmonyMethod(typeof(NetOrders).GetMethod("ReturnAllPrefix")), null);
+                    applied++;
+                }
+                MethodInfo select = _squadsControllerType.GetMethod("SquadSelected",
+                    BindingFlags.NonPublic | BindingFlags.Instance);
+                if (select != null)
+                {
+                    Harmony.Patch(select, new HarmonyMethod(typeof(NetOrders).GetMethod("SelectPrefix")), null);
+                    applied++;
+                }
             }
             catch (Exception e) { ModPackLog.Warn("order patch failed: " + e.Message); }
             _applied = applied;
@@ -123,6 +158,7 @@ namespace IFZ.ModPack
         /// </summary>
         public static bool MoveSelectedPrefix(object __instance, UnityEngine.Vector3 target)
         {
+            if (_mirror == 0 && !GuardSelectionPrefix(__instance)) return false;
             if (!IsGuest() || _mirror > 0) return true;
             try
             {
@@ -134,6 +170,155 @@ namespace IFZ.ModPack
             catch (Exception e) { ModPackLog.Warn("move order hook: " + e.Message); }
             // Let the native move run: the guest's screen must not wait for a round trip.
             return true;
+        }
+
+        public static bool SelectPrefix(object __0)
+        {
+            if (_mirror > 0 || CanControl == null || CanControl(__0)) return true;
+            Notify("这支小队属于其他玩家");
+            return false;
+        }
+
+        public static bool IntentPrefix(object __instance, MethodBase __originalMethod, object[] __args)
+        {
+            if (_mirror > 0 || !GuardSelectionPrefix(__instance)) return _mirror > 0;
+            if (!IsGuest()) return true;
+            string name = __originalMethod.Name;
+            byte kind = name == "MoveSelected" ? Enter : name == "AttackBuildingSelected" ? AttackBuilding
+                : name == "AttackGroupSelected" ? AttackGroup : name == "FollowWithSelected" ? Follow
+                : name == "DisbandAllSquads" ? Disband : ReturnHome;
+            object target = __args != null && __args.Length > 0 ? __args[0] : null;
+            if (kind == Enter && (target == null || !GameBridge.HasMember(target, "GetId")
+                && target.GetType().GetMethod("GetId", Type.EmptyTypes) == null))
+            { Notify("这项远征操作还不能同步，未执行本地指令"); return false; }
+            IList selected = _selectedSquads.GetValue(__instance) as IList;
+            if (selected == null || SendIntent == null) { Notify("原生操作通道未就绪"); return false; }
+            string key = kind == Enter || kind == AttackBuilding ? NetHeadquarters.Key(target) : "";
+            int targetHandle = kind == Follow || kind == AttackGroup
+                ? (HandleOf == null ? 0 : HandleOf(target)) : 0;
+            if ((kind == Enter || kind == AttackBuilding) && string.IsNullOrEmpty(key)
+                || (kind == Follow || kind == AttackGroup) && targetHandle == 0)
+            { Notify("目标的身份尚未同步，请稍后重试"); return false; }
+            UnityEngine.Vector3 point = __args != null && __args.Length > 1
+                && __args[1] is UnityEngine.Vector3 ? (UnityEngine.Vector3)__args[1] : new UnityEngine.Vector3();
+            bool queued = Convert.ToBoolean(GameBridge.Member(GameBridge.Member(__instance,
+                "_gameKeysController"), "IsShifPressed") ?? false);
+            foreach (object group in selected)
+            {
+                int handle = HandleOf == null ? 0 : HandleOf(group);
+                if (handle == 0) continue;
+                SendIntent(new Intent { Kind = kind, Handle = handle, TargetHandle = targetHandle,
+                    StructureKey = key, X = point.x, Z = point.z, Queued = queued });
+            }
+            // Orders with irreversible local effects (disband, scavenging on entry) wait
+            // for the host. The regular unit stream supplies their native presentation.
+            return false;
+        }
+
+        public static bool ReturnAllPrefix(object __instance, ref bool __result)
+        {
+            if (_mirror > 0 || CanControl == null) return true;
+            IEnumerable groups = GameBridge.Member(__instance, "Squads") as IEnumerable;
+            if (groups == null) { __result = false; return false; }
+            __result = true;
+            foreach (object group in groups)
+            {
+                if (!CanControl(group)) continue;
+                int handle = HandleOf == null ? 0 : HandleOf(group);
+                if (handle == 0) continue;
+                var intent = new Intent { Kind = ReturnHome, Handle = handle };
+                if (IsGuest())
+                {
+                    if (SendIntent == null) __result = false; else SendIntent(intent);
+                }
+                else
+                {
+                    string keep = NetCoop.CurrentOwner;
+                    try
+                    {
+                        NetCoop.Enter(NetCoop.OwnerOfSquad(handle));
+                        if (ExecuteIntent(intent) != null) __result = false;
+                    }
+                    finally { NetCoop.Enter(keep); }
+                }
+            }
+            return false;
+        }
+
+        public static string ExecuteIntent(Intent intent)
+        {
+            if (intent == null || intent.Kind < Enter || intent.Kind > ReturnHome) return "无效的小队指令";
+            string mine = NetCoop.CurrentOwner;
+            if (NetCoop.OwnerOfSquad(intent.Handle) != mine) return "那是别人的小队";
+            object group = NetHost.GroupByHandle(intent.Handle);
+            if (group == null) return "这支小队已经不存在";
+            object target = intent.Kind == AttackGroup || intent.Kind == Follow
+                ? NetHost.GroupByHandle(intent.TargetHandle)
+                : intent.Kind == Enter || intent.Kind == AttackBuilding
+                    ? NetBasesPatches.FindBuilding(intent.StructureKey) : null;
+            if (intent.Kind == ReturnHome)
+            {
+                NetBases.Base home = NetBases.Of(mine);
+                target = home == null ? null : home.Structure;
+            }
+            if (intent.Kind != Disband && target == null) return "目标已经不存在";
+            if (intent.Kind == AttackBuilding || intent.Kind == AttackGroup)
+            {
+                string other = intent.Kind == AttackGroup ? NetCoop.OwnerOfGroup(target) : NetCoop.OwnerOfStructure(target);
+                if (other != null && (other == mine || !NetPact.CanFight(mine, other)))
+                    return "不能攻击自己的单位或停战玩家";
+            }
+            string typeName = intent.Kind == Enter || intent.Kind == ReturnHome
+                ? (target.GetType().Name.IndexOf("Convoy", StringComparison.Ordinal) >= 0
+                    ? "MoveToConvoyStructureOrder" : "MoveToBuildingOrder")
+                : intent.Kind == AttackBuilding ? "AttackBuildingOrder" : intent.Kind == AttackGroup
+                    ? "AttackGroupOrder" : intent.Kind == Follow ? "FollowOrder" : "DisbandOrder";
+            Type orderType = ReflectionUtil.FindType("Gameplay.Units.Orders." + typeName);
+            if (orderType == null) return "原生指令类型不可用";
+            try
+            {
+                object order = null;
+                foreach (ConstructorInfo constructor in orderType.GetConstructors())
+                {
+                    ParameterInfo[] ps = constructor.GetParameters();
+                    if (intent.Kind == Disband ? ps.Length != 0
+                        : ps.Length == 0 || !ps[0].ParameterType.IsInstanceOfType(target)) continue;
+                    object[] args = new object[ps.Length];
+                    for (int i = 0; i < ps.Length; i++) args[i] = i == 0 ? target : ps[i].DefaultValue;
+                    order = constructor.Invoke(args); break;
+                }
+                if (order == null) return "原生指令参数不可用";
+                if (intent.Kind == Enter)
+                {
+                    FieldInfo point = orderType.GetField("MoveToPosition");
+                    if (point != null) point.SetValue(order, new UnityEngine.Vector3(intent.X, 0f, intent.Z));
+                }
+                object handler = GameBridge.Member(group, "OrdersHandlers");
+                MethodInfo give = handler == null ? null : handler.GetType().GetMethod("GiveOrder");
+                if (give == null) return "小队指令控制器不可用";
+                ParameterInfo[] parameters = give.GetParameters();
+                object[] values = new object[parameters.Length]; values[0] = order;
+                for (int i = 1; i < values.Length; i++)
+                    values[i] = parameters[i].Name == "clearOrders" ? (object)!intent.Queued
+                        : parameters[i].Name == "overrideClearByShifting" ? false
+                        : parameters[i].HasDefaultValue ? parameters[i].DefaultValue : (object)false;
+                BeginMirror();
+                try { give.Invoke(handler, values); }
+                finally { EndMirror(); }
+                return null;
+            }
+            catch (Exception e) { return "小队操作失败：" + (e.InnerException ?? e).Message; }
+        }
+
+        public static bool GuardSelectionPrefix(object __instance)
+        {
+            if (_mirror > 0 || CanControl == null) return true;
+            if (__instance == null || _selectedSquads == null) return false;
+            IList selected = _selectedSquads.GetValue(__instance) as IList;
+            if (selected == null) return false;
+            for (int i = selected.Count - 1; i >= 0; i--)
+                if (!CanControl(selected[i])) selected.RemoveAt(i);
+            return selected.Count > 0;
         }
 
         /// <summary>

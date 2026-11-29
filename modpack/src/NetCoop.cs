@@ -59,6 +59,7 @@ namespace IFZ.ModPack
         private static readonly Dictionary<string, Colony> Colonies =
             new Dictionary<string, Colony>();
         private static string _current = DefaultOwner;
+        private static bool _worldDirty;
 
         /// <summary>
         /// Squad handle -> the seat that owns it. Kept beside the colonies because the
@@ -68,6 +69,51 @@ namespace IFZ.ModPack
         /// targeting.
         /// </summary>
         private static readonly Dictionary<int, string> SquadOwner = new Dictionary<int, string>();
+        private static readonly Dictionary<string, string> StructureOwners = new Dictionary<string, string>();
+        public static int OwnershipRevision { get; private set; }
+
+        public static bool BindStructure(object structure, string owner)
+        {
+            if (structure == null || string.IsNullOrEmpty(owner)) return false;
+            string key;
+            try { key = NetHeadquarters.Key(structure); }
+            catch (Exception) { return false; }
+            if (string.IsNullOrEmpty(key)) return false;
+            string previous;
+            if (StructureOwners.TryGetValue(key, out previous) && previous != owner) return false;
+            if (!StructureOwners.TryGetValue(key, out previous) || previous != owner)
+            {
+                StructureOwners[key] = owner;
+                OwnershipRevision++;
+                MarkDirty();
+            }
+            return true;
+        }
+
+        public static string OwnerOfStructure(object structure)
+        {
+            if (structure == null) return null;
+            string key;
+            try { key = NetHeadquarters.Key(structure); }
+            catch (Exception) { return null; }
+            NetBases.Base headquarters = NetBases.Find(key);
+            if (headquarters != null) return headquarters.Owner;
+            string owner;
+            return key != null && StructureOwners.TryGetValue(key, out owner) ? owner : null;
+        }
+
+        public static Dictionary<string, string> ExportStructureOwners()
+        { return new Dictionary<string, string>(StructureOwners); }
+
+        public static void ImportStructureOwners(Dictionary<string, string> owners)
+        {
+            StructureOwners.Clear();
+            if (owners != null)
+                foreach (var entry in owners)
+                    if (!string.IsNullOrEmpty(entry.Key) && !string.IsNullOrEmpty(entry.Value))
+                        StructureOwners[entry.Key] = entry.Value;
+            OwnershipRevision++;
+        }
 
         /// <summary>Owner whose colony the next call operates on. Host switches this per command.</summary>
         public static string CurrentOwner { get { return _current; } }
@@ -628,10 +674,13 @@ namespace IFZ.ModPack
                         paper.Seats[kv.Key] = PackSeat(kv.Key, kv.Value);
                 }
                 Directory.CreateDirectory(directory);
+                paper.Structures = ExportStructureOwners();
+                paper.Population = NetPopulation.Export();
                 File.WriteAllText(Path.Combine(directory, CoopFile),
                     Newtonsoft.Json.JsonConvert.SerializeObject(paper,
                         Newtonsoft.Json.Formatting.Indented), System.Text.Encoding.UTF8);
-                C.Dirty = false;
+                foreach (Colony colony in Colonies.Values) colony.Dirty = false;
+                _worldDirty = false;
                 ModPackLog.VerboseInfo("coop saved | seats=" + Colonies.Count
                                        + " bases=" + NetBases.Count);
             }
@@ -665,6 +714,8 @@ namespace IFZ.ModPack
                     UnpackSeat(DefaultOwner, paper);
                 }
                 NetBases.Import(paper.Bases);
+                ImportStructureOwners(paper.Structures);
+                NetPopulation.Import(paper.Population);
                 NetPact.ImportPairs(paper.Pacts);
                 NetTrade.Import(paper.Convoys);
                 NetEnding.Import(paper.Ending);
@@ -676,7 +727,17 @@ namespace IFZ.ModPack
             }
         }
 
-        public static bool Dirty { get { return C.Dirty; } }
+        public static void MarkDirty() { _worldDirty = true; }
+
+        public static bool Dirty
+        {
+            get
+            {
+                if (_worldDirty) return true;
+                foreach (Colony colony in Colonies.Values) if (colony.Dirty) return true;
+                return false;
+            }
+        }
 
         public static void Reset()
         {
@@ -684,7 +745,11 @@ namespace IFZ.ModPack
             // stale colony behind would hand a reconnecting player someone else's queue.
             Colonies.Clear();
             SquadOwner.Clear();
+            StructureOwners.Clear();
+            OwnershipRevision++;
+            _worldDirty = false;
             _current = DefaultOwner;
+            NetPopulation.Reset();
             NetTreasury.Reset();
             NetBuild.Reset();
             NetAdopt.Reset();
@@ -703,6 +768,8 @@ namespace IFZ.ModPack
             // existing at once (a 1v1 save read by a room build) are handled in Load.
             public Dictionary<string, CoopSave> Seats;
             public string Owner;
+            public Dictionary<string, string> Structures;
+            public NetPopulation.SaveData Population;
             // Peace table. Saved with the colony file because a truce is a property of the
             // room, not of the running process: a reload used to put everyone back to war.
             public List<string> Pacts;

@@ -1,5 +1,6 @@
 using System;
 using System.Reflection;
+using HarmonyLib;
 
 namespace IFZ.ModPack
 {
@@ -18,6 +19,60 @@ namespace IFZ.ModPack
     /// </summary>
     public static class NetClock
     {
+        private const string HarmonyId = "ifz.modpack.clockinput";
+        private static readonly Harmony Harmony = new Harmony(HarmonyId);
+        public static Func<bool> GuestMode;
+        public static Action<byte> SendRequest;
+
+        public static void InstallInput()
+        {
+            Harmony.UnpatchAll(HarmonyId);
+            Type setter = ReflectionUtil.FindType("UI.Clock.TimeSpeedSetter");
+            if (setter == null) return;
+            foreach (string name in new[] { "TrySetTimeSpeed", "ChangeGameplayPauseState", "PauseGame" })
+            {
+                MethodInfo target = setter.GetMethod(name, BindingFlags.Public | BindingFlags.Instance);
+                if (target == null) continue;
+                string prefix = name == "TrySetTimeSpeed" ? "SpeedPrefix"
+                    : name == "PauseGame" ? "PausePrefix" : "TogglePrefix";
+                Harmony.Patch(target, new HarmonyMethod(typeof(NetClock).GetMethod(prefix)), null);
+            }
+        }
+
+        public static void RemoveInput()
+        {
+            Harmony.UnpatchAll(HarmonyId);
+            GuestMode = null; SendRequest = null;
+        }
+
+        private static bool Request(byte speed)
+        {
+            if (GuestMode == null || !GuestMode()) return true;
+            if (!NetHeadquarters.Selecting && SendRequest != null) SendRequest(speed);
+            return false;
+        }
+        public static bool SpeedPrefix(object __0) { return Request(Convert.ToByte(__0)); }
+        public static bool TogglePrefix() { return Request(HostSpeed <= 0f ? (byte)1 : (byte)0); }
+        public static bool PausePrefix() { return Request(0); }
+
+        public static string ApplyRequest(byte speed)
+        {
+            if (speed > 3) return "无效的时间速度";
+            object setter = GameBridge.Resolve("UI.Clock.TimeSpeedSetter");
+            if (setter == null) return "房主的时间控制尚未就绪";
+            try
+            {
+                PropertyInfo locked = setter.GetType().GetProperty("IsGameplayTimeChangingLocked");
+                if (locked != null && (bool)locked.GetValue(setter, null)) return "房主当前不能调整时间";
+                MethodInfo method = setter.GetType().GetMethod("TrySetTimeSpeed");
+                if (method == null) return "房主的时间接口不可用";
+                Type type = method.GetParameters()[0].ParameterType;
+                string name = new[] { "Pause", "Normal", "Medium", "Fast" }[speed];
+                method.Invoke(setter, new[] { Enum.Parse(type, name) });
+                return null;
+            }
+            catch (Exception e) { return "调整时间失败：" + (e.InnerException ?? e).Message; }
+        }
         /// <summary>How many hours of drift are tolerated before a correction.</summary>
         public static int HourTolerance = 3;
 
@@ -78,7 +133,7 @@ namespace IFZ.ModPack
 
                 _bound = _setDay != null && _setHour != null && _day != null
                          && _hourInt != null && _timeInstance != null;
-                _bound = _bound && _speed != null;
+                _bound = _bound && _speed != null && _setSpeed != null && _changerInstance != null;
                 if (!_bound) _why = "clock setters unavailable";
                 return _bound;
             }

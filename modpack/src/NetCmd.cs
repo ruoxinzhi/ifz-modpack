@@ -31,6 +31,16 @@ namespace IFZ.ModPack
         public const byte TruceSeat = 15;  // set the relation between my seat and one other
         public const byte Trade = 16;      // send a convoy: give X, ask for Y on the way home
         public const byte Contribute = 17; // put supplies into the shared room order
+        public const byte TimeSpeed = 18;  // native pause/speed intent, host adjudicated
+        public const byte SquadIntent = 19;
+
+        public static NetMessage EncSquadIntent(NetOrders.Intent intent, ushort command)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter().U16(command).U8(SquadIntent)
+                .U8(intent.Kind).I32(intent.Handle).I32(intent.TargetHandle).Text(intent.StructureKey)
+                .I32(NetFixed.FromMeters(intent.X)).I32(NetFixed.FromMeters(intent.Z))
+                .Bool(intent.Queued).Build());
+        }
 
         /// <summary>Which command a payload carries (the header is cmdId + kind).</summary>
         public static byte KindOf(byte[] payload)
@@ -172,11 +182,11 @@ namespace IFZ.ModPack
         /// <summary>The drag-a-floor claim: building, blueprint, style and the dragged share.</summary>
         public static NetMessage EncPartialAdapt(string draftId, string buildingId,
                                                  bool horizontal, float value, bool extra,
-                                                 ushort cmdId)
+                                                 ushort cmdId, float length = 0f, float rotation = 0f)
         {
             return new NetMessage(NetMsg.Command, new NetWriter()
                 .U16(cmdId).U8(PartialAdapt).Text(draftId ?? "").Text(buildingId ?? "")
-                .Bool(horizontal).F32(value).Bool(extra).Build());
+                .Bool(horizontal).F32(value).Bool(extra).F32(length).F32(rotation).Build());
         }
 
         /// <summary>Read a partial-adapt order back (asserted offline).</summary>
@@ -208,6 +218,21 @@ namespace IFZ.ModPack
                 .U16(cmdId).U8(ClaimBase)
                 .I32(NetFixed.FromMeters(x)).I32(NetFixed.FromMeters(z))
                 .Text(owner ?? "").F32(partial).Build());
+        }
+
+        public static NetMessage EncClaimSelected(string key, float x, float z, string owner,
+                                                 float partial, bool horizontal, ushort cmdId,
+                                                 float length = 0f, float rotation = 0f)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter().U16(cmdId).U8(ClaimBase)
+                .I32(NetFixed.FromMeters(x)).I32(NetFixed.FromMeters(z))
+                .Text(owner ?? "").F32(partial).Text(key ?? "").Bool(horizontal).F32(length).F32(rotation).Build());
+        }
+
+        public static NetMessage EncTimeSpeed(byte speed, ushort cmdId)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter().U16(cmdId)
+                .U8(TimeSpeed).U8(speed).Build());
         }
 
         /// <summary>
@@ -329,6 +354,9 @@ namespace IFZ.ModPack
                  .U16((ushort)Math.Max(0, g.Members))
                  .I32(g.Handle)
                  .U8(NetPeerRegistry.SlotOf(g.Owner));
+                string[] people = g.CharacterIds ?? new string[0];
+                w.U16((ushort)people.Length);
+                foreach (string id in people) w.Text(id);
             }
             return new NetMessage(NetMsg.Groups, w.Build());
         }
@@ -340,7 +368,7 @@ namespace IFZ.ModPack
             int count = r.U16();
             for (int i = 0; i < count; i++)
             {
-                list.Add(new GroupState
+                var group = new GroupState
                 {
                     Id = r.Text(),
                     Draft = r.Text(),
@@ -349,7 +377,12 @@ namespace IFZ.ModPack
                     Members = r.U16(),
                     Handle = r.I32(),
                     Owner = NetPeerRegistry.OwnerAtSlot(r.U8())
-                });
+                };
+                int people = r.U16();
+                if (people > 4096 || people > group.Members) throw new InvalidOperationException("invalid group membership");
+                group.CharacterIds = new string[people];
+                for (int p = 0; p < people; p++) group.CharacterIds[p] = r.Text();
+                list.Add(group);
             }
             return list;
         }
@@ -360,6 +393,10 @@ namespace IFZ.ModPack
         {
             public readonly List<NetPeer> Seats = new List<NetPeer>();
             public readonly List<string> Pacts = new List<string>();
+            public readonly List<NetBases.SaveData> Bases = new List<NetBases.SaveData>();
+            public bool HasBases;
+            public readonly Dictionary<string, string> Structures = new Dictionary<string, string>();
+            public bool HasStructures;
         }
 
         public static NetMessage EncRoster(List<NetPeer> peers, List<string> pacts)
@@ -384,6 +421,17 @@ namespace IFZ.ModPack
                 NetPeer p = peers == null || i >= peers.Count ? null : peers[i];
                 w.Text(p == null ? "" : (p.Key ?? ""));
             }
+            List<NetBases.SaveData> bases = NetBases.Export();
+            w.U16((ushort)bases.Count);
+            for (int i = 0; i < bases.Count; i++)
+            {
+                NetBases.SaveData b = bases[i];
+                w.Text(b.Key).Text(b.Owner).F32(b.X).F32(b.Z).Bool(b.Alive).I32(b.FallenDay)
+                 .F32(b.Partial).Bool(b.Horizontal).F32(b.Length).F32(b.Rotation);
+            }
+            Dictionary<string, string> structures = NetCoop.ExportStructureOwners();
+            w.I32(structures.Count);
+            foreach (var entry in structures) w.Text(entry.Key).Text(entry.Value);
             return new NetMessage(NetMsg.Roster, w.Build());
         }
 
@@ -417,6 +465,31 @@ namespace IFZ.ModPack
             }
             for (int i = 0; i < wire.Count; i++)
                 if (!string.IsNullOrEmpty(wire[i].Owner)) state.Seats.Add(wire[i]);
+            if (r.HasMore())
+            {
+                int bases = r.U16();
+                if (bases > 4096) throw new InvalidOperationException("invalid base roster");
+                for (int i = 0; i < bases; i++)
+                    state.Bases.Add(new NetBases.SaveData
+                    {
+                        Key = r.Text(), Owner = r.Text(), X = r.F32(), Z = r.F32(),
+                        Alive = r.Bool(), FallenDay = r.I32(), Partial = r.F32(), Horizontal = r.Bool(),
+                        Length = r.F32(), Rotation = r.F32()
+                    });
+                state.HasBases = true;
+            }
+            if (r.HasMore())
+            {
+                int countStructures = r.I32();
+                if (countStructures < 0 || countStructures > 16384)
+                    throw new InvalidOperationException("invalid structure roster");
+                for (int i = 0; i < countStructures; i++)
+                {
+                    string key = r.Text(), owner = r.Text();
+                    if (!string.IsNullOrEmpty(key) && !string.IsNullOrEmpty(owner)) state.Structures[key] = owner;
+                }
+                state.HasStructures = true;
+            }
             return state;
         }
 
@@ -430,7 +503,7 @@ namespace IFZ.ModPack
                 UnitState u = units[i];
                 w.Text(u.Id ?? "")
                  .I32(NetFixed.FromMeters(u.X)).I32(NetFixed.FromMeters(u.Z))
-                 .U8(NetPeerRegistry.SlotOf(u.Owner));
+                 .U8(NetPeerRegistry.SlotOf(u.Owner)).Bool(u.Soldier).Text(u.Info ?? "");
             }
             return new NetMessage(NetMsg.Units, w.Build());
         }
@@ -447,7 +520,7 @@ namespace IFZ.ModPack
                     Id = r.Text(),
                     X = NetFixed.ToMeters(r.I32()),
                     Z = NetFixed.ToMeters(r.I32()),
-                    Owner = NetPeerRegistry.OwnerAtSlot(r.U8())
+                    Owner = NetPeerRegistry.OwnerAtSlot(r.U8()), Soldier = r.Bool(), Info = r.Text()
                 });
             }
             return list;
@@ -506,7 +579,7 @@ namespace IFZ.ModPack
                 }
                 else if (op.Op == BuildingOp.OpAdopted)
                 {
-                    w.Text(op.DraftId ?? "");
+                    w.Text(op.DraftId ?? "").F32(op.Partial).Bool(op.Horizontal).F32(op.Length).F32(op.Rotation);
                 }
             }
             return new NetMessage(NetMsg.Buildings, w.Build());
@@ -537,6 +610,10 @@ namespace IFZ.ModPack
                 else if (op.Op == BuildingOp.OpAdopted)
                 {
                     op.DraftId = r.Text();
+                    op.Partial = r.F32(); op.Horizontal = r.Bool(); op.Length = r.F32(); op.Rotation = r.F32();
+                    if (float.IsNaN(op.Partial) || float.IsInfinity(op.Partial) || op.Partial <= 0f
+                        || op.Partial > 1f || !NetBasesPatches.ValidGeometry(op.Length, op.Rotation))
+                        throw new InvalidOperationException("invalid building geometry");
                 }
                 ops.Add(op);
             }
@@ -669,6 +746,10 @@ namespace IFZ.ModPack
             public Action<object, float, float> OrderMoveGroup;
             /// <summary>Claim a building as a coop HQ by world point. Returns null on success.</summary>
             public Func<float, float, string, float, string> ClaimBase;
+            public Func<string, float, float, string, float, bool, string> ClaimSelected;
+            public Func<string, float, float, string, float, bool, float, float, string> ClaimGeometry;
+            public Func<byte, string> SetTimeSpeed;
+            public Func<NetOrders.Intent, string> SquadIntent;
             /// <summary>Queue a native squad training at the barracks near a point.</summary>
             public Func<float, float, string, int, int, int[], string> Recruit;
             /// <summary>Same, with the training flag (1/0, or -1 when the guest did not send it).</summary>
@@ -701,17 +782,15 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
-        /// Refusal text when this squad belongs to somebody else. Unknown ownership is
-        /// allowed on purpose: squads created outside the barracks path (events, saves
-        /// written before seats existed) have no record, and refusing them would break
-        /// play that used to work.
+        /// Unattributed groups must not become everybody's troops. Native host squads
+        /// are attributed while collecting them; remote commands never infer ownership.
         /// </summary>
         private static string NotMine(int handle)
         {
             string owner = NetCoop.OwnerOfSquad(handle);
-            if (owner == null) return null;
+            if (owner == null) return "这支小队的归属尚未同步，暂时不能操作";
             string seat = NetCoop.CurrentOwner;
-            if (seat == null) return null;
+            if (seat == null) return "没有有效的玩家身份";
             return string.Equals(owner, seat, StringComparison.Ordinal) ? null : "那是别人的小队";
         }
 
@@ -724,6 +803,29 @@ namespace IFZ.ModPack
             {
                 switch (type)
                 {
+                    case SquadIntent:
+                        {
+                            var intent = new NetOrders.Intent { Kind = r.U8(), Handle = r.I32(),
+                                TargetHandle = r.I32(), StructureKey = r.Text(),
+                                X = ClampWorld(NetFixed.ToMeters(r.I32())), Z = ClampWorld(NetFixed.ToMeters(r.I32())),
+                                Queued = r.Bool() };
+                            string wrong = NotMine(intent.Handle);
+                            if (wrong != null) return EncResult(id, false, wrong);
+                            if (intent.Kind < NetOrders.Enter || intent.Kind > NetOrders.ReturnHome)
+                                return EncResult(id, false, "无效的小队指令");
+                            if (env.SquadIntent == null) return EncResult(id, false, "小队操作通道未就绪");
+                            string refusal = env.SquadIntent(intent);
+                            return EncResult(id, refusal == null, refusal ?? "squad order accepted");
+                        }
+                    case TimeSpeed:
+                        {
+                            byte speed = r.U8();
+                            if (speed > 3) return EncResult(id, false, "无效的时间速度");
+                            if (env.SetTimeSpeed == null) return EncResult(id, false, "时间接口未就绪");
+                            string refusal = env.SetTimeSpeed(speed);
+                            return refusal == null ? EncResult(id, true, "shared time updated")
+                                : EncResult(id, false, refusal);
+                        }
                     case Raid:
                         {
                             int handle = r.I32();
@@ -790,12 +892,25 @@ namespace IFZ.ModPack
                             float cz = ClampWorld(NetFixed.ToMeters(r.I32()));
                             r.Text();          // legacy owner field: the seat is authoritative
                             float partial = r.F32();
+                            string key = r.HasMore() ? r.Text() : "";
+                            bool horizontal = r.HasMore() && r.Bool();
+                            float length = r.HasMore() ? r.F32() : 0f;
+                            float rotation = r.HasMore() ? r.F32() : 0f;
+                            if (float.IsNaN(partial) || float.IsInfinity(partial)
+                                || partial <= 0f || partial > 1f)
+                                return EncResult(id, false, "总部面积无效");
                             // The base belongs to whoever sent the order. Trusting the
                             // payload let one player claim a building in another's name.
                             string owner = NetCoop.CurrentOwner;
                             if (string.IsNullOrEmpty(owner)) return EncResult(id, false, "没有座位");
-                            if (env.ClaimBase == null) return EncResult(id, false, "no claim channel");
-                            string refusal = env.ClaimBase(cx, cz, owner, partial);
+                            if (!NetBasesPatches.ValidGeometry(length, rotation)) return EncResult(id, false, "总部几何无效");
+                            if (env.ClaimBase == null && env.ClaimSelected == null && env.ClaimGeometry == null)
+                                return EncResult(id, false, "no claim channel");
+                            string refusal = env.ClaimGeometry != null
+                                ? env.ClaimGeometry(key, cx, cz, owner, partial, horizontal, length, rotation)
+                                : env.ClaimSelected != null
+                                ? env.ClaimSelected(key, cx, cz, owner, partial, horizontal)
+                                : env.ClaimBase(cx, cz, owner, partial);
                             return refusal == null
                                 ? EncResult(id, true, "base claimed")
                                 : EncResult(id, false, refusal);
@@ -880,8 +995,10 @@ namespace IFZ.ModPack
                             bool horizontal = r.Bool();
                             float share = r.F32();
                             bool extra = r.Bool();
+                            float length = r.HasMore() ? r.F32() : 0f;
+                            float rotation = r.HasMore() ? r.F32() : 0f;
                             string refusal = NetAdopt.StartPartial(buildingId, draftId,
-                                                                   horizontal, share, extra);
+                                                                   horizontal, share, extra, length, rotation);
                             return refusal == null
                                 ? EncResult(id, true, "partial adapt")
                                 : EncResult(id, false, refusal);

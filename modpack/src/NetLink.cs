@@ -37,6 +37,7 @@ namespace IFZ.ModPack
     {
         public const int HeaderBytes = 5;               // int32 length + byte type
         public const int MaxFrameBytes = 8 * 1024 * 1024; // full snapshot headroom
+        private const int MaxQueuedMessages = 1024;
 
         private TcpClient _client;
         private NetworkStream _stream;
@@ -46,6 +47,7 @@ namespace IFZ.ModPack
         private volatile bool _closed;
         private volatile bool _connected;
         private string _lastError = "";
+        private int _queuedMessages;
 
         // ---- heartbeat / latency ----
         private float _pingInterval = 1f;
@@ -59,6 +61,9 @@ namespace IFZ.ModPack
         public float RttMs { get { return _rttMs; } }
         public bool Connected { get { return _connected && !_closed; } }
         public string LastError { get { return _lastError; } }
+        internal int QueuedMessageCount { get { return Volatile.Read(ref _queuedMessages); } }
+        /// <summary>A reserved relay is not a guest until its first frame arrives.</summary>
+        public bool HasPendingMessages { get { return !_inbox.IsEmpty; } }
 
         public event Action<string> OnDropped;            // reason, raised once
 
@@ -328,6 +333,11 @@ namespace IFZ.ModPack
                     byte type = header[4];
                     byte[] payload = new byte[total - 1];
                     if (payload.Length > 0) ReadExact(payload, payload.Length);
+                    if (Interlocked.Increment(ref _queuedMessages) > MaxQueuedMessages)
+                    {
+                        Interlocked.Decrement(ref _queuedMessages);
+                        throw new IOException("receive queue limit exceeded");
+                    }
                     _inbox.Enqueue(new NetMessage(type, payload));
                 }
             }
@@ -353,7 +363,9 @@ namespace IFZ.ModPack
         /// <summary>Drain received messages; returns false when the queue was empty.</summary>
         public bool TryReceive(out NetMessage msg)
         {
-            return _inbox.TryDequeue(out msg);
+            if (!_inbox.TryDequeue(out msg)) return false;
+            Interlocked.Decrement(ref _queuedMessages);
+            return true;
         }
 
         /// <summary>Main-thread heartbeat: call every frame with unscaled seconds.</summary>

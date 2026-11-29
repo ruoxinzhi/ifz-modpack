@@ -38,6 +38,7 @@ namespace IFZ.ModPack
         }
 
         private static readonly List<Claim> Claims = new List<Claim>();
+        private static readonly Dictionary<string, BuildingOp> Completed = new Dictionary<string, BuildingOp>();
         private static readonly Dictionary<Type, MethodInfo> ExecuteCache =
             new Dictionary<Type, MethodInfo>();
 
@@ -149,6 +150,7 @@ namespace IFZ.ModPack
         public static void Reset()
         {
             Claims.Clear();
+            Completed.Clear();
             _nextHandle = 1;
         }
 
@@ -179,6 +181,7 @@ namespace IFZ.ModPack
                 object adapt = GameBridge.Resolve("Controllers.AdaptController");
                 if (adapt == null) return "接管失败：适配控制器不在场景里";
                 if (!NetBuild.AttachPurse(building)) return "接管失败：钱包无法接入";
+                if (!NetCoop.BindStructure(building, NetCoop.CurrentOwner)) return "接管失败：无法登记归属";
                 _startFullAdapt.Invoke(adapt, new[] { building, draft });
 
                 object work = _buildWork.GetValue(building, null);
@@ -308,24 +311,31 @@ namespace IFZ.ModPack
             for (int i = Claims.Count - 1; i >= 0; i--)
             {
                 Claim claim = Claims[i];
+                string keep = NetCoop.CurrentOwner;
                 try
                 {
+                    NetCoop.Enter(claim.Owner);
                     if (claim.Work == null) claim.Work = _buildWork.GetValue(claim.Building, null);
                     if (claim.Work == null || (bool)_isDone.Invoke(claim.Building, null))
                     {
-                        Finish(claim);
+                        if (!Finish(claim)) continue;
                         Claims.RemoveAt(i);
                         string key = _getId == null ? null
                             : _getId.Invoke(claim.Building, null) as string;
                         if (!string.IsNullOrEmpty(key))
-                            finished.Add(new BuildingOp
+                        {
+                            float partial, length, rotation; bool horizontal;
+                            NetBasesPatches.ReadGeometry(claim.Building, out partial, out horizontal, out length, out rotation);
+                            var op = new BuildingOp
                             {
-                                Op = BuildingOp.OpAdopted,
-                                Key = key,
-                                DraftId = claim.DraftId
-                            });
+                                Op = BuildingOp.OpAdopted, Key = key, DraftId = claim.DraftId,
+                                Partial = partial, Horizontal = horizontal, Length = length, Rotation = rotation
+                            };
+                            if (Remember(op)) finished.Add(op);
+                        }
                         continue;
                     }
+                    if (NetPopulation.Authoritative) continue;
                     object[] builders = NetBuild.BuilderSource == null
                         ? null : NetBuild.BuilderSource(claim.X, claim.Z);
                     claim.Builders = builders == null ? 0 : builders.Length;
@@ -337,19 +347,67 @@ namespace IFZ.ModPack
                 {
                     Claims.RemoveAt(i);
                 }
+                finally { NetCoop.Enter(keep); }
             }
             return finished;
         }
 
-        private static void Finish(Claim claim)
+        private static bool Finish(Claim claim)
         {
             try
             {
+                if (!NetBuild.CompleteOwnedStructure(claim.Building)) return false;
                 bool claimed = _isClaimed != null && (bool)_isClaimed.GetValue(claim.Building, null);
                 if (!claimed && _markClaimed != null) _markClaimed.Invoke(claim.Building, null);
                 ModPackLog.Info("adopted " + claim.DraftId + " (#" + claim.Handle + ")");
+                return true;
             }
-            catch (Exception e) { ModPackLog.Warn("adopt finish: " + e.Message); }
+            catch (Exception e) { ModPackLog.Warn("adopt finish: " + e.Message); return false; }
+        }
+
+        public static List<BuildingOp> CompletedSnapshot()
+        {
+            var result = new List<BuildingOp>();
+            if (!_bound || _buildings == null || _draft == null || _isClaimed == null || _isDone == null) return result;
+            object controller = GameBridge.Resolve("Controllers.BuildingsController");
+            IEnumerable buildings = controller == null ? null : _buildings.GetValue(controller, null) as IEnumerable;
+            if (buildings == null) return result;
+            foreach (object building in buildings)
+            {
+                if (building == null) continue;
+                try
+                {
+                    if (!(bool)_isClaimed.GetValue(building, null) || !(bool)_isDone.Invoke(building, null)) continue;
+                    string key = _getId.Invoke(building, null) as string;
+                    string draft = GameBridge.Member(_draft.GetValue(building, null), "Id") as string;
+                    if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(draft)) continue;
+                    if (NetCoop.OwnerOfStructure(building) == null && NetBases.HostSeat != null)
+                        NetCoop.BindStructure(building, NetBases.HostSeat);
+                    float partial, length, rotation; bool horizontal;
+                    NetBasesPatches.ReadGeometry(building, out partial, out horizontal, out length, out rotation);
+                    result.Add(new BuildingOp { Op = BuildingOp.OpAdopted, Key = key, DraftId = draft,
+                        Partial = partial, Horizontal = horizontal, Length = length, Rotation = rotation });
+                }
+                catch (Exception e) { ModPackLog.VerboseInfo("city building snapshot: " + e.Message); }
+            }
+            return result;
+        }
+
+        private static bool Remember(BuildingOp op)
+        {
+            BuildingOp old;
+            bool changed = !Completed.TryGetValue(op.Key, out old) || old.DraftId != op.DraftId
+                || Math.Abs(old.Partial-op.Partial) > 0.001f || old.Horizontal != op.Horizontal
+                || Math.Abs(old.Length-op.Length) > 0.001f || Math.Abs(old.Rotation-op.Rotation) > 0.001f;
+            if (changed) Completed[op.Key] = op;
+            return changed;
+        }
+
+        public static List<BuildingOp> CompletedChanges()
+        {
+            var result = new List<BuildingOp>();
+            foreach (BuildingOp op in CompletedSnapshot()) if (Remember(op)) result.Add(op);
+            return result;
         }
 
         private static void Execute(object work, object worker)
@@ -394,10 +452,10 @@ namespace IFZ.ModPack
         {
             if (_partialBound) return _materialField != null;
             _partialBound = true;
-            Type building = ReflectionUtil.FindType("Gameplay.Buildings.Building");
+            Type building = _buildingType ?? ReflectionUtil.FindType("Gameplay.Buildings.Building");
             if (building == null) return false;
             _materialField = building.GetField("BuildingMaterialChanger",
-                BindingFlags.NonPublic | BindingFlags.Instance);
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
             _partialProp = building.GetProperty("PartialBuildingHandler",
                 BindingFlags.Public | BindingFlags.Instance);
             _startAdapt = building.GetMethod("StartAdapt", BindingFlags.Public | BindingFlags.Instance);
@@ -443,22 +501,33 @@ namespace IFZ.ModPack
         /// value the player dragged instead of 1.
         /// </summary>
         public static string StartPartial(string buildingId, string draftId, bool horizontal,
-                                          float value, bool extra)
+                                          float value, bool extra, float length = 0f, float rotation = 0f)
         {
             if (!_bound) return "接管未就绪：" + _why;
+            if (float.IsNaN(value) || float.IsInfinity(value) || value <= 0f || value > 1f
+                || !NetBasesPatches.ValidGeometry(length, rotation)) return "改造面积或方向无效";
             if (!BindPartial()) return "局部改造接口缺失";
             if (string.IsNullOrEmpty(buildingId)) return "没有目标建筑";
             object building = FindLocalById(buildingId);
             if (building == null) return "本机找不到这栋楼";
             object draft = DraftById(draftId);
             if (draft == null) return "没有这个蓝图";
+            string owner = NetCoop.OwnerOfStructure(building);
+            if (owner != null && owner != NetCoop.CurrentOwner) return "这栋建筑属于其他玩家";
+            PropertyInfo can = building.GetType().GetProperty(extra ? "CanExtraAdapt" : "CanAdapt");
+            if (can == null || !(bool)can.GetValue(building, null)) return "这栋建筑当前不能改造";
+            if (extra && owner != NetCoop.CurrentOwner) return "只能追加改造自己的建筑";
+            for (int i = 0; i < Claims.Count; i++)
+                if (ReferenceEquals(Claims[i].Building, building)) return "这栋建筑已经在改造中";
+            if (!NetTreasury.Native) return "独立库房尚未就绪";
 
             if (value < 0.05f) value = 0.05f;
             if (value > 0.99f) value = 0.99f;
 
             try
             {
-                if (NetTreasury.Native) NetBuild.AttachPurse(building);
+                if (!NetCoop.BindStructure(building, NetCoop.CurrentOwner)) return "局部改造无法登记归属";
+                if (!NetBuild.AttachPurse(building)) return "无法接入改造使用的库房";
                 object material = _materialField.GetValue(building);
                 if (material == null) return "没有材质组件";
                 ParameterInfo[] styleParams = _setStyle.GetParameters();
@@ -467,6 +536,7 @@ namespace IFZ.ModPack
                 object style = Enum.Parse(styleParams[0].ParameterType,
                     horizontal ? "Horizontal" : "Vertical");
                 _setStyle.Invoke(material, new[] { style });
+                NetBasesPatches.ApplyGeometry(building, length, rotation);
                 if (_setProgress != null) _setProgress.Invoke(material, new object[] { true });
                 if (_setCompleted != null) _setCompleted.Invoke(material, new object[] { false });
 
@@ -483,6 +553,14 @@ namespace IFZ.ModPack
                 {
                     _startAdapt.Invoke(building, new[] { draft });
                 }
+                object work = extra ? GameBridge.Member(building, "ExtraAdaptationWork")
+                    : _buildWork.GetValue(building, null);
+                if (work == null) return "原生改造没有创建施工任务";
+                NetBuild.IsolateFromHost(work);
+                float x, z;
+                if (!NetPick.PositionOf(building, out x, out z)) return "无法取得工地位置";
+                Claims.Add(new Claim { Handle = _nextHandle++, Building = building, Work = work,
+                    DraftId = draftId, Owner = NetCoop.CurrentOwner, X = x, Z = z });
                 ModPackLog.Info("partial adapt: " + draftId + " at " + value.ToString("0.00")
                                 + (extra ? " (extra)" : ""));
                 return null;
@@ -499,7 +577,8 @@ namespace IFZ.ModPack
         /// Apply an adoption the peer reported: the local copy of that building is
         /// adapted through the native call, so both screens show the same house.
         /// </summary>
-        public static bool ApplyAdopted(string key, string draftId)
+        public static bool ApplyAdopted(string key, string draftId, float partial = 1f,
+            bool horizontal = false, float length = 0f, float rotation = 0f)
         {
             LastApplyError = null;
             if (!_bound) { LastApplyError = "接管未就绪：" + _why; return false; }
@@ -508,23 +587,42 @@ namespace IFZ.ModPack
             if (building == null) { LastApplyError = "本机找不到这栋楼"; return false; }
             object draft = DraftById(draftId);
             if (draft == null) { LastApplyError = "没有这个蓝图"; return false; }
+            string keep = NetCoop.CurrentOwner;
             try
             {
-                if (NetTreasury.Native) NetBuild.AttachPurse(building);
+                string owner = NetCoop.OwnerOfStructure(building) ?? NetBases.HostSeat ?? "p0";
+                NetCoop.Enter(owner);
+                object purse = NetEconomy.PurseFor(owner);
+                if (purse != null) NetEconomy.BindStructure(building, purse);
+                else if (NetEconomy.Active != null && NetEconomy.Active())
+                { LastApplyError = "建筑主人的库房尚未就绪"; return false; }
+                float current, currentLength, currentRotation; bool currentHorizontal;
+                NetBasesPatches.ReadGeometry(building, out current, out currentHorizontal,
+                    out currentLength, out currentRotation);
+                bool matches = (bool)_isDone.Invoke(building, null)
+                    && string.Equals(GameBridge.Member(_draft.GetValue(building, null), "Id") as string, draftId,
+                        StringComparison.Ordinal)
+                    && Math.Abs(current-partial) < 0.001f && currentHorizontal == horizontal
+                    && Math.Abs(currentLength-length) < 0.001f && Math.Abs(currentRotation-rotation) < 0.001f;
+                if (matches) return true;
                 MethodInfo adapt = building.GetType().GetMethod("AdaptImmediately",
                     BindingFlags.Public | BindingFlags.Instance);
                 if (adapt == null) return false;
+                NetBasesPatches.ApplyGeometry(building, length, rotation);
                 ParameterInfo[] ps = adapt.GetParameters();
                 object[] args = new object[ps.Length];
                 args[0] = draft;
                 for (int i = 1; i < ps.Length; i++)
                     args[i] = ps[i].ParameterType.IsValueType
                         ? Activator.CreateInstance(ps[i].ParameterType) : null;
-                if (ps.Length > 1) args[1] = Enum.ToObject(ps[1].ParameterType, 0);   // AdaptationStyle.Vertical
-                if (ps.Length > 2) args[2] = 1f;                                      // fully adapted
+                if (ps.Length > 1) args[1] = Enum.Parse(ps[1].ParameterType, horizontal ? "Horizontal" : "Vertical");
+                if (ps.Length > 2) args[2] = partial;
                 if (ps.Length > 3) args[3] = true;
                 if (ps.Length > 4) args[4] = true;                                    // force
                 adapt.Invoke(building, args);
+                if (!(bool)_isDone.Invoke(building, null))
+                { LastApplyError = "原生建筑改造未完成"; return false; }
+                if (purse != null) NetEconomy.BindStructure(building, purse);
                 // the guest's own copy must stop offering the same house, exactly like
                 // the host's copy does when it finishes the claim
                 bool claimed = _isClaimed != null && (bool)_isClaimed.GetValue(building, null);
@@ -537,6 +635,7 @@ namespace IFZ.ModPack
                 ModPackLog.Warn("adopt apply: " + e.Message);
                 return false;
             }
+            finally { NetCoop.Enter(keep); }
         }
 
         private static object FindLocalById(string key)

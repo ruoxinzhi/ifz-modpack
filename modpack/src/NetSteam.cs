@@ -47,6 +47,7 @@ namespace IFZ.ModPack
         private static MethodInfo _isRunning;
         private static FieldInfo _steamIdValue;
         private static ConstructorInfo _steamIdCtor;
+        private static IDisposable _requestCallback;
 
         public static bool Available { get { Ensure(); return _bound; } }
         public static string Unavailable { get; private set; }
@@ -186,6 +187,18 @@ namespace IFZ.ModPack
                     try { _allowRelay.Invoke(null, new object[] { true }); }
                     catch (Exception) { }   // relay is optional; direct still works
                 }
+                if (_bound)
+                {
+                    Type request = ReflectionUtil.FindType("Steamworks.P2PSessionRequest_t");
+                    Type callback = ReflectionUtil.FindType("Steamworks.Callback`1");
+                    if (request == null || callback == null)
+                        throw new InvalidOperationException("Steam session request callback unavailable");
+                    MethodInfo create = callback.MakeGenericType(request).GetMethod("Create");
+                    MethodInfo handler = typeof(SteamBridge).GetMethod("OnSessionRequest",
+                        BindingFlags.NonPublic | BindingFlags.Static).MakeGenericMethod(request);
+                    Delegate action = Delegate.CreateDelegate(create.GetParameters()[0].ParameterType, handler);
+                    _requestCallback = (IDisposable)create.Invoke(null, new object[] { action });
+                }
             }
             catch (Exception e)
             {
@@ -197,9 +210,19 @@ namespace IFZ.ModPack
         /// <summary>Force a fresh resolve (after a Steam restart, or in tests).</summary>
         public static void Rebond()
         {
+            if (_requestCallback != null) _requestCallback.Dispose();
+            _requestCallback = null;
             _tried = false;
             _bound = false;
             Unavailable = null;
+        }
+
+        private static void OnSessionRequest<T>(T request)
+        {
+            FieldInfo remoteField = typeof(T).GetField("m_steamIDRemote");
+            ulong remote = remoteField == null ? 0 : IdValue(remoteField.GetValue(request));
+            if (remote != 0 && SteamP2P.AcceptRequest(remote))
+                ModPackLog.Info("steam: incoming session request accepted");
         }
 
         public static bool Accept(ulong remote)
@@ -274,6 +297,7 @@ namespace IFZ.ModPack
         private static readonly List<ulong> PendingIds = new List<ulong>();
         private static byte[] _buffer;
         private static int _packetsThisTick;
+        public static Func<bool> AcceptIncoming;
 
         public static bool Available { get { return SteamBridge.Available; } }
         public static int LinkCount { get { return Links.Count; } }
@@ -295,6 +319,16 @@ namespace IFZ.ModPack
         {
             SteamLink link;
             return Links.TryGetValue(remote, out link) ? link : null;
+        }
+
+        public static bool AcceptRequest(ulong remote)
+        {
+            if (remote == 0) return false;
+            if (Links.ContainsKey(remote)) return SteamBridge.Accept(remote);
+            bool allowed = false;
+            try { allowed = AcceptIncoming != null && AcceptIncoming(); }
+            catch (Exception) { }
+            return allowed && SteamBridge.Accept(remote);
         }
 
         /// <summary>Guest side: open a link to a known SteamID and start talking.</summary>
@@ -323,7 +357,11 @@ namespace IFZ.ModPack
 
         public static void Reset()
         {
-            foreach (KeyValuePair<ulong, SteamLink> kv in Links) kv.Value.MarkClosed("reset");
+            foreach (KeyValuePair<ulong, SteamLink> kv in Links)
+            {
+                kv.Value.MarkClosed("reset");
+                SteamBridge.Close(kv.Key);
+            }
             Links.Clear();
             Pending.Clear();
             PendingIds.Clear();
@@ -346,6 +384,10 @@ namespace IFZ.ModPack
                 SteamLink link;
                 if (!Links.TryGetValue(remote, out link))
                 {
+                    bool allowed = false;
+                    try { allowed = AcceptIncoming != null && AcceptIncoming(); }
+                    catch (Exception) { }
+                    if (!allowed) continue;
                     // Unknown sender: accept the session so Steam stops dropping it, then
                     // queue a link for the host to wrap in a NetSession.
                     SteamBridge.Accept(remote);
@@ -367,6 +409,9 @@ namespace IFZ.ModPack
     {
         private const int ChunkHeader = 8;
         private const int MaxFrame = 8 * 1024 * 1024;
+        private const int MaxChunks = (MaxFrame + SteamBridge.ChunkBytes - 1) / SteamBridge.ChunkBytes;
+        private const int MaxAssemblies = 64;
+        private const int MaxAssemblyBytes = 16 * 1024 * 1024;
         private const float ReassemblyTimeout = 15f;
 
         private sealed class Assembly
@@ -382,6 +427,7 @@ namespace IFZ.ModPack
         private readonly bool _hostSide;
         private readonly ConcurrentQueue<NetMessage> _inbox = new ConcurrentQueue<NetMessage>();
         private readonly Dictionary<uint, Assembly> _assemblies = new Dictionary<uint, Assembly>();
+        private int _assemblyBytes;
         private volatile bool _closed;
         private uint _nextFrame = 1;
 
@@ -445,21 +491,21 @@ namespace IFZ.ModPack
         /// <summary>Called by the pump with one raw packet.</summary>
         public void Consume(byte[] buffer, int size)
         {
-            if (_closed || size <= ChunkHeader) return;
+            if (_closed || buffer == null || size <= ChunkHeader || size > buffer.Length
+                || size > SteamBridge.ChunkBytes + ChunkHeader) return;
             _idle = 0f;
             uint frameId = (uint)((buffer[0] << 24) | (buffer[1] << 16)
                                   | (buffer[2] << 8) | buffer[3]);
             int index = (buffer[4] << 8) | buffer[5];
             int count = (buffer[6] << 8) | buffer[7];
-            if (count <= 0 || count > 8192 || index < 0 || index >= count) return;
+            if (count <= 0 || count > MaxChunks || index < 0 || index >= count) return;
 
             Assembly asm;
             if (!_assemblies.TryGetValue(frameId, out asm))
             {
                 // Any chunk may arrive first: a relay is allowed to reorder. The frame's
                 // type byte lives in chunk 0, so completion waits for it.
-                int guess = count * SteamBridge.ChunkBytes;
-                if (guess <= 0 || guess > MaxFrame) return;
+                if (_assemblies.Count >= MaxAssemblies) return;
                 asm = new Assembly
                 {
                     Count = (ushort)count,
@@ -469,20 +515,31 @@ namespace IFZ.ModPack
                 };
                 _assemblies[frameId] = asm;
             }
+            else if (asm.Count != count)
+            {
+                RemoveAssembly(frameId, asm);
+                return;
+            }
             if (asm.Chunks[index] != null) return;     // duplicate chunk
 
             int take = size - ChunkHeader;
+            if (take > SteamBridge.ChunkBytes || (index < count - 1 && take != SteamBridge.ChunkBytes)
+                || take > MaxFrame - asm.Total || take > MaxAssemblyBytes - _assemblyBytes)
+            {
+                RemoveAssembly(frameId, asm);
+                return;
+            }
             byte[] slice = new byte[take];
             Buffer.BlockCopy(buffer, ChunkHeader, slice, 0, take);
             asm.Chunks[index] = slice;
             asm.Total += take;
+            _assemblyBytes += take;
             asm.Have++;
             if (asm.Have < asm.Count) return;
 
-            _assemblies.Remove(frameId);
-            if (asm.Total < 2) return;
-            if (asm.Chunks[0] == null) return;          // head still missing
-            if (asm.Chunks[0] == null) return;          // head still missing
+            RemoveAssembly(frameId, asm);
+            if (asm.Total < 1 || asm.Total > MaxFrame) return;
+            if (asm.Chunks[0] == null) return;
             byte[] frame = new byte[asm.Total];
             int at = 0;
             for (int i = 0; i < asm.Chunks.Length; i++)
@@ -492,10 +549,18 @@ namespace IFZ.ModPack
                 Buffer.BlockCopy(part, 0, frame, at, part.Length);
                 at += part.Length;
             }
+            if (at != asm.Total) return;
             byte type = frame[0];
             byte[] body = new byte[frame.Length - 1];
             Buffer.BlockCopy(frame, 1, body, 0, body.Length);
             _inbox.Enqueue(new NetMessage(type, body));
+        }
+
+        private void RemoveAssembly(uint frameId, Assembly assembly)
+        {
+            if (!_assemblies.Remove(frameId)) return;
+            _assemblyBytes -= assembly.Total;
+            if (_assemblyBytes < 0) _assemblyBytes = 0;
         }
 
         public bool TryReceive(out NetMessage msg)
@@ -528,7 +593,12 @@ namespace IFZ.ModPack
                     dead.Add(kv.Key);
                 }
                 if (dead != null)
-                    for (int i = 0; i < dead.Count; i++) _assemblies.Remove(dead[i]);
+                    for (int i = 0; i < dead.Count; i++)
+                    {
+                        Assembly assembly;
+                        if (_assemblies.TryGetValue(dead[i], out assembly))
+                            RemoveAssembly(dead[i], assembly);
+                    }
             }
         }
 
@@ -545,6 +615,8 @@ namespace IFZ.ModPack
         {
             if (_closed) return;
             _closed = true;
+            _assemblies.Clear();
+            _assemblyBytes = 0;
             Action<string> h = OnDropped;
             if (h != null) h(reason);
         }
@@ -553,6 +625,8 @@ namespace IFZ.ModPack
         {
             if (_closed) return;
             _closed = true;
+            _assemblies.Clear();
+            _assemblyBytes = 0;
             SteamBridge.Close(_remote);
         }
     }

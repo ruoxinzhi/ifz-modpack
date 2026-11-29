@@ -254,7 +254,8 @@ namespace HarmonyLib
 
         public Harmony(string id) { Id = id; }
 
-        public void Patch(MethodBase original, HarmonyMethod prefix, HarmonyMethod postfix)
+        public void Patch(MethodBase original, HarmonyMethod prefix, HarmonyMethod postfix,
+            HarmonyMethod transpiler = null, HarmonyMethod finalizer = null)
         {
             PatchCalls++;
             Active.Add(Id + "|" + original.DeclaringType.FullName + "." + original.Name
@@ -460,6 +461,7 @@ namespace MapEssentials
 {
     public static class Map
     {
+        public static object Coordinate { get; set; }
         public static UnityEngine.Rect RawBound;
         public static UnityEngine.Rect Bound;
     }
@@ -555,6 +557,9 @@ namespace Gameplay.Units
 
     public class SquadsController
     {
+        public readonly System.Collections.Generic.List<Group> StubSquads =
+            new System.Collections.Generic.List<Group>();
+        public System.Collections.Generic.IReadOnlyList<Group> Squads { get { return StubSquads; } }
         public readonly System.Collections.Generic.List<Group> StubSelected =
             new System.Collections.Generic.List<Group>();
 
@@ -619,6 +624,8 @@ namespace ZenjectExtensions.Installers
     public class GameInitializer
     {
         public static bool IsGameStarted;
+        public static int Padding { get; set; } = 1;
+        public static int ExpeditionSize { get; set; } = 9;
     }
 }
 

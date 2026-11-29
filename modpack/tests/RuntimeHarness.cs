@@ -76,13 +76,16 @@ namespace Gameplay.Research
 namespace Controllers.Time
 {
     // Static surface used by GameplayPatches via reflection.
-    public static class TimeController
+    public class TimeController
     {
         public static float GameplayTime { get; set; }
         public static int HourInt { get; set; }
         public static int HourLengthInGts { get; set; }
         public static bool IsPaused { get; set; }
         public static int Day { get; set; }
+        public static float SpeedMultiplier { get; set; } = 1f;
+        public void SetDay(int value) { Day = value; }
+        public void SetHour(int value) { HourInt = value; }
     }
 }
 
@@ -344,6 +347,8 @@ namespace Gameplay.GameResources
         {
             Resources[id] = GetResourceQuantity(id) + quantity;
         }
+        public bool AddResource(ResourceID id, float quantity, ResourceAddReason reason)
+        { ForceAddResource(id, quantity, reason); return true; }
     }
 }
 
@@ -1484,7 +1489,7 @@ public static class Program
             int eventHooks = ColonyEventPatches.Apply(sysCfg);
             Check("Stage 13 new systems arm their Harmony hooks",
                   noiseHooks == 2 && infectionHooks == 1 && veterancyHooks == 4
-                  && rationHooks == 2 && eventHooks == 3,
+                  && rationHooks == 2 && eventHooks == 4,
                   "noise=" + noiseHooks + " infection=" + infectionHooks
                   + " veterancy=" + veterancyHooks + " ration=" + rationHooks
                   + " events=" + eventHooks);
@@ -3575,6 +3580,7 @@ public static class Program
                 SetPact = delegate(bool tr) { truce31 = tr; },
                 GetTruce = delegate { return truce31; }
             };
+            NetCoop.BindSquad(5, NetCoop.CurrentOwner);
             NetMessage r1 = NetCmd.Execute(NetCmd.EncRaid(5, 1), env31);
             NetMessage r2 = NetCmd.Execute(NetCmd.EncRaid(9, 2), env31);
             NetMessage r3 = NetCmd.Execute(NetCmd.EncTide(2.5f, 3), env31);
@@ -3756,6 +3762,7 @@ public static class Program
                 OrderMoveGroup = delegate(object g, float mx, float mz) { },
                 GetTruce = delegate { return false; }
             };
+            NetCoop.BindSquad(5, NetCoop.CurrentOwner);
             NetMessage b1 = NetCmd.Execute(NetCmd.EncBuild("bld_farm", "farmland", 3f, 4f, 11), cenv32);
             NetMessage g1 = NetCmd.Execute(NetCmd.EncGift("res_ammo", 60f, true, 12), cenv32);
             NetMessage s1 = NetCmd.Execute(NetCmd.EncSquadMove(5, 20f, 21f, 13), cenv32);
@@ -4396,6 +4403,7 @@ public static class Program
                     moved44++; movedX44 = mx;
                 }
             };
+            NetCoop.BindSquad(42, NetCoop.CurrentOwner);
             NetMessage applied44 = NetCmd.Execute(NetCmd.EncSquadMove(42, 61f, 12f, 104), env44);
             NetReader appliedReader44 = new NetReader(applied44.Payload);
             appliedReader44.U16();
@@ -4968,9 +4976,18 @@ public static class Program
 
             // Offline only the spines that have a test stub resolve, so the probe must
             // still report the rest. If it ever goes silent this catches it.
-            List<string> offline54 = VersionGuard.MissingSpines();
+            var spines54 = (string[][])typeof(VersionGuard).GetField("CriticalSpines",
+                BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+            string[] originalSpine54 = spines54[0];
+            List<string> offline54;
+            try
+            {
+                spines54[0] = new[] { "MissingGameTypeForStage54" };
+                offline54 = VersionGuard.MissingSpines();
+            }
+            finally { spines54[0] = originalSpine54; }
             Check("Stage 54 a missing spine is always reported, never swallowed",
-                  offline54 != null && offline54.Count >= 2,
+                  offline54 != null && offline54.Contains("人物"),
                   "missing=" + (offline54 == null ? "null" : offline54.Count.ToString()));
 
             // ---------------- Stage 55: what a player can actually see and press
@@ -5343,6 +5360,18 @@ public static class Program
                   started && accepted == 2,
                   "started=" + started + " port=" + boundPort + " accepted=" + accepted);
 
+            NetServer.Start(0);
+            NetServer.Stop();
+            bool restarted = NetServer.Start(0);
+            System.Threading.Thread.Sleep(100);
+            FieldInfo acceptLoopField = typeof(NetServer).GetField("_acceptLoopCount",
+                BindingFlags.NonPublic | BindingFlags.Static);
+            int acceptLoops = acceptLoopField == null ? -1 : (int)acceptLoopField.GetValue(null);
+            Check("Stage 63 restarting the listener does not revive its previous accept thread",
+                  restarted && acceptLoops == 1,
+                  "one live listener must have exactly one accept loop; observed=" + acceptLoops);
+            NetServer.Stop();
+
             // A full room must turn the next socket away rather than seat it.
             NetPeerRegistry.Reset();
             for (int i = 0; i < NetPeerRegistry.MaxPeers; i++) NetPeerRegistry.Join("seat" + i);
@@ -5615,6 +5644,13 @@ public static class Program
                   "peace table consulted before targeting");
 
             // Standing next to an enemy base loots it once a game minute, not per frame.
+            using (var nativeHost65 = new NativeHostTreasuryFixture())
+            {
+            NetPeerRegistry.ApplyRoster(new List<NetPeer>
+            {
+                new NetPeer { Owner = "p0", Name = "甲", Active = true },
+                new NetPeer { Owner = "p1", Name = "乙", Active = true }
+            });
             NetBases.Reset();
             NetBases.Register("bA", "p0", 100f, 0f, null);
             NetBases.Register("bB", "p1", 900f, 0f, null);
@@ -5654,6 +5690,7 @@ public static class Program
                   "load writes the clock back to zero");
             Check("Stage 65 an empty room never scans the world",
                   EmptyRoomNoRaid(), "no second seat, no raid pass");
+            }
             NetPvp.Snapshot = null;
             NetPeerRegistry.Reset();
             NetBases.Reset();
@@ -6225,6 +6262,8 @@ public static class Program
             NetCoop.Reset();
 
             // ---------------- Stage 68: shared orders and war aims
+            using (var nativeHost68 = new NativeHostTreasuryFixture())
+            {
             // A room goal has to grow with the room, or four players finish it by accident.
             Check("Stage 68 a shared order scales with the room",
                   Math.Abs(NetObjective.GoalFor(1) - 40f) < 0.01f
@@ -6281,6 +6320,7 @@ public static class Program
             Check("Stage 68 a rewound clock does not roll a hundred orders",
                   NetObjective.Tick(3, 2) == 0 && NetObjective.Tick(4, 2) == 0,
                   "a load rewinds the hour key");
+            }
 
             // War aims: standing on somebody else's HQ takes it, but only at war.
             NetPact.Reset();
@@ -7358,10 +7398,44 @@ public static class Program
             MoraleBubble.Remove();
             MoraleBubble.Anchor = null;
 
+            // Stage 123: the official-UI audit. The tooltip must never accumulate old
+            // blocks, and a long status must be capped before it reaches native text.
+            string tip123 = "第 7 天 · 晴" + NativePanelInject.Sentinel + "旧状态";
+            Check("Stage 123 the previous mod block is stripped before refresh",
+                  NativePanelInject.Strip(tip123) == "第 7 天 · 晴"
+                  && NativePanelInject.Strip("第 8 天 · 阴") == "第 8 天 · 阴", "");
+
+            ModPackHud.RemoveAll();
+            string long123 = new string('长', 300);
+            ModPackHud.SetNetLine(long123);
+            string capped123 = NativePanelInject.BuildAddon();
+            Check("Stage 123 a long status never overflows the native tooltip",
+                  capped123.Length < long123.Length
+                  && capped123.EndsWith("…", StringComparison.Ordinal)
+                  && capped123.Split('\n').Length <= NativePanelInject.MaxTooltipLines,
+                  "in=" + long123.Length + " out=" + capped123.Length);
+
+            ModPackHud.RemoveAll();
+            ModPackHud.SetAction("布诱饵", delegate { });
+            ModPackHud.SetAction2("布地雷（剩 3）", delegate { });
+            string hub123 = ModActionHub.ComposeText(ModPackHud.AvailableActions());
+            Check("Stage 123 registered actions reach the official action hub",
+                  ModPackHud.AvailableActions().Count == 2
+                  && hub123.Contains("选一个操作：")
+                  && ModActionHub.ComposeText(null).Contains(ModActionHub.EmptyHint), "");
+            ModPackHud.RemoveAll();
+
             OverlayTests(Check);
             UpdateTests(Check);
             TelemetryTests(Check);
             NetRegressionTests.Run(Check);
+            NetSelfTestRegressionTests.Run(Check);
+            LiveSessionRegressionTests.Run(Check);
+            ColonySessionRegressionTests.Run(Check);
+            NativeFixRegressionTests.Run(Check);
+            NativeOrderRegressionTests.Run(Check);
+            PopulationRegressionTests.Run(Check);
+            SessionLifecycleRegressionTests.Run(Check);
 
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");

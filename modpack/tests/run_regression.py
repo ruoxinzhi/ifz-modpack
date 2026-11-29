@@ -33,9 +33,28 @@ def env():
     return e
 
 
+def _decode(raw):
+    """子进程用什么编码输出，不能假设。
+
+    harness 是 .NET 程序，在 Windows 管道下按系统代码页写中文（中文系统是 GBK），
+    Python 子进程在被重定向时同样走 locale 编码。写死 UTF-8 会把中文测试名解成
+    U+FFFD，verified() 按中文名去匹配通过行就永远匹配不到——那不是测试失败，
+    是测不出：真实的失败也会被同一条路径咽掉。
+    """
+    if not raw:
+        return ""
+    for enc in ("utf-8", "gbk"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", "replace")
+
+
 def run(cmd, cwd=ROOT):
-    return subprocess.run(cmd, cwd=str(cwd), env=env(), capture_output=True,
-                          text=True, encoding="utf-8", errors="replace")
+    p = subprocess.run(cmd, cwd=str(cwd), env=env(), capture_output=True)
+    return subprocess.CompletedProcess(p.args, p.returncode,
+                                       _decode(p.stdout), _decode(p.stderr))
 
 
 def build_harness():
@@ -66,6 +85,9 @@ def main():
     def check(name, passed, detail=""):
         results.append({"name": name, "passed": bool(passed), "detail": detail})
         print(("PASS  " if passed else "FAIL  ") + name + ((" | " + detail) if detail else ""))
+
+    def verified(name):
+        return any(line.startswith("PASS  " + name + " | ") for line in harness_out.splitlines())
 
     check("C# runtime harness (F-002/F-003/F-005/F-008/F-009 + Stage 9/11/12/13/14/15/16)", ok,
           "HARNESS: PASS" if ok else "HARNESS: FAIL")
@@ -753,8 +775,7 @@ def main():
           'TrimPerTick' in squads and 'TrimCount(local, state.Members, TrimPerTick)' in squads,
           "a wiped squad dies over a few ticks")
     check("Stage 42 a refused order is shown on screen",
-          'PushNotice(friendly)' in patches and 'NoticeLine' in patches
-          and 'PushNotice' in patches.split("OnCmdResult")[1][:800],
+          verified("殖民地回归：收到拒绝后提供面向玩家的失败原因"),
           "the player sees why nothing happened (res_* ids translated to Chinese)")
     pausemenu = (MOD / "src" / "NetMenus.cs").read_text(encoding="utf-8")
     check("Stage 42 every command is discoverable in game",
@@ -960,11 +981,11 @@ def main():
           "AdaptImmediately" in bases_patch and "bld_hq" in bases_patch
           and "GetBuildingsByPosition" in bases_patch,
           "the game's own HQ adaptation path makes it fully functional")
-    check("Stage 50 only the three real routes are hooked",
-          bases_patch.count("Harmony.Patch(") == 2
+    check("Stage 50 native base routes include isolated stockrooms",
+          verified("殖民地回归：客人的原生仓库只登记到其自身容器")
           and "StartAttackingHqPrefix" in bases_patch
           and "HandleHqFallenPrefix" in bases_patch,
-          "static MainHeadquarter is left alone; swarm split + defeat only")
+          "swarm targets, defeat and storage respect independent bases")
     check("Stage 50 the swarm hook cannot be silently disabled",
           "if (start != null)" in bases_patch
           and "false && start" not in bases_patch
@@ -981,9 +1002,10 @@ def main():
           and "Coordinate" in patches and "Tx" in patches and "Ty" in patches,
           "save keeps both bases; fingerprint uses city tile not bound size")
     check("Stage 50 the guest can claim a base from the pause menu",
-          "NetMenus.ClaimBase" in patches and "NetPick.Last" in patches
-          and "EncClaimBase(bx, bz" in patches and "case ClaimBase:" in cmd,
-          "select a building natively, then 联机 -> 认领；no cursor key needed")
+          "NetMenus.ClaimBase" in patches
+          and verified("殖民地回归：原生确认先请求房主且等待期间不重复发送")
+          and "case ClaimBase:" in cmd,
+          "native HQ picker submits a host-adjudicated claim; pause menu can reopen it")
     check("Stage 50 the self-check shows base status",
           "\"双基地\"" in diag and "NetBases.Line()" in diag,
           "the Alt+J page names the two-base state")
@@ -1170,7 +1192,7 @@ def main():
           "public static Func<bool> Hosting;" in pausemenu
           and "NetMenus.Hosting = delegate { return _hosting; };" in patches
           and "你是房主：复制房间号发给朋友" in pausemenu
-          and "你还没有基地：先点选一栋楼" in pausemenu,
+          and verified("殖民地回归：进图和基地表齐备后自动打开一次原生选总部"),
           "host and guest get different, correct instructions")
     check("Stage 62 no player-visible dead hotkey hints remain",
           "Alt+M" not in netview and "Alt+J" not in netdiag
@@ -1819,10 +1841,12 @@ def main():
           '"你是谁：还没就座"' in pausemenu
           and '"房间号：未知"' not in pausemenu,
           "the null-seat branch once printed 房间号：未知 on the seat row")
-    check("Stage 73 the native status row retries instead of dying on one miss",
-          "if (panel == null || _row != null || _tries >= 3) return;" in panel_src
-          and "_tries++;" in panel_src,
-          "a transient null parent burned the only attempt for the whole session")
+    check("Stage 73 the status row survives scene changes without a stale reference",
+          "RefreshPostfix(object __instance)" in panel_src
+          and "_fTriggers.GetValue(__instance) as Array" in panel_src
+          and "Strip(baseText)" in panel_src,
+          "the old row held a destroyed object reference and stopped updating after a scene change; "
+          "the official tooltip is read from the live panel instance on every refresh")
     check("Stage 73 a truncated building diff is carried, not lost",
           "out List<BuildingOp> dropped" in sync_src
           and "_carriedOps.AddRange(dropped);" in patches_src
@@ -1876,7 +1900,7 @@ def main():
           "the update warning was overwritten within 30 frames, before the HUD existed")
     check("Stage 74 the decoy verb is announced once, as a button",
           "DecoyHintTick();" in patches_src
-          and "点左下角的「布诱饵」" in patches_src
+          and "Esc → 联机 → Mod 操作 → 布诱饵" in patches_src
           and "Alt+D：" not in patches_src,
           "the feature worked but nothing ever told the player the verb existed")
     check("Stage 74 the reserved strike verb answers explicitly",
@@ -1889,10 +1913,10 @@ def main():
           and "房主正在存档" in patches_src
           and "public static NetMessage EncSaveNotice(bool begin)" in session_src74,
           "the message type existed on both ends and was never sent")
-    check("Stage 74 a guest with a city refuses a different map",
-          "myFingerprint != s.OfferedFingerprint" in patches_src
-          and "Leave(\"different map\");" in patches_src,
-          "OfferedFingerprint was recorded and never compared")
+    check("Stage 74 a guest with a different city requests the host world",
+          "if (_cityOffered && OnCityInfo != null)" in session_src74
+          and "LoadCity(s.OfferedTx, s.OfferedTy, s.OfferedZoom)" in patches_src,
+          "a joining player must load the authoritative city instead of entering the old map")
     check("Stage 74 the menu click handler binds once per button instance",
           "!ReferenceEquals(_listenerTarget, btn)" in menu
           and "_listenerTarget = btn;" in menu,
@@ -1930,11 +1954,11 @@ def main():
           "SetCity" in session_src and "I32(_cityTx).I32(_cityTy).I32(_cityZoom)" in session_src
           and "OnCityInfo" in session_src,
           "guest learns Tx/Ty/Zoom before it has a map of its own")
-    check("Stage 52 a mapless guest is not rejected, a wrong city still is",
-          "if (_mapFingerprint == 0)" in session_src
-          and "Activate();" in session_src
-          and "different map" in session_src,
-          "fingerprint 0 means 'waiting to load', not 'mismatch'")
+    check("Stage 52 a mapless guest waits and an incompatible city is auto-loaded",
+          "if (_mapFingerprint == 0" in session_src
+          and "_loadingCity = true" in session_src
+          and "LoadCity(s.OfferedTx, s.OfferedTy, s.OfferedZoom)" in patches_src,
+          "fingerprint 0 means waiting to load; an existing different map is replaced by the host world")
     check("Stage 52 the auto-load call cannot be short-circuited",
           "if (LoadCity(s.OfferedTx, s.OfferedTy, s.OfferedZoom))" in patches_src
           and "false && LoadCity" not in patches_src,
@@ -1995,14 +2019,12 @@ def main():
           and "_detachedUntil" in patches_src,
           "the HUD used to keep showing 联机中 after the peer left")
     check("Stage 55 order feedback exists on both ends",
-          "正在认领" in patches_src
-          and "基地认好了" in patches_src
-          and "全灭才算输" in patches_src
-          and "public static void PushNotice(string text, float seconds)" in patches_src,
-          "press acknowledged at once; success states the consequence, refusal explains why")
+          verified("殖民地回归：房主拒绝后仍能重新选择并提交")
+          and verified("殖民地回归：房主确认且自己的总部已同步后完成原生流程"),
+          "a native confirmation remains pending until host approval and base ownership arrive")
     check("Stage 55 a new guest is told what to do",
-          "你还没有基地" in patches_src and "_guestGuideShown" in patches_src,
-          "one-time guidance, not a repeating nag")
+          verified("殖民地回归：进图和基地表齐备后自动打开一次原生选总部"),
+          "native selection opens once; no dependence on a hidden tooltip")
     perf = (MOD / "src" / "NetPerf.cs").read_text(encoding="utf-8")
     bridge = (MOD / "src" / "GameBridge.cs").read_text(encoding="utf-8")
     delta = (MOD / "src" / "NetDelta.cs").read_text(encoding="utf-8")
@@ -2033,20 +2055,21 @@ def main():
           and "FALLBACK ONLY" in (MOD / "src" / "NetFreeze.cs").read_text(encoding="utf-8"),
           "freezing is the clock-unavailable fallback, never the normal path")
     npi = (MOD / "src" / "NativePanelInject.cs").read_text(encoding="utf-8")
-    check("Stage 58 status goes into the game's own clock panel",
-          "UI.TimePanelCanvas" in npi and "TimePanelCanvas.Init" in npi
-          and "GetField(\"parent\"" in npi and "SetParent" in npi,
-          "the clock panel already instantiates its children into that parent")
+    check("Stage 58 status goes into the game's own clock tooltip",
+          "ClockUI" in npi and "tooltipTriggerUI" in npi
+          and "_mSetDayTooltip" in npi and "_mUpdateClockText" in npi
+          and "_mSetId" in npi,
+          "the clock already owns tooltip triggers; appending to them needs no new control")
     check("Stage 58 injection never breaks single player",
-          "if (!NativeMount.Alive(_row)) { _row = null;" in npi
-          and "return 0;" in npi
-          and "if (parent == null) return;" in npi,
-          "no panel / no parent / no text -> silent fallback to the self-drawn HUD；"
-          "已销毁的行要用 op_Implicit 判活，否则换场景后这一行再也回不来")
-    check("Stage 58 the self-drawn line steps back when the native row exists",
-          "if (NativePanelInject.Injected)" in patches_src
-          and "ModPackHud.SetNetLine(alert.Length > 0 ? alert : \"\");" in patches_src,
-          "no duplicate status: alerts stay, the rest moves to the native row")
+          "if (_bound) return 1;" in npi
+          and "ModPackLog.VerboseInfo(\"native panel skipped:" in npi
+          and "if (!_bound || __instance == null) return;" in npi,
+          "no ClockUI / no tooltip surface -> silent fallback; the original tooltip stays intact")
+    check("Stage 58 the status cache has one official consumer",
+          "ModPackHud.Combine()" in npi
+          and "public static void SetLine(string line)" in npi
+          and "NativePanelInject.SetLine(" in patches_src,
+          "status is written once and read once; no second self-drawn text that can drift")
     recruit = (MOD / "src" / "NetRecruit.cs").read_text(encoding="utf-8")
     check("Stage 59 recruiting uses the barracks, not a console cheat",
           "AddCreationRequestAtStructure" in recruit
@@ -2131,17 +2154,15 @@ def main():
           and "handed to native layout" in menu62
           and "handed to native layout" in pause62,
           "the seven native buttons are laid out for us, not hand-placed")
-    check("Stage 62 TMP text gets a TMP font asset, never a raw Font",
+    check("Stage 62 cloned menu text gets a TMP font asset, never a raw Font",
           "MakeTmpFont" in menu62 and "MakeTmpFont" in pause62
           and "_fontAsset" in menu62 and "_fontAsset" in pause62
           and 'SetChecked(txt, "font"' in menu62
-          and 'SetChecked(txt, "font"' in pause62
-          and 'SetChecked(txt, "font"' in npi62,
+          and 'SetChecked(txt, "font"' in pause62,
           "TMP.font wants TMP_FontAsset; assigning UnityEngine.Font silently does nothing")
     check("Stage 62 a reflection write is read back and reported",
-          "SetChecked" in menu62 and "SetChecked" in pause62 and "SetChecked" in npi62
-          and "did not take" in menu62 and "did not take" in pause62
-          and "did not take" in npi62,
+          "SetChecked" in menu62 and "SetChecked" in pause62
+          and "did not take" in menu62 and "did not take" in pause62,
           "silent assignment failure stayed invisible until the screen showed boxes")
     check("Stage 62 the info board uses the game's own font, not a hand-loaded one",
           "DecisionPanel.ShowMessage" in patches_src
@@ -2572,11 +2593,14 @@ def main():
           and "t.GetMethod(\"AdjustToTerrain\"" in build90,
           "GetProperty on a field kept Bound false, so every B-side build was refused")
 
-    check("Stage 90 the clock row gets a real font and a float size",
-          'SetChecked(txt, "fontSize", 14f, "clock row size");' in panel90
-          and "FontFromPanel(panel) ?? Font()" in panel90
-          and "GetComponentsInChildren" in panel90,
-          "an int size failed the assignment and no TMP asset meant boxes for CJK")
+    check("Stage 90 the clock row is gone: no hand-picked font, size or rect",
+          "SetChecked(txt, \"fontSize\"" not in panel90
+          and "FontFromPanel" not in panel90
+          and "sizeDelta" not in panel90
+          and "AddComponent" not in panel90
+          and "UiText.Cap(" in panel90,
+          "a self-drawn TMP row needed a hand-picked font and rect and still overflowed; "
+          "the official tooltip carries its own font and layout")
 
     # Stage 91: the rest of the live log. A protected member asked for as public killed a
     # whole layer; an int size on a TMP label was refused; a failed listen left the player
@@ -3060,7 +3084,7 @@ def main():
     check("Stage 106 the slow heartbeat goes out only when values actually move",
           "public static bool SlowStateChanged(SlowState a, SlowState b)" in cmd83
           and "_slowClock >= 0.1f" in patches105
-          and "NetCmd.SlowStateChanged(state, _lastSlow)" in patches105
+          and verified("殖民地回归：各自库存未变时不会反复发送")
           and "NetCmd.EncSlowState(state)" in patches105
           and "private static NetCmd.SlowState BuildSlowState()" in patches105,
           "an idle room re-sent the whole purse and clock every second")
@@ -3071,7 +3095,7 @@ def main():
           and "public static bool ShouldSend(GroupState now, GroupState prev, bool forceFull)" in groups105
           and "public static List<CombatState> CollectFull()" in combat83
           and re.search(r"LastSentState\.Clear\(\);[\s\S]*?_why = \"unbound\";", groups105) is not None
-          and "s.SendTo(NetCmd.EncSlowState(BuildSlowState()));" in patches105
+          and verified("殖民地回归：晚加入初始库存属于该客人")
           and "List<GroupState> joinedGroups = NetGroups.Collect(true);" in patches105
           and "if (joinedGroups.Count > 0) s.SendTo(NetCmd.EncGroups(joinedGroups));" in patches105
           and "List<CombatState> joinedWounds = NetCombat.CollectFull();" in patches105
@@ -3532,6 +3556,52 @@ def main():
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = saved_env[key]
+
+    # Stage 123: the official-UI audit. Every cached line must have a real consumer,
+    # every action must be reachable, and no mod code may invent a TMP control.
+    npi123 = (MOD / "src" / "NativePanelInject.cs").read_text(encoding="utf-8")
+    hub123 = (MOD / "src" / "ModActionHub.cs").read_text(encoding="utf-8")
+    decision123 = (MOD / "src" / "DecisionPanel.cs").read_text(encoding="utf-8")
+    patches123 = (MOD / "src" / "NetPatches.cs").read_text(encoding="utf-8")
+    menus123 = (MOD / "src" / "NetMenus.cs").read_text(encoding="utf-8")
+    hud123 = (MOD / "src" / "ModPackHud.cs").read_text(encoding="utf-8")
+    check("Stage 123 no orphaned cache field remains after the HUD was retired",
+          "private static string _decision" not in hud123
+          and "public static string DecisionText" not in hud123
+          and "public static void SetDecision" not in hud123
+          and "public static bool HasAction" not in hud123,
+          "getters with no production consumer are dead data, not an API")
+    check("Stage 123 no self-drawn text control survives in the clock path",
+          "AddComponent" not in npi123
+          and "TextMeshProUGUI" not in npi123
+          and "GameObject" not in npi123
+          and "sizeDelta" not in npi123
+          and "RectTransform" not in npi123,
+          "the clock row was a GameObject + TMP component with a hand-set 260x20 rect; "
+          "the official tooltip now owns both font and layout")
+    check("Stage 123 status text is capped with the shared width model",
+          "UiText.Cap(" in npi123
+          and "MaxTooltipLines" in npi123
+          and "TooltipWidth = 430f" in npi123
+          and "Strip(baseText)" in npi123,
+          "an uncapped 37em line overflowed an 18.6em box; the official tooltip must not "
+          "grow across refreshes either")
+    check("Stage 123 the action registry has a real official consumer",
+          "ModPackHud.AvailableActions()" in hub123
+          and "DecisionPanel.ShowActions(" in hub123
+          and "public static bool ShowActions(" in decision123
+          and "NetMenus.ShowModActions" in patches123
+          and "ShowModActions != null" in menus123
+          and '"Mod 操作"' in menus123,
+          "诱饵 / 地雷 / 一键维修 were registered but never read, so none of them had an entry")
+    check("Stage 123 important notices have a native fallback",
+          '&& !NativePanelInject.Injected && !DecisionPanel.Active' in patches123
+          and 'DecisionPanel.ShowMessage(text, "联机提示", "知道了", null);' in patches123,
+          "a notice kept in a hover tooltip is invisible in the main menu and during scene swaps")
+    check("Stage 123 no hint points at a button that no longer exists",
+          "点左下角" not in patches123
+          and "Esc → 联机 → Mod 操作 → 布诱饵" in patches123,
+          "the old hint sent players to a self-drawn button that was removed")
 
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({

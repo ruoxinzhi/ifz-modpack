@@ -1,7 +1,7 @@
 {
   "name": "IFZ.ModPack",
-  "version": "1.2.4",
-  "built_at": "2026-11-22T17:07:34",
+  "version": "1.3.5",
+  "built_at": "2026-11-29T23:02:35",
   "target_game": {
     "title": "Infection Free Zone",
     "unity": "6000.0.26f1 (Unity 6)",
@@ -21,8 +21,8 @@
       "all_passed": true
     },
     "regression_gate": {
-      "passed": 390,
-      "total": 390,
+      "passed": 554,
+      "total": 554,
       "all_passed": true
     },
     "csharp_runtime_harness": "PASS - stubbed Unity/Harmony .NET 8 host compiled from src/*.cs",
@@ -32,13 +32,13 @@
   "artifacts": {
     "plugin_dll": {
       "path": "modpack/bin/IFZ.ModPack.dll",
-      "sha256": "9530f5abf41a28e14ea6829fa2ada20e97ee48ab033fb759c632524afecc68f3"
+      "sha256": "28679c159429261d8da1305215218ae4d29a9933376d0e7b35c31a326fe10290"
     },
     "harmony_dll": {
       "path": "modpack/deps/harmony/lib/net472/0Harmony.dll",
       "sha256": "8ac54fdf0fab257148d68bc744d67609b74554ee72a4f3452e32030eaad009c6"
     },
-    "source_files": 91,
+    "source_files": 108,
     "config_profiles": 3,
     "biome_overlay_balanced": 22,
     "biome_overlay_aggressive": 22

@@ -3216,43 +3216,6 @@
    ],
    "owner": "UI.PartialAdaptCursor"
   },
-  "UI.TimePanelCanvas::Init": {
-   "kind": "method",
-   "overloads": [
-    {
-     "names": [],
-     "params": [],
-     "returns": "void",
-     "static": false
-    },
-    {
-     "names": [
-      "timeController",
-      "weatherController",
-      "pauseController",
-      "timeChangerController",
-      "timeSpeedSetter",
-      "uiConfig"
-     ],
-     "params": [
-      "Controllers.Time.TimeController",
-      "Controllers.Weather.WeatherController",
-      "Controllers.Pausing.PauseController",
-      "Controllers.Time.TimeChangerController",
-      "UI.Clock.TimeSpeedSetter",
-      "UIConfig"
-     ],
-     "returns": "void",
-     "static": false
-    }
-   ],
-   "owner": "UI.TimePanelCanvas"
-  },
-  "UI.TimePanelCanvas::parent": {
-   "kind": "field",
-   "owner": "UI.TimePanelCanvas",
-   "type": "UnityEngine.Transform"
-  },
   "ZenjectExtensions.Installers.GameInitializer::IsGameStarted": {
    "kind": "field",
    "owner": "ZenjectExtensions.Installers.GameInitializer",

@@ -198,6 +198,8 @@ namespace IFZ.ModPack
                 AdjustTerrain(structure);
 
                 InjectPurse(structure);
+                if (!NetCoop.BindStructure(structure, NetCoop.CurrentOwner))
+                    throw new InvalidOperationException("无法登记建筑归属");
                 ChangeTo(structure, "Constructing");
 
                 object work = _buildWork.GetValue(structure, null);
@@ -369,27 +371,25 @@ namespace IFZ.ModPack
         /// inputs and buffers output through it (ProductionWork:111/127/218/618).
         /// Swapping the work's field keeps B's factory on B's purse.
         /// </summary>
-        private static void RebindProduction(object structure)
+        private static bool RebindProduction(object structure)
         {
             try
             {
-                PropertyInfo prop = _structureType.GetProperty("ProductionWork",
+                FieldInfo field = _structureType.GetField("ProductionWork",
                     BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                object work = prop == null ? null : prop.GetValue(structure, null);
-                if (work == null) return;
-                Type t = work.GetType();
-                while (t != null)
-                {
-                    foreach (FieldInfo f in t.GetFields(
-                                 BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance))
-                    {
-                        if (f.FieldType != _stockroomsType) continue;
-                        f.SetValue(work, NetTreasury.Purse);
-                    }
-                    t = t.BaseType;
-                }
+                if (field == null) return false;
+                object work = field.GetValue(structure);
+                if (work == null) return true;
+                return NetEconomy.BindConsumer(work, NetTreasury.Purse) > 0;
             }
-            catch (Exception e) { ModPackLog.Warn("production rebind: " + e.Message); }
+            catch (Exception e) { ModPackLog.Warn("production rebind: " + e.Message); return false; }
+        }
+
+        public static bool CompleteOwnedStructure(object structure)
+        {
+            object purse = NetTreasury.Purse;
+            NetEconomy.BindStructure(structure, purse);
+            return RebindProduction(structure) && NetTreasury.AdoptStockroom(structure);
         }
 
         /// <summary>Point a structure's Constructing state at B's purse (public door
@@ -421,20 +421,8 @@ namespace IFZ.ModPack
             if (machine == null) throw new InvalidOperationException("no state machine");
             object state = FindState(machine);
             if (state == null) throw new InvalidOperationException("no Constructing state");
-            bool wrote = false;
-            Type t = state.GetType();
-            while (t != null)
-            {
-                foreach (FieldInfo f in t.GetFields(
-                             BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance))
-                {
-                    if (f.FieldType != _stockroomsType) continue;
-                    f.SetValue(state, NetTreasury.Purse);
-                    wrote = true;
-                }
-                t = t.BaseType;
-            }
-            if (!wrote) throw new InvalidOperationException("Constructing state has no purse field");
+            if (!NetEconomy.BindStructure(structure, NetTreasury.Purse))
+                throw new InvalidOperationException("Structure has no stockrooms dependency");
         }
 
         private static object FindState(object machine)
@@ -449,7 +437,8 @@ namespace IFZ.ModPack
                     try { bag = f.GetValue(machine) as IEnumerable; }
                     catch (Exception) { continue; }
                     if (bag == null || bag is string) continue;
-                    foreach (object item in bag)
+                    IDictionary dictionary = bag as IDictionary;
+                    foreach (object item in dictionary == null ? bag : dictionary.Values)
                     {
                         if (item == null) continue;
                         if (_constructingState != null
@@ -496,6 +485,7 @@ namespace IFZ.ModPack
         private static void IsolateWorkers(object work)
         {
             if (work == null) return;
+            if (NetPopulation.Authoritative) return;
             bool detached = DetachFromAssigner(work);
             if (detached) return;
             try
@@ -551,8 +541,10 @@ namespace IFZ.ModPack
             {
                 Site site = Sites[i];
                 string seat = string.IsNullOrEmpty(site.Owner) ? fallback : site.Owner;
+                string keep = NetCoop.CurrentOwner;
                 try
                 {
+                    NetCoop.Enter(seat);
                     if (site.Work == null) site.Work = _buildWork.GetValue(site.Structure, null);
                     if (site.Work == null)
                     {
@@ -561,20 +553,14 @@ namespace IFZ.ModPack
                     }
                     if ((bool)_isDone.GetValue(site.Work, null))
                     {
-                        RebindProduction(site.Structure);
-                        // The stockroom joins the purse of the seat that ordered the build,
-                        // so switch purses for this one call and put the previous seat back:
-                        // the caller may be inside a seat context of its own.
-                        string prev = NetTreasury.CurrentOwner;
-                        NetTreasury.Enter(seat);
-                        try { NetTreasury.AdoptStockroom(site.Structure); }
-                        finally { NetTreasury.Enter(prev); }
+                        if (!CompleteOwnedStructure(site.Structure)) continue;
                         Sites.RemoveAt(i);
                         finished.Add(site.Handle);
                         ModPackLog.Info("site finished: " + site.DraftId);
                         continue;
                     }
                     if (site.Replica) continue;       // the peer's copy: no builders
+                    if (NetPopulation.Authoritative) continue;
                     object[] builders = BuilderSource == null ? null : BuilderSource(site.X, site.Z);
                     site.Builders = builders == null ? 0 : builders.Length;
                     if (site.Builders == 0) continue;
@@ -587,6 +573,7 @@ namespace IFZ.ModPack
                     // the structure was destroyed under us: drop the site quietly
                     Sites.RemoveAt(i);
                 }
+                finally { NetCoop.Enter(keep); }
             }
             return finished;
         }

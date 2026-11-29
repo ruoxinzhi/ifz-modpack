@@ -70,6 +70,7 @@ namespace IFZ.ModPack
 
         /// <summary>Send a partial claim (draftId, buildingId, horizontal, share, extra).</summary>
         public static Action<string, string, bool, float, bool> OrderPartial;
+        public static Action<string, string, bool, float, bool, float, float> OrderPartialGeometry;
 
         /// <summary>Turn the placed object into a replica and remember it. Returns a handle.</summary>
         public static Func<object, string, string, float, float, int> RegisterLocal;
@@ -335,6 +336,7 @@ namespace IFZ.ModPack
             OrderBuild = null;
             OrderAdopt = null;
             OrderPartial = null;
+            OrderPartialGeometry = null;
             RegisterLocal = null;
             Routed = Skipped = Failed = 0;
             _bound = false;
@@ -473,9 +475,12 @@ namespace IFZ.ModPack
                 bool horizontal = cursor.GetType().Name.IndexOf("Horizontal",
                     StringComparison.OrdinalIgnoreCase) >= 0;
                 bool extra = _extraAdapt != null && (bool)_extraAdapt.GetValue(cursor, null);
-                if (OrderPartial == null) { Fail("没有局部改造通道"); return; }
-
-                OrderPartial(draftId, buildingId, horizontal, value, extra);
+                if (OrderPartial == null && OrderPartialGeometry == null) { Fail("没有局部改造通道"); return; }
+                float current, length, rotation; bool currentStyle;
+                NetBasesPatches.ReadGeometry(building, out current, out currentStyle, out length, out rotation);
+                if (OrderPartialGeometry != null)
+                    OrderPartialGeometry(draftId, buildingId, horizontal, value, extra, length, rotation);
+                else OrderPartial(draftId, buildingId, horizontal, value, extra);
                 Routed++;
                 ModPackLog.Info("native partial: " + draftId + " " + value.ToString("0.00")
                                 + (horizontal ? " horizontal" : " vertical")

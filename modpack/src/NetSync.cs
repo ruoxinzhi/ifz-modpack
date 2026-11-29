@@ -30,6 +30,9 @@ namespace IFZ.ModPack
         public float X, Z;
         public float Progress;
         public bool Done;
+        public float Partial = 1f;
+        public bool Horizontal;
+        public float Length, Rotation;
     }
 
     /// <summary>

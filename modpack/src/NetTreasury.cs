@@ -71,6 +71,7 @@ namespace IFZ.ModPack
         private sealed class Seat
         {
             public bool Native;
+            public bool Borrowed;
             public object Controller;
             public object Container;
             public object Virtual;
@@ -111,6 +112,21 @@ namespace IFZ.ModPack
             get
             {
                 Seat p;
+                if (_current == NetBases.HostSeat)
+                {
+                    object host = GameBridge.Stockrooms();
+                    object container = GameBridge.Member(host, "Container");
+                    if (host != null && container != null)
+                    {
+                        if (!Purses.TryGetValue(_current, out p)) { p = new Seat(); Purses[_current] = p; }
+                        if (!p.Borrowed && p.Controller != null) DetachSeat(p);
+                        p.Native = p.Borrowed = true;
+                        p.Controller = host; p.Container = container;
+                        p.Virtual = GameBridge.Member(host, "VirtualResourcesContainer");
+                        p.Why = "";
+                        return p;
+                    }
+                }
                 if (!Purses.TryGetValue(_current, out p))
                 {
                     p = new Seat();
@@ -128,10 +144,6 @@ namespace IFZ.ModPack
             }
         }
 
-        private static bool _native;
-        private static object _purse;          // StockroomsController shell
-        private static object _container;      // MainResourcesContainer
-        private static object _virtual;        // MainResourcesContainer (production buffer)
         private static Type _resourceIdType;
         private static MethodInfo _getQuantity;
         private static MethodInfo _tryRemove;
@@ -139,7 +151,6 @@ namespace IFZ.ModPack
         private static MethodInfo _forceAdd;
         private static PropertyInfo _spaceLeft;
         private static MethodInfo _tryAddStockroom;
-        private static string _why = "not bound";
 
         /// <summary>True when the purse is backed by native containers.</summary>
         public static bool Native { get { return P.Native; } }
@@ -271,6 +282,19 @@ namespace IFZ.ModPack
                     DetachSeat(s);
                     return false;
                 }
+                MethodInfo deposit = _forceAdd ?? _add;
+                foreach (KeyValuePair<string, float> entry in s.Ledger)
+                {
+                    if (entry.Value <= 0f) continue;
+                    object resource = Res(CanonicalId(entry.Key));
+                    ParameterInfo[] parameters = deposit.GetParameters();
+                    object reason = Enum.ToObject(parameters[2].ParameterType, 0);
+                    object result = deposit.Invoke(s.Container, new[] { resource, (object)entry.Value, reason });
+                    if (result is bool && !(bool)result)
+                        throw new InvalidOperationException("initial balance refused: " + entry.Key);
+                }
+                WatchContainer(s.Container, true);
+                WatchContainer(s.Virtual, true);
                 s.Why = "";
                 ModPackLog.Info("treasury: native purse ready for " + _current
                                 + " (" + CapacityCrates + " crates)");
@@ -503,6 +527,7 @@ namespace IFZ.ModPack
         private static void DetachContainer(object container)
         {
             if (container == null) return;
+            WatchContainer(container, false);
             Type time = ReflectionUtil.FindType("Controllers.Time.TimeController");
             if (time == null) return;
             try
@@ -522,9 +547,19 @@ namespace IFZ.ModPack
             catch (Exception e) { ModPackLog.VerboseInfo("treasury detach: " + e.Message); }
         }
 
+        private static void WatchContainer(object container, bool watch)
+        {
+            if (container == null) return;
+            EventInfo changed = container.GetType().GetEvent("OnResourcesUpdated");
+            if (changed == null || changed.EventHandlerType != typeof(Action)) return;
+            Action handler = NetCoop.MarkDirty;
+            changed.RemoveEventHandler(container, handler);
+            if (watch) changed.AddEventHandler(container, handler);
+        }
+
         private static void DetachSeat(Seat s)
         {
-            if (s == null) return;
+            if (s == null || s.Borrowed) return;
             DetachContainer(s.Container);
             DetachContainer(s.Virtual);
         }
@@ -607,7 +642,7 @@ namespace IFZ.ModPack
         /// Configs.GetConfig&lt;T&gt;() when present; otherwise a scan of GetConfigs(); otherwise
         /// the loaded ScriptableObject assets. Cached per type for the session.
         /// </summary>
-        private static object Config(Type wanted)
+        internal static object Config(Type wanted)
         {
             if (wanted == null) return null;
             object cached;
@@ -706,7 +741,7 @@ namespace IFZ.ModPack
         {
             if (string.IsNullOrEmpty(resource)) return 0f;
             resource = CanonicalId(resource);
-            if (P.Native && _getQuantity != null)
+            if (P.Native)
             {
                 try
                 {
@@ -714,7 +749,7 @@ namespace IFZ.ModPack
                         _getQuantity.Invoke(P.Container, new[] { Res(resource) }),
                         CultureInfo.InvariantCulture);
                 }
-                catch (Exception) { }
+                catch (Exception e) { NativeFailure("read", e); return 0f; }
             }
             float v;
             return P.Ledger.TryGetValue(resource, out v) ? v : 0f;
@@ -722,9 +757,9 @@ namespace IFZ.ModPack
 
         public static bool TrySpend(string resource, float amount)
         {
-            if (string.IsNullOrEmpty(resource) || amount <= 0f) return false;
+            if (string.IsNullOrEmpty(resource) || amount <= 0f || float.IsNaN(amount) || float.IsInfinity(amount)) return false;
             resource = CanonicalId(resource);
-            if (P.Native && _tryRemove != null)
+            if (P.Native)
             {
                 try
                 {
@@ -732,7 +767,7 @@ namespace IFZ.ModPack
                         new object[] { Res(resource), amount, false });
                     return ok is bool && (bool)ok;
                 }
-                catch (Exception) { }
+                catch (Exception e) { NativeFailure("spend", e); return false; }
             }
             float v;
             if (!P.Ledger.TryGetValue(resource, out v) || v < amount) return false;
@@ -743,9 +778,9 @@ namespace IFZ.ModPack
         /// <summary>Deposit into B's purse. False = storage full (native semantics).</summary>
         public static bool Gain(string resource, float amount)
         {
-            if (string.IsNullOrEmpty(resource) || amount <= 0f) return false;
+            if (string.IsNullOrEmpty(resource) || amount <= 0f || float.IsNaN(amount) || float.IsInfinity(amount)) return false;
             resource = CanonicalId(resource);
-            if (P.Native && _add != null)
+            if (P.Native)
             {
                 try
                 {
@@ -755,12 +790,19 @@ namespace IFZ.ModPack
                         new[] { Res(resource), (object)amount, reason });
                     return ok is bool && (bool)ok;
                 }
-                catch (Exception) { }
+                catch (Exception e) { NativeFailure("deposit", e); return false; }
             }
             float v;
             P.Ledger.TryGetValue(resource, out v);
             P.Ledger[resource] = v + amount;
             return true;
+        }
+
+        private static void NativeFailure(string operation, Exception error)
+        {
+            string message = "native stockroom " + operation + " failed: " + (error.InnerException ?? error).Message;
+            if (P.Why != message) ModPackLog.Warn(message);
+            P.Why = message;
         }
 
         /// <summary>Crates still free, or -1 when the purse is the plain ledger.</summary>
@@ -824,7 +866,7 @@ namespace IFZ.ModPack
             // reconnecting player someone else's remaining supplies.
             foreach (KeyValuePair<string, Seat> kv in Purses)
             {
-                if (kv.Value.Native && _tryRemove != null)
+                if (kv.Value.Native && !kv.Value.Borrowed && _tryRemove != null)
                 {
                     for (int i = 0; i < Ids.Length; i++)
                     {
@@ -884,7 +926,7 @@ namespace IFZ.ModPack
                 // values after a restart - a saved game quietly losing money.
                 foreach (KeyValuePair<string, Seat> kv in Purses)
                 {
-                    if (string.IsNullOrEmpty(kv.Key)) continue;
+                    if (string.IsNullOrEmpty(kv.Key) || kv.Value.Borrowed) continue;
                     WritePurse(Path.Combine(directory, SeatPurseFile(kv.Key)), kv.Key);
                 }
                 // Legacy file: an older build reads only this one, and it is the seat that
@@ -905,11 +947,21 @@ namespace IFZ.ModPack
             try
             {
                 Enter(owner);
+                if (P.Borrowed) return;
                 var sb = new System.Text.StringBuilder();
                 sb.AppendLine("native=" + (P.Native ? "1" : "0"));
                 var seen = new HashSet<string>();
+                if (P.Native && _resourceIdType != null)
+                    foreach (string id in Enum.GetNames(_resourceIdType))
+                    {
+                        float value = Get(id);
+                        if (value <= 0f) continue;
+                        sb.AppendLine(id + "=" + value.ToString("0.##", CultureInfo.InvariantCulture));
+                        seen.Add(id);
+                    }
                 for (int i = 0; i < Ids.Length; i++)
                 {
+                    if (seen.Contains(Ids[i])) continue;
                     sb.AppendLine(Ids[i] + "=" + Get(Ids[i]).ToString("0.##", CultureInfo.InvariantCulture));
                     seen.Add(Ids[i]);
                 }
@@ -953,6 +1005,7 @@ namespace IFZ.ModPack
             try
             {
                 Enter(owner);
+                if (P.Borrowed) return;
                 foreach (string line in File.ReadAllLines(path, System.Text.Encoding.UTF8))
                 {
                     int eq = line.IndexOf('=');
