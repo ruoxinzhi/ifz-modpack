@@ -3603,6 +3603,35 @@ def main():
           and "Esc → 联机 → Mod 操作 → 布诱饵" in patches123,
           "the old hint sent players to a self-drawn button that was removed")
 
+    # Stage 124: 暂停菜单里的联机入口。玩家反馈「进游戏后按 Esc 没有联机选项」，
+    # 而日志里注入是成功的——说明坏的不是挂载，是挂载之后的事。
+    view124 = (MOD / "src" / "NetView.cs").read_text(encoding="utf-8")
+    inject124 = (MOD / "src" / "MenuInject.cs").read_text(encoding="utf-8")
+    check("Stage 124 a lone host is not stuck on the words 'connecting'",
+          'hosting ? "等客人" : "连接中"' in view124
+          and 'rttMs >= 0f ? rttMs.ToString("0") + "ms"' in view124,
+          "RttMs is -1 without a peer; the host has nothing in the middle of connecting")
+    check("Stage 124 the pause menu has one entry, placed by the prefab",
+          "if (MenuInject.EntryTaken)" in menus123
+          and "pause menu entry delegated to the native button" in menus123
+          # 早退必须在克隆之前：只写在函数末尾等于先克隆再让路。
+          and menus123.find("if (MenuInject.EntryTaken)")
+          < menus123.find("_template.GetValue(menu)"),
+          "two injections put two same-purpose rows in one list; only the native one knows its own slot")
+    check("Stage 124 that entry opens this run, not the lobby launcher",
+          "if (ModPackRunner.GameStarted()) { NetMenus.Open(); return; }" in inject124
+          and 'return ModPackRunner.GameStarted() ? "联机" : "联机模式";' in inject124,
+          "in a run the player wants the room panel; asking them to fill a room name and start is a dead end")
+    check("Stage 124 placement is measured instead of assumed",
+          "LogPlacement(_pendingClone, panelT)" in menus123
+          and "button lands outside the panel" in menus123,
+          "an entry that is added but lands off the panel reads as 'there is no option at all'")
+    check("Stage 124 the entry converges every frame, not once at startup",
+          "if (_hasButton) DropClone();" in menus123
+          and "private static void DropClone()" in menus123
+          and "_delegated = false;" in menus123,
+          "NetPatches.Apply runs before MenuInject.Apply, so a one-shot check is always too early")
+
     passed = sum(1 for r in results if r["passed"])
     REPORT.write_text(json.dumps({
         "checks": results, "passed": passed, "total": len(results),

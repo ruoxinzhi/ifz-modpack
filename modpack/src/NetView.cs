@@ -143,7 +143,11 @@ namespace IFZ.ModPack
                                      bool hosting, string bases)
         {
             if (!active) return "";
-            string link = rttMs < 0f ? "连接中" : rttMs.ToString("0") + "ms";
+            // 房主没有对端可测：RttMs 在 link 为空时是 -1，旧代码一律写「连接中」，
+            // 于是房主哪怕开局半小时也一直挂在「连接中」上——他根本没有正在建立的
+            // 连接，只是在等第一个客人。玩家因此以为网络卡住了。
+            string link = rttMs >= 0f ? rttMs.ToString("0") + "ms"
+                        : hosting ? "等客人" : "连接中";
             string state = truce ? "和平" : "交战";
             string role = hosting ? "房主" : "客机";
             string head = "联机[" + role + "] " + peer;

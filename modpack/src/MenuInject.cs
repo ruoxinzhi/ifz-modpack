@@ -28,6 +28,8 @@ namespace IFZ.ModPack
         private static object _takenButton;     // bugReportBtn MenuButton component
         private static object _takenGo;         // its GameObject
         private static string _originalText;    // prefab text before we wrote "联机模式"
+        // 原文本可能本来就是空串，用 null 判断会重复抓取，抓到的是我们自己写进去的字。
+        private static bool _originalCaptured;
         // The click handler is appended by AddClickListener; re-binding on every
         // ShowPanel piled up one extra listener per menu open.
         private static object _listenerTarget;
@@ -285,6 +287,26 @@ namespace IFZ.ModPack
             _takenButton = null;
             _takenGo = null;
             _originalText = null;
+            _originalCaptured = false;
+        }
+
+        /// <summary>
+        /// 游戏内暂停菜单的「联机」入口是否已经由原生按钮接管。
+        ///
+        /// NetMenus 以前在同一个菜单里再克隆一个按钮，于是同一个面板有两个名字
+        /// （「联机模式」「联机」）、两个位置，其中一个还是靠算坐标摆上去的。
+        /// 原生按钮的位置由 prefab 决定，不需要任何计算，所以只要接管还活着，
+        /// 就不再克隆——少一个会错的东西。
+        /// </summary>
+        public static bool EntryTaken
+        {
+            get { return NativeMount.Alive(_takenGo); }
+        }
+
+        /// <summary>按钮文字跟着场合走：主菜单是入口，进了图就是这个房间的操作台。</summary>
+        private static string EntryLabel()
+        {
+            return ModPackRunner.GameStarted() ? "联机" : "联机模式";
         }
 
         // --------------------------------------------------------------- hook
@@ -369,14 +391,22 @@ namespace IFZ.ModPack
                 _coopLabelClock = 0f;
                 // Save the prefab's own text once, before our first overwrite, so RemoveAll
                 // can hand the button back exactly as the game shipped it.
-                if (_takenButton == null)
+                if (!ReferenceEquals(_takenButton, btn))
                 {
+                    // 场景重建会换一个按钮对象。只记住第一个的话，EntryTaken 会一直指着
+                    // 已销毁的对象——NetMenus 那边就以为入口还在，于是谁都不再注入。
                     _takenButton = btn;
                     _takenGo = go;
+                    _listenerTarget = null;
+                    _originalCaptured = false;
+                }
+                if (!_originalCaptured)
+                {
                     _originalText = _coopTextProp == null ? null
                         : _coopTextProp.GetValue(label, null) as string;
+                    _originalCaptured = true;
                 }
-                SetText(label, "联机模式");
+                SetText(label, EntryLabel());
                 BorrowFont(label);
 
                 // MenuButton routes clicks through its private listener. Replace it with
@@ -417,7 +447,15 @@ namespace IFZ.ModPack
             }
         }
 
-        public static void OnCoopClick(object unused) { Show(); }
+        public static void OnCoopClick(object unused)
+        {
+            // 同一个原生按钮在两种场合出现。进图后玩家点它是想管这一局（状态、自检、
+            // 基地、贸易、离开）；主菜单上点它才是「开房 / 加入」。以前进图后仍然打开
+            // 主菜单那套面板，已经在局里的人被要求「填房间名，然后开始联机」——
+            // 读起来就是没有入口，这也是「Esc 菜单里没有联机」的来源之一。
+            if (ModPackRunner.GameStarted()) { NetMenus.Open(); return; }
+            Show();
+        }
 
         public static void AwakePostfix(object __instance)
         {
@@ -1220,7 +1258,8 @@ namespace IFZ.ModPack
                 {
                     string now = _coopTextProp == null ? null
                         : _coopTextProp.GetValue(_coopBtnLabel, null) as string;
-                    if (now != "联机模式") _coopTextProp.SetValue(_coopBtnLabel, "联机模式", null);
+                    string want = EntryLabel();
+                    if (now != want) _coopTextProp.SetValue(_coopBtnLabel, want, null);
                 }
                 catch (Exception) { }
             }

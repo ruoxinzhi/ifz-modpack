@@ -101,6 +101,8 @@ namespace IFZ.ModPack
         private static object _placedClone;
         private static object _pendingAnchor;
         private static int _pendingFrames;
+        // 入口交给原生按钮了，本模块不克隆。原生那边丢了接管就自己退回来。
+        private static bool _delegated;
 
         public static bool Installed { get { return _hasButton; } }
 
@@ -163,6 +165,7 @@ namespace IFZ.ModPack
             Array.Clear(ListPages, 0, ListPages.Length);
             _tabSig = "";
             _builtForLive = false;
+            _delegated = false;
         }
 
         private static bool Bind()
@@ -257,6 +260,20 @@ namespace IFZ.ModPack
         {
             TickPlace();
             TickFlashes();
+            // 原生入口和我方克隆打开的是同一个面板。原生那个位置由 prefab 决定、一定
+            // 正确，所以只要它还活着就不留克隆——否则同一个菜单里会并排两行「联机」，
+            // 而玩家数出两行的时候，通常是因为其中一行位置错了。
+            //
+            // 这里每帧收敛而不是只在注入时判断：NetPatches.Apply() 比 MenuInject.Apply()
+            // 先跑，启动那一刻原生还没接管，只看一次的话永远走不到这个分支。
+            if (MenuInject.EntryTaken)
+            {
+                if (_hasButton) DropClone();
+                if (!_delegated) ModPackLog.Info("pause menu entry delegated to the native button");
+                _delegated = true;
+                return;
+            }
+            _delegated = false;
             // A scene change destroys the cloned button together with the old pause menu,
             // but this flag used to survive: the new menu then got no button and the flag
             // blocked every re-inject. Detect the dead clone and re-arm.
@@ -283,6 +300,26 @@ namespace IFZ.ModPack
             if (_injectClock < 3f) return;
             _injectClock = 0f;
             InjectExisting();
+        }
+
+        /// <summary>
+        /// 拆掉我方克隆的按钮，把入口让给原生那一份。
+        ///
+        /// 和「场景销毁导致所有权丢失」不是一回事：这里是我们主动放弃，所以两处引用
+        /// 都要看——已落地的和还在等排版的。
+        /// </summary>
+        private static void DropClone()
+        {
+            object live = _placedClone != null ? _placedClone : _pendingClone;
+            try { if (live != null) Destroy(GoOf(live)); }
+            catch (Exception) { }
+            _hasButton = false;
+            _placedClone = null;
+            _pendingClone = null;
+            _pendingPanel = null;
+            _pendingAnchor = null;
+            _pendingFrames = 0;
+            _injectClock = 0f;
         }
 
         /// <summary>
@@ -320,10 +357,42 @@ namespace IFZ.ModPack
                 ModPackLog.Warn("pause inject: layout rebuild: " + ModPackLog.Detail(e));
             }
             ModPackLog.Info("pause inject: handed to native layout");
+            LogPlacement(_pendingClone, panelT);
             _placedClone = _pendingClone;
             _pendingClone = null;
             _pendingPanel = null;
             _pendingAnchor = null;
+        }
+
+        /// <summary>
+        /// 按钮落位后量一次几何，并确认它真的在面板里。
+        ///
+        /// 这个入口只有两种坏法：没挂上（有失败日志），或者挂上了但落在可视区之外。
+        /// 后者以前完全没有日志——玩家看到「暂停菜单里没有联机」，我们这边却是一片
+        /// 成功，只能靠猜。落位之后自己量一下，把这种失效变成可诊断的。
+        /// </summary>
+        private static void LogPlacement(object cloneT, object panelT)
+        {
+            try
+            {
+                if (cloneT == null || panelT == null) return;
+                object rect = getMember(panelT, "rect");
+                float w = Comp(rect, "width"), h = Comp(rect, "height");
+                object ap = getMember(cloneT, "anchoredPosition");
+                float x = Comp(ap, "x"), y = Comp(ap, "y");
+                string spot = "x=" + x.ToString("0") + " y=" + y.ToString("0")
+                            + " panel=" + w.ToString("0") + "x" + h.ToString("0");
+                // 锚点是面板自身的 pivot，正常落点是 ±半高。整块面板之外才算跑丢，
+                // 压在边缘上属于原版排版自己的事，不报。
+                if (w > 20f && h > 10f && (Math.Abs(x) > w || Math.Abs(y) > h))
+                    ModPackLog.Warn("pause inject: button lands outside the panel | " + spot);
+                else
+                    ModPackLog.Info("pause inject: placement " + spot);
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("pause inject: placement check: " + e.Message);
+            }
         }
 
         private static object FindLiveMenu()
@@ -343,6 +412,15 @@ namespace IFZ.ModPack
         private static void AddButton(object menu)
         {
             if (menu == null || _hasButton) return;
+            // 原生「发送反馈」按钮已经被接管成入口，位置由 prefab 决定、点击由同一套
+            // 回调分发。再克隆一个同功能的按钮只会在同一个列表里多出一行同名的项，
+            // 而克隆体的位置是我们自己算的——「挂上了却看不见」就是这么来的。
+            if (MenuInject.EntryTaken)
+            {
+                _delegated = true;
+                ModPackLog.Info("pause menu entry delegated to the native button");
+                return;
+            }
             string step = "template";
             try
             {
