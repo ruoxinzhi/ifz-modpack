@@ -81,6 +81,47 @@ internal static class PopulationRegressionTests
             return false;
         }
     }
+
+    public sealed class RecruitWork
+    {
+        private readonly Home _structure;
+        public readonly List<Resident> Workers = new List<Resident>();
+        public RecruitWork(Home structure) { _structure = structure; }
+        public Home GetRelatedStructure() { return _structure; }
+    }
+    public sealed class RecruitPriorityGroup { public List<RecruitWork> _works = new List<RecruitWork>(); }
+    public sealed class RecruitPriorityManager
+    {
+        public RecruitPriorityGroup[] _prioritiesWorks =
+            { new RecruitPriorityGroup(), new RecruitPriorityGroup() };
+        public Resident GetLeastNeededWorker()
+        {
+            foreach (RecruitPriorityGroup group in _prioritiesWorks)
+                foreach (RecruitWork work in group._works)
+                    if (work.Workers.Count > 0)
+                    {
+                        Resident worker = work.Workers[0];
+                        worker.IsUnderSquadProduction = true;
+                        work.Workers.RemoveAt(0);
+                        return worker;
+                    }
+            return null;
+        }
+    }
+    public sealed class RecruitController
+    {
+        public IReadOnlyCollection<Resident> AvailableWorkers { get; set; } = new List<Resident>();
+        private readonly RecruitPriorityManager _worksPriorityManager;
+        public RecruitController(RecruitPriorityManager manager) { _worksPriorityManager = manager; }
+        public Resident GetWorkerForSquad() { return _worksPriorityManager.GetLeastNeededWorker(); }
+    }
+    public sealed class RecruitCustomize { public int WorkManagement { get; set; } = 1; }
+    public sealed class RecruitCreator
+    {
+        private readonly RecruitController _workController;
+        private readonly RecruitCustomize _gameCustomize = new RecruitCustomize();
+        public RecruitCreator(RecruitController controller) { _workController = controller; }
+    }
     public static void Run(Action<string, bool, string> check)
     {
         string owner = NetCoop.CurrentOwner;
@@ -167,6 +208,7 @@ internal static class PopulationRegressionTests
         }
         MirrorIdentity(check);
         PriorityAssignment(check);
+        RecruitmentUsesOwnedWork(check);
         NativeCreation(check);
     }
 
@@ -199,6 +241,43 @@ internal static class PopulationRegressionTests
                 "临时过滤不能永久丢失其他玩家的任务");
         }
         finally { NetPopulation.Active = oldActive; NetPopulation.GuestMode = oldGuest; }
+    }
+
+    private static void RecruitmentUsesOwnedWork(Action<string, bool, string> check)
+    {
+        string oldOwner = NetCoop.CurrentOwner;
+        var hostHome = new Home("recruit-host-home");
+        var guestHome = new Home("recruit-guest-home");
+        NetCoop.BindStructure(hostHome, "p0");
+        NetCoop.BindStructure(guestHome, "p1");
+        var hostWorker = new Resident { Id = "recruit-host-worker" };
+        var guestWorker = new Resident { Id = "recruit-guest-worker" };
+        NetPopulation.Reset();
+        NetPopulation.Bind(hostWorker, "p0");
+        NetPopulation.Bind(guestWorker, "p1");
+        var hostWork = new RecruitWork(hostHome); hostWork.Workers.Add(hostWorker);
+        var guestWork = new RecruitWork(guestHome); guestWork.Workers.Add(guestWorker);
+        var manager = new RecruitPriorityManager();
+        manager._prioritiesWorks[0]._works.Add(hostWork);
+        manager._prioritiesWorks[1]._works.Add(guestWork);
+        var creator = new RecruitCreator(new RecruitController(manager));
+        var select = Population.GetMethod("SelectForRecruit", BindingFlags.NonPublic | BindingFlags.Static);
+        try
+        {
+            object[] selected = select.Invoke(null, new object[] { creator,
+                GameBridge.Member(creator, "_workController"), 1, "p1" }) as object[];
+            check("独立居民：工作管理模式只从该玩家的任务撤下招募工人",
+                selected != null && selected.Length == 1 && ReferenceEquals(selected[0], guestWorker)
+                    && hostWork.Workers.Count == 1 && ReferenceEquals(hostWork.Workers[0], hostWorker)
+                    && !hostWorker.IsUnderSquadProduction && guestWork.Workers.Count == 0
+                    && guestWorker.IsUnderSquadProduction,
+                "房主任务即使排在优先级表前面，也不能被客人招募误抽走");
+        }
+        finally
+        {
+            NetPopulation.Reset();
+            NetCoop.Enter(oldOwner);
+        }
     }
 
     private static void MirrorIdentity(Action<string, bool, string> check)

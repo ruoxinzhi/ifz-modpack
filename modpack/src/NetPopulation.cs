@@ -435,7 +435,9 @@ namespace IFZ.ModPack
             object customize = GameBridge.Member(creator, "_gameCustomize");
             if (Convert.ToInt32(GameBridge.Member(customize, "WorkManagement") ?? 0) == 0) return chosen.ToArray();
             MethodInfo take = controller == null ? null : controller.GetType().GetMethod("GetWorkerForSquad", Instance);
-            if (take == null) return chosen.ToArray();
+            object priorities = GameBridge.Member(controller, "_worksPriorityManager");
+            if (take == null || priorities == null) return chosen.ToArray();
+            List<object[]> scoped = ScopePriorities(priorities, owner);
             string previous = _selectionOwner; _selectionOwner = owner;
             try
             {
@@ -446,7 +448,11 @@ namespace IFZ.ModPack
                     chosen.Add(person);
                 }
             }
-            finally { _selectionOwner = previous; }
+            finally
+            {
+                _selectionOwner = previous;
+                PriorityFinalizer(null, scoped);
+            }
             return chosen.ToArray();
         }
 

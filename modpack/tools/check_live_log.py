@@ -4,7 +4,7 @@
 check_live_log.py — 实机日志一键验收(问题 2)。
 
 用户实机跑一轮后, 用它对着 IFZ.ModPack.log 一眼看出:
-  - 到底加载的是不是最新版 DLL (bootstrap 版本)
+  - Mod 是否启动, 日志中的 Mod 版本是否符合预期
   - 开房链路有没有真的起来 (hosting / discovery / lobby)
   - NPC AI 层有没有挂上
   - 有没有报错
@@ -17,7 +17,7 @@ check_live_log.py — 实机日志一键验收(问题 2)。
 用法:
     python check_live_log.py                       # 自动找默认日志路径
     python check_live_log.py --log "路径/IFZ.ModPack.log"
-    python check_live_log.py --expect 1.3.0        # 覆盖期望版本
+    python check_live_log.py --expect <version>    # 覆盖期望版本
     python check_live_log.py --role host           # host=按开房流程验收(默认)
     python check_live_log.py --role guest          # guest=按加入流程验收
     python check_live_log.py --role solo           # solo=只看启动, 不要求开房信号
@@ -25,6 +25,8 @@ check_live_log.py — 实机日志一键验收(问题 2)。
 
 import argparse
 import os
+from pathlib import Path
+import re
 import sys
 
 # Windows Unity persistentDataPath = %USERPROFILE%\AppData\LocalLow\<公司>\<产品>
@@ -34,24 +36,30 @@ DEFAULT_LOG = os.path.join(
     "AppData", "LocalLow", "JutsuGames", "Infection Free Zone", "IFZ.ModPack.log",
 )
 
-# 源码里 ModPack.cs 的版本常量才是 DLL 真正会打印的值。
-# 已统一为 1.3.0; 若以后又改常量, 这里要同步。
-SOURCE_VERSION = "1.3.0"
-DOC_VERSION = "1.3.0"
+def source_version():
+    """Read the version constant embedded in the plugin bootstrap banner."""
+    source = Path(__file__).resolve().parents[1] / "src" / "ModPack.cs"
+    text = source.read_text(encoding="utf-8")
+    match = re.search(r'public const string Version = "([^"]+)"', text)
+    if match is None:
+        raise RuntimeError("ModPackInfo.Version not found in " + str(source))
+    return match.group(1)
+
+
+SOURCE_VERSION = source_version()
 
 # 每条判据: (key, 大白话标题, 匹配用的子串(可多个或), 分类, 角色门槛)
 # 分类 core/net/lobby 仅用于分组显示。
 # 角色门槛: 任何角色都要求=any; 仅 host=host; 仅 guest=guest; 永不硬要求=hint
 CHECKS = [
-    ("bootstrap", "启动了 Mod(版本横幅)", ["bootstrap: IFZ.ModPack"], "core", "any"),
+    ("bootstrap", "Mod 已启动", ["bootstrap: IFZ.ModPack"], "core", "any"),
     ("npcai", "NPC AI 层已挂载", ["npc ai layer armed"], "core", "any"),
     ("hosting", "开房成功(监听端口)", ["hosting on port"], "net", "host"),
     ("beacon", "局域网发现已开启", ["discovery beacon started"], "net", "host"),
     ("lobby_reg", "房间登记到大厅", ["lobby registered"], "lobby", "host"),
     ("lobby_hb", "大厅心跳已启动", ["lobby heartbeat started"], "lobby", "host"),
-    ("join", "加入房间(握手/接受连接)",
-     ["joining", "accepted a guest connection", "join room", "connected to host"], "net", "guest"),
-    ("scan", "扫描/搜索房间", ["discovery scan started", "lobby search", "search"], "net", "guest"),
+    ("join", "已进入有效联机会话", ["net active | role=Client"], "net", "guest"),
+    ("scan", "扫描/搜索房间", ["discovery scan started", "lobby search", "search"], "net", "hint"),
 ]
 
 ERROR_MARKERS = ["[ERROR", "Exception", "NullReference", "bootstrap failed",
@@ -101,7 +109,7 @@ def main():
     print("=" * 68)
     print("日志文件 :", path)
     print("验收角色 :", args.role)
-    print("期望版本 :", args.expect, "(源码常量 %s / 文档 %s)" % (SOURCE_VERSION, DOC_VERSION))
+    print("期望版本 :", args.expect, "(源码常量 %s)" % SOURCE_VERSION)
     print()
 
     if not os.path.exists(path):
@@ -127,15 +135,10 @@ def main():
         print("[OK] bootstrap 版本 = %s (与期望一致)" % seen_version)
         version_ok = True
     else:
-        print("[X] bootstrap 版本 = %s, 期望 %s —— 跑的不是这次编译的 DLL!" %
+        print("[X] bootstrap 版本 = %s, 期望 %s —— Mod 版本不匹配。" %
               (seen_version, args.expect))
-        print("    这是实机最常见的坑: 代码改了但游戏目录里的 DLL 还是旧的。")
-        print("    修法: 重编译 -> install.py --force -> 核对 md5。")
+        print("    版本号不相同；同版本不同候选仍需另外核对 DLL SHA256。")
         version_ok = False
-    if SOURCE_VERSION != DOC_VERSION:
-        print("[!] 注意: 源码版本常量是 %s, 文档/git 叫 %s, 两者不一致。" %
-              (SOURCE_VERSION, DOC_VERSION))
-        print("    日志会打印源码常量(%s), 所以本脚本按它判断。" % SOURCE_VERSION)
     print()
 
     print("--- 启动后的信号 (只看最后一次 bootstrap) ---")
@@ -152,6 +155,9 @@ def main():
         elif cat == "lobby":
             results[key] = ("env", hit)
             print("[! ] %-24s 未出现 —— 大厅入口当前环境未就绪, 不算代码 bug" % title)
+        elif mode == "hint":
+            results[key] = ("hint", hit)
+            print("[ - ] %-24s 未出现(提示)" % title)
         else:
             results[key] = ("missing", hit)
             required = "(硬性要求)" if mode == "required" else "(提示)"
@@ -182,36 +188,36 @@ def main():
     print("大白话结论")
     print("=" * 68)
     if not version_ok:
-        print(">> 还没验到最新版: 游戏跑的是旧 DLL。先重新编译 + 强部署 + 对齐 md5,")
-        print("   然后再实机跑一轮, 本脚本会重新验收。")
+        print(">> 日志中的 Mod 版本与期望不一致。")
         return 1
 
     core_bad = [k for k in ("bootstrap", "npcai") if results.get(k, ("x",))[0] == "missing"]
     if core_bad:
-        print(">> 最新版加载了, 但有核心层没挂上(见上面 [X])。把报错行发我。")
+        print(">> Mod 已启动, 但有核心层没挂上(见上面 [X])。把报错行发我。")
         return 1
 
     if args.role == "host":
         host_bad = [k for k in ("hosting", "beacon") if results.get(k, ("x",))[0] == "missing"]
         if host_bad:
-            print(">> 最新版和 AI 都活了, 但你没有成功开房(缺 hosting/beacon)。")
+            print(">> Mod 和 AI 已启动, 但没有看到房主监听/发现信号(缺 hosting/beacon)。")
             print("   可能没走到开房那一步, 或开房失败 —— 看上面报错行, 或直接把日志发我。")
         else:
-            print(">> 最新版 + AI + 开房都通了! 房间也建起来了。")
+            print(">> Mod、AI 和本机开房监听已启动。")
             lobby_missing = all(results.get(k, ("x",))[0] == "env"
                                 for k in ("lobby_reg", "lobby_hb"))
             if lobby_missing:
                 print("   但大厅(公网搜房间)没登记上 —— 这是服务器入口没就绪,")
                 print("   局域网内直接连 IP:端口 仍可用; 异地联机要等稳定入口。")
     elif args.role == "guest":
-        net_bad = [k for k in ("join", "scan") if results.get(k, ("x",))[0] == "missing"]
+        net_bad = ["join"] if results.get("join", ("x",))[0] == "missing" else []
         if net_bad:
-            print(">> 最新版加载了, 但加入/搜索房间的信号没出现。")
-            print("   把日志发我, 看是没找到房间还是握手失败。")
+            print(">> 没有进入有效联机会话：找房成功或开始连接都不等于握手完成。")
+            print("   查找握手期间的日志；成功时应出现 net active | role=Client。")
+            return 1
         else:
-            print(">> 加入房间的链路通了!")
+            print(">> 客机已进入有效联机会话。")
     else:
-        print(">> 最新版和 NPC AI 层都正常加载了(本次只验启动, 没验开房/加入)。")
+        print(">> Mod 和 NPC AI 层已启动(本次只验启动, 没验开房/加入)。")
 
     print()
     print("说明: 本脚本只读日志、不改任何文件; 大厅项缺失=环境问题, 不是代码回归。")

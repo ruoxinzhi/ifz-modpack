@@ -33,7 +33,7 @@ namespace IFZ.ModPack
     /// </summary>
     public static class NetPeerRegistry
     {
-        /// <summary>Multi-colony cap. LAN 8; public internet realistically 4 (host upload).</summary>
+        /// <summary>Room admission cap, including the host: one host plus up to seven guests.</summary>
         public const int MaxPeers = 8;
 
         private static readonly List<NetPeer> Seats = new List<NetPeer>();

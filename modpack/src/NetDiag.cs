@@ -48,9 +48,7 @@ namespace IFZ.ModPack
                     : (hosting ? "还没人进来（房间已开）" : "未连接")
             });
 
-            // Seats are the room's capacity model. Today the shipped link still carries one
-            // peer, so the line reads 2/8 with only the host seated; once the multi-peer
-            // session lands this is where a full room becomes visible.
+            // Host plus guests share the eight-seat cap; a full 8/8 room is healthy, not a warning.
             items.Add(new Item
             {
                 Label = "房间人数",

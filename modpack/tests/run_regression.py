@@ -960,6 +960,13 @@ def main():
         check("Stage 49 the multiplayer wizard's assertions all pass",
               wt.returncode == 0 and bool(wm) and wm.group(2) == "0",
               wm.group(0) if wm else wout.strip()[-120:])
+    live_log_test = TESTS / "test_live_log.py"
+    if live_log_test.exists():
+        lt = run([sys.executable, str(live_log_test)])
+        lout = (lt.stdout or "") + (lt.stderr or "")
+        check("live-log verifier matches ModPackInfo.Version",
+              lt.returncode == 0 and "Ran 4 tests" in lout and "OK" in lout,
+              lout.strip().splitlines()[-1] if lout.strip() else "no unittest output")
     check("Stage 49 the wizard never touches the real game directory by default",
           'DEFAULT_GAME = Path(r"D:\\games\\Infection Free Zone")' in wizard_src
           and "--game" in wizard_src and "os.replace" in wizard_src,
