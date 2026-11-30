@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 import importlib.util
+import json
 import os
 import re
 import subprocess
@@ -13,12 +14,19 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 TOOL = ROOT / "modpack" / "tools" / "check_live_log.py"
 SOURCE = ROOT / "modpack" / "src" / "ModPack.cs"
+MANIFEST_PATH = ROOT / "modpack" / "manifest.json"
+DLL = ROOT / "modpack" / "bin" / "IFZ.ModPack.dll"
 SOURCE_TEXT = SOURCE.read_text(encoding="utf-8")
 VERSION_MATCH = re.search(r'public const string Version = "([^"]+)"', SOURCE_TEXT)
 CURRENT_VERSION = VERSION_MATCH.group(1) if VERSION_MATCH else ""
+MANIFEST = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
 SPEC = importlib.util.spec_from_file_location("check_live_log", str(TOOL))
 live_log = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(live_log)
+BUILDER_SPEC = importlib.util.spec_from_file_location(
+    "build_manifest", str(ROOT / "modpack" / "tools" / "build_manifest.py"))
+build_manifest = importlib.util.module_from_spec(BUILDER_SPEC)
+BUILDER_SPEC.loader.exec_module(build_manifest)
 
 
 class LiveLogVersionTests(unittest.TestCase):
@@ -84,6 +92,20 @@ class LiveLogVersionTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, output)
             self.assertIn("客机已进入有效联机会话", output)
             self.assertNotIn("[X]", output)
+
+
+class DeliveryManifestTests(unittest.TestCase):
+    def test_manifest_version_comes_from_the_plugin_source(self):
+        self.assertEqual(build_manifest.version(), CURRENT_VERSION)
+        self.assertEqual(MANIFEST["version"], CURRENT_VERSION)
+
+    def test_manifest_hash_matches_the_compiled_candidate(self):
+        self.assertEqual(MANIFEST["artifacts"]["plugin_dll"]["sha256"],
+                         build_manifest.sha(DLL))
+
+    def test_manifest_records_the_game_build_verified_by_this_audit(self):
+        self.assertEqual(MANIFEST["target_game"]["verified_build"],
+                         build_manifest.verified_build())
 
 
 if __name__ == "__main__":

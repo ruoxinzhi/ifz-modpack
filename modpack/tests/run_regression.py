@@ -965,7 +965,7 @@ def main():
         lt = run([sys.executable, str(live_log_test)])
         lout = (lt.stdout or "") + (lt.stderr or "")
         check("live-log verifier matches ModPackInfo.Version",
-              lt.returncode == 0 and "Ran 4 tests" in lout and "OK" in lout,
+              lt.returncode == 0 and "Ran 7 tests" in lout and "OK" in lout,
               lout.strip().splitlines()[-1] if lout.strip() else "no unittest output")
     check("Stage 49 the wizard never touches the real game directory by default",
           'DEFAULT_GAME = Path(r"D:\\games\\Infection Free Zone")' in wizard_src

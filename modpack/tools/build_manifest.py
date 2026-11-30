@@ -1,16 +1,36 @@
 """Produce modpack/manifest.json: machine-readable delivery manifest with hashes."""
 import hashlib
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 MOD = ROOT / "modpack"
 IDX = ROOT / "index"
+VERSION_SOURCE = MOD / "src" / "ModPack.cs"
+GAME_VERSION_SOURCE = ROOT / "binaries" / "managed" / "GAME_VERSION.txt"
 
 
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def version():
+    text = VERSION_SOURCE.read_text(encoding="utf-8")
+    match = re.search(r'public const string Version = "([^\"]+)"', text)
+    if not match:
+        raise RuntimeError("ModPackInfo.Version not found in " + str(VERSION_SOURCE))
+    return match.group(1)
+
+
+def verified_build():
+    if not GAME_VERSION_SOURCE.exists():
+        raise RuntimeError("game build stamp missing: " + str(GAME_VERSION_SOURCE))
+    build = GAME_VERSION_SOURCE.read_text(encoding="utf-8").strip()
+    if not build or build == "?":
+        raise RuntimeError("game build stamp is empty or unknown: " + str(GAME_VERSION_SOURCE))
+    return build
 
 
 def load(name):
@@ -34,7 +54,7 @@ def main():
 
     manifest = {
         "name": "IFZ.ModPack",
-        "version": "1.3.5",
+        "version": version(),
         "built_at": datetime.now().isoformat(timespec="seconds"),
         "target_game": {
             "title": "Infection Free Zone",
@@ -42,7 +62,7 @@ def main():
             "backend": "Mono",
             "root": r"D:\SteamLibrary\steamapps\common\Infection Free Zone",
             # the build this delivery was checked against (signature diff + compat gate)
-            "verified_build": "0.26.10.21 11 BETA",
+            "verified_build": verified_build(),
             "compat_gate": "python modpack/tools/compat_check.py",
         },
         "verification": {
