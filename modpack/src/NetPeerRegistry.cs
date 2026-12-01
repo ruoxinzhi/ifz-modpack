@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 
 namespace IFZ.ModPack
 {
@@ -273,7 +274,27 @@ namespace IFZ.ModPack
         public static string NameOf(string owner)
         {
             NetPeer peer = Of(owner);
-            return peer == null || string.IsNullOrEmpty(peer.Name) ? (owner ?? "?") : peer.Name;
+            string name = peer == null || string.IsNullOrEmpty(peer.Name) ? (owner ?? "?") : peer.Name;
+            if (string.IsNullOrEmpty(name)) return "?";
+
+            // Player names arrive over the network and are displayed by TMP. Do not let
+            // control characters create extra rows or angle-bracket tags alter the UI.
+            StringBuilder safe = new StringBuilder(Math.Min(name.Length, 64));
+            int limit = Math.Min(name.Length, 64);
+            for (int i = 0; i < limit; i++)
+            {
+                char c = name[i];
+                if (char.IsControl(c))
+                {
+                    if (safe.Length > 0 && safe[safe.Length - 1] != ' ') safe.Append(' ');
+                    continue;
+                }
+                if (c == '<') safe.Append('＜');
+                else if (c == '>') safe.Append('＞');
+                else safe.Append(c);
+            }
+            string display = safe.ToString().Trim();
+            return display.Length == 0 ? "玩家" : UiText.Clip(display, 24f);
         }
 
         /// <summary>Copy of the table for the wire (host side).</summary>

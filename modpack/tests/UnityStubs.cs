@@ -42,12 +42,13 @@ namespace UnityEngine
     public class Component : Object
     {
         public GameObject gameObject = new GameObject("stub");
-        public Transform transform = new Transform();
+        public Transform transform { get; set; } = new Transform();
     }
 
     public class Transform : Object
     {
-        public Vector3 position;
+        private Vector3 _position;
+        public Vector3 position { get { return _position; } set { _position = value; } }
     }
 
     public class Behaviour : Component { }
@@ -545,6 +546,8 @@ namespace Gameplay.Units
 {
     public class Group : UnityEngine.MonoBehaviour
     {
+        public string Id { get; set; }
+        public string Type { get; set; }
         public UnityEngine.Vector3 StubPos;
         public bool StubEmpty;
         public Gameplay.Units.Enemy.TargetHandler StubHandler =
@@ -572,6 +575,15 @@ namespace Gameplay.Units
 
 namespace Gameplay.Units.Swarms
 {
+    public sealed class ExpeditionMovementStub
+    {
+        private readonly Swarm _swarm;
+        public int Teleports;
+        public ExpeditionMovementStub(Swarm swarm) { _swarm = swarm; }
+        public void Teleport(UnityEngine.Vector3 position)
+        { Teleports++; _swarm.transform.position = position; }
+    }
+
     public class Swarm : UnityEngine.MonoBehaviour
     {
         /// <summary>Stands in for HqController.MainHeadquarter - Add() aims groups at it.</summary>
@@ -580,8 +592,38 @@ namespace Gameplay.Units.Swarms
         // Private on purpose: DecoyPatches resolves it with NonPublic|Instance reflection.
         private readonly System.Collections.Generic.List<Gameplay.Units.Group> _groups =
             new System.Collections.Generic.List<Gameplay.Units.Group>();
+        private readonly System.Collections.Generic.List<Gameplay.Units.Virtual.VirtualGroup> _virtualGroups =
+            new System.Collections.Generic.List<Gameplay.Units.Virtual.VirtualGroup>();
 
         public UnityEngine.Transform StubTransform = new UnityEngine.Transform();
+        public string Id { get; set; }
+        private readonly ExpeditionMovementStub _movement;
+        public Swarm() { _movement = new ExpeditionMovementStub(this); }
+        public ExpeditionMovementStub Movement { get { return _movement; } }
+        public class Factory
+        {
+            public readonly System.Collections.Generic.List<Swarm> Created = new System.Collections.Generic.List<Swarm>();
+            public Swarm Create(string id)
+            {
+                var swarm = new Swarm { Id = id }; Created.Add(swarm); return swarm;
+            }
+        }
+        public System.Collections.Generic.IReadOnlyList<Gameplay.Units.Group> Groups { get { return _groups; } }
+        public System.Collections.Generic.IReadOnlyList<Gameplay.Units.Virtual.VirtualGroup> VirtualGroups
+        {
+            get { return _virtualGroups; }
+        }
+
+        public void AddVirtual(Gameplay.Units.Virtual.VirtualGroup group)
+        {
+            _virtualGroups.Add(group);
+        }
+
+        public void Add(Gameplay.Units.Virtual.VirtualGroup group)
+        {
+            // Native Swarm.Add(VirtualGroup) refuses additions after physical groups.
+            if (_groups.Count == 0) AddVirtual(group);
+        }
 
         public void Add(Gameplay.Units.Group group)
         {
@@ -596,6 +638,21 @@ namespace Gameplay.Units.Swarms
         }
 
         public int StubGroupCount { get { return _groups.Count; } }
+    }
+}
+
+namespace Gameplay.Units.Virtual
+{
+    public class VirtualGroup : UnityEngine.MonoBehaviour
+    {
+        public string ID { get; set; }
+        public string Type { get; set; }
+        public readonly System.Collections.Generic.List<object> StubCharacters =
+            new System.Collections.Generic.List<object>();
+        public System.Collections.Generic.IReadOnlyList<object> ICharacters { get { return StubCharacters; } }
+        public bool Retired;
+        public void KillAllCharacters(Gameplay.Units.SubtractionHpReason reason = Gameplay.Units.SubtractionHpReason.None)
+        { StubCharacters.Clear(); Retired = true; }
     }
 }
 

@@ -16,6 +16,7 @@ internal static class NetRegressionTests
         public bool Disposed;
         public int Ticks;
         public bool Connected { get { return !Disposed; } }
+        public bool HasPendingMessages { get { return Incoming.Count > 0; } }
         public float RttMs { get { return 0f; } }
         public event Action<string> OnDropped;
         public void Send(NetMessage message) { Sent.Add(message); }
@@ -66,6 +67,28 @@ internal static class NetRegressionTests
     {
         for (int i = 0; i < messages.Count; i++) if (messages[i].Type == type) return true;
         return false;
+    }
+
+    private static void FeedSteamFrame(SteamLink link, uint frameId, int totalBytes)
+    {
+        int chunkSize = SteamBridge.ChunkBytes;
+        int chunks = (totalBytes + chunkSize - 1) / chunkSize;
+        for (int i = 0; i < chunks; i++)
+        {
+            int offset = i * chunkSize;
+            int take = Math.Min(chunkSize, totalBytes - offset);
+            byte[] packet = new byte[8 + take];
+            packet[0] = (byte)(frameId >> 24);
+            packet[1] = (byte)(frameId >> 16);
+            packet[2] = (byte)(frameId >> 8);
+            packet[3] = (byte)frameId;
+            packet[4] = (byte)(i >> 8);
+            packet[5] = (byte)i;
+            packet[6] = (byte)(chunks >> 8);
+            packet[7] = (byte)chunks;
+            if (offset == 0) packet[8] = NetMsg.Snapshot;
+            link.Consume(packet, packet.Length);
+        }
     }
 
     public static void Run(Action<string, bool, string> check)
@@ -139,6 +162,19 @@ internal static class NetRegressionTests
             "no parser exception may escape the network pump or allocate a seat");
         malformed.Dispose();
 
+        Link previousProtocolLink = new Link();
+        NetSession previousProtocol = new NetSession(NetRole.Host, "net-regression");
+        int previousProtocolSeats = 0;
+        previousProtocol.SeatFor = delegate { previousProtocolSeats++; return "p1"; };
+        previousProtocol.HostOn(previousProtocolLink, 42);
+        previousProtocolLink.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
+            .I32(NetSession.ProtoVersion - 1).Text("net-regression").Text("pre-wave-lifecycle-build").Build()));
+        previousProtocol.Tick(0.01f);
+        check("network regression: a pre-lifecycle 1.3.5 peer is rejected before seating",
+            previousProtocol.Phase == NetPhase.Dropped && previousProtocolSeats == 0,
+            "Wave payload gained a required field; identical mod version alone cannot negotiate it");
+        previousProtocol.Dispose();
+
         Link missingIdentityLink = new Link();
         NetSession missingIdentity = new NetSession(NetRole.Host, "net-regression");
         int missingIdentitySeats = 0;
@@ -189,6 +225,16 @@ internal static class NetRegressionTests
             "the world-ready signal is a type-only frame and must request the post-load baseline");
         emptyFrameSteam.Dispose();
 
+        SteamLink closedSteamQueue = new SteamLink(80, false);
+        byte[] queuedSteamPing = new byte[] { 0, 0, 0, 1, 0, 0, 0, 1, NetMsg.Ping };
+        closedSteamQueue.Consume(queuedSteamPing, queuedSteamPing.Length);
+        closedSteamQueue.MarkClosed("steam peer silent");
+        closedSteamQueue.Dispose();
+        check("network regression: disposing an already-closed Steam link releases queued frames",
+            !closedSteamQueue.HasPendingMessages && closedSteamQueue.QueuedMessageBytes == 0
+                && closedSteamQueue.BufferedBytes == 0,
+            "closed links must not pin completed payloads in SteamP2P's link table");
+
         Link callbackLink = new Link();
         NetSession callbackSession = Host(callbackLink, "p1", false);
         callbackSession.OnActivated += delegate { callbackSession.Dispose(); };
@@ -234,6 +280,42 @@ internal static class NetRegressionTests
             "a frame hitch cannot discard a queued peer heartbeat");
         delayedPump.Dispose();
 
+        Link burstLink = new Link();
+        NetSession burstSession = Host(burstLink, "p1", false);
+        burstSession.Tick(0.01f);
+        burstLink.Sent.Clear();
+        for (int i = 0; i < 200; i++) burstLink.Incoming.Enqueue(NetMessage.Ping((ushort)i));
+        burstSession.Tick(0.01f);
+        int firstPump = burstLink.Sent.Count;
+        int pendingAfterFirstPump = burstLink.Incoming.Count;
+        check("network regression: a receive burst cannot consume an unbounded game frame",
+            firstPump > 0 && firstPump <= 32 && pendingAfterFirstPump > 0,
+            "processed=" + firstPump + " pending=" + pendingAfterFirstPump);
+        for (int i = 0; i < 16 && burstLink.Incoming.Count > 0; i++)
+            burstSession.Tick(0.01f);
+        check("network regression: budgeted receive pumping eventually drains the backlog",
+            burstSession.Active && burstLink.Incoming.Count == 0 && burstLink.Sent.Count == 200,
+            "processed=" + burstLink.Sent.Count + " pending=" + burstLink.Incoming.Count);
+        burstSession.Dispose();
+
+        Link delayedByeLink = new Link();
+        NetSession delayedBye = Host(delayedByeLink, "p1", false);
+        delayedBye.Tick(0.01f);
+        string delayedByeReason = "";
+        delayedBye.OnPeerLeft += delegate(string value) { delayedByeReason = value; };
+        for (int i = 0; i < 80; i++) delayedByeLink.Incoming.Enqueue(NetMessage.Ping((ushort)i));
+        delayedByeLink.Incoming.Enqueue(new NetMessage(NetMsg.Bye,
+            new NetWriter().Text("closing after queued traffic").Build()));
+        delayedByeLink.Drop("read: peer closed the stream");
+        delayedBye.Tick(0.01f);
+        bool failureWasDeferred = delayedBye.Active && delayedByeLink.HasPendingMessages;
+        for (int i = 0; i < 8 && delayedBye.Active; i++) delayedBye.Tick(0.01f);
+        check("network regression: a frame budget does not discard a queued graceful Bye",
+            failureWasDeferred && delayedBye.Phase == NetPhase.Dropped
+                && delayedByeReason == "peer left: closing after queued traffic",
+            "drain the bounded backlog over later frames before classifying EOF as an abrupt drop");
+        delayedBye.Dispose();
+
         Link cityLink = new Link();
         NetSession city = new NetSession(NetRole.Client, "net-regression");
         int cityActivations = 0;
@@ -260,9 +342,9 @@ internal static class NetRegressionTests
             cleanupAccepted = cleanupListener.AcceptTcpClient();
             cleanupLink = NetLink.Accepted(cleanupAccepted);
             cleanupLink.OnDropped += delegate { cleanupDropped.Set(); };
+            Socket cleanupSocket = cleanupAccepted.Client;
             cleanupPeer.Client.Shutdown(SocketShutdown.Send);
             bool sawDrop = cleanupDropped.WaitOne(2000);
-            Socket cleanupSocket = cleanupAccepted.Client;
             cleanupLink.Dispose();
             check("网络回归：真实TCP掉线后Dispose释放socket", sawDrop
                 && cleanupSocket.SafeHandle.IsClosed, "EOF后关闭本端句柄");
@@ -290,7 +372,12 @@ internal static class NetRegressionTests
             floodLink.OnDropped += delegate { floodDropped.Set(); };
             byte[] tiny = new byte[] { 0, 0, 0, 1, NetMsg.Ping };
             NetworkStream floodStream = floodPeer.GetStream();
-            for (int i = 0; i < 2000; i++) floodStream.Write(tiny, 0, tiny.Length);
+            try
+            {
+                for (int i = 0; i < 2000; i++) floodStream.Write(tiny, 0, tiny.Length);
+            }
+            catch (IOException) { }       // bounded inbox closes the abusive peer
+            catch (SocketException) { }   // platform surfaces the same close at socket level
             bool bounded = floodDropped.WaitOne(3000);
             PropertyInfo queuedCountProperty = typeof(NetLink).GetProperty("QueuedMessageCount",
                 BindingFlags.NonPublic | BindingFlags.Instance);
@@ -309,6 +396,155 @@ internal static class NetRegressionTests
             if (floodPeer != null) floodPeer.Close();
             floodListener.Stop();
             floodDropped.Dispose();
+        }
+
+        TcpListener byteListener = new TcpListener(IPAddress.Loopback, 0);
+        TcpClient bytePeer = null, byteAccepted = null;
+        NetLink byteLink = null;
+        ManualResetEvent byteDropped = new ManualResetEvent(false);
+        try
+        {
+            byteListener.Start();
+            bytePeer = new TcpClient();
+            bytePeer.Connect(IPAddress.Loopback, ((IPEndPoint)byteListener.LocalEndpoint).Port);
+            byteAccepted = byteListener.AcceptTcpClient();
+            byteLink = NetLink.Accepted(byteAccepted);
+            byteLink.OnDropped += delegate { byteDropped.Set(); };
+
+            int frameBytes = NetLink.MaxFrameBytes;
+            byte[] header = new byte[NetLink.HeaderBytes];
+            header[0] = (byte)(frameBytes >> 24);
+            header[1] = (byte)(frameBytes >> 16);
+            header[2] = (byte)(frameBytes >> 8);
+            header[3] = (byte)frameBytes;
+            header[4] = NetMsg.Snapshot;
+            byte[] maximumPayload = new byte[frameBytes - 1];
+            NetworkStream stream = bytePeer.GetStream();
+            try
+            {
+                for (int i = 0; i < 3; i++)
+                {
+                    stream.Write(header, 0, header.Length);
+                    stream.Write(maximumPayload, 0, maximumPayload.Length);
+                }
+            }
+            catch (IOException) { }
+            catch (SocketException) { }
+
+            bool limited = byteDropped.WaitOne(5000);
+            PropertyInfo queuedBytesProperty = typeof(NetLink).GetProperty("QueuedMessageBytes",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo byteLimitField = typeof(NetLink).GetField("MaxQueuedMessageBytes",
+                BindingFlags.NonPublic | BindingFlags.Static);
+            int queuedBytes = queuedBytesProperty == null ? -1
+                : (int)queuedBytesProperty.GetValue(byteLink, null);
+            int byteLimit = byteLimitField == null ? 0 : (int)byteLimitField.GetRawConstantValue();
+            check("network regression: TCP inbox has a byte budget for maximum-size frames",
+                limited && byteLimit >= frameBytes && queuedBytes >= 0 && queuedBytes <= byteLimit,
+                "the third full frame must not push retained payload beyond the per-link budget; queued="
+                + queuedBytes + "/" + byteLimit);
+        }
+        finally
+        {
+            if (byteLink != null) byteLink.Dispose();
+            if (byteAccepted != null) byteAccepted.Close();
+            if (bytePeer != null) bytePeer.Close();
+            byteListener.Stop();
+            byteDropped.Dispose();
+        }
+
+        SteamLink steamByteLink = new SteamLink(79, false);
+        FeedSteamFrame(steamByteLink, 1, NetLink.MaxFrameBytes);
+        FeedSteamFrame(steamByteLink, 2, NetLink.MaxFrameBytes);
+        FeedSteamFrame(steamByteLink, 3, NetLink.MaxFrameBytes);
+        check("network regression: Steam reassembly and inbox share a bounded memory budget",
+            !steamByteLink.Connected,
+            "a third maximum frame must close the peer before queued plus partial assembly bytes exceed 16 MiB");
+        steamByteLink.Dispose();
+
+        TcpListener slowListener = new TcpListener(IPAddress.Loopback, 0);
+        TcpClient slowPeer = null, slowAccepted = null;
+        NetLink slowLink = null;
+        ManualResetEvent slowDone = new ManualResetEvent(false);
+        ManualResetEvent slowDropped = new ManualResetEvent(false);
+        Thread slowProducer = null;
+        bool producerReturned = false, peerDropped = false;
+        try
+        {
+            slowListener.Start();
+            slowPeer = new TcpClient();
+            slowPeer.ReceiveBufferSize = 4096;
+            slowPeer.Connect(IPAddress.Loopback, ((IPEndPoint)slowListener.LocalEndpoint).Port);
+            slowAccepted = slowListener.AcceptTcpClient();
+            slowAccepted.SendBufferSize = 8192;
+            slowLink = NetLink.Accepted(slowAccepted);
+            slowLink.OnDropped += delegate { slowDropped.Set(); };
+            byte[] bulk = new byte[1024 * 1024];
+            slowProducer = new Thread(new ThreadStart(delegate
+            {
+                for (int i = 0; i < 64; i++)
+                    slowLink.Send(new NetMessage(NetMsg.Chat, bulk));
+                slowDone.Set();
+            }));
+            slowProducer.IsBackground = true;
+            slowProducer.Start();
+            producerReturned = slowDone.WaitOne(1500);
+            peerDropped = slowDropped.WaitOne(50);
+            bool stillConnected = slowLink.Connected;
+            PropertyInfo outboundCountProperty = typeof(NetLink).GetProperty("QueuedOutboundBytes",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo outboundLimitField = typeof(NetLink).GetField("MaxQueuedOutboundBytes",
+                BindingFlags.NonPublic | BindingFlags.Static);
+            int outboundBytes = outboundCountProperty == null ? -1
+                : (int)outboundCountProperty.GetValue(slowLink, null);
+            int outboundLimit = outboundLimitField == null ? 0
+                : (int)outboundLimitField.GetRawConstantValue();
+            check("network regression: a stalled TCP reader cannot block game-thread sends",
+                producerReturned && peerDropped && !stillConnected
+                    && outboundBytes >= 0 && outboundLimit > 0 && outboundBytes <= outboundLimit,
+                "returned=" + producerReturned + " dropped=" + peerDropped + " connected=" + stillConnected
+                    + " queued=" + outboundBytes + "/" + outboundLimit);
+        }
+        finally
+        {
+            if (slowLink != null) slowLink.Dispose();
+            if (slowProducer != null) slowProducer.Join(1000);
+            if (slowAccepted != null) slowAccepted.Close();
+            if (slowPeer != null) slowPeer.Close();
+            slowListener.Stop();
+            slowDone.Dispose();
+            slowDropped.Dispose();
+        }
+
+        TcpListener fullQueueListener = new TcpListener(IPAddress.Loopback, 0);
+        TcpClient fullQueuePeer = null, fullQueueAccepted = null;
+        NetLink fullQueueLink = null;
+        try
+        {
+            fullQueueListener.Start();
+            fullQueuePeer = new TcpClient();
+            fullQueuePeer.Connect(IPAddress.Loopback, ((IPEndPoint)fullQueueListener.LocalEndpoint).Port);
+            fullQueueAccepted = fullQueueListener.AcceptTcpClient();
+            fullQueueLink = NetLink.Accepted(fullQueueAccepted);
+            typeof(NetLink).GetField("_queuedOutboundBytes", BindingFlags.NonPublic | BindingFlags.Instance)
+                .SetValue(fullQueueLink, NetLink.MaxQueuedOutboundBytes);
+            typeof(NetLink).GetField("_queuedOutboundFrames", BindingFlags.NonPublic | BindingFlags.Instance)
+                .SetValue(fullQueueLink, 1);
+            byte[] maximumPayload = new byte[NetLink.MaxFrameBytes - 1];
+            NetMessage maximumMessage = new NetMessage(NetMsg.Chat, maximumPayload);
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            fullQueueLink.Send(maximumMessage);
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            check("network regression: a full outbound queue rejects before copying another maximum frame",
+                !fullQueueLink.Connected && allocated <= 512 * 1024,
+                "queue admission should fail before an 8 MiB frame copy; allocated=" + allocated);
+        }
+        finally
+        {
+            if (fullQueueLink != null) fullQueueLink.Dispose();
+            if (fullQueueAccepted != null) fullQueueAccepted.Close();
+            if (fullQueuePeer != null) fullQueuePeer.Close();
+            fullQueueListener.Stop();
         }
 
         float oldTime = UnityEngine.Time.unscaledTime;

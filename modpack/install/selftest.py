@@ -338,7 +338,8 @@ def run_selftests():
 
     failure_regressions(results)
     report = {"passed": sum(results), "total": len(results), "all_passed": all(results)}
-    (MOCK.parent / "selftest-report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    (MOD / "install" / "selftest-report.json").write_text(
+        json.dumps(report, indent=2), encoding="utf-8")
     print("\nSELFTEST:", "PASS" if all(results) else "FAIL",
           report["passed"], "/", report["total"])
     return 0 if all(results) else 1

@@ -351,8 +351,9 @@ namespace IFZ.ModPack
             {
                 Links.Remove(remote);
                 link.MarkClosed("link forgotten");
+                link.Dispose();
             }
-            SteamBridge.Close(remote);
+            else SteamBridge.Close(remote);
         }
 
         public static void Reset()
@@ -360,7 +361,7 @@ namespace IFZ.ModPack
             foreach (KeyValuePair<ulong, SteamLink> kv in Links)
             {
                 kv.Value.MarkClosed("reset");
-                SteamBridge.Close(kv.Key);
+                kv.Value.Dispose();
             }
             Links.Clear();
             Pending.Clear();
@@ -410,8 +411,9 @@ namespace IFZ.ModPack
         private const int ChunkHeader = 8;
         private const int MaxFrame = 8 * 1024 * 1024;
         private const int MaxChunks = (MaxFrame + SteamBridge.ChunkBytes - 1) / SteamBridge.ChunkBytes;
+        private const int MaxQueuedMessages = 1024;
+        internal const int MaxBufferedBytes = 16 * 1024 * 1024;
         private const int MaxAssemblies = 64;
-        private const int MaxAssemblyBytes = 16 * 1024 * 1024;
         private const float ReassemblyTimeout = 15f;
 
         private sealed class Assembly
@@ -428,6 +430,9 @@ namespace IFZ.ModPack
         private readonly ConcurrentQueue<NetMessage> _inbox = new ConcurrentQueue<NetMessage>();
         private readonly Dictionary<uint, Assembly> _assemblies = new Dictionary<uint, Assembly>();
         private int _assemblyBytes;
+        private int _bufferedBytes;
+        private int _queuedMessageBytes;
+        private int _queuedMessages;
         private volatile bool _closed;
         private uint _nextFrame = 1;
 
@@ -448,6 +453,9 @@ namespace IFZ.ModPack
         public string RemoteText { get { return _remote == 0 ? "" : _remote.ToString(); } }
         public bool HostSide { get { return _hostSide; } }
         public float RttMs { get { return _rttMs; } }
+        public bool HasPendingMessages { get { return !_inbox.IsEmpty; } }
+        internal int QueuedMessageBytes { get { return _queuedMessageBytes; } }
+        internal int BufferedBytes { get { return _bufferedBytes; } }
         /// <summary>
         /// A Steam session has no connect handshake of its own: the first reliable packet
         /// we send is the handshake. Treat the link as connected immediately.
@@ -523,9 +531,16 @@ namespace IFZ.ModPack
             if (asm.Chunks[index] != null) return;     // duplicate chunk
 
             int take = size - ChunkHeader;
+            bool overBudget = take > MaxBufferedBytes - _bufferedBytes;
             if (take > SteamBridge.ChunkBytes || (index < count - 1 && take != SteamBridge.ChunkBytes)
-                || take > MaxFrame - asm.Total || take > MaxAssemblyBytes - _assemblyBytes)
+                || take > MaxFrame - asm.Total || take > MaxBufferedBytes - _assemblyBytes
+                || overBudget)
             {
+                if (overBudget)
+                {
+                    MarkClosed("steam receive queue limit exceeded", true);
+                    return;
+                }
                 RemoveAssembly(frameId, asm);
                 return;
             }
@@ -534,38 +549,63 @@ namespace IFZ.ModPack
             asm.Chunks[index] = slice;
             asm.Total += take;
             _assemblyBytes += take;
+            _bufferedBytes += take;
             asm.Have++;
             if (asm.Have < asm.Count) return;
 
-            RemoveAssembly(frameId, asm);
-            if (asm.Total < 1 || asm.Total > MaxFrame) return;
+            if (asm.Total < 1 || asm.Total > MaxFrame)
+            {
+                RemoveAssembly(frameId, asm);
+                return;
+            }
             if (asm.Chunks[0] == null) return;
-            byte[] frame = new byte[asm.Total];
+            if (_queuedMessages >= MaxQueuedMessages)
+            {
+                MarkClosed("steam receive queue limit exceeded", true);
+                return;
+            }
+            RemoveAssembly(frameId, asm, true);
+            byte type = asm.Chunks[0][0];
+            byte[] body = new byte[asm.Total - 1];
             int at = 0;
             for (int i = 0; i < asm.Chunks.Length; i++)
             {
                 byte[] part = asm.Chunks[i];
-                if (part == null) return;              // incomplete: drop
-                Buffer.BlockCopy(part, 0, frame, at, part.Length);
-                at += part.Length;
+                if (part == null)
+                {
+                    _bufferedBytes -= asm.Total;
+                    return;
+                }
+                int skip = i == 0 ? 1 : 0;
+                int length = part.Length - skip;
+                if (length > 0) Buffer.BlockCopy(part, skip, body, at, length);
+                at += length;
             }
-            if (at != asm.Total) return;
-            byte type = frame[0];
-            byte[] body = new byte[frame.Length - 1];
-            Buffer.BlockCopy(frame, 1, body, 0, body.Length);
+            if (at != body.Length)
+            {
+                _bufferedBytes -= asm.Total;
+                return;
+            }
             _inbox.Enqueue(new NetMessage(type, body));
+            _queuedMessages++;
+            _queuedMessageBytes += asm.Total;
         }
 
-        private void RemoveAssembly(uint frameId, Assembly assembly)
+        private void RemoveAssembly(uint frameId, Assembly assembly, bool transferToInbox = false)
         {
             if (!_assemblies.Remove(frameId)) return;
             _assemblyBytes -= assembly.Total;
-            if (_assemblyBytes < 0) _assemblyBytes = 0;
+            if (!transferToInbox) _bufferedBytes -= assembly.Total;
         }
 
         public bool TryReceive(out NetMessage msg)
         {
-            return _inbox.TryDequeue(out msg);
+            if (!_inbox.TryDequeue(out msg)) return false;
+            _queuedMessages--;
+            int bytes = (msg.Payload == null ? 0 : msg.Payload.Length) + 1;
+            _queuedMessageBytes -= bytes;
+            _bufferedBytes -= bytes;
+            return true;
         }
 
         public void Tick(float unscaledDt)
@@ -613,20 +653,41 @@ namespace IFZ.ModPack
 
         public void MarkClosed(string reason)
         {
+            MarkClosed(reason, false);
+        }
+
+        private void MarkClosed(string reason, bool discardPending)
+        {
             if (_closed) return;
             _closed = true;
             _assemblies.Clear();
             _assemblyBytes = 0;
+            if (discardPending)
+            {
+                NetMessage pending;
+                while (_inbox.TryDequeue(out pending)) { }
+                _queuedMessages = 0;
+                _queuedMessageBytes = 0;
+                _bufferedBytes = 0;
+            }
+            else
+            {
+                _bufferedBytes = _queuedMessageBytes;
+            }
             Action<string> h = OnDropped;
             if (h != null) h(reason);
         }
 
         public void Dispose()
         {
-            if (_closed) return;
             _closed = true;
             _assemblies.Clear();
             _assemblyBytes = 0;
+            NetMessage pending;
+            while (_inbox.TryDequeue(out pending)) { }
+            _queuedMessages = 0;
+            _queuedMessageBytes = 0;
+            _bufferedBytes = 0;
             SteamBridge.Close(_remote);
         }
     }

@@ -16,6 +16,7 @@ internal static class ColonySessionRegressionTests
         public readonly Queue<NetMessage> Incoming = new Queue<NetMessage>();
         public readonly List<NetMessage> Sent = new List<NetMessage>();
         public bool Connected { get { return true; } }
+        public bool HasPendingMessages { get { return Incoming.Count > 0; } }
         public float RttMs { get { return 0; } }
         public event Action<string> OnDropped { add { } remove { } }
         public void Send(NetMessage message) { if (message != null) Sent.Add(message); }

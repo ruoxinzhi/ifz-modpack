@@ -32,7 +32,7 @@ namespace IFZ.ModPack
         public static Func<string> StatusLine;
         public static Action ShowDiag;
         public static Action RunSelfTest;
-        public static Action ShowBoard;
+        public static Func<string> SituationText;
         /// <summary>Esc 菜单里的「Mod 操作」入口，交给官方弹窗呈现动作按钮。</summary>
         public static Action ShowModActions;
         public static Action TideUp;
@@ -92,7 +92,8 @@ namespace IFZ.ModPack
         private static bool _bound;
         private static bool _hasButton;
         private static float _injectClock;
-        private static object _root, _statusLabel, _draftLabel;
+        private static object _root, _statusLabel, _draftLabel, _situationLabel;
+        private static string _lastSituationText;
         private static float _openClock;
         private static bool _builtForLive;
         private static object _pendingClone, _pendingPanel;
@@ -158,7 +159,9 @@ namespace IFZ.ModPack
             _pendingAnchor = null;
             _pendingFrames = 0;
             _root = _panel = null;
-            _statusLabel = _draftLabel = _roomCodeLabel = null;
+            _statusLabel = _draftLabel = _roomCodeLabel = _situationLabel = null;
+            _lastSituationText = null;
+            NetView.SetBoardOpen(false);
             _flashes.Clear();
             _injectClock = _openClock = _refreshClock = 0f;
             _scalerTried = _raycasterTried = false;
@@ -723,6 +726,11 @@ namespace IFZ.ModPack
         public static void Open()
         {
             bool live = IsSessionLive();
+            if (!live)
+            {
+                _tab = 0;
+                NetView.SetBoardOpen(false);
+            }
             // A scene change destroys the root while its C# reference stays non-null.
             // Without this check Open() would "reuse" a dead object and show nothing.
             if (_root != null && !NativeMount.Alive(_root)) _root = null;
@@ -734,6 +742,7 @@ namespace IFZ.ModPack
                 {
                     SetActive(_root, true);
                     _openClock = 0f;
+                    NetView.SetBoardOpen(_tab == SituationTab);
                     Refresh();
                     return;
                 }
@@ -742,7 +751,8 @@ namespace IFZ.ModPack
                 _statusLabel = null;
             }
             if (!_bound || _canvasType == null || _textType == null) return;
-            _draftLabel = _roomCodeLabel = null;
+            _draftLabel = _roomCodeLabel = _situationLabel = null;
+            _lastSituationText = null;
             _scalerTried = _raycasterTried = false;
             _flashes.Clear();
             _builtForLive = live;
@@ -814,7 +824,8 @@ namespace IFZ.ModPack
         private static string _tabSig = "";
         private static object _panel;
 
-        private static readonly string[] TabNames = { "房间", "玩家", "贸易", "管理", "关系" };
+        private const int SituationTab = 5;
+        private static readonly string[] TabNames = { "房间", "玩家", "贸易", "管理", "关系", "态势" };
 
         /// <summary>
         /// 只挂当前真有内容的页签。管理页对客人是一屏「只有房主能…」的拒绝，
@@ -831,6 +842,7 @@ namespace IFZ.ModPack
             if (hosting) { ids.Add(3); names.Add(TabNames[3]); }
             // 三方以上才谈得上「关系」：自己 + 两个其他座位
             if (NetPeerRegistry.ActiveCount >= 3) { ids.Add(4); names.Add(TabNames[4]); }
+            if (!hosting) { ids.Add(SituationTab); names.Add(TabNames[SituationTab]); }
             labels = names.ToArray();
             return ids.ToArray();
         }
@@ -843,6 +855,7 @@ namespace IFZ.ModPack
             bool current = false;
             for (int i = 0; i < ids.Length; i++) if (ids[i] == _tab) current = true;
             if (!current) _tab = 0;      // 页签被收走时回到房间页，别停在一个不存在的页
+            NetView.SetBoardOpen(_tab == SituationTab);
             _tabSig = TabSignature();
             float step = 560f / Math.Max(1, ids.Length);
             for (int i = 0; i < ids.Length; i++)
@@ -874,6 +887,8 @@ namespace IFZ.ModPack
         private static void SwitchTab(int index)
         {
             _tab = index;
+            NetView.SetBoardOpen(index == SituationTab);
+            _lastSituationText = null;
             if (_root != null) Destroy(_root);
             _root = null;
             _statusLabel = null;
@@ -888,8 +903,30 @@ namespace IFZ.ModPack
                 case 2: BuildTrade(panel); break;
                 case 3: BuildAdmin(panel); break;
                 case 4: BuildRelations(panel); break;
+                case SituationTab: BuildSituation(panel); break;
                 default: BuildRoom(panel); break;
             }
+        }
+
+        private static void BuildSituation(object panel)
+        {
+            _situationLabel = Text(panel, "", 12, 0, -24, 540, 430, "Left");
+            RefreshSituation(true);
+        }
+
+        private static void RefreshSituation(bool force)
+        {
+            if (_situationLabel == null || SituationText == null) return;
+            string text;
+            try { text = SituationText() ?? ""; }
+            catch (Exception e)
+            {
+                text = "态势暂时无法刷新：" + e.GetType().Name;
+            }
+            if (text.Length == 0) text = "还没有收到战场态势。";
+            if (!force && string.Equals(text, _lastSituationText, System.StringComparison.Ordinal)) return;
+            _lastSituationText = text;
+            SetText(_situationLabel, text);
         }
 
         private static void BuildRoom(object panel)
@@ -933,11 +970,6 @@ namespace IFZ.ModPack
             if (hosting)
                 Button(panel, "模拟客机自检", 148, 70, 150, 46, delegate
                 { Close(); Run(RunSelfTest); });
-            else
-                // The host already sees the whole world; the board refused them at click
-                // time after looking available. Do not offer it in the first place.
-                Button(panel, "态势板", 148, 70, 150, 46, delegate
-                { Close(); Run(ShowBoard); });
 
             Button(panel, "尸潮压力 +", -85, 14, 270, 46, delegate { Run(TideUp); Refresh(); });
             Button(panel, "尸潮压力 −", 148, 14, 150, 46, delegate { Run(TideDown); Refresh(); });
@@ -1009,7 +1041,7 @@ namespace IFZ.ModPack
                 NetPeer p = peers[i];
                 string who = p.Owner == mine ? "你" : p.Name;
                 string rel = p.Owner == mine ? "" : " · " + NetPact.RelationLine(mine, p.Owner);
-                Text(panel, who + (p.Active ? "" : "（离线）") + rel, 13, -90, y, 380, 30);
+                Text(panel, PlayerRowText(who, p.Active, rel), 13, -90, y, 380, 30);
                 if (hosting && p.Owner != mine)
                 {
                     string owner = p.Owner;
@@ -1024,6 +1056,20 @@ namespace IFZ.ModPack
             if (shown == 0) Text(panel, "只有你一个人。", 13, 0, 120, 520, 28);
             Text(panel, hosting ? "你是房主：踢和封都会立即生效。"
                                 : "只有房主能踢人。", 12, 0, -150, 540, 28);
+        }
+
+        private static string PlayerRowText(string name, bool active, string relation)
+        {
+            string safeName = EscapeRichText(string.IsNullOrEmpty(name) ? "玩家" : name);
+            string safeRelation = EscapeRichText(relation ?? "");
+            string shortName = UiText.Clip(safeName, 13f);
+            string suffix = (active ? "" : "（离线）") + safeRelation;
+            return UiText.Clip(shortName + suffix, 380f / 13f - 1f);
+        }
+
+        private static string EscapeRichText(string text)
+        {
+            return text == null ? "" : text.Replace("<", "＜").Replace(">", "＞");
         }
 
         private static void BuildTrade(object panel)
@@ -1225,6 +1271,7 @@ namespace IFZ.ModPack
 
         public static void Close()
         {
+            NetView.SetBoardOpen(false);
             if (_root == null) return;
             SetActive(_root, false);
         }
@@ -1649,7 +1696,13 @@ namespace IFZ.ModPack
         /// </summary>
         private static void TickRefresh(float dt)
         {
-            if (!PanelOpen) { _refreshClock = 0f; return; }
+            if (!PanelOpen)
+            {
+                _refreshClock = 0f;
+                if (NetView.BoardOpen) NetView.SetBoardOpen(false);
+                return;
+            }
+            if (NetView.BoardRefreshDue(dt)) RefreshSituation(false);
             _refreshClock += dt;
             if (_refreshClock < 1f) return;
             _refreshClock = 0f;

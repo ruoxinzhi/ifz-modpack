@@ -105,6 +105,48 @@ def function_body(src, name):
     return ""
 
 
+def player_row_controls(source):
+    """Expand the six data-driven rows using the real loop constants and control calls."""
+    body = re.sub(r"\s*\n\s*", " ", function_body(source, "BuildPlayers"))
+    page_size_match = re.search(r"private const int ListPageSize = (\d+);", source)
+    y_start_match = re.search(r"float y\s*=\s*(" + FLOAT + r")", body)
+    y_step_match = re.search(r"y\s*-\s*=\s*(" + FLOAT + r")", body)
+    text_match = re.search(r"Text\(panel,\s*PlayerRowText\(who,\s*p\.Active,\s*rel\),\s*"
+                           + NUM + r",\s*" + NUM + r",\s*y,\s*" + NUM + r",\s*"
+                           + NUM + r"\)", body)
+    kick_match = re.search(r'SmallButton\(panel,\s*"踢",\s*' + NUM + r",\s*y,\s*"
+                           + NUM + r",\s*" + NUM, body)
+    ban_match = re.search(r'SmallButton\(panel,\s*"封",\s*' + NUM + r",\s*y,\s*"
+                          + NUM + r",\s*" + NUM, body)
+    missing = [name for name, found in (
+        ("page-size", page_size_match), ("row-start", y_start_match),
+        ("row-step", y_step_match), ("row-text", text_match),
+        ("kick-button", kick_match), ("ban-button", ban_match)) if not found]
+    if missing:
+        raise SystemExit("BuildPlayers row layout changed; update player_row_controls(): "
+                         + ", ".join(missing))
+
+    count = int(page_size_match.group(1))
+    y_start, y_step = num(y_start_match.group(1)), num(y_step_match.group(1))
+    font, tx, tw, th = (num(v) for v in text_match.groups())
+    controls = []
+
+    def add(kind, label, x, y, w, h, size=13, branch=None):
+        controls.append(dict(kind=kind, label=label, x=x - w / 2, y=y - h / 2,
+                             w=w, h=h, size=size, group=None, branch=branch,
+                             fill=None, skinned=kind in ("button", "small")))
+
+    kx, kw, kh = (num(v) for v in kick_match.groups())
+    bx, bw, bh = (num(v) for v in ban_match.groups())
+    for row in range(count):
+        y = y_start - row * y_step
+        add("text", "玩家姓名（状态与关系）", tx, y, tw, th, int(font), "players")
+        # At the maximum page size every row can represent a guest on the host view.
+        add("small", "踢", kx, y, kw, kh, branch="players")
+        add("small", "封", bx, y, bw, bh, branch="players")
+    return controls
+
+
 def parse(source, panel_w, panel_h):
     """Extract controls in source order with absolute (top-left) coordinates."""
     # 跨行书写的调用（字符串拼接、参数换行）以前一条都匹配不到，等于漏检。
@@ -150,6 +192,8 @@ def parse(source, panel_w, panel_h):
             before = source[max(0, m.start() - 220):m.start()]
             if re.search(r"\bif\s*\(hosting\)\s*$", before):
                 c["branch"] = "hosting"
+            elif re.search(r"\bif\s*\(shown\s*==\s*0\)\s*$", before):
+                c["branch"] = "empty"
             elif re.search(r"\belse\b[^{}]{0,220}$", before):
                 c["branch"] = "guest-hosting-else"
             else:
@@ -328,9 +372,11 @@ def main():
         # Tab bodies live in their own methods now; they share the same card coordinates,
         # so they get checked separately instead of being invisible to the oracle.
         ("NetMenus.BuildRoom / 房间页", function_body(pause, "BuildRoom"), 620, 780),
+        ("NetMenus.BuildPlayers / 玩家页", function_body(pause, "BuildPlayers"), 620, 780),
         ("NetMenus.BuildTrade / 贸易页", function_body(pause, "BuildTrade"), 620, 780),
         ("NetMenus.BuildAdmin / 管理页", function_body(pause, "BuildAdmin"), 620, 780),
         ("NetMenus.BuildRelations / 关系页", function_body(pause, "BuildRelations"), 620, 780),
+        ("NetMenus.BuildSituation / 态势页", function_body(pause, "BuildSituation"), 620, 780),
     ]
 
     chunks = ["<!doctype html><meta charset='utf-8'><title>IFZ UI layout preview</title>",
@@ -341,8 +387,12 @@ def main():
               "<span style='color:#e0b64a'>●</span> 黄点 = 运行时会改用游戏原生 sprite/字体（离线无法还原贴图，"
               "需进游戏确认那一层）。文字为近似字体，不代表真实 TMP 字形/点击/焦点。</p>"]
     all_issues = []
+    control_total = 0
     for title, body, w, h in panels:
         cs = parse(body, w, h)
+        if title.startswith("NetMenus.BuildPlayers"):
+            cs.extend(player_row_controls(pause))
+        control_total += len(cs)
         issues = audit(cs, w, h) + audit_wrap(cs)
         all_issues += ["[%s] %s" % (title, i) for i in issues]
         chunks.append("<h2>%s</h2>" % html.escape(title))
@@ -357,7 +407,7 @@ def main():
     for line in all_issues:
         print("LAYOUT " + line)
     print("PREVIEW %s | controls=%d | issues=%d" %
-          (out, sum(len(parse(b, w, h)) for _, b, w, h in panels), len(all_issues)))
+          (out, control_total, len(all_issues)))
     return 1 if all_issues else 0
 
 

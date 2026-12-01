@@ -316,7 +316,7 @@ namespace IFZ.ModPack
                 w.Text(g.HostGroupId ?? "").Text(g.Draft ?? "")
                  .I32(NetFixed.FromMeters(g.X)).I32(NetFixed.FromMeters(g.Z))
                  .U16((ushort)Math.Max(0, g.Members))
-                 .U8(NetPeerRegistry.SlotOf(g.TargetOwner));
+                 .U8(NetPeerRegistry.SlotOf(g.TargetOwner)).Bool(g.Virtual);
             }
             return new NetMessage(NetMsg.Wave, w.Build());
         }
@@ -335,7 +335,7 @@ namespace IFZ.ModPack
                     X = NetFixed.ToMeters(r.I32()),
                     Z = NetFixed.ToMeters(r.I32()),
                     Members = r.U16(),
-                    TargetOwner = NetPeerRegistry.OwnerAtSlot(r.U8())
+                    TargetOwner = NetPeerRegistry.OwnerAtSlot(r.U8()), Virtual = r.Bool()
                 });
             }
             return wave;

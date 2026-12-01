@@ -98,6 +98,12 @@ namespace Gameplay.Units.Spawning
     public class SwarmSpawner
     {
         public int SpawnCount;
+        public readonly List<Gameplay.Units.Swarms.Swarm> StubSwarms = new List<Gameplay.Units.Swarms.Swarm>();
+        public IReadOnlyList<Gameplay.Units.Swarms.Swarm> Swarms { get { return StubSwarms; } }
+        public Gameplay.Units.Swarms.Swarm CreateSwarm(string id)
+        {
+            var swarm = new Gameplay.Units.Swarms.Swarm { Id = id }; StubSwarms.Add(swarm); return swarm;
+        }
         public void OnHourChanged() { }
         public object SpawnSwarm(string additionalSwarmId = null) { SpawnCount++; return null; }
         public float GetAggroPoints() { return 100f; }
@@ -407,6 +413,32 @@ public static class FpsHandler
 public static class Program
 {
     private static int _failures;
+
+    private sealed class PopupButtonStub
+    {
+        public string Text;
+        public Action Handler;
+        public void SetText(string value) { Text = value; }
+        public void SetAction(Action value) { Handler = value; }
+    }
+
+    private sealed class PopupControllerStub
+    {
+        public int ShowCount;
+        public string LastText;
+        public string LastTitle;
+        public PopupButtonStub[] LastButtons;
+
+        public void Show(string text, PopupButtonStub[] buttons, string title)
+        {
+            ShowCount++;
+            LastText = text;
+            LastTitle = title;
+            LastButtons = buttons;
+        }
+
+        public void ResetPopup() { }
+    }
 
         private static bool EmptyRoomNoRaid()
     {
@@ -865,6 +897,66 @@ public static class Program
             UnityEngine.QualitySettings.antiAliasing = 4;
             UnityEngine.QualitySettings.maximumLODLevel = 0;
             UnityEngine.Application.targetFrameRate = -1;
+
+            NetPeerRegistry.Reset();
+            NetPeer unsafeName = NetPeerRegistry.Join("<color=#ff0000>玩家</color>\r\n第二行", "ui-name-test");
+            string displayName = NetPeerRegistry.NameOf(unsafeName.Owner);
+            Check("UI names cannot inject TMP markup or split a row across lines",
+                  displayName.IndexOf('<') < 0 && displayName.IndexOf('>') < 0
+                  && displayName.IndexOf('\r') < 0 && displayName.IndexOf('\n') < 0
+                  && UiText.WidthEm(displayName) <= 24f,
+                  "safe display-name width=" + UiText.WidthEm(displayName));
+            NetPeerRegistry.Reset();
+
+            BindingFlags staticPrivate = BindingFlags.NonPublic | BindingFlags.Static;
+            PopupControllerStub diagPopup = new PopupControllerStub();
+            Type popupStubType = typeof(PopupControllerStub);
+            Type buttonStubType = typeof(PopupButtonStub);
+            typeof(DecisionPanel).GetField("_popup", staticPrivate).SetValue(null, diagPopup);
+            typeof(DecisionPanel).GetField("_settingsType", staticPrivate).SetValue(null, buttonStubType);
+            typeof(DecisionPanel).GetField("_popupShow", staticPrivate).SetValue(null,
+                popupStubType.GetMethod("Show"));
+            typeof(DecisionPanel).GetField("_settingsText", staticPrivate).SetValue(null,
+                buttonStubType.GetMethod("SetText"));
+            typeof(DecisionPanel).GetField("_settingsAction", staticPrivate).SetValue(null,
+                buttonStubType.GetMethod("SetAction"));
+            FieldInfo diagOpenField = typeof(NetPatches).GetField("_diagOpen", staticPrivate);
+            if (diagOpenField != null) diagOpenField.SetValue(null, false);
+            MethodInfo toggleDiag = typeof(NetPatches).GetMethod("ToggleDiag", staticPrivate);
+            float oldDiagDelta = UnityEngine.Time.unscaledDeltaTime;
+            float oldDiagTime = UnityEngine.Time.unscaledTime;
+            try
+            {
+                if (toggleDiag != null) toggleDiag.Invoke(null, null);
+                UnityEngine.Time.unscaledDeltaTime = 1f;
+                for (int i = 0; i < 5; i++)
+                {
+                    UnityEngine.Time.unscaledTime += 1f;
+                    NetPatches.Tick();
+                }
+                int showsBeforeDismiss = diagPopup.ShowCount;
+                if (diagPopup.LastButtons != null && diagPopup.LastButtons.Length > 0
+                    && diagPopup.LastButtons[0].Handler != null)
+                    diagPopup.LastButtons[0].Handler();
+                bool dismissedStateCleared = diagOpenField != null
+                    && !(bool)diagOpenField.GetValue(null);
+                if (toggleDiag != null) toggleDiag.Invoke(null, null);
+                Check("Stage 62 native self-check is one-shot and reopens only on request",
+                      showsBeforeDismiss == 1 && dismissedStateCleared && diagPopup.ShowCount == 2,
+                      "shows before dismissal=" + showsBeforeDismiss + " total=" + diagPopup.ShowCount);
+            }
+            finally
+            {
+                UnityEngine.Time.unscaledDeltaTime = oldDiagDelta;
+                UnityEngine.Time.unscaledTime = oldDiagTime;
+                if (diagOpenField != null) diagOpenField.SetValue(null, false);
+                typeof(DecisionPanel).GetField("_popup", staticPrivate).SetValue(null, null);
+                typeof(DecisionPanel).GetField("_settingsType", staticPrivate).SetValue(null, null);
+                typeof(DecisionPanel).GetField("_popupShow", staticPrivate).SetValue(null, null);
+                typeof(DecisionPanel).GetField("_settingsText", staticPrivate).SetValue(null, null);
+                typeof(DecisionPanel).GetField("_settingsAction", staticPrivate).SetValue(null, null);
+                NetView.SetBoardOpen(false);
+            }
 
             // ---- EmbeddedResources: self-contained delivery (config + HUD art) ----
             {
@@ -3644,6 +3736,17 @@ public static class Program
             string chat31 = NetView.BoardText(blips31, true, 0f, 0f, true, 1.5f, 42f);
             Check("Stage 31 chat reaches the board in plain words",
                   chat31.Contains("房里说：借个火") && chat31.Contains("和平"), "");
+            NetView.ShowChat(new string('x', 4096));
+            string longChatBoard31 = NetView.BoardText(blips31, true, 0f, 0f, true, 1.5f, 42f);
+            int longChatWrappedLines31 = 0;
+            string[] longChatRows31 = longChatBoard31.Split('\n');
+            for (int i = 0; i < longChatRows31.Length; i++)
+                longChatWrappedLines31 += Math.Max(1, (int)Math.Ceiling(
+                    UiText.WidthEm(UiText.StripTags(longChatRows31[i])) / (540f / 12f)));
+            Check("Stage 31 oversized chat stays inside the fixed tactics page",
+                  longChatWrappedLines31 <= 28,
+                  "the 540x430 text area cannot grow into dozens of clipped lines; lines="
+                  + longChatWrappedLines31);
             NetView.ShowChat("");
             NetView.Reset();
 
@@ -4216,6 +4319,31 @@ public static class Program
                   && Math.Abs(waveIn.Groups[0].Z + 6f) < 0.02f
                   && waveIn.Groups[0].Members == 12
                   && waveIn.Groups[1].Members == 30, "");
+
+            // A freshly spawned 1.3.5 swarm is virtual until it reaches the map. The
+            // host must still describe that composition; reading only Swarm.Groups
+            // leaves the guest with no infected at all.
+            NetHorde.Bind();
+            var virtualSwarm = new SwarmStub { Id = "virtual-wave" };
+            virtualSwarm.transform.position = new UnityEngine.Vector3(41f, 0f, -12f);
+            var virtualGroup = new Gameplay.Units.Virtual.VirtualGroup
+            {
+                ID = "virtual-group-1", Type = "zombie"
+            };
+            for (int i = 0; i < 18; i++) virtualGroup.StubCharacters.Add(new object());
+            virtualSwarm.AddVirtual(virtualGroup);
+            MethodInfo describeWave = typeof(NetHorde).GetMethod("Describe",
+                BindingFlags.NonPublic | BindingFlags.Static);
+            WaveState describedVirtual = describeWave == null ? null
+                : describeWave.Invoke(null, new object[] { virtualSwarm }) as WaveState;
+            Check("Stage 41 host reports freshly spawned virtual infected groups",
+                  describedVirtual != null && describedVirtual.Groups.Count == 1
+                  && describedVirtual.Groups[0].HostGroupId == "virtual-group-1"
+                  && describedVirtual.Groups[0].Draft == "zombie"
+                  && Math.Abs(describedVirtual.Groups[0].X - 41f) < 0.02f
+                  && Math.Abs(describedVirtual.Groups[0].Z + 12f) < 0.02f
+                  && describedVirtual.Groups[0].Members == 18,
+                  "spawn snapshot uses the swarm position before the first Unity update");
 
             NetHorde.Reset();
             bool first = NetHorde.ApplyWave(waveIn);
@@ -5010,7 +5138,81 @@ public static class Program
                   NetView.HudLine(true, "小李", 32f, false).Contains("小李"),
                   "back-compat overload");
 
+            NetView.Reset();
+            MethodInfo hudRefreshDue = typeof(NetView).GetMethod("HudRefreshDue",
+                BindingFlags.Public | BindingFlags.Static);
+            bool hudFirst = false, hudTooSoon = true, hudNext = false;
+            if (hudRefreshDue != null)
+            {
+                hudFirst = (bool)hudRefreshDue.Invoke(null, new object[] { 0f });
+                hudTooSoon = (bool)hudRefreshDue.Invoke(null, new object[] { 0.1f });
+                hudNext = (bool)hudRefreshDue.Invoke(null, new object[] { 0.15f });
+            }
+            Check("Stage 55 idle multiplayer HUD refresh is paced at 4 Hz",
+                  hudFirst && !hudTooSoon && hudNext,
+                  "first update is immediate, intermediate frames skip, next quarter-second refreshes");
+
             // Order feedback: a refused order must carry a reason a player can act on.
+            Func<bool> oldHosting55 = NetMenus.Hosting;
+            bool guestBoardTab55 = false, hostBoardHidden55 = false;
+            try
+            {
+                MethodInfo visibleTabs55 = typeof(NetMenus).GetMethod("VisibleTabs",
+                    BindingFlags.NonPublic | BindingFlags.Static);
+                if (visibleTabs55 != null)
+                {
+                    NetMenus.Hosting = delegate { return false; };
+                    object[] guestTabArgs = new object[] { null };
+                    int[] guestTabs = (int[])visibleTabs55.Invoke(null, guestTabArgs);
+                    string[] guestLabels = (string[])guestTabArgs[0];
+                    guestBoardTab55 = Array.IndexOf(guestTabs, 5) >= 0
+                        && Array.IndexOf(guestLabels, "态势") >= 0;
+                    NetMenus.Hosting = delegate { return true; };
+                    object[] hostTabArgs = new object[] { null };
+                    int[] hostTabs = (int[])visibleTabs55.Invoke(null, hostTabArgs);
+                    hostBoardHidden55 = Array.IndexOf(hostTabs, 5) < 0;
+                }
+            }
+            finally
+            {
+                NetMenus.Hosting = oldHosting55;
+                NetView.SetBoardOpen(false);
+            }
+            Check("Stage 55 the guest gets a named live situation tab, the host does not",
+                  guestBoardTab55 && hostBoardHidden55,
+                  "the map is on the guest page without a modal popup for the host");
+
+            MethodInfo boardRefreshDue55 = typeof(NetView).GetMethod("BoardRefreshDue",
+                BindingFlags.Public | BindingFlags.Static);
+            bool boardFirst55 = false, boardTooSoon55 = true, boardNext55 = false, boardClosed55 = true;
+            if (boardRefreshDue55 != null)
+            {
+                NetView.SetBoardOpen(true);
+                boardFirst55 = (bool)boardRefreshDue55.Invoke(null, new object[] { 0f });
+                boardTooSoon55 = (bool)boardRefreshDue55.Invoke(null, new object[] { 0.1f });
+                boardNext55 = (bool)boardRefreshDue55.Invoke(null, new object[] { 0.15f });
+                NetView.SetBoardOpen(false);
+                boardClosed55 = (bool)boardRefreshDue55.Invoke(null, new object[] { 1f });
+            }
+            Check("Stage 55 live situation view renders at most 4 Hz and stops when closed",
+                  boardFirst55 && !boardTooSoon55 && boardNext55 && !boardClosed55,
+                  "immediate first render, paced updates, no work after leaving the tab");
+
+            MethodInfo playerRowText55 = typeof(NetMenus).GetMethod("PlayerRowText",
+                BindingFlags.NonPublic | BindingFlags.Static);
+            string longPlayerRow55 = playerRowText55 == null ? null
+                : (string)playerRowText55.Invoke(null, new object[]
+                {
+                    "<color=#ff0000>长名字玩家长名字玩家长名字玩家长名字玩家长名字玩家</color>",
+                    false, "交战中"
+                });
+            Check("Stage 55 player rows escape rich text and fit their actual width",
+                  !string.IsNullOrEmpty(longPlayerRow55)
+                  && longPlayerRow55.IndexOf("<color", StringComparison.OrdinalIgnoreCase) < 0
+                  && UiText.WidthEm(longPlayerRow55) <= (380f / 13f),
+                  "row width=" + (longPlayerRow55 == null ? -1f : UiText.WidthEm(longPlayerRow55))
+                  + " text=" + longPlayerRow55);
+
             Check("Stage 55 a claim is acknowledged before the round trip",
                   NetBases.Of(NetBases.GuestOwner) == null,
                   "no guest base yet -> the guide fires once");
@@ -7436,6 +7638,7 @@ public static class Program
             NativeOrderRegressionTests.Run(Check);
             PopulationRegressionTests.Run(Check);
             SessionLifecycleRegressionTests.Run(Check);
+            InfectedRegressionTests.Run(Check);
 
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");

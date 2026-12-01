@@ -147,6 +147,7 @@ namespace IFZ.ModPack
         private static float _groupClock;
         private static float _unitClock;
         private static float _combatClock;
+        private static float _hordeClock;
         private static float _syncClock;
         private static bool _syncSeeded;
         private static List<WorldBuilding> _baseSnapshot;   // world as it was when we started hosting
@@ -176,6 +177,7 @@ namespace IFZ.ModPack
         private static float _reconnectAt;
         private static int _rosterBaseRevision = -1;
         private static int _rosterOwnershipRevision = -1;
+        private static string _lastHudText;
         private static bool _guestReadySent;
         private static float _detachedUntil;
         private static bool _applied;
@@ -405,17 +407,7 @@ namespace IFZ.ModPack
                     result.Passed ? "本机联机自检通过" : "本机联机自检未通过", "知道了", null);
             };
             NetMenus.ShowModActions = delegate { ModActionHub.Show(); };
-            NetMenus.ShowBoard = delegate
-            {
-                // Only one board overlay at a time. Opening/closing the situation board
-                // must also retire the self-check page, otherwise its 1Hz RefreshDiag
-                // re-shows over the board every second and neither can be dismissed.
-                if (_diagOpen) { _diagOpen = false; _diagClock = 0f; BoardPanel.Hide(); }
-                _endingOpen = false;
-                if (_hosting) { PushNotice("房主不需要态势板：世界就在这台机器上"); return; }
-                NetView.SetBoardOpen(!NetView.BoardOpen);
-                if (!NetView.BoardOpen) BoardPanel.Hide();
-            };
+            NetMenus.SituationText = SituationBoardText;
             NetMenus.TideUp = delegate
             {
                 if (_hosting) NetPact.SetTide(NetPact.Tide + _s.TideStep);
@@ -908,10 +900,9 @@ namespace IFZ.ModPack
         {
             Leave("mod reloading");
             NetDiscovery.Reset();
-            // A self-check overlay can be open when the mod reloads; leave no orphan.
+            // The game owns native popup dismissal; discard only our modal-state flags.
             _diagOpen = false;
-            _diagClock = 0f;
-            BoardPanel.Hide();
+            _endingOpen = false;
             NativePanelInject.RemoveAll();
             // Drop borrowed font/sprite references on teardown. A saved UnityEngine.Object
             // is a C# non-null but engine-destroyed "fake null" after a scene change;
@@ -954,7 +945,7 @@ namespace IFZ.ModPack
             NetMenus.RunSelfTest = null;
             NetMenus.StatusLine = null;
             NetMenus.ShowDiag = null;
-            NetMenus.ShowBoard = null;
+            NetMenus.SituationText = null;
             NetMenus.TideUp = null;
             NetMenus.TideDown = null;
             NetMenus.Kick = null;
@@ -1125,7 +1116,6 @@ namespace IFZ.ModPack
             MenuInject.TickPlace();
             NetMenus.Tick(Time.unscaledDeltaTime);
             NetSelfTest.Tick(Time.unscaledDeltaTime);
-            RefreshDiag(Time.unscaledDeltaTime);
             if (!_applied || _s == null) return;
             try { TickInner(); }
             catch (Exception e) { ModPackLog.Warn("net tick: " + e.Message); }
@@ -1348,7 +1338,7 @@ namespace IFZ.ModPack
                     GameBridge.ClearResolveCache();
                     NetClock.Bind();
                     NetUnits.Unbind(); NetUnits.Bind();
-                    NetGroups.Reset();
+                    NetGroups.Reset(); NetGroups.Bind(); NetHorde.Bind();
                     _session.SendTo(new NetMessage(NetMsg.WorldReady, new byte[0]));
                     _guestReadySent = true;
                     NetHeadquarters.WorldReady();
@@ -1362,8 +1352,7 @@ namespace IFZ.ModPack
                 NetGroups.ApplyPending();
             }
 
-            RefreshHud();
-            if (NetView.BoardOpen && !_hosting) RenderBoard(_sinceDelta);
+            if (NetView.HudRefreshDue(Time.unscaledDeltaTime)) RefreshHud();
         }
 
         /// <summary>
@@ -1441,26 +1430,17 @@ namespace IFZ.ModPack
                                 : NetNative.Unavailable));
         }
 
-        /// <summary>
-        /// The self-check page redraws once a second while it is open. It is opened from
-        /// the 联机 entry in the pause menu now, not from a key.
-        /// </summary>
-        private static void RefreshDiag(float dt)
-        {
-            if (!_diagOpen) return;
-            _diagClock += dt;
-            if (_diagClock < 1f) return;
-            _diagClock = 0f;
-            BoardPanel.Show(NetDiag.Page(_hosting));
-        }
-
         private static void ToggleDiag()
         {
-            _diagOpen = !_diagOpen;
+            if (_diagOpen) return;
+            if (DecisionPanel.Active)
+            {
+                PushNotice("先处理当前弹窗，再打开联机自检。", 8f);
+                return;
+            }
             _endingOpen = false;
-            _diagClock = 0f;
-            if (_diagOpen) BoardPanel.Show(NetDiag.Page(_hosting));
-            else BoardPanel.Hide();
+            _diagOpen = BoardPanel.Show(NetDiag.Page(_hosting), "联机自检",
+                delegate { _diagOpen = false; });
         }
 
         /// <summary>Nth commanded band by snapshot order; 0 when none exist yet.</summary>
@@ -1470,19 +1450,16 @@ namespace IFZ.ModPack
             return _cmdId;
         }
 
-        // ---- self-check page state (opened from 联机 in the pause menu, redrawn 1 Hz) ----
+        // ---- self-check popup state (one snapshot per explicit open) ----
         private static bool _diagOpen;
-        private static float _diagClock;
-        // The ending page shares the same overlay; only one may be open at a time.
         private static bool _endingOpen;
 
         private static void ToggleEnding()
         {
-            _endingOpen = !_endingOpen;
+            if (_endingOpen || DecisionPanel.Active) return;
             _diagOpen = false;
-            _diagClock = 0f;
-            if (_endingOpen) BoardPanel.Show(NetEnding.Summary());
-            else BoardPanel.Hide();
+            _endingOpen = BoardPanel.Show(NetEnding.Summary(), "本局战报",
+                delegate { _endingOpen = false; });
         }
 
         /// <summary>The mod asset folder next to the save (AssetPath precedent).</summary>
@@ -2320,11 +2297,16 @@ namespace IFZ.ModPack
             _lastSlowByOwner.Clear();
             _lastSlowFullByOwner.Clear();
             NetFreeze.Thaw();
+            NetHorde.OnWaveSpawned = null;
+            NetHorde.Uninstall(); NetHorde.Reset();
+            _hordeClock = 0f;
             NetInputGuard.Uninstall();
             NetNative.Uninstall();
             LocalOrders = 0;
             _delta.Clear();
             NetView.SetBoardOpen(false);
+            NetMenus.SituationText = null;
+            _lastHudText = null;
             NetDiscovery.StopBeacon();
             LobbyUnregister();          // 大厅里也下架，别留搜得到却连不上的幽灵房间
             NetServer.Stop();           // stop accepting new TCP guests
@@ -2405,6 +2387,12 @@ namespace IFZ.ModPack
                     }
                     NetRoom.Add(owner, s);
                     ModPackLog.Info("seated " + owner + " as " + s.PeerName);
+                    // The room can be opened from the menu before scene services exist.
+                    // Bind authoritative world readers after the game world is live.
+                    GameBridge.ClearResolveCache();
+                    NetUnits.Unbind(); NetUnits.Bind();
+                    NetGroups.Reset(); NetGroups.Bind();
+                    NetCombat.Bind(); NetHorde.Bind();
                     RegisterHostBase();
                     SendInitialState(s);
                     BroadcastRoster();
@@ -2565,6 +2553,7 @@ namespace IFZ.ModPack
                 s.SendTo(NetCmd.EncUnits(people.GetRange(i, Math.Min(64, people.Count-i))));
             List<GroupState> joinedGroups = NetGroups.Collect(true);
             if (joinedGroups.Count > 0) s.SendTo(NetCmd.EncGroups(joinedGroups));
+            foreach (WaveState wave in NetHorde.Collect()) s.SendTo(NetCmd.EncWave(wave));
             List<CombatState> joinedWounds = NetCombat.CollectFull();
             if (joinedWounds.Count > 0) s.SendTo(NetCmd.EncCombat(joinedWounds));
         }
@@ -2892,6 +2881,15 @@ namespace IFZ.ModPack
         private static void HostBroadcast(float dt)
         {
             NetHost.AttributePlayerSquads();
+            // Native events can create waves without SpawnSwarm. Bounded resync also
+            // repairs pre-load packets and announces retired waves to every guest.
+            _hordeClock += dt;
+            if (_hordeClock >= 0.5f)
+            {
+                _hordeClock = 0f;
+                foreach (WaveState wave in NetHorde.Collect(true))
+                    NetRoom.Broadcast(NetCmd.EncWave(wave));
+            }
             if (_delta.Source == null) _delta.Source = NetHost.CollectUnits;
             // squads: check every frame, send at most ~30 times a second. Collect() keeps
             // a baseline and returns only squads that actually changed, so a standing
@@ -3285,7 +3283,10 @@ namespace IFZ.ModPack
 
             // 状态只写一处：ModPackHud 的缓存。官方时钟 Tooltip 由
             // NativePanelInject 从同一份缓存读取，不再有两份会走散的文本。
-            NativePanelInject.SetLine(alert.Length > 0 ? line + "\n" + alert : line);
+            string text = alert.Length > 0 ? line + "\n" + alert : line;
+            if (text == _lastHudText) return;
+            _lastHudText = text;
+            NativePanelInject.SetLine(text);
         }
 
         private static string GuestPurseLine()
@@ -3296,13 +3297,13 @@ namespace IFZ.ModPack
                    + " · " + NetTreasury.Word("res_wood") + " " + _wood;
         }
 
-        private static void RenderBoard(float sinceDelta)
+        public static string SituationBoardText()
         {
             List<NetView.Blip> blips = new List<NetView.Blip>();
             foreach (int id in _delta.KnownIds)
             {
                 float x, z;
-                if (!_delta.TryRender(id, sinceDelta, out x, out z)) continue;
+                if (!_delta.TryRender(id, _sinceDelta, out x, out z)) continue;
                 blips.Add(new NetView.Blip
                 {
                     X = x,
@@ -3311,10 +3312,9 @@ namespace IFZ.ModPack
                     Count = _delta.CountOf(id)
                 });
             }
-            string text = NetView.BoardText(blips, _hasHq, _hqX, _hqZ,
+            return NetView.BoardText(blips, _hasHq, _hqX, _hqZ,
                 NetPact.AtPeace, NetPact.Tide, _session == null ? -1f : _session.RttMs,
                 NetBases.All, NetRegions.TradeHintLine(_mySeat));
-            BoardPanel.Show(text);
         }
 
         private static bool GameStarted()
@@ -3331,15 +3331,18 @@ namespace IFZ.ModPack
     /// </summary>
     public static class BoardPanel
     {
-        /// <summary>用官方弹窗显示一页信息；弹不出来只记日志，不假装显示过。</summary>
-        public static void Show(string content, string title = "联机信息")
+        /// <summary>用官方弹窗显示一页信息；关闭时通知拥有该页的功能清理状态。</summary>
+        public static bool Show(string content, string title = "联机信息", Action onClose = null)
         {
-            if (string.IsNullOrEmpty(content)) return;
-            if (!DecisionPanel.ShowMessage(content, title, "知道了", null))
+            if (string.IsNullOrEmpty(content)) return false;
+            if (!DecisionPanel.ShowMessage(content, title, "知道了", onClose))
+            {
                 ModPackLog.Warn("board popup unavailable; information was not shown");
+                return false;
+            }
+            return true;
         }
 
-        /// <summary>官方弹窗自带关闭按钮，不再需要操作自建对象。</summary>
-        public static void Hide() { }
+        /// <summary>官方弹窗由玩家通过其原生按钮关闭，不再拥有可隐藏的自建面板。</summary>
     }
 }

@@ -413,7 +413,7 @@ namespace IFZ.ModPack
                 GroupState state = states[i];
                 if (state == null || string.IsNullOrEmpty(state.Id)) continue;
                 object group;
-                if (!Index.TryGetValue(state.Id, out group) || group == null)
+                if (!Index.TryGetValue(state.Id, out group) || !GameBridge.Alive(group))
                 {
                     group = Spawn(state);
                     if (group == null) { PendingGroups[state.Id] = state; continue; }
@@ -655,6 +655,7 @@ namespace IFZ.ModPack
         private static object Spawn(GroupState state)
         {
             if (_build == null) return null;
+            if (state.Members <= 0) return null;
             if (!string.IsNullOrEmpty(state.Owner) && (state.Members <= 0 || state.CharacterIds == null
                 || state.CharacterIds.Length != state.Members)) return null;
             try
@@ -666,13 +667,21 @@ namespace IFZ.ModPack
                     object config = configType == null ? null : NetTreasury.Config(configType);
                     draft = GameBridge.Member(config, "GroupDraft");
                 }
-                if (draft == null && !string.IsNullOrEmpty(state.Draft) && _getDraftByName != null && _groupsConfig != null)
-                    draft = _getDraftByName.Invoke(_groupsConfig, new object[] { state.Draft });
+                if (draft == null && !string.IsNullOrEmpty(state.Draft) && _getDraftByName != null)
+                {
+                    // Bind can run on the main menu, before the game's configs exist.
+                    // Resolve again at the actual spawn boundary after the scene loads.
+                    if (_groupsConfig == null && _configType != null)
+                        _groupsConfig = ResolveConfig(_configType, "GroupsConfig");
+                    if (_groupsConfig != null)
+                        draft = _getDraftByName.Invoke(_groupsConfig, new object[] { state.Draft });
+                }
                 if (draft == null) return null;
                 object builder = GameBridge.Resolve("Gameplay.Units.GroupBuilder");
                 if (builder == null) return null;
                 Type t = builder.GetType();
                 Call(t, builder, "Clear");
+                Call(t, builder, "Hide");
                 if (state.CharacterIds != null && state.CharacterIds.Length > 0)
                 {
                     Type characterType = NetUnits.CharacterType;
@@ -692,6 +701,7 @@ namespace IFZ.ModPack
                 Call(t, builder, "SetPosition", NewVector(state.X, 0f, state.Z));
                 object group = _build.Invoke(builder, new[] { draft });
                 if (group == null) return null;
+                Call(group.GetType(), group, "UpdateViewRange", true);
                 _spawned++;
                 return group;
             }

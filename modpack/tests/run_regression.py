@@ -867,7 +867,7 @@ def main():
           "eleven reflection spines, eleven rows")
     check("Stage 45 the check is reachable in game and warns on screen",
           'NetDiag.Page(_hosting)' in patches and 'NetDiag.Verdict(_hosting)' in patches
-          and 'NetMenus.ShowDiag' in patches and 'RefreshDiag' in patches,
+          and 'NetMenus.ShowDiag' in patches and 'ToggleDiag();' in patches,
           "one entry in the pause menu, one status-bar token while anything is down")
     check("Stage 45 each role only fails on what it needs",
           'GuestOnly' in diag and 'HostOnly' in diag and 'NotNeeded' in diag,
@@ -1075,18 +1075,19 @@ def main():
           and "开房已就绪" in menu and "加入已就绪" in menu,
           "the old silent Hide() left the player on the main menu with no feedback")
     # 2026-11-18 hidden-bug-hunt fixes: the default role must match the action (no silent
-    # Off->Host), the self-check overlay must be dismissable, and stale Alt hotkey
-    # instructions must not survive the no-keybind design.
+    # Off->Host), the native self-check must not reopen after dismissal, and stale Alt
+    # hotkey instructions must not survive the no-keybind design.
     check("Stage 62 default role matches the start action",
           'public string Role = RoleHost;' in (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
           and 'StartMode(_draft.Role);' in menu
           and 'RoleOff ? NetMenuConfig.RoleHost' not in menu,
           "no silent Off->Host: UI selection and the action now agree")
-    check("Stage 62 self-check overlay is dismissable",
+    check("Stage 62 self-check is a one-shot native popup",
           "NetMenus.ShowDiag = delegate { ToggleDiag(); };" in patches
-          and "_diagOpen = false;" in patches
-          and "if (_diagOpen) { _diagOpen = false; _diagClock = 0f; BoardPanel.Hide(); }" in patches,
-          "self-check toggles closed and a board switch retires it")
+          and 'BoardPanel.Show(NetDiag.Page(_hosting), "联机自检"' in patches
+          and "delegate { _diagOpen = false; }" in patches
+          and "RefreshDiag" not in patches,
+          "the native close button clears modal state; no timed redraw reopens the popup")
     check("Stage 62 no stale Alt hotkey instructions in guest notices",
           "Alt+E" not in patches and "Alt+H" not in patches,
           "all hotkeys were removed; notices must point at the panel buttons")
@@ -1153,8 +1154,8 @@ def main():
     if pv_hit:
         pv_controls = int(pv_hit.group(1))
     check("Stage 62 the layout oracle keeps its coverage",
-          pv_controls >= 50,
-          "只覆盖到 %d 个控件，低于 50 说明解析漏了（预期 52）" % pv_controls)
+          pv_controls >= 73,
+          "只覆盖到 %d 个控件，低于 73 说明动态玩家行或其他界面控件漏检" % pv_controls)
 
     # 游戏内浮层（HUD / 动作按钮 / 诉求弹窗）用的是 Rect(锚点…) 而不是绝对坐标，
     # ui_preview 的正则看不见它们，所以另有一个按锚点语义算矩形的 oracle。
@@ -1535,11 +1536,14 @@ def main():
           and "private static void BuildPlayers(object panel)" in pausemenu
           and "private static void BuildTrade(object panel)" in pausemenu
           and "private static void BuildAdmin(object panel)" in pausemenu
-          and "private static void BuildRelations(object panel)" in pausemenu,
-          "room / players / trade / admin / relations, each built on demand")
+          and "private static void BuildRelations(object panel)" in pausemenu
+          and "private static void BuildSituation(object panel)" in pausemenu,
+          "room / players / trade / admin / relations / situation, each built on demand")
     check("Stage 68 the layout oracle checks every tab body",
           "NetMenus.BuildRoom" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8")
-          and "NetMenus.BuildTrade" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8"),
+          and "NetMenus.BuildPlayers" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8")
+          and "NetMenus.BuildTrade" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8")
+          and "NetMenus.BuildSituation" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8"),
           "tab contents are where the layout actually lives now")
 
     # ---- Stage 68: war aims, shared orders and the tabbed hub -------------------
@@ -1571,11 +1575,14 @@ def main():
           and "private static void BuildPlayers(object panel)" in pausemenu
           and "private static void BuildTrade(object panel)" in pausemenu
           and "private static void BuildAdmin(object panel)" in pausemenu
-          and "private static void BuildRelations(object panel)" in pausemenu,
-          "room / players / trade / admin / relations, each built on demand")
+          and "private static void BuildRelations(object panel)" in pausemenu
+          and "private static void BuildSituation(object panel)" in pausemenu,
+          "room / players / trade / admin / relations / situation, each built on demand")
     check("Stage 68 the layout oracle checks every tab body",
           "NetMenus.BuildRoom" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8")
-          and "NetMenus.BuildTrade" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8"),
+          and "NetMenus.BuildPlayers" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8")
+          and "NetMenus.BuildTrade" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8")
+          and "NetMenus.BuildSituation" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8"),
           "tab contents are where the layout actually lives now")
 
     # ---- Stage 69: cooperative default, independent targets --------------------

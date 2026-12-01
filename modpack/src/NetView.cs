@@ -19,10 +19,15 @@ namespace IFZ.ModPack
         public const int BoardRows = 16;
         public const float BoardSpanMeters = 1200f;    // world metres mapped edge to edge
         public const float ChatHoldSeconds = 10f;
+        public const float HudRefreshInterval = 0.25f;
+        public const float BoardRefreshInterval = 0.25f;
 
         private static string _chat = "";
         private static float _chatHold;
         private static bool _boardOpen;
+        private static float _hudRefreshClock = HudRefreshInterval;
+        private static float _boardRefreshClock;
+        private static bool _boardRefreshPending;
 
         public static bool BoardOpen { get { return _boardOpen; } }
 
@@ -86,10 +91,13 @@ namespace IFZ.ModPack
             }
             sb.Append("P 你的小队 · B 被指挥小队 · Z 尸群 · H 你的基地 · # 别人的基地");
             string districts = DistrictWords(bases);
-            if (districts.Length > 0) sb.Append("\n辖区 · ").Append(districts);
-            if (!string.IsNullOrEmpty(districtHint)) sb.Append("\n").Append(Escape(districtHint));
+            if (districts.Length > 0)
+                sb.Append("\n辖区 · ").Append(UiText.Cap(districts, 2, 12, 540f));
+            if (!string.IsNullOrEmpty(districtHint))
+                sb.Append("\n").Append(UiText.Cap(Escape(districtHint), 2, 12, 540f));
             if (_chatHold > 0f && _chat.Length > 0)
-                sb.Append("\n<color=#E8C47A>房里说：").Append(Escape(_chat)).Append("</color>");
+                sb.Append("\n<color=#E8C47A>房里说：")
+                  .Append(UiText.Cap(Escape(_chat), 2, 12, 460f)).Append("</color>");
             return sb.ToString();
         }
 
@@ -174,6 +182,37 @@ namespace IFZ.ModPack
         public static void SetBoardOpen(bool open)
         {
             _boardOpen = open;
+            _boardRefreshClock = 0f;
+            _boardRefreshPending = open;
+        }
+
+        /// <summary>The tactical view is text; rebuilding it faster than 4 Hz only burns CPU.</summary>
+        public static bool BoardRefreshDue(float unscaledDt)
+        {
+            if (!_boardOpen)
+            {
+                _boardRefreshClock = 0f;
+                _boardRefreshPending = false;
+                return false;
+            }
+            if (_boardRefreshPending)
+            {
+                _boardRefreshPending = false;
+                return true;
+            }
+            if (unscaledDt > 0f) _boardRefreshClock += unscaledDt;
+            if (_boardRefreshClock < BoardRefreshInterval - 0.0001f) return false;
+            _boardRefreshClock = 0f;
+            return true;
+        }
+
+        /// <summary>Throttle diagnostic HUD composition; it reads many live room layers.</summary>
+        public static bool HudRefreshDue(float unscaledDt)
+        {
+            if (unscaledDt > 0f) _hudRefreshClock += unscaledDt;
+            if (_hudRefreshClock < HudRefreshInterval) return false;
+            _hudRefreshClock = 0f;
+            return true;
         }
 
         public static void Reset()
@@ -181,6 +220,9 @@ namespace IFZ.ModPack
             _chat = "";
             _chatHold = 0f;
             _boardOpen = false;
+            _hudRefreshClock = HudRefreshInterval;
+            _boardRefreshClock = 0f;
+            _boardRefreshPending = false;
         }
     }
 }

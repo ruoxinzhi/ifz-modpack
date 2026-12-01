@@ -18,6 +18,7 @@ namespace IFZ.ModPack
         public string Draft;
         public float X, Z;
         public int Members;
+        public bool Virtual;
         /// <summary>Seat whose base this group was aimed at ("" = the main HQ).</summary>
         public string TargetOwner;
     }
@@ -32,8 +33,9 @@ namespace IFZ.ModPack
     ///   1. the guest stops making its own decision (prefix on
     ///      SwarmSpawner.OnHourChanged - a private void, SwarmSpawner.cs:176, so
     ///      skipping it cannot hand a null back to a caller);
-    ///   2. the host reports the wave it just spawned - Swarm.Groups holds the composition
-    ///      (Swarm.cs:135), Group.Type gives the look, Group.Characters the strength;
+    ///   2. the host reports the wave it just spawned - a fresh wave lives in
+    ///      Swarm.VirtualGroups before it reaches the map, and later moves to Swarm.Groups;
+    ///      both collections must be covered or the guest sees an empty/invisible horde;
     ///   3. the guest rebuilds exactly that: Swarm.Factory.Create(id) (Swarm.cs:46) plus
     ///      Swarm.Add(Group) (:445) for each group created by the official GroupBuilder.
     ///
@@ -50,13 +52,22 @@ namespace IFZ.ModPack
 
         private static Type _swarmType;
         private static PropertyInfo _swarmGroups;
+        private static PropertyInfo _swarmVirtualGroups;
         private static PropertyInfo _swarmId;
+        private static PropertyInfo _swarmMovement;
+        private static MethodInfo _swarmMovementTeleport;
         private static MethodInfo _swarmAdd;
+        private static MethodInfo _swarmVirtualAdd;
+        private static MethodInfo _spawnerCreate;
         private static MethodInfo _swarmFactoryCreate;
         private static Type _factoryType;
         private static Type _groupType;
         private static PropertyInfo _groupTypeProp;
         private static PropertyInfo _groupChars;
+        private static Type _virtualGroupType;
+        private static PropertyInfo _virtualId;
+        private static PropertyInfo _virtualTypeProp;
+        private static PropertyInfo _virtualChars;
         private static PropertyInfo _targetHandler;
         private static PropertyInfo _handlerTarget;
         private static MethodInfo _setGroupTarget;
@@ -65,6 +76,16 @@ namespace IFZ.ModPack
         private static MethodInfo _getDraftByName;
         private static object _groupsConfig;
         private static MethodInfo _build;
+
+        private sealed class MirrorWave
+        {
+            public object Swarm;
+            public readonly Dictionary<string, object> Virtuals = new Dictionary<string, object>();
+            public readonly Dictionary<string, object> Physical = new Dictionary<string, object>();
+        }
+
+        private static readonly Dictionary<string, MirrorWave> Mirrors = new Dictionary<string, MirrorWave>();
+        private static readonly HashSet<string> LastBroadcast = new HashSet<string>();
 
         private static readonly Dictionary<string, WaveState> Seen = new Dictionary<string, WaveState>();
         private static int _wavesApplied;
@@ -111,6 +132,15 @@ namespace IFZ.ModPack
                 if (prefix == null) return false;
                 _harmony = new HarmonyLib.Harmony(HarmonyId);
                 _harmony.Patch(target, new HarmonyLib.HarmonyMethod(prefix), null);
+                // Swarm.Update converts virtual groups on its own. Only the host may
+                // choose the conversion frame and new physical group identities.
+                foreach (string name in new[] { "ConvertGroup", "StartAttackingHq" })
+                {
+                    MethodInfo guestStep = _swarmType.GetMethod(name,
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (guestStep != null)
+                        _harmony.Patch(guestStep, new HarmonyLib.HarmonyMethod(prefix), null);
+                }
                 ModPackLog.Info("horde: the host rolls the waves, we rebuild them");
                 return true;
             }
@@ -137,6 +167,9 @@ namespace IFZ.ModPack
                 if (postfix == null) return false;
                 _harmony = new HarmonyLib.Harmony(HarmonyId);
                 _harmony.Patch(target, null, new HarmonyLib.HarmonyMethod(postfix));
+                if (_swarmAdd != null)
+                    _harmony.Patch(_swarmAdd, null, new HarmonyLib.HarmonyMethod(
+                        typeof(NetHorde).GetMethod("MaterializedPostfix", BindingFlags.NonPublic | BindingFlags.Static)));
                 _hostHook = true;
                 ModPackLog.Info("horde: reporting every wave we roll");
                 return true;
@@ -189,6 +222,43 @@ namespace IFZ.ModPack
             Report(__result);
         }
 
+        private static void MaterializedPostfix(object __instance)
+        {
+            Report(__instance);
+        }
+
+        /// <summary>Also covers event-created and already active waves for late joiners.</summary>
+        public static List<WaveState> Collect(bool broadcast = false)
+        {
+            var result = new List<WaveState>();
+            object spawner = GameBridge.Resolve("Gameplay.Units.Spawning.SwarmSpawner");
+            IEnumerable swarms = GameBridge.Member(spawner, "Swarms") as IEnumerable;
+            if (swarms == null) return result;
+            var live = new HashSet<string>();
+            foreach (object swarm in swarms)
+            {
+                if (!GameBridge.Alive(swarm)) continue;
+                WaveState wave = Describe(swarm);
+                if (wave == null || string.IsNullOrEmpty(wave.Id)) continue;
+                result.Add(wave); live.Add(wave.Id);
+            }
+            if (broadcast)
+            {
+                foreach (string id in LastBroadcast)
+                    if (!live.Contains(id)) result.Add(new WaveState { Id = id });
+                LastBroadcast.Clear();
+                foreach (string id in live) LastBroadcast.Add(id);
+            }
+            else
+            {
+                // A late-join baseline has already exposed these waves to that guest.
+                // Keep them in the retirement set even if one disappears before the
+                // first periodic sweep.
+                LastBroadcast.UnionWith(live);
+            }
+            return result;
+        }
+
         /// <summary>
         /// Broadcast the wave again after the host has aimed its groups at their bases.
         /// The first report (at spawn) has no targets yet; this one carries the owners.
@@ -198,7 +268,11 @@ namespace IFZ.ModPack
             if (swarm == null || OnWaveSpawned == null) return;
             WaveState wave = Describe(swarm);
             if (wave == null || wave.Groups.Count == 0) return;
-            try { OnWaveSpawned(wave); }
+            try
+            {
+                OnWaveSpawned(wave);
+                LastBroadcast.Add(wave.Id);
+            }
             catch (Exception e) { ModPackLog.Warn("horde report: " + e.Message); }
         }
 
@@ -209,43 +283,82 @@ namespace IFZ.ModPack
                 var wave = new WaveState();
                 object id = _swarmId == null ? null : _swarmId.GetValue(swarm, null);
                 wave.Id = id == null ? "wave-" + DateTime.UtcNow.Ticks : id.ToString();
-                IEnumerable groups = _swarmGroups == null ? null
-                    : _swarmGroups.GetValue(swarm, null) as IEnumerable;
-                if (groups == null) return wave;
-                foreach (object group in groups)
-                {
-                    if (group == null) continue;
-                    float x, z;
-                    if (!ReadPosition(group, out x, out z)) continue;
-                    int members = 0;
-                    try
-                    {
-                        ICollection list = _groupChars.GetValue(group, null) as ICollection;
-                        if (list != null) members = list.Count;
-                    }
-                    catch (Exception) { }
-                    string draft = null;
-                    try { draft = _groupTypeProp == null ? null : _groupTypeProp.GetValue(group, null) as string; }
-                    catch (Exception) { }
-                    string hostId = null;
-                    try
-                    {
-                        PropertyInfo idProp = _groupType.GetProperty("Id",
-                            BindingFlags.Public | BindingFlags.Instance);
-                        hostId = idProp == null ? null : idProp.GetValue(group, null) as string;
-                    }
-                    catch (Exception) { }
-                    wave.Groups.Add(new WaveGroup
-                    {
-                        HostGroupId = hostId,
-                        Draft = draft,
-                        X = x,
-                        Z = z,
-                        Members = members,
-                        TargetOwner = OwnerOfTarget(group)
-                    });
-                }
+                // SwarmSpawner.CreateSwarm creates VirtualGroup objects first. They are
+                // the only infected bodies that exist at SpawnSwarm postfix time; omitting
+                // this collection makes the guest receive no wave until a later conversion
+                // (and in practice it often never receives one at all).
+                AddGroups(wave, swarm, _swarmVirtualGroups, _virtualTypeProp, _virtualChars,
+                          _virtualGroupType, true);
+                AddGroups(wave, swarm, _swarmGroups, _groupTypeProp, _groupChars,
+                          _groupType, false);
                 return wave;
+            }
+            catch (Exception) { return null; }
+        }
+
+        private static void AddGroups(WaveState wave, object swarm, PropertyInfo collection,
+                                      PropertyInfo draftProp, PropertyInfo charsProp,
+                                      Type itemType, bool virtualGroups)
+        {
+            if (wave == null || collection == null) return;
+            IEnumerable groups;
+            try { groups = collection.GetValue(swarm, null) as IEnumerable; }
+            catch (Exception) { return; }
+            if (groups == null) return;
+            foreach (object group in groups)
+            {
+                if (group == null) continue;
+                float x, z;
+                if (!(virtualGroups ? ReadPosition(swarm, out x, out z) : ReadPosition(group, out x, out z)))
+                {
+                    // The virtual group's transform is assigned by Swarm.Update on the
+                    // next frame. SpawnSwarm's postfix runs before that update, so use the
+                    // authoritative swarm position for the initial snapshot.
+                    if (!ReadPosition(swarm, out x, out z)) continue;
+                }
+                int members = CountMembers(group, charsProp);
+                if (members <= 0) continue;
+                string draft = ReadString(group, draftProp);
+                string hostId = ReadString(group, virtualGroups ? _virtualId :
+                    (itemType == null ? null : itemType.GetProperty("Id",
+                        BindingFlags.Public | BindingFlags.Instance)));
+                if (string.IsNullOrEmpty(hostId)) continue;
+                wave.Groups.Add(new WaveGroup
+                {
+                    HostGroupId = hostId,
+                    Draft = draft,
+                    X = x,
+                    Z = z,
+                    Members = members,
+                    Virtual = virtualGroups,
+                    TargetOwner = virtualGroups ? null : OwnerOfTarget(group)
+                });
+            }
+        }
+
+        private static int CountMembers(object group, PropertyInfo charsProp)
+        {
+            if (group == null || charsProp == null) return 0;
+            try
+            {
+                object value = charsProp.GetValue(group, null);
+                ICollection list = value as ICollection;
+                if (list != null) return list.Count;
+                int count = 0;
+                IEnumerable items = value as IEnumerable;
+                if (items != null) foreach (object ignored in items) count++;
+                return count;
+            }
+            catch (Exception) { return 0; }
+        }
+
+        private static string ReadString(object target, PropertyInfo prop)
+        {
+            if (target == null || prop == null) return null;
+            try
+            {
+                object value = prop.GetValue(target, null);
+                return value == null ? null : value.ToString();
             }
             catch (Exception) { return null; }
         }
@@ -256,59 +369,197 @@ namespace IFZ.ModPack
         public static bool ApplyWave(WaveState wave)
         {
             if (wave == null || string.IsNullOrEmpty(wave.Id)) return false;
-            if (Seen.ContainsKey(wave.Id))
-            {
-                // A later report of the same wave carries the owners the host chose
-                // after spawning; aim our rebuilt groups instead of ignoring it.
-                AimWave(wave);
-                return false;
-            }
+            bool first = !Seen.ContainsKey(wave.Id);
             Seen[wave.Id] = wave;
-
-            object swarm = null;
-            if (_swarmFactoryCreate != null && _factoryInstance != null)
+            MirrorWave mirror;
+            if (!Mirrors.TryGetValue(wave.Id, out mirror))
             {
-                try { swarm = _swarmFactoryCreate.Invoke(_factoryInstance, new object[] { wave.Id }); }
-                catch (Exception) { swarm = null; }
+                if (wave.Groups.Count == 0) { Seen.Remove(wave.Id); return false; }
+                object swarm = CreateSwarm(wave.Id);
+                if (swarm == null) return false;
+                mirror = new MirrorWave { Swarm = swarm };
+                Mirrors[wave.Id] = mirror;
             }
             int built = 0;
-            for (int i = 0; i < wave.Groups.Count; i++)
+            var virtualIds = new HashSet<string>();
+            var physicalIds = new HashSet<string>();
+            bool complete = true;
+            for (int pass = 0; pass < 2; pass++)
             {
-                WaveGroup g = wave.Groups[i];
-                object group = BuildGroup(g);
-                if (group == null) continue;
-                built++;
-                if (!string.IsNullOrEmpty(g.HostGroupId))
-                    NetGroups.Register(g.HostGroupId, group);
-                if (!string.IsNullOrEmpty(g.TargetOwner)) AimAt(group, g.TargetOwner);
-                if (swarm != null && _swarmAdd != null)
+                bool wantVirtual = pass == 0;
+                for (int i = 0; i < wave.Groups.Count; i++)
                 {
-                    try { _swarmAdd.Invoke(swarm, new[] { group }); }
-                    catch (Exception) { }
+                    WaveGroup g = wave.Groups[i];
+                    if (g == null || string.IsNullOrEmpty(g.HostGroupId) || g.Members <= 0
+                        || g.Virtual != wantVirtual) continue;
+                    object group;
+                    if (g.Virtual)
+                    {
+                        virtualIds.Add(g.HostGroupId);
+                        if (!mirror.Virtuals.TryGetValue(g.HostGroupId, out group))
+                        {
+                            group = BuildVirtual(g);
+                            if (group == null || _swarmVirtualAdd == null) { complete = false; continue; }
+                            try { _swarmVirtualAdd.Invoke(mirror.Swarm, new[] { group }); }
+                            catch (Exception e) { Retire(group); ModPackLog.Warn("wave virtual add: " + e.Message); complete = false; continue; }
+                            mirror.Virtuals[g.HostGroupId] = group;
+                            built++;
+                        }
+                        WritePosition(group, g.X, g.Z);
+                        WriteSwarmPosition(mirror.Swarm, g.X, g.Z);
+                        continue;
+                    }
+                    physicalIds.Add(g.HostGroupId);
+                    if (!mirror.Physical.TryGetValue(g.HostGroupId, out group))
+                    {
+                        // The high-rate Groups channel can beat the wave packet. Adopt its
+                        // native body instead of making a second group with the same host id.
+                        group = NetGroups.ByHostId(g.HostGroupId);
+                        if (!GameBridge.Alive(group)) group = BuildGroup(g);
+                        if (group == null || _swarmAdd == null) { complete = false; continue; }
+                        try { _swarmAdd.Invoke(mirror.Swarm, new[] { group }); }
+                        catch (Exception e) { Retire(group); ModPackLog.Warn("wave group add: " + e.Message); complete = false; continue; }
+                        mirror.Physical[g.HostGroupId] = group;
+                        NetGroups.Register(g.HostGroupId, group);
+                        built++;
+                    }
+                    WriteSwarmPosition(mirror.Swarm, g.X, g.Z);
+                    // Native Swarm.Add always targets the global HQ, so aim afterwards.
+                    if (!string.IsNullOrEmpty(g.TargetOwner)) AimAt(group, g.TargetOwner);
                 }
             }
+            // Add the replacements first. Killing the last virtual member first would
+            // make the native swarm destroy itself before its physical groups arrive.
+            if (complete)
+            {
+                RetireMissing(mirror.Virtuals, virtualIds, mirror.Swarm, _swarmVirtualGroups);
+                RetireMissing(mirror.Physical, physicalIds, mirror.Swarm, _swarmGroups);
+            }
             _groupsBuilt += built;
-            if (built > 0) _wavesApplied++;
-            if (swarm == null)
-                ModPackLog.Warn("wave " + wave.Id + ": rebuilt groups without a wave object");
+            if (first && built > 0) _wavesApplied++;
+            if (wave.Groups.Count == 0)
+            {
+                Mirrors.Remove(wave.Id); Seen.Remove(wave.Id);
+            }
             return built > 0;
+        }
+
+        private static object CreateSwarm(string id)
+        {
+            try
+            {
+                object spawner = GameBridge.Resolve("Gameplay.Units.Spawning.SwarmSpawner");
+                if (spawner != null && _spawnerCreate != null)
+                    return _spawnerCreate.Invoke(spawner, new object[] { id });
+                if (_swarmFactoryCreate != null && GameBridge.Alive(_factoryInstance))
+                    return _swarmFactoryCreate.Invoke(_factoryInstance, new object[] { id });
+            }
+            catch (Exception e) { ModPackLog.Warn("wave create: " + e.Message); }
+            return null;
+        }
+
+        private static object Draft(string name)
+        {
+            if (_groupsConfig == null)
+            {
+                Type config = ReflectionUtil.FindType("Gameplay.Units.Enemy.GroupsConfig");
+                if (config != null) _groupsConfig = ResolveConfig(config);
+            }
+            return _groupsConfig == null || _getDraftByName == null || string.IsNullOrEmpty(name)
+                ? null : _getDraftByName.Invoke(_groupsConfig, new object[] { name });
+        }
+
+        private static object BuildVirtual(WaveGroup g)
+        {
+            try
+            {
+                object draft = Draft(g.Draft);
+                object controller = GameBridge.Resolve("Gameplay.Units.Enemy.VirtualGroupsController");
+                if (draft == null || controller == null) return null;
+                foreach (MethodInfo method in controller.GetType().GetMethods(BindingFlags.Instance | BindingFlags.Public))
+                    if (method.Name == "Create" && method.GetParameters().Length == 2)
+                        return method.Invoke(controller, new object[] { draft, g.Members });
+            }
+            catch (Exception e) { ModPackLog.Warn("wave virtual spawn: " + e.Message); }
+            return null;
+        }
+
+        private static void WritePosition(object target, float x, float z)
+        {
+            try
+            {
+                object transform = _groupTransform == null ? null : _groupTransform.GetValue(target, null);
+                if (transform == null || _groupPosition == null) return;
+                UnityEngine.Vector3 current = (UnityEngine.Vector3)_groupPosition.GetValue(transform, null);
+                _groupPosition.SetValue(transform, new UnityEngine.Vector3(x, current.y, z), null);
+            }
+            catch (Exception) { }
+        }
+
+        private static void WriteSwarmPosition(object swarm, float x, float z)
+        {
+            try
+            {
+                object movement = _swarmMovement == null ? null : _swarmMovement.GetValue(swarm, null);
+                if (movement != null && _swarmMovementTeleport != null)
+                {
+                    _swarmMovementTeleport.Invoke(movement, new[] { NewVector(x, 0f, z) });
+                    return;
+                }
+            }
+            catch (Exception) { }
+            WritePosition(swarm, x, z);
+        }
+
+        private static void RetireMissing(Dictionary<string, object> groups, HashSet<string> wanted,
+                                          object swarm, PropertyInfo listProperty)
+        {
+            var removed = new List<string>();
+            foreach (var group in groups)
+            {
+                if (wanted.Contains(group.Key)) continue;
+                Retire(group.Value);
+                // Native destruction is deferred to end of frame. Remove the retired
+                // entry now so Swarm.Update cannot convert it again in that interval.
+                System.Collections.IList list = listProperty == null ? null : listProperty.GetValue(swarm, null) as System.Collections.IList;
+                if (list != null && list.Contains(group.Value)) list.Remove(group.Value);
+                removed.Add(group.Key);
+            }
+            foreach (string id in removed) groups.Remove(id);
+        }
+
+        private static void Retire(object group)
+        {
+            if (!GameBridge.Alive(group)) return;
+            try
+            {
+                MethodInfo kill = group.GetType().GetMethod("KillAllCharacters", BindingFlags.Public | BindingFlags.Instance);
+                if (kill == null) return;
+                ParameterInfo[] ps = kill.GetParameters();
+                object[] args = new object[ps.Length];
+                for (int i = 0; i < ps.Length; i++) args[i] = ps[i].DefaultValue;
+                kill.Invoke(group, args);
+            }
+            catch (Exception e) { ModPackLog.Warn("wave retire: " + e.Message); }
         }
 
         private static object BuildGroup(WaveGroup g)
         {
-            if (_build == null || _groupsConfig == null || _getDraftByName == null) return null;
+            if (_build == null || g == null || g.Members <= 0) return null;
             try
             {
-                object draft = string.IsNullOrEmpty(g.Draft)
-                    ? null : _getDraftByName.Invoke(_groupsConfig, new object[] { g.Draft });
+                object draft = Draft(g.Draft);
                 if (draft == null) return null;
                 object builder = GameBridge.Resolve("Gameplay.Units.GroupBuilder");
                 if (builder == null) return null;
                 Type t = builder.GetType();
                 Call(t, builder, "Clear");
+                Call(t, builder, "Hide");
                 Call(t, builder, "SetCharactersCountToCreate", Math.Max(1, g.Members));
                 Call(t, builder, "SetPosition", NewVector(g.X, 0f, g.Z));
-                return _build.Invoke(builder, new[] { draft });
+                object group = _build.Invoke(builder, new[] { draft });
+                if (group != null) Call(group.GetType(), group, "UpdateViewRange", true);
+                return group;
             }
             catch (Exception e)
             {
@@ -341,7 +592,11 @@ namespace IFZ.ModPack
             {
                 object handler = _targetHandler == null ? null : _targetHandler.GetValue(group, null);
                 if (handler == null) return false;
-                _setGroupTarget.Invoke(handler, new[] { structure, (object)false });
+                ParameterInfo[] ps = _setGroupTarget.GetParameters();
+                object[] args = new object[ps.Length];
+                args[0] = structure; args[1] = false;
+                for (int i = 2; i < ps.Length; i++) args[i] = ps[i].DefaultValue;
+                _setGroupTarget.Invoke(handler, args);
                 return true;
             }
             catch (Exception) { return false; }
@@ -361,6 +616,7 @@ namespace IFZ.ModPack
         public static void Reset()
         {
             Seen.Clear();
+            Mirrors.Clear(); LastBroadcast.Clear();
             _wavesApplied = 0;
             _groupsBuilt = 0;
             _suppress = false;
@@ -376,9 +632,22 @@ namespace IFZ.ModPack
                 if (_swarmType == null) return false;
                 _swarmGroups = _swarmType.GetProperty("Groups",
                     BindingFlags.Public | BindingFlags.Instance);
+                _swarmVirtualGroups = _swarmType.GetProperty("VirtualGroups",
+                    BindingFlags.Public | BindingFlags.Instance);
                 _swarmId = _swarmType.GetProperty("Id", BindingFlags.Public | BindingFlags.Instance);
+                _swarmMovement = _swarmType.GetProperty("Movement", BindingFlags.Public | BindingFlags.Instance);
+                Type movementType = _swarmMovement == null ? null : _swarmMovement.PropertyType;
+                _swarmMovementTeleport = movementType == null ? null
+                    : movementType.GetMethod("Teleport", BindingFlags.Public | BindingFlags.Instance,
+                        null, new[] { ReflectionUtil.FindType("UnityEngine.Vector3") }, null);
                 _swarmAdd = _swarmType.GetMethod("Add", BindingFlags.Public | BindingFlags.Instance,
                     null, new[] { ReflectionUtil.FindType("Gameplay.Units.Group") }, null);
+                Type virtualType = ReflectionUtil.FindType("Gameplay.Units.Virtual.VirtualGroup");
+                _swarmVirtualAdd = virtualType == null ? null : _swarmType.GetMethod("Add",
+                    BindingFlags.Public | BindingFlags.Instance, null, new[] { virtualType }, null);
+                Type spawnerType = ReflectionUtil.FindType("Gameplay.Units.Spawning.SwarmSpawner");
+                _spawnerCreate = spawnerType == null ? null : spawnerType.GetMethod("CreateSwarm",
+                    BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(string) }, null);
                 _factoryType = _swarmType.GetNestedType("Factory", BindingFlags.Public | BindingFlags.NonPublic);
                 if (_factoryType != null)
                 {
@@ -409,6 +678,19 @@ namespace IFZ.ModPack
                     _groupChars = _groupType.GetProperty("Characters",
                         BindingFlags.Public | BindingFlags.Instance);
                     Component();
+                }
+
+                _virtualGroupType = ReflectionUtil.FindType("Gameplay.Units.Virtual.VirtualGroup");
+                if (_virtualGroupType != null)
+                {
+                    _virtualId = _virtualGroupType.GetProperty("ID",
+                        BindingFlags.Public | BindingFlags.Instance);
+                    _virtualTypeProp = _virtualGroupType.GetProperty("Type",
+                        BindingFlags.Public | BindingFlags.Instance);
+                    _virtualChars = _virtualGroupType.GetProperty("ICharacters",
+                        BindingFlags.Public | BindingFlags.Instance)
+                        ?? _virtualGroupType.GetProperty("Characters",
+                            BindingFlags.Public | BindingFlags.Instance);
                 }
 
                 Type config = ReflectionUtil.FindType("Gameplay.Units.Enemy.GroupsConfig");

@@ -18,6 +18,7 @@ namespace IFZ.ModPack
     {
         void Send(NetMessage msg);
         bool TryReceive(out NetMessage msg);
+        bool HasPendingMessages { get; }
         void Tick(float unscaledDt);
         void OnPong(ushort id);
         float RttMs { get; }
@@ -28,9 +29,9 @@ namespace IFZ.ModPack
     /// <summary>
     /// One TCP connection = one multiplayer link. Frames are
     /// [int32 big-endian length][byte type][payload] where length counts the
-    /// type byte plus payload. A dedicated reader thread fills a concurrent
-    /// queue; the Unity main thread pumps it in Tick(). Writes are serialized
-    /// under one lock. Both roles (host/client) use the same class - the only
+    /// type byte plus payload. Dedicated reader and writer threads keep socket
+    /// I/O off the Unity main thread; both directions use bounded queues. Both
+    /// roles (host/client) use the same class - the only
     /// difference is who called Listen() and who called Connect().
     /// </summary>
     public sealed class NetLink : INetLink
@@ -38,12 +39,27 @@ namespace IFZ.ModPack
         public const int HeaderBytes = 5;               // int32 length + byte type
         public const int MaxFrameBytes = 8 * 1024 * 1024; // full snapshot headroom
         private const int MaxQueuedMessages = 1024;
+        private const int MaxQueuedOutboundFrames = 256;
+        internal const int MaxQueuedMessageBytes = 16 * 1024 * 1024;
+        internal const int MaxQueuedOutboundBytes = 4 * 1024 * 1024;
+
+        private sealed class ReceiveQueueLimitException : IOException
+        {
+            public ReceiveQueueLimitException() : base("receive queue limit exceeded") { }
+        }
 
         private TcpClient _client;
         private NetworkStream _stream;
-        private Thread _reader;
-        private readonly object _writeLock = new object();
+        private Thread _reader, _writer;
+        private bool _writerStarted, _writeSignalDisposed;
+        private readonly object _outboxGate = new object();
+        private readonly ConcurrentQueue<byte[]> _outbox = new ConcurrentQueue<byte[]>();
+        private readonly AutoResetEvent _outboxReady = new AutoResetEvent(false);
+        private int _queuedOutboundFrames, _queuedOutboundBytes;
         private readonly ConcurrentQueue<NetMessage> _inbox = new ConcurrentQueue<NetMessage>();
+        private readonly object _inboxGate = new object();
+        private int _queuedMessageBytes;
+        private int _reservedInboxBytes;
         private volatile bool _closed;
         private volatile bool _connected;
         private string _lastError = "";
@@ -62,6 +78,8 @@ namespace IFZ.ModPack
         public bool Connected { get { return _connected && !_closed; } }
         public string LastError { get { return _lastError; } }
         internal int QueuedMessageCount { get { return Volatile.Read(ref _queuedMessages); } }
+        internal int QueuedMessageBytes { get { return Volatile.Read(ref _queuedMessageBytes); } }
+        internal int QueuedOutboundBytes { get { return Volatile.Read(ref _queuedOutboundBytes); } }
         /// <summary>A reserved relay is not a guest until its first frame arrives.</summary>
         public bool HasPendingMessages { get { return !_inbox.IsEmpty; } }
 
@@ -206,17 +224,26 @@ namespace IFZ.ModPack
             // 连接是异步发起的：Linking 阶段 10 秒超时后会话已经判定失败，
             // 但 OS 层的 TCP 握手可能还要挂几十秒才成功。那种连接必须当场关掉，
             // 否则就是一个没人收的 socket 泄漏（反复重连会累积）。
-            if (_closed)
+            lock (_outboxGate)
             {
-                try { client.Close(); } catch (Exception) { }
-                return;
+                if (_closed)
+                {
+                    try { client.Close(); } catch (Exception) { }
+                    return;
+                }
+                _client = client;
+                _stream = client.GetStream();
+                _connected = true;
+
+                _writer = new Thread(WriteLoop);
+                _writer.IsBackground = true;
+                _writer.Start();
+                _writerStarted = true;
+
+                _reader = new Thread(ReadLoop);
+                _reader.IsBackground = true;
+                _reader.Start();
             }
-            _client = client;
-            _stream = client.GetStream();
-            _connected = true;
-            _reader = new Thread(ReadLoop);
-            _reader.IsBackground = true;
-            _reader.Start();
         }
 
         /// <summary>
@@ -278,48 +305,232 @@ namespace IFZ.ModPack
             return link;
         }
 
-        private void Fail(string reason)
+        private void Fail(string reason, bool discardInbox = false)
         {
-            if (_closed) return;
-            _lastError = reason;
-            _closed = true;
-            Action<string> h = OnDropped;
+            Action<string> h;
+            lock (_outboxGate)
+            {
+                if (_closed) return;
+                _lastError = reason;
+                _closed = true;
+                _connected = false;
+                SignalWriterLocked();
+                h = OnDropped;
+            }
+            CloseTransport();
+            if (discardInbox) ClearInbox();
             if (h != null) h(reason);
+        }
+
+        private void ReserveInbox(int bytes)
+        {
+            lock (_inboxGate)
+            {
+                if (_closed) throw new IOException("link closed");
+                int currentBytes = _queuedMessageBytes;
+                if (_queuedMessages >= MaxQueuedMessages
+                    || bytes > MaxQueuedMessageBytes - currentBytes)
+                    throw new ReceiveQueueLimitException();
+                _queuedMessages++;
+                _queuedMessageBytes = currentBytes + bytes;
+                _reservedInboxBytes += bytes;
+            }
+        }
+
+        private bool EnqueueReserved(NetMessage msg, int bytes)
+        {
+            lock (_inboxGate)
+            {
+                _reservedInboxBytes -= bytes;
+                if (_closed)
+                {
+                    _queuedMessages--;
+                    _queuedMessageBytes -= bytes;
+                    return false;
+                }
+                _inbox.Enqueue(msg);
+                return true;
+            }
+        }
+
+        private void ReleaseReserved(int bytes)
+        {
+            lock (_inboxGate)
+            {
+                _reservedInboxBytes -= bytes;
+                _queuedMessages--;
+                _queuedMessageBytes -= bytes;
+            }
+        }
+
+        private void ClearInbox()
+        {
+            lock (_inboxGate)
+            {
+                NetMessage message;
+                while (_inbox.TryDequeue(out message))
+                {
+                    _queuedMessages--;
+                    _queuedMessageBytes -= (message.Payload == null ? 0 : message.Payload.Length) + 1;
+                }
+            }
         }
 
         // -------------------------------------------------------------- send
 
-        /// <summary>Send one message; safe to call from the main thread only.</summary>
+        /// <summary>Queue one frame without waiting for a remote socket to accept it.</summary>
         public void Send(NetMessage msg)
         {
-            if (_closed || _stream == null) return;
+            if (msg == null || _closed || _stream == null) return;
+            int frameBytes = 0;
+            bool reserved = false;
             try
             {
-                byte[] payload = msg.Payload ?? new byte[0];
-                int total = 1 + payload.Length;
-                byte[] frame = new byte[HeaderBytes + payload.Length];
+                byte[] payload = msg.Payload;
+                int payloadLength = payload == null ? 0 : payload.Length;
+                long totalLong = 1L + payloadLength;
+                if (totalLong > MaxFrameBytes)
+                {
+                    Fail("send: frame size " + totalLong + " out of range");
+                    return;
+                }
+                int total = (int)totalLong;
+                frameBytes = HeaderBytes + payloadLength;
+                bool overflow;
+                if (!TryReserveOutbound(frameBytes, out overflow))
+                {
+                    if (overflow) Fail("send queue limit exceeded");
+                    return;
+                }
+                reserved = true;
+
+                byte[] frame = new byte[frameBytes];
                 frame[0] = (byte)(total >> 24);
                 frame[1] = (byte)(total >> 16);
                 frame[2] = (byte)(total >> 8);
                 frame[3] = (byte)total;
                 frame[4] = (byte)msg.Type;
-                Buffer.BlockCopy(payload, 0, frame, HeaderBytes, payload.Length);
-                lock (_writeLock)
+                if (payloadLength > 0) Buffer.BlockCopy(payload, 0, frame, HeaderBytes, payloadLength);
+                lock (_outboxGate)
                 {
-                    _stream.Write(frame, 0, frame.Length);
-                    _stream.Flush();
+                    if (_closed || _stream == null)
+                    {
+                        ReleaseOutbound(frameBytes);
+                        reserved = false;
+                        return;
+                    }
+                    _outbox.Enqueue(frame);
+                    SignalWriterLocked();
+                    reserved = false;
                 }
             }
             catch (Exception e)
             {
+                if (reserved) ReleaseOutbound(frameBytes);
                 Fail("send: " + e.Message);
             }
+        }
+
+        private bool TryReserveOutbound(int bytes, out bool overflow)
+        {
+            overflow = false;
+            lock (_outboxGate)
+            {
+                if (_closed || _stream == null) return false;
+                int currentBytes = Volatile.Read(ref _queuedOutboundBytes);
+                int frames = Interlocked.Increment(ref _queuedOutboundFrames);
+                int queuedBytes = Interlocked.Add(ref _queuedOutboundBytes, bytes);
+                // One legal full snapshot may exceed the queue budget on its own.
+                // Allow that single frame, but never let it accumulate behind more data.
+                if (frames > MaxQueuedOutboundFrames
+                    || (currentBytes > 0 && queuedBytes > MaxQueuedOutboundBytes))
+                {
+                    ReleaseOutbound(bytes);
+                    overflow = true;
+                    return false;
+                }
+                return true;
+            }
+        }
+
+        private void ReleaseOutbound(int bytes)
+        {
+            Interlocked.Decrement(ref _queuedOutboundFrames);
+            Interlocked.Add(ref _queuedOutboundBytes, -bytes);
+        }
+
+        private void WriteLoop()
+        {
+            try
+            {
+                while (!_closed)
+                {
+                    byte[] frame;
+                    if (!_outbox.TryDequeue(out frame))
+                    {
+                        _outboxReady.WaitOne();
+                        continue;
+                    }
+                    try
+                    {
+                        NetworkStream stream = _stream;
+                        if (!_closed && stream != null) stream.Write(frame, 0, frame.Length);
+                    }
+                    catch (Exception e)
+                    {
+                        Fail("send: " + e.Message);
+                        return;
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref _queuedOutboundFrames);
+                        Interlocked.Add(ref _queuedOutboundBytes, -frame.Length);
+                    }
+                }
+            }
+            catch (ObjectDisposedException) { }
+            catch (Exception e) { Fail("writer: " + e.Message); }
+            finally
+            {
+                byte[] pending;
+                while (_outbox.TryDequeue(out pending))
+                {
+                    Interlocked.Decrement(ref _queuedOutboundFrames);
+                    Interlocked.Add(ref _queuedOutboundBytes, -pending.Length);
+                }
+                lock (_outboxGate) DisposeWriterSignalLocked();
+            }
+        }
+
+        private void SignalWriterLocked()
+        {
+            if (_writeSignalDisposed) return;
+            try { _outboxReady.Set(); }
+            catch (ObjectDisposedException) { }
+        }
+
+        private void DisposeWriterSignalLocked()
+        {
+            if (_writeSignalDisposed) return;
+            _writeSignalDisposed = true;
+            _outboxReady.Dispose();
+        }
+
+        private void CloseTransport()
+        {
+            try
+            {
+                if (_stream != null) _stream.Close();
+                if (_client != null) _client.Close();
+            }
+            catch (Exception) { }
         }
 
         // -------------------------------------------------------------- read
 
         private void ReadLoop()
         {
+            int reservedBytes = 0;
             try
             {
                 byte[] header = new byte[HeaderBytes];
@@ -331,18 +542,23 @@ namespace IFZ.ModPack
                     if (total < 1 || total > MaxFrameBytes)
                         throw new IOException("frame size " + total + " out of range");
                     byte type = header[4];
+                    ReserveInbox(total);
+                    reservedBytes = total;
                     byte[] payload = new byte[total - 1];
                     if (payload.Length > 0) ReadExact(payload, payload.Length);
-                    if (Interlocked.Increment(ref _queuedMessages) > MaxQueuedMessages)
-                    {
-                        Interlocked.Decrement(ref _queuedMessages);
-                        throw new IOException("receive queue limit exceeded");
-                    }
-                    _inbox.Enqueue(new NetMessage(type, payload));
+                    if (!EnqueueReserved(new NetMessage(type, payload), reservedBytes))
+                    { reservedBytes = 0; return; }
+                    reservedBytes = 0;
                 }
+            }
+            catch (ReceiveQueueLimitException e)
+            {
+                if (reservedBytes > 0) { ReleaseReserved(reservedBytes); reservedBytes = 0; }
+                Fail("read: " + e.Message, true);
             }
             catch (Exception e)
             {
+                if (reservedBytes > 0) { ReleaseReserved(reservedBytes); reservedBytes = 0; }
                 Fail("read: " + e.Message);
             }
         }
@@ -363,9 +579,13 @@ namespace IFZ.ModPack
         /// <summary>Drain received messages; returns false when the queue was empty.</summary>
         public bool TryReceive(out NetMessage msg)
         {
-            if (!_inbox.TryDequeue(out msg)) return false;
-            Interlocked.Decrement(ref _queuedMessages);
-            return true;
+            lock (_inboxGate)
+            {
+                if (!_inbox.TryDequeue(out msg)) return false;
+                _queuedMessages--;
+                _queuedMessageBytes -= (msg.Payload == null ? 0 : msg.Payload.Length) + 1;
+                return true;
+            }
         }
 
         /// <summary>Main-thread heartbeat: call every frame with unscaled seconds.</summary>
@@ -396,13 +616,15 @@ namespace IFZ.ModPack
 
         public void Dispose()
         {
-            _closed = true;
-            try
+            lock (_outboxGate)
             {
-                if (_stream != null) _stream.Close();
-                if (_client != null) _client.Close();
+                _closed = true;
+                _connected = false;
+                SignalWriterLocked();
+                if (!_writerStarted) DisposeWriterSignalLocked();
             }
-            catch (Exception) { /* closing a dead link is not an error */ }
+            CloseTransport();
+            ClearInbox();
         }
     }
 }

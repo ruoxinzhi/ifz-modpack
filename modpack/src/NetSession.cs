@@ -17,9 +17,11 @@ namespace IFZ.ModPack
     /// </summary>
     public sealed class NetSession : IDisposable
     {
-        public const int ProtoVersion = 2;
+        // 3 adds the virtual/physical infected lifecycle bit to Wave frames.
+        public const int ProtoVersion = 3;
         public const float HandshakeTimeoutSec = 10f;
         public const float IdleTimeoutSec = 12f;
+        private const int MaxMessagesPerTick = 32;
 
         private INetLink _link;
         private volatile string _linkFailure;
@@ -422,8 +424,13 @@ namespace IFZ.ModPack
 
             INetLink link = _link;
             NetMessage msg;
-            while (link.TryReceive(out msg))
+            int processed = 0;
+            // A bounded queue protects memory, but draining all 1024 queued messages
+            // in one Unity frame can still turn a burst into a multi-frame hitch.
+            // Remaining frames stay queued and are serviced on following ticks.
+            while (processed < MaxMessagesPerTick && link.TryReceive(out msg))
             {
+                processed++;
                 _sinceLastRecv = 0f;
                 try
                 {
@@ -463,10 +470,12 @@ namespace IFZ.ModPack
                     || _phase == NetPhase.Dropped) return;
             }
 
-            // 先处理收件队列里的 Bye，再处理同次读取之后的 EOF；主动离开不能被抢先归成掉线。
+            // Reader EOF can arrive while older frames remain queued. Drain the bounded
+            // backlog over later ticks so a graceful Bye is not misclassified as a drop.
             string failure = _linkFailure;
             if (failure != null)
             {
+                if (link.HasPendingMessages) return;
                 Fail(failure);
                 return;
             }

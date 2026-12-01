@@ -219,6 +219,7 @@ internal static class LiveSessionRegressionTests
     {
         public readonly Queue<NetMessage> Incoming = new Queue<NetMessage>();
         public bool Connected { get { return true; } }
+        public bool HasPendingMessages { get { return Incoming.Count > 0; } }
         public float RttMs { get { return 0f; } }
         public event Action<string> OnDropped { add { } remove { } }
         public void Send(NetMessage message) { }
