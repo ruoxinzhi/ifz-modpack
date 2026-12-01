@@ -554,7 +554,6 @@ namespace IFZ.ModPack
                 if (builder == null) return null;
                 Type t = builder.GetType();
                 Call(t, builder, "Clear");
-                Call(t, builder, "Hide");
                 Call(t, builder, "SetCharactersCountToCreate", Math.Max(1, g.Members));
                 Call(t, builder, "SetPosition", NewVector(g.X, 0f, g.Z));
                 object group = _build.Invoke(builder, new[] { draft });

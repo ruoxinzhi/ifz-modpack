@@ -14,6 +14,15 @@ import sys
 import zipfile
 from pathlib import Path
 
+# Windows Chinese consoles commonly expose GBK, while regression names and
+# evidence details can contain symbols such as "✓". Keep the test runner
+# running after decoding child-process output instead of crashing in print().
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except AttributeError:
+        pass
+
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = Path(__file__).resolve().parent
 MOD = ROOT / "modpack"

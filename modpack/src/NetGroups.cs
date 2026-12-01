@@ -681,7 +681,6 @@ namespace IFZ.ModPack
                 if (builder == null) return null;
                 Type t = builder.GetType();
                 Call(t, builder, "Clear");
-                Call(t, builder, "Hide");
                 if (state.CharacterIds != null && state.CharacterIds.Length > 0)
                 {
                     Type characterType = NetUnits.CharacterType;

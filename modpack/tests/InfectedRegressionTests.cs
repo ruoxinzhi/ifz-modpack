@@ -120,7 +120,7 @@ public static class InfectedRegressionTests
             NetHorde.ApplyWave(wave);
             var created = NetGroups.ByHostId("materialized-later") as MirrorGroup;
             check("infected: one wave accepts later physical groups with native visibility initialization",
-                created != null && created.HiddenAtCreation && created.ViewRangeUpdated
+                created != null && !created.HiddenAtCreation && created.ViewRangeUpdated
                 && builder.Built == 1 && factory.Created[0].Groups.Count == 2,
                 "first wave packet cannot permanently suppress the later conversion packets");
 
@@ -142,7 +142,7 @@ public static class InfectedRegressionTests
             NetGroups.Apply(new List<GroupState> { groupState });
             var fromSnapshot = NetGroups.ByHostId("snapshot-first") as MirrorGroup;
             check("infected: high-rate group snapshots initialize the native visibility path too",
-                fromSnapshot != null && fromSnapshot.HiddenAtCreation && fromSnapshot.ViewRangeUpdated,
+                fromSnapshot != null && !fromSnapshot.HiddenAtCreation && fromSnapshot.ViewRangeUpdated,
                 "the Groups channel must not bypass the renderer and view-range initialization");
 
             var spawner = new Gameplay.Units.Spawning.SwarmSpawner();

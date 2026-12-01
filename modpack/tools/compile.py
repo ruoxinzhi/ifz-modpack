@@ -7,6 +7,16 @@ import subprocess
 import sys
 from pathlib import Path
 
+# The compiler can emit replacement characters when its diagnostics contain
+# bytes that do not match the Windows console code page.  Configure the runner
+# streams up front so a diagnostic is reported instead of hiding the real
+# compile result behind UnicodeEncodeError.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except AttributeError:
+        pass
+
 ROOT = Path(__file__).resolve().parents[2]
 MOD = ROOT / "modpack"
 SDK = ROOT / "tools" / "dotnet-sdk" / "dotnet.exe"
