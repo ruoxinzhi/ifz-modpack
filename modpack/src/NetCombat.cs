@@ -29,6 +29,8 @@ namespace IFZ.ModPack
     {
         /// <summary>Entries per message. A big fight is spread over a few ticks.</summary>
         public static int MaxPerTick = 96;
+        /// <summary>Maximum characters inspected per poll when no wound is changing.</summary>
+        public static int MaxExaminedPerTick = 256;
         /// <summary>Ignore rounding noise; 1% of max hp is one visible pixel on the bar.</summary>
         public static float ChangeEpsilon = 0.01f;
         /// <summary>Correct any drift with a full pass this often (game seconds).</summary>
@@ -55,6 +57,7 @@ namespace IFZ.ModPack
         private static int _applied;
         private static int _deaths;
         private static float _lastFull = -999f;
+        private static bool _fullPassPending;
 
         public static bool Bound { get { return _bound; } }
         public static string Unavailable { get { return _why; } }
@@ -128,6 +131,13 @@ namespace IFZ.ModPack
             _cursor = 0;
             _sent = _applied = _deaths = 0;
             _lastFull = -999f;
+            _fullPassPending = false;
+        }
+
+        public static int ExaminationBudget(int rosterCount, int maxExamined)
+        {
+            if (rosterCount <= 0) return 0;
+            return Math.Min(rosterCount, Math.Max(1, maxExamined));
         }
 
         // ------------------------------------------------------------- host side
@@ -175,16 +185,19 @@ namespace IFZ.ModPack
             if (all.Count == 0) return result;
 
             float now = GameBridge.Now;
-            bool full = now - _lastFull >= FullResyncSeconds || now < _lastFull;
-            if (full)
+            bool fullRequested = now - _lastFull >= FullResyncSeconds || now < _lastFull;
+            if (fullRequested && !_fullPassPending)
             {
                 _lastFull = now;
                 _cursor = 0;
+                _fullPassPending = true;
             }
+            bool full = _fullPassPending;
 
             int start = _cursor;
             int examined = 0;
-            for (; examined < all.Count && result.Count < MaxPerTick; examined++)
+            int budget = ExaminationBudget(all.Count, MaxExaminedPerTick);
+            for (; examined < budget && result.Count < MaxPerTick; examined++)
             {
                 CombatState state = Describe(all[(start + examined) % all.Count]);
                 if (state == null) continue;
@@ -202,6 +215,7 @@ namespace IFZ.ModPack
                 result.Add(state);
             }
             _cursor = (start + examined) % all.Count;
+            if (_fullPassPending && _cursor == 0) _fullPassPending = false;
             _sent += result.Count;
             return result;
         }

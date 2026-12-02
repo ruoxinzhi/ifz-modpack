@@ -53,6 +53,14 @@ namespace IFZ.ModPack
         private static readonly Dictionary<string, bool> Roles = new Dictionary<string, bool>();
         private static readonly List<object> RosterCache = new List<object>();
         private static readonly List<object> CombatRosterCache = new List<object>();
+        private static readonly List<object> GatherCache = new List<object>();
+        private static readonly HashSet<object> RosterSeen = new HashSet<object>();
+        private static Type _enemyGroupsControllerType;
+        private static Type _squadsControllerType;
+        private static Type _groupType;
+        private static PropertyInfo _enemyGroups;
+        private static PropertyInfo _squads;
+        private static PropertyInfo _groupCharacters;
         private static float _rosterCacheAt = -999f;
         private static bool _rosterCacheReady;
         private static int _rosterRefreshes;
@@ -68,11 +76,18 @@ namespace IFZ.ModPack
         public static int Indexed { get { return Index.Count; } }
         public static int RosterRefreshes { get { return _rosterRefreshes; } }
         public const float RosterCacheIntervalSeconds = 0.5f;
+        public const float DefinitionRefreshSeconds = 15f;
 
         public static bool ShouldRefreshRosterCache(float now, float last, float interval, bool force)
         {
             if (force || last < 0f || now < last) return true;
             return now - last >= Math.Max(0.01f, interval);
+        }
+
+        public static bool ShouldRefreshDefinition(float now, float last, float interval, bool force)
+        {
+            if (force || last < 0f || now < last) return true;
+            return now - last >= Math.Max(1f, interval);
         }
 
         public static bool Bind()
@@ -128,6 +143,14 @@ namespace IFZ.ModPack
             Roles.Clear();
             RosterCache.Clear();
             CombatRosterCache.Clear();
+            GatherCache.Clear();
+            RosterSeen.Clear();
+            _enemyGroupsControllerType = null;
+            _squadsControllerType = null;
+            _groupType = null;
+            _enemyGroups = null;
+            _squads = null;
+            _groupCharacters = null;
             _rosterCacheAt = -999f;
             _rosterCacheReady = false;
             _rosterRefreshes = 0;
@@ -161,15 +184,16 @@ namespace IFZ.ModPack
             return result;
         }
 
-        private static List<object> Gather()
+        private static void Gather(List<object> all)
         {
-            var all = new List<object>();
-            AddFrom(_citizens, "Controllers.CharacterLogic.CitizensController", all);
-            AddFrom(_workers, "Gameplay.Units.Player.Workers.WorkersController", all);
-            return new List<object>(new HashSet<object>(all));
+            all.Clear();
+            RosterSeen.Clear();
+            AddFrom(_citizens, "Controllers.CharacterLogic.CitizensController", all, RosterSeen);
+            AddFrom(_workers, "Gameplay.Units.Player.Workers.WorkersController", all, RosterSeen);
         }
 
-        private static void AddFrom(PropertyInfo prop, string typeName, List<object> into)
+        private static void AddFrom(PropertyInfo prop, string typeName, List<object> into,
+                                    HashSet<object> seen)
         {
             if (prop == null) return;
             try
@@ -179,7 +203,7 @@ namespace IFZ.ModPack
                 IEnumerable list = prop.GetValue(controller, null) as IEnumerable;
                 if (list == null) return;
                 foreach (object item in list)
-                    if (item != null) into.Add(item);
+                    if (item != null && seen.Add(item)) into.Add(item);
             }
             catch (Exception) { }
         }
@@ -206,11 +230,13 @@ namespace IFZ.ModPack
                 if (!ReadPosition(character, out x, out z)) return null;
                 string info = "";
                 float last;
-                if (full || !Definitions.TryGetValue(id, out last))
+                float now = UnityEngine.Time.unscaledTime;
+                if (full || !Definitions.TryGetValue(id, out last)
+                    || ShouldRefreshDefinition(now, last, DefinitionRefreshSeconds, false))
                 {
                     object data = GameBridge.Member(character, "CharacterInfo");
                     if (data != null) info = Newtonsoft.Json.JsonConvert.SerializeObject(data);
-                    Definitions[id] = UnityEngine.Time.unscaledTime;
+                    Definitions[id] = now;
                 }
                 return new UnitState { Id = id, X = x, Z = z, Owner = NetPopulation.OwnerOf(character),
                     Info = info, Soldier = Convert.ToBoolean(GameBridge.Member(character, "IsSoldier") ?? false) };
@@ -362,16 +388,16 @@ namespace IFZ.ModPack
             if (!_rosterCacheReady || ShouldRefreshRosterCache(now, _rosterCacheAt,
                                                                RosterCacheIntervalSeconds, force))
             {
+                Gather(GatherCache);
                 RosterCache.Clear();
-                RosterCache.AddRange(Gather());
+                RosterCache.AddRange(GatherCache);
                 CombatRosterCache.Clear();
                 CombatRosterCache.AddRange(RosterCache);
-                var seen = new HashSet<object>();
-                for (int i = 0; i < CombatRosterCache.Count; i++) seen.Add(CombatRosterCache[i]);
+                for (int i = 0; i < CombatRosterCache.Count; i++) RosterSeen.Add(CombatRosterCache[i]);
                 AddGroupCharacters("Gameplay.Units.Enemy.GroupsController", "Groups",
-                                   CombatRosterCache, seen);
+                                   CombatRosterCache, RosterSeen);
                 AddGroupCharacters("Gameplay.Units.SquadsController", "Squads",
-                                   CombatRosterCache, seen);
+                                   CombatRosterCache, RosterSeen);
                 _rosterCacheAt = now;
                 _rosterCacheReady = true;
                 _rosterRefreshes++;
@@ -384,13 +410,41 @@ namespace IFZ.ModPack
         {
             try
             {
-                Type controller = ReflectionUtil.FindType(controllerName);
-                Type group = ReflectionUtil.FindType("Gameplay.Units.Group");
-                if (controller == null || group == null) return;
-                PropertyInfo listProp = controller.GetProperty(listName,
-                    BindingFlags.Public | BindingFlags.Instance);
-                PropertyInfo chars = group.GetProperty("Characters",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                Type controller;
+                PropertyInfo listProp;
+                if (controllerName == "Gameplay.Units.Enemy.GroupsController")
+                {
+                    if (_enemyGroupsControllerType == null)
+                    {
+                        _enemyGroupsControllerType = ReflectionUtil.FindType(controllerName);
+                        _enemyGroups = _enemyGroupsControllerType == null ? null
+                            : _enemyGroupsControllerType.GetProperty(listName,
+                                BindingFlags.Public | BindingFlags.Instance);
+                    }
+                    controller = _enemyGroupsControllerType;
+                    listProp = _enemyGroups;
+                }
+                else
+                {
+                    if (_squadsControllerType == null)
+                    {
+                        _squadsControllerType = ReflectionUtil.FindType(controllerName);
+                        _squads = _squadsControllerType == null ? null
+                            : _squadsControllerType.GetProperty(listName,
+                                BindingFlags.Public | BindingFlags.Instance);
+                    }
+                    controller = _squadsControllerType;
+                    listProp = _squads;
+                }
+                if (_groupType == null)
+                {
+                    _groupType = ReflectionUtil.FindType("Gameplay.Units.Group");
+                    _groupCharacters = _groupType == null ? null
+                        : _groupType.GetProperty("Characters",
+                            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                }
+                PropertyInfo chars = _groupCharacters;
+                if (controller == null || listProp == null || chars == null) return;
                 object instance = GameBridge.Resolve(controllerName);
                 IEnumerable groups = listProp == null || instance == null
                     ? null : listProp.GetValue(instance, null) as IEnumerable;

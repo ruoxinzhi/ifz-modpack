@@ -33,6 +33,16 @@ public static class GameplayAuditRegressionTests
             && NetUnits.ShouldRefreshRosterCache(1.51f, 1.00f, 0.50f, false)
             && NetUnits.ShouldRefreshRosterCache(1.10f, 1.00f, 0.50f, true),
             "cache policy mismatch");
+        check("性能：人物资料按周期刷新且不会每次同步都序列化",
+            !NetUnits.ShouldRefreshDefinition(5f, 1f, 15f, false)
+            && NetUnits.ShouldRefreshDefinition(16f, 1f, 15f, false)
+            && NetUnits.ShouldRefreshDefinition(2f, 10f, 15f, true),
+            "definition refresh policy mismatch");
+        check("性能：战斗同步在千人规模限制单次检查量",
+            NetCombat.ExaminationBudget(1000, 256) == 256
+            && NetCombat.ExaminationBudget(80, 256) == 80
+            && NetCombat.ExaminationBudget(0, 256) == 0,
+            "combat examination budget mismatch");
 
         var savedBasesForDiag = NetBases.Export();
         NetBases.Reset();
