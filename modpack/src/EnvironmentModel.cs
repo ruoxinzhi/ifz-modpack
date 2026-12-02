@@ -295,6 +295,7 @@ namespace IFZ.ModPack
 
         private static object ResolveController(float now)
         {
+            if (!GameBridge.Alive(_controller)) _controller = null;
             if (_controller != null) return _controller;
             if (_nextResolve >= 0f && now < _nextResolve) return null;
             _nextResolve = now + 5f;

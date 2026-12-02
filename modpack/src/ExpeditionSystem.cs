@@ -340,7 +340,7 @@ namespace IFZ.ModPack
 
         public static void SpawnHordePostfix(ref bool __result)
         {
-            if (__result || _s == null || _currentDepth <= 0f) return;
+            if (__result || _s == null || !NetPatches.WorldAuthority || _currentDepth <= 0f) return;
             float extra = ExpeditionMath.ExtraHordeChance(_currentDepth, _s);
             if (extra <= 0f) return;
             if (UnityEngine.Random.value >= extra) return;
@@ -350,7 +350,7 @@ namespace IFZ.ModPack
 
         public static void HordeSizePostfix(ref int __result)
         {
-            if (_s == null) return;
+            if (_s == null || !NetPatches.WorldAuthority) return;
             float m = ExpeditionMath.HordeSizeMultiplier(_currentDepth, BadWeather, _s);
             if (m <= 1.0001f) return;
             int scaled = (int)Math.Round(__result * m);
@@ -359,7 +359,7 @@ namespace IFZ.ModPack
 
         public static void ScavengePostfix(object __instance, ref float __result)
         {
-            if (_s == null || __result <= 0f) return;
+            if (_s == null || !NetPatches.WorldAuthority || __result <= 0f) return;
             float depth = DepthOf(__instance);
             int members = MembersInside(__instance);
             float m = ExpeditionMath.ScavengeMultiplier(depth, members, BadWeather, _s);
@@ -369,7 +369,7 @@ namespace IFZ.ModPack
 
         public static void ScavengeFinishedPostfix(object __instance)
         {
-            if (_s == null || __instance == null) return;
+            if (_s == null || !NetPatches.WorldAuthority || __instance == null) return;
             ExpeditionControl.OnSweepFinished();
             float depth = DepthOf(__instance);
             List<object> squad = PlayerCharactersInside(__instance);
@@ -398,7 +398,7 @@ namespace IFZ.ModPack
 
         public static void LootPrefix(object __instance, ref float amount)
         {
-            if (_s == null || amount <= 0f) return;
+            if (_s == null || !NetPatches.WorldAuthority || amount <= 0f) return;
             float depth = DepthOf(__instance);
             float m = ExpeditionMath.LootMultiplier(depth, BadWeather, _s);
             if (Math.Abs(m - 1f) < 0.0001f) return;
@@ -444,9 +444,10 @@ namespace IFZ.ModPack
             position = default(Vector3);
             try
             {
+                if (!GameBridge.Alive(_hqController)) _hqController = null;
                 if (_hqController == null)
                     _hqController = GameBridge.Resolve("Controllers.HqController");
-                if (_hqController == null) return false;
+                if (!GameBridge.Alive(_hqController)) return false;
                 object hq = GameBridge.Member(_hqController, "MainHq");
                 if (hq == null) return false;
                 object raw = GameBridge.Member(hq, "Position");

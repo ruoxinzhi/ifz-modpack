@@ -3162,7 +3162,8 @@ def main():
           'GetProperty("Health"' in damage_src
           and 'GetMethod("GetHealthAmount01"' in damage_src
           and 'GetMethod("StartRepairing"' in damage_src
-          and "SetAction2(\"一键维修（\"" in damage_src
+          and 'SetAction2(RepairActionKey, "一键维修"' in damage_src
+          and 'const string RepairActionKey = "repair"' in damage_src
           and "BaseDamagePatches.Apply(_config)" in runner
           and 'SafeTick("basedamage"' in runner
           and "BaseDamagePatches.RemoveAll()" in runner,

@@ -16,6 +16,8 @@ namespace IFZ.ModPack
             public bool Passed;
             public bool Transport;
             public bool Handshake;
+            public bool WorldReadySent;
+            public bool HostReceivedWorldReady;
             public bool WorldReady;
             public bool Baseline;
             public bool Heartbeat;
@@ -71,6 +73,7 @@ namespace IFZ.ModPack
                     Stage = "等待房主基线";
                     _guest.SendTo(new NetMessage(NetMsg.WorldReady, new byte[0]));
                     _worldReadySent = true;
+                    result.WorldReadySent = true;
                 };
                 _guest.OnRoster += delegate(NetMessage message)
                 {
@@ -140,8 +143,11 @@ namespace IFZ.ModPack
 
             Result result = EnsureResult();
             result.Transport = _accepted != null && _guest != null;
-            result.WorldReady = _worldReadySent && _hostSawWorldReady;
-            result.Baseline = _rosterReceived && _snapshotReceived && _slowStateReceived;
+            result.WorldReadySent = _worldReadySent;
+            result.HostReceivedWorldReady = _hostSawWorldReady;
+            result.WorldReady = result.WorldReadySent && result.HostReceivedWorldReady;
+            result.Baseline = result.HostReceivedWorldReady
+                              && _rosterReceived && _snapshotReceived && _slowStateReceived;
             result.Heartbeat = _guest != null && _guest.RttMs >= 0f;
             if (result.Transport && result.Handshake && result.WorldReady
                 && result.Baseline && result.Heartbeat)
@@ -153,11 +159,20 @@ namespace IFZ.ModPack
 
             if (_elapsed > 12f)
             {
-                string missing = !result.Transport ? "TCP/握手"
-                    : !_worldReadySent ? "世界就绪"
-                    : !result.Baseline ? "初始基线" : "心跳";
+                string missing = TimeoutStage(result);
                 Complete(false, "模拟客机自检超时，未通过：" + missing + "。请查看 IFZ.ModPack.log。");
             }
+        }
+
+        /// <summary>Return the first failed protocol phase, never a later consequence.</summary>
+        public static string TimeoutStage(Result result)
+        {
+            if (result == null || !result.Transport) return "TCP 接入";
+            if (!result.Handshake) return "协议握手";
+            if (!result.WorldReadySent) return "客机发送 WorldReady";
+            if (!result.HostReceivedWorldReady) return "房主未收到 WorldReady";
+            if (!result.Baseline) return "初始世界基线";
+            return "心跳";
         }
 
         public static void Cancel()
@@ -170,6 +185,9 @@ namespace IFZ.ModPack
         {
             if (_host == null || !_host.Active) return;
             _hostSawWorldReady = true;
+            Result result = EnsureResult();
+            result.HostReceivedWorldReady = true;
+            result.WorldReady = result.WorldReadySent && result.HostReceivedWorldReady;
             _host.SendTo(EncodeRoster());
             var source = new NetDelta
             {
@@ -214,6 +232,7 @@ namespace IFZ.ModPack
             if (!passed)
             {
                 if (!result.Transport) result.Handshake = false;
+                if (!result.Handshake) result.WorldReady = result.Baseline = false;
                 if (!result.WorldReady) result.Baseline = false;
             }
             Running = false;

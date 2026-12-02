@@ -488,7 +488,7 @@ namespace IFZ.ModPack
         public static void GetDamagePostfix(object __instance, object weapon, object opponent, ref float __result)
         {
             CombatSection s = _s;
-            if (!_applied || s == null || !s.HitLocations) return;
+            if (!_applied || s == null || !NetPatches.WorldAuthority || !s.HitLocations) return;
             try
             {
                 if (__result <= 0f || opponent == null) return;
@@ -529,7 +529,7 @@ namespace IFZ.ModPack
         public static void SubtractHpPostfix(object __instance, float amount, object subtractionReason, object damageWeapon)
         {
             CombatSection s = _s;
-            if (!_applied || s == null || _applyingBleed) return;
+            if (!_applied || s == null || !NetPatches.WorldAuthority || _applyingBleed) return;
             if (!s.Bleeding || __instance == null || amount <= 0f) return;
             if (damageWeapon == null) return;                       // only weapon hits wound
             try
@@ -563,7 +563,8 @@ namespace IFZ.ModPack
         /// </summary>
         public static bool SimulateAttackPrefix(object character)
         {
-            if (!_applied || _s == null || !_s.Suppression || character == null) return true;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority
+                || !_s.Suppression || character == null) return true;
             object health = Member(character, "Health");
             if (health != null && Suppression.Consume(health)) return false;
             if (Suppression.Consume(character)) return false;
@@ -572,6 +573,7 @@ namespace IFZ.ModPack
 
         public static bool CanAttackThisFramePrefix(object __instance, object target)
         {
+            if (!NetPatches.WorldAuthority) return true;
             try
             {
                 // ambush arming: an attack attempt from inside a building marks the shooter
@@ -598,7 +600,8 @@ namespace IFZ.ModPack
         public static void TryRemoveAmmoPostfix(object __instance, object weapon)
         {
             CombatSection s = _s;
-            if (!_applied || s == null || !s.ReloadPacing || __instance == null) return;
+            if (!_applied || s == null || !NetPatches.WorldAuthority
+                || !s.ReloadPacing || __instance == null) return;
             if (weapon == null || IsMeleeWeapon(weapon)) return;
             try
             {
@@ -616,7 +619,8 @@ namespace IFZ.ModPack
         public static bool ReceiveDamagePrefix(object __instance, ref float dmg, object attackedWith, object reason)
         {
             CombatSection s = _s;
-            if (!_applied || s == null || __instance == null || dmg <= 0f) return true;
+            if (!_applied || s == null || !NetPatches.WorldAuthority
+                || __instance == null || dmg <= 0f) return true;
             try
             {
                 // garrison cover: walls and rooftops stop bullets (Stage 27)
@@ -652,7 +656,8 @@ namespace IFZ.ModPack
         public static void GetAggroPointsPostfix(ref float __result)
         {
             CombatSection s = _s;
-            if (!_applied || s == null || !s.HordeEscalation || __result <= 0f) return;
+            if (!_applied || s == null || !NetPatches.WorldAuthority
+                || !s.HordeEscalation || __result <= 0f) return;
             try
             {
                 int day = Day();

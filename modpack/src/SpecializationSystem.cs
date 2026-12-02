@@ -323,7 +323,8 @@ namespace IFZ.ModPack
         public static void GetDamagePostfix(object __instance, object weapon, object opponent,
                                             ref float __result)
         {
-            if (!_applied || _s == null || __result <= 0f || opponent == null) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority
+                || __result <= 0f || opponent == null) return;
             try
             {
                 object owner = GameBridge.OwnerOf(__instance);
@@ -342,7 +343,7 @@ namespace IFZ.ModPack
         /// <summary>Credit a kill only when the target is actually dead.</summary>
         public static void KillPostfix(object __instance, object opponent, object weaponToUse)
         {
-            if (!_applied || _s == null || opponent == null) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority || opponent == null) return;
             try
             {
                 object owner = GameBridge.OwnerOf(__instance);
@@ -361,7 +362,8 @@ namespace IFZ.ModPack
         /// <summary>Wounds are recorded here; the Anchor reduction also applies here.</summary>
         public static void ReceiveDamagePrefix(object __instance, ref float dmg)
         {
-            if (!_applied || _s == null || __instance == null || dmg <= 0f) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority
+                || __instance == null || dmg <= 0f) return;
             try
             {
                 if (!GameBridge.IsPlayer(__instance)) return;

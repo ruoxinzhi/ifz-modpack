@@ -327,6 +327,12 @@ namespace IFZ.ModPack
     {
         private ModPackConfig _config;
 
+        /// <summary>Only offline games and the host may advance world state.</summary>
+        public static bool ShouldAdvanceWorld(bool sessionActive, bool hosting)
+        {
+            return !sessionActive || hosting;
+        }
+
         /// <summary>Per-layer tick failure counts (F-010). Session diagnostic, reset on every ApplyAll.</summary>
         private static readonly Dictionary<string, int> TickFailures = new Dictionary<string, int>();
 
@@ -430,21 +436,24 @@ namespace IFZ.ModPack
                 FrameBudget.Sample();
                 PerformanceEngine.Tick(_config == null ? null : _config.Performance);
             });
-            SafeTick("combat", CombatPatches.Tick);
-            SafeTick("noise", NoisePatches.Tick);
-            SafeTick("infection", InfectionPatches.Tick);
-            SafeTick("veterancy", VeterancyPatches.Tick);
-            SafeTick("rationing", RationingPatches.Tick);
-            SafeTick("security", SecurityPatches.Tick);
-            SafeTick("weather", WeatherPatches.Tick);
-            SafeTick("logistics", LogisticsPatches.Tick);
-            SafeTick("faction", FactionPatches.Tick);
-            SafeTick("disturbance", DisturbancePatches.Tick);
-            SafeTick("contracts", ContractPatches.Tick);
-            SafeTick("decoy", DecoyPatches.Tick);
-            SafeTick("minefield", MinefieldPatches.Tick);
-            SafeTick("basedamage", BaseDamagePatches.Tick);
-            SafeTick("morale", MoralePatches.Tick);
+            if (ShouldAdvanceWorld(NetPatches.SessionActive, NetPatches.Hosting))
+            {
+                SafeTick("combat", CombatPatches.Tick);
+                SafeTick("noise", NoisePatches.Tick);
+                SafeTick("infection", InfectionPatches.Tick);
+                SafeTick("veterancy", VeterancyPatches.Tick);
+                SafeTick("rationing", RationingPatches.Tick);
+                SafeTick("security", SecurityPatches.Tick);
+                SafeTick("weather", WeatherPatches.Tick);
+                SafeTick("logistics", LogisticsPatches.Tick);
+                SafeTick("faction", FactionPatches.Tick);
+                SafeTick("disturbance", DisturbancePatches.Tick);
+                SafeTick("contracts", ContractPatches.Tick);
+                SafeTick("decoy", DecoyPatches.Tick);
+                SafeTick("minefield", MinefieldPatches.Tick);
+                SafeTick("basedamage", BaseDamagePatches.Tick);
+                SafeTick("morale", MoralePatches.Tick);
+            }
             SafeTick("net", NetPatches.Tick);
             SafeTick("telemetry", Telemetry.Tick);
             SafeTick("notice", TelemetryNotice.Tick);

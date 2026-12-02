@@ -27,6 +27,7 @@ namespace IFZ.ModPack
 
         // 测试注入点：离线 harness 没有场景对象，用假结构体驱动同一套逻辑。
         public static Func<IEnumerable<object>> Structures;
+        public static Func<object, bool> IsRepairable;
         public static Func<object, float> HealthRatio;
         public static Func<object, string> LabelOf;
         public static Action<object> Repair;
@@ -43,14 +44,17 @@ namespace IFZ.ModPack
             WorstRatio = 1f;
             Scans++;
             Func<IEnumerable<object>> src = Structures;
+            Func<object, bool> isRepairable = IsRepairable;
             Func<object, float> ratioOf = HealthRatio;
-            if (src == null || ratioOf == null) return 0;
+            if (src == null || isRepairable == null || ratioOf == null) return 0;
 
             try
             {
                 foreach (object s in src())
                 {
                     if (s == null) continue;
+                    try { if (!isRepairable(s)) continue; }
+                    catch (Exception) { continue; }
                     float r;
                     try { r = ratioOf(s); }
                     catch (Exception) { continue; }
@@ -112,6 +116,7 @@ namespace IFZ.ModPack
             Scans = 0;
             WorstRatio = 1f;
             Structures = null;
+            IsRepairable = null;
             HealthRatio = null;
             LabelOf = null;
             Repair = null;
@@ -122,6 +127,7 @@ namespace IFZ.ModPack
     {
         private const float ScanSeconds = 2f;
         private const float RepairCooldown = 1.5f;
+        private const string RepairActionKey = "repair";
 
         private static PropertyInfo _healthProp;
         private static MethodInfo _ratioMethod;
@@ -168,6 +174,7 @@ namespace IFZ.ModPack
                 : draftType.GetProperty("Id", BindingFlags.Public | BindingFlags.Instance);
 
             BaseDamageControl.Structures = AllStructures;
+            BaseDamageControl.IsRepairable = IsPlayerOwnedStructure;
             BaseDamageControl.HealthRatio = RatioOf;
             BaseDamageControl.LabelOf = LabelOf;
             BaseDamageControl.Repair = _repairMethod == null ? null : new Action<object>(DoRepair);
@@ -176,6 +183,16 @@ namespace IFZ.ModPack
             Applied = true;
             ModPackLog.Info("base damage layer armed | repair=" + (_repairMethod != null));
             return 1;
+        }
+
+        private static bool IsPlayerOwnedStructure(object structure)
+        {
+            object claimed = GameBridge.Member(structure, "IsClaimedByPlayer");
+            if (!(claimed is bool) || !(bool)claimed) return false;
+            if (!NetPatches.SessionActive) return true;
+            string owner = NetCoop.OwnerOfStructure(structure);
+            return !string.IsNullOrEmpty(owner)
+                   && string.Equals(owner, NetPatches.CurrentSeat, StringComparison.Ordinal);
         }
 
         public static void Tick()
@@ -192,18 +209,18 @@ namespace IFZ.ModPack
             bool cooling = _repairAt > 0f && now < _repairAt;
             if (count > 0 && BaseDamageControl.Repair != null && !cooling)
             {
-                ModPackHud.SetAction2("一键维修（" + count + "）", ClickRepair);
+                ModPackHud.SetAction2(RepairActionKey, "一键维修", ClickRepair);
                 _actionOwned = true;
             }
-            else if (count == 0)
+            else
             {
                 if (_actionOwned)
                 {
-                    ModPackHud.HideAction2();
+                    ModPackHud.HideAction2(RepairActionKey);
                     _actionOwned = false;
                 }
-                MinefieldPatches.PresentPlacement();
             }
+            MinefieldPatches.PresentPlacement();
         }
 
         private static void ClickRepair()
@@ -275,6 +292,7 @@ namespace IFZ.ModPack
             _draftProp = null;
             _idProp = null;
             _structureType = null;
+            ModPackHud.HideAction2(RepairActionKey);
             _actionOwned = false;
             BaseDamageControl.Reset();
             ModPackHud.SetDamageLine("");

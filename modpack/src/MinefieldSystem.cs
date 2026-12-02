@@ -63,7 +63,12 @@ namespace IFZ.ModPack
         /// <summary>每帧调用（内部按 ArmSeconds 过滤）。返回本帧引爆数。</summary>
         public static int Tick(float now)
         {
-            if (Mines.Count == 0) return 0;
+            return Tick(now, false);
+        }
+
+        public static int Tick(float now, bool paused)
+        {
+            if (paused || Mines.Count == 0) return 0;
             Func<Vector3, float, List<object>> query = EnemiesInRadius;
             if (query == null) return 0;
             int blown = 0;
@@ -218,11 +223,11 @@ namespace IFZ.ModPack
 
         public static void Tick()
         {
-            if (!Applied) return;
-            float now = Time.unscaledTime;
+            if (!Applied || GameBridge.Paused) return;
+            float now = GameBridge.Now;
             if (now < _nextTick) return;
             _nextTick = now + TickSeconds;
-            int blown = MinefieldControl.Tick(now);
+            int blown = MinefieldControl.Tick(now, GameBridge.Paused);
             if (blown > 0)
             {
                 ModPackHud.SetStatus("地雷响了 · 累计炸倒 " + MinefieldControl.Kills, 4f);
@@ -237,15 +242,15 @@ namespace IFZ.ModPack
             if (!Applied) return;
             if (MinefieldControl.Mines.Count >= MinefieldControl.MaxMines)
             {
-                if (_actionOwned) { ModPackHud.HideAction2(); _actionOwned = false; }
+                if (_actionOwned) { ModPackHud.HideAction2("minefield"); _actionOwned = false; }
                 return;
             }
             if (SelectedSquadPosition() == null)
             {
-                if (_actionOwned) { ModPackHud.HideAction2(); _actionOwned = false; }
+                if (_actionOwned) { ModPackHud.HideAction2("minefield"); _actionOwned = false; }
                 return;
             }
-            ModPackHud.SetAction2("布地雷（剩 " + (MinefieldControl.MaxMines - MinefieldControl.Mines.Count) + "）", ClickPlace);
+            ModPackHud.SetAction2("minefield", "布地雷（剩 " + (MinefieldControl.MaxMines - MinefieldControl.Mines.Count) + "）", ClickPlace);
             _actionOwned = true;
         }
 
@@ -253,7 +258,7 @@ namespace IFZ.ModPack
         {
             Vector3? pos = SelectedSquadPosition();
             if (!pos.HasValue) { ModPackHud.SetStatus("先选一队人，地雷埋在队伍脚下", 4f); return; }
-            string err = MinefieldControl.TryPlace(pos.Value, Time.unscaledTime);
+            string err = MinefieldControl.TryPlace(pos.Value, GameBridge.Now);
             if (err != null) { ModPackHud.SetStatus(err, 4f); return; }
             ModPackHud.SetStatus("地雷已布好 · 还剩 " +
                 (MinefieldControl.MaxMines - MinefieldControl.Mines.Count) + " 枚", 3f);
@@ -364,6 +369,7 @@ namespace IFZ.ModPack
         {
             Applied = false;
             VfxBound = false;
+            ModPackHud.HideAction2("minefield");
             _actionOwned = false;
             _warnedVfx = false;
             _groupsProp = null;

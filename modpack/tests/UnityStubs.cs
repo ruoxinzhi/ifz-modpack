@@ -10,8 +10,25 @@ namespace UnityEngine
 {
     public class Object
     {
+        private bool _destroyed;
         public static object Found;
         public static readonly Dictionary<Type, Object[]> Registry = new Dictionary<Type, Object[]>();
+
+        public static void Destroy(Object value)
+        {
+            if (!ReferenceEquals(value, null)) value._destroyed = true;
+        }
+
+        public static bool operator ==(Object left, Object right)
+        {
+            bool leftNull = ReferenceEquals(left, null) || left._destroyed;
+            bool rightNull = ReferenceEquals(right, null) || right._destroyed;
+            return leftNull || rightNull ? leftNull == rightNull : ReferenceEquals(left, right);
+        }
+
+        public static bool operator !=(Object left, Object right) { return !(left == right); }
+        public override bool Equals(object other) { return this == (other as Object); }
+        public override int GetHashCode() { return base.GetHashCode(); }
 
         public static void DontDestroyOnLoad(Object o) { }
         public static T FindObjectOfType<T>() where T : Object { return Found as T; }

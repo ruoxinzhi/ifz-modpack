@@ -199,7 +199,7 @@ namespace IFZ.ModPack
         /// <summary>Never raises consumption: a stricter manual law stays in effect.</summary>
         public static void ConsumptionPostfix(ref float __result)
         {
-            if (!_applied || _s == null || __result <= 0f) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority || __result <= 0f) return;
             float factor = RationingState.ConsumptionFactor(_s);
             if (factor <= 0f || factor >= 0.999f) return;
             try
@@ -209,9 +209,10 @@ namespace IFZ.ModPack
             catch (Exception e) { ModPackLog.VerboseInfo("rationing consumption hook: " + e.Message); }
         }
 
-        public static void EfficiencyPostfix(ref float __result)
+        public static void EfficiencyPostfix(object __instance, ref float __result)
         {
-            if (!_applied || _s == null || __result <= 0f) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority || __result <= 0f
+                || !GameBridge.IsPlayer(__instance)) return;
             float factor = RationingState.EfficiencyFactor(_s);
             if (factor <= 0f || factor >= 0.999f) return;
             try { __result *= factor; }

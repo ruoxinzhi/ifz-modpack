@@ -336,6 +336,7 @@ namespace IFZ.ModPack
             if (_applied) { Harmony.UnpatchAll(HarmonyId); _applied = false; }
             _hooks = 0;
             DisturbanceDeck.Disarm();
+            DecisionPanel.RemoveByIdPrefix("night_");
         }
 
         /// <summary>Driven by the game-hour tick; a card is pushed into the existing panel queue.</summary>
@@ -429,19 +430,19 @@ namespace IFZ.ModPack
 
         public static void EfficiencyPostfix(ref float __result)
         {
-            if (__result <= 0f) return;
+            if (!NetPatches.WorldAuthority || __result <= 0f) return;
             __result *= DisturbanceDeck.EfficiencyFactor(GameBridge.Now);
         }
 
         public static void ConsumptionPostfix(ref float __result)
         {
-            if (__result <= 0f) return;
+            if (!NetPatches.WorldAuthority || __result <= 0f) return;
             __result *= DisturbanceDeck.ConsumptionFactor(GameBridge.Now);
         }
 
         public static void AggroPostfix(ref float __result)
         {
-            if (__result <= 0f) return;
+            if (!NetPatches.WorldAuthority || __result <= 0f) return;
             __result *= DisturbanceDeck.AggroFactor(GameBridge.Now);
         }
     }

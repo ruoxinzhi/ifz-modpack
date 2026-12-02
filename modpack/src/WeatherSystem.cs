@@ -170,7 +170,7 @@ namespace IFZ.ModPack
         /// <summary>Cold/heat work penalty, reduced by however much heating fuel the colony could burn.</summary>
         public static void EfficiencyPostfix(ref float __result)
         {
-            if (!_applied || _s == null || __result <= 0f) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority || __result <= 0f) return;
             try
             {
                 float factor = EnvironmentModel.EfficiencyFactor(LogisticsState.HeatingCoverage);
@@ -181,7 +181,7 @@ namespace IFZ.ModPack
 
         public static void AggroPostfix(ref float __result)
         {
-            if (!_applied || _s == null || __result <= 0f) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority || __result <= 0f) return;
             try
             {
                 float factor = EnvironmentModel.AggroFactor();
@@ -196,7 +196,7 @@ namespace IFZ.ModPack
         /// </summary>
         public static bool MisfirePrefix(object __instance, object weapon)
         {
-            if (!_applied || _s == null) return true;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority) return true;
             try
             {
                 if (!EnvironmentModel.BlizzardConditions) return true;

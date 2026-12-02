@@ -258,7 +258,7 @@ namespace IFZ.ModPack
         /// <summary>Postfix on SwarmSpawner.OnHourChanged: the actual new mechanic.</summary>
         public static void HourChangedPostfix(object __instance)
         {
-            if (!_applied || __instance == null) return;
+            if (!_applied || !NetPatches.WorldAuthority || __instance == null) return;
             try
             {
                 _spawner = __instance;

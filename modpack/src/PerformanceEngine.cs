@@ -21,6 +21,8 @@ namespace IFZ.ModPack
         private static int _originalMaxFrames = -1;
         private static float _lastRescan = -1f;
         private static int _rescanned;
+        private static float _lastPopulationSample = -1f;
+        private static int _lastPopulationDivider = -1;
 
         /// <summary>
         /// Vanilla ships UpdateFrameProvider.MaxFrames = 15: every character only does its full
@@ -84,8 +86,9 @@ namespace IFZ.ModPack
         /// <summary>Once per frame. Re-sweeps heavy render components so scene changes do not reintroduce them.</summary>
         public static void Tick(PerformanceSection p)
         {
-            if (p == null || !p.Enabled || !p.DisableHeavyPostProcessing) return;
-            if (p.HeavyComponentRescanSeconds <= 0) return;
+            if (p == null || !p.Enabled) return;
+            ApplyPopulationDivider(p);
+            if (!p.DisableHeavyPostProcessing || p.HeavyComponentRescanSeconds <= 0) return;
             float now = Time.time;
             // F-008: a scene reload can reset the clock; re-anchor instead of stalling the sweep.
             if (now < _lastRescan) { _lastRescan = now; return; }
@@ -98,6 +101,62 @@ namespace IFZ.ModPack
 
         public static int RescanCount { get { return _rescanned; } }
         public static float LastRescanTime { get { return _lastRescan; } }
+
+        /// <summary>
+        /// Select the official character update divider from population and frame pressure.
+        /// The game already distributes Character.CustomUpdate across MaxFrames; increasing
+        /// that value is the supported late-game lever and does not skip simulation methods.
+        /// </summary>
+        public static int SelectCharacterDivider(int population, int configured, float frameMs)
+        {
+            int result = Mathf.Clamp(configured <= 0 ? 1 : configured, 1, 60);
+            if (population >= 1500) result = Mathf.Max(result, 60);
+            else if (population >= 1000) result = Mathf.Max(result, 45);
+            else if (population >= 600) result = Mathf.Max(result, 36);
+            else if (population >= 300) result = Mathf.Max(result, 28);
+
+            if (frameMs > 33f) result = Mathf.Max(result, 60);
+            else if (frameMs > 25f) result = Mathf.Max(result, 45);
+            else if (frameMs > 20f) result = Mathf.Max(result, 36);
+            return Mathf.Clamp(result, 1, 60);
+        }
+
+        private static void ApplyPopulationDivider(PerformanceSection p)
+        {
+            float now;
+            try { now = Time.unscaledTime; }
+            catch (Exception) { return; }
+            if (_lastPopulationSample >= 0f && now >= _lastPopulationSample
+                && now - _lastPopulationSample < 1f) return;
+            if (_lastPopulationSample > now) { _lastPopulationSample = now; return; }
+            _lastPopulationSample = now;
+            int population = GameBridge.PlayerCitizenCount();
+            int divider = SelectCharacterDivider(population, p.CharacterUpdateDivider,
+                                                 FrameBudget.SmoothedFrameMs);
+            if (divider == _lastPopulationDivider) return;
+            if (SetUnitDivider(divider))
+            {
+                _lastPopulationDivider = divider;
+                ModPackLog.Info("adaptive population divider: population=" + population
+                                + " frame=" + FrameBudget.SmoothedFrameMs.ToString("0.0")
+                                + "ms -> " + divider);
+            }
+        }
+
+        private static bool SetUnitDivider(int divider)
+        {
+            try
+            {
+                Type t = ReflectionUtil.FindType(UpdateFrameProviderType);
+                FieldInfo field = t == null ? null
+                    : t.GetField("MaxFrames", BindingFlags.Public | BindingFlags.Static);
+                if (field == null) return false;
+                if (_originalMaxFrames < 0) _originalMaxFrames = (int)field.GetValue(null);
+                field.SetValue(null, Mathf.Clamp(divider, 1, 60));
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
 
         private static int SweepHeavyComponents(PerformanceSection p, bool log)
         {
@@ -204,6 +263,8 @@ namespace IFZ.ModPack
             _hasSnapshot = false;
             _lastRescan = -1f;
             _rescanned = 0;
+            _lastPopulationSample = -1f;
+            _lastPopulationDivider = -1;
             ModPackLog.Info("performance settings restored: " + restored);
             return restored;
         }

@@ -3463,7 +3463,7 @@ public static class Program
                 NightsTarget = 3, RewardAmount = 30f };
             DecisionPanel.Reset();
             string reward = null;
-            ContractBoard.RewardSink = delegate(string r, float a) { reward = r + ":" + a.ToString("0"); };
+            ContractBoard.RewardSink = delegate(string r, float a) { reward = r + ":" + a.ToString("0"); return true; };
             ContractBoard.Arm(cs, 0);
             ContractBoard.OnDay(1, 100f, 50f, 40f, 0);
             Check("Stage 30 a chore is issued from live readings",
@@ -3558,7 +3558,7 @@ public static class Program
                 NightsTarget = 3, RewardAmount = 30f
             };
             DecisionPanel.Reset();
-            ContractBoard.RewardSink = delegate(string r, float a) { };
+            ContractBoard.RewardSink = delegate(string r, float a) { return true; };
             ContractBoard.Arm(cs31, 5);
             for (int day = 6; day <= 40; day++)
                 ContractBoard.OnDay(day, 500f, 400f, 300f, 0);
@@ -4608,7 +4608,7 @@ public static class Program
                   "no resource ids, no exception type names, no empty placeholders");
 
             Check("Stage 45 the page says what to do next",
-                  pageGuest.Contains("再点一次「自检」关闭"),
+                  pageGuest.Contains("点击官方弹窗里的「知道了」关闭"),
                   "a page with no exit hint is a page the player gets stuck on");
 
             // ---------------- Stage 46: the panel shows B's real numbers ----------------
@@ -7450,6 +7450,7 @@ public static class Program
             };
             var repaired = new List<object>();
             BaseDamageControl.Structures = delegate { return fakeStructures; };
+            BaseDamageControl.IsRepairable = delegate { return true; };
             BaseDamageControl.HealthRatio = delegate (object o) { return ratio[o]; };
             BaseDamageControl.LabelOf = delegate (object o) { return "围墙"; };
             BaseDamageControl.Repair = delegate (object o) { repaired.Add(o); };
@@ -7630,6 +7631,7 @@ public static class Program
             OverlayTests(Check);
             UpdateTests(Check);
             TelemetryTests(Check);
+            GameplayAuditRegressionTests.Run(Check);
             NetRegressionTests.Run(Check);
             NetSelfTestRegressionTests.Run(Check);
             LiveSessionRegressionTests.Run(Check);

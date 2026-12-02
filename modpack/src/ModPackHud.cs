@@ -107,6 +107,7 @@ namespace IFZ.ModPack
         // 「文字 + 回调」，由官方弹窗里的动作菜单统一呈现，不再造 uGUI Button。
         private sealed class ActionEntry
         {
+            public string Key;
             public string Label;
             public Action Handler;
         }
@@ -127,7 +128,7 @@ namespace IFZ.ModPack
         public static void SetAction(string label, Action onClick)
         {
             if (string.IsNullOrEmpty(label) || onClick == null) { HideAction(); return; }
-            SetSlot(_actions, label, onClick);
+            SetSlot(_actions, label, label, onClick);
         }
 
         public static void HideAction() { _actions.Clear(); }
@@ -135,18 +136,37 @@ namespace IFZ.ModPack
         public static void SetAction2(string label, Action onClick)
         {
             if (string.IsNullOrEmpty(label) || onClick == null) { HideAction2(); return; }
-            SetSlot(_actions2, label, onClick);
+            SetSlot(_actions2, label, label, onClick);
         }
 
         public static void HideAction2() { _actions2.Clear(); }
 
-        private static void SetSlot(List<ActionEntry> slot, string label, Action onClick)
+        public static void SetAction2(string key, string label, Action onClick)
+        {
+            if (string.IsNullOrEmpty(key)) return;
+            if (string.IsNullOrEmpty(label) || onClick == null) { HideAction2(key); return; }
+            SetSlot(_actions2, key, label, onClick);
+        }
+
+        public static void HideAction2(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return;
+            for (int i = _actions2.Count - 1; i >= 0; i--)
+                if (_actions2[i].Key == key) _actions2.RemoveAt(i);
+        }
+
+        private static void SetSlot(List<ActionEntry> slot, string key, string label, Action onClick)
         {
             for (int i = 0; i < slot.Count; i++)
             {
-                if (slot[i].Label == label) { slot[i].Handler = onClick; return; }
+                if (slot[i].Key == key)
+                {
+                    slot[i].Label = label;
+                    slot[i].Handler = onClick;
+                    return;
+                }
             }
-            slot.Add(new ActionEntry { Label = label, Handler = onClick });
+            slot.Add(new ActionEntry { Key = key, Label = label, Handler = onClick });
         }
 
         // -------------------------------------------------------------- 生命周期

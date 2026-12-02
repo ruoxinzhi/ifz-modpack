@@ -268,6 +268,30 @@ namespace IFZ.ModPack
             return result;
         }
 
+        /// <summary>Count live player citizens without allocating a temporary list.</summary>
+        public static int PlayerCitizenCount()
+        {
+            object controller = _citizens ?? Resolve("Controllers.CharacterLogic.CitizensController");
+            if (controller != null)
+            {
+                IEnumerable items = Member(controller, "Citizens") as IEnumerable;
+                if (items != null)
+                {
+                    int count = 0;
+                    foreach (object item in items)
+                        if (Alive(item) && IsPlayer(item)) count++;
+                    return count;
+                }
+            }
+            int fallback = 0;
+            for (int i = 0; i < Seen.Count; i++)
+            {
+                object c = Seen[i];
+                if (Alive(c) && IsPlayer(c) && HpOf(HealthOf(c)) > 0f) fallback++;
+            }
+            return fallback;
+        }
+
         // ------------------------------------------------------------------ resources
 
         /// <summary>Main stockroom container, resolved through Zenject once and re-tried on failure.</summary>

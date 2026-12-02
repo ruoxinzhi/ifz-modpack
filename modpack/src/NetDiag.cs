@@ -130,12 +130,10 @@ namespace IFZ.ModPack
                 Label = "尸潮",
                 Ok = hosting
                     ? NetHorde.Installed && !NetHorde.Suppressed
-                    : NetHorde.Installed && NetHorde.Suppressed,
-                Detail = NetHorde.Installed
-                    ? (hosting
-                        ? "房主决定"
-                        : (NetHorde.Suppressed ? "跟随房主" : "未停止自主"))
-                    : "未接入"
+                    : NetHorde.DiagnosticHealthy,
+                Detail = hosting
+                    ? (NetHorde.Installed ? "房主决定" : "未接入")
+                    : NetHorde.DiagnosticLine()
             });
 
             items.Add(GuestOnly(hosting, "原生建造菜单",
@@ -183,8 +181,8 @@ namespace IFZ.ModPack
             items.Add(new Item
             {
                 Label = "双基地",
-                Ok = NetBases.Count >= 1 && NetBases.AliveCount >= 1,
-                Detail = NetBases.Line() + (NetBasesPatches.Applied ? "（钩子已装）" : "（未装）"),
+                Ok = BasesReady(hosting, NetPatches.CurrentSeat, NetPeerRegistry.ActiveOwners()),
+                Detail = BaseDetail(hosting),
                 NotNeeded = false
             });
 
@@ -202,6 +200,36 @@ namespace IFZ.ModPack
                 Safe(NetFreeze.Unavailable)));
 
             return items;
+        }
+
+        /// <summary>
+        /// A room is not ready merely because the host has a headquarters. Every active
+        /// seat must have its own live base; otherwise the guest is still in the native
+        /// HQ picker and all of its economy/ownership calls are still single-player.
+        /// </summary>
+        public static bool BasesReady(bool hosting, string currentSeat, IEnumerable<string> activeOwners)
+        {
+            if (string.IsNullOrEmpty(currentSeat) || NetBases.Of(currentSeat) == null) return false;
+            if (activeOwners == null) return true;
+            foreach (string owner in activeOwners)
+                if (!string.IsNullOrEmpty(owner) && NetBases.Of(owner) == null) return false;
+            return true;
+        }
+
+        private static string BaseDetail(bool hosting)
+        {
+            string mine = NetPatches.CurrentSeat;
+            if (NetBases.Of(mine) == null)
+            {
+                if (!hosting && (NetHeadquarters.Selecting || NetHeadquarters.Pending))
+                    return "正在选择并等待房主确认你的总部";
+                return "你还没有确认自己的总部";
+            }
+            List<string> owners = NetPeerRegistry.ActiveOwners();
+            for (int i = 0; i < owners.Count; i++)
+                if (NetBases.Of(owners[i]) == null)
+                    return "还有玩家没有确认总部";
+            return NetBases.Line() + (NetBasesPatches.Applied ? "（钩子已装）" : "（未装）");
         }
 
         /// <summary>A layer only the guest uses: on the host it is simply not needed.</summary>
@@ -284,7 +312,7 @@ namespace IFZ.ModPack
             {
                 sb.AppendLine("✓ 全部就绪，可以放心玩。");
                 sb.AppendLine();
-                sb.AppendLine("再点一次「自检」关闭这一页。");
+                sb.AppendLine("点击官方弹窗里的「知道了」关闭这一页。");
                 return sb.ToString();
             }
             sb.AppendLine("！有 " + broken.Count + " 项没起来：");
@@ -298,7 +326,7 @@ namespace IFZ.ModPack
             }
             sb.AppendLine();
             sb.AppendLine("其余 " + fine + " 项正常。把这一页发给我就能定位；"
-                          + "再点一次「自检」关闭。");
+                          + "点击官方弹窗里的「知道了」关闭。");
             return sb.ToString();
         }
 

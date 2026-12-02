@@ -950,6 +950,16 @@
     "AmmoPerHour": 8.0,
     "CooldownHours": 2.0
   },
+  "NpcAi": {
+    "Enabled": true,
+    "ReturnFire": true,
+    "ReturnFireDistanceTolerance": 0.15,
+    "FinishWounded": true,
+    "WoundedAppetiteBonus": 0.6,
+    "WoundedFullHealthThreshold": 0.95,
+    "ThreatGradedFlee": true,
+    "CloseThreatRadiusFactor": 3.0
+  },
   "LoadSpeed": {
     "Enabled": true,
     "SkipIntro": true,

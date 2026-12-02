@@ -302,7 +302,8 @@ namespace IFZ.ModPack
         /// </summary>
         public static void GetDamagePostfix(object __instance, object opponent, ref float __result)
         {
-            if (!_applied || _s == null || __result <= 0f || opponent == null) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority
+                || __result <= 0f || opponent == null) return;
             try
             {
                 object attacker = GameBridge.OwnerOf(__instance);
@@ -333,7 +334,8 @@ namespace IFZ.ModPack
         /// <summary>Fever slows the victim's work until the disease resolves.</summary>
         public static void EfficiencyPostfix(object __instance, ref float __result)
         {
-            if (!_applied || _s == null || __instance == null || __result <= 0f) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority
+                || __instance == null || __result <= 0f) return;
             try
             {
                 object health = GameBridge.HealthOf(__instance);

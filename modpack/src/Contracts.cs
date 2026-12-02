@@ -60,7 +60,7 @@ namespace IFZ.ModPack
         private static float _lastNow = -1f;
 
         /// <summary>Test seam: the host asserts payouts without a stockroom.</summary>
-        public static Action<string, float> RewardSink;
+        public static Func<string, float, bool> RewardSink;
 
         public static void Arm(ContractSection settings, int today)
         {
@@ -107,9 +107,18 @@ namespace IFZ.ModPack
             bool changed = false;
             if (Active != null)
             {
-                Active.Progress = ProgressOf(Active, day, food, ammo, wood, lairs, s);
-                if (Active.Progress >= Active.Target) { Settle(true); changed = true; }
-                else if (day > Active.DueDay) { Settle(false); changed = true; }
+                if (Active.Kind == ContractKind.ClearLairs && lairs < 0)
+                {
+                    ModPackLog.Info("cancelled lair chore: security counter unavailable");
+                    Active = null;
+                    changed = true;
+                }
+                else
+                {
+                    Active.Progress = ProgressOf(Active, day, food, ammo, wood, lairs, s);
+                    if (Active.Progress >= Active.Target) { Settle(true); changed = true; }
+                    else if (day > Active.DueDay) { Settle(false); changed = true; }
+                }
             }
             if (Active == null && day >= NextIssueDay)
             {
@@ -182,15 +191,22 @@ namespace IFZ.ModPack
         private static void Settle(bool success)
         {
             Contract c = Active;
-            Active = null;
             if (c == null) return;
             if (success)
             {
+                bool paid = RewardSink != null
+                    ? RewardSink(c.RewardResource, c.RewardAmount)
+                    : ContractPatches.Pay(c.RewardResource, c.RewardAmount);
+                if (!paid)
+                {
+                    ModPackLog.Warn("contract reward pending | " + c.RewardResource
+                                    + " amount=" + c.RewardAmount.ToString("0"));
+                    return;
+                }
                 Completed++;
-                if (RewardSink != null) RewardSink(c.RewardResource, c.RewardAmount);
-                else ContractPatches.Pay(c.RewardResource, c.RewardAmount);
             }
             else Failed++;
+            Active = null;
             DecisionPanel.Push(new Decision
             {
                 Id = "chore_" + c.IssuedDay + "_" + (int)c.Kind,
@@ -316,14 +332,16 @@ namespace IFZ.ModPack
             float food = GameBridge.ResourceQuantity("res_food_rations");
             float ammo = GameBridge.ResourceQuantity("res_ammo");
             float wood = GameBridge.ResourceQuantity("res_wood");
-            int lairs = SecurityControl.LairsCleared;
+            int lairs = SecurityPatches.Applied ? SecurityControl.LairsCleared : -1;
             ContractBoard.OnDay(day, food, ammo, wood, lairs, now);
         }
 
-        public static void Pay(string resource, float amount)
+        public static bool Pay(string resource, float amount)
         {
-            if (!GameBridge.AddResource(resource, amount))
+            bool paid = GameBridge.AddResource(resource, amount);
+            if (!paid)
                 ModPackLog.Warn("chore reward could not be stocked");
+            return paid;
         }
     }
 }

@@ -407,7 +407,7 @@ namespace IFZ.ModPack
 
         public static void AddPostfix(object group)
         {
-            if (_s == null || group == null || !DecoyControl.Active) return;
+            if (_s == null || !NetPatches.WorldAuthority || group == null || !DecoyControl.Active) return;
             if (DecoyControl.Squad == group) return;   // never point the horde at its own bait
             try
             {
@@ -424,7 +424,8 @@ namespace IFZ.ModPack
         /// <summary>Return false to skip the vanilla HQ re-target while the decoy holds this swarm.</summary>
         public static bool StartPrefix(object __instance)
         {
-            if (_s == null || __instance == null || !DecoyControl.Active) return true;
+            if (_s == null || !NetPatches.WorldAuthority
+                || __instance == null || !DecoyControl.Active) return true;
             try
             {
                 Vector3 swarmPos = PositionOfSwarm(__instance);

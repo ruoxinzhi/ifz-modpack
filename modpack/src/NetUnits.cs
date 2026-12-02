@@ -51,6 +51,11 @@ namespace IFZ.ModPack
         private static readonly Dictionary<string, float> Definitions = new Dictionary<string, float>();
         private static readonly Dictionary<string, UnitState> Pending = new Dictionary<string, UnitState>();
         private static readonly Dictionary<string, bool> Roles = new Dictionary<string, bool>();
+        private static readonly List<object> RosterCache = new List<object>();
+        private static readonly List<object> CombatRosterCache = new List<object>();
+        private static float _rosterCacheAt = -999f;
+        private static bool _rosterCacheReady;
+        private static int _rosterRefreshes;
         public static Func<UnitState, object> Spawn;
         private static int _cursor;
         private static int _driven;
@@ -61,6 +66,14 @@ namespace IFZ.ModPack
         public static int Driven { get { return _driven; } }
         public static int Missing { get { return _missing; } }
         public static int Indexed { get { return Index.Count; } }
+        public static int RosterRefreshes { get { return _rosterRefreshes; } }
+        public const float RosterCacheIntervalSeconds = 0.5f;
+
+        public static bool ShouldRefreshRosterCache(float now, float last, float interval, bool force)
+        {
+            if (force || last < 0f || now < last) return true;
+            return now - last >= Math.Max(0.01f, interval);
+        }
 
         public static bool Bind()
         {
@@ -113,6 +126,11 @@ namespace IFZ.ModPack
             Index.Clear();
             Definitions.Clear(); Pending.Clear();
             Roles.Clear();
+            RosterCache.Clear();
+            CombatRosterCache.Clear();
+            _rosterCacheAt = -999f;
+            _rosterCacheReady = false;
+            _rosterRefreshes = 0;
             _cursor = 0;
             _driven = _missing = 0;
             _why = "unbound";
@@ -128,7 +146,7 @@ namespace IFZ.ModPack
         {
             var result = new List<UnitState>();
             if (!_bound) return result;
-            List<object> all = Gather();
+            List<object> all = CachedRoster(false);
             if (all.Count == 0) return result;
             int start, take;
             NextWindow(all.Count, _cursor, MaxPerTick, out start, out take);
@@ -170,7 +188,7 @@ namespace IFZ.ModPack
         {
             var result = new List<UnitState>();
             if (!_bound) return result;
-            foreach (object character in Gather())
+            foreach (object character in CachedRoster(true))
             {
                 UnitState state = Describe(character, true);
                 if (state != null) result.Add(state);
@@ -188,12 +206,11 @@ namespace IFZ.ModPack
                 if (!ReadPosition(character, out x, out z)) return null;
                 string info = "";
                 float last;
-                if (full || !Definitions.TryGetValue(id, out last)
-                    || UnityEngine.Time.unscaledTime-last >= 5f || UnityEngine.Time.unscaledTime < last)
+                if (full || !Definitions.TryGetValue(id, out last))
                 {
                     object data = GameBridge.Member(character, "CharacterInfo");
                     if (data != null) info = Newtonsoft.Json.JsonConvert.SerializeObject(data);
-                    if (!full) Definitions[id] = UnityEngine.Time.unscaledTime;
+                    Definitions[id] = UnityEngine.Time.unscaledTime;
                 }
                 return new UnitState { Id = id, X = x, Z = z, Owner = NetPopulation.OwnerOf(character),
                     Info = info, Soldier = Convert.ToBoolean(GameBridge.Member(character, "IsSoldier") ?? false) };
@@ -302,7 +319,7 @@ namespace IFZ.ModPack
         {
             Index.Clear();
             if (!_bound) return;
-            List<object> all = Gather();
+            List<object> all = CachedRoster(true);
             for (int i = 0; i < all.Count; i++)
             {
                 object character = all[i];
@@ -322,7 +339,7 @@ namespace IFZ.ModPack
         /// <summary>The local roster, for layers that need the same people (combat sync).</summary>
         public static List<object> Roster()
         {
-            return _bound ? Gather() : new List<object>();
+            return _bound ? CachedRoster(false) : new List<object>();
         }
 
         /// <summary>
@@ -332,12 +349,34 @@ namespace IFZ.ModPack
         /// </summary>
         public static List<object> CombatRoster()
         {
-            List<object> all = Roster();
-            var seen = new HashSet<object>();
-            for (int i = 0; i < all.Count; i++) seen.Add(all[i]);
-            AddGroupCharacters("Gameplay.Units.Enemy.GroupsController", "Groups", all, seen);
-            AddGroupCharacters("Gameplay.Units.SquadsController", "Squads", all, seen);
-            return all;
+            if (!_bound) return new List<object>();
+            CachedRoster(false);
+            return CombatRosterCache;
+        }
+
+        private static List<object> CachedRoster(bool force)
+        {
+            float now;
+            try { now = UnityEngine.Time.unscaledTime; }
+            catch (Exception) { now = 0f; }
+            if (!_rosterCacheReady || ShouldRefreshRosterCache(now, _rosterCacheAt,
+                                                               RosterCacheIntervalSeconds, force))
+            {
+                RosterCache.Clear();
+                RosterCache.AddRange(Gather());
+                CombatRosterCache.Clear();
+                CombatRosterCache.AddRange(RosterCache);
+                var seen = new HashSet<object>();
+                for (int i = 0; i < CombatRosterCache.Count; i++) seen.Add(CombatRosterCache[i]);
+                AddGroupCharacters("Gameplay.Units.Enemy.GroupsController", "Groups",
+                                   CombatRosterCache, seen);
+                AddGroupCharacters("Gameplay.Units.SquadsController", "Squads",
+                                   CombatRosterCache, seen);
+                _rosterCacheAt = now;
+                _rosterCacheReady = true;
+                _rosterRefreshes++;
+            }
+            return RosterCache;
         }
 
         private static void AddGroupCharacters(string controllerName, string listName,

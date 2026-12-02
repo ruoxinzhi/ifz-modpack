@@ -258,7 +258,7 @@ namespace IFZ.ModPack
         public static void LairClearedPostfix(object __instance, object hideout)
         {
             if (__instance != null) _controller = __instance;
-            if (!_applied || _s == null || hideout == null) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority || hideout == null) return;
             try
             {
                 object fraction = GameBridge.Member(hideout, "Fraction");
@@ -276,7 +276,7 @@ namespace IFZ.ModPack
 
         public static void AggroPostfix(ref float __result)
         {
-            if (!_applied || _s == null || __result <= 0f) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority || __result <= 0f) return;
             try
             {
                 float multiplier = SecurityMath.AggroMultiplier(SecurityControl.Security, _s);
@@ -287,7 +287,7 @@ namespace IFZ.ModPack
 
         public static void MoodEfficiencyPostfix(ref float __result)
         {
-            if (!_applied || _s == null || __result <= 0f) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority || __result <= 0f) return;
             try
             {
                 float multiplier = SecurityMath.EfficiencyMultiplier(SecurityControl.Security, _s);
@@ -299,7 +299,7 @@ namespace IFZ.ModPack
         /// <summary>Called from the threat director before a raid is committed.</summary>
         public static bool TryAbsorbRaid()
         {
-            if (!_applied || _s == null) return false;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority) return false;
             try
             {
                 if (!SecurityControl.TryCallOffRaid(_s, UnityEngine.Random.value)) return false;
@@ -318,7 +318,7 @@ namespace IFZ.ModPack
         /// <summary>Called by the threat director when a horde actually gets through.</summary>
         public static void NotifyBreach()
         {
-            if (!_applied || _s == null) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority) return;
             SecurityControl.OnRaidLanded(_s);
         }
 

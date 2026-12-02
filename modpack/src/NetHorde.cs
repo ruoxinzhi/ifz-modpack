@@ -76,6 +76,14 @@ namespace IFZ.ModPack
         private static MethodInfo _getDraftByName;
         private static object _groupsConfig;
         private static MethodInfo _build;
+        private static FieldInfo _groupIsVisible;
+        private static MethodInfo _groupShow;
+        private static PropertyInfo _groupCharacters;
+        private static PropertyInfo _characterGameObject;
+        private static PropertyInfo _gameObjectActiveSelf;
+        private static PropertyInfo _gameObjectActiveInHierarchy;
+        private static MethodInfo _characterEnableObjectAndRenderer;
+        private static MethodInfo _characterEnableObject;
 
         private sealed class MirrorWave
         {
@@ -90,6 +98,10 @@ namespace IFZ.ModPack
         private static readonly Dictionary<string, WaveState> Seen = new Dictionary<string, WaveState>();
         private static int _wavesApplied;
         private static int _groupsBuilt;
+        private static int _receivedWaves;
+        private static int _visibleGroups;
+        private static int _invisibleGroups;
+        private static string _lastDiagnosticFailure = "";
 
         public static bool Installed { get { return _harmony != null; } }
         public static bool Suppressed { get { return _suppress; } }
@@ -97,6 +109,28 @@ namespace IFZ.ModPack
         public static bool SeenWave(string id) { return id != null && Seen.ContainsKey(id); }
         public static int WavesApplied { get { return _wavesApplied; } }
         public static int GroupsBuilt { get { return _groupsBuilt; } }
+        public static int ReceivedWaves { get { return _receivedWaves; } }
+        public static int VisibleGroups { get { return _visibleGroups; } }
+        public static int InvisibleGroups { get { return _invisibleGroups; } }
+        public static bool DiagnosticHealthy
+        {
+            get
+            {
+                RefreshVisibility();
+                return _receivedWaves > 0 && _visibleGroups > 0 && _invisibleGroups == 0;
+            }
+        }
+        public static string DiagnosticLine()
+        {
+            RefreshVisibility();
+            if (!Installed) return "尸潮钩子未接入";
+            if (!Suppressed) return "客机仍在本地生成尸潮";
+            if (_receivedWaves == 0) return "尚未收到房主尸潮样本";
+            if (_invisibleGroups > 0)
+                return "已收到 " + _receivedWaves + " 波，但有 " + _invisibleGroups + " 组感染者不可见";
+            if (_visibleGroups == 0) return "已收到尸潮，但没有可见感染者";
+            return "已收到 " + _receivedWaves + " 波，感染者可见（" + _visibleGroups + " 组）";
+        }
 
         /// <summary>Only a joined guest stops rolling its own waves; the host keeps rolling.</summary>
         public static bool ShouldSuppress(bool hosting, bool inSession)
@@ -370,6 +404,7 @@ namespace IFZ.ModPack
         {
             if (wave == null || string.IsNullOrEmpty(wave.Id)) return false;
             bool first = !Seen.ContainsKey(wave.Id);
+            if (first && wave.Groups.Count > 0) _receivedWaves++;
             Seen[wave.Id] = wave;
             MirrorWave mirror;
             if (!Mirrors.TryGetValue(wave.Id, out mirror))
@@ -423,6 +458,8 @@ namespace IFZ.ModPack
                         NetGroups.Register(g.HostGroupId, group);
                         built++;
                     }
+                    if (!EnsureVisible(group))
+                        _lastDiagnosticFailure = "感染者组 " + g.HostGroupId + " 未能启用渲染";
                     WriteSwarmPosition(mirror.Swarm, g.X, g.Z);
                     // Native Swarm.Add always targets the global HQ, so aim afterwards.
                     if (!string.IsNullOrEmpty(g.TargetOwner)) AimAt(group, g.TargetOwner);
@@ -436,12 +473,98 @@ namespace IFZ.ModPack
                 RetireMissing(mirror.Physical, physicalIds, mirror.Swarm, _swarmGroups);
             }
             _groupsBuilt += built;
+            RefreshVisibility();
             if (first && built > 0) _wavesApplied++;
             if (wave.Groups.Count == 0)
             {
                 Mirrors.Remove(wave.Id); Seen.Remove(wave.Id);
             }
             return built > 0;
+        }
+
+        private static void RefreshVisibility()
+        {
+            _visibleGroups = 0;
+            _invisibleGroups = 0;
+            foreach (MirrorWave mirror in Mirrors.Values)
+                foreach (object group in mirror.Physical.Values)
+                    if (ReadGroupVisible(group)) _visibleGroups++;
+                    else _invisibleGroups++;
+        }
+
+        /// <summary>
+        /// A group built on a guest can have native alert/damage state while its
+        /// renderer remains disabled. Re-enable the same native visibility path the
+        /// game uses when a hidden infected group is revealed.
+        /// </summary>
+        private static bool EnsureVisible(object group)
+        {
+            if (group == null || !GameBridge.Alive(group)) return false;
+            try
+            {
+                bool wasVisible = ReadGroupVisible(group);
+                if (!wasVisible && _groupShow != null)
+                    try { _groupShow.Invoke(group, null); } catch (Exception) { }
+                if (_groupIsVisible != null) _groupIsVisible.SetValue(group, true);
+                object chars = _groupCharacters == null ? null : _groupCharacters.GetValue(group, null);
+                IEnumerable list = chars as IEnumerable;
+                if (list != null)
+                    foreach (object character in list)
+                    {
+                        if (character == null) continue;
+                        if (_characterEnableObjectAndRenderer != null)
+                            _characterEnableObjectAndRenderer.Invoke(character, null);
+                        else if (_characterEnableObject != null)
+                            _characterEnableObject.Invoke(character, null);
+                    }
+                if (_groupShow != null)
+                {
+                    bool visible = ReadGroupVisible(group);
+                    if (!visible) _groupShow.Invoke(group, null);
+                }
+                return ReadGroupVisible(group);
+            }
+            catch (Exception e)
+            {
+                _lastDiagnosticFailure = e.GetType().Name;
+                return false;
+            }
+        }
+
+        private static bool ReadGroupVisible(object group)
+        {
+            try
+            {
+                MethodInfo visible = group.GetType().GetMethod("IsVisible",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                    null, Type.EmptyTypes, null);
+                bool groupVisible = visible != null
+                    ? (bool)visible.Invoke(group, null)
+                    : (_groupIsVisible == null || (bool)_groupIsVisible.GetValue(group));
+                if (!groupVisible) return false;
+                if (_groupCharacters == null || _characterGameObject == null)
+                    return true;
+                object chars = _groupCharacters.GetValue(group, null);
+                IEnumerable list = chars as IEnumerable;
+                if (list == null) return true;
+                bool inspected = false;
+                bool anyActive = false;
+                foreach (object character in list)
+                {
+                    if (character == null) continue;
+                    object go = _characterGameObject.GetValue(character, null);
+                    if (go == null) continue;
+                    inspected = true;
+                    bool active = true;
+                    if (_gameObjectActiveInHierarchy != null)
+                        active = (bool)_gameObjectActiveInHierarchy.GetValue(go, null);
+                    else if (_gameObjectActiveSelf != null)
+                        active = (bool)_gameObjectActiveSelf.GetValue(go, null);
+                    if (active) anyActive = true;
+                }
+                return !inspected || anyActive;
+            }
+            catch (Exception) { return false; }
         }
 
         private static object CreateSwarm(string id)
@@ -618,6 +741,10 @@ namespace IFZ.ModPack
             Mirrors.Clear(); LastBroadcast.Clear();
             _wavesApplied = 0;
             _groupsBuilt = 0;
+            _receivedWaves = 0;
+            _visibleGroups = 0;
+            _invisibleGroups = 0;
+            _lastDiagnosticFailure = "";
             _suppress = false;
         }
 
@@ -676,6 +803,12 @@ namespace IFZ.ModPack
                     }
                     _groupChars = _groupType.GetProperty("Characters",
                         BindingFlags.Public | BindingFlags.Instance);
+                    _groupCharacters = _groupChars;
+                    _groupIsVisible = _groupType.GetField("_isVisible",
+                        BindingFlags.NonPublic | BindingFlags.Instance);
+                    _groupShow = _groupType.GetMethod("Show",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                        null, Type.EmptyTypes, null);
                     Component();
                 }
 
@@ -703,6 +836,26 @@ namespace IFZ.ModPack
                 if (builder != null)
                     foreach (MethodInfo m in builder.GetMethods(BindingFlags.Public | BindingFlags.Instance))
                         if (m.Name == "Build" && m.GetParameters().Length == 1) { _build = m; break; }
+                Type character = ReflectionUtil.FindType("Gameplay.Units.Characters.Character");
+                if (character != null)
+                {
+                    _characterGameObject = character.GetProperty("gameObject",
+                        BindingFlags.Public | BindingFlags.Instance);
+                    Type gameObject = ReflectionUtil.FindType("UnityEngine.GameObject");
+                    if (gameObject != null)
+                    {
+                        _gameObjectActiveSelf = gameObject.GetProperty("activeSelf",
+                            BindingFlags.Public | BindingFlags.Instance);
+                        _gameObjectActiveInHierarchy = gameObject.GetProperty("activeInHierarchy",
+                            BindingFlags.Public | BindingFlags.Instance);
+                    }
+                    _characterEnableObjectAndRenderer = character.GetMethod("EnableObjectAndRenderer",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                        null, Type.EmptyTypes, null);
+                    _characterEnableObject = character.GetMethod("EnableObject",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                        null, Type.EmptyTypes, null);
+                }
                 return _swarmType != null;
             }
             catch (Exception) { return false; }

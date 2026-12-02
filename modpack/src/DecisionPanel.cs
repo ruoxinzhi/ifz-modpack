@@ -81,6 +81,34 @@ namespace IFZ.ModPack
             Queue.Add(decision);
         }
 
+        public static int RemoveByIdPrefix(string prefix)
+        {
+            if (string.IsNullOrEmpty(prefix)) return 0;
+            int removed = 0;
+            for (int i = Queue.Count - 1; i >= 0; i--)
+            {
+                Decision queued = Queue[i];
+                if (queued == null || queued.Id == null
+                    || !queued.Id.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                Queue.RemoveAt(i);
+                removed++;
+            }
+
+            if (_current != null && _current.Id != null
+                && _current.Id.StartsWith(prefix, StringComparison.Ordinal) && !_resolving)
+            {
+                _current = null;
+                _text = "";
+                _failure = "";
+                _refresh = false;
+                _failedExpiryDay = int.MinValue;
+                CloseNative();
+                removed++;
+                Advance();
+            }
+            return removed;
+        }
+
         /// <summary>Called once per frame from ModPackRunner.Update.</summary>
         public static void Tick()
         {

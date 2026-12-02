@@ -200,13 +200,11 @@ namespace IFZ.ModPack
         /// <summary>Every attack (hit or miss) passes through TryRemoveAmmo.</summary>
         public static void AttackPostfix(object __instance, object weapon)
         {
-            if (!_applied || _s == null) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority) return;
             try
             {
                 object owner = GameBridge.OwnerOf(__instance);
-                // The infected do not carry firearms; counting their melee swings is enough.
-                if (owner != null && !GameBridge.IsPlayer(owner) && GameBridge.CharacterTypeOf(owner) == 1)
-                    return;
+                if (owner == null || !GameBridge.IsPlayer(owner)) return;
                 NoiseHeat.AddNoise(GameBridge.IsMeleeWeapon(weapon));
             }
             catch (Exception e) { ModPackLog.VerboseInfo("noise attack hook: " + e.Message); }
@@ -215,7 +213,7 @@ namespace IFZ.ModPack
         /// <summary>Louder colony -> larger swarm. The spawner reads this when sizing a wave.</summary>
         public static void AggroPostfix(ref float __result)
         {
-            if (!_applied || _s == null || __result <= 0f) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority || __result <= 0f) return;
             float multiplier = NoiseHeat.AggroMultiplier;
             if (multiplier <= 1.0001f) return;
             try

@@ -187,6 +187,18 @@ namespace IFZ.ModPack
             get { return _hosting || (_session != null && _session.Active); }
         }
 
+        public static bool Hosting { get { return _hosting; } }
+
+        /// <summary>Whether this process is allowed to mutate authoritative gameplay state.</summary>
+        public static bool WorldAuthority { get { return !_sessionActiveGuest; } }
+
+        private static bool _sessionActiveGuest
+        {
+            get { return SessionActive && !_hosting; }
+        }
+
+        public static string CurrentSeat { get { return _mySeat; } }
+
         /// <summary>
         /// A GUI-initiated session request that fires as soon as a map is loaded. The player
         /// picks a mode in the menu, the game loads a city, and the session opens itself once
@@ -1441,6 +1453,8 @@ namespace IFZ.ModPack
             _endingOpen = false;
             _diagOpen = BoardPanel.Show(NetDiag.Page(_hosting), "联机自检",
                 delegate { _diagOpen = false; });
+            if (!_diagOpen)
+                PushNotice("官方弹窗不可用：联机自检已写入 IFZ.ModPack.log。", 12f);
         }
 
         /// <summary>Nth commanded band by snapshot order; 0 when none exist yet.</summary>
@@ -3331,13 +3345,18 @@ namespace IFZ.ModPack
     /// </summary>
     public static class BoardPanel
     {
+        public static string LastFallback { get; private set; } = "";
+
         /// <summary>用官方弹窗显示一页信息；关闭时通知拥有该页的功能清理状态。</summary>
         public static bool Show(string content, string title = "联机信息", Action onClose = null)
         {
+            LastFallback = "";
             if (string.IsNullOrEmpty(content)) return false;
             if (!DecisionPanel.ShowMessage(content, title, "知道了", onClose))
             {
-                ModPackLog.Warn("board popup unavailable; information was not shown");
+                LastFallback = content;
+                ModPackHud.SetNetLine("官方弹窗不可用，详细联机信息已写入日志");
+                ModPackLog.Warn("board popup unavailable; information follows:\n" + content);
                 return false;
             }
             return true;

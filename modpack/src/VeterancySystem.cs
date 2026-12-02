@@ -303,7 +303,7 @@ namespace IFZ.ModPack
         /// <summary>Veteran rank raises damage; stress lowers it.</summary>
         public static void GetDamagePostfix(object __instance, ref float __result)
         {
-            if (!_applied || _s == null || __result <= 0f) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority || __result <= 0f) return;
             try
             {
                 object owner = GameBridge.OwnerOf(__instance);
@@ -318,7 +318,7 @@ namespace IFZ.ModPack
         /// <summary>Credit the kill once the target is actually dead.</summary>
         public static void KillPostfix(object __instance, object opponent)
         {
-            if (!_applied || _s == null || opponent == null) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority || opponent == null) return;
             try
             {
                 object owner = GameBridge.OwnerOf(__instance);
@@ -340,7 +340,8 @@ namespace IFZ.ModPack
         /// <summary>Every wound adds stress; passing the threshold triggers shell shock.</summary>
         public static void ReceiveDamagePrefix(object __instance, ref float dmg)
         {
-            if (!_applied || _s == null || __instance == null || dmg <= 0f) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority
+                || __instance == null || dmg <= 0f) return;
             try
             {
                 if (!GameBridge.IsPlayer(__instance)) return;
@@ -360,7 +361,7 @@ namespace IFZ.ModPack
         /// <summary>Shell-shocked soldiers cannot fire for the configured window.</summary>
         public static bool CanAttackPrefix(object __instance)
         {
-            if (!_applied || _s == null || __instance == null) return true;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority || __instance == null) return true;
             try
             {
                 object owner = GameBridge.OwnerOf(__instance);
@@ -374,7 +375,8 @@ namespace IFZ.ModPack
 
         public static void EfficiencyPostfix(object __instance, ref float __result)
         {
-            if (!_applied || _s == null || __instance == null || __result <= 0f) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority
+                || __instance == null || __result <= 0f) return;
             try
             {
                 object health = GameBridge.HealthOf(__instance);

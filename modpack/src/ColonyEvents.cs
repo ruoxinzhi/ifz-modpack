@@ -132,8 +132,9 @@ namespace IFZ.ModPack
             if (NextEventDay <= 0) NextEventDay = day + Mathf.Max(1, s.MinDaysBetweenEvents);
             if (day < NextEventDay || hour != s.EventHour) return ColonyEventType.None;
 
+            float outbreakWeight = InfectionPatches.Applied ? s.OutbreakWeight : 0f;
             ColonyEventType type = EventMath.Choose(s.SupplyDropWeight, s.HerdSurgeWeight,
-                s.OutbreakWeight, s.ReprieveWeight, s.ColdSnapWeight, roll);
+                outbreakWeight, s.ReprieveWeight, s.ColdSnapWeight, roll);
             if (type == ColonyEventType.None)
             {
                 NextEventDay = day + Mathf.Max(1, s.MinDaysBetweenEvents);
@@ -300,7 +301,7 @@ namespace IFZ.ModPack
         /// <summary>Hourly draw. Fires at most one card per hour and never twice the same day.</summary>
         public static void HourPostfix()
         {
-            if (!_applied || _s == null) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority) return;
             if (GameBridge.Paused) return;
             try
             {
@@ -384,7 +385,7 @@ namespace IFZ.ModPack
         /// <summary>Cold snap raises food burn while it lasts.</summary>
         public static void ColdConsumptionPostfix(ref float __result)
         {
-            if (!_applied || _s == null || __result <= 0f) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority || __result <= 0f) return;
             float factor = ColonyEventDirector.ColdConsumptionFactor(GameBridge.Now);
             if (factor <= 1.0001f) return;
             __result *= factor;
@@ -393,7 +394,7 @@ namespace IFZ.ModPack
         /// <summary>Cold snap slows all outdoor work through the colony-wide efficiency number.</summary>
         public static void ColdEfficiencyPostfix(ref float __result)
         {
-            if (!_applied || _s == null || __result <= 0f) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority || __result <= 0f) return;
             float factor = ColonyEventDirector.ColdEfficiencyFactor(GameBridge.Now);
             if (factor >= 0.9999f) return;
             __result *= factor;
@@ -401,7 +402,7 @@ namespace IFZ.ModPack
 
         public static void SwarmDestroyedPostfix()
         {
-            if (!_applied || _s == null) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority) return;
             try { ColonyEventDirector.OnDefenceSuccess(GameBridge.Now); }
             catch (Exception e) { ModPackLog.VerboseInfo("defence reprieve: " + e.Message); }
         }

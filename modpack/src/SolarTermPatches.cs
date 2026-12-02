@@ -268,7 +268,7 @@ namespace IFZ.ModPack
         /// <summary>Postfix on ProductionWork.GetCurrentTemperatureEfficiency().</summary>
         public static void GrowthPostfix(object __instance, ref float __result)
         {
-            if (!_applied || _s == null || _alertProbe > 0) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority || _alertProbe > 0) return;
             try
             {
                 object structure = GameBridge.Member(__instance, "Structure");
@@ -293,7 +293,7 @@ namespace IFZ.ModPack
         /// </summary>
         public static void ProfitPostfix(object __result)
         {
-            if (!_applied || _s == null || __result == null) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority || __result == null) return;
             IList list = __result as IList;
             if (list == null || list.Count == 0) return;
             float factor = YieldFactor();

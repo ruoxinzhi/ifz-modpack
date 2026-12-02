@@ -7,6 +7,25 @@ internal static class NetSelfTestRegressionTests
 {
     public static void Run(Action<string, bool, string> check)
     {
+        NetSelfTest.Result phase = new NetSelfTest.Result
+        {
+            Transport = true,
+            Handshake = false,
+            WorldReadySent = false,
+            HostReceivedWorldReady = false,
+            Baseline = false
+        };
+        check("network simulator: timeout names a handshake failure before world readiness",
+            NetSelfTest.TimeoutStage(phase).Contains("握手"),
+            NetSelfTest.TimeoutStage(phase));
+        phase.Handshake = true;
+        phase.WorldReadySent = true;
+        phase.HostReceivedWorldReady = false;
+        check("network simulator: timeout distinguishes host missing WorldReady",
+            NetSelfTest.TimeoutStage(phase).Contains("房主")
+            && NetSelfTest.TimeoutStage(phase).Contains("WorldReady"),
+            NetSelfTest.TimeoutStage(phase));
+
         Type type = typeof(NetSession).Assembly.GetType("IFZ.ModPack.NetSelfTest");
         MethodInfo start = type == null ? null : type.GetMethod("Start", BindingFlags.Public | BindingFlags.Static);
         MethodInfo tick = type == null ? null : type.GetMethod("Tick", BindingFlags.Public | BindingFlags.Static);

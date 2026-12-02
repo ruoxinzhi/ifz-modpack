@@ -215,6 +215,7 @@ namespace IFZ.ModPack
         public static Faction FactionOf(object character, FactionSection s)
         {
             if (character == null || s == null) return Faction.None;
+            if (!GameBridge.IsPlayer(character)) return Faction.None;
             if (GameBridge.CharacterTypeOf(character) != 0) return Faction.None; // human only
             bool soldier = IsTrue(GameBridge.Member(character, "IsSoldier"));
             bool child = IsTrue(GameBridge.Member(character, "IsChild"));
@@ -235,7 +236,7 @@ namespace IFZ.ModPack
         /// <summary>Deterministic per-soldier refusal roll; no per-frame randomness.</summary>
         public static bool SoldierRefuses(object character, int day, FactionSection s)
         {
-            if (s == null || character == null) return false;
+            if (s == null || character == null || !GameBridge.IsPlayer(character)) return false;
             if (!IsTrue(GameBridge.Member(character, "IsSoldier"))) return false;
             FactionState st = Ensure(Faction.Soldiers, s);
             if (st.ComplianceUntilDay > day) return false;
@@ -347,8 +348,7 @@ namespace IFZ.ModPack
                                      + " " + NetTreasury.Word(resource), 25f);
                 ModPackLog.Warn("faction concession not paid | " + f
                                 + " wanted " + cost.ToString("0") + " " + resource);
-                _conceded++;
-                ClearDemand();
+                ResolveRefuse(f, s);
                 return;
             }
             st.Loyalty = FactionMath.AfterConcede(st.Loyalty, s);
@@ -523,14 +523,14 @@ namespace IFZ.ModPack
 
         public static void EfficiencyPostfix(object __instance, ref float __result)
         {
-            if (!_applied || _s == null) return;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority) return;
             float m = FactionControl.EfficiencyMultiplier(__instance, GameBridge.Day, _s);
             if (m > 1.0001f || m < 0.9999f) __result *= m;
         }
 
         public static bool RefusePrefix(object __instance)
         {
-            if (!_applied || _s == null) return true;
+            if (!_applied || _s == null || !NetPatches.WorldAuthority) return true;
             object owner = GameBridge.OwnerOf(__instance);
             if (owner == null) return true;
             return !FactionControl.SoldierRefuses(owner, GameBridge.Day, _s);

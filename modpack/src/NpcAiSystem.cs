@@ -29,7 +29,7 @@ namespace IFZ.ModPack
     [Serializable]
     public class NpcAiSection
     {
-        public bool Enabled = true;
+        public bool Enabled = false;
 
         /// <summary>Soldiers prioritise an enemy that is targeting them over a nearer neutral one.</summary>
         public bool ReturnFire = true;
@@ -233,7 +233,7 @@ namespace IFZ.ModPack
         /// </summary>
         public static void SelectTargetPostfix(object __instance, ref object __result)
         {
-            if (_s == null || !_s.ReturnFire || __result == null) return;
+            if (_s == null || !NetPatches.WorldAuthority || !_s.ReturnFire || __result == null) return;
             object attacker = null;
             try
             {
@@ -264,7 +264,7 @@ namespace IFZ.ModPack
         /// </summary>
         public static void AppetitePostfix(object __instance, object[] __args, ref float __result)
         {
-            if (_s == null || !_s.FinishWounded) return;
+            if (_s == null || !NetPatches.WorldAuthority || !_s.FinishWounded) return;
             if (__args == null || __args.Length < 1 || __args[0] == null) return;
             // float.MinValue is the "not targetable" sentinel - never revive it.
             if (__result <= float.MinValue + 1f) return;
@@ -290,7 +290,7 @@ namespace IFZ.ModPack
         /// </summary>
         public static void VisiblePostfix(object __instance, ref bool __result)
         {
-            if (_s == null || !_s.ThreatGradedFlee || !__result) return;
+            if (_s == null || !NetPatches.WorldAuthority || !_s.ThreatGradedFlee || !__result) return;
             try
             {
                 float radius = CollisionRadiusOf(__instance);

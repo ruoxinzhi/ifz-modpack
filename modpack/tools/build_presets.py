@@ -937,6 +937,18 @@ def patches_for(profile):
 
 
 def make_config(profile):
+    # NPC behaviour is an explicit opt-in layer. vanilla-plus must not change
+    # the game's targeting, horde appetite, or worker flee rules by omission.
+    npc_ai = {
+        "Enabled": profile != "vanilla-plus",
+        "ReturnFire": profile != "performance-first",
+        "ReturnFireDistanceTolerance": 0.15,
+        "FinishWounded": profile != "vanilla-plus",
+        "WoundedAppetiteBonus": 0.60,
+        "WoundedFullHealthThreshold": 0.95,
+        "ThreatGradedFlee": profile != "vanilla-plus",
+        "CloseThreatRadiusFactor": 3.0,
+    }
     return {
         "Enabled": True,
         "Profile": profile,
@@ -959,6 +971,7 @@ def make_config(profile):
         "Faction": FACTION[profile],
         "Build": BUILD[profile],
         "Decoy": DECOY[profile],
+        "NpcAi": npc_ai,
         "LoadSpeed": LOADSPEED[profile],
         "DownloadRetry": DOWNLOADRETRY[profile],
         "Overwatch": OVERWATCH[profile],

@@ -113,6 +113,11 @@ public static class InfectedRegressionTests
                 && ReferenceEquals(factory.Created[0].Groups[0], real)
                 && virtuals.Created.Count == 1 && virtuals.Created[0].Retired,
                 "Groups can arrive before Wave; duplicate packets cannot duplicate infected");
+            check("infected: diagnostics require a received wave with visible native groups",
+                NetHorde.ReceivedWaves > 0 && NetHorde.VisibleGroups > 0
+                && NetHorde.InvisibleGroups == 0 && NetHorde.DiagnosticHealthy,
+                "received=" + NetHorde.ReceivedWaves + " visible=" + NetHorde.VisibleGroups
+                + " invisible=" + NetHorde.InvisibleGroups + " healthy=" + NetHorde.DiagnosticHealthy);
 
             wave.Groups.Add(new WaveGroup { HostGroupId = "materialized-later", Draft = "inf_human",
                 Members = 7, X = 110, Z = 210 });
