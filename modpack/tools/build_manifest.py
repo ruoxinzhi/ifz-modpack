@@ -49,13 +49,17 @@ def main():
     selftest = json.loads(selfreport.read_text(encoding="utf-8")) if selfreport.exists() else {}
     regreport = MOD / "tests" / "regression-report.json"
     regression = json.loads(regreport.read_text(encoding="utf-8")) if regreport.exists() else {}
+    runtime_checks = [check for check in regression.get("checks", [])
+                      if check.get("name", "").startswith("C# runtime harness")]
+    runtime_verified = (bool(runtime_checks)
+                        and all(check.get("passed") is True for check in runtime_checks))
     dll = MOD / "bin" / "IFZ.ModPack.dll"
     harmony = MOD / "deps" / "harmony" / "lib" / "net472" / "0Harmony.dll"
 
     manifest = {
         "name": "IFZ.ModPack",
         "version": version(),
-        "built_at": datetime.now().isoformat(timespec="seconds"),
+        "built_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "target_game": {
             "title": "Infection Free Zone",
             "unity": "6000.0.26f1 (Unity 6)",
@@ -76,8 +80,11 @@ def main():
                 "total": regression.get("total"),
                 "all_passed": regression.get("all_passed"),
             },
-            "csharp_runtime_harness": "PASS - stubbed Unity/Harmony .NET 8 host compiled from src/*.cs",
-            "hunt_gate": "VALID - 5/5 findings fixed (.hunt/report.md Stage 8)",
+            "csharp_runtime_harness": {
+                "passed": runtime_verified,
+                "report": "modpack/tests/regression-report.json",
+                "environment": "stubbed Unity/Harmony .NET 8 host compiled from src/*.cs",
+            },
             "runtime_game_test": "NOT PERFORMED - requires launching the game",
         },
         "artifacts": {
@@ -91,7 +98,7 @@ def main():
         },
         "structure": {
             "bin": "compiled plugin + runtime dependency",
-            "src": "4 C# sources: bootstrap/config, config override engine, Harmony patches, performance engine",
+            "src": "C# plugin sources: bootstrap, configuration, gameplay, networking, native UI and performance",
             "config": "modpack.json + 3 switchable profiles (hardcore / performance-first / vanilla-plus)",
             "data": "StreamingAssets Biomes overlay (two intensity levels)",
             "install": "install.py (install / --verify / --uninstall / --dry-run), selftest.py, install.cmd",

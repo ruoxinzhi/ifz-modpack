@@ -116,15 +116,17 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
-        /// Hand a standing base to another seat. The native HQ object is untouched - only
-        /// the registry entry changes hands, and the loser can claim a new building.
-        /// One base per owner still holds: the capturer's old base is retired.
+        /// Hand a standing base to another seat after its native warehouse and work
+        /// consumers accept the transfer. One base per owner still holds: the capturer's
+        /// old base is retired only after that transfer succeeds.
         /// </summary>
         public static bool Capture(string key, string newOwner)
         {
             Base b = Find(key);
             if (b == null || !b.Alive || string.IsNullOrEmpty(newOwner)) return false;
             if (b.Owner == newOwner) return false;
+            if (b.Structure == null || !NetTreasury.TransferStructure(b.Structure, b.Owner, newOwner))
+                return false;
             for (int i = 0; i < Bases.Count; i++)
                 if (Bases[i].Owner == newOwner && Bases[i].Key != key && Bases[i].Alive)
                 {
@@ -134,6 +136,7 @@ namespace IFZ.ModPack
             b.Owner = newOwner;
             b.FallenDay = -1;                     // the world object stays where it is
             Revision++;
+            NetCoop.MarkDirty();
             return true;
         }
 

@@ -13,23 +13,33 @@ namespace IFZ.ModPack
         private const BindingFlags Instance = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
         public static Func<bool> GuestMode;
+        public static Func<bool> HostMode;
         public static Func<string> MySeat;
         public static Func<object, float, bool, ushort> SendClaim;
         private static object _controller;
         private static bool _worldReady, _rosterSeen, _selecting, _pending, _accepted, _completing;
+        private static bool _selectionRequested;
+        private static string _selectionHomeKey = "";
         private static ushort _request;
         private static string _pendingKey = "";
         private static string _homeKey = "";
+        private static bool _homeTracked;
+        private static int _homeRevision = -1;
         private static float _retryAt;
         private static int _mirrorAttempts;   // 基地镜像绑定失败次数
         private static int _selectAttempts;   // 总部选择界面失败次数
+        private static int _completionAttempts, _homeAttempts;
+        private static object _failureCanvas;
+        private static int _generation;
+        private const string RetryAction = "headquarters-retry";
         private static bool _basesDirty;
         private static object _fogController;
         private static bool _presentationCaptured, _fogEnabled, _labelsEnabled;
 
-        public static bool Selecting { get { return IsGuest() && _selecting; } }
+        public static bool Selecting { get { return (IsGuest() || IsHost()) && _selecting; } }
         public static bool Pending { get { return _pending; } }
         private static bool IsGuest() { return GuestMode != null && GuestMode(); }
+        private static bool IsHost() { return HostMode != null && HostMode(); }
 
         public static int Install()
         {
@@ -59,16 +69,22 @@ namespace IFZ.ModPack
         {
             Reset();
             Harmony.UnpatchAll(HarmonyId);
-            GuestMode = null; MySeat = null; SendClaim = null;
+            GuestMode = HostMode = null; MySeat = null; SendClaim = null;
         }
 
         public static void Reset()
         {
+            _generation++;
+            ClearFailure();
             if ((_selecting || _presentationCaptured) && NativeMount.Alive(_controller)) CancelNative();
             _controller = null;
             _worldReady = _rosterSeen = _selecting = _pending = _accepted = _completing = false;
+            _selectionRequested = false;
+            _selectionHomeKey = "";
             _request = 0; _pendingKey = _homeKey = "";
+            _homeTracked = false; _homeRevision = -1;
             _retryAt = 0; _mirrorAttempts = 0; _selectAttempts = 0; _basesDirty = false;
+            _completionAttempts = _homeAttempts = 0;
         }
 
         public static void WorldReady() { _worldReady = true; _mirrorAttempts = 0; _selectAttempts = 0; _retryAt = 0; }
@@ -81,17 +97,34 @@ namespace IFZ.ModPack
         public static bool AdaptPrefix() { return !_completing; }
         public static bool DenyPrefix()
         {
-            if (!IsGuest() || !_pending) return true;
-            NetPatches.PushNotice("正在等待房主确认总部");
+            if (!(IsGuest() || IsHost() && _selectionRequested) || !_pending) return true;
+            NetPatches.PushNotice(IsGuest() ? "正在等待房主确认总部" : "正在完成总部重建");
             return false;
         }
 
         public static void Tick()
         {
-            if (!IsGuest() || !_worldReady || !_rosterSeen || Time.unscaledTime < _retryAt) return;
+            bool guest = IsGuest();
+            if (!guest && !IsHost()) return;
+            if (guest && (!_worldReady || !_rosterSeen)) return;
             string seat = MySeat == null ? null : MySeat();
             if (string.IsNullOrEmpty(seat)) return;
-            if (_basesDirty && _mirrorAttempts < 10)
+            if (!guest && !_selectionRequested) { SyncLocalHome(); return; }
+            NetBases.Base mine = NetBases.Of(seat);
+            if (_selectionRequested && !_pending && mine != null && mine.Key != _selectionHomeKey)
+            {
+                // Authority may restore an HQ by capture while its native picker is open.
+                // The HQ present when relocation began is not a new confirmation.
+                if (_selecting || _presentationCaptured) CancelNative();
+                _selecting = _selectionRequested = _accepted = false;
+                _selectionHomeKey = _pendingKey = "";
+                _request = 0;
+                ClearFailure();
+                SyncLocalHome();
+                return;
+            }
+            if (Time.unscaledTime < _retryAt) return;
+            if (guest && _basesDirty && _mirrorAttempts < 10)
             {
                 bool complete = true;
                 foreach (NetBases.Base b in NetBases.All)
@@ -99,30 +132,105 @@ namespace IFZ.ModPack
                 _basesDirty = !complete;
                 if (!complete) { _mirrorAttempts++; _retryAt = Time.unscaledTime + 1f; }
                 if (!complete && _mirrorAttempts == 10)
-                    ModPackLog.Warn("guest HQ mirror incomplete; reopen the room after checking game versions");
+                    ReportFailure("基地还没同步完整，暂时不能确认总部。请点击重试；连接恢复后会继续同步。");
             }
-            NetBases.Base mine = NetBases.Of(seat);
             if (mine == null)
             {
+                SyncLocalHome();
                 if (!_selecting && _selectAttempts < 10) BeginSelection();
                 return;
             }
-            if (mine.Structure == null) return;
+            if (mine.Structure == null || _selecting && !_pending) return;
             if (_pending && (!_accepted || mine.Key != _pendingKey)) return;
             if (_selecting)
             {
                 if (!_pending || !_accepted || mine.Key != _pendingKey) return;
+                if (_completionAttempts >= 10) return;
                 if (!CompleteNative(mine)) return;
                 _selecting = _pending = _accepted = false;
-                ModPackLog.Info("guest HQ ready | seat=" + seat);
+                _selectionRequested = false;
+                _selectionHomeKey = "";
+                ClearFailure();
+                ModPackLog.Info("local HQ ready | seat=" + seat);
             }
-            if (_homeKey != mine.Key && SetHome(mine.Structure)) _homeKey = mine.Key;
+            SyncLocalHome();
+        }
+
+        /// <summary>Keep native return-home and HQ UI targets aligned on every local seat.</summary>
+        public static void SyncLocalHome()
+        {
+            if (_selecting || _pending || IsGuest() && (!_worldReady || !_rosterSeen)) return;
+            string seat = MySeat == null ? null : MySeat();
+            if (string.IsNullOrEmpty(seat)) return;
+            if (_homeRevision != NetBases.Revision)
+            {
+                _homeRevision = NetBases.Revision;
+                _homeAttempts = 0;
+                _retryAt = 0f;
+            }
+            if (_homeAttempts >= 10 || Time.unscaledTime < _retryAt) return;
+            // The native opening population starts before the host base is registered.
+            if (NetBases.Of(seat) == null && !_homeTracked && NetBases.Count == 0) return;
+            object hq = GameBridge.Resolve("Controllers.HqController");
+            if (NetBases.Of(seat) == null && !_homeTracked && !HasWorldHomeHistory(hq)) return;
+            if (SyncLocalHome(hq, seat)) { _homeAttempts = 0; ClearFailure(); return; }
+            _homeAttempts++;
+            _retryAt = Time.unscaledTime + 1f;
+            if (_homeAttempts == 10)
+                ReportFailure("本机总部尚未绑定自己的基地。点击重试恢复总部操作。");
+        }
+
+        internal static bool SyncLocalHome(object hq, string seat)
+        {
+            if (hq == null || string.IsNullOrEmpty(seat)) return false;
+            NetBases.Base mine = NetBases.Of(seat);
+            if (mine == null)
+            {
+                if (!_homeTracked)
+                {
+                    if (!HasWorldHomeHistory(hq)) return true;
+                    _homeTracked = true;
+                }
+                if (!ClearHome(hq)) return false;
+                _homeKey = "";
+                return true;
+            }
+            // A guest's authoritative base record can precede its native mirror.
+            if (!GameBridge.Alive(mine.Structure)) return true;
+            if (!SetHome(hq, mine.Structure)) return false;
+            _homeTracked = true;
+            _homeKey = mine.Key;
+            return true;
+        }
+
+        private static bool HasWorldHomeHistory(object hq)
+        {
+            if (!IsHost() || hq == null || NetBases.Count == 0
+                || !Equals(Read(hq, "_hqWasSet"), true)
+                || !Equals(Read(hq, "_firstHqWasSet"), true)) return false;
+            object home = GameBridge.Member(hq, "MainHq");
+            if (home == null) return true;
+            foreach (NetBases.Base record in NetBases.All)
+                if (ReferenceEquals(record.Structure, home)) return true;
+            string key;
+            try { key = Key(home); }
+            catch (Exception) { return false; }
+            // An unregistered native HQ can still be creating the opening residents.
+            return !string.IsNullOrEmpty(key) && NetBases.Find(key) != null;
         }
 
         public static bool BeginSelection()
         {
-            if (!IsGuest() || !_worldReady || !_rosterSeen || _pending) return false;
+            bool guest = IsGuest();
+            string seat = MySeat == null ? null : MySeat();
+            if (string.IsNullOrEmpty(seat) || _pending) return false;
+            if (!guest && !_homeTracked) SyncLocalHome();
+            if (guest ? !_worldReady || !_rosterSeen
+                : !IsHost() || !_homeTracked || NetBases.Of(seat) != null) return false;
             if (_selecting) return true;
+            _selectionRequested = true;
+            NetBases.Base previous = NetBases.Of(seat);
+            _selectionHomeKey = previous == null ? "" : previous.Key;
             try
             {
                 if (!NativeMount.Alive(_controller))
@@ -135,7 +243,9 @@ namespace IFZ.ModPack
                 Invoke(_controller, "HandleOnMapGenerated", new object[] { null });
                 SetKeyboard(_controller, "Controllers.HqSelectionKeyboardController");
                 Invoke(_controller, "HandleGameStarted", new object[] { null });
-                ModPackLog.Info("guest native HQ selection started");
+                ClearFailure();
+                _selectAttempts = 0;
+                ModPackLog.Info("local native HQ selection started");
                 return true;
             }
             catch (Exception e)
@@ -146,14 +256,15 @@ namespace IFZ.ModPack
                 _retryAt = Time.unscaledTime + 1f;
                 ModPackLog.Warn("guest HQ selection: " + Detail(e));
                 if (_selectAttempts == 10)
-                    DecisionPanel.ShowMessage("总部选择界面无法打开，请离开房间后重新加入。", "总部未就绪", "知道了", null);
+                    ReportFailure("总部选择界面未能打开。点击重试会重新打开原生总部选择；也可关闭提示后从 Esc 的 Mod 操作重试。");
                 return false;
             }
         }
 
         public static bool ConfirmPrefix(object __instance)
         {
-            if (!IsGuest() || _completing) return true;
+            bool guest = IsGuest();
+            if (_completing || !guest && !(IsHost() && _selectionRequested && _selecting)) return true;
             if (_pending) return false;
             try
             {
@@ -164,6 +275,9 @@ namespace IFZ.ModPack
                 if (string.IsNullOrEmpty(key)) throw new InvalidOperationException("这栋楼的编号尚未就绪");
                 NetBases.Base existing = NetBases.Find(key);
                 string seat = MySeat == null ? null : MySeat();
+                NetBases.Base mine = NetBases.Of(seat);
+                if (!guest && mine != null && mine.Key != key)
+                    throw new InvalidOperationException("你已经有总部，不需要重新认领");
                 if (existing != null && existing.Owner != seat)
                     throw new InvalidOperationException("这是其他玩家的总部，请选择另一栋楼");
                 float partial = Convert.ToSingle(Read(__instance, "_currPartialValue"));
@@ -175,11 +289,17 @@ namespace IFZ.ModPack
                 _request = SendClaim(building, partial, horizontal);
                 _pending = _request != 0;
                 if (!_pending) throw new InvalidOperationException("总部请求没有发出，请检查联机连接");
-                NetPatches.PushNotice("正在等待房主确认总部");
+                if (!guest)
+                {
+                    mine = NetBases.Of(seat);
+                    _accepted = mine != null && mine.Key == _pendingKey;
+                }
+                NetPatches.PushNotice(guest ? "正在等待房主确认总部" : "正在完成总部重建");
             }
             catch (Exception e)
             {
-                DecisionPanel.ShowMessage(Detail(e), "总部未确认", "重新选择", null);
+                _pending = _accepted = false;
+                ReportFailure(Detail(e));
                 ModPackLog.Warn("guest HQ confirm: " + Detail(e));
             }
             return false;
@@ -192,7 +312,7 @@ namespace IFZ.ModPack
             if (!accepted)
             {
                 _pending = false;
-                DecisionPanel.ShowMessage(detail, "总部未确认", "重新选择", null);
+                ReportFailure(detail);
             }
         }
 
@@ -200,7 +320,10 @@ namespace IFZ.ModPack
         {
             try
             {
-                if (!NativeMount.Alive(_controller)) return false;
+                if (!NativeMount.Alive(_controller))
+                    _controller = GameBridge.Resolve("Controllers.HqSetterController");
+                if (!NativeMount.Alive(_controller))
+                    throw new InvalidOperationException("总部选择界面尚未就绪");
                 Write(_controller, "_selectedBuilding", mine.Structure);
                 Write(_controller, "_currPartialValue", mine.Partial);
                 _completing = true;
@@ -209,23 +332,132 @@ namespace IFZ.ModPack
                 Invoke(_controller, "OnSelectionConfirmed", new object[0]);
                 _presentationCaptured = false;
                 _fogController = null;
+                _completionAttempts = 0;
                 return true;
             }
             catch (Exception e)
             {
                 ModPackLog.Warn("guest HQ completion: " + Detail(e));
+                _completionAttempts++;
+                _retryAt = Time.unscaledTime + 1f;
+                if (_completionAttempts == 10)
+                    ReportFailure("房主已确认总部，但本机界面尚未切回游戏。点击重试继续完成，不会再次创建总部。");
                 return false;
             }
             finally { _completing = false; }
         }
 
-        private static bool SetHome(object structure)
+        private static void ReportFailure(string detail)
         {
-            object hq = GameBridge.Resolve("Controllers.HqController");
+            string message = string.IsNullOrEmpty(detail) ? "总部暂时没有准备好，请重试。" : detail;
+            int generation = _generation;
+            Action retry = delegate { if (_generation == generation) RetrySetup(); };
+            Action close = delegate { if (_generation == generation) CloseFailure(); };
+            bool choosing = IsGuest() || _selectionRequested;
+            ModPackHud.SetAction2(RetryAction, choosing ? "重新打开总部选择" : "重试绑定总部", retry);
+            ModPackHud.SetStatus(message, 20f);
+            NetPatches.PushNotice(message, 8f);
+            if (DecisionPanel.ShowMessage(message, "总部未就绪", choosing ? "重新选择" : "重试绑定", retry)) return;
+            object canvas = NativeMount.Alive(_controller) ? Read(_controller, "_hqSelectionCanvas") : null;
+            if (DecisionPanel.ShowRecovery(canvas, message, retry, close))
+                _failureCanvas = canvas;
+        }
+
+        private static void RetrySetup()
+        {
+            ClearFailure();
+            if (!IsGuest() && !_selectionRequested)
+            {
+                _homeAttempts = 0; _retryAt = 0f;
+                SyncLocalHome();
+                return;
+            }
+            if (IsGuest() && (!_worldReady || !_rosterSeen)) return;
+            _selectAttempts = _mirrorAttempts = _completionAttempts = _homeAttempts = 0;
+            _retryAt = 0f;
+            _basesDirty = true;
+            if (_pending && _accepted) { Tick(); return; }
+            if ((_selecting || _presentationCaptured) && NativeMount.Alive(_controller)) CancelNative();
+            _selecting = _pending = _accepted = false;
+            _request = 0; _pendingKey = "";
+            BeginSelection();
+            Tick();
+        }
+
+        private static void CloseFailure()
+        {
+            if (NativeMount.Alive(_failureCanvas))
+            {
+                try { TryCall(_failureCanvas, "Clear"); }
+                catch (Exception e) { ModPackLog.VerboseInfo("guest HQ recovery close: " + Detail(e)); }
+            }
+            _failureCanvas = null;
+            // A rejected confirmation must release the native popup pause and selection lock.
+            if (_selecting && !_pending && NativeMount.Alive(_controller))
+            {
+                try { Invoke(_controller, "OnSelectionDenied", new object[0]); }
+                catch (Exception e) { ModPackLog.Warn("guest HQ selection resume: " + Detail(e)); }
+            }
+        }
+
+        private static void ClearFailure()
+        {
+            if (NativeMount.Alive(_failureCanvas))
+            {
+                try { TryCall(_failureCanvas, "Clear"); }
+                catch (Exception e) { ModPackLog.VerboseInfo("guest HQ recovery close: " + Detail(e)); }
+            }
+            _failureCanvas = null;
+            ModPackHud.HideAction2(RetryAction);
+        }
+
+        private static bool SetHome(object hq, object structure)
+        {
             PropertyInfo property = hq == null ? null : hq.GetType().GetProperty("MainHq", Instance);
             if (property == null || !property.CanWrite) return false;
-            try { property.SetValue(hq, structure, null); return ReferenceEquals(property.GetValue(hq, null), structure); }
-            catch (Exception e) { ModPackLog.Warn("guest home binding: " + Detail(e)); return false; }
+            try
+            {
+                if (ReferenceEquals(property.GetValue(hq, null), structure)) return true;
+                // The authoritative world already created residents and starting supplies.
+                FieldInfo first = hq.GetType().GetField("_firstHqWasSet", Instance);
+                if (first == null || first.FieldType != typeof(bool)) return false;
+                first.SetValue(hq, true);
+                property.SetValue(hq, structure, null);
+                return ReferenceEquals(property.GetValue(hq, null), structure);
+            }
+            catch (Exception e) { ModPackLog.Warn("native home binding: " + Detail(e)); return false; }
+        }
+
+        private static bool ClearHome(object hq)
+        {
+            try
+            {
+                Type type = hq.GetType();
+                PropertyInfo local = type.GetProperty("MainHq", Instance);
+                PropertyInfo shared = type.GetProperty("MainHeadquarter",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                FieldInfo field = type.GetField("_mainHq", Instance);
+                MethodInfo clearShared = shared == null ? null : shared.GetSetMethod(true);
+                if (local == null || field == null || clearShared == null) return false;
+                if (_homeKey.Length == 0 && local.GetValue(hq, null) == null
+                    && shared.GetValue(null, null) == null) return true;
+
+                Type variables = ReflectionUtil.FindType("BehaviorDesigner.Runtime.GlobalVariables");
+                PropertyInfo instance = variables == null ? null : variables.GetProperty("Instance",
+                    BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy);
+                object globals = instance == null ? null : instance.GetValue(null, null);
+                MethodInfo set = variables == null ? null : variables.GetMethod("SetVariableValue",
+                    Instance, null, new[] { typeof(string), typeof(object) }, null);
+                if (globals == null || set == null) return false;
+
+                // MainHq's setter rejects null and TryResetHq can choose another player's HQ.
+                field.SetValue(hq, null);
+                clearShared.Invoke(null, new object[] { null });
+                set.Invoke(globals, new object[] { "Hq", null });
+                set.Invoke(globals, new object[] { "HqEntrancePosition", new Vector3() });
+                return local.GetValue(hq, null) == null && shared.GetValue(null, null) == null;
+            }
+            catch (Exception e) { ModPackLog.Warn("native home clear: " + Detail(e)); return false; }
         }
 
         private static void SetKeyboard(object controller, string typeName)

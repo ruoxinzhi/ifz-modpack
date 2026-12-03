@@ -120,30 +120,27 @@ PATCHES = [
 # type, method, interval(frames), priority, note
 # priority: 0 = never back off under load, 1 = add budget deficit, 2 = multiply (cosmetic).
 #
-# HARD RULE (verified against the decompiled corpus): a target must be presentation-only, or
-# gate its work on an ABSOLUTE (GameplayTime - lastTime) difference. Anything that ACCUMULATES
+# HARD RULE (verified against the decompiled corpus): missing updates must preserve native
+# timing, result ownership and counters. Presentation-only methods can still be unsafe.
+# Polling should gate on an ABSOLUTE time difference. Anything that ACCUMULATES
 # Time.deltaTime / GameplayDeltaTime is excluded - skipping those frames would slow down game
 # time instead of saving CPU. Explicitly rejected: EventsLimiter, ImmigrantsSpawner,
 # LawsController, MoodController, TimeController, CitizensController, VehiclesController,
 # SimulatorsController, WorkController, Character, Group, WorkersController, SquadsController,
 # GroupsController, VirtualGroupsController, HideoutsController, Movement, GroupMovement,
-# WallOnPathFinder, RepathOverTimeHandler, LairFinder, SquadCreatorModule, GroupSpawnPoint.
+# WallOnPathFinder, RepathOverTimeHandler, LairFinder, SquadCreatorModule, GroupSpawnPoint,
+# FogOfWarDetectable, MachineGunHandler, BirdsController, BlipCanvas, AnalyticsSender,
+# AchievementsManager (its grenade trigger resets a per-frame kill counter).
 FRAME_SKIPS = [
-    ("Achievements.AchievementsManager", "CustomUpdate", 4, 1, "成就触发轮询每 4 帧一次"),
     ("Achievements.EcoAchievementTrigger", "CustomUpdate", 4, 1, "环保成就轮询（空表即早退）"),
     ("Gameplay.Notifications.Notificator", "CustomUpdate", 3, 1, "通知条件刷新每 3 帧一次"),
     ("Controllers.InputTips.InputTipsConditionsHandler", "CustomUpdate", 10, 2, "输入提示条件检查每 10 帧一次"),
-    ("Controllers.Birds.BirdsController", "Update", 3, 2, "鸟群纯表现每 3 帧一次"),
     ("Gameplay.Units.Spawning.SwarmGroupsToLairConverter", "CustomUpdate", 3, 0,
      "尸群转巢穴队列，用 GameplayTime 差值判定；跳帧只延迟不改语义"),
     ("Gameplay.Units.Movements.Paths.WorkerInfoPath", "CustomUpdate", 4, 2, "工人路径线绘制，纯 UI"),
     ("Gameplay.Units.Movements.Paths.WorkerInfoPathController", "CustomUpdate", 4, 2, "光标路径预览，纯 UI"),
     ("Gameplay.Units.Movements.OnMoveValueUpdate", "CustomUpdate", 3, 2, "移动动画值，内部已有 3 秒节流"),
     ("Gameplay.Units.Player.PlayerGroupStatusHandler", "CustomUpdate", 4, 2, "小队状态显示，纯 UI"),
-    ("Gameplay.FogOfWar.FogOfWarDetectable", "CustomUpdate", 3, 1, "迷雾观察者计数，纯表现"),
-    ("Analytics.AnalyticsSender", "Update", 6, 2, "FPS/遥测采样，不影响玩法"),
-    ("Gameplay.Vehicles.MachineGunHandler", "CustomUpdate", 3, 2, "车载机枪炮塔动画，纯表现"),
-    ("UI.Effects.BlipCanvas", "Update", 3, 2, "UI 闪烁效果，纯表现"),
 ]
 
 # Stage 18: every solar-term hook must hit a verified consumer in the decompiled corpus.
@@ -971,6 +968,9 @@ def make_config(profile):
         "Faction": FACTION[profile],
         "Build": BUILD[profile],
         "Decoy": DECOY[profile],
+        "Minefield": {"Enabled": profile != "vanilla-plus"},
+        "BaseDamage": {"Enabled": profile != "vanilla-plus"},
+        "Morale": {"Enabled": profile != "vanilla-plus"},
         "NpcAi": npc_ai,
         "LoadSpeed": LOADSPEED[profile],
         "DownloadRetry": DOWNLOADRETRY[profile],

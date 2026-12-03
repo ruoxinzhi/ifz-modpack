@@ -21,23 +21,22 @@ namespace IFZ.ModPack
         private static int _originalMaxFrames = -1;
         private static float _lastRescan = -1f;
         private static int _rescanned;
-        private static float _lastPopulationSample = -1f;
-        private static int _lastPopulationDivider = -1;
+        private static float _lastDividerRestoreCheck = -1f;
+        private const float DividerRestoreCheckInterval = 1f;
 
         /// <summary>
-        /// Vanilla ships UpdateFrameProvider.MaxFrames = 15: every character only does its full
-        /// update once every 15 frames. The game's own console command SetCharactersUpdateDivider
-        /// writes this exact field, so it is a real, officially-supported CPU knob - not a placebo.
-        /// Raising it trades a little responsiveness for a lot less per-frame work in big cities.
+        /// Character caches its update slot in Awake but reads MaxFrames for its per-frame modulo.
+        /// Therefore this field may only be changed before any Character instance exists.
         /// </summary>
         private const string UpdateFrameProviderType = "Gameplay.Units.Characters.UpdateFrameProvider";
+        private const string CharacterType = "Gameplay.Units.Characters.Character";
 
         private static readonly Dictionary<UnityEngine.Object, PropertyInfo> Disabled =
             new Dictionary<UnityEngine.Object, PropertyInfo>();
 
         public static int Apply(PerformanceSection p, bool log)
         {
-            if (p == null || !p.Enabled) return 0;
+            if (p == null || !p.Enabled) return Restore();
             if (!_hasSnapshot) Snapshot();
             _usedGameFpsHandler = false;
             int applied = 0;
@@ -73,6 +72,7 @@ namespace IFZ.ModPack
                 ModPackLog.Warn("quality settings failed: " + e.Message);
             }
 
+            applied += RestoreHeavyComponents();
             if (p.DisableHeavyPostProcessing && p.DisableComponents != null)
             {
                 applied += SweepHeavyComponents(p, log);
@@ -86,8 +86,20 @@ namespace IFZ.ModPack
         /// <summary>Once per frame. Re-sweeps heavy render components so scene changes do not reintroduce them.</summary>
         public static void Tick(PerformanceSection p)
         {
-            if (p == null || !p.Enabled) return;
-            ApplyPopulationDivider(p);
+            if (p == null || !p.Enabled)
+            {
+                if (_hasSnapshot || Disabled.Count > 0) Restore();
+                else if (_originalMaxFrames >= 0)
+                {
+                    bool scanned;
+                    string reason;
+                    if (TryRestoreUnitDivider(false, out scanned, out reason))
+                        ModPackLog.Info("unit update divider restored after all characters despawned");
+                    else if (scanned)
+                        ModPackLog.VerboseInfo("unit update divider restore deferred: " + reason);
+                }
+                return;
+            }
             if (!p.DisableHeavyPostProcessing || p.HeavyComponentRescanSeconds <= 0) return;
             float now = Time.time;
             // F-008: a scene reload can reset the clock; re-anchor instead of stalling the sweep.
@@ -101,62 +113,6 @@ namespace IFZ.ModPack
 
         public static int RescanCount { get { return _rescanned; } }
         public static float LastRescanTime { get { return _lastRescan; } }
-
-        /// <summary>
-        /// Select the official character update divider from population and frame pressure.
-        /// The game already distributes Character.CustomUpdate across MaxFrames; increasing
-        /// that value is the supported late-game lever and does not skip simulation methods.
-        /// </summary>
-        public static int SelectCharacterDivider(int population, int configured, float frameMs)
-        {
-            int result = Mathf.Clamp(configured <= 0 ? 1 : configured, 1, 60);
-            if (population >= 1500) result = Mathf.Max(result, 60);
-            else if (population >= 1000) result = Mathf.Max(result, 45);
-            else if (population >= 600) result = Mathf.Max(result, 36);
-            else if (population >= 300) result = Mathf.Max(result, 28);
-
-            if (frameMs > 33f) result = Mathf.Max(result, 60);
-            else if (frameMs > 25f) result = Mathf.Max(result, 45);
-            else if (frameMs > 20f) result = Mathf.Max(result, 36);
-            return Mathf.Clamp(result, 1, 60);
-        }
-
-        private static void ApplyPopulationDivider(PerformanceSection p)
-        {
-            float now;
-            try { now = Time.unscaledTime; }
-            catch (Exception) { return; }
-            if (_lastPopulationSample >= 0f && now >= _lastPopulationSample
-                && now - _lastPopulationSample < 1f) return;
-            if (_lastPopulationSample > now) { _lastPopulationSample = now; return; }
-            _lastPopulationSample = now;
-            int population = GameBridge.PlayerCitizenCount();
-            int divider = SelectCharacterDivider(population, p.CharacterUpdateDivider,
-                                                 FrameBudget.SmoothedFrameMs);
-            if (divider == _lastPopulationDivider) return;
-            if (SetUnitDivider(divider))
-            {
-                _lastPopulationDivider = divider;
-                ModPackLog.Info("adaptive population divider: population=" + population
-                                + " frame=" + FrameBudget.SmoothedFrameMs.ToString("0.0")
-                                + "ms -> " + divider);
-            }
-        }
-
-        private static bool SetUnitDivider(int divider)
-        {
-            try
-            {
-                Type t = ReflectionUtil.FindType(UpdateFrameProviderType);
-                FieldInfo field = t == null ? null
-                    : t.GetField("MaxFrames", BindingFlags.Public | BindingFlags.Static);
-                if (field == null) return false;
-                if (_originalMaxFrames < 0) _originalMaxFrames = (int)field.GetValue(null);
-                field.SetValue(null, Mathf.Clamp(divider, 1, 60));
-                return true;
-            }
-            catch (Exception) { return false; }
-        }
 
         private static int SweepHeavyComponents(PerformanceSection p, bool log)
         {
@@ -192,11 +148,19 @@ namespace IFZ.ModPack
                     ModPackLog.Warn("unit update divider skipped: UpdateFrameProvider.MaxFrames not found");
                     return 0;
                 }
-                if (_originalMaxFrames < 0) _originalMaxFrames = (int)field.GetValue(null);
                 int clamped = Mathf.Clamp(divider, 1, 60);   // same range as the game's console command
+                int current = (int)field.GetValue(null);
+                if (current == clamped) return 0;
+                string reason;
+                if (!CanChangeUnitDivider(out reason))
+                {
+                    ModPackLog.Warn("unit update divider unchanged: " + reason);
+                    return 0;
+                }
+                if (_originalMaxFrames < 0) _originalMaxFrames = current;
                 field.SetValue(null, clamped);
                 if (log) ModPackLog.Info("unit update divider: " + _originalMaxFrames + " -> " + clamped
-                                         + " (official UpdateFrameProvider.MaxFrames)");
+                                         + " before Character creation (UpdateFrameProvider.MaxFrames)");
                 return 1;
             }
             catch (Exception e)
@@ -206,30 +170,99 @@ namespace IFZ.ModPack
             }
         }
 
+        private static bool CanChangeUnitDivider(out string reason)
+        {
+            Type characterType = ReflectionUtil.FindType(CharacterType);
+            if (characterType == null)
+            {
+                reason = "Character type is unavailable; cannot verify slot ownership";
+                return false;
+            }
+
+            try
+            {
+                // Prefer inactive-object enumeration when the game's Unity version exposes it.
+                // Older supported Unity APIs only expose the active-object overload.
+                MethodInfo findAll = typeof(UnityEngine.Object).GetMethod("FindObjectsOfType",
+                    BindingFlags.Public | BindingFlags.Static, null,
+                    new Type[] { typeof(Type), typeof(bool) }, null);
+                UnityEngine.Object[] characters = findAll == null
+                    ? UnityEngine.Object.FindObjectsOfType(characterType)
+                    : findAll.Invoke(null, new object[] { characterType, true }) as UnityEngine.Object[];
+                if (characters == null)
+                {
+                    reason = "Character enumeration failed; preserving existing divider";
+                    return false;
+                }
+                for (int i = 0; i < characters.Length; i++)
+                {
+                    if (characters[i] == null) continue;
+                    reason = "characters already exist; their native update slots are fixed for this session";
+                    return false;
+                }
+                reason = null;
+                return true;
+            }
+            catch (Exception e)
+            {
+                reason = "Character enumeration failed (" + e.GetType().Name + "); preserving existing divider";
+                return false;
+            }
+        }
+
         /// <summary>
         /// Reverts quality settings and re-enables exactly the components this modpack disabled.
         /// Called when a Reload() turns the mod off; without it "Enabled=false" would be cosmetic.
         /// </summary>
         public static int Restore()
         {
-            if (!_hasSnapshot) return 0;
+            if (!_hasSnapshot && _originalMaxFrames < 0 && Disabled.Count == 0) return 0;
             int restored = 0;
-            try
+            if (_hasSnapshot)
             {
-                if (_usedGameFpsHandler) TrySetGameFrameRate(_originalFrameRate);
-                else Application.targetFrameRate = _originalFrameRate;
-                if (_hadFrameRatePref) PlayerPrefs.SetInt("FrameRateTarget", _frameRatePref);
-                QualitySettings.vSyncCount = _vSyncCount;
-                QualitySettings.lodBias = _lodBias;
-                QualitySettings.maximumLODLevel = _maximumLODLevel;
-                QualitySettings.shadowDistance = _shadowDistance;
-                QualitySettings.antiAliasing = _antiAliasing;
-                restored += 6;
+                try
+                {
+                    if (_usedGameFpsHandler) TrySetGameFrameRate(_originalFrameRate);
+                    else Application.targetFrameRate = _originalFrameRate;
+                    if (_hadFrameRatePref) PlayerPrefs.SetInt("FrameRateTarget", _frameRatePref);
+                    else PlayerPrefs.DeleteKey("FrameRateTarget");
+                    QualitySettings.vSyncCount = _vSyncCount;
+                    QualitySettings.lodBias = _lodBias;
+                    QualitySettings.maximumLODLevel = _maximumLODLevel;
+                    QualitySettings.shadowDistance = _shadowDistance;
+                    QualitySettings.antiAliasing = _antiAliasing;
+                    restored += 6;
+                }
+                catch (Exception e)
+                {
+                    ModPackLog.Warn("quality restore failed: " + e.Message);
+                }
             }
-            catch (Exception e)
+            restored += RestoreHeavyComponents();
+            if (_originalMaxFrames >= 0)
             {
-                ModPackLog.Warn("quality restore failed: " + e.Message);
+                bool scanned;
+                string reason;
+                if (TryRestoreUnitDivider(true, out scanned, out reason))
+                {
+                    restored++;
+                }
+                else if (scanned)
+                {
+                    ModPackLog.Warn("unit update divider restore deferred: " + reason);
+                }
             }
+            _usedGameFpsHandler = false;
+            _hasSnapshot = false;
+            _lastRescan = -1f;
+            _rescanned = 0;
+            ModPackLog.Info("performance settings restored: " + restored);
+            return restored;
+        }
+
+        private static int RestoreHeavyComponents()
+        {
+            int restored = 0;
             foreach (KeyValuePair<UnityEngine.Object, PropertyInfo> kv in Disabled)
             {
                 if (kv.Key == null) continue; // destroyed by a scene change
@@ -243,30 +276,50 @@ namespace IFZ.ModPack
                     ModPackLog.Warn("component re-enable failed: " + e.Message);
                 }
             }
-            if (_originalMaxFrames >= 0)
-            {
-                try
-                {
-                    Type t = ReflectionUtil.FindType(UpdateFrameProviderType);
-                    FieldInfo field = t == null ? null
-                        : t.GetField("MaxFrames", BindingFlags.Public | BindingFlags.Static);
-                    if (field != null) { field.SetValue(null, _originalMaxFrames); restored++; }
-                }
-                catch (Exception e)
-                {
-                    ModPackLog.Warn("unit update divider restore failed: " + e.Message);
-                }
-                _originalMaxFrames = -1;
-            }
             Disabled.Clear();
-            _usedGameFpsHandler = false;
-            _hasSnapshot = false;
-            _lastRescan = -1f;
-            _rescanned = 0;
-            _lastPopulationSample = -1f;
-            _lastPopulationDivider = -1;
-            ModPackLog.Info("performance settings restored: " + restored);
             return restored;
+        }
+
+        private static bool TryRestoreUnitDivider(bool forceScan, out bool scanned, out string reason)
+        {
+            scanned = false;
+            reason = null;
+            if (_originalMaxFrames < 0) return false;
+
+            float now;
+            try { now = Time.unscaledTime; }
+            catch (Exception e)
+            {
+                reason = "clock unavailable (" + e.GetType().Name + ")";
+                return false;
+            }
+            if (!forceScan && _lastDividerRestoreCheck >= 0f && now >= _lastDividerRestoreCheck
+                && now - _lastDividerRestoreCheck < DividerRestoreCheckInterval) return false;
+            _lastDividerRestoreCheck = now;
+            scanned = true;
+
+            if (!CanChangeUnitDivider(out reason)) return false;
+            try
+            {
+                Type t = ReflectionUtil.FindType(UpdateFrameProviderType);
+                FieldInfo field = t == null ? null
+                    : t.GetField("MaxFrames", BindingFlags.Public | BindingFlags.Static);
+                if (field == null)
+                {
+                    reason = "UpdateFrameProvider.MaxFrames not found";
+                    return false;
+                }
+                field.SetValue(null, _originalMaxFrames);
+                _originalMaxFrames = -1;
+                _lastDividerRestoreCheck = -1f;
+                return true;
+            }
+            catch (Exception e)
+            {
+                reason = "divider restore failed (" + e.GetType().Name + ")";
+                ModPackLog.Warn("unit update divider restore failed: " + e.Message);
+                return false;
+            }
         }
 
         private static void Snapshot()
@@ -311,9 +364,11 @@ namespace IFZ.ModPack
                 if (obj == null) continue;
                 PropertyInfo enabled = obj.GetType().GetProperty("enabled",
                     BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                if (enabled == null || !enabled.CanWrite) continue;
-                if (!Disabled.ContainsKey(obj)) Disabled[obj] = enabled;
+                if (enabled == null || !enabled.CanRead || !enabled.CanWrite
+                    || enabled.PropertyType != typeof(bool)) continue;
+                if (!(bool)enabled.GetValue(obj, null)) continue;
                 enabled.SetValue(obj, false, null);
+                if (!Disabled.ContainsKey(obj)) Disabled[obj] = enabled;
                 count++;
             }
             return count;

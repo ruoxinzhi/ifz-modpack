@@ -75,6 +75,7 @@ namespace IFZ.ModPack
     {
         private static readonly Dictionary<object, VeteranState> States =
             new Dictionary<object, VeteranState>();
+        private static int _nextPruneAt = 512;
 
         private static int _totalKills;
         private static int _promotions;
@@ -88,6 +89,7 @@ namespace IFZ.ModPack
         public static void Reset()
         {
             States.Clear();
+            _nextPruneAt = 512;
             _totalKills = 0;
             _promotions = 0;
             _shellShocks = 0;
@@ -109,10 +111,32 @@ namespace IFZ.ModPack
                 if (character != null) st.Character = character;
                 return st;
             }
-            if (States.Count > 512) States.Clear();
+            if (States.Count >= _nextPruneAt)
+            {
+                PruneDead();
+                _nextPruneAt = States.Count + 256;
+            }
             st = new VeteranState { Character = character, Health = health };
             States[health] = st;
             return st;
+        }
+
+        private static void PruneDead()
+        {
+            List<object> dead = null;
+            foreach (KeyValuePair<object, VeteranState> pair in States)
+            {
+                VeteranState state = pair.Value;
+                bool removed = !GameBridge.Alive(state.Health)
+                    || (state.Character != null && !GameBridge.Alive(state.Character));
+                if (!removed && GameBridge.HasMember(state.Health, "Hp"))
+                    removed = GameBridge.HpOf(state.Health) <= 0f;
+                if (!removed) continue;
+                if (dead == null) dead = new List<object>();
+                dead.Add(pair.Key);
+            }
+            if (dead != null)
+                for (int i = 0; i < dead.Count; i++) States.Remove(dead[i]);
         }
 
         /// <summary>Returns the new rank when a promotion happened, otherwise 0.</summary>
@@ -197,6 +221,41 @@ namespace IFZ.ModPack
             return "veterancy | tracked=" + States.Count + " kills=" + _totalKills
                    + " promotions=" + _promotions + " shellShocks=" + _shellShocks;
         }
+
+        internal static VeteranProgress Capture(float now)
+        {
+            var data = new VeteranProgress
+            { TotalKills = _totalKills, Promotions = _promotions, ShellShocks = _shellShocks };
+            foreach (VeteranState state in States.Values)
+            {
+                string id = GameplayPersistence.CharacterId(state.Character);
+                if (id == null || !GameplayPersistence.LiveCharacter(state.Character, state.Health)) continue;
+                data.People.Add(new VeteranProgressEntry
+                {
+                    Id = id, Kills = state.Kills, Rank = state.Rank, Stress = state.Stress,
+                    ShellShockRemaining = Math.Max(0f, state.ShellShockUntil - now)
+                });
+            }
+            return data;
+        }
+
+        internal static void Restore(VeteranProgress data, IDictionary<string, object> people, float now)
+        {
+            _totalKills = data.TotalKills; _promotions = data.Promotions; _shellShocks = data.ShellShocks;
+            foreach (VeteranProgressEntry entry in data.People)
+            {
+                object character;
+                if (!people.TryGetValue(entry.Id, out character)) continue;
+                object health = GameBridge.HealthOf(character);
+                States[health] = new VeteranState
+                {
+                    Character = character, Health = health, Kills = entry.Kills, Rank = entry.Rank,
+                    Stress = entry.Stress, ShellShockUntil = now + entry.ShellShockRemaining
+                };
+            }
+            _nextPruneAt = Math.Max(512, States.Count + 256);
+            VeterancyPatches.RestoreClock(now);
+        }
     }
 
     public static class VeterancyPatches
@@ -208,17 +267,23 @@ namespace IFZ.ModPack
         private static float _lastTickSample = -1f;
 
         public static bool Applied { get { return _applied; } }
+        internal static void RestoreClock(float now) { _lastTickSample = now; }
 
         public static int Apply(ModPackConfig cfg)
         {
-            RemoveAll();
-            if (cfg == null || !cfg.Enabled) return 0;
+            if (cfg == null || !cfg.Enabled)
+            {
+                RemoveAll();
+                return 0;
+            }
             VeterancySection section = cfg.Veterancy;
             if (section == null || !section.Enabled)
             {
+                RemoveAll();
                 ModPackLog.VerboseInfo("veterancy layer disabled by config");
                 return 0;
             }
+            RemoveHooks();
 
             Type handler = ReflectionUtil.FindType("Gameplay.Units.Characters.CharacterFightHandler");
             Type character = ReflectionUtil.FindType("Gameplay.Units.Characters.Character");
@@ -282,7 +347,6 @@ namespace IFZ.ModPack
             }
 
             _applied = applied > 0;
-            _lastTickSample = -1f;
             ModPackLog.Info("veterancy layer armed: hooks=" + applied
                             + " ranks=" + section.Rank1Kills + "/" + section.Rank2Kills + "/" + section.Rank3Kills
                             + " dmg=+" + (section.DamageBonusPerRank * 100f).ToString("0") + "%/rank"
@@ -292,10 +356,21 @@ namespace IFZ.ModPack
 
         public static void RemoveAll()
         {
+            RemoveHooks();
+            ResetSession();
+        }
+
+        private static void RemoveHooks()
+        {
             try { Harmony.UnpatchAll(HarmonyId); }
             catch (Exception e) { ModPackLog.Warn("veterancy unpatch failed: " + e.Message); }
             _applied = false;
             _s = null;
+        }
+
+        /// <summary>Release references to a finished world without disabling the layer.</summary>
+        public static void ResetSession()
+        {
             _lastTickSample = -1f;
             VeterancyControl.Reset();
         }

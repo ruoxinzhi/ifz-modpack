@@ -19,9 +19,8 @@ namespace IFZ.ModPack
     /// vanilla cost, vanilla time, vanilla progress, vanilla completion. The only
     /// things that differ are the purse (B's) and the workers (B's).
     ///
-    /// Full adaptation is only offered for buildings the vanilla path also fully
-    /// adapts (AdaptController.CanBeFullyAdapted: Volume below MinVolumeForPartialAdapt);
-    /// larger buildings need the partial-adapt drag flow, which is not wired.
+    /// Full adaptation uses native eligibility; larger buildings retain the native
+    /// partial and extra-adaptation geometry and work.
     /// </summary>
     public static class NetAdopt
     {
@@ -35,9 +34,22 @@ namespace IFZ.ModPack
             public int Builders;
             /// <summary>Seat that ordered the takeover; the tick only advances its own.</summary>
             public string Owner;
+            public bool Extra;
+        }
+
+        public sealed class SaveData
+        {
+            public string Key, Owner, DraftId;
+            public float X, Z;
+            public bool Extra;
         }
 
         private static readonly List<Claim> Claims = new List<Claim>();
+        private static readonly List<SaveData> PendingClaims = new List<SaveData>();
+        private static readonly Dictionary<string, WeakReference> RestoreBuildings = new Dictionary<string, WeakReference>(StringComparer.Ordinal);
+        private static readonly HashSet<string> DuplicateRestoreKeys = new HashSet<string>(StringComparer.Ordinal);
+        private static bool _restoreIndexed;
+        private static bool _restoreLegacyClaims;
         private static readonly Dictionary<string, BuildingOp> Completed = new Dictionary<string, BuildingOp>();
         private static readonly Dictionary<Type, MethodInfo> ExecuteCache =
             new Dictionary<Type, MethodInfo>();
@@ -150,6 +162,11 @@ namespace IFZ.ModPack
         public static void Reset()
         {
             Claims.Clear();
+            PendingClaims.Clear();
+            RestoreBuildings.Clear();
+            DuplicateRestoreKeys.Clear();
+            _restoreIndexed = false;
+            _restoreLegacyClaims = false;
             Completed.Clear();
             _nextHandle = 1;
         }
@@ -296,6 +313,133 @@ namespace IFZ.ModPack
             catch (Exception) { return false; }
         }
 
+        public static List<SaveData> ExportClaims()
+        {
+            if (_restoreLegacyClaims) return null;
+            var result = new List<SaveData>();
+            for (int i = 0; i < PendingClaims.Count; i++) result.Add(Copy(PendingClaims[i]));
+            for (int i = 0; i < Claims.Count; i++)
+            {
+                Claim claim = Claims[i];
+                if (!GameBridge.Alive(claim.Building)) continue;
+                string key = _getId == null ? null : _getId.Invoke(claim.Building, null) as string;
+                if (string.IsNullOrEmpty(key)) continue;
+                result.Add(new SaveData { Key = key, Owner = claim.Owner, DraftId = claim.DraftId,
+                    X = claim.X, Z = claim.Z, Extra = claim.Extra });
+            }
+            return result;
+        }
+
+        public static void ImportClaims(List<SaveData> records)
+        {
+            Claims.Clear(); PendingClaims.Clear(); RestoreBuildings.Clear();
+            DuplicateRestoreKeys.Clear(); _restoreIndexed = false;
+            _restoreLegacyClaims = records == null;
+            if (records == null) return;
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < records.Count; i++)
+            {
+                SaveData record = records[i];
+                if (record == null || string.IsNullOrWhiteSpace(record.Key)
+                    || string.IsNullOrWhiteSpace(record.Owner) || string.IsNullOrWhiteSpace(record.DraftId)
+                    || float.IsNaN(record.X) || float.IsInfinity(record.X)
+                    || float.IsNaN(record.Z) || float.IsInfinity(record.Z) || !keys.Add(record.Key))
+                    throw new System.IO.InvalidDataException("Invalid native adaptation record");
+                PendingClaims.Add(Copy(record));
+            }
+        }
+
+        private static SaveData Copy(SaveData record)
+        {
+            return new SaveData { Key = record.Key, Owner = record.Owner, DraftId = record.DraftId,
+                X = record.X, Z = record.Z, Extra = record.Extra };
+        }
+
+        private static object WorkFor(object building, bool extra)
+        {
+            return extra ? GameBridge.Member(building, "ExtraAdaptationWork")
+                : _buildWork.GetValue(building, null);
+        }
+
+        private static void RestorePendingClaims()
+        {
+            if ((PendingClaims.Count == 0 && !_restoreLegacyClaims) || !WorldReady()) return;
+            if (!_restoreIndexed)
+            {
+                object controller = GameBridge.Resolve("Controllers.BuildingsController");
+                IEnumerable buildings = controller == null || _buildings == null ? null
+                    : _buildings.GetValue(controller, null) as IEnumerable;
+                if (buildings == null || _getId == null) return;
+                foreach (object building in buildings)
+                {
+                    if (!GameBridge.Alive(building)) continue;
+                    string key = _getId.Invoke(building, null) as string;
+                    if (string.IsNullOrEmpty(key)) continue;
+                    if (RestoreBuildings.ContainsKey(key)) DuplicateRestoreKeys.Add(key);
+                    else RestoreBuildings[key] = new WeakReference(building);
+                }
+                _restoreIndexed = true;
+            }
+            if (_restoreLegacyClaims)
+            {
+                string host = NetBases.HostSeat ?? "p0";
+                foreach (KeyValuePair<string, WeakReference> entry in RestoreBuildings)
+                {
+                    if (DuplicateRestoreKeys.Contains(entry.Key)) continue;
+                    object building = entry.Value.Target;
+                    if (!GameBridge.Alive(building)) continue;
+                    string owner = NetCoop.StructureOwner(entry.Key);
+                    // Native host construction already has its own scheduler and purse.
+                    if (string.IsNullOrEmpty(owner) || owner == host || owner == "host") continue;
+                    bool extra = object.Equals(GameBridge.Member(building, "IsExtraAdapting"), true);
+                    if (!extra && !object.Equals(GameBridge.Member(building, "IsConstructing"), true)) continue;
+                    string draft = GameBridge.Member(_draft.GetValue(building, null), "Id") as string;
+                    float x, z;
+                    if (string.IsNullOrEmpty(draft) || !NetPick.PositionOf(building, out x, out z)) continue;
+                    PendingClaims.Add(new SaveData { Key = entry.Key, Owner = owner, DraftId = draft,
+                        X = x, Z = z, Extra = extra });
+                }
+                _restoreLegacyClaims = false;
+            }
+            for (int i = PendingClaims.Count - 1; i >= 0; i--)
+            {
+                SaveData record = PendingClaims[i];
+                if (DuplicateRestoreKeys.Contains(record.Key)) continue;
+                WeakReference reference;
+                object building = RestoreBuildings.TryGetValue(record.Key, out reference) ? reference.Target : null;
+                if (!GameBridge.Alive(building)) { PendingClaims.RemoveAt(i); continue; }
+                string owner = NetCoop.StructureOwner(record.Key);
+                if (!string.IsNullOrEmpty(owner) && owner != record.Owner) continue;
+                string keep = NetCoop.CurrentOwner;
+                try
+                {
+                    NetCoop.Enter(record.Owner);
+                    if (!NetTreasury.Native || !NetCoop.BindStructure(building, record.Owner)) continue;
+                    object work = WorkFor(building, record.Extra);
+                    if (work == null && !object.Equals(_isDone.Invoke(building, null), true)) continue;
+                    if (!NetBuild.AttachPurse(building)) continue;
+                    NetBuild.IsolateFromHost(work);
+                    Claims.Add(new Claim { Handle = _nextHandle++, Building = building, Work = work,
+                        DraftId = record.DraftId, Owner = record.Owner, X = record.X, Z = record.Z, Extra = record.Extra });
+                    PendingClaims.RemoveAt(i);
+                }
+                catch (Exception e) { ModPackLog.Warn("native adaptation restore: " + e.Message); }
+                finally { NetCoop.Enter(keep); }
+            }
+        }
+
+        private static bool WorldReady()
+        {
+            Type initializer = ReflectionUtil.FindType("ZenjectExtensions.Installers.GameInitializer");
+            FieldInfo started = initializer == null ? null : initializer.GetField("IsGameStarted", BindingFlags.Public | BindingFlags.Static);
+            if (started == null || !object.Equals(started.GetValue(null), true)) return false;
+            Type save = ReflectionUtil.FindType("SaveHandler") ?? ReflectionUtil.FindType("Ifz.SaveHandler");
+            PropertyInfo loading = save == null ? null : save.GetProperty("LoadingData", BindingFlags.Public | BindingFlags.Static);
+            FieldInfo loadingField = save == null ? null : save.GetField("LoadingData", BindingFlags.Public | BindingFlags.Static);
+            return object.Equals(loading == null ? (loadingField == null ? null : loadingField.GetValue(null))
+                : loading.GetValue(null, null), false);
+        }
+
         // ----------------------------------------------------------------- tick
 
         /// <summary>
@@ -305,7 +449,9 @@ namespace IFZ.ModPack
         public static List<BuildingOp> Tick(float dt)
         {
             var finished = new List<BuildingOp>();
-            if (!_bound || Claims.Count == 0) return finished;
+            if (!_bound) return finished;
+            RestorePendingClaims();
+            if (Claims.Count == 0) return finished;
             // One pass for every seat: the old per-seat call filtered other seats' rows but
             // still walked the whole list once per seat, so an 8-seat room scanned it 8x.
             for (int i = Claims.Count - 1; i >= 0; i--)
@@ -315,7 +461,7 @@ namespace IFZ.ModPack
                 try
                 {
                     NetCoop.Enter(claim.Owner);
-                    if (claim.Work == null) claim.Work = _buildWork.GetValue(claim.Building, null);
+                    if (claim.Work == null) claim.Work = WorkFor(claim.Building, claim.Extra);
                     if (claim.Work == null || (bool)_isDone.Invoke(claim.Building, null))
                     {
                         if (!Finish(claim)) continue;
@@ -359,6 +505,8 @@ namespace IFZ.ModPack
                 if (!NetBuild.CompleteOwnedStructure(claim.Building)) return false;
                 bool claimed = _isClaimed != null && (bool)_isClaimed.GetValue(claim.Building, null);
                 if (!claimed && _markClaimed != null) _markClaimed.Invoke(claim.Building, null);
+                if (!NetCoop.TryRegisterCompletedStructure(claim.Building, claim.Owner, NetPatches.WorldAuthority))
+                    ModPackLog.Warn("adopt completed but ordinary territory registration was refused: " + claim.DraftId);
                 ModPackLog.Info("adopted " + claim.DraftId + " (#" + claim.Handle + ")");
                 return true;
             }
@@ -383,6 +531,9 @@ namespace IFZ.ModPack
                     if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(draft)) continue;
                     if (NetCoop.OwnerOfStructure(building) == null && NetBases.HostSeat != null)
                         NetCoop.BindStructure(building, NetBases.HostSeat);
+                    string owner = NetCoop.OwnerOfStructure(building) ?? NetBases.HostSeat;
+                    if (!string.IsNullOrEmpty(owner))
+                        NetCoop.TryRegisterCompletedStructure(building, owner, true);
                     float partial, length, rotation; bool horizontal;
                     NetBasesPatches.ReadGeometry(building, out partial, out horizontal, out length, out rotation);
                     result.Add(new BuildingOp { Op = BuildingOp.OpAdopted, Key = key, DraftId = draft,
@@ -560,7 +711,7 @@ namespace IFZ.ModPack
                 float x, z;
                 if (!NetPick.PositionOf(building, out x, out z)) return "无法取得工地位置";
                 Claims.Add(new Claim { Handle = _nextHandle++, Building = building, Work = work,
-                    DraftId = draftId, Owner = NetCoop.CurrentOwner, X = x, Z = z });
+                    DraftId = draftId, Owner = NetCoop.CurrentOwner, X = x, Z = z, Extra = extra });
                 ModPackLog.Info("partial adapt: " + draftId + " at " + value.ToString("0.00")
                                 + (extra ? " (extra)" : ""));
                 return null;

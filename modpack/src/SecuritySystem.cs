@@ -174,6 +174,13 @@ namespace IFZ.ModPack
 
         public static bool Applied { get { return _applied; } }
 
+        public static void ResetSession()
+        {
+            SecurityControl.Reset();
+            _seeded = false;
+            _controller = null;
+        }
+
         public static int Apply(ModPackConfig cfg)
         {
             RemoveAll();
@@ -250,8 +257,7 @@ namespace IFZ.ModPack
             catch (Exception e) { ModPackLog.Warn("security unpatch failed: " + e.Message); }
             _applied = false;
             _s = null;
-            _seeded = false;
-            SecurityControl.Reset();
+            ResetSession();
         }
 
         /// <summary>Reward only hostile lairs; a player-owned lair changing hands is not pacification.</summary>

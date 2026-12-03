@@ -13,6 +13,7 @@ namespace UnityEngine
         private bool _destroyed;
         public static object Found;
         public static readonly Dictionary<Type, Object[]> Registry = new Dictionary<Type, Object[]>();
+        public static int FindObjectsOfTypeCalls;
 
         public static void Destroy(Object value)
         {
@@ -34,6 +35,13 @@ namespace UnityEngine
         public static T FindObjectOfType<T>() where T : Object { return Found as T; }
         public static Object[] FindObjectsOfType(Type t)
         {
+            FindObjectsOfTypeCalls++;
+            Object[] found;
+            return Registry.TryGetValue(t, out found) ? found : new Object[0];
+        }
+        public static Object[] FindObjectsOfType(Type t, bool includeInactive)
+        {
+            FindObjectsOfTypeCalls++;
             Object[] found;
             return Registry.TryGetValue(t, out found) ? found : new Object[0];
         }
@@ -66,6 +74,21 @@ namespace UnityEngine
     {
         private Vector3 _position;
         public Vector3 position { get { return _position; } set { _position = value; } }
+        public Quaternion rotation { get; set; } = Quaternion.identity;
+        public Vector3 localScale { get; set; } = new Vector3(1f, 1f, 1f);
+        public Vector3 eulerAngles { get { return rotation.eulerAngles; } set { rotation = Quaternion.Euler(value.x, value.y, value.z); } }
+    }
+
+    public struct Quaternion
+    {
+        public float x, y, z, w;
+        private Vector3 _euler;
+        public Quaternion(float x, float y, float z, float w)
+        { this.x = x; this.y = y; this.z = z; this.w = w; _euler = new Vector3(); }
+        public static Quaternion identity { get { return new Quaternion(0f, 0f, 0f, 1f); } }
+        public Vector3 eulerAngles { get { return _euler; } }
+        public static Quaternion Euler(float x, float y, float z)
+        { Quaternion value = identity; value._euler = new Vector3(x, y, z); return value; }
     }
 
     public class Behaviour : Component { }
@@ -135,6 +158,7 @@ namespace UnityEngine
             return Ints.TryGetValue(k, out v) ? v : fallback;
         }
         public static void SetInt(string k, int v) { Ints[k] = v; }
+        public static void DeleteKey(string k) { Ints.Remove(k); }
         public static void Save() { }
     }
 

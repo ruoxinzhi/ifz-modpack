@@ -208,6 +208,11 @@ namespace IFZ.ModPack
             catch (Exception e) { ModPackLog.Warn("logistics unpatch failed: " + e.Message); }
             _applied = false;
             _s = null;
+            ResetSession();
+        }
+
+        public static void ResetSession()
+        {
             _accum = 0f;
             _lastSample = -1f;
             _lastLog = -1f;

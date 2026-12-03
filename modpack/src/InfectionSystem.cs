@@ -121,7 +121,11 @@ namespace IFZ.ModPack
             foreach (KeyValuePair<object, InfectionCase> pair in Active)
             {
                 InfectionCase c = pair.Value;
-                if (!GameBridge.Alive(c.Character) && !GameBridge.Alive(c.Health))
+                bool retired = !GameBridge.Alive(c.Health)
+                    || (c.Character != null && !GameBridge.Alive(c.Character));
+                if (!retired && GameBridge.HasMember(c.Health, "Hp"))
+                    retired = GameBridge.HpOf(c.Health) <= 0f;
+                if (retired)
                 {
                     if (remove == null) remove = new List<object>();
                     remove.Add(pair.Key);
@@ -197,6 +201,45 @@ namespace IFZ.ModPack
             if (health != null) Active.Remove(health);
         }
 
+        internal static InfectionProgress Capture(float now)
+        {
+            var data = new InfectionProgress
+            {
+                Infected = _infected, Deaths = _deaths, Cured = _cured, Doses = _doses,
+                HourAccum = InfectionPatches.HourAccum
+            };
+            foreach (InfectionCase state in Active.Values)
+            {
+                string id = GameplayPersistence.CharacterId(state.Character);
+                if (id == null || !GameplayPersistence.LiveCharacter(state.Character, state.Health)) continue;
+                data.Cases.Add(new InfectionProgressEntry
+                {
+                    Id = id, Severity = state.Severity,
+                    IncubationRemaining = Math.Max(0f, state.SymptomaticAt - now),
+                    DrugCheckRemaining = Math.Max(0f, state.NextDrugCheck - now)
+                });
+            }
+            return data;
+        }
+
+        internal static void Restore(InfectionProgress data, IDictionary<string, object> people, float now)
+        {
+            _infected = data.Infected; _deaths = data.Deaths; _cured = data.Cured; _doses = data.Doses;
+            foreach (InfectionProgressEntry entry in data.Cases)
+            {
+                object character;
+                if (!people.TryGetValue(entry.Id, out character)) continue;
+                object health = GameBridge.HealthOf(character);
+                Active[health] = new InfectionCase
+                {
+                    Character = character, Health = health, Severity = entry.Severity,
+                    SymptomaticAt = now + entry.IncubationRemaining,
+                    NextDrugCheck = now + entry.DrugCheckRemaining
+                };
+            }
+            InfectionPatches.RestoreClock(data.HourAccum, now);
+        }
+
         public static string StatsLine()
         {
             return "infection | active=" + Active.Count + " infected=" + _infected
@@ -223,17 +266,28 @@ namespace IFZ.ModPack
 
         /// <summary>Active settings, so the event director can start an outbreak.</summary>
         public static InfectionSection Settings { get { return _s; } }
+        internal static float HourAccum { get { return _hourAccum; } }
+        internal static void RestoreClock(float hourAccum, float now)
+        {
+            _hourAccum = hourAccum;
+            _lastSample = now;
+        }
 
         public static int Apply(ModPackConfig cfg)
         {
-            RemoveAll();
-            if (cfg == null || !cfg.Enabled) return 0;
+            if (cfg == null || !cfg.Enabled)
+            {
+                RemoveAll();
+                return 0;
+            }
             InfectionSection section = cfg.Infection;
             if (section == null || !section.Enabled)
             {
+                RemoveAll();
                 ModPackLog.VerboseInfo("infection layer disabled by config");
                 return 0;
             }
+            RemoveHooks();
 
             Type handler = ReflectionUtil.FindType("Gameplay.Units.Characters.CharacterFightHandler");
             _characterType = ReflectionUtil.FindType("Gameplay.Units.Characters.Character");
@@ -251,9 +305,6 @@ namespace IFZ.ModPack
             _kill = _characterType == null ? null
                 : _characterType.GetMethod("Kill", BindingFlags.Public | BindingFlags.Instance);
             _sicknessReason = _kill == null ? null : EnumValue(_kill, 0, "Sickness");
-            _hourAccum = 0f;
-            _lastSample = -1f;
-
             int applied = 0;
             Harmony.Patch(getDamage, null, new HarmonyMethod(
                 typeof(InfectionPatches).GetMethod("GetDamagePostfix",
@@ -287,10 +338,24 @@ namespace IFZ.ModPack
 
         public static void RemoveAll()
         {
+            RemoveHooks();
+            ResetSession();
+        }
+
+        private static void RemoveHooks()
+        {
             try { Harmony.UnpatchAll(HarmonyId); }
             catch (Exception e) { ModPackLog.Warn("infection unpatch failed: " + e.Message); }
             _applied = false;
             _s = null;
+            _characterType = _healthType = null;
+            _subtractHp = _kill = null;
+            _sicknessReason = null;
+        }
+
+        /// <summary>Release references to a finished world without disabling the layer.</summary>
+        public static void ResetSession()
+        {
             _hourAccum = 0f;
             _lastSample = -1f;
             InfectionControl.Reset();

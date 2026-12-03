@@ -47,6 +47,7 @@ namespace IFZ.ModPack
         private static readonly List<NetSession> _hostSessions = new List<NetSession>();
         private static readonly NetDelta _delta = new NetDelta();
         private static bool _hosting;
+        private static int _roomGeneration, _nativeSavesInProgress;
         /// <summary>联机大厅注册信息；只有房主注册成功才非空。多台时它是第一台成功的那条。</summary>
         private static NetLobby.Registration _lobbyReg;
         /// <summary>每一台成功登记的大厅租约：房间号和 token 各台不同，注销时要逐台退。</summary>
@@ -57,6 +58,9 @@ namespace IFZ.ModPack
         /// host-vs-guest, which stopped being a complete answer once a room had three.
         /// </summary>
         private static string _mySeat = "p0";
+        private static bool _coopSaveSessionTracked;
+        private static bool _coopStartedNewGame;
+        private static string _coopInitialSaveId = "";
         /// <summary>Seat the trade panel is aiming at. Independent of the war cursor:
         /// buying from somebody must never change who you are at war with.</summary>
         private static string _tradeCursor = "";
@@ -141,7 +145,6 @@ namespace IFZ.ModPack
         private static float _eventClock = -1f;
         private static float _deltaClock;
         private static float _sinceDelta;
-        private static float _autosaveClock;
         private static string _notice = "";
         private static float _noticeUntil;
         private static float _groupClock;
@@ -243,7 +246,7 @@ namespace IFZ.ModPack
             MultiplayerSection section = cfg.Multiplayer;
             if (section == null || !section.Enabled)
             {
-                RemoveAll();
+                RemoveNetworkHooks(true);
                 return 0;
             }
             _s = section;
@@ -271,6 +274,18 @@ namespace IFZ.ModPack
             {
                 Issue(NetCmd.EncBuild(draftId, kind, nx, nz, NextId()));
             };
+            NetNative.OrderBuildGeometry = delegate(string draftId, string kind, float nx, float nz,
+                                                    float rotation, float scaleX)
+            {
+                Issue(NetCmd.EncBuild(draftId, kind, nx, nz, NextId(), rotation, scaleX));
+            };
+            NetNative.OrderBuildRequest = delegate(string draftId, string kind, float nx, float nz,
+                                                   float rotation, float scaleX, int localHandle)
+            {
+                ushort request = NextId();
+                NetPredict.BindRequest(request, localHandle);
+                Issue(NetCmd.EncBuild(draftId, kind, nx, nz, request, rotation, scaleX));
+            };
             NetNative.OrderAdopt = delegate(string draftId, float nx, float nz)
             {
                 Issue(NetCmd.EncAdopt(draftId, nx, nz, NextId()));
@@ -293,17 +308,25 @@ namespace IFZ.ModPack
             };
             NetInputGuard.Restricted = delegate { return SessionActive && !_hosting; };
             NetHeadquarters.GuestMode = delegate { return SessionActive && !_hosting; };
+            NetHeadquarters.HostMode = delegate { return SessionActive && _hosting; };
             NetHeadquarters.MySeat = delegate { return _mySeat; };
             NetHeadquarters.SendClaim = delegate(object building, float partial, bool horizontal)
             {
-                if (_session == null || !_session.Active) return 0;
+                if (!SessionActive) return 0;
                 float x, z;
                 if (!NetPick.PositionOf(building, out x, out z)) return 0;
                 ushort id = NextId();
                 float current, length, rotation; bool style;
                 NetBasesPatches.ReadGeometry(building, out current, out style, out length, out rotation);
-                Issue(NetCmd.EncClaimSelected(NetHeadquarters.Key(building), x, z,
-                    _mySeat, partial, horizontal, id, length, rotation));
+                NetMessage claim = NetCmd.EncClaimSelected(NetHeadquarters.Key(building), x, z,
+                    _mySeat, partial, horizontal, id, length, rotation);
+                if (_hosting)
+                {
+                    string error = RunLocal(claim);
+                    if (!string.IsNullOrEmpty(error)) { Refuse(error); return 0; }
+                    BroadcastRoster();
+                }
+                else Issue(claim);
                 return id;
             };
             NetHeadquarters.Install();
@@ -447,6 +470,31 @@ namespace IFZ.ModPack
             };
             NetMenus.TradeTarget = delegate { return _tradeCursor; };
             NetMenus.WarTarget = delegate { return _warCursor; };
+            NetMenus.OfferAlliance = delegate(string owner)
+            {
+                if (string.IsNullOrEmpty(owner) || owner == _mySeat) return;
+                if (_hosting)
+                {
+                    string error = NetPact.TryOfferAlliance(_mySeat, owner);
+                    if (!string.IsNullOrEmpty(error)) Refuse(error); else BroadcastRoster();
+                }
+                else Issue(NetCmd.EncAlliance(NetCmd.OfferAlliance, owner, NextId()));
+            };
+            NetMenus.AcceptAlliance = delegate(string owner)
+            {
+                if (string.IsNullOrEmpty(owner) || owner == _mySeat) return;
+                if (_hosting)
+                {
+                    string error = NetPact.TryAcceptAlliance(_mySeat, owner);
+                    if (!string.IsNullOrEmpty(error)) Refuse(error); else BroadcastRoster();
+                }
+                else Issue(NetCmd.EncAlliance(NetCmd.AcceptAlliance, owner, NextId()));
+            };
+            NetMenus.LeaveAlliance = delegate
+            {
+                if (_hosting) { NetPact.LeaveAlliance(_mySeat); BroadcastRoster(); }
+                else Issue(NetCmd.EncAlliance(NetCmd.LeaveAlliance, "", NextId()));
+            };
             NetMenus.CycleTruce = delegate
             {
                 string who = _warCursor;
@@ -531,9 +579,9 @@ namespace IFZ.ModPack
             // building is already a native action, so no cursor coordinate is needed.
             NetMenus.ClaimBase = delegate
             {
-                if (_hosting)
+                if (_hosting && NetBases.Of(_mySeat) != null)
                 {
-                    Refuse("你是房主：地图上的总部就是你的基地，不用认领。这个按钮给客机用。", 8f);
+                    Refuse("你已经有总部，无需重新认领。", 8f);
                     return;
                 }
                 NetMenus.Close();
@@ -541,6 +589,24 @@ namespace IFZ.ModPack
                     Refuse("总部界面尚未就绪，请等待城市和房间状态加载完成。", 12f);
             };
             NetMenus.Leave = delegate { Leave("left by player", true); };
+            NetMenus.ChatHistory = delegate { return NetChat.History; };
+            NetMenus.SendChat = delegate(string line)
+            {
+                if (_hosting)
+                {
+                    string formatted, reason;
+                    if (!NetChat.TryAccept(_mySeat, NetPeerRegistry.NameOf(_mySeat), line,
+                                           UnityEngine.Time.unscaledTime, out formatted, out reason))
+                    { Refuse(reason); return; }
+                    NetRoom.Broadcast(new NetMessage(NetMsg.Chat,
+                        new NetWriter().Text(formatted).Build()));
+                    NetView.ShowChat(formatted);
+                }
+                else if (_session != null && _session.Active)
+                    _session.SendChat(line);
+                else
+                    Refuse("连接已断开，消息未发送；输入内容已保留。");
+            };
             // Moderation: the host removes a seat, optionally keeping it out for good.
             // Both are host-only because only the host owns the sockets.
             // Physical trade with the seat the relation cursor points at. The bundle is
@@ -910,6 +976,11 @@ namespace IFZ.ModPack
 
         public static void RemoveAll()
         {
+            RemoveNetworkHooks(false);
+        }
+
+        private static void RemoveNetworkHooks(bool preserveWorld)
+        {
             Leave("mod reloading");
             NetDiscovery.Reset();
             // The game owns native popup dismissal; discard only our modal-state flags.
@@ -932,16 +1003,19 @@ namespace IFZ.ModPack
             NetTrade.Snapshot = null;
             NetTrade.OrderMove = null;
             NetTrade.OnEvent = null;
-            NetTrade.Reset();
-            NetRegions.Reset();
-            NetObjective.Reset();
-            NetWar.Reset();
-            NetEvents.Reset();
+            if (!preserveWorld)
+            {
+                NetTrade.Reset();
+                NetRegions.Reset();
+                NetObjective.Reset();
+                NetWar.Reset();
+                NetEvents.Reset();
+            }
+            NetEvents.Broadcast = null;
             NetMenus.EndingLine = null;
             NetMenus.ShowEnding = null;
             _warClock = -1f;
             _eventClock = -1f;
-            NetRegions.Reset();
             NetPvp.RemoveAll();
             NetPvp.Reset();
             NetDifficulty.RemoveAll();
@@ -964,6 +1038,9 @@ namespace IFZ.ModPack
             NetMenus.Ban = null;
             NetMenus.Unban = null;
             NetMenus.CycleTruce = null;
+            NetMenus.OfferAlliance = null;
+            NetMenus.AcceptAlliance = null;
+            NetMenus.LeaveAlliance = null;
             NetMenus.SelectTradeTarget = null;
             NetMenus.SelectWarTarget = null;
             NetMenus.TradeTarget = null;
@@ -982,6 +1059,8 @@ namespace IFZ.ModPack
             NetMenus.CycleTradeTargetBack = null;
             NetMenus.TradeDraftLine = null;
             NetMenus.NetWarSiegeLine = null;
+            NetMenus.ChatHistory = null;
+            NetMenus.SendChat = null;
             NetMenus.ContributeObjective = null;
             NetMenus.ObjectiveLine = null;
             NetMenus.MilestoneLine = null;
@@ -1010,13 +1089,13 @@ namespace IFZ.ModPack
             NetBasesPatches.StructureOf = null;
             NetBasesPatches.CurrentDay = null;
             NetBasesPatches.RemoveAll();
-            NetBases.Reset();
-            NetCoop.Save(AssetDir());
+            if (!preserveWorld) NetBases.Reset();
+            NetChat.Reset();
             NetCoop.Disarm();
             NetBuild.BuilderSource = null;
-            NetBuild.Unbind();
+            if (!preserveWorld) NetBuild.Unbind();
             NetSync.Unbind();
-            NetAdopt.Unbind();
+            if (!preserveWorld) NetAdopt.Unbind();
             NetClock.Unbind();
             NetUnits.Unbind();
             NetCombat.Unbind();
@@ -1038,10 +1117,12 @@ namespace IFZ.ModPack
             _lastSlowFullByOwner.Clear();
             NetLabor.Unbind();
             NetCatalogue.Unload();
-            NetTreasury.Unbind();
+            // Native workers and structures still hold these exact purse/work
+            // instances while networking is off. The world boundary owns disposal.
+            if (!preserveWorld) NetTreasury.Unbind();
             NetHost.Unbind();
             NetWorld.Unbind();
-            NetPact.Reset();
+            if (!preserveWorld) NetPact.Reset();
             NetView.Reset();
             ModPackHud.SetNetLine("");
             _s = null;
@@ -1068,6 +1149,24 @@ namespace IFZ.ModPack
         public static void Post(Action work)
         {
             if (work != null) _mainThreadWork.Enqueue(work);
+        }
+
+        /// <summary>Begin on the main thread; the returned completion may run on any thread.</summary>
+        internal static Action BeginHostSaveNotice()
+        {
+            if (!_hosting) return null;
+            int generation = _roomGeneration;
+            if (_nativeSavesInProgress++ == 0) NetRoom.Broadcast(NetSession.EncSaveNotice(true));
+            int completed = 0;
+            return delegate
+            {
+                if (System.Threading.Interlocked.Exchange(ref completed, 1) != 0) return;
+                Post(delegate
+                {
+                    if (!_hosting || generation != _roomGeneration || _nativeSavesInProgress <= 0) return;
+                    if (--_nativeSavesInProgress == 0) NetRoom.Broadcast(NetSession.EncSaveNotice(false));
+                });
+            };
         }
 
         private static float _decoyHintAt = -1f;
@@ -1116,6 +1215,7 @@ namespace IFZ.ModPack
         public static void Tick()
         {
             DrainMainThreadWork();
+            TrackCoopSaveSession();
             // Steam packets must be drained every frame in both roles: the links time out
             // and measure RTT here, and the host turns unknown senders into pending links.
             SteamP2P.Pump();
@@ -1250,6 +1350,7 @@ namespace IFZ.ModPack
                 NetPerf.Begin();
                 List<int> finishedSites = NetBuild.Tick(Time.unscaledDeltaTime);
                 if (finishedSites.Count > 0) NetCoop.CompleteNative(finishedSites);
+                NetCoop.RetireNative(NetBuild.DrainRetired());
                 NetPerf.End("工地");
 
                 NetPerf.Begin();
@@ -1330,16 +1431,7 @@ namespace IFZ.ModPack
                 NetPerf.End("辖区");
                 if (NetBases.All.Count > 0 && NetBases.AliveCount == 0)
                     ModPackLog.Warn("all bases lost");
-                _autosaveClock += Time.unscaledDeltaTime;
-                if (NetCoop.Dirty && _autosaveClock >= 45f)
-                {
-                    _autosaveClock = 0f;
-                    // The notice existed but nobody ever sent it: a guest saw the world
-                    // hitch for a second with no explanation.
-                    if (NetRoom.Count > 0) NetRoom.Broadcast(NetSession.EncSaveNotice(true));
-                    NetCoop.Save(AssetDir());
-                    if (NetRoom.Count > 0) NetRoom.Broadcast(NetSession.EncSaveNotice(false));
-                }
+                NetHeadquarters.Tick();
             }
             else
             {
@@ -1484,18 +1576,75 @@ namespace IFZ.ModPack
             catch (Exception) { return ""; }
         }
 
+        private static object SaveHandlerValue(string name)
+        {
+            Type type = ReflectionUtil.FindType("SaveHandler")
+                        ?? ReflectionUtil.FindType("Ifz.SaveHandler");
+            if (type == null) return null;
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            PropertyInfo property = type.GetProperty(name, flags);
+            if (property != null) return property.GetValue(null, null);
+            FieldInfo field = type.GetField(name, flags);
+            return field == null ? null : field.GetValue(null);
+        }
+
+        private static void TrackCoopSaveSession()
+        {
+            if (!GameStarted())
+            {
+                if (_coopSaveSessionTracked)
+                {
+                    // Initial connection and host-city loading also happen outside a
+                    // running game. Only an observed live world ending closes a room.
+                    Leave("game ended", true);
+                    _pendingSession = null;
+                }
+                _coopSaveSessionTracked = false;
+                _coopStartedNewGame = false;
+                _coopInitialSaveId = "";
+                return;
+            }
+            if (_coopSaveSessionTracked) return;
+            string last = SaveHandlerValue("LastMapPlayed") as string ?? "";
+            bool newGameNoSave = SaveHandlerValue("NewGameNoSave") is bool
+                                 && (bool)SaveHandlerValue("NewGameNoSave");
+            bool loadingSave = SaveHandlerValue("MarkedToLoadSave") is bool
+                               && (bool)SaveHandlerValue("MarkedToLoadSave");
+            _coopInitialSaveId = last;
+            _coopStartedNewGame = newGameNoSave && !loadingSave;
+            _coopSaveSessionTracked = true;
+        }
+
+        private static string CoopSaveDir()
+        {
+            // Leave may save after GameInitializer.Dispose has lowered GameStarted.
+            // Keep this world's tracked identity until its room has been saved/closed.
+            if (GameStarted()) TrackCoopSaveSession();
+            if (!_coopSaveSessionTracked) return null;
+            string saveId = SaveHandlerValue("LastMapPlayed") as string;
+            bool newGameNoSave = SaveHandlerValue("NewGameNoSave") is bool
+                                 && (bool)SaveHandlerValue("NewGameNoSave");
+            try
+            {
+                string sidecarRoot = System.IO.Path.Combine(Application.persistentDataPath,
+                    "IFZ.ModPack", "Saves");
+                return NetCoop.ResolveSaveDirectory(sidecarRoot, saveId, newGameNoSave,
+                    _coopInitialSaveId, _coopStartedNewGame);
+            }
+            catch (Exception) { return null; }
+        }
+
         /// <summary>
-        /// Game-side world bridge: farmland/tower follow the verified NPC path
-        /// (CreateStructure -> position/AdjustToTerrain -> BuildImmediately ->
-        /// Constructed); squads spawn through the official SpawnSquadAt builder.
+        /// Complete already-paid legacy jobs through native placement; squads
+        /// spawn through the official SpawnSquadAt builder.
         /// </summary>
         private static CoopEnv CoopEnv()
         {
             return new CoopEnv
             {
-                CreateBuilding = delegate(string draftId, string kind, float x, float z)
+                CreateBuilding = delegate(string draftId, string kind, float x, float z, float rotation, float scaleX)
                 {
-                    return NetWorld.CreateBuilding(draftId, kind, x, z);
+                    return NetWorld.CreateBuilding(draftId, kind, x, z, rotation, scaleX);
                 },
                 SpawnSquad = delegate(string draftName, float x, float z, int count)
                 {
@@ -1603,9 +1752,6 @@ namespace IFZ.ModPack
             _mySeat = hostSeat == null ? "p0" : hostSeat.Owner;
             // Moderation survives a restart; a ban list that forgets is theatre.
             NetAdmin.Load(AssetDir());
-            // The shared ledger is saved on every autosave - and used to be never read back.
-            // Restore purses, bases, convoys, pacts and the ending before peers rejoin.
-            NetCoop.Load(AssetDir());
             NetPopulation.AttributeHostCitizens();
             // A finished room was saved with Result=1/2 and Tick() short-circuits on
             // !Running. Without this, reopening after a win could never end again.
@@ -1642,6 +1788,8 @@ namespace IFZ.ModPack
                 _hostCityZoom = zoom;
             }
             _hosting = true;
+            unchecked { _roomGeneration++; }
+            _nativeSavesInProgress = 0;
             NetDiscovery.StartBeacon(PlayerLabelForRoom(), _s.Port,
                 delegate { return CityName(); },
                 delegate { return NetPeerRegistry.ActiveCount; });
@@ -2122,6 +2270,8 @@ namespace IFZ.ModPack
                 return "两边版本不同：mod 和游戏都要更新到同一个版本";
             if (r.IndexOf("left by player", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "你主动退出了";
+            if (r.IndexOf("game ended", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "已退出本局游戏";
             return r;
         }
 
@@ -2281,6 +2431,8 @@ namespace IFZ.ModPack
         /// </summary>
         private static void Leave(string reason, bool byPlayer = false)
         {
+            unchecked { _roomGeneration++; }
+            _nativeSavesInProgress = 0;
             _guestReadySent = false;
             NetHeadquarters.Reset();
             // A host with no guest yet has _session == null but the beacon and the lobby
@@ -2300,14 +2452,12 @@ namespace IFZ.ModPack
             // The host can be alone: _hosting is true while no guest ever connected, so
             // _session is null here. Disposing it unconditionally threw and aborted the
             // rest of the teardown (including the mod-reload path).
-            if (_hosting) NetCoop.Save(AssetDir());
             if (_session != null) _session.Dispose();
             for (int i = 0; i < _hostSessions.Count; i++)
                 if (!ReferenceEquals(_hostSessions[i], _session)) _hostSessions[i].Dispose();
             _hostSessions.Clear();
             _session = null;
             _hosting = false;
-            _autosaveClock = 0f;
             _lastSlowByOwner.Clear();
             _lastSlowFullByOwner.Clear();
             NetFreeze.Thaw();
@@ -2333,11 +2483,6 @@ namespace IFZ.ModPack
             _pendingSession = null;
             _rosterBaseRevision = -1;
             _rosterOwnershipRevision = -1;
-            // The ending is per-room. Without this the result stayed 1 or 2 forever and
-            // Tick() short-circuits on !Running, so a second game in the same process
-            // could never produce a verdict again.
-            NetEnding.Reset();
-            NetMilestone.Reset();
             NetPerf.Reset();
             NativePanelInject.SetLine("");
             _detachedNotice = "联机已断开：" + PlainReason(reason);
@@ -2446,7 +2591,25 @@ namespace IFZ.ModPack
                 SendInitialState(s);
                 ModPackLog.Info("guest world baseline resent | seat=" + s.MyOwner);
             };
-            s.OnChat += delegate(string line) { NetView.ShowChat(line); };
+            s.OnChat += delegate(string line)
+            {
+                if (!_hosting)
+                {
+                    NetChat.Receive(line);
+                    NetView.ShowChat(line);
+                    return;
+                }
+                string formatted, reason;
+                if (!NetChat.TryAccept(s.MyOwner, s.PeerName, line,
+                                       UnityEngine.Time.unscaledTime, out formatted, out reason))
+                {
+                    try { s.SendChat("聊天未发送：" + reason); } catch (Exception) { }
+                    return;
+                }
+                NetRoom.Broadcast(new NetMessage(NetMsg.Chat,
+                    new NetWriter().Text(formatted).Build()));
+                NetView.ShowChat(formatted);
+            };
             s.OnDelta += delegate(NetMessage m)
             {
                 _delta.ApplyDelta(m);
@@ -2468,6 +2631,7 @@ namespace IFZ.ModPack
                 NetCmd.RoomState room = NetCmd.DecRoster(m.Payload);
                 NetPeerRegistry.ApplyRoster(room.Seats);
                 NetPact.ImportPairs(room.Pacts);
+                if (room.HasAlliances) NetPact.ImportAlliances(room.Alliances, room.AllianceOffers);
                 if (room.HasStructures) NetCoop.ImportStructureOwners(room.Structures);
                 if (room.HasBases)
                 {
@@ -2513,7 +2677,9 @@ namespace IFZ.ModPack
                 try { result = NetCmd.Execute(m, BuildEnv()); }
                 finally { NetCoop.Exit(); }
                 byte kind = NetCmd.KindOf(m.Payload);
-                if ((kind == NetCmd.TruceSeat || kind == NetCmd.ClaimBase) && result != null)
+                if ((kind == NetCmd.TruceSeat || kind == NetCmd.ClaimBase
+                     || kind == NetCmd.OfferAlliance || kind == NetCmd.AcceptAlliance
+                     || kind == NetCmd.LeaveAlliance) && result != null)
                 {
                     NetReader ack = new NetReader(result.Payload);
                     ack.U16();
@@ -2527,6 +2693,8 @@ namespace IFZ.ModPack
                 ushort request = r.U16();
                 bool ok = r.Bool();
                 string detail = r.Text();
+                string buildingKey = r.HasMore() ? r.Text() : null;
+                NetPredict.OnResult(request, ok, buildingKey);
                 NetHeadquarters.OnResult(request, ok, detail);
                 ModPackLog.Info("order " + (ok ? "accepted" : "refused") + ": " + detail);
                 if (!ok)
@@ -3038,7 +3206,7 @@ namespace IFZ.ModPack
             _hqX = s.HqX;
             _hqZ = s.HqZ;
             _hasHq = true;
-            NetPact.SetTide(s.Tide);
+            NetPact.RestoreTide(s.Tide);
             if (s.Truce != NetPact.Truce) NetPact.SetPact(s.Truce, null);
             _food = s.Food;
             _ammo = s.Ammo;
@@ -3165,8 +3333,8 @@ namespace IFZ.ModPack
 
         /// <summary>
         /// Host side: every half second, diff the placeables in the world and ship
-        /// the changes. The first pass only records the baseline - the peer already
-        /// has those buildings from the shared save, so nothing is re-created.
+        /// the changes. The first pass seeds change tracking; each joining peer
+        /// receives the complete current state through SendBuildingBaseline.
         /// </summary>
         private static void SyncBuildings(float dt)
         {
@@ -3192,8 +3360,9 @@ namespace IFZ.ModPack
             var send = new List<BuildingOp>();
             if (_carriedOps.Count > 0) { send.AddRange(_carriedOps); _carriedOps.Clear(); }
             send.AddRange(ops);
+            if (dropped != null) send.AddRange(dropped);
             send.AddRange(NetAdopt.CompletedChanges());
-            if (dropped != null && dropped.Count > 0) _carriedOps.AddRange(dropped);
+            send = MergeBuildingUpdates(send);
             if (send.Count > NetSync.MaxOpsPerMessage)
             {
                 _carriedOps.AddRange(send.GetRange(NetSync.MaxOpsPerMessage,
@@ -3201,32 +3370,65 @@ namespace IFZ.ModPack
                 send.RemoveRange(NetSync.MaxOpsPerMessage,
                                  send.Count - NetSync.MaxOpsPerMessage);
             }
-            // Bound the backlog; a runaway queue would itself become the stall.
-            int cap = NetSync.MaxOpsPerMessage * 8;
-            if (_carriedOps.Count > cap) _carriedOps.RemoveRange(cap, _carriedOps.Count - cap);
             if (send.Count == 0) return;
             NetRoom.Broadcast(NetCmd.EncBuildings(send));
         }
 
+        private static List<BuildingOp> MergeBuildingUpdates(List<BuildingOp> updates)
+        {
+            // Keep one owed state per building. Dropping a queue tail loses creates
+            // forever; retaining every progress tick instead grows with elapsed time.
+            var merged = new List<BuildingOp>();
+            var positions = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (int i = 0; i < updates.Count; i++)
+            {
+                BuildingOp next = updates[i];
+                int at;
+                if (!positions.TryGetValue(next.Key, out at))
+                {
+                    positions.Add(next.Key, merged.Count);
+                    merged.Add(next);
+                    continue;
+                }
+                BuildingOp previous = merged[at];
+                if (previous.Op == BuildingOp.OpCreate
+                    && (next.Op == BuildingOp.OpProgress || next.Op == BuildingOp.OpComplete))
+                {
+                    if (next.Op == BuildingOp.OpComplete)
+                    { previous.Done = true; previous.Progress = 1f; }
+                    else if (!previous.Done) previous.Progress = next.Progress;
+                }
+                else if (!(previous.Op == BuildingOp.OpComplete && next.Op == BuildingOp.OpProgress))
+                    merged[at] = next;
+            }
+            return merged;
+        }
+
         /// <summary>
-        /// A peer that joins late still needs everything built since we started
-        /// hosting; the create op carries position, progress and done-ness.
+        /// Guests load the host's city, not its native save. Send every current
+        /// placeable, including structures built before the room was opened.
         /// </summary>
         private static void SendBuildingBaseline(NetSession s)
         {
             List<BuildingOp> cities = NetAdopt.CompletedSnapshot();
             for (int i = 0; i < cities.Count; i += NetSync.MaxOpsPerMessage)
                 s.SendTo(NetCmd.EncBuildings(cities.GetRange(i, Math.Min(NetSync.MaxOpsPerMessage, cities.Count-i))));
-            if (!_syncSeeded || _baseSnapshot == null || _lastSnapshot == null) return;
-            List<BuildingOp> baseDropped;
-            List<BuildingOp> diff = NetSync.Diff(_baseSnapshot, _lastSnapshot, out baseDropped);
-            if (baseDropped != null && baseDropped.Count > 0)
-                diff.AddRange(baseDropped);   // a late joiner must get the whole world
+            List<WorldBuilding> current = NetSync.Scan();
             var creates = new List<BuildingOp>();
-            for (int i = 0; i < diff.Count; i++)
-                if (diff[i].Op == BuildingOp.OpCreate) creates.Add(diff[i]);
+            for (int i = 0; i < current.Count; i++)
+            {
+                WorldBuilding building = current[i];
+                creates.Add(new BuildingOp
+                {
+                    Op = BuildingOp.OpCreate, Key = building.Key, DraftId = building.DraftId,
+                    X = building.X, Z = building.Z, Progress = building.Progress, Done = building.Done,
+                    Rotation = building.Rotation, ScaleX = building.ScaleX
+                });
+            }
             if (creates.Count == 0) return;
-            s.SendTo(NetCmd.EncBuildings(creates));
+            for (int i = 0; i < creates.Count; i += NetSync.MaxOpsPerMessage)
+                s.SendTo(NetCmd.EncBuildings(creates.GetRange(i,
+                    Math.Min(NetSync.MaxOpsPerMessage, creates.Count - i))));
             ModPackLog.Info("world sync: sent " + creates.Count + " structures to the newcomer");
         }
 
@@ -3245,9 +3447,14 @@ namespace IFZ.ModPack
                     case BuildingOp.OpCreate:
                         if (handle == 0 && !_hosting) NetPredict.Adopt(op);
                         handle = NetBuild.KeyedHandle(op.Key);
-                        if (handle == 0) handle = NetBuild.SpawnReplica(op.DraftId, op.X, op.Z);
+                        if (handle == 0) handle = NetBuild.SpawnReplica(op.DraftId, op.X, op.Z, op.Rotation, op.ScaleX);
                         if (handle == 0) continue;
                         NetBuild.MapKey(op.Key, handle);
+                        if (!NetBuild.ApplyReplicaGeometry(handle, op.Rotation, op.ScaleX))
+                        {
+                            ModPackLog.Warn("world sync: building geometry could not be applied: " + op.Key);
+                            continue;
+                        }
                         if (op.Done) NetBuild.FinishReplica(handle);
                         else if (op.Progress > 0.01f) NetBuild.SetReplicaProgress(handle, op.Progress);
                         break;

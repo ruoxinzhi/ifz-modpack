@@ -3,7 +3,6 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
-using HarmonyLib;
 
 namespace IFZ.ModPack
 {
@@ -19,7 +18,8 @@ namespace IFZ.ModPack
     ///
     /// Rather than flipping a global difficulty switch (that would also change the host's
     /// single-player setting) we rewrite the group list for the wave being spawned: sizes
-    /// scale with the number of seated players, the definitions themselves are untouched.
+    /// scale with the number of seated players and group counts take the room pressure,
+    /// while the definitions themselves are untouched.
     /// That is why this is a prefix that replaces __args[0] instead of mutating the
     /// ScriptableObject - mutating it would compound on every wave.
     /// </summary>
@@ -188,16 +188,19 @@ namespace IFZ.ModPack
 
         /// <summary>
         /// Prefix on SwarmSpawner.CreateSwarm(IList&lt;GroupAmount&gt;). Replaces the list with
-        /// scaled copies when more than one seat is seated; otherwise the vanilla list goes
-        /// through untouched, so solo play is bit-for-bit what it was.
+        /// scaled copies only in the authoritative room. Pressure scales group count once,
+        /// leaving the native per-group size cap and the separate seat curve intact.
         /// </summary>
         public static void CreateSwarmPrefix(object[] __args)
         {
             try
             {
-                if (__args == null || __args.Length == 0) return;
+                if (!NetPatches.Hosting || __args == null || __args.Length == 0) return;
                 float mult = Multiplier;
-                if (mult <= 1.0001f) return;
+                int seats = Seats;
+                int bases = NetBases.AliveCount < 1 ? 1 : NetBases.AliveCount;
+                float amountMult = AmountMultiplier(seats, bases) * NetPact.Tide;
+                if (Math.Abs(mult - 1f) <= 0.0001f && Math.Abs(amountMult - 1f) <= 0.0001f) return;
                 IList source = __args[0] as IList;
                 if (source == null || source.Count == 0) return;
 
@@ -211,15 +214,15 @@ namespace IFZ.ModPack
                 {
                     object entry = source[i];
                     if (entry == null) continue;
-                    int bases = NetBases.AliveCount < 1 ? 1 : NetBases.AliveCount;
-                    object copy = CopyWithScale(entry, mult, AmountMultiplier(Seats, bases));
+                    object copy = CopyWithScale(entry, mult, amountMult);
                     if (copy != null) scaled.Add(copy);
                 }
                 if (scaled.Count == 0) return;
                 __args[0] = scaled;
                 ScaleCount++;
-                ModPackLog.VerboseInfo("wave scaled x" + mult.ToString("0.##")
-                                       + " for " + Seats + " seats");
+                ModPackLog.VerboseInfo("wave scaled groups x" + amountMult.ToString("0.##")
+                                       + " size x" + mult.ToString("0.##")
+                                       + " for " + seats + " seats");
             }
             catch (Exception e)
             {

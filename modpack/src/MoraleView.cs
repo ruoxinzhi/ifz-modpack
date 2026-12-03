@@ -75,7 +75,7 @@ namespace IFZ.ModPack
             if (t.Contains("water") || t.Contains("thirst"))
                 return "检查供水。";
             if (t.Contains("death") || t.Contains("corpse") || t.Contains("funeral"))
-                return "处理尸体，别让 grief 继续发酵。";
+                return "处理尸体，避免悲伤持续影响士气。";
             if (t.Contains("noise") || t.Contains("sound"))
                 return "把噪声源挪远一点。";
             return "先改善居住和伙食，这两项见效最快。";
@@ -119,7 +119,7 @@ namespace IFZ.ModPack
         public static int Apply(ModPackConfig cfg)
         {
             RemoveAll();
-            if (cfg == null || !cfg.Enabled) return 0;
+            if (cfg == null || !cfg.Enabled || cfg.Morale == null || !cfg.Morale.Enabled) return 0;
             _controllerType = ReflectionUtil.FindType("Gameplay.Mood.MoodController");
             if (_controllerType == null)
             {
@@ -295,7 +295,6 @@ namespace IFZ.ModPack
             catch (Exception) { }
             Applied = false;
             PanelBound = false;
-            _instance = null;
             _controllerType = null;
             _pLevel = null;
             _mEfficiency = null;
@@ -308,12 +307,20 @@ namespace IFZ.ModPack
             _pModifierDesc = null;
             _pModifierValue = null;
             _modifierType = null;
+            ResetSession();
+            MoraleBubble.Remove();
+        }
+
+        public static void ResetSession()
+        {
+            _instance = null;
+            _nextResolve = _nextHud = 0f;
             _warnedPanel = false;
             LastLevel = -1;
             _cachedLevel = -1;
             _cachedEff = -1f;
             ModPackHud.SetMoraleLine("");
-            MoraleBubble.Remove();
+            MoraleBubble.Hide();
         }
     }
 }

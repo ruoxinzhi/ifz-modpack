@@ -80,6 +80,9 @@ namespace IFZ.ModPack
         private static MethodInfo _groupShow;
         private static PropertyInfo _groupCharacters;
         private static PropertyInfo _characterGameObject;
+        private static PropertyInfo _characterView;
+        private static PropertyInfo _viewGameObject;
+        private static MethodInfo _characterIsInsideEnterable;
         private static PropertyInfo _gameObjectActiveSelf;
         private static PropertyInfo _gameObjectActiveInHierarchy;
         private static MethodInfo _characterEnableObjectAndRenderer;
@@ -502,26 +505,31 @@ namespace IFZ.ModPack
             if (group == null || !GameBridge.Alive(group)) return false;
             try
             {
-                bool wasVisible = ReadGroupVisible(group);
-                if (!wasVisible && _groupShow != null)
-                    try { _groupShow.Invoke(group, null); } catch (Exception) { }
-                if (_groupIsVisible != null) _groupIsVisible.SetValue(group, true);
+                if (!ReadNativeGroupVisible(group) && _groupShow != null)
+                    _groupShow.Invoke(group, null);
+                // Show owns the native fog/hideout eligibility checks. Never turn a
+                // refusal into a reveal by writing its private visibility flag.
+                if (!ReadNativeGroupVisible(group)) return false;
+                if (!UsesCharacterModels(group)) return ReadGroupVisible(group);
                 object chars = _groupCharacters == null ? null : _groupCharacters.GetValue(group, null);
                 IEnumerable list = chars as IEnumerable;
                 if (list != null)
                     foreach (object character in list)
                     {
-                        if (character == null) continue;
-                        if (_characterEnableObjectAndRenderer != null)
+                        if (!GameBridge.Alive(character)) continue;
+                        bool inside;
+                        if (!TryReadInside(character, out inside)) continue;
+                        object root = _characterGameObject == null ? null
+                            : _characterGameObject.GetValue(character, null);
+                        if (inside)
+                        {
+                            if (!ObjectActive(root) && _characterEnableObject != null)
+                                _characterEnableObject.Invoke(character, null);
+                        }
+                        else if ((!ObjectActive(root) || !ObjectActive(CharacterViewObject(character)))
+                                 && _characterEnableObjectAndRenderer != null)
                             _characterEnableObjectAndRenderer.Invoke(character, null);
-                        else if (_characterEnableObject != null)
-                            _characterEnableObject.Invoke(character, null);
                     }
-                if (_groupShow != null)
-                {
-                    bool visible = ReadGroupVisible(group);
-                    if (!visible) _groupShow.Invoke(group, null);
-                }
                 return ReadGroupVisible(group);
             }
             catch (Exception e)
@@ -535,36 +543,72 @@ namespace IFZ.ModPack
         {
             try
             {
-                MethodInfo visible = group.GetType().GetMethod("IsVisible",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
-                    null, Type.EmptyTypes, null);
-                bool groupVisible = visible != null
-                    ? (bool)visible.Invoke(group, null)
-                    : (_groupIsVisible == null || (bool)_groupIsVisible.GetValue(group));
-                if (!groupVisible) return false;
-                if (_groupCharacters == null || _characterGameObject == null)
-                    return true;
+                if (!ReadNativeGroupVisible(group) || _groupCharacters == null
+                    || _characterGameObject == null || _characterView == null
+                    || _viewGameObject == null) return false;
                 object chars = _groupCharacters.GetValue(group, null);
                 IEnumerable list = chars as IEnumerable;
-                if (list == null) return true;
+                if (list == null) return false;
                 bool inspected = false;
-                bool anyActive = false;
                 foreach (object character in list)
                 {
-                    if (character == null) continue;
-                    object go = _characterGameObject.GetValue(character, null);
-                    if (go == null) continue;
+                    if (!GameBridge.Alive(character)) continue;
+                    bool inside;
+                    if (!TryReadInside(character, out inside)) return false;
+                    if (inside) continue;
                     inspected = true;
-                    bool active = true;
-                    if (_gameObjectActiveInHierarchy != null)
-                        active = (bool)_gameObjectActiveInHierarchy.GetValue(go, null);
-                    else if (_gameObjectActiveSelf != null)
-                        active = (bool)_gameObjectActiveSelf.GetValue(go, null);
-                    if (active) anyActive = true;
+                    if (!ObjectActive(_characterGameObject.GetValue(character, null))
+                        || !ObjectActive(CharacterViewObject(character))) return false;
                 }
-                return !inspected || anyActive;
+                return inspected;
             }
             catch (Exception) { return false; }
+        }
+
+        private static bool ReadNativeGroupVisible(object group)
+        {
+            if (!GameBridge.Alive(group)) return false;
+            if (_groupIsVisible != null) return (bool)_groupIsVisible.GetValue(group);
+            MethodInfo visible = group.GetType().GetMethod("IsVisible",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                null, Type.EmptyTypes, null);
+            return visible != null && (bool)visible.Invoke(group, null);
+        }
+
+        private static bool UsesCharacterModels(object group)
+        {
+            object vehicle = GameBridge.Member(GameBridge.Member(group, "VehicleHandler"), "Vehicle");
+            if (GameBridge.Alive(vehicle)) return false;
+            object hideout = GameBridge.Member(group, "Hideout");
+            if (!GameBridge.Alive(hideout)
+                || !ReferenceEquals(GameBridge.Member(hideout, "MainGroup"), group)) return true;
+            object virtualFight = GameBridge.Member(GameBridge.Member(hideout, "Draft"),
+                "AssignMainGroupToVirtualFight");
+            return !(virtualFight is bool) || !(bool)virtualFight;
+        }
+
+        private static bool TryReadInside(object character, out bool inside)
+        {
+            inside = false;
+            if (_characterIsInsideEnterable == null) return false;
+            inside = (bool)_characterIsInsideEnterable.Invoke(character, null);
+            return true;
+        }
+
+        private static object CharacterViewObject(object character)
+        {
+            object view = _characterView == null ? null : _characterView.GetValue(character, null);
+            return !GameBridge.Alive(view) || _viewGameObject == null ? null
+                : _viewGameObject.GetValue(view, null);
+        }
+
+        private static bool ObjectActive(object gameObject)
+        {
+            if (!GameBridge.Alive(gameObject)) return false;
+            if (_gameObjectActiveInHierarchy != null)
+                return (bool)_gameObjectActiveInHierarchy.GetValue(gameObject, null);
+            return _gameObjectActiveSelf != null
+                && (bool)_gameObjectActiveSelf.GetValue(gameObject, null);
         }
 
         private static object CreateSwarm(string id)
@@ -841,6 +885,13 @@ namespace IFZ.ModPack
                 {
                     _characterGameObject = character.GetProperty("gameObject",
                         BindingFlags.Public | BindingFlags.Instance);
+                    _characterView = character.GetProperty("View",
+                        BindingFlags.Public | BindingFlags.Instance);
+                    _viewGameObject = _characterView == null ? null
+                        : _characterView.PropertyType.GetProperty("gameObject",
+                            BindingFlags.Public | BindingFlags.Instance);
+                    _characterIsInsideEnterable = character.GetMethod("IsInsideEnterable",
+                        BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
                     Type gameObject = ReflectionUtil.FindType("UnityEngine.GameObject");
                     if (gameObject != null)
                     {

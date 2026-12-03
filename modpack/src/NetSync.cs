@@ -11,6 +11,8 @@ namespace IFZ.ModPack
         public string Key;        // host-side structure id, stable for the session
         public string DraftId;
         public float X, Z;
+        public float Rotation;
+        public float ScaleX = 1f;
         public float Progress;    // 0..1 while building
         public bool Done;
     }
@@ -33,6 +35,7 @@ namespace IFZ.ModPack
         public float Partial = 1f;
         public bool Horizontal;
         public float Length, Rotation;
+        public float ScaleX = 1f;
     }
 
     /// <summary>
@@ -178,6 +181,8 @@ namespace IFZ.ModPack
                 object vector = transform == null ? null : _position.GetValue(transform, null);
                 if (vector == null) return null;
                 UnityEngine.Vector3 p = (UnityEngine.Vector3)vector;
+                float rotation, scaleX;
+                if (!ReadPlacement(structure, out rotation, out scaleX)) return null;
 
                 if (string.IsNullOrEmpty(key))
                     key = draftId + "@" + ((int)Math.Round(p.x)) + "," + ((int)Math.Round(p.z));
@@ -195,11 +200,42 @@ namespace IFZ.ModPack
                     DraftId = draftId,
                     X = p.x,
                     Z = p.z,
+                    Rotation = rotation,
+                    ScaleX = scaleX,
                     Progress = progress,
                     Done = done
                 };
             }
             catch (Exception) { return null; }
+        }
+
+        public static bool ValidPlacement(float rotation, float scaleX)
+        {
+            return !float.IsNaN(rotation) && !float.IsInfinity(rotation)
+                && !float.IsNaN(scaleX) && !float.IsInfinity(scaleX)
+                && scaleX > 0f && scaleX <= 1000f;
+        }
+
+        /// <summary>Walls use their native X scale for the length of the final segment.</summary>
+        public static bool ReadPlacement(object structure, out float rotation, out float scaleX)
+        {
+            rotation = 0f;
+            scaleX = 1f;
+            try
+            {
+                object transform = GameBridge.Member(structure, "transform");
+                if (transform == null) return false;
+                object euler = GameBridge.Member(transform, "eulerAngles")
+                    ?? GameBridge.Member(GameBridge.Member(transform, "rotation"), "eulerAngles");
+                object scale = GameBridge.Member(transform, "localScale");
+                object yaw = GameBridge.Member(euler, "y");
+                object x = GameBridge.Member(scale, "x");
+                if (yaw == null || x == null) return false;
+                rotation = Convert.ToSingle(yaw);
+                scaleX = Convert.ToSingle(x);
+                return ValidPlacement(rotation, scaleX);
+            }
+            catch (Exception) { return false; }
         }
 
         private static object ReadField(object target, string name)
@@ -252,6 +288,8 @@ namespace IFZ.ModPack
                         DraftId = next.DraftId,
                         X = next.X,
                         Z = next.Z,
+                        Rotation = next.Rotation,
+                        ScaleX = next.ScaleX,
                         Progress = next.Progress,
                         Done = next.Done
                     });

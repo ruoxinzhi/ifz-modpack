@@ -179,8 +179,13 @@ namespace IFZ.ModPack
 
         public static void Reset()
         {
-            _controller = null;
             _section = null;
+            ResetSession();
+        }
+
+        public static void ResetSession()
+        {
+            _controller = null;
             _current = new EnvSnapshot();
             _lastRefresh = -1f;
             _nextResolve = -1f;

@@ -191,6 +191,12 @@ internal static class PopulationRegressionTests
                 check("独立居民：新小队按成员归属登记而不是先误标成房主",
                     NetCoop.OwnerOfSquad(NetHost.HandleOf(squad)) == "p1",
                     "原生创建回调可能先于招募完成回调运行");
+                NetCoop.BindSquad(NetHost.HandleOf(squad), "p0");
+                NetHost.AttributePlayerSquads();
+                check("独立居民：稳定人物归属纠正复用的旧会话小队编号",
+                    NetCoop.OwnerOfSquad(NetHost.HandleOf(squad)) == "p1"
+                        && !NetCoop.SquadsOf("p0").Contains(NetHost.HandleOf(squad)),
+                    "读档顺序变化不能把客人小队分给房主");
             }
             finally
             {
@@ -210,6 +216,66 @@ internal static class PopulationRegressionTests
         PriorityAssignment(check);
         RecruitmentUsesOwnedWork(check);
         NativeCreation(check);
+        HostOpeningPopulation(check);
+    }
+
+    private static void HostOpeningPopulation(Action<string, bool, string> check)
+    {
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Static;
+        FieldInfo hqProperty = typeof(NetHost).GetField("_hqProperty2", flags);
+        object oldProperty = hqProperty.GetValue(null);
+        object oldNativeHome = Controllers.HqController.MainHeadquarter;
+        var oldBases = NetBases.Export();
+        var oldPopulation = NetPopulation.Export();
+        var oldActive = NetPopulation.Active;
+        var oldGuest = NetPopulation.GuestMode;
+        UnityEngine.Object[] oldScenes;
+        UnityEngine.Resources.All.TryGetValue(typeof(Zenject.SceneContext), out oldScenes);
+        try
+        {
+            NetBases.Reset();
+            NetPopulation.Reset();
+            NetPopulation.Active = () => true;
+            NetPopulation.GuestMode = () => false;
+            hqProperty.SetValue(null, null);
+            UnityEngine.Resources.All.Remove(typeof(Zenject.SceneContext));
+            GameBridge.ClearResolveCache();
+            var home = new Home("opening-host-home");
+            Controllers.HqController.MainHeadquarter = home;
+            int created = 0;
+            for (int i = 0; i < 50; i++)
+            {
+                var person = new Resident { Id = "opening-host-" + i };
+                // Native AddCitizen raises AssignHouse before GenerateNewWorker teleports into it.
+                NetPopulation.HousePrefix(person);
+                created++;
+                if (person.HouseData.House == null) break;
+            }
+            check("开局人口：先开房再选原生总部仍完整生成50名成人",
+                created == 50 && NetBases.Count == 0
+                    && ReferenceEquals(NetPopulation.HomeOf("p0"), home),
+                "created=" + created + "；联机总部表尚未登记时不能清空原生住房");
+            var guest = new Resident { Id = "opening-guest" };
+            NetPopulation.Bind(guest, "p1");
+            NetPopulation.HousePrefix(guest);
+            check("开局人口：未选总部的客人不能借用房主原生总部",
+                guest.HouseData.House == null && NetPopulation.HomeOf("p1") == null,
+                "房主原生住房仅在房主归属下使用");
+            NetPopulation.GuestMode = () => true;
+            check("开局人口：客机不能把本地原生总部充当房主总部",
+                NetPopulation.HomeOf("p0") == null,
+                "镜像必须等待房主的正式总部记录");
+        }
+        finally
+        {
+            hqProperty.SetValue(null, oldProperty);
+            Controllers.HqController.MainHeadquarter = oldNativeHome;
+            NetBases.Import(oldBases); NetPopulation.Import(oldPopulation);
+            NetPopulation.Active = oldActive; NetPopulation.GuestMode = oldGuest;
+            if (oldScenes == null) UnityEngine.Resources.All.Remove(typeof(Zenject.SceneContext));
+            else UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = oldScenes;
+            GameBridge.ClearResolveCache();
+        }
     }
 
     public sealed class OwnedSquad : Gameplay.Units.Group { public object[] Characters { get; set; } }

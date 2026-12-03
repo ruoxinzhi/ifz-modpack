@@ -158,6 +158,7 @@ namespace IFZ.ModPack
         private static int _lastDay = -1;
         private static int _lastDemandDay = -1;
         private static Faction _demandFaction = Faction.None;
+        private static int _demandExpiresOnDay = -1;
         private static int _conceded, _refused, _suppressed, _strikeDays;
 
         public static int Conceded { get { return _conceded; } }
@@ -173,6 +174,7 @@ namespace IFZ.ModPack
             _lastDay = -1;
             _lastDemandDay = -1;
             _demandFaction = Faction.None;
+            _demandExpiresOnDay = -1;
             _conceded = _refused = _suppressed = _strikeDays = 0;
         }
 
@@ -283,17 +285,24 @@ namespace IFZ.ModPack
         private static void StartDemand(int day, FactionSection s)
         {
             Faction f = LowestFaction(s);
+            CreateDemand(f, day, day + s.DemandExpiryDays, s);
+        }
+
+        private static void CreateDemand(Faction f, int day, int expiresOnDay, FactionSection s)
+        {
             Ensure(f, s);
             _demandFaction = f;
             _lastDemandDay = day;
+            _demandExpiresOnDay = expiresOnDay;
 
             Decision d = new Decision
             {
                 Id = "faction_" + f + "_" + day,
                 Title = "【" + FactionMath.FactionName(f) + "】提出诉求",
                 Body = DemandBody(f),
-                ExpiresOnDay = day + s.DemandExpiryDays,
-                OnExpire = delegate { ResolveRefuse(f, s); }
+                ExpiresOnDay = expiresOnDay,
+                OnExpire = delegate { ResolveRefuse(f, s); },
+                OnCancel = ClearDemand
             };
             d.Options.Add(new DecisionOption
             {
@@ -379,6 +388,38 @@ namespace IFZ.ModPack
         private static void ClearDemand()
         {
             _demandFaction = Faction.None;
+            _demandExpiresOnDay = -1;
+        }
+
+        internal static FactionProgress Capture()
+        {
+            var data = new FactionProgress
+            {
+                LastDay = _lastDay, LastDemandDay = _lastDemandDay, DemandFaction = (int)_demandFaction,
+                DemandExpiresOnDay = _demandExpiresOnDay, Conceded = _conceded, Refused = _refused,
+                Suppressed = _suppressed, StrikeDays = _strikeDays
+            };
+            foreach (FactionState state in States.Values)
+                data.Factions.Add(new FactionProgressEntry
+                { Faction = (int)state.Faction, Loyalty = state.Loyalty, ComplianceUntilDay = state.ComplianceUntilDay });
+            return data;
+        }
+
+        internal static void Restore(FactionProgress data, int day, FactionSection section)
+        {
+            _lastDay = data.LastDay; _lastDemandDay = data.LastDemandDay;
+            _conceded = data.Conceded; _refused = data.Refused;
+            _suppressed = data.Suppressed; _strikeDays = data.StrikeDays;
+            foreach (FactionProgressEntry entry in data.Factions)
+                States[(Faction)entry.Faction] = new FactionState
+                { Faction = (Faction)entry.Faction, Loyalty = entry.Loyalty, ComplianceUntilDay = entry.ComplianceUntilDay };
+            Seed(section);
+            if (data.DemandFaction == 0) return;
+            Faction faction = (Faction)data.DemandFaction;
+            if (data.DemandExpiresOnDay >= 0 && day > data.DemandExpiresOnDay)
+                ResolveRefuse(faction, section);
+            else
+                CreateDemand(faction, data.LastDemandDay, data.DemandExpiresOnDay, section);
         }
 
         public static string StatsLine()
@@ -444,14 +485,15 @@ namespace IFZ.ModPack
 
         public static int Apply(ModPackConfig cfg)
         {
-            RemoveAll();
-            if (cfg == null || !cfg.Enabled) return 0;
+            if (cfg == null || !cfg.Enabled) { RemoveAll(); return 0; }
             FactionSection section = cfg.Faction;
             if (section == null || !section.Enabled)
             {
+                RemoveAll();
                 ModPackLog.VerboseInfo("faction layer disabled by config");
                 return 0;
             }
+            RemoveHooks();
 
             Type character = ReflectionUtil.FindType("Gameplay.Units.Characters.Character");
             Type fightHandler = ReflectionUtil.FindType("Gameplay.Units.Characters.CharacterFightHandler");
@@ -496,15 +538,23 @@ namespace IFZ.ModPack
 
         public static void RemoveAll()
         {
+            RemoveHooks();
+            ResetSession();
+        }
+
+        private static void RemoveHooks()
+        {
             try { Harmony.UnpatchAll(HarmonyId); }
             catch (Exception e) { ModPackLog.Warn("faction unpatch failed: " + e.Message); }
             _applied = false;
             _s = null;
+        }
+
+        public static void ResetSession()
+        {
+            DecisionPanel.RemoveByIdPrefix("faction_");
             FactionControl.Reset();
-            // 这里**不能**调 DecisionPanel.Reset()：Apply 开头就会走 RemoveAll，而启动时
-            // 配置没就绪会 20 秒后补重试一次，把这段窗口里别的层（自动更新、隐私提示）
-            // 刚排上队的诉求一起清掉。2026-11-28 实测：更新提示 16:33:36 弹出，
-            // 16:34:05 补重试一过就没了。关 mod 的那条路径自己会做整面板复位。
+            // Other layers share the decision queue; only faction cards belong to this reset.
         }
 
         public static void Tick()
@@ -518,7 +568,6 @@ namespace IFZ.ModPack
                 FactionControl.OnDay(day, _s);
             }
             DecisionPanel.Expire(GameBridge.Day);
-            DecisionPanel.Tick();
         }
 
         public static void EfficiencyPostfix(object __instance, ref float __result)

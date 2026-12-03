@@ -78,31 +78,172 @@ internal static class SessionLifecycleRegressionTests
         }
         GroupMembership(check);
         HostExit(check);
+        SceneExit(check);
     }
 
     private static void HostExit(Action<string, bool, string> check)
     {
         string root = Path.Combine(Path.GetTempPath(), "ifz-host-exit-" + Guid.NewGuid().ToString("N"));
         string oldPath = UnityEngine.Application.dataPath;
+        string oldPersistent = UnityEngine.Application.persistentDataPath;
+        bool oldGameStarted = ZenjectExtensions.Installers.GameInitializer.IsGameStarted;
+        string oldSave = Ifz.SaveHandler.LastMapPlayed;
+        bool oldNewGame = Ifz.SaveHandler.NewGameNoSave;
+        bool oldLoading = Ifz.SaveHandler.MarkedToLoadSave;
         const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic;
         FieldInfo hosting = typeof(NetPatches).GetField("_hosting", flags);
+        FieldInfo tracked = typeof(NetPatches).GetField("_coopSaveSessionTracked", flags);
         object previous = hosting.GetValue(null); var bases = NetBases.Export();
         try
         {
             UnityEngine.Application.dataPath = Path.Combine(root, "GameData");
-            NetBases.Reset(); NetBases.Register("retained-home", "p1", 0, 0, null);
+            UnityEngine.Application.persistentDataPath = root;
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = true;
+            Ifz.SaveHandler.LastMapPlayed = "save-A";
+            Ifz.SaveHandler.NewGameNoSave = false;
+            Ifz.SaveHandler.MarkedToLoadSave = false;
+            if (tracked != null) tracked.SetValue(null, false);
+            NetBases.Reset(); NetBases.Register("saved-home", "p1", 0, 0, null);
+            string path = Path.Combine(root, "IFZ.ModPack", "Saves", "save-A", "coop.json");
+            NetCoop.Save(Path.GetDirectoryName(path));
+            string completeSave = File.ReadAllText(path);
+            NetBases.Register("unsaved-home", "p2", 1, 1, null);
             hosting.SetValue(null, true);
             typeof(NetPatches).GetMethod("Leave", flags).Invoke(null, new object[] { "left by player", true });
-            string path = Path.Combine(root, "IFZ.ModPack", "coop.json");
-            var saved = File.Exists(path) ? Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(path)) : null;
-            check("会话持久化：房主离房前保存完整基地表",
-                saved != null && saved["Bases"] is Newtonsoft.Json.Linq.JArray
-                    && ((Newtonsoft.Json.Linq.JArray)saved["Bases"]).Count == 1,
-                "不能只在模组卸载且已清空基地后才保存");
+            check("会话持久化：房主离房不把未保存的未来写入旧存档",
+                File.ReadAllText(path) == completeSave,
+                "侧车必须与原版保存时间一致");
+
+            NetPatches.RemoveAll();
+            check("会话持久化：离房后卸载不覆盖已保存的总部",
+                completeSave != null && File.ReadAllText(path) == completeSave,
+                "卸载不能把清理后的总部表重新写回磁盘");
+            NetPatches.RemoveAll();
+            check("会话持久化：重复卸载不改写上次有效保存",
+                completeSave != null && File.ReadAllText(path) == completeSave,
+                "空会话没有待保存的房主世界");
+
+            NetBases.Reset(); NetBases.Register("retained-home", "p1", 0, 0, null);
+            hosting.SetValue(null, true);
+            NetPatches.RemoveAll();
+            check("会话持久化：房主直接卸载不覆盖上次原生保存",
+                File.ReadAllText(path) == completeSave,
+                "关闭联机不能自行提交原版尚未保存的进度");
+
+            NetBases.Reset(); NetBases.Register("loaded-home", "p1", 0, 0, null);
+            string directory = Path.GetDirectoryName(path);
+            NetCoop.Save(directory);
+            completeSave = File.ReadAllText(path);
+            NetCoop.Load(directory);
+            NetPatches.Apply(new ModPackConfig { Enabled = false });
+            check("会话持久化：刚读档未开房时关闭联机不覆盖侧车",
+                File.ReadAllText(path) == completeSave,
+                "配置重载不能把刚加载的存档当作当前房主会话写回");
         }
         finally
         {
-            hosting.SetValue(null, previous); UnityEngine.Application.dataPath = oldPath; NetBases.Import(bases);
+            hosting.SetValue(null, previous);
+            if (tracked != null) tracked.SetValue(null, false);
+            UnityEngine.Application.dataPath = oldPath;
+            UnityEngine.Application.persistentDataPath = oldPersistent;
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = oldGameStarted;
+            Ifz.SaveHandler.LastMapPlayed = oldSave;
+            Ifz.SaveHandler.NewGameNoSave = oldNewGame;
+            Ifz.SaveHandler.MarkedToLoadSave = oldLoading;
+            NetBases.Import(bases);
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    private sealed class LoadingLink : INetLink
+    {
+        public bool Connected { get { return true; } }
+        public bool HasPendingMessages { get { return false; } }
+        public float RttMs { get { return 0f; } }
+        public event Action<string> OnDropped { add { } remove { } }
+        public void Send(NetMessage message) { }
+        public bool TryReceive(out NetMessage message) { message = null; return false; }
+        public void Tick(float dt) { }
+        public void OnPong(ushort id) { }
+        public void Dispose() { }
+    }
+
+    private static void SceneExit(Action<string, bool, string> check)
+    {
+        string root = Path.Combine(Path.GetTempPath(), "ifz-scene-exit-" + Guid.NewGuid().ToString("N"));
+        string oldPath = UnityEngine.Application.dataPath;
+        string oldPersistent = UnityEngine.Application.persistentDataPath;
+        bool oldStarted = ZenjectExtensions.Installers.GameInitializer.IsGameStarted;
+        string oldSave = Ifz.SaveHandler.LastMapPlayed;
+        bool oldNewGame = Ifz.SaveHandler.NewGameNoSave;
+        bool oldLoading = Ifz.SaveHandler.MarkedToLoadSave;
+        const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic;
+        var fields = new Dictionary<FieldInfo, object>();
+        foreach (string name in new[] { "_hosting", "_session", "_s", "_applied",
+            "_pendingSession", "_reconnectAllowed", "_coopSaveSessionTracked",
+            "_coopStartedNewGame", "_coopInitialSaveId" })
+        {
+            FieldInfo field = typeof(NetPatches).GetField(name, flags);
+            fields[field] = field.GetValue(null);
+        }
+        Action<string, object> set = (name, value) =>
+            typeof(NetPatches).GetField(name, flags).SetValue(null, value);
+        var bases = NetBases.Export();
+        NetSession loadingGuest = null;
+        try
+        {
+            UnityEngine.Application.dataPath = Path.Combine(root, "GameData");
+            UnityEngine.Application.persistentDataPath = root;
+            Ifz.SaveHandler.LastMapPlayed = "save-A";
+            Ifz.SaveHandler.NewGameNoSave = false;
+            Ifz.SaveHandler.MarkedToLoadSave = false;
+            set("_applied", false); set("_s", null); set("_session", null);
+            set("_pendingSession", null); set("_reconnectAllowed", false);
+            set("_coopSaveSessionTracked", false); set("_hosting", true);
+            NetBases.Reset(); NetBases.Register("saved-home", "p1", 0, 0, null);
+            string path = Path.Combine(root, "IFZ.ModPack", "Saves", "save-A", "coop.json");
+            NetCoop.Save(Path.GetDirectoryName(path));
+            string completeSave = File.ReadAllText(path);
+            NetBases.Register("quit-home", "p2", 1, 1, null);
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = true;
+            NetPatches.Tick();
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
+            NetPatches.Tick();
+            check("会话生命周期：原生退回主菜单结束旧房间",
+                !NetPatches.SessionActive && !NetPatches.Hosting,
+                "原版销毁游戏世界后不能继续以房主身份广播旧世界");
+            check("会话生命周期：原生退出不覆盖上一次成功存档",
+                File.ReadAllText(path) == completeSave,
+                "未保存退出必须同时保留旧原版世界和旧联机侧车");
+            Ifz.SaveHandler.LastMapPlayed = "save-B";
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = true;
+            NetPatches.Tick();
+            check("会话生命周期：进入另一张地图不继承旧联机房间",
+                !NetPatches.SessionActive, "新游戏必须由新的建房或入房动作建立会话");
+
+            set("_hosting", false); set("_coopSaveSessionTracked", false);
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
+            loadingGuest = new NetSession(NetRole.Client, "lifecycle-loading") { Diagnostic = true };
+            loadingGuest.JoinOn(new LoadingLink(), 0);
+            loadingGuest.Tick(0.01f);
+            set("_session", loadingGuest);
+            NetPatches.Tick(); NetPatches.Tick();
+            check("会话生命周期：主菜单连接和等待地图加载不被误当退出",
+                ReferenceEquals(typeof(NetPatches).GetField("_session", flags).GetValue(null), loadingGuest)
+                    && loadingGuest.Phase == NetPhase.Handshaking,
+                "只有已观察到本局开始后再结束，才关闭旧房间");
+        }
+        finally
+        {
+            if (loadingGuest != null) loadingGuest.Dispose();
+            foreach (var entry in fields) entry.Key.SetValue(null, entry.Value);
+            UnityEngine.Application.dataPath = oldPath;
+            UnityEngine.Application.persistentDataPath = oldPersistent;
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = oldStarted;
+            Ifz.SaveHandler.LastMapPlayed = oldSave;
+            Ifz.SaveHandler.NewGameNoSave = oldNewGame;
+            Ifz.SaveHandler.MarkedToLoadSave = oldLoading;
+            NetBases.Import(bases);
             if (Directory.Exists(root)) Directory.Delete(root, true);
         }
     }

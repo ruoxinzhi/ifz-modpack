@@ -270,8 +270,11 @@ namespace IFZ.ModPack
                 }
                 if (isHq == null || !(bool)isHq.GetValue(building, null)) return "原生总部改造未完成";
                 if (!NetBuild.CompleteOwnedStructure(building)) return "总部库房登记失败";
-                string population = NetPopulation.EnsureInitialized(owner, building);
-                if (population != null) return population;
+                if (owner != (NetBases.HostSeat ?? "p0"))
+                {
+                    string population = NetPopulation.EnsureInitialized(owner, building);
+                    if (population != null) return population;
+                }
 
                 float x, z;
                 ReadPosition(building, out x, out z);

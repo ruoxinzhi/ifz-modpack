@@ -25,6 +25,8 @@ namespace IFZ.ModPack
             public int Handle;
             public float Age;
             public bool Confirmed;
+            public ushort Request;
+            public bool RequestBound;
         }
 
         /// <summary>How far the host's site may land from our guess and still be "ours".</summary>
@@ -95,6 +97,52 @@ namespace IFZ.ModPack
             _why = "";
         }
 
+        /// <summary>Associate a command with the exact native preview created on this click.</summary>
+        public static bool BindRequest(ushort request, int handle)
+        {
+            if (handle == 0) return false;
+            Pending pending = null;
+            for (int i = 0; i < Waiting.Count; i++)
+            {
+                Pending item = Waiting[i];
+                if (item.RequestBound && item.Request == request && item.Handle != handle) return false;
+                if (item.Handle == handle) pending = item;
+            }
+            if (pending == null) return false;
+            pending.Request = request;
+            pending.RequestBound = true;
+            return true;
+        }
+
+        /// <summary>The command ACK supplies the host identity; nearby players cannot confirm this preview.</summary>
+        public static void OnResult(ushort request, bool ok, string buildingKey)
+        {
+            for (int i = 0; i < Waiting.Count; i++)
+            {
+                Pending pending = Waiting[i];
+                if (!pending.RequestBound || pending.Request != request) continue;
+                if (!ok)
+                {
+                    NetBuild.DropReplica(pending.Handle);
+                    Waiting.RemoveAt(i);
+                    _why = "order refused";
+                    return;
+                }
+                // Older hosts do not return a stable key. Keep the preview pending
+                // until timeout; proximity cannot prove which player's command succeeded.
+                if (string.IsNullOrEmpty(buildingKey)) return;
+                int authoritative = NetBuild.KeyedHandle(buildingKey);
+                if (authoritative != 0 && authoritative != pending.Handle)
+                    NetBuild.DropReplica(pending.Handle);
+                else NetBuild.MapKey(buildingKey, pending.Handle);
+                Waiting.RemoveAt(i);
+                pending.Confirmed = true;
+                AdoptedCount++;
+                _why = "";
+                return;
+            }
+        }
+
         /// <summary>
         /// The host confirmed a site. If it is the one we already drew, adopt it:
         /// bind the host's id to our handle so later progress/complete land on it.
@@ -147,7 +195,7 @@ namespace IFZ.ModPack
             for (int i = 0; i < waiting.Count; i++)
             {
                 Pending p = waiting[i];
-                if (p == null || p.Confirmed) continue;
+                if (p == null || p.Confirmed || p.RequestBound) continue;
                 if (!string.Equals(p.DraftId, draftId, StringComparison.Ordinal)) continue;
                 float dx = p.X - x;
                 float dz = p.Z - z;

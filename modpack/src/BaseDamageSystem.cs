@@ -44,22 +44,14 @@ namespace IFZ.ModPack
             WorstRatio = 1f;
             Scans++;
             Func<IEnumerable<object>> src = Structures;
-            Func<object, bool> isRepairable = IsRepairable;
-            Func<object, float> ratioOf = HealthRatio;
-            if (src == null || isRepairable == null || ratioOf == null) return 0;
+            if (src == null || IsRepairable == null || HealthRatio == null) return 0;
 
             try
             {
                 foreach (object s in src())
                 {
-                    if (s == null) continue;
-                    try { if (!isRepairable(s)) continue; }
-                    catch (Exception) { continue; }
                     float r;
-                    try { r = ratioOf(s); }
-                    catch (Exception) { continue; }
-                    // <0 = 读不到；<=0 = 已经没了（废墟由原版处理），都不进台账。
-                    if (r < 0f || r <= 0f || r >= DamagedBelow) continue;
+                    if (!CanRepair(s, out r)) continue;
                     string label;
                     try { label = LabelOf == null ? "建筑" : LabelOf(s); }
                     catch (Exception) { label = "建筑"; }
@@ -75,6 +67,19 @@ namespace IFZ.ModPack
             });
             if (Damaged.Count > keep) Damaged.RemoveRange(keep, Damaged.Count - keep);
             return Damaged.Count;
+        }
+
+        private static bool CanRepair(object structure, out float ratio)
+        {
+            ratio = 1f;
+            if (!GameBridge.Alive(structure) || IsRepairable == null || HealthRatio == null) return false;
+            try
+            {
+                if (!IsRepairable(structure)) return false;
+                ratio = HealthRatio(structure);
+                return ratio > 0f && ratio < DamagedBelow;
+            }
+            catch (Exception) { return false; }
         }
 
         /// <summary>HUD 一行。完好时返回空串，界面不留痕迹。</summary>
@@ -97,7 +102,10 @@ namespace IFZ.ModPack
             {
                 try
                 {
-                    repair(Damaged[i].Structure);
+                    object structure = Damaged[i].Structure;
+                    float ratio;
+                    if (!CanRepair(structure, out ratio)) continue;
+                    repair(structure);
                     done++;
                 }
                 catch (Exception e)
@@ -109,12 +117,17 @@ namespace IFZ.ModPack
             return done;
         }
 
-        public static void Reset()
+        public static void ResetSession()
         {
             Damaged.Clear();
             Repairs = 0;
             Scans = 0;
             WorstRatio = 1f;
+        }
+
+        public static void Reset()
+        {
+            ResetSession();
             Structures = null;
             IsRepairable = null;
             HealthRatio = null;
@@ -143,10 +156,21 @@ namespace IFZ.ModPack
         public static bool Applied { get; private set; }
         public static int LastRepairBatch { get; private set; }
 
+        public static void ResetSession()
+        {
+            BaseDamageControl.ResetSession();
+            _nextScan = 0f;
+            _repairAt = -1f;
+            LastRepairBatch = 0;
+            ModPackHud.HideAction2(RepairActionKey);
+            _actionOwned = false;
+            ModPackHud.SetDamageLine("");
+        }
+
         public static int Apply(ModPackConfig cfg)
         {
             RemoveAll();
-            if (cfg == null || !cfg.Enabled) return 0;
+            if (cfg == null || !cfg.Enabled || cfg.BaseDamage == null || !cfg.BaseDamage.Enabled) return 0;
             _structureType = ReflectionUtil.FindType("Gameplay.Rebuilding.Structure");
             if (_structureType == null)
             {
@@ -189,6 +213,21 @@ namespace IFZ.ModPack
         {
             object claimed = GameBridge.Member(structure, "IsClaimedByPlayer");
             if (!(claimed is bool) || !(bool)claimed) return false;
+
+            // Match the native RepairAllController: a claimed structure is repairable
+            // only after completion or when already ruined. Construction sites must not
+            // be sent through StartRepairing just because their health is below maximum.
+            object state = GameBridge.Member(structure, "StateMachine");
+            object done = GameBridge.Member(structure, "IsDone");
+            object ruined = GameBridge.Member(structure, "IsRuined");
+            bool completed = (done is bool && (bool)done)
+                || GameBridge.Member(state, "IsCompleted") is bool
+                    && (bool)GameBridge.Member(state, "IsCompleted");
+            bool isRuined = (ruined is bool && (bool)ruined)
+                || GameBridge.Member(state, "IsRuined") is bool
+                    && (bool)GameBridge.Member(state, "IsRuined");
+            if (!completed && !isRuined) return false;
+
             if (!NetPatches.SessionActive) return true;
             string owner = NetCoop.OwnerOfStructure(structure);
             return !string.IsNullOrEmpty(owner)
@@ -205,7 +244,6 @@ namespace IFZ.ModPack
             int count = BaseDamageControl.Scan();
             ModPackHud.SetDamageLine(BaseDamageControl.Summary());
 
-            // 第二条按钮槽：有破损就给维修，没破损让位给地雷。
             bool cooling = _repairAt > 0f && now < _repairAt;
             if (count > 0 && BaseDamageControl.Repair != null && !cooling)
             {
@@ -220,11 +258,11 @@ namespace IFZ.ModPack
                     _actionOwned = false;
                 }
             }
-            MinefieldPatches.PresentPlacement();
         }
 
         private static void ClickRepair()
         {
+            if (!Applied || !NetPatches.WorldAuthority) return;
             LastRepairBatch = BaseDamageControl.RepairAll();
             _repairAt = Time.unscaledTime + RepairCooldown;
             _nextScan = 0f;                 // 立刻重扫，按钮跟着数字走
@@ -292,10 +330,8 @@ namespace IFZ.ModPack
             _draftProp = null;
             _idProp = null;
             _structureType = null;
-            ModPackHud.HideAction2(RepairActionKey);
-            _actionOwned = false;
+            ResetSession();
             BaseDamageControl.Reset();
-            ModPackHud.SetDamageLine("");
         }
     }
 }

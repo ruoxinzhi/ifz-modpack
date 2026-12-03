@@ -34,7 +34,7 @@ namespace IFZ.ModPack
 
         // 测试注入点
         public static Func<Vector3, float, List<object>> EnemiesInRadius;
-        public static Func<Vector3, int> Detonate;
+        public static Func<Mine, int> Detonate;
         public static Func<float, bool> Consume;
 
         public static readonly List<Mine> Mines = new List<Mine>();
@@ -84,23 +84,58 @@ namespace IFZ.ModPack
                 Mines.RemoveAt(i);
                 Detonations++;
                 blown++;
-                Func<Vector3, int> boom = Detonate;
+                Func<Mine, int> boom = Detonate;
                 if (boom != null)
                 {
-                    try { Kills += boom(m.Pos); }
+                    try { Kills += boom(m); }
                     catch (Exception e) { ModPackLog.Warn("mine detonate: " + e.Message); }
                 }
             }
             return blown;
         }
 
-        public static void Reset()
+        internal static MinefieldProgress Capture(float now)
+        {
+            var data = new MinefieldProgress { Placed = Placed, Detonations = Detonations, Kills = Kills };
+            foreach (Mine mine in Mines)
+                data.Mines.Add(new MinefieldProgressEntry
+                {
+                    X = mine.Pos.x, Y = mine.Pos.y, Z = mine.Pos.z, Radius = mine.Radius, Damage = mine.Damage,
+                    ArmRemaining = Math.Max(0f, mine.ArmedAt - now)
+                });
+            return data;
+        }
+
+        internal static void Restore(MinefieldProgress data, float now)
+        {
+            ResetSession();
+            if (data == null) return;
+            Placed = data.Placed; Detonations = data.Detonations; Kills = data.Kills;
+            foreach (MinefieldProgressEntry entry in data.Mines)
+            {
+                float armedAt = now + entry.ArmRemaining;
+                if (float.IsInfinity(armedAt) || float.IsNaN(armedAt))
+                    throw new System.IO.InvalidDataException("Saved mine clock exceeds the world clock range");
+                Mines.Add(new Mine
+                {
+                    Id = _nextId++, Pos = new Vector3(entry.X, entry.Y, entry.Z), Radius = entry.Radius,
+                    Damage = entry.Damage, ArmedAt = armedAt
+                });
+            }
+        }
+
+        public static void ResetSession()
         {
             Mines.Clear();
             Placed = 0;
             Detonations = 0;
             Kills = 0;
             _nextId = 1;
+        }
+
+        public static void Reset()
+        {
+            ResetSession();
             EnemiesInRadius = null;
             Detonate = null;
             Consume = null;
@@ -126,10 +161,26 @@ namespace IFZ.ModPack
         public static bool Applied { get; private set; }
         public static bool VfxBound { get; private set; }
 
+        public static void ResetSession()
+        {
+            MinefieldControl.ResetSession();
+            _nextTick = 0f;
+            _warnedVfx = false;
+            _explosionsController = null;
+            _applierInstance = null;
+            VfxBound = false;
+            ModPackHud.HideAction2("minefield");
+            _actionOwned = false;
+        }
+
         public static int Apply(ModPackConfig cfg)
         {
-            RemoveAll();
-            if (cfg == null || !cfg.Enabled) return 0;
+            if (cfg == null || !cfg.Enabled || cfg.Minefield == null || !cfg.Minefield.Enabled)
+            {
+                RemoveAll();
+                return 0;
+            }
+            ClearBindings();
 
             _groupType = ReflectionUtil.FindType("Gameplay.Units.Group");
             Type enemyController = ReflectionUtil.FindType("Gameplay.Units.Enemy.GroupsController");
@@ -223,20 +274,23 @@ namespace IFZ.ModPack
 
         public static void Tick()
         {
-            if (!Applied || GameBridge.Paused) return;
+            if (!Applied) return;
+            PresentPlacement();
+            if (GameBridge.Paused) return;
             float now = GameBridge.Now;
             if (now < _nextTick) return;
             _nextTick = now + TickSeconds;
             int blown = MinefieldControl.Tick(now, GameBridge.Paused);
             if (blown > 0)
             {
+                PresentPlacement();
                 ModPackHud.SetStatus("地雷响了 · 累计炸倒 " + MinefieldControl.Kills, 4f);
                 ModPackLog.Info("mine detonated x" + blown + " | total=" + MinefieldControl.Detonations
                                 + " kills=" + MinefieldControl.Kills);
             }
         }
 
-        /// <summary>第二条按钮槽让位逻辑：没破损时才显示布雷。</summary>
+        /// <summary>按当前小队选择更新官方操作菜单中的独立布雷入口。</summary>
         public static void PresentPlacement()
         {
             if (!Applied) return;
@@ -256,6 +310,7 @@ namespace IFZ.ModPack
 
         private static void ClickPlace()
         {
+            if (!Applied || !NetPatches.WorldAuthority) return;
             Vector3? pos = SelectedSquadPosition();
             if (!pos.HasValue) { ModPackHud.SetStatus("先选一队人，地雷埋在队伍脚下", 4f); return; }
             string err = MinefieldControl.TryPlace(pos.Value, GameBridge.Now);
@@ -310,10 +365,10 @@ namespace IFZ.ModPack
             return found;
         }
 
-        private static int DetonateAt(Vector3 center)
+        private static int DetonateAt(Mine mine)
         {
-            PlayExplosion(center);
-            List<object> groups = GroupsNear(center, MinefieldControl.Radius);
+            PlayExplosion(mine.Pos);
+            List<object> groups = GroupsNear(mine.Pos, mine.Radius);
             int kills = 0;
             for (int i = 0; i < groups.Count; i++)
             {
@@ -331,7 +386,7 @@ namespace IFZ.ModPack
                         float before = _hpProp == null ? 1f : Convert.ToSingle(_hpProp.GetValue(health, null));
                         if (before <= 0f) continue;
                         _subtractHp.Invoke(health, new object[] {
-                            MinefieldControl.Damage, _enemyReason, null, true });
+                            mine.Damage, _enemyReason, null, true });
                         float after = _hpProp == null ? 0f : Convert.ToSingle(_hpProp.GetValue(health, null));
                         if (before > 0f && after <= 0f) kills++;
                     }
@@ -343,6 +398,7 @@ namespace IFZ.ModPack
 
         private static void PlayExplosion(Vector3 pos)
         {
+            if (!VfxBound || !GameBridge.Alive(_explosionsController)) BindVfx();
             if (!VfxBound) return;
             try
             {
@@ -367,11 +423,18 @@ namespace IFZ.ModPack
 
         public static void RemoveAll()
         {
+            ClearBindings();
+            MinefieldControl.ResetSession();
+        }
+
+        private static void ClearBindings()
+        {
             Applied = false;
             VfxBound = false;
             ModPackHud.HideAction2("minefield");
             _actionOwned = false;
             _warnedVfx = false;
+            _nextTick = 0f;
             _groupsProp = null;
             _positionProp = null;
             _isEmpty = null;
@@ -383,7 +446,9 @@ namespace IFZ.ModPack
             _applierInstance = null;
             _createExplosion = null;
             _invokeExplosions = null;
-            MinefieldControl.Reset();
+            MinefieldControl.EnemiesInRadius = null;
+            MinefieldControl.Detonate = null;
+            MinefieldControl.Consume = null;
         }
     }
 }

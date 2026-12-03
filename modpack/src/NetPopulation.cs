@@ -166,9 +166,16 @@ namespace IFZ.ModPack
         public static object HomeOf(string owner)
         {
             NetBases.Base record = NetBases.Of(owner);
-            if (record != null && record.Alive && record.Structure != null) return record.Structure;
+            if (record != null && record.Alive && GameBridge.Alive(record.Structure)) return record.Structure;
             object home;
-            return Homes.TryGetValue(owner, out home) && NetCoop.OwnerOfStructure(home) == owner ? home : null;
+            if (Homes.TryGetValue(owner, out home) && GameBridge.Alive(home)
+                && NetCoop.OwnerOfStructure(home) == owner) return home;
+            // Native HQ adoption creates residents before the first peer registers the host base.
+            if (owner != Host || IsGuest()) return null;
+            home = NetHost.PlayerHq();
+            if (!GameBridge.Alive(home)) return null;
+            string assigned = NetCoop.OwnerOfStructure(home);
+            return assigned == null || assigned == owner ? home : null;
         }
 
         private static void SetHouse(object person, object home)

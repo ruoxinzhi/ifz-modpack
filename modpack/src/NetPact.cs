@@ -103,7 +103,18 @@ namespace IFZ.ModPack
 
         public static void SetTide(float multiplier)
         {
-            _tide = Math.Max(0.5f, Math.Min(3f, multiplier));
+            if (float.IsNaN(multiplier) || float.IsInfinity(multiplier)) return;
+            float next = Math.Max(0.5f, Math.Min(3f, multiplier));
+            if (_tide == next) return;
+            _tide = next;
+            NetCoop.MarkDirty();
+        }
+
+        /// <summary>Restore an authoritative snapshot without creating a local edit.</summary>
+        public static void RestoreTide(float multiplier)
+        {
+            _tide = float.IsNaN(multiplier) || float.IsInfinity(multiplier)
+                ? 1f : Math.Max(0.5f, Math.Min(3f, multiplier));
         }
 
         // ------------------------------------------------- pairwise relations
@@ -117,6 +128,8 @@ namespace IFZ.ModPack
         /// needs no setup, and PvP is something you opt into with a visible button.
         /// </summary>
         private static readonly HashSet<string> WarPairs = new HashSet<string>();
+        private static readonly HashSet<string> AlliancePairs = new HashSet<string>();
+        private static readonly HashSet<string> AllianceOffers = new HashSet<string>();
 
         private static string PairKey(string a, string b)
         {
@@ -131,7 +144,7 @@ namespace IFZ.ModPack
             if (a == b) return true;                 // nobody fights themselves
             string key = PairKey(a, b);
             if (key == null) return true;            // no seat = no player war
-            return !WarPairs.Contains(key);
+            return !CanFight(a, b);
         }
 
         /// <summary>Set one pair's relation. Symmetric: setting A-B sets B-A.</summary>
@@ -139,11 +152,30 @@ namespace IFZ.ModPack
         {
             string key = PairKey(a, b);
             if (key == null) return false;
-            // false = declare war, true = make peace. The pair only exists while at war.
-            bool changed = truce ? WarPairs.Remove(key) : WarPairs.Add(key);
+            // false = declare war, true = make peace. A peace request applies to the
+            // whole allied coalition: if A and B are allies, ending B's war with C
+            // must also end A's copy of that war, otherwise the alliance would still
+            // drag both sides into combat.
+            bool changed = false;
+            if (truce)
+            {
+                HashSet<string> left = Coalition(a);
+                HashSet<string> right = Coalition(b);
+                foreach (string x in left)
+                    foreach (string y in right)
+                        changed |= WarPairs.Remove(PairKey(x, y));
+            }
+            else
+            {
+                if (Coalition(a).Contains(b)) return false;
+                changed = WarPairs.Add(key);
+            }
             if (changed)
+            {
+                NetCoop.MarkDirty();
                 ModPackLog.Info("pact " + a + " <-> " + b + ": "
                                 + (truce ? "peace" : "war"));
+            }
             return changed;
         }
 
@@ -167,7 +199,8 @@ namespace IFZ.ModPack
                     doomed.Add(key);
             }
             for (int i = 0; i < doomed.Count; i++) WarPairs.Remove(doomed[i]);
-            return doomed.Count;
+            if (doomed.Count > 0) NetCoop.MarkDirty();
+            return doomed.Count + LeaveAlliance(owner);
         }
 
         public static int PairCount { get { return WarPairs.Count; } }
@@ -181,7 +214,149 @@ namespace IFZ.ModPack
         {
             if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
             if (string.Equals(a, b, StringComparison.Ordinal)) return false;
-            return !TruceBetween(a, b);
+            HashSet<string> left = Coalition(a);
+            HashSet<string> right = Coalition(b);
+            foreach (string x in left)
+                foreach (string y in right)
+                    if (WarPairs.Contains(PairKey(x, y))) return true;
+            return false;
+        }
+
+        /// <summary>Allies are explicit bilateral agreements, not the default room peace.</summary>
+        public static bool AreAllied(string a, string b)
+        {
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b) || a == b) return false;
+            return Coalition(a).Contains(b);
+        }
+
+        private static bool IsActiveSeat(string owner)
+        {
+            NetPeer peer = NetPeerRegistry.Of(owner);
+            return peer != null && peer.Active;
+        }
+
+        public static string TryOfferAlliance(string from, string to)
+        {
+            if (!IsActiveSeat(from) || !IsActiveSeat(to)) return "Seat unavailable";
+            string offer = DirectedPair(from, to);
+            if (offer == null) return "不能向自己发出同盟邀请";
+            if (NetPeerRegistry.Of(from) == null || NetPeerRegistry.Of(to) == null) return "玩家不在房间记录中";
+            if (AreAllied(from, to)) return "你们已经结盟";
+            if (CanFight(from, to)) return "交战中不能结盟，请先停战";
+            bool changed = AllianceOffers.Remove(DirectedPair(to, from));
+            changed |= AllianceOffers.Add(offer);
+            if (changed) NetCoop.MarkDirty();
+            ModPackLog.Info("alliance offered: " + from + " -> " + to);
+            return null;
+        }
+
+        public static string TryAcceptAlliance(string recipient, string from)
+        {
+            if (!IsActiveSeat(from) || !IsActiveSeat(recipient)) return "Seat unavailable";
+            string offer = DirectedPair(from, recipient);
+            if (offer == null || !AllianceOffers.Contains(offer)) return "没有来自该玩家的有效邀请";
+            if (NetPeerRegistry.Of(from) == null || NetPeerRegistry.Of(recipient) == null) return "玩家不在房间记录中";
+            if (CanFight(from, recipient)) return "交战中不能结盟，请先停战";
+            AllianceOffers.Remove(offer);
+            AlliancePairs.Add(PairKey(from, recipient));
+            NetCoop.MarkDirty();
+            ModPackLog.Info("alliance accepted: " + from + " <-> " + recipient);
+            return null;
+        }
+
+        public static bool HasAllianceOffer(string from, string to)
+        {
+            string key = DirectedPair(from, to);
+            return key != null && AllianceOffers.Contains(key);
+        }
+
+        public static List<string> IncomingAllianceOffers(string recipient)
+        {
+            List<string> result = new List<string>();
+            if (string.IsNullOrEmpty(recipient)) return result;
+            foreach (string offer in AllianceOffers)
+            {
+                string[] parts = offer.Split('>');
+                if (parts.Length == 2 && parts[1] == recipient) result.Add(parts[0]);
+            }
+            return result;
+        }
+
+        public static int LeaveAlliance(string owner)
+        {
+            if (string.IsNullOrEmpty(owner)) return 0;
+            List<string> remove = new List<string>();
+            int removed = 0;
+            foreach (string key in AlliancePairs)
+            {
+                string[] parts = key.Split('|');
+                if (parts.Length == 2 && (parts[0] == owner || parts[1] == owner)) remove.Add(key);
+            }
+            foreach (string key in remove) AlliancePairs.Remove(key);
+            removed += remove.Count;
+            remove.Clear();
+            foreach (string key in AllianceOffers)
+            {
+                string[] parts = key.Split('>');
+                if (parts.Length == 2 && (parts[0] == owner || parts[1] == owner)) remove.Add(key);
+            }
+            foreach (string key in remove) AllianceOffers.Remove(key);
+            removed += remove.Count;
+            if (removed > 0) NetCoop.MarkDirty();
+            return removed;
+        }
+
+        private static string DirectedPair(string from, string to)
+        {
+            return string.IsNullOrEmpty(from) || string.IsNullOrEmpty(to) || from == to
+                ? null : from + ">" + to;
+        }
+
+        private static HashSet<string> Coalition(string owner)
+        {
+            var result = new HashSet<string>(StringComparer.Ordinal) { owner };
+            bool changed;
+            do
+            {
+                changed = false;
+                foreach (string key in AlliancePairs)
+                {
+                    string[] parts = key.Split('|');
+                    if (parts.Length != 2) continue;
+                    if (result.Contains(parts[0])) changed |= result.Add(parts[1]);
+                    if (result.Contains(parts[1])) changed |= result.Add(parts[0]);
+                }
+            } while (changed);
+            return result;
+        }
+
+        public static List<string> ExportAlliances() { return new List<string>(AlliancePairs); }
+        public static List<string> ExportAllianceOffers() { return new List<string>(AllianceOffers); }
+
+        public static int ImportAlliances(List<string> alliances, List<string> offers)
+        {
+            AlliancePairs.Clear(); AllianceOffers.Clear();
+            if (alliances != null)
+                foreach (string pair in alliances) if (ValidPair(pair)) AlliancePairs.Add(PairKey(pair.Split('|')[0], pair.Split('|')[1]));
+            if (offers != null)
+                foreach (string offer in offers) if (ValidDirectedPair(offer)) AllianceOffers.Add(offer);
+            return AlliancePairs.Count;
+        }
+
+        private static bool ValidPair(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return false;
+            string[] parts = key.Split('|');
+            return parts.Length == 2 && !string.IsNullOrEmpty(parts[0])
+                && !string.IsNullOrEmpty(parts[1]) && parts[0] != parts[1];
+        }
+
+        private static bool ValidDirectedPair(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return false;
+            string[] parts = key.Split('>');
+            return parts.Length == 2 && !string.IsNullOrEmpty(parts[0])
+                && !string.IsNullOrEmpty(parts[1]) && parts[0] != parts[1];
         }
 
         /// <summary>Plain words for the panel: what these two seats are to each other.</summary>
@@ -189,7 +364,8 @@ namespace IFZ.ModPack
         {
             if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return "未知";
             if (string.Equals(a, b, StringComparison.Ordinal)) return "自己";
-            return TruceBetween(a, b) ? "和平" : "交战";
+            if (AreAllied(a, b)) return "同盟";
+            return CanFight(a, b) ? "交战" : "和平";
         }
 
         /// <summary>Snapshot of the table for the save file.</summary>
@@ -205,6 +381,8 @@ namespace IFZ.ModPack
         public static int ImportPairs(List<string> pairs)
         {
             WarPairs.Clear();
+            AlliancePairs.Clear();
+            AllianceOffers.Clear();
             if (pairs == null) return 0;
             for (int i = 0; i < pairs.Count; i++)
             {
@@ -225,6 +403,8 @@ namespace IFZ.ModPack
             _truce = false;
             _tide = 1f;
             WarPairs.Clear();
+            AlliancePairs.Clear();
+            AllianceOffers.Clear();
             _affiliationType = null;
             _groupType = null;
             _groupFraction = null;

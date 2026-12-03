@@ -147,6 +147,59 @@ def player_row_controls(source):
     return controls
 
 
+def relation_row_controls(source):
+    """Expand the six simultaneous relationship rows and their conditional actions."""
+    body = re.sub(r"\s*\n\s*", " ", function_body(source, "BuildRelations"))
+    page_size_match = re.search(r"private const int ListPageSize = (\d+);", source)
+    y_start_match = re.search(r"float y\s*=\s*(" + FLOAT + r")", body)
+    y_step_match = re.search(r"y\s*-\s*=\s*(" + FLOAT + r")", body)
+    text_match = re.search(
+        r'Text\(panel,\s*PlayerRowTextForWidth\(NetPeerRegistry\.NameOf\(who\),\s*p\.Active,\s*'
+        r'"[^"]*"\s*\+\s*NetPact\.RelationLine\(mine,\s*who\),\s*(?:' + FLOAT + r')'
+        + r"\),\s*" + NUM + r",\s*" + NUM + r",\s*y,\s*" + NUM + r",\s*" + NUM, body)
+    action_matches = list(re.finditer(
+        r'SmallButton\(panel,\s*"(接受|退出|邀请|选对手|贸易|送粮|送弹)",\s*'
+        + NUM + r",\s*y,\s*" + NUM + r",\s*" + NUM, body))
+    missing = [name for name, found in (
+        ("page-size", page_size_match), ("row-start", y_start_match),
+        ("row-step", y_step_match), ("row-text", text_match)) if not found]
+    if missing or len(action_matches) < 3:
+        raise SystemExit("BuildRelations row layout changed; update relation_row_controls(): "
+                         + ", ".join(missing or ["row-actions"]))
+
+    count = int(page_size_match.group(1))
+    y_start, y_step = num(y_start_match.group(1)), num(y_step_match.group(1))
+    font, tx, tw, th = (num(v) for v in text_match.groups())
+    actions = {}
+    for match in action_matches:
+        label, x, w, h = match.groups()
+        actions[label] = (num(x), num(w), num(h))
+    controls = []
+
+    def add(kind, label, x, y, w, h, size=12):
+        controls.append(dict(kind=kind, label=label, x=x - w / 2, y=y - h / 2,
+                             w=w, h=h, size=size, group=None, branch="relations",
+                             fill=None, skinned=kind == "small"))
+
+    for row in range(count):
+        y = y_start - row * y_step
+        add("text", "玩家姓名与关系", tx, y, tw, th, int(font))
+        # Exercise incoming-offer, allied, and new-offer states; each displays one
+        # diplomacy action alongside the always-visible war and trade selectors.
+        alliance = ("邀请", "接受", "退出")[row % 3]
+        for label in (alliance, "选对手", "贸易"):
+            if label in actions:
+                x, w, h = actions[label]
+                add("small", label, x, y, w, h)
+        if row == 0:
+            # A guest's first row is p0 (the host), which also receives both gifts.
+            for label in ("送粮", "送弹"):
+                if label in actions:
+                    x, w, h = actions[label]
+                    add("small", label, x, y, w, h)
+    return controls
+
+
 def parse(source, panel_w, panel_h):
     """Extract controls in source order with absolute (top-left) coordinates."""
     # 跨行书写的调用（字符串拼接、参数换行）以前一条都匹配不到，等于漏检。
@@ -377,6 +430,7 @@ def main():
         ("NetMenus.BuildAdmin / 管理页", function_body(pause, "BuildAdmin"), 620, 780),
         ("NetMenus.BuildRelations / 关系页", function_body(pause, "BuildRelations"), 620, 780),
         ("NetMenus.BuildSituation / 态势页", function_body(pause, "BuildSituation"), 620, 780),
+        ("NetMenus.BuildChat / 聊天页", function_body(pause, "BuildChat"), 620, 780),
     ]
 
     chunks = ["<!doctype html><meta charset='utf-8'><title>IFZ UI layout preview</title>",
@@ -392,6 +446,20 @@ def main():
         cs = parse(body, w, h)
         if title.startswith("NetMenus.BuildPlayers"):
             cs.extend(player_row_controls(pause))
+        if title.startswith("NetMenus.BuildRelations"):
+            cs.extend(relation_row_controls(pause))
+        if title.startswith("NetMenus.BuildChat"):
+            chat = re.sub(r"\s*\n\s*", " ", function_body(pause, "BuildChat"))
+            input_match = re.search(
+                r'ChatInputBox\(panel,\s*"([^"]*)",\s*' + NUM + r",\s*"
+                + NUM + r",\s*" + NUM + r"\)", chat)
+            if not input_match:
+                raise SystemExit("BuildChat input layout changed; update ui_preview.py")
+            placeholder, x, y, width = input_match.groups()
+            cs.append(dict(kind="input", x=num(x) - num(width) / 2,
+                           y=num(y) - 21, w=num(width), h=42, label="消息",
+                           placeholder=placeholder, size=14, fill=None, skinned=True,
+                           group=None, branch=None))
         control_total += len(cs)
         issues = audit(cs, w, h) + audit_wrap(cs)
         all_issues += ["[%s] %s" % (title, i) for i in issues]

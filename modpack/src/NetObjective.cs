@@ -33,6 +33,13 @@ namespace IFZ.ModPack
             public bool Done;
         }
 
+        public sealed class SaveData
+        {
+            public State Current;
+            public int Completed;
+            public int LastHour = -1;
+        }
+
         private static readonly string[] Rotation =
         {
             "res_food_rations", "res_ammo", "res_wood", "res_fuel"
@@ -52,6 +59,36 @@ namespace IFZ.ModPack
             _current = null;
             _lastHour = -1;
             Completed = 0;
+        }
+
+        private static State Copy(State state)
+        {
+            return state == null ? null : new State
+            {
+                Id = state.Id, Resource = state.Resource, Goal = state.Goal, Pool = state.Pool,
+                StartHour = state.StartHour, EndHour = state.EndHour, Done = state.Done
+            };
+        }
+
+        public static SaveData Export()
+        {
+            return new SaveData { Current = Copy(_current), Completed = Completed, LastHour = _lastHour };
+        }
+
+        public static void Import(SaveData saved)
+        {
+            Reset();
+            if (saved == null || saved.Completed < 0 || saved.LastHour < -1) return;
+            State state = saved.Current;
+            if (state != null && (state.Id < 0 || Array.IndexOf(Rotation, state.Resource) < 0
+                || float.IsNaN(state.Goal) || float.IsInfinity(state.Goal) || state.Goal <= 0f
+                || float.IsNaN(state.Pool) || float.IsInfinity(state.Pool)
+                || state.Pool < 0f || state.Pool > state.Goal + 0.001f
+                || state.StartHour < 0 || state.EndHour <= state.StartHour)) return;
+            // Restoring a completed order must not run Complete or pay its rewards again.
+            _current = Copy(state);
+            Completed = saved.Completed;
+            _lastHour = saved.LastHour;
         }
 
         public static float GoalFor(int seats)

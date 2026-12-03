@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using IFZ.ModPack;
@@ -18,16 +19,41 @@ public static class GameplayAuditRegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
+        BackgroundUnitySafetyRegressionTests.Run(check);
+        PatchStateReloadRegressionTests.Run(check);
+        DecisionRecoveryRegressionTests.Run(check);
+        DecoyActionAuthorityRegressionTests.Run(check);
+        CombatIndependenceRegressionTests.Run(check);
+        ExpeditionNativeRegressionTests.Run(check);
+        CoopNativeSaveRegressionTests.Run(check);
+        ObjectivePersistenceRegressionTests.Run(check);
+        StructureRegistrationRegressionTests.Run(check);
+        NativeClockRegressionTests.Run(check);
+        PactPersistenceRegressionTests.Run(check);
+        PerformanceCadenceRegressionTests.Run(check);
+        FogHandshakeRegressionTests.Run(check);
+        NativeUpdateTimingRegressionTests.Run(check);
+        BuildingBaselineRegressionTests.Run(check);
+        PlacementProtocolRegressionTests.Run(check);
+        NativeBuildPersistenceRegressionTests.Run(check);
+        NativeAdoptPersistenceRegressionTests.Run(check);
+        HordePressureRegressionTests.Run(check);
+        HordeVisibilityRegressionTests.Run(check);
+        WarCaptureRegressionTests.Run(check);
+        GameplayPersistenceRegressionTests.Run(check);
+        WorldLifecycleRegressionTests.Run(check);
+        HeadquartersHomeRegressionTests.Run(check);
+        CoopSavePathIsolation(check);
+        CoopMissingSidecarClearsState(check);
+
         check("Audit 10 NPC AI is opt-in by default",
             !new NpcAiSection().Enabled,
             "defaultEnabled=" + new NpcAiSection().Enabled);
 
-        check("性能：高人口会提高原版居民分片间隔",
-            PerformanceEngine.SelectCharacterDivider(1000, 20, 16.7f) >= 40,
-            "divider=" + PerformanceEngine.SelectCharacterDivider(1000, 20, 16.7f));
-        check("性能：低人口不改变配置的原版分片",
-            PerformanceEngine.SelectCharacterDivider(120, 20, 16.7f) == 20,
-            "divider=" + PerformanceEngine.SelectCharacterDivider(120, 20, 16.7f));
+        CharacterDividerLifecycle(check);
+        DisabledPerformanceRestoresQuality(check);
+        PerformanceRestoresOnlyOwnedChanges(check);
+
         check("性能：居民同步缓存不会在短间隔重复扫描",
             !NetUnits.ShouldRefreshRosterCache(1.10f, 1.00f, 0.50f, false)
             && NetUnits.ShouldRefreshRosterCache(1.51f, 1.00f, 0.50f, false)
@@ -335,6 +361,309 @@ public static class GameplayAuditRegressionTests
         finally
         {
             NoisePatches.RemoveAll();
+        }
+    }
+
+    private static void CoopSavePathIsolation(Action<string, bool, string> check)
+    {
+        MethodInfo resolver = typeof(NetCoop).GetMethod("ResolveSaveDirectory",
+            BindingFlags.Public | BindingFlags.Static);
+        string root = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "ifz-saves");
+        string loaded = null;
+        string staleNewGame = null;
+        string firstNewSave = null;
+        string traversal = null;
+        if (resolver != null)
+        {
+            loaded = resolver.Invoke(null, new object[] { root, "save-A", false, "save-A", false }) as string;
+            staleNewGame = resolver.Invoke(null, new object[] { root, "save-A", false, "save-A", true }) as string;
+            firstNewSave = resolver.Invoke(null, new object[] { root, "save-B", false, "save-A", true }) as string;
+            traversal = resolver.Invoke(null, new object[] { root, "..\\IFZ.ModPack", false, "save-A", false }) as string;
+        }
+        string expectedA = System.IO.Path.GetFullPath(System.IO.Path.Combine(root, "save-A"));
+        string expectedB = System.IO.Path.GetFullPath(System.IO.Path.Combine(root, "save-B"));
+        check("Co-op persistence uses the loaded save directory and never falls back to a stale save or install-wide directory",
+            loaded == expectedA && staleNewGame == null && firstNewSave == expectedB && traversal == null,
+            "resolver=" + (resolver != null) + " loaded=" + loaded
+            + " staleNewGame=" + staleNewGame + " firstNewSave=" + firstNewSave
+            + " traversal=" + traversal);
+    }
+
+    private static void CoopMissingSidecarClearsState(Action<string, bool, string> check)
+    {
+        const BindingFlags privateStatic = BindingFlags.Static | BindingFlags.NonPublic;
+        string root = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+            "ifz-coop-sidecar-" + Guid.NewGuid().ToString("N"));
+        string saveA = System.IO.Path.Combine(root, "save-A");
+        string saveB = System.IO.Path.Combine(root, "save-B");
+        FieldInfo pursesField = typeof(NetTreasury).GetField("Purses", privateStatic);
+        FieldInfo typesResolved = typeof(NetTreasury).GetField("_typesResolved", privateStatic);
+        object previousTypesResolved = typesResolved.GetValue(null);
+        IDictionary purses = (IDictionary)pursesField.GetValue(null);
+        Type seatType = typeof(NetTreasury).GetNestedType("Seat", BindingFlags.NonPublic);
+        try
+        {
+            typesResolved.SetValue(null, false);
+            NetCoop.Reset();
+            NetPact.Reset(); NetTrade.Reset(); NetEnding.Reset(); NetMilestone.Reset();
+            NetBases.Reset(); NetPopulation.Reset();
+            purses.Clear();
+
+            object hostSeat = Activator.CreateInstance(seatType, true);
+            object nativeController = new object();
+            object nativeContainer = new object();
+            object nativeVirtual = new object();
+            seatType.GetField("Borrowed").SetValue(hostSeat, true);
+            seatType.GetField("Native").SetValue(hostSeat, true);
+            seatType.GetField("Controller").SetValue(hostSeat, nativeController);
+            seatType.GetField("Container").SetValue(hostSeat, nativeContainer);
+            seatType.GetField("Virtual").SetValue(hostSeat, nativeVirtual);
+            Dictionary<string, float> hostLedger = (Dictionary<string, float>)
+                seatType.GetField("Ledger").GetValue(hostSeat);
+            hostLedger["res_wood"] = 314f;
+            purses["p0"] = hostSeat;
+
+            NetCoop.Enter("p2");
+            NetCoop.RegisterSquad(902);
+            NetCoop.RegisterNativeJob("save-A-draft", "farmland", 10f, 20f, 6f);
+            NetTreasury.Set("res_wood", 271f);
+            NetCoop.Exit();
+            NetCoop.ImportStructureOwners(new Dictionary<string, string>
+                { { "save-A-building", "p2" } });
+            NetCoop.RegisterControlledStructure("save-A-controlled", "p2", 10f, 20f, null);
+            NetBases.Register("save-A-hq", "p2", 10f, 20f, null);
+            NetPopulation.Import(new NetPopulation.SaveData
+                { People = new Dictionary<string, string> { { "save-A-person", "p2" } } });
+            NetPact.ImportPairs(new List<string> { "p0|p2" });
+            NetPact.ImportAlliances(new List<string> { "p0|p2" }, new List<string> { "p2>p0" });
+            NetTrade.Import(new List<NetTrade.Convoy>
+                { new NetTrade.Convoy { Id = 4, Owner = "p2", Target = "p0" } });
+            NetEnding.Import(new NetEnding.Paper { Day = 12, Orders = 7, Score = 30 });
+            NetMilestone.Import(2);
+            NetCoop.Arm();
+
+            NetCoop.Save(saveA);
+            NetCoop.Load(saveA);
+            bool restoredA = NetCoop.Owners.Contains("p2")
+                && NetCoop.OwnerOfSquad(902) == null && NetCoop.HasPendingJobs
+                && NetCoop.StructureOwner("save-A-controlled") == "p2"
+                && NetBases.Count == 1
+                && NetPopulation.Export().People.ContainsKey("save-A-person")
+                && NetPact.ExportAlliances().Count == 1
+                && NetTrade.Count == 1 && NetEnding.Current.Day == 12
+                && NetMilestone.Export() == 2;
+
+            NetCoop.RegisterControlledStructure("save-A-live-controlled", "p2", 11f, 21f, null);
+            NetCoop.Load(saveB);
+            bool clearedMissingSave = NetCoop.Owners.Count == 0
+                && NetCoop.SquadCount == 0 && !NetCoop.HasPendingJobs
+                && NetCoop.StructureOwner("save-A-building") == null
+                && NetCoop.StructureOwner("save-A-controlled") == null
+                && NetCoop.ControlledStructures.Count == 0
+                && NetBases.Count == 0 && NetPopulation.Export().People.Count == 0
+                && NetPact.ExportPairs().Count == 0 && NetPact.ExportAlliances().Count == 0
+                && NetPact.ExportAllianceOffers().Count == 0 && NetTrade.Count == 0
+                && NetEnding.Current.Day == 0 && NetMilestone.Export() == 0
+                && !purses.Contains("p2") && NetCoop.Armed;
+            object preservedHostSeat = purses["p0"];
+            bool hostTreasuryPreserved = ReferenceEquals(hostSeat, preservedHostSeat)
+                && ReferenceEquals(nativeController, seatType.GetField("Controller").GetValue(preservedHostSeat))
+                && ReferenceEquals(nativeContainer, seatType.GetField("Container").GetValue(preservedHostSeat))
+                && ReferenceEquals(nativeVirtual, seatType.GetField("Virtual").GetValue(preservedHostSeat))
+                && (bool)seatType.GetField("Borrowed").GetValue(preservedHostSeat)
+                && (bool)seatType.GetField("Native").GetValue(preservedHostSeat)
+                && hostLedger["res_wood"] == 314f;
+
+            NetCoop.Load(saveA);
+            NetCoop.Load(null);
+            bool emptyPathCleared = NetCoop.Owners.Count == 0
+                && NetCoop.SquadCount == 0 && NetBases.Count == 0
+                && NetPopulation.Export().People.Count == 0
+                && NetPact.ExportPairs().Count == 0 && NetTrade.Count == 0
+                && !purses.Contains("p2");
+
+            NetCoop.Load(saveA);
+            System.IO.Directory.CreateDirectory(saveB);
+            System.IO.File.WriteAllText(System.IO.Path.Combine(saveB, "coop.json"), "{broken-json");
+            NetCoop.Load(saveB);
+            bool unreadableSidecarCleared = NetCoop.Owners.Count == 0
+                && NetCoop.SquadCount == 0 && NetBases.Count == 0
+                && NetPopulation.Export().People.Count == 0 && NetTrade.Count == 0
+                && !purses.Contains("p2") && ReferenceEquals(hostSeat, purses["p0"]);
+            check("Co-op persistence: loading a save without a sidecar clears prior room state and preserves the host-owned treasury",
+                restoredA && clearedMissingSave && hostTreasuryPreserved
+                    && emptyPathCleared && unreadableSidecarCleared,
+                "restoredA=" + restoredA + " clearedMissing=" + clearedMissingSave
+                + " hostTreasuryPreserved=" + hostTreasuryPreserved
+                + " emptyPathCleared=" + emptyPathCleared
+                + " unreadableSidecarCleared=" + unreadableSidecarCleared);
+        }
+        finally
+        {
+            NetCoop.Reset(); NetPact.Reset(); NetTrade.Reset(); NetEnding.Reset();
+            NetMilestone.Reset(); NetBases.Reset(); NetPopulation.Reset();
+            purses.Clear();
+            typesResolved.SetValue(null, previousTypesResolved);
+            if (System.IO.Directory.Exists(root)) System.IO.Directory.Delete(root, true);
+        }
+    }
+
+    private static void CharacterDividerLifecycle(Action<string, bool, string> check)
+    {
+        const int vanillaDivider = 15;
+        Type characterType = typeof(Gameplay.Units.Characters.Character);
+        UnityEngine.Object[] oldCharacters;
+        bool hadRegistry = UnityEngine.Object.Registry.TryGetValue(characterType, out oldCharacters);
+        int oldDivider = Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames;
+        try
+        {
+            PerformanceEngine.Restore();
+            Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames = vanillaDivider;
+            UnityEngine.Object.Registry[characterType] = new UnityEngine.Object[0];
+            PerformanceEngine.Apply(new PerformanceSection
+            { Enabled = true, CharacterUpdateDivider = 30, TargetFrameRate = 0 }, false);
+            bool appliedBeforeCharacters = Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames == 30;
+
+            UnityEngine.Object.Registry[characterType] = new UnityEngine.Object[]
+                { new UnityEngine.Object() };
+            PerformanceEngine.Apply(new PerformanceSection
+            { Enabled = true, CharacterUpdateDivider = 12, TargetFrameRate = 0 }, false);
+            bool reloadPreservedSlots = Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames == 30;
+
+            PerformanceEngine.Restore();
+            bool restorePreservedSlots = Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames == 30;
+            int scansBeforeDisabledTicks = UnityEngine.Object.FindObjectsOfTypeCalls;
+            UnityEngine.Time.unscaledTime = 1f;
+            PerformanceEngine.Tick(new PerformanceSection { Enabled = false });
+            UnityEngine.Time.unscaledTime = 1.1f;
+            PerformanceEngine.Tick(new PerformanceSection { Enabled = false });
+            bool disabledTicksAreThrottled = UnityEngine.Object.FindObjectsOfTypeCalls
+                - scansBeforeDisabledTicks <= 1;
+
+            UnityEngine.Object.Registry[characterType] = new UnityEngine.Object[0];
+            UnityEngine.Time.unscaledTime = 10f;
+            PerformanceEngine.Tick(new PerformanceSection { Enabled = false });
+            bool restoredAfterCharactersGone = Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames == vanillaDivider;
+
+            check("性能：只在角色创建前设置分片，存活期间不改槽位且停用扫描限频",
+                appliedBeforeCharacters && reloadPreservedSlots && restorePreservedSlots
+                    && disabledTicksAreThrottled && restoredAfterCharactersGone,
+                "before=" + appliedBeforeCharacters + " reload=" + reloadPreservedSlots
+                + " restoreWhileAlive=" + restorePreservedSlots
+                + " throttled=" + disabledTicksAreThrottled
+                + " restoreAfterDespawn=" + restoredAfterCharactersGone);
+        }
+        finally
+        {
+            UnityEngine.Object.Registry.Remove(characterType);
+            if (hadRegistry) UnityEngine.Object.Registry[characterType] = oldCharacters;
+            Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames = oldDivider;
+            PerformanceEngine.Restore();
+        }
+    }
+
+    private static void DisabledPerformanceRestoresQuality(Action<string, bool, string> check)
+    {
+        int oldFrameRate = UnityEngine.Application.targetFrameRate;
+        int oldVSync = UnityEngine.QualitySettings.vSyncCount;
+        float oldLodBias = UnityEngine.QualitySettings.lodBias;
+        try
+        {
+            PerformanceEngine.Restore();
+            UnityEngine.Application.targetFrameRate = 53;
+            UnityEngine.QualitySettings.vSyncCount = 2;
+            UnityEngine.QualitySettings.lodBias = 1.4f;
+            PerformanceEngine.Apply(new PerformanceSection
+            { Enabled = true, UseGameFpsHandler = false, TargetFrameRate = 24,
+              VSyncCount = 0, LodBias = 0.5f, CharacterUpdateDivider = 0 }, false);
+            bool optimized = UnityEngine.Application.targetFrameRate == 24
+                && UnityEngine.QualitySettings.vSyncCount == 0
+                && UnityEngine.QualitySettings.lodBias == 0.5f;
+
+            PerformanceEngine.Tick(new PerformanceSection { Enabled = false });
+            bool restored = UnityEngine.Application.targetFrameRate == 53
+                && UnityEngine.QualitySettings.vSyncCount == 2
+                && Math.Abs(UnityEngine.QualitySettings.lodBias - 1.4f) < 0.001f;
+            check("performance layer disable restores its captured frame-rate and quality settings",
+                optimized && restored,
+                "optimized=" + optimized + " restored=" + restored
+                + " fps=" + UnityEngine.Application.targetFrameRate
+                + " vsync=" + UnityEngine.QualitySettings.vSyncCount
+                + " lod=" + UnityEngine.QualitySettings.lodBias);
+        }
+        finally
+        {
+            PerformanceEngine.Restore();
+            UnityEngine.Application.targetFrameRate = oldFrameRate;
+            UnityEngine.QualitySettings.vSyncCount = oldVSync;
+            UnityEngine.QualitySettings.lodBias = oldLodBias;
+        }
+    }
+
+    private static void PerformanceRestoresOnlyOwnedChanges(Action<string, bool, string> check)
+    {
+        Type type = typeof(VolumetricFogAndMist.VolumetricFog);
+        UnityEngine.Object[] oldComponents;
+        bool hadRegistry = UnityEngine.Object.Registry.TryGetValue(type, out oldComponents);
+        bool hadFps = PlayerPrefs.HasKey("FrameRateTarget");
+        int oldFps = PlayerPrefs.GetInt("FrameRateTarget");
+        try
+        {
+            PerformanceEngine.Restore();
+            PlayerPrefs.DeleteKey("FrameRateTarget");
+            var alreadyOff = new VolumetricFogAndMist.VolumetricFog { enabled = false };
+            var turnedOff = new VolumetricFogAndMist.VolumetricFog { enabled = true };
+            UnityEngine.Object.Registry[type] = new UnityEngine.Object[] { alreadyOff, turnedOff };
+            PerformanceEngine.Apply(new PerformanceSection
+            {
+                Enabled = true, UseGameFpsHandler = false, TargetFrameRate = 24,
+                CharacterUpdateDivider = 0, DisableHeavyPostProcessing = true,
+                DisableComponents = new List<string> { type.FullName }
+            }, false);
+            bool disabled = !alreadyOff.enabled && !turnedOff.enabled;
+            PerformanceEngine.Restore();
+            check("性能恢复：保持游戏原先关闭的特效，只重新开启Mod关掉的对象",
+                disabled && !alreadyOff.enabled && turnedOff.enabled,
+                "originallyOff=" + alreadyOff.enabled + " originallyOn=" + turnedOff.enabled);
+            check("性能恢复：原先未保存帧率上限时恢复游戏默认设置",
+                !PlayerPrefs.HasKey("FrameRateTarget"),
+                "hasPreference=" + PlayerPrefs.HasKey("FrameRateTarget"));
+
+            var section = new PerformanceSection
+            {
+                Enabled = true, TargetFrameRate = 0, CharacterUpdateDivider = 0,
+                DisableHeavyPostProcessing = true, HeavyComponentRescanSeconds = 1,
+                DisableComponents = new List<string> { type.FullName }
+            };
+            PerformanceEngine.Apply(section, false);
+            section.DisableHeavyPostProcessing = false;
+            PerformanceEngine.Apply(section, false);
+            check("性能恢复：单独取消重特效优化立即恢复画面组件",
+                turnedOff.enabled && !alreadyOff.enabled,
+                "originallyOff=" + alreadyOff.enabled + " originallyOn=" + turnedOff.enabled);
+            PerformanceEngine.Restore();
+
+            section.DisableHeavyPostProcessing = true;
+            UnityEngine.Time.time = 100f;
+            PerformanceEngine.Apply(section, false);
+            PerformanceEngine.Restore();
+            var runner = new ModPackRunner();
+            typeof(ModPackRunner).GetField("_config", BindingFlags.NonPublic | BindingFlags.Instance)
+                .SetValue(runner, new ModPackConfig { Enabled = false, Performance = section });
+            UnityEngine.Time.time = 200f;
+            typeof(ModPackRunner).GetMethod("Update", BindingFlags.NonPublic | BindingFlags.Instance)
+                .Invoke(runner, null);
+            check("性能恢复：总开关关闭后每帧驱动不会重新关闭原生特效",
+                turnedOff.enabled && !alreadyOff.enabled,
+                "originallyOff=" + alreadyOff.enabled + " originallyOn=" + turnedOff.enabled);
+        }
+        finally
+        {
+            PerformanceEngine.Restore();
+            if (hadRegistry) UnityEngine.Object.Registry[type] = oldComponents;
+            else UnityEngine.Object.Registry.Remove(type);
+            if (hadFps) PlayerPrefs.SetInt("FrameRateTarget", oldFps);
+            else PlayerPrefs.DeleteKey("FrameRateTarget");
         }
     }
 }

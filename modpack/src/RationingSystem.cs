@@ -116,6 +116,13 @@ namespace IFZ.ModPack
 
         public static bool Applied { get { return _applied; } }
 
+        public static void ResetSession()
+        {
+            _checkAccum = 0f;
+            _lastSample = -1f;
+            RationingState.Reset();
+        }
+
         public static int Apply(ModPackConfig cfg)
         {
             RemoveAll();
@@ -191,9 +198,7 @@ namespace IFZ.ModPack
             catch (Exception e) { ModPackLog.Warn("rationing unpatch failed: " + e.Message); }
             _applied = false;
             _s = null;
-            _checkAccum = 0f;
-            _lastSample = -1f;
-            RationingState.Reset();
+            ResetSession();
         }
 
         /// <summary>Never raises consumption: a stricter manual law stays in effect.</summary>

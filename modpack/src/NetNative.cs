@@ -54,7 +54,7 @@ namespace IFZ.ModPack
         private static PropertyInfo _cursorBuilding;   // PartialAdaptCursor.Building
         private static PropertyInfo _extraAdapt;       // PartialAdaptCursor.IsExtraAdapt
         private static PropertyInfo _currentDraft;     // AdaptController.CurrentDraft
-        private static MethodInfo _wallCreate;         // WallFactory.Create(prefab, pos, rot, isGenerated)
+        private static MethodInfo _wallBuild;          // Wall.StartBuilding(draft, onBuilt)
 
         private static bool _bound;
         private static string _why = "not bound";
@@ -64,6 +64,8 @@ namespace IFZ.ModPack
 
         /// <summary>Send a placement order (draftId, kind, x, z).</summary>
         public static Action<string, string, float, float> OrderBuild;
+        public static Action<string, string, float, float, float, float> OrderBuildGeometry;
+        public static Action<string, string, float, float, float, float, int> OrderBuildRequest;
 
         /// <summary>Send an adoption order (draftId, x, z).</summary>
         public static Action<string, float, float> OrderAdopt;
@@ -91,7 +93,7 @@ namespace IFZ.ModPack
         public static bool PartialLive { get { return _partialHook != null; } }
 
         /// <summary>True when player-placed walls are forwarded too.</summary>
-        public static bool WallLive { get { return _wallCreate != null; } }
+        public static bool WallLive { get { return _wallBuild != null; } }
 
         // ------------------------------------------------------------- binding
 
@@ -197,6 +199,7 @@ namespace IFZ.ModPack
         /// <summary>The drag-a-floor claim: cursor value, target building and blueprint.</summary>
         private static void BindPartialCursor()
         {
+            _wallBuild = null;
             try
             {
                 Type cursor = ReflectionUtil.FindType("UI.PartialAdaptCursor");
@@ -215,14 +218,14 @@ namespace IFZ.ModPack
                 if (adapt != null)
                     _currentDraft = adapt.GetProperty("CurrentDraft",
                         BindingFlags.Public | BindingFlags.Instance);
-                Type walls = ReflectionUtil.FindType("Gameplay.Rebuilding.Walls.WallFactory");
+                Type walls = ReflectionUtil.FindType("Gameplay.Rebuilding.Walls.Wall");
                 if (walls != null)
                 {
                     foreach (MethodInfo m in walls.GetMethods(BindingFlags.Public | BindingFlags.Instance))
                     {
                         ParameterInfo[] ps = m.GetParameters();
-                        if (m.Name != "Create" || ps.Length != 4) continue;
-                        _wallCreate = m;
+                        if (m.Name != "StartBuilding" || ps.Length != 2) continue;
+                        _wallBuild = m;
                         break;
                     }
                 }
@@ -275,13 +278,13 @@ namespace IFZ.ModPack
                     ModPackLog.Warn("native hook " + target.DeclaringType.Name + ": " + e.Message);
                 }
             }
-            if (_wallCreate != null)
+            if (_wallBuild != null)
             {
                 MethodInfo wallPost = typeof(NetNative).GetMethod("WallPost",
                     BindingFlags.NonPublic | BindingFlags.Static);
                 try
                 {
-                    harmony.Patch(_wallCreate, null, new HarmonyLib.HarmonyMethod(wallPost));
+                    harmony.Patch(_wallBuild, null, new HarmonyLib.HarmonyMethod(wallPost));
                     ok++;
                 }
                 catch (Exception e) { ModPackLog.Warn("native hook wall: " + e.Message); }
@@ -332,8 +335,11 @@ namespace IFZ.ModPack
         {
             Uninstall();
             PlacementHooks.Clear();
+            _wallBuild = null;
             ShouldRoute = null;
             OrderBuild = null;
+            OrderBuildGeometry = null;
+            OrderBuildRequest = null;
             OrderAdopt = null;
             OrderPartial = null;
             OrderPartialGeometry = null;
@@ -365,12 +371,11 @@ namespace IFZ.ModPack
             OnPartialReleased(__instance);
         }
 
-        /// <summary>Harmony postfix on WallFactory.Create(prefab, pos, rot, isGenerated).</summary>
-        private static void WallPost(object __result, object[] __args)
+        /// <summary>Wall creation is a preview; StartBuilding commits its draft and geometry.</summary>
+        private static void WallPost(object __instance)
         {
-            bool playerPlaced = __args != null && __args.Length > 3 && __args[3] is bool
-                                && (bool)__args[3];
-            OnWallPlaced(__result, playerPlaced);
+            bool generated = object.Equals(GameBridge.Member(__instance, "IsGenerated"), true);
+            OnWallPlaced(__instance, !generated);
         }
 
         /// <summary>
@@ -379,7 +384,7 @@ namespace IFZ.ModPack
         /// </summary>
         public static void OnWallPlaced(object wall, bool playerPlaced)
         {
-            if (!playerPlaced || wall == null)
+            if (!playerPlaced || wall == null || NetBuild.Materializing || !NetBuild.NativeWorldReady())
             {
                 Skipped++;
                 return;
@@ -405,7 +410,7 @@ namespace IFZ.ModPack
         /// </summary>
         public static void OnPlaced(object structure, bool placeObject)
         {
-            if (!placeObject || structure == null)
+            if (!placeObject || structure == null || NetBuild.Materializing)
             {
                 Skipped++;
                 return;
@@ -520,11 +525,17 @@ namespace IFZ.ModPack
                     return;
                 }
 
+                if (OrderBuildRequest == null && OrderBuildGeometry == null && OrderBuild == null)
+                { Fail("没有下单通道"); return; }
+                float rotation, scaleX;
+                if (!NetSync.ReadPlacement(structure, out rotation, out scaleX))
+                { Fail("建筑朝向或长度无效"); return; }
                 // the local structure becomes the drawing of the host's building; the
                 // host's confirmation is adopted onto this same object (no duplicate).
-                if (RegisterLocal != null) RegisterLocal(structure, id, kind, x, z);
-                if (OrderBuild == null) { Fail("没有下单通道"); return; }
-                OrderBuild(id, kind, x, z);
+                int localHandle = RegisterLocal == null ? 0 : RegisterLocal(structure, id, kind, x, z);
+                if (OrderBuildRequest != null) OrderBuildRequest(id, kind, x, z, rotation, scaleX, localHandle);
+                else if (OrderBuildGeometry != null) OrderBuildGeometry(id, kind, x, z, rotation, scaleX);
+                else OrderBuild(id, kind, x, z);
                 Routed++;
                 ModPackLog.Info("native order: " + id + " at "
                                 + x.ToString("0") + "," + z.ToString("0"));

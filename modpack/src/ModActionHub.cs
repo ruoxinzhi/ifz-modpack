@@ -26,7 +26,10 @@ namespace IFZ.ModPack
             }
             List<KeyValuePair<string, Action>> actions = ModPackHud.AvailableActions();
             string text = ComposeText(actions);
-            if (!DecisionPanel.ShowActions(text, "Mod 操作", actions, null))
+            bool shown = actions == null || actions.Count == 0
+                ? DecisionPanel.ShowMessage(text, "Mod 操作", "关闭", null)
+                : DecisionPanel.ShowActions(text, "Mod 操作", actions, null);
+            if (!shown)
             {
                 NetPatches.PushNotice("官方弹窗暂时打不开，操作没被触发", 6f);
                 return false;

@@ -102,14 +102,22 @@ namespace IFZ.ModPack
         public static int TotalEvents { get { return _totalEvents; } }
         public static int CountOf(ColonyEventType type) { return Counts[(int)type]; }
 
+        public static void ResetSession()
+        {
+            LastEvent = ColonyEventType.None;
+            ColdUntil = 0f;
+            _totalEvents = 0;
+            Array.Clear(Counts, 0, Counts.Length);
+            // The old world's day can still be visible during SaveHandler.Init.
+            // The first hour callback schedules against the new world's actual day.
+            NextEventDay = 0;
+        }
+
         public static void Arm(EventSection settings, int today)
         {
             Settings = settings;
             Armed = settings != null && settings.Enabled;
-            LastEvent = ColonyEventType.None;
-            ColdUntil = 0f;
-            _totalEvents = 0;
-            for (int i = 0; i < Counts.Length; i++) Counts[i] = 0;
+            ResetSession();
             NextEventDay = Armed
                 ? today + EventMath.NextDelayDays(settings.MinDaysBetweenEvents,
                                                   settings.MaxDaysBetweenEvents, 0.5f)
@@ -203,6 +211,11 @@ namespace IFZ.ModPack
         private static EventSection _s;
 
         public static bool Applied { get { return _applied; } }
+
+        public static void ResetSession()
+        {
+            ColonyEventDirector.ResetSession();
+        }
 
         public static int Apply(ModPackConfig cfg)
         {

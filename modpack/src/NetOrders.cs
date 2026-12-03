@@ -256,6 +256,8 @@ namespace IFZ.ModPack
                 ? NetHost.GroupByHandle(intent.TargetHandle)
                 : intent.Kind == Enter || intent.Kind == AttackBuilding
                     ? NetBasesPatches.FindBuilding(intent.StructureKey) : null;
+            if (intent.Kind == Enter && !GameBridge.Alive(target))
+                target = FindConvoy(intent.StructureKey);
             if (intent.Kind == ReturnHome)
             {
                 NetBases.Base home = NetBases.Of(mine);
@@ -290,7 +292,8 @@ namespace IFZ.ModPack
                 if (order == null) return "原生指令参数不可用";
                 if (intent.Kind == Enter)
                 {
-                    FieldInfo point = orderType.GetField("MoveToPosition");
+                    FieldInfo point = orderType.GetField(typeName == "MoveToConvoyStructureOrder"
+                        ? "ClickPosition" : "MoveToPosition");
                     if (point != null) point.SetValue(order, new UnityEngine.Vector3(intent.X, 0f, intent.Z));
                 }
                 object handler = GameBridge.Member(group, "OrdersHandlers");
@@ -308,6 +311,24 @@ namespace IFZ.ModPack
                 return null;
             }
             catch (Exception e) { return "小队操作失败：" + (e.InnerException ?? e).Message; }
+        }
+
+        private static object FindConvoy(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return null;
+            object controller = GameBridge.Resolve("Gameplay.Rebuilding.Towers.ConvoyStructureController");
+            if (!GameBridge.Alive(controller)) return null;
+            try
+            {
+                MethodInfo get = controller.GetType().GetMethod("GetById", new[] { typeof(string) });
+                object convoy = get == null ? null : get.Invoke(controller, new object[] { key });
+                return GameBridge.Alive(convoy) ? convoy : null;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("convoy order target: " + (e.InnerException ?? e).Message);
+                return null;
+            }
         }
 
         public static bool GuardSelectionPrefix(object __instance)

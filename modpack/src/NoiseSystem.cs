@@ -147,6 +147,12 @@ namespace IFZ.ModPack
 
         public static bool Applied { get { return _applied; } }
 
+        public static void ResetSession()
+        {
+            NoiseHeat.Reset();
+            _lastTickSample = -1f;
+        }
+
         public static int Apply(ModPackConfig cfg)
         {
             RemoveAll();

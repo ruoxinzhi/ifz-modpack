@@ -189,8 +189,12 @@ namespace Gameplay.Units.Characters
         private void OnSuccessfulAttack(object opponent, object weaponToUse) { }
     }
 
-    public class Character
+    public class Character : UnityEngine.Object
     {
+        private int _currentUpdateFrame;
+        private static int _nextUpdateSlot;
+        public int CachedUpdateSlot { get; set; }
+        public int NativeUpdateCount { get; private set; }
         public Gameplay.Units.Health Health { get; private set; }
         public string Id { get; set; }
         public string Fraction { get; private set; }
@@ -199,12 +203,30 @@ namespace Gameplay.Units.Characters
         public Gameplay.Rebuilding.Structure Enterable;
         public bool IsSoldier { get; set; }
 
-        public Character() { Health = new Gameplay.Units.Health(); }
+        public Character()
+        {
+            Health = new Gameplay.Units.Health();
+            int maxFrames = Math.Max(1, UpdateFrameProvider.MaxFrames);
+            _nextUpdateSlot = (_nextUpdateSlot + 1) % maxFrames;
+            CachedUpdateSlot = _nextUpdateSlot;
+        }
 
         public Character(string fraction)
         {
             Health = new Gameplay.Units.Health();
             Fraction = fraction;
+            int maxFrames = Math.Max(1, UpdateFrameProvider.MaxFrames);
+            _nextUpdateSlot = (_nextUpdateSlot + 1) % maxFrames;
+            CachedUpdateSlot = _nextUpdateSlot;
+        }
+
+        public bool AdvanceNativeUpdateFrame()
+        {
+            int maxFrames = Math.Max(1, UpdateFrameProvider.MaxFrames);
+            _currentUpdateFrame = (_currentUpdateFrame + 1) % maxFrames;
+            if (_currentUpdateFrame != CachedUpdateSlot) return false;
+            NativeUpdateCount++;
+            return true;
         }
 
         public bool ReceiveDamage(object attackedWith, float dmg,
@@ -891,6 +913,7 @@ public static class Program
             File.WriteAllText(Path.Combine(cfgDir, "modpack.json"), "{}");
             UnityEngine.Application.dataPath = data;
             UnityEngine.Application.persistentDataPath = root;
+            ModPackLog.InitializeOnMainThread();
             UnityEngine.QualitySettings.lodBias = 1.5f;
             UnityEngine.QualitySettings.vSyncCount = 1;
             UnityEngine.QualitySettings.shadowDistance = 150f;
@@ -1038,6 +1061,9 @@ public static class Program
             Check("F-003 Reload runs config + Harmony + performance engines",
                   Logged("ready | overrides=") && Logged("harmony patches applied: 2/2")
                   && Logged("quality:"), "log lines: " + UnityEngine.Debug.Messages.Count);
+            Check("玩法存档：实际配置重载安装原生存读档四个钩子",
+                  HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") == 4,
+                  "独立存档测试通过后，正式ApplyAll也必须安装边界钩子");
             Check("F-002 first apply = 100 x 1.25", Math.Abs(s.chanceToDieBySickness - 125f) < 0.001f,
                   "value=" + s.chanceToDieBySickness);
             Check("add / set modes work", s.daysToEndSickness == 12
@@ -1049,7 +1075,7 @@ public static class Program
             Check("F-005 set without Value warns and skips",
                   Logged("set override without Value"), "warn recorded");
             Check("config overrides applied: 3/5", Logged("config overrides applied: 3/5"), "");
-            Check("Harmony patches active = 2", HarmonyLib.Harmony.Active.Count == 2,
+            Check("Harmony patches active = 2", HarmonyLib.Harmony.CountFor("ifz.modpack") == 2,
                   "active=" + HarmonyLib.Harmony.Active.Count);
             Check("post-processing component disabled", !fog.enabled, "enabled=" + fog.enabled);
 
@@ -1065,7 +1091,8 @@ public static class Program
                   Math.Abs(s.chanceToDieBySickness - 125f) < 0.001f,
                   "value=" + s.chanceToDieBySickness);
             Check("F-003 60x Reload does not stack Harmony patches",
-                  HarmonyLib.Harmony.Active.Count == 2,
+                  HarmonyLib.Harmony.CountFor("ifz.modpack") == 2
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") == 4,
                   "active=" + HarmonyLib.Harmony.Active.Count);
 
             // ---- changing a factor recomputes from the pristine baseline ----
@@ -1101,7 +1128,8 @@ public static class Program
             ModPackBootstrap.Reload();
             Check("re-enable re-applies exactly once (100 x 1.25)",
                   Math.Abs(s.chanceToDieBySickness - 125f) < 0.001f
-                  && HarmonyLib.Harmony.Active.Count == 2 && !fog.enabled,
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack") == 2
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") == 4 && !fog.enabled,
                   "value=" + s.chanceToDieBySickness);
 
             for (int i = 0; i < 60; i++) ConfigOverrideEngine.Apply(current);
@@ -1487,6 +1515,24 @@ public static class Program
             Check("Stage 13 stress also slows work",
                   Math.Abs(VeterancyControl.EfficiencyFor(vh, vet) - 0.9f) < 0.001f,
                   "eff=" + VeterancyControl.EfficiencyFor(vh, vet));
+            VeterancyControl.Reset();
+
+            object[] manyVeterans = new object[520];
+            manyVeterans[0] = new object();
+            for (int i = 0; i < 3; i++)
+                VeterancyControl.AddKill(manyVeterans[0], new object(), vet);
+            for (int i = 1; i < manyVeterans.Length; i++)
+            {
+                manyVeterans[i] = new object();
+                VeterancyControl.Ensure(manyVeterans[i], new object());
+            }
+            Check("Stage 13 large colonies retain veteran progress past 512 tracked residents",
+                  VeterancyControl.Tracked == manyVeterans.Length
+                  && VeterancyControl.Get(manyVeterans[0]) != null
+                  && VeterancyControl.Get(manyVeterans[0]).Kills == 3
+                  && VeterancyControl.Get(manyVeterans[0]).Rank == 1,
+                  "tracked=" + VeterancyControl.Tracked + " firstRank="
+                  + (VeterancyControl.Get(manyVeterans[0]) == null ? -1 : VeterancyControl.Get(manyVeterans[0]).Rank));
             VeterancyControl.Reset();
 
             // --- rationing ---
@@ -2030,8 +2076,9 @@ public static class Program
                   "rewinds=" + FrameBudget.Rewinds + " samples=" + FrameBudget.Samples
                   + " before=" + samplesBeforeRewind);
 
-            // Official unit update divider. It is a real field with real consumers, not a knob
-            // that only exists in a config file.
+            // The native Character caches its slot in Awake. A divider change to a smaller
+            // value can make cached slots unreachable, so the performance layer may tune
+            // before creation but must never rewrite it once Characters exist.
             PerformanceSection dividerSection = new PerformanceSection
             {
                 Enabled = true,
@@ -2040,13 +2087,65 @@ public static class Program
                 MinRepathIntervalGts = 0f,
                 DisableHeavyPostProcessing = false,
             };
-            PerformanceEngine.Apply(dividerSection, false);
-            int dividerApplied = Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames;
-            PerformanceEngine.Restore();
-            int dividerRestored = Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames;
-            Check("Stage 17 the official unit divider is written and fully restored",
-                  dividerApplied == 30 && dividerRestored == 15,
-                  "applied=" + dividerApplied + " restored=" + dividerRestored);
+            Type characterType = typeof(Gameplay.Units.Characters.Character);
+            UnityEngine.Object[] oldCharacters;
+            bool hadCharacters = UnityEngine.Object.Registry.TryGetValue(characterType, out oldCharacters);
+            int oldDivider = Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames;
+            try
+            {
+                // Before the first Character is created, changing the official divider is
+                // safe: Character.Awake() caches its slot from the current MaxFrames value.
+                UnityEngine.Object.Registry[characterType] = new UnityEngine.Object[0];
+                Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames = 15;
+                PerformanceEngine.Apply(dividerSection, false);
+                int dividerBeforeCharacter = Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames;
+                PerformanceEngine.Restore();
+                int dividerAfterPrecreationRestore = Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames;
+
+                // Model an existing resident with the last slot in a 30-frame cycle. If a
+                // later re-apply shrinks the cycle to 15, this resident can never match its
+                // cached slot and its native per-character work stops running.
+                UnityEngine.Object.Registry[characterType] =
+                    new UnityEngine.Object[]
+                    {
+                        new Gameplay.Units.Characters.Character { CachedUpdateSlot = 29 }
+                    };
+                Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames = 30;
+                PerformanceSection smallerDivider = new PerformanceSection
+                {
+                    Enabled = true,
+                    CharacterUpdateDivider = 15,
+                    AdaptiveFrameBudget = false,
+                    MinRepathIntervalGts = 0f,
+                    DisableHeavyPostProcessing = false,
+                };
+                PerformanceEngine.Apply(smallerDivider, false);
+                int dividerAfterCharacter = Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames;
+                var existingResident = (Gameplay.Units.Characters.Character)
+                    UnityEngine.Object.Registry[characterType][0];
+                for (int i = 0; i < 60; i++) existingResident.AdvanceNativeUpdateFrame();
+                int nativeUpdates = existingResident.NativeUpdateCount;
+                PerformanceEngine.Restore();
+                int dividerAfterRestore = Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames;
+                Check("Stage 17 population divider never strands a cached resident slot",
+                      dividerBeforeCharacter == 30
+                      && dividerAfterPrecreationRestore == 15
+                      && dividerAfterCharacter == 30
+                      && nativeUpdates == 2
+                      && dividerAfterRestore == 30,
+                      "beforeCharacter=" + dividerBeforeCharacter
+                      + " precreationRestore=" + dividerAfterPrecreationRestore
+                      + " afterCharacter=" + dividerAfterCharacter
+                      + " nativeUpdates=" + nativeUpdates
+                      + " afterRestore=" + dividerAfterRestore);
+            }
+            finally
+            {
+                UnityEngine.Object.Registry.Remove(characterType);
+                if (hadCharacters) UnityEngine.Object.Registry[characterType] = oldCharacters;
+                Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames = oldDivider;
+                PerformanceEngine.Restore();
+            }
 
             // Heavy-component rescan must survive a clock rewind (F-008 pattern).
             PerformanceSection scanSection = new PerformanceSection
@@ -2433,7 +2532,7 @@ public static class Program
             FactionControl.OnDay(9, fac);          // 8 days later -> +0.08 recovery, demand due
             DecisionPanel.Tick();                   // promote the queued demand to the screen
             Check("Stage 20 a demand appears with three-level hierarchy: bold title, amber numbers, muted footer",
-                  FactionControl.HasDemand && DecisionPanel.Active
+                  FactionControl.HasDemand && DecisionPanel.Current != null
                   && DecisionPanel.Text.Contains("<b>")
                   && DecisionPanel.Text.Contains("提出诉求")
                   && DecisionPanel.Text.Contains("<color=#E8C47A>")
@@ -2522,10 +2621,20 @@ public static class Program
                   facHooks == 1 && FactionPatches.Applied
                   && HarmonyLib.Harmony.CountFor("ifz.modpack.faction") == 1,
                   "hooks=" + facHooks);
+            DecisionPanel.Reset();
+            DecisionPanel.Push(new Decision { Id = "faction_current_test", Title = "派系诉求" });
+            DecisionPanel.Push(new Decision { Id = "faction_queued_test", Title = "另一条派系诉求" });
+            DecisionPanel.Push(new Decision { Id = "update_notice_test", Title = "更新提示" });
+            DecisionPanel.Tick();
             FactionPatches.RemoveAll();
-            Check("Stage 20 teardown clears the ledger and the decision queue",
-                  !FactionPatches.Applied && !DecisionPanel.Active
-                  && FactionControl.Loyalty(Faction.Workers) == 0f, "");
+            Check("Stage 20 teardown removes faction prompts but preserves other systems",
+                  !FactionPatches.Applied && FactionControl.Loyalty(Faction.Workers) == 0f
+                  && DecisionPanel.Current != null
+                  && DecisionPanel.Current.Id == "update_notice_test" && DecisionPanel.Pending == 1,
+                  "active=" + DecisionPanel.Active + " current="
+                  + (DecisionPanel.Current == null ? "(none)" : DecisionPanel.Current.Id)
+                  + " pending=" + DecisionPanel.Pending);
+            DecisionPanel.Reset();
 
             // ---- Stage 21: build freedom -----------------------------------------
             BuildSection bf = new BuildSection();
@@ -3524,8 +3633,10 @@ public static class Program
             fxD.OnExpire = delegate { fxExpired++; };
             DecisionPanel.Push(fxD);
             FactionPatches.Tick();
+            DecisionPanel.Tick();
             Controllers.Time.TimeController.Day = 4;
             FactionPatches.Tick();
+            DecisionPanel.Tick();
             Check("Stage 31 F-003 cards expire without the faction layer",
                   fxExpired == 1, "expired=" + fxExpired);
 
@@ -3781,26 +3892,39 @@ public static class Program
             Check("Stage 32 a valid spend moves the ledger",
                   NetCoop.Balance("res_wood") == 120f, "");
 
-            // construction: paid start, game-hour progress, one completion call
+            // A new order must use native construction; missing bindings cannot
+            // charge the ledger and create an invisible shadow site.
             string err32 = NetCoop.StartBuild("bld_farm", "farmland", 12f, 30f, 30f, 10f, 2f);
-            Check("Stage 32 an affordable site starts and pays the ledger",
-                  err32 == null && NetCoop.Balance("res_wood") == 90f
-                  && NetCoop.Balance("res_ammo") == 110f && NetCoop.Jobs.Count == 1,
+            Check("Stage 32 a new site without native construction is refused without charging or queuing",
+                  err32 != null && NetCoop.Balance("res_wood") == 120f
+                  && NetCoop.Balance("res_ammo") == 120f && NetCoop.Jobs.Count == 0,
                   "err=" + err32);
             string poor32 = NetCoop.StartBuild("bld_tower", "tower", 0f, 0f, 30f, 999f, 2f);
-            Check("Stage 32 an unaffordable site refunds the first draw",
-                  poor32 != null && NetCoop.Balance("res_wood") == 90f
-                  && NetCoop.Balance("res_ammo") == 110f && NetCoop.Jobs.Count == 1,
+            Check("Stage 32 a refused site cannot partially spend the ledger",
+                  poor32 != null && NetCoop.Balance("res_wood") == 120f
+                  && NetCoop.Balance("res_ammo") == 120f && NetCoop.Jobs.Count == 0,
                   "err=" + poor32);
+
+            // Already paid jobs from older releases remain a supported save format.
+            string dir32 = Path.Combine(Path.GetTempPath(), "ifz-coop-probe");
+            NetTreasury.Set("res_wood", 90f); NetTreasury.Set("res_ammo", 110f);
+            var legacy32 = Newtonsoft.Json.Linq.JObject.Parse(NetCoop.CaptureSaveSnapshot());
+            legacy32["Seats"][NetCoop.CurrentOwner]["Jobs"] = Newtonsoft.Json.Linq.JArray.FromObject(new[]
+            {
+                new { DraftId = "bld_farm", Kind = "farmland", X = 12f, Z = 30f,
+                    Rotation = 137f, ScaleX = 1.2f, HoursTotal = 2f, HoursDone = 0f, Native = false }
+            });
+            NetCoop.WriteSaveSnapshot(dir32, legacy32.ToString()); NetCoop.Load(dir32);
 
             int completed32 = 0;
             string builtId32 = null;
             CoopEnv env32 = new CoopEnv
             {
-                CreateBuilding = delegate(string draftId, string kind, float x, float z)
+                CreateBuilding = delegate(string draftId, string kind, float x, float z, float rotation, float scaleX)
                 {
                     completed32++;
-                    builtId32 = draftId + "@" + x.ToString("0") + "," + z.ToString("0");
+                    builtId32 = draftId + "@" + x.ToString("0") + "," + z.ToString("0")
+                        + "@" + rotation.ToString("0") + "," + scaleX.ToString("0.0", CultureInfo.InvariantCulture);
                     return null;
                 }
             };
@@ -3811,18 +3935,26 @@ public static class Program
             NetCoop.TickJobs(now32, env32);
             now32 += 3600f;                                 // second hour: job finishes
             NetCoop.TickJobs(now32, env32);
-            Check("Stage 32 a site completes after its game-hours and calls the world once",
+            Check("Stage 32 an already paid legacy site completes once after its game-hours without charging again",
                   completed32 == 1 && NetCoop.Jobs.Count == 0
-                  && builtId32 == "bld_farm@12,30", "built=" + builtId32);
+                  && builtId32 == "bld_farm@12,30@137,1.2"
+                  && NetCoop.Balance("res_wood") == 90f && NetCoop.Balance("res_ammo") == 110f,
+                  "built=" + builtId32);
 
             // rewind guard: a loaded older save must not fast-forward the sites
-            string err32b = NetCoop.StartBuild("bld_tower", "tower", 5f, 6f, 30f, 10f, 2f);
+            legacy32["Seats"][NetCoop.CurrentOwner]["Jobs"] = Newtonsoft.Json.Linq.JArray.FromObject(new[]
+            {
+                new { DraftId = "bld_tower", Kind = "tower", X = 5f, Z = 6f,
+                    Rotation = 91f, ScaleX = 1f, HoursTotal = 2f, HoursDone = 0f, Native = false }
+            });
+            NetCoop.WriteSaveSnapshot(dir32, legacy32.ToString()); NetCoop.Load(dir32);
+            NetCoop.TickJobs(now32, env32);
             now32 -= 7200f;                                 // big rewind (2 hours back)
             NetCoop.TickJobs(now32, env32);
             now32 += 3600f;
             NetCoop.TickJobs(now32, env32);
             Check("Stage 32 a rewind does not fast-forward construction",
-                  err32b == null && NetCoop.Jobs.Count == 1
+                  NetCoop.Jobs.Count == 1
                   && NetCoop.Jobs[0].HoursDone < 2f,
                   "done=" + (NetCoop.Jobs.Count > 0
                       ? NetCoop.Jobs[0].HoursDone : -1f));
@@ -3845,12 +3977,17 @@ public static class Program
                   giftB32 && afterHost32 > beforeHost32, "delta=" + (afterHost32 - beforeHost32));
 
             // persistence round trip
-            string dir32 = Path.Combine(Path.GetTempPath(), "ifz-coop-probe");
             NetCoop.Save(dir32);
             NetCoop.Reset();
             NetCoop.Load(dir32);
             Check("Stage 32 the colony file round trips beside the save",
                   NetCoop.Balance("res_food_rations") > 0f && NetCoop.Jobs.Count == 1, "");
+            legacy32["Seats"][NetCoop.CurrentOwner]["Jobs"][0]["Paid"] = false;
+            NetCoop.WriteSaveSnapshot(dir32, legacy32.ToString()); NetCoop.Load(dir32);
+            NetCoop.TickJobs(100f, env32); NetCoop.TickJobs(100000f, env32);
+            Check("Stage 32 an explicitly unpaid legacy site cannot become a free completed building",
+                  NetCoop.Jobs.Count == 0 && completed32 == 1,
+                  "unpaid serialized jobs are rejected instead of being migrated as already paid");
             NetCoop.Reset();
 
             // colony commands ride the same wire discipline
@@ -3875,8 +4012,8 @@ public static class Program
                 rr.U16();
                 return rr.Bool();
             };
-            Check("Stage 32 colony commands execute through the same bridge",
-                  ok32(b1) && NetCoop.Jobs.Count == 1 && NetCoop.Balance("res_wood") == 120f
+            Check("Stage 32 colony commands refuse unavailable native construction while gifts and movement still work",
+                  !ok32(b1) && NetCoop.Jobs.Count == 0 && NetCoop.Balance("res_wood") == 150f
                   && ok32(g1) && NetCoop.Balance("res_ammo") > 120f
                   && ok32(s1), "");
             NetCoop.Reset();
@@ -6561,13 +6698,13 @@ public static class Program
 
             siege68[0] = new GroupState { Handle = 51, X = 10f, Z = 0f, Members = 5 };
             int captured68 = NetWar.Tick(NetWar.CaptureSeconds + 1f);
-            Check("Stage 68 holding the ground takes the base",
-                  captured68 == 1 && NetWar.Captures == 1
-                  && NetBases.Of("p1") != null && NetBases.Of("p0") == null,
+            Check("Stage 68 a missing native headquarters cannot be captured",
+                  captured68 == 0 && NetWar.Captures == 0
+                  && NetBases.Of("p1") == null && NetBases.Of("p0") != null,
                   "captures=" + NetWar.Captures
                   + " owner=" + (NetBases.Of("p1") == null ? "none" : "p1"));
-            Check("Stage 68 a capture is worth more than a raid",
-                  NetWar.ScoreOf("p1") >= 14 + 50,
+            Check("Stage 68 a rejected capture awards no extra points",
+                  NetWar.ScoreOf("p1") == 14,
                   "score=" + NetWar.ScoreOf("p1"));
 
             NetWar.Snapshot = null;
@@ -7532,6 +7669,8 @@ public static class Program
                   MoraleView.AdviceFor("mood_food_quality").Contains("口粮")
                   && MoraleView.AdviceFor("mood_housing_capacity").Contains("住房")
                   && MoraleView.AdviceFor("mood_sleep_deprivation").Contains("夜班")
+                  && MoraleView.AdviceFor("mood_corpse_grief").Contains("悲伤")
+                  && !MoraleView.AdviceFor("mood_corpse_grief").Contains("grief")
                   && MoraleView.AdviceFor("mood_unknown_thing").Contains("居住"),
                   MoraleView.AdviceFor("mood_sleep_deprivation"));
 
@@ -7633,6 +7772,8 @@ public static class Program
             TelemetryTests(Check);
             GameplayAuditRegressionTests.Run(Check);
             NetRegressionTests.Run(Check);
+            MultiplayerFeaturesRegressionTests.Run(Check);
+            StructureControlRegressionTests.Run(Check);
             NetSelfTestRegressionTests.Run(Check);
             LiveSessionRegressionTests.Run(Check);
             ColonySessionRegressionTests.Run(Check);
@@ -7641,6 +7782,7 @@ public static class Program
             PopulationRegressionTests.Run(Check);
             SessionLifecycleRegressionTests.Run(Check);
             InfectedRegressionTests.Run(Check);
+            DefenceActionRegressionTests.Run(Check);
 
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");

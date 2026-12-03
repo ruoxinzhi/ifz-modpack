@@ -110,6 +110,7 @@ namespace IFZ.ModPack
             new Dictionary<object, SpecState>();
 
         private static int _specialisations;
+        private static int _nextPruneAt = 512;
 
         private static object _cachedGroup;
         private static float _cachedBonus;
@@ -122,6 +123,7 @@ namespace IFZ.ModPack
         {
             States.Clear();
             _specialisations = 0;
+            _nextPruneAt = 512;
             _cachedGroup = null;
             _cachedBonus = 0f;
             _cachedAt = -999f;
@@ -143,7 +145,14 @@ namespace IFZ.ModPack
                 if (character != null) st.Character = character;
                 return st;
             }
-            if (States.Count > 512) States.Clear();
+            if (States.Count >= _nextPruneAt)
+            {
+                var dead = new List<object>();
+                foreach (KeyValuePair<object, SpecState> pair in States)
+                    if (!GameplayPersistence.LiveCharacter(pair.Value.Character, pair.Key)) dead.Add(pair.Key);
+                for (int i = 0; i < dead.Count; i++) States.Remove(dead[i]);
+                _nextPruneAt = States.Count + 256;
+            }
             st = new SpecState { Character = character };
             States[health] = st;
             return st;
@@ -236,6 +245,40 @@ namespace IFZ.ModPack
         {
             return "specialisation | tracked=" + States.Count + " roles=" + _specialisations;
         }
+
+        internal static SpecializationProgress Capture()
+        {
+            var data = new SpecializationProgress { Specialisations = _specialisations };
+            foreach (KeyValuePair<object, SpecState> pair in States)
+            {
+                SpecState state = pair.Value;
+                string id = GameplayPersistence.CharacterId(state.Character);
+                if (id == null || !GameplayPersistence.LiveCharacter(state.Character, pair.Key)) continue;
+                data.People.Add(new SpecializationProgressEntry
+                {
+                    Id = id, RangedKills = state.RangedKills, MeleeKills = state.MeleeKills,
+                    Hits = state.Hits, Role = state.Role
+                });
+            }
+            return data;
+        }
+
+        internal static void Restore(SpecializationProgress data, IDictionary<string, object> people)
+        {
+            _specialisations = data.Specialisations;
+            foreach (SpecializationProgressEntry entry in data.People)
+            {
+                object character;
+                if (!people.TryGetValue(entry.Id, out character)) continue;
+                States[GameBridge.HealthOf(character)] = new SpecState
+                {
+                    Character = character, RangedKills = entry.RangedKills, MeleeKills = entry.MeleeKills,
+                    Hits = entry.Hits, Role = entry.Role
+                };
+            }
+            _nextPruneAt = Math.Max(512, States.Count + 256);
+            _cachedGroup = null; _cachedBonus = 0f; _cachedAt = -999f;
+        }
     }
 
     public static class SpecPatches
@@ -249,14 +292,15 @@ namespace IFZ.ModPack
 
         public static int Apply(ModPackConfig cfg)
         {
-            RemoveAll();
-            if (cfg == null || !cfg.Enabled) return 0;
+            if (cfg == null || !cfg.Enabled) { RemoveAll(); return 0; }
             SpecializationSection section = cfg.Specialization;
             if (section == null || !section.Enabled)
             {
+                RemoveAll();
                 ModPackLog.VerboseInfo("specialisation layer disabled by config");
                 return 0;
             }
+            RemoveHooks();
 
             Type handler = ReflectionUtil.FindType("Gameplay.Units.Characters.CharacterFightHandler");
             Type character = ReflectionUtil.FindType("Gameplay.Units.Characters.Character");
@@ -312,10 +356,20 @@ namespace IFZ.ModPack
 
         public static void RemoveAll()
         {
+            RemoveHooks();
+            ResetSession();
+        }
+
+        private static void RemoveHooks()
+        {
             try { Harmony.UnpatchAll(HarmonyId); }
             catch (Exception e) { ModPackLog.Warn("specialisation unpatch failed: " + e.Message); }
             _applied = false;
             _s = null;
+        }
+
+        public static void ResetSession()
+        {
             SpecControl.Reset();
         }
 

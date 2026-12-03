@@ -157,21 +157,22 @@ namespace IFZ.ModPack
             {
                 if (squad == null) continue;
                 int handle = HandleOf(squad);
-                if (NetCoop.OwnerOfSquad(handle) == null)
-                {
-                    string owner = null; bool mixed = false;
-                    IEnumerable people = GameBridge.Member(squad, "Characters") as IEnumerable;
-                    if (people != null)
-                        foreach (object person in people)
-                        {
-                            string known = NetPopulation.AttributedOwner(person);
-                            if (known == null) continue;
-                            if (owner != null && owner != known) { mixed = true; break; }
-                            owner = known;
-                        }
-                    if (!mixed) NetCoop.BindSquad(handle, owner ?? NetBases.HostSeat ?? "p0");
-                    else ModPackLog.Warn("squad ownership refused: mixed player membership");
-                }
+                string current = NetCoop.OwnerOfSquad(handle);
+                string owner = null; bool mixed = false;
+                IEnumerable people = GameBridge.Member(squad, "Characters") as IEnumerable;
+                if (people != null)
+                    foreach (object person in people)
+                    {
+                        string known = NetPopulation.AttributedOwner(person);
+                        if (known == null) continue;
+                        if (owner != null && owner != known) { mixed = true; break; }
+                        owner = known;
+                    }
+                if (mixed) continue;
+                // Native load order can reuse another squad's previous wire handle.
+                // The persisted character identity takes precedence over that handle.
+                string resolved = owner ?? current ?? NetBases.HostSeat ?? "p0";
+                if (resolved != current) NetCoop.BindSquad(handle, resolved);
             }
         }
 
@@ -278,8 +279,21 @@ namespace IFZ.ModPack
         {
             try
             {
-                object controller = GameBridge.Resolve("Controllers.HqController");
-                if (controller == null || _hqProperty2 == null) return null;
+                if (_hqProperty2 == null)
+                {
+                    Type type = ReflectionUtil.FindType("Controllers.HqController");
+                    if (type == null) return null;
+                    const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic
+                        | BindingFlags.Static | BindingFlags.Instance;
+                    _hqProperty2 = type.GetProperty("MainHeadquarter", flags)
+                        ?? type.GetProperty("MainHq", flags);
+                }
+                if (_hqProperty2 == null) return null;
+                MethodInfo getter = _hqProperty2.GetGetMethod(true);
+                if (getter == null) return null;
+                object controller = getter.IsStatic ? null
+                    : GameBridge.Resolve(_hqProperty2.DeclaringType.FullName);
+                if (!getter.IsStatic && controller == null) return null;
                 return _hqProperty2.GetValue(controller, null);
             }
             catch (Exception) { return null; }

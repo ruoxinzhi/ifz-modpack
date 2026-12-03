@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using HarmonyLib;
 using UnityEngine;
 
@@ -12,11 +13,12 @@ namespace IFZ.ModPack
     /// The game drives ~22 controllers from a single GameManager.Update() every frame, and
     /// every character does its own CustomUpdate. Many of those methods are pure presentation,
     /// polling, or queues guarded by an ABSOLUTE game-time difference. Running them every frame
-    /// buys nothing, so this hook lets each one run once every N frames - and FrameBudget can
+    /// buys nothing, so this hook lets each instance run at least N frames apart - and FrameBudget can
     /// stretch N further when the machine is struggling.
     ///
-    /// HARD RULE: a target must either be presentation-only, or gate its work on
-    /// (GameplayTime - lastTime). A method that ACCUMULATES Time.deltaTime must never be
+    /// HARD RULE: a target must tolerate missing updates, without owning per-frame results
+    /// or counters. Pure presentation is not enough if its timers accumulate frame deltas.
+    /// A method that ACCUMULATES Time.deltaTime must never be
     /// listed here: skipping those frames slows down game time instead of saving CPU.
     /// EventsLimiter, ImmigrantsSpawner, LawsController, MoodController and TimeController
     /// were all rejected for exactly that reason.
@@ -36,14 +38,32 @@ namespace IFZ.ModPack
             public int Priority;
             public string Label;
             public long Skipped;
+            public ConditionalWeakTable<object, FrameCadence> Instances =
+                new ConditionalWeakTable<object, FrameCadence>();
+            public FrameCadence Static = new FrameCadence();
+        }
+
+        private sealed class FrameCadence
+        {
+            public bool Started;
+            public int LastObservedFrame;
+            public int LastRunFrame;
+        }
+
+        private sealed class RepathCadence
+        {
+            public float LastTime;
         }
 
         private static readonly Dictionary<MethodBase, ThrottleEntry> Intervals =
             new Dictionary<MethodBase, ThrottleEntry>();
+        private static readonly ConditionalWeakTable<object, FrameCadence>.CreateValueCallback FrameCadenceFactory =
+            NewFrameCadence;
 
         // Repath debounce: the same Movement asking A* for a new path twice within a short
         // window is pure waste. Keyed by the live instance so squads never share a budget.
-        private static readonly Dictionary<object, float> LastRepath = new Dictionary<object, float>();
+        private static ConditionalWeakTable<object, RepathCadence> LastRepath =
+            new ConditionalWeakTable<object, RepathCadence>();
         private static float _minRepathInterval;
         private static bool _pathApplied;
         private static long _skipped;
@@ -63,7 +83,7 @@ namespace IFZ.ModPack
             return frame % interval == 0;
         }
 
-        /// <summary>Budget-aware predicate used by the actual Harmony prefix.</summary>
+        /// <summary>Stateless budget predicate for callers that already control their own cadence.</summary>
         public static bool ShouldRun(int interval, int priority, int frame)
         {
             return FrameBudget.ShouldRun(interval, priority, frame);
@@ -95,6 +115,13 @@ namespace IFZ.ModPack
                         ModPackLog.Warn("frame skip skipped, method not found: " + rule.Type + "." + rule.Method);
                         continue;
                     }
+                    string requiredCadence = NativeCadenceRequirement(method);
+                    if (requiredCadence != null)
+                    {
+                        ModPackLog.Warn("frame skip rejected: " + method.DeclaringType.FullName
+                            + "." + method.Name + " requires " + requiredCadence);
+                        continue;
+                    }
                     Intervals[method] = new ThrottleEntry
                     {
                         Interval = rule.Interval,
@@ -112,6 +139,28 @@ namespace IFZ.ModPack
 
             ApplyPathThrottle(section);
             return applied;
+        }
+
+        private static string NativeCadenceRequirement(MethodInfo method)
+        {
+            // Check resolved methods so pre-upgrade player configs cannot restore these hooks.
+            // Fog results expire at the next job; achievement counters belong to one frame.
+            if (method.DeclaringType == null) return null;
+            string owner = method.DeclaringType.FullName;
+            if (method.Name == "CustomUpdate")
+            {
+                if (owner == "Gameplay.FogOfWar.FogOfWarDetectable")
+                    return "every native fog-result handshake";
+                if (owner == "Gameplay.Vehicles.MachineGunHandler")
+                    return "native delta-time accumulation for turret targeting and attacks";
+                if (owner == "Achievements.AchievementsManager")
+                    return "native per-frame achievement counters";
+            }
+            if (method.Name == "Update"
+                && (owner == "Controllers.Birds.BirdsController"
+                    || owner == "UI.Effects.BlipCanvas" || owner == "Analytics.AnalyticsSender"))
+                return "native delta-time accumulation";
+            return null;
         }
 
         private static void ApplyPathThrottle(PerformanceSection section)
@@ -142,19 +191,42 @@ namespace IFZ.ModPack
             try { PathHarmony.UnpatchAll(PathHarmonyId); }
             catch (Exception e) { ModPackLog.Warn("path-hook unpatch failed: " + e.Message); }
             Intervals.Clear();
-            LastRepath.Clear();
+            ResetSession();
             _pathApplied = false;
             _minRepathInterval = 0f;
             FrameBudget.Reset();
         }
 
-        /// <summary>Harmony bool prefix: returning false skips the original method for this frame.</summary>
-        public static bool FrameSkipPrefix(MethodBase __originalMethod)
+        public static void ResetSession()
+        {
+            foreach (ThrottleEntry entry in Intervals.Values)
+            {
+                entry.Instances = new ConditionalWeakTable<object, FrameCadence>();
+                entry.Static = new FrameCadence();
+            }
+            LastRepath = new ConditionalWeakTable<object, RepathCadence>();
+        }
+
+        private static FrameCadence NewFrameCadence(object instance) { return new FrameCadence(); }
+
+        /// <summary>Harmony bool prefix: returning false skips this instance until its next interval.</summary>
+        public static bool FrameSkipPrefix(MethodBase __originalMethod, object __instance)
         {
             ThrottleEntry entry;
             if (!Intervals.TryGetValue(__originalMethod, out entry)) return true;
-            if (ShouldRun(entry.Interval, entry.Priority, Time.frameCount))
+            FrameCadence cadence = __instance == null ? entry.Static
+                : entry.Instances.GetValue(__instance, FrameCadenceFactory);
+            int frame = Time.frameCount;
+            int interval = FrameBudget.EffectiveInterval(entry.Interval, entry.Priority);
+            // Native characters already call some targets only on their fixed update slot.
+            // A global frame modulo can permanently reject those slots; measure from each run.
+            bool run = !cadence.Started || frame < cadence.LastObservedFrame
+                || (long)frame - cadence.LastRunFrame >= interval;
+            cadence.LastObservedFrame = frame;
+            if (run)
             {
+                cadence.Started = true;
+                cadence.LastRunFrame = frame;
                 _ran++;
                 return true;
             }
@@ -171,29 +243,20 @@ namespace IFZ.ModPack
         {
             if (_minRepathInterval <= 0f || __instance == null) return true;
             float now = GameBridge.Now;
-            float last;
-            if (!LastRepath.TryGetValue(__instance, out last))
+            RepathCadence cadence;
+            if (!LastRepath.TryGetValue(__instance, out cadence))
             {
-                if (LastRepath.Count > 2048) Prune(now);
-                LastRepath[__instance] = now;
+                LastRepath.Add(__instance, new RepathCadence { LastTime = now });
                 return true;
             }
-            if (now < last) { LastRepath[__instance] = now; return true; }
-            if (now - last < _minRepathInterval)
+            if (now < cadence.LastTime) { cadence.LastTime = now; return true; }
+            if (now - cadence.LastTime < _minRepathInterval)
             {
                 _repathsSuppressed++;
                 return false;
             }
-            LastRepath[__instance] = now;
+            cadence.LastTime = now;
             return true;
-        }
-
-        private static void Prune(float now)
-        {
-            List<object> stale = new List<object>();
-            foreach (KeyValuePair<object, float> kv in LastRepath)
-                if (now - kv.Value > 600f || now < kv.Value) stale.Add(kv.Key);
-            foreach (object key in stale) LastRepath.Remove(key);
         }
 
         public static string StatsLine()

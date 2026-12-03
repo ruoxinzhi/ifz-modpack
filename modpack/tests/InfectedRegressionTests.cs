@@ -8,9 +8,12 @@ public static class InfectedRegressionTests
 {
     public sealed class MirrorGroup : Gameplay.Units.Group
     {
+        private bool _isVisible = true;
         public readonly List<object> People = new List<object>();
         public IReadOnlyList<object> Characters { get { return People; } }
         public bool HiddenAtCreation, ViewRangeUpdated;
+        public bool IsVisible() { return _isVisible; }
+        public void Show() { _isVisible = true; }
         public void UpdateViewRange(bool immediately) { ViewRangeUpdated = immediately; }
         public void MoveTo(Vector3 position) { }
     }
@@ -36,7 +39,8 @@ public static class InfectedRegressionTests
             var group = new MirrorGroup { Id = "local-" + Built, Type = "inf_human",
                 HiddenAtCreation = _hidden };
             group.transform.position = _position;
-            for (int i = 0; i < _members; i++) group.People.Add(new object());
+            for (int i = 0; i < _members; i++)
+                group.People.Add(new HordeVisibilityRegressionTests.Character());
             return group;
         }
     }
@@ -78,6 +82,17 @@ public static class InfectedRegressionTests
             set("_getDraftByName", typeof(Drafts).GetMethod("GetDraftByName"));
             set("_build", typeof(Builder).GetMethod("Build"));
             set("_groupChars", typeof(MirrorGroup).GetProperty("Characters"));
+            set("_groupCharacters", typeof(MirrorGroup).GetProperty("Characters"));
+            set("_groupIsVisible", typeof(MirrorGroup).GetField("_isVisible", BindingFlags.NonPublic | BindingFlags.Instance));
+            set("_groupShow", typeof(MirrorGroup).GetMethod("Show"));
+            set("_characterGameObject", typeof(HordeVisibilityRegressionTests.Character).GetProperty("gameObject"));
+            set("_characterView", typeof(HordeVisibilityRegressionTests.Character).GetProperty("View"));
+            set("_viewGameObject", typeof(HordeVisibilityRegressionTests.View).GetProperty("gameObject"));
+            set("_characterIsInsideEnterable", typeof(HordeVisibilityRegressionTests.Character).GetMethod("IsInsideEnterable"));
+            set("_gameObjectActiveSelf", typeof(HordeVisibilityRegressionTests.ObjectState).GetProperty("activeSelf"));
+            set("_gameObjectActiveInHierarchy", typeof(HordeVisibilityRegressionTests.ObjectState).GetProperty("activeInHierarchy"));
+            set("_characterEnableObjectAndRenderer", typeof(HordeVisibilityRegressionTests.Character).GetMethod("EnableObjectAndRenderer"));
+            set("_characterEnableObject", typeof(HordeVisibilityRegressionTests.Character).GetMethod("EnableObject"));
             set("_factoryInstance", factory);
             set("_swarmFactoryCreate", factory.GetType().GetMethod("Create"));
             set("_spawnerCreate", null);
@@ -100,7 +115,7 @@ public static class InfectedRegressionTests
                 "preserve native expedition representation until the host materializes it");
 
             var real = new MirrorGroup { Id = "host-materialized", Type = "inf_human" };
-            for (int i = 0; i < 18; i++) real.People.Add(new object());
+            for (int i = 0; i < 18; i++) real.People.Add(new HordeVisibilityRegressionTests.Character());
             NetGroups.Register("host-materialized", real);
             wave.Groups.Clear();
             wave.Groups.Add(new WaveGroup { HostGroupId = "host-materialized", Draft = "inf_human",
@@ -180,7 +195,7 @@ public static class InfectedRegressionTests
             int immediateReports = 0;
             NetHorde.OnWaveSpawned = delegate { immediateReports++; };
             var immediateGroup = new MirrorGroup { Id = "reported-before-sweep", Type = "inf_human" };
-            for (int i = 0; i < 5; i++) immediateGroup.People.Add(new object());
+            for (int i = 0; i < 5; i++) immediateGroup.People.Add(new HordeVisibilityRegressionTests.Character());
             factory.Created[0].Add(immediateGroup);
             NetHorde.Report(factory.Created[0]);
             spawner.StubSwarms.Clear();

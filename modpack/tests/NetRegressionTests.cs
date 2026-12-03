@@ -594,13 +594,13 @@ internal static class NetRegressionTests
             Call("ExpireAwaySeats");
             check("网络回归：空房间宽限到期清理", NetBases.Of(p1.Owner) == null
                 && NetPact.TruceBetween(p1.Owner, "p0"), "基地关系均退役");
-            Set("_autosaveClock", 0f);
             UnityEngine.Time.unscaledDeltaTime = 0.25f;
             Call("TickInner");
-            check("网络回归：主机业务tick推进自动保存时钟", Get<float>("_autosaveClock") == 0.25f, "时钟从0推进");
+            check("网络回归：没有客人时房主世界仍正常推进",
+                NetPatches.Hosting && NetPatches.SessionActive, "等待客人不结束本局");
             Call("Leave", "left by player", true);
             check("网络回归：离房清理全部host连接", Get<List<NetSession>>("_hostSessions").Count == 0
-                && Get<float>("_autosaveClock") == 0f, "会话与计时清理");
+                && !NetPatches.Hosting && !NetPatches.SessionActive, "会话与房间清理");
 
             NetSession pending = new NetSession(NetRole.Client, "net-regression");
             Link pendingLink = new Link();

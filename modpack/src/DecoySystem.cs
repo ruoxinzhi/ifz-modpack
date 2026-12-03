@@ -13,7 +13,7 @@ namespace IFZ.ModPack
     /// Swarm.StartAttackingHq() both call group.TargetHandler.SetTarget(HqController.MainHeadquarter).
     /// There is no way to make a horde walk somewhere else - defence is purely static.
     ///
-    /// This layer adds one player verb: pick a squad, press Alt+D, and that squad becomes a
+    /// This layer adds one player verb: pick a squad in the native Mod actions menu to make it a
     /// decoy. While it lasts, swarms inside the decoy radius chase the squad instead of the HQ.
     /// The cost is real (ammunition per hour, and the squad is genuinely attackable - if it
     /// dies the decoy dies with it), so this is a tactical trade, not a buff: pull the horde
@@ -221,6 +221,15 @@ namespace IFZ.ModPack
 
         private static DecoySection _section;
         private static Action _startAction, _stopAction;
+        private static int _generation;
+
+        public static void ResetSession()
+        {
+            _section = null;
+            _startAction = _stopAction = null;
+            unchecked { _generation++; }
+            ModPackHud.HideAction();
+        }
 
         /// <summary>
         /// Keeps the clickable verb in sync with what the player can do right now:
@@ -228,14 +237,16 @@ namespace IFZ.ModPack
         /// </summary>
         public static void Poll(DecoySection s)
         {
-            if (s == null || !s.Enabled) { ModPackHud.HideAction(); return; }
+            if (!DecoyPatches.CanUse(s)) { ResetSession(); return; }
             _section = s;
             try
             {
                 if (_startAction == null)
                 {
-                    _startAction = delegate { Use(); };
-                    _stopAction = delegate { Use(); };
+                    // Native popup buttons retain these delegates after their HUD entry is removed.
+                    int generation = _generation;
+                    _startAction = delegate { if (generation == _generation) Use(); };
+                    _stopAction = delegate { if (generation == _generation) Use(); };
                 }
                 if (DecoyControl.Active)
                 {
@@ -262,6 +273,7 @@ namespace IFZ.ModPack
 
         public static string ToggleNow(DecoySection s)
         {
+            if (!DecoyPatches.CanUse(s)) return "decoy: 操作已失效，请重新打开 Mod 操作";
             if (DecoyControl.Active)
             {
                 DecoyControl.Stop("手动取消", GameBridge.Now, s);
@@ -305,6 +317,19 @@ namespace IFZ.ModPack
         private static PropertyInfo _targetHandlerProp;
 
         public static bool Applied { get { return _applied; } }
+
+        internal static bool CanUse(DecoySection section)
+        {
+            return _applied && _s != null && _s.Enabled
+                && ReferenceEquals(section, _s) && NetPatches.WorldAuthority;
+        }
+
+        public static void ResetSession()
+        {
+            DecoyControl.Reset();
+            DecoyInput.ResetSession();
+            ModPackHud.SetDecoyLine("");
+        }
 
         public static int Apply(ModPackConfig cfg)
         {
@@ -376,10 +401,7 @@ namespace IFZ.ModPack
             _isEmpty = null;
             _groupPosition = null;
             _targetHandlerProp = null;
-            DecoyControl.Reset();
-            // The verb is a HUD button now: unmounting the layer must take it away,
-            // otherwise a disabled feature keeps a clickable button on screen.
-            ModPackHud.HideAction();
+            ResetSession();
         }
 
         /// <summary>Per-frame: input, hourly burn, expiry, HUD line.</summary>

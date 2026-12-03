@@ -224,6 +224,12 @@ namespace IFZ.ModPack
             catch (Exception e) { ModPackLog.Warn("gameplay unpatch failed: " + e.Message); }
             ThreatDirector.Armed = false;
             _applied = false;
+            ResetSession();
+        }
+
+        public static void ResetSession()
+        {
+            ThreatDirector.Reset();
             _spawner = null;
         }
 

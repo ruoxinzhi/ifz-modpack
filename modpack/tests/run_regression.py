@@ -6,6 +6,7 @@ self-test, the offline Roslyn build, the preset generator and static source asse
   python modpack/tests/run_regression.py
   python modpack/tests/run_regression.py --harness-only   # used by .hunt/evidence/repro.py Probe B
 """
+import ast
 import json
 import os
 import re
@@ -96,7 +97,9 @@ def main():
         print(("PASS  " if passed else "FAIL  ") + name + ((" | " + detail) if detail else ""))
 
     def verified(name):
-        return any(line.startswith("PASS  " + name + " | ") for line in harness_out.splitlines())
+        prefix = "PASS  " + name
+        return any(line == prefix or line.startswith(prefix + " | ")
+                   for line in harness_out.splitlines())
 
     check("C# runtime harness (F-002/F-003/F-005/F-008/F-009 + Stage 9/11/12/13/14/15/16)", ok,
           "HARNESS: PASS" if ok else "HARNESS: FAIL")
@@ -346,20 +349,67 @@ def main():
           and "SweepHeavyComponents" in perf and "LastRescanTime" in perf
           and "Priority" in runner,
           "vanilla MaxFrames=15 has real consumers; Movement.Repath is the A* entry point")
-    check("Stage 17 throttle whitelist expanded, deltaTime accumulators stay excluded",
-          len(re.findall(r'^\s+\("[\w\.]+", "\w+", \d+, \d+,', builder, re.M)) >= 14
-          and not re.search(r'^\s+\("EventsSystem\.EventsLimiter"', builder, re.M)
-          and not re.search(r'^\s+\("Gameplay\.Immigrants\.ImmigrantsSpawner"', builder, re.M)
-          and not re.search(r'^\s+\("Gameplay\.Mood\.MoodController"', builder, re.M)
-          and "ACCUMULATES Time.deltaTime" in hooks
-          and "EventsLimiter" in hooks,
-          "a skipped frame must never slow down game time")
+    frame_skip_specs = next(ast.literal_eval(node.value) for node in ast.parse(builder).body
+                            if isinstance(node, ast.Assign)
+                            and any(isinstance(target, ast.Name) and target.id == "FRAME_SKIPS"
+                                    for target in node.targets))
+    frame_skip_targets = {(rule[0], rule[1]) for rule in frame_skip_specs}
+    safe_pollers = {
+        ("Achievements.EcoAchievementTrigger", "CustomUpdate"),
+        ("Gameplay.Notifications.Notificator", "CustomUpdate"),
+        ("Controllers.InputTips.InputTipsConditionsHandler", "CustomUpdate"),
+        ("Gameplay.Units.Spawning.SwarmGroupsToLairConverter", "CustomUpdate"),
+        ("Gameplay.Units.Movements.Paths.WorkerInfoPath", "CustomUpdate"),
+        ("Gameplay.Units.Movements.Paths.WorkerInfoPathController", "CustomUpdate"),
+        ("Gameplay.Units.Movements.OnMoveValueUpdate", "CustomUpdate"),
+        ("Gameplay.Units.Player.PlayerGroupStatusHandler", "CustomUpdate"),
+    }
+    protected_types = {
+        "EventsSystem.EventsLimiter", "Gameplay.Immigrants.ImmigrantsSpawner",
+        "Gameplay.Mood.MoodController", "Gameplay.FogOfWar.FogOfWarDetectable",
+        "Gameplay.Vehicles.MachineGunHandler", "Controllers.Birds.BirdsController",
+        "UI.Effects.BlipCanvas", "Analytics.AnalyticsSender", "Achievements.AchievementsManager",
+    }
+    frame_skip_profiles = [MOD / "config" / "modpack.json",
+                           MOD / "config" / "profiles" / "hardcore.json",
+                           MOD / "config" / "profiles" / "performance-first.json"]
+    check("Stage 17 throttle presets retain safe polling and preserve native timing/handshakes",
+          safe_pollers <= frame_skip_targets
+          and not any(type_name in protected_types for type_name, _ in frame_skip_targets)
+          and all({(rule["Type"], rule["Method"]) for rule in
+                   json.loads(path.read_text(encoding="utf-8"))["Performance"]["FrameSkips"]}
+                  == frame_skip_targets for path in frame_skip_profiles),
+          "whitelist size is not a safety contract; protect delta timers, fog results and per-frame counters")
     check("Stage 17 presets carry the full CPU tuning for all four profiles",
           all(k in builder for k in ("CharacterUpdateDivider", "MinRepathIntervalGts",
                                      "AdaptiveFrameBudget", "BudgetMaxScale",
                                      "HeavyComponentRescanSeconds", "PERFORMANCE_TUNING"))
           and '"Priority": p' in builder and '"FrameSkips":' in builder,
           "complete/hardcore/performance-first/vanilla-plus all tune the CPU side")
+
+    # Explicit switches for modules that alter vanilla behavior even when their own
+    # UI is absent.  A profile must be able to turn these off independently.
+    vanilla_plus = json.loads((MOD / "config" / "profiles" / "vanilla-plus.json").read_text(
+        encoding="utf-8"))
+    complete = json.loads((MOD / "config" / "modpack.json").read_text(encoding="utf-8"))
+    gameplay_sections = ("Minefield", "BaseDamage", "Morale", "NpcAi")
+    check("Stage 17 gameplay modules have explicit profile switches",
+          all(k in runner for k in ("NpcAiSection NpcAi", "MinefieldSection Minefield",
+                                    "BaseDamageSection BaseDamage", "MoraleSection Morale"))
+          and all(k in source for source, k in (
+              ((MOD / "src" / "MinefieldSystem.cs").read_text(encoding="utf-8"),
+               "cfg.Minefield == null || !cfg.Minefield.Enabled"),
+              ((MOD / "src" / "BaseDamageSystem.cs").read_text(encoding="utf-8"),
+               "cfg.BaseDamage == null || !cfg.BaseDamage.Enabled"),
+              ((MOD / "src" / "MoraleView.cs").read_text(encoding="utf-8"),
+               "cfg.Morale == null || !cfg.Morale.Enabled"),
+              ((MOD / "src" / "NpcAiSystem.cs").read_text(encoding="utf-8"),
+               "if (s == null || !s.Enabled)")))
+          and all(k in builder for k in ('"Minefield":', '"BaseDamage":',
+                                         '"Morale":', '"NpcAi":'))
+          and all(vanilla_plus.get(k, {}).get("Enabled") is False for k in gameplay_sections)
+          and all(complete.get(k, {}).get("Enabled") is True for k in gameplay_sections),
+          "vanilla-plus must not silently enable mod-only mine, repair, morale, or NPC AI")
 
     solar = (MOD / "src" / "SolarTermPatches.cs").read_text(encoding="utf-8")
     terms = (MOD / "src" / "SolarTerms.cs").read_text(encoding="utf-8")
@@ -429,11 +479,13 @@ def main():
           and "GetKeyDown(KeyCode.Alpha" not in decision
           and "GetKey(KeyCode.LeftAlt)" not in decision
           and "ExpiresOnDay" in decision and "OnExpire" in decision
-          and "ModPackHud" not in decision
+          and "CreateDecisionPanel" not in hud
+          and verified("决策恢复：失败后的重试与关闭是可执行操作")
+          and verified("决策恢复：原生窗口恢复后只结算一次")
           and "decision popup unavailable" in decision
           and "<b>" in decision and "<color=#E8C47A>" in decision
           and "<color=#8FA3B0>" in decision,
-          "no keys, no self-built HUD fallback: only the game's own popup carries the answer")
+          "native popup answers decisions; failed windows expose working native-menu recovery")
     check("Stage 20 popup motion belongs to the official window, not a custom canvas",
           "HudMotion" in hud and "EaseOutExpo" in hud
           and "EnterSeconds = 0.24f" in hud and "ExitSeconds = 0.18f" in hud
@@ -576,11 +628,13 @@ def main():
           "commands execute on the host; results ride back as CmdResult")
     coop = (MOD / "src" / "NetCoop.cs").read_text(encoding="utf-8")
     world = (MOD / "src" / "NetWorld.cs").read_text(encoding="utf-8")
-    check("Stage 32 B's colony pays from its own purse and builds the NPC way",
-          'TrySpend' in coop and 'Gain' in coop
-          and 'BuildImmediately' in world and 'AdjustToTerrain' in world
-          and 'ChangeTo' in world and 'SpawnSquadAt' in world,
-          "B never draws from A's stockroom; completion follows the NPC triple")
+    check("Stage 32 native construction rejects unready requests and preserves paid legacy jobs",
+          verified("Stage 32 a new site without native construction is refused without charging or queuing")
+          and verified("Stage 32 a refused site cannot partially spend the ledger")
+          and verified("Stage 32 an already paid legacy site completes once after its game-hours without charging again")
+          and verified("Native paid legacy completion: native placement completes once with saved geometry and no second resource payment")
+          and 'NetBuild.CompletePaidLegacy' in world and 'SpawnSquadAt' in world,
+          "new requests need native construction; previously paid jobs complete through native placement")
     check("Stage 31 player-facing net text stays in plain words",
           'res_' not in view and 'CommandedFraction' not in view
           and '房里说' in view and '延迟' in view and '交战' in view,
@@ -601,9 +655,11 @@ def main():
           "native containers behind a StockroomsController shell, ledger only offline")
     check("Stage 33 B's sites are vanilla construction sites",
           'ConstructingState' in build and 'NetTreasury.Purse' in build
-          and '"Constructing"' in build and 'BuildWork' in build
-          and 'AdjustToTerrain' in build,
-          "the purse is swapped before the state machine enters Constructing")
+          and 'PlaceNative(structure, draft, kind)' in build and 'BuildWork' in build
+          and 'AdjustToTerrain' in build
+          and verified("Native build placement: controller initialization and native placement register the tower for native saving")
+          and verified("Native build load: a restored native work keeps its progress and gets the correct owner wallet"),
+          "native placement owns the state transition; restored work keeps its progress and purse")
     check("Stage 33 B's workers build, A's never get drafted",
           'WorkController' in build and 'DetachFromAssigner' in build
           and 'RemoveAllWorkers' in build and 'Execute' in build
@@ -617,8 +673,9 @@ def main():
     check("Stage 33 the native path never charges twice",
           build.count('NetTreasury.Purse') >= 2
           and 'native site refused' in (MOD / "src" / "NetCoop.cs").read_text(encoding="utf-8")
-          and 'if (NetBuild.Bound && NetTreasury.Native)' in (MOD / "src" / "NetCoop.cs").read_text(encoding="utf-8"),
-          "native work consumes the cost itself; the mod only records the job")
+          and verified("Native build command ACK: a successful real command returns its exact host structure identity")
+          and verified("Native paid legacy completion: native placement completes once with saved geometry and no second resource payment"),
+          "native work owns the cost; paid legacy completion never charges again")
 
     # Stage 34: the peer's world shows the same structures, B's menu is the vanilla
     # menu, and B's warehouses feed B's capacity.
@@ -816,8 +873,9 @@ def main():
           and 'private static void PlacedPost(object __instance, object[] __args)' in native,
           "a prefix on a method returning AggregatableWork would hand back null")
     check("Stage 43 a cancel never becomes an order",
-          'if (!placeObject || structure == null)' in native
-          and 'if (ShouldRoute == null || !ShouldRoute())' in native,
+          verified("Stage 43 nothing is forwarded without a structure or on a cancel")
+          and verified("Stage 43 cancelling on a guest is still not an order")
+          and verified("Native build replicas: internally materialized towers cannot issue a second player construction order"),
           "placing and cancelling are the same method; only one is an order")
     check("Stage 43 the placed structure is adopted, not duplicated",
           'AdoptLocal' in native or 'RegisterLocal' in patches
@@ -945,10 +1003,11 @@ def main():
           and 'if (t == null || t.IsInterface) continue;' in native,
           "AreaStructure and PlaceableProductionObject carry the body their subclasses run")
     check("Stage 48 walls are forwarded through their own factory",
-          'WallFactory' in native and 'OnWallPlaced' in native
-          and 'bool playerPlaced = __args != null && __args.Length > 3' in native
+          verified("Native wall placement timing: the installed commit hook runs after StartBuilding assigns the draft")
+          and verified("Native wall orders: generated walls and native save restoration never issue player orders")
+          and 'harmony.Patch(_wallBuild' in native and 'StartBuilding' in native
           and 'if (wall) return !wallLive;' in guard2,
-          "Wall is not a PlaceableObject; it needs its own hook")
+          "Wall commits after its native blueprint is assigned; generated and restored walls are ignored")
     check("Stage 48 the world spines rebind once a run is up",
           'private static void LateBind(float dt)' in patches
           and 'if (!NetTreasury.Native) NetTreasury.Bind();' in patches
@@ -1163,8 +1222,8 @@ def main():
     if pv_hit:
         pv_controls = int(pv_hit.group(1))
     check("Stage 62 the layout oracle keeps its coverage",
-          pv_controls >= 73,
-          "只覆盖到 %d 个控件，低于 73 说明动态玩家行或其他界面控件漏检" % pv_controls)
+          pv_controls >= 104,
+          "只覆盖到 %d 个控件，低于 104 说明聊天页或动态玩家/关系行漏检" % pv_controls)
 
     # 游戏内浮层（HUD / 动作按钮 / 诉求弹窗）用的是 Rect(锚点…) 而不是绝对坐标，
     # ui_preview 的正则看不见它们，所以另有一个按锚点语义算矩形的 oracle。
@@ -1483,37 +1542,9 @@ def main():
           "rivals and hordes take a cut; the receiver's escort does not")
     check("Stage 67 convoys are part of the save",
           "public List<NetTrade.Convoy> Convoys;" in coop_src
-          and "paper.Convoys = NetTrade.Export();" in coop_src
-          and "NetTrade.Import(paper.Convoys);" in coop_src,
-          "goods in transit belong to neither purse, so they need their own record")
-
-    # ---- Stage 67: districts and physical trade ---------------------------------
-    trade_src = (MOD / "src" / "NetTrade.cs").read_text(encoding="utf-8")
-    region_src = (MOD / "src" / "NetRegions.cs").read_text(encoding="utf-8")
-    check("Stage 67 a district is derived from where the base stands",
-          "public static District ProfileFor(float x, float z)" in region_src
-          and "return Table[(int)(h % (uint)Table.Length)];" in region_src
-          and "if (hourKey < _lastHour) { _lastHour = hourKey; return 0; }" in region_src,
-          "same 25 m cell, same district, across saves; a rewound hour never storms")
-    check("Stage 67 no district feeds itself",
-          region_src.count("Wants = \"res_") == 5
-          and "Gives = \"res_food_rations\"" in region_src
-          and "NetRegions.Tick(GameBridge.Day * 24 + GameBridge.Hour)" in patches_src,
-          "each specialty is short of something, which is what makes a market")
-    check("Stage 67 trade is physical: cargo leaves the purse at dispatch",
-          "public static string Dispatch(" in trade_src
-          and "NetCoop.MoveExact(owner, null, giveResource, giveAmount)" in trade_src
-          and "move(handle, dest.X, dest.Z);" in trade_src,
-          "a consignment exists on the map, not in a menu")
-    check("Stage 67 cargo can be lost on the road",
-          "public const float AmbushShare = 0.30f;" in trade_src
-          and "if (mine == null || mine.Members <= 0)" in trade_src
-          and "string.Equals(who, c.Target, StringComparison.Ordinal)" in trade_src,
-          "rivals and hordes take a cut; the receiver's escort does not")
-    check("Stage 67 convoys are part of the save",
-          "public List<NetTrade.Convoy> Convoys;" in coop_src
-          and "paper.Convoys = NetTrade.Export();" in coop_src
-          and "NetTrade.Import(paper.Convoys);" in coop_src,
+          and "Convoys = NetTrade.Export()" in coop_src
+          and "NetTrade.Import(paper.Convoys);" in coop_src
+          and verified("Stage 67 convoys survive a save and a reload"),
           "goods in transit belong to neither purse, so they need their own record")
 
     # ---- Stage 68: war aims, shared orders and the tabbed hub -------------------
@@ -1523,10 +1554,11 @@ def main():
           "public const float CaptureSeconds = 300f;" in war_src
           and "NetBases.Capture(key, holder)" in war_src
           and "public static bool Capture(string key, string newOwner)" in bases_src
-          and "if (!NetPact.CanFight(attacker, target.Owner)) continue;" in war_src,
+          and verified("总部争夺：先交接真实仓库和消费者再改属主并准确通知旧主人")
+          and verified("总部争夺：原生拒绝转移唯一库房时保留属主和钱包且不记功"),
           "a siege needs an enemy who is not at peace, standing there, for five minutes")
     check("Stage 68 walking away abandons the siege",
-          "if (Pressure.ContainsKey(key)) Pressure[key] = 0f;" in war_src,
+          verified("Stage 68 walking away resets the siege"),
           "pressure resets the moment nobody is standing on the ground")
     check("Stage 68 hostile acts are scored",
           "public static void Award(string owner, int points)" in war_src
@@ -1562,10 +1594,11 @@ def main():
           "public const float CaptureSeconds = 300f;" in war_src
           and "NetBases.Capture(key, holder)" in war_src
           and "public static bool Capture(string key, string newOwner)" in bases_src
-          and "if (!NetPact.CanFight(attacker, target.Owner)) continue;" in war_src,
+          and verified("总部争夺：先交接真实仓库和消费者再改属主并准确通知旧主人")
+          and verified("总部争夺：原生拒绝转移唯一库房时保留属主和钱包且不记功"),
           "a siege needs an enemy who is not at peace, standing there, for five minutes")
     check("Stage 68 walking away abandons the siege",
-          "if (Pressure.ContainsKey(key)) Pressure[key] = 0f;" in war_src,
+          verified("Stage 68 walking away resets the siege"),
           "pressure resets the moment nobody is standing on the ground")
     check("Stage 68 hostile acts are scored",
           "public static void Award(string owner, int points)" in war_src
@@ -1597,8 +1630,10 @@ def main():
     # ---- Stage 69: cooperative default, independent targets --------------------
     check("Stage 69 rooms start at peace and war is explicit",
           "private static readonly HashSet<string> WarPairs" in pact_src
-          and "return !WarPairs.Contains(key);" in pact_src
-          and "bool changed = truce ? WarPairs.Remove(key) : WarPairs.Add(key);" in pact_src,
+          and "return !CanFight(a, b);" in pact_src
+          and "if (Coalition(a).Contains(b)) return false;" in pact_src
+          and "changed = WarPairs.Add(key);" in pact_src
+          and "public static bool AtPeace { get { return WarPairs.Count == 0; } }" in pact_src,
           "saved pairs are wars, not truces: co-op needs no setup")
     check("Stage 69 trade and war targets are chosen separately",
           "private static string _tradeCursor" in patches_src
@@ -1871,10 +1906,9 @@ def main():
           "the old row held a destroyed object reference and stopped updating after a scene change; "
           "the official tooltip is read from the live panel instance on every refresh")
     check("Stage 73 a truncated building diff is carried, not lost",
-          "out List<BuildingOp> dropped" in sync_src
-          and "_carriedOps.AddRange(dropped);" in patches_src
-          and "for (int pass = 0; pass < 4; pass++)" in sync_src,
-          "removals were appended last and cut first, and the baseline advanced anyway")
+          verified("建筑持续同步：一千座建筑突发更新分批送达且不被队列上限永久丢弃")
+          and verified("建筑持续同步：排队期间的完工和拆除仍保留最终状态"),
+          "large bursts drain fairly while completion and removal retain their final state")
     check("Stage 73 a convoy remembers who ambushed it across a save",
           "RaiderOwner = c.RaiderOwner," in trade_src,
           "RaiderOwner was the only Convoy field the export dropped")
@@ -1931,11 +1965,20 @@ def main():
           and "public static NetMessage EncStrike" not in cmd_src,
           "an encoder nobody called plus a host resolver hard-wired to null")
     check("Stage 74 a save is announced to the guests",
-          "NetSession.EncSaveNotice(true)" in patches_src
-          and "NetSession.EncSaveNotice(false)" in patches_src
+          verified("Coop native save notices: saving begins on every guest before native work")
+          and verified("Coop native save notices: asynchronous success ends on the next main-thread drain")
+          and verified("Coop native save notices: overlapping saves announce once and remain active after the later save finishes first")
+          and verified("Coop native save notices: the last overlapping completion ends the shared notification once")
+          and verified("Coop native save notices: failure without a target ends exactly once")
+          and verified("Coop native save notices: a faulted native task without a saved signal still ends on the main thread")
+          and verified("Coop native save notices: a cancelled native task without a saved signal still ends on the main thread")
+          and verified("Coop native save notices: immediate task success without a saved signal still releases its notification")
+          and verified("Coop native save notices: task observation without a pending save cannot send a notification")
+          and verified("Coop native save notices: a queued completion from a closed room cannot enter a new room")
+          and verified("Coop native save notices: a non-host never broadcasts save activity")
           and "房主正在存档" in patches_src
           and "public static NetMessage EncSaveNotice(bool begin)" in session_src74,
-          "the message type existed on both ends and was never sent")
+          "native save boundaries announce on the main thread, aggregate overlapping work, and discard closed-room completions")
     check("Stage 74 a guest with a different city requests the host world",
           "if (_cityOffered && OnCityInfo != null)" in session_src74
           and "LoadCity(s.OfferedTx, s.OfferedTy, s.OfferedZoom)" in patches_src,
@@ -2304,9 +2347,10 @@ def main():
     np78 = (MOD / "src" / "NetPatches.cs").read_text(encoding="utf-8")
     np78_lines = [l.strip() for l in np78.splitlines()]
     check("Stage 78 the host load hook restores the ledger, not the ban list twice",
-          any(l == "NetCoop.Load(AssetDir());" for l in np78_lines)
-          and sum(1 for l in np78_lines if l == "NetAdmin.Load(AssetDir());") == 1,
-          "two identical NetAdmin.Load lines meant coop.json / purse files were never read")
+          sum(1 for l in np78_lines if l == "NetAdmin.Load(AssetDir());") == 1
+          and verified("Coop native load: world initialization clears old state and successful loading restores exactly once")
+          and verified("Co-op persistence uses the loaded save directory and never falls back to a stale save or install-wide directory"),
+          "restore the loaded save's ledger once while moderation remains install-wide")
 
     # ---- Stage 79: failed security seeding is retryable ------------------------------
     sec79 = (MOD / "src" / "SecuritySystem.cs").read_text(encoding="utf-8")
@@ -2458,6 +2502,11 @@ def main():
     check("game API compatibility gate (compat_check.py)",
           p.returncode == 0 and "COMPAT: PASS" in co,
           ([l for l in co.splitlines() if l.startswith(("COMPAT:", "FAIL", "game build:"))] or ["no output"])[-1])
+    p = run([sys.executable, str(TESTS / "test_compat_check.py")])
+    compatibility_tests = (p.stdout or "") + (p.stderr or "")
+    check("compatibility gate detects real removals and signature changes after source refactors",
+          p.returncode == 0 and "Ran 3 tests" in compatibility_tests and "OK" in compatibility_tests,
+          compatibility_tests.strip().splitlines()[-1] if compatibility_tests.strip() else "no unittest output")
 
     # ---- Stage 83-85: combat sync, wave targets, per-seat batching ------------------
     proto83 = (MOD / "src" / "NetProto.cs").read_text(encoding="utf-8")
@@ -2531,14 +2580,10 @@ def main():
           "lethal tick cannot write negative hp and heal on the way through Kill")
 
     check("Stage 87 the guest structure reaches the finished state",
-          "_stateMachine = structure.GetField(\"StateMachine\"" in world87
-          and 'GetProperty("StateMachine"' not in world87
-          and 'structure.GetType().GetMethod("AdjustToTerrain"' in world87
-          and 'Enum.Parse(_changeTo.GetParameters()[0].ParameterType, "Completed")' in world87
-          and ', "Constructed")' not in world87
-          and "ps[0].ParameterType == stateType" in world87,
-          "the state field was read as a property, AdjustToTerrain only exists on the "
-          "production subtype, and StructureStateType has Completed, not Constructed")
+          "return NetBuild.CompletePaidLegacy(draftId, kind, x, z, rotation, scaleX);" in world87
+          and verified("Native paid legacy completion: native placement completes once with saved geometry and no second resource payment")
+          and verified("Native paid legacy wallet failure: an already-completed new object cannot remain after storage adoption fails"),
+          "legacy completion follows native BuildImmediately events and cleans up a failed new object")
 
     # Stage 88: the build/adopt tick is one pass for the whole room. The per-seat filter
     # was a correctness fix (a site advanced once, not N times) that left the scan at
@@ -2661,7 +2706,14 @@ def main():
           "none of those could be dialed by a friend")
     check("Stage 93 misleading room/status text is gone from the pause menu",
           '"和战", 30, y, 56, 26' not in pausemenu
-          and '"选为对手", 28, y, 72, 26' in pausemenu
+          and '"选对手", 61, y, 70, 26' in pausemenu
+          and '"邀请", -10, y, 54, 26' in pausemenu
+          and 'else if (NetPact.AreAllied(mine, who)' in pausemenu
+          and '"聊天"' in pausemenu and '"输入消息"' in pausemenu
+          and '"Host-validated' not in pausemenu
+          and "PlayerRowTextForWidth(NetPeerRegistry.NameOf(who)" in pausemenu
+          and "relation_row_controls(pause)" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8")
+          and 'NetMenus.BuildChat / 聊天页' in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8")
           and "向选中者宣战 / 停战" in pausemenu
           and "点行不会立刻开战" in pausemenu
           and '"扫描中"' not in diag
@@ -3023,8 +3075,8 @@ def main():
     check("Stage 101 tabs only exist when they have content",
           "private static int[] VisibleTabs(out string[] labels)" in pausemenu
           and "if (hosting) { ids.Add(3); names.Add(TabNames[3]); }" in pausemenu
-          and "NetPeerRegistry.ActiveCount >= 3" in pausemenu,
-          "guests were shown an admin tab that only ever said 'hosts only'")
+          and "NetPeerRegistry.ActiveCount >= 2" in pausemenu,
+          "two-player rooms need relationship and chat tabs; host-only admin stays hidden")
     check("Stage 101 a changing tab set rebuilds the panel",
           "if (TabSignature() != _tabSig)" in pausemenu
           and "private static void RebuildPanel()" in pausemenu,
@@ -3181,14 +3233,19 @@ def main():
           "_fRadius.SetValue(settings, 0.01f)" in mine_src
           and "_fDamage.SetValue(settings, 0f)" in mine_src
           and "_subtractHp.Invoke(health, new object[] {" in mine_src
-          and "MinefieldControl.Damage, _enemyReason, null, true" in mine_src,
+          and "mine.Damage, _enemyReason, null, true" in mine_src
+          and verified("地雷存档：恢复后的爆炸使用每颗已放地雷自己的伤害与范围"),
           "leaving native damage on would double-hit every zombie in the radius")
     check("Stage 107 mines are wired into apply / tick / teardown",
           "MinefieldPatches.Apply(_config)" in runner
           and 'SafeTick("minefield"' in runner
           and "MinefieldPatches.RemoveAll()" in runner
-          and "MinefieldPatches.PresentPlacement()" in damage_src,
-          "the second slot is arbitrated: repair wins while anything is broken")
+          and verified("地雷入口：维修层关闭时选中原生小队仍可布雷")
+          and verified("地雷入口：暂停期间仍刷新选中小队的布雷入口")
+          and verified("地雷入口：暂停中取消选择立即移除布雷入口")
+          and verified("地雷操作：停用后旧原生弹窗按钮不能布雷或扣弹药")
+          and verified("地雷操作：切为客机后旧原生弹窗按钮不能修改影子世界"),
+          "mine actions are independent of repair, refresh while paused, and recheck authority when clicked")
 
     # ---- Stage 108: 士气可见化（HUD + 原生面板） ----
     morale_src = (MOD / "src" / "MoraleView.cs").read_text(encoding="utf-8")
@@ -3291,8 +3348,9 @@ def main():
           and "if (_retryStep < RetryDelays.Length) _retryStep++;" in tel,
           "没有退避的话断网时每帧重打，反而把自己拖慢")
     check("Stage 111 every batch is kept on disk until acknowledged",
-          "SavePending(batch);" in tel and "DeletePending();" in tel,
-          "默认重试队列只活到下一次成功上传，进程一退就没了")
+          verified("Telemetry batches: failed uploads return to the queue and retry without restarting the game")
+          and verified("Telemetry batches: shutdown persists both batches and an older acknowledgement cannot delete newer events"),
+          "HTTP failure retries and delayed acknowledgements retain every newer pending batch")
 
     # ---- Stage 112: 遥测隐私告知 ----
     notice = (MOD / "src" / "TelemetryNotice.cs").read_text(encoding="utf-8")

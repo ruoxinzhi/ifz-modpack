@@ -20,6 +20,7 @@ namespace IFZ.ModPack
             s_started = true;
             try
             {
+                ModPackLog.InitializeOnMainThread();
                 ModPackLog.Info("bootstrap: IFZ.ModPack " + ModPackInfo.Version);
                 GameObject go = new GameObject("IFZ.ModPack.Runner");
                 UnityEngine.Object.DontDestroyOnLoad(go);
@@ -41,7 +42,7 @@ namespace IFZ.ModPack
 
     public static class ModPackInfo
     {
-        public const string Version = "1.3.5";
+        public const string Version = "1.3.6";
         public const string ConfigFolder = "IFZ.ModPack";
         public const string ConfigFile = "modpack.json";
     }
@@ -193,6 +194,24 @@ namespace IFZ.ModPack
         public List<FrameSkipRule> FrameSkips = new List<FrameSkipRule>();
     }
 
+    [Serializable]
+    public class MinefieldSection
+    {
+        public bool Enabled = true;
+    }
+
+    [Serializable]
+    public class BaseDamageSection
+    {
+        public bool Enabled = true;
+    }
+
+    [Serializable]
+    public class MoraleSection
+    {
+        public bool Enabled = true;
+    }
+
     /// <summary>
     /// 24 solar terms on the game's own 365-day calendar. Affects real farmland production
     /// speed and real harvest quantity (see SolarTermPatches).
@@ -268,6 +287,9 @@ namespace IFZ.ModPack
         public WeatherSection Weather = new WeatherSection();
         public LogisticsSection Logistics = new LogisticsSection();
         public PerformanceSection Performance = new PerformanceSection();
+        public MinefieldSection Minefield = new MinefieldSection();
+        public BaseDamageSection BaseDamage = new BaseDamageSection();
+        public MoraleSection Morale = new MoraleSection();
         public SolarTermSection SolarTerms = new SolarTermSection();
         public ExpeditionSection Expedition = new ExpeditionSection();
         public FactionSection Faction = new FactionSection();
@@ -347,6 +369,8 @@ namespace IFZ.ModPack
         /// </summary>
         private void OnApplicationQuit()
         {
+            ModPackLog.Shutdown();
+            NetDiscovery.Reset();
             // Info 而不是 Warn：Warn 会被转发成遥测事件，退出时再入队没有意义。
             try { Telemetry.Shutdown(); }
             catch (Exception e) { ModPackLog.Info("telemetry shutdown skipped: " + e.Message); }
@@ -354,6 +378,9 @@ namespace IFZ.ModPack
 
         private void OnDestroy()
         {
+            ModPackLog.Shutdown();
+            NetDiscovery.Reset();
+            GameplayPersistence.RemoveAll();
             try { Telemetry.Shutdown(); }
             catch (Exception e) { ModPackLog.Info("telemetry shutdown skipped: " + e.Message); }
         }
@@ -382,6 +409,10 @@ namespace IFZ.ModPack
         private static bool _hudBuildFailed;
         /// <summary>上一帧是否在游戏中。只有从游戏退出时才清状态文字，启动期不清。</summary>
         private static bool _wasInGame;
+        private static void TrackGameplayLifecycle()
+        {
+            GameplayPersistence.Tick();
+        }
 
         /// <summary>
         /// Deferred HUD creation: build the canvas only once the game reports it has started,
@@ -430,11 +461,14 @@ namespace IFZ.ModPack
         /// </summary>
         private void Update()
         {
+            ModPackLog.Pump();
+            NetDiscovery.Tick();
+            TrackGameplayLifecycle();
             // Sample the frame cost first: every throttled layer below reads the same scale.
             SafeTick("perf", delegate
             {
                 FrameBudget.Sample();
-                PerformanceEngine.Tick(_config == null ? null : _config.Performance);
+                PerformanceEngine.Tick(_config == null || !_config.Enabled ? null : _config.Performance);
             });
             if (ShouldAdvanceWorld(NetPatches.SessionActive, NetPatches.Hosting))
             {
@@ -455,6 +489,7 @@ namespace IFZ.ModPack
                 SafeTick("morale", MoralePatches.Tick);
             }
             SafeTick("net", NetPatches.Tick);
+            SafeTick("decision", DecisionPanel.Tick);
             SafeTick("telemetry", Telemetry.Tick);
             SafeTick("notice", TelemetryNotice.Tick);
             SafeTick("update", AutoUpdate.Tick);
@@ -526,6 +561,7 @@ namespace IFZ.ModPack
                 NoisePatches.RemoveAll();
                 InfectionPatches.RemoveAll();
                 VeterancyPatches.RemoveAll();
+                GameplayPersistence.RemoveAll();
                 RationingPatches.RemoveAll();
                 ColonyEventPatches.RemoveAll();
                 SecurityPatches.RemoveAll();
@@ -640,6 +676,7 @@ namespace IFZ.ModPack
             int logistics = LogisticsPatches.Apply(_config);
             int expedition = ExpeditionPatches.Apply(_config);
             int faction = FactionPatches.Apply(_config);
+            int progress = GameplayPersistence.Apply(_config);
             int build = BuildPatches.Apply(_config);
             int decoy = DecoyPatches.Apply(_config);
             int damage = BaseDamagePatches.Apply(_config);
@@ -684,6 +721,7 @@ namespace IFZ.ModPack
                             + " events=" + events + " security=" + security + " spec=" + spec
                             + " weather=" + weather + " logistics=" + logistics
                             + " expedition=" + expedition + " faction=" + faction
+                            + " progress=" + progress
                             + " build=" + build + " decoy=" + decoy + " npcai=" + npcai
                             + " damage=" + damage + " mines=" + mines + " morale=" + morale
                             + " load=" + loadspeed + " download=" + download
@@ -722,6 +760,7 @@ namespace IFZ.ModPack
                 f["logistics"] = logistics;
                 f["expedition"] = expedition;
                 f["faction"] = faction;
+                f["progress"] = progress;
                 f["build"] = build;
                 f["decoy"] = decoy;
                 f["npcai"] = npcai;
@@ -749,17 +788,100 @@ namespace IFZ.ModPack
         }
     }
 
+    internal static class ManagedClock
+    {
+        private static readonly long StartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+        public static float Seconds
+        {
+            get
+            {
+                return (float)((System.Diagnostics.Stopwatch.GetTimestamp() - StartedAt)
+                    / (double)System.Diagnostics.Stopwatch.Frequency);
+            }
+        }
+    }
+
     public static class ModPackLog
     {
         public static bool Verbose;
         private static readonly object Gate = new object();
+        private const int MaxPending = 256;
+        private const int PumpBudget = 32;
+        private static readonly Queue<Entry> Pending = new Queue<Entry>();
+        private static int _mainThread;
+        private static bool _stopped;
+        private static string _directory;
+        private static string _logPath;
 
-        private static string LogPath
+        private sealed class Entry
         {
-            get { return Path.Combine(Application.persistentDataPath, "IFZ.ModPack.log"); }
+            public string Level;
+            public string Message;
+            public string Line;
+            public Exception Error;
+            public bool NeedsFile;
         }
 
-        public static void Info(string message) { Write("INFO ", message); }
+        internal static string PersistentDirectory
+        {
+            get { lock (Gate) { return _directory; } }
+        }
+
+        /// <summary>Capture Unity-owned values before any socket or upload worker starts.</summary>
+        public static void InitializeOnMainThread()
+        {
+            int thread = System.Threading.Thread.CurrentThread.ManagedThreadId;
+            lock (Gate)
+                if (_mainThread != 0 && _mainThread != thread) return;
+            string directory;
+            try { directory = Application.persistentDataPath; }
+            catch (Exception) { return; }
+            lock (Gate)
+            {
+                _mainThread = thread;
+                _stopped = false;
+                _directory = directory;
+                _logPath = string.IsNullOrEmpty(directory) ? null
+                    : Path.Combine(directory, "IFZ.ModPack.log");
+                if (_logPath == null) return;
+                System.Text.StringBuilder early = new System.Text.StringBuilder();
+                foreach (Entry entry in Pending)
+                {
+                    if (!entry.NeedsFile) continue;
+                    early.Append(entry.Line).Append(Environment.NewLine);
+                    entry.NeedsFile = false;
+                }
+                if (early.Length > 0) AppendFile(early.ToString());
+            }
+        }
+
+        /// <summary>Only the game's main-thread driver may call Unity or telemetry sinks.</summary>
+        public static void Pump()
+        {
+            if (System.Threading.Thread.CurrentThread.ManagedThreadId != _mainThread) return;
+            for (int i = 0; i < PumpBudget; i++)
+            {
+                Entry entry;
+                lock (Gate)
+                {
+                    if (_stopped || Pending.Count == 0) return;
+                    entry = Pending.Dequeue();
+                }
+                Publish(entry);
+            }
+        }
+
+        /// <summary>Late worker diagnostics still reach disk after Unity begins unloading.</summary>
+        public static void Shutdown()
+        {
+            lock (Gate)
+            {
+                _stopped = true;
+                Pending.Clear();
+            }
+        }
+
+        public static void Info(string message) { Write("INFO ", message, null); }
 
         /// <summary>
         /// 警告与错误自动进遥测。这样「哪条错误路径被走到了」不需要在每个 catch
@@ -768,22 +890,12 @@ namespace IFZ.ModPack
         /// </summary>
         public static void Warn(string message)
         {
-            Write("WARN ", message);
-            Telemetry.WarnOnce("warn:" + Telemetry.Tag(message), message);
+            Write("WARN ", message, null);
         }
 
         public static void Error(string message, Exception e)
         {
-            Write("ERROR", message + ": " + e);
-            try
-            {
-                Telemetry.Error("log", "error", e, delegate(Newtonsoft.Json.Linq.JObject f)
-                {
-                    f["msg"] = Telemetry.Scrub(Telemetry.Short(message, 240));
-                });
-            }
-            // 这里必须吞：Error 会转发成遥测事件，再记日志就成环了。
-            catch (Exception) { /* 有意静默：上报失败 → 记日志 → 再上报 */ }
+            Write("ERROR", message, e);
         }
 
         /// <summary>
@@ -807,19 +919,57 @@ namespace IFZ.ModPack
 
         public static void VerboseInfo(string message)
         {
-            if (Verbose) Write("DEBUG", message);
+            if (Verbose) Write("DEBUG", message, null);
         }
 
-        private static void Write(string level, string message)
+        private static void Write(string level, string message, Exception error)
         {
-            string line = DateTime.Now.ToString("HH:mm:ss") + " [" + level + "] " + message;
-            try { Debug.Log("[IFZ.ModPack] " + message); }
+            Entry entry = new Entry
+            {
+                Level = level, Message = message, Error = error,
+                Line = DateTime.Now.ToString("HH:mm:ss") + " [" + level + "] "
+                    + message + (error == null ? "" : ": " + error)
+            };
+            bool publish;
+            lock (Gate)
+            {
+                entry.NeedsFile = _logPath == null;
+                if (!entry.NeedsFile) AppendFile(entry.Line + Environment.NewLine);
+                if (_stopped) return;
+                publish = _mainThread != 0
+                    && System.Threading.Thread.CurrentThread.ManagedThreadId == _mainThread;
+                if (!publish)
+                {
+                    if (Pending.Count >= MaxPending) Pending.Dequeue();
+                    Pending.Enqueue(entry);
+                }
+            }
+            if (publish) Publish(entry);
+        }
+
+        private static void AppendFile(string text)
+        {
+            try { File.AppendAllText(_logPath, text); }
+            catch (Exception) { /* disk full / permissions - never break the game */ }
+        }
+
+        private static void Publish(Entry entry)
+        {
+            lock (Gate)
+                if (_stopped) return;
+            try { Debug.Log("[IFZ.ModPack] " + entry.Message
+                + (entry.Error == null ? "" : ": " + entry.Error)); }
             catch (Exception) { /* Unity not ready yet */ }
             try
             {
-                lock (Gate) { File.AppendAllText(LogPath, line + Environment.NewLine); }
+                if (entry.Level == "WARN ")
+                    Telemetry.WarnOnce("warn:" + Telemetry.Tag(entry.Message), entry.Message);
+                else if (entry.Level == "ERROR")
+                    Telemetry.Error("log", "error", entry.Error,
+                        delegate(Newtonsoft.Json.Linq.JObject fields)
+                        { fields["msg"] = Telemetry.Scrub(Telemetry.Short(entry.Message, 240)); });
             }
-            catch (Exception) { /* disk full / permissions - never break the game */ }
+            catch (Exception) { /* telemetry errors must not recurse through logging */ }
         }
     }
 }

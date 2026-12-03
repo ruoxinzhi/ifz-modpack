@@ -33,6 +33,9 @@ namespace IFZ.ModPack
         public const byte Contribute = 17; // put supplies into the shared room order
         public const byte TimeSpeed = 18;  // native pause/speed intent, host adjudicated
         public const byte SquadIntent = 19;
+        public const byte OfferAlliance = 20;
+        public const byte AcceptAlliance = 21;
+        public const byte LeaveAlliance = 22;
 
         public static NetMessage EncSquadIntent(NetOrders.Intent intent, ushort command)
         {
@@ -103,6 +106,9 @@ namespace IFZ.ModPack
                 case TruceSeat: return "truce seat";
                 case Trade: return "trade";
                 case Contribute: return "contribute";
+                case OfferAlliance: return "offer alliance";
+                case AcceptAlliance: return "accept alliance";
+                case LeaveAlliance: return "leave alliance";
                 default: return "unknown";
             }
         }
@@ -147,6 +153,12 @@ namespace IFZ.ModPack
                 .U16(cmdId).U8(TruceSeat).Text(owner ?? "").Bool(truce).Build());
         }
 
+        public static NetMessage EncAlliance(byte kind, string owner, ushort cmdId)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter()
+                .U16(cmdId).U8(kind).Text(owner ?? "").Build());
+        }
+
         public static NetMessage EncTide(float multiplier, ushort cmdId)
         {
             return new NetMessage(NetMsg.Command, new NetWriter()
@@ -165,11 +177,13 @@ namespace IFZ.ModPack
                 .U16(cmdId).U8(Recall).I32(groupHandle).Build());
         }
 
-        public static NetMessage EncBuild(string draftId, string kind, float x, float z, ushort cmdId)
+        public static NetMessage EncBuild(string draftId, string kind, float x, float z, ushort cmdId,
+                                          float rotation = 0f, float scaleX = 1f)
         {
             return new NetMessage(NetMsg.Command, new NetWriter()
                 .U16(cmdId).U8(Build).Text(draftId ?? "").Text(kind ?? "")
-                .I32(NetFixed.FromMeters(x)).I32(NetFixed.FromMeters(z)).Build());
+                .I32(NetFixed.FromMeters(x)).I32(NetFixed.FromMeters(z))
+                .F32(rotation).F32(scaleX).Build());
         }
 
         public static NetMessage EncAdopt(string draftId, float x, float z, ushort cmdId)
@@ -397,6 +411,9 @@ namespace IFZ.ModPack
             public bool HasBases;
             public readonly Dictionary<string, string> Structures = new Dictionary<string, string>();
             public bool HasStructures;
+            public readonly List<string> Alliances = new List<string>();
+            public readonly List<string> AllianceOffers = new List<string>();
+            public bool HasAlliances;
         }
 
         public static NetMessage EncRoster(List<NetPeer> peers, List<string> pacts)
@@ -432,6 +449,12 @@ namespace IFZ.ModPack
             Dictionary<string, string> structures = NetCoop.ExportStructureOwners();
             w.I32(structures.Count);
             foreach (var entry in structures) w.Text(entry.Key).Text(entry.Value);
+            List<string> alliances = NetPact.ExportAlliances();
+            w.U16((ushort)Math.Min(4096, alliances.Count));
+            for (int i = 0; i < alliances.Count && i < 4096; i++) w.Text(alliances[i] ?? "");
+            List<string> offers = NetPact.ExportAllianceOffers();
+            w.U16((ushort)Math.Min(4096, offers.Count));
+            for (int i = 0; i < offers.Count && i < 4096; i++) w.Text(offers[i] ?? "");
             return new NetMessage(NetMsg.Roster, w.Build());
         }
 
@@ -489,6 +512,16 @@ namespace IFZ.ModPack
                     if (!string.IsNullOrEmpty(key) && !string.IsNullOrEmpty(owner)) state.Structures[key] = owner;
                 }
                 state.HasStructures = true;
+            }
+            if (r.HasMore())
+            {
+                int countAlliances = r.U16();
+                if (countAlliances > 4096) throw new InvalidOperationException("invalid alliance roster");
+                for (int i = 0; i < countAlliances; i++) state.Alliances.Add(r.Text());
+                int countOffers = r.U16();
+                if (countOffers > 4096) throw new InvalidOperationException("invalid alliance offer roster");
+                for (int i = 0; i < countOffers; i++) state.AllianceOffers.Add(r.Text());
+                state.HasAlliances = true;
             }
             return state;
         }
@@ -582,6 +615,14 @@ namespace IFZ.ModPack
                     w.Text(op.DraftId ?? "").F32(op.Partial).Bool(op.Horizontal).F32(op.Length).F32(op.Rotation);
                 }
             }
+            // Keep the original operation bodies readable by older peers. Geometry
+            // follows as a keyed extension so mixed operation batches stay aligned.
+            int creates = 0;
+            for (int i = 0; i < count; i++) if (ops[i].Op == BuildingOp.OpCreate) creates++;
+            w.U16((ushort)creates);
+            for (int i = 0; i < count; i++)
+                if (ops[i].Op == BuildingOp.OpCreate)
+                    w.Text(ops[i].Key ?? "").F32(ops[i].Rotation).F32(ops[i].ScaleX);
             return new NetMessage(NetMsg.Buildings, w.Build());
         }
 
@@ -616,6 +657,26 @@ namespace IFZ.ModPack
                         throw new InvalidOperationException("invalid building geometry");
                 }
                 ops.Add(op);
+            }
+            if (r.HasMore())
+            {
+                int geometryCount = r.U16();
+                var creates = new Dictionary<string, BuildingOp>(StringComparer.Ordinal);
+                for (int i = 0; i < ops.Count; i++)
+                    if (ops[i].Op == BuildingOp.OpCreate) creates.Add(ops[i].Key, ops[i]);
+                if (geometryCount > creates.Count)
+                    throw new InvalidOperationException("invalid building geometry count");
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                for (int i = 0; i < geometryCount; i++)
+                {
+                    string key = r.Text();
+                    float rotation = r.F32(), scaleX = r.F32();
+                    BuildingOp create;
+                    if (!creates.TryGetValue(key, out create) || !seen.Add(key)
+                        || !NetSync.ValidPlacement(rotation, scaleX))
+                        throw new InvalidOperationException("invalid building placement geometry");
+                    create.Rotation = rotation; create.ScaleX = scaleX;
+                }
             }
             return ops;
         }
@@ -709,10 +770,11 @@ namespace IFZ.ModPack
             return !string.Equals(a.ObjResource, b.ObjResource, StringComparison.Ordinal);
         }
 
-        public static NetMessage EncResult(ushort cmdId, bool ok, string detail)
+        public static NetMessage EncResult(ushort cmdId, bool ok, string detail, string buildingKey = null)
         {
-            return new NetMessage(NetMsg.CmdResult, new NetWriter()
-                .U16(cmdId).Bool(ok).Text(detail ?? "").Build());
+            var writer = new NetWriter().U16(cmdId).Bool(ok).Text(detail ?? "");
+            if (buildingKey != null) writer.Text(buildingKey);
+            return new NetMessage(NetMsg.CmdResult, writer.Build());
         }
 
         // -------------------------------------------------- host execution
@@ -847,9 +909,11 @@ namespace IFZ.ModPack
                     case Tide:
                         {
                             float mult = r.F32();
-                            if (mult < 0.5f || mult > 3f)
-                                return EncResult(id, false, "tide out of range");
-                            if (env.SetTide != null) env.SetTide(mult);
+                            if (float.IsNaN(mult) || float.IsInfinity(mult) || mult < 0.5f || mult > 3f)
+                                return EncResult(id, false, "尸潮压力须在0.5至3倍之间");
+                            if (env.SetTide == null)
+                                return EncResult(id, false, "尸潮压力控制器尚未就绪");
+                            env.SetTide(mult);
                             return EncResult(id, true, Name(Tide));
                         }
                     case Pact:
@@ -930,12 +994,18 @@ namespace IFZ.ModPack
                             string kind = r.Text();
                             float x = ClampWorld(NetFixed.ToMeters(r.I32()));
                             float z = ClampWorld(NetFixed.ToMeters(r.I32()));
+                            float rotation = 0f, scaleX = 1f;
+                            if (r.HasMore()) { rotation = r.F32(); scaleX = r.F32(); }
+                            if (!NetSync.ValidPlacement(rotation, scaleX))
+                                return EncResult(id, false, "建筑方向或长度无效");
                             if (string.IsNullOrEmpty(draftId) || draftId.Length > 96)
                                 return EncResult(id, false, "unknown building");
                             if (env.Coop == null) return EncResult(id, false, "colony offline");
-                            string err = NetCoop.StartBuild(draftId, kind, x, z, 30f, 10f, 6f);
+                            string err = NetCoop.StartBuild(draftId, kind, x, z, 30f, 10f, 6f, rotation, scaleX);
+                            string key = err == null && NetCoop.Jobs.Count > 0
+                                ? NetCoop.Jobs[NetCoop.Jobs.Count - 1].StructureKey : null;
                             return err == null
-                                ? EncResult(id, true, "construction started")
+                                ? EncResult(id, true, "construction started", key)
                                 : EncResult(id, false, err);
                         }
                     case Gift:
@@ -1014,6 +1084,25 @@ namespace IFZ.ModPack
                             return refusal == null
                                 ? EncResult(id, true, "contributed")
                                 : EncResult(id, false, refusal);
+                        }
+                    case OfferAlliance:
+                    case AcceptAlliance:
+                        {
+                            string other = r.Text();
+                            string mine = NetCoop.CurrentOwner;
+                            if (string.IsNullOrEmpty(mine)) return EncResult(id, false, "no seat");
+                            string refusal = type == OfferAlliance
+                                ? NetPact.TryOfferAlliance(mine, other)
+                                : NetPact.TryAcceptAlliance(mine, other);
+                            return refusal == null
+                                ? EncResult(id, true, type == OfferAlliance ? "alliance offered" : "alliance accepted")
+                                : EncResult(id, false, refusal);
+                        }
+                    case LeaveAlliance:
+                        {
+                            string mine = NetCoop.CurrentOwner;
+                            int removed = NetPact.LeaveAlliance(mine);
+                            return EncResult(id, true, "alliance left " + removed);
                         }
                     case Trade:
                         {

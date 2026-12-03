@@ -950,6 +950,15 @@
     "AmmoPerHour": 0.0,
     "CooldownHours": 0.0
   },
+  "Minefield": {
+    "Enabled": false
+  },
+  "BaseDamage": {
+    "Enabled": false
+  },
+  "Morale": {
+    "Enabled": false
+  },
   "NpcAi": {
     "Enabled": false,
     "ReturnFire": true,

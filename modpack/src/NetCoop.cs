@@ -7,12 +7,9 @@ namespace IFZ.ModPack
     /// <summary>
     /// Player B's independent colony: ledger, construction sites, squads.
     ///
-    /// Verified model (corpus): NPC factions build through
-    /// StructuresController.CreateStructure(draft) -> position/AdjustToTerrain ->
-    /// Structure.BuildImmediately() (NpcZoneController:418-426) - no player UI,
-    /// no vanilla resource draw, no Work-system workers. Player B's buildings
-    /// therefore never touch A's stockroom or A's workers by construction, and
-    /// B's ledger is the only purse that pays for them.
+    /// New construction uses registered native sites and the owner's native
+    /// purse. Already paid jobs from older releases finish through that same
+    /// placement path without charging their cost a second time.
     /// Squads spawn through the official builder behind SpawnSquadAt
     /// (GameConsoleCommandHandler:857 -> _groupBuilder...Build(draft)) and move
     /// with Group.MoveTo(Vector3) (:2887).
@@ -28,6 +25,8 @@ namespace IFZ.ModPack
             public string DraftId;
             public string Kind;          // "farmland" | "tower"
             public float X, Z;
+            public float Rotation;
+            public float ScaleX = 1f;
             public float HoursTotal;     // game-hours to complete
             public float HoursDone;
             public bool Paid;
@@ -35,6 +34,7 @@ namespace IFZ.ModPack
             public bool Native;
             /// <summary>NetBuild site handle for native jobs.</summary>
             public int Handle;
+            public string StructureKey;
         }
 
         /// <summary>
@@ -70,7 +70,167 @@ namespace IFZ.ModPack
         /// </summary>
         private static readonly Dictionary<int, string> SquadOwner = new Dictionary<int, string>();
         private static readonly Dictionary<string, string> StructureOwners = new Dictionary<string, string>();
+        private sealed class ControlledStructure
+        {
+            public string Key;
+            public string Owner;
+            public float X;
+            public float Z;
+            public object Native;
+        }
+        private static readonly Dictionary<string, ControlledStructure> Controlled =
+            new Dictionary<string, ControlledStructure>(System.StringComparer.Ordinal);
         public static int OwnershipRevision { get; private set; }
+
+        /// <summary>Register a player-controlled ordinary building for PvP occupation.</summary>
+        public static bool RegisterControlledStructure(string key, string owner,
+                                                        float x, float z, object structure)
+        {
+            if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(owner)
+                || float.IsNaN(x) || float.IsNaN(z)
+                || float.IsInfinity(x) || float.IsInfinity(z)) return false;
+            string indexed;
+            if (StructureOwners.TryGetValue(key, out indexed) && indexed != owner) return false;
+            // HQs have their own capture/defeat lifecycle and must never share the
+            // ordinary-building pressure index, even when the owner is the same.
+            if (NetBases.Find(key) != null) return false;
+            ControlledStructure current;
+            if (Controlled.TryGetValue(key, out current) && current.Owner != owner) return false;
+            if (current != null && current.X == x && current.Z == z)
+            {
+                current.Native = structure;
+                return true;
+            }
+            Controlled[key] = new ControlledStructure
+            {
+                Key = key, Owner = owner, X = x, Z = z, Native = structure
+            };
+            StructureOwners[key] = owner;
+            OwnershipRevision++;
+            MarkDirty();
+            return true;
+        }
+
+        /// <summary>
+        /// Register a completed ordinary player building for the authoritative
+        /// territory/occupation loop. Early construction and HQ objects are kept in
+        /// their native lifecycle and never enter the ordinary-building index.
+        /// </summary>
+        public static bool TryRegisterCompletedStructure(object structure, string owner,
+                                                          bool authority = true)
+        {
+            if (!authority || structure == null || string.IsNullOrEmpty(owner)) return false;
+            if (!GameBridge.Alive(structure)) return false;
+            if (!ReadBool(structure, "IsClaimedByPlayer")
+                || !ReadBool(structure, "IsDone")
+                || ReadBool(structure, "IsRuined")
+                || ReadBool(structure, "IsDeconstructing")
+                || ReadBool(structure, "IsDemolished")
+                || ReadBool(structure, "IsHq")) return false;
+            string key;
+            try { key = NetHeadquarters.Key(structure); }
+            catch (Exception) { return false; }
+            if (string.IsNullOrEmpty(key) || NetBases.Find(key) != null) return false;
+            float x, z;
+            if (!NetPick.PositionOf(structure, out x, out z)) return false;
+            return RegisterControlledStructure(key, owner, x, z, structure);
+        }
+
+        private static bool ReadBool(object target, string name)
+        {
+            object value = GameBridge.Member(target, name);
+            return value is bool && (bool)value;
+        }
+
+        private static bool IsInvalidControlledNative(object structure)
+        {
+            return structure != null && (!GameBridge.Alive(structure)
+                || ReadBool(structure, "IsRuined")
+                || ReadBool(structure, "IsDeconstructing")
+                || ReadBool(structure, "IsDemolished"));
+        }
+
+        private static void PruneControlled()
+        {
+            List<string> removed = new List<string>();
+            foreach (KeyValuePair<string, ControlledStructure> pair in Controlled)
+            {
+                if (IsInvalidControlledNative(pair.Value.Native)) removed.Add(pair.Key);
+            }
+            for (int i = 0; i < removed.Count; i++)
+            {
+                Controlled.Remove(removed[i]);
+                StructureOwners.Remove(removed[i]);
+            }
+            if (removed.Count > 0)
+            {
+                OwnershipRevision++;
+                MarkDirty();
+            }
+        }
+
+        public static string StructureOwner(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return null;
+            PruneControlled();
+            ControlledStructure c;
+            if (Controlled.TryGetValue(key, out c)) return c.Owner;
+            string owner;
+            return StructureOwners.TryGetValue(key, out owner) ? owner : null;
+        }
+
+        public static IReadOnlyList<ControlledStructureView> ControlledStructures
+        {
+            get
+            {
+                PruneControlled();
+                List<ControlledStructureView> result = new List<ControlledStructureView>();
+                foreach (ControlledStructure c in Controlled.Values)
+                    result.Add(new ControlledStructureView(c.Key, c.Owner, c.X, c.Z, c.Native));
+                return result;
+            }
+        }
+
+        public sealed class ControlledStructureView
+        {
+            public readonly string Key;
+            public readonly string Owner;
+            public readonly float X;
+            public readonly float Z;
+            public readonly object Native;
+            public ControlledStructureView(string key, string owner, float x, float z, object native)
+            { Key = key; Owner = owner; X = x; Z = z; Native = native; }
+        }
+
+        public static bool TransferControlledStructure(string key, string newOwner)
+        {
+            if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(newOwner)) return false;
+            ControlledStructure c;
+            if (!Controlled.TryGetValue(key, out c) || c.Owner == newOwner) return false;
+            string oldOwner = c.Owner;
+            if (c.Native != null)
+            {
+                string keep = _current;
+                bool transferred = false;
+                try
+                {
+                    Enter(newOwner);
+                    transferred = NetTreasury.TransferStructure(c.Native, oldOwner, newOwner);
+                }
+                catch (Exception e) { ModPackLog.Warn("structure transfer: " + e.Message); }
+                finally { Enter(keep); }
+                if (!transferred)
+                {
+                    ModPackLog.Warn("structure transfer refused; keeping owner " + oldOwner);
+                    return false;
+                }
+            }
+            c.Owner = newOwner;
+            StructureOwners[key] = newOwner;
+            OwnershipRevision++;
+            MarkDirty();
+            return true;
+        }
 
         public static bool BindStructure(object structure, string owner)
         {
@@ -88,6 +248,17 @@ namespace IFZ.ModPack
                 MarkDirty();
             }
             return true;
+        }
+
+        internal static void ForgetStructure(string key, string owner)
+        {
+            string indexed;
+            if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(owner) || NetBases.Find(key) != null
+                || !StructureOwners.TryGetValue(key, out indexed) || indexed != owner) return;
+            StructureOwners.Remove(key);
+            Controlled.Remove(key);
+            OwnershipRevision++;
+            MarkDirty();
         }
 
         public static string OwnerOfStructure(object structure)
@@ -235,19 +406,22 @@ namespace IFZ.ModPack
         public static IReadOnlyList<BuildJob> Jobs { get { return C.Jobs; } }
 
         public static string StartBuild(string draftId, string kind, float x, float z,
-                                        float costWood, float costAmmo, float hours)
+                                        float costWood, float costAmmo, float hours,
+                                        float rotation = 0f, float scaleX = 1f)
         {
             if (!Armed) return "colony offline";
             if (string.IsNullOrEmpty(draftId)) return "no blueprint";
+            if (!NetSync.ValidPlacement(rotation, scaleX)) return "invalid building placement";
             if (hours <= 0f) hours = 6f;
 
             // native rails: a real construction site on B's own purse. The native
             // work consumes the native cost itself, so the mod never touches the
             // money here - it only records the job for persistence and the HUD.
-            if (NetBuild.Bound && NetTreasury.Native)
+            if (!NetBuild.Bound) return "原生工地未就绪：" + NetBuild.Unavailable;
+            if (!NetTreasury.Native) return "当前玩家的钱包未就绪：" + NetTreasury.Unavailable;
             {
                 int handle;
-                string refusal = NetBuild.StartSite(draftId, kind, x, z, out handle);
+                string refusal = NetBuild.StartSite(draftId, kind, x, z, out handle, rotation, scaleX);
                 if (refusal != null)
                 {
                     ModPackLog.Warn("native site refused: " + refusal);
@@ -259,35 +433,19 @@ namespace IFZ.ModPack
                     Kind = kind ?? "farmland",
                     X = x,
                     Z = z,
+                    Rotation = rotation,
+                    ScaleX = scaleX,
                     HoursTotal = hours,
                     HoursDone = 0f,
                     Paid = true,
                     Native = true,
-                    Handle = handle
+                    Handle = handle,
+                    StructureKey = NetBuild.KeyForHandle(handle)
                 });
                 C.Dirty = true;
                 return null;
             }
 
-            if (costWood > 0f && !TrySpend("res_wood", costWood))
-                return "not enough wood";
-            if (costAmmo > 0f && !TrySpend("res_ammo", costAmmo))
-            {
-                if (costWood > 0f) Gain("res_wood", costWood);   // refund the first draw
-                return "not enough ammo";
-            }
-            C.Jobs.Add(new BuildJob
-            {
-                DraftId = draftId,
-                Kind = kind ?? "farmland",
-                X = x,
-                Z = z,
-                HoursTotal = hours,
-                HoursDone = 0f,
-                Paid = true
-            });
-            C.Dirty = true;
-            return null;   // accepted
         }
 
         /// <summary>
@@ -298,6 +456,21 @@ namespace IFZ.ModPack
         public static void TickJobs(float gameNow, CoopEnv env)
         {
             if (!Armed || C.Jobs.Count == 0) return;
+            for (int i = C.Jobs.Count - 1; i >= 0; i--)
+            {
+                BuildJob job = C.Jobs[i];
+                if (!job.Native || job.Handle != 0) continue;
+                int handle; bool completed;
+                if (!NetBuild.TryRestoreSite(job.StructureKey, _current, job.DraftId, job.Kind,
+                    job.X, job.Z, out handle, out completed)) continue;
+                if (completed) C.Jobs.RemoveAt(i);
+                else
+                {
+                    job.Handle = handle;
+                    job.StructureKey = NetBuild.KeyForHandle(handle);
+                }
+                C.Dirty = true;
+            }
             if (C.LastGameNow < 0f) { C.LastGameNow = gameNow; return; }
             float deltaSeconds = gameNow - C.LastGameNow;
             C.LastGameNow = gameNow;
@@ -306,11 +479,11 @@ namespace IFZ.ModPack
             for (int i = C.Jobs.Count - 1; i >= 0; i--)
             {
                 BuildJob job = C.Jobs[i];
-                if (job.Native) continue;          // finished by NetBuild.Tick
+                if (job.Native || !job.Paid) continue;          // finished by NetBuild.Tick
                 job.HoursDone += hoursDelta;
                 if (job.HoursDone < job.HoursTotal) continue;
                 string error = env != null && env.CreateBuilding != null
-                    ? env.CreateBuilding(job.DraftId, job.Kind, job.X, job.Z)
+                    ? env.CreateBuilding(job.DraftId, job.Kind, job.X, job.Z, job.Rotation, job.ScaleX)
                     : "no world";
                 if (error != null)
                 {
@@ -397,15 +570,30 @@ namespace IFZ.ModPack
             }
         }
 
+        public static void RetireNative(IList<int> handles)
+        {
+            if (handles == null || handles.Count == 0) return;
+            foreach (KeyValuePair<string, Colony> entry in Colonies)
+            {
+                Colony colony = entry.Value;
+                for (int i = colony.Jobs.Count - 1; i >= 0; i--)
+                {
+                    BuildJob job = colony.Jobs[i];
+                    if (!job.Native || job.Handle == 0 || !handles.Contains(job.Handle)) continue;
+                    ForgetStructure(job.StructureKey, entry.Key);
+                    colony.Jobs.RemoveAt(i);
+                    colony.Dirty = true;
+                }
+            }
+        }
+
         // ---------------------------------------------------------- squads
 
         public static IReadOnlyList<int> SquadHandles { get { return C.SquadHandles; } }
 
         public static void RegisterSquad(int handle)
         {
-            if (!C.SquadHandles.Contains(handle)) C.SquadHandles.Add(handle);
-            SquadOwner[handle] = _current;
-            C.Dirty = true;
+            BindSquad(handle, _current);
         }
 
         /// <summary>Attribute a squad to the seat that paid for it (barracks ownership).</summary>
@@ -413,13 +601,22 @@ namespace IFZ.ModPack
         {
             if (handle == 0) return;
             string seat = string.IsNullOrEmpty(owner) ? DefaultOwner : owner;
+            string previous;
+            bool sameOwner = SquadOwner.TryGetValue(handle, out previous) && previous == seat;
+            foreach (KeyValuePair<string, Colony> entry in Colonies)
+                if (entry.Key != seat && entry.Value.SquadHandles.Remove(handle)) entry.Value.Dirty = true;
+            Colony destination;
+            if (sameOwner && Colonies.TryGetValue(seat, out destination)
+                && destination.SquadHandles.Contains(handle)) return;
             SquadOwner[handle] = seat;
             string keep = _current;
-            Enter(seat);
-            if (!C.SquadHandles.Contains(handle)) C.SquadHandles.Add(handle);
-            C.Dirty = true;
-            _current = keep;
-            NetTreasury.Enter(keep);
+            try
+            {
+                Enter(seat);
+                if (!C.SquadHandles.Contains(handle)) C.SquadHandles.Add(handle);
+                C.Dirty = true;
+            }
+            finally { Enter(keep); }
         }
 
         /// <summary>
@@ -577,6 +774,30 @@ namespace IFZ.ModPack
 
         private const string CoopFile = "coop.json";
 
+        /// <summary>Resolve the mod-owned directory for one vanilla save identity.</summary>
+        public static string ResolveSaveDirectory(string savesRoot, string saveId,
+                                                   bool newGameNoSave, string initialSaveId,
+                                                   bool startedNewGame)
+        {
+            if (newGameNoSave || string.IsNullOrWhiteSpace(savesRoot)
+                || string.IsNullOrWhiteSpace(saveId)) return null;
+            if (startedNewGame && string.Equals(saveId, initialSaveId,
+                                                  StringComparison.OrdinalIgnoreCase))
+                return null;
+            if (saveId == "." || saveId == ".."
+                || saveId.IndexOf('/') >= 0 || saveId.IndexOf('\\') >= 0
+                || saveId.IndexOf(':') >= 0) return null;
+            try
+            {
+                string root = Path.GetFullPath(savesRoot);
+                string directory = Path.GetFullPath(Path.Combine(root, saveId));
+                string parent = Path.GetDirectoryName(directory);
+                return string.Equals(parent, root, StringComparison.OrdinalIgnoreCase)
+                    ? directory : null;
+            }
+            catch (Exception) { return null; }
+        }
+
         /// <summary>Write beside the save: B's purse, construction sites, squads.</summary>
         /// <summary>Pack one colony into its serialisable shape (ledger included).</summary>
         private static CoopSave PackSeat(string owner, Colony c)
@@ -585,7 +806,6 @@ namespace IFZ.ModPack
             {
                 Owner = owner,
                 Ledger = new Dictionary<string, float>(c.Ledger),
-                SquadHandles = new List<int>(c.SquadHandles),
                 Jobs = new List<CoopJob>()
             };
             for (int i = 0; i < c.Jobs.Count; i++)
@@ -597,10 +817,13 @@ namespace IFZ.ModPack
                     Kind = j.Kind,
                     X = j.X,
                     Z = j.Z,
+                    Rotation = j.Rotation,
+                    ScaleX = j.ScaleX,
                     HoursDone = j.HoursDone,
                     HoursTotal = j.HoursTotal,
+                    Paid = j.Paid,
                     Native = j.Native,
-                    Handle = j.Handle
+                    StructureKey = j.StructureKey
                 });
             }
             return paper;
@@ -621,21 +844,31 @@ namespace IFZ.ModPack
                 for (int i = 0; i < paper.Jobs.Count; i++)
                 {
                     CoopJob j = paper.Jobs[i];
+                    if (!NetSync.ValidPlacement(j.Rotation, j.ScaleX))
+                        throw new System.IO.InvalidDataException("Invalid saved building placement");
+                    if (!j.Native && !j.Paid)
+                        throw new System.IO.InvalidDataException("Unpaid legacy building job");
                     c.Jobs.Add(new BuildJob
                     {
                         DraftId = j.DraftId,
                         Kind = j.Kind,
                         X = j.X,
                         Z = j.Z,
+                        Rotation = j.Rotation,
+                        ScaleX = j.ScaleX,
                         HoursDone = j.HoursDone,
                         HoursTotal = j.HoursTotal,
+                        Paid = j.Paid,
                         Native = j.Native,
-                        Handle = j.Handle
+                        Handle = 0,
+                        StructureKey = j.StructureKey
                     });
                 }
             c.SquadHandles.Clear();
-            if (paper.SquadHandles != null) c.SquadHandles.AddRange(paper.SquadHandles);
+            // Wire handles identify this host process only. Stable resident identities
+            // rebuild squad ownership after the native game has recreated the squads.
             _current = keep;
+            NetTreasury.Enter(keep);
         }
 
         public static void Save(string directory)
@@ -643,42 +876,7 @@ namespace IFZ.ModPack
             if (string.IsNullOrEmpty(directory)) return;
             try
             {
-                NetTreasury.Save(directory);
-                CoopSave paper;
-                if (Colonies.Count <= 1)
-                {
-                    // Exactly the shipped shape. A 1v1 save therefore stays readable by the
-                    // previous build, which is what "don't break existing saves" means here.
-                    Colony only = null;
-                    foreach (KeyValuePair<string, Colony> kv in Colonies) { only = kv.Value; break; }
-                    paper = only == null ? new CoopSave { Ledger = new Dictionary<string, float>() }
-                                         : PackSeat(DefaultOwner, only);
-                    paper.Bases = NetBases.Export();
-                    paper.Pacts = NetPact.ExportPairs();
-                    paper.Convoys = NetTrade.Export();
-                    paper.Ending = NetEnding.Export();
-                    paper.Milestone = NetMilestone.Export();
-                }
-                else
-                {
-                    paper = new CoopSave
-                    {
-                        Seats = new Dictionary<string, CoopSave>(),
-                        Bases = NetBases.Export(),
-                        Pacts = NetPact.ExportPairs(),
-                        Convoys = NetTrade.Export(),
-                        Ending = NetEnding.Export(),
-                        Milestone = NetMilestone.Export()
-                    };
-                    foreach (KeyValuePair<string, Colony> kv in Colonies)
-                        paper.Seats[kv.Key] = PackSeat(kv.Key, kv.Value);
-                }
-                Directory.CreateDirectory(directory);
-                paper.Structures = ExportStructureOwners();
-                paper.Population = NetPopulation.Export();
-                File.WriteAllText(Path.Combine(directory, CoopFile),
-                    Newtonsoft.Json.JsonConvert.SerializeObject(paper,
-                        Newtonsoft.Json.Formatting.Indented), System.Text.Encoding.UTF8);
+                WriteSaveSnapshot(directory, CaptureSaveSnapshot());
                 foreach (Colony colony in Colonies.Values) colony.Dirty = false;
                 _worldDirty = false;
                 ModPackLog.VerboseInfo("coop saved | seats=" + Colonies.Count
@@ -690,18 +888,94 @@ namespace IFZ.ModPack
             }
         }
 
-        public static void Load(string directory)
+        public static bool HasSaveState
         {
+            get
+            {
+                if (NetBases.Count > 0 || StructureOwners.Count > 0 || Colonies.Count > 1
+                    || NetObjective.Current != null || NetObjective.Completed > 0 || NetWar.HasSaveState) return true;
+                foreach (KeyValuePair<string, Colony> entry in Colonies)
+                    if (entry.Key != DefaultOwner || entry.Value.Jobs.Count > 0
+                        || entry.Value.SquadHandles.Count > 0 || entry.Value.Ledger.Count > 0) return true;
+                NetPopulation.SaveData population = NetPopulation.Export();
+                return (population.People != null && population.People.Count > 0)
+                    || (population.Seeds != null && population.Seeds.Count > 0);
+            }
+        }
+
+        public static string CaptureSaveSnapshot()
+        {
+            var paper = new CoopSave
+            {
+                Seats = new Dictionary<string, CoopSave>(),
+                Bases = NetBases.Export(),
+                Pacts = NetPact.ExportPairs(),
+                Alliances = NetPact.ExportAlliances(),
+                AllianceOffers = NetPact.ExportAllianceOffers(),
+                Tide = NetPact.Tide,
+                Convoys = NetTrade.Export(),
+                Ending = NetEnding.Export(),
+                Milestone = NetMilestone.Export(),
+                Structures = ExportStructureOwners(),
+                Population = NetPopulation.Export(),
+                Adoptions = NetAdopt.ExportClaims(),
+                Objective = NetObjective.Export(),
+                War = NetWar.Export(),
+                Purses = NetTreasury.CapturePurses()
+            };
+            foreach (KeyValuePair<string, Colony> entry in Colonies)
+                paper.Seats[entry.Key] = PackSeat(entry.Key, entry.Value);
+            return Newtonsoft.Json.JsonConvert.SerializeObject(paper, Newtonsoft.Json.Formatting.Indented);
+        }
+
+        public static void WriteSaveSnapshot(string directory, string snapshot)
+        {
+            if (string.IsNullOrWhiteSpace(directory) || string.IsNullOrEmpty(snapshot))
+                throw new ArgumentException("A co-op snapshot and target directory are required");
+            Directory.CreateDirectory(directory);
+            string path = Path.Combine(directory, CoopFile);
+            string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                string path = Path.Combine(directory ?? "", CoopFile);
-                if (!File.Exists(path)) return;
-                CoopSave paper = Newtonsoft.Json.JsonConvert.DeserializeObject<CoopSave>(
-                    File.ReadAllText(path, System.Text.Encoding.UTF8));
-                if (paper == null) return;
-                NetTreasury.Load(directory);
-                Colonies.Clear();
-                _current = DefaultOwner;
+                File.WriteAllText(temporary, snapshot, new System.Text.UTF8Encoding(false));
+                if (File.Exists(path)) File.Replace(temporary, path, null);
+                else File.Move(temporary, path);
+            }
+            finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        }
+
+        public static void DeleteSaveSnapshot(string directory)
+        {
+            if (string.IsNullOrWhiteSpace(directory)) throw new ArgumentException("A target directory is required");
+            File.Delete(Path.Combine(directory, CoopFile));
+        }
+
+        public static void Load(string directory)
+        {
+            CoopSave paper = null;
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(directory))
+                {
+                    string path = Path.Combine(directory, CoopFile);
+                    if (File.Exists(path))
+                        paper = Newtonsoft.Json.JsonConvert.DeserializeObject<CoopSave>(
+                            File.ReadAllText(path, System.Text.Encoding.UTF8));
+                }
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("coop read failed: " + e.Message);
+            }
+
+            // An absent/unreadable sidecar means a fresh room, never the last save's
+            // static state. Native game-owned stores are restored by the game itself.
+            ClearSidecarState();
+            if (paper == null) return;
+            try
+            {
+                if (paper.Purses != null) NetTreasury.RestorePurses(paper.Purses);
+                else NetTreasury.Load(directory);
                 if (paper.Seats != null && paper.Seats.Count > 0)
                 {
                     foreach (KeyValuePair<string, CoopSave> kv in paper.Seats)
@@ -716,15 +990,60 @@ namespace IFZ.ModPack
                 NetBases.Import(paper.Bases);
                 ImportStructureOwners(paper.Structures);
                 NetPopulation.Import(paper.Population);
+                NetAdopt.ImportClaims(paper.Adoptions);
+                NetObjective.Import(paper.Objective);
                 NetPact.ImportPairs(paper.Pacts);
+                NetPact.ImportAlliances(paper.Alliances, paper.AllianceOffers);
+                NetPact.RestoreTide(paper.Tide);
                 NetTrade.Import(paper.Convoys);
                 NetEnding.Import(paper.Ending);
+                NetWar.SaveData war = paper.War;
+                if (war == null && paper.Ending != null && paper.Ending.Score > 0)
+                    war = new NetWar.SaveData
+                    {
+                        Scores = new Dictionary<string, int>
+                        { { NetBases.HostSeat ?? "p0", paper.Ending.Score } }
+                    };
+                NetWar.Import(war);
                 NetMilestone.Import(paper.Milestone);
             }
             catch (Exception e)
             {
+                ClearSidecarState();
                 ModPackLog.Warn("coop load failed: " + e.Message);
             }
+        }
+
+        private static void ClearSidecarState()
+        {
+            Colonies.Clear();
+            SquadOwner.Clear();
+            StructureOwners.Clear();
+            Controlled.Clear();
+            OwnershipRevision++;
+            _worldDirty = false;
+            _current = DefaultOwner;
+            NetTreasury.ClearSidecarSeats();
+            NetBases.Reset();
+            NetPopulation.Reset();
+            NetBuild.Reset();
+            NetAdopt.Reset();
+            NetPact.ImportPairs(null);
+            NetPact.RestoreTide(1f);
+            NetTrade.Reset();
+            NetEnding.Reset();
+            NetMilestone.Reset();
+            NetObjective.Reset();
+            NetWar.Reset();
+            NetRegions.Reset();
+            Action<NetMessage> broadcast = NetEvents.Broadcast;
+            NetEvents.Reset();
+            NetEvents.Broadcast = broadcast;
+        }
+
+        public static void ResetSaveState()
+        {
+            ClearSidecarState();
         }
 
         public static void MarkDirty() { _worldDirty = true; }
@@ -746,6 +1065,7 @@ namespace IFZ.ModPack
             Colonies.Clear();
             SquadOwner.Clear();
             StructureOwners.Clear();
+            Controlled.Clear();
             OwnershipRevision++;
             _worldDirty = false;
             _current = DefaultOwner;
@@ -758,21 +1078,26 @@ namespace IFZ.ModPack
 
         private sealed class CoopSave
         {
-            // Legacy single-colony shape. Written when exactly one seat exists, so an
-            // existing save keeps loading in the shipped build.
+            // Read-only compatibility with the shipped single-colony save shape.
             public Dictionary<string, float> Ledger;
             public List<CoopJob> Jobs;
             public List<int> SquadHandles;
             public List<NetBases.SaveData> Bases;
-            // Multi-colony shape: seat -> its own ledger/jobs/squads. Bets on both shapes
-            // existing at once (a 1v1 save read by a room build) are handled in Load.
+            // Current shape: each seat retains its original owner, ledger and jobs.
             public Dictionary<string, CoopSave> Seats;
+            public Dictionary<string, Dictionary<string, float>> Purses;
             public string Owner;
             public Dictionary<string, string> Structures;
             public NetPopulation.SaveData Population;
+            public List<NetAdopt.SaveData> Adoptions;
+            public NetObjective.SaveData Objective;
+            public NetWar.SaveData War;
             // Peace table. Saved with the colony file because a truce is a property of the
             // room, not of the running process: a reload used to put everyone back to war.
             public List<string> Pacts;
+            public List<string> Alliances;
+            public List<string> AllianceOffers;
+            public float Tide = 1f;
             // Convoys in flight: cargo that is neither in a purse nor delivered yet.
             public List<NetTrade.Convoy> Convoys;
             public NetEnding.Paper Ending;
@@ -785,9 +1110,14 @@ namespace IFZ.ModPack
             public string DraftId;
             public string Kind;
             public float X, Z;
+            public float Rotation;
+            public float ScaleX = 1f;
             public float HoursDone, HoursTotal;
+            // Shipped legacy jobs omitted this field but were charged before queueing.
+            public bool Paid = true;
             public bool Native;
             public int Handle;
+            public string StructureKey;
         }
     }
 
@@ -795,7 +1125,7 @@ namespace IFZ.ModPack
     public sealed class CoopEnv
     {
         /// <summary>Create the finished building in the world. Null = success.</summary>
-        public Func<string, string, float, float, string> CreateBuilding;
+        public Func<string, string, float, float, float, float, string> CreateBuilding;
         /// <summary>Spawn one of B's squads; returns the wire handle (0 on failure).</summary>
         public Func<string, float, float, int, int> SpawnSquad;
     }

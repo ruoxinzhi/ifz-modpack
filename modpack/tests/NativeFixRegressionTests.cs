@@ -35,6 +35,7 @@ internal static class NativeFixRegressionTests
         PartialLifecycle(check);
         HostPurse(check);
         NativePurseFailure(check);
+        StockroomTransfer(check);
     }
 
     private static void LegacyProtocol(Action<string, bool, string> check)
@@ -597,6 +598,108 @@ internal static class NativeFixRegressionTests
             NetTreasury.Enter(oldOwner);
         }
     }
+
+    private sealed class TransferDraft
+    {
+        private readonly bool _stockroom;
+        public TransferDraft(bool stockroom) { _stockroom = stockroom; }
+        public bool HasStorageModule { get { return _stockroom; } }
+        public bool IsStockroom { get { return _stockroom; } }
+        public bool IsPrivateStockroom { get { return false; } }
+    }
+
+    private sealed class TransferStructure
+    {
+        private TransferController _stockroomsController;
+        public TransferDraft Draft { get; private set; }
+        public TransferController Consumer { get { return _stockroomsController; } }
+        public TransferStructure(bool stockroom = true, TransferController consumer = null)
+        { Draft = new TransferDraft(stockroom); _stockroomsController = consumer; }
+    }
+
+    private sealed class TransferController
+    {
+        private readonly HashSet<object> _stockrooms = new HashSet<object>();
+        public bool RejectAdd;
+        public bool Contains(object structure) { return _stockrooms.Contains(structure); }
+        public void Seed(object structure) { _stockrooms.Add(structure); }
+        private void TryAddStockroom(object structure)
+        { if (!RejectAdd) _stockrooms.Add(structure); }
+        private void RemoveStockroom(object structure)
+        { if (_stockrooms.Count != 1) _stockrooms.Remove(structure); }
+    }
+
+    private static void StockroomTransfer(Action<string, bool, string> check)
+    {
+        var fields = new Dictionary<FieldInfo, object>();
+        Action<string, object> set = (name, value) =>
+        {
+            FieldInfo field = typeof(NetTreasury).GetField(name, Private);
+            fields[field] = field.GetValue(null);
+            field.SetValue(null, value);
+        };
+        var purses = (System.Collections.IDictionary)typeof(NetTreasury)
+            .GetField("Purses", Private).GetValue(null);
+        var previousPurses = new Dictionary<object, object>();
+        foreach (System.Collections.DictionaryEntry entry in purses)
+            previousPurses[entry.Key] = entry.Value;
+        string previousOwner = NetTreasury.CurrentOwner;
+        try
+        {
+            purses.Clear();
+            set("_typesResolved", true);
+            set("_stockroomsType", typeof(TransferController));
+            set("_tryAddStockroom", typeof(TransferController).GetMethod(
+                "TryAddStockroom", BindingFlags.NonPublic | BindingFlags.Instance));
+            set("_removeStockroom", typeof(TransferController).GetMethod(
+                "RemoveStockroom", BindingFlags.NonPublic | BindingFlags.Instance));
+
+            var structure = new TransferStructure();
+            var oldController = new TransferController();
+            var newController = new TransferController();
+            oldController.Seed(structure);
+            purses["p0"] = CreateNativeSeat(oldController);
+            purses["p1"] = CreateNativeSeat(newController);
+
+            bool lastRoomMoved = NetTreasury.TransferStructure(structure, "p0", "p1");
+            check("stockroom transfer: last native warehouse cannot remain in both purses",
+                !lastRoomMoved && oldController.Contains(structure)
+                    && !newController.Contains(structure),
+                "a no-op native RemoveStockroom must reject transfer before new-owner adoption");
+
+            oldController.Seed(new object());
+            newController.RejectAdd = true;
+            bool rejectedAdoption = NetTreasury.TransferStructure(structure, "p0", "p1");
+            check("stockroom transfer: rejected adoption restores the previous purse",
+                !rejectedAdoption && oldController.Contains(structure)
+                    && !newController.Contains(structure),
+                "failed destination adoption must roll membership back before ownership can change");
+
+            newController.RejectAdd = false;
+            var ordinary = new TransferStructure(false, oldController);
+            bool ordinaryMoved = NetTreasury.TransferStructure(ordinary, "p0", "p1");
+            check("structure transfer: ordinary buildings rebind without stockroom membership",
+                ordinaryMoved && ordinary.Consumer == newController
+                    && !oldController.Contains(ordinary) && !newController.Contains(ordinary),
+                "non-stockroom buildings use owner purse rebinding, not warehouse registration");
+        }
+        finally
+        {
+            foreach (var pair in fields) pair.Key.SetValue(null, pair.Value);
+            purses.Clear();
+            foreach (var pair in previousPurses) purses[pair.Key] = pair.Value;
+            NetTreasury.Enter(previousOwner);
+        }
+    }
+
+    private static object CreateNativeSeat(object controller)
+    {
+        var seatType = typeof(NetTreasury).GetNestedType("Seat", BindingFlags.NonPublic);
+        object seat = Activator.CreateInstance(seatType, true);
+        seatType.GetField("Native").SetValue(seat, true);
+        seatType.GetField("Controller").SetValue(seat, controller);
+        return seat;
+    }
 }
 
 namespace Data.Building
@@ -610,7 +713,11 @@ namespace Data.Building
 
 namespace Controllers
 {
-    public sealed class HqController { public object MainHq { get; set; } }
+    public sealed class HqController
+    {
+        public static object MainHeadquarter { get; set; }
+        public object MainHq { get; set; }
+    }
     public sealed class BuildingsController
     {
         public System.Collections.IEnumerable Buildings { get; set; }

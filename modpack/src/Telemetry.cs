@@ -47,18 +47,21 @@ namespace IFZ.ModPack
         private static bool _booted;
         private static string _session = "";
         private static string _endpoint = "";
+        private static string _storageDirectory;
         // 多台大厅里只要有任意一台收下就算成功。2026-11-27 那次 sg 整台失联，
         // 只写死第一个地址的话，所有测试数据都会静默丢光。
         private static readonly List<string> Endpoints = new List<string>();
         private static JObject _env;
         private static float _nextFlush;
         private static volatile bool _busy;
+        private static bool _shuttingDown;
+        private static JArray _inFlight;
         private static int _uploadFails;
 
         private static readonly List<JObject> Queue = new List<JObject>();
+        private static readonly HashSet<JObject> LocallyWritten = new HashSet<JObject>();
         private static readonly Dictionary<string, float> Recent = new Dictionary<string, float>();
         private static readonly object Gate = new object();
-        private static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
         public static bool Enabled { get { return _enabled; } }
         /// <summary>配置读过了。没读过之前 Enabled 恒为 false，不能当成「玩家关了」。</summary>
@@ -74,7 +77,10 @@ namespace IFZ.ModPack
         public static void Boot(List<string> endpoints, string overrideEndpoint, bool enabled)
         {
             if (_booted) return;
+            ModPackLog.InitializeOnMainThread();
+            _storageDirectory = ModPackLog.PersistentDirectory;
             _booted = true;
+            _shuttingDown = false;
             _enabled = enabled;
             _session = NewSessionId();
             string forced = (overrideEndpoint ?? "").Trim().TrimEnd('/');
@@ -106,12 +112,21 @@ namespace IFZ.ModPack
 
         public static void Shutdown()
         {
-            if (!_booted) return;
+            lock (Gate)
+            {
+                if (!_booted || _shuttingDown) return;
+                _shuttingDown = true;
+            }
             Event("boot", "stop", delegate(JObject f)
             {
                 f["queued"] = Queued;
             });
-            Flush(true);
+            lock (Gate)
+            {
+                JArray outstanding = OutstandingLocked();
+                WriteUnloggedLocked(Queue);
+                SavePending(outstanding);
+            }
         }
 
         // ------------------------------------------------------------ events
@@ -221,7 +236,7 @@ namespace IFZ.ModPack
                     ev["err_type"] = e.GetType().Name;
                 }
                 Queue.Add(ev);
-                while (Queue.Count > MaxQueued) Queue.RemoveAt(0);
+                TrimQueueLocked();
             }
 
             // 错误与警告单独走一条快速通道：玩家崩了，下一次定时上传就永远等不到。
@@ -253,10 +268,8 @@ namespace IFZ.ModPack
 
         private static float Now()
         {
-            // unscaledTime 不受暂停与倍速影响，正好是「墙上过了多久」。
-            // 离线桩里没有 realtimeSinceStartup，用 DateTime 兜底。
-            try { return UnityEngine.Time.unscaledTime; }
-            catch (Exception) { return (float)(DateTime.UtcNow - Epoch).TotalSeconds; }
+            // Upload workers must never enter Unity, including during scene teardown.
+            return ManagedClock.Seconds;
         }
 
         private static string NewSessionId()
@@ -389,64 +402,108 @@ namespace IFZ.ModPack
         /// <summary>主线程每帧调用；只在到点时做一次工作。</summary>
         public static void Tick()
         {
-            if (!_booted) return;
-            float now = Now();
-            bool retryDue = _retryPending && now >= _nextRetry;
-            if (!retryDue && now < _nextFlush) return;
-            if (now >= _nextFlush) _nextFlush = now + FlushEvery;
+            bool retryDue;
+            lock (Gate)
+            {
+                if (!_booted || _shuttingDown) return;
+                float now = Now();
+                retryDue = _retryPending && now >= _nextRetry;
+                if (!retryDue && now < _nextFlush) return;
+                if (now >= _nextFlush) _nextFlush = now + FlushEvery;
+            }
             Flush(retryDue);
         }
 
         /// <summary>把队列打包上传。force=true 时即使队列小也立即发。</summary>
         public static void Flush(bool force)
         {
-            if (!_booted) return;
-            // force 只给「错误立即上报」和「退出」用；重试走退避，避免断网时每帧重打。
-            if (!force && _retryPending && Now() < _nextRetry) return;
-            JObject payload = null;
-            int count = 0;
-
+            // Reserve the uploader before removing events; force never bypasses ownership.
+            string body;
+            JArray batch;
             lock (Gate)
             {
+                if (!_booted) return;
+                if (_busy || _shuttingDown)
+                {
+                    if (force) SavePending(OutstandingLocked());
+                    return;
+                }
+                if (!force && _retryPending && Now() < _nextRetry) return;
                 if (Queue.Count == 0) return;
                 if (!force && Queue.Count < 8) return;
-                JArray events = new JArray();
+                batch = new JArray();
                 int bytes = 0;
-                while (Queue.Count > 0)
+                for (int i = 0; i < Queue.Count; i++)
                 {
-                    JObject ev = Queue[0];
-                    int size = ev.ToString(Newtonsoft.Json.Formatting.None).Length;
-                    if (count > 0 && bytes + size > MaxBatchBytes) break;
-                    Queue.RemoveAt(0);
-                    events.Add(ev);
-                    count++;
+                    JObject ev = Queue[i];
+                    int size = Encoding.UTF8.GetByteCount(ev.ToString(Newtonsoft.Json.Formatting.None));
+                    if (batch.Count > 0 && bytes + size > MaxBatchBytes) break;
+                    if (ev.Parent != null) ev.Remove();
+                    batch.Add(ev);
                     bytes += size;
                 }
-                payload = new JObject();
-                payload["v"] = ProtoVersion;
-                payload["session"] = _session;
-                payload["env"] = _env;
-                payload["events"] = events;
-            }
-
-            if (payload == null || count == 0) return;
-            string body = payload.ToString(Newtonsoft.Json.Formatting.None);
-            WriteLocal(body);
-            JArray batch = (JArray)payload["events"];
-
-            // 上传放后台：一次 HTTP 超时能把主线程卡掉两秒，那就是一帧掉到 0.5fps。
-            if (_enabled && Endpoints.Count > 0 && !_busy)
-            {
+                WriteUnloggedLocked(batch);
+                if (!_enabled || Endpoints.Count == 0)
+                {
+                    _retryPending = false;
+                    _nextRetry = 0f;
+                    SavePending(OutstandingLocked());
+                    return;
+                }
+                Queue.RemoveRange(0, batch.Count);
+                _inFlight = batch;
                 _busy = true;
+                body = Payload(batch).ToString(Newtonsoft.Json.Formatting.None);
+                SavePending(OutstandingLocked());
+            }
+            // 上传放后台：一次 HTTP 超时能把主线程卡掉两秒，那就是一帧掉到 0.5fps。
+            try
+            {
                 Thread t = new Thread(delegate() { Post(body, batch); });
                 t.IsBackground = true;
                 t.Start();
             }
-            else if (!_enabled || Endpoints.Count == 0)
+            catch (Exception)
             {
-                // 没配端点（纯单机）也要落盘：玩家后来开了联机还能补上。
-                SavePending(batch);
+                // Starting a worker can fail during shutdown or resource exhaustion.
+                CompleteUpload(batch, false);
             }
+        }
+
+        private static JObject Payload(JArray events)
+        {
+            return new JObject
+            {
+                ["v"] = ProtoVersion, ["session"] = _session,
+                ["env"] = _env, ["events"] = events
+            };
+        }
+
+        private static void TrimQueueLocked()
+        {
+            int capacity = Math.Max(0, MaxQueued - (_inFlight == null ? 0 : _inFlight.Count));
+            while (Queue.Count > capacity)
+            {
+                LocallyWritten.Remove(Queue[0]);
+                Queue.RemoveAt(0);
+            }
+        }
+
+        private static JArray OutstandingLocked()
+        {
+            JArray events = new JArray();
+            if (_inFlight != null)
+                foreach (JObject ev in _inFlight) events.Add(ev);
+            foreach (JObject ev in Queue) events.Add(ev);
+            return events;
+        }
+
+        private static void WriteUnloggedLocked(IEnumerable<JToken> events)
+        {
+            JArray fresh = new JArray();
+            foreach (JObject ev in events)
+                if (LocallyWritten.Add(ev)) fresh.Add(ev);
+            if (fresh.Count > 0) WriteLocal(Payload(fresh).ToString(Newtonsoft.Json.Formatting.None));
         }
 
         private static string PendingPath
@@ -455,8 +512,8 @@ namespace IFZ.ModPack
             {
                 try
                 {
-                    return Path.Combine(UnityEngine.Application.persistentDataPath,
-                                        "IFZ.Telemetry.pending.jsonl");
+                    return string.IsNullOrEmpty(_storageDirectory) ? null
+                        : Path.Combine(_storageDirectory, "IFZ.Telemetry.pending.jsonl");
                 }
                 catch (Exception) { return null; }
             }
@@ -468,29 +525,33 @@ namespace IFZ.ModPack
         /// </summary>
         private static void SavePending(JArray events)
         {
-            if (events == null || events.Count == 0) return;
-            string path = PendingPath;
-            if (path == null) return;
-            try
+            lock (Gate)
             {
-                StringBuilder sb = new StringBuilder();
-                for (int i = 0; i < events.Count; i++)
-                    sb.Append(((JObject)events[i]).ToString(Newtonsoft.Json.Formatting.None))
-                      .Append('\n');
-
-                FileInfo fi = new FileInfo(path);
-                if (fi.Exists && fi.Length + sb.Length > MaxPendingBytes)
+                string path = PendingPath;
+                if (path == null) return;
+                if (events == null || events.Count == 0) { DeletePending(); return; }
+                try
                 {
-                    // 超限：丢掉最旧的一半，保留最近的事件。宁可少，也不能把磁盘写满。
-                    string[] old = File.ReadAllLines(path);
-                    int keep = old.Length / 2;
-                    StringBuilder trimmed = new StringBuilder();
-                    for (int i = keep; i < old.Length; i++) trimmed.Append(old[i]).Append('\n');
-                    File.WriteAllText(path, trimmed.ToString());
+                    // Replace the outstanding snapshot, retaining the newest complete lines.
+                    var lines = new List<string>();
+                    int bytes = 0;
+                    for (int i = events.Count - 1; i >= 0; i--)
+                    {
+                        string line = events[i].ToString(Newtonsoft.Json.Formatting.None);
+                        int size = Encoding.UTF8.GetByteCount(line) + 1;
+                        if (size > MaxPendingBytes) continue;
+                        if (bytes + size > MaxPendingBytes) break;
+                        lines.Add(line); bytes += size;
+                    }
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = lines.Count - 1; i >= 0; i--) sb.Append(lines[i]).Append('\n');
+                    string temporary = path + ".tmp";
+                    File.WriteAllText(temporary, sb.ToString(), new UTF8Encoding(false));
+                    if (File.Exists(path)) File.Replace(temporary, path, null);
+                    else File.Move(temporary, path);
                 }
-                File.AppendAllText(path, sb.ToString());
+                catch (Exception) { }
             }
-            catch (Exception) { }
         }
 
         /// <summary>把上次没收到的补回队列最前面，让它们先发。</summary>
@@ -535,47 +596,78 @@ namespace IFZ.ModPack
         /// <summary>本地留一份：上传失败或服务器挂了，玩家还能把文件发过来。</summary>
         private static void WriteLocal(string body)
         {
-            try
+            lock (Gate)
             {
-                string path = Path.Combine(
-                    UnityEngine.Application.persistentDataPath, "IFZ.Telemetry.jsonl");
-                FileInfo fi = new FileInfo(path);
-                if (fi.Exists && fi.Length > MaxFileBytes)
-                    File.Move(path, path + ".1");
-                File.AppendAllText(path, body + Environment.NewLine);
+                try
+                {
+                    if (string.IsNullOrEmpty(_storageDirectory)) return;
+                    string path = Path.Combine(_storageDirectory, "IFZ.Telemetry.jsonl");
+                    FileInfo fi = new FileInfo(path);
+                    if (fi.Exists && fi.Length > MaxFileBytes)
+                    {
+                        string backup = path + ".1";
+                        if (File.Exists(backup)) File.Replace(path, backup, null);
+                        else File.Move(path, backup);
+                    }
+                    File.AppendAllText(path, body + Environment.NewLine);
+                }
+                catch (Exception) { }
             }
-            catch (Exception) { }
         }
 
         private static void Post(string body, JArray batch)
         {
             // 逐台尝试：只要有一台收下就行。全部失败才计入失败次数，
             // 下一次 Flush 会把没发出去的队列继续带着。
+            bool success = false;
             try
             {
-                string[] targets = Endpoints.ToArray();
+                string[] targets;
+                lock (Gate) targets = Endpoints.ToArray();
                 for (int i = 0; i < targets.Length; i++)
                 {
                     if (SendTo(targets[i], body))
                     {
-                        DeletePending();
-                        _retryPending = false;
-                        _retryStep = 0;
-                        _nextRetry = 0f;
-                        return;
+                        success = true;
+                        break;
                     }
                 }
-                Interlocked.Increment(ref _uploadFails);
-                // 全部端点失败：把这一批写进待发文件，下次连同新事件一起补上。
-                SavePending(batch);
-                _retryPending = true;
-                _nextRetry = Now() + RetryDelays[Math.Min(_retryStep, RetryDelays.Length - 1)];
-                if (_retryStep < RetryDelays.Length) _retryStep++;
             }
+            catch (Exception) { }
             finally
             {
                 // 复位必须在最外层：放在内层会让「成功」那条路径永远不解锁，
                 // 之后所有上传都会被 _busy 挡住，等于遥测静默死亡。
+                CompleteUpload(batch, success);
+            }
+        }
+
+        private static void CompleteUpload(JArray batch, bool success)
+        {
+            lock (Gate)
+            {
+                if (ReferenceEquals(_inFlight, batch)) _inFlight = null;
+                if (success)
+                {
+                    foreach (JObject ev in batch) LocallyWritten.Remove(ev);
+                    _retryPending = false;
+                    _retryStep = 0;
+                    _nextRetry = 0f;
+                }
+                else
+                {
+                    Interlocked.Increment(ref _uploadFails);
+                    for (int i = batch.Count - 1; i >= 0; i--)
+                    {
+                        JObject ev = (JObject)batch[i];
+                        if (!Queue.Contains(ev)) Queue.Insert(0, ev);
+                    }
+                    TrimQueueLocked();
+                    _retryPending = true;
+                    _nextRetry = Now() + RetryDelays[Math.Min(_retryStep, RetryDelays.Length - 1)];
+                    if (_retryStep < RetryDelays.Length) _retryStep++;
+                }
+                SavePending(OutstandingLocked());
                 _busy = false;
             }
         }

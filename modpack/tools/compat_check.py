@@ -429,10 +429,14 @@ def check_required_members(api, pairs=None):
             for t, m in required if member_of(api, t, m) is None]
 
 
-def snapshot(api, lits):
-    pairs = referenced_pairs(api, lits)
+def snapshot(api, lits, tracked_members=()):
+    pairs = set(referenced_pairs(api, lits))
+    # A source refactor can move type/member literals into different files. Keep
+    # reading every baseline target from the assembly instead of treating an
+    # undiscovered pair as a removed native API. Actual removals still yield None.
+    pairs.update(tuple(key.split("::", 1)) for key in tracked_members)
     members = {}
-    for t, m in pairs:
+    for t, m in sorted(pairs):
         rec = member_of(api, t, m)
         members[t + "::" + m] = rec
     shapes = {}
@@ -585,7 +589,8 @@ def main(argv=None):
 
     api = load_api(managed)
     lits = source_literals()
-    now = snapshot(api, lits)
+    base = json.loads(BASELINE.read_text(encoding="utf-8")) if BASELINE.exists() else None
+    now = snapshot(api, lits, base.get("members", {}) if base is not None else ())
     now["game_version"] = version
 
     type_names = all_type_names(managed)
@@ -594,8 +599,7 @@ def main(argv=None):
     if args.update_baseline:
         BASELINE.write_text(json.dumps(now, indent=1, ensure_ascii=False, sort_keys=True), encoding="utf-8")
         print("baseline written:", BASELINE.relative_to(ROOT), "(%d members)" % len(now["members"]))
-    elif BASELINE.exists():
-        base = json.loads(BASELINE.read_text(encoding="utf-8"))
+    elif base is not None:
         problems = compare(base, now, lits)
         print("baseline: game", base.get("game_version", "?"), "| %d members tracked" % len(base["members"]))
         if not args.game and version != base.get("game_version"):

@@ -318,10 +318,15 @@ namespace IFZ.ModPack
             _applied = false;
             _s = null;
             _infection = null;
-            _currentTile = null;
-            _currentDepth = 0f;
             _subtractHp = null;
             _woundReason = null;
+            ResetSession();
+        }
+
+        public static void ResetSession()
+        {
+            _currentTile = null;
+            _currentDepth = 0f;
             _hqController = null;
             ExpeditionControl.Reset();
         }
@@ -377,7 +382,7 @@ namespace IFZ.ModPack
             {
                 object character = squad[i];
                 object health = GameBridge.HealthOf(character);
-                if (health == null) continue;
+                if (health == null || GameBridge.HpOf(health) <= 0f) continue;
                 int rank = RankOf(health);
                 float chance = ExpeditionMath.InjuryChance(depth, rank, _s);
                 if (chance <= 0f || UnityEngine.Random.value > chance) continue;
@@ -386,6 +391,7 @@ namespace IFZ.ModPack
                 if (!ApplyWound(health, maxHp * _s.InjuryHpFraction)) continue;
                 ExpeditionControl.OnInjury();
 
+                if (GameBridge.HpOf(health) <= 0f) continue;
                 if (_infection == null || !_infection.Enabled) continue;
                 if (_s.InfectionChanceOnInjury <= 0f) continue;
                 if (UnityEngine.Random.value >= _s.InfectionChanceOnInjury) continue;
@@ -413,10 +419,14 @@ namespace IFZ.ModPack
             if (health == null || amount <= 0f || _subtractHp == null) return false;
             try
             {
-                _subtractHp.Invoke(health, new object[] { amount, _woundReason, null });
+                _subtractHp.Invoke(health, new object[] { amount, _woundReason, null, true });
                 return true;
             }
-            catch (Exception) { return false; }
+            catch (Exception e)
+            {
+                ModPackLog.VerboseInfo("expedition wound failed: " + e.Message);
+                return false;
+            }
         }
 
         private static int RankOf(object health)

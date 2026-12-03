@@ -12,9 +12,8 @@ namespace IFZ.ModPack
     /// defender can break the attempt simply by showing up - the pressure resets the moment
     /// no enemy squad is standing there.
     ///
-    /// Everything is derived from positions we already stream, and the capture itself is a
-    /// single ownership change in the base registry, so nothing about the native HQ object
-    /// has to be rebuilt.
+    /// Positions come from the authoritative squad snapshot. Captures change ownership
+    /// only after the existing native building and its consumers accept the new purse.
     /// </summary>
     public static class NetWar
     {
@@ -31,6 +30,35 @@ namespace IFZ.ModPack
         public static Action<string, int> OnScore;
 
         public static int Captures { get; private set; }
+        public static bool HasSaveState { get { return Captures > 0 || Score.Count > 0; } }
+
+        public sealed class SaveData
+        {
+            public Dictionary<string, int> Scores;
+            public int Captures;
+        }
+
+        public static SaveData Export()
+        {
+            return new SaveData { Scores = new Dictionary<string, int>(Score), Captures = Captures };
+        }
+
+        public static void Import(SaveData paper)
+        {
+            Reset();
+            if (paper == null) return;
+            if (paper.Captures < 0) throw new System.IO.InvalidDataException("Invalid capture total");
+            if (paper.Scores != null)
+            {
+                foreach (KeyValuePair<string, int> entry in paper.Scores)
+                {
+                    if (string.IsNullOrWhiteSpace(entry.Key) || entry.Value < 0)
+                        throw new System.IO.InvalidDataException("Invalid war score");
+                }
+                foreach (KeyValuePair<string, int> entry in paper.Scores) Score.Add(entry.Key, entry.Value);
+            }
+            Captures = paper.Captures;
+        }
 
         public static void Reset()
         {
@@ -123,34 +151,10 @@ namespace IFZ.ModPack
                 NetBases.Base target = bases[b];
                 if (target == null || !target.Alive) continue;
                 string key = target.Key;
-                string holder = null;
-                for (int i = 0; i < groups.Count; i++)
-                {
-                    GroupState g = groups[i];
-                    if (g.Members <= 0) continue;
-                    string attacker = NetCoop.OwnerOfSquad(g.Handle);
-                    if (attacker == null || attacker == target.Owner) continue;
-                    if (!NetPact.CanFight(attacker, target.Owner)) continue;
-                    float dx = g.X - target.X;
-                    float dz = g.Z - target.Z;
-                    if (dx * dx + dz * dz > CaptureRadius * CaptureRadius) continue;
-                    holder = attacker;
-                    break;
-                }
-                if (holder == null)
-                {
-                    // Contested or abandoned: an interrupted siege loses its progress.
-                    if (Pressure.ContainsKey(key)) Pressure[key] = 0f;
-                    if (Attackers.ContainsKey(key)) Attackers.Remove(key);
-                    continue;
-                }
-                float was = PressureOn(key);
-                float now = was + dt;
-                Pressure[key] = now;
-                Attackers[key] = holder;
-                if (now < CaptureSeconds) continue;
-                Pressure[key] = 0f;
-                Attackers.Remove(key);
+                string holder;
+                if (!AdvanceSiege(key, target.Owner, target.X, target.Z, groups, dt, out holder)) continue;
+                ClearSiege(key);
+                string oldOwner = target.Owner;
                 if (!NetBases.Capture(key, holder)) continue;
                 Captures++;
                 Award(holder, 50);
@@ -158,12 +162,80 @@ namespace IFZ.ModPack
                 Action<string, string, string> h = OnCapture;
                 if (h != null)
                 {
-                    try { h(key, holder, target.Owner); }
+                    try { h(key, holder, oldOwner); }
                     catch (Exception e) { ModPackLog.Warn("capture notice: " + e.Message); }
                 }
                 captures++;
             }
+            captures += TickControlledStructures(groups, dt);
             return captures;
+        }
+
+        private static int TickControlledStructures(List<GroupState> groups, float dt)
+        {
+            int captures = 0;
+            IReadOnlyList<NetCoop.ControlledStructureView> structures = NetCoop.ControlledStructures;
+            for (int s = 0; s < structures.Count; s++)
+            {
+                NetCoop.ControlledStructureView target = structures[s];
+                if (target == null || string.IsNullOrEmpty(target.Owner)) continue;
+                string key = target.Key;
+                string holder;
+                if (!AdvanceSiege(key, target.Owner, target.X, target.Z, groups, dt, out holder)) continue;
+                ClearSiege(key);
+                string oldOwner = target.Owner;
+                if (!NetCoop.TransferControlledStructure(key, holder)) continue;
+                Captures++;
+                Award(holder, 50);
+                Action<string, string, string> h = OnCapture;
+                if (h != null)
+                {
+                    try { h(key, holder, oldOwner); }
+                    catch (Exception e) { ModPackLog.Warn("structure capture notice: " + e.Message); }
+                }
+                captures++;
+            }
+            return captures;
+        }
+
+        private static bool AdvanceSiege(string key, string targetOwner, float x, float z,
+            List<GroupState> groups, float dt, out string holder)
+        {
+            string previous = AttackerOn(key);
+            holder = null;
+            for (int i = 0; i < groups.Count; i++)
+            {
+                GroupState group = groups[i];
+                if (group == null || group.Members <= 0) continue;
+                float dx = group.X - x, dz = group.Z - z;
+                if (dx * dx + dz * dz > CaptureRadius * CaptureRadius) continue;
+                string owner = NetCoop.OwnerOfSquad(group.Handle);
+                if (owner == targetOwner || NetPact.AreAllied(owner, targetOwner))
+                {
+                    ClearSiege(key);
+                    holder = null;
+                    return false;
+                }
+                if (!NetPact.CanFight(owner, targetOwner)) continue;
+                // Keep an existing besieger while present, independent of snapshot order.
+                if (holder == null || owner == previous
+                    || (holder != previous && string.CompareOrdinal(owner, holder) < 0)) holder = owner;
+            }
+            if (holder == null)
+            {
+                ClearSiege(key);
+                return false;
+            }
+            float now = (holder == previous ? PressureOn(key) : 0f) + dt;
+            Pressure[key] = now;
+            Attackers[key] = holder;
+            return now >= CaptureSeconds;
+        }
+
+        private static void ClearSiege(string key)
+        {
+            Pressure.Remove(key);
+            Attackers.Remove(key);
         }
 
         private static List<GroupState> Groups()

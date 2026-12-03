@@ -950,6 +950,15 @@
     "AmmoPerHour": 10.0,
     "CooldownHours": 3.0
   },
+  "Minefield": {
+    "Enabled": true
+  },
+  "BaseDamage": {
+    "Enabled": true
+  },
+  "Morale": {
+    "Enabled": true
+  },
   "NpcAi": {
     "Enabled": true,
     "ReturnFire": true,
@@ -1045,13 +1054,6 @@
     ],
     "FrameSkips": [
       {
-        "Type": "Achievements.AchievementsManager",
-        "Method": "CustomUpdate",
-        "Interval": 4,
-        "Priority": 1,
-        "Note": "成就触发轮询每 4 帧一次"
-      },
-      {
         "Type": "Achievements.EcoAchievementTrigger",
         "Method": "CustomUpdate",
         "Interval": 4,
@@ -1071,13 +1073,6 @@
         "Interval": 10,
         "Priority": 2,
         "Note": "输入提示条件检查每 10 帧一次"
-      },
-      {
-        "Type": "Controllers.Birds.BirdsController",
-        "Method": "Update",
-        "Interval": 3,
-        "Priority": 2,
-        "Note": "鸟群纯表现每 3 帧一次"
       },
       {
         "Type": "Gameplay.Units.Spawning.SwarmGroupsToLairConverter",
@@ -1113,34 +1108,6 @@
         "Interval": 4,
         "Priority": 2,
         "Note": "小队状态显示，纯 UI"
-      },
-      {
-        "Type": "Gameplay.FogOfWar.FogOfWarDetectable",
-        "Method": "CustomUpdate",
-        "Interval": 3,
-        "Priority": 1,
-        "Note": "迷雾观察者计数，纯表现"
-      },
-      {
-        "Type": "Analytics.AnalyticsSender",
-        "Method": "Update",
-        "Interval": 6,
-        "Priority": 2,
-        "Note": "FPS/遥测采样，不影响玩法"
-      },
-      {
-        "Type": "Gameplay.Vehicles.MachineGunHandler",
-        "Method": "CustomUpdate",
-        "Interval": 3,
-        "Priority": 2,
-        "Note": "车载机枪炮塔动画，纯表现"
-      },
-      {
-        "Type": "UI.Effects.BlipCanvas",
-        "Method": "Update",
-        "Interval": 3,
-        "Priority": 2,
-        "Note": "UI 闪烁效果，纯表现"
       }
     ]
   },

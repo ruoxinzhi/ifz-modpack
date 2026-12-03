@@ -39,6 +39,9 @@ namespace IFZ.ModPack
         public static Action TideDown;
         /// <summary>Flip the relation with the selected war target (default peace).</summary>
         public static Action CycleTruce;
+        public static Action<string> OfferAlliance;
+        public static Action<string> AcceptAlliance;
+        public static Action LeaveAlliance;
         /// <summary>Trade and war targets are chosen separately.</summary>
         public static Action<string> SelectTradeTarget;
         public static Action<string> SelectWarTarget;
@@ -80,9 +83,11 @@ namespace IFZ.ModPack
         public static Action GiftAmmo;
         public static Action ClaimBase;
         public static Action Leave;
+        public static Func<IReadOnlyList<string>> ChatHistory;
+        public static Action<string> SendChat;
 
         private static Type _menuType, _menuButtonType, _goType, _transformType, _rectType;
-        private static Type _canvasType, _imageType, _textType, _buttonType;
+        private static Type _canvasType, _imageType, _textType, _buttonType, _inputType;
         private static FieldInfo _template, _menuPanel, _buttonText;
         private static FieldInfo _exitButton;   // the last row of the pause-menu column
         private static MethodInfo _addComponent, _setParent, _instantiate;
@@ -92,7 +97,8 @@ namespace IFZ.ModPack
         private static bool _bound;
         private static bool _hasButton;
         private static float _injectClock;
-        private static object _root, _statusLabel, _draftLabel, _situationLabel;
+        private static object _root, _statusLabel, _draftLabel, _situationLabel, _chatInput, _chatHistoryLabel;
+        private static bool _chatRefreshWarned;
         private static string _lastSituationText;
         private static float _openClock;
         private static bool _builtForLive;
@@ -160,6 +166,8 @@ namespace IFZ.ModPack
             _pendingFrames = 0;
             _root = _panel = null;
             _statusLabel = _draftLabel = _roomCodeLabel = _situationLabel = null;
+            _chatInput = _chatHistoryLabel = null;
+            _chatRefreshWarned = false;
             _lastSituationText = null;
             NetView.SetBoardOpen(false);
             _flashes.Clear();
@@ -196,6 +204,7 @@ namespace IFZ.ModPack
                 _canvasType = ReflectionUtil.FindType("UnityEngine.Canvas");
                 _imageType = ReflectionUtil.FindType("UnityEngine.UI.Image");
                 _textType = ReflectionUtil.FindType("TMPro.TextMeshProUGUI");
+                _inputType = ReflectionUtil.FindType("TMPro.TMP_InputField");
                 _buttonType = ReflectionUtil.FindType("UnityEngine.UI.Button");
                 _rectType = ReflectionUtil.FindType("UnityEngine.RectTransform");
                 _addComponent = _goType.GetMethod("AddComponent", new Type[] { typeof(Type) });
@@ -749,9 +758,10 @@ namespace IFZ.ModPack
                 Destroy(_root);
                 _root = null;
                 _statusLabel = null;
+                _chatHistoryLabel = _chatInput = null;
             }
             if (!_bound || _canvasType == null || _textType == null) return;
-            _draftLabel = _roomCodeLabel = _situationLabel = null;
+            _draftLabel = _roomCodeLabel = _situationLabel = _chatHistoryLabel = _chatInput = null;
             _lastSituationText = null;
             _scalerTried = _raycasterTried = false;
             _flashes.Clear();
@@ -825,7 +835,7 @@ namespace IFZ.ModPack
         private static object _panel;
 
         private const int SituationTab = 5;
-        private static readonly string[] TabNames = { "房间", "玩家", "贸易", "管理", "关系", "态势" };
+        private static readonly string[] TabNames = { "房间", "玩家", "贸易", "管理", "关系", "态势", "聊天" };
 
         /// <summary>
         /// 只挂当前真有内容的页签。管理页对客人是一屏「只有房主能…」的拒绝，
@@ -841,8 +851,9 @@ namespace IFZ.ModPack
             bool hosting = Hosting != null && Hosting();
             if (hosting) { ids.Add(3); names.Add(TabNames[3]); }
             // 三方以上才谈得上「关系」：自己 + 两个其他座位
-            if (NetPeerRegistry.ActiveCount >= 3) { ids.Add(4); names.Add(TabNames[4]); }
+            if (NetPeerRegistry.ActiveCount >= 2) { ids.Add(4); names.Add(TabNames[4]); }
             if (!hosting) { ids.Add(SituationTab); names.Add(TabNames[SituationTab]); }
+            if (NetPeerRegistry.ActiveCount >= 2) { ids.Add(6); names.Add(TabNames[6]); }
             labels = names.ToArray();
             return ids.ToArray();
         }
@@ -889,6 +900,7 @@ namespace IFZ.ModPack
             _tab = index;
             NetView.SetBoardOpen(index == SituationTab);
             _lastSituationText = null;
+            _chatHistoryLabel = _chatInput = null;
             if (_root != null) Destroy(_root);
             _root = null;
             _statusLabel = null;
@@ -897,6 +909,7 @@ namespace IFZ.ModPack
 
         private static void BuildBody(object panel)
         {
+            _chatHistoryLabel = _chatInput = null;
             switch (_tab)
             {
                 case 1: BuildPlayers(panel); break;
@@ -904,8 +917,102 @@ namespace IFZ.ModPack
                 case 3: BuildAdmin(panel); break;
                 case 4: BuildRelations(panel); break;
                 case SituationTab: BuildSituation(panel); break;
+                case 6: BuildChat(panel); break;
                 default: BuildRoom(panel); break;
             }
+        }
+
+        private static void BuildChat(object panel)
+        {
+            Text(panel, "聊天", 14, 0, 196, 520, 30);
+            _chatHistoryLabel = Text(panel, "暂无消息", 12, 0, 60, 540, 220, "Left");
+            RefreshChat();
+            _chatInput = ChatInputBox(panel, "输入消息", -70f, -100f, 360f);
+            Button(panel, "发送", 190, -100, 130, 42, delegate
+            {
+                string line = ReadInput(_chatInput);
+                if (line.Length == 0) return;
+                if (SubmitChat(line)) SetInput(_chatInput, "");
+                RefreshChat();
+            });
+            Text(panel, "房间记录保留最近 40 条消息。", 11, 0, -160, 520, 28);
+        }
+
+        private static object ChatInputBox(object parent, string placeholder, float x, float y, float w)
+        {
+            if (_inputType == null) return null;
+            object go = NewGo("ChatInput", parent);
+            object image = _imageType == null ? null : Add(go, _imageType);
+            if (image != null && !NativeSkin.SkinInputImage(image))
+            {
+                SetColor(image, "color", 0.04f, 0.06f, 0.09f, 1f);
+                Set(image, "raycastTarget", true);
+            }
+            Rect(go, x, y, w, 42f);
+            object input = Add(go, _inputType);
+            if (input == null) return null;
+            object area = NewGo("Text Area", go);
+            Rect(area, 0f, 0f, w - 18f, 38f);
+            if (image != null) Set(input, "targetGraphic", image);
+            Set(input, "textViewport", GetTransform(area));
+            object textGo = NewGo("Text", area);
+            object text = Add(textGo, _textType);
+            if (text != null)
+            {
+                SetChecked(text, "fontSize", 14f, "chat input size");
+                object font = _fontAsset ?? NativeSkin.Font ?? MakeTmpFont();
+                if (font != null) SetChecked(text, "font", font, "chat input font");
+                Set(text, "raycastTarget", false);
+                Rect(textGo, 0f, 0f, w - 18f, 38f);
+                Set(input, "textComponent", text);
+            }
+            object phGo = NewGo("Placeholder", area);
+            object ph = Add(phGo, _textType);
+            if (ph != null)
+            {
+                SetText(ph, placeholder);
+                Set(ph, "raycastTarget", false);
+                SetColor(ph, "color", 0.45f, 0.50f, 0.55f, 1f);
+                Rect(phGo, 0f, 0f, w - 18f, 38f);
+                Set(input, "placeholder", ph);
+            }
+            SetInput(input, "");
+            return input;
+        }
+
+        private static string ReadInput(object input)
+        {
+            if (input == null) return "";
+            try
+            {
+                PropertyInfo p = input.GetType().GetProperty("text", BindingFlags.Public | BindingFlags.Instance);
+                return p == null ? "" : ((p.GetValue(input, null) as string) ?? "").Trim();
+            }
+            catch (Exception) { return ""; }
+        }
+
+        private static bool SubmitChat(string line)
+        {
+            return Run(delegate
+            {
+                if (SendChat == null)
+                {
+                    ActionFailed = true;
+                    return;
+                }
+                SendChat(line);
+            });
+        }
+
+        private static void SetInput(object input, string value)
+        {
+            if (input == null) return;
+            try
+            {
+                PropertyInfo p = input.GetType().GetProperty("text", BindingFlags.Public | BindingFlags.Instance);
+                if (p != null && p.CanWrite) p.SetValue(input, value ?? "", null);
+            }
+            catch (Exception) { }
         }
 
         private static void BuildSituation(object panel)
@@ -1060,11 +1167,16 @@ namespace IFZ.ModPack
 
         private static string PlayerRowText(string name, bool active, string relation)
         {
+            return PlayerRowTextForWidth(name, active, relation, 380f);
+        }
+
+        private static string PlayerRowTextForWidth(string name, bool active, string relation, float width)
+        {
             string safeName = EscapeRichText(string.IsNullOrEmpty(name) ? "玩家" : name);
             string safeRelation = EscapeRichText(relation ?? "");
             string shortName = UiText.Clip(safeName, 13f);
             string suffix = (active ? "" : "（离线）") + safeRelation;
-            return UiText.Clip(shortName + suffix, 380f / 13f - 1f);
+            return UiText.Clip(shortName + suffix, Math.Max(1f, width / 13f - 1f));
         }
 
         private static string EscapeRichText(string text)
@@ -1148,12 +1260,22 @@ namespace IFZ.ModPack
             for (int i = start; i < peers.Count && shown < ListPageSize; i++)
             {
                 NetPeer p = peers[i];
-                Text(panel, p.Name + " · " + NetPact.RelationLine(mine, p.Owner),
-                     13, -137, y, 246, 28);
                 string who = p.Owner;
-                SmallButton(panel, "选为对手", 28, y, 72, 26,
+                Text(panel, PlayerRowTextForWidth(NetPeerRegistry.NameOf(who), p.Active,
+                                                  " · " + NetPact.RelationLine(mine, who), 264f),
+                     13, -175, y, 264, 28);
+                if (NetPact.HasAllianceOffer(who, mine) && AcceptAlliance != null)
+                    SmallButton(panel, "接受", -10, y, 54, 26,
+                        delegate { Run(delegate { AcceptAlliance(who); }); Refresh(); });
+                else if (NetPact.AreAllied(mine, who) && LeaveAlliance != null)
+                    SmallButton(panel, "退出", -10, y, 54, 26,
+                        delegate { Run(delegate { LeaveAlliance(); }); Refresh(); });
+                else if (!NetPact.CanFight(mine, who) && OfferAlliance != null)
+                    SmallButton(panel, "邀请", -10, y, 54, 26,
+                        delegate { Run(delegate { OfferAlliance(who); }); Refresh(); });
+                SmallButton(panel, "选对手", 61, y, 70, 26,
                             delegate { Run(delegate { SelectWarTarget(who); }); });
-                SmallButton(panel, "贸易", 95, y, 56, 26,
+                SmallButton(panel, "贸易", 135, y, 56, 26,
                             delegate { Run(delegate { SelectTradeTarget(who); }); });
                 // Gifts go to the host by protocol - the command carries no target, the
                 // host credits the sender's purse. Hanging the button on every row sent
@@ -1161,8 +1283,8 @@ namespace IFZ.ModPack
                 // only on the host's row and says what it does.
                 if (p.Owner == "p0")
                 {
-                    SmallButton(panel, "送粮", 158, y, 56, 26, delegate { Run(GiftFood); });
-                    SmallButton(panel, "送弹", 221, y, 56, 26, delegate { Run(GiftAmmo); });
+                    SmallButton(panel, "送粮", 197, y, 52, 26, delegate { Run(GiftFood); });
+                    SmallButton(panel, "送弹", 251, y, 48, 26, delegate { Run(GiftAmmo); });
                 }
                 y -= 34f;
                 shown++;
@@ -1174,7 +1296,7 @@ namespace IFZ.ModPack
             Text(panel, siege == null ? "" : siege(), 13, 0, -130, 540, 26);
             Func<string> score = ScoreLine;
             Text(panel, score == null ? "战功：还没有人动手" : score(), 13, 0, -172, 540, 26);
-            Text(panel, "先点一行的「选为对手」，再用下面的按钮宣战或停战；"
+            Text(panel, "先点一行的「选对手」，再用下面的按钮宣战或停战；"
                         + "点行不会立刻开战。",
                  12, 0, -214, 540, 28);
             Button(panel, "向选中者宣战 / 停战", 0, -272, 480, 44,
@@ -1241,6 +1363,45 @@ namespace IFZ.ModPack
                         : "房间号 " + code + "（复制后发给朋友）");
                 }
                 catch (Exception) { }
+            }
+            RefreshChat();
+        }
+
+        private static void RefreshChat()
+        {
+            if (_chatHistoryLabel == null) return;
+            try
+            {
+                Func<IReadOnlyList<string>> history = ChatHistory;
+                IReadOnlyList<string> lines = history == null ? null : history();
+                List<string> visible = new List<string>();
+                int usedLines = 0;
+                if (lines != null)
+                {
+                    for (int i = lines.Count - 1; i >= 0; i--)
+                    {
+                        string next = lines[i] ?? "";
+                        int needed = (int)Math.Ceiling(UiText.WidthEm(UiText.StripTags(next))
+                                                       / (520f / 12f));
+                        if (needed < 1) needed = 1;
+                        if (usedLines + needed > 12) break;
+                        visible.Add(next);
+                        usedLines += needed;
+                    }
+                }
+                visible.Reverse();
+                string body = string.Join("\n", visible.ToArray());
+                SetText(_chatHistoryLabel, body.Length == 0
+                    ? "暂无消息" : UiText.Cap(body, 12, 12, 520f));
+                _chatRefreshWarned = false;
+            }
+            catch (Exception e)
+            {
+                if (!_chatRefreshWarned)
+                {
+                    ModPackLog.Warn("chat history refresh failed: " + ModPackLog.Detail(e));
+                    _chatRefreshWarned = true;
+                }
             }
         }
 
@@ -1755,6 +1916,7 @@ namespace IFZ.ModPack
         {
             if (_root != null) { Destroy(_root); _root = null; }
             _statusLabel = null;
+            _chatHistoryLabel = _chatInput = null;
             Open();
         }
 

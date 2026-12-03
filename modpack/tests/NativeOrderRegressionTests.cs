@@ -8,9 +8,9 @@ internal static class NativeOrderRegressionTests
     private sealed class Group { public int Handle; public Handler OrdersHandlers { get; } = new Handler(); }
     private sealed class Handler
     {
-        public int Calls; public string Owner;
+        public int Calls; public string Owner; public object Order; public bool ClearOrders, OverrideClearByShifting;
         public void GiveOrder(object order, bool clearOrders = true, bool overrideClearByShifting = true)
-        { Calls++; Owner = NetCoop.CurrentOwner; }
+        { Calls++; Owner = NetCoop.CurrentOwner; Order = order; ClearOrders = clearOrders; OverrideClearByShifting = overrideClearByShifting; }
     }
     private sealed class Building { public string GetId() { return "target-building"; } }
     private sealed class Keys { public bool IsShifPressed { get { return true; } } }
@@ -105,6 +105,7 @@ internal static class NativeOrderRegressionTests
                     "默认命令上下文p1不能让房主的全员撤回被拒绝");
             }
             finally { NetBases.Import(bases); }
+            CheckConvoyEntry(mine, check);
         }
         finally
         {
@@ -116,9 +117,87 @@ internal static class NativeOrderRegressionTests
 
     private static bool Accepted(NetMessage message)
     { var r = new NetReader(message.Payload); r.U16(); return r.Bool(); }
+
+    private static void CheckConvoyEntry(Group group, Action<string, bool, string> check)
+    {
+        UnityEngine.Object[] priorScenes;
+        bool hadScenes = UnityEngine.Resources.All.TryGetValue(typeof(Zenject.SceneContext), out priorScenes);
+        string oldOwner = NetCoop.CurrentOwner;
+        try
+        {
+            var convoy = new Gameplay.Rebuilding.Towers.ConvoyStructure { Id = "convoy-entry-native" };
+            var destroyed = new Gameplay.Rebuilding.Towers.ConvoyStructure { Id = "convoy-entry-destroyed" };
+            UnityEngine.Object.Destroy(destroyed);
+            var convoys = new Gameplay.Rebuilding.Towers.ConvoyStructureController();
+            convoys.ConvoyStructures.Add(convoy); convoys.ConvoyStructures.Add(destroyed);
+            var scene = new Zenject.SceneContext();
+            scene.Container.Values[typeof(Gameplay.Rebuilding.Towers.ConvoyStructureController)] = convoys;
+            scene.Container.Values[typeof(Controllers.BuildingsController)] = new Controllers.BuildingsController();
+            UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = new UnityEngine.Object[] { scene };
+            GameBridge.ClearResolveCache();
+            int handle = NetHost.HandleOf(group);
+            NetCoop.Enter("p0");
+            int before = group.OrdersHandlers.Calls;
+            string error = NetOrders.ExecuteIntent(new NetOrders.Intent { Kind = NetOrders.Enter, Handle = handle,
+                StructureKey = "convoy-entry-native", X = 17f, Z = 29f, Queued = true });
+            var order = group.OrdersHandlers.Order as Gameplay.Units.Orders.MoveToConvoyStructureOrder;
+            check("convoy entry resolves the native controller and gives the typed native order",
+                error == null && group.OrdersHandlers.Calls == before + 1
+                && order != null && ReferenceEquals(order.ConvoyStructure, convoy),
+                "A convoy is not a city Building; the host must resolve its supported native target. error=" + error);
+            check("convoy entry preserves the clicked position and Shift queue",
+                order != null && order.ClickPosition.HasValue && order.ClickPosition.Value.x == 17f
+                && order.ClickPosition.Value.z == 29f && !group.OrdersHandlers.ClearOrders
+                && !group.OrdersHandlers.OverrideClearByShifting,
+                "MoveToConvoyStructureOrder uses ClickPosition rather than MoveToPosition.");
+
+            before = group.OrdersHandlers.Calls;
+            error = NetOrders.ExecuteIntent(new NetOrders.Intent { Kind = NetOrders.Enter, Handle = handle,
+                StructureKey = "convoy-entry-destroyed" });
+            check("convoy entry rejects a destroyed native target",
+                error != null && group.OrdersHandlers.Calls == before, "A stale convoy must not receive an order.");
+            error = NetOrders.ExecuteIntent(new NetOrders.Intent { Kind = NetOrders.Enter, Handle = handle,
+                StructureKey = "convoy-entry-missing" });
+            check("convoy entry rejects an absent native target",
+                error != null && group.OrdersHandlers.Calls == before, "A missing convoy must not receive an order.");
+            NetCoop.Enter("p1");
+            error = NetOrders.ExecuteIntent(new NetOrders.Intent { Kind = NetOrders.Enter, Handle = handle,
+                StructureKey = "convoy-entry-native" });
+            check("convoy entry retains squad ownership enforcement",
+                error != null && group.OrdersHandlers.Calls == before, "A different seat must not command this squad.");
+        }
+        finally
+        {
+            if (hadScenes) UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = priorScenes;
+            else UnityEngine.Resources.All.Remove(typeof(Zenject.SceneContext));
+            GameBridge.ClearResolveCache(); NetCoop.Enter(oldOwner);
+        }
+    }
 }
 
 namespace Gameplay.Units.Orders
 {
     public sealed class MoveToBuildingOrder { public MoveToBuildingOrder(object building) { } }
+    public sealed class MoveToConvoyStructureOrder
+    {
+        public readonly Gameplay.Rebuilding.Towers.ConvoyStructure ConvoyStructure;
+        public UnityEngine.Vector3? ClickPosition;
+        public MoveToConvoyStructureOrder(Gameplay.Rebuilding.Towers.ConvoyStructure convoyStructure, bool isForExchange = false)
+        { ConvoyStructure = convoyStructure; }
+    }
+}
+
+namespace Gameplay.Rebuilding.Towers
+{
+    public sealed class ConvoyStructure : UnityEngine.Component
+    {
+        public string Id;
+        public string GetId() { return Id; }
+    }
+    public sealed class ConvoyStructureController
+    {
+        public readonly List<ConvoyStructure> ConvoyStructures = new List<ConvoyStructure>();
+        public ConvoyStructure GetById(string id)
+        { return ConvoyStructures.Find(convoy => string.Equals(convoy.Id, id, StringComparison.InvariantCultureIgnoreCase)); }
+    }
 }

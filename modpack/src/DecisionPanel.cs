@@ -28,14 +28,14 @@ namespace IFZ.ModPack
         /// <summary>Optional plain-language footer. Null keeps the default hint.</summary>
         public string Hint;
         public Action OnExpire;
+        /// <summary>Release pending owner state when an unavailable window is dismissed.</summary>
+        public Action OnCancel;
     }
 
     /// <summary>
-    /// Non-blocking in-game decision prompt. The faction layer pushes a question with 2-4
-    /// options; the player answers with the number keys. Nothing pauses: the prompt is an
-    /// overlay, and the world keeps running behind it. Esc deliberately does nothing - an
-    /// ignored prompt keeps waiting until its expiry day, so the player can finish a fight
-    /// first and answer afterwards.
+    /// Queued decisions rendered by the game's own popup and buttons. An unanswered
+    /// decision keeps its owner's expiry rule; a failed native window exposes recovery
+    /// without interpreting the failure as a player's answer.
     /// </summary>
     public static class DecisionPanel
     {
@@ -45,8 +45,14 @@ namespace IFZ.ModPack
         private static string _failure = "";
         private static bool _resolving, _refresh;
         private static int _failedExpiryDay = int.MinValue;
+        private static bool _nativeUnavailable, _recoveryShowing;
+        private static float _nativeRetryAt;
+        private static int _nativeTries;
+        private static object _recoveryCanvas;
+        private const string RetryAction = "decision-retry", CloseAction = "decision-close";
 
-        public static bool Active { get { return _current != null; } }
+        public static bool Active
+        { get { return _current != null && (!_nativeUnavailable || _recoveryShowing); } }
         public static Decision Current { get { return _current; } }
         public static string Text { get { return _text; } }
         public static int Pending { get { return Queue.Count + (_current != null ? 1 : 0); } }
@@ -59,6 +65,7 @@ namespace IFZ.ModPack
             _failure = "";
             _resolving = _refresh = false;
             _failedExpiryDay = int.MinValue;
+            ClearRecovery();
             CloseNative();
         }
 
@@ -102,6 +109,7 @@ namespace IFZ.ModPack
                 _failure = "";
                 _refresh = false;
                 _failedExpiryDay = int.MinValue;
+                ClearRecovery();
                 CloseNative();
                 removed++;
                 Advance();
@@ -115,11 +123,13 @@ namespace IFZ.ModPack
             if (_current == null && Queue.Count > 0) Advance();
             else if (_current != null && _refresh)
             {
-                // 原生按钮可能在回调返回后关闭弹窗，下一帧再恢复重试入口。
+                // 失败操作保留原决定；下一帧恢复按钮，避免在错误提示回调中重入。
                 _refresh = false;
                 CloseNative();
                 Show();
             }
+            else if (_current != null && _nativeUnavailable && !_recoveryShowing
+                && _nativeTries < 3 && Time.unscaledTime >= _nativeRetryAt) Show();
             // No key handling here on purpose. Answers come from the game's own decision
             // popup (DecisionPopup.DecisionPopupController): real buttons, mouse or the
             // game's own number handler, and nothing else on the keyboard gets stolen.
@@ -171,6 +181,7 @@ namespace IFZ.ModPack
             _failure = "";
             _refresh = false;
             _failedExpiryDay = int.MinValue;
+            ClearRecovery();
             if (closeNative) CloseNative();
             Advance();
             return true;
@@ -184,6 +195,7 @@ namespace IFZ.ModPack
             _failure = "";
             _refresh = false;
             _failedExpiryDay = int.MinValue;
+            ClearRecovery();
             Show();
         }
 
@@ -191,11 +203,89 @@ namespace IFZ.ModPack
         {
             _text = Compose(_current);
             if (!string.IsNullOrEmpty(_failure)) _text += "\n" + _failure;
-            // 官方弹窗是唯一的显示路径。弹不出来就只记日志、让诉求留在队列里等过期，
-            // 不再往屏幕上塞一串按不动的编号——那既不是官方界面，也骗玩家去按键。
-            if (ShowNative(_current)) return;
-            ModPackLog.Warn("decision popup unavailable; prompt queued until its expiry day: "
+            if (ShowNative(_current)) { ClearRecovery(); return; }
+            _nativeUnavailable = true;
+            _nativeTries++;
+            _nativeRetryAt = Time.unscaledTime + 2f;
+            Decision failed = _current;
+            Action retry = delegate { if (_current == failed) RetryCurrent(); };
+            Action close = delegate { if (_current == failed) DismissUnavailable(); };
+            ModPackHud.SetAction2(RetryAction, "重试打开决定", retry);
+            ModPackHud.SetAction2(CloseAction, "关闭未显示的决定", close);
+            const string message = "决定窗口未能打开。可在 Esc 的 Mod 操作中重试或关闭这条提示。";
+            ModPackHud.SetStatus(message, 20f);
+            NetPatches.PushNotice(message, 8f);
+            if (!NetHeadquarters.Selecting)
+            {
+                object setter = GameBridge.Resolve("Controllers.HqSetterController");
+                object canvas = GameBridge.Member(setter, "_hqSelectionCanvas");
+                if (ShowRecovery(canvas, Plain(_current) + "\n\n" + message, retry, close))
+                { _recoveryCanvas = canvas; _recoveryShowing = true; }
+            }
+            ModPackLog.Warn("decision popup unavailable; retry and close actions offered: "
                             + (_current.Id ?? "(no id)"));
+        }
+
+        private static void RetryCurrent()
+        {
+            if (_current == null) return;
+            ClearRecovery();
+            _bindFailures = 0;
+            Show();
+        }
+
+        private static void DismissUnavailable()
+        {
+            if (_current == null || !_nativeUnavailable) return;
+            ResolveCurrent(_current.OnCancel, "decision cancel failed: ", false);
+        }
+
+        private static void ClearRecovery()
+        {
+            if (NativeMount.Alive(_recoveryCanvas))
+            {
+                try
+                {
+                    MethodInfo clear = _recoveryCanvas.GetType().GetMethod("Clear");
+                    if (clear != null) clear.Invoke(_recoveryCanvas, null);
+                }
+                catch (Exception e) { ModPackLog.VerboseInfo("decision recovery close: " + e.Message); }
+            }
+            _recoveryCanvas = null;
+            _nativeUnavailable = _recoveryShowing = false;
+            _nativeRetryAt = 0f; _nativeTries = 0;
+            ModPackHud.HideAction2(RetryAction);
+            ModPackHud.HideAction2(CloseAction);
+        }
+
+        /// <summary>Use the separate native HQ window when the shared popup is unavailable.</summary>
+        internal static bool ShowRecovery(object canvas, string text, Action retry, Action close)
+        {
+            if (!NativeMount.Alive(canvas)) return false;
+            try
+            {
+                Type settingsType = _settingsType
+                    ?? ReflectionUtil.FindType("DecisionPopup.PopupButtonSettings");
+                MethodInfo setup = settingsType == null ? null : canvas.GetType().GetMethod("Setup",
+                    new[] { typeof(string), settingsType, settingsType });
+                if (setup == null) return false;
+                MethodInfo setText = settingsType.GetMethod("SetText", new[] { typeof(string) });
+                MethodInfo setAction = settingsType.GetMethod("SetAction", new[] { typeof(Action) });
+                if (setText == null || setAction == null) return false;
+                object retryButton = Activator.CreateInstance(settingsType);
+                setText.Invoke(retryButton, new object[] { "重试打开" });
+                setAction.Invoke(retryButton, new object[] { retry });
+                object closeButton = Activator.CreateInstance(settingsType);
+                setText.Invoke(closeButton, new object[] { "关闭提示" });
+                setAction.Invoke(closeButton, new object[] { close });
+                setup.Invoke(canvas, new object[] { UiText.Cap(text, 12, 16, 716f), retryButton, closeButton });
+                return true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("native recovery popup failed: " + ModPackLog.Detail(e));
+                return false;
+            }
         }
 
         /// <summary>Answer with the decision's own expiry rule, right now.</summary>
@@ -211,6 +301,7 @@ namespace IFZ.ModPack
         private static Type _settingsType;
         private static MethodInfo _popupShow, _settingsText, _settingsAction;
         private static int _bindFailures;
+        private static float _bindRetryAt;
 
         /// <summary>True once the game's own popup answered a prompt.</summary>
         public static bool UsesNativePopup { get { return NativeMount.Alive(_popup); } }
@@ -235,7 +326,11 @@ namespace IFZ.ModPack
                 _bindFailures = 0;
             }
             if (_popup != null) return true;
-            if (_bindFailures >= 3) return false;
+            if (_bindFailures >= 3)
+            {
+                if (Time.unscaledTime < _bindRetryAt) return false;
+                _bindFailures = 0;
+            }
             try
             {
                 Type popupType = ReflectionUtil.FindType("DecisionPopup.DecisionPopupController");
@@ -243,7 +338,8 @@ namespace IFZ.ModPack
                 if (popupType == null || _settingsType == null)
                 {
                     _bindFailures = 3;
-                    ModPackLog.Warn("decision popup types missing; prompts stay text-only");
+                    _bindRetryAt = Time.unscaledTime + 5f;
+                    ModPackLog.Warn("decision popup types missing; recovery remains available");
                     return false;
                 }
                 _popupShow = popupType.GetMethod("Show",
@@ -253,7 +349,8 @@ namespace IFZ.ModPack
                 if (_popupShow == null || _settingsText == null || _settingsAction == null)
                 {
                     _bindFailures = 3;
-                    ModPackLog.Warn("decision popup shape changed; prompts stay text-only");
+                    _bindRetryAt = Time.unscaledTime + 5f;
+                    ModPackLog.Warn("decision popup shape changed; recovery remains available");
                     return false;
                 }
                 object controller = GameBridge.ResolveType(popupType);
@@ -268,15 +365,19 @@ namespace IFZ.ModPack
                 if (controller == null)
                 {
                     _bindFailures++;
+                    _bindRetryAt = Time.unscaledTime + 5f;
                     return false;
                 }
                 _popup = controller;
+                _bindFailures = 0;
+                _bindRetryAt = 0f;
                 ModPackLog.Info("decisions answered with the game's own popup");
                 return true;
             }
             catch (Exception e)
             {
                 _bindFailures++;
+                _bindRetryAt = Time.unscaledTime + 5f;
                 ModPackLog.Warn("decision popup bind failed: " + e.Message);
                 return false;
             }
@@ -338,7 +439,6 @@ namespace IFZ.ModPack
                         try { handler(); }
                         catch (Exception e) { ModPackLog.Warn("mod action failed: " + e.Message); }
                         if (onClose != null) onClose();
-                        CloseNative();
                     } });
                     made.Add(settings);
                 }
@@ -347,7 +447,6 @@ namespace IFZ.ModPack
                 _settingsAction.Invoke(close, new object[] { (Action)delegate
                 {
                     if (onClose != null) onClose();
-                    CloseNative();
                 } });
                 made.Add(close);
 
@@ -381,7 +480,11 @@ namespace IFZ.ModPack
                     int index = i;
                     _settingsAction.Invoke(settings, new object[]
                     {
-                        (Action)delegate { if (_current == d) Choose(index); }
+                        (Action)delegate
+                        {
+                            if (_current != d) return;
+                            if (!Choose(index)) _refresh = true;
+                        }
                     });
                     made.Add(settings);
                 }

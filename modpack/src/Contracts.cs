@@ -62,14 +62,21 @@ namespace IFZ.ModPack
         /// <summary>Test seam: the host asserts payouts without a stockroom.</summary>
         public static Func<string, float, bool> RewardSink;
 
+        public static void ResetSession()
+        {
+            Active = null;
+            Issued = Completed = Failed = 0;
+            _lastDay = -1;
+            _lastNow = -1f;
+            NextIssueDay = 0;
+        }
+
         public static void Arm(ContractSection settings, int today)
         {
             Settings = settings;
             Armed = settings != null && settings.Enabled;
-            Active = null;
-            Issued = Completed = Failed = 0;
+            ResetSession();
             _lastDay = today;
-            _lastNow = -1f;
             NextIssueDay = Armed ? today + 1 : 0;
         }
 
@@ -91,6 +98,13 @@ namespace IFZ.ModPack
         {
             ContractSection s = Settings;
             if (!Armed || s == null || !s.Enabled) return false;
+            if (_lastDay < 0)
+            {
+                _lastDay = day;
+                _lastNow = now;
+                NextIssueDay = day + 1;
+                return false;
+            }
             // 同一天内读档也会使 GameplayTime 回退，必须先于每日去重检测。
             bool rewound = now < _lastNow || day < _lastDay;
             _lastNow = now;
@@ -214,7 +228,7 @@ namespace IFZ.ModPack
                 Body = success
                     ? c.Title + "，办妥了。" + c.RewardText
                     : c.Title + "，期限过了。这回没拿到东西，下回再来。",
-                Hint = "奖励已经进库房，点「知道了」收下。",
+                Hint = success ? "奖励已经进库房，点「知道了」收下。" : "点「知道了」关闭，等下一份差事。",
                 ExpiresOnDay = _lastDay + 2,
                 Options = { new DecisionOption { Label = "知道了" } }
             });
@@ -304,6 +318,12 @@ namespace IFZ.ModPack
 
         public static bool Armed { get { return _armed; } }
 
+        public static void ResetSession()
+        {
+            ContractBoard.ResetSession();
+            DecisionPanel.RemoveByIdPrefix("chore_");
+        }
+
         public static int Apply(ModPackConfig cfg)
         {
             if (cfg == null || !cfg.Enabled) return 0;
@@ -322,6 +342,7 @@ namespace IFZ.ModPack
             _armed = false;
             _s = null;
             ContractBoard.Disarm();
+            ResetSession();
         }
 
         public static void Tick()

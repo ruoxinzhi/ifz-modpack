@@ -158,8 +158,15 @@ namespace IFZ.ModPack
             catch (Exception e) { ModPackLog.Warn("weather unpatch failed: " + e.Message); }
             _applied = false;
             _s = null;
-            _lastLog = -1f;
+            ResetSession();
             EnvironmentModel.Reset();
+        }
+
+        public static void ResetSession()
+        {
+            _lastLog = -1f;
+            _misfires = 0;
+            EnvironmentModel.ResetSession();
         }
 
         public static void CapturePrefix(object __instance)

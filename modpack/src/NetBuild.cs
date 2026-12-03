@@ -40,11 +40,13 @@ namespace IFZ.ModPack
             public object Work;
             public float LastProgress;
             public int Builders;
+            internal bool ReportedFailure;
             /// <summary>Seat that ordered this site; the tick only advances its own.</summary>
             public string Owner;
         }
 
         private static readonly List<Site> Sites = new List<Site>();
+        private static readonly List<int> Retired = new List<int>();
         private static readonly Dictionary<Type, MethodInfo> ExecuteCache =
             new Dictionary<Type, MethodInfo>();
 
@@ -71,6 +73,12 @@ namespace IFZ.ModPack
         private static MethodInfo _buildNow;           // Structure.BuildImmediately
         private static readonly Dictionary<string, int> Keys = new Dictionary<string, int>();
         private static int _nextHandle = 1;
+        private static int _materializationDepth;
+        private static bool _restoreIndexReady;
+        private static readonly Dictionary<string, WeakReference> RestoreByKey =
+            new Dictionary<string, WeakReference>(StringComparer.Ordinal);
+        private static readonly HashSet<string> DuplicateRestoreKeys = new HashSet<string>(StringComparer.Ordinal);
+        private static readonly List<WeakReference> RestoreCandidates = new List<WeakReference>();
 
         /// <summary>Nearby B characters (x, z -> characters). Set by the facade.</summary>
         public static Func<float, float, object[]> BuilderSource;
@@ -78,6 +86,7 @@ namespace IFZ.ModPack
         public static bool Bound { get { return _bound; } }
         public static string Unavailable { get { return _why; } }
         public static int SiteCount { get { return Sites.Count; } }
+        internal static bool Materializing { get { return _materializationDepth > 0; } }
 
         // ------------------------------------------------------------- binding
 
@@ -167,9 +176,8 @@ namespace IFZ.ModPack
         public static void Unbind()
         {
             _bound = false;
-            Sites.Clear();
+            Reset();
             ExecuteCache.Clear();
-            _nextHandle = 1;
             _why = "unbound";
         }
 
@@ -180,29 +188,35 @@ namespace IFZ.ModPack
         /// otherwise the refusal reason (nothing is charged when we refuse).
         /// </summary>
         public static string StartSite(string draftId, string kind, float x, float z,
-                                       out int handle)
+                                       out int handle, float rotation = 0f, float scaleX = 1f)
         {
             handle = 0;
+            if (!NetSync.ValidPlacement(rotation, scaleX)) return "建筑朝向或长度无效";
             if (!_bound) return "原生工地未就绪：" + _why;
             if (!NetTreasury.Native) return "B 的钱包未就绪：" + NetTreasury.Unavailable;
-            object draft;
-            string error;
-            object structure = CreateStructure(draftId, kind, x, z, out draft, out error);
-            if (structure == null) return error;
-
+            object structure = null;
+            _materializationDepth++;
             try
             {
+                object draft;
+                string error;
+                structure = CreateStructure(draftId, kind, x, z, out draft, out error, rotation);
+                if (structure == null) return error;
                 object transform = _transform.GetValue(structure, null);
-                if (transform == null) return "没有位置";
+                if (transform == null) throw new InvalidOperationException("没有位置");
                 _position.SetValue(transform, NewVector(x, 0f, z), null);
+                ApplyPlacement(structure, rotation, scaleX, false);
                 AdjustTerrain(structure);
-
+                EnsureStableIdentity(structure);
                 InjectPurse(structure);
                 if (!NetCoop.BindStructure(structure, NetCoop.CurrentOwner))
                     throw new InvalidOperationException("无法登记建筑归属");
-                ChangeTo(structure, "Constructing");
+                kind = KindOfDraft(draft) ?? kind;
+                PlaceNative(structure, draft, kind);
 
                 object work = _buildWork.GetValue(structure, null);
+                if (work == null && !ReadFlag(structure, "IsDone"))
+                    throw new InvalidOperationException("原生落地后没有施工任务");
                 IsolateWorkers(work);
 
                 var site = new Site
@@ -229,8 +243,55 @@ namespace IFZ.ModPack
                 // The native structure already exists at this point. Leaving it behind
                 // produced a building with no site, no job and no refund record - the
                 // player saw "开工失败" and the map still grew a house.
+                NetCoop.ForgetStructure(StableKey(structure), NetCoop.CurrentOwner);
                 TryDestroyStructure(structure);
                 return "开工失败：" + e.Message;
+            }
+            finally { _materializationDepth--; }
+        }
+
+        /// <summary>Materialize an older already-paid shadow job through the native placement and completion lifecycle.</summary>
+        public static string CompletePaidLegacy(string draftId, string kind, float x, float z,
+                                                float rotation = 0f, float scaleX = 1f)
+        {
+            if (string.IsNullOrEmpty(draftId) || !NetKinds.Placeable(kind)
+                || float.IsNaN(x) || float.IsNaN(z) || float.IsInfinity(x) || float.IsInfinity(z)
+                || !NetSync.ValidPlacement(rotation, scaleX)) return "旧施工记录的建筑参数无效";
+            if (!NativeWorldReady()) return "原生世界尚未加载完成";
+            int handle;
+            string error = StartSite(draftId, kind, x, z, out handle, rotation, scaleX);
+            if (error != null) return error;
+            Site site = Find(handle);
+            if (site == null) return "旧施工任务没有生成原生工地";
+            try
+            {
+                if (!ReadFlag(site.Structure, "IsDone"))
+                {
+                    MethodInfo build = _buildNow ?? site.Structure.GetType().GetMethod("BuildImmediately",
+                        BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                    if (build == null) throw new InvalidOperationException("建筑缺少原生完成接口");
+                    // Native BuildImmediately clears Cost before its normal completion
+                    // event. The legacy job already paid when it entered the queue.
+                    build.Invoke(site.Structure, null);
+                }
+                if (!ReadFlag(site.Structure, "IsDone"))
+                    throw new InvalidOperationException("原生建筑没有完成施工");
+                if (!CompleteOwnedStructure(site.Structure))
+                    throw new InvalidOperationException("无法将完工建筑接入所属玩家的资源系统");
+                if (NetPatches.WorldAuthority
+                    && !NetCoop.TryRegisterCompletedStructure(site.Structure, site.Owner))
+                    ModPackLog.Warn("legacy site completed but ordinary territory registration was refused: " + draftId);
+                Sites.Remove(site);
+                RemoveHandleKeys(handle);
+                return null;
+            }
+            catch (Exception e)
+            {
+                Sites.Remove(site);
+                RemoveHandleKeys(handle);
+                NetCoop.ForgetStructure(StableKey(site.Structure), site.Owner);
+                TryDestroyStructure(site.Structure);
+                return "旧施工任务完工失败：" + e.GetBaseException().Message;
             }
         }
 
@@ -244,13 +305,18 @@ namespace IFZ.ModPack
                 MethodInfo destroy = objectType == null ? null
                     : objectType.GetMethod("Destroy", BindingFlags.Public | BindingFlags.Static,
                         null, new[] { objectType }, null);
-                if (destroy != null) destroy.Invoke(null, new[] { structure });
+                if (destroy != null)
+                {
+                    object gameObject = GameBridge.Member(structure, "gameObject");
+                    if (gameObject != null) destroy.Invoke(null, new[] { gameObject });
+                    destroy.Invoke(null, new[] { structure });
+                }
             }
             catch (Exception) { }
         }
 
         private static object CreateStructure(string draftId, string kind, float x, float z,
-                                              out object draft, out string error)
+                                              out object draft, out string error, float rotation = 0f)
         {
             draft = null;
             error = null;
@@ -285,7 +351,32 @@ namespace IFZ.ModPack
                     return made;
                 }
 
-                // tower / wall / gate: the custom factories the controllers hold
+                // These controllers attach placement/destruction listeners and assign
+                // the blueprint. Their native lists are also what the game serializes.
+                if (kind == NetKinds.Tower || kind == NetKinds.Gate)
+                {
+                    string controllerName = kind == NetKinds.Tower
+                        ? "Gameplay.Rebuilding.Towers.TowersController"
+                        : "Gameplay.Rebuilding.Gates.GatesController";
+                    string methodName = kind == NetKinds.Tower ? "CreateTower" : "CreateGate";
+                    object controller = GameBridge.Resolve(controllerName);
+                    MethodInfo create = null;
+                    if (controller != null)
+                        foreach (MethodInfo method in controller.GetType().GetMethods(
+                            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+                        {
+                            ParameterInfo[] parameters = method.GetParameters();
+                            if (method.Name == methodName && parameters.Length == 1
+                                && parameters[0].ParameterType.IsInstanceOfType(draft))
+                            { create = method; break; }
+                        }
+                    if (create == null) { error = "没有可用的原生建筑控制器"; return null; }
+                    object made = create.Invoke(controller, new[] { draft });
+                    if (made == null) { error = "控制器没有产出"; return null; }
+                    return made;
+                }
+
+                // The wall factory already attaches the native controller listeners.
                 string factoryName = NetKinds.Factory(kind);
                 object factory = factoryName == null ? null : GameBridge.Resolve(factoryName);
                 if (factory == null) { error = "场景里没有对应的建筑工厂"; return null; }
@@ -294,7 +385,7 @@ namespace IFZ.ModPack
                 MethodInfo make = PickCreate(factory.GetType(), kind);
                 if (make == null) { error = "工厂没有可用的 Create"; return null; }
                 object[] args = kind == NetKinds.Wall
-                    ? new[] { prefab, NewVector(x, 0f, z), NewQuaternion(), (object)false }
+                    ? new[] { prefab, NewVector(x, 0f, z), NewQuaternion(rotation), (object)false }
                     : new[] { prefab };
                 object structure = make.Invoke(factory, args);
                 if (structure == null) { error = "工厂没有产出"; return null; }
@@ -316,6 +407,39 @@ namespace IFZ.ModPack
             return null;
         }
 
+        private static void EnsureStableIdentity(object structure)
+        {
+            if (!string.IsNullOrEmpty(StableKey(structure))) return;
+            MethodInfo set = structure.GetType().GetMethod("SetId", BindingFlags.Public | BindingFlags.Instance,
+                null, new[] { typeof(string) }, null);
+            if (set == null) throw new InvalidOperationException("建筑缺少可存档编号");
+            set.Invoke(structure, new object[] { "ifz_mp_" + Guid.NewGuid().ToString("N") });
+            if (string.IsNullOrEmpty(StableKey(structure)))
+                throw new InvalidOperationException("建筑编号登记失败");
+        }
+
+        private static void PlaceNative(object structure, object draft, string kind)
+        {
+            if (kind == NetKinds.Wall)
+            {
+                foreach (MethodInfo method in structure.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    ParameterInfo[] parameters = method.GetParameters();
+                    if (method.Name != "StartBuilding" || parameters.Length != 2
+                        || !parameters[0].ParameterType.IsInstanceOfType(draft)) continue;
+                    method.Invoke(structure, new[] { draft, (object)null });
+                    return;
+                }
+            }
+            else
+            {
+                MethodInfo release = structure.GetType().GetMethod("OnCursorReleased",
+                    BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(bool) }, null);
+                if (release != null) { release.Invoke(structure, new object[] { true }); return; }
+            }
+            throw new InvalidOperationException("建筑缺少原生落地流程");
+        }
+
         /// <summary>Which buildable kind a draft is (null when vanilla cannot place it).</summary>
         private static string KindOfDraft(object draft)
         {
@@ -329,18 +453,41 @@ namespace IFZ.ModPack
             catch (Exception) { return null; }
         }
 
-        private static object NewQuaternion()
+        private static object NewQuaternion(float rotation)
         {
-            try
-            {
-                Type qt = ReflectionUtil.FindType("UnityEngine.Quaternion");
-                if (qt == null) return null;
-                PropertyInfo id = qt.GetProperty("identity",
-                    BindingFlags.Public | BindingFlags.Static);
-                if (id != null) return id.GetValue(null, null);
-                return Activator.CreateInstance(qt, 0f, 0f, 0f, 1f);
-            }
-            catch (Exception) { return null; }
+            Type qt = ReflectionUtil.FindType("UnityEngine.Quaternion");
+            MethodInfo euler = qt == null ? null : qt.GetMethod("Euler", BindingFlags.Public | BindingFlags.Static,
+                null, new[] { typeof(float), typeof(float), typeof(float) }, null);
+            if (euler == null) throw new InvalidOperationException("原生建筑朝向接口不可用");
+            return euler.Invoke(null, new object[] { 0f, rotation, 0f });
+        }
+
+        private static void ApplyPlacement(object structure, float rotation, float scaleX, bool refresh)
+        {
+            if (!NetSync.ValidPlacement(rotation, scaleX))
+                throw new InvalidOperationException("建筑朝向或长度无效");
+            object transform = _transform.GetValue(structure, null);
+            if (transform == null) throw new InvalidOperationException("建筑位置不可用");
+            PropertyInfo turn = transform.GetType().GetProperty("rotation", BindingFlags.Public | BindingFlags.Instance);
+            PropertyInfo stretch = transform.GetType().GetProperty("localScale", BindingFlags.Public | BindingFlags.Instance);
+            if (turn == null || stretch == null) throw new InvalidOperationException("建筑几何接口不可用");
+            object scale = stretch.GetValue(transform, null);
+            object y = GameBridge.Member(scale, "y"), z = GameBridge.Member(scale, "z");
+            if (y == null || z == null) throw new InvalidOperationException("建筑缩放不可用");
+            turn.SetValue(transform, NewQuaternion(rotation), null);
+            stretch.SetValue(transform, NewVector(scaleX, Convert.ToSingle(y), Convert.ToSingle(z)), null);
+            if (!refresh) return;
+            AdjustTerrain(structure);
+            RefreshPlacement(structure, "UpdateSegment");
+            RefreshPlacement(structure, "RefreshIconHolderScale");
+            RefreshPlacement(structure, "CacheEntrancePositions");
+        }
+
+        private static void RefreshPlacement(object structure, string name)
+        {
+            MethodInfo refresh = structure.GetType().GetMethod(name,
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            if (refresh != null) refresh.Invoke(structure, null);
         }
 
         private static object ReadField(object target, string name)
@@ -545,20 +692,26 @@ namespace IFZ.ModPack
                 try
                 {
                     NetCoop.Enter(seat);
-                    if (site.Work == null) site.Work = _buildWork.GetValue(site.Structure, null);
-                    if (site.Work == null)
+                    if (!GameBridge.Alive(site.Structure) || IsCancelled(site.Structure))
                     {
                         Sites.RemoveAt(i);
+                        Retired.Add(site.Handle);
+                        RemoveHandleKeys(site.Handle);
                         continue;
                     }
-                    if ((bool)_isDone.GetValue(site.Work, null))
+                    if (site.Work == null) site.Work = _buildWork.GetValue(site.Structure, null);
+                    if (ReadFlag(site.Structure, "IsDone")
+                        || (site.Work != null && (bool)_isDone.GetValue(site.Work, null)))
                     {
                         if (!CompleteOwnedStructure(site.Structure)) continue;
+                        if (!NetCoop.TryRegisterCompletedStructure(site.Structure, seat, NetPatches.WorldAuthority))
+                            ModPackLog.Warn("site completed but ordinary territory registration was refused: " + site.DraftId);
                         Sites.RemoveAt(i);
                         finished.Add(site.Handle);
                         ModPackLog.Info("site finished: " + site.DraftId);
                         continue;
                     }
+                    if (site.Work == null) continue;
                     if (site.Replica) continue;       // the peer's copy: no builders
                     if (NetPopulation.Authoritative) continue;
                     object[] builders = BuilderSource == null ? null : BuilderSource(site.X, site.Z);
@@ -568,14 +721,50 @@ namespace IFZ.ModPack
                         Execute(site.Work, builders[b]);
                     site.LastProgress = ProgressOf(site.Work);
                 }
-                catch (Exception)
+                catch (Exception e)
                 {
-                    // the structure was destroyed under us: drop the site quietly
-                    Sites.RemoveAt(i);
+                    // A reflection/worker failure does not mean the player cancelled the
+                    // construction. Keep its real job so a later native tick can recover.
+                    if (!site.ReportedFailure)
+                    {
+                        site.ReportedFailure = true;
+                        ModPackLog.Warn("native site tick retained for retry: " + site.DraftId + " (" + e.Message + ")");
+                    }
                 }
                 finally { NetCoop.Enter(keep); }
             }
             return finished;
+        }
+
+        /// <summary>Cancelled/destroyed sites, separate from successful construction notices.</summary>
+        public static List<int> DrainRetired()
+        {
+            List<int> result = new List<int>(Retired);
+            Retired.Clear();
+            return result;
+        }
+
+        private static bool IsCancelled(object structure)
+        {
+            if (ReadFlag(structure, "IsRuined") || ReadFlag(structure, "IsDeconstructing")
+                || ReadFlag(structure, "IsDemolished")) return true;
+            object machine = _stateMachine == null ? null : _stateMachine.GetValue(structure);
+            object state = GameBridge.Member(machine, "CurrentState");
+            object type = GameBridge.Member(state, "StateType");
+            return type != null && string.Equals(type.ToString(), "Empty", StringComparison.Ordinal);
+        }
+
+        private static void RemoveHandleKeys(int handle)
+        {
+            List<string> remove = null;
+            foreach (KeyValuePair<string, int> pair in Keys)
+                if (pair.Value == handle)
+                {
+                    if (remove == null) remove = new List<string>();
+                    remove.Add(pair.Key);
+                }
+            if (remove != null)
+                for (int i = 0; i < remove.Count; i++) Keys.Remove(remove[i]);
         }
 
         private static void Execute(object work, object worker)
@@ -620,24 +809,29 @@ namespace IFZ.ModPack
         /// Draw a structure the peer owns: the same native object, without a charge
         /// and without builders. Its progress is driven by the peer's messages.
         /// </summary>
-        public static int SpawnReplica(string draftId, float x, float z)
+        public static int SpawnReplica(string draftId, float x, float z, float rotation = 0f, float scaleX = 1f)
         {
-            if (!_bound || !NetTreasury.Native) return 0;
-            object draft;
-            string error;
-            object structure = CreateStructure(draftId, null, x, z, out draft, out error);
-            if (structure == null)
-            {
-                ModPackLog.Warn("replica: " + error);
-                return 0;
-            }
+            if (!_bound || !NetTreasury.Native || !NetSync.ValidPlacement(rotation, scaleX)) return 0;
+            object structure = null;
+            _materializationDepth++;
             try
             {
+                object draft;
+                string error;
+                structure = CreateStructure(draftId, null, x, z, out draft, out error, rotation);
+                if (structure == null)
+                {
+                    ModPackLog.Warn("replica: " + error);
+                    return 0;
+                }
                 object transform = _transform.GetValue(structure, null);
-                if (transform != null) _position.SetValue(transform, NewVector(x, 0f, z), null);
+                if (transform == null) throw new InvalidOperationException("没有位置");
+                _position.SetValue(transform, NewVector(x, 0f, z), null);
+                ApplyPlacement(structure, rotation, scaleX, false);
                 AdjustTerrain(structure);
+                EnsureStableIdentity(structure);
                 InjectPurse(structure);
-                ChangeTo(structure, "Constructing");
+                PlaceNative(structure, draft, KindOfDraft(draft));
                 object work = _buildWork.GetValue(structure, null);
                 IsolateWorkers(work);
                 var site = new Site
@@ -657,9 +851,11 @@ namespace IFZ.ModPack
             }
             catch (Exception e)
             {
+                TryDestroyStructure(structure);
                 ModPackLog.Warn("replica: " + e.Message);
                 return 0;
             }
+            finally { _materializationDepth--; }
         }
 
         /// <summary>
@@ -710,6 +906,23 @@ namespace IFZ.ModPack
             catch (Exception) { }
         }
 
+        public static bool ApplyReplicaGeometry(int handle, float rotation, float scaleX)
+        {
+            Site site = Find(handle);
+            if (site == null || !site.Replica || !GameBridge.Alive(site.Structure)
+                || !NetSync.ValidPlacement(rotation, scaleX)) return false;
+            try
+            {
+                ApplyPlacement(site.Structure, rotation, scaleX, true);
+                return true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("replica geometry: " + e.Message);
+                return false;
+            }
+        }
+
         public static void FinishReplica(int handle)
         {
             Site site = Find(handle);
@@ -731,15 +944,7 @@ namespace IFZ.ModPack
             Site site = Find(handle);
             if (site == null) return;
             Sites.Remove(site);
-            try
-            {
-                Type objectType = ReflectionUtil.FindType("UnityEngine.Object");
-                MethodInfo destroy = objectType == null ? null
-                    : objectType.GetMethod("Destroy", BindingFlags.Public | BindingFlags.Static,
-                        null, new[] { objectType }, null);
-                if (destroy != null) destroy.Invoke(null, new[] { site.Structure });
-            }
-            catch (Exception e) { ModPackLog.Warn("replica drop: " + e.Message); }
+            TryDestroyStructure(site.Structure);
         }
 
         private static Site Find(int handle)
@@ -749,12 +954,187 @@ namespace IFZ.ModPack
             return null;
         }
 
+        /// <summary>The game serializes this ID; a process-local instance ID cannot survive loading.</summary>
+        public static string KeyForHandle(int handle)
+        {
+            Site site = Find(handle);
+            return site == null ? null : StableKey(site.Structure);
+        }
+
+        /// <summary>Reconnect a saved job to the work restored by the native game without restarting it.</summary>
+        public static bool TryRestoreSite(string key, string owner, string draft, string kind,
+                                           float x, float z, out int handle, out bool completed)
+        {
+            handle = 0;
+            completed = false;
+            if (!_bound || string.IsNullOrEmpty(owner) || !EnsureRestoreIndex()) return false;
+            object structure = null;
+            if (!string.IsNullOrEmpty(key))
+            {
+                if (DuplicateRestoreKeys.Contains(key)) return false;
+                WeakReference reference;
+                if (RestoreByKey.TryGetValue(key, out reference)) structure = reference.Target;
+                if (!GameBridge.Alive(structure))
+                {
+                    // Native loading is complete and the stable identity no longer exists.
+                    // Never replace it with another building that happens to occupy its old position.
+                    NetCoop.ForgetStructure(key, owner);
+                    completed = true;
+                    return true;
+                }
+            }
+            else
+            {
+                // Older sidecars only kept a blueprint and position. Ambiguous matches stay queued.
+                for (int i = 0; i < RestoreCandidates.Count; i++)
+                {
+                    object candidate = RestoreCandidates[i].Target;
+                    if (!GameBridge.Alive(candidate) || !MatchesLegacy(candidate, draft, kind, x, z)) continue;
+                    if (structure != null) return false;
+                    structure = candidate;
+                }
+                if (structure == null) return false;
+                key = StableKey(structure);
+                if (string.IsNullOrEmpty(key) || DuplicateRestoreKeys.Contains(key)) return false;
+            }
+            string indexedOwner = NetCoop.StructureOwner(key);
+            if (!string.IsNullOrEmpty(indexedOwner) && indexedOwner != owner) return false;
+            for (int i = 0; i < Sites.Count; i++)
+                if (object.ReferenceEquals(Sites[i].Structure, structure))
+                {
+                    if (Sites[i].Replica || Sites[i].Owner != owner) return false;
+                    handle = Sites[i].Handle;
+                    return true;
+                }
+
+            string keep = NetCoop.CurrentOwner;
+            try
+            {
+                NetCoop.Enter(owner);
+                if (!NetTreasury.Native || !NetCoop.BindStructure(structure, owner)) return false;
+                if (ReadFlag(structure, "IsRuined") || ReadFlag(structure, "IsDeconstructing")
+                    || ReadFlag(structure, "IsDemolished") || IsCancelled(structure))
+                {
+                    NetCoop.ForgetStructure(key, owner);
+                    completed = true;
+                    return true;
+                }
+                if (ReadFlag(structure, "IsDone"))
+                {
+                    if (!CompleteOwnedStructure(structure)) return false;
+                    NetCoop.TryRegisterCompletedStructure(structure, owner, NetPatches.WorldAuthority);
+                    completed = true;
+                    return true;
+                }
+                object work = _buildWork.GetValue(structure, null);
+                if (work == null || !AttachPurse(structure)) return false;
+                IsolateWorkers(work);
+                Site site = new Site
+                {
+                    Handle = _nextHandle++, Owner = owner, DraftId = draft, Kind = kind,
+                    X = x, Z = z, Structure = structure, Work = work, LastProgress = ProgressOf(work)
+                };
+                Sites.Add(site);
+                handle = site.Handle;
+                return true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("native site restore: " + e.Message);
+                return false;
+            }
+            finally { NetCoop.Enter(keep); }
+        }
+
+        private static string StableKey(object structure)
+        {
+            if (!GameBridge.Alive(structure)) return null;
+            return GameBridge.Member(structure, "Id") as string;
+        }
+
+        private static bool ReadFlag(object target, string name)
+        { return object.Equals(GameBridge.Member(target, name), true); }
+
+        private static bool MatchesLegacy(object structure, string draft, string kind, float x, float z)
+        {
+            object blueprint = GameBridge.Member(structure, "Draft");
+            if (!string.Equals(GameBridge.Member(blueprint, "Id") as string, draft, StringComparison.Ordinal)
+                || !string.Equals(KindOfDraft(blueprint), kind, StringComparison.OrdinalIgnoreCase)) return false;
+            float sx, sz;
+            return NetPick.PositionOf(structure, out sx, out sz)
+                && Math.Abs(sx - x) <= 0.1f && Math.Abs(sz - z) <= 0.1f;
+        }
+
+        private static bool EnsureRestoreIndex()
+        {
+            if (!NativeWorldReady()) return false;
+            if (_restoreIndexReady) return true;
+            try
+            {
+                Type unity = ReflectionUtil.FindType("UnityEngine.Object");
+                MethodInfo find = unity == null ? null : unity.GetMethod("FindObjectsOfType",
+                    BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(Type), typeof(bool) }, null);
+                if (find == null || _structureType == null) return false;
+                IEnumerable found = find.Invoke(null, new object[] { _structureType, true }) as IEnumerable;
+                if (found == null) return false;
+                RestoreByKey.Clear();
+                DuplicateRestoreKeys.Clear();
+                RestoreCandidates.Clear();
+                foreach (object structure in found)
+                {
+                    if (!GameBridge.Alive(structure)) continue;
+                    WeakReference reference = new WeakReference(structure);
+                    RestoreCandidates.Add(reference);
+                    string id = StableKey(structure);
+                    if (string.IsNullOrEmpty(id)) continue;
+                    if (RestoreByKey.ContainsKey(id)) DuplicateRestoreKeys.Add(id);
+                    else RestoreByKey[id] = reference;
+                }
+                _restoreIndexReady = true;
+                return true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("native site restore index: " + e.Message);
+                return false;
+            }
+        }
+
+        internal static bool NativeWorldReady()
+        {
+            Type initializer = ReflectionUtil.FindType("ZenjectExtensions.Installers.GameInitializer");
+            Type save = ReflectionUtil.FindType("SaveHandler") ?? ReflectionUtil.FindType("Ifz.SaveHandler");
+            return object.Equals(ReadStatic(initializer, "IsGameStarted"), true)
+                && object.Equals(ReadStatic(save, "LoadingData"), false);
+        }
+
+        private static object ReadStatic(Type type, string name)
+        {
+            if (type == null) return null;
+            PropertyInfo property = type.GetProperty(name, BindingFlags.Public | BindingFlags.Static);
+            if (property != null) return property.GetValue(null, null);
+            FieldInfo field = type.GetField(name, BindingFlags.Public | BindingFlags.Static);
+            return field == null ? null : field.GetValue(null);
+        }
+
         private static float Clamp01(float v) { return v < 0f ? 0f : (v > 1f ? 1f : v); }
 
         /// <summary>Remember which local object draws a host structure id.</summary>
         public static void MapKey(string key, int handle)
         {
-            if (!string.IsNullOrEmpty(key) && handle != 0) Keys[key] = handle;
+            if (string.IsNullOrEmpty(key) || handle == 0) return;
+            Site site = Find(handle);
+            if (site != null && site.Replica && GameBridge.Alive(site.Structure))
+            {
+                MethodInfo set = site.Structure.GetType().GetMethod("SetId",
+                    BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(string) }, null);
+                if (set == null) throw new InvalidOperationException("镜像建筑缺少原生编号接口");
+                set.Invoke(site.Structure, new object[] { key });
+                if (!string.Equals(StableKey(site.Structure), key, StringComparison.Ordinal))
+                    throw new InvalidOperationException("镜像建筑编号确认失败");
+                RemoveHandleKeys(handle);
+            }
+            Keys[key] = handle;
         }
 
         public static int KeyedHandle(string key)
@@ -804,8 +1184,13 @@ namespace IFZ.ModPack
         public static void Reset()
         {
             Sites.Clear();
+            Retired.Clear();
             Keys.Clear();
             _nextHandle = 1;
+            _restoreIndexReady = false;
+            RestoreByKey.Clear();
+            DuplicateRestoreKeys.Clear();
+            RestoreCandidates.Clear();
         }
 
         private static object NewVector(float x, float y, float z)

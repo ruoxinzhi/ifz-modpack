@@ -151,6 +151,8 @@ namespace IFZ.ModPack
         private static MethodInfo _forceAdd;
         private static PropertyInfo _spaceLeft;
         private static MethodInfo _tryAddStockroom;
+        private static MethodInfo _removeStockroom;
+        private static FieldInfo _stockrooms;
 
         /// <summary>True when the purse is backed by native containers.</summary>
         public static bool Native { get { return P.Native; } }
@@ -214,6 +216,10 @@ namespace IFZ.ModPack
                 _spaceLeft = _containerType.GetProperty("SpaceLeftInCrates",
                     BindingFlags.Public | BindingFlags.Instance);
                 _tryAddStockroom = _stockroomsType.GetMethod("TryAddStockroom",
+                    BindingFlags.NonPublic | BindingFlags.Instance);
+                _removeStockroom = _stockroomsType.GetMethod("RemoveStockroom",
+                    BindingFlags.NonPublic | BindingFlags.Instance);
+                _stockrooms = _stockroomsType.GetField("_stockrooms",
                     BindingFlags.NonPublic | BindingFlags.Instance);
                 return _getQuantity != null && _tryRemove != null && _add != null;
             }
@@ -600,16 +606,142 @@ namespace IFZ.ModPack
         /// </summary>
         public static bool AdoptStockroom(object structure)
         {
-            if (!P.Native || _tryAddStockroom == null || structure == null) return false;
+            Seat seat = P;
+            if (!seat.Native || _tryAddStockroom == null || structure == null) return false;
+            object controller = seat.Controller;
+            bool existed = HasStockroom(controller, structure);
             try
             {
-                _tryAddStockroom.Invoke(P.Controller, new[] { structure });
+                _tryAddStockroom.Invoke(controller, new[] { structure });
                 return true;
             }
             catch (Exception e)
             {
+                if (!existed && HasStockroom(controller, structure))
+                    RollbackStockroomAdoption(controller, structure);
                 ModPackLog.Warn("stockroom adopt: " + e.Message);
                 return false;
+            }
+        }
+
+        private static void RollbackStockroomAdoption(object controller, object structure)
+        {
+            // Native RemoveStockroom refuses the final warehouse and redistributes
+            // resources. An incomplete new registration must undo membership only.
+            try
+            {
+                object set = _stockrooms.GetValue(controller);
+                MethodInfo remove = set.GetType().GetMethod("Remove", BindingFlags.Public | BindingFlags.Instance);
+                remove.Invoke(set, new[] { structure });
+            }
+            catch (Exception e) { ModPackLog.Warn("stockroom adoption membership rollback: " + e.Message); }
+            try
+            {
+                object container = GameBridge.Member(structure, "StructureResourceContainer");
+                EventInfo capacity = container == null ? null : container.GetType().GetEvent("OnCapacityUpdated",
+                    BindingFlags.Public | BindingFlags.Instance);
+                MethodInfo callback = controller.GetType().GetMethod("OnStockroomCapacityUpdate",
+                    BindingFlags.NonPublic | BindingFlags.Instance);
+                if (capacity != null && callback != null)
+                    capacity.RemoveEventHandler(container, Delegate.CreateDelegate(capacity.EventHandlerType, controller, callback));
+            }
+            catch (Exception e) { ModPackLog.Warn("stockroom adoption event rollback: " + e.Message); }
+            try
+            {
+                MethodInfo update = controller.GetType().GetMethod("UpdateCapacity",
+                    BindingFlags.NonPublic | BindingFlags.Instance);
+                if (update != null) update.Invoke(controller, null);
+            }
+            catch (Exception e) { ModPackLog.Warn("stockroom adoption capacity rollback: " + e.Message); }
+        }
+
+        /// <summary>
+        /// Move a controlled structure between native stockroom controllers. The native
+        /// game aggregates stockroom contents at controller level, so ownership transfer
+        /// changes the controller membership and then rebinds every existing work/state
+        /// consumer to the new owner's purse. If the reflection surface is unavailable,
+        /// the caller keeps the explicit owner registry and the offline ledger remains
+        /// authoritative rather than pretending the native move succeeded.
+        /// </summary>
+        public static bool TransferStructure(object structure, string oldOwner, string newOwner)
+        {
+            if (structure == null || string.IsNullOrEmpty(oldOwner)
+                || string.IsNullOrEmpty(newOwner) || oldOwner == newOwner) return false;
+            string keep = _current;
+            object oldController = null;
+            try
+            {
+                if (!ResolveTypes() || _tryAddStockroom == null) return false;
+                bool isStockroom = IsStockroom(structure);
+                if (!isStockroom)
+                {
+                    Enter(oldOwner);
+                    Seat previous = P;
+                    object previousController = previous == null ? null : previous.Controller;
+                    Enter(newOwner);
+                    Seat destination = P;
+                    if (destination == null || !destination.Native || destination.Controller == null)
+                        return false;
+                    try { NetEconomy.BindStructure(structure, destination.Controller); }
+                    catch (Exception e)
+                    {
+                        ModPackLog.Warn("structure consumer transfer failed: " + e.Message);
+                        if (previousController != null)
+                        {
+                            try { NetEconomy.BindStructure(structure, previousController); }
+                            catch (Exception rollback) { ModPackLog.Warn("structure consumer rollback: " + rollback.Message); }
+                        }
+                        return false;
+                    }
+                    return true;
+                }
+
+                if (_removeStockroom == null || _stockrooms == null) return false;
+                Enter(oldOwner);
+                Seat old = P;
+                oldController = old == null ? null : old.Controller;
+                if (old == null || !old.Native || oldController == null
+                    || !HasStockroom(oldController, structure)) return false;
+
+                Enter(newOwner);
+                Seat destinationSeat = P;
+                object newController = destinationSeat == null ? null : destinationSeat.Controller;
+                if (destinationSeat == null || !destinationSeat.Native || newController == null
+                    || HasStockroom(newController, structure)) return false;
+
+                Enter(oldOwner);
+                try { _removeStockroom.Invoke(oldController, new[] { structure }); }
+                catch (Exception e)
+                {
+                    ModPackLog.Warn("stockroom remove during transfer: " + e.Message);
+                    RestoreStockroomOwner(structure, oldController);
+                    return false;
+                }
+                if (HasStockroom(oldController, structure)) return false;
+
+                Enter(newOwner);
+                try { NetEconomy.BindStructure(structure, newController); }
+                catch (Exception e)
+                {
+                    ModPackLog.Warn("stockroom consumer transfer failed: " + e.Message);
+                    RestoreStockroomOwner(structure, oldController);
+                    return false;
+                }
+                if (!AdoptStockroom(structure) || !HasStockroom(newController, structure))
+                {
+                    RestoreStockroomOwner(structure, oldController);
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("stockroom transfer failed: " + e.Message);
+                return false;
+            }
+            finally
+            {
+                _current = keep;
             }
         }
 
@@ -628,12 +760,61 @@ namespace IFZ.ModPack
             _getQuantity = _tryRemove = _add = _forceAdd = null;
             _spaceLeft = null;
             _tryAddStockroom = null;
+            _removeStockroom = null;
+            _stockrooms = null;
             _canStore = null;
             // Resolve again on the next Bind. Keeping the flag set made ResolveTypes answer
             // "resolved" with every handle null, so a purse could never be rebuilt in the same
             // process (scene reload, a second session).
             _typesResolved = false;
             ConfigCache.Clear();
+        }
+
+        private static bool HasStockroom(object controller, object structure)
+        {
+            if (controller == null || structure == null || _stockrooms == null) return false;
+            try
+            {
+                System.Collections.IEnumerable values = _stockrooms.GetValue(controller)
+                    as System.Collections.IEnumerable;
+                if (values == null) return false;
+                foreach (object value in values)
+                    if (ReferenceEquals(value, structure) || Equals(value, structure)) return true;
+            }
+            catch (Exception) { }
+            return false;
+        }
+
+        private static bool RestoreStockroomOwner(object structure, object oldController)
+        {
+            if (oldController == null || _tryAddStockroom == null) return false;
+            if (!HasStockroom(oldController, structure))
+            {
+                try { _tryAddStockroom.Invoke(oldController, new[] { structure }); }
+                catch (Exception e) { ModPackLog.Warn("stockroom transfer rollback: " + e.Message); }
+            }
+            bool restored = HasStockroom(oldController, structure);
+            if (restored)
+            {
+                try { NetEconomy.BindStructure(structure, oldController); }
+                catch (Exception e) { ModPackLog.Warn("stockroom consumer rollback: " + e.Message); }
+            }
+            else ModPackLog.Warn("stockroom transfer rollback could not restore the old controller");
+            return restored;
+        }
+
+        private static bool IsStockroom(object structure)
+        {
+            object draft = GameBridge.Member(structure, "Draft");
+            return ReadFlag(draft, "HasStorageModule")
+                && ReadFlag(draft, "IsStockroom")
+                && !ReadFlag(draft, "IsPrivateStockroom");
+        }
+
+        private static bool ReadFlag(object target, string name)
+        {
+            object value = GameBridge.Member(target, name);
+            return value is bool && (bool)value;
         }
 
         private static readonly Dictionary<Type, object> ConfigCache = new Dictionary<Type, object>();
@@ -859,6 +1040,75 @@ namespace IFZ.ModPack
         // -------------------------------------------------------- persistence
 
         private const string PurseFile = "purse.txt";
+
+        public static Dictionary<string, Dictionary<string, float>> CapturePurses()
+        {
+            var purses = new Dictionary<string, Dictionary<string, float>>(StringComparer.Ordinal);
+            string keep = _current;
+            try
+            {
+                foreach (KeyValuePair<string, Seat> entry in Purses)
+                {
+                    if (entry.Value.Borrowed) continue;
+                    Enter(entry.Key);
+                    if (P.Borrowed) continue;
+                    var resources = new Dictionary<string, float>(StringComparer.Ordinal);
+                    if (P.Native && _resourceIdType != null)
+                        foreach (string id in Enum.GetNames(_resourceIdType))
+                        {
+                            float amount = Get(id);
+                            if (amount > 0f) resources[id] = amount;
+                        }
+                    foreach (string id in Ids) resources[id] = Get(id);
+                    foreach (KeyValuePair<string, float> resource in P.Ledger)
+                        if (!resources.ContainsKey(resource.Key)) resources[resource.Key] = resource.Value;
+                    foreach (KeyValuePair<string, float> resource in resources)
+                        if (float.IsNaN(resource.Value) || float.IsInfinity(resource.Value) || resource.Value < 0f)
+                            throw new InvalidDataException("Invalid purse resource quantity");
+                    purses[entry.Key] = resources;
+                }
+                return purses;
+            }
+            finally { Enter(keep); }
+        }
+
+        public static void RestorePurses(Dictionary<string, Dictionary<string, float>> purses)
+        {
+            if (purses == null) return;
+            string keep = _current;
+            try
+            {
+                foreach (KeyValuePair<string, Dictionary<string, float>> entry in purses)
+                {
+                    if (string.IsNullOrWhiteSpace(entry.Key) || entry.Value == null)
+                        throw new InvalidDataException("Invalid purse owner");
+                    Enter(entry.Key);
+                    if (P.Borrowed) continue;
+                    foreach (KeyValuePair<string, float> resource in entry.Value)
+                    {
+                        if (string.IsNullOrWhiteSpace(resource.Key) || float.IsNaN(resource.Value)
+                            || float.IsInfinity(resource.Value) || resource.Value < 0f)
+                            throw new InvalidDataException("Invalid purse resource quantity");
+                        Set(resource.Key, resource.Value);
+                    }
+                }
+            }
+            finally { Enter(keep); }
+        }
+
+        /// <summary>Forget mod-owned purses when changing saves; the game owns borrowed stores.</summary>
+        public static void ClearSidecarSeats()
+        {
+            List<string> removed = new List<string>();
+            foreach (KeyValuePair<string, Seat> entry in Purses)
+            {
+                if (entry.Value.Borrowed) continue;
+                DetachSeat(entry.Value);
+                removed.Add(entry.Key);
+            }
+            for (int i = 0; i < removed.Count; i++) Purses.Remove(removed[i]);
+            _current = NetCoop.DefaultOwner;
+        }
 
         public static void Reset()
         {

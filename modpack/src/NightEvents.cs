@@ -148,12 +148,19 @@ namespace IFZ.ModPack
         {
             Settings = settings;
             Armed = settings != null && settings.Enabled;
+            ResetSession();
+            _lastDay = today;
+            NextCardDay = Armed ? today + Mathf.Max(1, settings.MinDaysBetween) : 0;
+        }
+
+        public static void ResetSession()
+        {
             LastCard = NightCard.None;
             TotalCards = 0;
             _slowUntil = _hungryUntil = _alertUntil = 0f;
             _lastNow = -1f;
-            _lastDay = today;
-            NextCardDay = Armed ? today + Mathf.Max(1, settings.MinDaysBetween) : 0;
+            _lastDay = -1;
+            NextCardDay = 0;
         }
 
         public static void Disarm()
@@ -283,6 +290,12 @@ namespace IFZ.ModPack
 
         public static bool Applied { get { return _applied; } }
         public static int HookCount { get { return _hooks; } }
+
+        public static void ResetSession()
+        {
+            DisturbanceDeck.ResetSession();
+            DecisionPanel.RemoveByIdPrefix("night_");
+        }
 
         /// <summary>Test seam: host asserts the resolved effects without touching the stockroom.</summary>
         public static Action<NightEffectKind, float> EffectSink;

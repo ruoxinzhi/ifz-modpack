@@ -191,6 +191,8 @@ namespace IFZ.ModPack
             if (_setSpeed == null || _changerInstance == null) return;
             try
             {
+                object current = _speed == null ? null : _speed.GetValue(null, null);
+                if (current != null && Convert.ToSingle(current) == speed) return;
                 ParameterInfo[] ps = _setSpeed.GetParameters();
                 object[] args = ps.Length >= 2
                     ? new object[] { speed, false }        // no UI sound on a remote change

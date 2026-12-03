@@ -329,7 +329,7 @@ namespace IFZ.ModPack
         public static float LastHeadChance;
 
         // ambush state: fight-handler -> [last ambush consume time (game seconds)]
-        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, float[]>
+        private static System.Runtime.CompilerServices.ConditionalWeakTable<object, float[]>
             _ambush = new System.Runtime.CompilerServices.ConditionalWeakTable<object, float[]>();
         public static int BleedHits;
         public static int Staggers;
@@ -393,8 +393,8 @@ namespace IFZ.ModPack
                 applied++;
             }
 
-            // 2. bleeding wounds
-            if (section.Bleeding && _subtractHp != null)
+            // Both effects originate at the native weapon-hit boundary.
+            if ((section.Bleeding || section.Suppression) && _subtractHp != null)
             {
                 Harmony.Patch(_subtractHp, null, new HarmonyMethod(
                     typeof(CombatPatches).GetMethod("SubtractHpPostfix", BindingFlags.Public | BindingFlags.Static)));
@@ -462,6 +462,11 @@ namespace IFZ.ModPack
             catch (Exception e) { ModPackLog.Warn("combat unpatch failed: " + e.Message); }
             _applied = false;
             _s = null;
+            ResetSession();
+        }
+
+        public static void ResetSession()
+        {
             _applyingBleed = false;
             _lastTick = -1f;
             _lastStatsLog = -1f;
@@ -469,6 +474,7 @@ namespace IFZ.ModPack
             Suppression.Clear();
             ReloadPacing.Clear();
             LastStand.Clear();
+            _ambush = new System.Runtime.CompilerServices.ConditionalWeakTable<object, float[]>();
             ResetCounters();
         }
 
@@ -476,6 +482,8 @@ namespace IFZ.ModPack
         {
             HeadHits = 0;
             LimbHits = 0;
+            AmbushShots = 0;
+            LastHeadChance = 0f;
             BleedHits = 0;
             Staggers = 0;
             Reloads = 0;
@@ -530,7 +538,7 @@ namespace IFZ.ModPack
         {
             CombatSection s = _s;
             if (!_applied || s == null || !NetPatches.WorldAuthority || _applyingBleed) return;
-            if (!s.Bleeding || __instance == null || amount <= 0f) return;
+            if (__instance == null || amount <= 0f) return;
             if (damageWeapon == null) return;                       // only weapon hits wound
             try
             {
@@ -538,8 +546,8 @@ namespace IFZ.ModPack
                 if (hp <= 0f) return;                               // already dead
                 float now = Now();
                 float maxHp = ReadFloat(_maxHp, __instance, 0f);
-                if (!CombatMath.Roll(s.BleedChancePerHit, UnityEngine.Random.value)) return;
-                if (WoundSystem.Add(__instance, amount, maxHp, s, now))
+                if (s.Bleeding && CombatMath.Roll(s.BleedChancePerHit, UnityEngine.Random.value)
+                    && WoundSystem.Add(__instance, amount, maxHp, s, now))
                 {
                     BleedHits++;
                     ModPackLog.VerboseInfo("wound opened: " + amount.ToString("0.0") + " dmg -> bleeding");
