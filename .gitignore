@@ -52,3 +52,9 @@ dist/
 
 # 运维凭据与服务器清单（本地保留，绝不进公开仓库）
 docs/SERVERS.md
+
+# ── 调试产物（Codex 留下的 harness/回归输出，不进库）──
+harness-out.txt
+regression-live.txt
+systems.txt
+modpack/tests/harness-*.txt
