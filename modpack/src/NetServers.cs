@@ -33,6 +33,10 @@ namespace IFZ.ModPack
         public static readonly string[] AllowedDomains =
         {
             "nodaroo.fun", "noblehost.cc", "tryaltare.ai",
+            // 2026-12-04：Altare 重置后新机器只给 altare.global 域名，
+            // tryaltare.ai 的子域解析不出来了。旧客户端会直接丢掉这条，
+            // 不会影响它们连 noble / de3，所以这里可以安全地放宽。
+            "altare.global",
         };
 
         public const int MaxCount = 8;
