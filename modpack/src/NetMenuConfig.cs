@@ -166,7 +166,7 @@ namespace IFZ.ModPack
             if (d.Role == RoleOff) return "单机：不开联机，正常玩。";
             // No hotkeys exist: the session opens by itself once a city is loaded.
             if (d.Role == RoleHost) return "开房：进游戏后自动开好房间；有 Steam 时朋友用 Steam 直连，不用你开端口。";
-            return "加入：在联机大厅搜房间号，或填房主给的 IP / Steam 号，进游戏后自动连上。";
+            return "加入：搜房间或填房主地址，点击加入后自动连接并加载房主的城市，无需自己选图。";
         }
 
         /// <summary>Where the panel writes. Same folder the mod already loads from.</summary>

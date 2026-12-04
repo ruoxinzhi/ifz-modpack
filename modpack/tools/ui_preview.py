@@ -422,6 +422,7 @@ def main():
     panels = [
         ("MenuInject.Show / 联机配置面板", function_body(menu, "Show"), 680, 720),
         ("NetMenus.Open / 暂停联机面板", cut_offline_branch(function_body(pause, "Open")), 620, 780),
+        ("NetMenus.BuildConnecting / 正在加入", function_body(pause, "BuildConnecting"), 620, 780),
         # Tab bodies live in their own methods now; they share the same card coordinates,
         # so they get checked separately instead of being invisible to the oracle.
         ("NetMenus.BuildRoom / 房间页", function_body(pause, "BuildRoom"), 620, 780),

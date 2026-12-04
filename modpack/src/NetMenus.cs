@@ -25,6 +25,7 @@ namespace IFZ.ModPack
 
         // ---- what the buttons do (filled in by NetPatches) ----
         public static Func<bool> SessionActive;
+        public static Func<bool> ConnectionPending;
         /// <summary>True on the machine that hosts. Drives the base guidance text.</summary>
         public static Func<bool> Hosting;
         /// <summary>This machine's seat id. "Do I have a base" is a question about me, not about the role.</summary>
@@ -77,6 +78,7 @@ namespace IFZ.ModPack
         /// <summary>Host moderation, addressed by seat id.</summary>
         public static Action<string> Kick;
         public static Action<string> Ban;
+        public static Action RestoreLegacyColony;
         /// <summary>Host-only: lift one ban and persist the list.</summary>
         public static Action<string> Unban;
         public static Action GiftFood;
@@ -102,6 +104,7 @@ namespace IFZ.ModPack
         private static string _lastSituationText;
         private static float _openClock;
         private static bool _builtForLive;
+        private static bool _builtForConnecting;
         private static object _pendingClone, _pendingPanel;
         // The clone outlives placement; keeping it separately is what stops the 3s
         // re-inject loop that ticked 'pause menu button added' forever in the live log.
@@ -735,7 +738,8 @@ namespace IFZ.ModPack
         public static void Open()
         {
             bool live = IsSessionLive();
-            if (!live)
+            bool connecting = ConnectionPending != null && ConnectionPending();
+            if (!live || connecting)
             {
                 _tab = 0;
                 NetView.SetBoardOpen(false);
@@ -747,7 +751,7 @@ namespace IFZ.ModPack
             {
                 // The panel's contents depend on whether a session is running; a panel
                 // built for one state must not be reused for the other.
-                if (_builtForLive == live && (!live || _tabSig == TabSignature()))
+                if (_builtForLive == live && _builtForConnecting == connecting && (!live || _tabSig == TabSignature()))
                 {
                     SetActive(_root, true);
                     _openClock = 0f;
@@ -766,6 +770,7 @@ namespace IFZ.ModPack
             _scalerTried = _raycasterTried = false;
             _flashes.Clear();
             _builtForLive = live;
+            _builtForConnecting = connecting;
             try
             {
                 _root = NewGo("IFZ.ModPack.CoopPanel", null);
@@ -797,6 +802,12 @@ namespace IFZ.ModPack
                 Text(panel, "联  机", 30, 0, 344, 560, 44, "Center");
                 _statusLabel = Text(panel, "", 14, 0, 286, 560, 58, "Center");  // 三行：状态 + PvP + 基地提示
 
+                if (connecting)
+                {
+                    BuildConnecting(panel);
+                    Refresh(); _tabSig = TabSignature(); _openClock = 0f;
+                    return;
+                }
                 // Single player sees a short explanation, not eight dead buttons.
                 if (!live)
                 {
@@ -829,6 +840,13 @@ namespace IFZ.ModPack
         }
 
         private static int _tab;
+        private static void BuildConnecting(object panel)
+        {
+            Text(panel, "正在加入房主的房间。\n\n连接成功后会自动加载房主的城市，再同步基地、居民和资源。",
+                15, 0, 52, 520, 200, "Left");
+            Button(panel, "取消加入", -130, -240, 220, 48, delegate { Run(Leave); Close(); });
+            Button(panel, "返回", 130, -240, 180, 48, delegate { Close(); });
+        }
         private const int ListPageSize = 6;
         private static readonly int[] ListPages = new int[5];
         private static string _tabSig = "";
@@ -1247,6 +1265,9 @@ namespace IFZ.ModPack
             if (keys.Count == 0) Text(panel, "封禁名单是空的。", 12, 0, 80, 520, 26);
             Text(panel, "封禁按 Steam 号记录；没有 Steam 号时按名字。",
                  12, 0, -150, 540, 28);
+            if (NetPeerRegistry.UnlinkedColonies().Count > 0 && RestoreLegacyColony != null)
+                Button(panel, "交还旧存档殖民地", 0, -210, 480, 44,
+                    delegate { Close(); Run(RestoreLegacyColony); });
         }
 
         private static void BuildRelations(object panel)
@@ -1883,7 +1904,7 @@ namespace IFZ.ModPack
             int[] ids = VisibleTabs(out labels);
             string s = "";
             for (int i = 0; i < ids.Length; i++) s += ids[i] + ",";
-            s += "|" + _tab + "|" + IsSessionLive();
+            s += "|" + _tab + "|" + IsSessionLive() + "|" + (ConnectionPending != null && ConnectionPending());
             string mine = MySeat == null ? null : MySeat();
             s += SignaturePart(mine);
             if (_tab == 1 || _tab == 4)

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Text;
 
 namespace IFZ.ModPack
@@ -30,7 +31,7 @@ namespace IFZ.ModPack
     /// host loses frames.
     ///
     /// Slots are stable: a player who drops keeps their owner id so their base and ledger
-    /// still belong to them when they reconnect. A new player takes the lowest free slot.
+    /// still belong to them when they reconnect. A new player receives a fresh owner id.
     /// </summary>
     public static class NetPeerRegistry
     {
@@ -44,6 +45,8 @@ namespace IFZ.ModPack
         // listener.
         private static readonly object Gate = new object();
         private static float _clock;
+        private static int _nextSlot;
+        public const int MaxHistoricalPeers = 16384;
 
         /// <summary>Snapshot: safe to enumerate from any thread.</summary>
         public static IReadOnlyList<NetPeer> Peers
@@ -74,6 +77,92 @@ namespace IFZ.ModPack
             {
                 Seats.Clear();
                 _clock = 0f;
+                _nextSlot = 0;
+            }
+        }
+
+        public static void DeactivateAll()
+        {
+            lock (Gate) { foreach (NetPeer peer in Seats) peer.Active = false; }
+        }
+
+        public static List<string> UnlinkedColonies()
+        {
+            lock (Gate)
+            {
+                var owners = new List<string>();
+                foreach (NetPeer peer in Seats)
+                    if (peer.Owner != "p0" && !peer.Active && string.IsNullOrEmpty(peer.Key)) owners.Add(peer.Owner);
+                return owners;
+            }
+        }
+
+        /// <summary>Host-confirmed migration for saves that predate stable identities.</summary>
+        public static string RestoreLegacyIdentity(string owner, string recipient)
+        {
+            lock (Gate)
+            {
+                NetPeer old = OfLocked(owner), current = OfLocked(recipient);
+                if (old == null || owner == "p0" || old.Active || !string.IsNullOrEmpty(old.Key))
+                    return "该殖民地已有玩家身份或正在使用，请重新选择。";
+                if (current == null || recipient == "p0" || !current.Active || string.IsNullOrEmpty(current.Key))
+                    return "接收玩家已离房或身份不可用，请重新选择。";
+                old.Key = current.Key; old.Name = current.Name;
+                current.Key = ""; current.Active = false;
+                NetCoop.MarkDirty();
+                return null;
+            }
+        }
+
+        /// <summary>The native host colony remains p0; guest identities survive reopening.</summary>
+        public static NetPeer StartHost(string name, string key)
+        {
+            lock (Gate)
+            {
+                foreach (NetPeer peer in Seats) peer.Active = false;
+                NetPeer host = OfLocked("p0");
+                if (host == null)
+                {
+                    host = new NetPeer { Owner = "p0" };
+                    Seats.Insert(0, host);
+                }
+                host.Name = string.IsNullOrWhiteSpace(name) ? "房主" : name.Trim();
+                host.Key = key ?? ""; host.Active = true;
+                _nextSlot = Math.Max(1, _nextSlot);
+                NetCoop.MarkDirty();
+                return host;
+            }
+        }
+
+        /// <summary>Restore ownership history, never live connections from a save.</summary>
+        public static void RestoreHistory(List<NetPeer> peers, IEnumerable<string> reservedOwners)
+        {
+            Reset();
+            lock (Gate)
+            {
+                var owners = new HashSet<string>(StringComparer.Ordinal);
+                var keys = new HashSet<string>(StringComparer.Ordinal);
+                if (peers != null)
+                    foreach (NetPeer peer in peers)
+                    {
+                        if (peer == null || ParseSlot(peer.Owner) < 0 || !owners.Add(peer.Owner)) continue;
+                        if (Seats.Count >= MaxHistoricalPeers) throw new InvalidDataException("too many saved player identities");
+                        string key = peer.Key ?? "";
+                        if (key.Length > 0 && !keys.Add(key)) throw new InvalidDataException("duplicate saved player identity");
+                        Seats.Add(new NetPeer { Owner = peer.Owner, Name = peer.Name, Key = key, Drops = peer.Drops });
+                        _nextSlot = Math.Max(_nextSlot, ParseSlot(peer.Owner) + 1);
+                    }
+                // Old saves contain colony owners but no identity table. Reserve those
+                // owners instead of handing their assets to the next stranger to join.
+                if (reservedOwners != null)
+                    foreach (string owner in reservedOwners)
+                    {
+                        int slot = ParseSlot(owner);
+                        if (slot < 0 || !owners.Add(owner)) continue;
+                        if (Seats.Count >= MaxHistoricalPeers) throw new InvalidDataException("too many saved colony owners");
+                        Seats.Add(new NetPeer { Owner = owner, Name = "已保存殖民地", Key = "" });
+                        _nextSlot = Math.Max(_nextSlot, slot + 1);
+                    }
             }
         }
 
@@ -119,7 +208,9 @@ namespace IFZ.ModPack
                 for (int i = 0; i < Seats.Count; i++)
                     if (Seats[i].Key == id)
                     {
+                        if (!Seats[i].Active && Full) return null;
                         Seats[i].Active = true;
+                        if (Seats[i].Name != clean) NetCoop.MarkDirty();
                         Seats[i].Name = clean;
                         return Seats[i];
                     }
@@ -133,21 +224,13 @@ namespace IFZ.ModPack
                     if (!Seats[i].Active && Seats[i].Name == clean
                         && string.IsNullOrEmpty(Seats[i].Key))
                     {
+                        if (Full) return null;
                         Seats[i].Active = true;
                         return Seats[i];
                     }
             }
-            if (Full) return null;
-            int slot = 0;
-            while (slot < MaxPeers)
-            {
-                bool taken = false;
-                for (int i = 0; i < Seats.Count; i++)
-                    if (Seats[i].Owner == "p" + slot) { taken = true; break; }
-                if (!taken) break;
-                slot++;
-            }
-            if (slot >= MaxPeers) return null;
+            if (Full || Seats.Count >= MaxHistoricalPeers || _nextSlot == int.MaxValue) return null;
+            int slot = _nextSlot++;
             NetPeer peer = new NetPeer
             {
                 Owner = "p" + slot,
@@ -157,6 +240,7 @@ namespace IFZ.ModPack
                 JoinedAt = _clock
             };
             Seats.Add(peer);
+            NetCoop.MarkDirty();
             ModPackLog.Info("peer joined: " + peer.Owner + " " + clean
                             + " (" + ActiveCount + "/" + MaxPeers + ")");
             return peer;
@@ -225,11 +309,10 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
-        /// Wire form of an owner: seat slot plus one, 0 meaning "no seat". A byte keeps
-        /// the per-group headers small; the slot is stable for the life of the room, so a
-        /// name change or a reconnect cannot silently re-point it.
+        /// Wire identity plus one, 0 meaning "no owner". Variable-width encoding keeps
+        /// common rooms small without recycling offline owners after 255 visitors.
         /// </summary>
-        public static byte SlotOf(string owner)
+        public static uint SlotOf(string owner)
         {
             if (string.IsNullOrEmpty(owner)) return 0;
             lock (Gate)
@@ -238,14 +321,14 @@ namespace IFZ.ModPack
                     if (Seats[i].Owner == owner)
                     {
                         int slot = ParseSlot(Seats[i].Owner);
-                        if (slot >= 0 && slot < 254) return (byte)(slot + 1);
+                        if (slot >= 0) return (uint)slot + 1;
                     }
             }
             return 0;
         }
 
-        /// <summary>Owner for a wire slot byte; null for 0 or an unknown slot.</summary>
-        public static string OwnerAtSlot(byte slot)
+        /// <summary>Owner for a wire identity; null for 0 or an unknown identity.</summary>
+        public static string OwnerAtSlot(uint slot)
         {
             if (slot == 0) return null;
             string owner = "p" + (slot - 1);
@@ -265,6 +348,7 @@ namespace IFZ.ModPack
             {
                 char c = owner[i];
                 if (c < '0' || c > '9') return -1;
+                if (n > (int.MaxValue - 1 - (c - '0')) / 10) return -1;
                 n = n * 10 + (c - '0');
             }
             return n;
@@ -328,11 +412,14 @@ namespace IFZ.ModPack
             lock (Gate)
             {
                 Seats.Clear();
+                _nextSlot = 0;
                 for (int i = 0; i < peers.Count; i++)
                 {
                     NetPeer p = peers[i];
                     if (p == null || string.IsNullOrEmpty(p.Owner)) continue;
                     Seats.Add(p);
+                    int slot = ParseSlot(p.Owner);
+                    if (slot >= 0) _nextSlot = Math.Max(_nextSlot, slot + 1);
                 }
             }
         }

@@ -6,14 +6,14 @@ using IFZ.ModPack;
 internal static class DecisionRecoveryRegressionTests
 {
     private const BindingFlags Hidden = BindingFlags.Static | BindingFlags.NonPublic;
-    private sealed class Button
+    internal sealed class Button
     {
         public string Text;
         public Action Click;
         public void SetText(string value) { Text = value; }
         public void SetAction(Action value) { Click = value; }
     }
-    private sealed class Popup
+    internal sealed class Popup
     {
         public bool Fail, Open;
         public string Title, Body;
@@ -208,7 +208,7 @@ internal static class DecisionRecoveryRegressionTests
         }
     }
     private static FieldInfo Field(Type owner, string name) { return owner.GetField(name, Hidden); }
-    private static void Bind(Popup popup)
+    internal static void Bind(Popup popup)
     {
         Field(typeof(DecisionPanel), "_popup").SetValue(null, popup);
         Field(typeof(DecisionPanel), "_settingsType").SetValue(null, typeof(Button));

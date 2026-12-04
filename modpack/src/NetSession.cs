@@ -17,8 +17,8 @@ namespace IFZ.ModPack
     /// </summary>
     public sealed class NetSession : IDisposable
     {
-        // 3 adds the virtual/physical infected lifecycle bit to Wave frames.
-        public const int ProtoVersion = 3;
+        // 4 adds variable-width historical owners and the ordered baseline-complete marker.
+        public const int ProtoVersion = 4;
         public const float HandshakeTimeoutSec = 10f;
         public const float IdleTimeoutSec = 12f;
         private const int MaxMessagesPerTick = 32;
@@ -40,6 +40,9 @@ namespace IFZ.ModPack
         // Guest: city announced by the host when we joined without a map yet.
         private bool _cityOffered;
         private bool _loadingCity;
+        private bool _worldReadySent;
+        public bool WorldSynchronized { get; private set; }
+        public Action OnBaselineReady;
         private int _offeredTx, _offeredTy, _offeredZoom, _offeredFingerprint;
         private string _myOwner = "";
 
@@ -47,7 +50,7 @@ namespace IFZ.ModPack
         public NetRole Role { get { return _role; } }
         public string PeerName { get { return _peerName; } }
         /// <summary>
-        /// This connection's seat id ("p0".."p7"). Host: filled when the guest is seated
+        /// This connection's stable colony id. Host: filled when the guest is seated
         /// during Hello. Guest: told by the host inside Welcome. Everything that has to be
         /// attributed - a base, a squad, a truce - keys off this, not off "am I the host".
         /// </summary>
@@ -195,7 +198,7 @@ namespace IFZ.ModPack
             };
         }
 
-        private void Fail(string reason, bool peerLeft = false)
+        private void Fail(string reason, bool peerLeft = false, bool flush = false)
         {
             if (_phase == NetPhase.Dropped) return;
             bool wasActive = _phase == NetPhase.Active;
@@ -214,11 +217,17 @@ namespace IFZ.ModPack
             // 这里不发 Bye（对面已经不在了），只关 socket。
             INetLink dead = _link;
             _link = null;
-            if (dead != null) DisposeLink(dead);
+            if (dead != null) DisposeLink(dead, flush);
             Action<string> left = OnPeerLeft;
             if (left != null)
                 left(peerLeft ? "peer left: " + reason
                     : (wasActive ? "connection lost" : "could not reach peer") + ": " + reason);
+        }
+
+        private void Reject(string reason, string localReason = null)
+        {
+            Send(Msg(NetMsg.Bye, new NetWriter().Text(reason).Build()));
+            Fail(localReason ?? reason, false, true);
         }
 
         // ------------------------------------------------------- handshake
@@ -259,9 +268,7 @@ namespace IFZ.ModPack
             string name = r.Text();
             if (proto != ProtoVersion || modVer != _modVersion)
             {
-                Send(Msg(NetMsg.Bye, new NetWriter()
-                    .Text("version mismatch: " + modVer + " vs " + _modVersion).Build()));
-                Fail("version mismatch");
+                Reject("version mismatch: " + modVer + " vs " + _modVersion, "version mismatch");
                 return;
             }
             string passwordHash = r.Text();
@@ -276,15 +283,13 @@ namespace IFZ.ModPack
             if (!string.IsNullOrEmpty(RequiredPasswordHash)
                 && !string.Equals(passwordHash, RequiredPasswordHash, StringComparison.Ordinal))
             {
-                Send(Msg(NetMsg.Bye, new NetWriter().Text("wrong password").Build()));
-                Fail("wrong password");
+                Reject("wrong password");
                 return;
             }
             Func<string, string, bool> ban = BanCheck;
             if (ban != null && ban(steamId, name))
             {
-                Send(Msg(NetMsg.Bye, new NetWriter().Text("banned").Build()));
-                Fail("banned");
+                Reject("banned");
                 return;
             }
             PeerSteamId = steamId ?? "";
@@ -302,8 +307,7 @@ namespace IFZ.ModPack
                 {
                     // No seat left. Say why and close, instead of letting the guest sit in
                     // a handshake that will never finish.
-                    Send(Msg(NetMsg.Bye, new NetWriter().Text("room full").Build()));
-                    Fail("room full");
+                    Reject("room full");
                     return;
                 }
             }
@@ -347,8 +351,7 @@ namespace IFZ.ModPack
                 { _loadingCity = true; OnCityInfo(); }
                 else if (_mapFingerprint != 0)
                 {
-                    Send(Msg(NetMsg.Bye, new NetWriter().Text("different map").Build()));
-                    Fail("peer is playing a different map");
+                    Reject("different map", "peer is playing a different map");
                     return;
                 }
                 if (!ReferenceEquals(_link, link) || _phase != NetPhase.Handshaking) return;
@@ -406,7 +409,8 @@ namespace IFZ.ModPack
 
         private void Send(NetMessage msg)
         {
-            if (_role == NetRole.Client && msg != null && msg.Type == NetMsg.WorldReady) _loadingCity = false;
+            if (_role == NetRole.Client && msg != null && msg.Type == NetMsg.WorldReady)
+            { _loadingCity = false; _worldReadySent = true; WorldSynchronized = false; }
             if (_link != null) _link.Send(msg);
         }
 
@@ -511,6 +515,15 @@ namespace IFZ.ModPack
                 || msg.Type == NetMsg.WorldReady)) return;
             switch (msg.Type)
             {
+                case NetMsg.BaselineReady:
+                    if (_role == NetRole.Client && _worldReadySent && !WorldSynchronized)
+                    {
+                        if (msg.Payload.Length != 0) throw new InvalidOperationException("invalid baseline marker");
+                        WorldSynchronized = true;
+                        Action ready = OnBaselineReady;
+                        if (ready != null) ready();
+                    }
+                    break;
                 case NetMsg.WorldReady:
                     if (_role == NetRole.Host && OnWorldReady != null) OnWorldReady();
                     break;
@@ -611,15 +624,21 @@ namespace IFZ.ModPack
 
         public void Dispose()
         {
+            Disconnect("closing");
+        }
+
+        public void Disconnect(string reason)
+        {
             INetLink link = _link;
             if (link != null)
             {
                 if (link.Connected)
-                    Send(Msg(NetMsg.Bye, new NetWriter().Text("closing").Build()));
+                    Send(Msg(NetMsg.Bye, new NetWriter().Text(reason ?? "closing").Build()));
                 _link = null;
-                DisposeLink(link);
+                DisposeLink(link, true);
             }
             _loadingCity = _cityOffered = false;
+            _worldReadySent = WorldSynchronized = false;
             _offeredTx = _offeredTy = _offeredZoom = _offeredFingerprint = 0;
             OfferedPadding = 1; OfferedExpeditionSize = 9;
             _myOwner = "";
@@ -627,14 +646,19 @@ namespace IFZ.ModPack
             if (_phase != NetPhase.Dropped) _phase = NetPhase.Idle;
         }
 
-        private static void DisposeLink(INetLink link)
+        private static void DisposeLink(INetLink link, bool flush = false)
         {
             if (link == null) return;
             try
             {
                 SteamLink steam = link as SteamLink;
                 if (steam != null) SteamP2P.Forget(steam.Remote);
-                else link.Dispose();
+                else
+                {
+                    NetLink tcp = link as NetLink;
+                    if (flush && tcp != null) tcp.CloseAfterFlush();
+                    else link.Dispose();
+                }
             }
             catch (Exception) { try { link.Dispose(); } catch (Exception) { } }
         }

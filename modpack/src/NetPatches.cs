@@ -172,7 +172,7 @@ namespace IFZ.ModPack
         private static string _reconnectReason = "";
         // ---- 断线宽限 ----
         // 客人掉线时不能立刻拆他的基地：他九十秒内可能自己接回来，那时座位、
-        // 基地、钱包、停战都必须还在。只有超时才真正清理。
+        // 基地、钱包、停战都必须还在。超时只结束宽限记录，殖民地继续保留。
         private const float ReconnectGrace = 90f;
         private static readonly Dictionary<string, float> _awaySeats =
             new Dictionary<string, float>();
@@ -191,6 +191,11 @@ namespace IFZ.ModPack
         }
 
         public static bool Hosting { get { return _hosting; } }
+        public static bool ConnectionPending
+        {
+            get { return _pendingSession == "join" || !_hosting && _session != null
+                && _session.Phase != NetPhase.Dropped && (!_session.Active || !_session.WorldSynchronized); }
+        }
 
         /// <summary>Whether this process is allowed to mutate authoritative gameplay state.</summary>
         public static bool WorldAuthority { get { return !_sessionActiveGuest; } }
@@ -218,7 +223,7 @@ namespace IFZ.ModPack
             _pendingSession = role;
             _pendingSince = 0f;
             _pendingWarned = false;
-            ModPackHud.SetNetLine(role == "host" ? "准备开房：进图后自动开始" : "准备加入：进图后自动连接");
+            ModPackHud.SetNetLine(role == "host" ? "准备开房：进图后自动开始" : "正在准备连接房主，成功后自动加载城市");
             ModPackLog.Info("session requested from menu: " + role);
         }
 
@@ -404,6 +409,7 @@ namespace IFZ.ModPack
 
             // Session commands live in the pause menu, not on Alt+ letters.
             NetMenus.SessionActive = delegate { return SessionActive; };
+            NetMenus.ConnectionPending = delegate { return ConnectionPending; };
             NetMenus.Hosting = delegate { return _hosting; };
             NetMenus.MySeat = delegate { return _mySeat; };
             NetMenus.StatusLine = delegate
@@ -413,6 +419,9 @@ namespace IFZ.ModPack
                 try { string alert = NoticeLine(); if (alert.Length > 0) return alert; }
                 catch (Exception) { }
                 if (NetSelfTest.Running) return "模拟客机自检：" + NetSelfTest.Stage;
+                if (ConnectionPending)
+                    return _session != null && _session.Active ? "正在加载城市和同步世界，请稍等…"
+                        : "正在连接房主，可以取消加入。";
                 string live = NetView.HudLine(SessionActive, PeerName,
                     _session == null ? -1f : _session.RttMs, NetPact.AtPeace,
                     _hosting, NetBases.Count > 0 ? NetBases.Line() : "");
@@ -749,13 +758,11 @@ namespace IFZ.ModPack
                 // socket closes underneath it.
                 NetRoom.Remove(owner);
                 NetPeerRegistry.Leave(owner);
-                NetBases.Abandon(owner);
-                NetPact.Forget(owner);
-                try { guest.SendChat("你被房主移出房间"); } catch (Exception) { }
-                guest.Dispose();
+                guest.Disconnect("removed by host");
                 BroadcastRoster();
                 ModPackLog.Info("kicked " + owner);
             };
+            NetMenus.RestoreLegacyColony = delegate { ShowLegacyRecovery(null, 0, _roomGeneration); };
             NetMenus.Ban = delegate(string owner)
             {
                 if (!_hosting) { Refuse("只有房主能封禁"); return; }
@@ -1028,6 +1035,7 @@ namespace IFZ.ModPack
             NetOrders.Say = null;
             NetOrders.RemoveAll();
             NetMenus.SessionActive = null;
+            NetMenus.ConnectionPending = null;
             NetMenus.RunSelfTest = null;
             NetMenus.StatusLine = null;
             NetMenus.ShowDiag = null;
@@ -1036,6 +1044,7 @@ namespace IFZ.ModPack
             NetMenus.TideDown = null;
             NetMenus.Kick = null;
             NetMenus.Ban = null;
+            NetMenus.RestoreLegacyColony = null;
             NetMenus.Unban = null;
             NetMenus.CycleTruce = null;
             NetMenus.OfferAlliance = null;
@@ -1269,8 +1278,7 @@ namespace IFZ.ModPack
             if (!_reconnectAllowed || _hosting) return;
             if (_session != null)
             {
-                // 建立 socket 还不算成功，必须等 Welcome 通过、会话进入 Active。
-                if (!_session.Active) return;
+                if (!_session.Active || !_session.WorldSynchronized) return;
                 _reconnectAllowed = false;
                 _reconnectReason = "";
                 ModPackHud.SetNetLine("");
@@ -1445,7 +1453,6 @@ namespace IFZ.ModPack
                     NetGroups.Reset(); NetGroups.Bind(); NetHorde.Bind();
                     _session.SendTo(new NetMessage(NetMsg.WorldReady, new byte[0]));
                     _guestReadySent = true;
-                    NetHeadquarters.WorldReady();
                     ModPackLog.Info("guest world ready | requesting authoritative baseline | clock=" + NetClock.Bound);
                 }
                 NetFreeze.Guard();
@@ -1745,10 +1752,9 @@ namespace IFZ.ModPack
             if (fingerprint == 0) { ModPackLog.Warn("host: no world yet"); return; }
             // Seat the host first. The seat table is the room's capacity model: p0 is
             // always the host, guests take p1..p7.
-            NetPeerRegistry.Reset();
             string myName = _s == null || string.IsNullOrEmpty(_s.PlayerName)
                 ? "房主" : _s.PlayerName;
-            NetPeer hostSeat = NetPeerRegistry.Join(myName, SteamBridge.Identity(AssetDir()));
+            NetPeer hostSeat = NetPeerRegistry.StartHost(myName, SteamBridge.Identity(AssetDir()));
             _mySeat = hostSeat == null ? "p0" : hostSeat.Owner;
             // Moderation survives a restart; a ban list that forgets is theatre.
             NetAdmin.Load(AssetDir());
@@ -1833,50 +1839,61 @@ namespace IFZ.ModPack
         /// </summary>
         private static void LobbyRegister()
         {
+            System.Threading.Thread previousHeartbeat = NetLobby.StopHeartbeat();
+            var previousLeases = new List<NetLobby.Lease>(_lobbyLeases);
             _lobbyReg = null;
             _lobbyLeases.Clear();
-            NetLobby.StopHeartbeat();
-            if (_s == null || !_s.LobbyEnabled) return;
+            ForgetLobbyLeases(previousLeases, previousHeartbeat);
+            if (_s == null || !_hosting || !_s.LobbyEnabled) return;
             string name = _s.RoomName;
             if (string.IsNullOrEmpty(name)) name = PlayerLabelForRoom();
             if (string.IsNullOrEmpty(name)) name = "IFZ 房间";
-            try
+            List<string> urls = MenuInject.LobbyUrls();
+            int generation = _roomGeneration, port = _s.Port, players = NetPeerRegistry.ActiveCount;
+            string city = CityName(), ip = LanAddress(), steam = SteamP2P.MyId, relay = _relayCode;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
-                List<string> urls = MenuInject.LobbyUrls();
+                var leases = new List<NetLobby.Lease>();
+                NetLobby.Registration first = null;
                 for (int i = 0; i < urls.Count; i++)
                 {
-                    NetLobby.Registration reg = NetLobby.Register(urls[i], name, _s.Port,
-                        CityName(), NetPeerRegistry.ActiveCount, LanAddress(),
-                        SteamP2P.MyId, _relayCode);
+                    if (System.Threading.Volatile.Read(ref _roomGeneration) != generation) break;
+                    NetLobby.Registration reg = NetLobby.Register(urls[i], name, port,
+                        city, players, ip, steam, relay);
                     if (reg == null)
                     {
                         // 一台挂掉不拦着开房：另一台还在列表里，局域网和手动 IP 也还能用。
                         ModPackLog.Warn("lobby register failed at " + urls[i]);
                         continue;
                     }
-                    _lobbyLeases.Add(new NetLobby.Lease(urls[i], reg.Code, reg.Token));
-                    if (_lobbyReg == null) _lobbyReg = reg;
+                    leases.Add(new NetLobby.Lease(urls[i], reg.Code, reg.Token));
+                    if (first == null) first = reg;
                     ModPackLog.Info("lobby registered at " + urls[i] + " | code=" + reg.Code);
                 }
-                if (_lobbyLeases.Count == 0)
+                NetPatches.Post(delegate
                 {
-                    ModPackLog.Warn("no lobby accepted the room; LAN and manual IP still work");
-                    Telemetry.Event("lobby", "register.none", delegate(Newtonsoft.Json.Linq.JObject f)
+                    if (generation != _roomGeneration || !_hosting)
                     {
-                        f["urls"] = urls.Count;
+                        ForgetLobbyLeases(leases);
+                        return;
+                    }
+                    if (leases.Count == 0)
+                    {
+                        ModPackLog.Warn("no lobby accepted the room; LAN and manual IP still work");
+                        PushNotice("房间已开，但大厅暂时连不上。朋友仍可用中转码、Steam 号或局域网地址加入。", 12f);
+                        return;
+                    }
+                    _lobbyLeases.AddRange(leases); _lobbyReg = first;
+                    NetLobby.StartHeartbeat(_lobbyLeases, delegate { return NetPeerRegistry.ActiveCount; });
+                    SetMenuRoomCode(_lobbyReg.Code);
+                    PushNotice("房间已登记：朋友搜索房间号 " + _lobbyReg.Code + " 或房间名即可加入。", 12f);
+                    Telemetry.Event("lobby", "register.ok", delegate(Newtonsoft.Json.Linq.JObject f)
+                    {
+                        f["lobbies"] = _lobbyLeases.Count;
+                        f["code_len"] = _lobbyReg.Code.Length;
                     });
-                    return;
-                }
-                NetLobby.StartHeartbeat(_lobbyLeases,
-                    delegate { return NetPeerRegistry.ActiveCount; });
-                SetMenuRoomCode(_lobbyReg.Code);
-                Telemetry.Event("lobby", "register.ok", delegate(Newtonsoft.Json.Linq.JObject f)
-                {
-                    f["lobbies"] = _lobbyLeases.Count;      // 几台收下了
-                    f["code_len"] = _lobbyReg.Code.Length;  // 房间号不上报
                 });
-            }
-            catch (Exception e) { ModPackLog.Warn("lobby register error: " + e.Message); }
+            });
         }
 
         /// <summary>
@@ -1953,15 +1970,15 @@ namespace IFZ.ModPack
         /// 不用额外 ping。查不到的（-1）排到最后但仍然会试一次，这样即使某台
         /// 服务端版本老、没有 /api/relay，中转也不会整条失效。
         /// </summary>
-        private static List<string> RankRelayHosts(string code)
+        private static List<string> RankRelayHosts(string code, List<string> urls, Func<bool> cancelled)
         {
-            List<string> urls = MenuInject.LobbyUrls();
             int n = urls.Count;
             string[] target = new string[n];
             int[] free = new int[n];
             long[] rtt = new long[n];
             for (int i = 0; i < n; i++)
             {
+                if (cancelled()) return new List<string>();
                 target[i] = urls[i];
                 long t0 = DateTime.UtcNow.Ticks;
                 free[i] = NetLobby.RelaySeats(urls[i], code);
@@ -2013,11 +2030,12 @@ namespace IFZ.ModPack
                 if (seat.Bound && link.Connected) continue;
                 if (!link.Connected)
                 {
-                    if (!string.IsNullOrEmpty(link.LastError))
+                    if (seat.Bound || !string.IsNullOrEmpty(link.LastError))
                     {
                         ModPackLog.Warn("relay seat " + i + " (" + seat.Url + "): "
                                         + link.LastError);
-                        link.Dispose();
+                        if (seat.Bound) link.CloseAfterFlush();
+                        else link.Dispose();
                         seat.Link = null;
                         seat.Bound = false;
                         seat.RetryAt = Time.unscaledTime + 3f;
@@ -2044,7 +2062,12 @@ namespace IFZ.ModPack
                 RelaySeat seat = _relaySeats[i];
                 if (seat != null && seat.Link != null)
                 {
-                    try { seat.Link.Dispose(); } catch (Exception) { }
+                    try
+                    {
+                        if (seat.Bound) seat.Link.CloseAfterFlush();
+                        else seat.Link.Dispose();
+                    }
+                    catch (Exception) { }
                 }
             }
             _relaySeats.Clear();
@@ -2054,21 +2077,30 @@ namespace IFZ.ModPack
         /// <summary>关房时逐台注销，不留幽灵条目；心跳一起停。</summary>
         private static void LobbyUnregister()
         {
-            NetLobby.StopHeartbeat();
+            System.Threading.Thread heartbeat = NetLobby.StopHeartbeat();
             List<NetLobby.Lease> leases = new List<NetLobby.Lease>(_lobbyLeases);
             _lobbyLeases.Clear();
             // 兼容只有一台、且是旧路径登记的场合。
             if (leases.Count == 0 && _lobbyReg != null)
                 leases.Add(new NetLobby.Lease(MenuInject.LobbyUrl(),
                                                _lobbyReg.Code, _lobbyReg.Token));
-            for (int i = 0; i < leases.Count; i++)
-            {
-                NetLobby.Unregister(leases[i].Url, leases[i].Code, leases[i].Token);
-                ModPackLog.Info("lobby unregistered | " + leases[i].Url
-                                + " code=" + leases[i].Code);
-            }
             _lobbyReg = null;
             SetMenuRoomCode("");
+            ForgetLobbyLeases(leases, heartbeat);
+        }
+
+        private static void ForgetLobbyLeases(List<NetLobby.Lease> leases, System.Threading.Thread heartbeat = null)
+        {
+            if (leases == null || leases.Count == 0) return;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                if (heartbeat != null) heartbeat.Join();
+                foreach (NetLobby.Lease lease in leases)
+                {
+                    bool removed = NetLobby.Unregister(lease.Url, lease.Code, lease.Token);
+                    ModPackLog.Info("lobby unregister " + (removed ? "ok" : "failed") + " | " + lease.Url);
+                }
+            });
         }
 
         /// <summary>主菜单面板可能已关闭；反射调用，找不到就默默跳过。</summary>
@@ -2116,6 +2148,79 @@ namespace IFZ.ModPack
             return peer == null ? null : peer.Owner;
         }
 
+        private static string RestoreLegacyColony(string owner, string recipient)
+        {
+            if (!_hosting) return "只有房主能交还旧殖民地。";
+            NetSession session = NetRoom.SessionOf(recipient);
+            if (session == null || !session.Active) return "接收玩家已离房，请重新选择。";
+            if (NetBases.Of(recipient) != null) return "该玩家已有总部，请先让尚未选择总部的本人加入。";
+            string error = NetPeerRegistry.RestoreLegacyIdentity(owner, recipient);
+            if (error != null) return error;
+            NetRoom.Remove(recipient);
+            session.Disconnect("colony restored; please rejoin");
+            BroadcastRoster();
+            PushNotice("已交还旧殖民地。请让该玩家重新加入房间，即可恢复原总部和物资。", 15f);
+            return null;
+        }
+
+        private static void ShowLegacyRecovery(string colony, int page, int generation)
+        {
+            if (!_hosting || generation != _roomGeneration) { Refuse("房间已变化，请重新打开管理页。"); return; }
+            var choices = new List<KeyValuePair<string, Action>>();
+            string title, description;
+            if (colony == null)
+            {
+                title = "选择旧殖民地";
+                description = "旧存档没有保存玩家身份。请选择需要交还的殖民地，下一步由房主确认接收玩家。";
+                foreach (string owner in NetPeerRegistry.UnlinkedColonies())
+                {
+                    string savedOwner = owner;
+                    NetBases.Base home = NetBases.Of(owner);
+                    string label = home == null ? "旧殖民地（暂无总部）"
+                        : "总部（" + home.X.ToString("0") + ", " + home.Z.ToString("0") + "）";
+                    choices.Add(new KeyValuePair<string, Action>(label,
+                        delegate { ShowLegacyRecovery(savedOwner, 0, generation); }));
+                }
+            }
+            else
+            {
+                title = "选择接收玩家";
+                description = "让原玩家加入房间，暂不选择新总部，再选中本人。交还后对方重新加入即可恢复旧殖民地。";
+                foreach (NetPeer peer in NetPeerRegistry.Peers)
+                {
+                    if (!peer.Active || peer.Owner == "p0" || string.IsNullOrEmpty(peer.Key) || NetBases.Of(peer.Owner) != null) continue;
+                    string recipient = peer.Owner, name = UiText.Clip(UiText.StripTags(peer.Name), 18f);
+                    choices.Add(new KeyValuePair<string, Action>(name, delegate
+                    {
+                        if (!_hosting || generation != _roomGeneration) { Refuse("房间已变化，请重新选择。"); return; }
+                        NetBases.Base home = NetBases.Of(colony);
+                        string where = home == null ? "暂无总部" : "总部坐标 " + home.X.ToString("0") + ", " + home.Z.ToString("0");
+                        var confirm = new List<KeyValuePair<string, Action>> {
+                            new KeyValuePair<string, Action>("确认交还", delegate
+                            {
+                                if (!_hosting || generation != _roomGeneration) { Refuse("房间已变化，请重新选择。"); return; }
+                                string error = RestoreLegacyColony(colony, recipient);
+                                if (error != null) Refuse(error);
+                            }) };
+                        if (!DecisionPanel.ShowActions("将旧殖民地（" + where + "）交还给「" + name
+                            + "」？\n对方会离开当前房间，重新加入后恢复原总部、居民和资源。", "确认交还旧殖民地", confirm, null))
+                            Refuse("原生确认窗口暂不可用，请稍后重试。");
+                    }));
+                }
+            }
+            if (choices.Count == 0) { Refuse(colony == null ? "没有需要交还的旧殖民地。" : "请先让原玩家加入房间，暂不选择总部。"); return; }
+            int pages = (choices.Count + 4) / 5;
+            page = Math.Max(0, Math.Min(page, pages - 1));
+            var visible = choices.GetRange(page * 5, Math.Min(5, choices.Count - page * 5));
+            if (pages > 1)
+            {
+                int next = (page + 1) % pages;
+                visible.Add(new KeyValuePair<string, Action>("下一页（" + (page + 1) + "/" + pages + "）",
+                    delegate { ShowLegacyRecovery(colony, next, generation); }));
+            }
+            if (!DecisionPanel.ShowActions(description, title, visible, null)) Refuse("原生选择窗口暂不可用，请稍后重试。");
+        }
+
         /// <summary>
         /// Host side: wrap every freshly seen Steam peer in a session, exactly like the TCP
         /// accept queue. Steam has already punched the hole (or fallen back to its relay),
@@ -2154,64 +2259,16 @@ namespace IFZ.ModPack
             if (NetMenuConfig.IsRelayCode(_s.HostIp))
             {
                 string code = _s.HostIp.Trim().ToUpperInvariant();
-                List<string> targets = RankRelayHosts(code);
-                string relayError = null;
-                bool tried = false;
-                for (int t = 0; t < targets.Count; t++)
-                {
-                    string relayHost;
-                    int relayPort;
-                    string scheme;
-                    if (!ParseLobbyEndpoint(targets[t], out relayHost, out relayPort, out scheme))
-                        continue;
-                    tried = true;
-                    string oneError = null;
-                    NetLink relayLink = NetLink.TunnelSync(relayHost, relayPort,
-                        "CONNECT /relay?room=" + code + "&role=guest HTTP/1.1",
-                        5000, out oneError);
-                    if (relayLink != null)
-                    {
-                        s.JoinOn(relayLink, fingerprint);
-                        _session = s;
-                        _hosting = false;
-                        ModPackLog.Info("joining relay " + code + " via "
-                                        + relayHost + ":" + relayPort);
-                        NetLinkStat.Relay++;
-                        Telemetry.Event("net", "join.relay", delegate(Newtonsoft.Json.Linq.JObject f)
-                        {
-                            f["code_len"] = code.Length;   // 房间号本身不上报
-                            f["host"] = relayHost;
-                            f["tries"] = t + 1;
-                        });
-                        return;
-                    }
-                    if (string.IsNullOrEmpty(oneError)) oneError = "连不上";
-                    relayError = (string.IsNullOrEmpty(relayError) ? "" : relayError + "；")
-                                 + relayHost + ": " + oneError;
-                    ModPackLog.Warn("relay join via " + relayHost + " failed: " + oneError);
-                }
-                NetLinkStat.Fail++;
-                Telemetry.Event("net", "join.relay-failed", delegate(Newtonsoft.Json.Linq.JObject f)
-                {
-                    f["targets"] = targets.Count;
-                    f["tried"] = tried;
-                    f["why"] = Telemetry.Scrub(Telemetry.Short(relayError, 200));
-                });
-                if (tried)
-                    PushNotice("中转连不上（" + targets.Count + " 台都试过了）：" + relayError
-                               + "。让房主确认房间还开着；都满员就等有人退出。", 12f);
-                else
-                    PushNotice("大厅地址不对，走不了中转。检查 modpack.json 里的 LobbyUrl。", 12f);
+                JoinRelay(s, fingerprint, code);
                 return;
             }
             // A Steam id in the address box means "use Steam P2P": Steam punches the hole
             // and relays when it cannot, so the host needs no port forward. Anything else
             // stays TCP, which is also the only path on a build without Steam.
             ulong steamId;
-            if (SteamP2P.Available && NetMenuConfig.IsSteamId(_s.HostIp)
-                && ulong.TryParse(_s.HostIp.Trim(), out steamId))
+            if (NetMenuConfig.IsSteamId(_s.HostIp) && ulong.TryParse(_s.HostIp.Trim(), out steamId))
             {
-                SteamLink steamLink = SteamP2P.Connect(steamId);
+                SteamLink steamLink = SteamP2P.Available ? SteamP2P.Connect(steamId) : null;
                 if (steamLink != null)
                 {
                     s.JoinOn(steamLink, fingerprint);
@@ -2222,8 +2279,14 @@ namespace IFZ.ModPack
                     Telemetry.Event("net", "join.steam");
                     return;
                 }
-                ModPackLog.Warn("steam connect failed; falling back to tcp");
+                string relay = NetMenuConfig.RelayFallbackFor(_s.HostIp);
+                if (NetMenuConfig.IsRelayCode(relay)) { JoinRelay(s, fingerprint, relay); return; }
+                s.Dispose();
+                PushNotice("Steam连接不可用。请让房主提供6位中转码，或刷新房间列表后重新加入。", 15f);
+                ModPackLog.Warn("steam connect unavailable; no remembered relay route");
                 NetLinkStat.Fail++;
+                _reconnectAllowed = false;
+                return;
             }
             s.Join(_s.HostIp, _s.Port, fingerprint);
             _session = s;
@@ -2234,6 +2297,53 @@ namespace IFZ.ModPack
             {
                 f["addr"] = Telemetry.Scrub(_s.HostIp);   // 只保留前两段，看得出类型
                 f["port"] = _s.Port;
+            });
+        }
+
+        private static void JoinRelay(NetSession session, int fingerprint, string code)
+        {
+            List<string> urls = MenuInject.LobbyUrls();
+            int generation = _roomGeneration;
+            _session = session; _hosting = false;
+            ModPackHud.SetNetLine("正在连接房主的中转房间…");
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                Func<bool> cancelled = delegate { return System.Threading.Volatile.Read(ref _roomGeneration) != generation; };
+                List<string> targets = RankRelayHosts(code, urls, cancelled);
+                bool tried = false; string relayError = "";
+                for (int t = 0; t < targets.Count; t++)
+                {
+                    if (System.Threading.Volatile.Read(ref _roomGeneration) != generation) return;
+                    string host, scheme; int port;
+                    if (!ParseLobbyEndpoint(targets[t], out host, out port, out scheme)) continue;
+                    tried = true;
+                    string error;
+                    NetLink link = NetLink.TunnelSync(host, port,
+                        "CONNECT /relay?room=" + code + "&role=guest HTTP/1.1", 5000, out error, cancelled);
+                    if (link != null)
+                    {
+                        NetPatches.Post(delegate
+                        {
+                            if (generation != _roomGeneration || !ReferenceEquals(_session, session))
+                            { link.Dispose(); return; }
+                            session.JoinOn(link, fingerprint);
+                            NetLinkStat.Relay++;
+                            ModPackLog.Info("joining relay " + code + " via " + host + ":" + port);
+                            ModPackHud.SetNetLine("已连上中转，正在与房主握手…");
+                        });
+                        return;
+                    }
+                    relayError += (relayError.Length == 0 ? "" : "；") + host + ": " + (error ?? "连不上");
+                }
+                NetPatches.Post(delegate
+                {
+                    if (generation != _roomGeneration || !ReferenceEquals(_session, session)) return;
+                    _session = null; session.Dispose(); NetLinkStat.Fail++;
+                    PushNotice(tried ? "中转连不上：请确认房主仍在房间内，稍后重试。"
+                        : "没有可用的中转地址，请刷新房间列表后重试。", 15f);
+                    ModPackHud.SetNetLine("加入失败，请重试或换一条连接路线");
+                    ModPackLog.Warn("relay join failed: " + relayError);
+                });
             });
         }
 
@@ -2257,6 +2367,12 @@ namespace IFZ.ModPack
         {
             if (string.IsNullOrEmpty(reason)) return "连接结束";
             string r = reason;
+            if (r.IndexOf("banned", StringComparison.OrdinalIgnoreCase) >= 0) return "你已被房主封禁，暂时不能加入这个房间";
+            if (r.IndexOf("removed by host", StringComparison.OrdinalIgnoreCase) >= 0) return "你已被房主移出房间";
+            if (r.IndexOf("colony restored", StringComparison.OrdinalIgnoreCase) >= 0) return "房主已交还你的旧殖民地，请重新加入房间";
+            if (r.IndexOf("room full", StringComparison.OrdinalIgnoreCase) >= 0) return "房间已满（最多 8 人），等空位后再加入";
+            if (r.IndexOf("wrong password", StringComparison.OrdinalIgnoreCase) >= 0) return "房间密码不正确";
+            if (r.IndexOf("host city load failed", StringComparison.OrdinalIgnoreCase) >= 0) return "没有成功加载房主的城市，请重新加入";
             if (r.IndexOf("connection lost", StringComparison.OrdinalIgnoreCase) >= 0)
                 return _hosting
                     ? "有客人掉线了，房间还在，等他重连"
@@ -2362,7 +2478,7 @@ namespace IFZ.ModPack
         /// </summary>
         private static void OnHostCityOffered(NetSession s)
         {
-            if (s == null || !s.CityOffered) return;
+            if (s == null || !ReferenceEquals(_session, s) || !s.CityOffered) return;
             NetCoop.Reset(); NetCoop.Arm();
             NetBases.Reset(); NetUnits.Unbind(); NetGroups.Reset(); NetClock.Unbind();
             ModPackLog.Info("auto-loading host city " + s.OfferedTx + ","
@@ -2374,8 +2490,9 @@ namespace IFZ.ModPack
             {
                 // The player was told "loading, please wait" - silence here left them
                 // staring at that line forever with no way to proceed.
-                ModPackLog.Warn("host city load failed - please pick the city manually");
-                PushNotice("没能自动进房主的城市。请回主菜单手动选和房主一样的城市再进图。", 20f);
+                ModPackLog.Warn("host city load failed - stopping the join");
+                Leave("host city load failed");
+                PushNotice("没能加载房主的城市，本次加入已停止。请重新加入；仍失败时查看联机自检。", 20f);
             }
         }
 
@@ -2431,6 +2548,7 @@ namespace IFZ.ModPack
         /// </summary>
         private static void Leave(string reason, bool byPlayer = false)
         {
+            CancelPendingSession();
             unchecked { _roomGeneration++; }
             _nativeSavesInProgress = 0;
             _guestReadySent = false;
@@ -2477,7 +2595,7 @@ namespace IFZ.ModPack
             CloseRelay();               // 房主预留的座位隧道一起关掉
             SteamP2P.Reset();          // and forget every Steam peer
             NetRoom.Reset();            // every guest socket is gone with the session
-            NetPeerRegistry.Reset();   // leaving the room frees every seat
+            NetPeerRegistry.DeactivateAll(); // connections end; colony identities remain with their owners
             _awaySeats.Clear();        // 宽限计时也跟着房间一起结束
             NetAdmin.Save(AssetDir());  // moderation outlives the session
             _pendingSession = null;
@@ -2508,6 +2626,12 @@ namespace IFZ.ModPack
 
         private static void Wire(NetSession s)
         {
+            s.PlayerLabelSource = delegate
+            {
+                return _s != null && !string.IsNullOrWhiteSpace(_s.PlayerName)
+                    ? _s.PlayerName.Trim() : s.Role == NetRole.Host ? "房主" : "玩家";
+            };
+            s.BanCheck = NetAdmin.IsBanned;
             s.OnActivated += delegate
             {
                 ModPackLog.Info("peer joined: " + s.PeerName);
@@ -2553,7 +2677,8 @@ namespace IFZ.ModPack
                     NetGroups.Reset(); NetGroups.Bind();
                     NetCombat.Bind(); NetHorde.Bind();
                     RegisterHostBase();
-                    SendInitialState(s);
+                    // The scene is not ready yet. Its WorldReady request owns the full
+                    // baseline, avoiding stale early packets and a duplicate transfer.
                     BroadcastRoster();
                     // we roll the waves and report them; the guest rebuilds them exactly
                     NetHorde.OnWaveSpawned = delegate(WaveState wave)
@@ -2590,6 +2715,16 @@ namespace IFZ.ModPack
                 if (!_hosting || !s.Active) return;
                 SendInitialState(s);
                 ModPackLog.Info("guest world baseline resent | seat=" + s.MyOwner);
+            };
+            s.OnBaselineReady += delegate
+            {
+                if (_hosting || !ReferenceEquals(_session, s)) return;
+                NetHeadquarters.WorldReady();
+                ModPackLog.Info("guest world baseline complete | seat=" + s.MyOwner);
+                if (!_reconnectAllowed)
+                    PushNotice(NetBases.Of(_mySeat) != null && NetBases.Of(_mySeat).Alive
+                        ? "已同步房主的城市，已恢复你的殖民地。"
+                        : "已同步房主的城市。请在联机界面选择你的总部。", 12f);
             };
             s.OnChat += delegate(string line)
             {
@@ -2740,6 +2875,7 @@ namespace IFZ.ModPack
             foreach (WaveState wave in NetHorde.Collect()) s.SendTo(NetCmd.EncWave(wave));
             List<CombatState> joinedWounds = NetCombat.CollectFull();
             if (joinedWounds.Count > 0) s.SendTo(NetCmd.EncCombat(joinedWounds));
+            s.SendTo(new NetMessage(NetMsg.BaselineReady, new byte[0]));
         }
 
         /// <summary>Main-thread half of a peer drop.</summary>
@@ -2751,18 +2887,14 @@ namespace IFZ.ModPack
                    || reason.StartsWith("could not reach peer", StringComparison.OrdinalIgnoreCase);
         }
 
-        /// <summary>真正清掉一个座位：基地、停战、席位记录一起走。</summary>
+        /// <summary>结束在线准入和宽限计时，保留原玩家殖民地。</summary>
         private static void RetireSeat(string owner, string why)
         {
             _awaySeats.Remove(owner);
             NetPeerRegistry.Leave(owner);
-            // A seat that walked away must stop being a target and stop carrying
-            // promises: otherwise the horde keeps hitting an empty base and the
-            // "every base is gone" defeat check can never fire.
-            int gone = NetBases.Abandon(owner);
-            int pacts = NetPact.Forget(owner);
-            ModPackLog.Info("seat retired: " + owner + " (" + why + ")"
-                            + " bases=" + gone + " pacts=" + pacts);
+            // Offline players retain their colony and diplomatic relationships. Only
+            // their online admission is released; a newcomer gets a different owner.
+            ModPackLog.Info("seat offline, colony retained: " + owner + " (" + why + ")");
         }
 
         /// <summary>宽限到期的座位逐个清理；到期前回来的人在 OnActivated 里删掉记录。</summary>

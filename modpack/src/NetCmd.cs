@@ -330,7 +330,7 @@ namespace IFZ.ModPack
                 w.Text(g.HostGroupId ?? "").Text(g.Draft ?? "")
                  .I32(NetFixed.FromMeters(g.X)).I32(NetFixed.FromMeters(g.Z))
                  .U16((ushort)Math.Max(0, g.Members))
-                 .U8(NetPeerRegistry.SlotOf(g.TargetOwner)).Bool(g.Virtual);
+                 .Var(NetPeerRegistry.SlotOf(g.TargetOwner)).Bool(g.Virtual);
             }
             return new NetMessage(NetMsg.Wave, w.Build());
         }
@@ -349,7 +349,7 @@ namespace IFZ.ModPack
                     X = NetFixed.ToMeters(r.I32()),
                     Z = NetFixed.ToMeters(r.I32()),
                     Members = r.U16(),
-                    TargetOwner = NetPeerRegistry.OwnerAtSlot(r.U8()), Virtual = r.Bool()
+                    TargetOwner = NetPeerRegistry.OwnerAtSlot(r.Var()), Virtual = r.Bool()
                 });
             }
             return wave;
@@ -367,7 +367,7 @@ namespace IFZ.ModPack
                  .I32(NetFixed.FromMeters(g.X)).I32(NetFixed.FromMeters(g.Z))
                  .U16((ushort)Math.Max(0, g.Members))
                  .I32(g.Handle)
-                 .U8(NetPeerRegistry.SlotOf(g.Owner));
+                 .Var(NetPeerRegistry.SlotOf(g.Owner));
                 string[] people = g.CharacterIds ?? new string[0];
                 w.U16((ushort)people.Length);
                 foreach (string id in people) w.Text(id);
@@ -390,7 +390,7 @@ namespace IFZ.ModPack
                     Z = NetFixed.ToMeters(r.I32()),
                     Members = r.U16(),
                     Handle = r.I32(),
-                    Owner = NetPeerRegistry.OwnerAtSlot(r.U8())
+                    Owner = NetPeerRegistry.OwnerAtSlot(r.Var())
                 };
                 int people = r.U16();
                 if (people > 4096 || people > group.Members) throw new InvalidOperationException("invalid group membership");
@@ -419,8 +419,9 @@ namespace IFZ.ModPack
         public static NetMessage EncRoster(List<NetPeer> peers, List<string> pacts)
         {
             NetWriter w = new NetWriter();
-            int count = peers == null ? 0 : Math.Min(255, peers.Count);
-            w.U8((byte)count);
+            int count = peers == null ? 0 : peers.Count;
+            if (count > NetPeerRegistry.MaxHistoricalPeers) throw new InvalidOperationException("player history limit exceeded");
+            w.Var((uint)count);
             for (int i = 0; i < count; i++)
             {
                 NetPeer p = peers[i];
@@ -465,7 +466,8 @@ namespace IFZ.ModPack
             // Read every wire entry first, so the optional identity tail stays aligned
             // even when an entry is later dropped for having no owner.
             List<NetPeer> wire = new List<NetPeer>();
-            int count = r.U8();
+            uint count = r.Var();
+            if (count > NetPeerRegistry.MaxHistoricalPeers) throw new InvalidOperationException("invalid player history");
             for (int i = 0; i < count && r.HasMore(); i++)
             {
                 wire.Add(new NetPeer
@@ -536,7 +538,7 @@ namespace IFZ.ModPack
                 UnitState u = units[i];
                 w.Text(u.Id ?? "")
                  .I32(NetFixed.FromMeters(u.X)).I32(NetFixed.FromMeters(u.Z))
-                 .U8(NetPeerRegistry.SlotOf(u.Owner)).Bool(u.Soldier).Text(u.Info ?? "");
+                 .Var(NetPeerRegistry.SlotOf(u.Owner)).Bool(u.Soldier).Text(u.Info ?? "");
             }
             return new NetMessage(NetMsg.Units, w.Build());
         }
@@ -553,7 +555,7 @@ namespace IFZ.ModPack
                     Id = r.Text(),
                     X = NetFixed.ToMeters(r.I32()),
                     Z = NetFixed.ToMeters(r.I32()),
-                    Owner = NetPeerRegistry.OwnerAtSlot(r.U8()), Soldier = r.Bool(), Info = r.Text()
+                    Owner = NetPeerRegistry.OwnerAtSlot(r.Var()), Soldier = r.Bool(), Info = r.Text()
                 });
             }
             return list;

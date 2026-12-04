@@ -28,6 +28,7 @@ namespace IFZ.ModPack
         public const byte Ending = 19;      // host's room verdict, shown to every seat
         public const byte Combat = 20;      // changed wounds/deaths, host-authoritative
         public const byte WorldReady = 21;  // guest scene loaded: request authoritative baseline again
+        public const byte BaselineReady = 22; // ordered after the host's complete initial world state
     }
 
     /// <summary>Immutable received message; payload is still wire bytes.</summary>

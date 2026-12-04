@@ -454,6 +454,7 @@ namespace IFZ.ModPack
             // 主菜单那套面板，已经在局里的人被要求「填房间名，然后开始联机」——
             // 读起来就是没有入口，这也是「Esc 菜单里没有联机」的来源之一。
             if (ModPackRunner.GameStarted()) { NetMenus.Open(); return; }
+            if (NetPatches.ConnectionPending) { NetMenus.Open(); return; }
             Show();
         }
 
@@ -1055,6 +1056,12 @@ namespace IFZ.ModPack
 
         public static void Hide()
         {
+            _lobbySearchGeneration++;
+            if (float.IsPositiveInfinity(_roomFeedbackUntil))
+            {
+                _roomFeedbackUntil = 0f;
+                SetText(_roomLabel, "搜索已取消，可重新搜索。选择房间后点击开始联机即可加入。");
+            }
             if (_root != null) SetActive(_root, false);
             NetDiscovery.StopScan();
         }
@@ -1142,19 +1149,42 @@ namespace IFZ.ModPack
         }
 
         /// <summary>按房间名或房间号搜索大厅，把结果填进列表行。</summary>
+        private static int _lobbySearchGeneration;
         public static string SearchLobby()
         {
             string q = _searchField == null ? "" : GetInput(_searchField, "").Trim();
             List<string> urls = LobbyUrls();
-            List<NetLobby.Room> found = new List<NetLobby.Room>();
-            int answered = 0;
-            for (int u = 0; u < urls.Count; u++)
+            int generation = ++_lobbySearchGeneration;
+            _lobbyRooms.Clear();
+            for (int i = 0; i < _lobbyLabels.Length; i++)
             {
-                NetLobby.LastError = "";
-                List<NetLobby.Room> one = NetLobby.Search(urls[u], q);
-                if (string.IsNullOrEmpty(NetLobby.LastError)) answered++;
-                for (int i = 0; i < one.Count; i++) MergeRoom(found, one[i]);
+                if (_lobbyLabels[i] != null) SetText(_lobbyLabels[i], "");
+                if (_lobbyButtons[i] != null) SetActive(_lobbyButtons[i], false);
             }
+            SetText(_roomLabel, "正在搜索房间，请稍等…");
+            _roomFeedbackUntil = float.PositiveInfinity;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                var found = new List<NetLobby.Room>();
+                int answered = 0;
+                for (int u = 0; u < urls.Count; u++)
+                {
+                    if (System.Threading.Volatile.Read(ref _lobbySearchGeneration) != generation) return;
+                    List<NetLobby.Room> one = NetLobby.Search(urls[u], q);
+                    if (string.IsNullOrEmpty(NetLobby.LastError)) answered++;
+                    for (int i = 0; i < one.Count; i++) MergeRoom(found, one[i]);
+                }
+                NetPatches.Post(delegate
+                {
+                    if (_lobbySearchGeneration != generation) return;
+                    ShowLobbyResults(found, answered, urls.Count, q);
+                });
+            });
+            return null;
+        }
+
+        private static void ShowLobbyResults(List<NetLobby.Room> found, int answered, int searched, string query)
+        {
             bool offline = answered == 0;
             _lobbyRooms.Clear();
             _lobbyRooms.AddRange(found);
@@ -1170,7 +1200,7 @@ namespace IFZ.ModPack
                     ? "大厅连不上：检查网络，或直接手动填房主地址"
                     : found.Count == 0
                         ? "没搜到房间：可以手动填地址，或用同一 WiFi 里的房间"
-                        : "在 " + urls.Count + " 台大厅里搜到 " + found.Count
+                        : "在 " + searched + " 台大厅里搜到 " + found.Count
                           + " 个房间（" + answered + " 台在线）"
                           + (found.Count > _lobbyButtons.Length
                               ? "，只列前 " + _lobbyButtons.Length + " 个" : "")
@@ -1178,9 +1208,8 @@ namespace IFZ.ModPack
             // The discovery line rewrites this label once a second; hold the result long
             // enough for a human to read it.
             _roomFeedbackUntil = UnityEngine.Time.unscaledTime + 4f;
-            ModPackLog.Info("lobby search q=" + q + " hits=" + found.Count
-                            + " answered=" + answered + "/" + urls.Count);
-            return null;
+            ModPackLog.Info("lobby search q=" + query + " hits=" + found.Count
+                            + " answered=" + answered + "/" + searched);
         }
 
         /// <summary>

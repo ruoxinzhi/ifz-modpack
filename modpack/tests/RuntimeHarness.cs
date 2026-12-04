@@ -5074,9 +5074,9 @@ public static class Program
 
             Check("Stage 51 the panel points at the real entry, not a dead key",
                   NetMenuConfig.Summary(new NetMenuConfig.Draft { Role = NetMenuConfig.RoleHost })                      .Contains("自动开好")
-                  && NetMenuConfig.Summary(new NetMenuConfig.Draft { Role = NetMenuConfig.RoleJoin })                      .Contains("自动连上")
+                  && NetMenuConfig.Summary(new NetMenuConfig.Draft { Role = NetMenuConfig.RoleJoin }).Contains("自动连接并加载房主的城市")
                   && !NetMenuConfig.Summary(new NetMenuConfig.Draft { Role = NetMenuConfig.RoleHost }).Contains("Alt+"),
-                  "no hotkey exists; the session opens itself once a city loads");
+                  "host opens after loading; guests connect first and load the host city automatically");
             NetPatches.CancelPendingSession();
             Check("Stage 51 no session is queued before the player asks",
                   NetPatches.PendingSession == null, "pending=" + NetPatches.PendingSession);

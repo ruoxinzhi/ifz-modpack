@@ -162,13 +162,15 @@ internal static class LiveSessionRegressionTests
             guest.Tick(0.01f);
             check("实机回归：真正到达的中转客人能够收到Welcome",
                 guest.Active, "等到首个协议帧后才启动主机握手");
-            guest.SendTo(new NetMessage(21, new byte[0]));
+            int beforeReady = snapshots;
+            guest.SendTo(new NetMessage(NetMsg.WorldReady, new byte[0]));
             Thread.Sleep(30);
             Call("PumpSessions", 0.01f);
             Thread.Sleep(30);
             guest.Tick(0.01f);
             check("实机回归：客人地图加载完成后可以重新请求初始状态",
-                snapshots >= 2, "主菜单时收到的快照不能代替进图后的世界初始化");
+                beforeReady == 0 && snapshots == 1 && guest.WorldSynchronized,
+                "地图就绪后才发送一次完整基线，且客机必须收到结束确认");
         }
         finally
         {
@@ -259,11 +261,13 @@ namespace Commands
 {
     public static class MenuConsoleCommandsHandler
     {
+        public static bool ThrowOnLoad;
         public static int Padding, ExpeditionSize;
         public static void LoadTileWithConfiguration(int x, int y, int zoom, int padding,
             int expeditionSize, object offset, bool fromSuggestedCitiesList,
             object cacheParameters = null, string saveFolderPath = null)
         {
+            if (ThrowOnLoad) throw new InvalidOperationException("native city loader unavailable");
             Padding = padding;
             ExpeditionSize = expeditionSize;
         }

@@ -892,7 +892,7 @@ namespace IFZ.ModPack
         {
             get
             {
-                if (NetBases.Count > 0 || StructureOwners.Count > 0 || Colonies.Count > 1
+                if (NetPeerRegistry.Count > 1 || NetBases.Count > 0 || StructureOwners.Count > 0 || Colonies.Count > 1
                     || NetObjective.Current != null || NetObjective.Completed > 0 || NetWar.HasSaveState) return true;
                 foreach (KeyValuePair<string, Colony> entry in Colonies)
                     if (entry.Key != DefaultOwner || entry.Value.Jobs.Count > 0
@@ -908,6 +908,7 @@ namespace IFZ.ModPack
             var paper = new CoopSave
             {
                 Seats = new Dictionary<string, CoopSave>(),
+                Players = NetPeerRegistry.Snapshot(),
                 Bases = NetBases.Export(),
                 Pacts = NetPact.ExportPairs(),
                 Alliances = NetPact.ExportAlliances(),
@@ -990,6 +991,12 @@ namespace IFZ.ModPack
                 NetBases.Import(paper.Bases);
                 ImportStructureOwners(paper.Structures);
                 NetPopulation.Import(paper.Population);
+                var reservedOwners = new HashSet<string>(Colonies.Keys, StringComparer.Ordinal);
+                foreach (NetBases.SaveData b in NetBases.Export()) reservedOwners.Add(b.Owner);
+                foreach (string owner in StructureOwners.Values) reservedOwners.Add(owner);
+                if (paper.Population?.People != null)
+                    foreach (string owner in paper.Population.People.Values) reservedOwners.Add(owner);
+                NetPeerRegistry.RestoreHistory(paper.Players, reservedOwners);
                 NetAdopt.ImportClaims(paper.Adoptions);
                 NetObjective.Import(paper.Objective);
                 NetPact.ImportPairs(paper.Pacts);
@@ -1025,6 +1032,7 @@ namespace IFZ.ModPack
             _current = DefaultOwner;
             NetTreasury.ClearSidecarSeats();
             NetBases.Reset();
+            NetPeerRegistry.Reset();
             NetPopulation.Reset();
             NetBuild.Reset();
             NetAdopt.Reset();
@@ -1085,6 +1093,7 @@ namespace IFZ.ModPack
             public List<NetBases.SaveData> Bases;
             // Current shape: each seat retains its original owner, ledger and jobs.
             public Dictionary<string, CoopSave> Seats;
+            public List<NetPeer> Players;
             public Dictionary<string, Dictionary<string, float>> Purses;
             public string Owner;
             public Dictionary<string, string> Structures;

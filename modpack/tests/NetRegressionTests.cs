@@ -592,8 +592,10 @@ internal static class NetRegressionTests
             check("网络回归：最后客人退出仍可等待重连", NetPatches.SessionActive && NetRoom.Count == 0, "房主房间继续");
             UnityEngine.Time.unscaledTime += 91f;
             Call("ExpireAwaySeats");
-            check("网络回归：空房间宽限到期清理", NetBases.Of(p1.Owner) == null
-                && NetPact.TruceBetween(p1.Owner, "p0"), "基地关系均退役");
+            check("网络回归：宽限结束释放重连计时但保留离线殖民地", NetBases.Of(p1.Owner) != null
+                && !NetPact.TruceBetween(p1.Owner, "p0")
+                && !Get<Dictionary<string, float>>("_awaySeats").ContainsKey(p1.Owner),
+                "离线玩家保留原总部和关系，不占同时在线名额");
             UnityEngine.Time.unscaledDeltaTime = 0.25f;
             Call("TickInner");
             check("网络回归：没有客人时房主世界仍正常推进",

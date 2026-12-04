@@ -234,9 +234,16 @@ namespace IFZ.ModPack
         /// "the lobby is unreachable" from "the lobby answered and has no such room" -
         /// both used to render as the same "no rooms found" line.
         /// </summary>
-        public static string LastError = "";
+        [ThreadStatic] private static string _requestError;
+        public static string LastError { get { return _requestError ?? ""; } set { _requestError = value; } }
         /// <summary>最近一次成功请求的往返毫秒。搜索列表拿它显示延迟。</summary>
-        public static int LastRoundTripMs = -1;
+        [ThreadStatic] private static int _requestRtt;
+        [ThreadStatic] private static bool _requestTimed;
+        public static int LastRoundTripMs
+        {
+            get { return _requestTimed ? _requestRtt : -1; }
+            set { _requestRtt = value; _requestTimed = true; }
+        }
 
         /// <summary>
         /// timeoutMs 是这条请求最多等多久。默认 4 秒：跨境到新加坡实测在 1.1~2.1 秒之间
@@ -378,8 +385,9 @@ namespace IFZ.ModPack
 
         private static Thread _hbThread;
         private static volatile bool _hbRunning;
+        private static int _hbGeneration;
+        private static readonly object HeartbeatGate = new object();
         private static readonly List<Lease> _hbLeases = new List<Lease>();
-        private static Func<int> _hbPlayers;
         private static volatile string _hbLastError = "";
         private static volatile string _hbCodes = "";
 
@@ -445,56 +453,59 @@ namespace IFZ.ModPack
             }
             if (_hbLeases.Count == 0) return;
             _hbCodes = string.Join("/", codes.ToArray());
-            _hbPlayers = players;
             _hbLastError = "";
             _hbRunning = true;
-            _hbThread = new Thread(HeartbeatLoop);
+            int generation = Volatile.Read(ref _hbGeneration);
+            Lease[] snapshot = _hbLeases.ToArray();
+            _hbThread = new Thread(delegate() { HeartbeatLoop(generation, snapshot, players); });
             _hbThread.IsBackground = true;
             _hbThread.Start();
             ModPackLog.Info("lobby heartbeat started | " + _hbLeases.Count
                             + " lease(s) codes=" + _hbCodes);
         }
 
-        public static void StopHeartbeat()
+        public static Thread StopHeartbeat()
         {
-            _hbRunning = false;
-            Thread t = _hbThread;
-            _hbThread = null;
-            _hbLastError = "";
-            _hbCodes = "";
-            // Let an in-flight POST finish before the caller DELETEs the room; otherwise
-            // a slow heartbeat can land after the delete and resurrect a ghost room.
-            if (t != null && t != Thread.CurrentThread)
+            lock (HeartbeatGate)
             {
-                try { t.Join(200); } catch (Exception) { }
+                _hbRunning = false;
+                Interlocked.Increment(ref _hbGeneration);
+                Thread t = _hbThread;
+                _hbThread = null;
+                _hbLastError = "";
+                _hbCodes = "";
+                _hbLeases.Clear();
+                // The unregister worker drains this request before the final DELETE.
+                return t;
             }
-            _hbLeases.Clear();
         }
 
-        private static void HeartbeatLoop()
+        private static void HeartbeatLoop(int generation, Lease[] snapshot, Func<int> playerCount)
         {
             // 分段 sleep：停服后最多 1 秒退出，不会吊着一个 30 秒的后台线程。
-            for (int tick = 0; tick < HeartbeatSeconds && _hbRunning; tick++)
+            for (int tick = 0; tick < HeartbeatSeconds && Volatile.Read(ref _hbGeneration) == generation; tick++)
             {
-                for (int s = 0; s < 10 && _hbRunning; s++) Thread.Sleep(100);
+                for (int s = 0; s < 10 && Volatile.Read(ref _hbGeneration) == generation; s++) Thread.Sleep(100);
             }
-            while (_hbRunning)
+            while (Volatile.Read(ref _hbGeneration) == generation)
             {
-                int players = _hbPlayers == null ? 1 : _hbPlayers();
-                Lease[] snapshot = _hbLeases.ToArray();
+                int players = playerCount == null ? 1 : playerCount();
                 int ok = 0;
-                for (int i = 0; i < snapshot.Length && _hbRunning; i++)
+                for (int i = 0; i < snapshot.Length && Volatile.Read(ref _hbGeneration) == generation; i++)
                 {
                     if (Heartbeat(snapshot[i].Url, snapshot[i].Code, snapshot[i].Token, players)) ok++;
                 }
-                // 一台掉线不等于房间没了：另一台还在列表里，客人照样找得到。
-                _hbLastError = snapshot.Length == 0 || ok == snapshot.Length
-                    ? ""
-                    : (ok == 0 ? "暂时联系不上大厅（会重试）"
-                               : (snapshot.Length - ok) + "/" + snapshot.Length + " 台掉线（会重试）");
-                for (int tick = 0; tick < HeartbeatSeconds && _hbRunning; tick++)
+                lock (HeartbeatGate)
                 {
-                    for (int s = 0; s < 10 && _hbRunning; s++) Thread.Sleep(100);
+                    if (Volatile.Read(ref _hbGeneration) != generation) return;
+                    _hbLastError = snapshot.Length == 0 || ok == snapshot.Length
+                        ? ""
+                        : (ok == 0 ? "暂时联系不上大厅（会重试）"
+                                   : (snapshot.Length - ok) + "/" + snapshot.Length + " 台掉线（会重试）");
+                }
+                for (int tick = 0; tick < HeartbeatSeconds && Volatile.Read(ref _hbGeneration) == generation; tick++)
+                {
+                    for (int s = 0; s < 10 && Volatile.Read(ref _hbGeneration) == generation; s++) Thread.Sleep(100);
                 }
             }
         }

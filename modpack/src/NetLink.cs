@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -62,6 +63,8 @@ namespace IFZ.ModPack
         private int _reservedInboxBytes;
         private volatile bool _closed;
         private volatile bool _connected;
+        private volatile bool _closing;
+        private Timer _closeTimer;
         private string _lastError = "";
         private int _queuedMessages;
 
@@ -140,7 +143,8 @@ namespace IFZ.ModPack
             {
                 try
                 {
-                    TcpClient client = new TcpClient();
+                    TcpClient client = link.CreatePendingClient();
+                    if (client == null) return;
                     client.Connect(host, port);
                     client.NoDelay = true;
                     link.Attach(client);
@@ -156,67 +160,78 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
-        /// Same relay handshake, but on the calling thread. Join runs from the game tick,
-        /// and a bounded block here is simpler than teaching NetSession to wait for a link.
+        /// Bounded relay handshake for the join worker. Cancellation closes the pending
+        /// transport too, including a CONNECT response that has not arrived yet.
         /// </summary>
         public static NetLink TunnelSync(string host, int port, string requestLine,
-                                         int timeoutMs, out string error)
+                                         int timeoutMs, out string error, Func<bool> cancelled = null)
         {
             error = null;
             NetLink link = new NetLink();
             TcpClient client = null;
+            Timer cancellation = null;
             try
             {
-                client = new TcpClient();
-                IAsyncResult ar = client.BeginConnect(host, port, null, null);
-                if (!ar.AsyncWaitHandle.WaitOne(timeoutMs))
-                {
-                    error = "timeout";
-                    client.Close();
-                    return null;
-                }
-                client.EndConnect(ar);
-                client.NoDelay = true;
-                NetworkStream stream = client.GetStream();
-                stream.ReadTimeout = timeoutMs;
-                byte[] req = Encoding.ASCII.GetBytes(
-                    requestLine + "\r\nHost: " + host + ":" + port
-                    + "\r\nProxy-Connection: keep-alive\r\n\r\n");
-                stream.Write(req, 0, req.Length);
-                stream.Flush();
-                StringBuilder head = new StringBuilder();
-                byte[] one = new byte[1];
-                while (head.Length < 2048)
-                {
-                    int n = stream.Read(one, 0, 1);
-                    if (n <= 0) break;
-                    head.Append((char)one[0]);
-                    if (head.Length >= 4
-                        && head[head.Length - 1] == '\n'
-                        && head[head.Length - 2] == '\r'
-                        && head[head.Length - 3] == '\n'
-                        && head[head.Length - 4] == '\r')
-                        break;
-                }
-                string text = head.ToString();
-                if (text.IndexOf(" 200", StringComparison.Ordinal) < 0)
-                {
-                    int nl = text.IndexOf('\r');
-                    error = text.Length == 0 ? "relay closed the connection"
-                        : (nl > 0 ? text.Substring(0, nl) : text.Trim());
-                    client.Close();
-                    return null;
-                }
-                stream.ReadTimeout = -1;
+                if (cancelled != null && cancelled()) { error = "cancelled"; link.Dispose(); return null; }
+                client = link.CreatePendingClient();
+                if (cancelled != null)
+                    cancellation = new Timer(delegate { if (cancelled()) link.Dispose(); }, null, 0, 100);
+                OpenTunnel(client, host, port, requestLine, timeoutMs);
+                if (cancelled != null && cancelled()) { error = "cancelled"; link.Dispose(); return null; }
                 link.Attach(client);
                 return link;
             }
             catch (Exception e)
             {
                 error = e.Message;
-                if (client != null) { try { client.Close(); } catch (Exception) { } }
+                link.Dispose();
                 return null;
             }
+            finally { if (cancellation != null) cancellation.Dispose(); }
+        }
+
+        private TcpClient CreatePendingClient()
+        {
+            lock (_outboxGate)
+            {
+                if (_closed) return null;
+                return _client = new TcpClient();
+            }
+        }
+
+        private static void OpenTunnel(TcpClient client, string host, int port, string requestLine, int timeoutMs)
+        {
+            Stopwatch deadline = Stopwatch.StartNew();
+            IAsyncResult connect = client.BeginConnect(host, port, null, null);
+            using (WaitHandle ready = connect.AsyncWaitHandle)
+                if (!ready.WaitOne(timeoutMs)) throw new IOException("relay connect timeout");
+            client.EndConnect(connect);
+            client.NoDelay = true;
+            NetworkStream stream = client.GetStream();
+            stream.WriteTimeout = timeoutMs;
+            byte[] request = Encoding.ASCII.GetBytes(requestLine + "\r\nHost: " + host + ":" + port
+                + "\r\nProxy-Connection: keep-alive\r\n\r\n");
+            stream.Write(request, 0, request.Length);
+            var head = new StringBuilder();
+            while (head.Length < 2048)
+            {
+                int remaining = timeoutMs - (int)deadline.ElapsedMilliseconds;
+                if (remaining <= 0) throw new IOException("relay response timeout");
+                stream.ReadTimeout = remaining;
+                int next = stream.ReadByte();
+                if (next < 0) throw new IOException("relay closed the connection");
+                head.Append((char)next);
+                int n = head.Length;
+                if (n < 4 || head[n - 4] != '\r' || head[n - 3] != '\n'
+                    || head[n - 2] != '\r' || head[n - 1] != '\n') continue;
+                string status = head.ToString().Split('\r')[0];
+                if (!status.StartsWith("HTTP/1.1 200 ", StringComparison.Ordinal)
+                    && !status.StartsWith("HTTP/1.0 200 ", StringComparison.Ordinal))
+                    throw new IOException("relay refused: " + status);
+                stream.ReadTimeout = -1; stream.WriteTimeout = -1;
+                return;
+            }
+            throw new IOException("relay response header too large");
         }
 
         private void Attach(TcpClient client)
@@ -250,7 +265,7 @@ namespace IFZ.ModPack
         /// Client role: dial a relay and ask it to tunnel this connection into a room.
         /// The handshake is one HTTP CONNECT line; after the 200 the socket carries the
         /// exact same frames as a direct link, so nothing above transport changes. Used by
-        /// the 4-player fallback when neither Steam nor a router port is available.
+        /// the eight-player fallback when neither Steam nor a router port is available.
         /// </summary>
         public static NetLink Tunnel(string host, int port, string requestLine)
         {
@@ -259,40 +274,9 @@ namespace IFZ.ModPack
             {
                 try
                 {
-                    TcpClient client = new TcpClient();
-                    client.Connect(host, port);
-                    client.NoDelay = true;
-                    NetworkStream stream = client.GetStream();
-                    byte[] req = Encoding.ASCII.GetBytes(
-                        requestLine + "\r\nHost: " + host + ":" + port
-                        + "\r\nProxy-Connection: keep-alive\r\n\r\n");
-                    stream.Write(req, 0, req.Length);
-                    stream.Flush();
-                    // Read the response head byte by byte: a fixed-size read would swallow
-                    // the first frames if the relay starts forwarding immediately.
-                    StringBuilder head = new StringBuilder();
-                    byte[] one = new byte[1];
-                    while (head.Length < 2048)
-                    {
-                        int n = stream.Read(one, 0, 1);
-                        if (n <= 0) break;
-                        head.Append((char)one[0]);
-                        if (head.Length >= 4
-                            && head[head.Length - 1] == '\n'
-                            && head[head.Length - 2] == '\r'
-                            && head[head.Length - 3] == '\n'
-                            && head[head.Length - 4] == '\r')
-                            break;
-                    }
-                    string text = head.ToString();
-                    if (text.IndexOf(" 200", StringComparison.Ordinal) < 0)
-                    {
-                        int nl = text.IndexOf('\r');
-                        link.Fail("relay refused: "
-                                  + (nl > 0 ? text.Substring(0, nl) : text.Trim()));
-                        client.Close();
-                        return;
-                    }
+                    TcpClient client = link.CreatePendingClient();
+                    if (client == null) return;
+                    OpenTunnel(client, host, port, requestLine, 5000);
                     link.Attach(client);
                 }
                 catch (Exception e)
@@ -381,7 +365,7 @@ namespace IFZ.ModPack
         /// <summary>Queue one frame without waiting for a remote socket to accept it.</summary>
         public void Send(NetMessage msg)
         {
-            if (msg == null || _closed || _stream == null) return;
+            if (msg == null || _closed || _closing || _stream == null) return;
             int frameBytes = 0;
             bool reserved = false;
             try
@@ -413,7 +397,7 @@ namespace IFZ.ModPack
                 if (payloadLength > 0) Buffer.BlockCopy(payload, 0, frame, HeaderBytes, payloadLength);
                 lock (_outboxGate)
                 {
-                    if (_closed || _stream == null)
+                    if (_closed || _closing || _stream == null)
                     {
                         ReleaseOutbound(frameBytes);
                         reserved = false;
@@ -436,7 +420,7 @@ namespace IFZ.ModPack
             overflow = false;
             lock (_outboxGate)
             {
-                if (_closed || _stream == null) return false;
+                if (_closed || _closing || _stream == null) return false;
                 int currentBytes = Volatile.Read(ref _queuedOutboundBytes);
                 int frames = Interlocked.Increment(ref _queuedOutboundFrames);
                 int queuedBytes = Interlocked.Add(ref _queuedOutboundBytes, bytes);
@@ -468,6 +452,15 @@ namespace IFZ.ModPack
                     byte[] frame;
                     if (!_outbox.TryDequeue(out frame))
                     {
+                        if (_closing)
+                        {
+                            // FIN the sending side after Bye. Keep reading until the
+                            // peer closes, so its in-flight heartbeat cannot cause an
+                            // unread-data reset that erases our final frame.
+                            try { _client.Client.Shutdown(SocketShutdown.Send); }
+                            catch (Exception) { Dispose(); }
+                            return;
+                        }
                         _outboxReady.WaitOne();
                         continue;
                     }
@@ -614,15 +607,37 @@ namespace IFZ.ModPack
 
         // ------------------------------------------------------------ close
 
+        /// <summary>Finish queued frames off the game thread, bounded to one second.</summary>
+        internal void CloseAfterFlush()
+        {
+            bool immediate = false;
+            lock (_outboxGate)
+            {
+                if (_closed || _closing) return;
+                if (!_writerStarted || _stream == null) immediate = true;
+                else
+                {
+                    _closing = true;
+                    _connected = false;
+                    _closeTimer = new Timer(delegate { Dispose(); }, null, 1000, Timeout.Infinite);
+                    SignalWriterLocked();
+                }
+            }
+            if (immediate) Dispose();
+        }
+
         public void Dispose()
         {
+            Timer timer;
             lock (_outboxGate)
             {
                 _closed = true;
                 _connected = false;
+                timer = _closeTimer; _closeTimer = null;
                 SignalWriterLocked();
                 if (!_writerStarted) DisposeWriterSignalLocked();
             }
+            if (timer != null) timer.Dispose();
             CloseTransport();
             ClearInbox();
         }

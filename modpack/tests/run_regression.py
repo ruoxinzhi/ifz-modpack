@@ -914,8 +914,7 @@ def main():
           and 'IndexHandle(state.Handle, state.Id, group)' in squads2,
           "so the guest can find its own copy of the group the host means")
     check("Stage 44 the group also carries its owner seat",
-          '.U8(NetPeerRegistry.SlotOf(g.Owner))' in cmd2
-          and 'Owner = NetPeerRegistry.OwnerAtSlot(r.U8())' in cmd2,
+          verified("联机全流程：超过字节范围的历史身份仍完整同步名单人物队伍和尸潮目标"),
           "a seat id on every group: the guest needs it to name players and to fight the right one")
     check("Stage 44 our own order is not undone by the stream",
           'public static void RememberTarget' in squads2
@@ -1414,11 +1413,11 @@ def main():
           and "public static void ApplyRoster(List<NetPeer> peers)" in peers_src
           and "NetPact.ImportPairs(room.Pacts);" in patches_src,
           "names, seats and pacts travel together; without them a guest sees one anonymous rival")
-    check("Stage 65 a seat that leaves stops defending its base",
-          "public static int Abandon(string owner)" in bases_src
-          and "NetBases.Abandon(owner)" in patches_src
-          and "NetPact.Forget(owner)" in patches_src,
-          "otherwise the horde farms an empty shell and the defeat check never fires")
+    check("Stage 65 a departed player keeps their colony while the admission is freed",
+          verified("联机全流程：主动退出和宽限结束保留玩家原有总部")
+          and verified("联机全流程：满员房有人离开后新玩家可用独立身份补位")
+          and verified("网络回归：宽限结束释放重连计时但保留离线殖民地"),
+          "the confirmed rule is eight online players with stable offline ownership")
 
     check("Stage 65 world-level work runs once, not once per seat",
           patches_src.index("SyncBuildings(Time.unscaledDeltaTime);")
@@ -1466,7 +1465,8 @@ def main():
     check("Stage 66 the host can remove a seat, and keep it out",
           "NetMenus.Kick = delegate(string owner)" in patches_src
           and "NetMenus.Ban = delegate(string owner)" in patches_src
-          and "guest.Dispose();" in patches_src,
+          and verified("联机全流程：被房主移出后不会再自动闯回房间")
+          and verified("联机全流程：封禁名单在正式入房链路生效且在分配殖民地之前拒绝"),
           "kick closes the socket, ban also writes the list")
     check("Stage 66 dead password/Steam inputs are gone from the join panel",
           "房主 Steam 号" not in menu
@@ -1506,7 +1506,8 @@ def main():
     check("Stage 66 the host can remove a seat, and keep it out",
           "NetMenus.Kick = delegate(string owner)" in patches_src
           and "NetMenus.Ban = delegate(string owner)" in patches_src
-          and "guest.Dispose();" in patches_src,
+          and verified("联机全流程：被房主移出后不会再自动闯回房间")
+          and verified("联机全流程：封禁名单在正式入房链路生效且在分配殖民地之前拒绝"),
           "kick closes the socket, ban also writes the list")
     check("Stage 66 dead password/Steam inputs are gone from the join panel",
           "房主 Steam 号" not in menu
@@ -2723,7 +2724,7 @@ def main():
           "a row click used to declare war immediately, and the self-check leaked "
           "internal handles while printing a checklist nobody asked for")
     check("Stage 93 a failed city load and a guest disconnect say what to do",
-          "没能自动进房主的城市" in patches_src
+          verified("联机全流程：房主地图加载请求失败不能继续显示已联机")
           and "检查网络后回主菜单重新加入房间" in patches_src
           and '"和对方的连接断了，检查网络后重新开房"' not in patches_src,
           "the guest was told to re-host a room they cannot host, and a failed "
@@ -2798,11 +2799,9 @@ def main():
           and "GET  /api/rooms?q=<关键词>" in lobby_srv,
           "the server maps name -> address, expires stale rooms and guards takeover")
     check("Stage 94 host registers and unregisters around the session",
-          "LobbyRegister();" in patches
-          and "LobbyUnregister();" in patches
-          and "NetLobby.StartHeartbeat" in patches
-          and "lobby registered at " in patches
-          and "lobby unregistered | " in patches,
+          verified("联机全流程：后台登记完成后房主获得真实房间号")
+          and verified("联机全流程：登记期间关房会注销迟到租约且不恢复旧房间")
+          and verified("联机全流程：unregister遇到慢服务器时不阻塞玩家界面"),
           "a room shown in the lobby must disappear when its host leaves")
     check("Stage 94 the shared code is a searchable room number, not a raw IP",
           "_lobbyReg.Code" in patches
@@ -2823,7 +2822,8 @@ def main():
     check("Stage 94 a tunneled host declares its own dialable address",
           'payload["ip"] = ip;' in lobby_src
           and "public static bool DialableIp" in lobby_src
-          and "SteamP2P.MyId, _relayCode);" in patches,
+          and "ip = LanAddress(), steam = SteamP2P.MyId, relay = _relayCode;" in patches
+          and "city, players, ip, steam, relay);" in patches,
           "the tunnel arrives from loopback; without a declared address every room would point at 127.0.0.1")
     lobby_cfg = json.loads((MOD / "config" / "modpack.json").read_text(encoding="utf-8"))
     check("Stage 94 the shipped config exposes the lobby switches",
@@ -2888,7 +2888,9 @@ def main():
           "if (!NetEnding.Running) NetEnding.Reset();" in patches,
           "last room's day count and orders would show up in a fresh room")
     check("Stage 95 an in-flight heartbeat is joined before the room is deleted",
-          "t.Join(200)" in lobby_src,
+          verified("联机全流程：关房停止心跳不等待正在响应的服务器")
+          and verified("联机全流程：新房间启动后旧心跳不复活且不触碰下一份旧租约")
+          and "if (heartbeat != null) heartbeat.Join();" in patches,
           "a slow POST landing after the DELETE resurrects a ghost room")
 
     # Stage 96: the 2026-11-23 co-op UI pass. One contract per fixed symptom, so a later
@@ -2926,7 +2928,7 @@ def main():
           and "NetAdmin.Save(AssetDir());" in patches,
           "a guest could unban locally; the host's list came back after a restart")
     check("Stage 96 lobby failure is not reported as an empty result",
-          'public static string LastError = "";' in lobby_src
+          'public static string LastError' in lobby_src
           and "大厅连不上" in menu
           and "_roomFeedbackUntil" in menu,
           "offline and no-rooms used to read the same")
@@ -2966,9 +2968,10 @@ def main():
           and "s.HostOn(link, _hostFingerprint);" in patches,
           "the host must wrap pending Steam links or nobody can join")
     check("Stage 97 a Steam id in the address box switches the transport",
-          "if (SteamP2P.Available && NetMenuConfig.IsSteamId(_s.HostIp)" in patches
+          "if (NetMenuConfig.IsSteamId(_s.HostIp)" in patches
           and "SteamP2P.Connect(steamId)" in patches
-          and "s.JoinOn(steamLink, fingerprint);" in patches,
+          and "s.JoinOn(steamLink, fingerprint);" in patches
+          and verified("联机全流程：Steam不可用时Steam号不会被当作TCP主机地址"),
           "the join box used to dial ip:port only")
     check("Stage 97 Steam relay is explicitly allowed",
           "AllowP2PPacketRelay" in steam_src
@@ -3017,9 +3020,7 @@ def main():
           "each tunnel is one guest, so seating and broadcast stay unchanged")
     check("Stage 98 a six-character code in the address box takes the relay",
           "public static bool IsRelayCode(string text)" in netcfg_src
-          and "NetMenuConfig.IsRelayCode(_s.HostIp)" in patches
-          and "NetLink.TunnelSync(relayHost, relayPort" in patches
-          and "s.JoinOn(relayLink, fingerprint);" in patches,
+          and verified("联机全流程：异步中转成功后接回正式会话链路"),
           "the join box must be able to say yes to a relay code")
     check("Stage 98 the lobby advertises the relay code",
           'payload["relay"] = relayCode;' in lobby_src
@@ -3042,9 +3043,9 @@ def main():
           and "(free[j] == free[j - 1] && rtt[j] < rtt[j - 1])" in patches,
           "a fast host with no seats is worse than a slower one with seats")
     check("Stage 100 the guest tries every host before giving up",
-          "List<string> targets = RankRelayHosts(code);" in patches
+          "List<string> targets = RankRelayHosts(code, urls, cancelled);" in patches
           and "for (int t = 0; t < targets.Count; t++)" in patches
-          and "台都试过了" in patches,
+          and "relayError +=" in patches,
           "one dead host must not take the whole relay path down")
     check("Stage 100 the host opens seats on every lobby host, up to a cap",
           "List<string> urls = MenuInject.LobbyUrls();" in patches
@@ -3054,7 +3055,7 @@ def main():
           "只在第一台留座位会让第二台闲着；但列表现在由服务端下发，不封顶等于允许"
           "别人让房主一次开出几十条跨境 TCP")
     check("Stage 100 registration and heartbeat cover every host",
-          "_lobbyLeases.Add(new NetLobby.Lease(urls[i], reg.Code, reg.Token));" in patches
+          "leases.Add(new NetLobby.Lease(urls[i], reg.Code, reg.Token));" in patches
           and "NetLobby.StartHeartbeat(_lobbyLeases," in patches
           and "Lease[] snapshot = _hbLeases.ToArray();" in lobby_src,
           "a room registered on one host vanishes from the other on heartbeat")

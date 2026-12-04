@@ -24,6 +24,9 @@ public static class GameplayAuditRegressionTests
         DecisionRecoveryRegressionTests.Run(check);
         DecoyActionAuthorityRegressionTests.Run(check);
         NetworkLatencyRegressionTests.Run(check);
+        MultiplayerJourneyRegressionTests.Run(check);
+        ConnectionJourneyRegressionTests.Run(check);
+        LobbyJourneyRegressionTests.Run(check);
         CombatIndependenceRegressionTests.Run(check);
         ExpeditionNativeRegressionTests.Run(check);
         CoopNativeSaveRegressionTests.Run(check);
