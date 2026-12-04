@@ -66,6 +66,10 @@ namespace IFZ.ModPack
         /// SteamBridge.Identity before the link comes up.
         /// </summary>
         public string ClientKey = "";
+        // A map coordinate identifies terrain, not a save or an opening of that save.
+        public string WorldId = "", RoomId = "";
+        public string ExpectedWorldId = "", ExpectedRoomId = "";
+        public string RelayCode = "", ExpectedRelayCode = "";
         /// <summary>Suppresses production telemetry for an isolated loopback self-test.</summary>
         public bool Diagnostic;
         /// <summary>Host: SHA-256 of the room password, empty = open room.</summary>
@@ -123,6 +127,8 @@ namespace IFZ.ModPack
         public int OfferedExpeditionSize { get; private set; } = 9;
         /// <summary>Guest: once our city is loaded, call this to accept the offered map.</summary>
         public Action OnCityInfo;
+        public Action OnRoomInfo;
+        public bool AwaitingRoomApproval { get; private set; }
 
         // ---- events, all raised on the Unity main thread ----
         public Action OnActivated;
@@ -204,6 +210,7 @@ namespace IFZ.ModPack
             bool wasActive = _phase == NetPhase.Active;
             string phaseName = _phase.ToString();
             _phase = NetPhase.Dropped;
+            AwaitingRoomApproval = false;
             _reason = reason;
             if (!Diagnostic)
                 Telemetry.Event("net", "drop", delegate(Newtonsoft.Json.Linq.JObject f)
@@ -249,6 +256,8 @@ namespace IFZ.ModPack
                     .Text(_passwordHash ?? "")
                     .Text(SteamBridge.MySteamIdText)
                     .Text(ClientKey ?? "")
+                    .Text(ExpectedWorldId ?? "").Text(ExpectedRoomId ?? "")
+                    .Text(ExpectedRelayCode ?? "")
                     .Build()));
         }
 
@@ -274,10 +283,14 @@ namespace IFZ.ModPack
             string passwordHash = r.Text();
             string steamId = r.Text();
             string clientId = r.Text();
-            // Keep the optional-tail probe explicit for compatibility diagnostics;
-            // the current protocol still requires the identity field above.
-            if (r.HasMore()) clientId = r.Text();
+            string expectedWorld = r.HasMore() ? r.Text() : "";
+            string expectedRoom = r.HasMore() ? r.Text() : "";
+            string expectedRelay = r.HasMore() ? r.Text() : "";
             if (r.HasMore()) throw new InvalidOperationException("unexpected Hello tail");
+            if ((!string.IsNullOrEmpty(expectedWorld) && expectedWorld != WorldId)
+                || (!string.IsNullOrEmpty(expectedRoom) && expectedRoom != RoomId)
+                || (!string.IsNullOrEmpty(expectedRelay) && expectedRelay != RelayCode))
+            { Reject("room changed"); return; }
             // Refuse before seating: a wrong password must not consume a seat, and a
             // banned peer must not even learn the room's state.
             if (!string.IsNullOrEmpty(RequiredPasswordHash)
@@ -318,6 +331,8 @@ namespace IFZ.ModPack
                 .I32(_cityTx).I32(_cityTy).I32(_cityZoom)
                 .Text(seat)
                 .I32(_cityPadding).I32(_cityExpeditionSize)
+                .Text(WorldId ?? "").Text(RoomId ?? "")
+                .Text(RelayCode ?? "")
                 .Build()));
             Activate();
         }
@@ -339,10 +354,38 @@ namespace IFZ.ModPack
                     || OfferedExpeditionSize < 1 || OfferedExpeditionSize > 65)
                 { Fail("invalid map options"); return; }
             }
+            string world = r.HasMore() ? r.Text() : "";
+            string room = r.HasMore() ? r.Text() : "";
+            string relay = r.HasMore() ? r.Text() : "";
+            if (r.HasMore()) throw new InvalidOperationException("unexpected Welcome tail");
+            if ((!string.IsNullOrEmpty(ExpectedWorldId) && ExpectedWorldId != world)
+                || (!string.IsNullOrEmpty(ExpectedRoomId) && ExpectedRoomId != room)
+                || (!string.IsNullOrEmpty(ExpectedRelayCode) && ExpectedRelayCode != relay))
+            { Reject("room changed"); return; }
+            WorldId = world; RoomId = room; RelayCode = relay;
             _peerName = string.IsNullOrEmpty(name) ? "peer" : name;
             _cityOffered = tx != 0 || ty != 0;
             _offeredTx = tx; _offeredTy = ty; _offeredZoom = zoom;
             _offeredFingerprint = fingerprint;
+            if (OnRoomInfo != null)
+            {
+                AwaitingRoomApproval = true; _phaseClock = 0f;
+                OnRoomInfo();
+                return;
+            }
+            CompleteWelcome();
+        }
+
+        public void AcceptRoomOffer()
+        {
+            if (!AwaitingRoomApproval || _role != NetRole.Client || _phase != NetPhase.Handshaking || _link == null) return;
+            AwaitingRoomApproval = false; _phaseClock = 0f;
+            CompleteWelcome();
+        }
+
+        private void CompleteWelcome()
+        {
+            int fingerprint = _offeredFingerprint, tx = _offeredTx, ty = _offeredTy, zoom = _offeredZoom;
             if (_mapFingerprint == 0 || fingerprint != _mapFingerprint || _cityOffered && OnCityInfo != null)
             {
                 ModPackLog.Info("host city offered: " + tx + "," + ty + "@" + zoom);
@@ -490,7 +533,12 @@ namespace IFZ.ModPack
                 Fail("no connection within " + (int)HandshakeTimeoutSec + "s");
                 return;
             }
-            if (_phase == NetPhase.Handshaking && _phaseClock > HandshakeTimeoutSec)
+            if (AwaitingRoomApproval && _phaseClock > 120f)
+            {
+                Reject("room confirmation timed out");
+                return;
+            }
+            if (_phase == NetPhase.Handshaking && !AwaitingRoomApproval && _phaseClock > HandshakeTimeoutSec)
             {
                 Fail("handshake stalled");
                 return;
@@ -500,7 +548,7 @@ namespace IFZ.ModPack
                 Fail("peer went silent for " + (int)IdleTimeoutSec + "s");
                 return;
             }
-            if (_phase == NetPhase.Active) _link.Tick(unscaledDt);
+            if (_phase == NetPhase.Active || AwaitingRoomApproval) _link.Tick(unscaledDt);
         }
 
         private void Dispatch(NetMessage msg)
@@ -639,6 +687,7 @@ namespace IFZ.ModPack
             }
             _loadingCity = _cityOffered = false;
             _worldReadySent = WorldSynchronized = false;
+            AwaitingRoomApproval = false;
             _offeredTx = _offeredTy = _offeredZoom = _offeredFingerprint = 0;
             OfferedPadding = 1; OfferedExpeditionSize = 9;
             _myOwner = "";

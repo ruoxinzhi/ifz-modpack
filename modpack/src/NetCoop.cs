@@ -20,6 +20,14 @@ namespace IFZ.ModPack
     /// </summary>
     public static class NetCoop
     {
+        public static string WorldId { get; private set; } = "";
+
+        public static string EnsureWorldId()
+        {
+            if (WorldId.Length == 0) { WorldId = Guid.NewGuid().ToString("N"); MarkDirty(); }
+            return WorldId;
+        }
+
         public sealed class BuildJob
         {
             public string DraftId;
@@ -892,7 +900,7 @@ namespace IFZ.ModPack
         {
             get
             {
-                if (NetPeerRegistry.Count > 1 || NetBases.Count > 0 || StructureOwners.Count > 0 || Colonies.Count > 1
+                if (WorldId.Length > 0 || NetPeerRegistry.Count > 1 || NetBases.Count > 0 || StructureOwners.Count > 0 || Colonies.Count > 1
                     || NetObjective.Current != null || NetObjective.Completed > 0 || NetWar.HasSaveState) return true;
                 foreach (KeyValuePair<string, Colony> entry in Colonies)
                     if (entry.Key != DefaultOwner || entry.Value.Jobs.Count > 0
@@ -908,6 +916,7 @@ namespace IFZ.ModPack
             var paper = new CoopSave
             {
                 Seats = new Dictionary<string, CoopSave>(),
+                WorldId = WorldId,
                 Players = NetPeerRegistry.Snapshot(),
                 Bases = NetBases.Export(),
                 Pacts = NetPact.ExportPairs(),
@@ -975,6 +984,7 @@ namespace IFZ.ModPack
             if (paper == null) return;
             try
             {
+                WorldId = paper.WorldId ?? "";
                 if (paper.Purses != null) NetTreasury.RestorePurses(paper.Purses);
                 else NetTreasury.Load(directory);
                 if (paper.Seats != null && paper.Seats.Count > 0)
@@ -1023,6 +1033,7 @@ namespace IFZ.ModPack
 
         private static void ClearSidecarState()
         {
+            WorldId = "";
             Colonies.Clear();
             SquadOwner.Clear();
             StructureOwners.Clear();
@@ -1068,6 +1079,7 @@ namespace IFZ.ModPack
 
         public static void Reset()
         {
+            WorldId = "";
             // Every seat, not just the one the context happens to point at: leaving a
             // stale colony behind would hand a reconnecting player someone else's queue.
             Colonies.Clear();
@@ -1086,6 +1098,7 @@ namespace IFZ.ModPack
 
         private sealed class CoopSave
         {
+            public string WorldId;
             // Read-only compatibility with the shipped single-colony save shape.
             public Dictionary<string, float> Ledger;
             public List<CoopJob> Jobs;

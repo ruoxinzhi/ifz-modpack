@@ -1117,6 +1117,11 @@ def _valid_port(value):
     return isinstance(value, int) and 1 <= value <= 65535
 
 
+def _valid_session_id(value):
+    return isinstance(value, str) and (value == "" or
+        len(value) == 32 and all(ch in "0123456789abcdef" for ch in value))
+
+
 def _clean_steam(value):
     """房主 SteamID（17 位数字）。留空表示只能 TCP 直连。
 
@@ -1314,6 +1319,8 @@ class Handler(BaseHTTPRequestHandler):
                         "city": r.get("city", ""), "ip": r.get("ip", ""),
                         "port": r.get("port"), "players": r.get("players", 1),
                         "relay": r.get("relay", ""),
+                        "world_id": r.get("world_id", ""),
+                        "room_id": r.get("room_id", ""),
                         "age": int(now - r.get("updated", now)),
                     })
             rows.sort(key=lambda x: x["age"])
@@ -1526,6 +1533,8 @@ class Handler(BaseHTTPRequestHandler):
                         "city": r.get("city", ""),
                         "steam": r.get("steam", ""),
                         "relay": r.get("relay", ""),
+                        "world_id": r.get("world_id", ""),
+                        "room_id": r.get("room_id", ""),
                         "players": r.get("players", 1),
                         "age": int(_now() - r["updated"]),
                     })
@@ -1552,6 +1561,11 @@ class Handler(BaseHTTPRequestHandler):
             if not _valid_port(port):
                 _count("reject_bad")
                 return self._send({"ok": False, "error": "bad port"}, 400)
+            world_id, room_id = body.get("world_id", ""), body.get("room_id", "")
+            if (not _valid_session_id(world_id) or not _valid_session_id(room_id)
+                    or bool(world_id) != bool(room_id)):
+                _count("reject_bad")
+                return self._send({"ok": False, "error": "bad room identity"}, 400)
             ip = self._origin_ip(body)
             with _lock:
                 _prune_locked()
@@ -1572,6 +1586,8 @@ class Handler(BaseHTTPRequestHandler):
                     "city": _clean_name(body.get("city"))[:24],
                     "steam": _clean_steam(body.get("steam")),
                     "relay": _clean_relay(body.get("relay")),
+                    "world_id": world_id,
+                    "room_id": room_id,
                     "players": body.get("players") if isinstance(body.get("players"), int) else 1,
                     "updated": _now(),
                 }

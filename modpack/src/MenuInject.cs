@@ -1073,6 +1073,7 @@ namespace IFZ.ModPack
             if (peers.Count == 0) { SetText(_roomLabel, "没找到房间，请手动填地址"); return "no room"; }
             NetDiscovery.Peer p = peers[0];
             // Fill both halves of the room code: ip:port is what the host shares.
+            NetMenuConfig.RememberRoom(p.Ip, p.Port, new NetLobby.Room { WorldId = p.WorldId, RoomId = p.RoomId });
             SetInputText(_ipField, p.Ip);
             SetInputText(_portField, p.Port.ToString());
             SetText(_roomLabel, "已填入 " + p.Room + "（" + p.Ip + ":" + p.Port + "）"
@@ -1213,19 +1214,24 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
-        /// 同一个房主会在每台大厅各注册一条，房间号也不同。按「房间名 + 房主地址」
-        /// 认成同一个房间，优先保留能走中转的那条（否则保留人数多的），
-        /// 免得列表里同一个房出现两行、点哪行还得靠猜。
+        /// 同一次开房在多个大厅只显示一行；同址重开必须保留独立条目。
         /// </summary>
         private static void MergeRoom(List<NetLobby.Room> into, NetLobby.Room r)
         {
             for (int i = 0; i < into.Count; i++)
             {
                 NetLobby.Room o = into[i];
-                if (o.Name != r.Name || o.Ip != r.Ip || o.Port != r.Port) continue;
+                bool identified = !string.IsNullOrEmpty(o.RoomId) && !string.IsNullOrEmpty(r.RoomId);
+                bool same = identified ? o.RoomId == r.RoomId && o.WorldId == r.WorldId
+                    : !string.IsNullOrEmpty(o.Relay) && o.Relay == r.Relay;
+                if (!same && !identified && string.IsNullOrEmpty(o.Relay) && string.IsNullOrEmpty(r.Relay))
+                    same = !string.IsNullOrEmpty(o.Code) && o.Code == r.Code && o.Ip == r.Ip && o.Port == r.Port;
+                if (!same) continue;
                 bool oldHasRelay = !string.IsNullOrEmpty(o.Relay);
                 bool newHasRelay = !string.IsNullOrEmpty(r.Relay);
-                if ((!oldHasRelay && newHasRelay) || (oldHasRelay == newHasRelay && r.Players > o.Players))
+                if ((!oldHasRelay && newHasRelay) || (oldHasRelay == newHasRelay
+                    && ((!string.IsNullOrEmpty(r.RoomId) && string.IsNullOrEmpty(o.RoomId))
+                        || r.Age < o.Age || r.Age == o.Age && r.Ping >= 0 && (o.Ping < 0 || r.Ping < o.Ping))))
                     into[i] = r;
                 return;
             }
@@ -1241,7 +1247,7 @@ namespace IFZ.ModPack
             bool steam = r.HasSteam && SteamBridge.Available;
             bool relay = !steam && r.HasRelay;
             string target = steam ? r.SteamId : (relay ? r.Relay : r.Ip);
-            NetMenuConfig.RememberLobbyRoute(steam ? target : null, steam ? r.Relay : null);
+            NetMenuConfig.RememberRoom(target, r.Port, r);
             SetInputText(_ipField, steam ? r.SteamId : (relay ? r.Relay : r.Ip));
             SetInputText(_portField, r.Port.ToString());
             if (_roomLabel != null)
@@ -1389,6 +1395,8 @@ namespace IFZ.ModPack
         /// </summary>
         public static string StartMode(string role)
         {
+            string busy = NetPatches.SessionRequestRefusal(role);
+            if (busy != null) { SetText(_status, busy); NetPatches.PushNotice(busy, 10f); return busy; }
             _draft.HostIp = GetInput(_ipField, _draft.HostIp);
             _draft.RoomName = GetInput(_roomField, _draft.RoomName);
             string portText = GetInput(_portField, _draft.Port.ToString());
@@ -1408,9 +1416,14 @@ namespace IFZ.ModPack
             if (role == NetMenuConfig.RoleJoin)
             {
                 Hide();
-                NetPatches.PushNotice("正在连接房主，连接成功后自动加载房主的城市，无需自己选图。", 20f);
+                bool manual = NetMenuConfig.SelectedRoomFor(_draft.HostIp, _draft.Port) == null
+                    && !NetMenuConfig.IsRelayCode(_draft.HostIp);
+                string joining = manual
+                    ? "正在连接房主。请在连接后确认房主和存档，再自动加载对方的城市，无需自己选图。"
+                    : "正在连接房主，连接成功后自动加载房主的城市，无需自己选图。";
+                NetPatches.PushNotice(joining, 20f);
                 if (!DecisionPanel.Active)
-                    DecisionPanel.ShowMessage("正在连接房主。握手成功后会自动加载房主的城市，无需自己选图。",
+                    DecisionPanel.ShowMessage(joining,
                         "加入房间", "知道了", null);
                 ModPackLog.Info("menu start mode=join -> connect before loading a city");
                 return null;
@@ -1418,7 +1431,7 @@ namespace IFZ.ModPack
             if (role == NetMenuConfig.RoleOff) { Hide(); return null; }
 
             string next = role == NetMenuConfig.RoleHost
-                ? "开房已就绪。现在关掉本窗口，点主菜单的「新游戏」选一座城；\n进图后房间自动开好。"
+                ? "开房已就绪。新游戏会建立独立进度，读档会继续该存档的殖民地；\n进图后房间自动开好，改房名不会重置进度。"
                 : role == NetMenuConfig.RoleJoin
                     ? "加入已就绪。现在关掉本窗口，点主菜单的「新游戏」选和房主相同的城；\n进图后自动连上。"
                     : "已设为单机，联机关闭。";
@@ -1465,6 +1478,8 @@ namespace IFZ.ModPack
         {
             try
             {
+                string busy = NetPatches.SessionRequestRefusal(d == null ? "" : d.Role);
+                if (busy != null) return busy;
                 string path = NetMenuConfig.ConfigPath(EmbeddedResources.GameRoot());
                 if (string.IsNullOrEmpty(path) || !File.Exists(path)) return "找不到配置文件";
                 string json = File.ReadAllText(path);

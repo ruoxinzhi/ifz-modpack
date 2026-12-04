@@ -24,6 +24,7 @@ public static class GameplayAuditRegressionTests
         DecisionRecoveryRegressionTests.Run(check);
         DecoyActionAuthorityRegressionTests.Run(check);
         NetworkLatencyRegressionTests.Run(check);
+        MultiRoomRegressionTests.Run(check);
         MultiplayerJourneyRegressionTests.Run(check);
         ConnectionJourneyRegressionTests.Run(check);
         LobbyJourneyRegressionTests.Run(check);

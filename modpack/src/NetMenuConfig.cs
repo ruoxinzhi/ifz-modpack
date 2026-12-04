@@ -16,6 +16,30 @@ namespace IFZ.ModPack
     {
         private static readonly Dictionary<string, string> LobbyRelayFallbacks =
             new Dictionary<string, string>(StringComparer.Ordinal);
+        private static string _selectedTarget = "";
+        private static int _selectedPort;
+        private static NetLobby.Room _selectedRoom;
+
+        public static void RememberRoom(string target, int port, NetLobby.Room room)
+        {
+            ClearLobbySelection();
+            _selectedTarget = (target ?? "").Trim(); _selectedPort = port;
+            if (room == null) return;
+            _selectedRoom = new NetLobby.Room { WorldId = room.WorldId, RoomId = room.RoomId, Relay = room.Relay };
+            if (IsSteamId(target)) RememberLobbyRoute(target, room.Relay);
+        }
+
+        public static NetLobby.Room SelectedRoomFor(string target, int port)
+        {
+            return string.Equals((target ?? "").Trim(), _selectedTarget, StringComparison.OrdinalIgnoreCase)
+                && port == _selectedPort ? _selectedRoom : null;
+        }
+
+        public static void ClearLobbySelection()
+        {
+            _selectedTarget = ""; _selectedPort = 0; _selectedRoom = null;
+            LobbyRelayFallbacks.Clear();
+        }
         public const string RoleHost = "host";
         public const string RoleJoin = "join";
         public const string RoleOff = "off";
@@ -165,8 +189,8 @@ namespace IFZ.ModPack
             if (d == null) return "";
             if (d.Role == RoleOff) return "单机：不开联机，正常玩。";
             // No hotkeys exist: the session opens by itself once a city is loaded.
-            if (d.Role == RoleHost) return "开房：进游戏后自动开好房间；有 Steam 时朋友用 Steam 直连，不用你开端口。";
-            return "加入：搜房间或填房主地址，点击加入后自动连接并加载房主的城市，无需自己选图。";
+            if (d.Role == RoleHost) return "开房：进图后自动开好房间。新游戏独立进度，读档继续原殖民地；改房名不重置进度。";
+            return "加入：选房后自动连接并加载房主的城市；手动IP或Steam号先确认存档，无需自己选图。";
         }
 
         /// <summary>Where the panel writes. Same folder the mod already loads from.</summary>

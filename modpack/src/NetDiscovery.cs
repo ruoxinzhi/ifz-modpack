@@ -32,13 +32,15 @@ namespace IFZ.ModPack
             public string Room = "";
             public int Port;
             public string City = "";
+            public string WorldId = "", RoomId = "";
             public int Players;
         }
 
         // ---------------------------------------------------------- pure logic
 
         /// <summary>Beacon payload: magic + room + port + city + player count.</summary>
-        public static byte[] EncodeBeacon(string room, int port, string city, int players)
+        public static byte[] EncodeBeacon(string room, int port, string city, int players,
+                                          string worldId = "", string roomId = "")
         {
             return new NetWriter()
                 .I32(0x49465A31)                 // "IFZ1" magic: ignore stray datagrams
@@ -46,6 +48,7 @@ namespace IFZ.ModPack
                 .I32(port)
                 .Text(city ?? "")
                 .I32(players)
+                .Text(worldId ?? "").Text(roomId ?? "")
                 .Build();
         }
 
@@ -63,6 +66,9 @@ namespace IFZ.ModPack
                 p.Port = r.I32();
                 p.City = r.Text();
                 p.Players = r.I32();
+                p.WorldId = r.HasMore() ? r.Text() : "";
+                p.RoomId = r.HasMore() ? r.Text() : "";
+                if (r.HasMore()) return false;
                 if (p.Port < 1 || p.Port > 65535) return false;
                 peer = p;
                 return true;
@@ -71,7 +77,7 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
-        /// Live room list. Add replaces by IP (one room per machine), Prune drops rooms that
+        /// Live room list. Add replaces by endpoint; Prune drops rooms that
         /// stopped broadcasting - a host that quit must not linger in the list.
         /// </summary>
         public sealed class PeerBook
@@ -88,10 +94,11 @@ namespace IFZ.ModPack
             public void Add(Peer peer, float now)
             {
                 if (peer == null || string.IsNullOrEmpty(peer.Ip)) return;
+                string endpoint = peer.Ip + ":" + peer.Port;
                 lock (Gate)
                 {
-                    _peers[peer.Ip] = peer;
-                    _seen[peer.Ip] = now;
+                    _peers[endpoint] = peer;
+                    _seen[endpoint] = now;
                 }
             }
 
@@ -131,6 +138,7 @@ namespace IFZ.ModPack
         private static int _gamePort = 7777;
         private static Func<string> _cityName;
         private static Func<int> _players;
+        private static string _worldId = "", _roomId = "";
         private static int _beaconOwnerThread;
         private static float _nextBeaconSnapshot;
 
@@ -196,13 +204,15 @@ namespace IFZ.ModPack
         }
 
         /// <summary>Host: announce this room once a second until stopped.</summary>
-        public static void StartBeacon(string room, int gamePort, Func<string> city, Func<int> players)
+        public static void StartBeacon(string room, int gamePort, Func<string> city, Func<int> players,
+                                       string worldId = "", string roomId = "")
         {
             StopBeacon();
             _roomName = string.IsNullOrEmpty(room) ? "IFZ 房间" : room;
             _gamePort = gamePort;
             _cityName = city;
             _players = players;
+            _worldId = worldId; _roomId = roomId;
             _beaconOwnerThread = Thread.CurrentThread.ManagedThreadId;
             DiscoveryWorker worker = new DiscoveryWorker();
             RefreshBeacon(worker);
@@ -233,12 +243,12 @@ namespace IFZ.ModPack
             {
                 string city = _cityName == null ? "" : (_cityName() ?? "");
                 int players = _players == null ? 1 : _players();
-                worker.Payload = EncodeBeacon(_roomName, _gamePort, city, players);
+                worker.Payload = EncodeBeacon(_roomName, _gamePort, city, players, _worldId, _roomId);
             }
             catch (Exception)
             {
                 if (worker.Payload == null)
-                    worker.Payload = EncodeBeacon(_roomName, _gamePort, "", 1);
+                    worker.Payload = EncodeBeacon(_roomName, _gamePort, "", 1, _worldId, _roomId);
             }
         }
 

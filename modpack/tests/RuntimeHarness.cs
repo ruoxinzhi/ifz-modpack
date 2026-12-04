@@ -900,7 +900,7 @@ public static class Program
         if (eps != null) ((List<string>)eps).Clear();
     }
 
-    public static int Main()
+    public static int Main(string[] args)
     {
         Console.OutputEncoding = new System.Text.UTF8Encoding(false);
         SilenceTelemetry();
@@ -915,6 +915,12 @@ public static class Program
             UnityEngine.Application.dataPath = data;
             UnityEngine.Application.persistentDataPath = root;
             ModPackLog.InitializeOnMainThread();
+            if (Array.IndexOf(args, "--multi-room-only") >= 0)
+            {
+                MultiRoomRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
             UnityEngine.QualitySettings.lodBias = 1.5f;
             UnityEngine.QualitySettings.vSyncCount = 1;
             UnityEngine.QualitySettings.shadowDistance = 150f;

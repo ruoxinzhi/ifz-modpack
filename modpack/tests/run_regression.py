@@ -107,6 +107,24 @@ def main():
         if line.startswith("FAIL"):
             check("harness assertion", False, line)
 
+    p = run([sys.executable, "-B", str(TESTS / "test_lobby_room_identity.py")])
+    check("multi-room lobby identity HTTP / restart / validation", p.returncode == 0,
+          ((p.stdout or "") + (p.stderr or ""))[-1400:] if p.returncode else "3 / 3")
+    for name in (
+        "Multi-room: changed room never starts loading another world",
+        "Multi-room: stale full room cannot hide a new room at the same address",
+        "Multi-room: leave discards stale building deltas and displayed stock",
+        "Multi-room: occupied port does not replace or activate the saved host identity",
+        "Multi-room: native initialization of an offered host city keeps the guest connection",
+        "Multi-room: the production reconnect carries its pinned identity into the new handshake",
+        "Multi-room: same save restores world identity and a fresh world gets another",
+        "Multi-room: native confirmation approve affects only its live offer",
+        "Multi-room: native confirmation stale affects only its live offer",
+        "Multi-room: unavailable native confirmation stops joining with a visible explanation",
+        "Multi-room: a bare address join installs native room confirmation",
+    ):
+        check(name, verified(name), "executed production behavior")
+
     # Installer end-to-end (includes both F-001 rollback scenarios).
     p = run([sys.executable, str(MOD / "install" / "selftest.py")])
     st = (p.stdout or "") + (p.stderr or "")
@@ -2013,9 +2031,9 @@ def main():
           and "OVERLAP" in preview.read_text(encoding="utf-8"),
           "python modpack/tools/ui_preview.py -> ui-preview.html, no Unity needed")
     check("Stage 51 session open is guarded against double-firing",
-          "if (_session != null || NetServer.Running) return;" in patches_src
-          or patches_src.count("if (_session != null) return;") >= 2,
-          "GUI + key cannot open two rooms")
+          verified("Multi-room: repeated hosting explains the current room instead of silently queuing")
+          and verified("Multi-room: an active room refuses configuration that pretends to switch rooms"),
+          "active-room requests refuse before changing configuration or queuing a second room")
     session_src = (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8")
     check("Stage 52 the welcome handshake carries the host city",
           "SetCity" in session_src and "I32(_cityTx).I32(_cityTy).I32(_cityZoom)" in session_src
@@ -2040,10 +2058,10 @@ def main():
           and "0x49465A31" in disc and "EnableBroadcast" in disc
           and "NetDiscovery.StartScan();" in menu,
           "host broadcasts, guest lists; magic rejects stray datagrams")
-    check("Stage 53 a stale room is pruned and one machine counts once",
-          "PeerTtlSeconds" in disc and "Prune" in disc
-          and "_peers[peer.Ip] = peer;" in disc,
-          "one room per IP; a quit host disappears within a few seconds")
+    check("Stage 53 stale rooms expire and distinct endpoints remain visible",
+          verified("Stage 53 a host that stops broadcasting disappears")
+          and verified("Multi-room: LAN rooms on distinct ports of one host do not overwrite each other"),
+          "a fresh endpoint replaces itself; another port belongs to another room")
     check("Stage 53 discovery is optional - the manual IP field stays",
           "SetInputText(_ipField, p.Ip)" in menu and "没找到房间，请手动填地址" in menu,
           "a firewall that drops broadcast never blocks play")
@@ -2823,7 +2841,7 @@ def main():
           'payload["ip"] = ip;' in lobby_src
           and "public static bool DialableIp" in lobby_src
           and "ip = LanAddress(), steam = SteamP2P.MyId, relay = _relayCode;" in patches
-          and "city, players, ip, steam, relay);" in patches,
+          and "city, players, ip, steam, relay, worldId, roomId);" in patches,
           "the tunnel arrives from loopback; without a declared address every room would point at 127.0.0.1")
     lobby_cfg = json.loads((MOD / "config" / "modpack.json").read_text(encoding="utf-8"))
     check("Stage 94 the shipped config exposes the lobby switches",
@@ -2859,7 +2877,7 @@ def main():
           "offline installs need a persistent id or a reconnect cannot find its seat")
     check("Stage 95 the guest announces its identity in Hello",
           '.Text(ClientKey ?? "")' in session_src
-          and "if (r.HasMore()) clientId = r.Text();" in session_src
+          and "string clientId = r.Text();" in session_src
           and "string identity = string.IsNullOrEmpty(steamId) ? clientId : steamId;"
           in session_src,
           "a Hello without the new tail leaves the host with a display name only")
@@ -3060,9 +3078,9 @@ def main():
           and "Lease[] snapshot = _hbLeases.ToArray();" in lobby_src,
           "a room registered on one host vanishes from the other on heartbeat")
     check("Stage 100 search merges duplicate rooms across hosts",
-          "private static void MergeRoom(List<NetLobby.Room> into, NetLobby.Room r)" in menu
-          and "if (o.Name != r.Name || o.Ip != r.Ip || o.Port != r.Port) continue;" in menu,
-          "the same room appeared twice, with two different codes")
+          verified("Multi-room: one room advertised by two lobbies is shown once")
+          and verified("Multi-room: stale full room cannot hide a new room at the same address"),
+          "deduplicate one opening, never separate openings at a reused address")
 
     # ---- Stage 101: fewer things to misunderstand ----
     check("Stage 101 the port box is folded behind 高级",

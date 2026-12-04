@@ -1,0 +1,359 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using IFZ.ModPack;
+using Newtonsoft.Json.Linq;
+
+internal static class MultiRoomRegressionTests
+{
+    private const BindingFlags Hidden = BindingFlags.NonPublic | BindingFlags.Static;
+    private static object Get(string name) { return typeof(NetPatches).GetField(name, Hidden).GetValue(null); }
+    private static void Set(string name, object value) { typeof(NetPatches).GetField(name, Hidden).SetValue(null, value); }
+    private static object Call(string name, params object[] args)
+    { return typeof(NetPatches).GetMethod(name, Hidden).Invoke(null, args); }
+    private static void Identity(object target, string name, string value)
+    { target.GetType().GetField(name)?.SetValue(target, value); }
+    private static string Text(object target, string name)
+    { return target.GetType().GetField(name)?.GetValue(target) as string ?? ""; }
+
+    public static void Run(Action<string, bool, string> check)
+    { Handshake(check); ManualApproval(check); ManualPopup(check); Lobby(check); Lifecycle(check); WorldPersistence(check); }
+
+    private static void ManualPopup(Action<string, bool, string> check)
+    {
+        var saved = new Dictionary<FieldInfo, object>();
+        foreach (Type type in new[] { typeof(NetPatches), typeof(DecisionPanel) })
+            foreach (FieldInfo field in type.GetFields(Hidden))
+                if (!field.IsLiteral && !field.IsInitOnly) saved[field] = field.GetValue(null);
+        try
+        {
+            foreach (string mode in new[] { "approve", "cancel", "stale", "unavailable" })
+            {
+                Set("_hosting", false); Set("_reconnectAllowed", false);
+                Set("_s", new MultiplayerSection());
+                var popup = new DecisionRecoveryRegressionTests.Popup { Fail = mode == "unavailable" };
+                DecisionRecoveryRegressionTests.Bind(popup);
+                var link = new ConnectionJourneyRegressionTests.Link(); int loads = 0;
+                using (var guest = new NetSession(NetRole.Client, "rooms") { Diagnostic = true })
+                {
+                    Call("Wire", guest); Set("_session", guest);
+                    guest.OnCityInfo = delegate { loads++; };
+                    guest.OnRoomInfo = delegate { Call("ConfirmManualRoom", guest); };
+                    guest.JoinOn(link, 42);
+                    link.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter()
+                        .I32(42).Text("host").I32(10).I32(20).I32(16).Text("p1").I32(1).I32(9)
+                        .Text("manual-world").Text("manual-room").Build()));
+                    guest.Tick(0.01f);
+                    bool waiting = guest.AwaitingRoomApproval && popup.Title == "确认房间" && loads == 0;
+                    if (mode == "unavailable")
+                        check("Multi-room: unavailable native confirmation stops joining with a visible explanation",
+                            loads == 0 && Get("_session") == null && NetPatches.NoticeLine().Contains("无法显示房间确认"),
+                            "notice=" + NetPatches.NoticeLine());
+                    else
+                    {
+                        if (mode == "approve") popup.Click(0);
+                        else if (mode == "cancel") popup.Click(popup.Buttons.Length - 1);
+                        else
+                        {
+                            Action stale = popup.Buttons[0].Click;
+                            Call("Leave", "left by player", true); stale();
+                        }
+                        check("Multi-room: native confirmation " + mode + " affects only its live offer",
+                            waiting && (mode == "approve" ? guest.Active && loads == 1
+                                : !guest.Active && loads == 0 && Get("_session") == null),
+                            "waiting=" + waiting + " loads=" + loads + " phase=" + guest.Phase);
+                    }
+                    Call("Leave", "left by player", true);
+                }
+            }
+        }
+        finally { foreach (var field in saved) field.Key.SetValue(null, field.Value); }
+    }
+
+    private static void ManualApproval(Action<string, bool, string> check)
+    {
+        foreach (string mode in new[] { "approve", "cancel", "timeout" })
+        {
+            var link = new ConnectionJourneyRegressionTests.Link(); int offers = 0, loads = 0;
+            using (var guest = new NetSession(NetRole.Client, "rooms") { Diagnostic = true })
+            {
+                typeof(NetSession).GetField("OnRoomInfo")?.SetValue(guest, (Action)delegate { offers++; });
+                guest.OnCityInfo = delegate { loads++; }; guest.JoinOn(link, 42);
+                link.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter()
+                    .I32(42).Text("host").I32(10).I32(20).I32(16).Text("p1").I32(1).I32(9)
+                    .Text("manual-world").Text("manual-room").Build()));
+                guest.Tick(0.01f);
+                link.Incoming.Enqueue(NetMessage.Ping(123)); guest.Tick(11f);
+                check("Multi-room: manual " + mode + " waits for consent without the ten-second network timeout",
+                    offers == 1 && loads == 0 && guest.Phase == NetPhase.Handshaking,
+                    "offers=" + offers + " loads=" + loads + " phase=" + guest.Phase);
+                if (mode == "cancel") guest.Dispose();
+                if (mode == "timeout")
+                {
+                    link.Incoming.Enqueue(NetMessage.Ping(124)); guest.Tick(121f);
+                    check("Multi-room: an abandoned manual confirmation expires without loading",
+                        loads == 0 && guest.Phase == NetPhase.Dropped && guest.Reason == "room confirmation timed out",
+                        "reason=" + guest.Reason);
+                }
+                else
+                {
+                    typeof(NetSession).GetMethod("AcceptRoomOffer")?.Invoke(guest, null);
+                    check("Multi-room: manual " + mode + " only loads on a live confirmed offer",
+                        mode == "approve" ? guest.Active && loads == 1 : guest.Phase == NetPhase.Idle && loads == 0,
+                        "loads=" + loads + " phase=" + guest.Phase);
+                }
+            }
+        }
+    }
+
+    private static void Handshake(Action<string, bool, string> check)
+    {
+        foreach (bool same in new[] { false, true })
+        {
+            var hostLink = new ConnectionJourneyRegressionTests.Link();
+            var guestLink = new ConnectionJourneyRegressionTests.Link(); string admitted = null;
+            using (var host = new NetSession(NetRole.Host, "rooms") { Diagnostic = true, WorldId = "same-city-save", RoomId = "opening-B" })
+            using (var guest = new NetSession(NetRole.Client, "rooms") { Diagnostic = true, ClientKey = "persistent-player",
+                ExpectedWorldId = "same-city-save", ExpectedRoomId = same ? "opening-B" : "opening-A" })
+            {
+                host.SeatFor = delegate(string name, string identity) { admitted = identity; return "p1"; };
+                host.HostOn(hostLink, 42); guest.JoinOn(guestLink, 42); guest.Tick(0.01f);
+                foreach (NetMessage message in guestLink.Sent) hostLink.Incoming.Enqueue(message);
+                host.Tick(0.01f);
+                foreach (NetMessage message in hostLink.Sent) guestLink.Incoming.Enqueue(message);
+                guest.Tick(0.01f);
+                check(same ? "Multi-room: full Hello Welcome roundtrip keeps player and world identity"
+                    : "Multi-room: reopening the same save refuses the previous opening before seating",
+                    same ? host.Active && guest.Active && guest.WorldId == "same-city-save" && guest.RoomId == "opening-B"
+                        && admitted == "persistent-player" && guest.MyOwner == "p1"
+                        : !host.Active && !guest.Active && admitted == null && guest.Reason == "room changed",
+                    "host=" + host.Phase + " guest=" + guest.Phase + " admitted=" + admitted);
+            }
+        }
+        foreach (bool same in new[] { false, true })
+        {
+            var link = new ConnectionJourneyRegressionTests.Link(); int seats = 0;
+            using (var host = new NetSession(NetRole.Host, "rooms") { Diagnostic = true })
+            {
+                Identity(host, "WorldId", "world-B"); Identity(host, "RoomId", "room-B");
+                host.SeatFor = delegate { seats++; return "p1"; }; host.HostOn(link, 42);
+                link.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
+                    .I32(NetSession.ProtoVersion).Text("rooms").Text("guest")
+                    .Text("").Text("").Text("stable-player")
+                    .Text(same ? "world-B" : "world-A").Text(same ? "room-B" : "room-A").Build()));
+                host.Tick(0.01f);
+                check(same ? "Multi-room: matching room identity admits the player"
+                    : "Multi-room: stale join is rejected before colony admission",
+                    same ? host.Active && seats == 1 : host.Reason == "room changed" && seats == 0,
+                    "phase=" + host.Phase + " reason=" + host.Reason + " seated=" + seats);
+            }
+        }
+        foreach (bool same in new[] { false, true })
+        {
+            var link = new ConnectionJourneyRegressionTests.Link(); int loads = 0;
+            using (var guest = new NetSession(NetRole.Client, "rooms") { Diagnostic = true })
+            {
+                Identity(guest, "ExpectedWorldId", "world-A"); Identity(guest, "ExpectedRoomId", "room-A");
+                guest.OnCityInfo = delegate { loads++; }; guest.JoinOn(link, 42);
+                link.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter()
+                    .I32(42).Text("host").I32(10).I32(20).I32(16).Text("p1").I32(1).I32(9)
+                    .Text("world-A").Text(same ? "room-A" : "room-B").Build()));
+                guest.Tick(0.01f);
+                check(same ? "Multi-room: selected room loads and pins its identity"
+                    : "Multi-room: changed room never starts loading another world",
+                    same ? guest.Active && loads == 1 && Text(guest, "RoomId") == "room-A"
+                        : guest.Reason == "room changed" && loads == 0 && !guest.Active,
+                    "loads=" + loads + " phase=" + guest.Phase + " room=" + Text(guest, "RoomId"));
+            }
+        }
+        foreach (bool same in new[] { false, true })
+        {
+            var link = new ConnectionJourneyRegressionTests.Link(); int seats = 0;
+            using (var host = new NetSession(NetRole.Host, "rooms") { Diagnostic = true })
+            {
+                Identity(host, "RelayCode", "BBB234"); host.SeatFor = delegate { seats++; return "p1"; };
+                host.HostOn(link, 42);
+                link.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
+                    .I32(NetSession.ProtoVersion).Text("rooms").Text("guest").Text("").Text("").Text("stable-player")
+                    .Text("").Text("").Text(same ? "BBB234" : "AAA234").Build()));
+                host.Tick(0.01f);
+                check(same ? "Multi-room: a legacy lobby relay identity admits the correct opening"
+                    : "Multi-room: even a legacy lobby Steam row cannot enter a replacement room",
+                    same ? host.Active && seats == 1 : host.Reason == "room changed" && seats == 0,
+                    "phase=" + host.Phase + " reason=" + host.Reason);
+            }
+        }
+    }
+
+    private static void Lobby(Action<string, bool, string> check)
+    {
+        var merge = typeof(MenuInject).GetMethod("MergeRoom", Hidden);
+        var old = new NetLobby.Room { Name = "same name", Ip = "10.0.0.8", Port = 7777, Relay = "AAA234", Players = 8 };
+        var fresh = new NetLobby.Room { Name = old.Name, Ip = old.Ip, Port = old.Port, Relay = "BBB234", Players = 1 };
+        Identity(old, "RoomId", "old-room"); Identity(fresh, "RoomId", "new-room");
+        var rows = new List<NetLobby.Room> { old }; merge.Invoke(null, new object[] { rows, fresh });
+        check("Multi-room: stale full room cannot hide a new room at the same address",
+            rows.Count == 2 && rows.Contains(fresh), "visible=" + rows.Count);
+        var replica = new NetLobby.Room { Name = fresh.Name, Ip = "other route", Port = 7788, Relay = fresh.Relay, Players = 1 };
+        Identity(replica, "RoomId", "new-room"); merge.Invoke(null, new object[] { rows, replica });
+        check("Multi-room: one room advertised by two lobbies is shown once", rows.Count == 2, "visible=" + rows.Count);
+        var legacyA = new NetLobby.Room { Name = "legacy", Ip = "10.0.0.9", Port = 7777, Relay = "CCC234" };
+        var legacyB = new NetLobby.Room { Name = legacyA.Name, Ip = legacyA.Ip, Port = legacyA.Port, Relay = "DDD234" };
+        rows = new List<NetLobby.Room> { legacyA }; merge.Invoke(null, new object[] { rows, legacyB });
+        check("Multi-room: legacy lobby entries with different relay codes stay separate", rows.Count == 2, "visible=" + rows.Count);
+        var book = new NetDiscovery.PeerBook();
+        book.Add(new NetDiscovery.Peer { Ip = "10.0.0.8", Port = 7777, Room = "A" }, 0f);
+        book.Add(new NetDiscovery.Peer { Ip = "10.0.0.8", Port = 7778, Room = "B" }, 0f);
+        check("Multi-room: LAN rooms on distinct ports of one host do not overwrite each other", book.Count == 2, "visible=" + book.Count);
+        NetDiscovery.Peer beacon;
+        check("Multi-room: LAN discovery carries the selected world and opening",
+            NetDiscovery.DecodeBeacon(NetDiscovery.EncodeBeacon("A", 7777, "city", 1, "world-A", "room-A"), out beacon)
+                && beacon.WorldId == "world-A" && beacon.RoomId == "room-A", "beacon roundtrip");
+        NetMenuConfig.RememberRoom("76561198000000001", 7777, old);
+        NetMenuConfig.RememberRoom("76561198000000001", 7777, fresh);
+        check("Multi-room: choosing a new room replaces its Steam fallback and expected identity",
+            NetMenuConfig.SelectedRoomFor("76561198000000001", 7777)?.RoomId == "new-room"
+                && NetMenuConfig.SelectedRoomFor("76561198000000001", 7778) == null
+                && NetMenuConfig.RelayFallbackFor("76561198000000001") == "BBB234", "route belongs to one selected room");
+        NetMenuConfig.ClearLobbySelection();
+    }
+
+    private static void Lifecycle(Action<string, bool, string> check)
+    {
+        var saved = new Dictionary<FieldInfo, object>();
+        foreach (FieldInfo field in typeof(NetPatches).GetFields(Hidden))
+            if (!field.IsLiteral && !field.IsInitOnly) saved[field] = field.GetValue(null);
+        string oldPath = UnityEngine.Application.dataPath;
+        string directory = Path.Combine(Path.GetTempPath(), "ifz-multi-room-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            UnityEngine.Application.dataPath = Path.Combine(directory, "Game_Data");
+            Set("_hosting", false); Set("_session", null);
+            Set("_s", new MultiplayerSection { LobbyEnabled = false, HostIp = "10.0.0.9" });
+            Set("_tradeCursor", "p1"); Set("_warCursor", "p1"); Set("_escortIndex", 2);
+            Set("_giveIndex", 3); Set("_wantIndex", 1); Set("_amountIndex", 3);
+            Set("_purseSeen", true); Set("_food", 987); Set("_hasHq", true); Set("_syncSeeded", true);
+            ((IList)Get("_carriedOps")).Add(new BuildingOp()); NetChat.Receive("old room chat");
+            Call("Leave", "left by player", true);
+            check("Multi-room: even an already closed room clears chat and command targets",
+                NetChat.History.Count == 0 && (string)Get("_tradeCursor") == "" && (string)Get("_warCursor") == ""
+                    && (int)Get("_escortIndex") == 0 && (int)Get("_giveIndex") == 0
+                    && (int)Get("_amountIndex") == 1 && (int)Get("_wantIndex") == 0,
+                "chat=" + NetChat.History.Count + " target=" + Get("_tradeCursor"));
+            check("Multi-room: leave discards stale building deltas and displayed stock",
+                !(bool)Get("_syncSeeded") && ((IList)Get("_carriedOps")).Count == 0
+                    && !(bool)Get("_purseSeen") && !(bool)Get("_hasHq") && NetPatches.FoodShown == 0,
+                "seeded=" + Get("_syncSeeded") + " queued=" + ((IList)Get("_carriedOps")).Count);
+            NetPeerRegistry.Reset(); NetBases.Reset(); NetPeerRegistry.StartHost("original", "original-host");
+            NetPeerRegistry.DeactivateAll();
+            var listener = new TcpListener(IPAddress.Any, 0); listener.Server.ExclusiveAddressUse = true; listener.Start();
+            try
+            {
+                ((MultiplayerSection)Get("_s")).Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                object map = MapEssentials.Map.Coordinate;
+                try
+                {
+                    MapEssentials.Map.Coordinate = new MapCoord { Tx = 10, Ty = 20, Zoom = 16 }; Call("HostRoom");
+                    check("Multi-room: occupied port does not replace or activate the saved host identity",
+                        !NetPatches.Hosting && !NetServer.Running && NetPeerRegistry.Of("p0")?.Key == "original-host"
+                            && NetPeerRegistry.ActiveCount == 0, "host key=" + NetPeerRegistry.Of("p0")?.Key);
+                }
+                finally { MapEssentials.Map.Coordinate = map; }
+            }
+            finally { listener.Stop(); }
+            var activeLink = new ConnectionJourneyRegressionTests.Link();
+            using (var active = new NetSession(NetRole.Host, "rooms") { Diagnostic = true })
+            {
+                active.HostOn(activeLink, 42); Set("_hosting", true); Set("_session", active);
+                GameplayPersistence.NativeInitPostfix();
+                check("Multi-room: a native world initialization closes the previous hosted room immediately",
+                    !NetPatches.Hosting && activeLink.Disposed && Get("_session") == null,
+                    "hosting=" + NetPatches.Hosting + " disposed=" + activeLink.Disposed);
+            }
+            Set("_session", null);
+            Set("_hosting", true); NetPatches.RequestSession("host");
+            check("Multi-room: repeated hosting explains the current room instead of silently queuing",
+                NetPatches.PendingSession == null && NetPatches.NoticeLine().Contains("已经"),
+                "pending=" + NetPatches.PendingSession + " notice=" + NetPatches.NoticeLine());
+            string path = NetMenuConfig.ConfigPath(directory);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)); File.WriteAllText(path, "{}");
+            string changed = MenuInject.WriteConfig(new NetMenuConfig.Draft { Role = "host", RoomName = "other room" });
+            check("Multi-room: an active room refuses configuration that pretends to switch rooms",
+                changed != null && File.ReadAllText(path) == "{}", "refusal=" + changed);
+            Set("_hosting", false); Set("_guestReadySent", false);
+            var guestLink = new ConnectionJourneyRegressionTests.Link();
+            using (var guest = new NetSession(NetRole.Client, "rooms") { Diagnostic = true })
+            {
+                Call("Wire", guest); Set("_session", guest);
+                guest.OnCityInfo = GameplayPersistence.NativeInitPostfix;
+                guest.JoinOn(guestLink, 42);
+                guestLink.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter()
+                    .I32(42).Text("host").I32(10).I32(20).I32(16).Text("p1").I32(1).I32(9)
+                    .Text("pinned-world").Text("pinned-room").Text("ABC234").Build()));
+                guest.Tick(0.01f);
+                check("Multi-room: native initialization of an offered host city keeps the guest connection",
+                    guest.Active && !guestLink.Disposed && ReferenceEquals(Get("_session"), guest), "phase=" + guest.Phase);
+                check("Multi-room: a manual Steam join learns only the current room relay from Welcome",
+                    (string)Get("_joinRelayCode") == "ABC234", "relay=" + Get("_joinRelayCode"));
+                NetChat.Receive("message in pinned room");
+                Call("HandlePeerLeft", guest, "connection lost: interrupted");
+                check("Multi-room: a transient reconnect keeps chat from the pinned room",
+                    NetChat.History.Count == 1, "history=" + NetChat.History.Count);
+                check("Multi-room: an interrupted guest retains its world and opening for reconnect",
+                    (bool)Get("_reconnectAllowed") && (string)Get("_joinWorldId") == "pinned-world"
+                        && (string)Get("_joinRoomId") == "pinned-room", "reconnect=" + Get("_reconnectAllowed"));
+                var retryListener = new TcpListener(IPAddress.Loopback, 0); retryListener.Start();
+                try
+                {
+                    var settings = (MultiplayerSection)Get("_s");
+                    settings.HostIp = "127.0.0.1"; settings.Port = ((IPEndPoint)retryListener.LocalEndpoint).Port;
+                    Call("JoinRoom");
+                    var retry = (NetSession)Get("_session");
+                    check("Multi-room: the production reconnect carries its pinned identity into the new handshake",
+                        retry != null && retry.ExpectedWorldId == "pinned-world" && retry.ExpectedRoomId == "pinned-room",
+                        "expected=" + retry?.ExpectedRoomId);
+                    Call("Leave", "could not reach peer: room changed", false);
+                    check("Multi-room: replacement-room refusal stops automatic reconnect",
+                        !(bool)Get("_reconnectAllowed") && (string)Get("_joinRoomId") == "", "retry stopped");
+                    Call("JoinRoom");
+                    var manual = (NetSession)Get("_session");
+                    check("Multi-room: a bare address join installs native room confirmation",
+                        typeof(NetSession).GetField("OnRoomInfo")?.GetValue(manual) is Action,
+                        "an address alone must never silently choose another save");
+                    Call("Leave", "left by player", true);
+                }
+                finally { retryListener.Stop(); }
+            }
+        }
+        finally
+        {
+            Call("Leave", "multi-room cleanup", true); NetCoop.ResetSaveState();
+            foreach (var field in saved) field.Key.SetValue(null, field.Value);
+            UnityEngine.Application.dataPath = oldPath;
+            if (Directory.Exists(directory)) Directory.Delete(directory, true);
+        }
+    }
+
+    public sealed class MapCoord { public int Tx { get; set; } public int Ty { get; set; } public int Zoom { get; set; } }
+    private static void WorldPersistence(Action<string, bool, string> check)
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "ifz-world-identity-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            NetCoop.ResetSaveState(); typeof(NetCoop).GetMethod("EnsureWorldId")?.Invoke(null, null);
+            string a = JObject.Parse(NetCoop.CaptureSaveSnapshot()).Value<string>("WorldId");
+            NetCoop.Save(directory); NetCoop.ResetSaveState(); NetCoop.Load(directory);
+            string restored = JObject.Parse(NetCoop.CaptureSaveSnapshot()).Value<string>("WorldId");
+            NetCoop.ResetSaveState(); typeof(NetCoop).GetMethod("EnsureWorldId")?.Invoke(null, null);
+            string b = JObject.Parse(NetCoop.CaptureSaveSnapshot()).Value<string>("WorldId");
+            check("Multi-room: same save restores world identity and a fresh world gets another",
+                !string.IsNullOrEmpty(a) && restored == a && !string.IsNullOrEmpty(b) && b != a,
+                "world=" + a + " restored=" + restored + " new=" + b);
+        }
+        finally { NetCoop.ResetSaveState(); if (Directory.Exists(directory)) Directory.Delete(directory, true); }
+    }
+}

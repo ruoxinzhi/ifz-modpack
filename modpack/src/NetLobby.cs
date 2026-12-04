@@ -42,6 +42,7 @@ namespace IFZ.ModPack
         public sealed class Room
         {
             public string Code = "";
+            public string WorldId = "", RoomId = "";
             public string Name = "";
             public string Ip = "";
             public int Port;
@@ -196,6 +197,8 @@ namespace IFZ.ModPack
                         r.City = o.Value<string>("city") ?? "";
                         r.SteamId = o.Value<string>("steam") ?? "";
                         r.Relay = o.Value<string>("relay") ?? "";
+                        r.WorldId = o.Value<string>("world_id") ?? "";
+                        r.RoomId = o.Value<string>("room_id") ?? "";
                         r.Players = o.Value<int>("players");
                         r.Age = o.Value<int>("age");
                         if (!ValidCode(r.Code) || r.Port < 1 || r.Port > 65535) continue;
@@ -308,7 +311,8 @@ namespace IFZ.ModPack
         }
 
         public static Registration Register(string url, string name, int port, string city,
-                                            int players, string ip, string steamId, string relayCode)
+                                            int players, string ip, string steamId, string relayCode,
+                                            string worldId = "", string roomId = "")
         {
             if (!ValidRoomName(name) || port < 1 || port > 65535) return null;
             JObject payload = new JObject();
@@ -323,6 +327,8 @@ namespace IFZ.ModPack
             if (!string.IsNullOrEmpty(steamId)) payload["steam"] = steamId;
             // 中转码：没有 Steam 也能零配置，代价是数据经大厅服务器转发。
             if (!string.IsNullOrEmpty(relayCode)) payload["relay"] = relayCode;
+            payload["world_id"] = worldId ?? "";
+            payload["room_id"] = roomId ?? "";
             string json = Request(BuildApi(url, "/api/room"), "POST", payload.ToString());
             return ParseRegistration(json);
         }

@@ -288,6 +288,7 @@ namespace IFZ.ModPack
 
         public static void NativeInitPostfix()
         {
+            NetPatches.OnWorldInitializing();
             ResetSession();
             GameBridge.Reset();
             GameBridge.ClearResolveCache();
