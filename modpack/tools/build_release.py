@@ -12,6 +12,7 @@
                        漏了这个玩家装完就是「装了跟没装一样」（1.3.2 的教训）
     modpack.json       默认配置
     README.txt         三步说明
+    CHANGELOG.md       当前版本完整更新说明
 
 用法：python modpack/tools/build_release.py [--skip-build]
 """
@@ -36,11 +37,13 @@ INFO = MOD / "src" / "ModPack.cs"
 
 README_TXT = """IFZ.ModPack —— 安装说明
 
+本版完整更新说明见随包 CHANGELOG.md，包含玩法、联机、性能、界面和升级步骤。
+
 一、安装
   1. 先退出游戏（Steam 里也要退）
   2. 双击 install.cmd
   3. 如果没自动找到游戏目录，把 Infection Free Zone 文件夹拖进窗口回车
-  4. 看到「完成」后启动游戏，主菜单右侧会多出「联机模式」
+  4. 看到「完成」后启动游戏，主菜单中会出现「联机模式」
 
   装完可以打开 游戏目录\\IFZ.ModPack\\install-report.txt 看自检结果。
   里面每一条都应该是 [OK]，最后一行是「结论: OK」。
@@ -79,18 +82,25 @@ README_TXT = """IFZ.ModPack —— 安装说明
   一次都搜不到房间时：先看是不是被防火墙拦了，再让房主把 IP 和端口直接发你，
   主菜单的联机面板可以手动填地址，这条路不经过大厅。
 
-五、日志与反馈
+五、联机入房流程
+  房主：选择开房，正常开新游戏或读档，再把房间号发给朋友。
+  客人：选择房间或输入房间号开始加入，连接后自动加载房主城市，不要自行选图。
+  完整同步后，老玩家恢复原殖民地；新玩家通过原生界面选择并确认自己的总部。
+  同时在线最多 8 人（含房主），每人保留独立殖民地；正式同盟需要双方确认。
+  所有人须使用同一份正式版本 DLL 和相同游戏版本。
+
+六、日志与反馈
   日志在 游戏目录/IFZ.ModPack.log
   遇到问题请把这份日志和 IFZ.ModPack/install-report.txt 一起发给作者，
   两份都做过脱敏。
 
-六、隐私
+七、隐私
   本模组会收集运行日志（错误、联机状态、环境信息）用于排查问题。
   不收集：用户名、完整 IP、Steam ID、房间名、存档内容。
   关闭方式：打开 游戏目录/IFZ.ModPack/modpack.json，
   把 "Telemetry" 里的 "Enabled" 改成 false。
 
-七、授权
+八、授权
   GPL-3.0。源码：https://github.com/ruoxinzhi/ifz-modpack
 """
 
@@ -171,6 +181,9 @@ def main():
         raise SystemExit("缺少 Harmony 依赖 %s" % HARMONY)
 
     ver = version()
+    notes = ROOT / "docs" / ("RELEASE-%s.md" % ver)
+    if not notes.is_file():
+        raise SystemExit("缺少当前版本完整更新说明：%s" % notes)
     DIST.mkdir(exist_ok=True)
     for name in ("install.cmd", "uninstall.cmd", "install.ps1"):
         src = RELEASE_SRC / name
@@ -197,9 +210,11 @@ def main():
         raise SystemExit("install.ps1 里找不到 version = \"...\"，无法同步版本号")
     ps1.write_text(ps1_text, encoding="utf-8-sig")
 
-    (stage / "README.txt").write_text(README_TXT, encoding="utf-8-sig", newline="\r\n")
+    readme = README_TXT.replace("IFZ.ModPack —— 安装说明", "IFZ.ModPack %s —— 安装说明" % ver, 1)
+    (stage / "README.txt").write_text(readme, encoding="utf-8-sig", newline="\r\n")
+    (stage / "CHANGELOG.md").write_text(notes.read_text(encoding="utf-8"), encoding="utf-8-sig", newline="\n")
 
-    packaged = [p.name for p in stage.iterdir()] + ["README.txt"]
+    packaged = [p.name for p in stage.iterdir()]
     verify_dependencies(stage / "IFZ.ModPack.dll", packaged)
 
     zip_path = DIST / ("IFZ.ModPack-v%s.zip" % ver)
@@ -211,9 +226,9 @@ def main():
     shutil.rmtree(stage)
 
     size = zip_path.stat().st_size
-    print("[release] %s  (%.1f KB, %d 个文件)" % (zip_path.name, size / 1024.0, 7))
+    print("[release] %s  (%.1f KB, %d 个文件)" % (zip_path.name, size / 1024.0, len(packaged)))
     print("[release] 内容: install.cmd / uninstall.cmd / install.ps1 / "
-          "IFZ.ModPack.dll / 0Harmony.dll / modpack.json / README.txt")
+          "IFZ.ModPack.dll / 0Harmony.dll / modpack.json / README.txt / CHANGELOG.md")
 
     # 裸 DLL 一起放进 dist：游戏内更新器优先拉它（不用解包），README 里也让人能
     # 手动替换。发布时两个附件都传上去。

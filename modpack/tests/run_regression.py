@@ -3516,8 +3516,8 @@ def main():
         with zipfile.ZipFile(zip_path) as zf:
             names = zf.namelist()
         check("Stage 121 the zip carries both assemblies",
-              "0Harmony.dll" in names and "IFZ.ModPack.dll" in names
-              and len(names) == 7,
+              set(names) == {"0Harmony.dll", "IFZ.ModPack.dll", "install.cmd", "uninstall.cmd",
+                             "install.ps1", "modpack.json", "README.txt", "CHANGELOG.md"},
               "entries=%d" % len(names))
 
     check("Stage 121 the release installer copies and registers harmony",
