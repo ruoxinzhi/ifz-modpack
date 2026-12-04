@@ -902,6 +902,7 @@ public static class Program
 
     public static int Main()
     {
+        Console.OutputEncoding = new System.Text.UTF8Encoding(false);
         SilenceTelemetry();
         string root = Path.Combine(Path.GetTempPath(), "ifz-harness-" + Guid.NewGuid().ToString("N"));
         string data = Path.Combine(root, "Infection Free Zone_Data");

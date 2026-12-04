@@ -299,6 +299,7 @@ namespace Steamworks
     }
     public static class SteamNetworking
     {
+        public static Func<CSteamID, byte[], uint, EP2PSend, int, bool> SendPacket;
         public static readonly HashSet<ulong> Accepted = new HashSet<ulong>();
         public static readonly HashSet<ulong> Closed = new HashSet<ulong>();
         public static bool AcceptP2PSessionWithUser(CSteamID id) { Accepted.Add(id.m_SteamID); return true; }
@@ -308,7 +309,7 @@ namespace Steamworks
         public static bool ReadP2PPacket(byte[] data, uint count, out uint size, out CSteamID id, int channel)
         { size = 0; id = default(CSteamID); return false; }
         public static bool SendP2PPacket(CSteamID id, byte[] data, uint count, EP2PSend kind, int channel)
-        { return true; }
+        { return SendPacket == null || SendPacket(id, data, count, kind, channel); }
     }
     public sealed class Callback<T> : IDisposable
     {

@@ -30,12 +30,12 @@ namespace IFZ.ModPack
     /// on both screens.
     ///
     /// Bandwidth is bounded: the host sends at most MaxPerTick people per tick, walking
-    /// the roster in a ring, so every person is refreshed several times per second
-    /// without one frame carrying thousands of records.
+    /// the roster in a ring, so moving people are sampled frequently while unchanged
+    /// people need only a periodic correction.
     /// </summary>
     public static class NetUnits
     {
-        /// <summary>People per message. 400 x ~14 bytes ≈ 5.6 kB per tick.</summary>
+        /// <summary>Maximum people examined and sent per normal poll.</summary>
         public static int MaxPerTick = 400;
 
         private static Type _characterType;
@@ -49,6 +49,8 @@ namespace IFZ.ModPack
 
         private static readonly Dictionary<string, object> Index = new Dictionary<string, object>();
         private static readonly Dictionary<string, float> Definitions = new Dictionary<string, float>();
+        private static readonly Dictionary<string, UnitState> LastSentState = new Dictionary<string, UnitState>();
+        private static readonly Dictionary<string, float> LastSentAt = new Dictionary<string, float>();
         private static readonly Dictionary<string, UnitState> Pending = new Dictionary<string, UnitState>();
         private static readonly Dictionary<string, bool> Roles = new Dictionary<string, bool>();
         private static readonly List<object> RosterCache = new List<object>();
@@ -77,6 +79,7 @@ namespace IFZ.ModPack
         public static int RosterRefreshes { get { return _rosterRefreshes; } }
         public const float RosterCacheIntervalSeconds = 0.5f;
         public const float DefinitionRefreshSeconds = 15f;
+        public const float PositionRefreshSeconds = 5f;
 
         public static bool ShouldRefreshRosterCache(float now, float last, float interval, bool force)
         {
@@ -140,6 +143,7 @@ namespace IFZ.ModPack
             _bound = false;
             Index.Clear();
             Definitions.Clear(); Pending.Clear();
+            LastSentState.Clear(); LastSentAt.Clear();
             Roles.Clear();
             RosterCache.Clear();
             CombatRosterCache.Clear();
@@ -162,8 +166,8 @@ namespace IFZ.ModPack
         // ------------------------------------------------------------- host side
 
         /// <summary>
-        /// The next slice of people for the wire. A ring over the roster keeps one
-        /// message small while still refreshing everybody several times a second.
+        /// Sample the next slice, sending only changes or wall-clock corrections.
+        /// Private join snapshots never advance this room-wide broadcast baseline.
         /// </summary>
         public static List<UnitState> Collect()
         {
@@ -171,6 +175,7 @@ namespace IFZ.ModPack
             if (!_bound) return result;
             List<object> all = CachedRoster(false);
             if (all.Count == 0) return result;
+            float now = UnityEngine.Time.unscaledTime;
             int start, take;
             NextWindow(all.Count, _cursor, MaxPerTick, out start, out take);
             _cursor = (start + take) % all.Count;
@@ -179,7 +184,21 @@ namespace IFZ.ModPack
                 object character = all[(start + i) % all.Count];
                 if (character == null) continue;
                 UnitState state = Describe(character);
-                if (state != null) result.Add(state);
+                if (state == null) continue;
+                UnitState previous; float sentAt;
+                bool refresh = !LastSentAt.TryGetValue(state.Id, out sentAt)
+                    || now - sentAt >= PositionRefreshSeconds || now < sentAt;
+                bool changed = !LastSentState.TryGetValue(state.Id, out previous)
+                    || NetFixed.FromMeters(state.X) != NetFixed.FromMeters(previous.X)
+                    || NetFixed.FromMeters(state.Z) != NetFixed.FromMeters(previous.Z)
+                    || state.Owner != previous.Owner || state.Soldier != previous.Soldier
+                    || !string.IsNullOrEmpty(state.Info);
+                if (!changed && !refresh) continue;
+                result.Add(state);
+                LastSentState[state.Id] = new UnitState
+                { Id = state.Id, X = state.X, Z = state.Z, Owner = state.Owner, Soldier = state.Soldier };
+                LastSentAt[state.Id] = now;
+                if (!string.IsNullOrEmpty(state.Info)) Definitions[state.Id] = now;
             }
             return result;
         }
@@ -236,7 +255,6 @@ namespace IFZ.ModPack
                 {
                     object data = GameBridge.Member(character, "CharacterInfo");
                     if (data != null) info = Newtonsoft.Json.JsonConvert.SerializeObject(data);
-                    Definitions[id] = now;
                 }
                 return new UnitState { Id = id, X = x, Z = z, Owner = NetPopulation.OwnerOf(character),
                     Info = info, Soldier = Convert.ToBoolean(GameBridge.Member(character, "IsSoldier") ?? false) };
@@ -391,6 +409,7 @@ namespace IFZ.ModPack
                 Gather(GatherCache);
                 RosterCache.Clear();
                 RosterCache.AddRange(GatherCache);
+                PruneSentState();
                 CombatRosterCache.Clear();
                 CombatRosterCache.AddRange(RosterCache);
                 for (int i = 0; i < CombatRosterCache.Count; i++) RosterSeen.Add(CombatRosterCache[i]);
@@ -403,6 +422,25 @@ namespace IFZ.ModPack
                 _rosterRefreshes++;
             }
             return RosterCache;
+        }
+
+        private static void PruneSentState()
+        {
+            if (LastSentState.Count == 0) return;
+            var live = new HashSet<string>(StringComparer.Ordinal);
+            foreach (object character in RosterCache)
+            {
+                try
+                {
+                    string id = _id.GetValue(character, null) as string;
+                    if (!string.IsNullOrEmpty(id)) live.Add(id);
+                }
+                catch (Exception) { }
+            }
+            var dead = new List<string>();
+            foreach (string id in LastSentState.Keys) if (!live.Contains(id)) dead.Add(id);
+            foreach (string id in dead)
+            { LastSentState.Remove(id); LastSentAt.Remove(id); Definitions.Remove(id); }
         }
 
         private static void AddGroupCharacters(string controllerName, string listName,

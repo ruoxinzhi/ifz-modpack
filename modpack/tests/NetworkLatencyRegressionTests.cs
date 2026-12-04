@@ -1,0 +1,388 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Reflection;
+using IFZ.ModPack;
+using UnityEngine;
+using Object = UnityEngine.Object;
+
+internal static class NetworkLatencyRegressionTests
+{
+    private const BindingFlags Hidden = BindingFlags.Static | BindingFlags.NonPublic;
+
+    private sealed class Squad : Gameplay.Units.Group
+    {
+        public List<object> Characters { get; } = new List<object>();
+    }
+
+    private sealed class CombatCitizens
+    {
+        public List<Gameplay.Units.Characters.Character> Citizens { get; } =
+            new List<Gameplay.Units.Characters.Character>();
+    }
+
+    public static void Run(Action<string, bool, string> check)
+    {
+        GroupDelivery(check);
+        ResidentDelivery(check);
+        CombatDelivery(check);
+        SteamSendFailure(check);
+    }
+
+    private sealed class Link : INetLink
+    {
+        public readonly List<NetMessage> Sent = new List<NetMessage>();
+        public readonly Queue<NetMessage> Incoming = new Queue<NetMessage>();
+        public bool Connected { get { return true; } }
+        public bool HasPendingMessages { get { return Incoming.Count > 0; } }
+        public float RttMs { get { return 0f; } }
+        public event Action<string> OnDropped { add { } remove { } }
+        public void Send(NetMessage message) { Sent.Add(message); }
+        public bool TryReceive(out NetMessage message)
+        { message = Incoming.Count == 0 ? null : Incoming.Dequeue(); return message != null; }
+        public void Tick(float dt) { }
+        public void OnPong(ushort id) { }
+        public void Dispose() { }
+    }
+
+    private static Dictionary<FieldInfo, object> SaveFields(Type type)
+    {
+        var saved = new Dictionary<FieldInfo, object>();
+        foreach (FieldInfo field in type.GetFields(Hidden | BindingFlags.Public))
+            if (!field.IsInitOnly && !field.IsLiteral) saved[field] = field.GetValue(null);
+        return saved;
+    }
+
+    private static void Set(Type type, string name, object value)
+    { type.GetField(name, Hidden).SetValue(null, value); }
+
+    private static void Restore(Dictionary<FieldInfo, object> saved)
+    { foreach (var field in saved) field.Key.SetValue(null, field.Value); }
+
+    private static void GroupDelivery(Action<string, bool, string> check)
+    {
+        var saved = SaveFields(typeof(NetGroups));
+        var handles = (Dictionary<object, int>)typeof(NetHost).GetField("Handles", Hidden).GetValue(null);
+        var byHandle = (Dictionary<int, object>)typeof(NetHost).GetField("ByHandle", Hidden).GetValue(null);
+        var oldHandles = new Dictionary<object, int>(handles);
+        var oldByHandle = new Dictionary<int, object>(byHandle);
+        object oldNextHandle = typeof(NetHost).GetField("_nextHandle", Hidden).GetValue(null);
+        var coopFields = SaveFields(typeof(NetCoop));
+        var owners = (IDictionary)typeof(NetCoop).GetField("SquadOwner", Hidden).GetValue(null);
+        var colonies = (IDictionary)typeof(NetCoop).GetField("Colonies", Hidden).GetValue(null);
+        var oldOwners = new Hashtable(owners); var oldColonies = new Hashtable(colonies);
+        var colonyHandles = new Dictionary<List<int>, int[]>();
+        foreach (object colony in colonies.Values)
+        {
+            var list = (List<int>)colony.GetType().GetField("SquadHandles").GetValue(colony);
+            colonyHandles[list] = list.ToArray();
+        }
+        Object[] scenes;
+        bool hadScenes = Resources.All.TryGetValue(typeof(Zenject.SceneContext), out scenes);
+        float oldNow = Controllers.Time.TimeController.GameplayTime, oldWall = Time.unscaledTime;
+        var controller = new Gameplay.Units.SquadsController();
+        var scene = new Zenject.SceneContext();
+        scene.Container.Values[typeof(Gameplay.Units.SquadsController)] = controller;
+        try
+        {
+            Resources.All[typeof(Zenject.SceneContext)] = new Object[] { scene };
+            GameBridge.ClearResolveCache(); NetGroups.Unbind();
+            Set(typeof(NetGroups), "_bound", true);
+            Set(typeof(NetGroups), "_id", typeof(Gameplay.Units.Group).GetProperty("Id"));
+            Set(typeof(NetGroups), "_type", typeof(Gameplay.Units.Group).GetProperty("Type"));
+            Set(typeof(NetGroups), "_characters", typeof(Squad).GetProperty("Characters"));
+            Set(typeof(NetGroups), "_groups", null);
+            Set(typeof(NetGroups), "_transform", typeof(Component).GetProperty("transform"));
+            Set(typeof(NetGroups), "_position", typeof(Transform).GetProperty("position"));
+            NetGroups.MaxPerMessage = 64; Time.unscaledTime = 10f;
+            Controllers.Time.TimeController.GameplayTime = 10f;
+            for (int i = 0; i < 200; i++)
+                controller.StubSquads.Add(new Squad { Id = "latency-squad-" + i, Type = "squad",
+                    transform = new Transform { position = new Vector3(i, 0f, 0f) } });
+            var received = new HashSet<string>(); bool bounded = true;
+            for (int frame = 0; frame < 4; frame++)
+            {
+                foreach (var group in controller.StubSquads)
+                {
+                    Vector3 p = group.transform.position;
+                    group.transform.position = new Vector3(p.x + 1f, p.y, p.z);
+                }
+                List<GroupState> packet = NetGroups.Collect();
+                bounded &= packet.Count <= 64;
+                foreach (GroupState group in packet) received.Add(group.Id);
+            }
+            check("同步延迟：两百支持续移动队伍四轮内全部送达且每包仍有上限",
+                bounded && received.Count == 200, "received=" + received.Count + "/200");
+
+            List<GroupState> full = NetGroups.Collect(true);
+            check("入房同步：私人队伍快照包含限额以后的全部队伍",
+                full.Count == 200, "snapshot=" + full.Count + "/200");
+            var link = new Link();
+            using (var session = new NetSession(NetRole.Host, "latency-regression") { Diagnostic = true })
+            {
+                session.SeatFor = delegate { return "p1"; };
+                session.HostOn(link, 42);
+                link.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
+                    .I32(NetSession.ProtoVersion).Text("latency-regression").Text("guest")
+                    .Text("").Text("").Text("latency-guest").Build()));
+                session.Tick(0.01f); link.Sent.Clear();
+                typeof(NetPatches).GetMethod("SendInitialState", Hidden).Invoke(null, new object[] { session });
+                int packets = 0; var joined = new HashSet<string>(); bool packetCap = true;
+                foreach (NetMessage message in link.Sent)
+                {
+                    if (message.Type != NetMsg.Groups) continue;
+                    List<GroupState> decoded = NetCmd.DecGroups(message.Payload);
+                    packetCap &= decoded.Count <= 64; packets++;
+                    foreach (GroupState group in decoded) joined.Add(group.Id);
+                }
+                check("入房同步：真实会话将两百支队伍完整拆成四包",
+                    packetCap && packets == 4 && joined.Count == 200,
+                    "packets=" + packets + " received=" + joined.Count + "/200");
+            }
+
+            controller.StubSquads.RemoveRange(1, 199); NetGroups.Reset();
+            NetGroups.Collect();
+            controller.StubSquads[0].transform.position = new Vector3(999f, 0f, 2f);
+            NetGroups.Collect(true);
+            List<GroupState> existingGuest = NetGroups.Collect();
+            check("入房同步：私人快照不能吞掉已有客人尚未收到的队伍移动",
+                existingGuest.Count == 1 && existingGuest[0].X == 999f,
+                "newcomer snapshots cannot advance the room broadcast baseline");
+
+            Time.unscaledTime = 16f;
+            List<GroupState> pausedResync = NetGroups.Collect();
+            check("暂停同步：游戏时钟不动时仍按实际时间补发队伍状态",
+                pausedResync.Count == 1, "gameplay time remains 10 while wall time reaches 16");
+            check("队伍同步：校准后静止队伍不占用下一轮带宽", NetGroups.Collect().Count == 0,
+                "refresh must not turn into continuous full snapshots");
+            NetGroups.Reset();
+            check("队伍同步：换世界重置后相同队伍仍重新发送", NetGroups.Collect().Count == 1,
+                "a previous room's baseline cannot suppress a new world");
+        }
+        finally
+        {
+            NetGroups.Unbind(); Restore(saved);
+            handles.Clear(); foreach (var item in oldHandles) handles.Add(item.Key, item.Value);
+            byHandle.Clear(); foreach (var item in oldByHandle) byHandle.Add(item.Key, item.Value);
+            Set(typeof(NetHost), "_nextHandle", oldNextHandle);
+            owners.Clear(); foreach (DictionaryEntry entry in oldOwners) owners.Add(entry.Key, entry.Value);
+            colonies.Clear(); foreach (DictionaryEntry entry in oldColonies) colonies.Add(entry.Key, entry.Value);
+            foreach (var entry in colonyHandles) { entry.Key.Clear(); entry.Key.AddRange(entry.Value); }
+            Restore(coopFields);
+            if (hadScenes) Resources.All[typeof(Zenject.SceneContext)] = scenes;
+            else Resources.All.Remove(typeof(Zenject.SceneContext));
+            GameBridge.ClearResolveCache(); Controllers.Time.TimeController.GameplayTime = oldNow;
+            Time.unscaledTime = oldWall;
+        }
+    }
+
+    private static void ResidentDelivery(Action<string, bool, string> check)
+    {
+        var saved = SaveFields(typeof(NetUnits));
+        var owners = (Dictionary<string, string>)typeof(NetPopulation).GetField("People", Hidden).GetValue(null);
+        var oldOwners = new Dictionary<string, string>(owners);
+        Object[] scenes;
+        bool hadScenes = Resources.All.TryGetValue(typeof(Zenject.SceneContext), out scenes);
+        float oldWall = Time.unscaledTime;
+        var citizens = new Controllers.CharacterLogic.CitizensController();
+        var scene = new Zenject.SceneContext();
+        scene.Container.Values[typeof(Controllers.CharacterLogic.CitizensController)] = citizens;
+        try
+        {
+            Resources.All[typeof(Zenject.SceneContext)] = new Object[] { scene };
+            GameBridge.ClearResolveCache(); NetUnits.Unbind();
+            Set(typeof(NetUnits), "_bound", true);
+            Set(typeof(NetUnits), "_id", typeof(PopulationRegressionTests.Resident).GetProperty("Id"));
+            Set(typeof(NetUnits), "_position", typeof(PopulationRegressionTests.Resident).GetProperty("Position"));
+            Set(typeof(NetUnits), "_transform", null);
+            Set(typeof(NetUnits), "_citizens", typeof(Controllers.CharacterLogic.CitizensController).GetProperty("Citizens"));
+            Set(typeof(NetUnits), "_workers", null);
+            NetUnits.MaxPerTick = 400; Time.unscaledTime = 20f;
+            var person = new PopulationRegressionTests.Resident { Id = "latency-person",
+                CharacterInfo = new { CharacterId = "latency-person", Age = 32 } };
+            citizens.Citizens.Add(person);
+            List<UnitState> first = NetUnits.Collect();
+            check("居民同步：首次发送创建资料而静止居民不占下一轮带宽",
+                first.Count == 1 && !string.IsNullOrEmpty(first[0].Info) && NetUnits.Collect().Count == 0,
+                "unchanged people should leave queue capacity for actions and moving units");
+            person.Position = new Vector3(41f, 0f, 52f);
+            List<UnitState> moved = NetUnits.Collect();
+            check("居民同步：位置变化仍在下一轮准确发送",
+                moved.Count == 1 && moved[0].X == 41f && moved[0].Z == 52f, "a stationary baseline cannot suppress movement");
+            Time.unscaledTime = 26f;
+            check("居民同步：静止居民定期补发以修复本地漂移",
+                NetUnits.Collect().Count == 1, "wall-clock refresh remains active while the game is paused");
+            person.IsSoldier = true;
+            List<UnitState> role = NetUnits.Collect();
+            check("居民同步：原地转职必须立即发送", role.Count == 1 && role[0].Soldier, "role changes are gameplay changes");
+            person.Position = new Vector3(41.001f, 0f, 52.001f);
+            check("居民同步：线上厘米坐标没有改变时不重复发送", NetUnits.Collect().Count == 0,
+                "sub-centimetre float noise must not occupy the transport");
+            owners[person.Id] = "p1";
+            List<UnitState> ownership = NetUnits.Collect();
+            check("居民同步：原地归属变化不能被位置过滤吞掉",
+                ownership.Count == 1 && ownership[0].Owner == "p1", "ownership is part of the wire state");
+
+            citizens.Citizens.Add(new PopulationRegressionTests.Resident { Id = "latency-newborn",
+                CharacterInfo = new { CharacterId = "latency-newborn", Age = 1 } });
+            NetUnits.CollectFull();
+            List<UnitState> afterJoin = NetUnits.Collect();
+            UnitState newborn = afterJoin.Find(p => p.Id == "latency-newborn");
+            check("居民同步：新客人私人快照不能吞掉其他客人的新居民创建资料",
+                newborn != null && !string.IsNullOrEmpty(newborn.Info), "private serialization cannot consume the shared definition refresh");
+
+            citizens.Citizens.Clear();
+            for (int i = 0; i < 1000; i++) citizens.Citizens.Add(new PopulationRegressionTests.Resident
+            { Id = "latency-load-" + i, CharacterInfo = new { CharacterId = "latency-load-" + i, Age = 30 } });
+            NetUnits.CollectFull();
+            long actual = 0, unfiltered = 0; int sent = 0;
+            for (int tick = 0; tick < 100; tick++)
+            {
+                Time.unscaledTime = 30f + tick * 0.1f;
+                List<UnitState> packet = NetUnits.Collect(); sent += packet.Count;
+                if (packet.Count > 0) actual += NetCmd.EncUnits(packet).Payload.Length;
+                var all = new List<UnitState>();
+                for (int i = 0; i < 400; i++) all.Add(new UnitState { Id = "latency-load-" + ((tick * 400 + i) % 1000) });
+                unfiltered += NetCmd.EncUnits(all).Payload.Length;
+            }
+            check("居民带宽：千人静止十秒在保留补发时至少减少八成位置流量",
+                sent >= 2000 && actual * 5 < unfiltered,
+                "sent=" + sent + " filteredBytes=" + actual + " previousPositionBytes=" + unfiltered);
+            citizens.Citizens.Clear(); Time.unscaledTime = 42f; NetUnits.Collect();
+            var replacement = new PopulationRegressionTests.Resident { Id = "latency-load-0",
+                CharacterInfo = new { CharacterId = "latency-load-0", Age = 30 } };
+            citizens.Citizens.Add(replacement); NetUnits.CollectFull();
+            List<UnitState> recreated = NetUnits.Collect();
+            check("居民同步：离开名单的旧基线被回收，同身份人物重新出现会附带创建资料",
+                recreated.Count == 1 && !string.IsNullOrEmpty(recreated[0].Info), "stale records cannot suppress recreation");
+            Time.unscaledTime = 58f;
+            replacement.CharacterInfo = new { CharacterId = "latency-load-0", Age = 31 };
+            List<UnitState> definition = NetUnits.Collect();
+            check("居民同步：位置不变时人物资料仍按周期刷新",
+                definition.Count == 1 && definition[0].Info.Contains("31"), "metadata refresh survives position filtering");
+            NetUnits.Unbind(); Set(typeof(NetUnits), "_bound", true);
+            List<UnitState> reloaded = NetUnits.Collect();
+            check("居民同步：换世界后同身份人物重新发送创建资料",
+                reloaded.Count == 1 && !string.IsNullOrEmpty(reloaded[0].Info), "unbind must discard broadcast and definition baselines");
+        }
+        finally
+        {
+            NetUnits.Unbind(); Restore(saved); Time.unscaledTime = oldWall;
+            owners.Clear(); foreach (var entry in oldOwners) owners.Add(entry.Key, entry.Value);
+            if (hadScenes) Resources.All[typeof(Zenject.SceneContext)] = scenes;
+            else Resources.All.Remove(typeof(Zenject.SceneContext));
+            GameBridge.ClearResolveCache();
+        }
+    }
+
+    private static void CombatDelivery(Action<string, bool, string> check)
+    {
+        var saved = SaveFields(typeof(NetCombat));
+        var unitFields = SaveFields(typeof(NetUnits));
+        Object[] scenes;
+        bool hadScenes = Resources.All.TryGetValue(typeof(Zenject.SceneContext), out scenes);
+        float oldWall = Time.unscaledTime, oldNow = Controllers.Time.TimeController.GameplayTime;
+        var citizens = new CombatCitizens();
+        var scene = new Zenject.SceneContext();
+        scene.Container.Values[typeof(Controllers.CharacterLogic.CitizensController)] = citizens;
+        try
+        {
+            Resources.All[typeof(Zenject.SceneContext)] = new Object[] { scene };
+            GameBridge.ClearResolveCache(); NetUnits.Unbind(); NetCombat.Reset();
+            Set(typeof(NetUnits), "_bound", true);
+            Set(typeof(NetUnits), "_id", typeof(Gameplay.Units.Characters.Character).GetProperty("Id"));
+            Set(typeof(NetUnits), "_citizens", typeof(CombatCitizens).GetProperty("Citizens"));
+            Set(typeof(NetUnits), "_workers", null);
+            NetCombat.Bind(); NetCombat.MaxPerTick = 96; NetCombat.MaxExaminedPerTick = 256;
+            Time.unscaledTime = 10f; Controllers.Time.TimeController.GameplayTime = 10f;
+            var roster = new List<object>();
+            for (int i = 0; i < 130; i++)
+            {
+                var character = new Gameplay.Units.Characters.Character { Id = "latency-health-" + i };
+                roster.Add(character); citizens.Citizens.Add(character);
+            }
+            int fullCount = NetCombat.CollectFrom(roster).Count + NetCombat.CollectFrom(roster).Count;
+            int repeated = NetCombat.CollectFrom(roster).Count;
+            check("伤势同步：跨包全量补发扫完一轮即停止，不重复绕圈",
+                fullCount == 130 && repeated == 0, "initial=" + fullCount + " repeated=" + repeated);
+            NetCombat.Reset();
+            var one = new List<object> { roster[0] }; NetCombat.CollectFrom(one);
+            ((Gameplay.Units.Characters.Character)roster[0]).Health.SetHp(37f);
+            NetCombat.CollectFull();
+            List<CombatState> change = NetCombat.CollectFrom(one);
+            check("伤势同步：新客人快照不能吞掉其他客人待收的扣血",
+                change.Count == 1 && Math.Abs(change[0].Hp01 - 0.37f) < 0.001f,
+                "a private join snapshot cannot acknowledge room-wide health updates");
+            Time.unscaledTime = 20f;
+            check("伤势同步：暂停时仍按实际时间补发校准", NetCombat.CollectFrom(one).Count == 1,
+                "gameplay time stays 10 while wall time reaches 20");
+        }
+        finally
+        {
+            NetCombat.Unbind(); Restore(saved); NetUnits.Unbind(); Restore(unitFields);
+            Time.unscaledTime = oldWall; Controllers.Time.TimeController.GameplayTime = oldNow;
+            if (hadScenes) Resources.All[typeof(Zenject.SceneContext)] = scenes;
+            else Resources.All.Remove(typeof(Zenject.SceneContext));
+            GameBridge.ClearResolveCache();
+        }
+    }
+
+    private static void SteamSendFailure(Action<string, bool, string> check)
+    {
+        bool running = Steamworks.SteamAPI.Running;
+        var oldSender = Steamworks.SteamNetworking.SendPacket;
+        bool closedBefore = Steamworks.SteamNetworking.Closed.Contains(798);
+        try
+        {
+            Steamworks.SteamAPI.Running = true; SteamBridge.Rebond();
+            using (var receiver = new SteamLink(797, true))
+            using (var sender = new SteamLink(797, false))
+            {
+                int attempts = 0; bool reliable = true;
+                Steamworks.SteamNetworking.SendPacket = delegate(Steamworks.CSteamID id, byte[] data, uint count, Steamworks.EP2PSend mode, int channel)
+                {
+                    attempts++; reliable &= id.m_SteamID == 797 && mode == Steamworks.EP2PSend.Reliable && channel == 0;
+                    receiver.Consume(data, (int)count); return true;
+                };
+                byte[] payload = new byte[SteamBridge.ChunkBytes * 2 + 31];
+                for (int i = 0; i < payload.Length; i++) payload[i] = (byte)(i % 251);
+                sender.Send(new NetMessage(NetMsg.Snapshot, payload));
+                NetMessage received; bool equal = receiver.TryReceive(out received)
+                    && received.Type == NetMsg.Snapshot && received.Payload.Length == payload.Length;
+                for (int i = 0; equal && i < payload.Length; i++) equal &= payload[i] == received.Payload[i];
+                check("Steam发送：正常可靠分片仍完整到达并保持原协议",
+                    equal && reliable && attempts == 3 && sender.Connected, "chunks=" + attempts);
+            }
+            using (var sender = new SteamLink(796, false))
+            {
+                int attempts = 0, drops = 0; string reason = "";
+                sender.OnDropped += delegate(string why) { drops++; reason = why; };
+                Steamworks.SteamNetworking.SendPacket = delegate { return ++attempts != 2; };
+                sender.Send(new NetMessage(NetMsg.Snapshot, new byte[SteamBridge.ChunkBytes * 3]));
+                sender.Send(NetMessage.Ping(5));
+                check("Steam发送：中途拒收立即停止后续分片并只报告一次断线",
+                    sender.Closed && attempts == 2 && drops == 1 && reason.Contains("send"),
+                    "attempts=" + attempts + " drops=" + drops + " reason=" + reason);
+            }
+            using (var session = new NetSession(NetRole.Client, "latency-regression") { Diagnostic = true })
+            {
+                int attempts = 0, drops = 0; string reason = "";
+                Steamworks.SteamNetworking.SendPacket = delegate { attempts++; return false; };
+                session.OnPeerLeft += delegate(string why) { drops++; reason = why; };
+                session.JoinOn(new SteamLink(798, false), 42);
+                session.Tick(0.01f); session.Tick(0.01f);
+                check("Steam发送：握手首包被拒能在下次会话轮询报告真实原因并释放会话",
+                    session.Phase == NetPhase.Dropped && attempts == 1 && drops == 1
+                    && reason.Contains("send") && Steamworks.SteamNetworking.Closed.Contains(798),
+                    "phase=" + session.Phase + " attempts=" + attempts + " reason=" + reason);
+            }
+        }
+        finally
+        {
+            Steamworks.SteamNetworking.SendPacket = oldSender; Steamworks.SteamAPI.Running = running;
+            if (!closedBefore) Steamworks.SteamNetworking.Closed.Remove(798);
+            Steamworks.SteamNetworking.Closed.Remove(796); Steamworks.SteamNetworking.Closed.Remove(797);
+            SteamBridge.Rebond();
+        }
+    }
+}

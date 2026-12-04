@@ -834,7 +834,7 @@ namespace IFZ.ModPack
             // mirrored handle table on a guest.
             NetPvp.Snapshot = delegate
             {
-                return _hosting ? NetGroups.Collect() : NetGroups.Mirror();
+                return _hosting ? NetGroups.Collect(true) : NetGroups.Mirror();
             };
             NetWar.Snapshot = NetPvp.Snapshot;
             NetEvents.Broadcast = delegate(NetMessage m)
@@ -873,7 +873,7 @@ namespace IFZ.ModPack
             // Convoys read the same view and drive squads through the same native move.
             NetTrade.Snapshot = delegate
             {
-                return _hosting ? NetGroups.Collect() : NetGroups.Mirror();
+                return _hosting ? NetGroups.Collect(true) : NetGroups.Mirror();
             };
             NetTrade.OrderMove = delegate(int handle, float tx, float tz)
             {
@@ -949,7 +949,7 @@ namespace IFZ.ModPack
             // mirrored handle table on a guest.
             NetPvp.Snapshot = delegate
             {
-                return _hosting ? NetGroups.Collect() : NetGroups.Mirror();
+                return _hosting ? NetGroups.Collect(true) : NetGroups.Mirror();
             };
             int pvpHooks = NetPvp.Apply();
 
@@ -2734,7 +2734,9 @@ namespace IFZ.ModPack
             for (int i = 0; i < people.Count; i += 64)
                 s.SendTo(NetCmd.EncUnits(people.GetRange(i, Math.Min(64, people.Count-i))));
             List<GroupState> joinedGroups = NetGroups.Collect(true);
-            if (joinedGroups.Count > 0) s.SendTo(NetCmd.EncGroups(joinedGroups));
+            int groupBatch = Math.Min(ushort.MaxValue, Math.Max(1, NetGroups.MaxPerMessage));
+            for (int i = 0; i < joinedGroups.Count; i += groupBatch)
+                s.SendTo(NetCmd.EncGroups(joinedGroups.GetRange(i, Math.Min(groupBatch, joinedGroups.Count - i))));
             foreach (WaveState wave in NetHorde.Collect()) s.SendTo(NetCmd.EncWave(wave));
             List<CombatState> joinedWounds = NetCombat.CollectFull();
             if (joinedWounds.Count > 0) s.SendTo(NetCmd.EncCombat(joinedWounds));

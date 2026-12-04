@@ -62,7 +62,10 @@ namespace IFZ.ModPack
         /// <summary>Last state actually put on the wire, by group id.</summary>
         private static readonly Dictionary<string, GroupState> LastSentState =
             new Dictionary<string, GroupState>(StringComparer.Ordinal);
-        private static float _lastFull = -999f;
+        private static readonly Dictionary<string, float> LastSentAt =
+            new Dictionary<string, float>(StringComparer.Ordinal);
+        private static float _lastPrune = -999f;
+        private static int _cursor;
         /// <summary>How many groups the last Collect() put on the wire.</summary>
         public static int LastSent;
 
@@ -186,7 +189,9 @@ namespace IFZ.ModPack
             // Match NetCombat.Unbind(): a room that ends must not leave the next room
             // a change baseline built from the previous run's squads.
             LastSentState.Clear();
-            _lastFull = -999f;
+            LastSentAt.Clear();
+            _lastPrune = -999f;
+            _cursor = 0;
             LastSent = 0;
             _driven = _spawned = _ordered = _trimmed = _wiped = 0;
             _why = "unbound";
@@ -200,7 +205,9 @@ namespace IFZ.ModPack
             ByHandleMap.Clear();
             HandleIds.Clear();
             LastSentState.Clear();
-            _lastFull = -999f;
+            LastSentAt.Clear();
+            _lastPrune = -999f;
+            _cursor = 0;
             LastSent = 0;
             _driven = _spawned = _ordered = _trimmed = _wiped = 0;
         }
@@ -268,27 +275,43 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
-        /// Collect(true) bypasses the global change cache once for a joining guest. It still
-        /// refreshes that cache (the state really is on the wire now) but does not move the
-        /// periodic full-resync clock, so seating a guest cannot postpone the next heal.
+        /// A private snapshot includes the complete roster without acknowledging any
+        /// room broadcast. Normal polls rotate fairly and refresh each group's state
+        /// on a wall-clock deadline, including while gameplay is paused.
         /// </summary>
         public static List<GroupState> Collect(bool forceFull)
         {
             var result = new List<GroupState>();
-            if (!_bound) { LastSent = 0; return result; }
-            float now = GameBridge.Now;
-            bool full = forceFull || now - _lastFull >= FullResyncSeconds || now < _lastFull;
-            if (full && !forceFull) _lastFull = now;
+            if (!_bound) { if (!forceFull) LastSent = 0; return result; }
             List<object> all = Gather();
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            for (int i = 0; i < all.Count && result.Count < MaxPerMessage; i++)
+            if (forceFull)
             {
-                GroupState state = Describe(all[i]);
+                foreach (object group in all)
+                {
+                    GroupState state = Describe(group);
+                    if (state != null && !string.IsNullOrEmpty(state.Id)) result.Add(state);
+                }
+                return result;
+            }
+            float now = UnityEngine.Time.unscaledTime;
+            if (all.Count == 0)
+            {
+                LastSentState.Clear(); LastSentAt.Clear(); _cursor = 0; LastSent = 0;
+                return result;
+            }
+            int start = _cursor >= 0 && _cursor < all.Count ? _cursor : 0;
+            int examined = 0;
+            int cap = Math.Min(ushort.MaxValue, Math.Max(0, MaxPerMessage));
+            for (; examined < all.Count && result.Count < cap; examined++)
+            {
+                GroupState state = Describe(all[(start + examined) % all.Count]);
                 if (state == null || string.IsNullOrEmpty(state.Id)) continue;
-                seen.Add(state.Id);
                 GroupState prev;
-                bool had = LastSentState.TryGetValue(state.Id, out prev);
-                if (!ShouldSend(state, prev, full) && had) continue;
+                LastSentState.TryGetValue(state.Id, out prev);
+                float sentAt;
+                bool refresh = !LastSentAt.TryGetValue(state.Id, out sentAt)
+                    || now - sentAt >= FullResyncSeconds || now < sentAt;
+                if (!ShouldSend(state, prev, refresh)) continue;
                 result.Add(state);
                 // Store a copy: Describe() hands out a fresh object each collect, and the
                 // cache must not be mutated by the guest-side Apply() path.
@@ -298,18 +321,28 @@ namespace IFZ.ModPack
                     Members = state.Members, Handle = state.Handle, Owner = state.Owner,
                     CharacterIds = (string[])state.CharacterIds.Clone()
                 };
+                LastSentAt[state.Id] = now;
             }
-            // Groups that disappeared must be forgotten here too, otherwise a group
-            // reborn later with the same id might be suppressed against a stale entry.
-            // A forced join pass walks the same roster but must not claim the periodic
-            // heal's dead-entry cleanup: a MaxPerMessage cut would make an unseen squad
-            // look dead and only cost extra packets on the next normal tick.
-            if (full && !forceFull && LastSentState.Count > 0)
+            _cursor = (start + examined) % all.Count;
+            // Only a complete live-id scan can evict dead entries. The send cap must
+            // never make a live squad beyond this packet look dead.
+            if (now - _lastPrune >= FullResyncSeconds || now < _lastPrune)
             {
+                _lastPrune = now;
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (object group in all)
+                {
+                    try
+                    {
+                        string id = _id.GetValue(group, null) as string;
+                        if (!string.IsNullOrEmpty(id)) seen.Add(id);
+                    }
+                    catch (Exception) { }
+                }
                 var dead = new List<string>();
                 foreach (KeyValuePair<string, GroupState> kv in LastSentState)
                     if (!seen.Contains(kv.Key)) dead.Add(kv.Key);
-                for (int i = 0; i < dead.Count; i++) LastSentState.Remove(dead[i]);
+                foreach (string id in dead) { LastSentState.Remove(id); LastSentAt.Remove(id); }
             }
             LastSent = result.Count;
             return result;

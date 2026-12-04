@@ -3145,10 +3145,8 @@ def main():
     groups105 = (MOD / "src" / "NetGroups.cs").read_text(encoding="utf-8")
     patches105 = (MOD / "src" / "NetPatches.cs").read_text(encoding="utf-8")
     check("Stage 105 a standing squad no longer crosses the wire on every tick",
-          "public static bool ShouldSend(GroupState now, GroupState prev)" in groups105
-          and "LastSentState" in groups105
-          and "FullResyncSeconds" in groups105
-          and "if (!ShouldSend(state, prev, full) && had) continue;" in groups105
+          verified("Stage 105 a standing squad is not re-sent on every tick")
+          and verified("队伍同步：校准后静止队伍不占用下一轮带宽")
           and "_groupClock >= 1f / 30f" in patches105,
           "all squads were re-encoded four times a second even when nobody moved")
     check("Stage 105 a wound is caught in the frame it lands",
@@ -3171,8 +3169,8 @@ def main():
           and "public static List<CombatState> CollectFull()" in combat83
           and re.search(r"LastSentState\.Clear\(\);[\s\S]*?_why = \"unbound\";", groups105) is not None
           and verified("殖民地回归：晚加入初始库存属于该客人")
-          and "List<GroupState> joinedGroups = NetGroups.Collect(true);" in patches105
-          and "if (joinedGroups.Count > 0) s.SendTo(NetCmd.EncGroups(joinedGroups));" in patches105
+          and verified("入房同步：真实会话将两百支队伍完整拆成四包")
+          and verified("入房同步：私人快照不能吞掉已有客人尚未收到的队伍移动")
           and "List<CombatState> joinedWounds = NetCombat.CollectFull();" in patches105
           and "if (joinedWounds.Count > 0) s.SendTo(NetCmd.EncCombat(joinedWounds));" in patches105,
           "a newcomer waited for the next periodic full resync to see the real state")

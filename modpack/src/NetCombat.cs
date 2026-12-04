@@ -33,7 +33,7 @@ namespace IFZ.ModPack
         public static int MaxExaminedPerTick = 256;
         /// <summary>Ignore rounding noise; 1% of max hp is one visible pixel on the bar.</summary>
         public static float ChangeEpsilon = 0.01f;
-        /// <summary>Correct any drift with a full pass this often (game seconds).</summary>
+        /// <summary>Correct any drift with a full pass this often (real seconds).</summary>
         public static float FullResyncSeconds = 8f;
 
         private static Type _characterType;
@@ -58,6 +58,7 @@ namespace IFZ.ModPack
         private static int _deaths;
         private static float _lastFull = -999f;
         private static bool _fullPassPending;
+        private static int _fullPassRemaining;
 
         public static bool Bound { get { return _bound; } }
         public static string Unavailable { get { return _why; } }
@@ -132,6 +133,7 @@ namespace IFZ.ModPack
             _sent = _applied = _deaths = 0;
             _lastFull = -999f;
             _fullPassPending = false;
+            _fullPassRemaining = 0;
         }
 
         public static int ExaminationBudget(int rosterCount, int maxExamined)
@@ -155,9 +157,8 @@ namespace IFZ.ModPack
         /// One-shot full roster for a guest that just took its seat. The wound baseline is
         /// global, not per session: a hit already shown to an older guest is treated as
         /// "unchanged" for the newcomer, who would otherwise wait out FullResyncSeconds
-        /// before its bars agree with the host's. Ignores MaxPerTick so the whole roster
-        /// goes in one message, then refreshes the baseline so the next host tick stays
-        /// quiet (the older guests already have these values).
+        /// before its bars agree with the host's. This private read never acknowledges
+        /// a wound on behalf of the room's other guests.
         /// </summary>
         public static List<CombatState> CollectFull()
         {
@@ -169,8 +170,6 @@ namespace IFZ.ModPack
             {
                 CombatState state = Describe(all[i]);
                 if (state == null) continue;
-                LastHp[state.Id] = state.Hp01;
-                if (state.Dead) LastDead.Add(state.Id); else LastDead.Remove(state.Id);
                 result.Add(state);
             }
             _sent += result.Count;
@@ -182,21 +181,26 @@ namespace IFZ.ModPack
         {
             var result = new List<CombatState>();
             if (!_bound || all == null) return result;
-            if (all.Count == 0) return result;
+            if (all.Count == 0)
+            {
+                _cursor = 0; _fullPassPending = false; _fullPassRemaining = 0;
+                return result;
+            }
 
-            float now = GameBridge.Now;
+            float now = UnityEngine.Time.unscaledTime;
             bool fullRequested = now - _lastFull >= FullResyncSeconds || now < _lastFull;
             if (fullRequested && !_fullPassPending)
             {
                 _lastFull = now;
-                _cursor = 0;
                 _fullPassPending = true;
+                _fullPassRemaining = all.Count;
             }
             bool full = _fullPassPending;
 
-            int start = _cursor;
+            int start = _cursor >= 0 && _cursor < all.Count ? _cursor : 0;
             int examined = 0;
             int budget = ExaminationBudget(all.Count, MaxExaminedPerTick);
+            if (full) budget = Math.Min(budget, _fullPassRemaining);
             for (; examined < budget && result.Count < MaxPerTick; examined++)
             {
                 CombatState state = Describe(all[(start + examined) % all.Count]);
@@ -215,7 +219,11 @@ namespace IFZ.ModPack
                 result.Add(state);
             }
             _cursor = (start + examined) % all.Count;
-            if (_fullPassPending && _cursor == 0) _fullPassPending = false;
+            if (_fullPassPending)
+            {
+                _fullPassRemaining -= examined;
+                if (_fullPassRemaining <= 0) _fullPassPending = false;
+            }
             _sent += result.Count;
             return result;
         }

@@ -492,7 +492,13 @@ namespace IFZ.ModPack
                 packet[6] = (byte)(chunks >> 8);
                 packet[7] = (byte)chunks;
                 Buffer.BlockCopy(frame, offset, packet, ChunkHeader, take);
-                SteamBridge.Send(_remote, packet, packet.Length);
+                if (!SteamBridge.Send(_remote, packet, packet.Length))
+                {
+                    // Reliable delivery starts only after Steam accepts the packet.
+                    // Continuing would leave the peer waiting on an incomplete frame.
+                    MarkClosed("steam reliable send rejected (chunk " + (i + 1) + "/" + chunks + ")", true);
+                    return;
+                }
             }
         }
 
