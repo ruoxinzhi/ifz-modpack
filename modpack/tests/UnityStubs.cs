@@ -28,6 +28,7 @@ namespace UnityEngine
         }
 
         public static bool operator !=(Object left, Object right) { return !(left == right); }
+        public static implicit operator bool(Object value) { return value != null; }
         public override bool Equals(object other) { return this == (other as Object); }
         public override int GetHashCode() { return base.GetHashCode(); }
 

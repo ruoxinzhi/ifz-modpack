@@ -29,7 +29,7 @@ namespace IFZ.ModPack
         private static object _textColor;     // UnityEngine.Color, native label tint
         private static object _highlight;     // UnityEngine.Color, native hover tint
         private static bool _captured;
-        private static bool _tried;
+        private static object _source;
         private static bool _sliceButtons;  // true only when the captured sprite has a border
         private static bool _slicePanel;
         private static float _buttonBorderV; // vertical border sum (top+bottom) in pixels
@@ -82,7 +82,7 @@ namespace IFZ.ModPack
             _font = _buttonSprite = _panelSprite = _inputSprite = null;
             _buttonColor = _panelColor = _textColor = _highlight = null;
             _captured = false;
-            _tried = false;
+            _source = null;
             _sliceButtons = false;
             _slicePanel = false;
             _buttonBorderV = 0f;
@@ -96,13 +96,13 @@ namespace IFZ.ModPack
         /// </summary>
         /// <summary>
         /// Re-capture when a scene change destroyed the borrowed objects. Called from the
-        /// panel-open path so a fresh native menu is available; _tried is reset by Reset()
-        /// on RemoveAll and by Invalidate() on a detected loss.
+        /// panel-open path so a fresh native menu is available. Partial captures are retried.
         /// </summary>
         public static bool Ensure(object nativeMenu)
         {
             if (nativeMenu == null) return _captured;
-            if (_captured && Alive(_font) && Alive(_buttonSprite) && Alive(_panelSprite))
+            if (_captured && ReferenceEquals(_source, nativeMenu)
+                && Alive(_font) && Alive(_buttonSprite) && Alive(_panelSprite))
                 return true;
             return Capture(nativeMenu);
         }
@@ -119,11 +119,12 @@ namespace IFZ.ModPack
         public static bool Capture(object nativeMenu)
         {
             if (nativeMenu == null) return _captured;
-            // Once captured we do not re-read a live menu: it may be a different scene.
-            // Ensure() decides when a re-capture is needed; a direct Capture is one-shot
-            // per lifecycle so repeated Awake hooks cannot overwrite good material.
-            if (_captured) return _captured;
-            _tried = true;
+            // A partial capture must remain fillable, and scene-owned references can die.
+            if (!Alive(_font)) _font = null;
+            if (!Alive(_buttonSprite)) _buttonSprite = null;
+            if (!Alive(_panelSprite)) _panelSprite = null;
+            if (!Alive(_inputSprite)) _inputSprite = null;
+            _source = nativeMenu;
             try
             {
                 object menuButton = FindMember(nativeMenu, "settingsBtn");
@@ -186,8 +187,8 @@ namespace IFZ.ModPack
                 // would have its corners swallow the whole button and squeeze the label.
                 _buttonBorderV = BorderVertical(_buttonSprite);
                 _panelBorderV = BorderVertical(_panelSprite);
-                _sliceButtons = _buttonBorderV > 0.01f;
-                _slicePanel = _panelBorderV > 0.01f;
+                _sliceButtons = HasBorder(_buttonSprite);
+                _slicePanel = HasBorder(_panelSprite);
 
                 _captured = _font != null || _buttonSprite != null || _panelSprite != null;
                 if (_captured)
@@ -264,6 +265,7 @@ namespace IFZ.ModPack
                 return false;
             }
             Set(image, "sprite", _inputSprite);
+            if (Alive(_panelColor)) Set(image, "color", _panelColor);
             bool sliced = _slicePanel && SlicingSafe(image, _panelBorderV);
             SetEnum(image, "type", sliced ? "Sliced" : "Simple");
             Set(image, "raycastTarget", true);
@@ -338,7 +340,7 @@ namespace IFZ.ModPack
         /// </summary>
         private static bool SlicingSafe(object image, float borderV)
         {
-            if (borderV <= 0.01f) return false;
+            if (!HasBorder(FindMember(image, "sprite"))) return false;
             try
             {
                 object t = ComponentOf(image, "UnityEngine.RectTransform");
@@ -346,6 +348,9 @@ namespace IFZ.ModPack
                 object size = FindMember(t, "rect");
                 float h = Field(size, "height");
                 if (h <= 0f) h = Field(FindMember(t, "sizeDelta"), "y");
+                float w = Field(size, "width");
+                if (w <= 0f) w = Field(FindMember(t, "sizeDelta"), "x");
+                if (w < BorderHorizontal(FindMember(image, "sprite")) + 8f) return false;
                 if (h <= 0f) return false;
                 // Leave at least 8 px of unsliced middle for legible text.
                 return h >= borderV + 8f;

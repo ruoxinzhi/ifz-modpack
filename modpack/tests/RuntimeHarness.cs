@@ -915,6 +915,18 @@ public static class Program
             UnityEngine.Application.dataPath = data;
             UnityEngine.Application.persistentDataPath = root;
             ModPackLog.InitializeOnMainThread();
+            if (Array.IndexOf(args, "--lobby-journey-only") >= 0)
+            {
+                LobbyJourneyRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--ui-art-only") >= 0)
+            {
+                UiArtAuditRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
             if (Array.IndexOf(args, "--guest-flow-only") >= 0)
             {
                 GuestFlowRegressionTests.Run(Check);
@@ -971,9 +983,9 @@ public static class Program
                     NetPatches.Tick();
                 }
                 int showsBeforeDismiss = diagPopup.ShowCount;
-                if (diagPopup.LastButtons != null && diagPopup.LastButtons.Length > 0
-                    && diagPopup.LastButtons[0].Handler != null)
-                    diagPopup.LastButtons[0].Handler();
+                if (diagPopup.LastButtons != null)
+                    foreach (PopupButtonStub button in diagPopup.LastButtons)
+                        if (button.Text == "知道了" && button.Handler != null) { button.Handler(); break; }
                 bool dismissedStateCleared = diagOpenField != null
                     && !(bool)diagOpenField.GetValue(null);
                 if (toggleDiag != null) toggleDiag.Invoke(null, null);

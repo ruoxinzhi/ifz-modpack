@@ -834,9 +834,10 @@ namespace IFZ.ModPack
             if (_root != null && !NativeMount.Alive(_root)) _root = null;
             if (_root != null) { SetActive(_root, true); Refresh(); return; }
             if (_canvasType == null || _textType == null) return;
+            _scalerTried = _raycasterTried = false;
             try
             {
-                _root = _addComponent == null ? null : NewGo("IFZ.ModPack.NetMenu", null);
+                _root = _addComponent == null ? null : NewRectGo("IFZ.ModPack.NetMenu", null);
                 // Grow the main menu's own tree when possible; a private overlay canvas is
                 // only the fallback for a scene without a resolvable native menu.
                 bool native = NativeMount.Mount(GetTransform(_root), _setParent);
@@ -861,7 +862,8 @@ namespace IFZ.ModPack
                         EnsureRaycaster();   // 嵌套 Canvas 要自己的 raycaster 才吃点击
                     }
                 }
-                DontDestroy(_root);
+                RectStretch(_root);
+                if (!native) DontDestroy(_root);
                 EnsureScaler();
                 EnsureRaycaster();
 
@@ -876,7 +878,8 @@ namespace IFZ.ModPack
                 RectStretch(dim);
 
                 // Card. Generous padding so nothing is crammed against an edge.
-                object panel = NewGo("Panel", _root);
+                object panel = NewRectGo("Panel", _root);
+                Rect(panel, 0f, 0f, 680f, 720f);
                 if (_imageType != null)
                 {
                     object img = Add(panel, _imageType);
@@ -886,13 +889,12 @@ namespace IFZ.ModPack
                         Set(img, "raycastTarget", true);
                     }
                 }
-                Rect(panel, 0f, 0f, 680f, 720f);
 
                 // ---- header ----
                 // 面板 680 宽 => 内容区 [-308, 308]，所有左边界从这里起算。
                 Text(panel, "联机", 34, -248f, 262f, 120f, 46, "Left");
                 Text(panel, "和朋友一起守同一座城", 16, -26f, 262f, 300f, 24, "Left");
-                Text(panel, "选玩法 → 点开始 → 用游戏原本的方式进一局，进图后自动连上",
+                Text(panel, "开房后正常开局或读档；加入会自动加载房主的城市",
                      14, -8f, 224f, 600f, 30, "Left");
                 Rule(panel, 0f, 202f, 616f);
 
@@ -1000,6 +1002,7 @@ namespace IFZ.ModPack
                 object s = Add(_root, t);
                 if (s == null) return;
                 SetEnum(s, "uiScaleMode", "ScaleWithScreenSize");
+                SetEnum(s, "screenMatchMode", "Expand");
                 Set(s, "referenceResolution", Vector2(1920f, 1080f));
                 Set(s, "matchWidthOrHeight", 0.5f);
             }
@@ -1430,11 +1433,7 @@ namespace IFZ.ModPack
             }
             if (role == NetMenuConfig.RoleOff) { Hide(); return null; }
 
-            string next = role == NetMenuConfig.RoleHost
-                ? "开房已就绪。新游戏会建立独立进度，读档会继续该存档的殖民地；\n进图后房间自动开好，改房名不会重置进度。"
-                : role == NetMenuConfig.RoleJoin
-                    ? "加入已就绪。现在关掉本窗口，点主菜单的「新游戏」选和房主相同的城；\n进图后自动连上。"
-                    : "已设为单机，联机关闭。";
+            string next = "开房已就绪。新游戏会建立独立进度，读档会继续该存档的殖民地；\n进图后房间自动开好，改房名不会重置进度。";
 
             // Pressing 开始联机 means "start a game", so hand the player to the game's
             // own city picker. The old path closed the panel (WriteConfig -> Reload ->
@@ -1616,7 +1615,7 @@ namespace IFZ.ModPack
         /// </summary>
         private static object NewRectGo(string name, object parent)
         {
-            Type rectT = ReflectionUtil.FindType("UnityEngine.RectTransform");
+            Type rectT = _sizeDelta == null ? ReflectionUtil.FindType("UnityEngine.RectTransform") : _sizeDelta.DeclaringType;
             if (rectT == null) return NewGo(name, parent);
             object go = Activator.CreateInstance(_goType, new object[]
             {
@@ -1660,11 +1659,13 @@ namespace IFZ.ModPack
             // TMP's font slot wants a TMP_FontAsset, not a UnityEngine.Font. Assigning the
             // OS font silently failed and every CJK glyph rendered as a box. Borrow the
             // asset the game's own menu already uses - it definitely has Chinese in it.
-            object font = _fontAsset ?? NativeSkin.Font ?? MakeTmpFont();
+            object font = NativeSkin.Font ?? (NativeMount.Alive(_fontAsset) ? _fontAsset : MakeTmpFont());
             if (font == null)
                 ModPackLog.Warn("ui: no TMP font asset - CJK will render as boxes");
             else
                 SetChecked(txt, "font", font, "label font");
+            NativeSkin.SkinTextColor(txt);
+            SetEnum(txt, "overflowMode", "Ellipsis");
             Set(txt, "raycastTarget", false);
             if (align != null) Align(txt, align);
             Rect(go, x, y, w, h);
@@ -1712,11 +1713,11 @@ namespace IFZ.ModPack
 
         private static void BorrowFont(object nativeLabel)
         {
-            if (_fontAsset != null || nativeLabel == null) return;
+            if (nativeLabel == null) return;
             try
             {
                 object f = Get(nativeLabel, "font");
-                if (f != null) _fontAsset = f;
+                if (NativeMount.Alive(f)) _fontAsset = f;
             }
             catch (Exception) { }
         }
@@ -1831,15 +1832,15 @@ namespace IFZ.ModPack
         private static void BigButton(object parent, string label, float x, float y,
                                       float w, float h, Action onClick)
         {
-            object go = NewGo("BigButton", parent);
+            object go = NewRectGo("BigButton", parent);
+            Rect(go, x, y, w, h);
             object btnImg = null;
             if (_imageType != null)
             {
                 btnImg = Add(go, _imageType);
-                SetColor(btnImg, "color", 0.12f, 0.52f, 0.72f, 1f);
-                Set(btnImg, "raycastTarget", true);
+                if (!NativeSkin.SkinButtonImage(btnImg))
+                { SetColor(btnImg, "color", 0.12f, 0.52f, 0.72f, 1f); Set(btnImg, "raycastTarget", true); }
             }
-            Rect(go, x, y, w, h);
             Text(go, label, 20, 0, 0, w - 12f, h - 6f, "Center");
             object btn = Add(go, _buttonType);
             if (btn != null) { if (btnImg != null) Set(btn, "targetGraphic", btnImg); BindClick(btn, onClick); }
@@ -1849,15 +1850,15 @@ namespace IFZ.ModPack
         private static object SmallButton(object parent, string label, float x, float y,
                                         float w, float h, Action onClick)
         {
-            object go = NewGo("SmallButton", parent);
+            object go = NewRectGo("SmallButton", parent);
+            Rect(go, x, y, w, h);
             object btnImg = null;
             if (_imageType != null)
             {
                 btnImg = Add(go, _imageType);
-                SetColor(btnImg, "color", 0.18f, 0.24f, 0.30f, 1f);
-                Set(btnImg, "raycastTarget", true);
+                if (!NativeSkin.SkinButtonImage(btnImg))
+                { SetColor(btnImg, "color", 0.18f, 0.24f, 0.30f, 1f); Set(btnImg, "raycastTarget", true); }
             }
-            Rect(go, x, y, w, h);
             Text(go, label, 14, 0, 0, w - 8f, h - 4f, "Center");
             object btn = Add(go, _buttonType);
             if (btn != null) { if (btnImg != null) Set(btn, "targetGraphic", btnImg); BindClick(btn, onClick); }
@@ -1871,7 +1872,8 @@ namespace IFZ.ModPack
         private static object CardButton(object parent, string title, string hint,
                                          float x, float y, float w, float h, Action onClick)
         {
-            object go = NewGo("Card", parent);
+            object go = NewRectGo("Card", parent);
+            Rect(go, x, y, w, h);
             object img = null;
             if (_imageType != null)
             {
@@ -1882,7 +1884,6 @@ namespace IFZ.ModPack
                     Set(img, "raycastTarget", true);
                 }
             }
-            Rect(go, x, y, w, h);
             Text(go, title, 20, 0f, 16f, w - 10f, 30, "Center");
             Text(go, hint, 12, 0f, -20f, w - 10f, 26, "Center");
             object btn = Add(go, _buttonType);
@@ -1892,7 +1893,8 @@ namespace IFZ.ModPack
 
         private static void Button(object parent, string label, float x, float y, Action onClick)
         {
-            object go = NewGo("Button", parent);
+            object go = NewRectGo("Button", parent);
+            Rect(go, x, y, 160, 44);
             if (_imageType != null)
             {
                 object img = Add(go, _imageType);
@@ -1902,7 +1904,6 @@ namespace IFZ.ModPack
                     Set(img, "raycastTarget", true);
                 }
             }
-            Rect(go, x, y, 160, 44);
             Text(go, label, 15, 0, 0, 156, 42, "Center");
             object btn = Add(go, _buttonType);
             if (btn != null) BindClick(btn, onClick);
@@ -1927,6 +1928,7 @@ namespace IFZ.ModPack
                                        float x, float y, float w)
         {
             object go = NewRectGo("Input", parent);
+            Rect(go, x, y, w, 40);
             object img = null;
             if (_imageType != null)
             {
@@ -1937,16 +1939,17 @@ namespace IFZ.ModPack
                     Set(img, "raycastTarget", true);
                 }
             }
-            Rect(go, x, y, w, 40);
 
             object input = Add(go, _inputType);
             if (input == null) return null;
+            Set(input, "richText", false);
 
             // A bare TMP_InputField cannot receive keystrokes: it needs a child TMP text
             // as its textComponent and a viewport to render/caret into. Build both.
             object area = NewRectGo("Text Area", go);
             object areaT = GetTransform(area);
             Rect(area, 0f, 0f, w - 18f, 36f);
+            Add(area, ReflectionUtil.FindType("UnityEngine.UI.RectMask2D"));
             if (img != null) Set(input, "targetGraphic", img);
             bool viewportSet = SetChecked(input, "textViewport", areaT, "input viewport");
             if (!viewportSet)
@@ -1957,6 +1960,9 @@ namespace IFZ.ModPack
             if (textComp != null)
             {
                 ApplyFont(textComp, 14);
+                SetEnum(textComp, "overflowMode", "Overflow");
+                Set(textComp, "enableWordWrapping", false);
+                Set(textComp, "richText", false);
                 SetText(textComp, "");
                 Set(textComp, "raycastTarget", false);
                 Rect(textGo, 0f, 0f, w - 18f, 36f);
@@ -1980,9 +1986,11 @@ namespace IFZ.ModPack
         /// <summary>Apply the same CJK-safe font setup to a TMP label.</summary>
         private static void ApplyFont(object txt, int size)
         {
-            object font = _fontAsset ?? NativeSkin.Font ?? MakeTmpFont();
+            object font = NativeSkin.Font ?? (NativeMount.Alive(_fontAsset) ? _fontAsset : MakeTmpFont());
             if (font != null) SetChecked(txt, "font", font, "input font");
             SetChecked(txt, "fontSize", (float)size, "input size");
+            NativeSkin.SkinTextColor(txt);
+            SetEnum(txt, "overflowMode", "Ellipsis");
         }
 
         private static void SetInputText(object input, string value)

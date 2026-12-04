@@ -139,7 +139,7 @@ internal static class DecisionRecoveryRegressionTests
             bool emptyShown = ModActionHub.Show();
             check("原生操作菜单：没有可用动作时仍显示原因",
                 emptyShown && popup.Open && popup.Title == "Mod 操作"
-                && popup.Body == ModActionHub.EmptyHint && popup.Buttons.Length == 1,
+                && popup.Body.Contains(ModActionHub.EmptyHint) && popup.Body.Contains("Mod 操作") && popup.Buttons.Length == 1,
                 "正常空状态不能误报为官方弹窗故障");
 
             GuestDecisionDriver(popup, check);

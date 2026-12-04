@@ -44,11 +44,22 @@ namespace IFZ.ModPack
         private static string _text = "";
         private static string _failure = "";
         private static bool _resolving, _refresh;
+        private static bool _waitingForNative, _nativeDecisionShown;
         private static int _failedExpiryDay = int.MinValue;
         private static bool _nativeUnavailable, _recoveryShowing;
         private static float _nativeRetryAt;
         private static int _nativeTries;
         private static object _recoveryCanvas;
+        private sealed class Notice
+        {
+            public List<string> Pages;
+            public string Title, OkLabel;
+            public Action OnOk;
+            public int Page;
+        }
+        private static readonly List<Notice> WaitingNotices = new List<Notice>();
+        private static string _noticePopupLabel;
+        private static int _popupEpoch;
         private const string RetryAction = "decision-retry", CloseAction = "decision-close";
 
         public static bool Active
@@ -59,6 +70,8 @@ namespace IFZ.ModPack
 
         public static void Reset()
         {
+            unchecked { _popupEpoch++; }
+            WaitingNotices.Clear();
             Queue.Clear();
             _current = null;
             _text = "";
@@ -67,14 +80,20 @@ namespace IFZ.ModPack
             _failedExpiryDay = int.MinValue;
             ClearRecovery();
             CloseNative();
+            CloseNotice();
+            _waitingForNative = false;
         }
 
         /// <summary>Tear the native window down when the room or the run ends.</summary>
         private static void CloseNative()
         {
+            if (!_nativeDecisionShown) return;
+            _nativeDecisionShown = false;
             if (!NativeMount.Alive(_popup)) { _popup = null; return; }
             try
             {
+                string label = GameBridge.Member(_popup, "CurrentContainerLabel") as string;
+                if (label != null && label != "你的决定") return;
                 MethodInfo reset = _popup.GetType().GetMethod("ResetPopup",
                     BindingFlags.Public | BindingFlags.Instance);
                 if (reset != null) reset.Invoke(_popup, null);
@@ -111,6 +130,7 @@ namespace IFZ.ModPack
                 _failedExpiryDay = int.MinValue;
                 ClearRecovery();
                 CloseNative();
+                _waitingForNative = false;
                 removed++;
                 Advance();
             }
@@ -120,6 +140,12 @@ namespace IFZ.ModPack
         /// <summary>Called once per frame from ModPackRunner.Update.</summary>
         public static void Tick()
         {
+            if (WaitingNotices.Count > 0 && BindPopup() && !NativeBusy())
+            {
+                Notice notice = WaitingNotices[0];
+                WaitingNotices.RemoveAt(0);
+                ShowMessagePage(notice.Pages, notice.Title, notice.OkLabel, notice.OnOk, notice.Page);
+            }
             if (_current == null && Queue.Count > 0) Advance();
             else if (_current != null && _refresh)
             {
@@ -128,6 +154,7 @@ namespace IFZ.ModPack
                 CloseNative();
                 Show();
             }
+            else if (_current != null && _waitingForNative && !NativeBusy()) Show();
             else if (_current != null && _nativeUnavailable && !_recoveryShowing
                 && _nativeTries < 3 && Time.unscaledTime >= _nativeRetryAt) Show();
             // No key handling here on purpose. Answers come from the game's own decision
@@ -183,6 +210,8 @@ namespace IFZ.ModPack
             _failedExpiryDay = int.MinValue;
             ClearRecovery();
             if (closeNative) CloseNative();
+            else _nativeDecisionShown = false;
+            _waitingForNative = false;
             Advance();
             return true;
         }
@@ -195,6 +224,7 @@ namespace IFZ.ModPack
             _failure = "";
             _refresh = false;
             _failedExpiryDay = int.MinValue;
+            _waitingForNative = false;
             ClearRecovery();
             Show();
         }
@@ -389,18 +419,70 @@ namespace IFZ.ModPack
         /// </summary>
         public static bool ShowMessage(string text, string title, string okLabel, Action onOk)
         {
-            if (!BindPopup() || _popup == null) return false;
+            return ShowMessagePage(UiText.Pages(text ?? "", 12, 16, 716f), title, okLabel, onOk, 0);
+        }
+
+        private static string PopupText(string text, string title)
+        {
+            string heading = UiText.StripTags(title ?? "").Trim();
+            string body = text ?? "";
+            string plain = UiText.StripTags(body).TrimStart();
+            if (heading.Length == 0 || plain == heading || plain.StartsWith(heading + "\n", StringComparison.Ordinal)) return body;
+            return "<b>" + heading + "</b>\n\n" + body;
+        }
+
+        private static object NativeButton(string label, Action action)
+        {
+            object settings = Activator.CreateInstance(_settingsType);
+            _settingsText.Invoke(settings, new object[] { label });
+            int epoch = _popupEpoch;
+            _settingsAction.Invoke(settings, new object[] { (Action)delegate
+            {
+                if (epoch != _popupEpoch) return;
+                _noticePopupLabel = null;
+                if (action != null) action();
+            } });
+            return settings;
+        }
+
+        private static void CloseNotice()
+        {
+            string owned = _noticePopupLabel;
+            _noticePopupLabel = null;
+            if (owned == null || !NativeMount.Alive(_popup)) return;
             try
             {
-                object settings = Activator.CreateInstance(_settingsType);
-                _settingsText.Invoke(settings, new object[] { okLabel });
-                _settingsAction.Invoke(settings, new object[]
-                {
-                    (Action)delegate { if (onOk != null) onOk(); }
-                });
-                Array buttons = Array.CreateInstance(_settingsType, 1);
-                buttons.SetValue(settings, 0);
-                _popupShow.Invoke(_popup, new object[] { text, buttons, title });
+                string label = GameBridge.Member(_popup, "CurrentContainerLabel") as string;
+                if (label != null && label != owned) return;
+                MethodInfo reset = _popup.GetType().GetMethod("ResetPopup", Type.EmptyTypes);
+                if (reset != null) reset.Invoke(_popup, null);
+            }
+            catch (Exception e) { ModPackLog.VerboseInfo("notice close: " + ModPackLog.Detail(e)); }
+        }
+
+        private static bool ShowMessagePage(List<string> pages, string title, string okLabel, Action onOk, int page)
+        {
+            if (!BindPopup() || _popup == null) return false;
+            if (NativeBusy())
+            {
+                // The native queue cannot cancel one owner's entry. Keep waiting notices
+                // here so Reset can discard them without touching original story popups.
+                if (WaitingNotices.Count >= 16) return false;
+                WaitingNotices.Add(new Notice { Pages = pages, Title = title, OkLabel = okLabel, OnOk = onOk, Page = page });
+                return true;
+            }
+            try
+            {
+                var made = new List<object>();
+                if (page > 0) made.Add(NativeButton("上一页", delegate { ShowMessagePage(pages, title, okLabel, onOk, page - 1); }));
+                if (page + 1 < pages.Count) made.Add(NativeButton("下一页", delegate { ShowMessagePage(pages, title, okLabel, onOk, page + 1); }));
+                made.Add(NativeButton(okLabel, delegate { if (onOk != null) onOk(); }));
+                Array buttons = Array.CreateInstance(_settingsType, made.Count);
+                for (int i = 0; i < made.Count; i++) buttons.SetValue(made[i], i);
+                string heading = pages.Count == 1 ? title : title + "（" + (page + 1) + "/" + pages.Count + "）";
+                string label = string.IsNullOrEmpty(title) ? "Mod 通知" : title;
+                _popupShow.Invoke(_popup, new object[] { PopupText(pages[page], heading), buttons, label });
+                _noticePopupLabel = label;
                 return true;
             }
             catch (Exception e)
@@ -412,7 +494,7 @@ namespace IFZ.ModPack
 
         /// <summary>
         /// 用官方弹窗展示一组当前可执行的动作：每个动作就是一个原生按钮，
-        /// 没有自建菜单、没有键盘抢占。超过 6 个只显示前 6 个，避免把原生弹窗撑破。
+        /// 没有自建菜单、没有键盘抢占。超过 6 个时分页，保留所有有效动作。
         /// 返回 false 表示弹窗不可用或没有动作，调用方可以降级。
         /// </summary>
         public static bool ShowActions(string text, string title,
@@ -420,39 +502,49 @@ namespace IFZ.ModPack
                                        Action onClose)
         {
             if (actions == null || actions.Count == 0) return false;
-            if (!BindPopup() || _popup == null) return false;
+            var valid = new List<KeyValuePair<string, Action>>();
+            foreach (var action in actions)
+                if (!string.IsNullOrEmpty(action.Key) && action.Value != null) valid.Add(action);
+            if (valid.Count == 0) return false;
+            return ShowActionPage(text, title, valid, onClose, 0);
+        }
+
+        private static bool ShowActionPage(string text, string title, List<KeyValuePair<string, Action>> actions, Action onClose, int page)
+        {
+            if (!BindPopup() || _popup == null || NativeBusy()) return false;
             try
             {
                 // 与官方弹窗正文同一套行宽模型：716px / 16px ≈ 44.8em 一行。
                 string body = UiText.Cap(text ?? "", 12, 16, 716f);
                 var made = new List<object>();
-                int limit = Math.Min(actions.Count, 6);
-                for (int i = 0; i < limit; i++)
+                int pageSize = actions.Count <= 6 ? 6 : 4;
+                int pages = (actions.Count + pageSize - 1) / pageSize;
+                for (int i = page * pageSize; i < Math.Min(actions.Count, (page + 1) * pageSize); i++)
                 {
                     KeyValuePair<string, Action> item = actions[i];
                     if (string.IsNullOrEmpty(item.Key) || item.Value == null) continue;
-                    object settings = Activator.CreateInstance(_settingsType);
-                    _settingsText.Invoke(settings, new object[] { UiText.Clip(item.Key, 20f) });
                     Action handler = item.Value;
-                    _settingsAction.Invoke(settings, new object[] { (Action)delegate
+                    made.Add(NativeButton(UiText.Clip(item.Key, 20f), delegate
                     {
                         try { handler(); }
                         catch (Exception e) { ModPackLog.Warn("mod action failed: " + e.Message); }
                         if (onClose != null) onClose();
-                    } });
-                    made.Add(settings);
+                    }));
                 }
-                object close = Activator.CreateInstance(_settingsType);
-                _settingsText.Invoke(close, new object[] { "关闭" });
-                _settingsAction.Invoke(close, new object[] { (Action)delegate
+                if (page > 0) made.Add(NativeButton("上一页", delegate { ShowActionPage(text, title, actions, onClose, page - 1); }));
+                if (page + 1 < pages) made.Add(NativeButton("下一页", delegate { ShowActionPage(text, title, actions, onClose, page + 1); }));
+                object close = NativeButton("关闭", delegate
                 {
                     if (onClose != null) onClose();
-                } });
+                });
                 made.Add(close);
 
                 Array buttons = Array.CreateInstance(_settingsType, made.Count);
                 for (int i = 0; i < made.Count; i++) buttons.SetValue(made[i], i);
-                _popupShow.Invoke(_popup, new object[] { body, buttons, title ?? "操作" });
+                string heading = pages == 1 ? title : title + "（" + (page + 1) + "/" + pages + "）";
+                string label = title ?? "操作";
+                _popupShow.Invoke(_popup, new object[] { PopupText(body, heading), buttons, label });
+                _noticePopupLabel = label;
                 return true;
             }
             catch (Exception e)
@@ -464,7 +556,9 @@ namespace IFZ.ModPack
 
         private static bool ShowNative(Decision d)
         {
+            _waitingForNative = false;
             if (d == null || !BindPopup()) return false;
+            if (NativeBusy()) { _waitingForNative = true; return true; }
             try
             {
                 List<object> made = new List<object>();
@@ -506,6 +600,7 @@ namespace IFZ.ModPack
                 string text = Plain(d);
                 if (!string.IsNullOrEmpty(_failure)) text += "\n" + _failure;
                 _popupShow.Invoke(_popup, new object[] { text, buttons, "你的决定" });
+                _nativeDecisionShown = true;
                 return true;
             }
             catch (Exception e)
@@ -513,6 +608,19 @@ namespace IFZ.ModPack
                 ModPackLog.Warn("decision popup failed: " + e.Message);
                 return false;
             }
+        }
+
+        private static bool NativeBusy()
+        {
+            if (!NativeMount.Alive(_popup)) return false;
+            try
+            {
+                MethodInfo busy = _popup.GetType().GetMethod("IsLockedOrHasActivePopup", Type.EmptyTypes);
+                if (busy != null && Equals(busy.Invoke(_popup, null), true)) return true;
+                object queued = GameBridge.Member(_popup, "QueueCount");
+                return queued is int && (int)queued > 0;
+            }
+            catch (Exception e) { ModPackLog.VerboseInfo("native popup availability: " + ModPackLog.Detail(e)); return false; }
         }
 
         /// <summary>Question text for the native popup: no numbers, the buttons carry those.</summary>

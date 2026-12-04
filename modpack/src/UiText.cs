@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Text;
 
 namespace IFZ.ModPack
@@ -35,13 +36,19 @@ namespace IFZ.ModPack
         {
             if (string.IsNullOrEmpty(text)) return 0f;
             float total = 0f;
-            for (int i = 0; i < text.Length; i++)
-            {
-                char c = text[i];
-                if (c == '\t') { total += 2f; continue; }
-                total += c > 0x2E80 ? 1f : 0.55f;
-            }
+            TextElementEnumerator elements = StringInfo.GetTextElementEnumerator(text);
+            while (elements.MoveNext()) total += ElementWidth(elements.GetTextElement());
             return total;
+        }
+
+        private static float ElementWidth(string element)
+        {
+            char c = element[0];
+            if (c == '\t') return 2f;
+            UnicodeCategory category = CharUnicodeInfo.GetUnicodeCategory(element, 0);
+            if (category == UnicodeCategory.NonSpacingMark || category == UnicodeCategory.EnclosingMark
+                || category == UnicodeCategory.Format) return 0f;
+            return c > 0x2E80 ? 1f : 0.55f;
         }
 
         /// <summary>富文本标签不占像素，算行宽前必须去掉。</summary>
@@ -76,6 +83,7 @@ namespace IFZ.ModPack
             string[] rows = text.Replace("\r", "").Split('\n');
             List<string> kept = new List<string>(rows.Length);
             int used = 0;
+            bool truncated = false;
             for (int i = 0; i < rows.Length; i++)
             {
                 int need = (int)Math.Ceiling(WidthEm(StripTags(rows[i])) / perLine);
@@ -88,26 +96,68 @@ namespace IFZ.ModPack
                 }
                 int room = maxLines - used;
                 if (room > 0) kept.Add(Clip(rows[i], perLine * room - 1f));
+                else if (kept.Count > 0)
+                {
+                    string last = StripTags(kept[kept.Count - 1]);
+                    int lastLines = Math.Max(1, (int)Math.Ceiling(WidthEm(last) / perLine));
+                    string shortened = Clip(last, perLine * lastLines - 1f);
+                    kept[kept.Count - 1] = shortened.EndsWith(Ellipsis, StringComparison.Ordinal)
+                        ? shortened : shortened + Ellipsis;
+                }
+                truncated = true;
                 break;
             }
+            // Truncation can discard a closing tag on a later line. Preserve visible
+            // content as plain text rather than leaking an incomplete TMP format.
+            if (truncated)
+                for (int i = 0; i < kept.Count; i++) kept[i] = StripTags(kept[i]);
             return string.Join("\n", kept.ToArray());
         }
 
         /// <summary>按字宽截断到 em 以内，末尾补省略号。Cut 已经够短就原样返回。</summary>
+        public static List<string> Pages(string text, int maxLines, int fontSize, float width)
+        {
+            maxLines = Math.Max(1, maxLines); fontSize = Math.Max(8, fontSize);
+            float budget = Math.Max(1f, width / fontSize - 1f);
+            var rows = new List<string>();
+            string plain = StripTags(text).Replace("\r\n", "\n").Replace('\r', '\n');
+            foreach (string row in plain.Split('\n'))
+            {
+                var line = new StringBuilder(); float used = 0f;
+                TextElementEnumerator elements = StringInfo.GetTextElementEnumerator(row);
+                while (elements.MoveNext())
+                {
+                    string element = elements.GetTextElement(); float size = ElementWidth(element);
+                    if (line.Length > 0 && used + size > budget)
+                    { rows.Add(line.ToString()); line.Length = 0; used = 0f; }
+                    line.Append(element); used += size;
+                }
+                rows.Add(line.ToString());
+            }
+            if (rows.Count <= maxLines) return new List<string> { text ?? "" };
+            var pages = new List<string>();
+            for (int i = 0; i < rows.Count; i += maxLines)
+                pages.Add(string.Join("\n", rows.GetRange(i, Math.Min(maxLines, rows.Count - i)).ToArray()));
+            return pages;
+        }
+
+        /// <summary>Clip visible text without splitting a Unicode text element.</summary>
         public static string Clip(string text, float em)
         {
             if (string.IsNullOrEmpty(text)) return text ?? "";
             if (em <= 0f) return Ellipsis;
+            string plain = StripTags(text);
+            if (WidthEm(plain) <= em) return text;
             float total = 0f;
-            for (int i = 0; i < text.Length; i++)
+            TextElementEnumerator elements = StringInfo.GetTextElementEnumerator(plain);
+            while (elements.MoveNext())
             {
-                char c = text[i];
-                float w = c == '\t' ? 2f : (c > 0x2E80 ? 1f : 0.55f);
+                float w = ElementWidth(elements.GetTextElement());
                 if (total + w > em)
-                    return text.Substring(0, i) + Ellipsis;
+                    return plain.Substring(0, elements.ElementIndex) + Ellipsis;
                 total += w;
             }
-            return text;
+            return plain;
         }
     }
 }

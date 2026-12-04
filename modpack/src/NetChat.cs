@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Text;
 
 namespace IFZ.ModPack
@@ -13,6 +14,7 @@ namespace IFZ.ModPack
     {
         public const int MaxHistory = 40;
         public const int MaxTextLength = 180;
+        private const int MaxLineLength = MaxTextLength + 65;
         public const float MinIntervalSeconds = 0.75f;
 
         private static readonly List<string> Lines = new List<string>();
@@ -20,6 +22,9 @@ namespace IFZ.ModPack
             new Dictionary<string, float>(StringComparer.Ordinal);
 
         public static IReadOnlyList<string> History { get { return Lines.AsReadOnly(); } }
+
+        public static string FormatLine(string owner, string text)
+        { return NetPeerRegistry.NameOf(owner) + "：" + Clean(text); }
 
         public static void Reset()
         {
@@ -63,32 +68,30 @@ namespace IFZ.ModPack
         /// <summary>Add a host-approved line to the bounded room history.</summary>
         public static void Receive(string line)
         {
-            string clean = Clean(line);
+            string clean = Clean(line, MaxLineLength);
             if (clean.Length == 0) return;
             Lines.Add(clean);
             if (Lines.Count > MaxHistory) Lines.RemoveAt(0);
         }
 
-        private static string Clean(string value)
+        private static string Clean(string value, int limit = MaxTextLength)
         {
             if (string.IsNullOrEmpty(value)) return "";
-            StringBuilder b = new StringBuilder(Math.Min(value.Length, MaxTextLength));
-            bool inTag = false;
-            for (int i = 0; i < value.Length && b.Length < MaxTextLength; i++)
+            StringBuilder b = new StringBuilder(Math.Min(value.Length, limit));
+            TextElementEnumerator elements = StringInfo.GetTextElementEnumerator(value);
+            while (elements.MoveNext())
             {
-                char c = value[i];
-                if (c == '<') { inTag = true; continue; }
-                if (inTag)
-                {
-                    if (c == '>') inTag = false;
-                    continue;
-                }
+                string element = elements.GetTextElement();
+                char c = element[0];
+                if (b.Length + element.Length > limit) break;
                 if (char.IsControl(c))
                 {
-                    if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+                    if (c == '\n' || c == '\r' || c == '\t') element = " ";
                     else continue;
                 }
-                b.Append(c);
+                if (c == '<') element = "＜";
+                else if (c == '>') element = "＞";
+                b.Append(element);
             }
             return b.ToString().Trim();
         }

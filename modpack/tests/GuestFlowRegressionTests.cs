@@ -252,6 +252,10 @@ internal static class GuestFlowRegressionTests
         check("Guest flow: exhausted reconnect keeps the detached guest paused with its authority restricted",
             !NetPatches.WorldAuthority && NetPatches.ConnectionPending
             && Controllers.Time.TimeController.SpeedMultiplier == 0f, "exhausted recovery is still a guest copy");
+        Set("_notice", "");
+        check("Guest flow: exhausted recovery status never claims it is still connecting",
+            NetMenus.StatusLine().Contains("暂停") && !NetMenus.StatusLine().Contains("正在连接"),
+            "status=" + NetMenus.StatusLine());
         NetPatches.OnWorldInitializing();
         check("Guest flow: starting another world after exhausted reconnect clears recovery and restores solo authority",
             NetPatches.WorldAuthority && !NetPatches.ConnectionPending && !NetFreeze.Frozen,

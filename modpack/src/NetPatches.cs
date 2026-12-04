@@ -450,6 +450,8 @@ namespace IFZ.ModPack
                 try { string alert = NoticeLine(); if (alert.Length > 0) return alert; }
                 catch (Exception) { }
                 if (NetSelfTest.Running) return "模拟客机自检：" + NetSelfTest.Stage;
+                if (_guestRecovery && !_reconnectAllowed && _session == null)
+                    return "连接已中断，原联机世界已暂停。请回主菜单重新加入。";
                 if (ConnectionPending)
                     return _session != null && _session.Active ? "正在加载城市和同步世界，请稍等…"
                         : "正在连接房主，可以取消加入。";
@@ -646,6 +648,7 @@ namespace IFZ.ModPack
                     NetRoom.Broadcast(new NetMessage(NetMsg.Chat,
                         new NetWriter().Text(formatted).Build()));
                     NetView.ShowChat(formatted);
+                    NetMenus.AcknowledgeChat(formatted);
                 }
                 else if (_session != null && _session.Active)
                     _session.SendChat(line);
@@ -2720,6 +2723,7 @@ namespace IFZ.ModPack
                 _tradeCursor = _warCursor = "";
                 _giveIndex = _wantIndex = _escortIndex = 0; _amountIndex = 1;
                 NetChat.Reset();
+                NetMenus.ClearChatDraft();
             }
             NetPredict.Reset(); NetView.Reset(); NetMenus.Close();
             _delta.Clear();
@@ -2944,6 +2948,7 @@ namespace IFZ.ModPack
                 {
                     NetChat.Receive(line);
                     NetView.ShowChat(line);
+                    NetMenus.AcknowledgeChat(line);
                     return;
                 }
                 string formatted, reason;

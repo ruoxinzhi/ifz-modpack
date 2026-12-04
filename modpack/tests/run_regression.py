@@ -1158,7 +1158,8 @@ def main():
           "folded behind 高级 because almost nobody needs to change it")
     check("Stage 51 starting a session shows the next step",
           'if (_status != null) SetStatus(next)' in menu
-          and "开房已就绪" in menu and "加入已就绪" in menu,
+          and "开房已就绪" in menu
+          and verified("UI art: the offline guide distinguishes hosting from automatic guest city loading"),
           "the old silent Hide() left the player on the main menu with no feedback")
     # 2026-11-18 hidden-bug-hunt fixes: the default role must match the action (no silent
     # Off->Host), the native self-check must not reopen after dismissal, and stale Alt
@@ -1178,9 +1179,7 @@ def main():
           "Alt+E" not in patches and "Alt+H" not in patches,
           "all hotkeys were removed; notices must point at the panel buttons")
     check("Stage 62 gift feedback reports real result",
-          'bool ok = Run(onClick)' in pausemenu
-          and '"✕ 没成功"' in pausemenu
-          and '"✓ 已执行"' in pausemenu
+          verified("UI art: a refused button action displays failure rather than submitted success")
           and "口粮不够，送不了" in patches,
           "a refused command no longer flashes success")
     check("Stage 62 integer overrides round away from zero like enums",
@@ -1742,8 +1741,8 @@ def main():
           and "SlicingSafe(image, _buttonBorderV)" in skin_src,
           "vertical border + 8px of middle is required before slicing a control")
     check("Stage 70 both self-drawn panels borrow the native font",
-          "NativeSkin.Font ?? MakeTmpFont()" in pausemenu
-          and "NativeSkin.Font ?? MakeTmpFont()" in menu,
+          verified("UI art: MenuInject labels use a live native font after a scene change")
+          and verified("UI art: NetMenus labels use a live native font after a scene change"),
           "CJK text uses the game's own TMP asset before any OS-font rebuild")
     check("Stage 70 buttons, cards and inputs are skinned in both panels",
           pausemenu.count("NativeSkin.SkinButtonImage(img)") >= 2
@@ -2443,7 +2442,7 @@ def main():
     np81 = (MOD / "src" / "NetPatches.cs").read_text(encoding="utf-8")
     check("Stage 81 the board carries one alphabet, not two",
           "O 别的玩家" not in nv81
-          and "P 你的小队 · B 被指挥小队 · Z 尸群 · H 你的基地 · # 别人的基地" in nv81
+          and verified("UI art: the tactical legend identifies all replicated player squads accurately")
           and "F农 O油 W林 M工 D医" not in nv81
           and "开局 1.0" in nv81,
           "district letters shared the grid with unit letters; districts are words now")
@@ -2939,7 +2938,8 @@ def main():
           and '"第 " + ((_escortIndex % list.Count) + 1) + " 支"' in patches,
           "res_ ids and squad handles leaked into the draft row")
     check("Stage 96 button feedback is not always 已发送",
-          '"✓ 已执行"' in pausemenu and '"✕ 没成功"' in pausemenu,
+          verified("UI art: generic button feedback never claims a remote operation already executed")
+          and verified("UI art: a refused button action displays failure rather than submitted success"),
           "copy/close/diag are not sends")
     check("Stage 96 only the host sees the ban page and unban persists",
           "封禁名单由房主管理" in pausemenu
@@ -3125,8 +3125,7 @@ def main():
           and 'SmallButton(_lobbyList, "选", 280f' in menu,
           "行文字收到 [-325, 55]：原来 -160/430 的左边界是 -375，直接越出面板 -340")
     check("Stage 105 the seat row fits a long name plus the milestone",
-          "who.Length > 6" in pausemenu
-          and '"里程碑 " + Days[done] + "天"' in (MOD / "src" / "NetMilestone.cs").read_text(encoding="utf-8"),
+          verified("UI art: the room identity row fits a long player name and its milestone"),
           "player-chosen names pushed the milestone out of the 520px row")
 
     check("Stage 104 a dropped guest retries instead of ending the session",

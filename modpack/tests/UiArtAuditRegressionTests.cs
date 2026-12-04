@@ -1,0 +1,516 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using IFZ.ModPack;
+using UnityEngine;
+
+internal static class UiArtAuditRegressionTests
+{
+    private const BindingFlags Static = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
+    private static void Set(Type type, string name, object value)
+    { type.GetField(name, Static).SetValue(null, value); }
+    private static object Call(Type type, string name, params object[] args)
+    { return type.GetMethods(Static).Single(m => m.Name == name && m.GetParameters().Length == args.Length).Invoke(null, args); }
+
+    // UI types stay local so the global harness still discovers only supported game stubs.
+    // Typed RectTransform slots reproduce the native InputField assignment boundary.
+    internal class UiTransform
+    {
+        public UiGo gameObject;
+        public UiTransform parent;
+        public void SetParent(UiTransform value, bool keepWorld) { parent = value; }
+        public void SetAsLastSibling() { }
+    }
+    internal sealed class UiRect : UiTransform
+    {
+        public Vector2 anchorMin { get; set; }
+        public Vector2 anchorMax { get; set; }
+        public Vector2 pivot { get; set; }
+        public Vector2 anchoredPosition { get; set; }
+        public Vector2 sizeDelta { get; set; } = new Vector2(100, 100);
+        public Bounds rect { get { return new Bounds { width = sizeDelta.x, height = sizeDelta.y }; } }
+    }
+    internal sealed class Bounds { public float width, height; }
+    internal sealed class Border { public float x, y, z, w; }
+    internal sealed class Sprite { public Border border { get; set; } = new Border(); }
+    internal sealed class Tint { public float r, g, b, a = 1; }
+    internal class Part { public UiGo gameObject; }
+    internal enum ImageKind { Simple, Sliced }
+    internal enum Align { Left, Center, Right, TopLeft }
+    internal enum Overflow { Overflow, Truncate, Ellipsis }
+    internal sealed class Mask : Part { }
+    internal sealed class Raycaster : Part { }
+    internal enum ScaleMode { ConstantPixelSize, ScaleWithScreenSize }
+    internal enum MatchMode { MatchWidthOrHeight, Expand, Shrink }
+    internal enum RenderMode { ScreenSpaceOverlay }
+    internal sealed class Canvas : Part
+    {
+        public RenderMode renderMode { get; set; }
+        public int sortingOrder { get; set; }
+        public bool overrideSorting { get; set; }
+    }
+    internal sealed class Scaler : Part
+    {
+        public ScaleMode uiScaleMode { get; set; }
+        public MatchMode screenMatchMode { get; set; }
+        public Vector2 referenceResolution { get; set; }
+        public float matchWidthOrHeight { get; set; } = 0.5f;
+    }
+    internal sealed class Image : Part
+    {
+        public object sprite { get; set; }
+        public object color { get; set; } = new Tint { r = 1, g = 1, b = 1 };
+        public bool raycastTarget { get; set; }
+        public ImageKind type { get; set; }
+        public UiRect rectTransform { get { return gameObject?.transform as UiRect; } }
+    }
+    internal sealed class Label : Part
+    {
+        public string text { get; set; } = "";
+        public object font { get; set; }
+        public object color { get; set; } = new Tint { r = 1, g = 1, b = 1 };
+        public float fontSize { get; set; } = 36f;
+        public bool richText { get; set; } = true;
+        public bool raycastTarget { get; set; } = true;
+        public Align alignment { get; set; }
+        public Overflow overflowMode { get; set; }
+    }
+    internal sealed class ClickEvent
+    {
+        private Action _handler;
+        public void AddListener(Action action) { _handler += action; }
+        public void Invoke() { _handler?.Invoke(); }
+    }
+    internal sealed class SubmitEvent
+    {
+        private Action<string> _handler;
+        public void AddListener(Action<string> action) { _handler += action; }
+        public void Invoke(string value) { _handler?.Invoke(value); }
+    }
+    internal sealed class Button : Part
+    {
+        public ClickEvent onClick { get; } = new ClickEvent();
+        public object targetGraphic { get; set; }
+        public bool interactable { get; set; } = true;
+    }
+    internal sealed class Input : Part
+    {
+        public string text { get; set; } = "";
+        public UiRect textViewport { get; set; }
+        public Label textComponent { get; set; }
+        public Label placeholder { get; set; }
+        public object targetGraphic { get; set; }
+        public int characterLimit { get; set; }
+        public bool richText { get; set; } = true;
+        public bool isFocused { get; set; }
+        public SubmitEvent onSubmit { get; } = new SubmitEvent();
+    }
+    internal sealed class UiGo : UnityEngine.Object
+    {
+        public static readonly List<UiGo> All = new List<UiGo>();
+        private readonly Dictionary<Type, object> _parts = new Dictionary<Type, object>();
+        public string name { get; set; }
+        public bool activeSelf { get; private set; } = true;
+        public UiTransform transform { get; private set; }
+        public UiGo(string value) { name = value; transform = new UiTransform { gameObject = this }; All.Add(this); }
+        public UiGo(string value, Type[] types) : this(value)
+        { foreach (Type type in types) if (type == typeof(UiRect)) transform = new UiRect { gameObject = this }; }
+        public object AddComponent(Type type)
+        {
+            if (type == typeof(Image) || type == typeof(Label))
+                if (!(transform is UiRect)) transform = new UiRect { gameObject = this, parent = transform.parent };
+            object item = Activator.CreateInstance(type);
+            if (item is Part part) part.gameObject = this; _parts[type] = item; return item;
+        }
+        public object GetComponent(Type type) { return _parts.TryGetValue(type, out object part) ? part : null; }
+        public void SetActive(bool value) { activeSelf = value; }
+    }
+    private sealed class Menu { public MenuButton settingsBtn; }
+    private sealed class MenuButton { public Label buttonText; public Button Button; }
+
+    public static void Run(Action<string, bool, string> check)
+    {
+        var saved = new Dictionary<FieldInfo, object>();
+        var lists = new Dictionary<System.Collections.IList, object[]>();
+        foreach (Type type in new[] { typeof(MenuInject), typeof(NetMenus), typeof(NativeSkin), typeof(NativeMount), typeof(DecisionPanel), typeof(NetView) })
+            foreach (FieldInfo field in type.GetFields(Static))
+                if (!field.IsLiteral && !field.IsInitOnly) saved[field] = field.GetValue(null);
+                else if (field.IsInitOnly && field.GetValue(null) is System.Collections.IList list)
+                { var copy = new object[list.Count]; list.CopyTo(copy, 0); lists[list] = copy; }
+        try
+        {
+            Bind(typeof(MenuInject)); Bind(typeof(NetMenus));
+            SkinLifecycle(check);
+            LabelsAndInputs(check);
+            FeedbackAndHistory(check);
+            PopupVisibility(check);
+            PopupOwnership(check);
+            ChatBoundaries(check);
+            TacticalMap(check);
+            ViewportAndScale(check);
+            TextBoundaries(check);
+        }
+        finally
+        {
+            foreach (var field in saved) field.Key.SetValue(null, field.Value);
+            foreach (var entry in lists)
+            {
+                if (entry.Key.IsFixedSize)
+                { for (int i = 0; i < entry.Value.Length; i++) entry.Key[i] = entry.Value[i]; }
+                else { entry.Key.Clear(); foreach (object value in entry.Value) entry.Key.Add(value); }
+            }
+            UiGo.All.Clear();
+        }
+    }
+    private static void Bind(Type type)
+    {
+        Set(type, "_goType", typeof(UiGo)); Set(type, "_textType", typeof(Label));
+        Set(type, "_imageType", typeof(Image)); Set(type, "_buttonType", typeof(Button)); Set(type, "_inputType", typeof(Input));
+        Set(type, "_transformType", typeof(UiTransform));
+        if (type.GetField("_rectType", Static) != null) Set(type, "_rectType", typeof(UiRect));
+        Set(type, type == typeof(MenuInject) ? "_goTransformProp" : "_goTransform", typeof(UiGo).GetProperty("transform"));
+        Set(type, "_setParent", typeof(UiTransform).GetMethod("SetParent"));
+        Set(type, "_addComponent", typeof(UiGo).GetMethod("AddComponent"));
+        foreach (string property in new[] { "sizeDelta", "anchorMin", "anchorMax", "pivot", "anchoredPosition" })
+        {
+            string field = property == "anchoredPosition" ? "_anchoredPos" : "_" + property;
+            Set(type, field, typeof(UiRect).GetProperty(property));
+        }
+    }
+    private static void SkinLifecycle(Action<string, bool, string> check)
+    {
+        NativeSkin.Reset();
+        var firstFont = new UnityEngine.Object(); var nextFont = new UnityEngine.Object();
+        var first = new Menu { settingsBtn = new MenuButton { buttonText = new Label { font = firstFont } } };
+        NativeSkin.Capture(first);
+        var next = new Menu { settingsBtn = new MenuButton { buttonText = new Label { font = nextFont },
+            Button = new Button { targetGraphic = new Image { sprite = new Sprite() } } } };
+        NativeSkin.Ensure(next);
+        check("UI art: a partial native skin capture can acquire missing button material later",
+            NativeSkin.HasButtonSprite, "partial capture must not permanently lock the fallback skin");
+        UnityEngine.Object.Destroy(firstFont);
+        Set(typeof(NativeSkin), "_font", firstFont); Set(typeof(NativeSkin), "_panelSprite", new Sprite());
+        NativeSkin.Ensure(next);
+        check("UI art: a destroyed scene font is recaptured from the current native menu",
+            ReferenceEquals(NativeSkin.Font, nextFont), "next-scene font must replace the destroyed reference");
+        var tint = new Tint { r = 0.1f, g = 0.12f, b = 0.15f };
+        Set(typeof(NativeSkin), "_inputSprite", new Sprite()); Set(typeof(NativeSkin), "_panelColor", tint);
+        var inputImage = new Image(); NativeSkin.SkinInputImage(inputImage);
+        check("UI art: native input backgrounds carry their source tint instead of default white",
+            ReferenceEquals(inputImage.color, tint), "copied sprites and their tint form one visual material");
+    }
+    private static void LabelsAndInputs(Action<string, bool, string> check)
+    {
+        var currentFont = new UnityEngine.Object(); var deadFont = new UnityEngine.Object(); UnityEngine.Object.Destroy(deadFont);
+        var tint = new Tint { r = 0.75f, g = 0.8f, b = 0.85f };
+        Set(typeof(NativeSkin), "_font", currentFont); Set(typeof(NativeSkin), "_textColor", tint);
+        foreach (Type type in new[] { typeof(MenuInject), typeof(NetMenus) })
+        {
+            Set(type, "_fontAsset", deadFont);
+            var label = (Label)Call(type, "Text", null, "中文标题", 14, 0f, 0f, 100f, 24f, "Left");
+            check("UI art: " + type.Name + " labels use a live native font after a scene change",
+                ReferenceEquals(label.font, currentFont), "dead cache cannot outrank the current skin");
+            check("UI art: " + type.Name + " labels retain the native text tint",
+                ReferenceEquals(label.color, tint), "text and panel stay in the same native palette");
+            check("UI art: " + type.Name + " fixed labels contain overflow inside their own rectangle",
+                label.overflowMode != Overflow.Overflow, "long dynamic content cannot paint over neighboring controls");
+        }
+        var input = (Input)Call(typeof(NetMenus), "ChatInputBox", null, "输入消息", 0f, 0f, 360f);
+        check("UI art: chat assigns a real RectTransform viewport for caret and text clipping",
+            input.textViewport != null, "a plain Transform is rejected by the native typed slot");
+        check("UI art: chat placeholders match the live CJK font and input type size",
+            input.placeholder != null && ReferenceEquals(input.placeholder.font, currentFont) && input.placeholder.fontSize == 14f,
+            "placeholder must not keep the default 36-point TMP font");
+        check("UI art: chat editing is plain text with the supported message length",
+            input.characterLimit == NetChat.MaxTextLength && !input.richText && !input.textComponent.richText,
+            "literal text must not disappear into formatting tags");
+        var selected = new Sprite { border = new Border { y = 20, w = 20 } };
+        Set(typeof(NativeSkin), "_buttonSprite", selected); Set(typeof(NativeSkin), "_sliceButtons", true);
+        Set(typeof(NativeSkin), "_buttonBorderV", 40f);
+        var buttonGo = (UiGo)Call(typeof(NetMenus), "SmallButton", null, "短按钮", 0f, 0f, 56f, 26f, (Action)(() => { }));
+        check("UI art: small native button skins evaluate slicing against their final height",
+            ((Image)buttonGo.GetComponent(typeof(Image))).type == ImageKind.Simple, "40-pixel borders do not fit a 26-pixel control");
+    }
+    private static void FeedbackAndHistory(Action<string, bool, string> check)
+    {
+        bool emptySucceeded = (bool)Call(typeof(NetMenus), "Run", new object[] { null });
+        check("UI art: an unavailable button action cannot report success", !emptySucceeded, "missing callback is not a completed action");
+        UiGo.All.Clear();
+        Call(typeof(NetMenus), "Button", null, "派车队", 0f, 0f, 180f, 44f, (Action)(() => { }));
+        var button = (Button)UiGo.All.First(g => g.name == "Button").GetComponent(typeof(Button));
+        button.onClick.Invoke();
+        var feedback = (Label)UiGo.All.First(g => g.name == "Label").GetComponent(typeof(Label));
+        check("UI art: generic button feedback never claims a remote operation already executed",
+            !feedback.text.Contains("已执行") && !feedback.text.Contains("已发送"), "feedback=" + feedback.text);
+        Call(typeof(NetMenus), "Button", null, "拒绝的请求", 0f, 0f, 180f, 44f, (Action)(() => NetMenus.ActionFailed = true));
+        var refused = (Button)UiGo.All.Last(g => g.name == "Button").GetComponent(typeof(Button));
+        refused.onClick.Invoke();
+        var refusal = (Label)UiGo.All.Last(g => g.name == "Label").GetComponent(typeof(Label));
+        check("UI art: a refused button action displays failure rather than submitted success",
+            refusal.text.Contains("未提交") && !refusal.text.Contains("已提交"), "feedback=" + refusal.text);
+        var situation = new Label(); Set(typeof(NetMenus), "_situationLabel", situation);
+        NetMenus.SituationText = () => { throw new InvalidOperationException("internal private detail"); };
+        Call(typeof(NetMenus), "RefreshSituation", true);
+        check("UI art: a failed tactical view offers a readable hint without exception names",
+            !situation.text.Contains("Exception") && !situation.text.Contains("private"), "text=" + situation.text);
+        UiGo.All.Clear(); Call(typeof(NetMenus), "BuildChat", new UiGo("chat panel"));
+        var chat = (Input)typeof(NetMenus).GetField("_chatInput", Static).GetValue(null);
+        int sent = 0; NetMenus.SendChat = value => { if (value == "hello") sent++; };
+        chat.text = "hello"; chat.onSubmit.Invoke(chat.text);
+        check("UI art: the chat field submits once through its native Enter event",
+            sent == 1, "sent=" + sent);
+        check("UI art: a submitted chat draft remains until its host echo arrives",
+            chat.text == "hello", "a local send is not a host acceptance");
+        MethodInfo acknowledge = typeof(NetMenus).GetMethod("AcknowledgeChat", Static);
+        acknowledge?.Invoke(null, new object[] { "聊天未发送：发送太快" });
+        check("UI art: rejected chat keeps its complete editable draft", chat.text == "hello", "rejection cannot erase typed text");
+        chat.text = "accepted";
+        NetMenus.SendChat = value => { };
+        chat.onSubmit.Invoke(chat.text);
+        string owner = NetMenus.MySeat == null ? null : NetMenus.MySeat();
+        acknowledge?.Invoke(null, new object[] { NetPeerRegistry.NameOf(owner) + "：accepted" });
+        check("UI art: a matching host echo clears the submitted draft", chat.text == "", "clear only after the authoritative line");
+        chat.text = "first"; chat.onSubmit.Invoke(chat.text); chat.text = "newer draft";
+        acknowledge?.Invoke(null, new object[] { NetPeerRegistry.NameOf(owner) + "：first" });
+        check("UI art: a delayed chat echo cannot erase text entered afterwards", chat.text == "newer draft", "retain the newer composition");
+        chat.text = "unsubmitted draft"; NetMenus.Close();
+        Call(typeof(NetMenus), "BuildChat", new UiGo("reopened chat panel"));
+        var reopened = (Input)typeof(NetMenus).GetField("_chatInput", Static).GetValue(null);
+        check("UI art: closing and rebuilding the chat page preserves an unsent draft",
+            reopened.text == "unsubmitted draft", "draft=" + reopened.text);
+        var history = Enumerable.Range(0, 40).Select(i => "message " + i.ToString("00")).ToList();
+        NetMenus.ChatHistory = () => history;
+        UiGo.All.Clear(); Call(typeof(NetMenus), "BuildChat", new UiGo("history panel"));
+        var olderLabel = UiGo.All.Select(g => g.GetComponent(typeof(Label)) as Label)
+            .FirstOrDefault(label => label != null && label.text.Contains("较早"));
+        var older = olderLabel?.gameObject.transform.parent?.gameObject.GetComponent(typeof(Button)) as Button;
+        var seen = new HashSet<string>();
+        for (int page = 0; page < 10; page++)
+        {
+            var visible = (Label)typeof(NetMenus).GetField("_chatHistoryLabel", Static).GetValue(null);
+            foreach (string message in history) if (visible.text.Contains(message)) seen.Add(message);
+            if (older == null || !older.interactable) break; older.onClick.Invoke();
+        }
+        check("UI art: every retained chat message is reachable through the visible history controls",
+            seen.Count == 40, "reachable messages=" + seen.Count + "/40");
+    }
+
+    internal sealed class Popup
+    {
+        public bool Open;
+        public string Body { get; private set; }
+        public string CurrentContainerLabel { get; private set; }
+        public DecisionRecoveryRegressionTests.Button[] Buttons;
+        public int QueueCount { get; private set; }
+        public bool IsLockedOrHasActivePopup() { return Open; }
+        public void Show(string text, DecisionRecoveryRegressionTests.Button[] buttons, string title)
+        {
+            if (Open) { QueueCount++; return; }
+            Open = true; Body = text; Buttons = buttons; CurrentContainerLabel = title;
+        }
+        public void ResetPopup() { Open = false; }
+        public void Click(DecisionRecoveryRegressionTests.Button button) { ResetPopup(); button.Click(); }
+    }
+    private static Popup BindPopup()
+    {
+        var popup = new Popup();
+        Set(typeof(DecisionPanel), "_popup", popup);
+        Set(typeof(DecisionPanel), "_settingsType", typeof(DecisionRecoveryRegressionTests.Button));
+        Set(typeof(DecisionPanel), "_popupShow", typeof(Popup).GetMethod("Show"));
+        Set(typeof(DecisionPanel), "_settingsText", typeof(DecisionRecoveryRegressionTests.Button).GetMethod("SetText"));
+        Set(typeof(DecisionPanel), "_settingsAction", typeof(DecisionRecoveryRegressionTests.Button).GetMethod("SetAction"));
+        return popup;
+    }
+    private static void PopupVisibility(Action<string, bool, string> check)
+    {
+        DecisionPanel.Reset(); var popup = BindPopup(); int closed = 0;
+        DecisionPanel.ShowMessage("正文", "玩家可见的标题", "知道了", () => closed++);
+        check("UI art: native informational popups put their title in the rendered message body",
+            popup.Body.Contains("玩家可见的标题") && popup.Body.Contains("正文"), "container labels alone are not drawn by DecisionPopupWindow");
+        popup.ResetPopup();
+        string longText = string.Join("\n", Enumerable.Range(0, 70).Select(i => "记录 " + i.ToString("00")));
+        DecisionPanel.ShowMessage(longText, "长自检报告", "知道了", () => closed++);
+        var seen = new HashSet<int>(); bool bounded = true;
+        for (int i = 0; i < 15; i++)
+        {
+            bounded &= popup.Body.Split('\n').Length <= 16;
+            for (int row = 0; row < 70; row++) if (popup.Body.Contains("记录 " + row.ToString("00"))) seen.Add(row);
+            var next = popup.Buttons.FirstOrDefault(b => b.Text.Contains("下一页"));
+            if (next == null) break; popup.Click(next);
+        }
+        check("UI art: long native reports paginate without losing rows or overflowing the screen",
+            bounded && seen.Count == 70 && closed == 0, "seen=" + seen.Count + " bounded=" + bounded + " closes=" + closed);
+        popup.Click(popup.Buttons.First(b => b.Text == "知道了"));
+        check("UI art: navigating a report never invokes its close callback before dismissal", closed == 1, "closes=" + closed);
+        popup.ResetPopup(); int chosen = -1, finished = 0;
+        var actions = Enumerable.Range(0, 9).Select(i => new KeyValuePair<string, Action>("动作 " + i, () => chosen = i)).ToList();
+        DecisionPanel.ShowActions("可执行操作", "操作菜单", actions, () => finished++);
+        var nextActions = popup.Buttons.FirstOrDefault(b => b.Text.Contains("下一页"));
+        for (int i = 0; i < 3 && nextActions != null; i++)
+        {
+            popup.Click(nextActions);
+            var last = popup.Buttons.FirstOrDefault(b => b.Text == "动作 8");
+            if (last != null) { popup.Click(last); break; }
+            nextActions = popup.Buttons.FirstOrDefault(b => b.Text.Contains("下一页"));
+        }
+        check("UI art: actions beyond the sixth entry remain reachable and run the correct callback once",
+            chosen == 8 && finished == 1, "chosen=" + chosen + " closes=" + finished);
+        DecisionPanel.Reset(); popup = BindPopup();
+        popup.Show("原版剧情", new DecisionRecoveryRegressionTests.Button[0], "vanilla story");
+        DecisionPanel.Push(new Decision { Id = "ui-native-busy", Title = "稍后显示的决定",
+            Options = new List<DecisionOption> { new DecisionOption { Label = "处理", Resolve = () => { } } } });
+        DecisionPanel.Tick();
+        check("UI art: a busy native popup defers a mod decision without queuing a stale copy",
+            popup.QueueCount == 0 && popup.CurrentContainerLabel == "vanilla story", "queued=" + popup.QueueCount);
+        DecisionPanel.Reset();
+        check("UI art: clearing a waiting mod decision never dismisses a native game story popup",
+            popup.Open && popup.CurrentContainerLabel == "vanilla story", "native popup remains visible");
+    }
+    private static void TacticalMap(Action<string, bool, string> check)
+    {
+        var bases = new List<NetBases.Base> { new NetBases.Base { Key = "my home", Owner = "p1", X = 0, Z = 0, Structure = new object() } };
+        string board = NetView.BoardText(new List<NetView.Blip>(), true, 0, 0, true, 1, 25, bases);
+        string[] lines = UiText.StripTags(board).Split('\n');
+        check("UI art: the tactical map keeps the own-HQ symbol instead of overwriting it as another base",
+            lines[1 + NetView.BoardRows / 2][NetView.BoardCols / 2] == 'H', "center glyph=" + lines[1 + NetView.BoardRows / 2][NetView.BoardCols / 2]);
+        check("UI art: tactical map cells request fixed-width TMP spacing with a balanced scope",
+            board.Contains("<mspace=") && board.Contains("</mspace>"), "the native proportional font must not collapse columns");
+        check("UI art: the tactical legend identifies all replicated player squads accurately",
+            board.Contains("P 玩家小队"), "kind zero is not filtered to the local owner");
+    }
+    private static void PopupOwnership(Action<string, bool, string> check)
+    {
+        DecisionPanel.Reset(); var popup = BindPopup(); int invoked = 0;
+        DecisionPanel.ShowMessage("旧通知", "旧世界", "知道了", () => invoked++);
+        var oldButton = popup.Buttons[0];
+        DecisionPanel.Reset(); oldButton.Click();
+        check("UI art: reset closes owned informational popups and invalidates their callbacks",
+            !popup.Open && invoked == 0, "a discarded notice must not survive a lifecycle reset");
+        DecisionPanel.ShowActions("旧操作", "旧操作菜单", new List<KeyValuePair<string, Action>> {
+            new KeyValuePair<string, Action>("执行", () => invoked++) }, null);
+        oldButton = popup.Buttons[0]; DecisionPanel.Reset(); oldButton.Click();
+        check("UI art: reset closes owned action menus and invalidates stale actions",
+            !popup.Open && invoked == 0, "discarded actions cannot mutate another run");
+        popup.Show("原版剧情", new DecisionRecoveryRegressionTests.Button[0], "native story");
+        bool accepted = DecisionPanel.ShowMessage("稍后通知", "Mod 通知", "知道了", null);
+        check("UI art: a busy native popup keeps deferred notices out of the native queue",
+            accepted && popup.QueueCount == 0 && popup.CurrentContainerLabel == "native story", "the mod must own its cancellable waiting notices");
+        DecisionPanel.Reset(); popup.ResetPopup(); DecisionPanel.Tick();
+        check("UI art: reset discards deferred notices before another run can show them", !popup.Open, "no stale mod notice after native dismissal");
+        popup.Show("原版剧情", new DecisionRecoveryRegressionTests.Button[0], "native story");
+        DecisionPanel.ShowMessage("等剧情结束", "顺序通知", "知道了", null);
+        popup.ResetPopup(); DecisionPanel.Tick();
+        check("UI art: deferred notices appear after the native story is dismissed",
+            popup.Open && popup.Body.Contains("等剧情结束"), "the visible native story retains priority");
+        DecisionPanel.Reset();
+    }
+    private static void ChatBoundaries(Action<string, bool, string> check)
+    {
+        var peers = NetPeerRegistry.Snapshot();
+        try
+        {
+            NetPeerRegistry.Reset(); NetChat.Reset();
+            var peer = NetPeerRegistry.Join("玩家名字", "ui-chat-owner");
+            string body = new string('文', 180), formatted, reason;
+            bool accepted = NetChat.TryAccept(peer.Owner, peer.Name, body, 10f, out formatted, out reason);
+            check("UI art: the complete maximum-length chat body survives host history and guest delivery",
+                accepted && NetChat.History.Last() == "玩家名字：" + body, "nickname cannot consume the message budget");
+            NetChat.Receive(formatted);
+            check("UI art: guest chat history preserves the same complete approved line",
+                NetChat.History.Last() == "玩家名字：" + body, "host and guest render identical text");
+            NetChat.TryAccept(peer.Owner, peer.Name, new string('a', 179) + "\U0001F642", 11f, out formatted, out reason);
+            check("UI art: chat truncation never emits half a surrogate pair",
+                !char.IsHighSurrogate(formatted[formatted.Length - 1]), "a long emoji message must stay valid UTF-16");
+            NetChat.TryAccept(peer.Owner, peer.Name, "1 < 2 > 0", 12f, out formatted, out reason);
+            check("UI art: literal angle brackets in plain chat do not erase the message",
+                formatted.Contains("1 ＜ 2 ＞ 0"), "literal content remains readable without TMP markup");
+            peer.Name = new string('长', 60);
+            NetMenus.MySeat = () => peer.Owner; NetMenus.Hosting = () => true;
+            NetMenus.MilestoneLine = () => "里程碑 7天"; NetMenus.ObjectiveLine = null; NetMenus.EndingLine = null;
+            NetMenus.RoomCode = () => "";
+            UiGo.All.Clear(); Call(typeof(NetMenus), "BuildRoom", new UiGo("room panel"));
+            string row = UiGo.All.Select(g => (g.GetComponent(typeof(Label)) as Label)?.text)
+                .FirstOrDefault(t => t != null && t.StartsWith("你是：", StringComparison.Ordinal)) ?? "";
+            check("UI art: the room identity row fits a long player name and its milestone",
+                row.Contains("里程碑 7天") && UiText.WidthEm(row) * 14f <= 520f, "row=" + row);
+        }
+        finally { NetChat.Reset(); NetPeerRegistry.ApplyRoster(peers); }
+    }
+    private static void ViewportAndScale(Action<string, bool, string> check)
+    {
+        var resolved = (Dictionary<string, Type>)typeof(ReflectionUtil).GetField("Resolved", Static).GetValue(null);
+        var saved = new Dictionary<string, Type>(resolved);
+        var aliases = new Dictionary<string, Type> { { "UnityEngine.RectTransform", typeof(UiRect) },
+            { "UnityEngine.UI.RectMask2D", typeof(Mask) }, { "UnityEngine.UI.CanvasScaler", typeof(Scaler) },
+            { "UnityEngine.UI.GraphicRaycaster", typeof(Raycaster) } };
+        try
+        {
+            foreach (var item in aliases) resolved[item.Key] = item.Value;
+            Set(typeof(ReflectionUtil), "_assemblyCount", AppDomain.CurrentDomain.GetAssemblies().Length);
+            var sprite = new Sprite { border = new Border { y = 20, w = 20 } };
+            Set(typeof(NativeSkin), "_inputSprite", sprite); Set(typeof(NativeSkin), "_slicePanel", true); Set(typeof(NativeSkin), "_panelBorderV", 40f);
+            var input = (Input)Call(typeof(MenuInject), "InputBox", null, "房间地址", 0f, 0f, 300f);
+            check("UI art: main-menu input skins use the final control height before nine-slicing",
+                ((Image)input.gameObject.GetComponent(typeof(Image))).type == ImageKind.Simple, "40-pixel borders leave no middle in a 40-pixel field");
+            foreach (Input field in new[] { input, (Input)Call(typeof(NetMenus), "ChatInputBox", null, "消息", 0f, 0f, 360f) })
+                check("UI art: input scrolling is clipped by its viewport while text itself remains scrollable",
+                    field.textViewport?.gameObject.GetComponent(typeof(Mask)) != null
+                    && field.textComponent.overflowMode == Overflow.Overflow, "viewport mask and editable overflow must work together");
+            var large = new Sprite { border = new Border { y = 90, w = 90 } };
+            Set(typeof(NativeSkin), "_panelSprite", large); Set(typeof(NativeSkin), "_panelBorderV", 180f);
+            Set(typeof(NetMenus), "_bound", true); Set(typeof(NetMenus), "_canvasType", typeof(Canvas)); Set(typeof(NetMenus), "_root", null);
+            Set(typeof(NetMenus), "_scalerTried", false); Set(typeof(NetMenus), "_raycasterTried", false);
+            Set(typeof(NativeMount), "_lastMenu", null);
+            NetMenus.SessionActive = () => false; NetMenus.Hosting = () => false; NetMenus.ConnectionPending = () => false;
+            UiGo.All.Clear(); NetMenus.Open();
+            var panel = UiGo.All.First(g => g.name == "Panel");
+            check("UI art: large native panel skins slice using the final panel geometry",
+                ((Image)panel.GetComponent(typeof(Image))).type == ImageKind.Sliced, "180-pixel borders fit the 780-pixel panel");
+            check("UI art: the co-op modal blocks clicks on the menu behind it",
+                UiGo.All.Any(g => g.name == "Dim" && g.GetComponent(typeof(Image)) is Image image && image.raycastTarget), "the modal needs a full-parent input blocker");
+            var scale = (Scaler)((UiGo)typeof(NetMenus).GetField("_root", Static).GetValue(null)).GetComponent(typeof(Scaler));
+            float wideScale = scale.screenMatchMode == MatchMode.Expand ? 1f : (float)Math.Pow(2, 1f - scale.matchWidthOrHeight);
+            check("UI art: a 32-by-9 screen keeps the entire co-op panel inside the viewport",
+                780f * wideScale <= 1080f, "3840x1080 panel height=" + 780f * wideScale);
+            string guide = string.Join("\n", UiGo.All.Select(g => (g.GetComponent(typeof(Label)) as Label)?.text ?? ""));
+            check("UI art: the offline guide distinguishes hosting from automatic guest city loading",
+                guide.Contains("自动加载") && !guide.Contains("然后正常进一局"), "guest instructions must follow the implemented connection flow");
+            var draft = new Input { text = "draft during roster rebuild" };
+            Set(typeof(NetMenus), "_chatInput", draft);
+            Set(typeof(NetMenus), "_builtForLive", true);
+            NetMenus.Open(); Call(typeof(NetMenus), "BuildChat", panel);
+            var rebuilt = (Input)typeof(NetMenus).GetField("_chatInput", Static).GetValue(null);
+            check("UI art: an automatic panel rebuild retains the current chat draft",
+                rebuilt.text == "draft during roster rebuild", "Open must remember input before replacing the old root");
+            var destroyedRoot = new UiGo("old main menu");
+            UnityEngine.Object.Destroy(destroyedRoot);
+            Set(typeof(MenuInject), "_root", destroyedRoot);
+            Set(typeof(MenuInject), "_canvasType", typeof(Canvas));
+            Set(typeof(MenuInject), "_scalerTried", true); Set(typeof(MenuInject), "_raycasterTried", true);
+            MenuInject.Show();
+            var nextRoot = typeof(MenuInject).GetField("_root", Static).GetValue(null) as UiGo;
+            check("UI art: a rebuilt main menu installs its own scaling and pointer routing",
+                nextRoot != null && nextRoot.GetComponent(typeof(Scaler)) != null && nextRoot.GetComponent(typeof(Raycaster)) != null,
+                "old-scene attempt flags cannot disable a fresh canvas");
+            MenuInject.Hide();
+        }
+        finally
+        {
+            resolved.Clear(); foreach (var item in saved) resolved[item.Key] = item.Value;
+            Set(typeof(ReflectionUtil), "_assemblyCount", AppDomain.CurrentDomain.GetAssemblies().Length);
+        }
+    }
+
+    private static void TextBoundaries(Action<string, bool, string> check)
+    {
+        string clipped = UiText.Clip("A\U0001F642B", 1.6f);
+        bool broken = clipped.Any(c => char.IsSurrogate(c)) && !clipped.Contains("\U0001F642");
+        check("UI art: clipping a Unicode player name never splits a surrogate pair", !broken, "clipped=" + clipped);
+        string styled = UiText.Cap("<color=#E8C47A>超长提示超长提示超长提示</color>", 1, 14, 84f);
+        check("UI art: clipped rich text cannot leave a partial formatting tag visible",
+            !styled.Contains("<") || styled.Contains("</color>"), "clipped=" + styled);
+        check("UI art: omitted extra lines are signaled with an ellipsis",
+            UiText.Cap("第一行\n第二行", 1, 14, 300f).EndsWith(UiText.Ellipsis), "omitted lines need an explicit truncation cue");
+    }
+}

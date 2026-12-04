@@ -56,8 +56,6 @@ namespace IFZ.ModPack
                 for (int c = 0; c < BoardCols; c++)
                     grid[r, c] = ' ';
 
-            if (hasHq) Put(grid, hqX, hqZ, hqX, hqZ, 'H');
-
             // Other bases are one symbol, not five. The district used to be a second
             // alphabet on the same grid (F/O/W/M/D) that shared letters with nothing the
             // player could act on; the districts are spelled out in words below instead.
@@ -75,6 +73,7 @@ namespace IFZ.ModPack
                 char ch = b.Kind == 0 ? 'P' : b.Kind == 1 ? 'B' : 'Z';
                 Put(grid, b.X, b.Z, hqX, hqZ, ch);
             }
+            if (hasHq) Put(grid, hqX, hqZ, hqX, hqZ, 'H');
 
             StringBuilder sb = new StringBuilder();
             sb.Append("<b>战场态势</b>");
@@ -84,12 +83,14 @@ namespace IFZ.ModPack
             sb.Append(" · 尸潮压力 ").Append(tide.ToString("0.0")).Append(" 倍（开局 1.0）");
             if (rttMs >= 0f) sb.Append(" · 延迟 ").Append(rttMs.ToString("0")).Append("ms");
             sb.Append('\n');
+            sb.Append("<mspace=0.6em>");
             for (int r = 0; r < BoardRows; r++)
             {
                 for (int c = 0; c < BoardCols; c++) sb.Append(grid[r, c]);
                 sb.Append('\n');
             }
-            sb.Append("P 你的小队 · B 被指挥小队 · Z 尸群 · H 你的基地 · # 别人的基地");
+            sb.Append("</mspace>");
+            sb.Append("P 玩家小队 · B 被指挥小队 · Z 尸群 · H 你的基地 · # 别人的基地");
             string districts = DistrictWords(bases);
             if (districts.Length > 0)
                 sb.Append("\n辖区 · ").Append(UiText.Cap(districts, 2, 12, 540f));
