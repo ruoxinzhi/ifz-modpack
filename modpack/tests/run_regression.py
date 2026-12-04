@@ -906,7 +906,8 @@ def main():
           "with the native menu live, placement passes; partial adapt and custom builds do not")
     check("Stage 43 the guest guard is session driven, not freeze driven",
           'Restricted != null ? Restricted() : NetFreeze.Frozen' in guard2
-          and 'NetInputGuard.Restricted = delegate { return SessionActive && !_hosting; };' in patches,
+          and verified("Guest flow: unsynchronized building cursors are blocked while view cursors remain usable")
+          and verified("Guest flow: disconnected guest keeps client authority restrictions during reconnect"),
           "a guest following the host's clock is not frozen and would otherwise build locally")
 
     # Stage 44: the guest carries out its own troop orders at once and the host

@@ -195,14 +195,19 @@ namespace IFZ.ModPack
         /// so the same order travels there and this side queues nothing. The player
         /// pressed the game's own button, which is the whole point - no hotkey to learn.
         /// </summary>
+        public static Func<bool> CanSend;
+
         public static bool AddRequestPrefix(object[] __args)
         {
             try
             {
                 if (GuestMode == null || !GuestMode()) return true;
-                if (__args == null || __args.Length < 4) return true;
+                if (CanSend != null && !CanSend())
+                { Say("联机世界尚未就绪，训练没有发出，请等待同步或重连。"); return false; }
+                if (__args == null || __args.Length < 4)
+                { Say("训练参数尚未就绪，请重新打开自己的兵营。"); return false; }
                 object structure = __args[3];
-                if (structure == null) return true;
+                if (structure == null) { Say("请先选择自己的兵营。"); return false; }
 
                 string owner = OwnerOf == null ? null : OwnerOf(structure);
                 string mine = MySeat == null ? null : MySeat();
@@ -237,7 +242,7 @@ namespace IFZ.ModPack
                 }
                 if (sendEx != null) sendEx(x, z, owner, weapon, gear, skills, training);
                 else send(x, z, owner, weapon, gear, skills);
-                Say("已下单：你自己的兵营开始训练，完成后小队归你");
+                Say("训练请求已发送，等待房主确认。");
                 // Never queue locally: this world does not own the workers or the weapons.
                 return false;
             }

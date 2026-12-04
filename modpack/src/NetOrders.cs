@@ -51,6 +51,7 @@ namespace IFZ.ModPack
 
         /// <summary>True while this machine is a guest in a live session.</summary>
         public static Func<bool> GuestMode;
+        public static Func<bool> CanSend;
         public static Func<object, bool> CanControl;
         /// <summary>Group -> wire handle, 0 when the group is not one we sync.</summary>
         public static Func<object, int> HandleOf;
@@ -158,6 +159,7 @@ namespace IFZ.ModPack
         /// </summary>
         public static bool MoveSelectedPrefix(object __instance, UnityEngine.Vector3 target)
         {
+            if (_mirror == 0 && !Ready()) return false;
             if (_mirror == 0 && !GuardSelectionPrefix(__instance)) return false;
             if (!IsGuest() || _mirror > 0) return true;
             try
@@ -181,6 +183,7 @@ namespace IFZ.ModPack
 
         public static bool IntentPrefix(object __instance, MethodBase __originalMethod, object[] __args)
         {
+            if (_mirror == 0 && !Ready()) return false;
             if (_mirror > 0 || !GuardSelectionPrefix(__instance)) return _mirror > 0;
             if (!IsGuest()) return true;
             string name = __originalMethod.Name;
@@ -217,6 +220,7 @@ namespace IFZ.ModPack
 
         public static bool ReturnAllPrefix(object __instance, ref bool __result)
         {
+            if (_mirror == 0 && !Ready()) { __result = false; return false; }
             if (_mirror > 0 || CanControl == null) return true;
             IEnumerable groups = GameBridge.Member(__instance, "Squads") as IEnumerable;
             if (groups == null) { __result = false; return false; }
@@ -340,6 +344,13 @@ namespace IFZ.ModPack
             for (int i = selected.Count - 1; i >= 0; i--)
                 if (!CanControl(selected[i])) selected.RemoveAt(i);
             return selected.Count > 0;
+        }
+
+        private static bool Ready()
+        {
+            if (!IsGuest() || CanSend == null || CanSend()) return true;
+            Notify("联机世界尚未就绪，命令没有发出，请等待同步或重连。");
+            return false;
         }
 
         /// <summary>

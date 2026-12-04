@@ -64,6 +64,7 @@ namespace IFZ.ModPack
         public static Action CycleGiveBack, CycleAmountBack, CycleWantBack;
         public static Action CycleEscortBack, CycleTradeTargetBack;
         public static Func<string> TradeDraftLine;
+        public static Func<string> TradeStatus;
         public static Func<string> NetWarSiegeLine;
         public static Func<string> EndingLine;
         public static Func<string> MilestoneLine;
@@ -100,6 +101,7 @@ namespace IFZ.ModPack
         private static bool _hasButton;
         private static float _injectClock;
         private static object _root, _statusLabel, _draftLabel, _situationLabel, _chatInput, _chatHistoryLabel;
+        private static object _tradeStatusLabel, _warStatusLabel, _siegeStatusLabel, _eventsLabel, _objectiveLabel;
         private static bool _chatRefreshWarned;
         private static string _lastSituationText;
         private static float _openClock;
@@ -170,6 +172,7 @@ namespace IFZ.ModPack
             _root = _panel = null;
             _statusLabel = _draftLabel = _roomCodeLabel = _situationLabel = null;
             _chatInput = _chatHistoryLabel = null;
+            _tradeStatusLabel = _warStatusLabel = _siegeStatusLabel = _eventsLabel = _objectiveLabel = null;
             _chatRefreshWarned = false;
             _lastSituationText = null;
             NetView.SetBoardOpen(false);
@@ -286,6 +289,8 @@ namespace IFZ.ModPack
                 if (_hasButton) DropClone();
                 if (!_delegated) ModPackLog.Info("pause menu entry delegated to the native button");
                 _delegated = true;
+                TickInput();
+                TickRefresh(dt);
                 return;
             }
             _delegated = false;
@@ -766,6 +771,7 @@ namespace IFZ.ModPack
             }
             if (!_bound || _canvasType == null || _textType == null) return;
             _draftLabel = _roomCodeLabel = _situationLabel = _chatHistoryLabel = _chatInput = null;
+            _tradeStatusLabel = _warStatusLabel = _siegeStatusLabel = _eventsLabel = _objectiveLabel = null;
             _lastSituationText = null;
             _scalerTried = _raycasterTried = false;
             _flashes.Clear();
@@ -1107,7 +1113,7 @@ namespace IFZ.ModPack
             Button(panel, "离开联机", 0, -300, 480, 40, delegate { Run(Leave); Close(); });
 
             Func<string> order = ObjectiveLine;
-            Text(panel, order == null ? "全房任务：等开局" : order(), 13, 0, -146, 540, 28);
+            _objectiveLabel = Text(panel, order == null ? "全房任务：等开局" : order(), 13, 0, -146, 540, 28);
             Button(panel, "捐 10 份", 0, -194, 480, 44,
                    delegate { Run(ContributeObjective); Refresh(); });
             Func<string> over = EndingLine;
@@ -1223,11 +1229,10 @@ namespace IFZ.ModPack
             if (hosting)
                 Button(panel, "召回车队", 148, -118, 150, 44, delegate { Run(RecallConvoy); Refresh(); });
 
-            Text(panel, "在途 " + NetTrade.Count + " · 送达 " + NetTrade.Delivered
-                       + " · 被劫 " + NetTrade.Raided + " · 丢失 " + NetTrade.Lost,
+            _tradeStatusLabel = Text(panel, TradeStatus == null ? "等待房主同步车队状态" : TradeStatus(),
                  12, 0, -160, 540, 26);
             Text(panel, "房里刚发生的事：", 12, 0, -190, 540, 24);
-            Text(panel, NetEvents.Lines(4), 12, 0, -262, 540, 104);
+            _eventsLabel = Text(panel, NetEvents.Lines(4), 12, 0, -262, 540, 104);
         }
 
         /// <summary>One trade selector: label on the left, ◀ value ▶ on the right.</summary>
@@ -1314,9 +1319,9 @@ namespace IFZ.ModPack
             Button(panel, "打最近的小队", -85, -68, 270, 46, delegate { Run(AttackNearest); });
             Button(panel, "抢最近的基地", 148, -68, 150, 46, delegate { Run(RaidNearest); });
             Func<string> siege = NetWarSiegeLine;
-            Text(panel, siege == null ? "" : siege(), 13, 0, -130, 540, 26);
+            _siegeStatusLabel = Text(panel, siege == null ? "" : siege(), 13, 0, -130, 540, 26);
             Func<string> score = ScoreLine;
-            Text(panel, score == null ? "战功：还没有人动手" : score(), 13, 0, -172, 540, 26);
+            _warStatusLabel = Text(panel, score == null ? "战功：还没有人动手" : score(), 13, 0, -172, 540, 26);
             Text(panel, "先点一行的「选对手」，再用下面的按钮宣战或停战；"
                         + "点行不会立刻开战。",
                  12, 0, -214, 540, 28);
@@ -1386,6 +1391,18 @@ namespace IFZ.ModPack
                 catch (Exception) { }
             }
             RefreshChat();
+            RefreshLine(_tradeStatusLabel, TradeStatus, 12, 26f);
+            RefreshLine(_warStatusLabel, ScoreLine, 13, 26f);
+            RefreshLine(_siegeStatusLabel, NetWarSiegeLine, 13, 26f);
+            RefreshLine(_objectiveLabel, ObjectiveLine, 13, 28f);
+            RefreshLine(_eventsLabel, delegate { return NetEvents.Lines(4); }, 12, 104f);
+        }
+
+        private static void RefreshLine(object label, Func<string> source, int size, float height)
+        {
+            if (label == null || source == null) return;
+            try { SetText(label, UiText.Cap(source() ?? "", UiText.MaxLines(height, size), size, 540f)); }
+            catch (Exception) { }
         }
 
         private static void RefreshChat()

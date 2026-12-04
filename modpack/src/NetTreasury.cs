@@ -936,6 +936,28 @@ namespace IFZ.ModPack
             return P.Ledger.TryGetValue(resource, out v) ? v : 0f;
         }
 
+        /// <summary>A complete current-seat snapshot, including zeros that clear old client stock.</summary>
+        public static Dictionary<string, float> SnapshotResources()
+        {
+            Seat seat = P;
+            var ids = new HashSet<string>(Ids, StringComparer.Ordinal);
+            Type resourceType = _resourceIdType ?? ReflectionUtil.FindType("Gameplay.GameResources.ResourceID");
+            if (resourceType != null)
+                foreach (string id in Enum.GetNames(resourceType)) ids.Add(id);
+            foreach (string id in seat.Ledger.Keys) ids.Add(id);
+            var snapshot = new Dictionary<string, float>(StringComparer.Ordinal);
+            foreach (string id in ids)
+            {
+                float quantity = seat.Native
+                    ? Convert.ToSingle(_getQuantity.Invoke(seat.Container, new[] { Res(id) }), CultureInfo.InvariantCulture)
+                    : Get(id);
+                if (float.IsNaN(quantity) || float.IsInfinity(quantity) || quantity < 0f)
+                    throw new InvalidDataException("Invalid current-seat resource quantity: " + id);
+                snapshot[id] = quantity;
+            }
+            return snapshot;
+        }
+
         public static bool TrySpend(string resource, float amount)
         {
             if (string.IsNullOrEmpty(resource) || amount <= 0f || float.IsNaN(amount) || float.IsInfinity(amount)) return false;

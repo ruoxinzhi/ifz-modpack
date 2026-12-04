@@ -146,11 +146,20 @@ internal static class ColonySessionRegressionTests
                 forged == 0, "Roster只允许房主发给客人");
             var feedback = new NetSession(NetRole.Client, "colony-regression");
             Call("Wire", feedback);
-            feedback.OnCmdResult(NetCmd.EncResult(899, false, "not enough res_food_rations"));
+            Set("_hosting", false); Set("_session", feedback);
+            feedback.JoinOn(clientLink, 42);
+            clientLink.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter()
+                .I32(42).Text("host").I32(0).I32(0).I32(0).Text("p1").I32(1).I32(9).Build()));
+            feedback.Tick(0.01f);
+            feedback.SendTo(new NetMessage(NetMsg.WorldReady, new byte[0])); Set("_guestReadySent", true);
+            clientLink.Incoming.Enqueue(new NetMessage(NetMsg.BaselineReady, new byte[0])); feedback.Tick(0.01f);
+            Call("Issue", NetCmd.EncGift("res_food_rations", 10f, false, 899));
+            clientLink.Incoming.Enqueue(NetCmd.EncResult(899, false, "not enough res_food_rations")); feedback.Tick(0.01f);
             check("殖民地回归：收到拒绝后提供面向玩家的失败原因",
                 NetPatches.NoticeLine().Contains("口粮") && !NetPatches.NoticeLine().Contains("res_"),
                 "拒绝原因经过实际回执消费路径转换");
             feedback.Dispose();
+            Set("_session", null); Set("_guestReadySent", false); Set("_hosting", true);
 
             ClaimValidation(check);
             HeadquartersFlow(check);

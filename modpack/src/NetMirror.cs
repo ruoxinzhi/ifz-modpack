@@ -67,13 +67,16 @@ namespace IFZ.ModPack
 
         /// <summary>Push one resource to the mirror. False = nothing written.</summary>
         public static bool Apply(string resource, float target)
+        { return Apply(resource, target, Threshold); }
+
+        private static bool Apply(string resource, float target, float threshold)
         {
             if (string.IsNullOrEmpty(resource)) return false;
             float local;
             try { local = Read(resource); }
             catch (Exception e) { Fail(e.Message); return false; }
 
-            float delta = Delta(local, target, Threshold);
+            float delta = Delta(local, target, threshold);
             if (delta == 0f)
             {
                 Skipped++;
@@ -108,6 +111,15 @@ namespace IFZ.ModPack
             int written = 0;
             for (int i = 0; i < Purses.Length && i < values.Length; i++)
                 if (Apply(Purses[i], values[i])) written++;
+            return written;
+        }
+
+        public static int MirrorResources(System.Collections.Generic.Dictionary<string, float> resources)
+        {
+            Seen = true;
+            int written = 0;
+            foreach (var resource in resources)
+                if (Apply(resource.Key, resource.Value, 0.0001f)) written++;
             return written;
         }
 

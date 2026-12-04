@@ -69,6 +69,7 @@ namespace IFZ.ModPack
         /// is not frozen, and would otherwise be free to build locally).
         /// </summary>
         public static Func<bool> Restricted;
+        public static Func<bool> CanSend;
 
         /// <summary>True = the switch may happen.</summary>
         private static bool Prefix(object __0)
@@ -76,6 +77,11 @@ namespace IFZ.ModPack
             bool restricted = Restricted != null ? Restricted() : NetFreeze.Frozen;
             if (!restricted) return true;
             string name = __0 == null ? null : __0.GetType().Name;
+            if (CanSend != null && !CanSend() && (BlockedName(name) || BlockedWhenRouting(name)))
+            {
+                NetPatches.PushNotice("世界尚未同步，暂时不能建造或改造。");
+                return false;
+            }
             if (NetHeadquarters.Selecting && (name == "StartAdaptHqCursor"
                 || name == "HorizontalAdaptHqCursor")) return true;
             bool blocked = NetNative.Installed

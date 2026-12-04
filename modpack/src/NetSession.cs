@@ -21,6 +21,7 @@ namespace IFZ.ModPack
         public const int ProtoVersion = 4;
         public const float HandshakeTimeoutSec = 10f;
         public const float IdleTimeoutSec = 12f;
+        public const float BaselineTimeoutSec = 120f;
         private const int MaxMessagesPerTick = 32;
 
         private INetLink _link;
@@ -41,6 +42,7 @@ namespace IFZ.ModPack
         private bool _cityOffered;
         private bool _loadingCity;
         private bool _worldReadySent;
+        private float _baselineClock;
         public bool WorldSynchronized { get; private set; }
         public Action OnBaselineReady;
         private int _offeredTx, _offeredTy, _offeredZoom, _offeredFingerprint;
@@ -453,7 +455,7 @@ namespace IFZ.ModPack
         private void Send(NetMessage msg)
         {
             if (_role == NetRole.Client && msg != null && msg.Type == NetMsg.WorldReady)
-            { _loadingCity = false; _worldReadySent = true; WorldSynchronized = false; }
+            { _loadingCity = false; _worldReadySent = true; WorldSynchronized = false; _baselineClock = 0f; }
             if (_link != null) _link.Send(msg);
         }
 
@@ -466,6 +468,7 @@ namespace IFZ.ModPack
 
             _phaseClock += unscaledDt;
             _sinceLastRecv += unscaledDt;
+            if (_role == NetRole.Client && _worldReadySent && !WorldSynchronized) _baselineClock += unscaledDt;
 
             if (_phase == NetPhase.Linking && _link.Connected) OnLinkUp();
 
@@ -548,6 +551,9 @@ namespace IFZ.ModPack
                 Fail("peer went silent for " + (int)IdleTimeoutSec + "s");
                 return;
             }
+            if (_phase == NetPhase.Active && _role == NetRole.Client && _worldReadySent
+                && !WorldSynchronized && _baselineClock > BaselineTimeoutSec)
+            { Fail("world synchronization stalled"); return; }
             if (_phase == NetPhase.Active || AwaitingRoomApproval) _link.Tick(unscaledDt);
         }
 
@@ -687,6 +693,7 @@ namespace IFZ.ModPack
             }
             _loadingCity = _cityOffered = false;
             _worldReadySent = WorldSynchronized = false;
+            _baselineClock = 0f;
             AwaitingRoomApproval = false;
             _offeredTx = _offeredTy = _offeredZoom = _offeredFingerprint = 0;
             OfferedPadding = 1; OfferedExpeditionSize = 9;

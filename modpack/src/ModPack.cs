@@ -470,7 +470,7 @@ namespace IFZ.ModPack
                 FrameBudget.Sample();
                 PerformanceEngine.Tick(_config == null || !_config.Enabled ? null : _config.Performance);
             });
-            if (ShouldAdvanceWorld(NetPatches.SessionActive, NetPatches.Hosting))
+            if (NetPatches.WorldAuthority)
             {
                 SafeTick("combat", CombatPatches.Tick);
                 SafeTick("noise", NoisePatches.Tick);

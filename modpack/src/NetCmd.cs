@@ -690,12 +690,14 @@ namespace IFZ.ModPack
             return (ushort)Math.Round(progress * 1000f);
         }
 
-        /// <summary>Host -> guest heartbeat: A's HQ, the pact, and what B's purse holds.</summary>
+        /// <summary>Host -> guest heartbeat: this guest's HQ, purse and room status.</summary>
         public sealed class SlowState
         {
             public float HqX, HqZ, Tide;
             public bool Truce;
             public int Food, Ammo, Wood, Fuel, Drugs;
+            public Dictionary<string, float> Resources;
+            public string TradeLine, WarLine, SiegeLine;
             public int Day, Hour;
             public float Speed;
             // The shared room order. Guests need it to show progress and to know how
@@ -709,13 +711,29 @@ namespace IFZ.ModPack
         public static NetMessage EncSlowState(SlowState s)
         {
             if (s == null) s = new SlowState();
-            return new NetMessage(NetMsg.SlowState, new NetWriter()
+            var writer = new NetWriter()
                 .I32(NetFixed.FromMeters(s.HqX)).I32(NetFixed.FromMeters(s.HqZ))
                 .F32(s.Tide).Bool(s.Truce)
                 .I32(s.Food).I32(s.Ammo).I32(s.Wood).I32(s.Fuel).I32(s.Drugs)
                 .I32(s.Day).I32(s.Hour).F32(s.Speed)
                 .I32(s.ObjId).Text(s.ObjResource ?? "").F32(s.ObjGoal).F32(s.ObjPool)
-                .I32(s.ObjStart).I32(s.ObjEnd).I32(s.ObjDone).Build());
+                .I32(s.ObjStart).I32(s.ObjEnd).I32(s.ObjDone);
+            if (s.Resources != null)
+            {
+                if (s.Resources.Count > 512) throw new InvalidOperationException("Resource snapshot too large");
+                writer.Var((uint)s.Resources.Count);
+                foreach (KeyValuePair<string, float> item in s.Resources)
+                {
+                    ValidateResource(item.Key, item.Value);
+                    writer.Text(item.Key).F32(item.Value);
+                }
+                if (s.TradeLine != null || s.WarLine != null || s.SiegeLine != null)
+                {
+                    ValidateStatus(s.TradeLine); ValidateStatus(s.WarLine); ValidateStatus(s.SiegeLine);
+                    writer.Text(s.TradeLine ?? "").Text(s.WarLine ?? "").Text(s.SiegeLine ?? "");
+                }
+            }
+            return new NetMessage(NetMsg.SlowState, writer.Build());
         }
 
         public static SlowState DecSlowState(byte[] payload)
@@ -735,18 +753,43 @@ namespace IFZ.ModPack
             s.Hour = r.I32();
             s.Speed = r.F32();
             // Tail added with the shared order; an older host simply has nothing left.
-            try
+            if (r.HasMore())
             {
-                if (r.HasMore()) s.ObjId = r.I32();
-                if (r.HasMore()) s.ObjResource = r.Text();
-                if (r.HasMore()) s.ObjGoal = r.F32();
-                if (r.HasMore()) s.ObjPool = r.F32();
-                if (r.HasMore()) s.ObjStart = r.I32();
-                if (r.HasMore()) s.ObjEnd = r.I32();
-                if (r.HasMore()) s.ObjDone = r.I32();
+                s.ObjId = r.I32(); s.ObjResource = r.Text();
+                s.ObjGoal = r.F32(); s.ObjPool = r.F32();
+                s.ObjStart = r.I32(); s.ObjEnd = r.I32(); s.ObjDone = r.I32();
             }
-            catch (Exception) { }
+            if (r.HasMore())
+            {
+                uint count = r.Var();
+                if (count > 512) throw new InvalidOperationException("Resource snapshot too large");
+                s.Resources = new Dictionary<string, float>(StringComparer.Ordinal);
+                for (uint i = 0; i < count; i++)
+                {
+                    string id = r.Text(); float amount = r.F32();
+                    ValidateResource(id, amount);
+                    s.Resources.Add(id, amount);
+                }
+                if (r.HasMore())
+                {
+                    s.TradeLine = r.Text(); s.WarLine = r.Text(); s.SiegeLine = r.Text();
+                    ValidateStatus(s.TradeLine); ValidateStatus(s.WarLine); ValidateStatus(s.SiegeLine);
+                }
+                if (r.HasMore()) throw new InvalidOperationException("Unexpected resource snapshot tail");
+            }
             return s;
+        }
+
+        private static void ValidateResource(string id, float amount)
+        {
+            if (string.IsNullOrWhiteSpace(id) || id.Length > 128
+                || float.IsNaN(amount) || float.IsInfinity(amount) || amount < 0f)
+                throw new InvalidOperationException("Invalid resource snapshot entry");
+        }
+
+        private static void ValidateStatus(string text)
+        {
+            if (text != null && text.Length > 2048) throw new InvalidOperationException("Room status too large");
         }
 
         /// <summary>
@@ -758,6 +801,15 @@ namespace IFZ.ModPack
         public static bool SlowStateChanged(SlowState a, SlowState b)
         {
             if (a == null || b == null) return true;
+            if (a.TradeLine != b.TradeLine || a.WarLine != b.WarLine || a.SiegeLine != b.SiegeLine) return true;
+            if ((a.Resources == null) != (b.Resources == null)) return true;
+            if (a.Resources != null)
+            {
+                if (a.Resources.Count != b.Resources.Count) return true;
+                foreach (KeyValuePair<string, float> item in a.Resources)
+                    if (!b.Resources.TryGetValue(item.Key, out float value) || Math.Abs(value - item.Value) > 0.0001f)
+                        return true;
+            }
             if (a.Food != b.Food || a.Ammo != b.Ammo || a.Wood != b.Wood
                 || a.Fuel != b.Fuel || a.Drugs != b.Drugs) return true;
             if (a.Day != b.Day || a.Hour != b.Hour) return true;
