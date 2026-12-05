@@ -1104,6 +1104,7 @@ def main():
           "the Alt+J page names the two-base state")
     patches_src = (MOD / "src" / "NetPatches.cs").read_text(encoding="utf-8")
     menu = (MOD / "src" / "MenuInject.cs").read_text(encoding="utf-8")
+    title_ui = (MOD / "src" / "MenuInject.Lobby.cs").read_text(encoding="utf-8")
     check("Stage 51 the GUI queues a session that auto-opens on map load",
           "RequestSession" in patches_src
           and "TryPendingSession" in patches_src
@@ -1113,17 +1114,13 @@ def main():
           and "城市还没准备好" in patches_src,
           "the type name was Gameplay.Map, which resolves to nothing: fingerprint 0 "
           "kept every queued session from ever opening, silently")
-    check("Stage 51 the start button saves config and queues the session",
-          "StartMode(_draft.Role" in menu
-          and "RequestSession" in menu
-          and menu.index("StartMode") < menu.index("ApplyAndClose"),
-          "one 开始联机 button uses the selected card, then queues the session")
-    check("Stage 51 panel labels stay inside the 680px card",
-          'Text(panel, "1  选玩法", 17, -208f' in menu
-          and 'Text(panel, "2  连接设置", 17, -238f' in menu
-          and '"正在找同一WiFi里的房间…", 13, -108f' in menu
-          and "搜索中…（也可以手动填地址）" not in menu,
-          "左边界统一到 -308（面板 -340 + 32 内边距）；越界由 ui_preview 兜底")
+    check("Stage 51 the title lobby separates discovery, manual joining, and hosting",
+           verified("UI title lobby: search starts in its own tab with direct and host actions available")
+           and verified("UI title lobby: create room keeps two distinct native transitions"),
+           "joining and hosting each expose a specific action instead of sharing an ambiguous start button")
+    check("Stage 51 title labels and room rows fit the real modal layout",
+           verified("UI title lobby: runtime layout fits the modal and search controls clear the first row"),
+           "production-built RectTransforms keep the search field clear of its first result")
     check("Stage 51 TMP labels get an explicit alignment",
           menu.count("private static void Align(object txt, string name)") == 1
           and pausemenu.count("private static void Align(object txt, string name)") == 1
@@ -1134,10 +1131,9 @@ def main():
           "TMP 默认 TopLeft：不设 alignment，按钮标题会贴在按钮左边缘，"
           "标着居中的说明文字也会一起偏左")
     check("Stage 51 every button caption is centred",
-          'Text(go, label, 20, 0, 0, w - 12f, h - 6f, "Center");' in menu
-          and 'Text(go, label, 14, 0, 0, w - 8f, h - 4f, "Center");' in menu
-          and 'Text(go, label, 15, 0, 0, w - 12f, h - 4f, "Center");' in pausemenu
-          and 'Text(go, label, 12, 0, 0, w - 8f, h - 4f, "Center");' in pausemenu,
+          verified("UI title lobby: clickables have a target graphic and centered non-raycast captions")
+          and verified("Room UI: generated layout and click targets fit eight-seat host roster")
+          and verified("Room UI: generated layout and click targets fit host tab 2"),
           "按钮宽度各不相同，文字不居中时每个按钮的内边距都不一样")
     check("Stage 51 the IP field is a wired TMP_InputField",
           'Set(input, "textComponent", textComp)' in menu
@@ -1145,29 +1141,24 @@ def main():
           and '"textViewport"' in menu and 'NewRectGo("Text Area", go)' in menu
           and 'private static object NewRectGo(' in menu,
           "TMP_InputField viewport needs a real RectTransform, not a plain Transform")
-    check("Stage 51 every custom button sets its targetGraphic",
-          menu.count('Set(btn, "targetGraphic"') >= 3,
+    check("Stage 51 every custom title button sets its targetGraphic",
+           verified("UI title lobby: clickables have a target graphic and centered non-raycast captions"),
           "without targetGraphic the Button reads as inert")
-    check("Stage 51 the host sees no guest fields and discovery fills both halves",
-          "SetActive(_ipRow, join)" in menu
-          and "SetActive(_findRow, join)" in menu
-          and "SetActive(_portRow, (join || host) && _advanced)" in menu
-          and "SetInputText(_portField, p.Port.ToString());" in menu
-          and "开房填房间名，加入填地址或搜房间" in menu,
-          "a host used to stare at IP and Steam boxes that did nothing; the port box is "
-          "folded behind 高级 because almost nobody needs to change it")
+    check("Stage 51 the host sees no guest fields and direct join keeps its full endpoint",
+           verified("UI title lobby: create room keeps two distinct native transitions")
+           and verified("UI title lobby: manual address stays available without a LAN beacon and parses an explicit port"),
+           "hosting never shows guest-only fields, and an explicit manual port is used with the entered IP")
     check("Stage 51 starting a session shows the next step",
-          'if (_status != null) SetStatus(next)' in menu
-          and "开房已就绪" in menu
+           verified("UI title lobby: unavailable native picker leaves an actionable error and an open lobby")
+           and verified("UI title lobby: hosting reaches the native city picker and private native load path")
           and verified("UI art: the offline guide distinguishes hosting from automatic guest city loading"),
           "the old silent Hide() left the player on the main menu with no feedback")
     # 2026-11-18 hidden-bug-hunt fixes: the default role must match the action (no silent
     # Off->Host), the native self-check must not reopen after dismissal, and stale Alt
     # hotkey instructions must not survive the no-keybind design.
     check("Stage 62 default role matches the start action",
-          'public string Role = RoleHost;' in (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
-          and 'StartMode(_draft.Role);' in menu
-          and 'RoleOff ? NetMenuConfig.RoleHost' not in menu,
+           verified("UI title lobby: search starts in its own tab with direct and host actions available")
+           and "return TitleError(\"请选择联机方式。\")" in menu,
           "no silent Off->Host: UI selection and the action now agree")
     check("Stage 62 self-check is a one-shot native popup",
           "NetMenus.ShowDiag = delegate { ToggleDiag(); };" in patches
@@ -1216,34 +1207,23 @@ def main():
           and "Time.time" not in now_body,
           "a pause or a speed change must not drift the clock, and the switch to the "
           "real clock on the next retry must not look like elapsed time")
-    # The offline layout oracle: a geometry regression must fail the suite without a
-    # game restart. ui_preview.py exits 1 on out-of-card or overlapping controls.
-    preview = MOD / "tools" / "ui_preview.py"
-    # 只断言「文件里出现过 OUT OF CARD 这个词」等于没检查：脚本从没被执行过，
-    # 所以 2026-11-27 那次「按钮文字贴左 / Esc 提示掉出卡片」全都没被拦住。
-    preview_out, preview_rc = "", -1
-    try:
-        pv = subprocess.run([sys.executable, str(preview)], capture_output=True,
-                            text=True, encoding="utf-8", errors="replace", timeout=180)
-        preview_out = ((pv.stdout or "") + (pv.stderr or "")).strip()
-        preview_rc = pv.returncode
-    except Exception as e:
-        preview_out = "%s: %s" % (type(e).__name__, e)
-    check("Stage 62 the offline layout oracle runs clean",
-          preview_rc == 0,
-          "ui_preview 退出码 %s | %s" % (preview_rc, preview_out.splitlines()[-1] if preview_out else "无输出"))
-    # 覆盖率也要守：正则一改就会静默少匹配（BigButton 就因此漏检过一整轮），
-    # 只看 issues==0 会把「什么都没检查」当成「没有问题」。
-    pv_controls = 0
-    pv_hit = re.search(r"controls=(\d+)", preview_out or "")
-    if pv_hit:
-        pv_controls = int(pv_hit.group(1))
-    check("Stage 62 the layout oracle keeps its coverage",
-          pv_controls >= 104,
-          "只覆盖到 %d 个控件，低于 104 说明聊天页或动态玩家/关系行漏检" % pv_controls)
+    # The fixture observes the production-built transform tree, including rows
+    # that used to be approximated in a separate source-coordinate parser.
+    room_geometry = {
+        page: verified("Room UI: generated layout and click targets fit " + page)
+        for page in ("eight-seat host roster", "host tab 4", "host tab 2",
+                     "host tab 6", "host tab 3", "host tab 0", "guest tactical view", "guest connection progress")
+    }
+    check("Stage 62 the generated room controls fit each page",
+          all(room_geometry.values()),
+          "%d / %d layouts" % (sum(room_geometry.values()), len(room_geometry)))
+    check("Stage 62 the generated title controls clear the room rows",
+          verified("UI title lobby: runtime layout fits the modal and search controls clear the first row")
+          and verified("UI title lobby: clickables have a target graphic and centered non-raycast captions"),
+          "lobby transform bounds and button hit surfaces")
 
     # 游戏内浮层（HUD / 动作按钮 / 诉求弹窗）用的是 Rect(锚点…) 而不是绝对坐标，
-    # ui_preview 的正则看不见它们，所以另有一个按锚点语义算矩形的 oracle。
+    # The separate overlay check guards against reintroducing a persistent custom HUD.
     game_preview = MOD / "tools" / "ui_game_preview.py"
     game_out, game_rc = "", -1
     try:
@@ -1284,7 +1264,8 @@ def main():
     check("Stage 62 the panel explains bases by side, not by key",
           "public static Func<bool> Hosting;" in pausemenu
           and "NetMenus.Hosting = delegate { return _hosting; };" in patches
-          and "你是房主：复制房间号发给朋友" in pausemenu
+          and '"邀请好友" : "本局信息"' in pausemenu
+          and 'HasLocalHeadquarters() ? "迁移总部" : "选择总部"' in pausemenu
           and verified("殖民地回归：进图和基地表齐备后自动打开一次原生选总部"),
           "host and guest get different, correct instructions")
     check("Stage 62 no player-visible dead hotkey hints remain",
@@ -1451,7 +1432,8 @@ def main():
     check("Stage 65 the panel speaks in seats, not in host/guest",
           "public static Action CycleTruce;" in pausemenu
           and "public static Action AttackNearest;" in pausemenu
-          and "打最近的小队" in pausemenu and "抢最近的基地" in pausemenu
+          and "攻击最近敌队" in pausemenu and "掠夺最近敌方基地" in pausemenu
+          and verified("Room UI: the host can scan all eight online seats in one page")
           and "对手说" not in view_src,
           "three or more players cannot be described with two words")
 
@@ -1602,10 +1584,7 @@ def main():
           and "private static void BuildSituation(object panel)" in pausemenu,
           "room / players / trade / admin / relations / situation, each built on demand")
     check("Stage 68 the layout oracle checks every tab body",
-          "NetMenus.BuildRoom" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8")
-          and "NetMenus.BuildPlayers" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8")
-          and "NetMenus.BuildTrade" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8")
-          and "NetMenus.BuildSituation" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8"),
+          all(room_geometry.values()),
           "tab contents are where the layout actually lives now")
 
     # ---- Stage 68: war aims, shared orders and the tabbed hub -------------------
@@ -1642,10 +1621,7 @@ def main():
           and "private static void BuildSituation(object panel)" in pausemenu,
           "room / players / trade / admin / relations / situation, each built on demand")
     check("Stage 68 the layout oracle checks every tab body",
-          "NetMenus.BuildRoom" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8")
-          and "NetMenus.BuildPlayers" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8")
-          and "NetMenus.BuildTrade" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8")
-          and "NetMenus.BuildSituation" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8"),
+          all(room_geometry.values()),
           "tab contents are where the layout actually lives now")
 
     # ---- Stage 69: cooperative default, independent targets --------------------
@@ -1671,8 +1647,8 @@ def main():
           and "HandleHqFallenPrefix" in (MOD / "src" / "NetBasesPatches.cs").read_text(encoding="utf-8"),
           "a self-made 21-day victory had replaced the game's own ending")
     check("Stage 69 named events and sieges are visible in the hub",
-          "NetEvents.Lines(4)" in pausemenu
-          and "NetWarSiegeLine" in pausemenu
+          "NetEvents.Lines(5)" in pausemenu
+          and verified("Guest flow: open trade and relations labels refresh as authoritative progress changes")
           and "NetEvents.Emit(NetEvents.Ambush, c.RaiderOwner" in patches_src,
           "a raid names who took it; a siege shows the 0/300 progress")
 
@@ -1683,8 +1659,8 @@ def main():
           and "HandleHqFallenPrefix" in (MOD / "src" / "NetBasesPatches.cs").read_text(encoding="utf-8"),
           "a self-made 21-day victory had replaced the game's own ending")
     check("Stage 69 named events and sieges are visible in the hub",
-          "NetEvents.Lines(4)" in pausemenu
-          and "NetWarSiegeLine" in pausemenu
+          "NetEvents.Lines(5)" in pausemenu
+          and verified("Guest flow: open trade and relations labels refresh as authoritative progress changes")
           and "NetEvents.Emit(NetEvents.Ambush, c.RaiderOwner" in patches_src,
           "a raid names who took it; a siege shows the 0/300 progress")
 
@@ -1747,11 +1723,12 @@ def main():
           and verified("UI art: NetMenus labels use a live native font after a scene change"),
           "CJK text uses the game's own TMP asset before any OS-font rebuild")
     check("Stage 70 buttons, cards and inputs are skinned in both panels",
-          pausemenu.count("NativeSkin.SkinButtonImage(img)") >= 2
-          and menu.count("NativeSkin.SkinButtonImage(img)") >= 2
+          "NativeSkin.SkinButtonImage(image)" in pausemenu
+          and "NativeSkin.SkinButtonImage(" in title_ui
           and "NativeSkin.SkinPanelImage(img)" in pausemenu
-          and "NativeSkin.SkinPanelImage(img)" in menu
-          and "NativeSkin.SkinInputImage(img)" in menu,
+          and "NativeSkin.SkinPanelImage(" in title_ui
+          and "NativeSkin.SkinInputImage(" in menu
+          and "NativeSkin.SkinInputImage(image)" in pausemenu,
           "every self-drawn control takes the native sprite first, colour second")
 
     # ---- Stage 70: native UI material skin ---------------------------------------
@@ -1774,7 +1751,7 @@ def main():
           "public static class NativeMount" in mount_src
           and 'mt.GetField("panelsParent"' in mount_src
           and "setParent.Invoke(rootTransform, new object[] { parent, false })" in mount_src
-          and "NativeMount.Mount(GetTransform(_root), _setParent)" in pausemenu
+          and verified("Room UI: the panel mounts on the native pause canvas and fits its logical viewport")
           and "NativeMount.Mount(GetTransform(_root), _setParent)" in menu,
           "a child of panelsParent inherits native canvas order, scaler and raycaster")
     check("Stage 71 mounting leaves the native child-panel state machine alone",
@@ -1793,8 +1770,8 @@ def main():
           and "last.Invoke(rootTransform, null)" in mount_src,
           "otherwise the native button list can cover the co-op controls")
     check("Stage 71 a private canvas remains the fallback",
-          "bool native = NativeMount.Mount(GetTransform(_root), _setParent);" in pausemenu
-          and "if (!native)" in pausemenu and "if (!native)" in menu
+          "_mountedInNative = NativeMount.Mount(GetTransform(_root), _setParent" in pausemenu
+          and "if (!_mountedInNative)" in pausemenu and "if (!native)" in menu
           and 'Set(canvas, "sortingOrder", 2500);' in pausemenu,
           "a scene without a resolvable menu still gets a working panel")
     check("Stage 71 a scene-changed root is rebuilt, not 'reused'",
@@ -1812,7 +1789,7 @@ def main():
           "public static class NativeMount" in mount_src
           and 'mt.GetField("panelsParent"' in mount_src
           and "setParent.Invoke(rootTransform, new object[] { parent, false })" in mount_src
-          and "NativeMount.Mount(GetTransform(_root), _setParent)" in pausemenu
+          and verified("Room UI: the panel mounts on the native pause canvas and fits its logical viewport")
           and "NativeMount.Mount(GetTransform(_root), _setParent)" in menu,
           "a child of panelsParent inherits native canvas order, scaler and raycaster")
     check("Stage 71 mounting leaves the native child-panel state machine alone",
@@ -1831,8 +1808,8 @@ def main():
           and "last.Invoke(rootTransform, null)" in mount_src,
           "otherwise the native button list can cover the co-op controls")
     check("Stage 71 a private canvas remains the fallback",
-          "bool native = NativeMount.Mount(GetTransform(_root), _setParent);" in pausemenu
-          and "if (!native)" in pausemenu and "if (!native)" in menu
+          "_mountedInNative = NativeMount.Mount(GetTransform(_root), _setParent" in pausemenu
+          and "if (!_mountedInNative)" in pausemenu and "if (!native)" in menu
           and 'Set(canvas, "sortingOrder", 2500);' in pausemenu,
           "a scene without a resolvable menu still gets a working panel")
     check("Stage 71 a scene-changed root is rebuilt, not 'reused'",
@@ -1856,14 +1833,10 @@ def main():
           and "coopOn = _config != null && _config.Multiplayer != null" not in runner_src72,
           "hiding the entry after 单机 left modpack.json as the only way back")
     check("Stage 72 disabling restores the native button, not just unpatching",
-          "RestoreNativeButton();" in menu
-          and "private static void RestoreNativeButton()" in menu
-          and "SetActive(_takenGo, false);" in menu
-          and "_originalText" in menu,
+           verified("UI title lobby: native click ownership is stable and restoration restores label, listener, and visibility"),
           "the borrowed button keeps its prefab text and goes back to hidden")
     check("Stage 72 the original text is captured before our overwrite",
-          menu.find("_originalText = _coopTextProp") >= 0
-          and menu.find("_originalText = _coopTextProp") < menu.find('SetText(label, "联机模式")'),
+           verified("UI title lobby: native click ownership is stable and restoration restores label, listener, and visibility"),
           "restoring needs the exact string the prefab shipped")
     check("Stage 72 Apply() keeps the old implicit-on entry point",
           "public static int Apply()" in menu and "return Apply(true);" in menu,
@@ -1917,13 +1890,13 @@ def main():
           and "的车队回程了" in events_src,
           "the return leg delivers home; reusing the outbound line sent everyone to the buyer")
     check("Stage 73 the seat row does not claim to be the room code",
-          '"你是谁：还没就座"' in pausemenu
+          '"正在分配"' in pausemenu
+          and verified("UI art: the room identity row fits a long player name and its milestone")
           and '"房间号：未知"' not in pausemenu,
           "the null-seat branch once printed 房间号：未知 on the seat row")
     check("Stage 73 the status row survives scene changes without a stale reference",
-          "RefreshPostfix(object __instance)" in panel_src
-          and "_fTriggers.GetValue(__instance) as Array" in panel_src
-          and "Strip(baseText)" in panel_src,
+          verified("HUD visual: a paused clock hover reads the latest status without touching another trigger")
+          and verified("HUD visual: native tooltip identity survives each show"),
           "the old row held a destroyed object reference and stopped updating after a scene change; "
           "the official tooltip is read from the live panel instance on every refresh")
     check("Stage 73 a truncated building diff is carried, not lost",
@@ -2005,33 +1978,27 @@ def main():
           and "LoadCity(s.OfferedTx, s.OfferedTy, s.OfferedZoom)" in patches_src,
           "a joining player must load the authoritative city instead of entering the old map")
     check("Stage 74 the menu click handler binds once per button instance",
-          "!ReferenceEquals(_listenerTarget, btn)" in menu
-          and "_listenerTarget = btn;" in menu,
+           verified("UI title lobby: native click ownership is stable and restoration restores label, listener, and visibility"),
           "AddClickListener appended one more handler on every menu open")
     check("Stage 74 the ambush hook is only installed when it can fire",
           "if (section.HitLocations && getDamage != null)" in combat_src,
           "the postfix returns early without HitLocations, so the ambush knob was dead")
 
-    # ---- Stage 75: 开始联机 goes straight to the city picker ---------------------
-    check("Stage 75 starting a session opens the game's own city picker",
-          "if (OpenCityPicker())" in menu
-          and "private static bool OpenCityPicker()" in menu
-          and 'GetMethod("ShowCitySearch"' in menu,
-          "ShowCitySearch is the exact entry the native 新游戏 button uses")
-    check("Stage 75 our panel is hidden before the native picker takes over",
-          menu.index("Hide();") > 0
-          and menu.index("Hide();", menu.index("private static bool OpenCityPicker()"))
-              < menu.index("pick.Invoke(menu, null);"),
-          "our panel hangs under panelsParent, which ShowCitySearch does not touch")
-    check("Stage 75 a missing main menu falls back to the written next step",
-          "if (_root != null) SetActive(_root, true);" in menu
-          and menu.index("if (OpenCityPicker())") < menu.index("if (_root != null) SetActive(_root, true);"),
-          "never close the panel without leaving the player a next step")
+    # ---- Stage 75: native new game and saved-game hosting ---------------------
+    check("Stage 75 hosting takes the corresponding native route",
+           verified("UI title lobby: hosting reaches the native city picker and private native load path"),
+           "both choices use the same handlers as the game's own menu")
+    check("Stage 75 a missing native picker preserves the lobby and explains the failure",
+           verified("UI title lobby: unavailable native picker leaves an actionable error and an open lobby"),
+           "the title lobby cannot disappear before the next screen is available")
+    check("Stage 75 a cancelled picker cannot host an unrelated game",
+           verified("UI title lobby: cancelling native selection cannot host an unrelated game"),
+           "closing a native picker must clear its pending host intention while an accepted save still opens a room")
 
-    check("Stage 62 an offline UI layout oracle exists",
-          preview.is_file() and "OUT OF CARD" in preview.read_text(encoding="utf-8")
-          and "OVERLAP" in preview.read_text(encoding="utf-8"),
-          "python modpack/tools/ui_preview.py -> ui-preview.html, no Unity needed")
+    check("Stage 62 an offline UI layout oracle exercises pointer guards",
+          verified("Room UI: ending a session retires its interactive view immediately")
+          and verified("Room UI: navigation changes the body without recreating the room shell"),
+          "the room fixture checks active controls as well as geometry")
     check("Stage 51 session open is guarded against double-firing",
           verified("Multi-room: repeated hosting explains the current room instead of silently queuing")
           and verified("Multi-room: an active room refuses configuration that pretends to switch rooms"),
@@ -2058,14 +2025,16 @@ def main():
     check("Stage 53 rooms are discovered on the LAN, not typed in",
           "EncodeBeacon" in disc and "DecodeBeacon" in disc
           and "0x49465A31" in disc and "EnableBroadcast" in disc
-          and "NetDiscovery.StartScan();" in menu,
+          and "NetDiscovery.StartScan();" in title_ui
+          and verified("UI title lobby: reopened direct mode keeps its selected tab and LAN discovery affordance"),
           "host broadcasts, guest lists; magic rejects stray datagrams")
     check("Stage 53 stale rooms expire and distinct endpoints remain visible",
           verified("Stage 53 a host that stops broadcasting disappears")
           and verified("Multi-room: LAN rooms on distinct ports of one host do not overwrite each other"),
           "a fresh endpoint replaces itself; another port belongs to another room")
     check("Stage 53 discovery is optional - the manual IP field stays",
-          "SetInputText(_ipField, p.Ip)" in menu and "没找到房间，请手动填地址" in menu,
+           verified("UI title lobby: manual address stays available without a LAN beacon and parses an explicit port")
+           and verified("UI title lobby: reopened direct mode keeps its selected tab and LAN discovery affordance"),
           "a firewall that drops broadcast never blocks play")
     ver = (MOD / "src" / "VersionGuard.cs").read_text(encoding="utf-8")
     check("Stage 54 a game update is reported, never silent",
@@ -2144,8 +2113,8 @@ def main():
     npi = (MOD / "src" / "NativePanelInject.cs").read_text(encoding="utf-8")
     check("Stage 58 status goes into the game's own clock tooltip",
           "ClockUI" in npi and "tooltipTriggerUI" in npi
-          and "_mSetDayTooltip" in npi and "_mUpdateClockText" in npi
-          and "_mSetId" in npi,
+          and '"SetDayTooltip"' in npi and '"UpdateClockText"' in npi
+          and verified("HUD visual: a failed native clock show restores original text without swallowing the exception"),
           "the clock already owns tooltip triggers; appending to them needs no new control")
     check("Stage 58 injection never breaks single player",
           "if (_bound) return 1;" in npi
@@ -2153,7 +2122,7 @@ def main():
           and "if (!_bound || __instance == null) return;" in npi,
           "no ClockUI / no tooltip surface -> silent fallback; the original tooltip stays intact")
     check("Stage 58 the status cache has one official consumer",
-          "ModPackHud.Combine()" in npi
+          "ModPackHud.ClockRows()" in npi
           and "public static void SetLine(string line)" in npi
           and "NativePanelInject.SetLine(" in patches_src,
           "status is written once and read once; no second self-drawn text that can drift")
@@ -2427,9 +2396,8 @@ def main():
           and "这次交换没做成" in s80["night"],
           "TakeFood used to fail silently while GiveAmmo still landed")
     check("Stage 80 the gift delegates finally have buttons",
-          '"送粮"' in s80["menus"] and '"送弹"' in s80["menus"]
-          and "Run(GiftFood)" in s80["menus"] and "Run(GiftAmmo)" in s80["menus"]
-          and 'p.Owner == "p0"' in s80["menus"],
+          verified("Room UI: food and ammunition gifts are available on the host's diplomacy card")
+          and "GiftFood);" in s80["menus"] and "GiftAmmo);" in s80["menus"],
           "both delegates were assigned in Apply and never invoked; the gift goes to the host")
     check("Stage 80 the convoy recall has a button, a delegate and a real Cancel call",
           all(verified(name) for name in (
@@ -2449,7 +2417,7 @@ def main():
           "O 别的玩家" not in nv81
           and verified("UI art: the tactical legend identifies all replicated player squads accurately")
           and "F农 O油 W林 M工 D医" not in nv81
-          and "开局 1.0" in nv81,
+          and verified("Stage 89 the board uses one alphabet and spells districts out"),
           "district letters shared the grid with unit letters; districts are words now")
     check("Stage 81 the cargo cursor compares want and give in the same coordinates",
           "_wantIndex - 1 == _giveIndex" in np81
@@ -2690,7 +2658,7 @@ def main():
           and "FontFromPanel" not in panel90
           and "sizeDelta" not in panel90
           and "AddComponent" not in panel90
-          and "UiText.Cap(" in panel90,
+          and verified("HUD visual: clock tooltip keeps its network and repair rows with oversized status text"),
           "a self-drawn TMP row needed a hand-picked font and rect and still overflowed; "
           "the official tooltip carries its own font and layout")
 
@@ -2729,17 +2697,10 @@ def main():
           "a guest copied their own seat and a host copied a Steam id or 127.0.0.1; "
           "none of those could be dialed by a friend")
     check("Stage 93 misleading room/status text is gone from the pause menu",
-          '"和战", 30, y, 56, 26' not in pausemenu
-          and '"选对手", 61, y, 70, 26' in pausemenu
-          and '"邀请", -10, y, 54, 26' in pausemenu
-          and 'else if (NetPact.AreAllied(mine, who)' in pausemenu
-          and '"聊天"' in pausemenu and '"输入消息"' in pausemenu
-          and '"Host-validated' not in pausemenu
-          and "PlayerRowTextForWidth(NetPeerRegistry.NameOf(who)" in pausemenu
-          and "relation_row_controls(pause)" in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8")
-          and 'NetMenus.BuildChat / 聊天页' in (MOD / "tools" / "ui_preview.py").read_text(encoding="utf-8")
-          and "向选中者宣战 / 停战" in pausemenu
-          and "点行不会立刻开战" in pausemenu
+          room_geometry["host tab 4"] and room_geometry["host tab 6"]
+          and 'Confirm(war, "确认与 " + name + " " + war + "？"' in pausemenu
+          and verified("Room UI: the host can scan all eight online seats in one page")
+          and verified("UI art: every retained chat message is reachable through the visible history controls")
           and '"扫描中"' not in diag
           and '"句柄 " +' not in diag
           and '"B 的钱袋"' not in diag
@@ -2833,8 +2794,8 @@ def main():
           "_lobbyReg.Code" in patches
           and 'if (!_hosting) return "";   // a guest has no room to hand out' in patches
           and "NetLobby.Search" in menu
-          and "PickLobbyRoom" in menu
-          and "SetActive(_roomRow, host)" in menu,
+           and verified("UI title lobby: complete room names, plain city labels, and full-room affordance")
+           and verified("UI title lobby: the ninth result remains visible and joinable"),
           "guests search a name or code; the returned address still dials peer to peer")
     check("Stage 94 lobby url is configurable, with documented defaults",
           "public const string DefaultUrl =" in lobby_src
@@ -2944,7 +2905,7 @@ def main():
           "the room code stayed on 稍等 and counters froze")
     check("Stage 96 trade rows speak the player's words",
           "NetRegions.Friendly(CargoIds[_giveIndex])" in patches
-          and "不回程" in patches
+          and "不带回货物" in patches
           and '"第 " + ((_escortIndex % list.Count) + 1) + " 支"' in patches,
           "res_ ids and squad handles leaked into the draft row")
     check("Stage 96 button feedback is not always 已发送",
@@ -2958,13 +2919,12 @@ def main():
           "a guest could unban locally; the host's list came back after a restart")
     check("Stage 96 lobby failure is not reported as an empty result",
           'public static string LastError' in lobby_src
-          and "大厅连不上" in menu
-          and "_roomFeedbackUntil" in menu,
+           and verified("UI title lobby: unavailable directory and empty result are distinct and rows cannot be joined"),
           "offline and no-rooms used to read the same")
     check("Stage 96 the lobby rows only offer a live target",
-          "_lobbyButtons[i] = SmallButton" in menu
-          and "SetActive(_lobbyButtons[i], false)" in menu,
-          "five dead 选 buttons were always visible")
+           verified("UI title lobby: unavailable directory and empty result are distinct and rows cannot be joined")
+           and verified("UI title lobby: complete room names, plain city labels, and full-room affordance"),
+           "empty, unavailable, and full rooms must not masquerade as joinable targets")
     check("Stage 96 a guest cannot commit a blank or loopback address",
           'public string HostIp = "";' in netcfg_src
           and "127.0.0.1 是这台电脑自己" in netcfg_src,
@@ -3013,9 +2973,9 @@ def main():
           and "def _clean_steam" in server_src,
           "a room the lobby cannot describe as Steam is one guests can only try by IP")
     check("Stage 97 picking a lobby room prefers a zero-config route",
-          "bool steam = r.HasSteam && SteamBridge.Available;" in menu
-          and "SetInputText(_ipField, steam ? r.SteamId : (relay ? r.Relay : r.Ip));"
-          in menu,
+          "room.HasSteam && SteamBridge.Available" in title_ui
+          and "NetMenuConfig.IsRelayCode(room.Relay)" in title_ui
+          and verified("UI title lobby: the ninth result remains visible and joinable"),
           "the address box got the IP even when Steam or the relay was available")
 
     # Stage 98: the 4-player relay. This box exposes one port, so an HTTP CONNECT tunnel
@@ -3095,22 +3055,22 @@ def main():
 
     # ---- Stage 101: fewer things to misunderstand ----
     check("Stage 101 the port box is folded behind 高级",
-          "SetActive(_portRow, (join || host) && _advanced)" in menu
-          and '"高级"' in menu,
-          "折叠逻辑才是契约；按钮坐标交给 ui_preview 查，别再钉死 268/62/24")
+          "SetActive(_portRow, _showHostPort)" in title_ui
+          and '"收起端口" : "连接端口"' in title_ui,
+          "only the host configuration exposes the advanced port field; manual joins accept address:port")
     check("Stage 101 the address box asks one question, not three",
-          '"朋友的房间"' in menu and '"房间号 / Steam 号 / IP 都行"' in menu,
+          verified("UI title lobby: manual address stays available without a LAN beacon and parses an explicit port"),
           "IP / Steam / room code as three parallel labels made players choose "
           "before they knew the difference")
-    check("Stage 101 tabs only exist when they have content",
-          "private static int[] VisibleTabs(out string[] labels)" in pausemenu
-          and "if (hosting) { ids.Add(3); names.Add(TabNames[3]); }" in pausemenu
-          and "NetPeerRegistry.ActiveCount >= 2" in pausemenu,
-          "two-player rooms need relationship and chat tabs; host-only admin stays hidden")
-    check("Stage 101 a changing tab set rebuilds the panel",
-          "if (TabSignature() != _tabSig)" in pausemenu
-          and "private static void RebuildPanel()" in pausemenu,
-          "a third player joined and the relationship tab never appeared")
+    check("Stage 101 chat and diplomacy keep a stable place",
+          verified("Room UI: chat is reachable in a room waiting for its first guest")
+          and verified("两人房：关系和聊天入口均可见")
+          and verified("Room UI: guests see the tactical view and cannot open host management"),
+          "empty rooms keep chat; two-player rooms keep diplomacy; guests have no admin tab")
+    check("Stage 101 room pages update without discarding the shell",
+          verified("Room UI: navigation changes the body without recreating the room shell")
+          and verified("Room UI: guests see the tactical view and cannot open host management"),
+          "changing roles updates the available views and never exposes host controls to guests")
     # ---- Stage 104: 联机层四处补强（重连 / 三档 / 自适应 / 延迟） ----
     check("Stage 105 a dropped guest keeps its seat, base and pacts for 90s",
           "private const float ReconnectGrace = 90f;" in patches
@@ -3131,9 +3091,8 @@ def main():
           and "_reconnectReason = \"\";" in patches,
           "the HUD used to keep saying 正在重连 3/3 forever")
     check("Stage 105 lobby rows do not overlap the pick button",
-          'Text(_lobbyList, "", 13, -135f' in menu
-          and 'SmallButton(_lobbyList, "选", 280f' in menu,
-          "行文字收到 [-325, 55]：原来 -160/430 的左边界是 -375，直接越出面板 -340")
+          verified("UI title lobby: runtime layout fits the modal and search controls clear the first row"),
+          "current native-sized row geometry, including the join button")
     check("Stage 105 the seat row fits a long name plus the milestone",
           verified("UI art: the room identity row fits a long player name and its milestone"),
           "player-chosen names pushed the milestone out of the 520px row")
@@ -3284,9 +3243,8 @@ def main():
           and "int[] priority = { 6, 1, 3, 5, 4, 2 };" in hud_src,
           "status text stays data-only; a healthy colony keeps the official panel clean")
     check("Stage 108 the native mood panel is extended only after it fills itself",
-          'GetMethod("OnPointerEnter"' in morale_src
-          and '"_moodDescriptionText"' in morale_src
-          and 'current.Contains("为什么：")' in morale_src,
+          verified("HUD visual: hidden native mood panel leaves its description unchanged")
+          and verified("HUD visual: changing live mood reasons removes stale tips without damaging native text"),
           "appending before vanilla writes would be overwritten; appending twice would stack")
     check("Stage 108 morale is read-only: no mood value is written by us",
           "_currentMood =" not in morale_src
@@ -3316,7 +3274,7 @@ def main():
           and "if (!MoraleBubbleMath.ShouldShow(level))" in bubble_src,
           "keep the same tiers and wording, drop only the canvas that drew them")
     check("Stage 109 morale reads through the game's own hover panel",
-          "EnterPostfix" in morale_src
+          "MoodLayoutPrefix" in morale_src
           and "_fDescription" in morale_src
           and "PanelNote" in morale_src,
           "MoodCanvas.OnPointerEnter postfix appends why / what-to-do on the native panel")
@@ -3689,10 +3647,8 @@ def main():
           "the clock row was a GameObject + TMP component with a hand-set 260x20 rect; "
           "the official tooltip now owns both font and layout")
     check("Stage 123 status text is capped with the shared width model",
-          "UiText.Cap(" in npi123
-          and "MaxTooltipLines" in npi123
-          and "TooltipWidth = 430f" in npi123
-          and "Strip(baseText)" in npi123,
+          verified("HUD visual: clock tooltip keeps its network and repair rows with oversized status text")
+          and verified("HUD visual: native tooltip identity survives each show"),
           "an uncapped 37em line overflowed an 18.6em box; the official tooltip must not "
           "grow across refreshes either")
     check("Stage 123 the action registry has a real official consumer",
@@ -3700,7 +3656,7 @@ def main():
           and "DecisionPanel.ShowActions(" in hub123
           and "public static bool ShowActions(" in decision123
           and "NetMenus.ShowModActions" in patches123
-          and "ShowModActions != null" in menus123
+          and "WithClosedPanel(ShowModActions)" in menus123
           and '"Mod 操作"' in menus123,
           "诱饵 / 地雷 / 一键维修 were registered but never read, so none of them had an entry")
     check("Stage 123 important notices have a native fallback",
@@ -3714,11 +3670,9 @@ def main():
 
     # Stage 124: 暂停菜单里的联机入口。玩家反馈「进游戏后按 Esc 没有联机选项」，
     # 而日志里注入是成功的——说明坏的不是挂载，是挂载之后的事。
-    view124 = (MOD / "src" / "NetView.cs").read_text(encoding="utf-8")
     inject124 = (MOD / "src" / "MenuInject.cs").read_text(encoding="utf-8")
     check("Stage 124 a lone host is not stuck on the words 'connecting'",
-          'hosting ? "等客人" : "连接中"' in view124
-          and 'rttMs >= 0f ? rttMs.ToString("0") + "ms"' in view124,
+          verified("HUD visual: unmeasured latency is distinct from the host or guest connecting"),
           "RttMs is -1 without a peer; the host has nothing in the middle of connecting")
     check("Stage 124 the pause menu has one entry, placed by the prefab",
           "if (MenuInject.EntryTaken)" in menus123

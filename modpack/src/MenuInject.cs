@@ -18,7 +18,7 @@ namespace IFZ.ModPack
     /// keys of Multiplayer, write atomically, and call ModPackBootstrap.Reload() so the
     /// change is live without a restart.
     /// </summary>
-    public static class MenuInject
+    public static partial class MenuInject
     {
         private const string HarmonyId = "ifz.modpack.menu";
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
@@ -28,11 +28,8 @@ namespace IFZ.ModPack
         private static object _takenButton;     // bugReportBtn MenuButton component
         private static object _takenGo;         // its GameObject
         private static string _originalText;    // prefab text before we wrote "联机模式"
-        // 原文本可能本来就是空串，用 null 判断会重复抓取，抓到的是我们自己写进去的字。
-        private static bool _originalCaptured;
-        // The click handler is appended by AddClickListener; re-binding on every
-        // ShowPanel piled up one extra listener per menu open.
-        private static object _listenerTarget;
+        private static Delegate _originalListener, _replacementListener;
+        private static object _titleMenu;
 
         private static Type _menuType, _menuButtonType, _goType, _canvasType;
         private static Type _imageType, _textType, _inputType, _buttonType, _transformType;
@@ -42,28 +39,11 @@ namespace IFZ.ModPack
         private static FieldInfo _onClickAction; // MenuButton._onClickListener
         private static MethodInfo _showPanel;
         private static MethodInfo _addListener, _addComponent, _instantiate, _setParent;
-        private static PropertyInfo _transformProp, _sizeDelta, _goTransformProp;
+        private static PropertyInfo _sizeDelta, _goTransformProp;
         private static PropertyInfo _anchoredPos, _pivot, _anchorMin, _anchorMax;
 
-        private static object _root, _ipField, _portField, _status, _roomLabel;
-        private static object _ipRow, _portRow, _findRow;  // role-visible containers
-        /// <summary>
-        /// 端口默认折叠。绝大多数人一辈子不用动它，摊在面上只会让人以为自己漏填了
-        /// 什么；需要改的人（端口被占、要指定固定端口）点一下「高级」就能看到。
-        /// </summary>
-        private static bool _advanced;
-        // 联机大厅：房主填房间名，客人搜房间名/房间号，列表点选后自动填地址。
-        private static object _roomRow, _roomField, _roomCodeText, _roomCodeGo;
-        private static object _searchRow, _searchField, _lobbyList;
-        private static readonly object[] _lobbyButtons = new object[4];   // 默认大厅结果不多，4 行够；第 5 行会压住摘要行
-        private static readonly object[] _lobbyLabels = new object[4];
-        private static readonly List<NetLobby.Room> _lobbyRooms = new List<NetLobby.Room>();
-        private static object _hostCard, _joinCard, _offCard;   // mode-card Image objects
-        private static float _roomClock;
-        private static float _openClock;
         private static object _pendingClone, _pendingPanel;
         private static int _pendingFrames;
-        private static NetMenuConfig.Draft _draft = new NetMenuConfig.Draft();
 
         public static bool Applied { get { return _applied; } }
 
@@ -154,7 +134,6 @@ namespace IFZ.ModPack
                         _anchorMax = rectT.GetProperty("anchorMax",
                             BindingFlags.Public | BindingFlags.Instance);
                     }
-                    _transformProp = null;
                 }
                 return _instantiate != null;
             }
@@ -206,6 +185,7 @@ namespace IFZ.ModPack
                         applied++;
                     }
                 }
+                ApplyTitleInputAndLoadHooks();
             }
             catch (Exception e) { ModPackLog.Warn("menu patch failed: " + e.Message); }
             _applied = applied > 0;
@@ -224,8 +204,10 @@ namespace IFZ.ModPack
             RestoreNativeButton();
             _coopBtnLabel = null;
             _coopTextProp = null;
-            _listenerTarget = null;
             _coopLabelClock = 0f;
+            _titleMenu = null;
+            RefreshTitlePopup();
+            ClearTitleHostFlow();
             _applied = false;
         }
 
@@ -246,48 +228,24 @@ namespace IFZ.ModPack
             catch (Exception) { return null; }
         }
 
-        /// <summary>
-        /// Hand the player to the game's own city picker - the exact entry the native
-        /// 新游戏 button uses (MenuCanvas.ShowCitySearch: earth view, map canvases, the
-        /// city-select keyboard controller). Returns false when no main menu is alive.
-        /// Our panel lives under panelsParent, which ShowCitySearch does not know about,
-        /// so it is hidden here first.
-        /// </summary>
-        private static bool OpenCityPicker()
-        {
-            try
-            {
-                object menu = FindLiveMainMenu();
-                if (menu == null) return false;
-                MethodInfo pick = menu.GetType().GetMethod("ShowCitySearch",
-                    BindingFlags.Public | BindingFlags.Instance);
-                if (pick == null) return false;
-                Hide();
-                pick.Invoke(menu, null);
-                return true;
-            }
-            catch (Exception e)
-            {
-                ModPackLog.Warn("city picker failed: " + e.Message);
-                return false;
-            }
-        }
-
         /// <summary>Return the borrowed bugReportBtn to its original, hidden state.</summary>
         private static void RestoreNativeButton()
         {
             try
             {
-                if (_takenButton != null && _originalText != null)
-                    SetText(_buttonText == null ? null : _buttonText.GetValue(_takenButton),
-                            _originalText);
-                if (_takenGo != null) SetActive(_takenGo, false);
+                if (NativeMount.Alive(_takenButton) && _onClickAction != null
+                    && ReferenceEquals(_onClickAction.GetValue(_takenButton), _replacementListener))
+                {
+                    _onClickAction.SetValue(_takenButton, _originalListener);
+                    SetText(_buttonText?.GetValue(_takenButton), _originalText ?? "");
+                    SetActive(_takenGo, false);
+                }
             }
             catch (Exception e) { ModPackLog.Warn("menu button restore failed: " + e.Message); }
             _takenButton = null;
             _takenGo = null;
             _originalText = null;
-            _originalCaptured = false;
+            _originalListener = _replacementListener = null;
         }
 
         /// <summary>
@@ -380,66 +338,38 @@ namespace IFZ.ModPack
         {
             try
             {
+                if (!ReferenceEquals(_titleMenu, __instance) || _menuAwakeAt <= 0f)
+                    _menuAwakeAt = UnityEngine.Time.unscaledTime;
+                _titleMenu = __instance;
+                RefreshTitlePopup();
+                NativeMount.Remember(__instance);
+                NativeSkin.Ensure(__instance);
+                CancelTitleNewGame();
                 object btn = _bugReportBtn.GetValue(__instance);
-                if (btn == null) return;
+                if (btn == null || _onClickAction == null) { AddButton(__instance); return; }
                 object go = GoOf(btn);
                 if (go == null) return;
                 object label = _buttonText.GetValue(btn);
+                if (!ReferenceEquals(_takenButton, btn))
+                {
+                    RestoreNativeButton();
+                    _originalText = GetText(label);
+                    _originalListener = _onClickAction.GetValue(btn) as Delegate;
+                    MethodInfo handler = typeof(MenuInject).GetMethod(nameof(OnCoopClick));
+                    _replacementListener = Delegate.CreateDelegate(_onClickAction.FieldType, null, handler);
+                    _onClickAction.SetValue(btn, _replacementListener);
+                    _takenButton = btn;
+                    _takenGo = go;
+                    ModPackLog.Info("menu button taken over: 联机模式 (hidden bugReportBtn)");
+                }
+                else if (!ReferenceEquals(_onClickAction.GetValue(btn), _replacementListener)) return;
                 _coopBtnLabel = label;
                 _coopTextProp = label == null ? null : label.GetType().GetProperty("text",
                     BindingFlags.Public | BindingFlags.Instance);
                 _coopLabelClock = 0f;
-                // Save the prefab's own text once, before our first overwrite, so RemoveAll
-                // can hand the button back exactly as the game shipped it.
-                if (!ReferenceEquals(_takenButton, btn))
-                {
-                    // 场景重建会换一个按钮对象。只记住第一个的话，EntryTaken 会一直指着
-                    // 已销毁的对象——NetMenus 那边就以为入口还在，于是谁都不再注入。
-                    _takenButton = btn;
-                    _takenGo = go;
-                    _listenerTarget = null;
-                    _originalCaptured = false;
-                }
-                if (!_originalCaptured)
-                {
-                    _originalText = _coopTextProp == null ? null
-                        : _coopTextProp.GetValue(label, null) as string;
-                    _originalCaptured = true;
-                }
                 SetText(label, EntryLabel());
                 BorrowFont(label);
-
-                // MenuButton routes clicks through its private listener. Replace it with
-                // ours so the original "ShowBugReporter" never fires.
-                MethodInfo add = null;
-                foreach (MethodInfo m in _menuButtonType.GetMethods(
-                             BindingFlags.Public | BindingFlags.Instance))
-                {
-                    if (m.Name == "AddClickListener" && m.GetParameters().Length == 1)
-                    { add = m; break; }
-                }
-                if (add != null && !ReferenceEquals(_listenerTarget, btn))
-                {
-                    // Only a button we have not bound yet gets another listener; the
-                    // native table survives until the scene rebuilds it.
-                    Type listenerType = add.GetParameters()[0].ParameterType;
-                    MethodInfo handler = typeof(MenuInject).GetMethod("OnCoopClick",
-                        BindingFlags.Public | BindingFlags.Static);
-                    Delegate d = Delegate.CreateDelegate(listenerType, null, handler);
-                    add.Invoke(btn, new object[] { d });
-                    _listenerTarget = btn;
-                }
-                else if (_onClickAction != null)
-                {
-                    // Fallback: bind the Unity Button directly.
-                    PropertyInfo bp = _menuButtonType.GetProperty("Button",
-                        BindingFlags.Public | BindingFlags.Instance);
-                    object unityBtn = bp == null ? null : bp.GetValue(btn, null);
-                    BindClick(unityBtn, delegate { Show(); });
-                }
                 SetActive(go, true);
-                // button reused
-                ModPackLog.Info("menu button taken over: 联机模式 (hidden bugReportBtn)");
             }
             catch (Exception e)
             {
@@ -792,7 +722,7 @@ namespace IFZ.ModPack
 
         public static void OnMultiplayerClicked(object unused)
         {
-            try { Show(); }
+            try { OnCoopClick(unused); }
             catch (Exception e) { ModPackLog.Warn("menu panel open failed: " + e.Message); }
         }
 
@@ -832,157 +762,45 @@ namespace IFZ.ModPack
         public static void Show()
         {
             if (_root != null && !NativeMount.Alive(_root)) _root = null;
-            if (_root != null) { SetActive(_root, true); Refresh(); return; }
+            if (_root != null) { RevealTitleLobby(); return; }
             if (_canvasType == null || _textType == null) return;
             _scalerTried = _raycasterTried = false;
             try
             {
                 _root = _addComponent == null ? null : NewRectGo("IFZ.ModPack.NetMenu", null);
-                // Grow the main menu's own tree when possible; a private overlay canvas is
-                // only the fallback for a scene without a resolvable native menu.
+                if (_root == null) return;
+                if (NativeMount.Alive(_titleMenu)) NativeMount.Remember(_titleMenu);
                 bool native = NativeMount.Mount(GetTransform(_root), _setParent);
+                object canvas = Add(_root, _canvasType);
                 if (!native)
                 {
-                    object canvas = Add(_root, _canvasType);
                     SetEnum(canvas, "renderMode", "ScreenSpaceOverlay");
-                    Set(canvas, "sortingOrder", 2000);
+                    Set(canvas, "sortingOrder", 3000);
+                    EnsureScaler();
                 }
                 else
                 {
-                    // 挂进原版菜单树只保证「在同一个父节点里排最后」，管不了另一个
-                    // Canvas 上的元素：原版按钮的 sortingOrder 更高时会压在半透明
-                    // 遮罩上，露出一个无字按钮块。给 root 套一层 overrideSorting 的
-                    // 嵌套 Canvas，把整块面板顶到所有原版 UI 之上。
-                    // 嵌套 Canvas 不能改 renderMode（继承父级），只覆盖排序。
-                    object canvas = Add(_root, _canvasType);
-                    if (canvas != null)
-                    {
-                        Set(canvas, "overrideSorting", true);
-                        Set(canvas, "sortingOrder", 3000);
-                        EnsureRaycaster();   // 嵌套 Canvas 要自己的 raycaster 才吃点击
-                    }
+                    Set(canvas, "overrideSorting", true);
+                    Set(canvas, "sortingOrder", 3000);
                 }
                 RectStretch(_root);
-                if (!native) DontDestroy(_root);
-                EnsureScaler();
                 EnsureRaycaster();
-
-                // Full-screen dimmer: the menu is readable even over the bright city view.
-                object dim = NewGo("Dim", _root);
-                if (_imageType != null)
-                {
-                    object dimg = Add(dim, _imageType);
-                    SetColor(dimg, "color", 0.01f, 0.02f, 0.03f, 0.70f);
-                    Set(dimg, "raycastTarget", true);
-                }
-                RectStretch(dim);
-
-                // Card. Generous padding so nothing is crammed against an edge.
-                object panel = NewRectGo("Panel", _root);
-                Rect(panel, 0f, 0f, 680f, 720f);
-                if (_imageType != null)
-                {
-                    object img = Add(panel, _imageType);
-                    if (!NativeSkin.SkinPanelImage(img))
-                    {
-                        SetColor(img, "color", 0.07f, 0.09f, 0.12f, 0.985f);
-                        Set(img, "raycastTarget", true);
-                    }
-                }
-
-                // ---- header ----
-                // 面板 680 宽 => 内容区 [-308, 308]，所有左边界从这里起算。
-                Text(panel, "联机", 34, -248f, 262f, 120f, 46, "Left");
-                Text(panel, "和朋友一起守同一座城", 16, -26f, 262f, 300f, 24, "Left");
-                Text(panel, "开房后正常开局或读档；加入会自动加载房主的城市",
-                     14, -8f, 224f, 600f, 30, "Left");
-                Rule(panel, 0f, 202f, 616f);
-
-                // ---- step 1: mode cards ----
-                // Panel is 680 wide => x in [-340,340]. Left-aligned text is placed by its
-                // CENTER (Rect uses anchoredPosition), so center = -340 + width/2.
-                Text(panel, "1  选玩法", 17, -208f, 176f, 200f, 30, "Left");
-                _hostCard = CardButton(panel, "开房", "我来建房间，朋友连我", -210f, 110f, 200f, 92f,
-                    delegate { _draft.Role = NetMenuConfig.RoleHost; Refresh(); });
-                _joinCard = CardButton(panel, "加入", "连朋友开的房间", 0f, 110f, 200f, 92f,
-                    delegate { _draft.Role = NetMenuConfig.RoleJoin; Refresh(); });
-                _offCard = CardButton(panel, "单机", "先不开联机", 210f, 110f, 200f, 92f,
-                    delegate { _draft.Role = NetMenuConfig.RoleOff; Refresh(); });
-
-                // ---- step 2: connection details ----
-                // The section title stays (contract). Only a guest needs an address; the
-                // hint says so instead of leaving a host staring at four dead boxes.
-                Text(panel, "2  连接设置", 17, -238f, 44f, 140f, 30, "Left");
-                Text(panel, "开房填房间名，加入填地址或搜房间", 12, 26f, 46f, 360f, 24, "Left");
-                SmallButton(panel, "高级", 276f, 46f, 64f, 30f,
-                            delegate { _advanced = !_advanced; Refresh(); });
-                _portRow = InputRow(panel, "端口", "7777", 190f, -14f, 150f,
-                                    out _portField);
-                // 一个框收下三种入口：玩家只需要知道「填朋友的房间信息」，
-                // 不必先分清 IP / Steam 号 / 房间号有什么区别。
-                _ipRow = InputRow(panel, "朋友的房间", "房间号 / Steam 号 / IP 都行",
-                                  -150f, -14f, 300f, out _ipField);
-                _roomRow = InputRow(panel, "房间名（朋友在联机大厅搜这个）", "我的守城房",
-                                    -150f, -14f, 300f, out _roomField);
-
-                // 房主专属：大厅分配到的房间号，开房成功后回填
-                _roomCodeText = Text(panel, "", 14, -93f, -70f, 430f, 28f, "Left");
-                // SetActive lives on the GameObject, not on the Text component; the old
-                // call silently did nothing and the code row stayed visible for guests.
-                _roomCodeGo = _roomCodeText == null ? null : Get(_roomCodeText, "gameObject");
-
-                // 大厅搜索：房间名或房间号都能搜
-                _searchRow = NewRectGo("SearchRow", panel);
-                Rect(_searchRow, 0f, 0f, 680f, 720f);
-                Text(_searchRow, "搜房间名或房间号", 13, -233f, -60f, 150f, 24f, "Left");
-                _searchField = InputBox(_searchRow, "例如 灰堡 或 QTDYF2", -150f, -98f, 300f);
-                SmallButton(_searchRow, "搜索房间", 190f, -98f, 150f, 38f,
-                            delegate { SearchLobby(); });
-
-                // 房间列表：点「选」自动把 IP 和端口填进上面的输入框
-                _lobbyList = NewRectGo("LobbyList", panel);
-                Rect(_lobbyList, 0f, 0f, 680f, 720f);
-                for (int i = 0; i < _lobbyButtons.Length; i++)
-                {
-                    int idx = i;
-                    // 文字与按钮原本重叠 90px（文字右边界 280、按钮左边界 190），
-                    // 加延迟信息后文字更宽，直接盖住「选」。文字收到 [-160, 270]，按钮让到 280。
-                    _lobbyLabels[i] = Text(_lobbyList, "", 13, -135f, -118f - i * 34f, 380f, 30f, "Left");
-                    _lobbyButtons[i] = SmallButton(_lobbyList, "选", 280f, -118f - i * 34f, 60f, 30f,
-                                delegate { PickLobbyRoom(idx); });
-                    // A row with no room behind it must not look clickable: the button used
-                    // to exist from the start and silently did nothing until a search filled it.
-                    if (_lobbyButtons[i] != null) SetActive(_lobbyButtons[i], false);
-                }
-
-                // 同一 WiFi 的局域网发现作为兜底
-                _findRow = NewRectGo("FindRow", panel);
-                Rect(_findRow, 0f, 0f, 680f, 720f);
-                _roomLabel = Text(_findRow, "正在找同一WiFi里的房间…", 13, -108f, -252f, 440f, 44, "Left");
-                SmallButton(_findRow, "用找到的房间", 190f, -254f, 150f, 34f,
-                            delegate { UseFoundRoom(); });
-                NetDiscovery.StartScan();
-
-                // 状态行挪到卡片下方：底部要放结果列表、摘要行、动作按钮和 Esc 提示，四层放不下。
-                _status = Text(panel, "", 14, 120f, 176f, 380f, 38, "Center");
-                Rule(panel, 0f, -284f, 616f);
-
-                // ---- actions ----
-                // 280+20+160=460，居中后占 [-230, 230]；两个按钮同高同基线。
-                BigButton(panel, "开始联机", -90f, -314f, 280f, 56f,
-                    delegate { StartMode(_draft.Role); });
-                SmallButton(panel, "取消", 150f, -314f, 160f, 56f, delegate { Hide(); });
-                Text(panel, "Esc 也可以关闭", 11, 284f, -314f, 106f, 22, "Center");
-
+                BuildTitleLobby();
                 LoadDraft();
-                SetInputText(_ipField, _draft.HostIp);
+                SetInputText(_ipField, DirectDraftAddress());
                 SetInputText(_portField, _draft.Port.ToString());
                 SetInputText(_roomField, _draft.RoomName);
-                Refresh();
-                _openClock = 0f;
+                RevealTitleLobby();
                 ModPackLog.Info("net menu panel opened");
             }
-            catch (Exception e) { ModPackLog.Warn("net panel build failed: " + ModPackLog.Detail(e)); }
+            catch (Exception e)
+            {
+                Hide();
+                object broken = _root;
+                _root = null;
+                DestroyTitleRoot(broken);
+                ModPackLog.Warn("net panel build failed: " + ModPackLog.Detail(e));
+            }
         }
 
         private static bool _scalerTried, _raycasterTried;
@@ -1003,7 +821,7 @@ namespace IFZ.ModPack
                 if (s == null) return;
                 SetEnum(s, "uiScaleMode", "ScaleWithScreenSize");
                 SetEnum(s, "screenMatchMode", "Expand");
-                Set(s, "referenceResolution", Vector2(1920f, 1080f));
+                Set(s, "referenceResolution", Vector2(1600f, 900f));
                 Set(s, "matchWidthOrHeight", 0.5f);
             }
             catch (Exception e) { ModPackLog.Warn("panel scaler: " + e.Message); }
@@ -1029,13 +847,17 @@ namespace IFZ.ModPack
         /// <summary>Esc closes the panel, like every other window in the game.</summary>
         public static void TickInput()
         {
-            if (_root == null) return;
-            if (!IsActive()) return;
+            if (!PanelOpen) return;
+            _fitClock += UnityEngine.Time.unscaledDeltaTime;
+            if (_fitClock >= .25f) { _fitClock = 0f; FitTitleLobby(); }
+            bool popup = TitleNativePopup();
+            UpdateTitleInputState(popup);
+            if (popup) return;
             _openClock += UnityEngine.Time.unscaledDeltaTime;
             if (_openClock < 0.2f) return;   // ignore the keypress that opened it
             try
             {
-                if (UnityEngine.Input.GetKeyDown(UnityEngine.KeyCode.Escape)) Hide();
+                if (UnityEngine.Input.GetKeyDown(UnityEngine.KeyCode.Escape) && !TitleInputFocused()) Hide();
             }
             catch (Exception) { }
         }
@@ -1043,46 +865,23 @@ namespace IFZ.ModPack
         /// <summary>True while the config panel is on screen - keystrokes belong to it.</summary>
         public static bool PanelOpen
         {
-            get { return _root != null && IsActive(); }
+            get { return NativeMount.Alive(_root) && IsActive(); }
         }
 
         private static bool IsActive()
         {
             try
             {
-                PropertyInfo p = _root.GetType().GetProperty("activeSelf",
-                    BindingFlags.Public | BindingFlags.Instance);
-                return p == null || (bool)p.GetValue(_root, null);
+                return ActiveGo(_root);
             }
             catch (Exception) { return false; }
         }
 
         public static void Hide()
         {
-            _lobbySearchGeneration++;
-            if (float.IsPositiveInfinity(_roomFeedbackUntil))
-            {
-                _roomFeedbackUntil = 0f;
-                SetText(_roomLabel, "搜索已取消，可重新搜索。选择房间后点击开始联机即可加入。");
-            }
+            CancelTitleSearch();
             if (_root != null) SetActive(_root, false);
-            NetDiscovery.StopScan();
-        }
-
-        /// <summary>Fill the IP field with the first discovered room (or cycle).</summary>
-        public static string UseFoundRoom()
-        {
-            List<NetDiscovery.Peer> peers = NetDiscovery.Peers();
-            if (peers.Count == 0) { SetText(_roomLabel, "没找到房间，请手动填地址"); return "no room"; }
-            NetDiscovery.Peer p = peers[0];
-            // Fill both halves of the room code: ip:port is what the host shares.
-            NetMenuConfig.RememberRoom(p.Ip, p.Port, new NetLobby.Room { WorldId = p.WorldId, RoomId = p.RoomId });
-            SetInputText(_ipField, p.Ip);
-            SetInputText(_portField, p.Port.ToString());
-            SetText(_roomLabel, "已填入 " + p.Room + "（" + p.Ip + ":" + p.Port + "）"
-                              + (string.IsNullOrEmpty(p.City) ? "" : " 城市 " + p.City));
-            ModPackLog.Info("room picked: " + p.Room + " " + p.Ip + ":" + p.Port);
-            return null;
+            SyncTitleScan(false);
         }
 
         /// <summary>
@@ -1156,17 +955,17 @@ namespace IFZ.ModPack
         private static int _lobbySearchGeneration;
         public static string SearchLobby()
         {
+            if (_searchPending) return null;
             string q = _searchField == null ? "" : GetInput(_searchField, "").Trim();
             List<string> urls = LobbyUrls();
             int generation = ++_lobbySearchGeneration;
             _lobbyRooms.Clear();
-            for (int i = 0; i < _lobbyLabels.Length; i++)
-            {
-                if (_lobbyLabels[i] != null) SetText(_lobbyLabels[i], "");
-                if (_lobbyButtons[i] != null) SetActive(_lobbyButtons[i], false);
-            }
-            SetText(_roomLabel, "正在搜索房间，请稍等…");
-            _roomFeedbackUntil = float.PositiveInfinity;
+            _page = 0;
+            _hasTitleSearch = true;
+            _searchPending = true;
+            SetText(_searchStatus, "正在搜索房间…");
+            SetLobbyButton(_searchButton, false);
+            RenderRoomPage();
             System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
                 var found = new List<NetLobby.Room>();
@@ -1189,29 +988,17 @@ namespace IFZ.ModPack
 
         private static void ShowLobbyResults(List<NetLobby.Room> found, int answered, int searched, string query)
         {
-            bool offline = answered == 0;
+            _searchPending = false;
+            _lastTitleSearchAt = UnityEngine.Time.unscaledTime;
+            _page = 0;
             _lobbyRooms.Clear();
             _lobbyRooms.AddRange(found);
-            for (int i = 0; i < _lobbyLabels.Length; i++)
-            {
-                bool live = i < _lobbyRooms.Count;
-                if (_lobbyLabels[i] != null)
-                    SetText(_lobbyLabels[i], live ? _lobbyRooms[i].Line : "");
-                if (_lobbyButtons[i] != null) SetActive(_lobbyButtons[i], live);
-            }
-            if (_roomLabel != null)
-                SetText(_roomLabel, offline
-                    ? "大厅连不上：检查网络，或直接手动填房主地址"
-                    : found.Count == 0
-                        ? "没搜到房间：可以手动填地址，或用同一 WiFi 里的房间"
-                        : "在 " + searched + " 台大厅里搜到 " + found.Count
-                          + " 个房间（" + answered + " 台在线）"
-                          + (found.Count > _lobbyButtons.Length
-                              ? "，只列前 " + _lobbyButtons.Length + " 个" : "")
-                          + "，点「选」自动填地址");
-            // The discovery line rewrites this label once a second; hold the result long
-            // enough for a human to read it.
-            _roomFeedbackUntil = UnityEngine.Time.unscaledTime + 4f;
+            SetLobbyButton(_searchButton, true);
+            SetText(_searchStatus, answered == 0 ? "连不上大厅。可重试，也可直接加入。"
+                : found.Count == 0 ? (string.IsNullOrWhiteSpace(query) ? "目前没有公开房间。" : "没有找到匹配的房间。")
+                    + (answered < searched ? " 部分大厅暂不可用。" : "")
+                : found.Count + " 间房间" + (answered < searched ? "  ·  部分大厅暂不可用" : ""));
+            RenderRoomPage();
             ModPackLog.Info("lobby search q=" + query + " hits=" + found.Count
                             + " answered=" + answered + "/" + searched);
         }
@@ -1241,33 +1028,12 @@ namespace IFZ.ModPack
             into.Add(r);
         }
 
-        /// <summary>点房间列表的一行：把该房间的 IP 和端口填进输入框。</summary>
-        private static void PickLobbyRoom(int idx)
-        {
-            if (idx < 0 || idx >= _lobbyRooms.Count) return;
-            NetLobby.Room r = _lobbyRooms[idx];
-            // Fastest zero-config route first: Steam P2P, then the server relay, then ip:port.
-            bool steam = r.HasSteam && SteamBridge.Available;
-            bool relay = !steam && r.HasRelay;
-            string target = steam ? r.SteamId : (relay ? r.Relay : r.Ip);
-            NetMenuConfig.RememberRoom(target, r.Port, r);
-            SetInputText(_ipField, steam ? r.SteamId : (relay ? r.Relay : r.Ip));
-            SetInputText(_portField, r.Port.ToString());
-            if (_roomLabel != null)
-                SetText(_roomLabel, "已选 " + r.Code + " " + r.Name + "（"
-                    + (steam ? "Steam 直连，不用开端口"
-                        : relay ? "走服务器中转，最多 8 人" : r.Address) + "）");
-            _roomFeedbackUntil = UnityEngine.Time.unscaledTime + 4f;
-            ModPackLog.Info("lobby room picked: " + r.Code
-                            + (steam ? " steam=" + r.SteamId : " " + r.Address));
-        }
-
         /// <summary>开房成功后由 NetPatches 回填大厅房间号。</summary>
         public static void SetRoomCode(string code)
         {
             if (_roomCodeText == null) return;
             SetText(_roomCodeText, string.IsNullOrEmpty(code)
-                ? "" : "大厅房间号 " + code + "（朋友搜这个号或房间名）");
+                ? "" : "房间号  " + code);
         }
 
         /// <summary>
@@ -1367,89 +1133,18 @@ namespace IFZ.ModPack
             }
         }
 
-        private static float _roomFeedbackUntil;
-
-        public static void TickRooms(float dt)
-        {
-            if (_root == null || _roomLabel == null) return;
-            // A search result or a picked room must stay readable; the discovery line used
-            // to overwrite it within one second.
-            if (UnityEngine.Time.unscaledTime < _roomFeedbackUntil) return;
-            _roomClock += dt;
-            if (_roomClock < 1f) return;
-            _roomClock = 0f;
-            List<NetDiscovery.Peer> peers = NetDiscovery.Peers();
-            if (peers.Count == 0)
-            {
-                SetText(_roomLabel, "还没找到房间，可以手动填 IP");
-                return;
-            }
-            NetDiscovery.Peer p = peers[0];
-            string line = peers.Count == 1
-                ? "找到 1 个房间：" + p.Room + "（" + p.Ip + "）"
-                : "找到 " + peers.Count + " 个房间，最近：" + p.Room + "（" + p.Ip + "）";
-            SetText(_roomLabel, line);
-        }
-
-        /// <summary>
-        /// Save the chosen role, queue the session, then close the panel. The player still
-        /// enters a city through the game's own New Game / Load flow; once the map is live
-        /// the queued session opens automatically (no Alt+O / Alt+I needed).
-        /// </summary>
         public static string StartMode(string role)
         {
-            string busy = NetPatches.SessionRequestRefusal(role);
-            if (busy != null) { SetText(_status, busy); NetPatches.PushNotice(busy, 10f); return busy; }
-            _draft.HostIp = GetInput(_ipField, _draft.HostIp);
-            _draft.RoomName = GetInput(_roomField, _draft.RoomName);
-            string portText = GetInput(_portField, _draft.Port.ToString());
-            int port;
-            if (!int.TryParse(portText, out port)) port = -1;
-            _draft.Port = port;
-            _draft.Role = role;
-            string refusal = NetMenuConfig.Refusal(_draft);
-            if (refusal != null) { SetText(_status, refusal); return refusal; }
-            string error = WriteConfig(_draft);
-            if (error != null) { SetText(_status, error); return error; }
-            Type np = ReflectionUtil.FindType("IFZ.ModPack.NetPatches");
-            MethodInfo req = np == null ? null
-                : np.GetMethod("RequestSession", BindingFlags.Public | BindingFlags.Static);
-            if (req != null) req.Invoke(null, new object[] { role });
-
             if (role == NetMenuConfig.RoleJoin)
-            {
-                Hide();
-                bool manual = NetMenuConfig.SelectedRoomFor(_draft.HostIp, _draft.Port) == null
-                    && !NetMenuConfig.IsRelayCode(_draft.HostIp);
-                string joining = manual
-                    ? "正在连接房主。请在连接后确认房主和存档，再自动加载对方的城市，无需自己选图。"
-                    : "正在连接房主，连接成功后自动加载房主的城市，无需自己选图。";
-                NetPatches.PushNotice(joining, 20f);
-                if (!DecisionPanel.Active)
-                    DecisionPanel.ShowMessage(joining,
-                        "加入房间", "知道了", null);
-                ModPackLog.Info("menu start mode=join -> connect before loading a city");
-                return null;
-            }
-            if (role == NetMenuConfig.RoleOff) { Hide(); return null; }
-
-            string next = "开房已就绪。新游戏会建立独立进度，读档会继续该存档的殖民地；\n进图后房间自动开好，改房名不会重置进度。";
-
-            // Pressing 开始联机 means "start a game", so hand the player to the game's
-            // own city picker. The old path closed the panel (WriteConfig -> Reload ->
-            // RemoveAll -> Hide) and then wrote the next-step text into the hidden panel,
-            // so the button looked dead.
-            if (OpenCityPicker())
-            {
-                ModPackLog.Info("menu start mode=" + role + " -> city picker");
-                return null;
-            }
-
-            // No live main menu (already in a run) or the method moved: keep the panel
-            // open and say what to click rather than failing silently.
-            if (_root != null) SetActive(_root, true);
-            if (_status != null) SetStatus(next);
-            ModPackLog.Info("menu start mode=" + role + " (session queued, waiting for city)");
+                return JoinFromTitle(DirectTarget(), DefaultTitlePort, null);
+            if (role == NetMenuConfig.RoleHost)
+                return StartHostFromTitle(false);
+            if (role != NetMenuConfig.RoleOff) return TitleError("请选择联机方式。");
+            var off = TitleDraft(role);
+            string error = WriteConfig(off);
+            if (error != null) return TitleError(error);
+            _draft.Role = role;
+            Hide();
             return null;
         }
 
@@ -1457,17 +1152,19 @@ namespace IFZ.ModPack
         {
             try
             {
-                _draft.HostIp = GetInput(_ipField, _draft.HostIp);
-                _draft.RoomName = GetInput(_roomField, _draft.RoomName);
-                string portText = GetInput(_portField, _draft.Port.ToString());
-                int port;
-                if (!int.TryParse(portText, out port)) port = -1;
-                _draft.Port = port;
-                string refusal = NetMenuConfig.Refusal(_draft);
-                if (refusal != null) { SetText(_status, refusal); return refusal; }
-                string error = WriteConfig(_draft);
+                var draft = TitleDraft(_draft.Role);
+                if (draft.Role == NetMenuConfig.RoleHost) ReadTitleHostFields(draft);
+                if (draft.Role == NetMenuConfig.RoleJoin)
+                {
+                    draft.HostIp = DirectTarget();
+                    draft.Port = DefaultTitlePort;
+                    SplitTitleAddress(ref draft.HostIp, ref draft.Port);
+                }
+                string refusal = NetMenuConfig.Refusal(draft);
+                if (refusal != null) return TitleError(refusal);
+                string error = WriteConfig(draft);
                 if (error == null) Hide();
-                else SetText(_status, error);
+                else TitleError(error);
                 return error;
             }
             catch (Exception e) { return "保存失败：" + e.Message; }
@@ -1502,48 +1199,6 @@ namespace IFZ.ModPack
                 return null;
             }
             catch (Exception e) { return "写入失败：" + e.Message; }
-        }
-
-        private static void Refresh()
-        {
-            string role = _draft.Role;
-            // Selected mode card glows, the other two stay dim. Immediate visual feedback
-            // is what the flat list was missing.
-            SetCard(_hostCard, role == NetMenuConfig.RoleHost);
-            SetCard(_joinCard, role == NetMenuConfig.RoleJoin);
-            SetCard(_offCard, role == NetMenuConfig.RoleOff);
-
-            // Show only what this role actually uses. A host staring at an IP box, a
-            // password box and a Steam-id box could not tell which one mattered.
-            bool join = role == NetMenuConfig.RoleJoin;
-            bool host = role == NetMenuConfig.RoleHost;
-            SetActive(_ipRow, join);
-            SetActive(_roomRow, host);
-            SetActive(_roomCodeGo, host);
-            SetActive(_searchRow, join);
-            SetActive(_lobbyList, join);
-            SetActive(_findRow, join);
-            SetActive(_portRow, (join || host) && _advanced);
-
-            string status = NetMenuConfig.Summary(_draft);
-            SetStatus(status);
-        }
-
-        /// <summary>Show a short message on the status line, larger when it is a next step.</summary>
-        private static void SetStatus(string text)
-        {
-            if (_status == null) return;
-            SetText(_status, text);
-        }
-
-        private static void SetCard(object image, bool selected)
-        {
-            if (image == null) return;
-            SetColor(image, "color",
-                selected ? 0.16f : 0.10f,
-                selected ? 0.42f : 0.13f,
-                selected ? 0.62f : 0.17f,
-                selected ? 1f : 0.9f);
         }
 
         // --------------------------------------------------------------- reflection helpers
@@ -1652,7 +1307,7 @@ namespace IFZ.ModPack
         private static object Text(object parent, string content, int size,
                                    float x, float y, float w, float h, string align)
         {
-            object go = NewGo("Label", parent);
+            object go = NewRectGo("Label", parent);
             object txt = Add(go, _textType);
             SetText(txt, content);
             SetChecked(txt, "fontSize", (float)size, "label size");
@@ -1815,113 +1470,9 @@ namespace IFZ.ModPack
             catch (Exception e) { ModPackLog.Warn("panel stretch: " + ModPackLog.Detail(e)); }
         }
 
-        /// <summary>Hairline separator between sections.</summary>
-        private static void Rule(object parent, float x, float y, float w)
-        {
-            object go = NewGo("Rule", parent);
-            if (_imageType != null)
-            {
-                object img = Add(go, _imageType);
-                SetColor(img, "color", 0.28f, 0.40f, 0.50f, 0.8f);
-                Set(img, "raycastTarget", false);
-            }
-            Rect(go, x, y, w, 1.5f);
-        }
-
-        /// <summary>Primary call to action - wide and bright.</summary>
-        private static void BigButton(object parent, string label, float x, float y,
-                                      float w, float h, Action onClick)
-        {
-            object go = NewRectGo("BigButton", parent);
-            Rect(go, x, y, w, h);
-            object btnImg = null;
-            if (_imageType != null)
-            {
-                btnImg = Add(go, _imageType);
-                if (!NativeSkin.SkinButtonImage(btnImg))
-                { SetColor(btnImg, "color", 0.12f, 0.52f, 0.72f, 1f); Set(btnImg, "raycastTarget", true); }
-            }
-            Text(go, label, 20, 0, 0, w - 12f, h - 6f, "Center");
-            object btn = Add(go, _buttonType);
-            if (btn != null) { if (btnImg != null) Set(btn, "targetGraphic", btnImg); BindClick(btn, onClick); }
-        }
-
-        /// <summary>Compact secondary button.</summary>
-        private static object SmallButton(object parent, string label, float x, float y,
-                                        float w, float h, Action onClick)
-        {
-            object go = NewRectGo("SmallButton", parent);
-            Rect(go, x, y, w, h);
-            object btnImg = null;
-            if (_imageType != null)
-            {
-                btnImg = Add(go, _imageType);
-                if (!NativeSkin.SkinButtonImage(btnImg))
-                { SetColor(btnImg, "color", 0.18f, 0.24f, 0.30f, 1f); Set(btnImg, "raycastTarget", true); }
-            }
-            Text(go, label, 14, 0, 0, w - 8f, h - 4f, "Center");
-            object btn = Add(go, _buttonType);
-            if (btn != null) { if (btnImg != null) Set(btn, "targetGraphic", btnImg); BindClick(btn, onClick); }
-            return go;
-        }
-
-        /// <summary>
-        /// A selectable mode card. Returns its Image so Refresh() can highlight the chosen
-        /// one. Two lines (title + hint) make the choice obvious without a tooltip.
-        /// </summary>
-        private static object CardButton(object parent, string title, string hint,
-                                         float x, float y, float w, float h, Action onClick)
-        {
-            object go = NewRectGo("Card", parent);
-            Rect(go, x, y, w, h);
-            object img = null;
-            if (_imageType != null)
-            {
-                img = Add(go, _imageType);
-                if (!NativeSkin.SkinButtonImage(img))
-                {
-                    SetColor(img, "color", 0.10f, 0.13f, 0.17f, 0.9f);
-                    Set(img, "raycastTarget", true);
-                }
-            }
-            Text(go, title, 20, 0f, 16f, w - 10f, 30, "Center");
-            Text(go, hint, 12, 0f, -20f, w - 10f, 26, "Center");
-            object btn = Add(go, _buttonType);
-            if (btn != null) { if (img != null) Set(btn, "targetGraphic", img); BindClick(btn, onClick); }
-            return img;
-        }
-
         private static void Button(object parent, string label, float x, float y, Action onClick)
         {
-            object go = NewRectGo("Button", parent);
-            Rect(go, x, y, 160, 44);
-            if (_imageType != null)
-            {
-                object img = Add(go, _imageType);
-                if (!NativeSkin.SkinButtonImage(img))
-                {
-                    SetColor(img, "color", 0.16f, 0.28f, 0.42f, 1f);
-                    Set(img, "raycastTarget", true);
-                }
-            }
-            Text(go, label, 15, 0, 0, 156, 42, "Center");
-            object btn = Add(go, _buttonType);
-            if (btn != null) BindClick(btn, onClick);
-        }
-
-        /// <summary>
-        /// One labelled field inside a container, so Refresh() can hide it by role.
-        /// The row sits at (x,y) with the label above the box; children use row-local
-        /// coordinates, which keeps the old panel positions exactly.
-        /// </summary>
-        private static object InputRow(object parent, string label, string placeholder,
-                                       float x, float y, float w, out object input)
-        {
-            object row = NewRectGo("FieldRow", parent);
-            Rect(row, x, y, w, 76f);                       // 76 = 标签 22 + 间隙 7 + 输入框 40 + 上下 7
-            Text(row, label, 13, 0f, 30f, w, 22f, "Left");  // 局部 [19,41]
-            input = InputBox(row, placeholder, 0f, -8f, w); // 局部 [-28,12]，与标签间距 7
-            return row;
+            LobbyButton("TitleLobby.FallbackEntry", parent, label, x, y, 160, 44, onClick);
         }
 
         private static object InputBox(object parent, string placeholder,
@@ -1935,7 +1486,7 @@ namespace IFZ.ModPack
                 img = Add(go, _imageType);
                 if (!NativeSkin.SkinInputImage(img))
                 {
-                    SetColor(img, "color", 0.04f, 0.06f, 0.09f, 1f);
+                    LobbyColor(img, 19, 22, 24);
                     Set(img, "raycastTarget", true);
                 }
             }
@@ -1976,7 +1527,7 @@ namespace IFZ.ModPack
                 ApplyFont(phComp, 14);
                 SetText(phComp, placeholder);
                 Set(phComp, "raycastTarget", false);
-                SetColor(phComp, "color", 0.45f, 0.50f, 0.55f, 1f);
+                LobbyColor(phComp, 155, 164, 162);
                 Rect(phGo, 0f, 0f, w - 18f, 36f);
                 Set(input, "placeholder", phComp);
             }
@@ -2009,7 +1560,7 @@ namespace IFZ.ModPack
                 PropertyInfo t = input.GetType().GetProperty("text",
                     BindingFlags.Public | BindingFlags.Instance);
                 string v = t == null ? null : t.GetValue(input, null) as string;
-                return string.IsNullOrEmpty(v) ? fallback : v;
+                return v ?? fallback;
             }
             catch (Exception) { return fallback; }
         }
@@ -2131,15 +1682,5 @@ namespace IFZ.ModPack
             catch (Exception) { }
         }
 
-        private static void DontDestroy(object go)
-        {
-            try
-            {
-                MethodInfo m = ReflectionUtil.FindType("UnityEngine.Object")
-                    .GetMethod("DontDestroyOnLoad", BindingFlags.Public | BindingFlags.Static);
-                if (m != null) m.Invoke(null, new object[] { go });
-            }
-            catch (Exception) { }
-        }
     }
 }

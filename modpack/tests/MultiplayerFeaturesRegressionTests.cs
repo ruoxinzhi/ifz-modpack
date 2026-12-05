@@ -17,7 +17,6 @@ public static class MultiplayerFeaturesRegressionTests
         ChatPanelRefreshTests(check);
         ChatSendFeedbackTests(check);
         TerritoryTests(check);
-        TwoPlayerTabs(check);
         NetPeerRegistry.Reset();
         NetPact.Reset();
         NetCoop.Reset();
@@ -314,28 +313,4 @@ public static class MultiplayerFeaturesRegressionTests
         NetWar.Reset();
     }
 
-    private static void TwoPlayerTabs(Action<string, bool, string> check)
-    {
-        NetPeerRegistry.Reset();
-        NetPeerRegistry.Join("房主");
-        NetPeerRegistry.Join("客人");
-        FieldInfo hosting = typeof(NetMenus).GetField("Hosting", Static);
-        object oldHosting = hosting == null ? null : hosting.GetValue(null);
-        if (hosting != null) hosting.SetValue(null, new Func<bool>(delegate { return false; }));
-        MethodInfo visible = typeof(NetMenus).GetMethod("VisibleTabs", Static);
-        bool relations = false, chat = false;
-        if (visible != null)
-        {
-            object[] args = { null };
-            int[] ids = visible.Invoke(null, args) as int[];
-            if (ids != null)
-            {
-                relations = Array.IndexOf(ids, 4) >= 0;
-                chat = Array.IndexOf(ids, 6) >= 0;
-            }
-        }
-        if (hosting != null) hosting.SetValue(null, oldHosting);
-        check("两人房：关系和聊天入口均可见", relations && chat,
-            "relations=" + relations + " chat=" + chat);
-    }
 }

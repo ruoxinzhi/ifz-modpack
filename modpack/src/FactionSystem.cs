@@ -298,26 +298,30 @@ namespace IFZ.ModPack
             Decision d = new Decision
             {
                 Id = "faction_" + f + "_" + day,
-                Title = "【" + FactionMath.FactionName(f) + "】提出诉求",
+                Title = FactionMath.FactionName(f) + "提出诉求",
                 Body = DemandBody(f),
                 ExpiresOnDay = expiresOnDay,
+                Hint = "逾期视为拒绝。",
                 OnExpire = delegate { ResolveRefuse(f, s); },
                 OnCancel = ClearDemand
             };
             d.Options.Add(new DecisionOption
             {
-                Label = "让步：给 " + FactionMath.DemandCost(f, s).ToString("0") + " "
-                        + FactionMath.DemandResourceName(f) + "，人心会暖一些",
+                Label = "让步",
+                Detail = "交付 " + FactionMath.DemandCost(f, s).ToString("0.##") + " "
+                         + FactionMath.DemandResourceName(f) + "，提高忠诚度。库存不足时视为拒绝。",
                 Resolve = delegate { ResolveConcede(f, s); }
             });
             d.Options.Add(new DecisionOption
             {
-                Label = "拒绝：不给，人心会冷一截",
+                Label = "拒绝",
+                Detail = "保留物资，忠诚度下降。",
                 Resolve = delegate { ResolveRefuse(f, s); }
             });
             d.Options.Add(new DecisionOption
             {
-                Label = "压下：" + s.SuppressComplianceDays + " 天内不会停工，只是怨气更重",
+                Label = "压下",
+                Detail = "暂保 " + s.SuppressComplianceDays + " 天服从，忠诚度降幅更大。",
                 Resolve = delegate { ResolveSuppress(f, s); }
             });
             DecisionPanel.Push(d);

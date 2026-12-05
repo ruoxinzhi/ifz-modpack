@@ -53,8 +53,8 @@ namespace IFZ.ModPack
             if (since < DelaySeconds) return;
             _done = true;
 
-            if (DecisionPanel.ShowMessage(Body, "测试版说明", "我知道了",
-                    delegate { _showing = false; }))
+            Action closed = delegate { _showing = false; };
+            if (DecisionPanel.ShowMessage(Body, "测试版说明", "我知道了", closed, closed))
             {
                 _showing = true;
                 ModPackLog.Info("telemetry notice shown on the main menu");
@@ -67,7 +67,7 @@ namespace IFZ.ModPack
         /// <summary>测试用：把「这次运行已经弹过」的状态清掉。</summary>
         public static void ResetForTests()
         {
-            _done = false;
+            _done = _showing = false;
             _elapsed = 0f;
         }
     }

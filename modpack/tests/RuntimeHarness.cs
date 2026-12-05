@@ -964,6 +964,12 @@ public static class Program
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
             }
+            if (Array.IndexOf(args, "--native-dialog-only") >= 0)
+            {
+                NativeDialogOverhaulRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
             if (Array.IndexOf(args, "--settlement-only") >= 0)
             {
                 FunctionalSettlementRegressionTests.Run(Check);
@@ -976,9 +982,18 @@ public static class Program
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
             }
+            if (Array.IndexOf(args, "--hud-visual-only") >= 0)
+            {
+                HudVisualRegressionTests.Run(Check);
+                Console.WriteLine(_failures == 0 ? "HARNESS: PASS (0 failures)" : "HARNESS: FAIL (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
             if (Array.IndexOf(args, "--ui-art-only") >= 0)
             {
                 UiArtAuditRegressionTests.Run(Check);
+                NativeDialogOverhaulRegressionTests.Run(Check);
+                HudVisualRegressionTests.Run(Check);
+                TitleLobbyRegressionTests.Run(Check);
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
             }
@@ -2628,7 +2643,7 @@ public static class Program
             Check("Stage 20 the demand prompt no longer asks for a key",
                   !DecisionPanel.Text.Contains("Alt")
                   && DecisionPanel.Text.Contains("<color=#8FA3B0>")
-                  && DecisionPanel.Text.Contains("按默认处理"),
+                  && DecisionPanel.Text.Contains("逾期视为拒绝"),
                   "footer=" + DecisionPanel.Text.Replace("\n", " / "));
 
             DecisionPanel.Choose(2);                // suppress: loyalty down, compliance bought
@@ -5370,36 +5385,7 @@ public static class Program
                   hudFirst && !hudTooSoon && hudNext,
                   "first update is immediate, intermediate frames skip, next quarter-second refreshes");
 
-            // Order feedback: a refused order must carry a reason a player can act on.
-            Func<bool> oldHosting55 = NetMenus.Hosting;
-            bool guestBoardTab55 = false, hostBoardHidden55 = false;
-            try
-            {
-                MethodInfo visibleTabs55 = typeof(NetMenus).GetMethod("VisibleTabs",
-                    BindingFlags.NonPublic | BindingFlags.Static);
-                if (visibleTabs55 != null)
-                {
-                    NetMenus.Hosting = delegate { return false; };
-                    object[] guestTabArgs = new object[] { null };
-                    int[] guestTabs = (int[])visibleTabs55.Invoke(null, guestTabArgs);
-                    string[] guestLabels = (string[])guestTabArgs[0];
-                    guestBoardTab55 = Array.IndexOf(guestTabs, 5) >= 0
-                        && Array.IndexOf(guestLabels, "态势") >= 0;
-                    NetMenus.Hosting = delegate { return true; };
-                    object[] hostTabArgs = new object[] { null };
-                    int[] hostTabs = (int[])visibleTabs55.Invoke(null, hostTabArgs);
-                    hostBoardHidden55 = Array.IndexOf(hostTabs, 5) < 0;
-                }
-            }
-            finally
-            {
-                NetMenus.Hosting = oldHosting55;
-                NetView.SetBoardOpen(false);
-            }
-            Check("Stage 55 the guest gets a named live situation tab, the host does not",
-                  guestBoardTab55 && hostBoardHidden55,
-                  "the map is on the guest page without a modal popup for the host");
-
+            // Role-specific tab behavior is covered by the generated room navigation fixture.
             MethodInfo boardRefreshDue55 = typeof(NetView).GetMethod("BoardRefreshDue",
                 BindingFlags.Public | BindingFlags.Static);
             bool boardFirst55 = false, boardTooSoon55 = true, boardNext55 = false, boardClosed55 = true;
@@ -5415,21 +5401,6 @@ public static class Program
             Check("Stage 55 live situation view renders at most 4 Hz and stops when closed",
                   boardFirst55 && !boardTooSoon55 && boardNext55 && !boardClosed55,
                   "immediate first render, paced updates, no work after leaving the tab");
-
-            MethodInfo playerRowText55 = typeof(NetMenus).GetMethod("PlayerRowText",
-                BindingFlags.NonPublic | BindingFlags.Static);
-            string longPlayerRow55 = playerRowText55 == null ? null
-                : (string)playerRowText55.Invoke(null, new object[]
-                {
-                    "<color=#ff0000>长名字玩家长名字玩家长名字玩家长名字玩家长名字玩家</color>",
-                    false, "交战中"
-                });
-            Check("Stage 55 player rows escape rich text and fit their actual width",
-                  !string.IsNullOrEmpty(longPlayerRow55)
-                  && longPlayerRow55.IndexOf("<color", StringComparison.OrdinalIgnoreCase) < 0
-                  && UiText.WidthEm(longPlayerRow55) <= (380f / 13f),
-                  "row width=" + (longPlayerRow55 == null ? -1f : UiText.WidthEm(longPlayerRow55))
-                  + " text=" + longPlayerRow55);
 
             Check("Stage 55 a claim is acknowledged before the round trip",
                   NetBases.Of(NetBases.GuestOwner) == null,
@@ -7430,25 +7401,14 @@ public static class Program
             object hq89 = new object();
             NetBases.Register("base-89", "p1", 120f, 80f, hq89);
             List<NetView.Blip> blips89 = new List<NetView.Blip>();
-            string board89 = NetView.BoardText(blips89, true, 0f, 0f, false, 1.4f, 30f,
-                                               NetBases.All);
-            // Count '#' only on grid rows: the header carries rich-text colour codes
-            // (<color=#E24B4A>) and the legend spells the symbol out in words.
-            bool gridHash = false;
-            foreach (string row in board89.Split('\n'))
-            {
-                // Skip the header (colour codes contain '#') and the legend, which spells
-                // the symbol out by definition. Only a grid row proves the marker is drawn.
-                if (row.Contains("<color") || row.Contains("别人的基地")) continue;
-                if (row.Contains("#")) { gridHash = true; break; }
-            }
+            NetView.TacticalBoard board89 = NetView.BuildBoard(blips89, true, 0f, 0f, false,
+                1.4f, 30f, NetBases.All, "辖区 · 农业区");
             Check("Stage 89 the board uses one alphabet and spells districts out",
-                  gridHash
-                  && board89.Contains("别人的基地")
-                  && board89.Contains("辖区 ·")
-                  && !board89.Contains("F农 O油")
-                  && board89.Contains("开局 1.0"),
-                  board89.Replace("\n", " / "));
+                  UiText.StripTags(board89.Map).Contains("#")
+                  && board89.Legend.Contains("其他总部")
+                  && board89.Footer.Contains("辖区 · 农业区")
+                  && !board89.Map.Contains("F农 O油"),
+                  board89.Header + " / " + board89.Footer);
             NetBases.Reset();
 
             // The question goes to the game's own popup, so the text carries no key and
@@ -7469,7 +7429,7 @@ public static class Program
             DecisionPanel.Tick();
             string plain89 = DecisionPanel.Plain(DecisionPanel.Current);
             Check("Stage 89 the question text leaves the answers to the buttons",
-                  plain89.Contains("第 12 天还没定")
+                  plain89.Contains("第 12 天结束后按默认处理")
                   && !plain89.Contains("Alt")
                   && !plain89.Contains("<color="),
                   plain89.Replace("\n", " / "));

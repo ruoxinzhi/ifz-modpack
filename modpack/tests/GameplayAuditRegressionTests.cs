@@ -27,6 +27,8 @@ public static class GameplayAuditRegressionTests
         MultiRoomRegressionTests.Run(check);
         GuestFlowRegressionTests.Run(check);
         UiArtAuditRegressionTests.Run(check);
+        NativeDialogOverhaulRegressionTests.Run(check);
+        HudVisualRegressionTests.Run(check);
         MultiplayerJourneyRegressionTests.Run(check);
         ConnectionJourneyRegressionTests.Run(check);
         LobbyJourneyRegressionTests.Run(check);

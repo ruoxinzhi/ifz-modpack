@@ -263,7 +263,7 @@ namespace IFZ.ModPack
                 Title = card.Title,
                 Body = card.Body,
                 ExpiresOnDay = day + Mathf.Max(1, s.AnswerDays),
-                Hint = "点击按钮选择；放着不管，将按「" + card.OptionB + "」处理。"
+                Hint = "默认：" + card.OptionB + "。"
             };
             d.Options.Add(new DecisionOption
             {

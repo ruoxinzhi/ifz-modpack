@@ -33,7 +33,7 @@ namespace IFZ.ModPack
         public static Func<string> StatusLine;
         public static Action ShowDiag;
         public static Action RunSelfTest;
-        public static Func<string> SituationText;
+        internal static Func<NetView.TacticalBoard> Situation;
         /// <summary>Esc 菜单里的「Mod 操作」入口，交给官方弹窗呈现动作按钮。</summary>
         public static Action ShowModActions;
         public static Action TideUp;
@@ -47,13 +47,10 @@ namespace IFZ.ModPack
         public static Action<string> SelectTradeTarget;
         public static Action<string> SelectWarTarget;
         public static Func<string> TradeTarget;
-        public static Func<string> WarTarget;
         /// <summary>Order my nearest squad at the nearest enemy squad.</summary>
         public static Action AttackNearest;
         /// <summary>Order my nearest squad to stand next to the nearest enemy base.</summary>
         public static Action RaidNearest;
-        /// <summary>One line naming each other seat and its relation.</summary>
-        public static Func<string> PvpLine;
         /// <summary>Send the drafted consignment to the selected trade target.</summary>
         public static Action SendConvoy;
         /// <summary>Turn my most recent outbound convoy around.</summary>
@@ -63,7 +60,11 @@ namespace IFZ.ModPack
         // Each selector has a back arrow now.
         public static Action CycleGiveBack, CycleAmountBack, CycleWantBack;
         public static Action CycleEscortBack, CycleTradeTargetBack;
-        public static Func<string> TradeDraftLine;
+        internal static Func<TradeFields> TradeSelection;
+        internal sealed class TradeFields
+        {
+            public string Recipient, Cargo, Amount, ReturnCargo, Escort;
+        }
         public static Func<string> TradeStatus;
         public static Func<string> NetWarSiegeLine;
         public static Func<string> EndingLine;
@@ -100,8 +101,17 @@ namespace IFZ.ModPack
         private static bool _bound;
         private static bool _hasButton;
         private static float _injectClock;
-        private static object _root, _statusLabel, _draftLabel, _situationLabel, _chatInput, _chatHistoryLabel;
+        private static object _root, _statusLabel, _roleLabel, _situationLabel, _chatInput, _chatHistoryLabel;
         private static object _tradeStatusLabel, _warStatusLabel, _siegeStatusLabel, _eventsLabel, _objectiveLabel;
+        private static object _body, _tabs, _noticeLabel, _identityLabel, _territoryLabel, _copyButton;
+        private static object _situationHeading, _situationLegend, _situationSummary, _situationFooter;
+        private static object _sendChatButton;
+        private static readonly object[] _tradeValues = new object[5];
+        private static readonly object[] _tabLabels = new object[7];
+        private static string _roomFeedback = "";
+        private static float _roomFeedbackUntil;
+        private static int _feedbackRevision;
+        private const float PanelWidth = 840f, PanelHeight = 744f;
         private static bool _chatRefreshWarned;
         private static bool _situationRefreshWarned;
         private static string _chatDraft = "";
@@ -109,11 +119,16 @@ namespace IFZ.ModPack
         private static float _chatSubmittedAt;
         private static object _chatSendLabel;
         private static int _chatPage, _chatPageCount = 1;
+        private const int ChatFontSize = 15;
+        private const float ChatWidth = 744f, ChatHeight = 272f;
         private static object _chatPageLabel, _chatOlderButton, _chatNewerButton;
         private static string _lastSituationText;
         private static float _openClock;
         private static bool _builtForLive;
         private static bool _builtForConnecting;
+        private static bool _mountedInNative;
+        private static object _pauseMount;
+        private static bool _nativeEscapeHook, _titleEscapeHook;
         private static object _pendingClone, _pendingPanel;
         // The clone outlives placement; keeping it separately is what stops the 3s
         // re-inject loop that ticked 'pause menu button added' forever in the live log.
@@ -151,6 +166,26 @@ namespace IFZ.ModPack
                 if (show != null)
                     Harmony.Patch(show, null, new HarmonyMethod(typeof(NetMenus)
                         .GetMethod("AwakePostfix", BindingFlags.Public | BindingFlags.Static)));
+                MethodInfo hide = t.GetMethod("Hide", BindingFlags.Public | BindingFlags.Instance);
+                if (hide != null)
+                    Harmony.Patch(hide, null, new HarmonyMethod(typeof(NetMenus)
+                        .GetMethod("NativeHidePostfix", BindingFlags.Public | BindingFlags.Static)));
+                Type switcher = ReflectionUtil.FindType("Controllers.EscMenuSwitcher");
+                MethodInfo escape = switcher == null ? null : switcher.GetMethod("SwitchToGameplay");
+                if (escape != null)
+                {
+                    Harmony.Patch(escape, new HarmonyMethod(typeof(NetMenus)
+                        .GetMethod("NativeEscapePrefix", BindingFlags.Public | BindingFlags.Static)), null);
+                    _nativeEscapeHook = true;
+                }
+                Type titleMenu = ReflectionUtil.FindType("UI.EscMenu.MenuCanvas");
+                MethodInfo titleEscape = titleMenu == null ? null : titleMenu.GetMethod("ChangeWindowState");
+                if (titleEscape != null)
+                {
+                    Harmony.Patch(titleEscape, new HarmonyMethod(typeof(NetMenus)
+                        .GetMethod("TitleEscapePrefix", BindingFlags.Public | BindingFlags.Static)), null);
+                    _titleEscapeHook = true;
+                }
                 InjectExisting();
                 ModPackLog.Info("pause menu hook armed（联机入口在 Esc 菜单里）");
                 return 1;
@@ -166,7 +201,7 @@ namespace IFZ.ModPack
         {
             try { Harmony.UnpatchAll(HarmonyId); }
             catch (Exception) { }
-            if (_root != null) Destroy(_root);
+            ResetRoom();
             if (_placedClone != null) Destroy(GoOf(_placedClone));
             if (_pendingClone != null && !ReferenceEquals(_pendingClone, _placedClone))
                 Destroy(GoOf(_pendingClone));
@@ -176,20 +211,62 @@ namespace IFZ.ModPack
             _pendingPanel = null;
             _pendingAnchor = null;
             _pendingFrames = 0;
-            _root = _panel = null;
-            _statusLabel = _draftLabel = _roomCodeLabel = _situationLabel = null;
-            _chatInput = _chatHistoryLabel = _chatSendLabel = null;
-            _tradeStatusLabel = _warStatusLabel = _siegeStatusLabel = _eventsLabel = _objectiveLabel = null;
+            _nativeEscapeHook = _titleEscapeHook = false;
             _chatRefreshWarned = false;
             _lastSituationText = null;
             NetView.SetBoardOpen(false);
-            _flashes.Clear();
             _injectClock = _openClock = _refreshClock = 0f;
             _scalerTried = _raycasterTried = false;
-            Array.Clear(ListPages, 0, ListPages.Length);
-            _tabSig = "";
             _builtForLive = false;
             _delegated = false;
+        }
+
+        internal static void ResetRoom()
+        {
+            ClearChatDraft();
+            NetView.SetBoardOpen(false);
+            Retire(_root);
+            _root = _panel = _body = _tabs = _noticeLabel = _statusLabel = _roleLabel = null;
+            _mountedInNative = false;
+            _pauseMount = null;
+            _tab = 0;
+            _tabSig = "";
+            Array.Clear(_tabLabels, 0, _tabLabels.Length);
+            _diplomacyOwner = null;
+            _roomFeedback = "";
+            _roomFeedbackUntil = 0f;
+            Array.Clear(ListPages, 0, ListPages.Length);
+            ClearBodyBindings();
+        }
+
+        public static void NativeHidePostfix(object __instance)
+        { if (ReferenceEquals(_pauseMount, __instance)) Close(); }
+
+        public static bool NativeEscapePrefix()
+        {
+            if (_pauseMount == null || !PanelOpen) return true;
+            Close();
+            return false;
+        }
+
+        public static bool TitleEscapePrefix()
+        {
+            if (!_mountedInNative || _pauseMount != null || !PanelOpen) return true;
+            Close();
+            return false;
+        }
+
+        internal static void ReturnToWorld()
+        {
+            Close();
+            if (!NativeMount.Alive(_pauseMount)) return;
+            try
+            {
+                FieldInfo owner = _menuType.GetField("_escMenuSwitcher", BindingFlags.NonPublic | BindingFlags.Instance);
+                object switcher = owner == null ? null : owner.GetValue(_pauseMount);
+                if (switcher != null) switcher.GetType().GetMethod("SwitchToGameplay")?.Invoke(switcher, null);
+            }
+            catch (Exception e) { ModPackLog.Warn("return from room menu: " + ModPackLog.Detail(e)); }
         }
 
         private static bool Bind()
@@ -284,7 +361,6 @@ namespace IFZ.ModPack
         public static void Tick(float dt)
         {
             TickPlace();
-            TickFlashes();
             // 原生入口和我方克隆打开的是同一个面板。原生那个位置由 prefab 决定、一定
             // 正确，所以只要它还活着就不留克隆——否则同一个菜单里会并排两行「联机」，
             // 而玩家数出两行的时候，通常是因为其中一行位置错了。
@@ -301,6 +377,8 @@ namespace IFZ.ModPack
                 return;
             }
             _delegated = false;
+            TickInput();
+            TickRefresh(dt);
             // A scene change destroys the cloned button together with the old pause menu,
             // but this flag used to survive: the new menu then got no button and the flag
             // blocked every re-inject. Detect the dead clone and re-arm.
@@ -319,8 +397,6 @@ namespace IFZ.ModPack
             }
             if (_hasButton)
             {
-                TickInput();
-                TickRefresh(dt);
                 return;
             }
             _injectClock += dt;
@@ -731,7 +807,12 @@ namespace IFZ.ModPack
 
         public static bool PanelOpen
         {
-            get { return _root != null && IsActive(_root); }
+            get
+            {
+                if (!NativeMount.Alive(_root) || !IsActive(_root)) return false;
+                object active = getMember(_root, "activeInHierarchy");
+                return !(active is bool) || (bool)active;
+            }
         }
 
         private static bool IsSessionLive()
@@ -763,26 +844,28 @@ namespace IFZ.ModPack
             {
                 // The panel's contents depend on whether a session is running; a panel
                 // built for one state must not be reused for the other.
-                if (_builtForLive == live && _builtForConnecting == connecting && (!live || _tabSig == TabSignature()))
+                if (_builtForLive == live && _builtForConnecting == connecting)
                 {
                     SetActive(_root, true);
                     _openClock = 0f;
+                    SetSiblingLast(GetTransform(_root));
+                    if (live && !connecting && _tabSig != TabSignature())
+                        RebuildBody(_tabs == null || _builtTabsForHost != IsHost());
                     NetView.SetBoardOpen(_tab == SituationTab);
+                    FitPanel();
                     Refresh();
                     return;
                 }
                 RememberChatDraft();
-                Destroy(_root);
+                Retire(_root);
                 _root = null;
                 _statusLabel = null;
                 _chatHistoryLabel = _chatInput = null;
             }
             if (!_bound || _canvasType == null || _textType == null) return;
-            _draftLabel = _roomCodeLabel = _situationLabel = _chatHistoryLabel = _chatInput = null;
-            _tradeStatusLabel = _warStatusLabel = _siegeStatusLabel = _eventsLabel = _objectiveLabel = null;
-            _lastSituationText = null;
+            ClearBodyBindings();
+            _body = _tabs = _noticeLabel = null;
             _scalerTried = _raycasterTried = false;
-            _flashes.Clear();
             _builtForLive = live;
             _builtForConnecting = connecting;
             try
@@ -791,8 +874,9 @@ namespace IFZ.ModPack
                 // Prefer growing the game's own UI tree: parent under the live menu's
                 // panelsParent, so native canvas order/scaler/raycaster apply. Only fall
                 // back to a private overlay canvas when no native menu is available.
-                bool native = NativeMount.Mount(GetTransform(_root), _setParent);
-                if (!native)
+                _mountedInNative = NativeMount.Mount(GetTransform(_root), _setParent, out object mountedMenu);
+                _pauseMount = mountedMenu != null && _menuType != null && _menuType.IsInstanceOfType(mountedMenu) ? mountedMenu : null;
+                if (!_mountedInNative)
                 {
                     object canvas = Add(_root, _canvasType);
                     SetEnum(canvas, "renderMode", "ScreenSpaceOverlay");
@@ -811,19 +895,25 @@ namespace IFZ.ModPack
                 }
                 RectStretch(dim);
                 object panel = NewGo("Panel", _root);
-                Rect(panel, 0f, 0f, 620f, 780f);
+                _panel = panel;
+                Rect(panel, 0f, 0f, PanelWidth, PanelHeight);
                 if (_imageType != null)
                 {
                     object img = Add(panel, _imageType);
                     if (!NativeSkin.SkinPanelImage(img))
                     {
-                        SetColor(img, "color", 0.04f, 0.06f, 0.09f, 0.97f);
+                        SetColor(img, "color", 0.106f, 0.118f, 0.129f, 0.99f);
                         Set(img, "raycastTarget", true);
                     }
                 }
 
-                Text(panel, "联  机", 30, 0, 344, 560, 44, "Center");
-                _statusLabel = Text(panel, "", 14, 0, 286, 560, 58, "Center");  // 三行：状态 + PvP + 基地提示
+                Text(panel, "联机", 28, -270, 321, 224, 46, "Left");
+                _roleLabel = Text(panel, "", 14, 275, 321, 214, 32, "Right");
+                _statusLabel = Text(panel, "", 15, 0, 272, 764, 44, "Left");
+                Rule(panel, 0f, 246f, 764f);
+                Rule(panel, 0f, -280f, 764f);
+                _noticeLabel = Text(panel, "", 13, -62, -300, 638, 28, "Left");
+                FitPanel();
 
                 if (connecting)
                 {
@@ -834,89 +924,82 @@ namespace IFZ.ModPack
                 // Single player sees a short explanation, not eight dead buttons.
                 if (!live)
                 {
-                    Text(panel, "现在没有联机。\n\n"
-                               + "开房：回主菜单的「联机模式」选择开房，再正常开局或读档。\n"
-                               + "加入：在「联机模式」选择朋友的房间，连接后自动加载房主城市，无需自己选图。",
-                         15, 0, 52, 520, 200, "Left");   // 多行说明垂直居中，顶部对齐会整体偏上
-                    // "返回" and not a second "关闭": the live panel has its own close
-                    // button further down, and two identically named buttons also made
-                    // the offline layout oracle report a phantom overlap.
-                    Button(panel, "返回", 0, -240, 180, 48, delegate { Close(); });
+                    Text(panel, "当前是单人游戏", 22, 0, 120, 764, 42, "Left");
+                    Text(panel, "开房：在主菜单的「联机模式」创建房间，然后开新档或读取存档。",
+                         16, 0, 56, 764, 48, "Left");
+                    Text(panel, "加入：选择朋友的房间，游戏将自动加载房主的城市。",
+                         16, 0, 4, 764, 48, "Left");
+                    BuildFooter(panel);
                     Refresh();
                     _tabSig = TabSignature();
                     _openClock = 0f;
                     return;
                 }
 
-                // Five tabs instead of one long column: a room with eight players has
-                // more to say than fits on one screen, and the old dump made the player
-                // read everything to find the one button they wanted.
-                BuildTabs(panel);
                 BuildFooter(panel);
-                BuildBody(panel);
+                RebuildBody(true);
                 Refresh();
                 _tabSig = TabSignature();
                 _openClock = 0f;
             }
-            catch (Exception e) { ModPackLog.Warn("coop panel build failed: " + e.Message); }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("coop panel build failed: " + ModPackLog.Detail(e));
+                Close(); Destroy(_root); _root = null;
+                NetPatches.PushNotice("联机面板暂时无法打开，请重试。", 6f);
+            }
         }
 
         private static int _tab;
+        private static bool IsHost() { return Hosting != null && Hosting(); }
+
         private static void BuildConnecting(object panel)
         {
-            Text(panel, "世界同步完成后才能操作自己的基地、居民和资源。\n\n掉线后原联机世界会暂停；若重连未成功，请回主菜单重新加入。",
-                15, 0, 52, 520, 200, "Left");
-            Button(panel, "取消加入", -130, -240, 220, 48, delegate { Run(Leave); Close(); });
-            Button(panel, "返回", 130, -240, 180, 48, delegate { Close(); });
+            Text(panel, "正在进入房主的城市", 22, 0, 120, 764, 42, "Left");
+            Text(panel, "连接房主  →  同步城市  →  确认总部", 17, 0, 62, 764, 38, "Left");
+            Text(panel, "世界同步完成后即可确认自己的总部。断线重连时，客机世界会暂停，直到恢复连接。",
+                15, 0, 2, 764, 60, "Left");
+            Button(panel, "退出连接", -292, -336, 180, 44, delegate { ConfirmLeave(); });
+            Button(panel, "返回", 318, -336, 128, 44, Close);
         }
-        private const int ListPageSize = 6;
+        private const int ListPageSize = 8;
         private static readonly int[] ListPages = new int[5];
         private static string _tabSig = "";
         private static object _panel;
 
         private const int SituationTab = 5;
-        private static readonly string[] TabNames = { "房间", "玩家", "贸易", "管理", "关系", "态势", "聊天" };
-
-        /// <summary>
-        /// 只挂当前真有内容的页签。管理页对客人是一屏「只有房主能…」的拒绝，
-        /// 关系页在两个人时没有第三方可谈——挂着它们只会让玩家先学一遍用不上的概念。
-        /// 返回的是页 id，不是下标，这样隐藏页签不会让 _tab 指错页面。
-        /// </summary>
-        private static int[] VisibleTabs(out string[] labels)
-        {
-            List<int> ids = new List<int>();
-            List<string> names = new List<string>();
-            // 房间 / 玩家 / 贸易：所有人都有内容可看
-            for (int i = 0; i < 3; i++) { ids.Add(i); names.Add(TabNames[i]); }
-            bool hosting = Hosting != null && Hosting();
-            if (hosting) { ids.Add(3); names.Add(TabNames[3]); }
-            // 三方以上才谈得上「关系」：自己 + 两个其他座位
-            if (NetPeerRegistry.ActiveCount >= 2) { ids.Add(4); names.Add(TabNames[4]); }
-            if (!hosting) { ids.Add(SituationTab); names.Add(TabNames[SituationTab]); }
-            if (NetPeerRegistry.ActiveCount >= 2) { ids.Add(6); names.Add(TabNames[6]); }
-            labels = names.ToArray();
-            return ids.ToArray();
-        }
+        private static readonly string[] TabNames = { "概览", "玩家", "贸易", "管理", "外交", "态势", "聊天" };
+        private static readonly int[] HostTabs = { 0, 1, 4, 2, 6, 3 };
+        private static readonly int[] GuestTabs = { 0, 1, 4, 2, 6, SituationTab };
+        private static bool _builtTabsForHost;
 
         private static void BuildTabs(object panel)
         {
-            _panel = panel;
-            string[] labels;
-            int[] ids = VisibleTabs(out labels);
-            bool current = false;
-            for (int i = 0; i < ids.Length; i++) if (ids[i] == _tab) current = true;
-            if (!current) _tab = 0;      // 页签被收走时回到房间页，别停在一个不存在的页
-            NetView.SetBoardOpen(_tab == SituationTab);
-            _tabSig = TabSignature();
-            float step = 560f / Math.Max(1, ids.Length);
+            _builtTabsForHost = IsHost();
+            int[] ids = _builtTabsForHost ? HostTabs : GuestTabs;
+            if (Array.IndexOf(ids, _tab) < 0) _tab = 0;
+            Array.Clear(_tabLabels, 0, _tabLabels.Length);
+            float step = 772f / ids.Length;
             for (int i = 0; i < ids.Length; i++)
             {
                 int page = ids[i];
-                float x = -280f + step * 0.5f + i * step;
-                object btn = SmallButton(panel, (_tab == page ? "▸ " : "") + labels[i],
-                                         x, 236f, step - 8f, 34f,
-                                         delegate { SwitchTab(page); });
-                if (btn == null) continue;
+                float x = -386f + step * (i + 0.5f);
+                object label;
+                Control(panel, TabNames[page], x, 218f, step - 8f, 36f, 15,
+                    delegate { SwitchTab(page); }, false, out label);
+                _tabLabels[page] = label;
+            }
+        }
+
+        private static void RefreshTabs()
+        {
+            for (int i = 0; i < _tabLabels.Length; i++)
+            {
+                object label = _tabLabels[i];
+                if (label == null) continue;
+                SetText(label, i == _tab ? "• " + TabNames[i] : TabNames[i]);
+                if (i == _tab) SetColor(label, "color", 0.97f, 0.82f, 0.58f, 1f);
+                else if (!NativeSkin.SkinTextColor(label)) SetColor(label, "color", 0.92f, 0.93f, 0.90f, 1f);
             }
         }
 
@@ -924,28 +1007,48 @@ namespace IFZ.ModPack
         {
             // 「Mod 操作」用官方 DecisionPopup 的按钮承载诱饵/地雷/维修；
             // 自建 HUD 撤掉后，这是这三个动作唯一的可达入口。
-            Button(panel, "Mod 操作", -190, -350, 180, 48, delegate
-            {
-                Close();   // 官方弹窗是模态的，先收起自建面板，免得两层叠在一起
-                try { if (ShowModActions != null) ShowModActions(); }
-                catch (Exception e) { ModPackLog.Warn("mod actions entry failed: " + e.Message); }
-            });
-            Button(panel, "关闭", 0, -350, 180, 48, delegate { Close(); });
+            Button(panel, "Mod 操作", -306, -336, 152, 44, WithClosedPanel(ShowModActions));
+            Button(panel, "返回", 318, -336, 128, 44, Close);
         }
 
-        /// <summary>Switch tabs by rebuilding the frame; the panel is cheap and this keeps
-        /// one code path for layout instead of a hide/show matrix.</summary>
         private static void SwitchTab(int index)
         {
-            RememberChatDraft();
+            if (_tab == index || _panel == null || Array.IndexOf(IsHost() ? HostTabs : GuestTabs, index) < 0) return;
             _tab = index;
-            NetView.SetBoardOpen(index == SituationTab);
+            RebuildBody(false);
+            Refresh();
+        }
+
+        private static void ClearBodyBindings()
+        {
+            _chatHistoryLabel = _chatInput = _chatSendLabel = _sendChatButton = null;
+            _chatPageLabel = _chatOlderButton = _chatNewerButton = null;
+            _identityLabel = _territoryLabel = _copyButton = _roomCodeLabel = null;
+            _situationLabel = _situationHeading = _situationLegend = _situationSummary = _situationFooter = null;
+            _tradeStatusLabel = _warStatusLabel = _siegeStatusLabel = _eventsLabel = _objectiveLabel = null;
+            _contributeButton = _sendConvoyButton = null;
             _lastSituationText = null;
-            _chatHistoryLabel = _chatInput = null;
-            if (_root != null) Destroy(_root);
-            _root = null;
-            _statusLabel = null;
-            Open();
+            Array.Clear(_tradeValues, 0, _tradeValues.Length);
+        }
+
+        private static void RebuildBody(bool navigation)
+        {
+            RememberChatDraft();
+            ClearBodyBindings();
+            if (navigation)
+            {
+                Retire(_tabs);
+                _tabs = NewGo("Room navigation", _panel);
+                RectStretch(_tabs);
+                BuildTabs(_tabs);
+            }
+            RefreshTabs();
+            NetView.SetBoardOpen(_tab == SituationTab);
+            Retire(_body);
+            _body = NewGo("Room content", _panel);
+            RectStretch(_body);
+            BuildBody(_body);
+            _tabSig = TabSignature();
         }
 
         private static void BuildBody(object panel)
@@ -967,12 +1070,13 @@ namespace IFZ.ModPack
 
         private static void BuildChat(object panel)
         {
-            _chatPageLabel = Text(panel, "聊天", 14, 0, 196, 260, 30);
-            _chatOlderButton = SmallButton(panel, "较早消息", -210, 196, 100, 30, delegate { StepChatPage(1); });
-            _chatNewerButton = SmallButton(panel, "较新消息", 210, 196, 100, 30, delegate { StepChatPage(-1); });
-            _chatHistoryLabel = Text(panel, "暂无消息", 12, 0, 60, 540, 220, "Left");
-            RefreshChat();
-            _chatInput = ChatInputBox(panel, "输入消息", -70f, -100f, 360f);
+            Text(panel, "房间聊天", 18, -247, 166, 270, 32, "Left");
+            _chatPageLabel = Text(panel, "", 13, 220, 166, 108, 32, "Center");
+            _chatOlderButton = SmallButton(panel, "较早", 118, 166, 88, 34, delegate { StepChatPage(1); });
+            _chatNewerButton = SmallButton(panel, "较新", 326, 166, 96, 34, delegate { StepChatPage(-1); });
+            Rule(panel, 0, 143, 764);
+            _chatHistoryLabel = Text(panel, "暂无消息", ChatFontSize, 0, -4, ChatWidth, ChatHeight, "TopLeft");
+            _chatInput = ChatInputBox(panel, "输入消息", -66f, -178f, 632f);
             SetInput(_chatInput, _chatDraft);
             object submit = getMember(_chatInput, "onSubmit");
             if (submit != null)
@@ -984,9 +1088,9 @@ namespace IFZ.ModPack
                     add.Invoke(submit, new object[] { Delegate.CreateDelegate(add.GetParameters()[0].ParameterType, handler.Target, handler.Method) });
                 }
             }
-            Button(panel, "发送", 190, -100, 130, 42, SendChatDraft);
-            Text(panel, "房间记录保留最近 40 条消息。", 11, 0, -160, 520, 28);
-            _chatSendLabel = Text(panel, _chatSendStatus, 12, 0, -204, 520, 32);
+            _sendChatButton = Button(panel, "发送", 326, -178, 112, 42, SendChatDraft);
+            _chatSendLabel = Text(panel, _chatSendStatus, 14, 0, -225, 764, 42, "Left");
+            RefreshChat();
         }
 
         private static object ChatInputBox(object parent, string placeholder, float x, float y, float w)
@@ -997,13 +1101,14 @@ namespace IFZ.ModPack
             object image = _imageType == null ? null : Add(go, _imageType);
             if (image != null && !NativeSkin.SkinInputImage(image))
             {
-                SetColor(image, "color", 0.04f, 0.06f, 0.09f, 1f);
+                SetColor(image, "color", 0.078f, 0.09f, 0.098f, 1f);
                 Set(image, "raycastTarget", true);
             }
             object input = Add(go, _inputType);
             if (input == null) return null;
             Set(input, "characterLimit", NetChat.MaxTextLength);
             Set(input, "richText", false);
+            Set(input, "restoreOriginalTextOnEscape", false);
             object area = NewGo("Text Area", go);
             Rect(area, 0f, 0f, w - 18f, 38f);
             Add(area, ReflectionUtil.FindType("UnityEngine.UI.RectMask2D"));
@@ -1019,6 +1124,7 @@ namespace IFZ.ModPack
                 NativeSkin.SkinTextColor(text);
                 Set(text, "richText", false);
                 Set(text, "enableWordWrapping", false);
+                Align(text, "Left");
                 SetEnum(text, "overflowMode", "Overflow");
                 Set(text, "raycastTarget", false);
                 Rect(textGo, 0f, 0f, w - 18f, 38f);
@@ -1032,8 +1138,9 @@ namespace IFZ.ModPack
                 object font = NativeSkin.Font ?? (NativeMount.Alive(_fontAsset) ? _fontAsset : MakeTmpFont());
                 if (font != null) SetChecked(ph, "font", font, "chat placeholder font");
                 SetText(ph, placeholder);
+                Align(ph, "Left");
                 Set(ph, "raycastTarget", false);
-                SetColor(ph, "color", 0.45f, 0.50f, 0.55f, 1f);
+                SetColor(ph, "color", 0.69f, 0.71f, 0.68f, 1f);
                 Rect(phGo, 0f, 0f, w - 18f, 38f);
                 Set(input, "placeholder", ph);
             }
@@ -1107,6 +1214,7 @@ namespace IFZ.ModPack
             _chatPendingLine = null;
             if (!rejected && ReadInput(_chatInput) == _chatSubmitted) SetInput(_chatInput, "");
             if (!rejected && _chatDraft == _chatSubmitted) _chatDraft = "";
+            if (!rejected) _chatPage = 0;
             _chatSendStatus = rejected ? line + "，草稿已保留。" : "消息已发送。";
             RefreshChat();
         }
@@ -1131,87 +1239,137 @@ namespace IFZ.ModPack
 
         private static void BuildSituation(object panel)
         {
-            _situationLabel = Text(panel, "", 12, 0, -24, 540, 430, "Left");
+            _situationHeading = Text(panel, "", 18, 0, 166, 764, 32, "Left");
+            Rule(panel, 0, 143, 764);
+            _situationLabel = Text(panel, "", 14, -154, -2, 446, 270, "TopLeft");
+            _situationLegend = Text(panel, "", 14, 240, 69, 278, 128, "TopLeft");
+            _situationSummary = Text(panel, "", 14, 240, -71, 278, 132, "TopLeft");
+            _situationFooter = Text(panel, "", 14, 0, -193, 764, 94, "TopLeft");
             RefreshSituation(true);
         }
 
         private static void RefreshSituation(bool force)
         {
-            if (_situationLabel == null || SituationText == null) return;
+            if (_situationLabel == null) return;
+            NetView.TacticalBoard board = null;
             string text;
-            try { text = SituationText() ?? ""; _situationRefreshWarned = false; }
+            try
+            {
+                board = Situation == null ? null : Situation();
+                text = board == null ? "" : board.ToString();
+                _situationRefreshWarned = false;
+            }
             catch (Exception e)
             {
-                text = "态势暂时无法刷新，请稍后重试；若持续出现，请打开联机自检。";
+                text = "态势暂时无法刷新。请稍候，或打开联机自检。";
                 if (!_situationRefreshWarned) ModPackLog.Warn("tactical view refresh failed: " + ModPackLog.Detail(e));
                 _situationRefreshWarned = true;
             }
             if (text.Length == 0) text = "还没有收到战场态势。";
             if (!force && string.Equals(text, _lastSituationText, System.StringComparison.Ordinal)) return;
             _lastSituationText = text;
-            SetText(_situationLabel, text);
+            SetText(_situationHeading, board == null ? "战术态势" : board.Header);
+            SetText(_situationLabel, board == null ? text : board.Map);
+            SetText(_situationLegend, board == null ? "" : board.Legend);
+            SetText(_situationSummary, board == null ? "" : board.Summary);
+            SetText(_situationFooter, board == null ? "" : board.Footer);
         }
 
         private static void BuildRoom(object panel)
         {
-            Func<string> seatOf = MySeat;
-            string mine = seatOf == null ? null : seatOf();
-            bool hosting = false;
-            try { if (Hosting != null) hosting = Hosting(); } catch (Exception) { }
-            // 「座位」是内部词，玩家只需要知道「我是谁」。
-            Func<string> mark = MilestoneLine;
-            string markText = mark == null ? "" : mark();
-            // 名字是玩家自填的：不截断会把「· 里程碑 7天」挤出 520px 的框。
-            string who = mine == null ? "" : NetPeerRegistry.NameOf(mine);
-            who = UiText.Clip(who, 6f);
-            Text(panel, (mine == null ? "你是谁：还没就座" : "你是：" + who)
-                        + (string.IsNullOrEmpty(markText) ? "" : "　·　" + markText),
-                 14, 0, 196, 520, 32);
+            bool hosting = IsHost();
+            Text(panel, "你的殖民地", 18, -174, 166, 416, 32, "Left");
+            Text(panel, hosting ? "邀请好友" : "本局信息", 18, 235, 166, 294, 32, "Left");
+            Rule(panel, -174, 143, 416);
+            Rule(panel, 235, 143, 294);
+            _identityLabel = Text(panel, "", 16, -174, 110, 416, 48, "Left");
+            _territoryLabel = Text(panel, "", 14, -174, 55, 416, 54, "Left");
+            if (!hosting)
+                Button(panel, HasLocalHeadquarters() ? "迁移总部" : "选择总部", -289, 3, 186, 40, ClaimBase);
+            else
+                Text(panel, "本局存档由你保存。", 14, -174, 3, 416, 40, "Left");
 
-            // Only the host hands out a room code. The guest used to see their OWN seat
-            // name here, which they copied and sent to a friend who could never join.
-            Func<string> code = RoomCode;
-            string join = code == null ? "" : code();
+            Text(panel, "全房任务", 17, -174, -61, 416, 32, "Left");
+            Rule(panel, -174, -82, 416);
+            _objectiveLabel = Text(panel, "", 15, -174, -118, 416, 52, "Left");
+            _contributeButton = Button(panel, "捐赠最多 10 份", -289, -174, 186, 40, ContributeObjective);
             if (hosting)
             {
-                _roomCodeLabel = Text(panel, join.Length == 0 ? "房间号：还没开好，稍等"
-                                            : "房间号 " + join + "（复制后发给朋友）",
-                     13, -95, 168, 350, 28);
-                Button(panel, "复制房间号", 190, 168, 150, 36, delegate { Run(CopyRoomCode); });
+                _roomCodeLabel = Text(panel, "", 20, 235, 111, 294, 38, "Left");
+                _copyButton = Button(panel, "复制邀请", 235, 61, 294, 40, CopyRoomCode);
             }
             else
             {
-                _roomCodeLabel = null;
-                Text(panel, "你是加入者：房间号向房主要，不用复制", 13, -95, 168, 350, 28);
+                Text(panel, "房主保存地图与联机进度", 14, 235, 108, 294, 42, "Left");
             }
+            Button(panel, "联机自检", 235, 2, 294, 40, WithClosedPanel(ShowDiag));
+            Button(panel, "查看战报", 235, -48, 294, 40, WithClosedPanel(ShowEnding));
+            _eventsLabel = Text(panel, "", 14, 235, -123, 294, 94, "TopLeft");
+            Button(panel, hosting ? "关闭房间" : "离开房间", 235, -222, 294, 40,
+                Leave == null ? null : (Action)ConfirmLeave);
+            RefreshRoom();
+        }
 
-            Text(panel, "基地 " + NetBases.Line(), 13, 0, 140, 540, 28);
-            Text(panel, mine == null ? "辖区：未定" : NetRegions.Line(mine), 13, 0, 112, 540, 28);
+        private static object _contributeButton;
 
-            Button(panel, "自检（哪一环断了）", -85, 70, 270, 46, delegate
-            { Close(); Run(ShowDiag); });
-            if (hosting)
-                Button(panel, "模拟客机自检", 148, 70, 150, 46, delegate
-                { Close(); Run(RunSelfTest); });
+        private static void RefreshRoom()
+        {
+            if (_identityLabel == null) return;
+            string mine = MySeat == null ? null : MySeat();
+            int count = NetPeerRegistry.ActiveCount;
+            string name = mine == null ? "正在分配" : UiText.Clip(EscapeRichText(NetPeerRegistry.NameOf(mine)), 9);
+            string milestone = CallText(MilestoneLine, "");
+            SetText(_identityLabel, UiText.Cap("你是：" + name
+                + (milestone.Length > 0 ? " · " + milestone : "")
+                + "\n在线 " + count + " / " + NetPeerRegistry.MaxPeers, 2, 16, 416));
+            SetText(_territoryLabel, UiText.Cap((mine != null && NetBases.Of(mine) != null ? "总部已建立" : "尚未确认总部")
+                + (mine == null ? "" : "\n" + NetRegions.Line(mine)), 2, 14, 416));
+            if (_roomCodeLabel != null)
+            {
+                string code = CallText(RoomCode, "");
+                SetText(_roomCodeLabel, code.Length == 0 ? "邀请准备中" : UiText.Clip(EscapeRichText(code), 14));
+                SetControlEnabled(_copyButton, code.Length > 0 && CopyRoomCode != null);
+            }
+            SetText(_objectiveLabel, UiText.Cap(CallText(ObjectiveLine, "暂无全房任务"), 2, 15, 416));
+            SetControlEnabled(_contributeButton, ContributeObjective != null && NetObjective.Current != null
+                && NetObjective.Current.Pool < NetObjective.Current.Goal);
+            SetText(_eventsLabel, UiText.Cap(CallText(EndingLine, ""), 5, 14, 294));
+        }
 
-            Button(panel, "尸潮压力 +", -85, 14, 270, 46, delegate { Run(TideUp); Refresh(); });
-            Button(panel, "尸潮压力 −", 148, 14, 150, 46, delegate { Run(TideDown); Refresh(); });
+        private static Action WithClosedPanel(Action action)
+        {
+            return action == null ? null : (Action)delegate { if (Run(action)) Close(); };
+        }
 
-            // Claiming a base is a guest action. Hiding it for the host beats refusing
-            // the click with a paragraph of explanation.
-            if (!hosting)
-                Button(panel, "选择或更换我的总部", 0, -40, 480, 46,
-                       delegate { Run(ClaimBase); Refresh(); });
-            Button(panel, "离开联机", 0, -300, 480, 40, delegate { Run(Leave); Close(); });
+        private static void ConfirmLeave()
+        {
+            bool host = IsHost(), connecting = _builtForConnecting;
+            string action = connecting ? "退出连接" : host ? "关闭房间" : "离开房间";
+            string detail = connecting ? "当前连接将取消。"
+                : host ? "关闭后，其他玩家将断开连接。请先使用游戏的保存功能保存当前进度。"
+                : "将断开与房主的连接。房间中的进度由房主保存。";
+            Confirm(action, detail, Leave, false);
+        }
 
-            Func<string> order = ObjectiveLine;
-            _objectiveLabel = Text(panel, order == null ? "全房任务：等开局" : order(), 13, 0, -146, 540, 28);
-            Button(panel, "捐 10 份", 0, -194, 480, 44,
-                   delegate { Run(ContributeObjective); Refresh(); });
-            Func<string> over = EndingLine;
-            Text(panel, over == null ? "" : over(), 12, -90, -248, 420, 40);
-            if (ShowEnding != null)
-                SmallButton(panel, "战报", 230, -248, 80, 26, delegate { Run(ShowEnding); });
+        private static void Confirm(string action, string detail, Action execute, bool backAfterAction)
+        {
+            if (execute == null) return;
+            object room = _root;
+            bool chosen = false;
+            var actions = new List<KeyValuePair<string, Action>>
+            {
+                new KeyValuePair<string, Action>(action, delegate
+                {
+                    if (!ReferenceEquals(room, _root) || !NativeMount.Alive(room)) return;
+                    chosen = Run(execute);
+                })
+            };
+            if (DecisionPanel.ShowActions(detail, action, actions, delegate
+            {
+                if ((!chosen || backAfterAction) && ReferenceEquals(room, _root) && NativeMount.Alive(room)) Open();
+            }))
+                Close();
+            else ShowRoomFeedback("有其他窗口正在使用，请稍后重试。");
         }
 
         private static List<NetPeer> ListedPeers(bool othersOnly)
@@ -1222,6 +1380,14 @@ namespace IFZ.ModPack
             for (int i = 0; i < peers.Count; i++)
                 if (peers[i] != null && (!othersOnly || peers[i].Owner != mine))
                     listed.Add(peers[i]);
+            listed.Sort(delegate(NetPeer a, NetPeer b)
+            {
+                if (a.Owner == b.Owner) return 0;
+                if (a.Owner == mine) return -1;
+                if (b.Owner == mine) return 1;
+                if (a.Active != b.Active) return a.Active ? -1 : 1;
+                return string.CompareOrdinal(a.Owner, b.Owner);
+            });
             return listed;
         }
 
@@ -1231,20 +1397,21 @@ namespace IFZ.ModPack
             int tab = _tab;
             int page = Math.Max(0, Math.Min(ListPages[tab], pages - 1));
             ListPages[tab] = page;
-            Text(panel, title, 14, pages > 1 ? -100 : 0, 196, pages > 1 ? 320 : 520, 30);
+            Text(panel, title, 18, -172, 166, 420, 32, "Left");
+            Rule(panel, 0, 143, 764);
             if (pages > 1)
             {
-                SmallButton(panel, "上一页", 104, 196, 72, 28, delegate
+                SmallButton(panel, "上一页", 141, 166, 92, 34, page > 0 ? (Action)delegate
                 {
                     ListPages[tab] = Math.Max(0, ListPages[tab] - 1);
                     RebuildPanel();
-                });
-                Text(panel, (page + 1) + "/" + pages, 12, 174, 196, 56, 28);
-                SmallButton(panel, "下一页", 244, 196, 72, 28, delegate
+                } : null);
+                Text(panel, (page + 1) + " / " + pages, 13, 233, 166, 82, 32, "Center");
+                SmallButton(panel, "下一页", 336, 166, 92, 34, page + 1 < pages ? (Action)delegate
                 {
                     ListPages[tab] = Math.Min(pages - 1, ListPages[tab] + 1);
                     RebuildPanel();
-                });
+                } : null);
             }
             return page * ListPageSize;
         }
@@ -1252,47 +1419,39 @@ namespace IFZ.ModPack
         private static void BuildPlayers(object panel)
         {
             List<NetPeer> peers = ListedPeers(false);
-            int start = BuildListPager(panel, "房间里的人", peers.Count);
-            float y = 156f;
+            int start = BuildListPager(panel, "玩家 · 在线 " + NetPeerRegistry.ActiveCount + " / " + NetPeerRegistry.MaxPeers, peers.Count);
+            float y = 80f;
             int shown = 0;
             Func<string> seatOf = MySeat;
             string mine = seatOf == null ? null : seatOf();
-            bool hosting = false;
-            try { if (Hosting != null) hosting = Hosting(); } catch (Exception) { }
+            bool hosting = IsHost();
+            Text(panel, "玩家", 13, -254, 118, 240, 24, "Left");
+            Text(panel, "连接", 13, -67, 118, 108, 24, "Left");
+            Text(panel, "关系", 13, 67, 118, 108, 24, "Left");
             for (int i = start; i < peers.Count && shown < ListPageSize; i++)
             {
                 NetPeer p = peers[i];
-                string who = p.Owner == mine ? "你" : p.Name;
-                string rel = p.Owner == mine ? "" : " · " + NetPact.RelationLine(mine, p.Owner);
-                Text(panel, PlayerRowText(who, p.Active, rel), 13, -90, y, 380, 30);
+                string who = EscapeRichText(string.IsNullOrEmpty(p.Name) ? "玩家" : p.Name);
+                string role = p.Owner == mine ? "（你）" : p.Owner == "p0" ? "（房主）" : "";
+                Rule(panel, 0, y - 21, 764);
+                Text(panel, UiText.Clip(who, 13f) + role, 14, -254, y, 240, 34, "Left");
+                Text(panel, p.Active ? "在线" : "离线", 14, -67, y, 108, 34, "Left");
+                Text(panel, p.Owner == mine ? "自己" : NetPact.RelationLine(mine, p.Owner),
+                    14, 67, y, 108, 34, "Left");
                 if (hosting && p.Owner != mine)
                 {
                     string owner = p.Owner;
-                    SmallButton(panel, "踢", 190, y, 56, 28,
-                                delegate { Run(delegate { Kick(owner); }); Refresh(); });
-                    SmallButton(panel, "封", 250, y, 56, 28,
-                                delegate { Run(delegate { Ban(owner); }); Refresh(); });
+                    SmallButton(panel, "移出", 232, y, 104, 34,
+                        p.Active && Kick != null ? (Action)delegate
+                        { Confirm("移出房间", "将 " + UiText.Clip(who, 16) + " 移出房间？", delegate { Kick(owner); }, true); } : null);
+                    SmallButton(panel, "封禁", 328, y, 72, 34,
+                        Ban == null ? null : (Action)delegate
+                        { Confirm("封禁玩家", "禁止 " + UiText.Clip(who, 16) + " 再加入你的房间？", delegate { Ban(owner); }, true); });
                 }
-                y -= 40f;
+                y -= 42f;
                 shown++;
             }
-            if (shown == 0) Text(panel, "只有你一个人。", 13, 0, 120, 520, 28);
-            Text(panel, hosting ? "你是房主：踢和封都会立即生效。"
-                                : "只有房主能踢人。", 12, 0, -150, 540, 28);
-        }
-
-        private static string PlayerRowText(string name, bool active, string relation)
-        {
-            return PlayerRowTextForWidth(name, active, relation, 380f);
-        }
-
-        private static string PlayerRowTextForWidth(string name, bool active, string relation, float width)
-        {
-            string safeName = EscapeRichText(string.IsNullOrEmpty(name) ? "玩家" : name);
-            string safeRelation = EscapeRichText(relation ?? "");
-            string shortName = UiText.Clip(safeName, 13f);
-            string suffix = (active ? "" : "（离线）") + safeRelation;
-            return UiText.Clip(shortName + suffix, Math.Max(1f, width / 13f - 1f));
+            if (shown == 0) Text(panel, "正在等待玩家名单。", 15, 0, 72, 764, 40, "Left");
         }
 
         private static string EscapeRichText(string text)
@@ -1302,34 +1461,46 @@ namespace IFZ.ModPack
 
         private static void BuildTrade(object panel)
         {
-            Text(panel, "车队贸易", 14, 0, 200, 520, 30);
-            Func<string> draft = TradeDraftLine;
-            _draftLabel = Text(panel, draft == null ? "" : draft(), 13, 0, 170, 540, 30);
-
-            // Each row: one wide selector plus a back and a forward arrow. Cycling used
-            // to be one-way, so passing the value you wanted cost a full lap.
-            SelectorRow(panel, "货物", 132, CycleGiveBack, CycleGive);
-            SelectorRow(panel, "数量", 84, CycleAmountBack, CycleAmount);
-            SelectorRow(panel, "回程", 36, CycleWantBack, CycleWant);
-            SelectorRow(panel, "护送", -12, CycleEscortBack, CycleEscort);
-            SelectorRow(panel, "收货人", -60, CycleTradeTargetBack, CycleTradeTarget);
-
-            Button(panel, "派车队", -85, -118, 270, 44, delegate { Run(SendConvoy); Refresh(); });
-            Button(panel, "召回车队", 148, -118, 150, 44, delegate { Run(RecallConvoy); Refresh(); });
-
-            _tradeStatusLabel = Text(panel, TradeStatus == null ? "等待房主同步车队状态" : TradeStatus(),
-                 12, 0, -160, 540, 26);
-            Text(panel, "房里刚发生的事：", 12, 0, -190, 540, 24);
-            _eventsLabel = Text(panel, NetEvents.Lines(4), 12, 0, -262, 540, 104);
+            Text(panel, "车队货单", 18, -169, 166, 426, 32, "Left");
+            Text(panel, "在途与动态", 18, 225, 166, 314, 32, "Left");
+            Rule(panel, -169, 143, 426);
+            Rule(panel, 225, 143, 314);
+            SelectorRow(panel, 0, "收货玩家", 112, CycleTradeTargetBack, CycleTradeTarget);
+            SelectorRow(panel, 1, "运出货物", 61, CycleGiveBack, CycleGive);
+            SelectorRow(panel, 2, "运出数量", 10, CycleAmountBack, CycleAmount);
+            SelectorRow(panel, 3, "带回货物", -41, CycleWantBack, CycleWant);
+            SelectorRow(panel, 4, "承运小队", -92, CycleEscortBack, CycleEscort);
+            _sendConvoyButton = Button(panel, "派出车队", -277, -161, 210, 44, SendConvoy);
+            Button(panel, "召回车队", -56, -161, 200, 44, RecallConvoy);
+            _tradeStatusLabel = Text(panel, "", 15, 225, 104, 314, 64, "TopLeft");
+            Rule(panel, 225, 63, 314);
+            _eventsLabel = Text(panel, "", 14, 225, -65, 314, 235, "TopLeft");
+            RefreshTradeSelection();
         }
 
-        /// <summary>One trade selector: label on the left, ◀ value ▶ on the right.</summary>
-        private static void SelectorRow(object panel, string label, float y,
+        private static object _sendConvoyButton;
+
+        private static void SelectorRow(object panel, int index, string label, float y,
                                         Action back, Action forward)
         {
-            Button(panel, label, -180, y, 210, 40, forward);
-            SmallButton(panel, "◀", 90, y, 56, 40, delegate { if (back != null) back(); });
-            SmallButton(panel, "▶", 152, y, 56, 40, delegate { if (forward != null) forward(); });
+            Text(panel, label, 14, -330, y, 104, 38, "Left");
+            SmallButton(panel, "◀", -244, y, 48, 38, back);
+            _tradeValues[index] = Text(panel, "—", 16, -123, y, 178, 38, "Center");
+            SmallButton(panel, "▶", 1, y, 48, 38, forward);
+            Rule(panel, -169, y - 24, 426);
+        }
+
+        private static void RefreshTradeSelection()
+        {
+            if (_tradeValues[0] == null) return;
+            TradeFields values = TradeSelection == null ? null : TradeSelection();
+            if (values == null) return;
+            string[] text = { values.Recipient, values.Cargo, values.Amount, values.ReturnCargo, values.Escort };
+            for (int i = 0; i < text.Length; i++)
+                SetText(_tradeValues[i], UiText.Clip(EscapeRichText(text[i]), 10f));
+            string target = TradeTarget == null ? null : TradeTarget();
+            NetPeer recipient = NetPeerRegistry.Of(target);
+            SetControlEnabled(_sendConvoyButton, SendConvoy != null && recipient != null && recipient.Active);
         }
 
         private static void BuildAdmin(object panel)
@@ -1343,78 +1514,99 @@ namespace IFZ.ModPack
                 Text(panel, "封禁名单由房主管理。", 13, 0, 120, 520, 28);
                 return;
             }
-            Text(panel, NetAdmin.Line(), 13, 0, 160, 540, 28);
             List<string> keys = NetAdmin.Keys();
-            int start = BuildListPager(panel, "房间管理", keys.Count);
-            float y = 118f;
+            int start = BuildListPager(panel, "房主管理", keys.Count);
+            Text(panel, "封禁名单", 15, -235, 117, 294, 30, "Left");
+            float y = 79f;
             for (int i = start; i < keys.Count && i < start + ListPageSize; i++)
             {
                 string key = keys[i];
-                Text(panel, key, 12, -80, y, 400, 26);
-                SmallButton(panel, "解封", 230, y, 80, 26,
-                            delegate { Run(delegate { if (Unban != null) Unban(key); }); Refresh(); });
+                Text(panel, UiText.Clip(EscapeRichText(key), 23), 14, -216, y, 332, 30, "Left");
+                SmallButton(panel, "解封", 7, y, 92, 32,
+                    Unban == null ? null : (Action)delegate { if (Run(delegate { Unban(key); })) RebuildPanel(); });
                 y -= 34f;
             }
-            if (keys.Count == 0) Text(panel, "封禁名单是空的。", 12, 0, 80, 520, 26);
-            Text(panel, "封禁按 Steam 号记录；没有 Steam 号时按名字。",
-                 12, 0, -150, 540, 28);
+            if (keys.Count == 0) Text(panel, "暂无已封禁玩家。", 14, -216, 76, 332, 36, "Left");
+            Text(panel, "房间控制", 15, 227, 117, 310, 30, "Left");
+            Button(panel, "模拟客机自检", 227, 73, 310, 40, WithClosedPanel(RunSelfTest));
+            Text(panel, "尸潮压力 · " + NetPact.Tide.ToString("0.##") + "×",
+                14, 227, 18, 310, 30, "Left");
+            SmallButton(panel, "降低", 145, -23, 146, 36, TideDown == null ? null : (Action)delegate
+                { if (Run(TideDown)) RebuildPanel(); });
+            SmallButton(panel, "提高", 307, -23, 150, 36, TideUp == null ? null : (Action)delegate
+                { if (Run(TideUp)) RebuildPanel(); });
             if (NetPeerRegistry.UnlinkedColonies().Count > 0 && RestoreLegacyColony != null)
-                Button(panel, "交还旧存档殖民地", 0, -210, 480, 44,
-                    delegate { Close(); Run(RestoreLegacyColony); });
+                Button(panel, "交还旧存档殖民地", 227, -89, 310, 40, WithClosedPanel(RestoreLegacyColony));
         }
+
+        private static string _diplomacyOwner;
 
         private static void BuildRelations(object panel)
         {
-            Func<string> seatOf = MySeat;
-            string mine = seatOf == null ? null : seatOf();
+            string mine = MySeat == null ? null : MySeat();
             List<NetPeer> peers = ListedPeers(true);
-            int start = BuildListPager(panel, "和战关系", peers.Count);
-            float y = 150f;
-            int shown = 0;
-            for (int i = start; i < peers.Count && shown < ListPageSize; i++)
+            int start = BuildListPager(panel, "外交", peers.Count);
+            float y = 112f;
+            int end = Math.Min(start + ListPageSize, peers.Count);
+            NetPeer selected = null;
+            for (int i = start; i < end; i++)
+                if (peers[i].Owner == _diplomacyOwner) { selected = peers[i]; break; }
+            if (selected == null && start < end) selected = peers[start];
+            _diplomacyOwner = selected == null ? null : selected.Owner;
+            for (int i = start; i < peers.Count && i < start + ListPageSize; i++)
             {
-                NetPeer p = peers[i];
-                string who = p.Owner;
-                Text(panel, PlayerRowTextForWidth(NetPeerRegistry.NameOf(who), p.Active,
-                                                  " · " + NetPact.RelationLine(mine, who), 264f),
-                     13, -175, y, 264, 28);
-                if (NetPact.HasAllianceOffer(who, mine) && AcceptAlliance != null)
-                    SmallButton(panel, "接受", -10, y, 54, 26,
-                        delegate { Run(delegate { AcceptAlliance(who); }); Refresh(); });
-                else if (NetPact.AreAllied(mine, who) && LeaveAlliance != null)
-                    SmallButton(panel, "退出", -10, y, 54, 26,
-                        delegate { Run(delegate { LeaveAlliance(); }); Refresh(); });
-                else if (!NetPact.CanFight(mine, who) && OfferAlliance != null)
-                    SmallButton(panel, "邀请", -10, y, 54, 26,
-                        delegate { Run(delegate { OfferAlliance(who); }); Refresh(); });
-                SmallButton(panel, "选对手", 61, y, 70, 26,
-                            delegate { Run(delegate { SelectWarTarget(who); }); });
-                SmallButton(panel, "贸易", 135, y, 56, 26,
-                            delegate { Run(delegate { SelectTradeTarget(who); }); });
-                // Gifts go to the host by protocol - the command carries no target, the
-                // host credits the sender's purse. Hanging the button on every row sent
-                // supplies to the host no matter which row was clicked; it now appears
-                // only on the host's row and says what it does.
-                if (p.Owner == "p0")
-                {
-                    SmallButton(panel, "送粮", 197, y, 52, 26, delegate { Run(GiftFood); });
-                    SmallButton(panel, "送弹", 251, y, 48, 26, delegate { Run(GiftAmmo); });
-                }
-                y -= 34f;
-                shown++;
+                NetPeer peer = peers[i];
+                bool picked = peer == selected;
+                string label = (picked ? "• " : "") + UiText.Clip(EscapeRichText(peer.Name), 12)
+                    + (peer.Active ? "" : "（离线）");
+                Control(panel, label, -240, y, 280, 36, 14,
+                    picked ? null : (Action)delegate { _diplomacyOwner = peer.Owner; RebuildPanel(); }, picked);
+                y -= 42;
             }
-            if (shown == 0) Text(panel, "房间里还没有别人。", 13, 0, 120, 520, 28);
-            Button(panel, "打最近的小队", -85, -68, 270, 46, delegate { Run(AttackNearest); });
-            Button(panel, "抢最近的基地", 148, -68, 150, 46, delegate { Run(RaidNearest); });
-            Func<string> siege = NetWarSiegeLine;
-            _siegeStatusLabel = Text(panel, siege == null ? "" : siege(), 13, 0, -130, 540, 26);
-            Func<string> score = ScoreLine;
-            _warStatusLabel = Text(panel, score == null ? "战功：还没有人动手" : score(), 13, 0, -172, 540, 26);
-            Text(panel, "先点一行的「选对手」，再用下面的按钮宣战或停战；"
-                        + "点行不会立刻开战。",
-                 12, 0, -214, 540, 28);
-            Button(panel, "向选中者宣战 / 停战", 0, -272, 480, 44,
-                   delegate { Run(CycleTruce); Refresh(); });
+            if (selected == null)
+            {
+                Text(panel, "有其他玩家加入后，即可从这里发出结盟邀请或交易。", 15, 0, 77, 764, 50, "Left");
+                return;
+            }
+            string target = selected.Owner, name = UiText.Clip(EscapeRichText(selected.Name), 16);
+            bool allied = NetPact.AreAllied(mine, target), fighting = NetPact.CanFight(mine, target);
+            bool incoming = NetPact.HasAllianceOffer(target, mine), outgoing = NetPact.HasAllianceOffer(mine, target);
+            Text(panel, name, 20, 151, 114, 454, 40, "Left");
+            Text(panel, NetPact.RelationLine(mine, target) + (incoming ? " · 收到同盟邀请" : outgoing ? " · 等待同盟确认" : "")
+                + (selected.Active ? "" : " · 对方离线"), 14, 151, 76, 454, 30, "Left");
+            Action alliance = null;
+            string allianceLabel = allied ? "退出同盟" : incoming ? "接受同盟" : outgoing ? "已发出邀请" : "邀请结盟";
+            if (allied) alliance = LeaveAlliance == null ? null : (Action)delegate
+                { Confirm("退出同盟", "你将退出当前同盟，结束共同防御关系。", LeaveAlliance, true); };
+            else if (selected.Active && !fighting && incoming && AcceptAlliance != null)
+                alliance = delegate { AcceptAlliance(target); };
+            else if (selected.Active && !fighting && !outgoing && OfferAlliance != null)
+                alliance = delegate { OfferAlliance(target); };
+            Button(panel, allianceLabel, 35, 25, 220, 42, alliance);
+            Button(panel, "打开贸易货单", 268, 25, 220, 42,
+                selected.Active && SelectTradeTarget != null ? (Action)delegate
+                { if (Run(delegate { SelectTradeTarget(target); })) SwitchTab(2); } : null);
+            string war = NetPact.TruceBetween(mine, target) ? "宣战" : "停战";
+            Button(panel, war, 35, -26, 220, 40, selected.Active && !allied && CycleTruce != null && SelectWarTarget != null
+                ? (Action)delegate
+                {
+                    Confirm(war, "确认与 " + name + " " + war + "？", delegate
+                    { SelectWarTarget(target); if (!ActionFailed) CycleTruce(); }, true);
+                } : null);
+            if (target == "p0" && selected.Active)
+            {
+                SmallButton(panel, "赠粮 ×10", 217, -26, 100, 36, GiftFood);
+                SmallButton(panel, "赠弹 ×10", 327, -26, 100, 36, GiftAmmo);
+            }
+            Rule(panel, 151, -60, 454);
+            _siegeStatusLabel = Text(panel, "", 14, 151, -100, 454, 62, "TopLeft");
+            _warStatusLabel = Text(panel, "", 14, 151, -163, 454, 58, "TopLeft");
+            bool anyWar = peers.Exists(delegate(NetPeer p) { return NetPact.CanFight(mine, p.Owner); });
+            if (anyWar)
+            {
+                SmallButton(panel, "攻击最近敌队", 35, -224, 220, 40, AttackNearest);
+                SmallButton(panel, "掠夺最近敌方基地", 268, -224, 220, 40, RaidNearest);
+            }
         }
 
         /// <summary>
@@ -1436,68 +1628,55 @@ namespace IFZ.ModPack
 
         private static void Refresh()
         {
-            string line = "未连接";
-            try
+            SetText(_roleLabel, _builtForConnecting ? "连接房间" : !_builtForLive ? "单人游戏" : IsHost() ? "房主" : "客机");
+            RefreshLine(_statusLabel, StatusLine, 15, 44f, 764f, "未连接");
+            RefreshFeedback();
+            if (!_builtForLive || _builtForConnecting) return;
+            if (_tab == 0) RefreshRoom();
+            else if (_tab == 2)
             {
-                Func<string> s = StatusLine;
-                if (s != null && !string.IsNullOrEmpty(s())) line = s();
+                RefreshTradeSelection();
+                RefreshLine(_tradeStatusLabel, TradeStatus, 15, 64f, 314f, "暂无车队");
+                RefreshLine(_eventsLabel, () => NetEvents.Lines(5), 14, 235f, 314f);
             }
-            catch (Exception) { }
-            // Second line: what the player's base situation is and what to do next. The
-            // claim button is host-irrelevant, so the hint has to say which side you are.
-            string hint = BaseHint();
-            try
+            else if (_tab == 4)
             {
-                Func<string> pvp = PvpLine;
-                string extra = pvp == null ? "" : pvp();
-                if (!string.IsNullOrEmpty(extra)) hint = extra + (hint.Length > 0 ? "\n" + hint : "");
+                RefreshLine(_warStatusLabel, ScoreLine, 14, 58f, 454f);
+                RefreshLine(_siegeStatusLabel, NetWarSiegeLine, 14, 62f, 454f);
             }
-            catch (Exception) { }
-            SetText(_statusLabel, UiText.Cap(
-                hint.Length > 0 ? line + "\n" + hint : line,
-                // 与上面 Text(panel, "", 14, 0, 286, 560, 58) 同一个框：560x58、14pt 只放
-                // 得下三行。房主的引导语本身就有两行，再加 PvP 行就会压到页签上。
-                UiText.MaxLines(58f, 14), 14, 560f));
-            try
-            {
-                Func<string> draft = TradeDraftLine;
-                if (_draftLabel != null && draft != null)
-                    // 540x30 / 13pt 只有一行。收货人名字长一点就会把整行顶出卡片。
-                    SetText(_draftLabel, UiText.Cap(draft(), UiText.MaxLines(30f, 13), 13, 540f));
-            }
-            catch (Exception) { }
-            // The room code arrives asynchronously from the lobby; the row is built before
-            // it exists, so it has to be refreshed here or it stays on "稍等" forever.
-            if (_roomCodeLabel != null && RoomCode != null)
-            {
-                try
-                {
-                    string code = RoomCode() ?? "";
-                    SetText(_roomCodeLabel, code.Length == 0
-                        ? "房间号：还没开好，稍等"
-                        : "房间号 " + code + "（复制后发给朋友）");
-                }
-                catch (Exception) { }
-            }
-            RefreshChat();
-            RefreshLine(_tradeStatusLabel, TradeStatus, 12, 26f);
-            RefreshLine(_warStatusLabel, ScoreLine, 13, 26f);
-            RefreshLine(_siegeStatusLabel, NetWarSiegeLine, 13, 26f);
-            RefreshLine(_objectiveLabel, ObjectiveLine, 13, 28f);
-            RefreshLine(_eventsLabel, delegate { return NetEvents.Lines(4); }, 12, 104f);
+            else if (_tab == 6) RefreshChat();
         }
 
-        private static void RefreshLine(object label, Func<string> source, int size, float height)
+        private static string CallText(Func<string> source, string fallback)
         {
-            if (label == null || source == null) return;
-            try { SetText(label, UiText.Cap(source() ?? "", UiText.MaxLines(height, size), size, 540f)); }
-            catch (Exception) { }
+            try { string value = source == null ? null : source(); return string.IsNullOrEmpty(value) ? fallback : value; }
+            catch (Exception) { return fallback; }
+        }
+
+        private static void RefreshLine(object label, Func<string> source, int size, float height, float width, string fallback = "")
+        {
+            if (label != null) SetText(label, UiText.Cap(CallText(source, fallback), UiText.MaxLines(height, size), size, width));
+        }
+
+        internal static void ShowRoomFeedback(string message, float seconds = 6f)
+        {
+            _feedbackRevision++;
+            _roomFeedback = message ?? "";
+            _roomFeedbackUntil = UnityEngine.Time.unscaledTime + Math.Max(1f, seconds);
+            RefreshFeedback();
+        }
+
+        private static void RefreshFeedback()
+        {
+            SetText(_noticeLabel, UnityEngine.Time.unscaledTime < _roomFeedbackUntil
+                ? UiText.Clip(EscapeRichText(_roomFeedback), 46f) : "");
         }
 
         private static void RefreshChat()
         {
             ExpireChatReceipt();
             SetText(_chatSendLabel, _chatSendStatus);
+            SetControlEnabled(_sendChatButton, SendChat != null && _chatPendingLine == null && _chatInput != null);
             if (_chatHistoryLabel == null) return;
             try
             {
@@ -1506,15 +1685,16 @@ namespace IFZ.ModPack
                 var pages = new List<string>();
                 List<string> visible = new List<string>();
                 int usedLines = 0;
+                int lineBudget = (int)((ChatHeight - 8f) / (ChatFontSize * 1.25f));
+                float lineWidthEm = ChatWidth / ChatFontSize - 1f;
                 if (lines != null)
                 {
                     for (int i = lines.Count - 1; i >= 0; i--)
                     {
                         string next = lines[i] ?? "";
-                        int needed = (int)Math.Ceiling(UiText.WidthEm(UiText.StripTags(next))
-                                                       / (520f / 12f));
+                        int needed = (int)Math.Ceiling(UiText.WidthEm(UiText.StripTags(next)) / lineWidthEm);
                         if (needed < 1) needed = 1;
-                        if (usedLines + needed > 12 && visible.Count > 0)
+                        if (usedLines + needed > lineBudget && visible.Count > 0)
                         {
                             visible.Reverse(); pages.Add(string.Join("\n", visible.ToArray()));
                             visible.Clear(); usedLines = 0;
@@ -1529,10 +1709,10 @@ namespace IFZ.ModPack
                 _chatPage = Math.Max(0, Math.Min(_chatPage, _chatPageCount - 1));
                 string body = pages.Count == 0 ? "" : pages[_chatPage];
                 SetText(_chatHistoryLabel, body.Length == 0
-                    ? "暂无消息" : UiText.Cap(body, 12, 12, 520f));
+                    ? "暂无消息" : UiText.Cap(body, lineBudget, ChatFontSize, ChatWidth));
                 SetText(_chatPageLabel, "聊天 · " + (_chatPage + 1) + "/" + _chatPageCount + " 页");
-                SetChatPageButton(_chatOlderButton, _chatPage + 1 < _chatPageCount);
-                SetChatPageButton(_chatNewerButton, _chatPage > 0);
+                SetControlEnabled(_chatOlderButton, _chatPage + 1 < _chatPageCount);
+                SetControlEnabled(_chatNewerButton, _chatPage > 0);
                 _chatRefreshWarned = false;
             }
             catch (Exception e)
@@ -1551,36 +1731,17 @@ namespace IFZ.ModPack
             RefreshChat();
         }
 
-        private static void SetChatPageButton(object go, bool enabled)
+        private static void SetControlEnabled(object go, bool enabled)
         {
             if (!NativeMount.Alive(go) || _buttonType == null) return;
             MethodInfo get = go.GetType().GetMethod("GetComponent", new[] { typeof(Type) });
             if (get != null) Set(get.Invoke(go, new object[] { _buttonType }), "interactable", enabled);
         }
 
-        /// <summary>
-        /// The one thing a player needs to know about bases, in their own side's terms.
-        /// Host: the map HQ is already yours. Guest: claim a building, or move to another.
-        /// </summary>
-        private static string BaseHint()
+        private static bool HasLocalHeadquarters()
         {
-            try
-            {
-                Func<bool> h = Hosting;
-                if (h == null) return "";
-                bool hosting = h();
-                if (hosting)
-                    // The empty-state guide vanishes the moment a room is live, which is
-                    // exactly when a first-time host needs the next step.
-                    return "你是房主：复制房间号发给朋友，他们在主菜单「联机模式」里加入。"
-                         + "地图上的总部就是你的基地，不用认领。";
-                Func<string> seatOf = MySeat;
-                string mine = seatOf == null ? null : seatOf();
-                if (mine != null && NetBases.Of(mine) != null)
-                    return NetRegions.Line(mine) + " · 可在这里重新选择总部";
-                return "你还没有基地：加载完成后选择并确认自己的总部。";
-            }
-            catch (Exception) { return ""; }
+            string mine = MySeat == null ? null : MySeat();
+            return mine != null && NetBases.Of(mine) != null;
         }
 
         public static void Close()
@@ -1593,7 +1754,8 @@ namespace IFZ.ModPack
 
         private static void TickInput()
         {
-            if (_root == null || !IsActive(_root)) return;
+            if (!PanelOpen || DecisionPanel.Active
+                || (_mountedInNative && (_pauseMount != null ? _nativeEscapeHook : _titleEscapeHook))) return;
             _openClock += UnityEngine.Time.unscaledDeltaTime;
             if (_openClock < 0.2f) return;
             try
@@ -1927,92 +2089,85 @@ namespace IFZ.ModPack
             catch (Exception) { return null; }
         }
 
-        /// <summary>A pressed button says so, then goes back to its own label.</summary>
-        private sealed class FlashEntry
+        private static void Rule(object parent, float x, float y, float width)
         {
-            public object Label;
-            public string Text;
-            public float Until;
+            if (_imageType == null) return;
+            object go = NewGo("Divider", parent);
+            Rect(go, x, y, width, 1f);
+            object image = Add(go, _imageType);
+            SetColor(image, "color", 0.58f, 0.58f, 0.53f, 0.28f);
+            Set(image, "raycastTarget", false);
         }
 
-        private static readonly List<FlashEntry> _flashes = new List<FlashEntry>();
+        private static void Retire(object go)
+        {
+            if (!NativeMount.Alive(go)) return;
+            SetActive(go, false);
+            Destroy(go);
+        }
 
-        /// <summary>Compact button for tab strips and roster rows: same wiring, smaller type.</summary>
+        private static void FitPanel()
+        {
+            if (!NativeMount.Alive(_root) || !NativeMount.Alive(_panel)) return;
+            object rect = getMember(GetTransform(_root), "rect");
+            float width = Comp(rect, "width"), height = Comp(rect, "height");
+            if (width <= 0f || height <= 0f) return; // Canvas may not have laid out this frame.
+            float scale = Math.Min(1f, Math.Min(width / (PanelWidth + 32f), height / (PanelHeight + 32f)));
+            object transform = GetTransform(_panel);
+            object current = getMember(transform, "localScale");
+            if (current == null || Math.Abs(Comp(current, "x") - scale) > 0.0001f)
+                Set(transform, "localScale", new UnityEngine.Vector3(scale, scale, 1f));
+        }
+
         private static object SmallButton(object parent, string label, float x, float y,
                                           float w, float h, Action onClick)
         {
+            return Control(parent, label, x, y, w, h, 13, onClick);
+        }
+
+        private static object Button(object parent, string label, float x, float y,
+                                     float w, float h, Action onClick)
+        {
+            return Control(parent, label, x, y, w, h, 15, onClick);
+        }
+
+        private static object Control(object parent, string label, float x, float y,
+                                      float w, float h, int size, Action onClick, bool selected = false)
+        {
+            object text;
+            return Control(parent, label, x, y, w, h, size, onClick, selected, out text);
+        }
+
+        private static object Control(object parent, string label, float x, float y,
+                                      float w, float h, int size, Action onClick, bool selected, out object text)
+        {
             object go = NewGo("Button", parent);
             Rect(go, x, y, w, h);
+            object image = null;
             if (_imageType != null)
             {
-                object img = Add(go, _imageType);
-                if (!NativeSkin.SkinButtonImage(img))
+                image = Add(go, _imageType);
+                if (!NativeSkin.SkinButtonImage(image))
                 {
-                    SetColor(img, "color", 0.14f, 0.20f, 0.28f, 1f);
-                    Set(img, "raycastTarget", true);
+                    SetColor(image, "color", 0.24f, 0.26f, 0.25f, 1f);
+                    Set(image, "raycastTarget", true);
                 }
             }
-            object txt = Text(go, label, 12, 0, 0, w - 8f, h - 4f, "Center");
+            object txt = text = Text(go, label, size, 0, 0, w - 12f, h - 4f, "Center");
             object btn = Add(go, _buttonType);
-            if (btn == null) return go;
-            BindClick(btn, delegate
+            if (btn != null)
             {
-                bool ok = Run(onClick);
-                SetText(txt, ok ? "✓" : "✕");
-                _flashes.Add(new FlashEntry
+                Set(btn, "targetGraphic", image);
+                bool wired = onClick != null && BindClick(btn, delegate
                 {
-                    Label = txt,
-                    Text = label,
-                    Until = UnityEngine.Time.unscaledTime + 1.0f
+                    if (!NativeMount.Alive(go) || getMember(go, "activeInHierarchy") is bool active && !active) return;
+                    int revision = _feedbackRevision;
+                    if (!Run(onClick) && revision == _feedbackRevision) ShowRoomFeedback("操作未提交，请重试。");
                 });
-            });
+                Set(btn, "interactable", wired);
+            }
+            if (selected) SetColor(txt, "color", 0.97f, 0.82f, 0.58f, 1f);
             return go;
-        }
-
-        private static void Button(object parent, string label, float x, float y,
-                                   float w, float h, Action onClick)
-        {
-            object go = NewGo("Button", parent);
-            Rect(go, x, y, w, h);
-            if (_imageType != null)
-            {
-                object img = Add(go, _imageType);
-                if (!NativeSkin.SkinButtonImage(img))
-                {
-                    SetColor(img, "color", 0.16f, 0.28f, 0.42f, 1f);
-                    Set(img, "raycastTarget", true);
-                }
-            }
-            object txt = Text(go, label, 15, 0, 0, w - 12f, h - 4f, "Center");
-            object btn = Add(go, _buttonType);
-            if (btn == null) return;
-            BindClick(btn, delegate
-            {
-                // Feedback must follow the action, not precede it: a refused command used
-                // to flash "✓ 已发送" anyway, so players pressed again and re-spent supplies.
-                // The word is generic because the same helper also drives copy/close/diag,
-                // where "sent" was simply wrong.
-                bool ok = Run(onClick);
-                SetText(txt, ok ? "已提交" : "未提交");
-                _flashes.Add(new FlashEntry
-                {
-                    Label = txt,
-                    Text = label,
-                    Until = UnityEngine.Time.unscaledTime + 1.2f
-                });
-            });
-        }
-
-        private static void TickFlashes()
-        {
-            if (_flashes.Count == 0) return;
-            float now = UnityEngine.Time.unscaledTime;
-            for (int i = _flashes.Count - 1; i >= 0; i--)
-            {
-                if (now < _flashes[i].Until) continue;
-                SetText(_flashes[i].Label, _flashes[i].Text);
-                _flashes.RemoveAt(i);
-            }
         }
 
         private static float _refreshClock;
@@ -2031,13 +2186,18 @@ namespace IFZ.ModPack
                 if (NetView.BoardOpen) NetView.SetBoardOpen(false);
                 return;
             }
+            bool connecting = ConnectionPending != null && ConnectionPending();
+            if (_builtForLive != IsSessionLive() || _builtForConnecting != connecting)
+            {
+                Open();
+                return;
+            }
             if (NetView.BoardRefreshDue(dt)) RefreshSituation(false);
             _refreshClock += dt;
             if (_refreshClock < 1f) return;
             _refreshClock = 0f;
-            // 人数或角色变了，该出现的页签可能刚出现、该收起的可能刚收起。
-            // 只刷文字不够——页签集合本身变了就得重搭一次，否则玩家要关掉面板再开。
-            if (TabSignature() != _tabSig)
+            FitPanel();
+            if (_builtForLive && !_builtForConnecting && TabSignature() != _tabSig)
             {
                 RebuildPanel();
                 return;
@@ -2047,13 +2207,10 @@ namespace IFZ.ModPack
 
         private static string TabSignature()
         {
-            string[] labels;
-            int[] ids = VisibleTabs(out labels);
-            string s = "";
-            for (int i = 0; i < ids.Length; i++) s += ids[i] + ",";
-            s += "|" + _tab + "|" + IsSessionLive() + "|" + (ConnectionPending != null && ConnectionPending());
+            string s = IsHost() + "|" + _tab;
             string mine = MySeat == null ? null : MySeat();
             s += SignaturePart(mine);
+            if (_tab == 0 && !IsHost()) s += "|" + HasLocalHeadquarters();
             if (_tab == 1 || _tab == 4)
             {
                 IReadOnlyList<NetPeer> peers = NetPeerRegistry.Peers;
@@ -2064,6 +2221,8 @@ namespace IFZ.ModPack
                     s += SignaturePart(peer.Owner) + SignaturePart(peer.Name)
                        + "|" + peer.Active
                        + SignaturePart(NetPact.RelationLine(mine, peer.Owner));
+                    if (_tab == 4)
+                        s += "|" + NetPact.HasAllianceOffer(mine, peer.Owner) + "|" + NetPact.HasAllianceOffer(peer.Owner, mine);
                 }
             }
             if (_tab == 3)
@@ -2071,6 +2230,7 @@ namespace IFZ.ModPack
                 List<string> keys = NetAdmin.Keys();
                 for (int i = 0; i < keys.Count; i++) s += SignaturePart(keys[i]);
                 s += SignaturePart(NetAdmin.Line());
+                s += "|" + NetPeerRegistry.UnlinkedColonies().Count;
             }
             return s;
         }
@@ -2082,11 +2242,9 @@ namespace IFZ.ModPack
 
         private static void RebuildPanel()
         {
-            RememberChatDraft();
-            if (_root != null) { Destroy(_root); _root = null; }
-            _statusLabel = null;
-            _chatHistoryLabel = _chatInput = null;
-            Open();
+            if (!PanelOpen || !_builtForLive || _builtForConnecting) return;
+            RebuildBody(_tabs == null || _builtTabsForHost != IsHost());
+            Refresh();
         }
 
         private static void Rect(object go, float x, float y, float w, float h)

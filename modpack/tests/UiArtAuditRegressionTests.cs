@@ -18,7 +18,8 @@ internal static class UiArtAuditRegressionTests
     internal class UiTransform
     {
         public UiGo gameObject;
-        public UiTransform parent;
+        public UiTransform parent { get; set; }
+        public Vector3 localScale { get; set; } = new Vector3(1, 1, 1);
         public void SetParent(UiTransform value, bool keepWorld) { parent = value; }
         public void SetAsLastSibling() { }
     }
@@ -29,7 +30,17 @@ internal static class UiArtAuditRegressionTests
         public Vector2 pivot { get; set; }
         public Vector2 anchoredPosition { get; set; }
         public Vector2 sizeDelta { get; set; } = new Vector2(100, 100);
-        public Bounds rect { get { return new Bounds { width = sizeDelta.x, height = sizeDelta.y }; } }
+        public Bounds rect
+        {
+            get
+            {
+                Bounds parentBounds = (parent as UiRect)?.rect;
+                return new Bounds {
+                    width = sizeDelta.x + (parentBounds?.width ?? 0) * (anchorMax.x - anchorMin.x),
+                    height = sizeDelta.y + (parentBounds?.height ?? 0) * (anchorMax.y - anchorMin.y)
+                };
+            }
+        }
     }
     internal sealed class Bounds { public float width, height; }
     internal sealed class Border { public float x, y, z, w; }
@@ -112,6 +123,7 @@ internal static class UiArtAuditRegressionTests
         private readonly Dictionary<Type, object> _parts = new Dictionary<Type, object>();
         public string name { get; set; }
         public bool activeSelf { get; private set; } = true;
+        public bool activeInHierarchy { get { return activeSelf && (transform.parent?.gameObject.activeInHierarchy ?? true); } }
         public UiTransform transform { get; private set; }
         public UiGo(string value) { name = value; transform = new UiTransform { gameObject = this }; All.Add(this); }
         public UiGo(string value, Type[] types) : this(value)
@@ -128,6 +140,19 @@ internal static class UiArtAuditRegressionTests
     }
     private sealed class Menu { public MenuButton settingsBtn; }
     private sealed class MenuButton { public Label buttonText; public Button Button; }
+    private sealed class PausedMenu
+    {
+        private readonly PauseSwitcher _escMenuSwitcher = new PauseSwitcher();
+        private readonly UiRect panelsParent;
+        public PausedMenu(UiRect surface) { panelsParent = surface; }
+        public UiRect Surface { get { return panelsParent; } }
+        public int Resumes { get { return _escMenuSwitcher.Resumes; } }
+    }
+    private sealed class PauseSwitcher
+    {
+        public int Resumes;
+        public void SwitchToGameplay() { Resumes++; }
+    }
 
     public static void Run(Action<string, bool, string> check)
     {
@@ -142,6 +167,8 @@ internal static class UiArtAuditRegressionTests
         {
             Bind(typeof(MenuInject)); Bind(typeof(NetMenus));
             SkinLifecycle(check);
+            RoomNavigation(check);
+            InviteWording(check);
             LabelsAndInputs(check);
             FeedbackAndHistory(check);
             GuestTradeActions(check);
@@ -163,6 +190,182 @@ internal static class UiArtAuditRegressionTests
             }
             UiGo.All.Clear();
         }
+    }
+
+    private static void RoomNavigation(Action<string, bool, string> check)
+    {
+        var oldPeers = NetPeerRegistry.Snapshot();
+        try
+        {
+            NetPeerRegistry.Reset();
+            var host = NetPeerRegistry.Join("房主", "ui-nav-host");
+            NetMenus.MySeat = () => host.Owner;
+            NetMenus.Hosting = () => true;
+            NetMenus.SessionActive = () => true;
+            NetMenus.ConnectionPending = () => false;
+            Set(typeof(NetMenus), "_bound", true);
+            Set(typeof(NetMenus), "_canvasType", typeof(Canvas));
+            Set(typeof(NetMenus), "_root", null);
+            Set(typeof(NetMenus), "_tab", 0);
+            UiGo.All.Clear();
+            var native = new UiGo("native panels", new[] { typeof(UiRect) });
+            var pausedMenu = new PausedMenu((UiRect)native.transform);
+            pausedMenu.Surface.sizeDelta = new Vector2(720, 640);
+            Set(typeof(NetMenus), "_menuType", typeof(PausedMenu));
+            NativeMount.Remember(pausedMenu);
+            NetMenus.Open();
+            var root = (UiGo)typeof(NetMenus).GetField("_root", Static).GetValue(null);
+            object tabs = typeof(NetMenus).GetField("_tabs", Static).GetValue(null);
+            check("Room UI: the panel mounts on the native pause canvas and fits its logical viewport",
+                ReferenceEquals(root.transform.parent, pausedMenu.Surface) && root.GetComponent(typeof(Canvas)) == null
+                && UiGo.All.Any(go => go.name == "Panel" && go.transform.localScale.x < 1f
+                    && ((UiRect)go.transform).sizeDelta.y * go.transform.localScale.y < pausedMenu.Surface.rect.height),
+                "a compact native parent scales the whole panel instead of creating an extra canvas or clipping the footer");
+            NetMenus.ShowDiag = () => {
+                NetMenus.ActionFailed = true;
+                NetMenus.ShowRoomFeedback("自检暂时无法显示。");
+            };
+            Call(typeof(NetMenus), "RebuildPanel");
+            var diag = ActiveRoomLabels().Single(label => label.text == "联机自检");
+            ((Button)diag.gameObject.transform.parent.gameObject.GetComponent(typeof(Button))).onClick.Invoke();
+            check("Room UI: a native dialog failure keeps its originating page and reason visible",
+                NetMenus.PanelOpen && ActiveRoomLabels().Any(label => label.text == "自检暂时无法显示。"),
+                "the UI must not vanish when the original popup could not open");
+            var names = UiGo.All.Select(go => go.GetComponent(typeof(Label)) as Label)
+                .Where(label => label != null).ToList();
+            check("Room UI: chat is reachable in a room waiting for its first guest",
+                names.Any(label => label.text.Contains("聊天")
+                    && label.gameObject.transform.parent?.gameObject.GetComponent(typeof(Button)) is Button),
+                "the navigation remains predictable while a room fills");
+            Call(typeof(NetMenus), "SwitchTab", 2);
+            check("Room UI: navigation changes the body without recreating the room shell",
+                ReferenceEquals(root, typeof(NetMenus).GetField("_root", Static).GetValue(null))
+                && ReferenceEquals(tabs, typeof(NetMenus).GetField("_tabs", Static).GetValue(null)),
+                "switching pages must retain the mounted canvas, header and focusable tabs");
+            NetPeer firstGuest = NetPeerRegistry.Join("第一位客机", "ui-nav-1");
+            NetMenus.MySeat = () => firstGuest.Owner;
+            NetMenus.Hosting = () => false;
+            Call(typeof(NetMenus), "TickRefresh", 1f);
+            check("两人房：关系和聊天入口均可见",
+                ActiveRoomLabels().Any(label => label.text == "外交") && ActiveRoomLabels().Any(label => label.text == "聊天"),
+                "two-player guest has both functions without host administration");
+            Call(typeof(NetMenus), "SwitchTab", 4);
+            check("Room UI: food and ammunition gifts are available on the host's diplomacy card",
+                ActiveRoomLabels().Any(label => label.text == "赠粮 ×10")
+                && ActiveRoomLabels().Any(label => label.text == "赠弹 ×10"),
+                "the guest can find both existing gifts next to their actual recipient");
+            NetMenus.MySeat = () => host.Owner;
+            NetMenus.Hosting = () => true;
+            Call(typeof(NetMenus), "TickRefresh", 1f);
+            for (int i = 2; i < 8; i++)
+                NetPeerRegistry.Join("很长的玩家昵称 <color=red> 长昵称 " + i, "ui-nav-" + i);
+            Call(typeof(NetMenus), "SwitchTab", 1);
+            check("Room UI: the host can scan all eight online seats in one page",
+                ActiveRoomLabels().Count(label => label.text == "在线") == 8
+                    && ActiveRoomLabels().Any(label => label.text.Contains("在线 8 / 8"))
+                    && ActiveRoomLabels().All(label => !label.text.Contains("<color=red>"))
+                    && ActiveRoomLabels().Where(label => label.text.StartsWith("很长"))
+                        .All(label => UiText.WidthEm(label.text) * label.fontSize <= ((UiRect)label.gameObject.transform).sizeDelta.x),
+                "the full roster is present and player text is not interpreted as TMP markup");
+            VerifyRoomGeometry(check, "eight-seat host roster");
+            foreach (int tab in new[] { 4, 2, 6, 3, 0 })
+            {
+                Call(typeof(NetMenus), "SwitchTab", tab);
+                VerifyRoomGeometry(check, "host tab " + tab);
+            }
+            bool hostHasNoBoard = !ActiveRoomLabels().Any(label => label.text == "态势");
+            NetMenus.Hosting = () => false;
+            Call(typeof(NetMenus), "TickRefresh", 1f);
+            Call(typeof(NetMenus), "SwitchTab", 5);
+            VerifyRoomGeometry(check, "guest tactical view");
+            check("Room UI: guests see the tactical view and cannot open host management",
+                hostHasNoBoard && ActiveRoomLabels().Any(label => label.text == "• 态势")
+                && !ActiveRoomLabels().Any(label => label.text == "管理"),
+                "role changes replace only the navigation and body");
+            bool escapeConsumed = !NetMenus.NativeEscapePrefix();
+            check("Room UI: Esc first closes the room page and leaves the native pause menu in control",
+                escapeConsumed && !NetMenus.PanelOpen && NetMenus.NativeEscapePrefix() && pausedMenu.Resumes == 0,
+                "one cancel action cannot close both layers");
+            NetMenus.Open(); NetMenus.ReturnToWorld();
+            check("Room UI: entering native HQ selection can clear both modal and pause layers",
+                !NetMenus.PanelOpen && pausedMenu.Resumes == 1,
+                "the native world selector must not sit behind the original pause canvas");
+            NetMenus.ResetRoom();
+            check("Room UI: ending a session retires its interactive view immediately",
+                !root.activeSelf && !NetMenus.PanelOpen,
+                "destroy is deferred in Unity, so retire before stale clicks can be routed");
+
+            NetMenus.ConnectionPending = () => true;
+            NetMenus.Open();
+            VerifyRoomGeometry(check, "guest connection progress");
+            bool pending = ActiveRoomLabels().Any(label => label.text == "退出连接");
+            NetMenus.ConnectionPending = () => false;
+            Call(typeof(NetMenus), "TickRefresh", 0.1f);
+            check("Room UI: finishing a join retires the progress view and exposes the guest pages",
+                pending && !ActiveRoomLabels().Any(label => label.text == "退出连接")
+                && ActiveRoomLabels().Any(label => label.text == "态势"),
+                "connection stage transitions are not stuck behind a build-time role");
+        }
+        finally
+        {
+            NetMenus.ResetRoom();
+            NativeMount.Reset();
+            NetPeerRegistry.Reset();
+            NetPeerRegistry.ApplyRoster(oldPeers);
+            UiGo.All.Clear();
+        }
+    }
+
+    private static List<Label> ActiveRoomLabels()
+    {
+        return UiGo.All.Where(go => go.activeInHierarchy)
+            .Select(go => go.GetComponent(typeof(Label)) as Label).Where(label => label != null).ToList();
+    }
+
+    private static void InviteWording(Action<string, bool, string> check)
+    {
+        string sample = "ABC234";
+        string directory = NetPatches.CopiedInviteHint(sample, true);
+        string relay = NetPatches.CopiedInviteHint(sample, false);
+        string lan = NetPatches.CopiedInviteHint("192.168.1.2:7777", false);
+        check("Room UI: lookalike directory and relay codes point to their actual join routes",
+            directory.Contains("房间号") && directory.Contains("查找房间") && directory.Contains(sample)
+            && relay.Contains("中转码") && relay.Contains("直接加入") && relay.Contains(sample)
+            && lan.Contains("直接加入") && lan.Contains("192.168.1.2:7777"),
+            "two different six-character codes cannot be classified by shape");
+    }
+
+    private static void VerifyRoomGeometry(Action<string, bool, string> check, string page)
+    {
+        var items = UiGo.All.Where(go => go.activeInHierarchy)
+            .Select(go => new { Go = go, Button = go.GetComponent(typeof(Button)) as Button,
+                Label = go.GetComponent(typeof(Label)) as Label, Input = go.GetComponent(typeof(Input)) as Input })
+            .Where(item => item.Button != null || item.Input != null
+                || item.Label != null && item.Go.transform.parent?.gameObject.name != "Button"
+                    && item.Go.transform.parent?.gameObject.name != "Text Area").ToList();
+        var bounds = items.Select(item => (UiRect)item.Go.transform).ToList();
+        bool fit = bounds.All(rect => Math.Abs(rect.anchoredPosition.x) + rect.sizeDelta.x / 2 <= 420.01
+            && Math.Abs(rect.anchoredPosition.y) + rect.sizeDelta.y / 2 <= 372.01);
+        bool overlap = false;
+        string collision = "";
+        for (int i = 0; i < bounds.Count && !overlap; i++)
+        for (int j = i + 1; j < bounds.Count && !overlap; j++)
+        {
+            UiRect a = bounds[i], b = bounds[j];
+            overlap = Math.Abs(a.anchoredPosition.x - b.anchoredPosition.x) + 0.1
+                    < (a.sizeDelta.x + b.sizeDelta.x) / 2
+                && Math.Abs(a.anchoredPosition.y - b.anchoredPosition.y) + 0.1
+                    < (a.sizeDelta.y + b.sizeDelta.y) / 2;
+            if (overlap) collision = " @ " + a.anchoredPosition.x + "," + a.anchoredPosition.y
+                + " vs. " + b.anchoredPosition.x + "," + b.anchoredPosition.y;
+        }
+        check("Room UI: generated layout and click targets fit " + page,
+            fit && !overlap && items.Where(item => item.Button != null)
+                .All(item => item.Button.targetGraphic is Image image && image.raycastTarget
+                    && UiGo.All.Any(child => child.transform.parent?.gameObject == item.Go
+                        && child.GetComponent(typeof(Label)) is Label caption
+                        && caption.alignment == Align.Center && !caption.raycastTarget)),
+            "all labels, fields and buttons have independent space and a native click surface" + collision);
     }
     private static void Bind(Type type)
     {
@@ -262,12 +465,14 @@ internal static class UiArtAuditRegressionTests
             !feedback.text.Contains("已执行") && !feedback.text.Contains("已发送"), "feedback=" + feedback.text);
         Call(typeof(NetMenus), "Button", null, "拒绝的请求", 0f, 0f, 180f, 44f, (Action)(() => NetMenus.ActionFailed = true));
         var refused = (Button)UiGo.All.Last(g => g.name == "Button").GetComponent(typeof(Button));
+        var receipt = new Label();
+        Set(typeof(NetMenus), "_noticeLabel", receipt);
         refused.onClick.Invoke();
         var refusal = (Label)UiGo.All.Last(g => g.name == "Label").GetComponent(typeof(Label));
         check("UI art: a refused button action displays failure rather than submitted success",
-            refusal.text.Contains("未提交") && !refusal.text.Contains("已提交"), "feedback=" + refusal.text);
+            receipt.text.Contains("未提交") && refusal.text == "拒绝的请求", "feedback=" + receipt.text);
         var situation = new Label(); Set(typeof(NetMenus), "_situationLabel", situation);
-        NetMenus.SituationText = () => { throw new InvalidOperationException("internal private detail"); };
+        NetMenus.Situation = () => { throw new InvalidOperationException("internal private detail"); };
         Call(typeof(NetMenus), "RefreshSituation", true);
         check("UI art: a failed tactical view offers a readable hint without exception names",
             !situation.text.Contains("Exception") && !situation.text.Contains("private"), "text=" + situation.text);
@@ -279,6 +484,10 @@ internal static class UiArtAuditRegressionTests
             sent == 1, "sent=" + sent);
         check("UI art: a submitted chat draft remains until its host echo arrives",
             chat.text == "hello", "a local send is not a host acceptance");
+        var sendButton = (UiGo)typeof(NetMenus).GetField("_sendChatButton", Static).GetValue(null);
+        check("Room UI: pending chat disables the send button while keeping the field editable",
+            !((Button)sendButton.GetComponent(typeof(Button))).interactable && chat.text == "hello",
+            "the same command cannot be resubmitted until a receipt or timeout");
         MethodInfo acknowledge = typeof(NetMenus).GetMethod("AcknowledgeChat", Static);
         acknowledge?.Invoke(null, new object[] { "聊天未发送：发送太快" });
         check("UI art: rejected chat keeps its complete editable draft", chat.text == "hello", "rejection cannot erase typed text");
@@ -387,14 +596,15 @@ internal static class UiArtAuditRegressionTests
     private static void TacticalMap(Action<string, bool, string> check)
     {
         var bases = new List<NetBases.Base> { new NetBases.Base { Key = "my home", Owner = "p1", X = 0, Z = 0, Structure = new object() } };
-        string board = NetView.BoardText(new List<NetView.Blip>(), true, 0, 0, true, 1, 25, bases);
-        string[] lines = UiText.StripTags(board).Split('\n');
+        NetView.TacticalBoard board = NetView.BuildBoard(new List<NetView.Blip>(), true, 0, 0, true, 1, 25, bases, localOwner: "p1");
+        string[] lines = UiText.StripTags(board.Map).Split('\n');
         check("UI art: the tactical map keeps the own-HQ symbol instead of overwriting it as another base",
-            lines[1 + NetView.BoardRows / 2][NetView.BoardCols / 2] == 'H', "center glyph=" + lines[1 + NetView.BoardRows / 2][NetView.BoardCols / 2]);
+            lines.Length == NetView.BoardRows + 2 && lines[1 + NetView.BoardRows / 2][1 + NetView.BoardCols / 2] == 'H',
+            "center glyph=" + lines[1 + NetView.BoardRows / 2][1 + NetView.BoardCols / 2]);
         check("UI art: tactical map cells request fixed-width TMP spacing with a balanced scope",
-            board.Contains("<mspace=") && board.Contains("</mspace>"), "the native proportional font must not collapse columns");
+            board.Map.Contains("<mspace=") && board.Map.Contains("</mspace>"), "the native proportional font must not collapse columns");
         check("UI art: the tactical legend identifies all replicated player squads accurately",
-            board.Contains("P 玩家小队"), "kind zero is not filtered to the local owner");
+            UiText.StripTags(board.Legend).Contains("P 玩家小队"), "kind zero is not filtered to the local owner");
     }
     private static void PopupOwnership(Action<string, bool, string> check)
     {

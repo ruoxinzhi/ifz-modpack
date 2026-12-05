@@ -8,20 +8,14 @@ using UnityEngine;
 namespace IFZ.ModPack
 {
     /// <summary>
-    /// 士气可见化。
-    ///
-    /// L1：心情掉到低档时，HUD 多一行「人心不稳 · 疲惫 · 效率 -18%」，正常档完全不出现。
-    /// L2：接管原版士气悬浮面板（MoodCanvas）。原版只给一个档位名，玩家不知道
-    ///     「为什么低、该怎么办」；这里在它自己填完文本后追加两行，位置/字体/交互全原生。
-    ///
-    /// 只读 Mood，不写 Mood：加餐、放假这类效果仍然走原版 AddModifier，不直接改数值。
+    /// 原版时钟中的士气摘要，以及原版士气面板中的原因与建议。
     /// </summary>
     public static class MoraleView
     {
         /// <summary>低档线：0 是最差档，1 是次差档。再高就不打扰玩家。</summary>
         public const int LowLevel = 1;
 
-        /// <summary>是否该在 HUD 提示。</summary>
+        /// <summary>只在低士气时于时钟摘要提示。</summary>
         public static bool IsLow(int level) { return level >= 0 && level <= LowLevel; }
 
         /// <summary>L1 文案。level 未知（-1）或正常时返回空串。</summary>
@@ -29,7 +23,7 @@ namespace IFZ.ModPack
         {
             if (!IsLow(level)) return "";
             string eff = "";
-            if (efficiency > 0f && efficiency < 0.999f)
+            if (efficiency >= 0f && efficiency < 0.999f)
             {
                 int down = (int)((1f - efficiency) * 100f + 0.5f);
                 if (down > 0) eff = " · 效率 -" + down + "%";
@@ -64,7 +58,9 @@ namespace IFZ.ModPack
             string t = (modifierId ?? "").ToLowerInvariant();
             if (t.Contains("food") || t.Contains("hunger") || t.Contains("eat") || t.Contains("ration"))
                 return "补口粮，或把配给调回正常。";
-            if (t.Contains("hous") || t.Contains("living") || t.Contains("quarter") || t.Contains("capacity"))
+            if (t.Contains("forum") || t.Contains("gathering"))
+                return "建一处容量更大的集会场所。";
+            if (t.Contains("hous") || t.Contains("living") || t.Contains("quarter"))
                 return "加住房，别让人挤在一间。";
             if (t.Contains("sleep") || t.Contains("fatigue") || t.Contains("tired") || t.Contains("rest"))
                 return "停一晚夜班，让人睡够。";
@@ -78,16 +74,22 @@ namespace IFZ.ModPack
                 return "处理尸体，避免悲伤持续影响士气。";
             if (t.Contains("noise") || t.Contains("sound"))
                 return "把噪声源挪远一点。";
-            return "先改善居住和伙食，这两项见效最快。";
+            return "对照士气影响检查物资或居住需求。";
         }
 
         /// <summary>拼 L2 追加块。无原因也无建议时返回空串，面板保持原样。</summary>
         public static string PanelNote(IList<string> reasons, string worstId)
         {
+            return PanelNote(reasons, worstId, 15, 300f);
+        }
+
+        internal static string PanelNote(IList<string> reasons, string worstId, int fontSize, float width)
+        {
             string why = Why(reasons);
-            string advice = "怎么办：" + AdviceFor(worstId);
             if (why.Length == 0 && string.IsNullOrEmpty(worstId)) return "";
-            return (why.Length > 0 ? "\n" + why : "") + "\n" + advice;
+            string advice = "怎么办：" + AdviceFor(worstId);
+            return (why.Length > 0 ? "\n" + UiText.Cap(why, 2, fontSize, width) : "")
+                + "\n" + UiText.Cap(advice, 2, fontSize, width);
         }
     }
 
@@ -98,23 +100,33 @@ namespace IFZ.ModPack
 
         private static Type _controllerType;
         private static PropertyInfo _pLevel;
-        private static MethodInfo _mEfficiency, _mLevelName;
+        private static MethodInfo _mEfficiency;
         private static object _instance;
         private static float _nextResolve, _nextHud;
 
-        private static Type _canvasType;
-        private static FieldInfo _fDescription, _fMoodText;
+        private static FieldInfo _fDescription, _fCanvasController, _fPanelParent;
         private static PropertyInfo _pModifiers;
         private static PropertyInfo _pModifierId, _pModifierDesc, _pModifierValue;
-        private static Type _modifierType;
+        private static MethodInfo _mModifierVisible;
         private static bool _warnedPanel;
+        private static readonly List<OwnedNote> Notes = new List<OwnedNote>();
+
+        private sealed class OwnedNote
+        {
+            public WeakReference Label;
+            public string Suffix;
+        }
+
+        private struct Pressure
+        {
+            public string Id, Description;
+            public float Value;
+        }
 
         public static bool Applied { get; private set; }
         public static bool PanelBound { get; private set; }
-        /// <summary>最近一次 HUD 判断用的档位，-1 = 读不到。</summary>
+        /// <summary>最近一次时钟摘要读取的档位，-1 表示未知。</summary>
         public static int LastLevel { get; private set; }
-        private static int _cachedLevel = -1;
-        private static float _cachedEff = -1f;
 
         public static int Apply(ModPackConfig cfg)
         {
@@ -130,8 +142,6 @@ namespace IFZ.ModPack
                 BindingFlags.Public | BindingFlags.Instance);
             _mEfficiency = _controllerType.GetMethod("GetCurrentWorkersEfficiencyModifier",
                 BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
-            _mLevelName = _controllerType.GetMethod("GetCurrentMoodLevelName",
-                BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
             if (_pLevel == null)
             {
                 ModPackLog.Warn("morale skipped: CurrentMoodLevel missing");
@@ -146,44 +156,46 @@ namespace IFZ.ModPack
             return 1;
         }
 
-        /// <summary>只绑定数据面；Harmony 失败不影响 HUD 行。</summary>
+        /// <summary>原版布局绑定失败时仍保留时钟摘要。</summary>
         private static void BindPanel()
         {
             PanelBound = false;
             try
             {
-                _canvasType = ReflectionUtil.FindType("Gameplay.Mood.MoodCanvas");
-                if (_canvasType == null) return;
-                _fDescription = _canvasType.GetField("_moodDescriptionText",
-                    BindingFlags.NonPublic | BindingFlags.Instance);
-                _fMoodText = _canvasType.GetField("_moodText",
-                    BindingFlags.NonPublic | BindingFlags.Instance);
+                Type canvas = ReflectionUtil.FindType("Gameplay.Mood.MoodCanvas");
+                if (canvas == null) return;
+                const BindingFlags native = BindingFlags.NonPublic | BindingFlags.Instance;
+                _fDescription = canvas.GetField("_moodDescriptionText", native);
+                _fCanvasController = canvas.GetField("_moodController", native);
+                _fPanelParent = canvas.GetField("_moodPanelParent", native);
                 _pModifiers = _controllerType.GetProperty("MoodModifiers",
                     BindingFlags.Public | BindingFlags.Instance);
 
                 Type modifierList = _pModifiers == null ? null : _pModifiers.PropertyType;
-                _modifierType = modifierList != null && modifierList.IsGenericType
+                Type modifier = modifierList != null && modifierList.IsGenericType
                     ? modifierList.GetGenericArguments()[0] : null;
-                if (_modifierType != null)
+                if (modifier != null)
                 {
-                    _pModifierId = _modifierType.GetProperty("MoodModifierId",
+                    _pModifierId = modifier.GetProperty("MoodModifierId",
                         BindingFlags.Public | BindingFlags.Instance);
-                    _pModifierDesc = _modifierType.GetProperty("ModifierDescription",
+                    _pModifierDesc = modifier.GetProperty("ModifierDescription",
                         BindingFlags.Public | BindingFlags.Instance);
-                    _pModifierValue = _modifierType.GetProperty("ModifierValue",
+                    _pModifierValue = modifier.GetProperty("ModifierValue",
                         BindingFlags.Public | BindingFlags.Instance);
+                    _mModifierVisible = modifier.GetMethod("IsModifierVisible", BindingFlags.Public | BindingFlags.Instance);
                 }
 
-                MethodInfo enter = _canvasType.GetMethod("OnPointerEnter",
-                    BindingFlags.Public | BindingFlags.Instance);
-                if (enter == null)
+                MethodInfo layout = canvas.GetMethod("RebuildLayout", BindingFlags.Public | BindingFlags.Instance,
+                    null, Type.EmptyTypes, null);
+                if (layout == null || _fDescription == null || _fCanvasController == null || _fPanelParent == null
+                    || _pModifierId == null || _pModifierDesc == null || _pModifierValue == null)
                 {
-                    ModPackLog.VerboseInfo("morale: MoodCanvas.OnPointerEnter missing");
+                    ModPackLog.VerboseInfo("morale: native layout surface missing");
                     return;
                 }
-                Harmony.Patch(enter, null, new HarmonyMethod(typeof(MoralePatches)
-                    .GetMethod("EnterPostfix", BindingFlags.Public | BindingFlags.Static)));
-                PanelBound = _fDescription != null && _pModifiers != null && _pModifierValue != null;
+                Harmony.Patch(layout, new HarmonyMethod(typeof(MoralePatches)
+                    .GetMethod(nameof(MoodLayoutPrefix), BindingFlags.NonPublic | BindingFlags.Static)), null);
+                PanelBound = true;
             }
             catch (Exception e)
             {
@@ -205,6 +217,7 @@ namespace IFZ.ModPack
 
         private static void RefreshMood(float now)
         {
+            if (!GameBridge.Alive(_instance)) _instance = null;
             if (_instance == null && now >= _nextResolve)
             {
                 _nextResolve = now + 5f;
@@ -224,47 +237,32 @@ namespace IFZ.ModPack
                 }
             }
             LastLevel = level;
-            _cachedLevel = level;
-            _cachedEff = eff;
             ModPackHud.SetMoraleLine(MoraleView.HudLine(level, eff));
         }
 
-        /// <summary>原版面板填完文本后追加「为什么 / 怎么办」。失败就什么都不改。</summary>
-        public static void EnterPostfix(object __instance)
+        private static void MoodLayoutPrefix(object __instance)
         {
-            if (!PanelBound || __instance == null || _fDescription == null) return;
+            if (!PanelBound || !GameBridge.Alive(__instance)) return;
             try
             {
-                object text = _fDescription.GetValue(__instance);
-                if (text == null) return;
-                string current = GetString(text, "text");
-                if (current != null && current.Contains("为什么：")) return;   // 已经加过
-
-                var reasons = new List<string>();
-                string worstId = "";
-                float worst = 0f;
-                if (_instance != null && _pModifiers != null)
+                object panel = _fPanelParent.GetValue(__instance);
+                object panelObject = GameBridge.Member(panel, "gameObject");
+                if (!(GameBridge.Member(panelObject, "activeInHierarchy") is bool active) || !active) return;
+                object label = _fDescription.GetValue(__instance);
+                if (!GameBridge.Alive(label)) return;
+                string current = GameBridge.Member(label, "text") as string ?? "";
+                int noteIndex = FindNote(label);
+                string original = noteIndex < 0 ? current : WithoutNote(current, Notes[noteIndex].Suffix);
+                object controller = _fCanvasController.GetValue(__instance);
+                string note = BuildNote(controller, label);
+                string next = original + note;
+                if (current != next) WriteLabel(label, next);
+                if (note.Length == 0)
                 {
-                    IEnumerable mods = _pModifiers.GetValue(_instance, null) as IEnumerable;
-                    if (mods != null)
-                    {
-                        foreach (object m in mods)
-                        {
-                            if (m == null) continue;
-                            float v = _pModifierValue == null ? 0f
-                                : Convert.ToSingle(_pModifierValue.GetValue(m, null));
-                            if (v >= -0.01f) continue;                 // 只列负向
-                            string desc = _pModifierDesc == null ? null
-                                : _pModifierDesc.GetValue(m, null) as string;
-                            string id = _pModifierId == null ? "" : _pModifierId.GetValue(m, null) as string;
-                            reasons.Add(string.IsNullOrEmpty(desc) ? id : desc);
-                            if (v < worst) { worst = v; worstId = id ?? ""; }
-                        }
-                    }
+                    if (noteIndex >= 0) Notes.RemoveAt(noteIndex);
                 }
-                string note = MoraleView.PanelNote(reasons, worstId);
-                if (note.Length == 0) return;
-                SetString(text, "text", (current ?? "") + note);
+                else if (noteIndex >= 0) Notes[noteIndex].Suffix = note;
+                else Notes.Add(new OwnedNote { Label = new WeakReference(label), Suffix = note });
             }
             catch (Exception e)
             {
@@ -276,17 +274,68 @@ namespace IFZ.ModPack
             }
         }
 
-        private static string GetString(object obj, string member)
+        private static string BuildNote(object controller, object label)
         {
-            PropertyInfo p = obj.GetType().GetProperty(member, BindingFlags.Public | BindingFlags.Instance);
-            if (p == null) return null;
-            return p.GetValue(obj, null) as string;
+            if (!GameBridge.Alive(controller) || !MoraleView.IsLow(Convert.ToInt32(_pLevel.GetValue(controller, null))))
+                return "";
+            IEnumerable modifiers = _pModifiers.GetValue(controller, null) as IEnumerable;
+            if (modifiers == null) return "";
+            var pressures = new List<Pressure>();
+            foreach (object modifier in modifiers)
+            {
+                if (modifier == null) continue;
+                float value = Convert.ToSingle(_pModifierValue.GetValue(modifier, null));
+                if (float.IsNaN(value) || float.IsInfinity(value) || value >= -0.01f) continue;
+                if (_mModifierVisible != null && !((bool)_mModifierVisible.Invoke(modifier, null))) continue;
+                string id = _pModifierId.GetValue(modifier, null) as string ?? "";
+                string description = UiText.StripTags(_pModifierDesc.GetValue(modifier, null) as string).Trim();
+                if (description.Length == 0 || description.Equals(id, StringComparison.OrdinalIgnoreCase)
+                    || description.StartsWith("Code.", StringComparison.Ordinal)
+                    || description.StartsWith("StaticTranslate.", StringComparison.Ordinal)) continue;
+                description = description.Replace('\r', ' ').Replace('\n', ' ').Replace('<', '＜').Replace('>', '＞');
+                pressures.Add(new Pressure { Id = id, Description = description, Value = value });
+            }
+            if (pressures.Count == 0) return "";
+            pressures.Sort((left, right) =>
+            {
+                int byValue = left.Value.CompareTo(right.Value);
+                return byValue != 0 ? byValue : string.CompareOrdinal(left.Description, right.Description);
+            });
+            var reasons = new List<string>(3);
+            for (int i = 0; i < pressures.Count && reasons.Count < 3; i++)
+            {
+                string description = UiText.Clip(pressures[i].Description, 18f);
+                if (!reasons.Contains(description)) reasons.Add(description);
+            }
+            object rect = GameBridge.Member(GameBridge.Member(label, "rectTransform"), "rect");
+            float width = GameBridge.Member(rect, "width") is float actualWidth && actualWidth > 1f
+                ? Math.Min(actualWidth, 320f) : 300f;
+            int font = GameBridge.Member(label, "fontSize") is float actualSize && actualSize >= 8f && actualSize <= 64f
+                ? (int)Math.Ceiling(actualSize) : 15;
+            return MoraleView.PanelNote(reasons, pressures[0].Id, font, width);
         }
 
-        private static void SetString(object obj, string member, string value)
+        private static int FindNote(object label)
         {
-            PropertyInfo p = obj.GetType().GetProperty(member, BindingFlags.Public | BindingFlags.Instance);
-            if (p != null && p.CanWrite) p.SetValue(obj, value, null);
+            for (int i = Notes.Count - 1; i >= 0; i--)
+            {
+                object candidate = Notes[i].Label.Target;
+                if (ReferenceEquals(candidate, label)) return i;
+                if (!GameBridge.Alive(candidate)) Notes.RemoveAt(i);
+            }
+            return -1;
+        }
+
+        private static string WithoutNote(string current, string suffix)
+        {
+            return current.EndsWith(suffix, StringComparison.Ordinal)
+                ? current.Substring(0, current.Length - suffix.Length) : current;
+        }
+
+        private static void WriteLabel(object label, string text)
+        {
+            PropertyInfo p = GameBridge.Prop(label.GetType(), "text");
+            if (p != null && p.CanWrite) p.SetValue(label, text, null);
         }
 
         public static void RemoveAll()
@@ -298,27 +347,37 @@ namespace IFZ.ModPack
             _controllerType = null;
             _pLevel = null;
             _mEfficiency = null;
-            _mLevelName = null;
-            _canvasType = null;
             _fDescription = null;
-            _fMoodText = null;
+            _fCanvasController = null;
+            _fPanelParent = null;
             _pModifiers = null;
             _pModifierId = null;
             _pModifierDesc = null;
             _pModifierValue = null;
-            _modifierType = null;
+            _mModifierVisible = null;
             ResetSession();
             MoraleBubble.Remove();
         }
 
         public static void ResetSession()
         {
+            foreach (OwnedNote note in Notes)
+            {
+                object label = note.Label.Target;
+                if (!GameBridge.Alive(label)) continue;
+                try
+                {
+                    string current = GameBridge.Member(label, "text") as string ?? "";
+                    string original = WithoutNote(current, note.Suffix);
+                    if (current != original) WriteLabel(label, original);
+                }
+                catch (Exception e) { ModPackLog.VerboseInfo("morale panel cleanup: " + e.Message); }
+            }
+            Notes.Clear();
             _instance = null;
             _nextResolve = _nextHud = 0f;
             _warnedPanel = false;
             LastLevel = -1;
-            _cachedLevel = -1;
-            _cachedEff = -1f;
             ModPackHud.SetMoraleLine("");
             MoraleBubble.Hide();
         }

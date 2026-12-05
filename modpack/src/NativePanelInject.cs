@@ -1,28 +1,19 @@
 using System;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Text;
 using HarmonyLib;
 
 namespace IFZ.ModPack
 {
     /// <summary>
-    /// 把 mod 状态写进游戏自己的时钟 Tooltip，而不是往屏幕上再贴一行自建 TMP。
-    ///
-    /// 2026-11-29 的硬约束是「所有 UI 用官方界面，不许自建」。旧实现在时钟容器里
-    /// 造控件并手工设矩形：既是自建控件，260px 的行又被 37em 的文字撑爆，压住时钟。
-    /// 现在只做两件事：
-    ///   1. postfix 官方 ClockUI.SetDayTooltip / UpdateClockText；
-    ///   2. 通过官方 TooltipTriggerUI.SetId 把状态文本追加到它自己的内容里。
-    /// 没有自建画布或控件，也没有手写的坐标和字体。
-    ///
-    /// 玩家把鼠标移到时钟上就能看到状态；这和士气走 MoodCanvas.OnPointerEnter
-    /// 追加文本是同一条官方路径。文字按 UiText 的行预算裁剪，绝不挤爆原生面板。
+    /// 在游戏自己的时钟 Tooltip 打开时追加模组状态。日期、定位和布局仍由原版管理。
     /// </summary>
     public static class NativePanelInject
     {
         private const string HarmonyId = "ifz.modpack.nativepanel";
 
-        /// <summary>时钟 Tooltip 里我们那一段的分隔标记，用于刷新时先剥掉旧内容。</summary>
-        internal const string Sentinel = "\n── Mod ──\n";
+        internal const string Sentinel = "\n\n<b>模组状态</b>\n";
 
         /// <summary>Tooltip 正文的估算宽度与字号（按 UiText 同一个 em 模型）。</summary>
         internal const float TooltipWidth = 430f;
@@ -30,14 +21,18 @@ namespace IFZ.ModPack
         internal const int MaxTooltipLines = 6;
 
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
-        private static Type _clockType;
+        private static readonly object ClockMarker = new object();
+        private static ConditionalWeakTable<object, object> _clockTriggers = new ConditionalWeakTable<object, object>();
         private static FieldInfo _fTriggers;
-        private static MethodInfo _mSetDayTooltip, _mUpdateClockText, _mSetId;
         private static FieldInfo _fUiElementId;
         private static bool _bound;
-        private static string _pending = "";
 
-        /// <summary>官方时钟 Tooltip 已绑定且可写。离线宿主里永远为 false。</summary>
+        private sealed class TooltipMutation
+        {
+            internal FieldInfo Field;
+            internal string Original;
+        }
+
         public static bool Injected { get { return _bound; } }
 
         public static int Apply()
@@ -45,22 +40,17 @@ namespace IFZ.ModPack
             if (_bound) return 1;
             try
             {
-                // 反编译目录带 Ifz 前缀，实际类型在全局命名空间；两个名字都试一次。
-                _clockType = ReflectionUtil.FindType("ClockUI")
-                             ?? ReflectionUtil.FindType("Ifz.ClockUI");
-                if (_clockType == null)
+                Type clockType = ReflectionUtil.FindType("ClockUI") ?? ReflectionUtil.FindType("Ifz.ClockUI");
+                if (clockType == null)
                 {
                     ModPackLog.VerboseInfo("native panel skipped: ClockUI missing");
                     return 0;
                 }
-                _fTriggers = _clockType.GetField("tooltipTriggerUI",
-                    BindingFlags.NonPublic | BindingFlags.Instance);
-                _mSetDayTooltip = _clockType.GetMethod("SetDayTooltip",
-                    BindingFlags.NonPublic | BindingFlags.Instance,
-                    null, new[] { typeof(int) }, null);
-                _mUpdateClockText = _clockType.GetMethod("UpdateClockText",
-                    BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
-                if (_fTriggers == null || _mSetDayTooltip == null || _mUpdateClockText == null)
+                const BindingFlags native = BindingFlags.NonPublic | BindingFlags.Instance;
+                _fTriggers = clockType.GetField("tooltipTriggerUI", native);
+                MethodInfo setDayTooltip = clockType.GetMethod("SetDayTooltip", native, null, new[] { typeof(int) }, null);
+                MethodInfo updateClock = clockType.GetMethod("UpdateClockText", native, null, Type.EmptyTypes, null);
+                if (_fTriggers == null || setDayTooltip == null || updateClock == null)
                 {
                     ModPackLog.VerboseInfo("native panel skipped: clock tooltip surface changed");
                     return 0;
@@ -73,27 +63,28 @@ namespace IFZ.ModPack
                     ModPackLog.VerboseInfo("native panel skipped: tooltip trigger array missing");
                     return 0;
                 }
-                _mSetId = triggerType.GetMethod("SetId",
-                    BindingFlags.NonPublic | BindingFlags.Instance,
-                    null, new[] { typeof(string) }, null);
-                _fUiElementId = triggerType.GetField("_uiElementID",
-                    BindingFlags.NonPublic | BindingFlags.Instance);
-                if (_mSetId == null || _fUiElementId == null)
+                _fUiElementId = triggerType.GetField("_uiElementID", native);
+                MethodInfo show = triggerType.GetMethod("ShowWithDelay", native, null, Type.EmptyTypes, null);
+                if (show == null || _fUiElementId == null || _fUiElementId.FieldType != typeof(string))
                 {
-                    ModPackLog.VerboseInfo("native panel skipped: SetId surface changed");
+                    ModPackLog.VerboseInfo("native panel skipped: TooltipTriggerUI presentation surface changed");
                     return 0;
                 }
 
-                MethodInfo refresh = typeof(NativePanelInject).GetMethod("RefreshPostfix",
-                    BindingFlags.Public | BindingFlags.Static);
-                Harmony.Patch(_mSetDayTooltip, null, new HarmonyMethod(refresh));
-                Harmony.Patch(_mUpdateClockText, null, new HarmonyMethod(refresh));
+                Type self = typeof(NativePanelInject);
+                const BindingFlags patches = BindingFlags.NonPublic | BindingFlags.Static;
+                var track = new HarmonyMethod(self.GetMethod(nameof(RefreshPostfix), BindingFlags.Public | BindingFlags.Static));
+                Harmony.Patch(setDayTooltip, null, track);
+                Harmony.Patch(updateClock, null, track);
+                Harmony.Patch(show, new HarmonyMethod(self.GetMethod(nameof(TooltipShowPrefix), patches)), null, null,
+                    new HarmonyMethod(self.GetMethod(nameof(TooltipShowFinalizer), patches)));
                 _bound = true;
                 ModPackLog.Info("native panel armed | mod status appended to the clock tooltip");
                 return 1;
             }
             catch (Exception e)
             {
+                RemoveAll();
                 ModPackLog.Warn("native panel patch failed: " + e.Message);
                 return 0;
             }
@@ -103,46 +94,49 @@ namespace IFZ.ModPack
         {
             try { Harmony.UnpatchAll(HarmonyId); }
             catch (Exception) { }
-            _clockType = null;
             _fTriggers = null;
-            _mSetDayTooltip = null;
-            _mUpdateClockText = null;
-            _mSetId = null;
             _fUiElementId = null;
             _bound = false;
-            _pending = "";
+            _clockTriggers = new ConditionalWeakTable<object, object>();
         }
 
-        /// <summary>
-        /// 更新待显示的状态。仍写 ModPackHud 的缓存，由 Combine() 统一取出，
-        /// 不再同时维护「自建行」和「数据层」两份文本。
-        /// </summary>
         public static void SetLine(string line)
         {
-            _pending = line ?? "";
-            ModPackHud.SetNetLine(_pending);
+            ModPackHud.SetNetLine(line);
         }
 
-        /// <summary>官方方法执行后，把 mod 状态接在它自己生成的 Tooltip 正文后面。</summary>
         public static void RefreshPostfix(object __instance)
         {
             if (!_bound || __instance == null) return;
             try
             {
                 Array triggers = _fTriggers.GetValue(__instance) as Array;
-                if (triggers == null || triggers.Length == 0) return;
-                object first = triggers.GetValue(0);
-                if (first == null) return;
-                string baseText = _fUiElementId.GetValue(first) as string ?? "";
-                string original = Strip(baseText);
-                string addon = BuildAddon();
-                string next = addon.Length == 0 ? original : original + Sentinel + addon;
-                if (next == baseText) return;
-                for (int i = 0; i < triggers.Length; i++)
+                if (triggers == null) return;
+                foreach (object trigger in triggers)
                 {
-                    object trigger = triggers.GetValue(i);
-                    if (trigger != null) _mSetId.Invoke(trigger, new object[] { next });
+                    if (trigger != null) _clockTriggers.GetValue(trigger, _ => ClockMarker);
                 }
+            }
+            catch (Exception e)
+            {
+                ModPackLog.VerboseInfo("clock tooltip ownership failed: " + e.Message);
+            }
+        }
+
+        private static void TooltipShowPrefix(object __instance, out TooltipMutation __state)
+        {
+            __state = null;
+            if (!_bound || __instance == null || !_clockTriggers.TryGetValue(__instance, out _)) return;
+            try
+            {
+                string addon = BuildAddon();
+                if (addon.Length == 0) return;
+                FieldInfo field = _fUiElementId;
+                string original = field.GetValue(__instance) as string;
+                string native = Strip(original);
+                var mutation = new TooltipMutation { Field = field, Original = original };
+                field.SetValue(__instance, native.Length == 0 ? "<b>模组状态</b>\n" + addon : native + Sentinel + addon);
+                __state = mutation;
             }
             catch (Exception e)
             {
@@ -150,7 +144,17 @@ namespace IFZ.ModPack
             }
         }
 
-        /// <summary>把上一次追加的段落剥掉，避免刷新时越接越长。</summary>
+        private static Exception TooltipShowFinalizer(object __instance, TooltipMutation __state, Exception __exception)
+        {
+            // TooltipManager.Show copies the native text before returning. Hide is keyed by invoker, not by text.
+            if (__state != null)
+            {
+                try { __state.Field.SetValue(__instance, __state.Original); }
+                catch (Exception e) { ModPackLog.VerboseInfo("clock tooltip restore failed: " + e.Message); }
+            }
+            return __exception;
+        }
+
         internal static string Strip(string text)
         {
             if (string.IsNullOrEmpty(text)) return "";
@@ -158,12 +162,20 @@ namespace IFZ.ModPack
             return at < 0 ? text : text.Substring(0, at);
         }
 
-        /// <summary>按官方 Tooltip 的行预算裁剪，超出部分用省略号收口。</summary>
         internal static string BuildAddon()
         {
-            string body = ModPackHud.Combine();
-            if (string.IsNullOrEmpty(body)) return "";
-            return UiText.Cap(body, MaxTooltipLines, TooltipFontSize, TooltipWidth);
+            var text = new StringBuilder();
+            int lines = 0;
+            foreach (string status in ModPackHud.ClockRows())
+            {
+                if (string.IsNullOrWhiteSpace(status)) continue;
+                string row = status.Replace('\r', ' ').Replace('\n', ' ').Replace('<', '＜').Replace('>', '＞').Trim();
+                if (row.Length == 0) continue;
+                if (lines > 0) text.Append('\n');
+                text.Append(UiText.Clip(row, TooltipWidth / TooltipFontSize - 1f));
+                if (++lines >= MaxTooltipLines) break;
+            }
+            return text.ToString();
         }
     }
 }

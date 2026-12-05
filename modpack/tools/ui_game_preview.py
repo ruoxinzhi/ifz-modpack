@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """In-game overlay layout oracle — HUD, verb buttons, decision plate.
 
-ui_preview.py only understands MenuInject/NetMenus (menu panels drawn with absolute
-coordinates). The gameplay overlays are built through `Rect(go, anchorMin, anchorMax,
-pivot, pos, size)` and therefore have no "x,y" anywhere in the source, which is
-exactly why nobody checked them.
+The gameplay overlays use viewport-relative anchors, rather than the menu panel
+coordinates checked by the production-source UI fixture.
 
 This tool reads the real `Rect(...)` calls out of ModPackHud.cs, resolves the
 expressions against the values in modpack.json, and lays every overlay out on a

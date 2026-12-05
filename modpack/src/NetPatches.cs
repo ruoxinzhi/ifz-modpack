@@ -462,10 +462,6 @@ namespace IFZ.ModPack
             NetMenus.MySeat = delegate { return _mySeat; };
             NetMenus.StatusLine = delegate
             {
-                // A refused action or a failed host bind is the one thing the player
-                // needs to see next. The bare stage line used to overwrite it.
-                try { string alert = NoticeLine(); if (alert.Length > 0) return alert; }
-                catch (Exception) { }
                 if (NetSelfTest.Running) return "模拟客机自检：" + NetSelfTest.Stage;
                 if (_guestRecovery && !_reconnectAllowed && _session == null)
                     return "连接已中断，原联机世界已暂停。请回主菜单重新加入。";
@@ -500,8 +496,8 @@ namespace IFZ.ModPack
                 DecisionPanel.ShowMessage(result.Summary,
                     result.Passed ? "本机联机自检通过" : "本机联机自检未通过", "知道了", null);
             };
-            NetMenus.ShowModActions = delegate { ModActionHub.Show(); };
-            NetMenus.SituationText = SituationBoardText;
+            NetMenus.ShowModActions = delegate { if (!ModActionHub.Show()) NetMenus.ActionFailed = true; };
+            NetMenus.Situation = SituationBoard;
             NetMenus.TideUp = delegate
             {
                 if (_hosting) NetPact.SetTide(NetPact.Tide + _s.TideStep);
@@ -516,19 +512,20 @@ namespace IFZ.ModPack
             // "A and B are allied against C" - the whole reason the matrix exists.
             NetMenus.SelectTradeTarget = delegate(string owner)
             {
-                if (string.IsNullOrEmpty(owner) || owner == _mySeat) return;
+                if (string.IsNullOrEmpty(owner) || owner == _mySeat)
+                { Refuse("请选择另一位玩家作为收货人。"); return; }
                 _tradeCursor = owner;
                 PushNotice("收货人：" + NetPeerRegistry.NameOf(owner), 5f);
             };
             NetMenus.SelectWarTarget = delegate(string owner)
             {
-                if (string.IsNullOrEmpty(owner) || owner == _mySeat) return;
+                if (string.IsNullOrEmpty(owner) || owner == _mySeat)
+                { Refuse("请选择另一位玩家。"); return; }
                 _warCursor = owner;
                 PushNotice("和战对象：" + NetPeerRegistry.NameOf(owner)
                            + " · " + NetPact.RelationLine(_mySeat, owner), 5f);
             };
             NetMenus.TradeTarget = delegate { return _tradeCursor; };
-            NetMenus.WarTarget = delegate { return _warCursor; };
             NetMenus.OfferAlliance = delegate(string owner)
             {
                 if (string.IsNullOrEmpty(owner) || owner == _mySeat) return;
@@ -559,7 +556,7 @@ namespace IFZ.ModPack
                 string who = _warCursor;
                 if (string.IsNullOrEmpty(who) || who == _mySeat)
                 {
-                    Refuse("先在「关系」页选一个对手，再宣战或停战");
+                    Refuse("请先在「外交」页选择对方玩家。");
                     return;
                 }
                 // Rooms start at peace; this button toggles. Critically, the value we
@@ -583,22 +580,6 @@ namespace IFZ.ModPack
                 PushNotice((peace ? "已与 " : "已向 ") + NetPeerRegistry.NameOf(who)
                            + (peace ? " 停战" : " 宣战"), 8f);
             };
-            NetMenus.PvpLine = delegate
-            {
-                List<string> owners = NetPeerRegistry.ActiveOwners();
-                if (owners.Count <= 1) return "房间里只有你一个人";
-                string s = "你 " + NetPeerRegistry.NameOf(_mySeat);
-                int shown = 0;
-                for (int i = 0; i < owners.Count && shown < 4; i++)
-                {
-                    if (owners[i] == _mySeat) continue;
-                    s += " · " + NetPeerRegistry.NameOf(owners[i]) + " "
-                         + NetPact.RelationLine(_mySeat, owners[i]);
-                    shown++;
-                }
-                if (owners.Count - 1 > shown) s += " · 还有 " + (owners.Count - 1 - shown) + " 人";
-                return s;
-            };
             NetMenus.AttackNearest = delegate
             {
                 NetPvp.Pair pair;
@@ -610,8 +591,9 @@ namespace IFZ.ModPack
                 NetMessage cmd = NetCmd.EncSquadAttack(pair.Mine, pair.Theirs, NextId());
                 if (!_hosting) { Issue(cmd); return; }
                 string res = RunLocal(cmd);
-                PushNotice(res ?? ("打 " + NetPeerRegistry.NameOf(pair.EnemyOwner)
-                                   + " 的小队（" + pair.Distance.ToString("0") + " 米）"), 8f);
+                if (res != null) { Refuse(res, 8f); return; }
+                PushNotice("已向小队下达攻击命令，目标：" + NetPeerRegistry.NameOf(pair.EnemyOwner)
+                            + " 的小队（" + pair.Distance.ToString("0") + " 米）。", 8f);
             };
             NetMenus.RaidNearest = delegate
             {
@@ -629,7 +611,8 @@ namespace IFZ.ModPack
                     return;
                 }
                 string res = RunLocal(cmd);
-                PushNotice(res ?? "小队过去了：站在对方基地旁，每分钟搬走他一部分物资", 10f);
+                if (res != null) { Refuse(res, 10f); return; }
+                PushNotice("已下达行军命令。小队抵达敌方基地附近后开始掠夺。", 10f);
             };
             NetMenus.GiftFood = delegate
             {
@@ -648,9 +631,9 @@ namespace IFZ.ModPack
                     Refuse("你已经有总部，无需重新认领。", 8f);
                     return;
                 }
-                NetMenus.Close();
                 if (!NetHeadquarters.BeginSelection())
                     Refuse("总部界面尚未就绪，请等待城市和房间状态加载完成。", 12f);
+                else NetMenus.ReturnToWorld();
             };
             NetMenus.Leave = delegate { Leave("left by player", true); };
             NetMenus.ChatHistory = delegate { return NetChat.History; };
@@ -681,11 +664,11 @@ namespace IFZ.ModPack
                 float left = NetObjective.Current == null
                     ? 0f : NetObjective.Current.Goal - NetObjective.Current.Pool;
                 float amount = left < 10f ? left : 10f;
-                if (amount <= 0f) { PushNotice("这一单已经满了"); return; }
+                if (amount <= 0f) { Refuse("当前没有可捐赠的全房任务。"); return; }
                 NetMessage cmd = NetCmd.EncContribute(amount, NextId());
                 if (!_hosting) { Issue(cmd); return; }
                 string res = RunLocal(cmd);
-                if (!string.IsNullOrEmpty(res)) PushNotice(res);
+                if (!string.IsNullOrEmpty(res)) Refuse(res);
                 else PushNotice("已捐 " + amount.ToString("0") + " 给全房任务", 6f);
             };
             NetMenus.ObjectiveLine = delegate { return NetObjective.Line(); };
@@ -719,23 +702,12 @@ namespace IFZ.ModPack
                 string text = code == null ? "" : code();
                 if (string.IsNullOrEmpty(text))
                 {
-                    PushNotice(_hosting ? "房间还没开好，稍等再复制" : "房间号请向房主要", 6f);
+                    Refuse(_hosting ? "邀请尚未就绪，请稍后再复制。" : "请向房主获取邀请。");
                     return;
                 }
                 if (CopyToClipboard(text))
-                {
-                    if (NetMenuConfig.IsRelayCode(text))
-                        PushNotice("已复制中转码 " + text
-                                   + "（朋友填进地址栏，最多 8 人，不用你开端口）", 10f);
-                    else if (NetMenuConfig.IsSteamId(text))
-                        PushNotice("已复制 Steam 号 " + text
-                                   + "（朋友填进地址栏，不用你开端口）", 10f);
-                    else
-                        PushNotice(_lobbyReg != null
-                            ? "已复制房间号 " + text + "（发给朋友，让他在联机大厅搜这个号）"
-                            : "已复制：" + text + "（发给朋友，IP 和端口分开填）", 8f);
-                }
-                else PushNotice("房间号：" + text, 8f);
+                    PushNotice(CopiedInviteHint(text, _lobbyReg != null && text == _lobbyReg.Code), 10f);
+                else Refuse("未能写入剪贴板。请手动分享邀请：" + text, 10f);
             };
             NetMenus.ScoreLine = delegate { return _hosting ? NetWar.ScoreLine() : _remoteWarLine ?? "战功：等待房主同步"; };
             // Both directions for every selector, so overshooting costs one click, not a
@@ -752,14 +724,16 @@ namespace IFZ.ModPack
             NetMenus.CycleTradeTargetBack = delegate { StepTradeTarget(-1); };
             NetMenus.NetWarSiegeLine = delegate { return _hosting ? NetWar.SiegeLine(_mySeat) : _remoteSiegeLine ?? ""; };
             NetMenus.TradeStatus = delegate { return _hosting ? LocalTradeStatus() : _remoteTradeLine ?? "等待房主同步车队状态"; };
-            NetMenus.TradeDraftLine = delegate
+            NetMenus.TradeSelection = delegate
             {
-                string want = _wantIndex == 0
-                    ? "不回程" : NetRegions.Friendly(CargoIds[_wantIndex - 1]);
-                return "装 " + NetRegions.Friendly(CargoIds[_giveIndex])
-                       + " ×" + CargoAmounts[_amountIndex].ToString("0")
-                       + " · 回程 " + want
-                       + " · 护送 " + EscortLabel() + " · 收 " + TradeTargetLabel();
+                return new NetMenus.TradeFields
+                {
+                    Recipient = TradeTargetLabel(),
+                    Cargo = NetRegions.Friendly(CargoIds[_giveIndex]),
+                    Amount = CargoAmounts[_amountIndex].ToString("0"),
+                    ReturnCargo = _wantIndex == 0 ? "不带回货物" : NetRegions.Friendly(CargoIds[_wantIndex - 1]) + " ×10",
+                    Escort = EscortLabel()
+                };
             };
             NetMenus.SendConvoy = delegate
             {
@@ -1095,7 +1069,7 @@ namespace IFZ.ModPack
             NetMenus.RunSelfTest = null;
             NetMenus.StatusLine = null;
             NetMenus.ShowDiag = null;
-            NetMenus.SituationText = null;
+            NetMenus.Situation = null;
             NetMenus.TideUp = null;
             NetMenus.TideDown = null;
             NetMenus.Kick = null;
@@ -1109,7 +1083,6 @@ namespace IFZ.ModPack
             NetMenus.SelectTradeTarget = null;
             NetMenus.SelectWarTarget = null;
             NetMenus.TradeTarget = null;
-            NetMenus.WarTarget = null;
             NetMenus.SendConvoy = null;
             NetMenus.RecallConvoy = null;
             NetMenus.CycleGive = null;
@@ -1122,7 +1095,7 @@ namespace IFZ.ModPack
             NetMenus.CycleEscortBack = null;
             NetMenus.CycleTradeTarget = null;
             NetMenus.CycleTradeTargetBack = null;
-            NetMenus.TradeDraftLine = null;
+            NetMenus.TradeSelection = null;
             NetMenus.NetWarSiegeLine = null;
             NetMenus.TradeStatus = null;
             NetMenus.ChatHistory = null;
@@ -1137,7 +1110,6 @@ namespace IFZ.ModPack
             NetMenus.ScoreLine = null;
             NetMenus.AttackNearest = null;
             NetMenus.RaidNearest = null;
-            NetMenus.PvpLine = null;
             NetMenus.GiftFood = null;
             NetMenus.GiftAmmo = null;
             NetMenus.ClaimBase = null;
@@ -1607,17 +1579,15 @@ namespace IFZ.ModPack
 
         private static void ToggleDiag()
         {
-            if (_diagOpen) return;
-            if (DecisionPanel.Active)
+            if (_diagOpen || _endingOpen || DecisionPanel.Active)
             {
-                PushNotice("先处理当前弹窗，再打开联机自检。", 8f);
+                Refuse("先处理当前弹窗，再打开联机自检。", 8f);
                 return;
             }
-            _endingOpen = false;
             _diagOpen = BoardPanel.Show(NetDiag.Page(_hosting), "联机自检",
                 delegate { _diagOpen = false; });
             if (!_diagOpen)
-                PushNotice("官方弹窗不可用：联机自检已写入 IFZ.ModPack.log。", 12f);
+                Refuse("官方弹窗不可用：联机自检已写入 IFZ.ModPack.log。", 12f);
         }
 
         /// <summary>Nth commanded band by snapshot order; 0 when none exist yet.</summary>
@@ -1633,10 +1603,11 @@ namespace IFZ.ModPack
 
         private static void ToggleEnding()
         {
-            if (_endingOpen || DecisionPanel.Active) return;
-            _diagOpen = false;
+            if (_endingOpen || _diagOpen || DecisionPanel.Active)
+            { Refuse("先处理当前弹窗，再打开战报。", 8f); return; }
             _endingOpen = BoardPanel.Show(NetEnding.Summary(), "本局战报",
                 delegate { _endingOpen = false; });
+            if (!_endingOpen) Refuse("官方弹窗不可用：战报已写入 IFZ.ModPack.log。", 12f);
         }
 
         /// <summary>The mod asset folder next to the save (AssetPath precedent).</summary>
@@ -2745,7 +2716,7 @@ namespace IFZ.ModPack
                 _tradeCursor = _warCursor = "";
                 _giveIndex = _wantIndex = _escortIndex = 0; _amountIndex = 1;
                 NetChat.Reset();
-                NetMenus.ClearChatDraft();
+                NetMenus.ResetRoom();
             }
             NetPredict.Reset(); NetView.Reset(); NetMenus.Close();
             NetStructureOrders.Reset();
@@ -2821,7 +2792,6 @@ namespace IFZ.ModPack
             LocalOrders = 0;
             _delta.Clear();
             NetView.SetBoardOpen(false);
-            NetMenus.SituationText = null;
             _lastHudText = null;
             NetDiscovery.StopBeacon();
             LobbyUnregister();          // 大厅里也下架，别留搜得到却连不上的幽灵房间
@@ -3260,6 +3230,14 @@ namespace IFZ.ModPack
 
         /// <summary>Put text on the OS clipboard through Unity, without a compile-time
         /// dependency on UnityEngine.GUIUtility.</summary>
+        internal static string CopiedInviteHint(string value, bool isDirectoryCode)
+        {
+            if (isDirectoryCode) return "房间号已复制。请在「查找房间」搜索：" + value;
+            string kind = NetMenuConfig.IsRelayCode(value) ? "中转码"
+                : NetMenuConfig.IsSteamId(value) ? "Steam ID" : "地址";
+            return kind + "已复制。请在「直接加入」输入：" + value;
+        }
+
         private static bool CopyToClipboard(string text)
         {
             try
@@ -3723,12 +3701,13 @@ namespace IFZ.ModPack
         public static void PushNotice(string text, float seconds)
         {
             if (string.IsNullOrEmpty(text)) return;
+            NetMenus.ShowRoomFeedback(text, seconds);
             _notice = text;
             _noticeUntil = Time.unscaledTime + Mathf.Max(1f, seconds);
             // 状态行走官方时钟 Tooltip：玩家得把鼠标移上去才会看到。重要且需要
             // 立刻知道的消息（等 12 秒以上）在 Tooltip 不可用时要能弹出来，
             // 否则主菜单、场景切换那几秒里玩家完全看不到发生了什么。
-            if (seconds >= 12f && !NativePanelInject.Injected && !DecisionPanel.Active)
+            if (seconds >= 12f && !NetMenus.PanelOpen && !NativePanelInject.Injected && !DecisionPanel.Active)
                 DecisionPanel.ShowMessage(text, "联机提示", "知道了", null);
         }
 
@@ -3929,7 +3908,9 @@ namespace IFZ.ModPack
                    + " · " + NetTreasury.Word("res_wood") + " " + _wood;
         }
 
-        public static string SituationBoardText()
+        public static string SituationBoardText() { return SituationBoard().ToString(); }
+
+        private static NetView.TacticalBoard SituationBoard()
         {
             List<NetView.Blip> blips = new List<NetView.Blip>();
             foreach (int id in _delta.KnownIds)
@@ -3944,9 +3925,9 @@ namespace IFZ.ModPack
                     Count = _delta.CountOf(id)
                 });
             }
-            return NetView.BoardText(blips, _hasHq, _hqX, _hqZ,
+            return NetView.BuildBoard(blips, _hasHq, _hqX, _hqZ,
                 NetPact.AtPeace, NetPact.Tide, _session == null ? -1f : _session.RttMs,
-                NetBases.All, NetRegions.TradeHintLine(_mySeat));
+                NetBases.All, NetRegions.TradeHintLine(_mySeat), _mySeat);
         }
 
         private static bool GameStarted()
@@ -3965,12 +3946,12 @@ namespace IFZ.ModPack
     {
         public static string LastFallback { get; private set; } = "";
 
-        /// <summary>用官方弹窗显示一页信息；关闭时通知拥有该页的功能清理状态。</summary>
+        /// <summary>显示原生信息页；确认或失去窗口都应释放入口状态。</summary>
         public static bool Show(string content, string title = "联机信息", Action onClose = null)
         {
             LastFallback = "";
             if (string.IsNullOrEmpty(content)) return false;
-            if (!DecisionPanel.ShowMessage(content, title, "知道了", onClose))
+            if (!DecisionPanel.ShowMessage(content, title, "知道了", onClose, onClose))
             {
                 LastFallback = content;
                 ModPackHud.SetNetLine("官方弹窗不可用，详细联机信息已写入日志");

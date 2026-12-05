@@ -251,11 +251,10 @@ namespace IFZ.ModPack
             DecisionPanel.Push(new Decision
             {
                 Id = "chore_" + c.IssuedDay + "_" + (int)c.Kind,
-                Title = success ? "差事办成了" : "差事没赶上",
+                Title = success ? "差事完成" : "差事逾期",
                 Body = success
-                    ? c.Title + "，办妥了。" + c.RewardText
-                    : c.Title + "，期限过了。这回没拿到东西，下回再来。",
-                Hint = success ? "奖励已经进库房，点「知道了」收下。" : "点「知道了」关闭，等下一份差事。",
+                    ? c.Title + "已办妥，奖励已经进库房。\n" + c.RewardText
+                    : c.Title + "未在限期内完成，没有发放奖励。",
                 ExpiresOnDay = _lastDay + 2,
                 Options = { new DecisionOption { Label = "知道了" } }
             });

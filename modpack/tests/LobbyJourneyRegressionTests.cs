@@ -118,6 +118,7 @@ internal static class LobbyJourneyRegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
+        TitleLobbyRegressionTests.Run(check);
         string oldPath = UnityEngine.Application.dataPath, oldPersistent = UnityEngine.Application.persistentDataPath;
         string directory = Path.Combine(Path.GetTempPath(), "ifz-lobby-journey-" + Guid.NewGuid().ToString("N"));
         var saved = new Dictionary<FieldInfo, object>();
@@ -170,7 +171,7 @@ internal static class LobbyJourneyRegressionTests
                         else Call("Leave", "left by player", true);
                         if (operation == "search")
                             check("联机全流程：取消搜索后再次打开面板不会永远停在搜索中",
-                                !float.IsPositiveInfinity((float)typeof(MenuInject).GetField("_roomFeedbackUntil", Hidden).GetValue(null)),
+                                !(bool)typeof(MenuInject).GetField("_searchPending", Hidden).GetValue(null),
                                 "a cancelled request must release the loading feedback hold");
                         if (tunnel)
                             check("联机全流程：客人取消已发出的中转请求会中断仍在等待响应的socket",

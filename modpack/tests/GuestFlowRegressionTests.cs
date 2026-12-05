@@ -466,20 +466,27 @@ internal static class GuestFlowRegressionTests
             typeof(NetMenus).GetField("_tradeStatusLabel", Hidden)?.SetValue(null, trade);
             typeof(NetMenus).GetField("_warStatusLabel", Hidden)?.SetValue(null, war);
             typeof(NetMenus).GetField("_siegeStatusLabel", Hidden)?.SetValue(null, siege);
-            NetMenus.SessionActive = () => false; NetMenus.Hosting = () => false; NetMenus.ConnectionPending = () => false;
-            typeof(NetMenus).GetField("_tab", Hidden).SetValue(null, 0);
-            typeof(NetMenus).GetField("_tabSig", Hidden).SetValue(null, typeof(NetMenus).GetMethod("TabSignature", Hidden).Invoke(null, null));
+            NetMenus.SessionActive = () => true; NetMenus.Hosting = () => false; NetMenus.ConnectionPending = () => false;
+            typeof(NetMenus).GetField("_builtForLive", Hidden).SetValue(null, true);
+            typeof(NetMenus).GetField("_builtForConnecting", Hidden).SetValue(null, false);
             NetMenus.ChatHistory = () => new List<string> { "host：new incoming chat" };
             NetMenus.TradeStatus = null;
             var tradeSource = typeof(NetMenus).GetField("TradeStatus");
             tradeSource?.SetValue(null, new Func<string>(() => "在途 2"));
             NetMenus.ScoreLine = () => "战功：host 30"; NetMenus.NetWarSiegeLine = () => "围攻：45/300 秒";
-            NetMenus.Tick(1.1f);
+            TickTab(6); TickTab(2); TickTab(4);
             check("Guest flow: native entry delegation still refreshes newly received chat without reopening the panel",
                 label.text != null && label.text.Contains("new incoming chat"), "chat=" + label.text);
             check("Guest flow: open trade and relations labels refresh as authoritative progress changes",
                 trade.text == "在途 2" && war.text == "战功：host 30" && siege.text == "围攻：45/300 秒",
                 "trade=" + trade.text + " war=" + war.text + " siege=" + siege.text);
+
+            void TickTab(int tab)
+            {
+                typeof(NetMenus).GetField("_tab", Hidden).SetValue(null, tab);
+                typeof(NetMenus).GetField("_tabSig", Hidden).SetValue(null, typeof(NetMenus).GetMethod("TabSignature", Hidden).Invoke(null, null));
+                NetMenus.Tick(1.1f);
+            }
         }
         finally { foreach (var field in saved) field.Key.SetValue(null, field.Value); }
     }

@@ -144,7 +144,7 @@ namespace IFZ.ModPack
             // The join box takes an IPv4, a Steam id, or a 6-character relay code.
             if (d.Role == RoleJoin && !ValidIp(d.HostIp) && !IsSteamId(d.HostIp)
                 && !IsRelayCode(d.HostIp))
-                return "房主地址不对（填 IP、Steam 号或 6 位房间号，也可以用「用找到的房间」自动填）";
+                return "请输入 6 位中转码、Steam ID 或有效的 IPv4 地址。";
             // Loopback is a valid address but never the host: dialing it connects the
             // guest to their own machine. Say so instead of letting them guess.
             if (d.Role == RoleJoin && d.HostIp.Trim() == "127.0.0.1")

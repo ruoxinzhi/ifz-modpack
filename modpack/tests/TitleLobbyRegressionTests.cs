@@ -1,0 +1,243 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using IFZ.ModPack;
+using static UiArtAuditRegressionTests;
+
+internal static class TitleLobbyRegressionTests
+{
+    private const BindingFlags Hidden = BindingFlags.NonPublic | BindingFlags.Static;
+
+    private sealed class NativeMenu
+    {
+        public int NewCalls, LoadCalls;
+        public void ShowCitySearch() { NewCalls++; }
+        private void LoadGame() { LoadCalls++; }
+    }
+
+    private sealed class BorrowedNativeMenu
+    {
+        public NativeButton bugReportBtn;
+    }
+
+    private sealed class NativeButton : Part
+    {
+        public Label buttonText;
+        public Action<object> _onClickListener;
+    }
+
+    private sealed class NativeLoadWindow : Part { }
+
+    public static void Run(Action<string, bool, string> check)
+    {
+        Type type = typeof(MenuInject);
+        MethodInfo bind = typeof(UiArtAuditRegressionTests).GetMethod("Bind", Hidden);
+        var saved = type.GetFields(Hidden).Where(f => !f.IsInitOnly && !f.IsLiteral)
+            .ToDictionary(f => f, f => f.GetValue(null));
+        var rooms = (List<NetLobby.Room>)type.GetField("_lobbyRooms", Hidden).GetValue(null);
+        var oldRooms = new List<NetLobby.Room>(rooms);
+        try
+        {
+            bind.Invoke(null, new object[] { type });
+            type.GetField("_root", Hidden).SetValue(null, null);
+            type.GetField("_canvasType", Hidden).SetValue(null, typeof(Canvas));
+            MenuInject.Show();
+
+            check("UI title lobby: search starts in its own tab with direct and host actions available",
+                Find("TitleLobby.Browse").activeSelf && !Find("TitleLobby.Direct").activeSelf && !Find("TitleLobby.Host").activeSelf
+                && Find("TitleLobby.Tab.Direct") != null && Find("TitleLobby.Tab.Host") != null,
+                "only discovery should be visible by default");
+
+            var found = new List<NetLobby.Room>();
+            for (int i = 0; i < 9; i++) found.Add(new NetLobby.Room
+            {
+                Code = "ABC23" + (i + 2), Name = "完整的房间名称" + i, City = "<b>长沙</b>",
+                Players = i == 0 ? NetPeerRegistry.MaxPeers : 2, Ping = 118, Ip = "10.0.0." + (i + 1), Port = 7777
+            });
+            MethodInfo show = type.GetMethod("ShowLobbyResults", Hidden);
+            show.Invoke(null, new object[] { found, 1, 2, "" });
+            UiGo first = Find("TitleLobby.Room.0");
+            var labels = UiGo.All.Where(g => g.transform.parent == first?.transform).Select(g => g.GetComponent(typeof(Label))).OfType<Label>().ToList();
+            check("UI title lobby: complete room names, plain city labels, and full-room affordance",
+                labels.Exists(l => l.text == found[0].Name && !l.richText)
+                && labels.Exists(l => l.text.Contains("长沙") && !l.richText)
+                && !((Button)Find("TitleLobby.Join.0").GetComponent(typeof(Button))).interactable,
+                "full rooms are visible without looking joinable");
+            check("UI title lobby: runtime layout fits the modal and search controls clear the first row",
+                Into("TitleLobby.Title", "TitleLobby.Panel") && Into("TitleLobby.Feedback", "TitleLobby.Panel")
+                && Into("TitleLobby.Close", "TitleLobby.Panel") && Into("TitleLobby.Tab.Host", "TitleLobby.Panel")
+                && Into("TitleLobby.SearchInput", "TitleLobby.Browse")
+                && Into("TitleLobby.Room.3", "TitleLobby.Browse") && Into("TitleLobby.Join.0", "TitleLobby.Room.0")
+                && !Overlap("TitleLobby.SearchInput", "TitleLobby.Search") && !Overlap("TitleLobby.SearchStatus", "TitleLobby.Room.0")
+                && !Overlap("TitleLobby.RoomName", "TitleLobby.Join.3") && !Overlap("TitleLobby.SearchInput", "TitleLobby.Room.0"),
+                "uses production-built RectTransform children, not a second layout description");
+            check("UI title lobby: clickables have a target graphic and centered non-raycast captions",
+                UiGo.All.Where(g => g.name.StartsWith("TitleLobby.") && g.GetComponent(typeof(Button)) is Button)
+                    .All(g => ((Button)g.GetComponent(typeof(Button))).targetGraphic is Image
+                        && ((Label)Find(g.name + ".Label").GetComponent(typeof(Label))).alignment == Align.Center
+                        && !((Label)Find(g.name + ".Label").GetComponent(typeof(Label))).raycastTarget),
+                "the label must not intercept its native uGUI button");
+
+            Click("TitleLobby.Next");
+            Click("TitleLobby.Next");
+            check("UI title lobby: the ninth result remains visible and joinable",
+                Descendants(Find("TitleLobby.Room.0")).Any(l => l.text == found[8].Name)
+                && ((Button)Find("TitleLobby.Join.0").GetComponent(typeof(Button))).interactable
+                && !((Button)Find("TitleLobby.Next").GetComponent(typeof(Button))).interactable,
+                "pagination must reach every result and stop on the last page");
+
+            show.Invoke(null, new object[] { new List<NetLobby.Room>(), 0, 2, "" });
+            string offline = ((Label)Find("TitleLobby.SearchStatus").GetComponent(typeof(Label))).text;
+            show.Invoke(null, new object[] { new List<NetLobby.Room>(), 1, 2, "灰堡" });
+            string empty = ((Label)Find("TitleLobby.SearchStatus").GetComponent(typeof(Label))).text;
+            check("UI title lobby: unavailable directory and empty result are distinct and rows cannot be joined",
+                offline.Contains("连不上") && empty.Contains("没有") && !Find("TitleLobby.Room.0").activeSelf,
+                "offline=" + offline + " empty=" + empty);
+
+            Click("TitleLobby.Tab.Direct"); MenuInject.Hide(); MenuInject.Show();
+            check("UI title lobby: reopened direct mode keeps its selected tab and LAN discovery affordance",
+                Find("TitleLobby.Direct").activeSelf && !Find("TitleLobby.Browse").activeSelf && Find("TitleLobby.Lan.Join") != null
+                && (bool)type.GetField("_scanningTitleLan", Hidden).GetValue(null),
+                "the direct workflow must not be replaced by discovery when reopened");
+            type.GetMethod("RenderTitleLan", Hidden).Invoke(null, new object[] { new List<NetDiscovery.Peer>() });
+            check("UI title lobby: manual address stays available without a LAN beacon and parses an explicit port",
+                Find("TitleLobby.DirectInput").activeSelf && !Find("TitleLobby.Lan.Room").activeSelf
+                && ValidAddress(type, "192.168.1.80:8123", "192.168.1.80", 8123)
+                && ValidAddress(type, "ABC234", "ABC234", 7777),
+                "a firewall that blocks broadcast does not block play");
+            Click("TitleLobby.Tab.Host");
+            check("UI title lobby: create room keeps two distinct native transitions",
+                Find("TitleLobby.Host").activeSelf && !Find("TitleLobby.Direct").activeSelf
+                && Find("TitleLobby.Host.New") != null && Find("TitleLobby.Host.Load") != null,
+                "new game and saved-game hosting are separate actions");
+            MethodInfo transition = type.GetMethod("TitleHostTransition", Hidden);
+            var native = new NativeMenu();
+            ((MethodInfo)transition.Invoke(null, new object[] { native, false })).Invoke(native, null);
+            ((MethodInfo)transition.Invoke(null, new object[] { native, true })).Invoke(native, null);
+            check("UI title lobby: hosting reaches the native city picker and private native load path",
+                native.LoadCalls == 1 && native.NewCalls == 1,
+                "both actions call their own game menu handler");
+            string unavailable = MenuInject.StartMode(NetMenuConfig.RoleHost);
+            check("UI title lobby: unavailable native picker leaves an actionable error and an open lobby",
+                MenuInject.PanelOpen && !string.IsNullOrEmpty(unavailable)
+                && ((Label)Find("TitleLobby.Feedback").GetComponent(typeof(Label))).text == unavailable,
+                "the dialog may not disappear or queue an unrelated game launch");
+            CheckNativeEntryOwnership(type, check);
+            CheckNativeSaveOwnership(type, check);
+        }
+        catch (Exception e) { check("UI title lobby: runtime controls are present and wired", false, e.ToString()); }
+        finally
+        {
+            MenuInject.Hide();
+            foreach (var entry in saved) entry.Key.SetValue(null, entry.Value);
+            rooms.Clear(); rooms.AddRange(oldRooms);
+            UiGo.All.Clear();
+        }
+    }
+
+    private static UiGo Find(string name) { return UiGo.All.LastOrDefault(g => g.name == name); }
+
+    private static bool ValidAddress(Type type, string input, string target, int port)
+    {
+        object[] args = { input, 7777 };
+        type.GetMethod("SplitTitleAddress", Hidden).Invoke(null, args);
+        return (string)args[0] == target && (int)args[1] == port;
+    }
+
+    private static void CheckNativeEntryOwnership(Type type, Action<string, bool, string> check)
+    {
+        Action<object> original = delegate { };
+        var go = new UiGo("Native title button");
+        var native = new NativeButton { gameObject = go, buttonText = new Label { text = "原始报告按钮" }, _onClickListener = original };
+        var menu = new BorrowedNativeMenu { bugReportBtn = native };
+        Set(type, "_bugReportBtn", typeof(BorrowedNativeMenu).GetField("bugReportBtn"));
+        Set(type, "_buttonText", typeof(NativeButton).GetField("buttonText"));
+        Set(type, "_onClickAction", typeof(NativeButton).GetField("_onClickListener"));
+        MenuInject.ShowPanelPostfix(menu);
+        Action<object> taken = native._onClickListener;
+        MenuInject.ShowPanelPostfix(menu);
+        bool ownsExactlyOne = taken != original && ReferenceEquals(taken, native._onClickListener)
+            && taken.GetInvocationList().Length == 1 && go.activeSelf;
+        type.GetMethod("RestoreNativeButton", Hidden).Invoke(null, null);
+        check("UI title lobby: native click ownership is stable and restoration restores label, listener, and visibility",
+            ownsExactlyOne && ReferenceEquals(original, native._onClickListener)
+            && native.buttonText.text == "原始报告按钮" && !go.activeSelf,
+            "reopening must not add another click route or retain the mod's delegate after unpatching");
+    }
+
+    private static void CheckNativeSaveOwnership(Type type, Action<string, bool, string> check)
+    {
+        Type network = typeof(NetPatches);
+        var saved = new[] { "_pendingSession", "_pendingSince", "_pendingWarned", "_session", "_hosting", "_reconnectAllowed", "_guestRecovery" }
+            .Select(name => network.GetField(name, Hidden)).ToDictionary(f => f, f => f.GetValue(null));
+        try
+        {
+            NetPatches.CancelPendingSession();
+            Set(network, "_session", null); Set(network, "_hosting", false);
+            Set(network, "_reconnectAllowed", false); Set(network, "_guestRecovery", false);
+            var window = new NativeLoadWindow { gameObject = new UiGo("Native load window") };
+            var data = new object();
+            Action<string, object[]> invoke = (name, args) => type.GetMethod(name, Hidden).Invoke(null, args);
+
+            Set(type, "_titleLoadWindow", window);
+            invoke("TitleCloseLoadPrefix", null);
+            invoke("TitleLoadPathPrefix", new[] { window, "ordinary-save", data });
+            invoke("TitleSaveValidationPrefix", new[] { "ordinary-save", data });
+            invoke("TitleRunLoadPostfix", new[] { "ordinary-save", data });
+            bool cancelled = NetPatches.PendingSession == null;
+
+            Set(type, "_titleLoadWindow", window);
+            invoke("TitleLoadPathPrefix", new[] { window, "chosen-save", data });
+            invoke("TitleCloseLoadPrefix", null);
+            invoke("TitleSaveValidationPrefix", new[] { "chosen-save", data });
+            bool waitsForNativeLoad = NetPatches.PendingSession == null;
+            invoke("TitleRunLoadPostfix", new[] { "chosen-save", new object() });
+            bool rejectsDifferentSave = NetPatches.PendingSession == null;
+            invoke("TitleRunLoadPostfix", new[] { "chosen-save", data });
+            bool queuesChosenSave = NetPatches.PendingSession == NetMenuConfig.RoleHost;
+
+            Set(type, "_titleHostNewGame", true);
+            invoke("CancelTitleNewGame", null);
+            bool backsOutOfCity = NetPatches.PendingSession == null;
+            check("UI title lobby: cancelling native selection cannot host an unrelated game",
+                cancelled && waitsForNativeLoad && rejectsDifferentSave && queuesChosenSave && backsOutOfCity,
+                "closing the load list, validation, matching actual load, and backing out of city selection are distinct");
+        }
+        finally
+        {
+            foreach (var entry in saved) entry.Key.SetValue(null, entry.Value);
+            ModPackHud.SetNetLine("");
+        }
+    }
+
+    private static void Set(Type type, string field, object value) { type.GetField(field, Hidden).SetValue(null, value); }
+
+    private static bool Into(string child, string parent)
+    {
+        UiRect item = Find(child).transform as UiRect, area = Find(parent).transform as UiRect;
+        return item != null && area != null && item.parent == area
+            && Math.Abs(item.anchoredPosition.x) + item.sizeDelta.x / 2 <= area.sizeDelta.x / 2
+            && Math.Abs(item.anchoredPosition.y) + item.sizeDelta.y / 2 <= area.sizeDelta.y / 2;
+    }
+
+    private static bool Overlap(string first, string second)
+    {
+        UiRect a = Find(first).transform as UiRect, b = Find(second).transform as UiRect;
+        return Math.Abs(a.anchoredPosition.x - b.anchoredPosition.x) < (a.sizeDelta.x + b.sizeDelta.x) / 2
+            && Math.Abs(a.anchoredPosition.y - b.anchoredPosition.y) < (a.sizeDelta.y + b.sizeDelta.y) / 2;
+    }
+
+    private static IEnumerable<Label> Descendants(UiGo root)
+    {
+        foreach (UiGo go in UiGo.All)
+            for (UiTransform parent = go.transform.parent; parent != null; parent = parent.parent)
+                if (parent == root.transform)
+                {
+                    if (go.GetComponent(typeof(Label)) is Label label) yield return label;
+                    break;
+                }
+    }
+
+    private static void Click(string name) { ((Button)Find(name).GetComponent(typeof(Button))).onClick.Invoke(); }
+}

@@ -1,7 +1,7 @@
 {
   "name": "IFZ.ModPack",
   "version": "1.3.6",
-  "built_at": "2026-12-05T13:26:14+08:00",
+  "built_at": "2026-12-05T14:26:22+08:00",
   "target_game": {
     "title": "Infection Free Zone",
     "unity": "6000.0.26f1 (Unity 6)",
@@ -35,13 +35,13 @@
   "artifacts": {
     "plugin_dll": {
       "path": "modpack/bin/IFZ.ModPack.dll",
-      "sha256": "fb32c53e27b6d52513fbff06943438c10dda76cb191e5bb426b995fc50d0ae06"
+      "sha256": "372d7d62257543a40f1b392fd7a41451487b34ffb7b9d813b40c458c7c45a349"
     },
     "harmony_dll": {
       "path": "modpack/deps/harmony/lib/net472/0Harmony.dll",
       "sha256": "8ac54fdf0fab257148d68bc744d67609b74554ee72a4f3452e32030eaad009c6"
     },
-    "source_files": 111,
+    "source_files": 112,
     "config_profiles": 3,
     "biome_overlay_balanced": 22,
     "biome_overlay_aggressive": 22

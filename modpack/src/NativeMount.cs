@@ -122,6 +122,12 @@ namespace IFZ.ModPack
         /// </summary>
         public static bool Mount(object rootTransform, MethodInfo setParent)
         {
+            return Mount(rootTransform, setParent, out _);
+        }
+
+        internal static bool Mount(object rootTransform, MethodInfo setParent, out object owner)
+        {
+            owner = null;
             Mounted = false;
             if (rootTransform == null || setParent == null) return false;
             if (!Resolve()) return false;
@@ -136,6 +142,7 @@ namespace IFZ.ModPack
                 // panel after it so the native list cannot cover the co-op controls.
                 MethodInfo last = rootTransform.GetType().GetMethod("SetAsLastSibling");
                 if (last != null) last.Invoke(rootTransform, null);
+                owner = _lastMenu;
                 Mounted = true;
                 return true;
             }

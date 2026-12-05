@@ -10,7 +10,7 @@ namespace IFZ.ModPack
     /// 这里不再创建任何 Canvas / Panel / Text / Image / Button，也不再加载 PNG。
     /// 保留下来的只有状态文字的生成与缓存——纯数据，供游戏官方控件读取：
     ///   · 决策 / 房间 / 配置 / 自检  -> DecisionPopup（游戏自己的弹窗）
-    ///   · 士气与状态                -> MoodCanvas.OnPointerEnter 追加文本
+    ///   · 士气与状态                -> 原版士气面板和时钟 Tooltip
     ///   · 一次性提示                -> DecisionPanel.ShowMessage（原生通知）
     /// SetAction / SetAction2 改为把动作登记到列表，由官方弹窗的动作菜单呈现。
     /// </summary>
@@ -56,6 +56,14 @@ namespace IFZ.ModPack
             string[] display = { _line1, _line2, _damageLine, _moraleLine, _line3, _netLine };
             int[] priority = { 6, 1, 3, 5, 4, 2 };
             return Compose(display, priority, _maxLines);
+        }
+
+        internal static string[] ClockRows()
+        {
+            int split = _netLine.IndexOf('\n');
+            string net = split < 0 ? _netLine : _netLine.Substring(0, split);
+            string networkNotice = split < 0 ? "" : _netLine.Substring(split + 1);
+            return new[] { net, networkNotice, _line2, _damageLine, _moraleLine, _line1, _line3 };
         }
 
         internal static int MaxLines(float height, int fontSize)
