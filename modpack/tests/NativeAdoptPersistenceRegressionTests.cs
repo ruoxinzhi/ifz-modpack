@@ -210,7 +210,15 @@ public static class NativeAdoptPersistenceRegressionTests
         public string Save()
         {
             GameplayPersistence.NativeSavePrefix();
-            GameplayPersistence.NativeSavedPostfix(true, Path.Combine(root, "Saves", "adoption-save"));
+            string native = Path.Combine(root, "Saves", "adoption-save");
+            string temporary = Path.Combine(root, "TempSaves", "adoption-save");
+            if (Directory.Exists(temporary)) Directory.Delete(temporary, true);
+            Directory.CreateDirectory(temporary);
+            GameplayPersistence.NativeSnapshotPreparedPostfix(temporary);
+            if (Directory.Exists(native) && GameplayPersistence.NativeSnapshotDeletePrefix(native)) Directory.Delete(native, true);
+            Directory.CreateDirectory(Path.GetDirectoryName(native));
+            if (GameplayPersistence.NativeSnapshotMovePrefix(temporary, native)) Directory.Move(temporary, native);
+            GameplayPersistence.NativeSavedPostfix(true, native);
             return File.ReadAllText(Path.Combine(root, "IFZ.ModPack", "Saves", "adoption-save", "coop.json"));
         }
         public NativeBuilding Load(string paper, int mode)

@@ -1,7 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 using IFZ.ModPack;
 using Newtonsoft.Json.Linq;
 
@@ -10,7 +13,80 @@ internal static class GameplayLedgerPersistenceRegressionTests
     private static void Save(string root, string id)
     {
         GameplayPersistence.NativeSavePrefix();
+        CommitNativeSave(root, id, 0f);
         GameplayPersistence.NativeSavedPostfix(true, Path.Combine(root, "Saves", id));
+    }
+
+    private static bool CommitNativeSave(string root, string id, float ammo, bool rejectIdentity = false,
+        bool blockPreparedMove = false, bool blockOldMove = false)
+    {
+        string temporaryRoot = NativeTempRoot(root);
+        string temporary = Path.Combine(temporaryRoot, id);
+        string native = Path.Combine(root, "Saves", id);
+        if (Directory.Exists(temporary)) Directory.Delete(temporary, true);
+        Directory.CreateDirectory(temporary);
+        File.WriteAllText(Path.Combine(temporary, "info.json"), new JObject {
+            ["Version"] = "0.26.11.21 10 BETA", ["Name"] = id, ["DateTime"] = DateTime.UtcNow,
+            ["Coordinates"] = new JObject { ["x"] = 1, ["y"] = 2 }, ["Zoom"] = 15,
+            ["Padding"] = 2, ["ExpeditionSize"] = 9, ["PlayedVersions"] = new JArray("0.26.11.21 10 BETA")
+        }.ToString());
+        File.WriteAllText(Path.Combine(temporary, "data.json"), new JObject {
+            ["Resources"] = new JArray(new JObject {
+                ["resourceType"] = (int)Gameplay.GameResources.ResourceID.res_ammo, ["value"] = ammo })
+        }.ToString());
+        SafeFileHandle directoryLock = null;
+        try
+        {
+            if (rejectIdentity) Directory.CreateDirectory(Path.Combine(temporary, "IFZ.ModPack.snapshot"));
+            MethodInfo prepared = typeof(GameplayPersistence).GetMethod("NativeSnapshotPreparedPostfix");
+            if (prepared != null) prepared.Invoke(null, new object[] { temporary });
+            if (blockPreparedMove || blockOldMove)
+            {
+                directoryLock = LockDirectoryMove(blockOldMove ? native : temporary);
+                if (directoryLock.IsInvalid) throw new InvalidOperationException("The native directory failure fixture could not acquire its lock");
+            }
+            // SaveGame replaces the target only after its metadata preparation succeeds.
+            if (Directory.Exists(native))
+            {
+                MethodInfo delete = typeof(GameplayPersistence).GetMethod("NativeSnapshotDeletePrefix");
+                if (delete == null || (bool)delete.Invoke(null, new object[] { native })) Directory.Delete(native, true);
+            }
+            Directory.CreateDirectory(Path.GetDirectoryName(native));
+            MethodInfo move = typeof(GameplayPersistence).GetMethod("NativeSnapshotMovePrefix");
+            if (move == null || (bool)move.Invoke(null, new object[] { temporary, native })) Directory.Move(temporary, native);
+            return true;
+        }
+        catch (TargetInvocationException e) when (e.InnerException is IOException || e.InnerException is UnauthorizedAccessException)
+        { return false; } // SaveHandler.SaveGame catches preparation I/O and emits result=false.
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+        finally
+        {
+            if (directoryLock != null) directoryLock.Dispose();
+            // Native SaveGame always removes its prepared directory in finally, even
+            // when the final move failed. Observe results only after this cleanup.
+            if (Directory.Exists(temporary)) Directory.Delete(temporary, true);
+        }
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle OpenDirectory(string path, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    private static SafeFileHandle LockDirectoryMove(string path)
+    {
+        // Permit normal reads/writes, but make the real Windows directory rename fail.
+        return OpenDirectory(path, 0x80000000, 3, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+    }
+
+    private static string NativeTempRoot(string root)
+    {
+        string temporaryRoot = Path.Combine(root, "TempSaves");
+        FieldInfo tempField = typeof(Ifz.SaveHandler).GetField("SavesTempPath", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+        PropertyInfo tempProperty = typeof(Ifz.SaveHandler).GetProperty("SavesTempPath", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+        if (tempField != null) temporaryRoot = (string)tempField.GetValue(null);
+        else if (tempProperty != null) temporaryRoot = (string)tempProperty.GetValue(null, null);
+        return temporaryRoot;
     }
 
     private static void LoadNative(string id)
@@ -55,6 +131,7 @@ internal static class GameplayLedgerPersistenceRegressionTests
             GameplayPersistence.NativeSavePrefix();
             SecurityControl.OnLairCleared(config.Security);
             ContractBoard.ResetSession();
+            CommitNativeSave(root, "ledgers", 0f);
             GameplayPersistence.NativeSavedPostfix(true, Path.Combine(root, "Saves", "ledgers"));
             string directory = Path.Combine(root, "IFZ.ModPack", "Saves", "ledgers");
             string path = Path.Combine(directory, "gameplay.json");
@@ -161,6 +238,9 @@ internal static class GameplayLedgerPersistenceRegressionTests
                 "saved objectives are validated before either ledger is restored");
             InFlightSaves(check, config, root);
             LateInstallationSaves(check, config, root);
+            PreparedMoveBoundaries(check, root);
+            AtomicNativeReplacement(check, root);
+            SidecarWriteFailure(check, config, root);
         }
         finally
         {
@@ -195,6 +275,7 @@ internal static class GameplayLedgerPersistenceRegressionTests
         {
             await serialize.Task;
             nativeSavedRewards = paid;
+            CommitNativeSave(root, "inflight-success", 0f);
             GameplayPersistence.NativeSavedPostfix(true, Path.Combine(root, "Saves", "inflight-success"));
             return true;
         });
@@ -330,6 +411,7 @@ internal static class GameplayLedgerPersistenceRegressionTests
             Task<bool> successful = Task.Run(async delegate
             {
                 await serialize.Task;
+                CommitNativeSave(root, "late-install-result", 0f);
                 GameplayPersistence.NativeSavedPostfix(true, Path.Combine(root, "Saves", "late-install-result"));
                 return true;
             });
@@ -352,6 +434,280 @@ internal static class GameplayLedgerPersistenceRegressionTests
             ZenjectExtensions.Installers.GameInitializer.IsGameStarted = wasStarted;
             Ifz.SaveHandler.NewGameNoSave = wasNewGame; Ifz.SaveHandler.LoadingData = wasLoading;
             Ifz.SaveHandler.LoadSaveExceptionStackTrace = loadError;
+        }
+    }
+
+    private static void PreparedMoveBoundaries(Action<string, bool, string> check, string root)
+    {
+        bool started = ZenjectExtensions.Installers.GameInitializer.IsGameStarted;
+        ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false; GameplayPersistence.Tick();
+        object scope; GameplayPersistence.NativeSaveScopedPrefix(out scope);
+        string temporary = Path.Combine(NativeTempRoot(root), "move-boundary");
+        string native = Path.Combine(root, "Saves", "move-boundary");
+        string unrelated = Path.Combine(root, "metadata-outside-native-temp");
+        Directory.CreateDirectory(temporary); Directory.CreateDirectory(unrelated);
+        MethodInfo prepared = typeof(GameplayPersistence).GetMethod("NativeSnapshotPreparedPostfix");
+        MethodInfo move = typeof(GameplayPersistence).GetMethod("NativeSnapshotMovePrefix");
+        bool moved = false;
+        try
+        {
+            if (prepared != null) prepared.Invoke(null, new object[] { temporary });
+            string marker = Path.Combine(temporary, "IFZ.ModPack.snapshot");
+            string identity = File.Exists(marker) ? File.ReadAllText(marker) : null;
+            bool outsideRejected = false;
+            try { if (prepared != null) prepared.Invoke(null, new object[] { unrelated }); }
+            catch (TargetInvocationException e) when (e.InnerException is InvalidDataException) { outsideRejected = true; }
+            check("Gameplay save identity: metadata preparation rejects paths outside the actual native temporary root",
+                outsideRejected && !File.Exists(Path.Combine(unrelated, "IFZ.ModPack.snapshot")),
+                "metadata rename calls cannot write a save marker outside the pending native attempt");
+            bool passThrough = move == null || (bool)move.Invoke(null, new object[] { unrelated, unrelated + "-target" });
+            check("Gameplay save identity: unrelated native directory operations retain their original implementation",
+                passThrough && Directory.Exists(unrelated) && !Directory.Exists(unrelated + "-target"),
+                "compression, metadata rename and recursive helpers remain native operations");
+            if (identity != null) File.WriteAllText(marker, new string('f', 32));
+            bool invalidRejected = false;
+            try { if (move != null) move.Invoke(null, new object[] { temporary, native }); }
+            catch (TargetInvocationException e) when (e.InnerException is InvalidDataException) { invalidRejected = true; }
+            check("Gameplay save identity: a changed temporary identity is rejected before the target move",
+                invalidRejected && Directory.Exists(temporary) && !Directory.Exists(native),
+                "the source marker must belong to the pending native resource snapshot");
+            if (identity != null) File.WriteAllText(marker, identity);
+            Directory.CreateDirectory(Path.GetDirectoryName(native)); File.WriteAllText(native, "occupied");
+            bool refused = false;
+            try { if (move != null) move.Invoke(null, new object[] { temporary, native }); }
+            catch (TargetInvocationException e) when (e.InnerException is IOException || e.InnerException is UnauthorizedAccessException) { refused = true; }
+            check("Gameplay save identity: a real native rename failure propagates without copying or removing the prepared source",
+                refused && Directory.Exists(temporary) && File.ReadAllText(native) == "occupied",
+                "a file occupying the native target must make SaveGame report failure");
+            File.Delete(native);
+            bool runOriginal = move == null || (bool)move.Invoke(null, new object[] { temporary, native });
+            moved = !runOriginal && !Directory.Exists(temporary) && Directory.Exists(native);
+            check("Gameplay save identity: the scoped atomic native move preserves the prepared identity",
+                moved && identity != null && File.ReadAllText(Path.Combine(native, "IFZ.ModPack.snapshot")) == identity,
+                "successful rename skips the original copy-and-swallow helper");
+        }
+        finally
+        {
+            GameplayPersistence.NativeSavedPostfix(moved, native);
+            GameplayPersistence.NativeSaveTaskPostfix(scope, Task.FromResult(moved));
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = started;
+        }
+    }
+
+    private static void AtomicNativeReplacement(Action<string, bool, string> check, string root)
+    {
+        const string id = "atomic-native-replace";
+        Save(root, id);
+        string native = Path.Combine(root, "Saves", id);
+        string sidecar = Path.Combine(root, "IFZ.ModPack", "Saves", id, "gameplay.json");
+        string oldData = File.ReadAllText(Path.Combine(native, "data.json"));
+        string oldIdentity = File.ReadAllText(Path.Combine(native, "IFZ.ModPack.snapshot"));
+        string oldProgress = File.ReadAllText(sidecar);
+        foreach (bool blockOld in new[] { false, true })
+        {
+            Save(root, id);
+            oldData = File.ReadAllText(Path.Combine(native, "data.json"));
+            oldIdentity = File.ReadAllText(Path.Combine(native, "IFZ.ModPack.snapshot"));
+            oldProgress = File.ReadAllText(sidecar);
+            object scope; GameplayPersistence.NativeSaveScopedPrefix(out scope);
+            bool result = CommitNativeSave(root, id, 37f, false, !blockOld, blockOld);
+            GameplayPersistence.NativeSavedPostfix(result, native);
+            GameplayPersistence.NativeSaveTaskPostfix(scope, Task.FromResult(result));
+            bool oldIntact = File.Exists(Path.Combine(native, "data.json"))
+                && File.ReadAllText(Path.Combine(native, "data.json")) == oldData
+                && File.ReadAllText(Path.Combine(native, "IFZ.ModPack.snapshot")) == oldIdentity;
+            check(blockOld
+                    ? "Gameplay native replacement: failure to preserve the old directory leaves the complete previous save intact"
+                    : "Gameplay native replacement: failed candidate rename restores the complete old save after native finally cleanup",
+                !result && oldIntact && File.ReadAllText(sidecar) == oldProgress
+                    && !Directory.Exists(Path.Combine(NativeTempRoot(root), id)),
+                "result=" + result + " oldIntact=" + oldIntact + " targetExists=" + Directory.Exists(native)
+                    + " candidateExists=" + Directory.Exists(Path.Combine(NativeTempRoot(root), id)));
+        }
+        Save(root, id);
+        oldData = File.ReadAllText(Path.Combine(native, "data.json"));
+        oldIdentity = File.ReadAllText(Path.Combine(native, "IFZ.ModPack.snapshot"));
+        oldProgress = File.ReadAllText(sidecar);
+        object rejectedScope; GameplayPersistence.NativeSaveScopedPrefix(out rejectedScope);
+        bool candidateCommitted = CommitNativeSave(root, id, 37f);
+        GameplayPersistence.NativeSavedPostfix(false, native);
+        GameplayPersistence.NativeSaveTaskPostfix(rejectedScope, Task.FromResult(false));
+        check("Gameplay native replacement: a native failure after placement restores the previous snapshot instead of abandoning its backup",
+            candidateCommitted && File.ReadAllText(Path.Combine(native, "data.json")) == oldData
+                && File.ReadAllText(Path.Combine(native, "IFZ.ModPack.snapshot")) == oldIdentity
+                && File.ReadAllText(sidecar) == oldProgress,
+            "native initialization may fail after the move but before its saved signal");
+        object successScope; GameplayPersistence.NativeSaveScopedPrefix(out successScope);
+        bool replaced = CommitNativeSave(root, id, 37f);
+        GameplayPersistence.NativeSavedPostfix(replaced, native);
+        GameplayPersistence.NativeSaveTaskPostfix(successScope, Task.FromResult(replaced));
+        string newIdentity = File.Exists(Path.Combine(native, "IFZ.ModPack.snapshot"))
+            ? File.ReadAllText(Path.Combine(native, "IFZ.ModPack.snapshot")) : null;
+        check("Gameplay native replacement: success commits the new native snapshot and matching progress before removing its old backup",
+            replaced && (float)JObject.Parse(File.ReadAllText(Path.Combine(native, "data.json")))["Resources"][0]["value"] == 37f
+                && newIdentity != null && newIdentity != oldIdentity
+                && (string)JObject.Parse(File.ReadAllText(sidecar))["NativeSnapshotId"] == newIdentity
+                && Directory.GetDirectories(NativeTempRoot(root), ".ifz-previous-*").Length == 0,
+            "the subsequent original helper call must not copy a source already committed by the deletion boundary");
+        object retainedScope; GameplayPersistence.NativeSaveScopedPrefix(out retainedScope);
+        bool retainedCommit = CommitNativeSave(root, id, 49f);
+        string retainedId = File.ReadAllText(Path.Combine(native, "IFZ.ModPack.snapshot"));
+        string retainedBackup = Path.Combine(NativeTempRoot(root), ".ifz-previous-" + retainedId);
+        using (var locked = new FileStream(Path.Combine(retainedBackup, "data.json"), FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            GameplayPersistence.NativeSavedPostfix(retainedCommit, native);
+            GameplayPersistence.NativeSaveTaskPostfix(retainedScope, Task.FromResult(retainedCommit));
+        }
+        check("Gameplay native replacement: old-backup cleanup failure retains recovery material without failing the complete new save",
+            retainedCommit && Directory.Exists(retainedBackup)
+                && (float)JObject.Parse(File.ReadAllText(Path.Combine(native, "data.json")))["Resources"][0]["value"] == 49f
+                && (string)JObject.Parse(File.ReadAllText(sidecar))["NativeSnapshotId"] == retainedId,
+            "the failed cleanup never removes or invalidates the new native snapshot and its matching progress");
+        Directory.Delete(retainedBackup, true);
+        object unrelatedScope; GameplayPersistence.NativeSaveScopedPrefix(out unrelatedScope);
+        string unrelated = Path.Combine(root, "unrelated-native-cleanup"); Directory.CreateDirectory(unrelated);
+        string temporary = Path.Combine(NativeTempRoot(root), "unrelated-delete-scope"); Directory.CreateDirectory(temporary);
+        GameplayPersistence.NativeSnapshotPreparedPostfix(temporary);
+        MethodInfo delete = typeof(GameplayPersistence).GetMethod("NativeSnapshotDeletePrefix");
+        bool runOriginal = delete == null || (bool)delete.Invoke(null, new object[] { unrelated });
+        check("Gameplay native replacement: unrelated directory cleanup retains native handling",
+            runOriginal && Directory.Exists(unrelated) && Directory.Exists(temporary),
+            "only the prepared slot's exact final target can enter replacement handling");
+        GameplayPersistence.NativeSavedPostfix(false, native);
+        GameplayPersistence.NativeSaveTaskPostfix(unrelatedScope, Task.FromResult(false));
+        Directory.Delete(temporary, true);
+    }
+
+    private static void SidecarWriteFailure(Action<string, bool, string> check, ModPackConfig config, string root)
+    {
+        bool started = ZenjectExtensions.Installers.GameInitializer.IsGameStarted;
+        float unscaledTime = UnityEngine.Time.unscaledTime;
+        var popupFields = new Dictionary<FieldInfo, object>();
+        foreach (string name in new[] { "_popup", "_settingsType", "_popupShow", "_settingsText", "_settingsAction", "_bindFailures" })
+        {
+            FieldInfo field = typeof(DecisionPanel).GetField(name, BindingFlags.Static | BindingFlags.NonPublic);
+            popupFields[field] = field.GetValue(null);
+        }
+        var popup = new DecisionRecoveryRegressionTests.Popup();
+        try
+        {
+            DecisionPanel.Reset(); DecisionRecoveryRegressionTests.Bind(popup);
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
+            GameplayPersistence.Tick();
+            GameplayPersistence.ResetSession();
+            ContractBoard.Arm(config.Contracts, 1);
+            ContractBoard.OnDay(2, -1f, -1f, -1f, -1, 200f);
+            Controllers.Time.TimeController.Day = 2; Controllers.Time.TimeController.GameplayTime = 200f;
+            Save(root, "sidecar-failure");
+            string directory = Path.Combine(root, "IFZ.ModPack", "Saves", "sidecar-failure");
+            string path = Path.Combine(directory, "gameplay.json");
+            string pending = File.ReadAllText(path);
+            float ammo = 0f;
+            ContractBoard.RewardSink = delegate(string resource, float amount) { ammo += amount; return true; };
+            ContractBoard.OnDay(5, -1f, -1f, -1f, -1, 500f);
+            Controllers.Time.TimeController.Day = 5; Controllers.Time.TimeController.GameplayTime = 500f;
+            check("Gameplay save identity: the native overwrite starts after the pending chore was paid",
+                ammo == 30f && ContractBoard.Completed == 1 && JObject.Parse(pending)["Contracts"]["Active"].Type == JTokenType.Object,
+                "one completed reward must already be present in the native snapshot");
+            object scope; GameplayPersistence.NativeSaveScopedPrefix(out scope);
+            CommitNativeSave(root, "sidecar-failure", ammo);
+            using (var locked = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Task<bool> completion = Task.Run(delegate
+                {
+                    GameplayPersistence.NativeSavedPostfix(true, Path.Combine(root, "Saves", "sidecar-failure"));
+                    return true;
+                });
+                GameplayPersistence.NativeSaveTaskPostfix(scope, completion);
+                completion.GetAwaiter().GetResult();
+            }
+            check("Gameplay save identity: a real sidecar replacement failure preserves the previous file",
+                File.ReadAllText(path) == pending, "FileShare.Read denies replacement after the native directory was committed");
+            check("Gameplay save failure: asynchronous completion never opens a native popup off the main tick",
+                popup.Attempts == 0, "the worker only records the failed sidecar commit");
+            GameplayPersistence.Tick();
+            check("Gameplay save failure: a stopped world's next main tick explains the partial save in the native popup",
+                popup.Open && popup.Title != null && popup.Title.Contains("未保存")
+                    && popup.Body != null && popup.Body.Contains("重新保存"),
+                "the original game may report success, so the mod must visibly report its missing progress");
+            ammo = (float)JObject.Parse(File.ReadAllText(Path.Combine(root, "Saves", "sidecar-failure", "data.json")))["Resources"][0]["value"];
+            LoadNative("sidecar-failure"); ContractPatches.Tick();
+            check("Gameplay save identity: native success with a failed sidecar cannot replay a paid chore",
+                ammo == 30f && ContractBoard.Active == null && GameplayPersistence.LastLoadError.Length > 0,
+                "native ammo=" + ammo + " loadError=" + GameplayPersistence.LastLoadError);
+            popup.ResetPopup(); popup.Attempts = 0;
+            Save(root, "retry-success"); GameplayPersistence.Tick();
+            check("Gameplay save failure: a later complete save does not repeat an already delivered error",
+                popup.Attempts == 0, "success retires the pending failure without showing an invented success popup");
+
+            string legacyId = "legacy-prepare-failure";
+            CommitNativeSave(root, legacyId, 17f);
+            string legacyDirectory = Path.Combine(root, "IFZ.ModPack", "Saves", legacyId);
+            Directory.CreateDirectory(legacyDirectory);
+            string legacyPath = Path.Combine(legacyDirectory, "gameplay.json");
+            JObject oldLegacy = JObject.Parse(pending); oldLegacy.Remove("NativeSnapshotId");
+            File.WriteAllText(legacyPath, oldLegacy.ToString());
+            string oldNative = File.ReadAllText(Path.Combine(root, "Saves", legacyId, "data.json"));
+            string oldSidecar = File.ReadAllText(legacyPath);
+            GameplayPersistence.NativeSaveScopedPrefix(out scope);
+            bool committed = CommitNativeSave(root, legacyId, 30f, true);
+            GameplayPersistence.NativeSavedPostfix(committed, Path.Combine(root, "Saves", legacyId));
+            GameplayPersistence.NativeSaveTaskPostfix(scope, Task.FromResult(committed));
+            check("Gameplay save identity: legacy upgrade identity failure aborts before replacing native or sidecar data",
+                !committed && File.ReadAllText(legacyPath) == oldSidecar
+                    && File.ReadAllText(Path.Combine(root, "Saves", legacyId, "data.json")) == oldNative,
+                "a directory at the temporary marker path must make SaveGame report failure before its target move");
+
+            // Legacy files predate the identity marker. Their other history survives migration.
+            JObject legacy = JObject.Parse(pending); legacy.Remove("NativeSnapshotId");
+            legacy["Security"] = new JObject { ["Rating"] = 0.4f, ["LairsCleared"] = 4, ["LastDecayDay"] = 5 };
+            File.WriteAllText(path, legacy.ToString()); CommitNativeSave(root, "sidecar-failure", 30f);
+            bool loaded = GameplayPersistence.Load(directory, new object[0], 500f, 5, config);
+            check("Gameplay save identity: legacy migration keeps history while retiring an unbound payable chore",
+                loaded && ContractBoard.Active == null && ContractBoard.Issued == 1
+                    && SecurityControl.LairsCleared == 4 && Math.Abs(SecurityControl.Security - 0.4f) < 0.001f,
+                "an old active reward has no native generation proof and cannot be replayed");
+            Save(root, "notice-retry"); popup.ResetPopup(); popup.Fail = true; popup.Attempts = 0;
+            UnityEngine.Time.unscaledTime = 100f;
+            using (var locked = new FileStream(Path.Combine(root, "IFZ.ModPack", "Saves", "notice-retry", "gameplay.json"),
+                FileMode.Open, FileAccess.Read, FileShare.None)) Save(root, "notice-retry");
+            GameplayPersistence.Tick(); int firstAttempts = popup.Attempts;
+            UnityEngine.Time.unscaledTime = 101f; GameplayPersistence.Tick();
+            check("Gameplay save failure: an unavailable native warning does not retry every frame",
+                firstAttempts == 1 && popup.Attempts == 1, "the pending warning waits between native popup attempts");
+            popup.Fail = false; UnityEngine.Time.unscaledTime = 105f; GameplayPersistence.Tick();
+            check("Gameplay save failure: a temporarily unavailable native popup receives the retained warning after recovery",
+                popup.Open && popup.Attempts == 2 && popup.Title.Contains("未保存"),
+                "a failed native bind cannot consume the only visible save-failure notification");
+            popup.ResetPopup(); popup.Fail = true; popup.Attempts = 0; UnityEngine.Time.unscaledTime = 200f;
+            using (var locked = new FileStream(Path.Combine(root, "IFZ.ModPack", "Saves", "notice-retry", "gameplay.json"),
+                FileMode.Open, FileAccess.Read, FileShare.None)) Save(root, "notice-retry");
+            GameplayPersistence.Tick();
+            UnityEngine.Time.unscaledTime = 201f; Save(root, "notice-retry");
+            popup.Fail = false; UnityEngine.Time.unscaledTime = 205f; GameplayPersistence.Tick();
+            check("Gameplay save failure: complete recovery retires an undelivered warning before its next retry",
+                popup.Attempts == 1 && !popup.Open, "a later complete save clears the failed attempt's pending notification");
+            popup.Fail = true; popup.Attempts = 0; UnityEngine.Time.unscaledTime = 300f;
+            using (var locked = new FileStream(Path.Combine(root, "IFZ.ModPack", "Saves", "notice-retry", "gameplay.json"),
+                FileMode.Open, FileAccess.Read, FileShare.None)) Save(root, "notice-retry");
+            foreach (float time in new[] { 300f, 305f, 310f, 315f, 320f })
+            { UnityEngine.Time.unscaledTime = time; GameplayPersistence.Tick(); }
+            check("Gameplay save failure: a persistently unavailable popup has a bounded retry count",
+                popup.Attempts == 3, "after three spaced attempts the existing native notice line remains the fallback");
+            Save(root, "dispose-error");
+            popup.ResetPopup(); popup.Attempts = 0;
+            using (var locked = new FileStream(Path.Combine(root, "IFZ.ModPack", "Saves", "dispose-error", "gameplay.json"),
+                FileMode.Open, FileAccess.Read, FileShare.None)) Save(root, "dispose-error");
+            GameplayPersistence.RemoveAll(); GameplayPersistence.Tick();
+            check("Gameplay save failure: disposing persistence discards an undelivered prior-world warning",
+                popup.Attempts == 0, "removing the module cannot leak an old save failure into another session");
+        }
+        finally
+        {
+            DecisionPanel.Reset();
+            foreach (var field in popupFields) field.Key.SetValue(null, field.Value);
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = started;
+            UnityEngine.Time.unscaledTime = unscaledTime;
         }
     }
 }

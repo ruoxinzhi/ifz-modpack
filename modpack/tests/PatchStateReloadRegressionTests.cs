@@ -197,7 +197,7 @@ internal static class PatchStateReloadRegressionTests
             check("World lifecycle integration: native initialization clears old noise and horde reprieve",
                 NoiseHeat.Heat == 0f && NoiseHeat.Armed
                     && !ThreatDirector.IsSuppressed(100f) && ThreatDirector.Armed
-                    && HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") == 4,
+                    && HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") == 10,
                 "heat=" + NoiseHeat.Heat + " suppressed=" + ThreatDirector.IsSuppressed(100f));
 
             ZenjectExtensions.Installers.GameInitializer.IsGameStarted = true;
@@ -209,7 +209,7 @@ internal static class PatchStateReloadRegressionTests
             check("World lifecycle integration: returning to the menu clears world state without removing hooks",
                 NoiseHeat.Heat == 0f && NoiseHeat.Armed
                     && !ThreatDirector.IsSuppressed(100f) && ThreatDirector.Armed
-                    && HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") == 4,
+                    && HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") == 10,
                 "heat=" + NoiseHeat.Heat + " suppressed=" + ThreatDirector.IsSuppressed(100f));
         }
         finally

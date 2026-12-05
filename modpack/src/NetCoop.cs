@@ -962,8 +962,22 @@ namespace IFZ.ModPack
 
         public static void WriteSaveSnapshot(string directory, string snapshot)
         {
+            WriteSaveSnapshot(directory, snapshot, GameplayPersistence.ReadNativeSnapshotId(directory));
+        }
+
+        public static void WriteSaveSnapshot(string directory, string snapshot, string nativeSnapshotId)
+        {
             if (string.IsNullOrWhiteSpace(directory) || string.IsNullOrEmpty(snapshot))
                 throw new ArgumentException("A co-op snapshot and target directory are required");
+            if (nativeSnapshotId != null)
+            {
+                Guid parsed;
+                if (!Guid.TryParseExact(nativeSnapshotId, "N", out parsed))
+                    throw new InvalidDataException("Invalid native co-op checkpoint");
+                var paper = Newtonsoft.Json.Linq.JObject.Parse(snapshot);
+                paper["NativeSnapshotId"] = parsed.ToString("N");
+                snapshot = paper.ToString(Newtonsoft.Json.Formatting.Indented);
+            }
             Directory.CreateDirectory(directory);
             string path = Path.Combine(directory, CoopFile);
             string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -991,12 +1005,18 @@ namespace IFZ.ModPack
                 {
                     string path = Path.Combine(directory, CoopFile);
                     if (File.Exists(path))
+                    {
                         paper = Newtonsoft.Json.JsonConvert.DeserializeObject<CoopSave>(
                             File.ReadAllText(path, System.Text.Encoding.UTF8));
+                        string nativeSnapshotId = GameplayPersistence.ReadNativeSnapshotId(directory);
+                        if (paper != null && !string.Equals(paper.NativeSnapshotId, nativeSnapshotId, StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidDataException("Co-op progress does not match the native save checkpoint");
+                    }
                 }
             }
             catch (Exception e)
             {
+                paper = null;
                 ModPackLog.Warn("coop read failed: " + e.Message);
             }
 
@@ -1120,6 +1140,7 @@ namespace IFZ.ModPack
 
         private sealed class CoopSave
         {
+            public string NativeSnapshotId;
             public string WorldId;
             // Read-only compatibility with the shipped single-colony save shape.
             public Dictionary<string, float> Ledger;

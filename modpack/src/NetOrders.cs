@@ -181,7 +181,7 @@ namespace IFZ.ModPack
         /// </summary>
         public static bool MoveSelectedPrefix(object __instance, UnityEngine.Vector3 target)
         {
-            if (Active != null && !Active()) return true;
+            if (!IsGuest() && Active != null && !Active()) return true;
             if (_mirror == 0 && !Ready()) return false;
             if (_mirror == 0 && !GuardSelectionPrefix(__instance)) return false;
             return true;
@@ -241,7 +241,7 @@ namespace IFZ.ModPack
 
         public static bool IntentPrefix(object __instance, MethodBase __originalMethod, object[] __args)
         {
-            if (Active != null && !Active()) return true;
+            if (!IsGuest() && Active != null && !Active()) return true;
             if (_mirror == 0 && !Ready()) return false;
             if (_mirror > 0 || !GuardSelectionPrefix(__instance)) return _mirror > 0;
             string name = __originalMethod.Name;
@@ -292,7 +292,7 @@ namespace IFZ.ModPack
 
         public static bool ReturnAllPrefix(object __instance, ref bool __result)
         {
-            if (Active != null && !Active()) return true;
+            if (!IsGuest() && Active != null && !Active()) return true;
             if (_mirror == 0 && !Ready()) { __result = false; return false; }
             if (_mirror > 0 || CanControl == null) return true;
             IEnumerable groups = GameBridge.Member(__instance, "Squads") as IEnumerable;

@@ -172,7 +172,7 @@ internal static class NetRegressionTests
         previousProtocol.Tick(0.01f);
         check("network regression: a peer predating authoritative structure state is rejected before seating",
             previousProtocol.Phase == NetPhase.Dropped && previousProtocolSeats == 0,
-            "Production/repair authority and native ground orders require protocol 5 even within mod version 1.3.6");
+            "Depleted structures and exact repair costs require protocol 6 even within mod version 1.3.6");
         previousProtocol.Dispose();
 
         Link missingIdentityLink = new Link();

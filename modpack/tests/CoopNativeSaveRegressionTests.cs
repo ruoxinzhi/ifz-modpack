@@ -12,8 +12,24 @@ internal static class CoopNativeSaveRegressionTests
 
     private static object Persistence(string name, params object[] arguments)
     {
+        if (name == "NativeSavedPostfix" && arguments.Length == 2 && object.Equals(arguments[0], true))
+            CommitNativeSave((string)arguments[1]);
         return typeof(GameplayPersistence).GetMethod(name,
             BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic).Invoke(null, arguments);
+    }
+
+    private static void CommitNativeSave(string native)
+    {
+        string temporary = Path.Combine(UnityEngine.Application.persistentDataPath, "TempSaves", Path.GetFileName(native));
+        if (Directory.Exists(temporary)) Directory.Delete(temporary, true);
+        Directory.CreateDirectory(temporary);
+        File.WriteAllText(Path.Combine(temporary, "info.json"), "{}");
+        if (File.Exists(Path.Combine(native, "data.json")))
+            File.Copy(Path.Combine(native, "data.json"), Path.Combine(temporary, "data.json"));
+        GameplayPersistence.NativeSnapshotPreparedPostfix(temporary);
+        if (Directory.Exists(native) && GameplayPersistence.NativeSnapshotDeletePrefix(native)) Directory.Delete(native, true);
+        Directory.CreateDirectory(Path.GetDirectoryName(native));
+        if (GameplayPersistence.NativeSnapshotMovePrefix(temporary, native)) Directory.Move(temporary, native);
     }
 
     private static void Seed(float wood, string headquarters)
@@ -227,6 +243,7 @@ internal static class CoopNativeSaveRegressionTests
             check("Coop native save: a failed atomic commit retains the complete previous colony and purse",
                 rejected && EqualFiles(goodFiles, sidecarA) && Directory.GetFiles(sidecarA, "*.tmp").Length == 0,
                 "a locked save must report failure without truncating a valid snapshot or leaving temporary files");
+            CheckpointIsolation(check, root);
         }
         finally
         {
@@ -239,6 +256,67 @@ internal static class CoopNativeSaveRegressionTests
             ZenjectExtensions.Installers.GameInitializer.IsGameStarted = previousStarted;
             if (Directory.Exists(root)) Directory.Delete(root, true);
         }
+        GuestSaveAuthorityRegressionTests.Run(check);
+    }
+
+    private static void CheckpointIsolation(Action<string, bool, string> check, string root)
+    {
+        string native = Path.Combine(root, "Saves", "checkpoint");
+        string directory = Path.Combine(root, "IFZ.ModPack", "Saves", "checkpoint");
+        string marker = Path.Combine(native, "IFZ.ModPack.snapshot");
+        const string first = "11111111111111111111111111111111";
+        const string second = "22222222222222222222222222222222";
+        Directory.CreateDirectory(native);
+        File.WriteAllText(marker, first);
+        Seed(407f, "checkpoint-old-home");
+        var bound = Newtonsoft.Json.Linq.JObject.Parse(NetCoop.CaptureSaveSnapshot());
+        bound["NativeSnapshotId"] = first;
+        Directory.CreateDirectory(directory);
+        string path = Path.Combine(directory, "coop.json");
+        File.WriteAllText(path, bound.ToString());
+        check("Coop checkpoint: matching native generation restores the colony and purse",
+            Restore(directory, 407f, "checkpoint-old-home"), "the native marker and sidecar describe one save");
+
+        File.WriteAllText(marker, second);
+        NetCoop.Load(directory);
+        check("Coop checkpoint: replaced native generation refuses stale ownership and resources",
+            !NetCoop.HasSaveState && NetBases.Count == 0,
+            "an older cooperative sidecar cannot override a newer native save");
+        File.Delete(marker);
+        NetCoop.Load(directory);
+        check("Coop checkpoint: missing native marker refuses a previously bound snapshot",
+            !NetCoop.HasSaveState && NetBases.Count == 0,
+            "a failed marker write after native replacement cannot revive a previous colony");
+
+        bound.Remove("NativeSnapshotId"); File.WriteAllText(path, bound.ToString());
+        check("Coop checkpoint: legacy unbound saves retain their colony before migration",
+            Restore(directory, 407f, "checkpoint-old-home"), "neither file has a checkpoint marker");
+        File.WriteAllText(marker, second);
+        NetCoop.Load(directory);
+        check("Coop checkpoint: a new native checkpoint rejects an unbound legacy sidecar",
+            !NetCoop.HasSaveState && NetBases.Count == 0,
+            "the first upgraded save must not accept a retained legacy purse after I/O failure");
+
+        Seed(411f, "checkpoint-before-write");
+        Persistence("NativeSavePrefix"); Persistence("NativeSavedPostfix", true, native);
+        string prior = File.ReadAllText(path);
+        Seed(23f, "checkpoint-current-native");
+        Persistence("NativeSavePrefix");
+        Directory.Delete(native, true); Directory.CreateDirectory(native);
+        File.WriteAllText(Path.Combine(native, "data.json"), "{\"wood\":23}");
+        using (FileStream held = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+            Persistence("NativeSavedPostfix", true, native);
+        bool retained = File.ReadAllText(path) == prior;
+        NetCoop.Load(directory);
+        check("Coop checkpoint: native success followed by a locked cooperative sidecar cannot replay the old purse",
+            retained && !NetCoop.HasSaveState && NetBases.Count == 0
+                && (int)Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(Path.Combine(native, "data.json")))["wood"] == 23,
+            "the native directory was replaced and coop.json could not be replaced");
+
+        Seed(59f, "checkpoint-recovered-home");
+        Persistence("NativeSavePrefix"); Persistence("NativeSavedPostfix", true, native);
+        check("Coop checkpoint: a later successful commit restores normal colony saving",
+            Restore(directory, 59f, "checkpoint-recovered-home"), "the failed write does not poison the next checkpoint");
     }
 
     private static void MultiplayerToggle(Action<string, bool, string> check, ModPackConfig config)

@@ -14,6 +14,7 @@ namespace IFZ.ModPack
     public sealed class GameplayProgress
     {
         public int Schema = 1;
+        public string NativeSnapshotId;
         public InfectionProgress Infection;
         public VeteranProgress Veterancy;
         public SpecializationProgress Specialization;
@@ -122,6 +123,7 @@ namespace IFZ.ModPack
     {
         private const string HarmonyId = "ifz.modpack.gameplay.persistence";
         private const string FileName = "gameplay.json";
+        private const string NativeSnapshotFileName = "IFZ.ModPack.snapshot";
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
         private static readonly AsyncLocal<PendingSave> CurrentSave = new AsyncLocal<PendingSave>();
         private static readonly object SaveGuardLock = new object();
@@ -129,6 +131,7 @@ namespace IFZ.ModPack
         private static ModPackConfig _config;
         private static string _savesRoot, _nativeRoot, _loadingDirectory;
         private static string _lastLoadError = "";
+        private static SaveFailureNotice _pendingSaveError;
         private static bool _wasGameStarted, _observedWorldBoundary;
         private static FieldInfo _gameStartedField;
         private static int _generation;
@@ -138,7 +141,8 @@ namespace IFZ.ModPack
             public GameplayProgress Progress;
             public string CoopSnapshot;
             public bool ClearCoopSnapshot;
-            public string SavesRoot, NativeRoot;
+            public string SavesRoot, NativeRoot, TempRoot, PreparedDirectory, NativeSnapshotId;
+            public string PreviousDirectory, CommittedDirectory;
             public int Generation, Consumed, Finished;
             public Action CompleteSaveNotice;
         }
@@ -146,6 +150,13 @@ namespace IFZ.ModPack
         private sealed class SaveScope
         {
             public PendingSave Previous, Pending;
+        }
+
+        private sealed class SaveFailureNotice
+        {
+            public string Message;
+            public int Attempts;
+            public float RetryAt;
         }
 
         public static string LastLoadError { get { return _lastLoadError; } }
@@ -168,12 +179,31 @@ namespace IFZ.ModPack
             if (handler != null)
             {
                 applied += Patch(handler.GetMethod("SaveGame", BindingFlags.Public | BindingFlags.Static),
-                    "NativeSaveScopedPrefix", "NativeSaveTaskPostfix", "NativeSaveFinalizer");
+                    "NativeSaveAdmissionPrefix", "NativeSaveTaskPostfix", "NativeSaveFinalizer");
                 applied += Patch(handler.GetMethod("Init", BindingFlags.Public | BindingFlags.Static),
                     null, "NativeInitPostfix");
                 applied += Patch(handler.GetMethod("MarkLoadingSaveAsFinished", BindingFlags.Public | BindingFlags.Static),
                     null, "NativeLoadedPostfix");
+                applied += Patch(handler.GetMethod("SerializeSaveInfoByDirPath", BindingFlags.Public | BindingFlags.Static),
+                    null, "NativeSnapshotPreparedPostfix");
             }
+            Type directoryHelper = ReflectionUtil.FindType("DirectoryHelper");
+            if (directoryHelper != null)
+            {
+                applied += Patch(directoryHelper.GetMethod("MoveDirectory", BindingFlags.Public | BindingFlags.Static),
+                    "NativeSnapshotMovePrefix", null);
+                applied += Patch(directoryHelper.GetMethod("DeleteDirectory", BindingFlags.Public | BindingFlags.Static),
+                    "NativeSnapshotDeletePrefix", null);
+            }
+            Type autosave = ReflectionUtil.FindType("AutoSaveController");
+            if (autosave != null) applied += Patch(autosave.GetMethod("TryRunAutoSave", BindingFlags.Instance | BindingFlags.Public),
+                "NativeAutoSavePrefix", null);
+            Type saveWindow = ReflectionUtil.FindType("UI.EscMenu.SaveWindow");
+            if (saveWindow != null) applied += Patch(saveWindow.GetMethod("OnSaveBtnClicked", BindingFlags.Instance | BindingFlags.NonPublic),
+                "NativeManualSavePrefix", null);
+            Type migration = ReflectionUtil.FindType("Controllers.Time.MigrationConvoyController");
+            if (migration != null) applied += Patch(migration.GetMethod("ShowStartMigrationPopup", BindingFlags.Instance | BindingFlags.Public),
+                "NativeMigrationPrefix", null);
             Type saved = ReflectionUtil.FindType("Serialization.OnSavedSignal");
             if (saved != null)
             {
@@ -188,7 +218,7 @@ namespace IFZ.ModPack
                     if (result && target) applied += Patch(constructor, null, "NativeSavedPostfix");
                 }
             }
-            if (applied < 4) ModPackLog.Warn("gameplay persistence: native save hooks incomplete (" + applied + "/4)");
+            if (applied < 10) ModPackLog.Warn("gameplay persistence: native save hooks incomplete (" + applied + "/10)");
             return applied;
         }
 
@@ -216,15 +246,15 @@ namespace IFZ.ModPack
             PendingSave pending = null;
             if (_config != null && _config.Enabled)
             {
+                pending = new PendingSave { Generation = Volatile.Read(ref _generation), NativeSnapshotId = Guid.NewGuid().ToString("N") };
                 try
                 {
                     CacheRoots();
-                    pending = new PendingSave
-                    {
-                        SavesRoot = _savesRoot, NativeRoot = _nativeRoot,
-                        Generation = Volatile.Read(ref _generation),
-                        CompleteSaveNotice = NetPatches.BeginHostSaveNotice()
-                    };
+                    pending.SavesRoot = _savesRoot; pending.NativeRoot = _nativeRoot;
+                    string temporary = ReadStatic(SaveHandlerType(), "SavesTempPath") as string;
+                    if (string.IsNullOrWhiteSpace(temporary)) throw new InvalidDataException("Native temporary save root is unavailable");
+                    pending.TempRoot = Path.GetFullPath(temporary).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    pending.CompleteSaveNotice = NetPatches.BeginHostSaveNotice();
                     lock (SaveGuardLock) InFlightSaves.Add(pending);
                 }
                 catch (Exception e) { ModPackLog.Warn("save roots could not be resolved: " + e.Message); }
@@ -262,6 +292,59 @@ namespace IFZ.ModPack
             __state = scope;
             NativeSavePrefix();
             scope.Pending = CurrentSave.Value;
+        }
+
+        private static bool GuestSaveBlocked()
+        {
+            return _config != null && _config.Enabled && !NetPatches.WorldAuthority;
+        }
+
+        private static void ExplainGuestSave()
+        {
+            const string message = "本房间的地图、基地和联机进度由房主统一保存。请让房主保存后再离开；客机不会写入或覆盖本地存档。";
+            if (!DecisionPanel.ShowMessage(message, "联机存档", "知道了", null))
+                NetPatches.PushNotice(message, 8f);
+        }
+
+        public static bool NativeSaveAdmissionPrefix(bool autoSave, out object __state, ref Task<bool> __result)
+        {
+            if (!GuestSaveBlocked())
+            {
+                NativeSaveScopedPrefix(out __state);
+                return true;
+            }
+            // Even a disconnected guest owns only a shadow world. Never overwrite a
+            // local authoritative city slot, and do not start a native save scope.
+            __state = new SaveScope { Previous = CurrentSave.Value };
+            __result = Task.FromResult(false);
+            if (!autoSave) ExplainGuestSave();
+            return false;
+        }
+
+        public static bool NativeAutoSavePrefix(object __instance)
+        {
+            if (!GuestSaveBlocked()) return true;
+            FieldInfo pending = __instance == null ? null : __instance.GetType().GetField("_needToSave",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            if (pending != null) pending.SetValue(__instance, false);
+            return false;
+        }
+
+        public static bool NativeManualSavePrefix(ref Task __result)
+        {
+            if (!GuestSaveBlocked()) return true;
+            ExplainGuestSave();
+            __result = Task.CompletedTask;
+            return false;
+        }
+
+        public static bool NativeMigrationPrefix()
+        {
+            if (!GuestSaveBlocked()) return true;
+            const string message = "迁徙会切换地图并先保存当前世界，客机不能单独执行。请先与房主商量，由房主保存并安排后续游戏。";
+            if (!DecisionPanel.ShowMessage(message, "联机迁徙", "知道了", null))
+                NetPatches.PushNotice(message, 8f);
+            return false;
         }
 
         public static void NativeSaveScopedPostfix(object __state)
@@ -308,11 +391,129 @@ namespace IFZ.ModPack
             if (pending.CompleteSaveNotice != null) pending.CompleteSaveNotice();
         }
 
+        public static void NativeSnapshotPreparedPostfix(string dirPath)
+        {
+            PendingSave pending = CurrentSave.Value;
+            if (pending == null) return; // Save-info renames outside SaveGame retain native behavior.
+            string temporary = Path.GetFullPath(dirPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (pending.Generation != Volatile.Read(ref _generation) || pending.TempRoot == null
+                || !string.Equals(Path.GetDirectoryName(temporary), pending.TempRoot, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Native save preparation is outside its temporary save root");
+            // This callback runs inside SaveGame's try, before it deletes the old target.
+            // Let I/O failures reach its catch so legacy native/sidecar pairs stay untouched.
+            File.WriteAllText(Path.Combine(temporary, NativeSnapshotFileName), pending.NativeSnapshotId, new UTF8Encoding(false));
+            pending.PreparedDirectory = temporary;
+        }
+
+        public static bool NativeSnapshotDeletePrefix(string targetDir)
+        {
+            PendingSave pending = CurrentSave.Value;
+            string target;
+            if (!NativeSnapshotTarget(pending, targetDir, out target)) return true;
+            ValidatePreparedSnapshot(pending);
+            string previous = Path.Combine(pending.TempRoot, ".ifz-previous-" + pending.NativeSnapshotId);
+            // Intercept the native delete before it can partially erase a locked old
+            // save. Keep it outside Saves so native UI never lists it as another slot.
+            Directory.Move(target, previous);
+            pending.PreviousDirectory = previous;
+            try { Directory.Move(pending.PreparedDirectory, target); }
+            catch (Exception moveError)
+            {
+                try { Directory.Move(previous, target); pending.PreviousDirectory = null; }
+                catch (Exception restoreError)
+                {
+                    ModPackLog.Warn("native save replacement failed; previous save retained at " + previous);
+                    throw new IOException("Native save replacement and restoration failed; previous save retained at " + previous,
+                        new AggregateException(moveError, restoreError));
+                }
+                throw;
+            }
+            pending.CommittedDirectory = target;
+            return false;
+        }
+
+        private static bool NativeSnapshotTarget(PendingSave pending, string targetDir, out string target)
+        {
+            target = null;
+            if (pending == null || pending.PreparedDirectory == null) return false;
+            try { target = Path.GetFullPath(targetDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)); }
+            catch { return false; }
+            return string.Equals(Path.GetDirectoryName(target), pending.NativeRoot, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(Path.GetFileName(pending.PreparedDirectory), Path.GetFileName(target), StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void ValidatePreparedSnapshot(PendingSave pending)
+        {
+            if (pending.Generation != Volatile.Read(ref _generation)
+                || !string.Equals(ReadSnapshotIdFile(Path.Combine(pending.PreparedDirectory, NativeSnapshotFileName)),
+                    pending.NativeSnapshotId, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Native temporary save identity does not match the pending snapshot");
+        }
+
+        public static bool NativeSnapshotMovePrefix(string sourceDir, string targetDir)
+        {
+            PendingSave pending = CurrentSave.Value;
+            string source, target;
+            if (!NativeSnapshotTarget(pending, targetDir, out target)) return true;
+            try { source = Path.GetFullPath(sourceDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)); }
+            catch { return true; } // Unrelated native helper calls keep their original error handling.
+            if (!string.Equals(source, pending.PreparedDirectory, StringComparison.OrdinalIgnoreCase)) return true;
+            if (string.Equals(target, pending.CommittedDirectory, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.Equals(ReadSnapshotIdFile(Path.Combine(target, NativeSnapshotFileName)),
+                    pending.NativeSnapshotId, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Committed native save identity changed before completion");
+                return false;
+            }
+            ValidatePreparedSnapshot(pending);
+            // New slots have no old directory to intercept. Rename their complete
+            // prepared snapshot and propagate any failure to native SaveGame.
+            Directory.Move(source, target);
+            pending.CommittedDirectory = target;
+            return false;
+        }
+
+        private static void RestorePreviousSnapshot(PendingSave pending)
+        {
+            if (pending.PreviousDirectory == null) return;
+            try
+            {
+                if (!string.Equals(ReadSnapshotIdFile(Path.Combine(pending.CommittedDirectory, NativeSnapshotFileName)),
+                    pending.NativeSnapshotId, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("The failed native candidate is no longer the current snapshot");
+                Directory.Move(pending.CommittedDirectory, pending.PreparedDirectory);
+                try { Directory.Move(pending.PreviousDirectory, pending.CommittedDirectory); }
+                catch
+                {
+                    // Keep both complete copies if restoration itself fails. The native
+                    // finally has already run and must not erase this recovery material.
+                    if (!Directory.Exists(pending.CommittedDirectory) && !File.Exists(pending.CommittedDirectory))
+                        Directory.Move(pending.PreparedDirectory, pending.CommittedDirectory);
+                    throw;
+                }
+                pending.PreviousDirectory = null;
+                try { Directory.Delete(pending.PreparedDirectory, true); }
+                catch (Exception e) { ModPackLog.Warn("failed native candidate cleanup retained at " + pending.PreparedDirectory + ": " + e.Message); }
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("native save restoration failed; previous save retained at " + pending.PreviousDirectory + ": " + e.Message);
+            }
+        }
+
+        private static void DeletePreviousSnapshot(PendingSave pending)
+        {
+            if (pending.PreviousDirectory == null) return;
+            try { Directory.Delete(pending.PreviousDirectory, true); pending.PreviousDirectory = null; }
+            catch (Exception e) { ModPackLog.Warn("completed native save retained its previous copy at " + pending.PreviousDirectory + ": " + e.Message); }
+        }
+
         public static void NativeSavedPostfix(bool result, string targetSaveFolderPath)
         {
             PendingSave pending = CurrentSave.Value;
             CurrentSave.Value = null;
             if (pending == null || Interlocked.Exchange(ref pending.Consumed, 1) != 0) return;
+            if (!result) RestorePreviousSnapshot(pending);
             CompleteSave(pending);
             if (pending.Generation != Volatile.Read(ref _generation) || !result) return;
             string directory;
@@ -326,18 +527,46 @@ namespace IFZ.ModPack
                 directory = NetCoop.ResolveSaveDirectory(pending.SavesRoot, Path.GetFileName(native), false, null, false);
                 if (directory == null) throw new InvalidDataException("Native save identity is invalid");
             }
-            catch (Exception e) { ModPackLog.Warn("mod progress was not saved: " + e.Message); return; }
+            catch (Exception e) { ReportSaveFailure("mod progress was not saved: " + e.Message); return; }
+            string snapshotId;
+            try
+            {
+                snapshotId = ReadNativeSnapshotId(directory);
+                if (pending.PreparedDirectory == null || !string.Equals(snapshotId, pending.NativeSnapshotId, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Native save does not contain its prepared snapshot identity");
+            }
+            catch (Exception e)
+            {
+                ReportSaveFailure("mod progress was not saved: native snapshot identity could not be verified: " + e.Message);
+                return;
+            }
+            bool saved = true;
             if (pending.Progress != null)
             {
+                pending.Progress.NativeSnapshotId = snapshotId;
                 try { WriteAtomic(directory, pending.Progress); }
-                catch (Exception e) { ModPackLog.Warn("gameplay progress was not saved: " + e.Message); }
+                catch (Exception e) { saved = false; ReportSaveFailure("gameplay progress was not saved: " + e.Message); }
             }
             try
             {
-                if (pending.CoopSnapshot != null) NetCoop.WriteSaveSnapshot(directory, pending.CoopSnapshot);
+                if (pending.CoopSnapshot != null) NetCoop.WriteSaveSnapshot(directory, pending.CoopSnapshot, snapshotId);
                 else if (pending.ClearCoopSnapshot) NetCoop.DeleteSaveSnapshot(directory);
             }
-            catch (Exception e) { ModPackLog.Warn("co-op progress was not saved: " + e.Message); }
+            catch (Exception e) { saved = false; ReportSaveFailure("co-op progress was not saved: " + e.Message); }
+            if (saved)
+            {
+                Interlocked.Exchange(ref _pendingSaveError, null);
+                DeletePreviousSnapshot(pending);
+            }
+            else if (pending.PreviousDirectory != null)
+                ModPackLog.Warn("partial mod save retained the previous native snapshot at " + pending.PreviousDirectory);
+        }
+
+        private static void ReportSaveFailure(string detail)
+        {
+            ModPackLog.Warn(detail);
+            Interlocked.Exchange(ref _pendingSaveError,
+                new SaveFailureNotice { Message = "原版存档已保存，但本次模组玩法或联机进度未完整保存。请检查磁盘空间、存档目录权限和文件占用，排除问题后重新保存。现在读档不会恢复与原版存档不匹配的模组进度。" });
         }
 
         private static void WriteAtomic(string directory, GameplayProgress progress)
@@ -352,6 +581,35 @@ namespace IFZ.ModPack
                 else File.Move(temporary, path);
             }
             finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        }
+
+        internal static string ReadNativeSnapshotId(string sidecarDirectory)
+        {
+            string id = Path.GetFileName(Path.GetFullPath(sidecarDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            string marker = Path.Combine(UnityEngine.Application.persistentDataPath, "Saves", id, NativeSnapshotFileName);
+            return ReadSnapshotIdFile(marker);
+        }
+
+        private static string ReadSnapshotIdFile(string marker)
+        {
+            try
+            {
+                using (var stream = new FileStream(marker, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (stream.Length != 32) throw new InvalidDataException("Invalid native snapshot identity");
+                    using (var reader = new StreamReader(stream, Encoding.UTF8, false))
+                    {
+                        string snapshotId = reader.ReadToEnd();
+                        Guid parsed;
+                        if (!Guid.TryParseExact(snapshotId, "N", out parsed))
+                            throw new InvalidDataException("Invalid native snapshot identity");
+                        return snapshotId;
+                    }
+                }
+            }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
         }
 
         public static void NativeInitPostfix()
@@ -383,6 +641,16 @@ namespace IFZ.ModPack
 
         public static void Tick()
         {
+            SaveFailureNotice notice = Volatile.Read(ref _pendingSaveError);
+            float now = UnityEngine.Time.unscaledTime;
+            if (notice != null && notice.Attempts < 3 && now >= notice.RetryAt)
+            {
+                notice.Attempts++;
+                notice.RetryAt = now + 5f;
+                if (DecisionPanel.ShowMessage(notice.Message, "模组进度未保存", "知道了", null))
+                    Interlocked.CompareExchange(ref _pendingSaveError, null, notice);
+                else NetPatches.PushNotice(notice.Message, 8f);
+            }
             if (_config == null || !_config.Enabled || _gameStartedField == null) return;
             bool started = object.Equals(_gameStartedField.GetValue(null), true);
             if (_wasGameStarted && !started)
@@ -425,6 +693,15 @@ namespace IFZ.ModPack
                 var progress = JsonConvert.DeserializeObject<GameplayProgress>(File.ReadAllText(path, Encoding.UTF8),
                     new JsonSerializerSettings { TypeNameHandling = TypeNameHandling.None, MaxDepth = 16 });
                 Validate(progress);
+                string nativeSnapshotId = ReadNativeSnapshotId(directory);
+                if (!string.Equals(progress.NativeSnapshotId, nativeSnapshotId, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Gameplay progress belongs to another native save snapshot");
+                if (nativeSnapshotId == null && progress.Contracts != null && progress.Contracts.Active != null)
+                {
+                    // Legacy rewards have no proof of which native resource balance includes them.
+                    progress.Contracts.Active = null;
+                    ModPackLog.Warn("legacy gameplay save migrated: unbound active chore cancelled; historical progress retained");
+                }
                 var index = new Dictionary<string, object>(StringComparer.Ordinal);
                 if (people != null)
                 {
@@ -510,9 +787,9 @@ namespace IFZ.ModPack
         private static object ReadStatic(Type type, string name)
         {
             if (type == null) return null;
-            PropertyInfo property = type.GetProperty(name, BindingFlags.Public | BindingFlags.Static);
+            PropertyInfo property = type.GetProperty(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
             if (property != null) return property.GetValue(null, null);
-            FieldInfo field = type.GetField(name, BindingFlags.Public | BindingFlags.Static);
+            FieldInfo field = type.GetField(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
             return field == null ? null : field.GetValue(null);
         }
 
@@ -532,6 +809,9 @@ namespace IFZ.ModPack
         private static void Validate(GameplayProgress data)
         {
             if (data == null || data.Schema != 1) throw new InvalidDataException("Unsupported gameplay progress schema");
+            Guid nativeSnapshotId;
+            if (data.NativeSnapshotId != null && !Guid.TryParseExact(data.NativeSnapshotId, "N", out nativeSnapshotId))
+                throw new InvalidDataException("Invalid saved native snapshot identity");
             InfectionProgress infection = data.Infection;
             VeteranProgress veteran = data.Veterancy;
             SpecializationProgress spec = data.Specialization;
@@ -618,6 +898,7 @@ namespace IFZ.ModPack
         {
             RemoveHooks();
             _config = null; _loadingDirectory = null;
+            Interlocked.Exchange(ref _pendingSaveError, null);
             _wasGameStarted = _observedWorldBoundary = false; _gameStartedField = null;
             Interlocked.Increment(ref _generation);
             CurrentSave.Value = null;

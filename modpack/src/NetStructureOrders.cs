@@ -23,15 +23,26 @@ namespace IFZ.ModPack
             public float Time, ProductionProgress, ProductionLimit, RepairProgress, Hp;
             public float SentAt;
             public bool CanCancel, HasProduction;
+            public readonly Dictionary<string, float> RepairCosts = new Dictionary<string, float>(StringComparer.Ordinal);
+            public readonly Dictionary<string, int> RepairRemaining = new Dictionary<string, int>(StringComparer.Ordinal);
+            public readonly Dictionary<string, int> RepairTotal = new Dictionary<string, int>(StringComparer.Ordinal);
+            public readonly Dictionary<string, int> RepairUsed = new Dictionary<string, int>(StringComparer.Ordinal);
+            public readonly Dictionary<string, int> RepairCrates = new Dictionary<string, int>(StringComparer.Ordinal);
+        }
+        private sealed class RepairPresentation
+        {
+            public object Structure, Work;
+            public State State;
         }
         private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
         private const string HarmonyId = "ifz.modpack.structure-orders";
-        private const int MaxStates = 16384, BatchSize = 32;
+        private const int MaxStates = 16384, BatchSize = 32, MaxRepairResources = 256;
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
         private static readonly Dictionary<string, State> Last = new Dictionary<string, State>(StringComparer.Ordinal);
         private static readonly Dictionary<string, State> Pending = new Dictionary<string, State>(StringComparer.Ordinal);
         private static readonly Queue<string> PendingKeys = new Queue<string>();
         private static readonly Dictionary<string, object> CandidateIndex = new Dictionary<string, object>(StringComparer.Ordinal);
+        private static readonly Dictionary<string, RepairPresentation> RepairDisplays = new Dictionary<string, RepairPresentation>(StringComparer.Ordinal);
         private static List<object> _candidates;
         private static float _refreshAt;
         private static readonly string[] Controllers = { "BuildingsController", "FarmlandsController",
@@ -55,6 +66,7 @@ namespace IFZ.ModPack
             count += Hook("UI.InfoPanels.NewStructurePanelInfo", "OnRepairCallback", "RepairPrefix");
             count += Hook("UI.InfoPanels.NewStructurePanelInfo", "OnRepairAllCallback", "RepairAllPrefix");
             count += Hook("UI.InfoPanels.StructureInRepairPanelInfo", "OnCancelButtonClicked", "CancelRepairPrefix");
+            count += Hook("UI.InfoPanels.StructureInRepairPanelInfo", "UpdateCostProgress", "RepairCostProgressPrefix");
             count += Hook("Gameplay.Production.ProductionWork", "ChangeProduction", "MutationPrefix");
             count += Hook("Gameplay.Production.ProductionWork", "CancelNextProduction", "MutationPrefix");
             count += Hook("Gameplay.Rebuilding.Structure", "StartRepairing", "MutationPrefix");
@@ -80,16 +92,33 @@ namespace IFZ.ModPack
         public static void Reset()
         {
             Last.Clear(); Pending.Clear(); PendingKeys.Clear(); CandidateIndex.Clear(); _candidates = null; _refreshAt = 0f;
+            RepairDisplays.Clear();
             _clock = _fullClock = 0f; _cursor = _mirror = 0;
         }
         private static bool IsActive() { return Active != null && Active(); }
         private static bool IsGuest() { return GuestMode != null && GuestMode(); }
-        public static bool MutationPrefix() { return _mirror > 0 || !IsActive() || !IsGuest(); }
-        public static bool SimulationPrefix() { return !IsActive() || !IsGuest(); }
+        public static bool MutationPrefix() { return _mirror > 0 || !IsGuest(); }
+        public static bool SimulationPrefix() { return !IsGuest(); }
+
+        public static void RepairCostProgressPrefix(object __0, object __1, ref float __2, ref float __3)
+        {
+            if (!IsGuest() || __0 == null || __1 == null) return;
+            string key = Key(__0); RepairPresentation display;
+            if (key == null || !RepairDisplays.TryGetValue(key, out display)
+                || !ReferenceEquals(display.Structure, __0)
+                || !ReferenceEquals(display.Work, GameBridge.Member(__0, "RepairWork"))) return;
+            string resource = __1.ToString(); int total, used, crates;
+            if (!display.State.RepairTotal.TryGetValue(resource, out total)) return;
+            display.State.RepairUsed.TryGetValue(resource, out used);
+            display.State.RepairCrates.TryGetValue(resource, out crates);
+            // ResourceUsed also counts delivered crates. Override only the native UI's
+            // arguments; guest containers remain untouched for transport and refunds.
+            __2 = (long)used + crates; __3 = total;
+        }
 
         public static bool ProductionPrefix(object __instance, object __0, bool __1)
         {
-            if (!IsActive() || _mirror > 0) return true;
+            if (_mirror > 0 || !IsActive() && !IsGuest()) return true;
             object work = GameBridge.Member(__instance, "_productionWork");
             object recipe = GameBridge.Member(__0, "ProductionData");
             // Locked bars only open native research information; they do not edit work.
@@ -104,12 +133,12 @@ namespace IFZ.ModPack
         public static bool RepairAllPrefix(object __instance) { return RepairFromPanel(__instance, true); }
         private static bool RepairFromPanel(object panel, bool all)
         {
-            if (!IsActive() || _mirror > 0) return true;
+            if (_mirror > 0 || !IsActive() && !IsGuest()) return true;
             return Route(GameBridge.Member(panel, "Structure") ?? GameBridge.Member(panel, "_displayedStructure"), Repair, "", all);
         }
         public static bool CancelRepairPrefix(object __instance)
         {
-            if (!IsActive() || _mirror > 0) return true;
+            if (_mirror > 0 || !IsActive() && !IsGuest()) return true;
             object work = GameBridge.Member(__instance, "_displayedWork");
             return Route(GameBridge.Member(work, "Structure") ?? GameBridge.Member(__instance, "Structure"), CancelRepair, "", false);
         }
@@ -253,7 +282,22 @@ namespace IFZ.ModPack
                 || a.RepairState != b.RepairState || a.CanCancel != b.CanCancel || Math.Abs(a.Hp - b.Hp) >= 0.05f
                 || Math.Abs(a.Time - b.Time) >= 0.05f || Math.Abs(a.ProductionProgress - b.ProductionProgress) >= 0.002f
                 || Math.Abs(a.ProductionLimit - b.ProductionLimit) >= 0.002f
-                || Math.Abs(a.RepairProgress - b.RepairProgress) >= 0.002f;
+                || Math.Abs(a.RepairProgress - b.RepairProgress) >= 0.002f || RepairCostsChanged(a, b)
+                || WorkLedgerChanged(a.RepairRemaining, b.RepairRemaining) || WorkLedgerChanged(a.RepairTotal, b.RepairTotal)
+                || WorkLedgerChanged(a.RepairUsed, b.RepairUsed) || WorkLedgerChanged(a.RepairCrates, b.RepairCrates);
+        }
+        private static bool RepairCostsChanged(State a, State b)
+        {
+            if (a.RepairCosts.Count != b.RepairCosts.Count) return true;
+            foreach (var cost in a.RepairCosts)
+            { float previous; if (!b.RepairCosts.TryGetValue(cost.Key, out previous) || cost.Value != previous) return true; }
+            return false;
+        }
+        private static bool WorkLedgerChanged(Dictionary<string, int> a, Dictionary<string, int> b)
+        {
+            if (a.Count != b.Count) return true;
+            foreach (var cost in a) { int previous; if (!b.TryGetValue(cost.Key, out previous) || cost.Value != previous) return true; }
+            return false;
         }
         private static State Describe(object structure)
         {
@@ -262,14 +306,30 @@ namespace IFZ.ModPack
             if (string.IsNullOrEmpty(key) || NetCoop.OwnerOfStructure(structure) == null) return null;
             object work = GameBridge.Member(structure, "ProductionWork"), repair = GameBridge.Member(structure, "RepairWork");
             object machine = GameBridge.Member(structure, "StateMachine");
-            return new State { Key = key, Draft = Id(GameBridge.Member(structure, "Draft")),
+            var state = new State { Key = key, Draft = Id(GameBridge.Member(structure, "Draft")),
                 Current = Id(GameBridge.Member(work, "ProductionData")), Next = Id(GameBridge.Member(work, "NextProductionData")),
                 Time = Number(work, "CurrentProductionTime"), ProductionProgress = Number(work, "Progress"),
                 ProductionLimit = Number(work, "ProductionLimit"),
                 HasProduction = work != null, RepairState = (byte)(Flag(machine, "IsRepairing") ? 2
-                    : Flag(machine, "IsRuined") ? 3 : Flag(machine, "IsCompleted") ? 1 : 0),
+                    : Flag(machine, "IsRuined") ? 3 : Flag(machine, "IsCompleted") ? 1 : IsState(machine, "Depleted") ? 4 : 0),
                 RepairProgress = Number(repair, "Progress"), CanCancel = Flag(repair, "CanCancel"),
                 Hp = Number(GameBridge.Member(structure, "Health"), "Hp") };
+            IDictionary costs = InvokeOptional(structure, "GetRepairCost") as IDictionary;
+            if (costs != null) foreach (DictionaryEntry cost in costs)
+                state.RepairCosts.Add(cost.Key.ToString(), Math.Max(0f, Convert.ToSingle(cost.Value)));
+            ReadWorkLedger(repair, "Cost", state.RepairRemaining);
+            ReadWorkLedger(repair, "TotalCost", state.RepairTotal);
+            ReadWorkLedger(repair, "UsedResources", state.RepairUsed);
+            object container = GameBridge.Member(structure, "ResourcesContainer");
+            IDictionary totals = GameBridge.Member(repair, "TotalCost") as IDictionary;
+            if (totals != null) foreach (DictionaryEntry entry in totals)
+                state.RepairCrates.Add(entry.Key.ToString(), Convert.ToInt32(InvokeOptional(container, "GetCratesCount", entry.Key) ?? 0));
+            return state;
+        }
+        private static void ReadWorkLedger(object work, string field, Dictionary<string, int> ledger)
+        {
+            IDictionary source = GameBridge.Member(work, field) as IDictionary;
+            if (source != null) foreach (DictionaryEntry entry in source) ledger.Add(entry.Key.ToString(), Convert.ToInt32(entry.Value));
         }
         private static List<NetMessage> Pack(List<State> states)
         {
@@ -281,11 +341,30 @@ namespace IFZ.ModPack
                 {
                     State s = states[i]; writer.Text(s.Key).Text(s.Draft).Bool(s.HasProduction).Text(s.Current).Text(s.Next)
                         .F32(s.Time).F32(s.ProductionProgress).F32(s.ProductionLimit)
-                        .U8(s.RepairState).F32(s.RepairProgress).Bool(s.CanCancel).F32(s.Hp);
+                        .U8(s.RepairState).F32(s.RepairProgress).Bool(s.CanCancel).F32(s.Hp)
+                        .U16((ushort)s.RepairCosts.Count);
+                    foreach (var cost in s.RepairCosts) writer.Text(cost.Key).F32(cost.Value);
+                    PackWorkLedger(writer, s.RepairRemaining); PackWorkLedger(writer, s.RepairTotal); PackWorkLedger(writer, s.RepairUsed);
+                    PackWorkLedger(writer, s.RepairCrates);
                 }
                 packets.Add(new NetMessage(NetMsg.StructureState, writer.Build()));
             }
             return packets;
+        }
+        private static void PackWorkLedger(NetWriter writer, Dictionary<string, int> ledger)
+        { writer.U16((ushort)ledger.Count); foreach (var entry in ledger) writer.Text(entry.Key).I32(entry.Value); }
+        private static void DecodeWorkLedger(NetReader reader, Type resourceType, Dictionary<string, int> ledger)
+        {
+            int count = reader.U16();
+            if (count > MaxRepairResources) throw new InvalidOperationException("too many repair work resources");
+            for (int n = 0; n < count; n++)
+            {
+                string resource = reader.Text(); int amount = reader.I32();
+                if (string.IsNullOrEmpty(resource) || resource.Length > 128 || resourceType == null
+                    || !Enum.IsDefined(resourceType, resource) || amount < 0 || ledger.ContainsKey(resource))
+                    throw new InvalidOperationException("invalid repair work resource");
+                ledger.Add(resource, amount);
+            }
         }
         public static void Receive(NetMessage message)
         {
@@ -300,10 +379,39 @@ namespace IFZ.ModPack
                     ProductionLimit = reader.F32(),
                     RepairState = reader.U8(), RepairProgress = reader.F32(), CanCancel = reader.Bool(), Hp = reader.F32() };
                 if (string.IsNullOrEmpty(s.Key) || s.Key.Length > 512 || string.IsNullOrEmpty(s.Draft) || s.Draft.Length > 256 || s.Current.Length > 256 || s.Next.Length > 256
-                    || s.RepairState > 3 || !Finite(s.Time) || s.Time < 0f || !Finite(s.ProductionProgress) || s.ProductionProgress < 0f
+                    || s.RepairState > 4 || !Finite(s.Time) || s.Time < 0f || !Finite(s.ProductionProgress) || s.ProductionProgress < 0f
                     || !Finite(s.ProductionLimit) || s.ProductionLimit < -1f
                     || !Finite(s.RepairProgress) || s.RepairProgress < 0f || s.RepairProgress > 1f || !Finite(s.Hp) || s.Hp < 0f)
                     throw new InvalidOperationException("invalid structure state");
+                int repairResources = reader.U16();
+                if (repairResources > MaxRepairResources) throw new InvalidOperationException("too many repair resources");
+                Type resourceType = ReflectionUtil.FindType("Gameplay.GameResources.ResourceID");
+                for (int n = 0; n < repairResources; n++)
+                {
+                    string resource = reader.Text(); float amount = reader.F32();
+                    if (string.IsNullOrEmpty(resource) || resource.Length > 128 || resourceType == null
+                        || !Enum.IsDefined(resourceType, resource) || !Finite(amount) || amount < 0f
+                        || s.RepairCosts.ContainsKey(resource))
+                        throw new InvalidOperationException("invalid repair resource");
+                    s.RepairCosts.Add(resource, amount);
+                }
+                DecodeWorkLedger(reader, resourceType, s.RepairRemaining);
+                DecodeWorkLedger(reader, resourceType, s.RepairTotal);
+                DecodeWorkLedger(reader, resourceType, s.RepairUsed);
+                DecodeWorkLedger(reader, resourceType, s.RepairCrates);
+                if (s.RepairState != 2 && (s.RepairRemaining.Count > 0 || s.RepairTotal.Count > 0 || s.RepairUsed.Count > 0 || s.RepairCrates.Count > 0))
+                    throw new InvalidOperationException("repair work without repairing state");
+                foreach (var remaining in s.RepairRemaining)
+                    if (!s.RepairTotal.ContainsKey(remaining.Key)) throw new InvalidOperationException("repair total missing");
+                foreach (var used in s.RepairUsed)
+                    if (!s.RepairTotal.ContainsKey(used.Key)) throw new InvalidOperationException("repair total missing");
+                foreach (var crates in s.RepairCrates)
+                    if (!s.RepairTotal.ContainsKey(crates.Key)) throw new InvalidOperationException("repair total missing");
+                foreach (var total in s.RepairTotal)
+                {
+                    int remaining, used; s.RepairRemaining.TryGetValue(total.Key, out remaining); s.RepairUsed.TryGetValue(total.Key, out used);
+                    if ((long)remaining + used != total.Value) throw new InvalidOperationException("inconsistent repair work resources");
+                }
                 decoded.Add(s);
             }
             if (reader.HasMore()) throw new InvalidOperationException("unexpected structure state tail");
@@ -346,6 +454,9 @@ namespace IFZ.ModPack
             var retired = new List<string>();
             foreach (string key in Last.Keys) if (!CandidateIndex.ContainsKey(key)) retired.Add(key);
             foreach (string key in retired) Last.Remove(key);
+            retired.Clear();
+            foreach (string key in RepairDisplays.Keys) if (!CandidateIndex.ContainsKey(key)) retired.Add(key);
+            foreach (string key in retired) RepairDisplays.Remove(key);
         }
         private static bool Apply(object structure, State state)
         {
@@ -355,11 +466,14 @@ namespace IFZ.ModPack
             {
                 object originalWork = GameBridge.Member(structure, "ProductionWork");
                 bool refreshProduction = false;
+                ApplyRepairCosts(structure, state);
                 object health = GameBridge.Member(structure, "Health");
                 float max = Number(health, "MaxHp");
                 if (health != null) Invoke(health, "SetHp", max > 0f ? Math.Min(max, state.Hp) : state.Hp);
                 object machine = GameBridge.Member(structure, "StateMachine");
-                string desired = state.RepairState == 2 ? "Repairing" : state.RepairState == 3 ? "Ruined" : "Completed";
+                string desired = state.RepairState == 2 ? "Repairing" : state.RepairState == 3 ? "Ruined"
+                    : state.RepairState == 4 ? "Depleted" : "Completed";
+                if (state.RepairState != 0 && Flag(machine, "IsConstructing")) CompleteReplicaConstruction(structure);
                 bool needsProduction = state.HasProduction && state.RepairState != 0
                     && GameBridge.Member(structure, "ProductionWork") == null;
                 if (state.RepairState != 0 && (state.RepairState != 2 || needsProduction) && Flag(machine, "IsRepairing"))
@@ -371,15 +485,17 @@ namespace IFZ.ModPack
                     if (used != null) used.Clear();
                     Invoke(previous, "DeleteWork");
                 }
-                // A repairing placeable is created as unfinished by the building baseline.
-                // Native Completed owns production creation, including its presentation bindings.
+                // A native saved ruined/repairing structure may not retain its deleted production work.
                 if (needsProduction && GameBridge.Member(structure, "ProductionWork") == null)
                     ChangeState(machine, "Completed");
-                if (state.RepairState != 0 && !Flag(machine, "Is" + desired)) ChangeState(machine, desired);
+                if (state.RepairState != 0 && !IsState(machine, desired)) ChangeState(machine, desired);
                 object repair = GameBridge.Member(structure, "RepairWork");
                 if (state.RepairState == 2)
                 {
                     if (repair == null) return false;
+                    ApplyWorkLedger(repair, "Cost", state.RepairRemaining);
+                    ApplyWorkLedger(repair, "TotalCost", state.RepairTotal);
+                    ApplyWorkLedger(repair, "UsedResources", state.RepairUsed);
                     Invoke(repair, "SetProgress", state.RepairProgress, true);
                     InvokeOptional(repair, "SetCancelStatus", state.CanCancel);
                     // Native progress callbacks consume resources and change HP. Only update panel presentation below.
@@ -402,12 +518,51 @@ namespace IFZ.ModPack
                     InvokeOptional(work, "SetProgress", state.ProductionProgress, true);
                     Raise(work, "OnProgressUpdated", state.ProductionProgress);
                 }
+                ApplyRepairCosts(structure, state);
                 if (health != null) Invoke(health, "SetHp", max > 0f ? Math.Min(max, state.Hp) : state.Hp);
+                if (state.RepairState == 2)
+                    RepairDisplays[state.Key] = new RepairPresentation { Structure = structure, Work = repair, State = state };
+                else RepairDisplays.Remove(state.Key);
                 RefreshPanels(structure, refreshProduction);
                 return true;
             }
             catch (Exception e) { ModPackLog.Warn("structure mirror: " + e.Message); return false; }
             finally { _mirror--; }
+        }
+        private static void CompleteReplicaConstruction(object structure)
+        {
+            object work = GameBridge.Member(structure, "BuildStructureWork");
+            if (work == null) throw new InvalidOperationException("replica construction work missing");
+            // Restore completion without BuildImmediately's obstacle removal, health/resource
+            // callbacks and paid-work completion events. The virtual callback still owns
+            // Gate animation, Tower capacity and Farmland's crop-progress subscription.
+            IDictionary used = GameBridge.Member(work, "UsedResources") as IDictionary;
+            if (used != null) used.Clear();
+            Invoke(work, "SetProgress", 1f, true);
+            Write(work, "_isDone", true);
+            Invoke(structure, "OnConstructionDone", work);
+        }
+        private static void ApplyRepairCosts(object structure, State state)
+        {
+            IDictionary costs = InvokeOptional(structure, "GetRepairCost") as IDictionary;
+            if (costs == null)
+            { if (state.RepairCosts.Count > 0) throw new InvalidOperationException("repair ledger missing"); return; }
+            Type resourceType = costs.GetType().GetGenericArguments()[0];
+            costs.Clear();
+            foreach (var cost in state.RepairCosts) costs.Add(Enum.Parse(resourceType, cost.Key), cost.Value);
+        }
+        private static void ApplyWorkLedger(object work, string field, Dictionary<string, int> ledger)
+        {
+            IDictionary target = GameBridge.Member(work, field) as IDictionary;
+            if (target == null)
+            { if (ledger.Count > 0) throw new InvalidOperationException("repair work ledger missing: " + field); return; }
+            Type resourceType = target.GetType().GetGenericArguments()[0];
+            target.Clear(); foreach (var entry in ledger) target.Add(Enum.Parse(resourceType, entry.Key), entry.Value);
+        }
+        private static bool IsState(object machine, string state)
+        {
+            object kind = GameBridge.Member(GameBridge.Member(machine, "CurrentState"), "StateType");
+            return kind != null ? kind.ToString() == state : Flag(machine, "Is" + state);
         }
         private static void RefreshPanels(object structure, bool productionChanged = false)
         {
@@ -436,6 +591,8 @@ namespace IFZ.ModPack
             object repair = GameBridge.Member(structure, "RepairWork");
             if (repair != null && ReferenceEquals(GameBridge.Member(panel, "_displayedWork"), repair))
             {
+                // This only raises ResourceUsed for the panel; it never spends construction resources.
+                InvokeOptional(repair, "ForceResourcesUpdate");
                 InvokeOptional(panel, "UpdateProgressPercent", Number(repair, "Progress"));
                 object button = GameBridge.Member(panel, "cancelButton");
                 InvokeOptional(GameBridge.Member(button, "gameObject"), "SetActive", Flag(repair, "CanCancel"));

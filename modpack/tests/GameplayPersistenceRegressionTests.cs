@@ -21,6 +21,30 @@ internal static class GameplayPersistenceRegressionTests
 
     private static object Call(string name, params object[] args)
     {
+        if (name == "NativeSavedPostfix" && args.Length == 2 && object.Equals(args[0], true))
+        {
+            string native = (string)args[1];
+            var flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+            FieldInfo tempField = typeof(Ifz.SaveHandler).GetField("SavesTempPath", flags);
+            PropertyInfo tempProperty = typeof(Ifz.SaveHandler).GetProperty("SavesTempPath", flags);
+            string temporaryRoot = tempField != null ? (string)tempField.GetValue(null)
+                : tempProperty != null ? (string)tempProperty.GetValue(null, null)
+                : Path.Combine(UnityEngine.Application.persistentDataPath, "TempSaves");
+            string temporary = Path.Combine(temporaryRoot, Path.GetFileName(native));
+            if (Directory.Exists(temporary)) Directory.Delete(temporary, true);
+            Directory.CreateDirectory(temporary);
+            File.WriteAllText(Path.Combine(temporary, "info.json"), "{\"Name\":\"persistence fixture\"}");
+            File.WriteAllText(Path.Combine(temporary, "data.json"), "{}");
+            Persistence.GetMethod("NativeSnapshotPreparedPostfix")?.Invoke(null, new object[] { temporary });
+            if (Directory.Exists(native))
+            {
+                MethodInfo delete = Persistence.GetMethod("NativeSnapshotDeletePrefix");
+                if (delete == null || (bool)delete.Invoke(null, new object[] { native })) Directory.Delete(native, true);
+            }
+            Directory.CreateDirectory(Path.GetDirectoryName(native));
+            MethodInfo move = Persistence.GetMethod("NativeSnapshotMovePrefix");
+            if (move == null || (bool)move.Invoke(null, new object[] { temporary, native })) Directory.Move(temporary, native);
+        }
         Type type = Persistence;
         MethodInfo method = type == null ? null : type.GetMethod(name,
             BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
@@ -82,9 +106,9 @@ internal static class GameplayPersistenceRegressionTests
             UnityEngine.Application.persistentDataPath = root;
             Controllers.Time.TimeController.GameplayTime = 100f;
             object installed = Call("Apply", config);
-            check("玩法存档：绑定原生保存、成功信号、初始化和读档完成四个边界",
-                installed is int && (int)installed == 4
-                    && HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") == 4,
+            check("玩法存档：原生存读档与客机权限十个钩子完整安装",
+                installed is int && (int)installed == 10
+                    && HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") == 10,
                 "原生OnSavedSignal是readonly struct，必须能给其真实参数形状的构造器挂钩");
             string nativeA = Path.Combine(root, "Saves", "save-A");
             string sidecarA = Path.Combine(root, "IFZ.ModPack", "Saves", "save-A");

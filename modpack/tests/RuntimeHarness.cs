@@ -915,6 +915,12 @@ public static class Program
             UnityEngine.Application.dataPath = data;
             UnityEngine.Application.persistentDataPath = root;
             ModPackLog.InitializeOnMainThread();
+            if (Array.IndexOf(args, "--coop-native-save-only") >= 0)
+            {
+                CoopNativeSaveRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
             if (Array.IndexOf(args, "--functional-infection-report-only") >= 0)
             {
                 FunctionalInfectionReportRegressionTests.Run(Check);
@@ -1135,8 +1141,8 @@ public static class Program
             Check("F-003 Reload runs config + Harmony + performance engines",
                   Logged("ready | overrides=") && Logged("harmony patches applied: 2/2")
                   && Logged("quality:"), "log lines: " + UnityEngine.Debug.Messages.Count);
-            Check("玩法存档：实际配置重载安装原生存读档四个钩子",
-                  HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") == 4,
+            Check("玩法存档：实际配置重载安装存读档与客机权限十个钩子",
+                  HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") == 10,
                   "独立存档测试通过后，正式ApplyAll也必须安装边界钩子");
             Check("F-002 first apply = 100 x 1.25", Math.Abs(s.chanceToDieBySickness - 125f) < 0.001f,
                   "value=" + s.chanceToDieBySickness);
@@ -1166,7 +1172,7 @@ public static class Program
                   "value=" + s.chanceToDieBySickness);
             Check("F-003 60x Reload does not stack Harmony patches",
                   HarmonyLib.Harmony.CountFor("ifz.modpack") == 2
-                  && HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") == 4,
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") == 10,
                   "active=" + HarmonyLib.Harmony.Active.Count);
 
             // ---- changing a factor recomputes from the pristine baseline ----
@@ -1203,7 +1209,7 @@ public static class Program
             Check("re-enable re-applies exactly once (100 x 1.25)",
                   Math.Abs(s.chanceToDieBySickness - 125f) < 0.001f
                   && HarmonyLib.Harmony.CountFor("ifz.modpack") == 2
-                  && HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") == 4 && !fog.enabled,
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") == 10 && !fog.enabled,
                   "value=" + s.chanceToDieBySickness);
 
             for (int i = 0; i < 60; i++) ConfigOverrideEngine.Apply(current);

@@ -17,8 +17,8 @@ namespace IFZ.ModPack
     /// </summary>
     public sealed class NetSession : IDisposable
     {
-        // 5 requires authoritative production/repair state and preserves native ground orders.
-        public const int ProtoVersion = 5;
+        // 6 adds native completion, depletion and exact repair resource presentation.
+        public const int ProtoVersion = 6;
         public const float HandshakeTimeoutSec = 10f;
         public const float IdleTimeoutSec = 12f;
         public const float BaselineTimeoutSec = 120f;

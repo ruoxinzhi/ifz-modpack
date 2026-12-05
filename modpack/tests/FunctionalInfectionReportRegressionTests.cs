@@ -152,14 +152,14 @@ internal static class FunctionalInfectionReportRegressionTests
         {
             host.HostOn(link, 42);
             link.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
-                .I32(4).Text("1.3.6").Text("old protocol guest").Build()));
+                .I32(5).Text("1.3.6").Text("old protocol guest").Build()));
             host.Tick(0.01f);
             NetMessage bye = link.Sent.Find(packet => packet.Type == NetMsg.Bye);
             string reason = bye == null ? "" : new NetReader(bye.Payload).Text();
             string visible = Call("PlainReason", "peer left: " + reason) as string;
             check("Functional protocol: equal mod versions with incompatible wire formats explain the protocol difference",
                 host.Phase == NetPhase.Dropped && reason.Contains("version mismatch")
-                    && reason.Contains("protocol") && reason.Contains("4") && reason.Contains("5")
+                    && reason.Contains("protocol") && reason.Contains("5") && reason.Contains("6")
                     && visible != null && visible.Contains("协议") && visible.Contains("同一份"),
                 "wire=" + reason + " visible=" + visible);
         }

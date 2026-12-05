@@ -30,6 +30,7 @@ internal static class FunctionalStructureAuditRegressionTests
         public Recipe NextProductionData { get { return _nextProductionData; } }
         public event Action<Recipe> OnProductionDataChange;
         public event Action<Recipe> OnNextProductionDataChange;
+        public event Action<float> OnProgressUpdated;
         public Work(Structure structure)
         {
             Structure = structure;
@@ -49,7 +50,7 @@ internal static class FunctionalStructureAuditRegressionTests
         }
         public void CancelNextProduction() { Cancels++; _nextProductionData = null; }
         public void BeginCycle(float time) { CurrentProductionTime = time; Progress = time / 10f; }
-        public void SetProgress(float value, bool silent = false) { Progress = value; }
+        public void SetProgress(float value, bool silent = false) { Progress = value; if (!silent) OnProgressUpdated?.Invoke(value); }
         public void SetProductionLimit(float value) { ProductionLimit = value; }
     }
     private sealed class Health
@@ -57,10 +58,11 @@ internal static class FunctionalStructureAuditRegressionTests
         public float Hp = 50f;
         public float MaxHp { get { return 100f; } }
         public bool IsMax { get { return Hp >= MaxHp; } }
-        public void SetHp(float hp) { Hp = hp; }
+        public event Action OnHealthUpdated;
+        public void SetHp(float hp) { Hp = hp; OnHealthUpdated?.Invoke(); }
         public bool IsDead() { return Hp <= 0f; }
     }
-    private enum StateKind { Completed, Repairing, Ruined, Constructing }
+    private enum StateKind { Completed, Repairing, Ruined, Constructing, Depleted }
     private sealed class Machine
     {
         private readonly Structure _structure;
@@ -161,6 +163,163 @@ internal static class FunctionalStructureAuditRegressionTests
         public Structure Structure;
         public void OnRepairCallback() { }
         public void OnRepairAllCallback() { }
+    }
+    // Native lifecycle boundaries from ConstructingState.ClearBuildWork, CompleteState.Exit
+    // and the Gate/Farmland/Tower OnConstructionDone overrides. State changes alone do
+    // not enable gates, bind crop progress or initialize a tower's storage capacity.
+    private class LifecycleStructure : Structure
+    {
+        public new readonly LifecycleMachine StateMachine;
+        public new LifecycleRepair RepairWork;
+        public Construction BuildStructureWork;
+        public Construction BuildWork { get { return BuildStructureWork; } }
+        public readonly Dictionary<Gameplay.GameResources.ResourceID, float> RepairCost =
+            new Dictionary<Gameplay.GameResources.ResourceID, float>();
+        public readonly Dictionary<Gameplay.GameResources.ResourceID, int> ResourceCrates =
+            new Dictionary<Gameplay.GameResources.ResourceID, int>();
+        public Crates ResourcesContainer { get { return new Crates(ResourceCrates); } }
+        public new readonly LifecyclePanelController InfoPanelController = new LifecyclePanelController();
+        public int CompletionCallbacks, RefundedResources, OpenTransitions, Capacity;
+        public float CropProgress = -1f, DisplayedRepairWood = -1f;
+        protected bool GateEnabled;
+        public new bool IsDone { get { return StateMachine.IsCompleted; } }
+        public new bool IsRepairing { get { return StateMachine.IsRepairing; } }
+        public new bool IsRuined { get { return StateMachine.IsRuined; } }
+        public LifecycleStructure(string id, bool production = true) : base(id)
+        {
+            Draft.HasProductionModule = production; if (!production) ProductionWork = null;
+            StateMachine = new LifecycleMachine(this);
+            Health.OnHealthUpdated += () =>
+            { float wood; RepairCost.TryGetValue(Gameplay.GameResources.ResourceID.res_wood, out wood); DisplayedRepairWood = wood; };
+        }
+        public IDictionary GetRepairCost() { return RepairCost; }
+        public new void StartRepairing() { Repairs++; StateMachine.ChangeTo(StateKind.Repairing); }
+        public sealed class Crates
+        {
+            private readonly Dictionary<Gameplay.GameResources.ResourceID, int> _counts;
+            public Crates(Dictionary<Gameplay.GameResources.ResourceID, int> counts) { _counts = counts; }
+            public int GetCratesCount(Gameplay.GameResources.ResourceID resource) { int count; return _counts.TryGetValue(resource, out count) ? count : 0; }
+        }
+        public bool TryOpenDoor() { if (!GateEnabled) return false; OpenTransitions++; return true; }
+        public void StartConstruction()
+        {
+            ProductionWork = null; StateMachine.ChangeTo(StateKind.Constructing);
+            BuildStructureWork = new Construction(this); BuildStructureWork.OnDone += OnConstructionDone;
+        }
+        protected virtual void OnConstructionDone(Construction work)
+        {
+            StateMachine.ChangeTo(StateKind.Completed); CompletionCallbacks++;
+        }
+        public sealed class NativeState { public StateKind StateType; }
+        public sealed class LifecycleMachine
+        {
+            private readonly LifecycleStructure _structure;
+            public NativeState CurrentState = new NativeState { StateType = StateKind.Completed };
+            public bool IsCompleted { get { return CurrentState.StateType == StateKind.Completed; } }
+            public bool IsRepairing { get { return CurrentState.StateType == StateKind.Repairing; } }
+            public bool IsRuined { get { return CurrentState.StateType == StateKind.Ruined; } }
+            public bool IsConstructing { get { return CurrentState.StateType == StateKind.Constructing; } }
+            public LifecycleMachine(LifecycleStructure structure) { _structure = structure; }
+            public void ChangeTo(StateKind state, bool silently = false)
+            {
+                if (IsConstructing && _structure.BuildStructureWork != null)
+                {
+                    _structure.BuildStructureWork.OnDone -= _structure.OnConstructionDone;
+                    _structure.BuildStructureWork.DeleteWork();
+                }
+                CurrentState = new NativeState { StateType = state };
+                if (state == StateKind.Completed && _structure.Draft.HasProductionModule)
+                    _structure.ProductionWork = new Work(_structure);
+                if (IsRepairing) _structure.RepairWork = new LifecycleRepair(_structure);
+                else _structure.RepairWork = null;
+            }
+        }
+        public sealed class Construction
+        {
+            private readonly LifecycleStructure _structure;
+            private bool _isDone;
+            public readonly Dictionary<Gameplay.GameResources.ResourceID, int> UsedResources =
+                new Dictionary<Gameplay.GameResources.ResourceID, int> { { Gameplay.GameResources.ResourceID.res_wood, 7 } };
+            public float Progress;
+            public event Action<Construction> OnDone;
+            public Construction(LifecycleStructure structure) { _structure = structure; }
+            public void SetProgress(float progress, bool silent = false) { Progress = progress; }
+            public void DeleteWork()
+            { if (!_isDone) foreach (int amount in UsedResources.Values) _structure.RefundedResources += amount; UsedResources.Clear(); }
+            public void BuildImmediately() { _isDone = true; OnDone?.Invoke(this); }
+        }
+        public sealed class LifecycleRepair
+        {
+            public readonly LifecycleStructure Structure;
+            public readonly Dictionary<Gameplay.GameResources.ResourceID, float> InitialCost;
+            public readonly Dictionary<Gameplay.GameResources.ResourceID, int> Cost = new Dictionary<Gameplay.GameResources.ResourceID, int>();
+            public readonly Dictionary<Gameplay.GameResources.ResourceID, int> TotalCost = new Dictionary<Gameplay.GameResources.ResourceID, int>();
+            public readonly Dictionary<Gameplay.GameResources.ResourceID, int> UsedResources = new Dictionary<Gameplay.GameResources.ResourceID, int>();
+            public IReadOnlyDictionary<Gameplay.GameResources.ResourceID, int> ConstructionCost { get { return Cost; } }
+            public Action<LifecycleStructure, Gameplay.GameResources.ResourceID, float, float> ResourceUsed;
+            public bool CanCancel = true; public float Progress;
+            public LifecycleRepair(LifecycleStructure structure)
+            {
+                Structure = structure; InitialCost = new Dictionary<Gameplay.GameResources.ResourceID, float>(structure.RepairCost);
+                foreach (var cost in structure.RepairCost) Cost[cost.Key] = TotalCost[cost.Key] = (int)Math.Round(cost.Value);
+            }
+            public void DeleteWork()
+            {
+                foreach (int amount in UsedResources.Values) Structure.RefundedResources += amount; UsedResources.Clear();
+                Structure.Cancellations++; Structure.StateMachine.ChangeTo(StateKind.Completed);
+            }
+            public void SetProgress(float progress, bool silent = false) { Progress = progress; }
+            public void SetCancelStatus(bool value) { CanCancel = value; }
+            public void ForceResourcesUpdate()
+            {
+                foreach (var cost in Cost)
+                {
+                    int used, crates; UsedResources.TryGetValue(cost.Key, out used); Structure.ResourceCrates.TryGetValue(cost.Key, out crates);
+                    ResourceUsed?.Invoke(Structure, cost.Key, used + crates, TotalCost[cost.Key]);
+                }
+            }
+        }
+        public sealed class LifecyclePanelController { public LifecycleRepairPanel CurrentDisplayedPanel; }
+        public sealed class LifecycleRepairPanel
+        {
+            public readonly LifecycleStructure Structure;
+            public readonly LifecycleRepair _displayedWork;
+            public readonly Dictionary<Gameplay.GameResources.ResourceID, float> DisplayedUsed = new Dictionary<Gameplay.GameResources.ResourceID, float>();
+            public readonly Dictionary<Gameplay.GameResources.ResourceID, float> DisplayedTotal = new Dictionary<Gameplay.GameResources.ResourceID, float>();
+            public LifecycleRepairPanel(LifecycleStructure structure)
+            {
+                Structure = structure; _displayedWork = structure.RepairWork;
+                foreach (var cost in _displayedWork.ConstructionCost) { DisplayedUsed[cost.Key] = 0f; DisplayedTotal[cost.Key] = cost.Value; }
+                _displayedWork.ResourceUsed += (updating, resource, used, total) =>
+                {
+                    // Model the native UpdateCostProgress Harmony boundary after ResourceUsed is raised.
+                    object[] args = { updating, resource, used, total };
+                    typeof(NetStructureOrders).GetMethod("RepairCostProgressPrefix", Static)?.Invoke(null, args);
+                    if (ReferenceEquals(updating.RepairWork, _displayedWork))
+                    { DisplayedUsed[resource] = (float)args[2]; DisplayedTotal[resource] = (float)args[3]; }
+                };
+                _displayedWork.ForceResourcesUpdate();
+            }
+            public void UpdateProgressPercent(float progress) { }
+        }
+    }
+    private sealed class GateLifecycleStructure : LifecycleStructure
+    {
+        public GateLifecycleStructure(string id) : base(id, false) { }
+        protected override void OnConstructionDone(Construction work)
+        { base.OnConstructionDone(work); GateEnabled = true; }
+    }
+    private sealed class FarmLifecycleStructure : LifecycleStructure
+    {
+        public FarmLifecycleStructure(string id) : base(id) { }
+        protected override void OnConstructionDone(Construction work)
+        { base.OnConstructionDone(work); ProductionWork.OnProgressUpdated += progress => CropProgress = progress; }
+    }
+    private sealed class TowerLifecycleStructure : LifecycleStructure
+    {
+        public TowerLifecycleStructure(string id) : base(id, false) { }
+        protected override void OnConstructionDone(Construction work)
+        { Capacity = 40; base.OnConstructionDone(work); }
     }
     private static readonly List<object> Requests = new List<object>();
     private static readonly List<NetMessage> Broadcasts = new List<NetMessage>();
@@ -354,8 +513,8 @@ internal static class FunctionalStructureAuditRegressionTests
                 scans == 1, "scene scans across twenty frames=" + scans);
             Call(module, "Reset"); Set(module, "GuestMode", (Func<bool>)(() => false));
             structures = new List<object> { own }; own.StartRepairing(); packets = Call(module, "Baseline");
-            var unfinishedReplica = new Structure(own.Id); unfinishedReplica.ProductionWork = null;
-            unfinishedReplica.StateMachine.ChangeTo(StateKind.Constructing); structures = new List<object> { unfinishedReplica };
+            var unfinishedReplica = new LifecycleStructure(own.Id); unfinishedReplica.StartConstruction();
+            structures = new List<object> { unfinishedReplica };
             Set(module, "GuestMode", (Func<bool>)(() => true));
             if (packets is IEnumerable) foreach (object packet in (IEnumerable)packets) Call(module, "Receive", packet);
             Call(module, "ApplyPending");
@@ -364,7 +523,211 @@ internal static class FunctionalStructureAuditRegressionTests
                     && unfinishedReplica.ProductionWork.NextProductionData?.Id == "food"
                     && unfinishedReplica.ProductionWork.CurrentProductionTime == 4f && unfinishedReplica.IsRepairing,
                 "production exists=" + (unfinishedReplica.ProductionWork != null) + " repairing=" + unfinishedReplica.IsRepairing);
+            LifecycleStructure nativeHost = new GateLifecycleStructure("native-completion");
+            nativeHost.StartRepairing();
+            nativeHost.RepairCost[Gameplay.GameResources.ResourceID.res_wood] = 7.5f;
+            nativeHost.RepairCost[Gameplay.GameResources.ResourceID.res_ammo] = 2f;
+            nativeHost.RepairWork.Cost[Gameplay.GameResources.ResourceID.res_wood] = 5;
+            nativeHost.RepairWork.TotalCost[Gameplay.GameResources.ResourceID.res_wood] = 8;
+            nativeHost.RepairWork.UsedResources[Gameplay.GameResources.ResourceID.res_wood] = 3;
+            nativeHost.ResourceCrates[Gameplay.GameResources.ResourceID.res_wood] = 2;
+            nativeHost.RepairWork.SetProgress(0.5f, true);
+            NetCoop.ImportStructureOwners(new Dictionary<string, string> { { nativeHost.Id, "p1" } });
+            Call(module, "Reset"); Set(module, "GuestMode", (Func<bool>)(() => false));
+            structures = new List<object> { nativeHost }; packets = Call(module, "Baseline");
+            LifecycleStructure nativeReplica = new GateLifecycleStructure(nativeHost.Id); nativeReplica.StartConstruction();
+            nativeReplica.ResourceCrates[Gameplay.GameResources.ResourceID.res_wood] = 0;
+            structures = new List<object> { nativeReplica }; Set(module, "GuestMode", (Func<bool>)(() => true));
+            foreach (NetMessage packet in (IEnumerable)packets) Call(module, "Receive", packet);
+            Call(module, "ApplyPending"); Call(module, "ApplyPending");
+            check("Functional structure: late-join repairing gate runs native completion before repairing and opens afterwards",
+                nativeReplica.IsRepairing && nativeReplica.TryOpenDoor() && nativeReplica.CompletionCallbacks == 1
+                    && nativeReplica.RefundedResources == 0,
+                "callbacks=" + nativeReplica.CompletionCallbacks + " gate opens=" + nativeReplica.OpenTransitions
+                    + " capacity=" + nativeReplica.Capacity + " refund=" + nativeReplica.RefundedResources);
+            float initialWood;
+            bool repairCostRestored = nativeReplica.RepairWork != null
+                && nativeReplica.RepairWork.InitialCost.TryGetValue(Gameplay.GameResources.ResourceID.res_wood, out initialWood)
+                && initialWood == 7.5f && nativeReplica.DisplayedRepairWood == 7.5f;
+            check("Functional structure: native repair initialization and health tooltip see the host's exact repair ledger",
+                repairCostRestored, "displayed wood=" + nativeReplica.DisplayedRepairWood);
+            var repairPanel = new LifecycleStructure.LifecycleRepairPanel(nativeReplica);
+            nativeReplica.InfoPanelController.CurrentDisplayedPanel = repairPanel;
+            int remainingWood, totalWood, usedWood;
+            bool workLedgerRestored = nativeReplica.RepairWork.Cost.TryGetValue(Gameplay.GameResources.ResourceID.res_wood, out remainingWood)
+                && nativeReplica.RepairWork.TotalCost.TryGetValue(Gameplay.GameResources.ResourceID.res_wood, out totalWood)
+                && nativeReplica.RepairWork.UsedResources.TryGetValue(Gameplay.GameResources.ResourceID.res_wood, out usedWood)
+                && remainingWood == 5 && totalWood == 8 && usedWood == 3;
+            float shownUsed, shownTotal;
+            bool lateRepairResourcesShown = repairPanel.DisplayedUsed.TryGetValue(Gameplay.GameResources.ResourceID.res_wood, out shownUsed)
+                && repairPanel.DisplayedTotal.TryGetValue(Gameplay.GameResources.ResourceID.res_wood, out shownTotal)
+                && shownUsed == 5f && shownTotal == 8f;
+            check("Functional structure: late-join half-completed repair restores remaining total and used native ledgers",
+                workLedgerRestored && lateRepairResourcesShown && nativeReplica.RepairWork.Progress == 0.5f
+                    && nativeReplica.ResourceCrates[Gameplay.GameResources.ResourceID.res_wood] == 0,
+                "work ledgers restored=" + workLedgerRestored + " resource panel restored=" + lateRepairResourcesShown);
+            nativeReplica.ResourceCrates[Gameplay.GameResources.ResourceID.res_wood] = 5;
+            var reopenedRepairPanel = new LifecycleStructure.LifecycleRepairPanel(nativeReplica);
+            nativeReplica.InfoPanelController.CurrentDisplayedPanel = reopenedRepairPanel;
+            check("Functional structure: first-open repair resources use host crates even when the guest holds excess crates",
+                reopenedRepairPanel.DisplayedUsed[Gameplay.GameResources.ResourceID.res_wood] == 5f
+                    && reopenedRepairPanel.DisplayedTotal[Gameplay.GameResources.ResourceID.res_wood] == 8f
+                    && nativeReplica.ResourceCrates[Gameplay.GameResources.ResourceID.res_wood] == 5,
+                "shown=" + reopenedRepairPanel.DisplayedUsed[Gameplay.GameResources.ResourceID.res_wood]);
+            repairPanel = reopenedRepairPanel;
+            Set(module, "GuestMode", (Func<bool>)(() => false)); structures = new List<object> { nativeHost };
+            Call(module, "Reset"); Broadcasts.Clear();
+            Call(module, "Tick", 0.25f, (Action<NetMessage>)(packet => Broadcasts.Add(packet)));
+            nativeHost.RepairWork.Cost[Gameplay.GameResources.ResourceID.res_wood] = 4;
+            nativeHost.RepairWork.UsedResources[Gameplay.GameResources.ResourceID.res_wood] = 4; Broadcasts.Clear();
+            Call(module, "Tick", 0.25f, (Action<NetMessage>)(packet => Broadcasts.Add(packet)));
+            bool repairWorkDelta = Broadcasts.Count == 1;
+            Call(module, "Reset"); structures = new List<object> { nativeReplica }; Set(module, "GuestMode", (Func<bool>)(() => true));
+            foreach (NetMessage packet in Broadcasts) Call(module, "Receive", packet);
+            Call(module, "ApplyPending");
+            check("Functional structure: an open repair resource table follows authoritative work-ledger-only changes",
+                repairWorkDelta && ReferenceEquals(nativeReplica.RepairWork, repairPanel._displayedWork)
+                    && repairPanel.DisplayedUsed.TryGetValue(Gameplay.GameResources.ResourceID.res_wood, out shownUsed) && shownUsed == 6f
+                    && repairPanel.DisplayedTotal[Gameplay.GameResources.ResourceID.res_wood] == 8f
+                    && nativeReplica.RepairWork.Cost[Gameplay.GameResources.ResourceID.res_wood] == 4
+                    && nativeReplica.ResourceCrates[Gameplay.GameResources.ResourceID.res_wood] == 5,
+                "delta packets=" + Broadcasts.Count + " panel wood="
+                    + (repairPanel.DisplayedUsed.ContainsKey(Gameplay.GameResources.ResourceID.res_wood) ? repairPanel.DisplayedUsed[Gameplay.GameResources.ResourceID.res_wood] : -1f));
+            nativeReplica.RepairWork.ForceResourcesUpdate();
+            check("Functional structure: later native refreshes retain host repair presentation without touching guest inventory",
+                repairPanel.DisplayedUsed[Gameplay.GameResources.ResourceID.res_wood] == 6f
+                    && nativeReplica.ResourceCrates[Gameplay.GameResources.ResourceID.res_wood] == 5,
+                "shown=" + repairPanel.DisplayedUsed[Gameplay.GameResources.ResourceID.res_wood]);
+            Set(module, "GuestMode", (Func<bool>)(() => false)); structures = new List<object> { nativeHost };
+            Call(module, "Reset"); Broadcasts.Clear();
+            Call(module, "Tick", 0.25f, (Action<NetMessage>)(packet => Broadcasts.Add(packet)));
+            nativeHost.ResourceCrates[Gameplay.GameResources.ResourceID.res_wood] = 3; Broadcasts.Clear();
+            Call(module, "Tick", 0.25f, (Action<NetMessage>)(packet => Broadcasts.Add(packet)));
+            bool repairCrateDelta = Broadcasts.Count == 1;
+            Call(module, "Reset"); structures = new List<object> { nativeReplica }; Set(module, "GuestMode", (Func<bool>)(() => true));
+            foreach (NetMessage packet in Broadcasts) Call(module, "Receive", packet);
+            Call(module, "ApplyPending");
+            check("Functional structure: delivered-crate-only changes update the open native repair table",
+                repairCrateDelta && repairPanel.DisplayedUsed[Gameplay.GameResources.ResourceID.res_wood] == 7f
+                    && repairPanel.DisplayedTotal[Gameplay.GameResources.ResourceID.res_wood] == 8f
+                    && nativeReplica.ResourceCrates[Gameplay.GameResources.ResourceID.res_wood] == 5,
+                "delta=" + Broadcasts.Count + " shown=" + repairPanel.DisplayedUsed[Gameplay.GameResources.ResourceID.res_wood]);
+            Set(module, "GuestMode", (Func<bool>)(() => false)); structures = new List<object> { nativeHost };
+            nativeHost.RepairWork.DeleteWork(); packets = Call(module, "Baseline");
+            structures = new List<object> { nativeReplica }; Set(module, "GuestMode", (Func<bool>)(() => true));
+            foreach (NetMessage packet in (IEnumerable)packets) Call(module, "Receive", packet);
+            Call(module, "ApplyPending");
+            check("Functional structure: mirrored repair cancellation never refunds host consumption or host delivered crates locally",
+                nativeReplica.Cancellations == 1 && nativeReplica.RefundedResources == 0
+                    && nativeReplica.ResourceCrates[Gameplay.GameResources.ResourceID.res_wood] == 5,
+                "cancellations=" + nativeReplica.Cancellations + " refunds=" + nativeReplica.RefundedResources);
+            Set(module, "GuestMode", (Func<bool>)(() => false)); structures = new List<object> { nativeHost };
+            nativeHost.StateMachine.ChangeTo(StateKind.Completed); nativeHost.Health.SetHp(100f);
+            nativeHost.RepairCost.Clear(); packets = Call(module, "Baseline");
+            structures = new List<object> { nativeReplica }; Set(module, "GuestMode", (Func<bool>)(() => true));
+            foreach (NetMessage packet in (IEnumerable)packets) Call(module, "Receive", packet);
+            Call(module, "ApplyPending");
+            check("Functional structure: repairing completion preserves gate activation and clears refunded repair cost",
+                nativeReplica.IsDone && nativeReplica.TryOpenDoor() && nativeReplica.CompletionCallbacks == 1
+                    && nativeReplica.RepairCost.Count == 0 && nativeReplica.DisplayedRepairWood == 0f
+                    && nativeReplica.RefundedResources == 0
+                    && nativeReplica.ResourceCrates[Gameplay.GameResources.ResourceID.res_wood] == 5,
+                "callbacks=" + nativeReplica.CompletionCallbacks + " gate opens=" + nativeReplica.OpenTransitions);
+
+            nativeHost = new TowerLifecycleStructure("native-tower"); nativeHost.StartRepairing();
+            NetCoop.ImportStructureOwners(new Dictionary<string, string> { { nativeHost.Id, "p1" } });
+            Call(module, "Reset"); Set(module, "GuestMode", (Func<bool>)(() => false));
+            structures = new List<object> { nativeHost }; packets = Call(module, "Baseline");
+            nativeReplica = new TowerLifecycleStructure(nativeHost.Id); nativeReplica.StartConstruction();
+            structures = new List<object> { nativeReplica }; Set(module, "GuestMode", (Func<bool>)(() => true));
+            foreach (NetMessage packet in (IEnumerable)packets) Call(module, "Receive", packet);
+            Call(module, "ApplyPending");
+            check("Functional structure: native tower completion initializes storage capacity before entering repair",
+                nativeReplica.IsRepairing && nativeReplica.Capacity == 40 && nativeReplica.CompletionCallbacks == 1,
+                "capacity=" + nativeReplica.Capacity + " callbacks=" + nativeReplica.CompletionCallbacks);
+
+            nativeHost = new FarmLifecycleStructure("native-farm");
+            nativeHost.ProductionWork.BeginCycle(4f); nativeHost.StartRepairing();
+            NetCoop.ImportStructureOwners(new Dictionary<string, string> { { nativeHost.Id, "p1" } });
+            Call(module, "Reset"); Set(module, "GuestMode", (Func<bool>)(() => false));
+            structures = new List<object> { nativeHost }; packets = Call(module, "Baseline");
+            nativeReplica = new FarmLifecycleStructure(nativeHost.Id); nativeReplica.StartConstruction();
+            structures = new List<object> { nativeReplica }; Set(module, "GuestMode", (Func<bool>)(() => true));
+            foreach (NetMessage packet in (IEnumerable)packets) Call(module, "Receive", packet);
+            Call(module, "ApplyPending");
+            check("Functional structure: native farm completion binds the crop visualization before mirrored production progress",
+                nativeReplica.IsRepairing && nativeReplica.CropProgress == 0.4f && nativeReplica.CompletionCallbacks == 1,
+                "crop progress=" + nativeReplica.CropProgress + " callbacks=" + nativeReplica.CompletionCallbacks);
+
+            nativeHost.ProductionWork.SetProductionLimit(0f); nativeHost.StateMachine.ChangeTo(StateKind.Depleted);
+            Set(module, "GuestMode", (Func<bool>)(() => false)); structures = new List<object> { nativeHost };
+            packets = Call(module, "Baseline");
+            nativeReplica = new LifecycleStructure(nativeHost.Id); nativeReplica.StartConstruction();
+            Call(module, "Reset"); structures = new List<object> { nativeReplica };
+            Set(module, "GuestMode", (Func<bool>)(() => true));
+            foreach (NetMessage packet in (IEnumerable)packets) Call(module, "Receive", packet);
+            Call(module, "ApplyPending"); Call(module, "ApplyPending");
+            int pendingStructures = ((IDictionary)module.GetField("Pending", Static).GetValue(null)).Count;
+            check("Functional structure: late-join depleted production completes initialization and drains its pending state",
+                nativeReplica.StateMachine.CurrentState.StateType == StateKind.Depleted && nativeReplica.CompletionCallbacks == 1
+                    && nativeReplica.ProductionWork != null && nativeReplica.ProductionWork.ProductionLimit == 0f && pendingStructures == 0,
+                "state=" + nativeReplica.StateMachine.CurrentState.StateType + " callbacks="
+                    + nativeReplica.CompletionCallbacks + " pending=" + pendingStructures);
+            nativeReplica = new LifecycleStructure(nativeHost.Id); structures = new List<object> { nativeReplica };
+            Call(module, "Reset");
+            foreach (NetMessage packet in (IEnumerable)packets) Call(module, "Receive", packet);
+            Call(module, "ApplyPending");
+            check("Functional structure: existing completed production transitions to authoritative depleted without replaying construction",
+                nativeReplica.StateMachine.CurrentState.StateType == StateKind.Depleted && nativeReplica.CompletionCallbacks == 0,
+                "state=" + nativeReplica.StateMachine.CurrentState.StateType + " callbacks=" + nativeReplica.CompletionCallbacks);
+
+            Set(module, "GuestMode", (Func<bool>)(() => false)); structures = new List<object> { nativeHost };
+            Call(module, "Reset"); Broadcasts.Clear();
+            Call(module, "Tick", 0.25f, (Action<NetMessage>)(packet => Broadcasts.Add(packet)));
+            nativeHost.RepairCost[Gameplay.GameResources.ResourceID.res_wood] = 3.25f; Broadcasts.Clear();
+            Call(module, "Tick", 0.25f, (Action<NetMessage>)(packet => Broadcasts.Add(packet)));
+            check("Functional structure: repair-ledger-only changes enter the incremental structure stream",
+                Broadcasts.Count == 1, "changed packets=" + Broadcasts.Count);
+            structures = new List<object> { nativeReplica }; Set(module, "GuestMode", (Func<bool>)(() => true));
+            Call(module, "Reset");
+            int invalidRepairCosts = 0;
+            foreach (NetMessage invalid in new[]
+            {
+                RepairLedgerPacket(nativeHost.Id, 1, "res_wood", -1f),
+                RepairLedgerPacket(nativeHost.Id, 1, "res_wood", float.NaN),
+                RepairLedgerPacket(nativeHost.Id, 1, "res_missing", 1f),
+                RepairLedgerPacket(nativeHost.Id, 2, "res_wood", 1f),
+                RepairLedgerPacket(nativeHost.Id, 257, "res_wood", 1f)
+            })
+            { try { Call(module, "Receive", invalid); } catch (TargetInvocationException) { invalidRepairCosts++; } }
+            Call(module, "ApplyPending");
+            check("Functional structure: invalid repair ledgers are rejected before health or repair state can mutate",
+                invalidRepairCosts == 5 && nativeReplica.Health.Hp == 50f && nativeReplica.RepairCost.Count == 0,
+                "rejected=" + invalidRepairCosts + " hp=" + nativeReplica.Health.Hp);
+            int invalidWorkCosts = 0;
+            foreach (NetMessage invalid in new[]
+            {
+                RepairWorkPacket(nativeHost.Id, -1, 8, 3),
+                RepairWorkPacket(nativeHost.Id, 5, 8, 3, "res_missing"),
+                RepairWorkPacket(nativeHost.Id, 5, 8, 3, "res_wood", 2),
+                RepairWorkPacket(nativeHost.Id, 5, 8, 3, "res_wood", 257),
+                RepairWorkPacket(nativeHost.Id, 5, 7, 3),
+                JoinStructurePackets(RepairWorkPacket(nativeHost.Id, 5, 8, 3), RepairWorkPacket(nativeHost.Id, 5, 7, 3)),
+                RepairWorkPacket(nativeHost.Id, 5, 8, 3, crates: -1),
+                RepairWorkPacket(nativeHost.Id, 5, 8, 3, crateResource: "res_missing"),
+                RepairWorkPacket(nativeHost.Id, 5, 8, 3, crateCount: 2),
+                RepairWorkPacket(nativeHost.Id, 5, 8, 3, crateCount: 257),
+                RepairWorkPacket(nativeHost.Id, 5, 8, 3, crateResource: "res_ammo"),
+                JoinStructurePackets(RepairWorkPacket(nativeHost.Id, 5, 8, 3), RepairWorkPacket(nativeHost.Id, 5, 8, 3, crates: -1))
+            })
+            { try { Call(module, "Receive", invalid); } catch (TargetInvocationException) { invalidWorkCosts++; } }
+            Call(module, "ApplyPending");
+            check("Functional structure: invalid native work ledgers reject the whole batch before applying an earlier valid entry",
+                invalidWorkCosts == 12 && nativeReplica.Health.Hp == 50f && nativeReplica.RepairWork == null
+                    && ((IDictionary)module.GetField("Pending", Static).GetValue(null)).Count == 0,
+                "rejected=" + invalidWorkCosts + " hp=" + nativeReplica.Health.Hp);
             Set(module, "Active", (Func<bool>)(() => false));
+            Set(module, "GuestMode", (Func<bool>)(() => false));
             object offline = Call(module, "ProductionPrefix", new ProductionPanel { _productionWork = replica.ProductionWork },
                 new Bar { ProductionData = replica.ProductionWork.Data.GetProductionData("food") }, false);
             check("Functional structure: single-player native production remains untouched",
@@ -458,6 +821,34 @@ internal static class FunctionalStructureAuditRegressionTests
 
     private static NetMessage Command(byte kind, string key, string recipe, bool all)
     { return new NetMessage(NetMsg.Command, new NetWriter().U16(620).U8(24).U8(kind).Text(key).Text(recipe).Bool(all).Build()); }
+    private static NetMessage RepairLedgerPacket(string key, ushort count, string resource, float amount)
+    {
+        var writer = new NetWriter().U16(1).Text(key).Text("workshop").Bool(false).Text("").Text("")
+            .F32(0f).F32(0f).F32(0f).U8(1).F32(0f).Bool(false).F32(10f).U16(count);
+        if (count < 257) for (int n = 0; n < count; n++) writer.Text(resource).F32(amount);
+        return new NetMessage(NetMsg.StructureState, writer.Build());
+    }
+    private static NetMessage RepairWorkPacket(string key, int remaining, int total, int used, string resource = "res_wood", ushort count = 1,
+        int crates = 0, string crateResource = null, ushort crateCount = 1)
+    {
+        var writer = new NetWriter().U16(1).Text(key).Text("workshop").Bool(false).Text("").Text("")
+            .F32(0f).F32(0f).F32(0f).U8(2).F32(0.5f).Bool(true).F32(10f).U16(0).U16(count);
+        if (count < 257)
+        {
+            for (int n = 0; n < count; n++) writer.Text(resource).I32(remaining);
+            writer.U16(1).Text(resource).I32(total).U16(1).Text(resource).I32(used);
+            writer.U16(crateCount);
+            if (crateCount < 257) for (int n = 0; n < crateCount; n++) writer.Text(crateResource ?? resource).I32(crates);
+        }
+        return new NetMessage(NetMsg.StructureState, writer.Build());
+    }
+    private static NetMessage JoinStructurePackets(NetMessage first, NetMessage second)
+    {
+        byte[] payload = new byte[first.Payload.Length + second.Payload.Length - 2]; payload[0] = 2;
+        Buffer.BlockCopy(first.Payload, 2, payload, 2, first.Payload.Length - 2);
+        Buffer.BlockCopy(second.Payload, 2, payload, first.Payload.Length, second.Payload.Length - 2);
+        return new NetMessage(NetMsg.StructureState, payload);
+    }
     private static bool Accepted(NetMessage result)
     { var reader = new NetReader(result.Payload); reader.U16(); return reader.Bool(); }
     private static void Set(Type type, string name, object value)

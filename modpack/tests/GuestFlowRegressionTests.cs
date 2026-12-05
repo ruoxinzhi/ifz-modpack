@@ -246,6 +246,7 @@ internal static class GuestFlowRegressionTests
             Set("_reconnectAt", float.PositiveInfinity);
             check("Guest flow: disconnected guest keeps client authority restrictions during reconnect",
                 !NetPatches.WorldAuthority, "world authority=" + NetPatches.WorldAuthority);
+            NativeRecoveryReadiness(check, link, "while reconnecting");
             Call("TickInner");
             check("Guest flow: disconnected guest world pauses rather than simulating alone",
                 Controllers.Time.TimeController.SpeedMultiplier == 0f,
@@ -265,6 +266,7 @@ internal static class GuestFlowRegressionTests
         check("Guest flow: exhausted reconnect keeps the detached guest paused with its authority restricted",
             !NetPatches.WorldAuthority && NetPatches.ConnectionPending
             && Controllers.Time.TimeController.SpeedMultiplier == 0f, "exhausted recovery is still a guest copy");
+        NativeRecoveryReadiness(check, resumedLink, "after reconnect exhaustion");
         Set("_notice", "");
         check("Guest flow: exhausted recovery status never claims it is still connecting",
             NetMenus.StatusLine().Contains("暂停") && !NetMenus.StatusLine().Contains("正在连接"),
@@ -273,6 +275,16 @@ internal static class GuestFlowRegressionTests
         check("Guest flow: starting another world after exhausted reconnect clears recovery and restores solo authority",
             NetPatches.WorldAuthority && !NetPatches.ConnectionPending && !NetFreeze.Frozen,
             "world authority=" + NetPatches.WorldAuthority);
+        bool soloState = false, soloReturned = true;
+        bool soloMove = NetOrders.MoveInputPrefix(null, new UnityEngine.Vector3(), ref soloState);
+        NetOrders.MoveInputFinalizer(null, soloState);
+        check("Guest flow: leaving the guest world restores single-player native operations",
+            !NetOrders.GuestMode() && soloMove && !soloState && NetOrders.IntentPrefix(null, null, null)
+                && NetOrders.ReturnAllPrefix(null, ref soloReturned) && soloReturned
+                && NetStructureOrders.MutationPrefix() && NetStructureOrders.SimulationPrefix()
+                && NetStructureOrders.ProductionPrefix(null, null, false) && NetStructureOrders.RepairPrefix(null)
+                && NetStructureOrders.RepairAllPrefix(null) && NetStructureOrders.CancelRepairPrefix(null),
+            "single-player native mutation remains enabled");
         Call("Leave", "left by player", true);
         Set("_guestRecovery", false); Set("_guestReadySent", false); Set("_reconnectAllowed", false);
         var failedLink = new ConnectionJourneyRegressionTests.Link();
@@ -327,6 +339,51 @@ internal static class GuestFlowRegressionTests
 
     private sealed class PlaceObjectCursor { }
     private sealed class LookCursor { }
+    private static void NativeRecoveryReadiness(Action<string, bool, string> check,
+        ConnectionJourneyRegressionTests.Link link, string stage)
+    {
+        check("Guest flow: detached native admission uses the actual recovery bindings " + stage,
+            !NetPatches.SessionActive && !NetPatches.WorldAuthority && !NetPatches.GuestCommandsReady
+                && !NetOrders.Active() && NetOrders.GuestMode() && !NetOrders.CanSend()
+                && !NetStructureOrders.Active() && NetStructureOrders.GuestMode() && !NetStructureOrders.CanSend(),
+            "active=" + NetPatches.SessionActive + " guest=" + NetOrders.GuestMode());
+        int commands = link.Sent.FindAll(packet => packet.Type == NetMsg.Command).Count;
+        bool state = false;
+        bool move = NetOrders.MoveInputPrefix(null, new UnityEngine.Vector3(), ref state);
+        NetOrders.MoveInputFinalizer(null, state);
+        check("Guest flow: detached ground movement cannot edit the shadow order queue " + stage,
+            !move && !state, "native move admitted=" + move);
+        bool intent = NetOrders.IntentPrefix(null, null, null);
+        bool returned = true; bool returnAll = NetOrders.ReturnAllPrefix(null, ref returned);
+        check("Guest flow: detached combat, disband and home orders remain refused " + stage,
+            !intent && !returnAll && !returned, "intent admitted=" + intent + " return admitted=" + returnAll);
+        check("Guest flow: detached structure mutation and simulation remain host authoritative " + stage,
+            !NetStructureOrders.MutationPrefix() && !NetStructureOrders.SimulationPrefix(),
+            "native work cannot run locally");
+        bool production = NetStructureOrders.ProductionPrefix(null, null, false);
+        bool repair = NetStructureOrders.RepairPrefix(null);
+        bool repairAll = NetStructureOrders.RepairAllPrefix(null);
+        bool cancelRepair = NetStructureOrders.CancelRepairPrefix(null);
+        check("Guest flow: detached production and repair panels cannot run native edits " + stage,
+            !production && !repair && !repairAll && !cancelRepair,
+            "production=" + production + " repair=" + repair + " all=" + repairAll + " cancel=" + cancelRepair);
+        check("Guest flow: detached native actions cannot enqueue network commands " + stage,
+            link.Sent.FindAll(packet => packet.Type == NetMsg.Command).Count == commands,
+            "command count=" + commands);
+        NetOrders.BeginMirror();
+        try
+        {
+            state = false; returned = true;
+            move = NetOrders.MoveInputPrefix(null, new UnityEngine.Vector3(), ref state);
+            NetOrders.MoveInputFinalizer(null, state);
+            check("Guest flow: detached order mirroring remains allowed without forwarding " + stage,
+                move && !state && NetOrders.IntentPrefix(null, null, null)
+                    && NetOrders.ReturnAllPrefix(null, ref returned) && returned
+                    && link.Sent.FindAll(packet => packet.Type == NetMsg.Command).Count == commands,
+                "authoritative corrections bypass only local input admission");
+        }
+        finally { NetOrders.EndMirror(); }
+    }
     private sealed class HomeCandidate
     {
         public UnityEngine.Vector3 Position { get { return new UnityEngine.Vector3(300, 0, 400); } }
