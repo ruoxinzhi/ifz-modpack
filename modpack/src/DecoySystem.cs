@@ -267,27 +267,33 @@ namespace IFZ.ModPack
         {
             if (_section == null) return null;
             string result = ToggleNow(_section);
-            if (!string.IsNullOrEmpty(result)) ModPackLog.Info(result);
+            if (!string.IsNullOrEmpty(result))
+            {
+                ModPackLog.Info("decoy: " + result);
+                ModPackHud.SetStatus(result, 6f);
+                if (!DecisionPanel.ShowMessage(result, "诱饵", "知道了", null))
+                    NetPatches.PushNotice(result, 8f);
+            }
             return result;
         }
 
         public static string ToggleNow(DecoySection s)
         {
-            if (!DecoyPatches.CanUse(s)) return "decoy: 操作已失效，请重新打开 Mod 操作";
+            if (!DecoyPatches.CanUse(s)) return "操作已失效，请重新打开 Mod 操作。";
             if (DecoyControl.Active)
             {
                 DecoyControl.Stop("手动取消", GameBridge.Now, s);
-                return "decoy: cancelled";
+                return "诱饵已撤销。";
             }
 
             object squad = FirstSelectedSquad();
-            if (squad == null) return "decoy: no squad selected";
+            if (squad == null) return "请先选择小队，再布置诱饵。";
 
             string refusal = DecoyControl.TryStart(squad, s, GameBridge.Now,
                 GameBridge.ResourceQuantity("res_ammo"),
                 delegate (float amount) { return GameBridge.ConsumeResource("res_ammo", amount); });
-            if (refusal != null) return "decoy: " + refusal;
-            return "decoy: armed";
+            if (refusal != null) return refusal;
+            return "诱饵已启用。";
         }
 
         private static object FirstSelectedSquad()

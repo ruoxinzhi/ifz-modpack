@@ -1265,9 +1265,11 @@ def main():
           "public static Func<bool> Hosting;" in pausemenu
           and "NetMenus.Hosting = delegate { return _hosting; };" in patches
           and '"邀请好友" : "本局信息"' in pausemenu
-          and 'HasLocalHeadquarters() ? "迁移总部" : "选择总部"' in pausemenu
+          and verified("Room UI: a host with a live headquarters is not offered another founding action")
+          and verified("Room UI: losing the host headquarters exposes rebuilding in an already open overview")
+          and verified("Room UI: headquarters actions follow each local role and authoritative home")
           and verified("殖民地回归：进图和基地表齐备后自动打开一次原生选总部"),
-          "host and guest get different, correct instructions")
+          "host recovery and guest choose/relocate controls follow their actual authoritative home")
     check("Stage 62 no player-visible dead hotkey hints remain",
           "Alt+M" not in netview and "Alt+J" not in netdiag
           and "Alt+O" not in netcfg and "Alt+I" not in netcfg,

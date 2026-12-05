@@ -158,7 +158,7 @@ internal static class UiArtAuditRegressionTests
     {
         var saved = new Dictionary<FieldInfo, object>();
         var lists = new Dictionary<System.Collections.IList, object[]>();
-        foreach (Type type in new[] { typeof(MenuInject), typeof(NetMenus), typeof(NativeSkin), typeof(NativeMount), typeof(DecisionPanel), typeof(NetView) })
+        foreach (Type type in new[] { typeof(MenuInject), typeof(NetMenus), typeof(NativeSkin), typeof(NativeMount), typeof(DecisionPanel), typeof(NetView), typeof(NetBases) })
             foreach (FieldInfo field in type.GetFields(Static))
                 if (!field.IsLiteral && !field.IsInitOnly) saved[field] = field.GetValue(null);
                 else if (field.IsInitOnly && field.GetValue(null) is System.Collections.IList list)
@@ -168,6 +168,8 @@ internal static class UiArtAuditRegressionTests
             Bind(typeof(MenuInject)); Bind(typeof(NetMenus));
             SkinLifecycle(check);
             RoomNavigation(check);
+            HostHeadquartersRecovery(check);
+            SelfTestResultRecovery(check);
             InviteWording(check);
             LabelsAndInputs(check);
             FeedbackAndHistory(check);
@@ -321,6 +323,142 @@ internal static class UiArtAuditRegressionTests
     {
         return UiGo.All.Where(go => go.activeInHierarchy)
             .Select(go => go.GetComponent(typeof(Label)) as Label).Where(label => label != null).ToList();
+    }
+
+    private static void HostHeadquartersRecovery(Action<string, bool, string> check)
+    {
+        NetBases.Reset();
+        NetMenus.Hosting = () => true; NetMenus.MySeat = () => "ui-rebuild-host";
+        NetMenus.SessionActive = () => true; NetMenus.ConnectionPending = () => false;
+        Set(typeof(NetMenus), "_root", null); Set(typeof(NetMenus), "_tab", 0);
+        var surface = new UiGo("native rebuild parent", new[] { typeof(UiRect) });
+        var menu = new PausedMenu((UiRect)surface.transform);
+        Set(typeof(NetMenus), "_menuType", typeof(PausedMenu)); NativeMount.Remember(menu);
+        int claims = 0;
+        NetMenus.ClaimBase = () => { claims++; NetMenus.ReturnToWorld(); };
+        NetBases.Register("ui-rebuild-hq", "ui-rebuild-host", 0, 0, null);
+        NetMenus.Open();
+        check("Room UI: a host with a live headquarters is not offered another founding action",
+            !ActiveRoomLabels().Any(label => label.text == "重建总部" || label.text == "迁移总部"),
+            "the existing authoritative headquarters and starting resources remain untouched");
+        NetBases.Fallen("ui-rebuild-hq", 4);
+        Call(typeof(NetMenus), "TickRefresh", 1f);
+        Label rebuild = ActiveRoomLabels().FirstOrDefault(label => label.text == "重建总部");
+        var button = rebuild?.gameObject.transform.parent.gameObject.GetComponent(typeof(Button)) as Button;
+        check("Room UI: losing the host headquarters exposes rebuilding in an already open overview",
+            button != null && button.interactable, "the host must recover without reconnecting or reopening the page");
+        if (button != null && button.interactable) button.onClick.Invoke();
+        check("Room UI: the host rebuild control invokes the claim route and leaves the native pause layer once",
+            claims == 1 && !NetMenus.PanelOpen && menu.Resumes == 1,
+            "claims=" + claims + " resumes=" + menu.Resumes);
+        NetMenus.Hosting = () => false; NetMenus.MySeat = () => "ui-rebuild-guest";
+        NetMenus.Open();
+        bool canChoose = ActiveRoomLabels().Any(label => label.text == "选择总部")
+            && !ActiveRoomLabels().Any(label => label.text == "重建总部");
+        NetBases.Register("ui-guest-home", "ui-rebuild-guest", 10, 10, null);
+        Call(typeof(NetMenus), "TickRefresh", 1f);
+        check("Room UI: headquarters actions follow each local role and authoritative home",
+            canChoose && ActiveRoomLabels().Any(label => label.text == "迁移总部")
+                && !ActiveRoomLabels().Any(label => label.text == "选择总部" || label.text == "重建总部"),
+            "a guest chooses before its first HQ and relocates only after an authoritative record arrives");
+        NetMenus.Close(); NetBases.Reset(); NativeMount.Reset();
+    }
+
+    private static void SelfTestResultRecovery(Action<string, bool, string> check)
+    {
+        PropertyInfo last = typeof(NetSelfTest).GetProperty("LastResult");
+        object previous = last.GetValue(null);
+        PropertyInfo running = typeof(NetSelfTest).GetProperty("Running");
+        object previousRunning = running.GetValue(null);
+        float previousTime = UnityEngine.Time.unscaledTime;
+        object oldNotice = typeof(NetPatches).GetField("_detachedNotice", Static).GetValue(null);
+        object oldUntil = typeof(NetPatches).GetField("_detachedUntil", Static).GetValue(null);
+        object oldGeneration = typeof(NetPatches).GetField("_roomGeneration", Static).GetValue(null);
+        var popup = new NativeDialogOverhaulRegressionTests.Popup();
+        try
+        {
+            DecisionPanel.Reset();
+            Set(typeof(DecisionPanel), "_popup", popup);
+            Set(typeof(DecisionPanel), "_settingsType", typeof(NativeDialogOverhaulRegressionTests.Button));
+            Set(typeof(DecisionPanel), "_popupShow", popup.GetType().GetMethod("Show"));
+            Set(typeof(DecisionPanel), "_settingsText", typeof(NativeDialogOverhaulRegressionTests.Button).GetMethod("SetText"));
+            Set(typeof(DecisionPanel), "_settingsAction", typeof(NativeDialogOverhaulRegressionTests.Button).GetMethod("SetAction"));
+            var report = new NetSelfTest.Result { Passed = false, Summary = "模拟客机未通过：协议握手。详细结果保留。" };
+            last.GetSetMethod(true).Invoke(null, new object[] { report });
+            running.GetSetMethod(true).Invoke(null, new object[] { false });
+            NetMenus.Hosting = () => true; NetMenus.SessionActive = () => true; NetMenus.ConnectionPending = () => false;
+            Set(typeof(NetMenus), "_root", null); Set(typeof(NetMenus), "_tab", 3);
+            NetMenus.Open();
+            Label entry = ActiveRoomLabels().FirstOrDefault(label => label.text == "查看最近自检结果");
+            var button = entry?.gameObject.transform.parent.gameObject.GetComponent(typeof(Button)) as Button;
+            check("Room UI: a completed simulated guest result has a visible review entry",
+                button != null && button.interactable, "reviewing a result must not require running the test again");
+            popup.FailNext = true;
+            if (button != null && button.interactable) button.onClick.Invoke();
+            check("Room UI: an immediately unavailable self-test result preserves its report and explains the outcome",
+                BoardPanel.LastFallback == report.Summary && NetPatches.NoticeLine().Contains("未通过")
+                    && ReferenceEquals(last.GetValue(null), report) && !(bool)running.GetValue(null) && NetMenus.PanelOpen,
+                "the failure cannot discard the result or silently start another simulated connection");
+            NetMenus.Open();
+            entry = ActiveRoomLabels().FirstOrDefault(label => label.text == "查看最近自检结果");
+            button = entry?.gameObject.transform.parent.gameObject.GetComponent(typeof(Button)) as Button;
+            popup.FailNext = false;
+            popup.Show("Original story", new NativeDialogOverhaulRegressionTests.Button[0], "story");
+            if (button != null && button.interactable) button.onClick.Invoke();
+            popup.ResetPopup();
+            for (int i = 0; i < 3; i++)
+            { UnityEngine.Time.unscaledTime += 3f; popup.FailNext = true; DecisionPanel.Tick(); }
+            check("Room UI: deferred self-test rendering failure retains the full outcome for review",
+                BoardPanel.LastFallback == report.Summary && NetPatches.NoticeLine().Contains("未通过"),
+                "the result remains accessible after the native retry budget is exhausted");
+            popup.FailNext = false; NetMenus.Open();
+            entry = ActiveRoomLabels().FirstOrDefault(label => label.text == "查看最近自检结果");
+            button = entry?.gameObject.transform.parent.gameObject.GetComponent(typeof(Button)) as Button;
+            if (button != null && button.interactable) button.onClick.Invoke();
+            check("Room UI: reviewing a retained self-test result opens the same result after native recovery",
+                popup.Open && popup.Body.Contains(report.Summary) && !NetSelfTest.Running,
+                "review uses the retained result instead of rerunning or replacing it");
+            popup.Press("知道了"); NetMenus.Open();
+            running.GetSetMethod(true).Invoke(null, new object[] { true });
+            Call(typeof(NetMenus), "TickRefresh", 1f);
+            entry = ActiveRoomLabels().FirstOrDefault(label => label.text == "查看最近自检结果");
+            button = entry?.gameObject.transform.parent.gameObject.GetComponent(typeof(Button)) as Button;
+            bool disabledWhileRunning = button != null && !button.interactable;
+            running.GetSetMethod(true).Invoke(null, new object[] { false });
+            Call(typeof(NetMenus), "TickRefresh", 1f);
+            entry = ActiveRoomLabels().FirstOrDefault(label => label.text == "查看最近自检结果");
+            button = entry?.gameObject.transform.parent.gameObject.GetComponent(typeof(Button)) as Button;
+            check("Room UI: an open admin page updates result availability when a simulation starts and ends",
+                disabledWhileRunning && button != null && button.interactable,
+                "review is unavailable during a new test and returns without reopening the page");
+            NetMenus.Close();
+            popup.Show("Unrelated native story", new NativeDialogOverhaulRegressionTests.Button[0], "story");
+            NetPatches.ShowSelfTestResult();
+            var replacement = new NetSelfTest.Result { Passed = true, Summary = "更新的模拟结果" };
+            last.GetSetMethod(true).Invoke(null, new object[] { replacement });
+            DecisionPanel.Tick();
+            bool storyPreserved = popup.Open && popup.Body == "Unrelated native story";
+            popup.ResetPopup(); DecisionPanel.Tick();
+            check("Room UI: a superseded simulated result is removed while its native host is busy",
+                storyPreserved && !popup.Open && ReferenceEquals(last.GetValue(null), replacement),
+                "the previous test cannot appear after the next result has replaced it");
+            NetPatches.ShowSelfTestResult();
+            bool visibleBeforeRoomChange = popup.Open && popup.Body.Contains(replacement.Summary);
+            Set(typeof(NetPatches), "_roomGeneration", (int)oldGeneration + 1);
+            DecisionPanel.Tick();
+            check("Room UI: ending a room retires its visible simulated-result window",
+                visibleBeforeRoomChange && !popup.Open, "room-scoped reports cannot remain over a successor room");
+        }
+        finally
+        {
+            DecisionPanel.Reset(); NetMenus.Close();
+            last.GetSetMethod(true).Invoke(null, new[] { previous });
+            running.GetSetMethod(true).Invoke(null, new[] { previousRunning });
+            UnityEngine.Time.unscaledTime = previousTime;
+            Set(typeof(NetPatches), "_detachedNotice", oldNotice);
+            Set(typeof(NetPatches), "_detachedUntil", oldUntil);
+            Set(typeof(NetPatches), "_roomGeneration", oldGeneration);
+        }
     }
 
     private static void InviteWording(Action<string, bool, string> check)

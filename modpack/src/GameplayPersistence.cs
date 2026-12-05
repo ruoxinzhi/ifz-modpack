@@ -157,9 +157,34 @@ namespace IFZ.ModPack
             public string Message;
             public int Attempts;
             public float RetryAt;
+            public bool InFlight;
         }
 
         public static string LastLoadError { get { return _lastLoadError; } }
+        internal static bool HasUnsavedWarning { get { return Volatile.Read(ref _pendingSaveError) != null; } }
+
+        internal static void ShowUnsavedWarning()
+        {
+            ShowUnsavedWarning(Volatile.Read(ref _pendingSaveError));
+        }
+
+        private static void ShowUnsavedWarning(SaveFailureNotice notice)
+        {
+            if (notice == null || notice.InFlight
+                || !ReferenceEquals(Volatile.Read(ref _pendingSaveError), notice)) return;
+            notice.InFlight = true;
+            Action release = delegate
+            {
+                if (!ReferenceEquals(Volatile.Read(ref _pendingSaveError), notice)) return;
+                notice.InFlight = false;
+                notice.RetryAt = UnityEngine.Time.unscaledTime + 5f;
+            };
+            if (DecisionPanel.ShowMessage(notice.Message, "模组进度未保存", "知道了",
+                delegate { Interlocked.CompareExchange(ref _pendingSaveError, null, notice); }, release, null,
+                delegate { return ReferenceEquals(Volatile.Read(ref _pendingSaveError), notice); })) return;
+            release();
+            NetPatches.PushNotice("模组进度未完整保存。请从 Esc 的 Mod 操作中查看未保存警告。", 8f);
+        }
         internal static bool NativeSaveInProgress
         {
             get { lock (SaveGuardLock) return InFlightSaves.Count != 0; }
@@ -643,13 +668,11 @@ namespace IFZ.ModPack
         {
             SaveFailureNotice notice = Volatile.Read(ref _pendingSaveError);
             float now = UnityEngine.Time.unscaledTime;
-            if (notice != null && notice.Attempts < 3 && now >= notice.RetryAt)
+            if (notice != null && !notice.InFlight && notice.Attempts < 3 && now >= notice.RetryAt)
             {
                 notice.Attempts++;
                 notice.RetryAt = now + 5f;
-                if (DecisionPanel.ShowMessage(notice.Message, "模组进度未保存", "知道了", null))
-                    Interlocked.CompareExchange(ref _pendingSaveError, null, notice);
-                else NetPatches.PushNotice(notice.Message, 8f);
+                ShowUnsavedWarning(notice);
             }
             if (_config == null || !_config.Enabled || _gameStartedField == null) return;
             bool started = object.Equals(_gameStartedField.GetValue(null), true);
@@ -750,6 +773,7 @@ namespace IFZ.ModPack
 
         public static void ResetSession()
         {
+            Interlocked.Exchange(ref _pendingSaveError, null);
             // Only a native world boundary retires outstanding save identities. Loading
             // sidecar state into the same world must not release its active save guard.
             lock (SaveGuardLock) InFlightSaves.Clear();

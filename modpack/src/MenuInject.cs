@@ -882,6 +882,21 @@ namespace IFZ.ModPack
             CancelTitleSearch();
             if (_root != null) SetActive(_root, false);
             SyncTitleScan(false);
+            ReleaseBorrowedEntry();
+        }
+
+        private static void ReleaseBorrowedEntry()
+        {
+            if (!NativeMount.Alive(_takenButton) || _onClickAction == null
+                || _replacementListener == null) return;
+            try
+            {
+                if (!ReferenceEquals(_onClickAction.GetValue(_takenButton), _replacementListener)) return;
+                MethodInfo release = _takenButton.GetType().GetMethod("ForceUnhighlight",
+                    BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                if (release != null) release.Invoke(_takenButton, null);
+            }
+            catch (Exception e) { ModPackLog.Warn("native entry release: " + ModPackLog.Detail(e)); }
         }
 
         /// <summary>
@@ -959,6 +974,7 @@ namespace IFZ.ModPack
             string q = _searchField == null ? "" : GetInput(_searchField, "").Trim();
             List<string> urls = LobbyUrls();
             int generation = ++_lobbySearchGeneration;
+            SetLobbyStatus("");
             _lobbyRooms.Clear();
             _page = 0;
             _hasTitleSearch = true;
@@ -989,6 +1005,8 @@ namespace IFZ.ModPack
         private static void ShowLobbyResults(List<NetLobby.Room> found, int answered, int searched, string query)
         {
             _searchPending = false;
+            if (_statusSearchGeneration != 0 && _statusSearchGeneration == _lobbySearchGeneration)
+                SetLobbyStatus("");
             _lastTitleSearchAt = UnityEngine.Time.unscaledTime;
             _page = 0;
             _lobbyRooms.Clear();

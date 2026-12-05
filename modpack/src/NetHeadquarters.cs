@@ -30,6 +30,10 @@ namespace IFZ.ModPack
         private static int _selectAttempts;   // 总部选择界面失败次数
         private static int _completionAttempts, _homeAttempts;
         private static object _failureCanvas;
+        private static object _failureNotice;
+        private enum FailureStage { None, Mirror, Selection, Confirmation, Completion, Home }
+        private static FailureStage _failureStage;
+        private const string MirrorFailure = "基地还没同步完整，暂时不能确认总部。请点击重试；连接恢复后会继续同步。";
         private static int _generation;
         private const string RetryAction = "headquarters-retry";
         private static bool _basesDirty;
@@ -119,7 +123,8 @@ namespace IFZ.ModPack
                 _selecting = _selectionRequested = _accepted = false;
                 _selectionHomeKey = _pendingKey = "";
                 _request = 0;
-                ClearFailure();
+                ClearFailureFor(FailureStage.Selection);
+                ClearFailureFor(FailureStage.Confirmation);
                 SyncLocalHome();
                 return;
             }
@@ -130,9 +135,10 @@ namespace IFZ.ModPack
                 foreach (NetBases.Base b in NetBases.All)
                     if (b.Alive && !NetBasesPatches.BindMirror(b)) complete = false;
                 _basesDirty = !complete;
+                if (complete) ClearFailureFor(FailureStage.Mirror);
                 if (!complete) { _mirrorAttempts++; _retryAt = Time.unscaledTime + 1f; }
                 if (!complete && _mirrorAttempts == 10)
-                    ReportFailure("基地还没同步完整，暂时不能确认总部。请点击重试；连接恢复后会继续同步。");
+                    ShowFailure(MirrorFailure, FailureStage.Mirror);
             }
             if (mine == null)
             {
@@ -150,7 +156,8 @@ namespace IFZ.ModPack
                 _selecting = _pending = _accepted = false;
                 _selectionRequested = false;
                 _selectionHomeKey = "";
-                ClearFailure();
+                ClearFailureFor(FailureStage.Completion);
+                ClearFailureFor(FailureStage.Confirmation);
                 ModPackLog.Info("local HQ ready | seat=" + seat);
             }
             SyncLocalHome();
@@ -173,11 +180,11 @@ namespace IFZ.ModPack
             if (NetBases.Of(seat) == null && !_homeTracked && NetBases.Count == 0) return;
             object hq = GameBridge.Resolve("Controllers.HqController");
             if (NetBases.Of(seat) == null && !_homeTracked && !HasWorldHomeHistory(hq)) return;
-            if (SyncLocalHome(hq, seat)) { _homeAttempts = 0; ClearFailure(); return; }
+            if (SyncLocalHome(hq, seat)) { _homeAttempts = 0; ClearFailureFor(FailureStage.Home); return; }
             _homeAttempts++;
             _retryAt = Time.unscaledTime + 1f;
             if (_homeAttempts == 10)
-                ReportFailure("本机总部尚未绑定自己的基地。点击重试恢复总部操作。");
+                ShowFailure("本机总部尚未绑定自己的基地。点击重试恢复总部操作。", FailureStage.Home);
         }
 
         internal static bool SyncLocalHome(object hq, string seat)
@@ -243,7 +250,8 @@ namespace IFZ.ModPack
                 Invoke(_controller, "HandleOnMapGenerated", new object[] { null });
                 SetKeyboard(_controller, "Controllers.HqSelectionKeyboardController");
                 Invoke(_controller, "HandleGameStarted", new object[] { null });
-                ClearFailure();
+                ClearFailureFor(FailureStage.Selection);
+                ClearFailureFor(FailureStage.Confirmation);
                 _selectAttempts = 0;
                 ModPackLog.Info("local native HQ selection started");
                 return true;
@@ -256,7 +264,7 @@ namespace IFZ.ModPack
                 _retryAt = Time.unscaledTime + 1f;
                 ModPackLog.Warn("guest HQ selection: " + Detail(e));
                 if (_selectAttempts == 10)
-                    ReportFailure("总部选择界面未能打开。点击重试会重新打开原生总部选择；也可关闭提示后从 Esc 的 Mod 操作重试。");
+                    ShowFailure("总部选择界面未能打开。点击重试会重新打开原生总部选择；也可关闭提示后从 Esc 的 Mod 操作重试。", FailureStage.Selection);
                 return false;
             }
         }
@@ -309,6 +317,7 @@ namespace IFZ.ModPack
         {
             if (!_pending || request != _request) return;
             _accepted = accepted;
+            if (accepted) ClearFailureFor(FailureStage.Confirmation);
             if (!accepted)
             {
                 _pending = false;
@@ -341,7 +350,7 @@ namespace IFZ.ModPack
                 _completionAttempts++;
                 _retryAt = Time.unscaledTime + 1f;
                 if (_completionAttempts == 10)
-                    ReportFailure("房主已确认总部，但本机界面尚未切回游戏。点击重试继续完成，不会再次创建总部。");
+                    ShowFailure("房主已确认总部，但本机界面尚未切回游戏。点击重试继续完成，不会再次创建总部。", FailureStage.Completion);
                 return false;
             }
             finally { _completing = false; }
@@ -349,15 +358,25 @@ namespace IFZ.ModPack
 
         private static void ReportFailure(string detail)
         {
+            ShowFailure(detail, FailureStage.Confirmation);
+        }
+
+        private static void ShowFailure(string detail, FailureStage stage)
+        {
             string message = string.IsNullOrEmpty(detail) ? "总部暂时没有准备好，请重试。" : detail;
             int generation = _generation;
-            Action retry = delegate { if (_generation == generation) RetrySetup(); };
-            Action close = delegate { if (_generation == generation) CloseFailure(); };
+            object notice = _failureNotice = new object();
+            _failureStage = stage;
+            Func<bool> current = delegate
+                { return _generation == generation && ReferenceEquals(_failureNotice, notice); };
+            Action retry = delegate { if (current()) RetrySetup(); };
+            Action close = delegate { if (current()) CloseFailure(); };
             bool choosing = IsGuest() || _selectionRequested;
             ModPackHud.SetAction2(RetryAction, choosing ? "重新打开总部选择" : "重试绑定总部", retry);
             ModPackHud.SetStatus(message, 20f);
             NetPatches.PushNotice(message, 8f);
-            if (DecisionPanel.ShowMessage(message, "总部未就绪", choosing ? "重新选择" : "重试绑定", retry)) return;
+            if (DecisionPanel.ShowMessage(message, "总部未就绪", choosing ? "重新选择" : "重试绑定",
+                retry, null, null, current)) return;
             object canvas = NativeMount.Alive(_controller) ? Read(_controller, "_hqSelectionCanvas") : null;
             if (DecisionPanel.ShowRecovery(canvas, message, retry, close))
                 _failureCanvas = canvas;
@@ -400,8 +419,19 @@ namespace IFZ.ModPack
             }
         }
 
+        private static void ClearFailureFor(FailureStage stage)
+        {
+            if (_failureStage != stage) return;
+            ClearFailure();
+            // Other HQ stages can recover while a remote mirror is still exhausted.
+            if (stage != FailureStage.Mirror && _basesDirty && _mirrorAttempts >= 10)
+                ShowFailure(MirrorFailure, FailureStage.Mirror);
+        }
+
         private static void ClearFailure()
         {
+            _failureNotice = null;
+            _failureStage = FailureStage.None;
             if (NativeMount.Alive(_failureCanvas))
             {
                 try { TryCall(_failureCanvas, "Clear"); }

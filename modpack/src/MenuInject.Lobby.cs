@@ -187,6 +187,8 @@ namespace IFZ.ModPack
 
         private static void CancelTitleSearch()
         {
+            if (_statusSearchGeneration != 0 && _statusSearchGeneration == _lobbySearchGeneration)
+                SetLobbyStatus("");
             ++_lobbySearchGeneration;
             if (!_hasTitleSearch) return;
             bool wasPending = _searchPending;
@@ -257,7 +259,7 @@ namespace IFZ.ModPack
             if (UnityEngine.Time.unscaledTime - _lastTitleSearchAt >= TitleSearchFreshSeconds)
             {
                 SearchLobby();
-                return TitleError("正在更新房间列表，请刷新后重新选择。");
+                return TitleError("正在更新房间列表，完成后请重新选择。", _lobbySearchGeneration);
             }
             NetLobby.Room room = _lobbyRooms[index];
             string target = TitleRoomTarget(room, out _);
@@ -447,11 +449,17 @@ namespace IFZ.ModPack
             return result.Length == 0 ? fallback : result;
         }
 
-        private static void SetLobbyStatus(string text) { SetText(_status, text); }
+        private static int _statusSearchGeneration;
 
-        private static string TitleError(string text)
+        private static void SetLobbyStatus(string text, int searchGeneration = 0)
         {
-            SetLobbyStatus(text);
+            _statusSearchGeneration = searchGeneration;
+            SetText(_status, text);
+        }
+
+        private static string TitleError(string text, int searchGeneration = 0)
+        {
+            SetLobbyStatus(text, searchGeneration);
             if (!PanelOpen) NetPatches.PushNotice(text, 10f);
             return text;
         }

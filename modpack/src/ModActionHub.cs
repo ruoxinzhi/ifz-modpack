@@ -25,6 +25,11 @@ namespace IFZ.ModPack
                 return false;
             }
             List<KeyValuePair<string, Action>> actions = ModPackHud.AvailableActions();
+            if (GameplayPersistence.HasUnsavedWarning)
+            {
+                if (actions == null) actions = new List<KeyValuePair<string, Action>>();
+                actions.Add(new KeyValuePair<string, Action>("查看未保存警告", GameplayPersistence.ShowUnsavedWarning));
+            }
             string text = ComposeText(actions);
             bool shown = actions == null || actions.Count == 0
                 ? DecisionPanel.ShowMessage(text, "Mod 操作", "关闭", null)

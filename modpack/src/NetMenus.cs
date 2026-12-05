@@ -1278,14 +1278,15 @@ namespace IFZ.ModPack
         private static void BuildRoom(object panel)
         {
             bool hosting = IsHost();
+            bool hasHq = HasLocalHeadquarters();
             Text(panel, "你的殖民地", 18, -174, 166, 416, 32, "Left");
             Text(panel, hosting ? "邀请好友" : "本局信息", 18, 235, 166, 294, 32, "Left");
             Rule(panel, -174, 143, 416);
             Rule(panel, 235, 143, 294);
             _identityLabel = Text(panel, "", 16, -174, 110, 416, 48, "Left");
             _territoryLabel = Text(panel, "", 14, -174, 55, 416, 54, "Left");
-            if (!hosting)
-                Button(panel, HasLocalHeadquarters() ? "迁移总部" : "选择总部", -289, 3, 186, 40, ClaimBase);
+            if (!hosting || !hasHq)
+                Button(panel, hosting ? "重建总部" : hasHq ? "迁移总部" : "选择总部", -289, 3, 186, 40, ClaimBase);
             else
                 Text(panel, "本局存档由你保存。", 14, -174, 3, 416, 40, "Left");
 
@@ -1537,6 +1538,9 @@ namespace IFZ.ModPack
                 { if (Run(TideUp)) RebuildPanel(); });
             if (NetPeerRegistry.UnlinkedColonies().Count > 0 && RestoreLegacyColony != null)
                 Button(panel, "交还旧存档殖民地", 227, -89, 310, 40, WithClosedPanel(RestoreLegacyColony));
+            Button(panel, "查看最近自检结果", 227, -141, 310, 40,
+                NetSelfTest.LastResult != null && !NetSelfTest.Running
+                    ? WithClosedPanel(NetPatches.ShowSelfTestResult) : null);
         }
 
         private static string _diplomacyOwner;
@@ -2211,7 +2215,7 @@ namespace IFZ.ModPack
             string s = IsHost() + "|" + _tab;
             string mine = MySeat == null ? null : MySeat();
             s += SignaturePart(mine);
-            if (_tab == 0 && !IsHost()) s += "|" + HasLocalHeadquarters();
+            if (_tab == 0) s += "|" + HasLocalHeadquarters();
             if (_tab == 1 || _tab == 4)
             {
                 IReadOnlyList<NetPeer> peers = NetPeerRegistry.Peers;
@@ -2232,6 +2236,7 @@ namespace IFZ.ModPack
                 for (int i = 0; i < keys.Count; i++) s += SignaturePart(keys[i]);
                 s += SignaturePart(NetAdmin.Line());
                 s += "|" + NetPeerRegistry.UnlinkedColonies().Count;
+                s += "|" + (NetSelfTest.LastResult != null && !NetSelfTest.Running);
             }
             return s;
         }

@@ -70,11 +70,14 @@ namespace IFZ.ModPack
         private sealed class NoticeCompletion
         {
             public Action OnOk, OnDiscard, OnDisplayFailure;
+            public Func<bool> IsCurrent;
             private bool _finished;
+            public bool Current { get { return !_finished && (IsCurrent == null || IsCurrent()); } }
 
             public void Acknowledge()
             {
                 if (_finished) return;
+                if (!Current) { Discard(); return; }
                 _finished = true;
                 if (OnOk != null) OnOk();
             }
@@ -159,6 +162,12 @@ namespace IFZ.ModPack
             if (view == null) return;
             try
             {
+                if (view.Notice != null && !view.Notice.Current)
+                {
+                    CloseNative(false);
+                    view.Notice.Discard();
+                    return;
+                }
                 if (StillOwned(view) && (view.Busy == null || Equals(view.Busy.Invoke(view.Controller, null), true))) return;
                 _view = null;
                 if (view.Decision && _current != null) _refresh = true;
@@ -484,12 +493,13 @@ namespace IFZ.ModPack
 
         /// <summary>Discard releases UI state. An accepted notice also reports terminal rendering failures.</summary>
         internal static bool ShowMessage(string text, string title, string okLabel, Action onOk, Action onDiscard,
-                                         Action onDisplayFailure = null)
+                                         Action onDisplayFailure = null, Func<bool> isCurrent = null)
         {
             if (!BindPopup()) return false;
             title = CleanLabel(title, "Mod 通知", HeadingWidth);
             List<string> pages = BodyPages(text, title);
-            var notice = new NoticeCompletion { OnOk = onOk, OnDiscard = onDiscard, OnDisplayFailure = onDisplayFailure };
+            var notice = new NoticeCompletion { OnOk = onOk, OnDiscard = onDiscard,
+                OnDisplayFailure = onDisplayFailure, IsCurrent = isCurrent };
             Func<bool> show = delegate { return ShowMessagePage(pages, title, okLabel, notice, 0); };
             return NativeBusy() ? Defer(show, false, 0, notice) : show();
         }
@@ -567,6 +577,7 @@ namespace IFZ.ModPack
                         // Invalidate this exact view before a callback can open its successor.
                         if (!ReferenceEquals(_view, view) || !StillOwned(view)) return;
                         _view = null;
+                        if (notice != null && !notice.Current) { notice.Discard(); return; }
                         try { if (action.Run != null) action.Run(); }
                         catch (Exception e)
                         {
@@ -610,6 +621,12 @@ namespace IFZ.ModPack
 
         private static void TickDeferred()
         {
+            while (Deferred.Count > 0 && Deferred[0].Notice != null && !Deferred[0].Notice.Current)
+            {
+                NoticeCompletion obsolete = Deferred[0].Notice;
+                Deferred.RemoveAt(0);
+                obsolete.Discard();
+            }
             if (Deferred.Count == 0) return;
             DeferredView item = Deferred[0];
             if (Time.unscaledTime < item.RetryAt || NativeBusy()) return;
@@ -628,15 +645,16 @@ namespace IFZ.ModPack
 
         private static void ReportDeferredFailure(NoticeCompletion notice)
         {
-            if (notice != null) notice.Discard(displayFailed: true);
             const string message = "原生弹窗未能打开。需要查看时，请从原入口重试。";
             ModPackHud.SetStatus(message, 15f);
             NetPatches.PushNotice(message, 8f);
+            if (notice != null) notice.Discard(displayFailed: true);
         }
 
         private static bool ShowMessagePage(List<string> pages, string title, string okLabel,
                                             NoticeCompletion notice, int page)
         {
+            if (!notice.Current) { notice.Discard(); return true; }
             var buttons = new List<PopupAction>();
             AddNavigation(buttons, page, pages.Count, next =>
                 FollowPage(() => ShowMessagePage(pages, title, okLabel, notice, next), notice));

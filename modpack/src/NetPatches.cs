@@ -484,7 +484,7 @@ namespace IFZ.ModPack
             {
                 if (!NetSelfTest.Start())
                 {
-                    PushNotice(NetSelfTest.Running ? "模拟客机自检正在运行。"
+                    Refuse(NetSelfTest.Running ? "模拟客机自检正在运行。"
                         : "模拟客机自检启动失败，请查看 IFZ.ModPack.log。", 8f);
                     return;
                 }
@@ -494,8 +494,7 @@ namespace IFZ.ModPack
             {
                 ModPackLog.Info("network self-test " + (result.Passed ? "passed: " : "failed: ")
                                 + result.Summary);
-                DecisionPanel.ShowMessage(result.Summary,
-                    result.Passed ? "本机联机自检通过" : "本机联机自检未通过", "知道了", null);
+                ShowSelfTestResult();
             };
             NetMenus.ShowModActions = delegate { if (!ModActionHub.Show()) NetMenus.ActionFailed = true; };
             NetMenus.Situation = SituationBoard;
@@ -1560,6 +1559,24 @@ namespace IFZ.ModPack
                             + " | menu=" + (NetNative.Installed
                                 ? NetNative.HookCount + " hooks"
                                 : NetNative.Unavailable));
+        }
+
+        internal static void ShowSelfTestResult()
+        {
+            NetSelfTest.Result result = NetSelfTest.LastResult;
+            if (result == null || NetSelfTest.Running) return;
+            int generation = _roomGeneration;
+            string title = result.Passed ? "本机联机自检通过" : "本机联机自检未通过";
+            Func<bool> current = delegate
+            {
+                return generation == _roomGeneration && !NetSelfTest.Running
+                    && ReferenceEquals(NetSelfTest.LastResult, result);
+            };
+            bool shown = BoardPanel.Show(result.Summary, title, null, delegate
+            {
+                if (current()) PushNotice(title + "。详细报告暂未显示，可在房主管理中查看最近自检结果。", 8f);
+            }, current);
+            if (!shown) NetMenus.ActionFailed = true;
         }
 
         private static void ToggleDiag()
@@ -3973,13 +3990,19 @@ namespace IFZ.ModPack
         public static string LastFallback { get; private set; } = "";
 
         /// <summary>显示原生信息页；确认或失去窗口都应释放入口状态。</summary>
-        public static bool Show(string content, string title = "联机信息", Action onClose = null)
+        public static bool Show(string content, string title = "联机信息", Action onClose = null,
+                                Action onDisplayFailure = null, Func<bool> isCurrent = null)
         {
             LastFallback = "";
             if (string.IsNullOrEmpty(content)) return false;
+            Action failed = delegate
+            {
+                PreserveReport(content);
+                if (onDisplayFailure != null) onDisplayFailure();
+            };
             if (DecisionPanel.ShowMessage(content, title, "知道了", onClose, onClose,
-                delegate { PreserveReport(content); })) return true;
-            PreserveReport(content);
+                failed, isCurrent)) return true;
+            failed();
             return false;
         }
 

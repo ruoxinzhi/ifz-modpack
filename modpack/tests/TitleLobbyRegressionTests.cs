@@ -28,9 +28,13 @@ internal static class TitleLobbyRegressionTests
     {
         public Label buttonText;
         public Action<object> _onClickListener;
+        public bool Clicked, Highlighted;
+        public void Press() { Clicked = Highlighted = true; _onClickListener?.Invoke(null); }
+        public void ForceUnhighlight() { Clicked = Highlighted = false; }
     }
 
     private sealed class NativeLoadWindow : Part { }
+    private sealed class NativeKeyboard { public bool IsCancelAction() { return true; } }
 
     public static void Run(Action<string, bool, string> check)
     {
@@ -97,6 +101,7 @@ internal static class TitleLobbyRegressionTests
             check("UI title lobby: unavailable directory and empty result are distinct and rows cannot be joined",
                 offline.Contains("连不上") && empty.Contains("没有") && !Find("TitleLobby.Room.0").activeSelf,
                 "offline=" + offline + " empty=" + empty);
+            CheckSearchFeedback(type, show, check);
 
             Click("TitleLobby.Tab.Direct"); MenuInject.Hide(); MenuInject.Show();
             check("UI title lobby: reopened direct mode keeps its selected tab and LAN discovery affordance",
@@ -163,11 +168,56 @@ internal static class TitleLobbyRegressionTests
         MenuInject.ShowPanelPostfix(menu);
         bool ownsExactlyOne = taken != original && ReferenceEquals(taken, native._onClickListener)
             && taken.GetInvocationList().Length == 1 && go.activeSelf;
+        bool oldStarted = ZenjectExtensions.Installers.GameInitializer.IsGameStarted;
+        ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
+        try
+        {
+            native.Press(); Click("TitleLobby.Close");
+            bool closed = !native.Clicked && !native.Highlighted && !MenuInject.PanelOpen;
+            native.Press();
+            Set(type, "_openClock", .3f);
+            Set(type, "_titleCancelInput", typeof(NativeKeyboard).GetMethod("IsCancelAction"));
+            type.GetMethod("TitleKeyboardPrefix", Hidden).Invoke(null, new object[] { new NativeKeyboard() });
+            check("UI title lobby: closing by button or Escape releases the borrowed native highlight",
+                closed && !native.Clicked && !native.Highlighted && !MenuInject.PanelOpen,
+                "the borrowed native entry must return to its normal hover state");
+            native._onClickListener = original; native.Clicked = native.Highlighted = true;
+            MenuInject.Hide();
+            check("UI title lobby: closing does not change an entry now owned by another listener",
+                native.Clicked && native.Highlighted, "only the mod's own borrowed entry may be released");
+            native._onClickListener = taken;
+        }
+        finally { ZenjectExtensions.Installers.GameInitializer.IsGameStarted = oldStarted; }
         type.GetMethod("RestoreNativeButton", Hidden).Invoke(null, null);
         check("UI title lobby: native click ownership is stable and restoration restores label, listener, and visibility",
             ownsExactlyOne && ReferenceEquals(original, native._onClickListener)
             && native.buttonText.text == "原始报告按钮" && !go.activeSelf,
             "reopening must not add another click route or retain the mod's delegate after unpatching");
+    }
+
+    private static void CheckSearchFeedback(Type type, MethodInfo show, Action<string, bool, string> check)
+    {
+        // Bind each footer to the generation that produced it, then complete that search.
+        MethodInfo error = type.GetMethod("TitleError", Hidden);
+        foreach (int answered in new[] { 0, 1 })
+        {
+            Set(type, "_lobbySearchGeneration", 54 + answered);
+            error.Invoke(null, error.GetParameters().Length == 1
+                ? new object[] { "正在更新房间列表" } : new object[] { "正在更新房间列表", 54 + answered });
+            show.Invoke(null, new object[] { new List<NetLobby.Room>(), answered, 1, "" });
+            string footer = ((Label)Find("TitleLobby.Feedback").GetComponent(typeof(Label))).text;
+            check("UI title lobby: a completed search retires its own footer for answered=" + answered,
+                footer.Length == 0, "footer=" + footer);
+        }
+        Set(type, "_lobbySearchGeneration", 60);
+        error.Invoke(null, error.GetParameters().Length == 1
+            ? new object[] { "正在更新房间列表" } : new object[] { "正在更新房间列表", 60 });
+        error.Invoke(null, error.GetParameters().Length == 1
+            ? new object[] { "新操作失败，地址无效" } : new object[] { "新操作失败，地址无效", 0 });
+        show.Invoke(null, new object[] { new List<NetLobby.Room>(), 1, 1, "" });
+        check("UI title lobby: search completion preserves a newer unrelated operation error",
+            ((Label)Find("TitleLobby.Feedback").GetComponent(typeof(Label))).text.Contains("地址无效"),
+            "an asynchronous search only owns its own footer");
     }
 
     private static void CheckNativeSaveOwnership(Type type, Action<string, bool, string> check)
