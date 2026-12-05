@@ -21,6 +21,7 @@ namespace IFZ.ModPack
     {
         // ---- captured material, all plain object references -----------------------
         private static object _font;          // TMPro.TMP_FontAsset with CJK glyphs
+        private static object _fontMaterial;  // the native TMP material preset, when present
         private static object _buttonSprite;  // Sprite used by the native MenuButton
         private static object _panelSprite;   // Sprite used by the native menu panel
         private static object _inputSprite;   // Sprite used by a native input/field
@@ -28,6 +29,8 @@ namespace IFZ.ModPack
         private static object _panelColor;    // UnityEngine.Color, native panel tint
         private static object _textColor;     // UnityEngine.Color, native label tint
         private static object _highlight;     // UnityEngine.Color, native hover tint
+        private static object _highlightText, _disabledText, _pressedTint;
+        private static object _hoverSprite, _pressedSprite;
         private static bool _captured;
         private static object _source;
         private static bool _sliceButtons;  // true only when the captured sprite has a border
@@ -79,8 +82,9 @@ namespace IFZ.ModPack
 
         public static void Reset()
         {
-            _font = _buttonSprite = _panelSprite = _inputSprite = null;
+            _font = _fontMaterial = _buttonSprite = _panelSprite = _inputSprite = null;
             _buttonColor = _panelColor = _textColor = _highlight = null;
+            _highlightText = _disabledText = _pressedTint = _hoverSprite = _pressedSprite = null;
             _captured = false;
             _source = null;
             _sliceButtons = false;
@@ -102,7 +106,8 @@ namespace IFZ.ModPack
         {
             if (nativeMenu == null) return _captured;
             if (_captured && ReferenceEquals(_source, nativeMenu)
-                && Alive(_font) && Alive(_buttonSprite) && Alive(_panelSprite))
+                && Alive(_font) && Alive(_buttonSprite) && Alive(_panelSprite)
+                && (_fontMaterial == null || Alive(_fontMaterial)))
                 return true;
             return Capture(nativeMenu);
         }
@@ -119,8 +124,10 @@ namespace IFZ.ModPack
         public static bool Capture(object nativeMenu)
         {
             if (nativeMenu == null) return _captured;
+            if (_source != null && !ReferenceEquals(_source, nativeMenu)) Reset();
             // A partial capture must remain fillable, and scene-owned references can die.
             if (!Alive(_font)) _font = null;
+            if (!Alive(_fontMaterial)) _fontMaterial = null;
             if (!Alive(_buttonSprite)) _buttonSprite = null;
             if (!Alive(_panelSprite)) _panelSprite = null;
             if (!Alive(_inputSprite)) _inputSprite = null;
@@ -130,6 +137,7 @@ namespace IFZ.ModPack
                 object menuButton = FindMember(nativeMenu, "settingsBtn");
                 if (menuButton == null) menuButton = FindMember(nativeMenu, "continueBtn");
                 if (menuButton == null) menuButton = nativeMenu;
+                bool initialized = Equals(FindMember(menuButton, "Active"), true);
 
                 // A MenuButton component carries buttonText (TMP) and Button (uGUI).
                 object text = FindMember(menuButton, "buttonText");
@@ -137,7 +145,10 @@ namespace IFZ.ModPack
                 {
                     object f = FindMember(text, "font");
                     if (f != null) _font = f;
-                    object c = FindMember(text, "color");
+                    object material = FindMember(text, "fontSharedMaterial");
+                    if (Alive(material)) _fontMaterial = material;
+                    object c = initialized ? FindMember(menuButton, "_initTextColor") : null;
+                    if (c == null) c = FindMember(text, "color");
                     if (c != null) _textColor = c;
                 }
                 object button = FindMember(menuButton, "button");
@@ -148,22 +159,33 @@ namespace IFZ.ModPack
                 {
                     object s = FindMember(graphic, "sprite");
                     if (s != null) _buttonSprite = s;
-                    object c = FindMember(graphic, "color");
+                    object c = initialized ? FindMember(menuButton, "_initColor") : null;
+                    if (c == null) c = FindMember(graphic, "color");
                     if (c != null) _buttonColor = c;
                 }
                 object hi = FindMember(menuButton, "highlightColor");
                 if (hi != null) _highlight = hi;
+                _highlightText = FindMember(menuButton, "highlightTextColor") ?? _highlightText;
+                if (initialized) _disabledText = FindMember(menuButton, "deactiveColor") ?? _disabledText;
+                _pressedTint = FindMember(FindMember(button, "colors"), "pressedColor") ?? _pressedTint;
 
                 // Panel background: walk up from the button to a parent with an Image that
                 // has a sprite. The menu column itself is plain, its container is skinned.
                 object go = GoOf(menuButton);
-                object t = go == null ? null : FindMember(go, "transform");
+                object changer = ComponentOf(go, "UI.MenuButtonSpriteChanger");
+                object sprites = FindMember(changer, "spriteChangeData");
+                object normalSprite = FindMember(sprites, "Normal");
+                if (Alive(normalSprite)) _buttonSprite = normalSprite;
+                _hoverSprite = FindMember(sprites, "PointerEnter");
+                _pressedSprite = FindMember(sprites, "Clicked");
+                object transform = go == null ? null : FindMember(go, "transform");
+                object t = FindMember(transform, "parent");
                 for (int i = 0; i < 6 && t != null; i++)
                 {
                     // Transform has no "image" property. Go through Component.GetComponent
                     // with the Image Type resolved by name, exactly like the other panels.
                     object image = ComponentOf(t, "UnityEngine.UI.Image");
-                    if (image != null)
+                    if (image != null && !ReferenceEquals(image, graphic))
                     {
                         object s = FindMember(image, "sprite");
                         // Prefer a sprite with a nine-slice border: a plain fill sprite
@@ -209,7 +231,9 @@ namespace IFZ.ModPack
         public static bool SkinLabel(object text)
         {
             if (text == null || !Alive(_font)) return false;
-            return Set(text, "font", _font);
+            bool applied = Set(text, "font", _font);
+            if (applied && Alive(_fontMaterial)) Set(text, "fontSharedMaterial", _fontMaterial);
+            return applied;
         }
 
         /// <summary>Apply the captured native label tint.</summary>
@@ -275,6 +299,73 @@ namespace IFZ.ModPack
         /// <summary>Expose the captured font so existing BorrowFont paths can share it.</summary>
         public static object Font { get { return Alive(_font) ? _font : null; } }
 
+        internal static void ApplyButtonState(object image, object label, object normalImage, object normalText,
+                                              bool enabled, bool hover, bool pressed, bool selected, bool primary)
+        {
+            object background = Alive(_buttonColor) ? _buttonColor : normalImage;
+            object text = Alive(_textColor) ? _textColor : normalText;
+            object sprite = _buttonSprite;
+            if (!enabled)
+            {
+                background = Multiply(background, .65f, .65f, .65f, 1f);
+                text = Alive(_disabledText) ? _disabledText : ColorLike(text, 75f / 255f, 75f / 255f, 75f / 255f, 1f);
+            }
+            else
+            {
+                if (hover || selected)
+                {
+                    background = Alive(_highlight) ? _highlight : Multiply(background, 1.35f, 1.35f, 1.35f, 1f);
+                    text = Alive(_highlightText) ? _highlightText : ColorLike(text, 1f, 1f, 1f, 1f);
+                    if (hover && Alive(_hoverSprite)) sprite = _hoverSprite;
+                }
+                if (selected || primary && !hover)
+                    text = ColorLike(text, .97f, .82f, .58f, 1f);
+                if (pressed)
+                {
+                    background = Multiply(background, FieldOr(_pressedTint, "r", .78f),
+                        FieldOr(_pressedTint, "g", .78f), FieldOr(_pressedTint, "b", .78f), FieldOr(_pressedTint, "a", 1f));
+                    if (Alive(_pressedSprite)) sprite = _pressedSprite;
+                }
+            }
+            if (image != null)
+            {
+                if (Alive(sprite))
+                {
+                    Set(image, "sprite", sprite);
+                    SetEnum(image, "type", SlicingSafe(image, BorderVertical(sprite)) ? "Sliced" : "Simple");
+                }
+                Set(image, "color", background);
+            }
+            Set(label, "color", text);
+        }
+
+        private static float FieldOr(object value, string name, float fallback)
+        {
+            object field = FindMember(value, name);
+            return field == null ? fallback : Convert.ToSingle(field);
+        }
+
+        private static object Multiply(object color, float r, float g, float b, float a)
+        {
+            return ColorLike(color, FieldOr(color, "r", 1f) * r, FieldOr(color, "g", 1f) * g,
+                FieldOr(color, "b", 1f) * b, FieldOr(color, "a", 1f) * a);
+        }
+
+        private static object ColorLike(object sample, float r, float g, float b, float a)
+        {
+            if (sample == null) return null;
+            try
+            {
+                Type type = sample.GetType();
+                ConstructorInfo create = type.GetConstructor(new[] { typeof(float), typeof(float), typeof(float), typeof(float) });
+                if (create != null) return create.Invoke(new object[] { r, g, b, a });
+                object value = Activator.CreateInstance(type);
+                Set(value, "r", r); Set(value, "g", g); Set(value, "b", b); Set(value, "a", a);
+                return value;
+            }
+            catch (Exception) { return sample; }
+        }
+
         // ---- reflection helpers, no uGUI types in signatures ----------------------
 
         private static object GoOf(object componentOrGo)
@@ -285,7 +376,7 @@ namespace IFZ.ModPack
         }
 
         /// <summary>Component.GetComponent(Type) via reflection, Type resolved by name.</summary>
-        private static object ComponentOf(object component, string typeName)
+        internal static object ComponentOf(object component, string typeName)
         {
             if (component == null) return null;
             try
@@ -362,7 +453,7 @@ namespace IFZ.ModPack
         /// Read a field/property by name, with a small alias table for the handful of
         /// members whose names differ between MenuButton, Button and Image.
         /// </summary>
-        private static object FindMember(object target, string name)
+        internal static object FindMember(object target, string name)
         {
             if (target == null) return null;
             if (name == "GetComponent<Image>")
@@ -392,7 +483,7 @@ namespace IFZ.ModPack
             catch (Exception) { return null; }
         }
 
-        private static bool Set(object target, string member, object value)
+        internal static bool Set(object target, string member, object value)
         {
             if (target == null || value == null) return false;
             try
@@ -416,7 +507,7 @@ namespace IFZ.ModPack
             return false;
         }
 
-        private static bool SetEnum(object target, string member, string name)
+        internal static bool SetEnum(object target, string member, string name)
         {
             if (target == null) return false;
             try
