@@ -768,6 +768,7 @@ namespace IFZ.ModPack
             try
             {
                 _root = _addComponent == null ? null : NewRectGo("IFZ.ModPack.NetMenu", null);
+                _titleTextScale = 1f;
                 if (_root == null) return;
                 if (NativeMount.Alive(_titleMenu)) NativeMount.Remember(_titleMenu);
                 bool native = NativeMount.Mount(GetTransform(_root), _setParent);
@@ -1338,10 +1339,12 @@ namespace IFZ.ModPack
             else
                 SetChecked(txt, "font", font, "label font");
             NativeSkin.SkinTextColor(txt);
+            NativeSkin.SkinLabel(txt);
             SetEnum(txt, "overflowMode", "Ellipsis");
             Set(txt, "raycastTarget", false);
             if (align != null) Align(txt, align);
             Rect(go, x, y, w, h);
+            NativeTypography.Register(txt, size, _titleTextScale);
             return txt;
         }
 
@@ -1535,6 +1538,7 @@ namespace IFZ.ModPack
                 SetText(textComp, "");
                 Set(textComp, "raycastTarget", false);
                 Rect(textGo, 0f, 0f, w - 18f, 36f);
+                NativeTypography.Register(textComp, 14f, _titleTextScale);
                 Set(input, "textComponent", textComp);
             }
 
@@ -1547,6 +1551,7 @@ namespace IFZ.ModPack
                 Set(phComp, "raycastTarget", false);
                 LobbyColor(phComp, 155, 164, 162);
                 Rect(phGo, 0f, 0f, w - 18f, 36f);
+                NativeTypography.Register(phComp, 14f, _titleTextScale);
                 Set(input, "placeholder", phComp);
             }
             return input;
@@ -1559,6 +1564,7 @@ namespace IFZ.ModPack
             if (font != null) SetChecked(txt, "font", font, "input font");
             SetChecked(txt, "fontSize", (float)size, "input size");
             NativeSkin.SkinTextColor(txt);
+            NativeSkin.SkinLabel(txt);
             SetEnum(txt, "overflowMode", "Ellipsis");
         }
 

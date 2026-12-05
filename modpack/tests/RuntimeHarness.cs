@@ -997,6 +997,7 @@ public static class Program
             if (Array.IndexOf(args, "--ui-art-only") >= 0)
             {
                 UiArtAuditRegressionTests.Run(Check);
+                NativeButtonStateRegressionTests.Run(Check);
                 NativeDialogOverhaulRegressionTests.Run(Check);
                 HudVisualRegressionTests.Run(Check);
                 TitleLobbyRegressionTests.Run(Check);

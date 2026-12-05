@@ -15,7 +15,6 @@ namespace IFZ.ModPack
         public const float BoardSpanMeters = 1200f;
         internal const float MapTextWidth = 430f;
         internal const int MapFontSize = 14;
-        private const float BoardSideWidth = 244f;
         public const float ChatHoldSeconds = 10f;
         public const float HudRefreshInterval = 0.25f;
         public const float BoardRefreshInterval = 0.25f;
@@ -207,7 +206,7 @@ namespace IFZ.ModPack
         {
             if (line.Length == 0) return;
             if (footer.Length > 0) footer.Append('\n');
-            footer.Append(UiText.Cap(line, 2, MapFontSize, BoardSideWidth));
+            footer.Append(line);
         }
 
         private static string DistrictWords(IReadOnlyList<NetBases.Base> bases)

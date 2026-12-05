@@ -1,0 +1,241 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using IFZ.ModPack;
+using UnityEngine;
+using static UiArtAuditRegressionTests;
+
+internal static class UiPresentationPolishRegressionTests
+{
+    private const BindingFlags Hidden = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
+    private sealed class NativeMenu
+    {
+        private readonly UiRect panelsParent;
+        public NativeMenu(UiRect surface) { panelsParent = surface; }
+    }
+    private sealed class MeasuredLabel
+    {
+        public float fontSize { get; set; }
+        public UiRect rectTransform { get; set; }
+        public Vector2 GetPreferredValues(string text, float width, float height)
+        { return new Vector2(fontSize * 3, fontSize * 1.4f); }
+    }
+    private static object Get(string name) { return typeof(NetMenus).GetField(name, Hidden).GetValue(null); }
+    private static void Set(string name, object value) { typeof(NetMenus).GetField(name, Hidden).SetValue(null, value); }
+    private static object Call(string name, params object[] args)
+    { return typeof(NetMenus).GetMethods(Hidden).Single(m => m.Name == name && m.GetParameters().Length == args.Length).Invoke(null, args); }
+    private static Label Caption(string value)
+    { return UiGo.All.Where(g => g.activeInHierarchy).Select(g => g.GetComponent(typeof(Label))).OfType<Label>().FirstOrDefault(l => l.text == value); }
+    private static void Click(string value)
+    {
+        Label caption = Caption(value);
+        var button = caption?.gameObject.transform.parent?.gameObject.GetComponent(typeof(Button)) as Button;
+        if (button != null && button.interactable) button.onClick.Invoke();
+    }
+
+    internal static void Run(Action<string, bool, string> check)
+    {
+        var peers = NetPeerRegistry.Snapshot();
+        try
+        {
+            var tight = new MeasuredLabel { rectTransform = new UiRect { sizeDelta = new Vector2(138, 20) } };
+            NativeTypography.Register(tight, 14f, .7f);
+            check("UI polish: font compensation respects a fixed native line height",
+                tight.GetPreferredValues("国Ag", 138, 20).y <= 20f && tight.fontSize >= 14f,
+                "a readable-size target cannot grow glyphs beyond their actual text rectangle");
+            typeof(UiArtAuditRegressionTests).GetMethod("Bind", Hidden).Invoke(null, new object[] { typeof(NetMenus) });
+            NetPeerRegistry.Reset();
+            var host = NetPeerRegistry.Join("房主", "ui-polish-host");
+            NetMenus.Hosting = () => true; NetMenus.SessionActive = () => true; NetMenus.ConnectionPending = () => false;
+            NetMenus.MySeat = () => host.Owner; NetMenus.RoomCode = () => "ABC234";
+            NetMenus.StatusLine = () => "房间正常运行";
+            Set("_bound", true); Set("_canvasType", typeof(Canvas)); Set("_root", null); Set("_tab", 0);
+            var native = new UiGo("compact native parent", new[] { typeof(UiRect) });
+            ((UiRect)native.transform).sizeDelta = new Vector2(720, 640);
+            NativeMount.Remember(new NativeMenu((UiRect)native.transform));
+            Set("_menuType", typeof(NativeMenu));
+            UiGo.All.Clear(); NetMenus.Open();
+            var panel = UiGo.All.Last(g => g.name == "Panel");
+            float scale = panel.transform.localScale.x;
+            var identity = (Label)Get("_identityLabel");
+            var footer = (Label)Get("_noticeLabel");
+            check("UI polish: compact native parents retain readable body and auxiliary type",
+                identity.fontSize * scale >= 13.99f && footer.fontSize * scale >= 11.99f,
+                "body=" + identity.fontSize * scale + " auxiliary=" + footer.fontSize * scale);
+            check("UI polish: compact controls retain a usable native click surface",
+                UiGo.All.Where(go => go.activeInHierarchy && go.GetComponent(typeof(Button)) is Button)
+                    .All(go => ((UiRect)go.transform).sizeDelta.y * scale >= 31.99f),
+                "small controls must not shrink below 32 logical screen units");
+
+            ((UiRect)native.transform).sizeDelta = new Vector2(1280, 900);
+            Call("FitPanel");
+            check("UI polish: returning to a roomy parent restores normal typography",
+                Math.Abs(panel.transform.localScale.x - 1f) < .001f && Math.Abs(identity.fontSize - 16f) < .001f,
+                "font compensation must not accumulate after a resize");
+
+            TacticalFooter(check, (UiRect)native.transform);
+            TradeIdentity(check);
+            ReadingAnchor(check, (UiRect)native.transform);
+            DiplomacyAnchor(check);
+            FullPlayerIdentity(check);
+        }
+        finally { UiArtAuditRegressionTests.Input.DeferActivation = false; NetPeerRegistry.ApplyRoster(peers); }
+    }
+
+    private static void TacticalFooter(Action<string, bool, string> check, UiRect surface)
+    {
+        string hint = new string('辖', 80);
+        var board = NetView.BuildBoard(null, false, 0, 0, true, 1, 15, null, hint);
+        check("UI polish: tactical footer retains text for its actual full-width destination",
+            board.Footer.Contains(hint), "80 characters fit the two full-width rows instead of a retired side column");
+        NetMenus.Hosting = () => false; NetMenus.Situation = () => board;
+        Set("_tab", 5); Call("RebuildPanel");
+        var map = (Label)Get("_situationLabel");
+        var bounds = (UiRect)map.gameObject.transform;
+        check("UI polish: tactical map is centered in a column proportionate to the square map",
+            map.alignment == Align.Center && bounds.sizeDelta.x - 29f * .6f * map.fontSize <= 48f,
+            "column=" + bounds.sizeDelta.x + " glyph span=" + 29f * .6f * map.fontSize);
+        check("UI polish: full-width tactical footer displays the retained long hint",
+            ((Label)Get("_situationFooter")).text.Contains(hint), "the display layer must use the same width budget as the data");
+        surface.sizeDelta = new Vector2(640, 480); Call("FitPanel");
+        map = (Label)Get("_situationLabel"); bounds = (UiRect)map.gameObject.transform;
+        check("UI polish: compact tactical maps retain every grid column and row",
+            (NetView.BoardCols + 2) * .6f * map.fontSize <= bounds.sizeDelta.x - 4
+                && (NetView.BoardRows + 2) * 1.25f * map.fontSize <= bounds.sizeDelta.y - 4,
+            "grid font=" + map.fontSize + " area=" + bounds.sizeDelta.x + "x" + bounds.sizeDelta.y);
+        surface.sizeDelta = new Vector2(1280, 900); Call("FitPanel");
+        NetMenus.Hosting = () => true;
+    }
+
+    private static void TradeIdentity(Action<string, bool, string> check)
+    {
+        string recipient = "华北联合幸存者总部基地甲";
+        NetMenus.TradeSelection = () => new NetMenus.TradeFields { Recipient = recipient, Cargo = "罐头", Amount = "10", ReturnCargo = "弹药", Escort = "第一小队" };
+        Set("_tab", 2); Call("RebuildPanel");
+        var first = ((object[])Get("_tradeValues"))[0] as Label;
+        string before = first?.text;
+        recipient = "华北联合幸存者总部基地乙"; Call("RefreshTradeSelection");
+        check("UI polish: long trade recipients with a shared prefix remain distinguishable",
+            before != first.text && before.Contains("甲") && first.text.Contains("乙"),
+            "first=" + before + " second=" + first.text);
+        check("UI polish: trade offers a visible route to the complete order identity",
+            Caption("查看完整货单") != null, "truncation must retain a full recipient and cargo inspection route");
+        var popup = BindPopup();
+        Click("查看完整货单");
+        check("UI polish: the complete trade order exposes the exact untruncated recipient",
+            popup.Open && popup.Body.Contains("华北联合幸存者总部基地乙") && popup.Body.Contains("第一小队"),
+            "the actual native details action must show the chosen identity and escort");
+        popup.Press("知道了"); NetMenus.Open();
+    }
+
+    private static void ReadingAnchor(Action<string, bool, string> check, UiRect surface)
+    {
+        var history = Enumerable.Range(1, 40).Select(i => "消息" + i.ToString("D2")).ToList();
+        NetMenus.ChatHistory = () => history;
+        Set("_chatPage", 0); Set("_tab", 6); Call("RebuildPanel");
+        var input = (UiArtAuditRegressionTests.Input)Get("_chatInput");
+        input.text = "正在编辑的消息"; input.isFocused = true;
+        input.caretPosition = 3; input.selectionAnchorPosition = 1; input.selectionFocusPosition = 3;
+        Call("RebuildPanel");
+        var restored = (UiArtAuditRegressionTests.Input)Get("_chatInput");
+        check("UI polish: automatic body refresh preserves chat focus and text selection",
+            restored.isFocused && restored.text == "正在编辑的消息" && restored.caretPosition == 3
+                && restored.selectionAnchorPosition == 1 && restored.selectionFocusPosition == 3,
+            "a roster or viewport update cannot interrupt typing or move its selection");
+        UiArtAuditRegressionTests.Input.DeferActivation = true;
+        Call("RebuildPanel");
+        Call("RebuildPanel");
+        var deferred = (UiArtAuditRegressionTests.Input)Get("_chatInput");
+        deferred.CompleteActivation();
+        Call("TickInput");
+        check("UI polish: deferred native input activation restores the original selection after repeated refreshes",
+            deferred.isFocused && deferred.caretPosition == 3 && deferred.selectionAnchorPosition == 1
+                && deferred.selectionFocusPosition == 3,
+            "TMP LateUpdate activation must not replace the saved selection with the end of the draft");
+        Call("RebuildPanel");
+        var closed = (UiArtAuditRegressionTests.Input)Get("_chatInput");
+        NetMenus.Close(); closed.CompleteActivation(); Call("TickInput");
+        check("UI polish: closing chat cancels a pending input focus restoration",
+            closed.selectionAnchorPosition == closed.text.Length,
+            "an obsolete restoration cannot run after the room panel has closed");
+        UiArtAuditRegressionTests.Input.DeferActivation = false;
+        NetMenus.Open();
+        var spaced = (UiArtAuditRegressionTests.Input)Get("_chatInput");
+        spaced.text = "  正在编辑的消息  "; spaced.isFocused = true;
+        spaced.caretPosition = spaced.selectionAnchorPosition = spaced.selectionFocusPosition = 2;
+        Call("RebuildPanel");
+        check("UI polish: rebuilding chat preserves draft whitespace and its caret position",
+            ((UiArtAuditRegressionTests.Input)Get("_chatInput")).text == "  正在编辑的消息  ",
+            "draft storage must preserve what the player is editing before submission");
+        Call("StepChatPage", 1);
+        string read = ((Label)Get("_chatHistoryLabel")).text;
+        history.RemoveAt(0); history.Add("消息41"); Call("RefreshChat");
+        check("UI polish: incoming messages do not move an older chat reading page",
+            ((Label)Get("_chatHistoryLabel")).text == read, "history refresh must keep the visible reading context");
+        string anchor = read.Split('\n')[0];
+        surface.sizeDelta = new Vector2(640, 480); Call("FitPanel");
+        check("UI polish: shrinking chat keeps the message being read in view",
+            ((Label)Get("_chatHistoryLabel")).text.Contains(anchor), "reading anchor=" + anchor);
+        surface.sizeDelta = new Vector2(1280, 900); Call("FitPanel");
+        check("UI polish: enlarging chat keeps the same history anchor",
+            ((Label)Get("_chatHistoryLabel")).text.Contains(anchor), "reading anchor=" + anchor);
+        for (int i = 0; i < 5; i++) Call("StepChatPage", -1);
+        check("UI polish: explicitly returning to newest chat resumes live messages",
+            ((Label)Get("_chatHistoryLabel")).text.Contains("消息41"), "the stable history view must not freeze the live page");
+    }
+
+    private static void DiplomacyAnchor(Action<string, bool, string> check)
+    {
+        NetPeerRegistry.Reset(); NetPeerRegistry.Join("房主", "ui-polish-host");
+        var others = new List<NetPeer>();
+        for (int i = 1; i <= 9; i++)
+        {
+            if (i >= 8) others[i - 2].Active = false;
+            var peer = NetPeerRegistry.Join("殖民地" + i, "ui-polish-peer-" + i);
+            if (peer != null) others.Add(peer);
+        }
+        if (others.Count != 9) { check("UI polish: historical diplomacy fixture has a second page", false, "count=" + others.Count); return; }
+        NetPeer target = others[8]; target.Active = false;
+        Set("_diplomacyOwner", target.Owner);
+        ((int[])Get("ListPages"))[4] = 1; Set("_tab", 4); Call("RebuildPanel");
+        string before = (string)Get("_diplomacyOwner");
+        target.Active = true; Call("RebuildPanel");
+        check("UI polish: presence sorting never silently changes the selected diplomacy target",
+            before == target.Owner && (string)Get("_diplomacyOwner") == target.Owner && Caption("殖民地9") != null,
+            "selection follows the same colony across the eight-row page boundary");
+        Click("下一页");
+        check("UI polish: explicit diplomacy paging can still choose the next page",
+            ((int[])Get("ListPages"))[4] == 1 && (string)Get("_diplomacyOwner") != target.Owner,
+            "only deliberate paging may replace the selected page's context");
+    }
+
+    private static NativeDialogOverhaulRegressionTests.Popup BindPopup()
+    {
+        DecisionPanel.Reset();
+        var popup = new NativeDialogOverhaulRegressionTests.Popup();
+        Type panel = typeof(DecisionPanel), button = typeof(NativeDialogOverhaulRegressionTests.Button);
+        foreach (var field in new Dictionary<string, object> {
+            { "_popup", popup }, { "_settingsType", button },
+            { "_popupShow", popup.GetType().GetMethod("Show") },
+            { "_settingsText", button.GetMethod("SetText") }, { "_settingsAction", button.GetMethod("SetAction") } })
+            panel.GetField(field.Key, Hidden).SetValue(null, field.Value);
+        return popup;
+    }
+
+    private static void FullPlayerIdentity(Action<string, bool, string> check)
+    {
+        var peer = NetPeerRegistry.Peers.First(p => p.Owner != NetMenus.MySeat());
+        peer.Name = "华北联合幸存者总部基地甲";
+        Set("_tab", 1); ((int[])Get("ListPages"))[1] = 0; Call("RebuildPanel");
+        Label name = UiGo.All.Where(go => go.activeInHierarchy).Select(go => go.GetComponent(typeof(Label))).OfType<Label>()
+            .FirstOrDefault(label => label.text.Contains("华北"));
+        var button = name?.gameObject.transform.parent?.gameObject.GetComponent(typeof(Button)) as Button;
+        var popup = BindPopup();
+        if (button != null && button.interactable) button.onClick.Invoke();
+        check("UI polish: the player list exposes a complete name through its native identity action",
+            button != null && popup.Open && popup.Body.Contains(peer.Name),
+            "an ellipsis may shorten the row but must not hide the player's identity permanently");
+        popup.Press("知道了"); NetMenus.Open();
+    }
+}

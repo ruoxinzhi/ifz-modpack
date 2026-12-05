@@ -107,6 +107,7 @@ internal static class UiArtAuditRegressionTests
     }
     internal sealed class Input : Part
     {
+        internal static bool DeferActivation;
         public string text { get; set; } = "";
         public UiRect textViewport { get; set; }
         public Label textComponent { get; set; }
@@ -115,6 +116,15 @@ internal static class UiArtAuditRegressionTests
         public int characterLimit { get; set; }
         public bool richText { get; set; } = true;
         public bool isFocused { get; set; }
+        public int caretPosition { get; set; }
+        public int selectionAnchorPosition { get; set; }
+        public int selectionFocusPosition { get; set; }
+        public void ActivateInputField() { if (!DeferActivation) CompleteActivation(); }
+        internal void CompleteActivation()
+        {
+            isFocused = true;
+            caretPosition = selectionAnchorPosition = selectionFocusPosition = text.Length;
+        }
         public SubmitEvent onSubmit { get; } = new SubmitEvent();
     }
     internal sealed class UiGo : UnityEngine.Object
@@ -136,6 +146,15 @@ internal static class UiArtAuditRegressionTests
             if (item is Part part) part.gameObject = this; _parts[type] = item; return item;
         }
         public object GetComponent(Type type) { return _parts.TryGetValue(type, out object part) ? part : null; }
+        public object[] GetComponentsInChildren(Type type, bool includeInactive)
+        {
+            return All.Where(go => includeInactive || go.activeInHierarchy).Where(go =>
+            {
+                for (UiTransform node = go.transform; node != null; node = node.parent)
+                    if (ReferenceEquals(node, transform)) return true;
+                return false;
+            }).Select(go => go.GetComponent(type)).Where(part => part != null).ToArray();
+        }
         public void SetActive(bool value) { activeSelf = value; }
     }
     private sealed class Menu { public MenuButton settingsBtn; }
@@ -180,6 +199,7 @@ internal static class UiArtAuditRegressionTests
             ChatBoundaries(check);
             TacticalMap(check);
             ViewportAndScale(check);
+            UiPresentationPolishRegressionTests.Run(check);
             TextBoundaries(check);
         }
         finally
@@ -480,7 +500,7 @@ internal static class UiArtAuditRegressionTests
             .Select(go => new { Go = go, Button = go.GetComponent(typeof(Button)) as Button,
                 Label = go.GetComponent(typeof(Label)) as Label, Input = go.GetComponent(typeof(Input)) as Input })
             .Where(item => item.Button != null || item.Input != null
-                || item.Label != null && item.Go.transform.parent?.gameObject.name != "Button"
+                || item.Label != null && item.Go.transform.parent?.gameObject.GetComponent(typeof(Button)) == null
                     && item.Go.transform.parent?.gameObject.name != "Text Area").ToList();
         var bounds = items.Select(item => (UiRect)item.Go.transform).ToList();
         bool fit = bounds.All(rect => Math.Abs(rect.anchoredPosition.x) + rect.sizeDelta.x / 2 <= 420.01
@@ -503,7 +523,7 @@ internal static class UiArtAuditRegressionTests
                 .All(item => item.Button.targetGraphic is Image image && image.raycastTarget
                     && UiGo.All.Any(child => child.transform.parent?.gameObject == item.Go
                         && child.GetComponent(typeof(Label)) is Label caption
-                        && caption.alignment == Align.Center && !caption.raycastTarget)),
+                        && caption.alignment == (item.Go.name == "Player identity" ? Align.Left : Align.Center) && !caption.raycastTarget)),
             "all labels, fields and buttons have independent space and a native click surface" + collision);
     }
     private static void Bind(Type type)

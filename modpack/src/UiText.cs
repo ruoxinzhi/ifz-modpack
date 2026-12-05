@@ -159,5 +159,32 @@ namespace IFZ.ModPack
             }
             return plain;
         }
+
+        /// <summary>Keep both ends of an identity, where the distinguishing suffix often lives.</summary>
+        public static string ClipMiddle(string text, float em)
+        {
+            string plain = StripTags(text);
+            if (WidthEm(plain) <= em) return text ?? "";
+            if (em <= 1f) return Ellipsis;
+            int[] starts = StringInfo.ParseCombiningCharacters(plain);
+            float budget = em - WidthEm(Ellipsis), front = budget * .6f, used = 0f;
+            int head = 0, tail = starts.Length;
+            while (head < starts.Length)
+            {
+                int end = head + 1 < starts.Length ? starts[head + 1] : plain.Length;
+                float width = ElementWidth(plain.Substring(starts[head], end - starts[head]));
+                if (used + width > front) break;
+                used += width; head++;
+            }
+            while (tail > head)
+            {
+                int start = starts[tail - 1], end = tail < starts.Length ? starts[tail] : plain.Length;
+                float width = ElementWidth(plain.Substring(start, end - start));
+                if (used + width > budget) break;
+                used += width; tail--;
+            }
+            return plain.Substring(0, head < starts.Length ? starts[head] : plain.Length) + Ellipsis
+                + plain.Substring(tail < starts.Length ? starts[tail] : plain.Length);
+        }
     }
 }

@@ -50,6 +50,7 @@ internal static class TitleLobbyRegressionTests
             type.GetField("_root", Hidden).SetValue(null, null);
             type.GetField("_canvasType", Hidden).SetValue(null, typeof(Canvas));
             MenuInject.Show();
+            CheckInputTypography(type, check);
 
             check("UI title lobby: search starts in its own tab with direct and host actions available",
                 Find("TitleLobby.Browse").activeSelf && !Find("TitleLobby.Direct").activeSelf && !Find("TitleLobby.Host").activeSelf
@@ -146,6 +147,23 @@ internal static class TitleLobbyRegressionTests
     }
 
     private static UiGo Find(string name) { return UiGo.All.LastOrDefault(g => g.name == name); }
+
+    private static void CheckInputTypography(Type type, Action<string, bool, string> check)
+    {
+        var inputs = new[] { "TitleLobby.SearchInput", "TitleLobby.DirectInput", "TitleLobby.Host.Name", "TitleLobby.Host.Port" }
+            .Select(Find).Where(go => go != null).Select(go => go.GetComponent(typeof(Input))).OfType<Input>().ToList();
+        check("UI title lobby: input text and placeholders retain the intended normal size",
+            inputs.Count == 4 && inputs.All(input => input.textComponent.fontSize == 17f && input.placeholder.fontSize == 17f),
+            "normal-size inputs=" + inputs.Count);
+        type.GetField("_titleTextScale", Hidden).SetValue(null, .7f);
+        NativeTypography.Apply(type.GetField("_titlePanel", Hidden).GetValue(null), typeof(Label), .7f);
+        bool readable = inputs.All(input => input.textComponent.fontSize * .7f >= 13.99f);
+        type.GetField("_titleTextScale", Hidden).SetValue(null, 1f);
+        NativeTypography.Apply(type.GetField("_titlePanel", Hidden).GetValue(null), typeof(Label), 1f);
+        check("UI title lobby: input typography restores after compact scaling",
+            readable && inputs.All(input => input.textComponent.fontSize == 17f && input.placeholder.fontSize == 17f),
+            "readable compensation must not replace the registered 17-point design");
+    }
 
     private static bool ValidAddress(Type type, string input, string target, int port)
     {

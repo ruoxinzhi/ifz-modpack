@@ -19,6 +19,8 @@ namespace IFZ.ModPack
         private static object _root, _titlePanel, _titleGroup, _ipField, _portField, _roomField, _roomCodeText;
         private static object _status, _searchStatus, _searchField, _searchButton, _roomPageText, _previousRooms, _nextRooms;
         private static object[] _sections, _tabIndicators;
+        private static object[] _titleTabButtons;
+        private static float _titleTextScale = 1f;
         private static TitleRoomRow[] _roomRows;
         private static object _lanPanel, _lanState, _lanName, _lanDetails, _lanCount, _lanJoin, _lanJoinText, _previousLan, _nextLan;
         private static object _portRow, _hostAdvancedText;
@@ -54,13 +56,14 @@ namespace IFZ.ModPack
             LobbyButton("TitleLobby.Close", _titlePanel, "×", 392, 277, 44, 42, Hide, size: 23);
             _sections = new object[3];
             _tabIndicators = new object[3];
+            _titleTabButtons = new object[3];
             string[] names = { "Browse", "Direct", "Host" };
             string[] tabLabels = { "查找房间", "直接加入", "创建房间" };
             for (int i = 0; i < names.Length; i++)
             {
                 TitleTab tab = (TitleTab)i;
                 float x = (i - 1) * 278f;
-                LobbyButton("TitleLobby.Tab." + names[i], _titlePanel, tabLabels[i], x, 215, 272, 46,
+                _titleTabButtons[i] = LobbyButton("TitleLobby.Tab." + names[i], _titlePanel, tabLabels[i], x, 215, 272, 46,
                     delegate { SelectTitleTab(tab); }, size: 18);
                 _tabIndicators[i] = LobbyRect("TitleLobby.Indicator." + names[i], _titlePanel, x, 188, 260, 3);
                 LobbyFill(_tabIndicators[i], 220, 182, 106);
@@ -178,6 +181,7 @@ namespace IFZ.ModPack
                 bool selected = (int)tab == i;
                 SetActive(_sections[i], selected);
                 SetActive(_tabIndicators[i], selected);
+                NativeButtonState.SetSelected(_titleTabButtons[i], selected);
             }
             SetLobbyStatus("");
             SyncTitleScan(PanelOpen && tab == TitleTab.Direct);
@@ -402,13 +406,15 @@ namespace IFZ.ModPack
             object button = Add(go, _buttonType);
             Set(button, "targetGraphic", img);
             BindClick(button, onClick);
+            NativeTypography.RegisterControl(button, h, _titleTextScale);
+            NativeButtonState.Attach(button, img, label, false, primary);
             return button;
         }
 
         private static void SetLobbyButton(object button, bool enabled)
         {
             if (button != null && !(Get(button, "interactable") is bool current && current == enabled))
-                Set(button, "interactable", enabled);
+                NativeButtonState.SetEnabled(button, enabled);
         }
 
         private static object LobbyInput(string name, object parent, string placeholder,
@@ -417,8 +423,8 @@ namespace IFZ.ModPack
             object input = InputBox(parent, placeholder, x, y, w);
             SetName(GoOf(input), name);
             Set(input, "characterLimit", limit);
-            Set(Get(input, "textComponent"), "fontSize", 17f);
-            Set(Get(input, "placeholder"), "fontSize", 17f);
+            NativeTypography.Register(Get(input, "textComponent"), 17f, _titleTextScale);
+            NativeTypography.Register(Get(input, "placeholder"), 17f, _titleTextScale);
             if (submit != null)
             {
                 object evt = Get(input, "onSubmit");
@@ -484,6 +490,8 @@ namespace IFZ.ModPack
             _titleHeight = height;
             float scale = Math.Min(1f, Math.Min(width / (LobbyWidth + 32f), height / (LobbyHeight + 32f)));
             Set(GetTransform(_titlePanel), "localScale", new UnityEngine.Vector3(scale, scale, 1f));
+            _titleTextScale = scale;
+            NativeTypography.Apply(_titlePanel, _textType, scale, _buttonType);
         }
 
         private static void DestroyTitleRoot(object root)
