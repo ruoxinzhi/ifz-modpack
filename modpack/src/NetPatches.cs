@@ -770,21 +770,11 @@ namespace IFZ.ModPack
             };
             NetMenus.RecallConvoy = delegate
             {
-                if (!_hosting) { Refuse("召回要先由房主确认，客机请用贸易页另派车队", 8f); return; }
-                IReadOnlyList<NetTrade.Convoy> list = NetTrade.All;
-                NetTrade.Convoy pick = null;
-                for (int i = list.Count - 1; i >= 0; i--)
-                {
-                    NetTrade.Convoy c = list[i];
-                    if (c != null && c.State == 0 && (c.Owner == _mySeat || c.Target == _mySeat))
-                    {
-                        pick = c;
-                        break;
-                    }
-                }
-                if (pick == null) { Refuse("没有可召回的在途车队", 6f); return; }
-                PushNotice(NetTrade.Cancel(_mySeat, pick.Id)
-                    ? "车队已掉头回家" : "这车队不归你，召回失败", 8f);
+                NetMessage cmd = NetCmd.EncRecallConvoy(NextId());
+                if (!_hosting) { Issue(cmd); return; }
+                string error = RunLocal(cmd);
+                if (error != null) { Refuse(error, 8f); return; }
+                PushNotice("车队已召回，正在返回出发方总部。", 8f);
             };
             NetMenus.Kick = delegate(string owner)
             {
@@ -927,7 +917,10 @@ namespace IFZ.ModPack
                 if (_hosting)
                 {
                     NetMessage cmd = NetCmd.EncSquadMove(handle, tx, tz, NextId());
-                    RunLocal(cmd);
+                    string owner = NetCoop.OwnerOfSquad(handle);
+                    if (string.IsNullOrEmpty(owner)) throw new InvalidOperationException("运输小队的归属尚未就绪");
+                    string error = RunLocal(cmd, owner);
+                    if (error != null) throw new InvalidOperationException(error);
                 }
                 else Issue(NetCmd.EncSquadMove(handle, tx, tz, NextId()));
             };
@@ -1717,6 +1710,7 @@ namespace IFZ.ModPack
             switch (r.U8())
             {
                 case NetCmd.Trade: return "车队已出发 → " + NetPeerRegistry.NameOf(r.Text());
+                case NetCmd.RecallConvoy: return "车队已召回，正在返回出发方总部。";
                 case NetCmd.Contribute: return "已捐 " + r.F32().ToString("0.##") + " 给全房任务。";
                 case NetCmd.TruceSeat:
                     string who = NetPeerRegistry.NameOf(r.Text());
@@ -3271,9 +3265,10 @@ namespace IFZ.ModPack
         /// panel button is pressed: the same validation path as a guest order, so a host
         /// cannot do something a guest would be refused.
         /// </summary>
-        private static string RunLocal(NetMessage cmd)
+        private static string RunLocal(NetMessage cmd, string owner = null)
         {
-            NetCoop.Enter(_mySeat);
+            string keep = NetCoop.CurrentOwner;
+            NetCoop.Enter(owner ?? _mySeat);
             try
             {
                 NetMessage result = NetCmd.Execute(cmd, BuildEnv());
@@ -3288,7 +3283,7 @@ namespace IFZ.ModPack
                 return ok ? null : detail;
             }
             catch (Exception e) { return "执行失败：" + e.Message; }
-            finally { NetCoop.Exit(); }
+            finally { NetCoop.Enter(keep); }
         }
 
         private static void BroadcastRoster()
@@ -3644,30 +3639,27 @@ namespace IFZ.ModPack
 
         /// <summary>Show a line for a few seconds - a refused order must not vanish.</summary>
         /// <summary>
-        /// 全房每人一份里程碑补给。走的是全房任务同一条发放路径（NetCoop.Gain），
+        /// 全房每人一份里程碑补给。走的是全房任务同一条原生奖励发放路径，
         /// 不另养一套经济代码——多一套就多一处会算错的地方。
         /// </summary>
         private static void PayMilestone(string[] pairs)
         {
             if (pairs == null || pairs.Length < 2) return;
             List<string> owners = NetPeerRegistry.ActiveOwners();
+            int paid = 0;
             for (int i = 0; i < owners.Count; i++)
             {
-                NetCoop.Enter(owners[i]);
-                try
+                for (int p = 0; p + 1 < pairs.Length; p += 2)
                 {
-                    for (int p = 0; p + 1 < pairs.Length; p += 2)
-                    {
-                        float amount;
-                        if (!float.TryParse(pairs[p + 1], out amount)) continue;
-                        if (amount <= 0f) continue;
-                        NetCoop.Gain(pairs[p], amount);
-                    }
+                    float amount;
+                    if (!float.TryParse(pairs[p + 1], out amount)) continue;
+                    if (amount <= 0f) continue;
+                    if (NetCoop.GrantReward(owners[i], pairs[p], amount)) paid++;
+                    else ModPackLog.Warn("milestone reward deposit failed: " + owners[i] + " " + pairs[p]);
                 }
-                finally { NetCoop.Exit(); }
             }
             ModPackLog.Info("milestone paid | seats=" + owners.Count
-                            + " pairs=" + (pairs.Length / 2));
+                            + " pairs=" + (pairs.Length / 2) + " deposits=" + paid);
         }
 
         /// <summary>Refuse an action and tell the button, so it cannot flash success.</summary>

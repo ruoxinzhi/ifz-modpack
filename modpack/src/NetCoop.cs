@@ -381,6 +381,20 @@ namespace IFZ.ModPack
             return true;
         }
 
+        internal static bool GrantReward(string owner, string resource, float amount)
+        {
+            if (string.IsNullOrEmpty(owner)) return false;
+            string keep = _current;
+            try
+            {
+                Enter(owner);
+                if (!NetTreasury.ForceGain(resource, amount)) return false;
+                C.Dirty = true;
+                return true;
+            }
+            finally { Enter(keep); }
+        }
+
         /// <summary>
         /// A gift between the two colonies. Host -> client pulls from the
         /// vanilla stockroom; client -> host pushes into it. The transfer is
@@ -710,8 +724,15 @@ namespace IFZ.ModPack
                 if (!string.IsNullOrEmpty(to))
                 {
                     NetTreasury.Enter(to);
-                    NetTreasury.Gain(resource, amount);
+                    if (!NetTreasury.Gain(resource, amount))
+                    {
+                        NetTreasury.Enter(from);
+                        if (!NetTreasury.ForceGain(resource, amount))
+                            throw new InvalidOperationException("Resource transfer refund failed: " + resource);
+                        return false;
+                    }
                 }
+                MarkDirty();
                 return true;
             }
             finally { NetTreasury.Enter(keep); }
@@ -734,31 +755,32 @@ namespace IFZ.ModPack
         {
             var moved = new Dictionary<string, float>();
             if (string.IsNullOrEmpty(from) || string.IsNullOrEmpty(to) || from == to) return moved;
-            if (share <= 0f || maxTotal <= 0f) return moved;
+            if (share <= 0f || share > 1f || maxTotal <= 0f || float.IsNaN(share)
+                || float.IsInfinity(share) || float.IsNaN(maxTotal) || float.IsInfinity(maxTotal)) return moved;
 
             string keep = _current;
             float total = 0f;
-            IReadOnlyList<string> ids = NetTreasury.Resources;
             try
             {
-                for (int i = 0; i < ids.Count; i++)
+                NetTreasury.Enter(from);
+                Dictionary<string, float> resources = NetTreasury.SnapshotResources();
+                foreach (KeyValuePair<string, float> resource in resources)
                 {
                     if (total >= maxTotal) break;
-                    string id = ids[i];
+                    string id = resource.Key;
+                    if (!id.StartsWith("res_", StringComparison.Ordinal)
+                        && !id.StartsWith("eq_", StringComparison.Ordinal)) continue;
                     // The purse is the treasury's, not the colony record's: reading the
                     // ledger here would have looted an accounting shadow while the player's
                     // real stockroom stayed untouched.
-                    NetTreasury.Enter(from);
-                    float have = NetTreasury.Get(id);
+                    float have = resource.Value;
                     if (have <= 0f) continue;
                     float take = (float)Math.Floor(have * share);
                     if (take < 1f && have >= 4f) take = 1f;
                     if (take <= 0f) continue;
                     if (total + take > maxTotal) take = maxTotal - total;
                     if (take <= 0f) break;
-                    if (!NetTreasury.TrySpend(id, take)) continue;
-                    NetTreasury.Enter(to);
-                    NetTreasury.Gain(id, take);
+                    if (!MoveExact(from, to, id, take)) continue;
                     moved[id] = take;
                     total += take;
                 }

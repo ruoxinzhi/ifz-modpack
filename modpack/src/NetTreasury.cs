@@ -980,6 +980,13 @@ namespace IFZ.ModPack
 
         /// <summary>Deposit into B's purse. False = storage full (native semantics).</summary>
         public static bool Gain(string resource, float amount)
+        { return Deposit(resource, amount, false); }
+
+        // Native quest rewards and exact refunds retain their full value even at capacity.
+        internal static bool ForceGain(string resource, float amount)
+        { return Deposit(resource, amount, true); }
+
+        private static bool Deposit(string resource, float amount, bool force)
         {
             if (string.IsNullOrEmpty(resource) || amount <= 0f || float.IsNaN(amount) || float.IsInfinity(amount)) return false;
             resource = CanonicalId(resource);
@@ -987,11 +994,13 @@ namespace IFZ.ModPack
             {
                 try
                 {
-                    ParameterInfo[] ps = _add.GetParameters();
+                    MethodInfo deposit = force ? _forceAdd : _add;
+                    if (deposit == null) return false;
+                    ParameterInfo[] ps = deposit.GetParameters();
                     object reason = Enum.ToObject(ps[2].ParameterType, 0);
-                    object ok = _add.Invoke(P.Container,
+                    object ok = deposit.Invoke(P.Container,
                         new[] { Res(resource), (object)amount, reason });
-                    return ok is bool && (bool)ok;
+                    return deposit.ReturnType == typeof(void) || (ok is bool && (bool)ok);
                 }
                 catch (Exception e) { NativeFailure("deposit", e); return false; }
             }

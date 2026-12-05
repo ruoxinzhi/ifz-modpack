@@ -341,7 +341,7 @@ namespace Gameplay.GameResources
     public enum ResourceID
     {
         res_none = 0, res_fuel, res_wood, res_food_rations, res_meat, res_vegetables,
-        res_grain, res_cans, res_drugs, res_ammo
+        res_grain, res_cans, res_drugs, res_ammo, virt_corpse
     }
 
     public enum ResourceAddReason { None = 0, Production = 1, Scavenging = 2 }
@@ -915,6 +915,12 @@ public static class Program
             UnityEngine.Application.dataPath = data;
             UnityEngine.Application.persistentDataPath = root;
             ModPackLog.InitializeOnMainThread();
+            if (Array.IndexOf(args, "--settlement-only") >= 0)
+            {
+                FunctionalSettlementRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
             if (Array.IndexOf(args, "--lobby-journey-only") >= 0)
             {
                 LobbyJourneyRegressionTests.Run(Check);
@@ -5986,8 +5992,8 @@ public static class Program
             NetCoop.BindSquad(42, "p0");
             var stand65 = new List<GroupState>
             {
-                new GroupState { Handle = 41, X = 105f, Z = 0f },
-                new GroupState { Handle = 42, X = 160f, Z = 0f }
+                new GroupState { Handle = 41, X = 105f, Z = 0f, Members = 4 },
+                new GroupState { Handle = 42, X = 160f, Z = 0f, Members = 4 }
             };
             NetPvp.Snapshot = delegate { return stand65; };
             // War is opt-in: without a declaration there is no enemy to target.
@@ -7808,6 +7814,7 @@ public static class Program
             SessionLifecycleRegressionTests.Run(Check);
             InfectedRegressionTests.Run(Check);
             DefenceActionRegressionTests.Run(Check);
+            FunctionalSettlementRegressionTests.Run(Check);
 
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");

@@ -182,6 +182,7 @@ namespace IFZ.ModPack
                 for (int i = 0; i < groups.Count; i++)
                 {
                     GroupState g = groups[i];
+                    if (g == null || g.Members <= 0) continue;
                     string raider = NetCoop.OwnerOfSquad(g.Handle);
                     if (raider == null || raider == victim.Owner) continue;
                     if (paid.Contains(raider)) continue;

@@ -144,6 +144,7 @@ internal static class UiArtAuditRegressionTests
             SkinLifecycle(check);
             LabelsAndInputs(check);
             FeedbackAndHistory(check);
+            GuestTradeActions(check);
             PopupVisibility(check);
             PopupOwnership(check);
             ChatBoundaries(check);
@@ -177,6 +178,22 @@ internal static class UiArtAuditRegressionTests
             string field = property == "anchoredPosition" ? "_anchoredPos" : "_" + property;
             Set(type, field, typeof(UiRect).GetProperty(property));
         }
+    }
+
+    private static void GuestTradeActions(Action<string, bool, string> check)
+    {
+        Func<bool> hosting = NetMenus.Hosting;
+        try
+        {
+            UiGo.All.Clear(); NetMenus.Hosting = () => false;
+            Call(typeof(NetMenus), "BuildTrade", new UiGo("GuestTradePanel"));
+            Label label = UiGo.All.Select(go => go.GetComponent(typeof(Label)) as Label)
+                .FirstOrDefault(text => text != null && text.text == "召回车队");
+            check("UI art: guests have a reachable native-style convoy recall button",
+                label?.gameObject.transform.parent?.gameObject.GetComponent(typeof(Button)) is Button,
+                "guest trade must expose the same authoritative recall action");
+        }
+        finally { NetMenus.Hosting = hosting; UiGo.All.Clear(); }
     }
     private static void SkinLifecycle(Action<string, bool, string> check)
     {

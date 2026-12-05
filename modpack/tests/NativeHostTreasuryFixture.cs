@@ -17,6 +17,7 @@ internal sealed class NativeHostTreasuryFixture : IDisposable
         Set(typeof(NetTreasury), "_getQuantity", container.GetMethod("GetResourceQuantity"));
         Set(typeof(NetTreasury), "_tryRemove", container.GetMethod("TryRemoveResource"));
         Set(typeof(NetTreasury), "_add", container.GetMethod("AddResource"));
+        Set(typeof(NetTreasury), "_forceAdd", container.GetMethod("ForceAddResource"));
     }
     private void Set(Type type, string name, object value)
     {

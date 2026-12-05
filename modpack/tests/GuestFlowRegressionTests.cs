@@ -188,6 +188,19 @@ internal static class GuestFlowRegressionTests
                     NetPatches.NoticeLine().Contains("房主已确认") && NetPatches.NoticeLine().Contains("车队"),
                     "notice=" + NetPatches.NoticeLine());
             }
+            link.Sent.Clear(); NetMenus.RecallConvoy();
+            NetMessage recall = link.Sent.FindLast(m => m.Type == NetMsg.Command);
+            check("Guest flow: convoy recall is submitted to the host without changing the guest world",
+                recall != null && NetCmd.KindOf(recall.Payload) == 23 && NetPatches.NoticeLine().Contains("等待房主"),
+                "notice=" + NetPatches.NoticeLine());
+            if (recall != null)
+            {
+                ushort recallId = new NetReader(recall.Payload).U16();
+                link.Incoming.Enqueue(NetCmd.EncResult(recallId, true, "convoy recalled")); client.Tick(0.01f);
+                check("Guest flow: recall success is visible only after the host acknowledgement",
+                    NetPatches.NoticeLine().Contains("房主已确认") && NetPatches.NoticeLine().Contains("召回"),
+                    "notice=" + NetPatches.NoticeLine());
+            }
             Set("_warCursor", "p0"); NetMenus.CycleTruce();
             check("Guest flow: diplomacy waits for the host before reporting changed relations",
                 NetPatches.NoticeLine().Contains("等待房主"), "notice=" + NetPatches.NoticeLine());

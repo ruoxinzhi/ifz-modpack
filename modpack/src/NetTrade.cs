@@ -48,6 +48,7 @@ namespace IFZ.ModPack
             public string Owner;
             public string Target;
             public int Handle;
+            public string CarrierId;
             /// <summary>Handle of the squad chosen as escort (0 = auto).</summary>
             public int Escort;
             /// <summary>What is in the carts right now.</summary>
@@ -207,10 +208,13 @@ namespace IFZ.ModPack
             if (string.IsNullOrEmpty(owner)) return "没有座位";
             if (string.IsNullOrEmpty(target) || target == owner) return "要选一个别的玩家";
             if (!IsResource(giveResource)) return "要送的东西不对";
-            if (giveAmount <= 0f || giveAmount > MaxCargo) return "数量超出范围";
+            if (giveAmount <= 0f || giveAmount > MaxCargo || float.IsNaN(giveAmount)
+                || float.IsInfinity(giveAmount)) return "数量超出范围";
             if (!string.IsNullOrEmpty(wantResource) && !IsResource(wantResource)) return "要换的东西不对";
 
-            if (wantAmount < 0f || wantAmount > MaxCargo) return "换的数量超出范围";
+            if (wantAmount < 0f || wantAmount > MaxCargo || float.IsNaN(wantAmount)
+                || float.IsInfinity(wantAmount)) return "换的数量超出范围";
+            if (OrderMove == null) return "运输指令尚未就绪，请稍后重试";
 
             NetBases.Base dest = NetBases.Of(target);
             if (dest == null) return "对方还没有基地，货没处送";
@@ -219,21 +223,24 @@ namespace IFZ.ModPack
 
             List<GroupState> groups = Groups();
             int handle = 0;
+            string carrierId = null;
             float best = float.MaxValue;
             for (int i = 0; i < groups.Count; i++)
             {
+                if (groups[i] == null || groups[i].Members <= 0 || Carrying(groups[i].Handle, groups[i].Id)) continue;
                 if (!string.Equals(NetCoop.OwnerOfSquad(groups[i].Handle), owner, StringComparison.Ordinal))
                     continue;
                 if (escort != 0 && groups[i].Handle != escort) continue;
                 float dx = groups[i].X - home.X;
                 float dz = groups[i].Z - home.Z;
                 float d = dx * dx + dz * dz;
-                if (d < best) { best = d; handle = groups[i].Handle; }
+                if (d < best) { best = d; handle = groups[i].Handle; carrierId = groups[i].Id; }
             }
             if (handle == 0)
             {
+                if (escort != 0 && Carrying(escort)) return "选定的小队正在运输，请等它送达或改选其他小队";
                 if (escort != 0) return "选定的护送小队不在你的控制下或已经不在了";
-                return "没有可用的小队：先在兵营训练一队";
+                return "没有空闲的小队：等待运输完成，或在兵营训练另一队";
             }
             // 运力放在「有没有基地/小队」之后：先告诉玩家更根本的缺什么，
             // 否则一个还没认领基地的人会先被告知「没有车」。
@@ -255,6 +262,7 @@ namespace IFZ.ModPack
                 Owner = owner,
                 Target = target,
                 Handle = handle,
+                CarrierId = carrierId,
                 Escort = escort,
                 ToX = dest.X,
                 ToZ = dest.Z,
@@ -265,8 +273,19 @@ namespace IFZ.ModPack
             convoy.WantAmount = wantAmount;
             Convoys.Add(convoy);
 
-            Action<int, float, float> move = OrderMove;
-            if (move != null) move(handle, dest.X, dest.Z);
+            if (!Move(convoy, dest.X, dest.Z))
+            {
+                Convoys.Remove(convoy);
+                string keep = NetCoop.CurrentOwner;
+                try
+                {
+                    NetCoop.Enter(owner);
+                    if (!NetTreasury.ForceGain(giveResource, giveAmount))
+                        throw new InvalidOperationException("Convoy dispatch refund failed: " + giveResource);
+                }
+                finally { NetCoop.Enter(keep); }
+                return "运输指令未能执行，物资已退回，请稍后重试";
+            }
             Report("sent", convoy);
             ModPackLog.Info("convoy " + convoy.Id + " " + owner + "->" + target
                             + " " + giveResource + "x" + giveAmount);
@@ -281,12 +300,41 @@ namespace IFZ.ModPack
             if (!string.Equals(c.Owner, owner, StringComparison.Ordinal) && c.Target != owner) return false;
             NetBases.Base home = NetBases.Of(c.Owner);
             if (home == null) return false;
+            GroupState carrier = FindGroup(Groups(), c.Handle, c.CarrierId);
+            if (carrier == null || carrier.Members <= 0
+                || NetCoop.OwnerOfSquad(carrier.Handle) != c.Owner) return false;
+            c.Handle = carrier.Handle;
+            if (!Move(c, home.X, home.Z)) return false;
             c.Leg = 1;
             c.ToX = home.X;
             c.ToZ = home.Z;
-            Action<int, float, float> move = OrderMove;
-            if (move != null) move(c.Handle, home.X, home.Z);
+            NetCoop.MarkDirty();
             return true;
+        }
+
+        private static bool Carrying(int handle, string id = null)
+        {
+            for (int i = 0; i < Convoys.Count; i++)
+            {
+                Convoy convoy = Convoys[i];
+                if (convoy.State != 0) continue;
+                if (!string.IsNullOrEmpty(id) && !string.IsNullOrEmpty(convoy.CarrierId))
+                { if (id == convoy.CarrierId) return true; }
+                else if (convoy.Handle == handle) return true;
+            }
+            return false;
+        }
+
+        private static bool Move(Convoy convoy, float x, float z)
+        {
+            Action<int, float, float> move = OrderMove;
+            if (move == null) return false;
+            try { move(convoy.Handle, x, z); return true; }
+            catch (Exception error)
+            {
+                ModPackLog.Warn("convoy movement refused: " + ModPackLog.Detail(error));
+                return false;
+            }
         }
 
         public static Convoy Find(int id)
@@ -316,7 +364,7 @@ namespace IFZ.ModPack
             {
                 Convoy c = Convoys[i];
                 if (c.State != 0) continue;
-                GroupState mine = FindGroup(groups, c.Handle);
+                GroupState mine = FindGroup(groups, c.Handle, c.CarrierId);
                 if (mine == null || mine.Members <= 0)
                 {
                     c.State = 2;
@@ -325,10 +373,25 @@ namespace IFZ.ModPack
                     events++;
                     continue;
                 }
+                string carrierOwner = NetCoop.OwnerOfSquad(mine.Handle);
+                if (carrierOwner == null) continue;
+                if (carrierOwner != c.Owner)
+                {
+                    c.State = 2; Lost++; Report("lost", c); events++; continue;
+                }
+                if (c.Handle != mine.Handle) { c.Handle = mine.Handle; NetCoop.MarkDirty(); }
                 c.AtX = mine.X;
                 c.AtZ = mine.Z;
                 events += UpdateSiege(groups, c, mine, now);
                 if (c.State != 0) continue;
+
+                NetBases.Base destination = NetBases.Of(c.Leg == 0 ? c.Target : c.Owner);
+                if (destination == null) continue;
+                if (c.ToX != destination.X || c.ToZ != destination.Z)
+                {
+                    if (!Move(c, destination.X, destination.Z)) continue;
+                    c.ToX = destination.X; c.ToZ = destination.Z;
+                }
 
                 float dx = mine.X - c.ToX;
                 float dz = mine.Z - c.ToZ;
@@ -345,23 +408,18 @@ namespace IFZ.ModPack
 
         private static int ArriveOutbound(Convoy c)
         {
-            Deliver(c.Cargo, c.Target);
-            c.Cargo.Clear();
+            if (!Deliver(c.Cargo, c.Target)) return 0;
             int events = 1;
             if (!string.IsNullOrEmpty(c.WantResource) && c.WantAmount > 0f
-                && NetCoop.Holdings(c.Target, c.WantResource) + 0.001f >= c.WantAmount
-                && NetCoop.MoveExact(c.Target, null, c.WantResource, c.WantAmount))
+                && NetCoop.Holdings(c.Target, c.WantResource) + 0.001f >= c.WantAmount)
             {
+                NetBases.Base home = NetBases.Of(c.Owner);
+                if (home == null || !Move(c, home.X, home.Z)) return 0;
+                if (!NetCoop.MoveExact(c.Target, null, c.WantResource, c.WantAmount)) return 0;
                 c.Cargo[c.WantResource] = c.WantAmount;
                 c.Leg = 1;
-                NetBases.Base home = NetBases.Of(c.Owner);
-                if (home != null)
-                {
-                    c.ToX = home.X;
-                    c.ToZ = home.Z;
-                    Action<int, float, float> move = OrderMove;
-                    if (move != null) move(c.Handle, home.X, home.Z);
-                }
+                c.ToX = home.X;
+                c.ToZ = home.Z;
                 Report("deal", c);
                 return events + 1;
             }
@@ -373,24 +431,28 @@ namespace IFZ.ModPack
 
         private static int ArriveHome(Convoy c)
         {
-            Deliver(c.Cargo, c.Owner);
-            c.Cargo.Clear();
+            if (!Deliver(c.Cargo, c.Owner)) return 0;
             c.State = 1;
             Delivered++;
             Report("returned", c);
             return 1;
         }
 
-        private static void Deliver(Dictionary<string, float> cargo, string owner)
+        private static bool Deliver(Dictionary<string, float> cargo, string owner)
         {
-            if (cargo == null || string.IsNullOrEmpty(owner)) return;
-            foreach (KeyValuePair<string, float> kv in cargo)
+            if (cargo == null || string.IsNullOrEmpty(owner)) return false;
+            string keep = NetCoop.CurrentOwner;
+            try
             {
-                if (kv.Value <= 0f) continue;
                 NetCoop.Enter(owner);
-                try { NetCoop.Gain(kv.Key, kv.Value); }
-                finally { NetCoop.Exit(); }
+                foreach (string resource in new List<string>(cargo.Keys))
+                {
+                    float amount = cargo[resource];
+                    if (amount == 0f || NetCoop.Gain(resource, amount)) cargo.Remove(resource);
+                }
+                return cargo.Count == 0;
             }
+            finally { NetCoop.Enter(keep); }
         }
 
         /// <summary>
@@ -545,10 +607,11 @@ namespace IFZ.ModPack
             return n;
         }
 
-        private static GroupState FindGroup(List<GroupState> groups, int handle)
+        private static GroupState FindGroup(List<GroupState> groups, int handle, string id = null)
         {
             for (int i = 0; i < groups.Count; i++)
-                if (groups[i].Handle == handle) return groups[i];
+                if (groups[i] != null && (string.IsNullOrEmpty(id)
+                    ? groups[i].Handle == handle : groups[i].Id == id)) return groups[i];
             return null;
         }
 
@@ -590,7 +653,7 @@ namespace IFZ.ModPack
                 Convoy c = Convoys[i];
                 var copy = new Convoy
                 {
-                    Id = c.Id, Owner = c.Owner, Target = c.Target, Handle = c.Handle,
+                    Id = c.Id, Owner = c.Owner, Target = c.Target, Handle = c.Handle, CarrierId = c.CarrierId,
                     Escort = c.Escort,
                     WantResource = c.WantResource, WantAmount = c.WantAmount,
                     ToX = c.ToX, ToZ = c.ToZ, Leg = c.Leg, State = c.State,

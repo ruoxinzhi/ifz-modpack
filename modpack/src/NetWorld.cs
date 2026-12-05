@@ -108,7 +108,8 @@ namespace IFZ.ModPack
         /// <summary>Group.MoveTo(Vector3) - the official walking order.</summary>
         public static void MoveGroup(object group, float x, float z)
         {
-            if (!_bound || _moveTo == null || group == null) return;
+            if (!_bound || _moveTo == null || group == null)
+                throw new InvalidOperationException("小队移动接口尚未就绪，请稍后重试");
             _moveTo.Invoke(group, new[] { NewVector(x, 0f, z) });
         }
 

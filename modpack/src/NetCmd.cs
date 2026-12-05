@@ -36,6 +36,7 @@ namespace IFZ.ModPack
         public const byte OfferAlliance = 20;
         public const byte AcceptAlliance = 21;
         public const byte LeaveAlliance = 22;
+        public const byte RecallConvoy = 23;
 
         public static NetMessage EncSquadIntent(NetOrders.Intent intent, ushort command)
         {
@@ -105,6 +106,7 @@ namespace IFZ.ModPack
                 case SquadRecruit: return "squad recruit";
                 case TruceSeat: return "truce seat";
                 case Trade: return "trade";
+                case RecallConvoy: return "recall convoy";
                 case Contribute: return "contribute";
                 case OfferAlliance: return "offer alliance";
                 case AcceptAlliance: return "accept alliance";
@@ -129,6 +131,12 @@ namespace IFZ.ModPack
         {
             return new NetMessage(NetMsg.Command, new NetWriter()
                 .U16(cmdId).U8(Contribute).F32(amount).Build());
+        }
+
+        public static NetMessage EncRecallConvoy(ushort cmdId)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter()
+                .U16(cmdId).U8(RecallConvoy).Build());
         }
 
         public static NetMessage EncTrade(string target, string give, float giveAmount,
@@ -1157,6 +1165,22 @@ namespace IFZ.ModPack
                             string mine = NetCoop.CurrentOwner;
                             int removed = NetPact.LeaveAlliance(mine);
                             return EncResult(id, true, "alliance left " + removed);
+                        }
+                    case RecallConvoy:
+                        {
+                            string mine = NetCoop.CurrentOwner;
+                            if (string.IsNullOrEmpty(mine)) return EncResult(id, false, "没有座位");
+                            IReadOnlyList<NetTrade.Convoy> convoys = NetTrade.All;
+                            for (int i = convoys.Count - 1; i >= 0; i--)
+                            {
+                                NetTrade.Convoy convoy = convoys[i];
+                                if (convoy == null || convoy.State != 0
+                                    || (convoy.Owner != mine && convoy.Target != mine)) continue;
+                                return NetTrade.Cancel(mine, convoy.Id)
+                                    ? EncResult(id, true, "convoy recalled")
+                                    : EncResult(id, false, "车队暂时无法召回，请确认出发方总部和运输小队仍可用");
+                            }
+                            return EncResult(id, false, "没有可召回的在途车队");
                         }
                     case Trade:
                         {

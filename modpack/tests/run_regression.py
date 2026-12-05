@@ -1414,11 +1414,12 @@ def main():
           and "__result = true;" in pvp_src,
           "EnemiesProvider.IsEnemy is overridden only for two seated, hostile players")
     check("Stage 65 raiding moves real stock through the real purse",
-          "public static IReadOnlyList<string> Resources" in treasury_src
-          and "NetTreasury.TrySpend(id, take)" in coop_src
-          and "NetTreasury.Gain(id, take)" in coop_src
-          and "if (now < _lastRaid) { _lastRaid = now; return 0; }" in pvp_src,
-          "the ledger shadow is not the purse; the clock guard is the usual F-008 one")
+          all(verified(name) for name in (
+              "Functional settlement: raids include real stored resources beyond the five starting supplies",
+              "Functional settlement: a full raider cannot erase victim stock or report unpaid loot",
+              "Functional settlement: a living hostile squad can still raid through the corrected settlement path",
+              "Stage 65 a rewound clock does not pay a second raid")),
+          "native resource balances, refused deposits, active raids and clock rewind are exercised")
     check("Stage 65 a per-seat truce exists and is saved",
           "public static bool CanFight(string a, string b)" in pact_src
           and "public static List<string> ExportPairs()" in pact_src
@@ -1550,10 +1551,11 @@ def main():
           and "NetRegions.Tick(GameBridge.Day * 24 + GameBridge.Hour)" in patches_src,
           "each specialty is short of something, which is what makes a market")
     check("Stage 67 trade is physical: cargo leaves the purse at dispatch",
-          "public static string Dispatch(" in trade_src
-          and "NetCoop.MoveExact(owner, null, giveResource, giveAmount)" in trade_src
-          and "move(handle, dest.X, dest.Z);" in trade_src,
-          "a consignment exists on the map, not in a menu")
+          all(verified(name) for name in (
+              "Stage 67 dispatching a convoy loads it and walks it out",
+              "Functional settlement: the installed host bridge moves a guest convoy as its real owner",
+              "Functional settlement: a missing native movement bridge refuses dispatch and restores loaded goods")),
+          "dispatch debits cargo, moves the real carrier as its owner and refunds refused movement")
     check("Stage 67 cargo can be lost on the road",
           "public const float AmbushShare = 0.30f;" in trade_src
           and "if (mine == null || mine.Members <= 0)" in trade_src
@@ -2430,11 +2432,14 @@ def main():
           and 'p.Owner == "p0"' in s80["menus"],
           "both delegates were assigned in Apply and never invoked; the gift goes to the host")
     check("Stage 80 the convoy recall has a button, a delegate and a real Cancel call",
-          '"召回车队"' in s80["menus"]
-          and "NetMenus.RecallConvoy = delegate" in s80["patches"]
-          and "NetTrade.Cancel(_mySeat, pick.Id)" in s80["patches"]
+          all(verified(name) for name in (
+              "UI art: guests have a reachable native-style convoy recall button",
+              "Guest flow: convoy recall is submitted to the host without changing the guest world",
+              "Guest flow: recall success is visible only after the host acknowledgement",
+              "Functional settlement: the host can authorize a guest recall without any local guest convoy table",
+              "Functional settlement: an unrelated player cannot recall another colony's convoy"))
           and "NetMenus.RecallConvoy = null;" in s80["patches"],
-          "Cancel used to be declared with a Recall comment and zero callers")
+          "the visible guest action reaches host-authoritative recall, with acknowledgement and ownership checks")
 
     # ---- Stage 81: UI review + regional-specialty fixes -----------------------------
     nv81 = (MOD / "src" / "NetView.cs").read_text(encoding="utf-8")

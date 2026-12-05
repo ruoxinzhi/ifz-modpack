@@ -1303,8 +1303,6 @@ namespace IFZ.ModPack
         private static void BuildTrade(object panel)
         {
             Text(panel, "车队贸易", 14, 0, 200, 520, 30);
-            bool hosting = false;
-            try { if (Hosting != null) hosting = Hosting(); } catch (Exception) { }
             Func<string> draft = TradeDraftLine;
             _draftLabel = Text(panel, draft == null ? "" : draft(), 13, 0, 170, 540, 30);
 
@@ -1317,9 +1315,7 @@ namespace IFZ.ModPack
             SelectorRow(panel, "收货人", -60, CycleTradeTargetBack, CycleTradeTarget);
 
             Button(panel, "派车队", -85, -118, 270, 44, delegate { Run(SendConvoy); Refresh(); });
-            // Recall is a host action; offering it to a guest only produced a refusal.
-            if (hosting)
-                Button(panel, "召回车队", 148, -118, 150, 44, delegate { Run(RecallConvoy); Refresh(); });
+            Button(panel, "召回车队", 148, -118, 150, 44, delegate { Run(RecallConvoy); Refresh(); });
 
             _tradeStatusLabel = Text(panel, TradeStatus == null ? "等待房主同步车队状态" : TradeStatus(),
                  12, 0, -160, 540, 26);

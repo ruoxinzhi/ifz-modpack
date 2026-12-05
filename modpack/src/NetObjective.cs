@@ -148,14 +148,14 @@ namespace IFZ.ModPack
             // a room achievement, not a competition.
             List<string> owners = NetPeerRegistry.ActiveOwners();
             string payout = Rotation[(s.Id + 2) % Rotation.Length];
+            int paid = 0;
             for (int i = 0; i < owners.Count; i++)
             {
-                NetCoop.Enter(owners[i]);
-                try { NetCoop.Gain(payout, Reward); }
-                finally { NetCoop.Exit(); }
+                if (NetCoop.GrantReward(owners[i], payout, Reward)) paid++;
+                else ModPackLog.Warn("joint order reward deposit failed: " + owners[i]);
             }
             ModPackLog.Info("joint order " + s.Id + " complete | paid "
-                            + owners.Count + " seats " + payout + "x" + Reward);
+                            + paid + "/" + owners.Count + " seats " + payout + "x" + Reward);
             Action<State> h = OnComplete;
             if (h != null)
             {
