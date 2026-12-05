@@ -231,11 +231,25 @@ internal static class LobbyJourneyRegressionTests
             using (var old = new Server("POST /api/room/ABC234/heartbeat "))
             using (var unused = new Server("never"))
             using (var fresh = new Server("never"))
+            using (var heartbeatReady = new ManualResetEvent(false))
             {
+                Stopwatch startupWatch = Stopwatch.StartNew();
                 NetLobby.StartHeartbeat(new List<NetLobby.Lease> {
                     new NetLobby.Lease(old.Url, "ABC234", "old-token"),
-                    new NetLobby.Lease(unused.Url, "ABC234", "old-token") }, () => 2);
-                bool inFlight = old.Seen.WaitOne(45000);
+                    new NetLobby.Lease(unused.Url, "ABC234", "old-token") }, () =>
+                    { heartbeatReady.Set(); return 2; });
+                // The production interval precedes all HTTP work. Observe that boundary
+                // separately so scheduler delay cannot be mistaken for a missing request.
+                bool startup = heartbeatReady.WaitOne((NetLobby.HeartbeatSeconds + 15) * 1000);
+                startupWatch.Stop();
+                Stopwatch requestWatch = Stopwatch.StartNew();
+                // Request() permits four seconds; allow two more for local server dispatch.
+                bool inFlight = startup && old.Seen.WaitOne(6000);
+                requestWatch.Stop();
+                string timing = " startup=" + startup + " startupMs=" + startupWatch.ElapsedMilliseconds
+                    + " requestMs=" + requestWatch.ElapsedMilliseconds;
+                check("联机全流程：心跳预等待结束后才开始等待HTTP请求", startup,
+                    "intervalSeconds=" + NetLobby.HeartbeatSeconds + timing);
                 string heartbeatStatus = NetLobby.HeartbeatLine;
                 Thread previous = (Thread)typeof(NetLobby).GetField("_hbThread", Hidden).GetValue(null);
                 var activeLeases = (List<NetLobby.Lease>)typeof(NetPatches).GetField("_lobbyLeases", Hidden).GetValue(null);
@@ -249,12 +263,12 @@ internal static class LobbyJourneyRegressionTests
                 bool ended = previous.Join(2000);
                 bool deleted = WaitUntil(() => Volatile.Read(ref old.Deletes) == 1 && Volatile.Read(ref unused.Deletes) == 1);
                 check("联机全流程：关房停止心跳不等待正在响应的服务器",
-                    inFlight && watch.ElapsedMilliseconds < 100, "stopMs=" + watch.ElapsedMilliseconds + " inFlight=" + inFlight + " " + heartbeatStatus);
+                    inFlight && watch.ElapsedMilliseconds < 100, "stopMs=" + watch.ElapsedMilliseconds + " inFlight=" + inFlight + timing + " " + heartbeatStatus);
                 check("联机全流程：新房间启动后旧心跳不复活且不触碰下一份旧租约",
                     inFlight && ended && Volatile.Read(ref unused.Beats) == 0,
-                    "oldThreadEnded=" + ended + " staleNextLease=" + unused.Beats);
+                    "oldThreadEnded=" + ended + " staleNextLease=" + unused.Beats + timing);
                 check("联机全流程：远端注销等待最后一条旧心跳结束后再删除所有租约",
-                    inFlight && noEarlyDelete && deleted, "earlyDelete=" + !noEarlyDelete + " allDeleted=" + deleted);
+                    inFlight && noEarlyDelete && deleted, "earlyDelete=" + !noEarlyDelete + " allDeleted=" + deleted + timing);
                 NetLobby.StopHeartbeat();
             }
         }

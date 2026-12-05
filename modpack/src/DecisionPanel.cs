@@ -600,7 +600,9 @@ namespace IFZ.ModPack
                 float width = Number(GameBridge.Member(rect, "width"));
                 float height = Number(GameBridge.Member(rect, "height"));
                 float size = Number(GameBridge.Member(label, "fontSize"));
-                if (label == null || width <= 8f || height <= 8f || size <= 0f) return null;
+                if (label == null || size <= 0f) return null;
+                if (width <= 8f) width = DrivenWidth(transform);
+                if (width <= 8f) return null;
                 MethodInfo measure = label.GetType().GetMethod("GetPreferredValues", BindingFlags.Public | BindingFlags.Instance,
                     null, new[] { typeof(string), typeof(float), typeof(float) }, null);
                 if (measure == null) return null;
@@ -609,7 +611,23 @@ namespace IFZ.ModPack
                     height = GrowingBodyHeight(window, label, transform, size);
                     if (height <= 0f) return null; // No live canvas yet: retain bounded legacy pages.
                 }
+                else if (height <= 8f) return null;
                 return new PopupTextLayout { _label = label, _measure = measure, _width = width - 4f, _height = height - 4f };
+            }
+
+            private static float DrivenWidth(object transform, int depth = 0)
+            {
+                if (transform == null || depth >= 16) return 0f;
+                float width = Number(GameBridge.Member(GameBridge.Member(transform, "rect"), "width"));
+                if (width > 8f) return width;
+                object element = Component(transform, "UnityEngine.UI.LayoutElement");
+                if (Equals(GameBridge.Member(element, "ignoreLayout"), true)) return 0f;
+                object parent = GameBridge.Member(transform, "parent");
+                object group = Component(parent, "UnityEngine.UI.VerticalLayoutGroup");
+                if (!Enabled(group) || !Equals(GameBridge.Member(group, "childControlWidth"), true)) return 0f;
+                object padding = GameBridge.Member(group, "padding");
+                return DrivenWidth(parent, depth + 1) - Number(GameBridge.Member(padding, "left"))
+                    - Number(GameBridge.Member(padding, "right"));
             }
 
             private static bool HeightIsDriven(object transform)
@@ -672,12 +690,12 @@ namespace IFZ.ModPack
                 return Math.Max(1f, Math.Min(available, clippingHeight));
             }
 
-            private static bool Enabled(object component)
+            internal static bool Enabled(object component)
             {
                 return component != null && !Equals(GameBridge.Member(component, "enabled"), false);
             }
 
-            private static object Component(object transform, string name)
+            internal static object Component(object transform, string name)
             {
                 if (transform == null) return null;
                 Type type = ReflectionUtil.FindType(name);
@@ -694,13 +712,90 @@ namespace IFZ.ModPack
                 return width >= 0f && height > 0f && width <= _width + .5f && height <= _height + .5f;
             }
 
-            private static float Number(object value)
+            internal static float Number(object value)
             {
                 if (value == null) return 0f;
                 float number;
                 try { number = Convert.ToSingle(value, CultureInfo.InvariantCulture); }
                 catch (Exception) { return 0f; }
                 return float.IsNaN(number) || float.IsInfinity(number) ? 0f : number;
+            }
+        }
+
+        private sealed class PopupButtonLayout
+        {
+            private object _label;
+            private MethodInfo _measure;
+            private float _width, _height, _fontSize;
+
+            internal static PopupButtonLayout Read(object popup, int count)
+            {
+                try
+                {
+                    object window = GameBridge.Member(popup, "decisionPopupWindow");
+                    object container = GameBridge.Member(window, "buttonsContainer");
+                    object group = PopupTextLayout.Component(container, "UnityEngine.UI.HorizontalLayoutGroup");
+                    if (count <= 0 || !PopupTextLayout.Enabled(group)
+                        || !Equals(GameBridge.Member(group, "childControlWidth"), true)) return null;
+                    float width = PopupTextLayout.Number(GameBridge.Member(GameBridge.Member(container, "rect"), "width"));
+                    object padding = GameBridge.Member(group, "padding");
+                    width -= PopupTextLayout.Number(GameBridge.Member(padding, "left"))
+                        + PopupTextLayout.Number(GameBridge.Member(padding, "right"))
+                        + Math.Max(0f, PopupTextLayout.Number(GameBridge.Member(group, "spacing"))) * (count - 1);
+                    object prefab = GameBridge.Member(window, "buttonPrefab");
+                    object label = GameBridge.Member(prefab, "label");
+                    object transform = GameBridge.Member(prefab, "transform");
+                    float height = PopupTextLayout.Number(GameBridge.Member(GameBridge.Member(transform, "rect"), "height"));
+                    float size = PopupTextLayout.Number(GameBridge.Member(label, "fontSize"));
+                    object margin = GameBridge.Member(label, "margin");
+                    width = width / count - PopupTextLayout.Number(GameBridge.Member(margin, "x"))
+                        - PopupTextLayout.Number(GameBridge.Member(margin, "z")) - 4f;
+                    height -= PopupTextLayout.Number(GameBridge.Member(margin, "y"))
+                        + PopupTextLayout.Number(GameBridge.Member(margin, "w")) + 2f;
+                    if (label == null || width <= 4f || height <= 4f || size <= 0f) return null;
+                    MethodInfo measure = label.GetType().GetMethod("GetPreferredValues",
+                        BindingFlags.Public | BindingFlags.Instance, null,
+                        new[] { typeof(string), typeof(float), typeof(float) }, null);
+                    return new PopupButtonLayout { _label = label, _measure = measure,
+                        _width = width, _height = height, _fontSize = size };
+                }
+                catch (Exception e)
+                {
+                    ModPackLog.VerboseInfo("native button layout: " + ModPackLog.Detail(e));
+                    return null;
+                }
+            }
+
+            internal bool Fits(string text)
+            {
+                if (_measure != null)
+                {
+                    try
+                    {
+                        object preferred = _measure.Invoke(_label, new object[] { text, float.PositiveInfinity, float.PositiveInfinity });
+                        float width = PopupTextLayout.Number(GameBridge.Member(preferred, "x"));
+                        float height = PopupTextLayout.Number(GameBridge.Member(preferred, "y"));
+                        return width <= _width && height > 0f && height <= _height;
+                    }
+                    catch (Exception e) { ModPackLog.VerboseInfo("native button measure: " + ModPackLog.Detail(e)); }
+                }
+                return UiText.WidthEm(text) * _fontSize <= _width && _fontSize * 1.5f <= _height;
+            }
+
+            internal string Caption(string text)
+            {
+                if (Fits(text)) return text;
+                int[] offsets = StringInfo.ParseCombiningCharacters(text);
+                int low = 0, high = offsets.Length;
+                while (low < high)
+                {
+                    int count = (low + high + 1) / 2;
+                    int end = count < offsets.Length ? offsets[count] : text.Length;
+                    if (Fits(text.Substring(0, end).TrimEnd() + "…")) low = count;
+                    else high = count - 1;
+                }
+                int length = low < offsets.Length ? offsets[low] : text.Length;
+                return text.Substring(0, length).TrimEnd() + "…";
             }
         }
 
@@ -749,11 +844,12 @@ namespace IFZ.ModPack
                 PopupTextLayout layout = PopupTextLayout.Read(view.Controller);
                 if (layout != null && !layout.Fits(text)) return false;
                 Array buttons = Array.CreateInstance(_settingsType, actions.Count);
+                PopupButtonLayout captions = PopupButtonLayout.Read(view.Controller, actions.Count);
                 for (int i = 0; i < actions.Count; i++)
                 {
                     PopupAction action = actions[i];
                     object settings = Activator.CreateInstance(_settingsType);
-                    _settingsText.Invoke(settings, new object[] { action.Label });
+                    _settingsText.Invoke(settings, new object[] { captions == null ? action.Label : captions.Caption(action.Label) });
                     SetKeyRole(settings, action.Role);
                     _settingsAction.Invoke(settings, new object[] { (Action)delegate
                     {
@@ -861,16 +957,18 @@ namespace IFZ.ModPack
             foreach (var action in actions)
                 if (!string.IsNullOrWhiteSpace(action.Key) && action.Value != null) valid.Add(action);
             if (valid.Count == 0) return false;
+            if (!BindPopup()) return false;
             title = CleanLabel(title, "操作", HeadingWidth);
             var context = new List<string>();
+            PopupButtonLayout captions = PopupButtonLayout.Read(_popup, 6);
             for (int i = 0; i < valid.Count; i++)
             {
                 string label = CleanLabel(valid[i].Key, "", float.PositiveInfinity);
-                if (UiText.WidthEm(label) > ActionWidth)
+                if (captions == null ? UiText.WidthEm(label) > ActionWidth : !captions.Fits(label))
                 {
                     label = (i + 1) + " · " + label;
                     context.Add(label);
-                    label = CleanLabel(label, "", ActionWidth);
+                    label = captions == null ? CleanLabel(label, "", ActionWidth) : captions.Caption(label);
                 }
                 valid[i] = new KeyValuePair<string, Action>(label, valid[i].Value);
             }
@@ -926,6 +1024,7 @@ namespace IFZ.ModPack
             if (NativeBusy()) { _waitingForNative = true; return true; }
             var options = new List<KeyValuePair<string, int>>();
             var context = new List<string>();
+            PopupButtonLayout captions = PopupButtonLayout.Read(_popup, 6);
             for (int i = 0; i < d.Options.Count; i++)
             {
                 DecisionOption option = d.Options[i];
@@ -938,11 +1037,11 @@ namespace IFZ.ModPack
                 }
                 if (!string.IsNullOrWhiteSpace(option.Detail))
                     context.Add(label + "：" + option.Detail);
-                if (UiText.WidthEm(label) > ActionWidth)
+                if (captions == null ? UiText.WidthEm(label) > ActionWidth : !captions.Fits(label))
                 {
                     label = (i + 1) + " · " + label;
                     context.Add(label);
-                    label = CleanLabel(label, "", ActionWidth);
+                    label = captions == null ? CleanLabel(label, "", ActionWidth) : captions.Caption(label);
                 }
                 options.Add(new KeyValuePair<string, int>(label, i));
             }

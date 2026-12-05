@@ -33,7 +33,7 @@
 
 直接读取安装目录现有资产的对象与布局元数据，没有启动游戏或读取纹理：
 
-- `sharedassets4.assets` 的 DecisionPopupWindow 组件 `36629` 引用正文 TMP `39621`；正文 RectTransform `31032` 的初始大小为 **620×39.78**。
+- `sharedassets4.assets` 的 DecisionPopupWindow 组件 `36629` 引用正文 TMP `39621`；正文 RectTransform `31032` 的初始大小为 **620×39.78**。该窗口的父链最终进入 **HqSelectionCanvas**，属于总部选择／恢复界面，不能据此推定共享 DecisionPopupController 的宽度。共享窗口的独立资产核对和修复见 `UI-PAGES-1.3.6-2026-12-05.md`。
 - 正文父级 `26929`（Panel，650×69.78）同时有启用的 ContentSizeFitter `40244`（PreferredSize）和 VerticalLayoutGroup `45010`；再上层窗口也有 VerticalLayoutGroup。39.78 是布局输入，不是固定阅读区高度。
 - 确证父链的实际读取量：resources 622,713 字节，sharedassets4 1,171,799 字节，sharedassets3 30,831 字节，共 1,825,343 字节。脚本使用每文件 16 MiB 的读取上限，并拒绝无界读取。
 - 主目录保留 `read_layout_chain.py` 与 `native-layout-chain.json`。完整 TMP 字段生成器未成功加载其 DLL，不将该探测计作字体参数验收；正文度量由生产路径的原生 API 和对应接口回归验证。

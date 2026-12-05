@@ -155,6 +155,10 @@ internal static class TitleLobbyRegressionTests
         check("UI title lobby: input text and placeholders retain the intended normal size",
             inputs.Count == 4 && inputs.All(input => input.textComponent.fontSize == 17f && input.placeholder.fontSize == 17f),
             "normal-size inputs=" + inputs.Count);
+        check("UI title lobby: all four input texts and placeholders are vertically centered",
+            inputs.Count == 4 && inputs.All(input => input.textComponent.alignment == Align.Left
+                && input.placeholder.alignment == Align.Left),
+            "search, direct address, room name and expanded port must align with adjacent buttons");
         type.GetField("_titleTextScale", Hidden).SetValue(null, .7f);
         NativeTypography.Apply(type.GetField("_titlePanel", Hidden).GetValue(null), typeof(Label), .7f);
         bool readable = inputs.All(input => input.textComponent.fontSize * .7f >= 13.99f);
@@ -181,7 +185,14 @@ internal static class TitleLobbyRegressionTests
         Set(type, "_bugReportBtn", typeof(BorrowedNativeMenu).GetField("bugReportBtn"));
         Set(type, "_buttonText", typeof(NativeButton).GetField("buttonText"));
         Set(type, "_onClickAction", typeof(NativeButton).GetField("_onClickListener"));
+        var fallbackList = new UiGo("early title fallback list", new[] { typeof(UiRect) });
+        type.GetMethod("AddFallback", Hidden).Invoke(null, new object[] { fallbackList.transform });
+        var earlyEntry = type.GetField("_pendingClone", Hidden).GetValue(null) as UiTransform;
         MenuInject.ShowPanelPostfix(menu);
+        check("UI title lobby: taking the real native entry retires an earlier fallback",
+            earlyEntry != null && !earlyEntry.gameObject.activeSelf && earlyEntry.parent == null
+                && type.GetField("_pendingClone", Hidden).GetValue(null) == null,
+            "Awake fallback and later ShowPanel takeover must not leave two multiplayer entries");
         Action<object> taken = native._onClickListener;
         MenuInject.ShowPanelPostfix(menu);
         bool ownsExactlyOne = taken != original && ReferenceEquals(taken, native._onClickListener)
@@ -200,6 +211,8 @@ internal static class TitleLobbyRegressionTests
                 closed && !native.Clicked && !native.Highlighted && !MenuInject.PanelOpen,
                 "the borrowed native entry must return to its normal hover state");
             native._onClickListener = original; native.Clicked = native.Highlighted = true;
+            check("UI title lobby: another listener taking the native entry releases multiplayer delegation",
+                !MenuInject.EntryTaken, "a live GameObject alone does not prove ownership of its click action");
             MenuInject.Hide();
             check("UI title lobby: closing does not change an entry now owned by another listener",
                 native.Clicked && native.Highlighted, "only the mod's own borrowed entry may be released");

@@ -206,6 +206,43 @@ internal static class UiPresentationPolishRegressionTests
         for (int i = 0; i < 5; i++) Call("StepChatPage", -1);
         check("UI polish: explicitly returning to newest chat resumes live messages",
             ((Label)Get("_chatHistoryLabel")).text.Contains("消息41"), "the stable history view must not freeze the live page");
+        CheckNotificationInputOwnership(check);
+    }
+
+    private static void CheckNotificationInputOwnership(Action<string, bool, string> check)
+    {
+        object mounted = Get("_mountedInNative");
+        var send = NetMenus.SendChat;
+        bool hadEscape = UnityEngine.Input.Down.TryGetValue(KeyCode.Escape, out bool escape);
+        int sent = 0;
+        var input = (UiArtAuditRegressionTests.Input)Get("_chatInput");
+        try
+        {
+            Set("_mountedInNative", false); Set("_openClock", 1f);
+            NetMenus.SendChat = (line, id) => { if (line == "保留的聊天草稿") sent++; };
+            input.text = "保留的聊天草稿"; input.isFocused = true;
+            var popup = BindPopup();
+            DecisionPanel.ShowMessage("请先处理当前通知。", "原生通知", "知道了", null);
+            UnityEngine.Input.Down[KeyCode.Escape] = true;
+            Call("TickInput");
+            check("UI polish: a notification owns Escape over the private-canvas room",
+                popup.Open && NetMenus.PanelOpen, "the first Escape may not close the page behind a native notification");
+            check("UI polish: a notification releases ordinary chat focus without losing the draft",
+                !input.isFocused && input.text == "保留的聊天草稿",
+                "already focused chat is covered as well as pending TMP activation");
+            input.onSubmit.Invoke(input.text);
+            check("UI polish: submit from the covered chat input cannot send through a notification",
+                sent == 0 && input.text == "保留的聊天草稿", "the event remains bound to the production chat builder");
+            popup.Press("知道了"); input.onSubmit.Invoke(input.text);
+            check("UI polish: dismissing the notification restores normal draft submission",
+                sent == 1 && input.text == "保留的聊天草稿", "submission resumes and still waits for the host receipt");
+        }
+        finally
+        {
+            DecisionPanel.Reset(); NetMenus.SendChat = send;
+            Set("_mountedInNative", mounted); Set("_chatPendingId", 0);
+            if (hadEscape) UnityEngine.Input.Down[KeyCode.Escape] = escape; else UnityEngine.Input.Down.Remove(KeyCode.Escape);
+        }
     }
 
     private static void DiplomacyAnchor(Action<string, bool, string> check)

@@ -42,7 +42,7 @@ namespace IFZ.ModPack
         private static PropertyInfo _sizeDelta, _goTransformProp;
         private static PropertyInfo _anchoredPos, _pivot, _anchorMin, _anchorMax;
 
-        private static object _pendingClone, _pendingPanel;
+        private static object _pendingClone, _pendingPanel, _pendingAnchor, _placedClone;
         private static int _pendingFrames;
 
         public static bool Applied { get { return _applied; } }
@@ -202,6 +202,7 @@ namespace IFZ.ModPack
             // exactly what the game's own ShowPanel() does on the Steam build. Without
             // this, disabling co-op left a live "联机模式" button on the main menu.
             RestoreNativeButton();
+            DropOwnedEntry();
             _coopBtnLabel = null;
             _coopTextProp = null;
             _coopLabelClock = 0f;
@@ -258,7 +259,13 @@ namespace IFZ.ModPack
         /// </summary>
         public static bool EntryTaken
         {
-            get { return NativeMount.Alive(_takenGo); }
+            get
+            {
+                if (!NativeMount.Alive(_takenGo) || _takenButton == null
+                    || _onClickAction == null || _replacementListener == null) return false;
+                try { return ReferenceEquals(_onClickAction.GetValue(_takenButton), _replacementListener); }
+                catch (Exception) { return false; }
+            }
         }
 
         /// <summary>按钮文字跟着场合走：主菜单是入口，进了图就是这个房间的操作台。</summary>
@@ -363,6 +370,7 @@ namespace IFZ.ModPack
                     ModPackLog.Info("menu button taken over: 联机模式 (hidden bugReportBtn)");
                 }
                 else if (!ReferenceEquals(_onClickAction.GetValue(btn), _replacementListener)) return;
+                DropOwnedEntry();
                 _coopBtnLabel = label;
                 _coopTextProp = label == null ? null : label.GetType().GetProperty("text",
                     BindingFlags.Public | BindingFlags.Instance);
@@ -406,6 +414,7 @@ namespace IFZ.ModPack
         {
             if (menu == null) return;
             string step = "template";
+            object clone = null;
             try
             {
                 object template = _sourceButton.GetValue(menu);
@@ -427,37 +436,33 @@ namespace IFZ.ModPack
                 step = "idempotent";
                 object panel = _menuPanel.GetValue(menu);
                 if (panel == null) { ModPackLog.Warn("menu inject: menuPanel is null"); return; }
-                if (HasInjectedButton(panel)) return;
+                object panelT = AsTransform(panel);
+                object templateT = AsTransform(templateGo);
+                object listT = GetParent(templateT) ?? panelT;
+                if (HasInjectedButton(listT)) return;
 
                 step = "instantiate";
-                object clone = CloneGo(templateGo);
-                if (clone == null) { ModPackLog.Warn("menu inject: Instantiate returned null"); return; }
+                clone = CloneGo(templateGo);
+                if (clone == null) throw new InvalidOperationException("Instantiate returned null");
+                SetActive(clone, false);
 
                 step = "parent";
                 // menuPanel is a RectTransform (already a Transform), not a GameObject.
                 // Feeding it to GameObject.transform threw InvalidCastException.
-                object panelT = AsTransform(panel);
                 object cloneT = AsTransform(clone);
                 if (panelT == null || cloneT == null)
                 {
                     ModPackLog.Warn("menu inject: transform missing (panel="
                                     + (panelT != null) + " clone=" + (cloneT != null) + ")");
-                    return;
+                    throw new InvalidOperationException("menu clone transform missing");
                 }
-                // menuPanel is the whole left column (it reports 1080 tall - the full
-                // screen), not the button list. settingsBtn's parent is the list itself,
-                // so that is the box to sit under.
-                object templateT = AsTransform(templateGo);
-                object listT = GetParent(templateT);
-                if (listT == null || Comp(Get(listT, "rect"), "height") > Comp(Get(panelT, "rect"), "height") - 1f)
-                    listT = panelT;
                 // Stay in the SAME parent as the native buttons. Moving it elsewhere kept
                 // the clone's inherited anchors but changed their reference frame, which
                 // parked the button in the bottom-left corner of the screen.
                 // Leave the clone in the game's own button list. The seven buttons all
                 // report anchoredPosition (0,0), which proves a layout component places
                 // them - fighting it with manual coordinates can never work.
-                object hostT = panelT;
+                object hostT = listT;
                 if (_setParent != null) _setParent.Invoke(cloneT, new object[] { hostT, false });
 
                 // Defer the placement: at Awake the rect is still 0x0, so any coordinate
@@ -465,7 +470,8 @@ namespace IFZ.ModPack
                 // real last row - not "the lowest MenuButton", which is 发送反馈.
                 step = "layout";
                 _pendingClone = cloneT;
-                _pendingPanel = panelT;
+                _pendingPanel = listT;
+                _pendingAnchor = LowestButton(listT) ?? templateT;
                 _pendingFrames = 0;
 
                 step = "name";
@@ -473,7 +479,7 @@ namespace IFZ.ModPack
 
                 step = "component";
                 object menuBtn = FindComponent(cloneT, _menuButtonType);
-                if (menuBtn == null) { ModPackLog.Warn("menu inject: clone has no MenuButton"); return; }
+                if (menuBtn == null) throw new InvalidOperationException("clone has no MenuButton");
                 object label = _buttonText.GetValue(menuBtn);
                 step = "text";
                 SetText(label, "联机模式");
@@ -485,13 +491,18 @@ namespace IFZ.ModPack
                 PropertyInfo btnProp = _menuButtonType.GetProperty("Button",
                     BindingFlags.Public | BindingFlags.Instance);
                 object unityBtn = btnProp == null ? null : btnProp.GetValue(menuBtn, null);
-                if (!BindClick(unityBtn, delegate { OnMultiplayerClicked(null); }))
-                    ModPackLog.Warn("menu button click binding unavailable");
+                if (!BindClick(unityBtn, delegate
+                {
+                    if (ActiveGo(clone)) OnMultiplayerClicked(null);
+                }))
+                    throw new InvalidOperationException("menu button click binding unavailable");
                 else ModPackLog.Info("menu button added: 联机模式");
             }
             catch (Exception e)
             {
                 ModPackLog.Warn("menu button add failed at [" + step + "]: " + ModPackLog.Detail(e));
+                if (clone != null) RetireEntry(AsTransform(clone));
+                _pendingClone = _pendingPanel = _pendingAnchor = null;
                 // Never leave the player without an entry: draw our own button instead of
                 // the cloned one. It looks plainer but it works, and the log already says
                 // why the clone failed.
@@ -571,8 +582,11 @@ namespace IFZ.ModPack
                 float ax = Comp(ap, "x");
                 float ay = Comp(ap, "y");
                 float ny = ay - h - h * 0.2f;
+                Set(cloneT, "anchorMin", Get(anchorT, "anchorMin"));
+                Set(cloneT, "anchorMax", Get(anchorT, "anchorMax"));
+                Set(cloneT, "pivot", Get(anchorT, "pivot"));
                 _anchoredPos.SetValue(cloneT, Vector2(ax, ny), null);
-                _sizeDelta.SetValue(cloneT, Vector2(w, h), null);
+                _sizeDelta.SetValue(cloneT, Get(anchorT, "sizeDelta") ?? Vector2(w, h), null);
                 object go = Get(cloneT, "gameObject");
                 if (go != null) SetActive(go, true);
                 SetSiblingLast(cloneT);
@@ -685,28 +699,35 @@ namespace IFZ.ModPack
         /// <summary>Plain button, used when cloning the game's own MenuButton fails.</summary>
         private static bool AddFallback(object panelT)
         {
+            object go = null;
             try
             {
                 if (panelT == null || _goType == null || _textType == null || _buttonType == null)
                     return false;
-                object go = NewGo("IFZ.ModPack.MultiplayerButton", null);
+                if (HasInjectedButton(panelT)) return true;
+                go = NewRectGo("IFZ.ModPack.MultiplayerButton", panelT);
+                SetActive(go, false);
                 object t = GetTransform(go);
-                if (t == null || _setParent == null) return false;
-                object hostT = GetParent(panelT) ?? panelT;
-                _setParent.Invoke(t, new object[] { hostT, false });
+                if (t == null || _setParent == null) throw new InvalidOperationException("fallback transform unavailable");
+                object img = null;
                 if (_imageType != null)
                 {
-                    object img = Add(go, _imageType);
-                    SetColor(img, "color", 0.12f, 0.12f, 0.12f, 0.85f);
+                    img = Add(go, _imageType);
+                    if (!NativeSkin.SkinButtonImage(img))
+                        SetColor(img, "color", 0.12f, 0.12f, 0.12f, 0.85f);
                     Set(img, "raycastTarget", true);
                 }
-                Rect(go, 0f, 0f, 320f, 48f);
-                Text(go, "联机模式", 18, 0, 0, 300, 44);
+                Rect(go, 0f, 0f, 300f, 60f);
+                object label = Text(go, "联机模式", 18, 0, 0, 280, 56, "Center");
                 object btn = Add(go, _buttonType);
-                if (btn == null) return false;
-                if (!BindClick(btn, delegate { OnMultiplayerClicked(null); })) return false;
+                if (btn == null) throw new InvalidOperationException("fallback button unavailable");
+                Set(btn, "targetGraphic", img);
+                if (!BindClick(btn, delegate { if (ActiveGo(go)) OnMultiplayerClicked(null); }))
+                    throw new InvalidOperationException("fallback click binding unavailable");
+                NativeButtonState.Attach(btn, img, label);
                 _pendingClone = t;
                 _pendingPanel = panelT;
+                _pendingAnchor = LowestButton(panelT);
                 _pendingFrames = 0;
                 MethodInfo last = t.GetType().GetMethod("SetAsLastSibling");
                 if (last != null) last.Invoke(t, null);
@@ -715,6 +736,7 @@ namespace IFZ.ModPack
             }
             catch (Exception e)
             {
+                if (go != null) RetireEntry(AsTransform(go));
                 ModPackLog.Warn("menu fallback failed: " + ModPackLog.Detail(e));
                 return false;
             }
@@ -1088,6 +1110,7 @@ namespace IFZ.ModPack
             }
 
             if (_pendingClone == null) return;
+            if (!NativeMount.Alive(GoOf(_pendingClone))) { DropOwnedEntry(); return; }
             _pendingFrames++;
             if (_pendingFrames < 2) return;   // let the game lay its own menu out once
 
@@ -1095,6 +1118,16 @@ namespace IFZ.ModPack
             if (panelT != null && _setParent != null)
                 _setParent.Invoke(_pendingClone, new object[] { panelT, false });
             SetSiblingLast(_pendingClone);
+            if (panelT != null && !HasLayoutGroup(panelT) && _pendingAnchor != null
+                && PlaceUnderList(_pendingClone, _pendingAnchor) != 1)
+            {
+                if (_pendingFrames >= 120)
+                {
+                    ModPackLog.Warn("menu entry retired: native layout did not become ready");
+                    DropOwnedEntry();
+                }
+                return;
+            }
             object go = Get(_pendingClone, "gameObject");
             if (go != null) SetActive(go, true);
             RebuildLayout(panelT);
@@ -1106,8 +1139,32 @@ namespace IFZ.ModPack
                             + Comp(ap, "y").ToString("0") + ") h="
                             + Comp(rect, "height").ToString("0")
                             + " active=" + (Get(go, "activeSelf") ?? "?"));
-            _pendingClone = null;
-            _pendingPanel = null;
+            _placedClone = _pendingClone;
+            _pendingClone = _pendingPanel = _pendingAnchor = null;
+            _pendingFrames = 0;
+        }
+
+        private static bool HasLayoutGroup(object parent)
+        {
+            return FindComponent(parent, ReflectionUtil.FindType("UnityEngine.UI.LayoutGroup")) != null;
+        }
+
+        private static void RetireEntry(object transform)
+        {
+            if (transform == null) return;
+            object go = Get(transform, "gameObject");
+            if (!NativeMount.Alive(go)) return;
+            SetActive(go, false);
+            if (_setParent != null) _setParent.Invoke(transform, new object[] { null, false });
+            DestroyTitleRoot(go);
+        }
+
+        private static void DropOwnedEntry()
+        {
+            RetireEntry(_placedClone);
+            if (!ReferenceEquals(_pendingClone, _placedClone)) RetireEntry(_pendingClone);
+            _placedClone = _pendingClone = _pendingPanel = _pendingAnchor = null;
+            _pendingFrames = 0;
         }
 
         /// <summary>Make the game's layout component recalculate after our insert.</summary>
@@ -1532,6 +1589,7 @@ namespace IFZ.ModPack
             if (textComp != null)
             {
                 ApplyFont(textComp, 14);
+                Align(textComp, "Left");
                 SetEnum(textComp, "overflowMode", "Overflow");
                 Set(textComp, "enableWordWrapping", false);
                 Set(textComp, "richText", false);
@@ -1547,6 +1605,7 @@ namespace IFZ.ModPack
             if (phComp != null)
             {
                 ApplyFont(phComp, 14);
+                Align(phComp, "Left");
                 SetText(phComp, placeholder);
                 Set(phComp, "raycastTarget", false);
                 LobbyColor(phComp, 155, 164, 162);

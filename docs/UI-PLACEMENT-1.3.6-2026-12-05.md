@@ -31,14 +31,14 @@
 | 房内界面被原生菜单遮挡 | 首次挂载和复用打开均提升到最后一个兄弟节点；新增的真实层级夹具验证通过。 |
 | 大厅与原生弹窗争用显示层 | 大厅使用独立 Canvas 排序；原生弹窗占用时已有透明度、交互与射线避让，不把缺少重复兄弟排序调用误报为故障。 |
 | 原生挂载父节点隐藏 | 资产确认 `panelsParent` 与 `panelToShow` 属于同一个 GameObject。常规按钮入口需要父链可见，主菜单加入只隐藏自有大厅，现有自动重开路径检查 `PanelOpen`。未证实一条需要修改挂载逻辑的实际失败链路。 |
-| 低分辨率导致原生短通知拒绝 | 原生 CanvasScaler 按参考高度 1080 匹配；物理窗口高度 480 不等于 UI 逻辑高度 480，排除此前基于错误单位的候选。不调整现有六按钮保守预算。 |
+| 低分辨率导致原生短通知拒绝 | 原版 `UICanvasScaleMatcher` 按宽高比分别采用按宽或按高匹配；物理窗口高度 480 不等于 UI 逻辑高度 480，排除此前基于错误单位的候选。共享弹窗横排按钮的实际宽度另见后续 `UI-PAGES-1.3.6-2026-12-05.md`。 |
 | 报告、时钟与士气信息 | 核对现有原生正文逐页度量、真实 Mask 限高、显示前复检、报告保留、时钟 Tooltip 临时追加／恢复及士气原生布局前追加路径；相关 UI 回归继续执行。 |
 
 原生资产事实：
 
 - `level3` 的 `MenuCanvas` 组件 6310：`panelToShow` 指向 GameObject 1164；`panelsParent` 指向 RectTransform 4678，后者的 GameObject 同为 1164。
 - `level4` 的 `EscMenuCanvas` 组件 6070：`panelToShow` 指向 GameObject 198；`panelsParent` 指向 RectTransform 3415，后者的 GameObject 同为 198。原版 `Start`／`Hide` 会隐藏这个父容器。
-- `sharedassets4.assets` 的 CanvasScaler 36251：`ScaleWithScreenSize`，参考分辨率 `1920×1080`，`MatchWidthOrHeight`，高度权重 `1`。
+- `sharedassets4.assets` 的 CanvasScaler 36251：`ScaleWithScreenSize`，参考分辨率 `1920×1080`，`MatchWidthOrHeight`，序列化高度权重 `1`。该组件属于总部选择画布；这条元数据不代表共享弹窗，也不能代替运行时 `UICanvasScaleMatcher` 的宽高比切换逻辑。
 - 元数据读取脚本及完整结果：`.hunt/ui-placement-136-20261205/read_placement_metadata.py`、`placement-metadata.json`。只读对象与字段元数据，不读取纹理；每文件设有 16 MiB 读取上限。
 
 ## 验证记录

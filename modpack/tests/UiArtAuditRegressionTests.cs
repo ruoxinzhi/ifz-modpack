@@ -32,6 +32,12 @@ internal static class UiArtAuditRegressionTests
             }
         }
         public Vector3 localScale { get; set; } = new Vector3(1, 1, 1);
+        public string name { get { return gameObject.name; } }
+        public int childCount { get { return Children.Count; } }
+        public UiTransform GetChild(int index) { return Children[index]; }
+        public UiTransform Find(string value) { return Children.FirstOrDefault(child => child.name == value); }
+        public object GetComponent(Type type) { return gameObject.GetComponent(type); }
+        public Vector3 position { get { return this is UiRect rect ? new Vector3(rect.anchoredPosition.x, rect.anchoredPosition.y, 0) : new Vector3(); } }
         public void SetParent(UiTransform value, bool keepWorld) { parent = value; }
         public void SetAsLastSibling()
         {
@@ -69,6 +75,12 @@ internal static class UiArtAuditRegressionTests
     internal enum Overflow { Overflow, Truncate, Ellipsis }
     internal sealed class Mask : Part { }
     internal sealed class Raycaster : Part { }
+    internal sealed class Group : Part
+    {
+        public float alpha { get; set; } = 1f;
+        public bool interactable { get; set; } = true;
+        public bool blocksRaycasts { get; set; } = true;
+    }
     internal enum ScaleMode { ConstantPixelSize, ScaleWithScreenSize }
     internal enum MatchMode { MatchWidthOrHeight, Expand, Shrink }
     internal enum RenderMode { ScreenSpaceOverlay }
@@ -101,7 +113,7 @@ internal static class UiArtAuditRegressionTests
         public float fontSize { get; set; } = 36f;
         public bool richText { get; set; } = true;
         public bool raycastTarget { get; set; } = true;
-        public Align alignment { get; set; }
+        public Align alignment { get; set; } = Align.TopLeft;
         public Overflow overflowMode { get; set; }
     }
     internal sealed class ClickEvent
@@ -211,6 +223,8 @@ internal static class UiArtAuditRegressionTests
         try
         {
             Bind(typeof(MenuInject)); Bind(typeof(NetMenus));
+            NativeEntryPlacementRegressionTests.Run(check);
+            RoomPopupOcclusionRegressionTests.Run(check);
             SkinLifecycle(check);
             RoomNavigation(check);
             HostHeadquartersRecovery(check);

@@ -138,6 +138,8 @@ namespace IFZ.ModPack
         private static bool _builtForLive;
         private static bool _builtForConnecting;
         private static bool _mountedInNative;
+        private static object _roomGroup;
+        private static bool _roomInputSuppressed;
         private static object _pauseMount;
         private static bool _nativeEscapeHook, _titleEscapeHook;
         private static object _pendingClone, _pendingPanel;
@@ -213,9 +215,9 @@ namespace IFZ.ModPack
             try { Harmony.UnpatchAll(HarmonyId); }
             catch (Exception) { }
             ResetRoom();
-            if (_placedClone != null) Destroy(GoOf(_placedClone));
+            if (_placedClone != null) RetireEntry(_placedClone);
             if (_pendingClone != null && !ReferenceEquals(_pendingClone, _placedClone))
-                Destroy(GoOf(_pendingClone));
+                RetireEntry(_pendingClone);
             _hasButton = false;
             _placedClone = null;
             _pendingClone = null;
@@ -239,6 +241,8 @@ namespace IFZ.ModPack
             Retire(_root);
             _root = _panel = _body = _tabs = _noticeLabel = _statusLabel = _roleLabel = null;
             _mountedInNative = false;
+            _roomGroup = null;
+            _roomInputSuppressed = false;
             _pauseMount = null;
             _tab = 0;
             _tabSig = "";
@@ -424,8 +428,11 @@ namespace IFZ.ModPack
         /// </summary>
         private static void DropClone()
         {
-            object live = _placedClone != null ? _placedClone : _pendingClone;
-            try { if (live != null) Destroy(GoOf(live)); }
+            try
+            {
+                RetireEntry(_placedClone);
+                if (!ReferenceEquals(_pendingClone, _placedClone)) RetireEntry(_pendingClone);
+            }
             catch (Exception) { }
             _hasButton = false;
             _placedClone = null;
@@ -443,6 +450,7 @@ namespace IFZ.ModPack
         private static void TickPlace()
         {
             if (_pendingClone == null) return;
+            if (!NativeMount.Alive(GoOf(_pendingClone))) { DropClone(); return; }
             _pendingFrames++;
             if (_pendingFrames < 2) return;
 
@@ -451,8 +459,16 @@ namespace IFZ.ModPack
                 _setParent.Invoke(_pendingClone, new object[] { panelT, false });
             MethodInfo last = _pendingClone.GetType().GetMethod("SetAsLastSibling");
             if (last != null) last.Invoke(_pendingClone, null);
-            if (panelT != null && !HasLayoutGroup(panelT) && _pendingAnchor != null)
-                PlaceUnderList(_pendingClone, _pendingAnchor);
+            if (panelT != null && !HasLayoutGroup(panelT) && _pendingAnchor != null
+                && !PlaceUnderList(_pendingClone, _pendingAnchor))
+            {
+                if (_pendingFrames >= 120)
+                {
+                    ModPackLog.Warn("pause entry retired: native layout did not become ready");
+                    DropClone();
+                }
+                return;
+            }
             object go = getMember(_pendingClone, "gameObject");
             if (go != null) SetActive(go, true);
             try
@@ -536,6 +552,7 @@ namespace IFZ.ModPack
                 return;
             }
             string step = "template";
+            object clone = null;
             try
             {
                 object template = _template.GetValue(menu);
@@ -555,10 +572,11 @@ namespace IFZ.ModPack
                 if (panelT == null) { ModPackLog.Warn("pause inject: no panel transform"); return; }
 
                 step = "instantiate";
-                object clone = Clone(templateGo);
-                if (clone == null) { ModPackLog.Warn("pause inject: Instantiate returned null"); return; }
+                clone = Clone(templateGo);
+                if (clone == null) throw new InvalidOperationException("Instantiate returned null");
+                SetActive(clone, false);
                 object cloneT = GetTransform(clone);
-                if (cloneT == null) { ModPackLog.Warn("pause inject: clone has no transform"); return; }
+                if (cloneT == null) throw new InvalidOperationException("clone has no transform");
                 step = "parent";
                 // menuPanel is the whole left column (full screen height); settingsBtn's
                 // parent is the actual button list, which is what we want to sit under.
@@ -572,7 +590,7 @@ namespace IFZ.ModPack
 
                 step = "component";
                 object menuBtn = FindComponent(cloneT, _menuButtonType);
-                if (menuBtn == null) { Destroy(clone); ModPackLog.Warn("pause inject: clone has no MenuButton"); return; }
+                if (menuBtn == null) throw new InvalidOperationException("clone has no MenuButton");
                 object label = _buttonText.GetValue(menuBtn);
                 step = "text";
                 SetText(label, "联机");
@@ -582,13 +600,10 @@ namespace IFZ.ModPack
                 if (!BindNativeMenuClick(menuBtn)
                     && !BindClick(unityBtn, delegate { Open(); }))
                 {
-                    ModPackLog.Warn("pause button click binding unavailable");
-                    Destroy(clone);
-                    return;
+                    throw new InvalidOperationException("pause button click binding unavailable");
                 }
-                // Same rule as the main menu: a layout group inside the list overrides any
-                // position we set on a child, so sit outside the list and use world space.
-                // Deferred, because Awake runs before the menu has a real rect.
+                // Defer until the list is ready; layout groups own their children, while
+                // hand-placed menus use a native anchor in the same parent space.
                 step = "layout";
                 _pendingClone = cloneT;
                 _pendingPanel = hostT;
@@ -602,6 +617,8 @@ namespace IFZ.ModPack
             {
                 ModPackLog.Warn("pause button add failed at [" + step + "]: "
                                 + ModPackLog.Detail(e));
+                if (clone != null) RetireEntry(AsTransform(clone));
+                _pendingClone = _pendingPanel = _pendingAnchor = null;
                 try
                 {
                     object anyTemplate = _template.GetValue(menu);
@@ -645,24 +662,35 @@ namespace IFZ.ModPack
         /// <summary>Plain button for when the game's own MenuButton cannot be cloned.</summary>
         private static bool AddFallback(object panelT)
         {
+            object go = null;
             try
             {
                 if (panelT == null || _setParent == null || _buttonType == null) return false;
-                object go = NewGo("IFZ.ModPack.CoopButton", null);
+                go = NewGo("IFZ.ModPack.CoopButton", panelT);
+                SetActive(go, false);
                 object t = GetTransform(go);
-                if (t == null) return false;
-                _setParent.Invoke(t, new object[] { GetParent(panelT) ?? panelT, false });
+                if (t == null) throw new InvalidOperationException("fallback transform unavailable");
+                object img = null;
                 if (_imageType != null)
                 {
-                    object img = Add(go, _imageType);
-                    SetColor(img, "color", 0.12f, 0.12f, 0.12f, 0.85f);
+                    img = Add(go, _imageType);
+                    if (!NativeSkin.SkinButtonImage(img))
+                        SetColor(img, "color", 0.12f, 0.12f, 0.12f, 0.85f);
                     Set(img, "raycastTarget", true);
                 }
-                Text(go, "联机", 18, 0, 0, 300, 44);
+                Rect(go, 0, 0, 300, 60);
+                object label = Text(go, "联机", 18, 0, 0, 280, 56, "Center");
                 object btn = Add(go, _buttonType);
-                if (btn == null || !BindClick(btn, delegate { Open(); })) return false;
+                if (btn == null) throw new InvalidOperationException("fallback button unavailable");
+                Set(btn, "targetGraphic", img);
+                if (!BindClick(btn, delegate
+                {
+                    if (NativeMount.Alive(go) && getMember(go, "activeInHierarchy") is bool active && active) Open();
+                })) throw new InvalidOperationException("fallback click binding unavailable");
+                NativeButtonState.Attach(btn, img, label);
                 _pendingClone = t;
                 _pendingPanel = panelT;
+                _pendingAnchor = LowestButton(panelT);
                 _pendingFrames = 0;
                 MethodInfo last = t.GetType().GetMethod("SetAsLastSibling");
                 if (last != null) last.Invoke(t, null);
@@ -671,6 +699,7 @@ namespace IFZ.ModPack
             }
             catch (Exception e)
             {
+                if (go != null) RetireEntry(AsTransform(go));
                 ModPackLog.Warn("pause fallback failed: " + ModPackLog.Detail(e));
                 return false;
             }
@@ -702,8 +731,11 @@ namespace IFZ.ModPack
                 float ax = Comp(ap, "x");
                 float ay = Comp(ap, "y");
                 float ny = ay - h - h * 0.2f;
+                Set(cloneT, "anchorMin", getMember(anchorT, "anchorMin"));
+                Set(cloneT, "anchorMax", getMember(anchorT, "anchorMax"));
+                Set(cloneT, "pivot", getMember(anchorT, "pivot"));
                 _anchoredPos.SetValue(cloneT, Vec2(ax, ny), null);
-                _sizeDelta.SetValue(cloneT, Vec2(w, h), null);
+                _sizeDelta.SetValue(cloneT, getMember(anchorT, "sizeDelta") ?? Vec2(w, h), null);
                 object go = getMember(cloneT, "gameObject");
                 if (go != null) SetActive(go, true);
                 MethodInfo last = cloneT.GetType().GetMethod("SetAsLastSibling");
@@ -717,8 +749,18 @@ namespace IFZ.ModPack
             catch (Exception e)
             {
                 ModPackLog.Warn("pause inject: place failed: " + ModPackLog.Detail(e));
-                return true;
+                return false;
             }
+        }
+
+        private static void RetireEntry(object transform)
+        {
+            if (transform == null) return;
+            object go = getMember(transform, "gameObject");
+            if (!NativeMount.Alive(go)) return;
+            SetActive(go, false);
+            if (_setParent != null) _setParent.Invoke(transform, new object[] { null, false });
+            Destroy(go);
         }
 
         /// <summary>The bottom-most native MenuButton, ignoring our own clone.</summary>
@@ -858,6 +900,7 @@ namespace IFZ.ModPack
                 if (_builtForLive == live && _builtForConnecting == connecting)
                 {
                     SetActive(_root, true);
+                    RefreshPopupOcclusion();
                     _openClock = 0f;
                     SetSiblingLast(GetTransform(_root));
                     if (live && !connecting && _tabSig != TabSignature())
@@ -882,6 +925,8 @@ namespace IFZ.ModPack
             try
             {
                 _root = NewGo("IFZ.ModPack.CoopPanel", null);
+                _roomGroup = null;
+                _roomInputSuppressed = false;
                 _panelTextScale = 1f;
                 // Prefer growing the game's own UI tree: parent under the live menu's
                 // panelsParent, so native canvas order/scaler/raycaster apply. Only fall
@@ -893,9 +938,11 @@ namespace IFZ.ModPack
                     object canvas = Add(_root, _canvasType);
                     SetEnum(canvas, "renderMode", "ScreenSpaceOverlay");
                     Set(canvas, "sortingOrder", 2500);
+                    _roomGroup = Add(_root, ReflectionUtil.FindType("UnityEngine.CanvasGroup"));
                     EnsureScaler();
                     EnsureRaycaster();
                 }
+                RefreshPopupOcclusion();
 
                 RectStretch(_root);
                 object dim = NewGo("Dim", _root);
@@ -1237,10 +1284,15 @@ namespace IFZ.ModPack
         {
             ChatEditState edit = _chatEdit;
             _chatEdit = null;
-            if (edit == null || !NativeMount.Alive(edit.Input)) return;
-            MethodInfo deactivate = edit.Input.GetType().GetMethod("DeactivateInputField", new[] { typeof(bool) });
-            if (deactivate != null) deactivate.Invoke(edit.Input, new object[] { false });
-            else edit.Input.GetType().GetMethod("DeactivateInputField", Type.EmptyTypes)?.Invoke(edit.Input, null);
+            if (edit != null) DeactivateChatInput(edit.Input);
+        }
+
+        private static void DeactivateChatInput(object input)
+        {
+            if (!NativeMount.Alive(input)) return;
+            MethodInfo deactivate = input.GetType().GetMethod("DeactivateInputField", new[] { typeof(bool) });
+            if (deactivate != null) deactivate.Invoke(input, new object[] { false });
+            else input.GetType().GetMethod("DeactivateInputField", Type.EmptyTypes)?.Invoke(input, null);
         }
 
         public static void ClearChatDraft()
@@ -1258,6 +1310,7 @@ namespace IFZ.ModPack
 
         private static void SendChatDraft()
         {
+            if (DecisionPanel.InputBlocked) return;
             ExpireChatReceipt();
             if (_chatPendingId != 0) return;
             string draft = ReadInput(_chatInput);
@@ -1893,8 +1946,18 @@ namespace IFZ.ModPack
 
         private static void TickInput()
         {
+            RefreshPopupOcclusion();
             TickChatEdit();
-            if (!PanelOpen || DecisionPanel.Active
+            if (DecisionPanel.InputBlocked)
+            {
+                if (PanelOpen && Equals(getMember(_chatInput, "isFocused"), true))
+                {
+                    RememberChatDraft();
+                    DeactivateChatInput(_chatInput);
+                }
+                return;
+            }
+            if (!PanelOpen
                 || (_mountedInNative && (_pauseMount != null ? _nativeEscapeHook : _titleEscapeHook))) return;
             _openClock += UnityEngine.Time.unscaledDeltaTime;
             if (_openClock < 0.2f) return;
@@ -1903,6 +1966,17 @@ namespace IFZ.ModPack
                 if (UnityEngine.Input.GetKeyDown(UnityEngine.KeyCode.Escape)) Close();
             }
             catch (Exception) { }
+        }
+
+        private static void RefreshPopupOcclusion()
+        {
+            if (_mountedInNative || _roomGroup == null) return;
+            bool blocked = DecisionPanel.InputBlocked;
+            if (blocked == _roomInputSuppressed) return;
+            _roomInputSuppressed = blocked;
+            Set(_roomGroup, "alpha", blocked ? 0f : 1f);
+            Set(_roomGroup, "interactable", !blocked);
+            Set(_roomGroup, "blocksRaycasts", !blocked);
         }
 
         private static bool _scalerTried, _raycasterTried;

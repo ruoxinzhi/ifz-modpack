@@ -18,10 +18,10 @@ internal static class NativePopupLayoutRegressionTests
         public readonly Dictionary<Type, object> Components = new Dictionary<Type, object>();
         public object GetComponent(Type type) { object component; return Components.TryGetValue(type, out component) ? component : null; }
     }
-    private sealed class Padding { public int top = 20, bottom = 20; }
+    private sealed class Padding { public int left, right, top = 20, bottom = 20; }
     private sealed class LayoutGroup
     {
-        public bool enabled = true, childControlHeight = true;
+        public bool enabled = true, childControlHeight = true, childControlWidth = true;
         public Padding padding = new Padding(); public float spacing = 8;
     }
     private enum FitMode { Unconstrained, MinSize, PreferredSize }
@@ -50,14 +50,35 @@ internal static class NativePopupLayoutRegressionTests
             return new Extent { x = Math.Max(widest, used), y = rows * fontSize * 1.4f };
         }
     }
-    private sealed class Window { private readonly NativeLabel messageContainer; public Window(NativeLabel label) { messageContainer = label; } }
+    private sealed class ButtonPadding { public int left = 15, right = 15; }
+    private sealed class ButtonRow
+    {
+        public bool enabled = true, childControlWidth = true, childForceExpandWidth = true;
+        public ButtonPadding padding = new ButtonPadding(); public float spacing = 5;
+    }
+    private sealed class ButtonPrefab { public Transform transform; public NativeLabel label; }
+    private sealed class Window
+    {
+        private readonly NativeLabel messageContainer;
+        public Transform buttonsContainer; public ButtonPrefab buttonPrefab;
+        public Window(NativeLabel label, bool nativeButtons)
+        {
+            messageContainer = label;
+            if (!nativeButtons) return;
+            buttonsContainer = new Transform { rect = new Rect { width = 400, height = 30 } };
+            buttonsContainer.Components[typeof(ButtonRow)] = new ButtonRow();
+            buttonPrefab = new ButtonPrefab { transform = new Transform { rect = new Rect { width = 70, height = 30 } },
+                label = new NativeLabel { fontSize = 16 } };
+        }
+    }
     private sealed class Popup
     {
         private readonly Window decisionPopupWindow;
         public bool Open;
         public string Body, CurrentContainerLabel;
         public NativeDialogOverhaulRegressionTests.Button[] Buttons;
-        public Popup(NativeLabel label = null) { if (label != null) decisionPopupWindow = new Window(label); }
+        public Popup(NativeLabel label = null, bool nativeButtons = false)
+        { if (label != null) decisionPopupWindow = new Window(label, nativeButtons); }
         public int QueueCount { get { return 0; } }
         public bool IsLockedOrHasActivePopup() { return Open; }
         public void Show(string text, NativeDialogOverhaulRegressionTests.Button[] buttons, string label)
@@ -107,10 +128,12 @@ internal static class NativePopupLayoutRegressionTests
             ShortActionContext(check);
             ShortDecisionContext(check);
             NativeMeasurements(check);
+            FirstNativeLayout(check);
             GrowingNativeLayout(check);
             ChoiceCounterBudget(check);
             ChangedNativeGeometry(check);
             LegacyPagination(check);
+            NativeButtonCaptions(check);
         }
         finally
         {
@@ -119,6 +142,65 @@ internal static class NativePopupLayoutRegressionTests
             foreach (var entry in fields) entry.Key.SetValue(null, entry.Value);
             foreach (var entry in lists)
             { entry.Key.Clear(); foreach (object item in entry.Value) entry.Key.Add(item); }
+        }
+    }
+
+    private static void NativeButtonCaptions(Action<string, bool, string> check)
+    {
+        var resolved = (Dictionary<string, Type>)typeof(ReflectionUtil).GetField("Resolved", Hidden).GetValue(null);
+        bool had = resolved.TryGetValue("UnityEngine.UI.HorizontalLayoutGroup", out Type previous);
+        resolved["UnityEngine.UI.HorizontalLayoutGroup"] = typeof(ButtonRow);
+        try
+        {
+            foreach (int count in new[] { 2, 4, 6 })
+            {
+                var body = new NativeLabel { fontSize = 16, rectTransform = new Transform { rect = new Rect { width = 370, height = 1000 } } };
+                var popup = new Popup(body, true); Bind(popup);
+                int selected = 0; var full = new List<string>();
+                var actions = new List<KeyValuePair<string, Action>>();
+                for (int i = 1; i < count; i++)
+                {
+                    int index = i; string name = new string('名', 17) + i; full.Add(name);
+                    actions.Add(new KeyValuePair<string, Action>(name, () => selected = index));
+                }
+                bool shown = DecisionPanel.ShowActions("选择要接收旧殖民地的玩家。", "交还殖民地", actions, null);
+                var metric = new NativeLabel { fontSize = 16 };
+                float width = (400f - 30f - 5f * (count - 1)) / count - 4f;
+                check("Native popup layout: " + count + " horizontal captions fit the real 400-wide native window",
+                    shown && popup.Buttons.Length == count && popup.Buttons.All(button => {
+                        var size = metric.GetPreferredValues(button.Text, float.PositiveInfinity, float.PositiveInfinity);
+                        return size.x <= width && size.y <= 28f; }),
+                    "16-point native labels, 30-high buttons, 15-unit side padding and 5-unit spacing");
+                check("Native popup layout: " + count + " horizontal controls retain full player identities",
+                    shown && full.All(name => popup.Body.Contains(name))
+                        && popup.Buttons.Select(button => button.Text).Distinct().Count() == count,
+                    "numbered visible captions must resolve unambiguously to complete context");
+                if (shown) popup.Press(popup.Buttons[count - 2].Text);
+                check("Native popup layout: " + count + " horizontal controls execute the exact selected player",
+                    selected == count - 1, "shortening a label cannot change its action");
+                DecisionPanel.Reset();
+            }
+            var label = new NativeLabel { fontSize = 16, rectTransform = new Transform { rect = new Rect { width = 370, height = 1000 } } };
+            var choicePopup = new Popup(label, true); Bind(choicePopup);
+            int chosen = 0; var decision = new Decision { Id = "native-horizontal-labels", Title = "总部选择", Body = "选择一处总部。" };
+            for (int i = 1; i <= 6; i++)
+            { int index = i; decision.Options.Add(new DecisionOption { Label = "总部坐标（12345，6789）方案" + i, Resolve = () => chosen = index }); }
+            DecisionPanel.Push(decision); DecisionPanel.Tick();
+            var measure = new NativeLabel { fontSize = 16 };
+            check("Native popup layout: decision choices share the measured native caption budget",
+                choicePopup.Open && choicePopup.Buttons.Length == 6
+                    && choicePopup.Buttons.All(button => measure.GetPreferredValues(button.Text, float.PositiveInfinity, float.PositiveInfinity).x <= 53.5f)
+                    && choicePopup.Body.Contains("总部坐标（12345，6789）方案6"),
+                "gameplay decisions retain coordinates in the body and fit the same horizontal controls");
+            if (choicePopup.Open) choicePopup.Press(choicePopup.Buttons[5].Text);
+            check("Native popup layout: shortened decision captions preserve their original option index",
+                chosen == 6, "the last HQ coordinate must not resolve another option");
+        }
+        finally
+        {
+            DecisionPanel.Reset();
+            if (had) resolved["UnityEngine.UI.HorizontalLayoutGroup"] = previous;
+            else resolved.Remove("UnityEngine.UI.HorizontalLayoutGroup");
         }
     }
 
@@ -172,6 +254,69 @@ internal static class NativePopupLayoutRegressionTests
         bool shown = DecisionPanel.ShowMessage("原生布局尚未完成时仍能看到这条通知。", "备用布局", "知道了", null);
         check("Native popup layout: an unlaid-out native body retains the bounded legacy fallback", shown && popup.Body.Contains("仍能看到") && label.Calls == 0, "zero geometry must not become a one-character page loop");
         DecisionPanel.Reset();
+    }
+
+    private static void FirstNativeLayout(Action<string, bool, string> check)
+    {
+        var types = (Dictionary<string, Type>)typeof(ReflectionUtil).GetField("Resolved", Hidden).GetValue(null);
+        var saved = new Dictionary<string, Type>(types);
+        object assemblyCount = typeof(ReflectionUtil).GetField("_assemblyCount", Hidden).GetValue(null);
+        try
+        {
+            types["UnityEngine.UI.VerticalLayoutGroup"] = typeof(LayoutGroup);
+            types["UnityEngine.UI.ContentSizeFitter"] = typeof(Fitter);
+            types["UnityEngine.Canvas"] = typeof(Canvas);
+            typeof(ReflectionUtil).GetField("_assemblyCount", Hidden).SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
+            var canvas = new Transform { rect = new Rect { width = 1920, height = 1080 } };
+            canvas.Components[typeof(Canvas)] = new Canvas { transform = canvas };
+            var window = new Transform { parent = canvas, rect = new Rect { width = 400, height = 0 } };
+            window.Components[typeof(LayoutGroup)] = new LayoutGroup { padding = new Padding { top = 0, bottom = 0 }, spacing = 0 };
+            var panel = new Transform { parent = window, rect = new Rect { width = 400, height = 0 } };
+            var group = new LayoutGroup { padding = new Padding { left = 15, right = 15, top = 20, bottom = 10 }, spacing = 0 };
+            panel.Components[typeof(LayoutGroup)] = group; panel.Components[typeof(Fitter)] = new Fitter();
+            var label = new NativeLabel { fontSize = 16, rectTransform = new Transform { parent = panel, rect = new Rect() } };
+            var popup = new Popup(label); Bind(popup);
+            string report = string.Join("\n", Enumerable.Range(1, 36).Select(i => "首显记录" + i.ToString("00") + "：正文按照原生容器宽度正确分页并保留完整内容。"));
+            int acknowledged = 0;
+            bool shown = DecisionPanel.ShowMessage(report, "首次打开的巡逻报告", "知道了", () => acknowledged++);
+            bool nativeMeasured = label.Calls > 0 && label.LastWidth == 366f;
+            check("Native popup layout: first presentation derives the driven body width before native layout runs",
+                shown && nativeMeasured && label.rectTransform.rect.width == 0 && label.rectTransform.rect.height == 0,
+                "400-wide native panel minus 15-unit side padding and the 4-unit measurement inset gives 366");
+            var fragments = new List<string>(); var metric = new NativeLabel { fontSize = 16 };
+            bool fits = shown; int pages = 0;
+            while (popup.Open && pages++ < 60)
+            {
+                Extent measured = metric.GetPreferredValues(popup.Body, 366, 1080);
+                fits &= measured.x <= 366.5f && measured.y <= 956f;
+                int separator = popup.Body.IndexOf("\n\n", StringComparison.Ordinal);
+                fragments.Add(separator >= 0 ? popup.Body.Substring(separator + 2) : "");
+                // The game materializes the native rectangle after the first Show.
+                label.rectTransform.rect.width = 370; label.rectTransform.rect.height = measured.y;
+                if (!popup.Press("下一页")) { popup.Press("知道了"); break; }
+            }
+            check("Native popup layout: first native report remains visible and complete through every page",
+                fits && pages > 1 && pages < 60 && acknowledged == 1
+                    && string.Concat(fragments).Replace("\r", "").Replace("\n", "") == report.Replace("\n", "")
+                    && panel.rect.width == 400 && panel.rect.height == 0 && window.rect.width == 400,
+                "all text stays in order within the real canvas after title, native controls and margins");
+            DecisionPanel.Reset(); popup.ResetPopup();
+            label.rectTransform.rect.width = label.rectTransform.rect.height = 0; canvas.rect.height = 180;
+            bool tooSmall = DecisionPanel.ShowMessage("首次显示也不能越过真实画布。", "过小画布", "知道了", null);
+            check("Native popup layout: zero initial body geometry cannot bypass a known small canvas",
+                !tooSmall && !popup.Open, "driven geometry is measurable even before its first layout pass");
+            DecisionPanel.Reset(); popup.ResetPopup(); canvas.rect.height = 1080; group.childControlWidth = false; label.Calls = 0;
+            bool undriven = DecisionPanel.ShowMessage("未知宽度保留有界备用呈现。", "未驱动宽度", "知道了", null);
+            check("Native popup layout: a parent that does not control width cannot invent the child width",
+                undriven && label.Calls == 0, "only the native layout contract justifies deriving the width");
+            DecisionPanel.Reset();
+        }
+        finally
+        {
+            DecisionPanel.Reset();
+            types.Clear(); foreach (var pair in saved) types[pair.Key] = pair.Value;
+            typeof(ReflectionUtil).GetField("_assemblyCount", Hidden).SetValue(null, assemblyCount);
+        }
     }
 
     private static int ReadMeasuredReport(Action<string, bool, string> check, string report, List<string> records,

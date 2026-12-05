@@ -2273,9 +2273,9 @@ def main():
           and menu.count("catch (Exception") >= 8,
           "no duplicate buttons; a missing UI type never breaks the vanilla menu")
     check("Stage 51 duplicate-button guard is actually called in AddButton",
-          "if (HasInjectedButton(panel)) return;" in menu
-          and "object panel = _menuPanel.GetValue(menu);" in menu,
-          "deleting only the guard call must not slip past the count check")
+          verified("Native entry MenuInject: repeated native clone injection keeps exactly one wired entry in the actual list")
+          and verified("Native entry NetMenus: repeated native clone injection keeps exactly one wired entry in the actual list"),
+          "repeated production injection must create exactly one working entry in the actual native list")
     check("Stage 51 the panel writes only the four documented keys",
           "mp[kv.Key] = JToken.FromObject(kv.Value)" in menu
           and "File.Replace(tmp, path, bak)" in menu
