@@ -421,6 +421,7 @@ namespace IFZ.ModPack
             // Native squad orders: the guest clicks the ground, the host hears about it.
             // No hotkey involved - this is the same call the game makes for a click.
             NetOrders.GuestMode = delegate { return _sessionActiveGuest; };
+            NetOrders.Active = delegate { return SessionActive; };
             NetOrders.CanSend = delegate { return GuestCommandsReady && _pendingOrders.Count < MaxPendingOrders; };
             NetOrders.CanControl = delegate(object group)
             {
@@ -428,15 +429,31 @@ namespace IFZ.ModPack
                 if (_hosting && NetCoop.OwnerOfGroup(group) == null) NetHost.AttributePlayerSquads();
                 return NetCoop.OwnerOfGroup(group) == _mySeat;
             };
-            NetOrders.HandleOf = delegate(object group) { return NetGroups.HandleOf(group); };
+            NetOrders.HandleOf = delegate(object group)
+            { return _hosting ? NetHost.HandleOf(group) : NetGroups.HandleOf(group); };
             NetOrders.SendMove = delegate(int handle, float mx, float mz)
             {
                 Issue(NetCmd.EncSquadMove(handle, mx, mz, NextId()));
+            };
+            NetOrders.SendGround = delegate(NetOrders.GroundMove move)
+            {
+                bool sent = IssueWithFeedback(NetCmd.EncGroundMove(move, NextId()), null, false);
+                if (sent) NetGroups.RememberTarget(move.Handle, move.X, move.Z);
+                return sent;
             };
             NetOrders.SendIntent = delegate(NetOrders.Intent intent)
             { Issue(NetCmd.EncSquadIntent(intent, NextId())); };
             NetOrders.Say = PushNotice;
             int orderHooks = NetOrders.Apply();
+            NetStructureOrders.Active = delegate { return SessionActive; };
+            NetStructureOrders.GuestMode = delegate { return _sessionActiveGuest; };
+            NetStructureOrders.CanSend = delegate { return GuestCommandsReady && _pendingOrders.Count < MaxPendingOrders; };
+            NetStructureOrders.MySeat = delegate { return _mySeat; };
+            NetStructureOrders.Submit = delegate(NetStructureOrders.Intent intent)
+            { Issue(NetCmd.EncStructureIntent(intent, NextId())); };
+            NetStructureOrders.Say = PushNotice;
+            NetStructureOrders.Broadcast = NetRoom.Broadcast;
+            NetStructureOrders.Install();
 
             // Session commands live in the pause menu, not on Alt+ letters.
             NetMenus.SessionActive = delegate { return SessionActive; };
@@ -551,16 +568,16 @@ namespace IFZ.ModPack
                 // back left every room peaceful forever and locked PvP out entirely.
                 bool peaceNow = NetPact.TruceBetween(_mySeat, who);
                 bool peace = !peaceNow;
+                NetMessage command = NetCmd.EncTruceSeat(who, peace, NextId());
                 if (_hosting)
                 {
-                    NetPact.SetTruce(_mySeat, who, peace);
+                    string error = RunLocal(command);
+                    if (error != null) { Refuse(error); return; }
                     BroadcastRoster();
-                    NetEvents.Emit(peace ? NetEvents.Peace : NetEvents.WarDeclared,
-                                   _mySeat, who, "");
                 }
                 else
                 {
-                    Issue(NetCmd.EncTruceSeat(who, peace, NextId()));
+                    Issue(command);
                     return;
                 }
                 PushNotice((peace ? "已与 " : "已向 ") + NetPeerRegistry.NameOf(who)
@@ -896,9 +913,9 @@ namespace IFZ.ModPack
             // 结局交给原版：NetBasesPatches 已经把「HQ 失守」放宽成「最后一个基地失守」，
             // 全灭/饥饿/暗杀也都由 GameOverController 自己走。这里不再自造胜利条件，
             // 也不广播结局页——只保留战绩统计，供「战报」页查看。
+            NetEnding.Install();
             NetMenus.EndingLine = delegate { return NetEnding.Line(); };
-            // Toggle, not show: a page that can only be opened is a page that cannot be
-            // dismissed. Clicking 看结局 again closes it, and opening the board closes it.
+            // The native notice closes through its own confirmation button.
             NetMenus.ShowEnding = delegate { ToggleEnding(); };
             NetObjective.OnComplete = delegate(NetObjective.State state)
             {
@@ -1053,6 +1070,7 @@ namespace IFZ.ModPack
                 NetEvents.Reset();
             }
             NetEvents.Broadcast = null;
+            NetEnding.Uninstall();
             NetMenus.EndingLine = null;
             NetMenus.ShowEnding = null;
             _warClock = -1f;
@@ -1063,12 +1081,15 @@ namespace IFZ.ModPack
             NetRecruit.Notify = null;
             NetRecruit.RemoveAll();
             NetOrders.GuestMode = null;
+            NetOrders.Active = null;
             NetOrders.CanSend = null;
             NetOrders.CanControl = null;
             NetOrders.HandleOf = null;
             NetOrders.SendMove = null;
+            NetOrders.SendGround = null;
             NetOrders.Say = null;
             NetOrders.RemoveAll();
+            NetStructureOrders.RemoveAll();
             NetMenus.SessionActive = null;
             NetMenus.ConnectionPending = null;
             NetMenus.RunSelfTest = null;
@@ -1447,6 +1468,8 @@ namespace IFZ.ModPack
                 _warClock = warNow;
                 NetWar.Tick(warDt);
                 NetEnding.Track(GameBridge.Day, NetObjective.Completed);
+                NetMessage report = NetEnding.PollReport(Time.unscaledDeltaTime);
+                if (report != null) NetRoom.Broadcast(report);
                 // 里程碑：撑过第 3/7/14/21 天，全房每人一份补给。房主判定并广播，
                 // 读档跨了多天就逐个补发（跳过任何一个都像是漏了）。
                 List<int> reachedMarks = NetMilestone.Tick(GameBridge.Day);
@@ -1501,6 +1524,7 @@ namespace IFZ.ModPack
                 NetHeadquarters.Tick();
                 NetUnits.ApplyPending();
                 NetGroups.ApplyPending();
+                NetStructureOrders.ApplyPending();
             }
 
             if (NetView.HudRefreshDue(Time.unscaledDeltaTime)) RefreshHud();
@@ -1746,7 +1770,7 @@ namespace IFZ.ModPack
             if (visible) PushNotice("尚未收到房主的操作结果，请核对同步后的状态；不要重复提交扣费操作。", 12f);
         }
 
-        private static bool IssueWithFeedback(NetMessage cmd, string confirmation)
+        private static bool IssueWithFeedback(NetMessage cmd, string confirmation, bool predict = true)
         {
             if (cmd == null || cmd.Type != NetMsg.Command || cmd.Payload == null || cmd.Payload.Length < 3) return false;
             if (_hosting)
@@ -1769,7 +1793,7 @@ namespace IFZ.ModPack
             // act here first when the order only moves our own troops: waiting a round
             // trip for your own soldiers to start walking is pure loss, and the host
             // receives the very same order and stays the arbiter.
-            TryLocalOrder(cmd);
+            if (predict) TryLocalOrder(cmd);
             _session.SendCommand(cmd);
             if (confirmation != null) PushNotice("请求已发送，等待房主确认。", 8f);
             return true;
@@ -1817,6 +1841,7 @@ namespace IFZ.ModPack
             {
                 ResolveGroup = delegate(int handle) { return NetGroups.ByHandle(handle); },
                 ClearTarget = delegate(object group) { NetHost.ClearTarget(group); },
+                GroundMove = NetWorld.MoveGround,
                 OrderMoveGroup = delegate(object group, float mx, float mz)
                 {
                     NetWorld.MoveGroup(group, mx, mz);
@@ -2525,6 +2550,8 @@ namespace IFZ.ModPack
             if (r.IndexOf("wrong password", StringComparison.OrdinalIgnoreCase) >= 0) return "房间密码不正确";
             if (r.IndexOf("host city load failed", StringComparison.OrdinalIgnoreCase) >= 0) return "没有成功加载房主的城市，请重新加入";
             if (r.IndexOf("world synchronization", StringComparison.OrdinalIgnoreCase) >= 0) return "世界状态同步超时，正在重新连接原房间";
+            if (r.IndexOf("version mismatch: protocol", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "联机协议不同：双方需要安装同一份 Mod 文件，仅版本号相同还不够";
             if (r.IndexOf("connection lost", StringComparison.OrdinalIgnoreCase) >= 0)
                 return _hosting
                     ? "有客人掉线了，房间还在，等他重连"
@@ -2702,6 +2729,7 @@ namespace IFZ.ModPack
             // handshake remains live. Every other world replacement ends the old room.
             bool offeredCity = !_hosting && _session != null && _session.CityOffered
                 && !_session.AwaitingRoomApproval && !_guestReadySent;
+            if (!offeredCity) NetEnding.Reset();
             if (!offeredCity && (_hosting || _session != null || _reconnectAllowed || _guestRecovery || NetServer.Running))
                 Leave("game ended", true);
             else ResetRoomTransient(!offeredCity || !_guestRecovery);
@@ -2720,6 +2748,7 @@ namespace IFZ.ModPack
                 NetMenus.ClearChatDraft();
             }
             NetPredict.Reset(); NetView.Reset(); NetMenus.Close();
+            NetStructureOrders.Reset();
             _delta.Clear();
             _lastSnapshot = _baseSnapshot = null; _syncSeeded = false; _carriedOps.Clear();
             _syncClock = _combatClock = _slowClock = _sinceDelta = 0f;
@@ -2728,6 +2757,7 @@ namespace IFZ.ModPack
             _rosterBaseRevision = _rosterOwnershipRevision = -1;
             _food = _ammo = _wood = 0; _hqX = _hqZ = 0f; _hasHq = _purseSeen = false;
             _remoteTradeLine = _remoteWarLine = _remoteSiegeLine = null;
+            NetEnding.ResetTransport();
             _lastHudText = null; _diagOpen = _endingOpen = false;
         }
 
@@ -2962,15 +2992,25 @@ namespace IFZ.ModPack
                 _sinceDelta = 0f;      // restart the interpolation window
             };
             s.OnBuildings += ApplyBuildings;
+            s.OnStructureState += delegate(NetMessage message)
+            {
+                if (!_hosting && ReferenceEquals(_session, s)) NetStructureOrders.Receive(message);
+            };
             // The roster is what lets a guest name other players, know which squad belongs
             // to whom, and express a truce with a third seat. Without it every guest sees
             // one anonymous "对手".
             s.OnEvent += delegate(NetMessage m) { NetEvents.Apply(m); };
             s.OnEnding += delegate(NetMessage m)
             {
+                if (_hosting || !ReferenceEquals(_session, s)) return;
                 // 1.3.0 起房主不再发这条，留着只为兼容旧房间的收尾消息：只更新战绩，
                 // 不弹页面——结局页归原版。
                 NetEnding.Apply(m);
+            };
+            s.OnReportState += delegate(NetMessage m)
+            {
+                if (_hosting || !ReferenceEquals(_session, s)) return;
+                NetEnding.ApplyReport(m);
             };
             s.OnRoster += delegate(NetMessage m)
             {
@@ -3076,6 +3116,7 @@ namespace IFZ.ModPack
             s.SendTo(NetCmd.EncRoster(NetPeerRegistry.Snapshot(), NetPact.ExportPairs()));
             s.SendTo(_delta.BuildSnapshot());
             SendBuildingBaseline(s);
+            foreach (NetMessage state in NetStructureOrders.Baseline()) s.SendTo(state);
             SendSlowState(s, true);
             List<UnitState> people = NetUnits.CollectFull();
             for (int i = 0; i < people.Count; i += 64)
@@ -3087,6 +3128,8 @@ namespace IFZ.ModPack
             foreach (WaveState wave in NetHorde.Collect()) s.SendTo(NetCmd.EncWave(wave));
             List<CombatState> joinedWounds = NetCombat.CollectFull();
             if (joinedWounds.Count > 0) s.SendTo(NetCmd.EncCombat(joinedWounds));
+            NetEnding.Track(GameBridge.Day, NetObjective.Completed);
+            s.SendTo(NetEnding.Report());
             s.SendTo(new NetMessage(NetMsg.BaselineReady, new byte[0]));
         }
 
@@ -3412,6 +3455,7 @@ namespace IFZ.ModPack
 
         private static void HostBroadcast(float dt)
         {
+            NetStructureOrders.Tick(dt, NetRoom.Broadcast);
             NetHost.AttributePlayerSquads();
             // Native events can create waves without SpawnSwarm. Bounded resync also
             // repairs pre-load packets and announces retired waves to every guest.
@@ -3599,6 +3643,7 @@ namespace IFZ.ModPack
             return new NetCmd.Env
             {
                 ResolveGroup = delegate(int handle) { return NetHost.GroupByHandle(handle); },
+                GroundMove = NetWorld.MoveGround,
                 ResolvePlayerHq = delegate { return NetHost.PlayerHq(); },
                 ResolveStructureNear = null,      // raids only this phase; strikes stay real later
                 OrderTarget = delegate(object group, object target, bool temp, bool intr)

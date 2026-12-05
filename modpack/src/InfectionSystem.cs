@@ -110,7 +110,7 @@ namespace IFZ.ModPack
         /// when a dose was actually taken from the stockroom.
         /// </summary>
         public static int AdvanceHour(float now, float hourSeconds, InfectionSection s,
-                                      Func<float> roll, Func<bool> consumeDrug,
+                                      Func<float> roll, Func<object, bool> consumeDrug,
                                       Action<object, float> damage, Action<object> kill)
         {
             if (s == null || !s.Enabled || Active.Count == 0) return 0;
@@ -137,7 +137,7 @@ namespace IFZ.ModPack
                 if (s.DrugsCure && now >= c.NextDrugCheck)
                 {
                     c.NextDrugCheck = now + Mathf.Max(0.5f, s.DrugCheckHours) * hourSeconds;
-                    if (consumeDrug != null && consumeDrug())
+                    if (consumeDrug != null && consumeDrug(c.Character))
                     {
                         _doses++;
                         c.Severity -= s.DrugCureSeverity;
@@ -440,9 +440,23 @@ namespace IFZ.ModPack
             }
         }
 
-        private static bool TryTakeDrug()
+        private static bool TryTakeDrug(object patient)
         {
-            return GameBridge.ConsumeResource("res_drugs", 1f);
+            if (!NetPatches.Hosting) return GameBridge.ConsumeResource("res_drugs", 1f);
+            string owner = NetPopulation.AttributedOwner(patient)
+                ?? NetCoop.OwnerOfGroup(GameBridge.Member(patient, "IGroup"));
+            if (string.IsNullOrEmpty(owner)) return false;
+            string colony = NetCoop.CurrentOwner, purse = NetTreasury.CurrentOwner;
+            try
+            {
+                NetCoop.Enter(owner);
+                return NetTreasury.TrySpend("res_drugs", 1f);
+            }
+            finally
+            {
+                NetCoop.Enter(colony);
+                NetTreasury.Enter(purse);
+            }
         }
 
         private static void ApplyFeverDamage(object health, float amount)

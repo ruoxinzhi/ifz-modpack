@@ -1,0 +1,245 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Reflection;
+using Gameplay.GameResources;
+using IFZ.ModPack;
+
+internal static class FunctionalRoomAuditRegressionTests
+{
+    private const BindingFlags Hidden = BindingFlags.NonPublic | BindingFlags.Static;
+
+    public static void Run(Action<string, bool, string> check)
+    {
+        bool regionsEnabled = NetRegions.Enabled;
+        string owner = NetCoop.CurrentOwner;
+        try
+        {
+            HeadquartersHistory(check);
+            RegionSettlement(check);
+            DiplomacyResults(check);
+        }
+        finally
+        {
+            NetBases.Reset(); NetRegions.Reset(); NetCoop.ResetSaveState();
+            NetRegions.Enabled = regionsEnabled;
+            NetCoop.Enter(owner);
+        }
+    }
+
+    private static List<NetBases.SaveData> RoundTrip()
+    {
+        return Newtonsoft.Json.JsonConvert.DeserializeObject<List<NetBases.SaveData>>(
+            Newtonsoft.Json.JsonConvert.SerializeObject(NetBases.Export()));
+    }
+
+    private static void HeadquartersHistory(Action<string, bool, string> check)
+    {
+        NetBases.Reset();
+        NetBases.Register("old-address", "p1", 10f, 20f, new object());
+        NetBases.Register("new-address", "p1", 80f, 90f, new object());
+        NetBases.Base returned = NetBases.Register("old-address", "p1", 10f, 20f, new object());
+        returned.Partial = 0.5f; returned.Horizontal = true; returned.Length = 18f; returned.Rotation = 90f;
+        NetBases.Import(RoundTrip());
+        NetBases.Base current = NetBases.Of("p1");
+        check("Room audit: returning to an earlier headquarters survives save and load",
+            current != null && current.Key == "old-address" && NetBases.AliveCount == 1 && !NetBases.ShouldLose()
+                && !NetBases.Find("new-address").Alive && NetBases.Count == 2,
+            "alive=" + NetBases.AliveCount + " headquarters=" + (current == null ? "none" : current.Key));
+        check("Room audit: headquarters history retains geometry without reviving retired records",
+            current != null && current.X == 10f && current.Z == 20f && current.Partial == 0.5f
+                && current.Horizontal && current.Length == 18f && current.Rotation == 90f
+                && current.Structure == null && NetBases.Find("new-address").FallenDay == -1,
+            "saved geometry and moved-away status must remain intact");
+
+        NetBases.Import(new List<NetBases.SaveData>
+        {
+            new NetBases.SaveData { Key = "captured-old-hq", Owner = "p2", Alive = true, X = 30f, FallenDay = -1 },
+            new NetBases.SaveData { Key = "retired-captor-hq", Owner = "p2", Alive = false, FallenDay = -1 },
+            new NetBases.SaveData { Key = "fallen-hq", Owner = "p3", Alive = false, FallenDay = 9 },
+            new NetBases.SaveData { Key = "standing-hq", Owner = "p3", Alive = true, FallenDay = -1 }
+        });
+        check("Room audit: captured headquarters survives an earlier position in saved history",
+            NetBases.Of("p2") != null && NetBases.Of("p2").Key == "captured-old-hq"
+                && !NetBases.Find("retired-captor-hq").Alive && NetBases.AliveCount == 2,
+            "a later retired record cannot retire the captured standing headquarters");
+        check("Room audit: fallen headquarters history still restores without a live world object",
+            !NetBases.Find("fallen-hq").Alive && NetBases.Find("fallen-hq").FallenDay == 9
+                && NetBases.Of("p3") != null && NetBases.Of("p3").Key == "standing-hq",
+            "fallen and standing entries remain distinct");
+
+        NetBases.Import(new List<NetBases.SaveData>
+        {
+            new NetBases.SaveData { Key = "legacy-first", Owner = "guest", Alive = true },
+            new NetBases.SaveData { Key = "legacy-last", Owner = "guest", Alive = true },
+            null, new NetBases.SaveData { Key = "invalid-owner", Owner = null, Alive = true }
+        });
+        check("Room audit: legacy headquarters owners retain the one-standing-base invariant",
+            NetBases.Count == 2 && NetBases.AliveCount == 1 && NetBases.Of("guest").Key == "legacy-last",
+            "legacy aliases and later standing records remain supported");
+    }
+
+    private static void RegionSettlement(Action<string, bool, string> check)
+    {
+        NetCoop.ResetSaveState(); NetBases.Reset(); NetRegions.Reset(); NetRegions.Enabled = true;
+        NetBases.Register("oil-district", "p1", 0f, 0f, null);
+        using (var native = new CapacityPurse())
+        {
+            // The origin is the oil district: five fuel for up to three rations per hour.
+            native.Container.Stock[ResourceID.res_food_rations] = 10f;
+            native.Container.Capacity = 0f;
+            NetCoop.Enter("p3");
+            NetRegions.Tick(100);
+            int blocked = NetRegions.Tick(101);
+            check("Room audit: full district storage never consumes upkeep without production",
+                blocked == 0 && NetRegions.Grants == 0
+                    && native.Container.GetResourceQuantity(ResourceID.res_fuel) == 0f
+                    && native.Container.GetResourceQuantity(ResourceID.res_food_rations) == 10f,
+                "produced=" + blocked + " rations=" + native.Container.GetResourceQuantity(ResourceID.res_food_rations));
+            check("Room audit: blocked district settlement restores the caller colony and purse",
+                NetCoop.CurrentOwner == "p3" && NetTreasury.CurrentOwner == "p3",
+                "colony=" + NetCoop.CurrentOwner + " purse=" + NetTreasury.CurrentOwner);
+
+            native.Container.Capacity = 1000f;
+            int repeated = NetRegions.Tick(101);
+            check("Room audit: releasing storage does not repay an already processed hour",
+                repeated == 0 && native.Container.GetResourceQuantity(ResourceID.res_fuel) == 0f,
+                "same-hour production=" + repeated);
+            int produced = NetRegions.Tick(102);
+            check("Room audit: a later district hour produces and consumes upkeep exactly once",
+                produced == 1 && NetRegions.Grants == 1
+                    && native.Container.GetResourceQuantity(ResourceID.res_fuel) == 5f
+                    && native.Container.GetResourceQuantity(ResourceID.res_food_rations) == 7f,
+                "produced=" + produced + " fuel=" + native.Container.GetResourceQuantity(ResourceID.res_fuel));
+            check("Room audit: successful district settlement restores the caller colony and purse",
+                NetCoop.CurrentOwner == "p3" && NetTreasury.CurrentOwner == "p3",
+                "colony=" + NetCoop.CurrentOwner + " purse=" + NetTreasury.CurrentOwner);
+            int rewound = NetRegions.Tick(5), resumed = NetRegions.Tick(6), duplicate = NetRegions.Tick(6);
+            check("Room audit: district clock rewind reanchors and never duplicates a paid hour",
+                rewound == 0 && resumed == 1 && duplicate == 0 && NetRegions.Grants == 2
+                    && native.Container.GetResourceQuantity(ResourceID.res_fuel) == 10f
+                    && native.Container.GetResourceQuantity(ResourceID.res_food_rations) == 4f,
+                "rewound=" + rewound + " resumed=" + resumed + " duplicate=" + duplicate);
+        }
+    }
+
+    private static bool Accepted(NetMessage result)
+    {
+        var reader = new NetReader(result.Payload); reader.U16();
+        return reader.Bool();
+    }
+
+    private static void DiplomacyResults(Action<string, bool, string> check)
+    {
+        var fields = new Dictionary<FieldInfo, object>();
+        foreach (FieldInfo field in typeof(NetPatches).GetFields(Hidden | BindingFlags.Public))
+            if (!field.IsLiteral && !field.IsInitOnly) fields[field] = field.GetValue(null);
+        var broadcast = NetEvents.Broadcast; var onItem = NetEvents.OnItem;
+        try
+        {
+            NetPatches.Apply(new ModPackConfig { Enabled = true });
+            typeof(NetPatches).GetField("_hosting", Hidden).SetValue(null, true);
+            typeof(NetPatches).GetField("_mySeat", Hidden).SetValue(null, "p0");
+            NetPeerRegistry.Reset(); NetPact.Reset(); NetEvents.Reset(); NetEvents.OnItem = null;
+            NetPeerRegistry.Join("host", "room-audit-host");
+            NetPeerRegistry.Join("ally", "room-audit-ally");
+            NetPeerRegistry.Join("other", "room-audit-other");
+            NetCoop.Enter("p0");
+            NetPact.TryOfferAlliance("p0", "p1"); NetPact.TryAcceptAlliance("p1", "p0");
+            bool allyWar = Accepted(NetCmd.Execute(NetCmd.EncTruceSeat("p1", false, 601), new NetCmd.Env()));
+            check("Room audit: a guest war command against an ally returns a truthful refusal",
+                !allyWar && !NetPact.CanFight("p0", "p1") && NetEvents.Count == 0,
+                "accepted=" + allyWar + " events=" + NetEvents.Count);
+
+            NetEvents.Reset();
+            NetMenus.SelectWarTarget("p1"); NetMenus.ActionFailed = false; NetMenus.CycleTruce();
+            check("Room audit: the host diplomacy button cannot announce a refused allied war",
+                NetMenus.ActionFailed && !NetPact.CanFight("p0", "p1") && NetEvents.Count == 0
+                    && NetPatches.NoticeLine().Contains("同盟"),
+                "notice=" + NetPatches.NoticeLine() + " events=" + NetEvents.Count);
+
+            NetEvents.Reset(); NetCoop.Enter("p0");
+            bool war = Accepted(NetCmd.Execute(NetCmd.EncTruceSeat("p2", false, 602), new NetCmd.Env()));
+            bool repeatedWar = Accepted(NetCmd.Execute(NetCmd.EncTruceSeat("p2", false, 603), new NetCmd.Env()));
+            check("Room audit: authoritative war commands emit one event and repeated requests stay idempotent",
+                war && repeatedWar && NetPact.CanFight("p0", "p2") && NetEvents.Count == 1
+                    && NetEvents.All[0].Kind == NetEvents.WarDeclared,
+                "war=" + war + " repeated=" + repeatedWar + " events=" + NetEvents.Count);
+            bool peace = Accepted(NetCmd.Execute(NetCmd.EncTruceSeat("p2", true, 604), new NetCmd.Env()));
+            bool repeatedPeace = Accepted(NetCmd.Execute(NetCmd.EncTruceSeat("p2", true, 605), new NetCmd.Env()));
+            check("Room audit: authoritative peace commands emit one event without duplicate ceasefire notices",
+                peace && repeatedPeace && !NetPact.CanFight("p0", "p2") && NetEvents.Count == 2
+                    && NetEvents.All[0].Kind == NetEvents.Peace,
+                "peace=" + peace + " repeated=" + repeatedPeace + " events=" + NetEvents.Count);
+            NetEvents.Reset();
+            NetMenus.SelectWarTarget("p2"); NetMenus.ActionFailed = false; NetMenus.CycleTruce();
+            bool hostWar = !NetMenus.ActionFailed && NetPact.CanFight("p0", "p2")
+                && NetEvents.Count == 1 && NetEvents.All[0].Kind == NetEvents.WarDeclared;
+            NetMenus.ActionFailed = false; NetMenus.CycleTruce();
+            check("Room audit: host war and peace use the same command path without duplicate room events",
+                hostWar && !NetMenus.ActionFailed && !NetPact.CanFight("p0", "p2")
+                    && NetEvents.Count == 2 && NetEvents.All[0].Kind == NetEvents.Peace,
+                "host war accepted=" + hostWar + " events=" + NetEvents.Count);
+        }
+        finally
+        {
+            NetPatches.RemoveAll(); NetPeerRegistry.Reset(); NetPact.Reset(); NetEvents.Reset();
+            foreach (var pair in fields) pair.Key.SetValue(null, pair.Value);
+            NetEvents.Broadcast = broadcast; NetEvents.OnItem = onItem;
+        }
+    }
+
+    private sealed class LimitedContainer
+    {
+        public readonly Dictionary<ResourceID, float> Stock = new Dictionary<ResourceID, float>();
+        public float Capacity;
+        public float GetResourceQuantity(ResourceID id)
+        { float value; return Stock.TryGetValue(id, out value) ? value : 0f; }
+        public bool TryRemoveResource(ResourceID id, float amount, bool removeAllIfNeed)
+        {
+            float have = GetResourceQuantity(id);
+            if (amount <= 0f || amount > have) return false;
+            Stock[id] = have - amount; return true;
+        }
+        public bool AddResource(ResourceID id, float amount, ResourceAddReason reason)
+        {
+            float total = 0f; foreach (float value in Stock.Values) total += value;
+            if (total + amount > Capacity) return false;
+            ForceAddResource(id, amount, reason); return true;
+        }
+        public void ForceAddResource(ResourceID id, float amount, ResourceAddReason reason)
+        { Stock[id] = GetResourceQuantity(id) + amount; }
+    }
+
+    private sealed class CapacityPurse : IDisposable
+    {
+        private readonly Dictionary<FieldInfo, object> _fields = new Dictionary<FieldInfo, object>();
+        private readonly IDictionary _purses = (IDictionary)typeof(NetTreasury).GetField("Purses", Hidden).GetValue(null);
+        private readonly Dictionary<object, object> _savedPurses = new Dictionary<object, object>();
+        public readonly LimitedContainer Container = new LimitedContainer();
+        public CapacityPurse()
+        {
+            foreach (DictionaryEntry entry in _purses) _savedPurses[entry.Key] = entry.Value;
+            _purses.Clear();
+            Set("_resourceIdType", typeof(ResourceID)); Set("_typesResolved", false);
+            Set("_getQuantity", typeof(LimitedContainer).GetMethod("GetResourceQuantity"));
+            Set("_tryRemove", typeof(LimitedContainer).GetMethod("TryRemoveResource"));
+            Set("_add", typeof(LimitedContainer).GetMethod("AddResource"));
+            Set("_forceAdd", typeof(LimitedContainer).GetMethod("ForceAddResource"));
+            Type type = typeof(NetTreasury).GetNestedType("Seat", BindingFlags.NonPublic);
+            object seat = Activator.CreateInstance(type, true);
+            type.GetField("Native").SetValue(seat, true); type.GetField("Container").SetValue(seat, Container);
+            _purses["p1"] = seat;
+        }
+        private void Set(string name, object value)
+        {
+            FieldInfo field = typeof(NetTreasury).GetField(name, Hidden);
+            _fields[field] = field.GetValue(null); field.SetValue(null, value);
+        }
+        public void Dispose()
+        {
+            _purses.Clear(); foreach (var pair in _savedPurses) _purses[pair.Key] = pair.Value;
+            foreach (var pair in _fields) pair.Key.SetValue(null, pair.Value);
+        }
+    }
+}

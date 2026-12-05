@@ -201,15 +201,16 @@ namespace IFZ.ModPack
         /// A blizzard jams a firearm for a single attack frame. Melee is unaffected (you can
         /// always swing), and the roll is per attempt so sustained fire still gets through.
         /// </summary>
-        public static bool MisfirePrefix(object __instance, object weapon)
+        public static bool MisfirePrefix(object __instance, object weapon, object target = null,
+                                         Vector3? targetPosition = null)
         {
             if (!_applied || _s == null || !NetPatches.WorldAuthority) return true;
             try
             {
                 if (!EnvironmentModel.BlizzardConditions) return true;
-                object used = weapon;
-                if (used == null && __instance != null) used = GameBridge.Member(__instance, "LastUsedWeapon");
-                if (GameBridge.IsMeleeWeapon(used)) return true;
+                object used = AttackWeapon(__instance, weapon, target, targetPosition);
+                object melee = GameBridge.Member(used, "IsMelee");
+                if (!(melee is bool) || (bool)melee) return true;
                 if (!CombatMath.Roll(_s.MisfireChance, UnityEngine.Random.value)) return true;
                 _misfires++;
                 if (_misfires <= 5 || _misfires % 20 == 0)
@@ -221,6 +222,20 @@ namespace IFZ.ModPack
                 ModPackLog.VerboseInfo("weather misfire hook: " + e.Message);
                 return true;
             }
+        }
+
+        private static object AttackWeapon(object handler, object weapon, object target, Vector3? targetPosition)
+        {
+            if (weapon != null) return weapon;
+            if (handler == null) return null;
+            object position = targetPosition.HasValue ? (object)targetPosition.Value : GameBridge.Member(target, "Position");
+            if (position is Vector3)
+            {
+                // The native selector can choose fists at close range even while a rifle is equipped.
+                MethodInfo select = RefCache.Method(handler.GetType(), "SelectWeaponToUseByReach", 2, false);
+                return select == null ? null : select.Invoke(handler, new object[] { position, null });
+            }
+            return GameBridge.Member(GameBridge.OwnerOf(handler), "Weapon");
         }
 
         public static void Tick()

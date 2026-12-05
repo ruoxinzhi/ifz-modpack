@@ -2768,7 +2768,10 @@ def main():
                      "Workers" / "AI" / "WorkerBehaviour.cs")
     check("Stage 92 soldier return-fire binds the real auto-fire target picker",
           "Gameplay.Units.Characters.OpponentSelector" in npcai
-          and '"SelectTarget"' in npcai and '"_targetCharacter"' in npcai
+          and '"SelectTarget"' in npcai and '"LastAttackedBy"' in npcai
+          and verified("Gameplay audit: return-fire chooses the real last attacker within the native attack constraints")
+          and verified("Gameplay audit: return-fire cannot bypass native range and shot-blocking checks")
+          and verified("Gameplay audit: return-fire preserves peace and visibility decisions from native IsAThreat")
           and "public ICharacter SelectTarget(IGroup nearestEnemy)" in corpus_selector
           and "character.OpponentSelector.SelectTarget(group)" in
               (ROOT / "decompiled" / "Ifz" / "Gameplay" / "Units" / "States" /
@@ -2894,7 +2897,9 @@ def main():
     check("Stage 95 the wire change is versioned so both ends agree",
           "public const string Version = " in modpack_src
           and 'req.UserAgent = "IFZ.ModPack/" + ModPackInfo.Version;' in lobby_src
-          and "if (proto != ProtoVersion || modVer != _modVersion)" in session_src,
+          and "if (proto != ProtoVersion)" in session_src
+          and "if (modVer != _modVersion)" in session_src
+          and verified("Functional protocol: equal mod versions with incompatible wire formats explain the protocol difference"),
           "old builds must be refused instead of misreading the new tails; "
           "版本号只有一个来源，UA 里再写一份就一定会忘")
     check("Stage 95 a host with no guest still tears the room down",

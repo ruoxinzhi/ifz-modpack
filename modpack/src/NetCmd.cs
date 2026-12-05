@@ -22,7 +22,7 @@ namespace IFZ.ModPack
         public const byte Build = 6;       // order a B-colony building (ledger pays)
         public const byte Gift = 7;        // transfer supplies between the colonies
         public const byte SquadCreate = 8; // spawn one of B's squads
-        public const byte SquadMove = 9;   // Group.MoveTo
+        public const byte SquadMove = 9;   // native MoveOrder
         public const byte SquadAttack = 10;// SetTarget another group
         public const byte Adopt = 11;      // claim an existing city building
         public const byte PartialAdapt = 12;// claim part of one (the drag-a-floor flow)
@@ -37,6 +37,13 @@ namespace IFZ.ModPack
         public const byte AcceptAlliance = 21;
         public const byte LeaveAlliance = 22;
         public const byte RecallConvoy = 23;
+        public const byte StructureIntent = 24;
+
+        public static NetMessage EncStructureIntent(NetStructureOrders.Intent intent, ushort command)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter().U16(command).U8(StructureIntent)
+                .U8(intent.Kind).Text(intent.Key).Text(intent.Recipe).Bool(intent.All).Build());
+        }
 
         public static NetMessage EncSquadIntent(NetOrders.Intent intent, ushort command)
         {
@@ -107,6 +114,7 @@ namespace IFZ.ModPack
                 case TruceSeat: return "truce seat";
                 case Trade: return "trade";
                 case RecallConvoy: return "recall convoy";
+                case StructureIntent: return "structure operation";
                 case Contribute: return "contribute";
                 case OfferAlliance: return "offer alliance";
                 case AcceptAlliance: return "accept alliance";
@@ -314,6 +322,14 @@ namespace IFZ.ModPack
             return new NetMessage(NetMsg.Command, new NetWriter()
                 .U16(cmdId).U8(SquadMove).I32(handle)
                 .I32(NetFixed.FromMeters(x)).I32(NetFixed.FromMeters(z)).Build());
+        }
+
+        public static NetMessage EncGroundMove(NetOrders.GroundMove move, ushort cmdId)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter().U16(cmdId).U8(SquadMove).I32(move.Handle)
+                .I32(NetFixed.FromMeters(move.X)).I32(NetFixed.FromMeters(move.Z))
+                .Bool(move.Queued).Bool(move.Offroad).F32(move.Y).I32(NetFixed.FromMeters(move.MouseX))
+                .F32(move.MouseY).I32(NetFixed.FromMeters(move.MouseZ)).Bool(move.CheckLoop).Build());
         }
 
         public static NetMessage EncSquadAttack(int handle, int targetHandle, ushort cmdId)
@@ -866,8 +882,9 @@ namespace IFZ.ModPack
             public Func<bool> GetTruce;
             /// <summary>B-colony world bridge: ledger, sites, squads (NetCoop).</summary>
             public CoopEnv Coop;
-            /// <summary>Group.MoveTo(Vector3) for commanded squads.</summary>
+            /// <summary>Native replacement walking order for legacy callers.</summary>
             public Action<object, float, float> OrderMoveGroup;
+            public Func<object, NetOrders.GroundMove, string> GroundMove;
             /// <summary>Claim a building as a coop HQ by world point. Returns null on success.</summary>
             public Func<float, float, string, float, string> ClaimBase;
             public Func<string, float, float, string, float, bool, string> ClaimSelected;
@@ -927,6 +944,13 @@ namespace IFZ.ModPack
             {
                 switch (type)
                 {
+                    case StructureIntent:
+                        {
+                            var intent = new NetStructureOrders.Intent { Kind = r.U8(), Key = r.Text(), Recipe = r.Text(), All = r.Bool() };
+                            if (r.HasMore()) return EncResult(id, false, "无效的建筑操作");
+                            string refusal = NetStructureOrders.Execute(intent);
+                            return EncResult(id, refusal == null, refusal ?? "structure operation accepted");
+                        }
                     case SquadIntent:
                         {
                             var intent = new NetOrders.Intent { Kind = r.U8(), Handle = r.I32(),
@@ -1101,9 +1125,28 @@ namespace IFZ.ModPack
                             int handle = r.I32();
                             float x = ClampWorld(NetFixed.ToMeters(r.I32()));
                             float z = ClampWorld(NetFixed.ToMeters(r.I32()));
+                            var move = new NetOrders.GroundMove { Handle = handle, X = x, Z = z, MouseX = x, MouseZ = z };
+                            bool extended = r.HasMore();
+                            if (extended)
+                            {
+                                move.Queued = r.Bool(); move.Offroad = r.Bool(); move.Y = r.F32();
+                                move.MouseX = ClampWorld(NetFixed.ToMeters(r.I32())); move.MouseY = r.F32();
+                                move.MouseZ = ClampWorld(NetFixed.ToMeters(r.I32()));
+                                if (r.HasMore()) move.CheckLoop = r.Bool();
+                                if (r.HasMore() || float.IsNaN(move.Y) || float.IsInfinity(move.Y)
+                                    || float.IsNaN(move.MouseY) || float.IsInfinity(move.MouseY)
+                                    || Math.Abs(move.Y) > MaxWorldMeters || Math.Abs(move.MouseY) > MaxWorldMeters)
+                                    return EncResult(id, false, "invalid move destination");
+                            }
                             string wrong = NotMine(handle);
                             if (wrong != null) return EncResult(id, false, wrong);
                             object group = GroupOrThrow(env, handle);
+                            if (env.GroundMove != null)
+                            {
+                                string refusal = env.GroundMove(group, move);
+                                return EncResult(id, refusal == null, refusal ?? Name(SquadMove));
+                            }
+                            if (extended) return EncResult(id, false, "no native move bridge");
                             if (env.OrderMoveGroup == null)
                                 return EncResult(id, false, "no move bridge");
                             env.OrderMoveGroup(group, x, z);
@@ -1212,7 +1255,12 @@ namespace IFZ.ModPack
                             // Only a seated peer can be a party to a pact.
                             if (NetPeerRegistry.Of(other) == null)
                                 return EncResult(id, false, "没有这个玩家");
+                            if (!truce && NetPact.AreAllied(mine, other))
+                                return EncResult(id, false, "请先退出同盟，再向该玩家宣战");
                             bool changed = NetPact.SetTruce(mine, other, truce);
+                            if (changed)
+                                NetEvents.Emit(truce ? NetEvents.Peace : NetEvents.WarDeclared,
+                                    mine, other, "");
                             return EncResult(id, true,
                                 (truce ? "truce: " : "hostile: ") + other
                                 + (changed ? "" : " (unchanged)"));

@@ -17,8 +17,8 @@ namespace IFZ.ModPack
     /// </summary>
     public sealed class NetSession : IDisposable
     {
-        // 4 adds variable-width historical owners and the ordered baseline-complete marker.
-        public const int ProtoVersion = 4;
+        // 5 requires authoritative production/repair state and preserves native ground orders.
+        public const int ProtoVersion = 5;
         public const float HandshakeTimeoutSec = 10f;
         public const float IdleTimeoutSec = 12f;
         public const float BaselineTimeoutSec = 120f;
@@ -140,6 +140,7 @@ namespace IFZ.ModPack
         public Action<NetMessage> OnDelta;             // 10 Hz moving units
         public Action<NetMessage> OnSlowState;         // 1 Hz resources / holds / pact
         public Action<NetMessage> OnBuildings;         // structure lifecycle for the peer's world
+        public Action<NetMessage> OnStructureState;    // production and repair, host to guest only
         public Action<NetMessage> OnUnits;             // per-person positions for the peer's world
         public Action<NetMessage> OnCombat;            // changed wounds/deaths for the peer's world
         public Action<NetMessage> OnGroups;            // squad destinations for the peer's world
@@ -147,6 +148,7 @@ namespace IFZ.ModPack
         public Action<NetMessage> OnRoster;            // who is seated (names, online state)
         public Action<NetMessage> OnEvent;             // named room event from the host
         public Action<NetMessage> OnEnding;            // the room's verdict
+        public Action<NetMessage> OnReportState;       // running/final authoritative room report
         public Action<NetMessage> OnCommand;           // client intent (host side)
         public Action<NetMessage> OnCmdResult;         // host ack (client side)
         public Action<string> OnPeerLeft;              // graceful or dropped
@@ -277,7 +279,13 @@ namespace IFZ.ModPack
             int proto = r.I32();
             string modVer = r.Text();
             string name = r.Text();
-            if (proto != ProtoVersion || modVer != _modVersion)
+            if (proto != ProtoVersion)
+            {
+                Reject("version mismatch: protocol " + proto + " vs " + ProtoVersion
+                    + "; mod " + modVer + " vs " + _modVersion);
+                return;
+            }
+            if (modVer != _modVersion)
             {
                 Reject("version mismatch: " + modVer + " vs " + _modVersion, "version mismatch");
                 return;
@@ -617,6 +625,12 @@ namespace IFZ.ModPack
                         if (h != null) h(msg);
                         break;
                     }
+                case NetMsg.StructureState:
+                    {
+                        Action<NetMessage> h = OnStructureState;
+                        if (h != null) h(msg);
+                        break;
+                    }
                 case NetMsg.Wave:
                     {
                         Action<NetMessage> h = OnWave;
@@ -662,6 +676,12 @@ namespace IFZ.ModPack
                 case NetMsg.Ending:
                     {
                         Action<NetMessage> h = OnEnding;
+                        if (h != null) h(msg);
+                        break;
+                    }
+                case NetMsg.ReportState:
+                    {
+                        Action<NetMessage> h = OnReportState;
                         if (h != null) h(msg);
                         break;
                     }

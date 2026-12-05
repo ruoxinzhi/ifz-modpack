@@ -291,19 +291,33 @@ namespace IFZ.ModPack
         public static void Import(List<SaveData> list)
         {
             Bases.Clear();
+            Revision++;
             if (list == null) return;
             for (int i = 0; i < list.Count; i++)
             {
                 SaveData s = list[i];
-                if (s == null || string.IsNullOrEmpty(s.Key)) continue;
-                Base b = Register(s.Key, s.Owner, s.X, s.Z, null);
-                if (b != null)
+                if (s == null || string.IsNullOrEmpty(s.Key) || string.IsNullOrEmpty(s.Owner)) continue;
+                Base b = Find(s.Key);
+                if (b != null && b.Owner != s.Owner) continue;
+                if (b == null)
                 {
-                    b.Alive = s.Alive; b.FallenDay = s.FallenDay;
-                    b.Partial = s.Partial > 0f && s.Partial <= 1f ? s.Partial : 1f;
-                    b.Horizontal = s.Horizontal;
-                    b.Length = s.Length; b.Rotation = s.Rotation;
+                    b = new Base { Key = s.Key, Owner = s.Owner };
+                    Bases.Add(b);
                 }
+                b.X = s.X; b.Z = s.Z; b.Structure = null;
+                b.Alive = s.Alive; b.FallenDay = s.FallenDay;
+                b.Partial = s.Partial > 0f && s.Partial <= 1f ? s.Partial : 1f;
+                b.Horizontal = s.Horizontal;
+                b.Length = s.Length; b.Rotation = s.Rotation;
+                // Historical records must never pass through Register's live-claim
+                // side effects. Only a saved standing headquarters can retire another.
+                if (b.Alive)
+                    for (int j = 0; j < Bases.Count; j++)
+                        if (Bases[j] != b && Bases[j].Owner == b.Owner && Bases[j].Alive)
+                        {
+                            Bases[j].Alive = false;
+                            Bases[j].FallenDay = -1;
+                        }
             }
         }
 

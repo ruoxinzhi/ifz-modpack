@@ -40,23 +40,34 @@ namespace IFZ.ModPack
             public float X, Z;
             public bool Queued;
         }
+        public sealed class GroundMove
+        {
+            public int Handle;
+            public float X, Y, Z, MouseX, MouseY, MouseZ;
+            public bool Queued, Offroad, CheckLoop = true;
+        }
         private const string HarmonyId = "ifz.modpack.orders";
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
 
         private static Type _squadsControllerType;
         private static FieldInfo _selectedSquads;
         private static MethodInfo _moveSelected;
+        private static MethodInfo _giveOrder;
+        private static FieldInfo _orderGroup;
+        private static int _groundInputDepth;
         private static int _applied;
         private static int _mirror;
 
         /// <summary>True while this machine is a guest in a live session.</summary>
         public static Func<bool> GuestMode;
+        public static Func<bool> Active;
         public static Func<bool> CanSend;
         public static Func<object, bool> CanControl;
         /// <summary>Group -> wire handle, 0 when the group is not one we sync.</summary>
         public static Func<object, int> HandleOf;
         /// <summary>Send one squad's destination to the host.</summary>
         public static Action<int, float, float> SendMove;
+        public static Func<GroundMove, bool> SendGround;
         public static Action<Intent> SendIntent;
         /// <summary>One line for the player.</summary>
         public static Action<string> Say;
@@ -93,7 +104,12 @@ namespace IFZ.ModPack
                 _moveSelected = _squadsControllerType.GetMethod("MoveSelectedTo",
                     BindingFlags.Public | BindingFlags.Instance, null,
                     new[] { typeof(UnityEngine.Vector3) }, null);
-                return _moveSelected != null && _selectedSquads != null;
+                Type handlers = ReflectionUtil.FindType("Gameplay.Units.Player.OrdersHandlers");
+                _giveOrder = handlers == null ? null : handlers.GetMethod("GiveOrder");
+                _orderGroup = handlers == null ? null : handlers.GetField("_group",
+                    BindingFlags.NonPublic | BindingFlags.Instance);
+                return _moveSelected != null && _selectedSquads != null
+                    && _giveOrder != null && _orderGroup != null;
             }
             catch (Exception e)
             {
@@ -111,8 +127,11 @@ namespace IFZ.ModPack
             {
                 Harmony.Patch(_moveSelected,
                     new HarmonyMethod(typeof(NetOrders)
-                        .GetMethod("MoveSelectedPrefix", BindingFlags.Public | BindingFlags.Static)),
-                    null);
+                        .GetMethod("MoveInputPrefix", BindingFlags.Public | BindingFlags.Static)),
+                    null, null, new HarmonyMethod(typeof(NetOrders).GetMethod("MoveInputFinalizer")));
+                Harmony.Patch(_giveOrder,
+                    new HarmonyMethod(typeof(NetOrders).GetMethod("GroundOrderPrefix")), null);
+                applied++;
                 applied++;
                 foreach (MethodInfo method in _squadsControllerType.GetMethods(
                     BindingFlags.Public | BindingFlags.Instance))
@@ -151,6 +170,9 @@ namespace IFZ.ModPack
             catch (Exception) { }
             _applied = 0;
             _mirror = 0;
+            _groundInputDepth = 0;
+            _giveOrder = null;
+            _orderGroup = null;
         }
 
         /// <summary>
@@ -159,19 +181,55 @@ namespace IFZ.ModPack
         /// </summary>
         public static bool MoveSelectedPrefix(object __instance, UnityEngine.Vector3 target)
         {
+            if (Active != null && !Active()) return true;
             if (_mirror == 0 && !Ready()) return false;
             if (_mirror == 0 && !GuardSelectionPrefix(__instance)) return false;
-            if (!IsGuest() || _mirror > 0) return true;
+            return true;
+        }
+
+        public static bool MoveInputPrefix(object __instance, UnityEngine.Vector3 target, ref bool __state)
+        {
+            __state = false;
+            if (!MoveSelectedPrefix(__instance, target)) return false;
+            if (_mirror == 0 && IsGuest() && (Active == null || Active()))
+            { _groundInputDepth++; __state = true; }
+            return true;
+        }
+
+        public static Exception MoveInputFinalizer(Exception __exception, bool __state)
+        {
+            if (__state && _groundInputDepth > 0) _groundInputDepth--;
+            return __exception;
+        }
+
+        // Capture the native order after map/slope checks and formation spacing, before
+        // its one local execution. Sending the raw click would lose all three decisions.
+        public static bool GroundOrderPrefix(object __instance, object order, bool clearOrders,
+                                              bool overrideClearByShifting, bool checkLoop)
+        {
+            if (_groundInputDepth == 0 || _mirror > 0 || !IsGuest()) return true;
+            if (order == null || order.GetType().FullName != "Gameplay.Units.Orders.MoveOrder") return true;
             try
             {
-                IEnumerable selected = _selectedSquads.GetValue(__instance) as IEnumerable;
-                if (selected == null) return true;
-                int sent = Forward(selected, HandleOf, SendMove, target.x, target.z);
-                if (sent > 0) Notify("移动命令已发给房主（" + sent + " 支队伍）");
+                object group = _orderGroup == null ? null : _orderGroup.GetValue(__instance);
+                if (group == null || CanControl != null && !CanControl(group)) return false;
+                int handle = HandleOf == null ? 0 : HandleOf(group);
+                if (handle == 0 || SendGround == null || !Ready())
+                { Notify("小队的移动通道尚未就绪，请稍后重试"); return false; }
+                object target = GameBridge.Member(order, "Target");
+                object mouse = GameBridge.Member(order, "MouseTarget");
+                if (!(target is UnityEngine.Vector3) || !(mouse is UnityEngine.Vector3)) return false;
+                var point = (UnityEngine.Vector3)target; var click = (UnityEngine.Vector3)mouse;
+                bool shift = Convert.ToBoolean(GameBridge.Member(GameBridge.Member(__instance,
+                    "_gameKeysController"), "IsShifPressed") ?? false);
+                return SendGround(new GroundMove { Handle = handle, X = point.x, Y = point.y, Z = point.z,
+                    MouseX = click.x, MouseY = click.y, MouseZ = click.z,
+                    Queued = !clearOrders || overrideClearByShifting && shift,
+                    Offroad = Convert.ToBoolean(GameBridge.Member(order, "DonUseMovePenalty") ?? false),
+                    CheckLoop = checkLoop });
             }
-            catch (Exception e) { ModPackLog.Warn("move order hook: " + e.Message); }
-            // Let the native move run: the guest's screen must not wait for a round trip.
-            return true;
+            catch (Exception e)
+            { Notify("移动命令未发出：" + (e.InnerException ?? e).Message); return false; }
         }
 
         public static bool SelectPrefix(object __0)
@@ -183,10 +241,12 @@ namespace IFZ.ModPack
 
         public static bool IntentPrefix(object __instance, MethodBase __originalMethod, object[] __args)
         {
+            if (Active != null && !Active()) return true;
             if (_mirror == 0 && !Ready()) return false;
             if (_mirror > 0 || !GuardSelectionPrefix(__instance)) return _mirror > 0;
-            if (!IsGuest()) return true;
             string name = __originalMethod.Name;
+            bool guest = IsGuest();
+            if (!guest && name != "MoveToHqAllSquads") return true;
             byte kind = name == "MoveSelected" ? Enter : name == "AttackBuildingSelected" ? AttackBuilding
                 : name == "AttackGroupSelected" ? AttackGroup : name == "FollowWithSelected" ? Follow
                 : name == "DisbandAllSquads" ? Disband : ReturnHome;
@@ -195,7 +255,7 @@ namespace IFZ.ModPack
                 && target.GetType().GetMethod("GetId", Type.EmptyTypes) == null))
             { Notify("这项远征操作还不能同步，未执行本地指令"); return false; }
             IList selected = _selectedSquads.GetValue(__instance) as IList;
-            if (selected == null || SendIntent == null) { Notify("原生操作通道未就绪"); return false; }
+            if (selected == null || guest && SendIntent == null) { Notify("原生操作通道未就绪"); return false; }
             string key = kind == Enter || kind == AttackBuilding ? NetHeadquarters.Key(target) : "";
             int targetHandle = kind == Follow || kind == AttackGroup
                 ? (HandleOf == null ? 0 : HandleOf(target)) : 0;
@@ -210,8 +270,20 @@ namespace IFZ.ModPack
             {
                 int handle = HandleOf == null ? 0 : HandleOf(group);
                 if (handle == 0) continue;
-                SendIntent(new Intent { Kind = kind, Handle = handle, TargetHandle = targetHandle,
-                    StructureKey = key, X = point.x, Z = point.z, Queued = queued });
+                var intent = new Intent { Kind = kind, Handle = handle, TargetHandle = targetHandle,
+                    StructureKey = key, X = point.x, Z = point.z, Queued = queued };
+                if (guest) SendIntent(intent);
+                else
+                {
+                    string keep = NetCoop.CurrentOwner;
+                    try
+                    {
+                        NetCoop.Enter(NetCoop.OwnerOfSquad(handle));
+                        string refusal = ExecuteIntent(intent);
+                        if (refusal != null) Notify(refusal);
+                    }
+                    finally { NetCoop.Enter(keep); }
+                }
             }
             // Orders with irreversible local effects (disband, scavenging on entry) wait
             // for the host. The regular unit stream supplies their native presentation.
@@ -220,6 +292,7 @@ namespace IFZ.ModPack
 
         public static bool ReturnAllPrefix(object __instance, ref bool __result)
         {
+            if (Active != null && !Active()) return true;
             if (_mirror == 0 && !Ready()) { __result = false; return false; }
             if (_mirror > 0 || CanControl == null) return true;
             IEnumerable groups = GameBridge.Member(__instance, "Squads") as IEnumerable;
@@ -300,21 +373,27 @@ namespace IFZ.ModPack
                         ? "ClickPosition" : "MoveToPosition");
                     if (point != null) point.SetValue(order, new UnityEngine.Vector3(intent.X, 0f, intent.Z));
                 }
-                object handler = GameBridge.Member(group, "OrdersHandlers");
-                MethodInfo give = handler == null ? null : handler.GetType().GetMethod("GiveOrder");
-                if (give == null) return "小队指令控制器不可用";
-                ParameterInfo[] parameters = give.GetParameters();
-                object[] values = new object[parameters.Length]; values[0] = order;
-                for (int i = 1; i < values.Length; i++)
-                    values[i] = parameters[i].Name == "clearOrders" ? (object)!intent.Queued
-                        : parameters[i].Name == "overrideClearByShifting" ? false
-                        : parameters[i].HasDefaultValue ? parameters[i].DefaultValue : (object)false;
-                BeginMirror();
-                try { give.Invoke(handler, values); }
-                finally { EndMirror(); }
-                return null;
+                return GiveNativeOrder(group, order, intent.Queued, false);
             }
             catch (Exception e) { return "小队操作失败：" + (e.InnerException ?? e).Message; }
+        }
+
+        internal static string GiveNativeOrder(object group, object order, bool queued, bool checkLoop)
+        {
+            object handler = GameBridge.Member(group, "OrdersHandlers");
+            MethodInfo give = handler == null ? null : handler.GetType().GetMethod("GiveOrder");
+            if (give == null) return "小队指令控制器不可用";
+            ParameterInfo[] parameters = give.GetParameters();
+            object[] values = new object[parameters.Length]; values[0] = order;
+            for (int i = 1; i < values.Length; i++)
+                values[i] = parameters[i].Name == "clearOrders" ? (object)!queued
+                    : parameters[i].Name == "overrideClearByShifting" ? false
+                    : parameters[i].Name == "checkLoop" ? checkLoop
+                    : parameters[i].HasDefaultValue ? parameters[i].DefaultValue : (object)false;
+            BeginMirror();
+            try { give.Invoke(handler, values); }
+            finally { EndMirror(); }
+            return null;
         }
 
         private static object FindConvoy(string key)

@@ -314,7 +314,7 @@ namespace IFZ.ModPack
         /// </summary>
         public static void CaptureStockrooms(object instance)
         {
-            if (instance != null) _stockrooms = instance;
+            if (instance != null && !NetTreasury.IsPrivatePurse(instance)) _stockrooms = instance;
         }
 
         private static object _citizens;

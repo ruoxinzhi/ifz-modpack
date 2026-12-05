@@ -170,9 +170,9 @@ internal static class NetRegressionTests
         previousProtocolLink.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
             .I32(NetSession.ProtoVersion - 1).Text("net-regression").Text("pre-wave-lifecycle-build").Build()));
         previousProtocol.Tick(0.01f);
-        check("network regression: a pre-lifecycle 1.3.5 peer is rejected before seating",
+        check("network regression: a peer predating authoritative structure state is rejected before seating",
             previousProtocol.Phase == NetPhase.Dropped && previousProtocolSeats == 0,
-            "Wave payload gained a required field; identical mod version alone cannot negotiate it");
+            "Production/repair authority and native ground orders require protocol 5 even within mod version 1.3.6");
         previousProtocol.Dispose();
 
         Link missingIdentityLink = new Link();

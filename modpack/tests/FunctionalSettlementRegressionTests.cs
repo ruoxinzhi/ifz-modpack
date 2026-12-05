@@ -250,8 +250,20 @@ internal static class FunctionalSettlementRegressionTests
     private sealed class MovingGroup
     {
         public int Moves; public string Owner; public UnityEngine.Vector3 Destination;
-        public void MoveTo(UnityEngine.Vector3 destination)
-        { Moves++; Owner = NetCoop.CurrentOwner; Destination = destination; }
+        public MovingOrders OrdersHandlers { get; }
+        public MovingGroup() { OrdersHandlers = new MovingOrders(this); }
+    }
+
+    private sealed class MovingOrders
+    {
+        private readonly MovingGroup _group;
+        public MovingOrders(MovingGroup group) { _group = group; }
+        public void GiveOrder(object order, bool clearOrders = true, bool overrideClearByShifting = false,
+                              bool checkLoop = false, bool clearRelatedData = true)
+        {
+            var move = (Gameplay.Units.Orders.MoveOrder)order;
+            _group.Moves++; _group.Owner = NetCoop.CurrentOwner; _group.Destination = move.Target;
+        }
     }
 
     private static bool Accepted(NetMessage message)
@@ -408,7 +420,6 @@ internal static class FunctionalSettlementRegressionTests
             typeof(NetPatches).GetField("_hosting", Hidden).SetValue(null, true);
             typeof(NetPatches).GetField("_mySeat", Hidden).SetValue(null, "p0");
             typeof(NetWorld).GetField("_bound", Hidden).SetValue(null, true);
-            typeof(NetWorld).GetField("_moveTo", Hidden).SetValue(null, typeof(MovingGroup).GetMethod("MoveTo"));
             var group = new MovingGroup(); int handle = NetHost.HandleOf(group);
             NetCoop.NoteSquadOwner(handle, "p2");
             NetBases.Register("route-from", "p2", 0f, 0f, null);

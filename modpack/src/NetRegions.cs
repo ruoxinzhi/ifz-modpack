@@ -129,12 +129,16 @@ namespace IFZ.ModPack
                 District d = ProfileFor(b.X, b.Z);
                 for (int h = 0; h < hours; h++)
                 {
-                    NetCoop.Enter(b.Owner);
-                    try { NetCoop.Gain(d.Gives, d.GiveRate); }
-                    finally { NetCoop.Exit(); }
-                    float held = NetCoop.Holdings(b.Owner, d.Wants);
-                    if (CanPay(d, held)) NetCoop.MoveExact(b.Owner, null, d.Wants, d.WantRate);
-                    paid++;
+                    string keep = NetCoop.CurrentOwner;
+                    try
+                    {
+                        NetCoop.Enter(b.Owner);
+                        if (!NetCoop.Gain(d.Gives, d.GiveRate)) continue;
+                        float held = NetCoop.Balance(d.Wants);
+                        if (CanPay(d, held)) NetCoop.MoveExact(b.Owner, null, d.Wants, d.WantRate);
+                        paid++;
+                    }
+                    finally { NetCoop.Enter(keep); }
                 }
             }
             if (paid > 0) Grants += paid;

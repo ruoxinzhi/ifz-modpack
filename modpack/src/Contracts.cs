@@ -71,6 +71,33 @@ namespace IFZ.ModPack
             NextIssueDay = 0;
         }
 
+        internal static ContractProgress Capture()
+        {
+            Contract c = Active;
+            return new ContractProgress
+            {
+                LastDay = _lastDay, NextIssueDay = NextIssueDay, Issued = Issued, Completed = Completed, Failed = Failed,
+                Active = c == null ? null : new ContractProgressEntry { Kind = (int)c.Kind, IssuedDay = c.IssuedDay,
+                    DueDay = c.DueDay, Target = c.Target, Baseline = c.Baseline, Progress = c.Progress,
+                    RewardResource = c.RewardResource, RewardAmount = c.RewardAmount }
+            };
+        }
+
+        internal static void Restore(ContractProgress progress, float now, int day, ContractSection settings)
+        {
+            Settings = settings; Armed = settings != null && settings.Enabled;
+            ResetSession();
+            if (progress == null || !Armed) return;
+            _lastDay = Math.Min(progress.LastDay, day); _lastNow = now;
+            NextIssueDay = progress.NextIssueDay; Issued = progress.Issued;
+            Completed = progress.Completed; Failed = progress.Failed;
+            ContractProgressEntry c = progress.Active;
+            if (c != null) Active = new Contract { Kind = (ContractKind)c.Kind, IssuedDay = c.IssuedDay,
+                DueDay = c.DueDay, Target = c.Target, Baseline = c.Baseline, Progress = c.Progress,
+                RewardResource = c.RewardResource, RewardAmount = c.RewardAmount,
+                Title = TitleFor((ContractKind)c.Kind, c.Target), RewardText = RewardTextFor(c.RewardResource, c.RewardAmount) };
+        }
+
         public static void Arm(ContractSection settings, int today)
         {
             Settings = settings;
@@ -298,7 +325,7 @@ namespace IFZ.ModPack
             }
         }
 
-        private static string RewardResourceFor(ContractKind kind)
+        internal static string RewardResourceFor(ContractKind kind)
         {
             // Internal ids stay in code; the player only ever sees RewardTextFor().
             return kind == ContractKind.StoreAmmo ? "res_food_rations" : "res_ammo";
@@ -347,7 +374,7 @@ namespace IFZ.ModPack
 
         public static void Tick()
         {
-            if (!_armed || _s == null) return;
+            if (!_armed || _s == null || GameplayPersistence.NativeSaveInProgress) return;
             int day = GameBridge.Day;
             float now = GameBridge.Now;
             float food = GameBridge.ResourceQuantity("res_food_rations");

@@ -96,6 +96,14 @@ namespace IFZ.ModPack
 
         public static string CurrentOwner { get { return _current; } }
 
+        internal static bool IsPrivatePurse(object controller)
+        {
+            if (controller == null) return false;
+            foreach (Seat seat in Purses.Values)
+                if (!seat.Borrowed && ReferenceEquals(seat.Controller, controller)) return true;
+            return false;
+        }
+
         /// <summary>Every seat that owns a purse, for the self-check page.</summary>
         public static List<string> Owners
         {
@@ -1189,11 +1197,15 @@ namespace IFZ.ModPack
         public static void Set(string resource, float value)
         {
             if (string.IsNullOrEmpty(resource)) return;
+            if (float.IsNaN(value) || float.IsInfinity(value))
+                throw new ArgumentOutOfRangeException("value", "Resource balance must be finite");
             resource = CanonicalId(resource);
             if (value < 0f) value = 0f;
             float current = Get(resource);
-            if (value > current) Gain(resource, value - current);
-            else if (value < current) TrySpend(resource, current - value);
+            bool applied = value > current ? ForceGain(resource, value - current)
+                : value < current ? TrySpend(resource, current - value) : true;
+            if (!applied)
+                throw new InvalidOperationException("Could not restore resource balance for " + resource);
         }
 
         public static void Save(string directory)

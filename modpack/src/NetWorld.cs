@@ -10,7 +10,7 @@ namespace IFZ.ModPack
     ///   and completion path, preserving geometry and the original paid price
     /// - squads: GameConsoleCommandHandler.SpawnSquadAt (line 857) ->
     ///   _groupBuilder...Build(draft) - the official runtime group builder
-    /// - movement: Group.MoveTo(Vector3) (line 2887)
+    /// - movement: OrdersHandlers.GiveOrder(MoveOrder), as used by SquadsController
     /// Failures return human-readable errors instead of throwing: the wire
     /// carries them back as CmdResult(false) and the ledger keeps its money.
     /// </summary>
@@ -19,7 +19,7 @@ namespace IFZ.ModPack
         private static PropertyInfo _transform;          // Component.transform
         private static PropertyInfo _position;           // Transform.position
         private static MethodInfo _spawnAt;              // GameConsoleCommandHandler.SpawnSquadAt
-        private static MethodInfo _moveTo;               // Group.MoveTo
+        private static ConstructorInfo _moveOrder;
         private static PropertyInfo _mainHq;             // HqController.MainHq
         private static bool _bound;
         private static string _bindError = "";
@@ -43,10 +43,7 @@ namespace IFZ.ModPack
                 if (handler != null)
                     _spawnAt = handler.GetMethod("SpawnSquadAt",
                         BindingFlags.Public | BindingFlags.Instance);
-                Type groupType = ReflectionUtil.FindType("Gameplay.Units.Group");
-                if (groupType != null)
-                    _moveTo = groupType.GetMethod("MoveTo",
-                        BindingFlags.Public | BindingFlags.Instance);
+                BindMoveOrder();
                 Type hq = ReflectionUtil.FindType("Controllers.HqController");
                 if (hq != null)
                     _mainHq = hq.GetProperty("MainHq",
@@ -67,7 +64,8 @@ namespace IFZ.ModPack
         {
             _bound = false;
             _transform = _position = null;
-            _spawnAt = _moveTo = null;
+            _spawnAt = null;
+            _moveOrder = null;
             _mainHq = null;
         }
 
@@ -105,12 +103,32 @@ namespace IFZ.ModPack
             }
         }
 
-        /// <summary>Group.MoveTo(Vector3) - the official walking order.</summary>
+        /// <summary>Replace the current native order, including attack/follow and loops.</summary>
         public static void MoveGroup(object group, float x, float z)
         {
-            if (!_bound || _moveTo == null || group == null)
-                throw new InvalidOperationException("小队移动接口尚未就绪，请稍后重试");
-            _moveTo.Invoke(group, new[] { NewVector(x, 0f, z) });
+            string refusal = MoveGround(group, new NetOrders.GroundMove { X = x, Z = z, MouseX = x, MouseZ = z });
+            if (refusal != null) throw new InvalidOperationException(refusal);
+        }
+
+        private static void BindMoveOrder()
+        {
+            Type type = ReflectionUtil.FindType("Gameplay.Units.Orders.MoveOrder");
+            _moveOrder = type == null ? null : type.GetConstructor(new[] {
+                typeof(UnityEngine.Vector3), typeof(bool), typeof(UnityEngine.Vector3?) });
+        }
+
+        public static string MoveGround(object group, NetOrders.GroundMove move)
+        {
+            if (!_bound || group == null || move == null) return "小队移动接口尚未就绪，请稍后重试";
+            try
+            {
+                if (_moveOrder == null) BindMoveOrder();
+                if (_moveOrder == null) return "原生移动指令不可用";
+                object order = _moveOrder.Invoke(new object[] { new UnityEngine.Vector3(move.X, move.Y, move.Z),
+                    move.Offroad, (UnityEngine.Vector3?)new UnityEngine.Vector3(move.MouseX, move.MouseY, move.MouseZ) });
+                return NetOrders.GiveNativeOrder(group, order, move.Queued, move.CheckLoop);
+            }
+            catch (Exception e) { return "小队移动失败：" + (e.InnerException ?? e).Message; }
         }
 
         /// <summary>World anchor for the board and default placements.</summary>

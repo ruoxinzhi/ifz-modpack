@@ -19,6 +19,30 @@ namespace IFZ.ModPack
         public SpecializationProgress Specialization;
         public FactionProgress Faction;
         public MinefieldProgress Minefield;
+        public SecurityProgress Security;
+        public ContractProgress Contracts;
+    }
+
+    [Serializable]
+    public sealed class SecurityProgress
+    {
+        public float Rating;
+        public int LairsCleared, Breaches, RaidsCalledOff, LastDecayDay = -1;
+    }
+
+    [Serializable]
+    public sealed class ContractProgress
+    {
+        public int LastDay = -1, NextIssueDay, Issued, Completed, Failed;
+        public ContractProgressEntry Active;
+    }
+
+    [Serializable]
+    public sealed class ContractProgressEntry
+    {
+        public int Kind, IssuedDay, DueDay;
+        public float Target, Baseline, Progress, RewardAmount;
+        public string RewardResource;
     }
 
     [Serializable]
@@ -100,6 +124,8 @@ namespace IFZ.ModPack
         private const string FileName = "gameplay.json";
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
         private static readonly AsyncLocal<PendingSave> CurrentSave = new AsyncLocal<PendingSave>();
+        private static readonly object SaveGuardLock = new object();
+        private static readonly HashSet<PendingSave> InFlightSaves = new HashSet<PendingSave>();
         private static ModPackConfig _config;
         private static string _savesRoot, _nativeRoot, _loadingDirectory;
         private static string _lastLoadError = "";
@@ -113,11 +139,20 @@ namespace IFZ.ModPack
             public string CoopSnapshot;
             public bool ClearCoopSnapshot;
             public string SavesRoot, NativeRoot;
-            public int Generation, Consumed;
+            public int Generation, Consumed, Finished;
             public Action CompleteSaveNotice;
         }
 
+        private sealed class SaveScope
+        {
+            public PendingSave Previous, Pending;
+        }
+
         public static string LastLoadError { get { return _lastLoadError; } }
+        internal static bool NativeSaveInProgress
+        {
+            get { lock (SaveGuardLock) return InFlightSaves.Count != 0; }
+        }
 
         public static int Apply(ModPackConfig config)
         {
@@ -133,7 +168,7 @@ namespace IFZ.ModPack
             if (handler != null)
             {
                 applied += Patch(handler.GetMethod("SaveGame", BindingFlags.Public | BindingFlags.Static),
-                    "NativeSaveScopedPrefix", "NativeSaveTaskPostfix");
+                    "NativeSaveScopedPrefix", "NativeSaveTaskPostfix", "NativeSaveFinalizer");
                 applied += Patch(handler.GetMethod("Init", BindingFlags.Public | BindingFlags.Static),
                     null, "NativeInitPostfix");
                 applied += Patch(handler.GetMethod("MarkLoadingSaveAsFinished", BindingFlags.Public | BindingFlags.Static),
@@ -157,11 +192,12 @@ namespace IFZ.ModPack
             return applied;
         }
 
-        private static int Patch(MethodBase target, string prefix, string postfix)
+        private static int Patch(MethodBase target, string prefix, string postfix, string finalizer = null)
         {
             if (target == null) return 0;
             Harmony.Patch(target, prefix == null ? null : new HarmonyMethod(typeof(GameplayPersistence).GetMethod(prefix)),
-                postfix == null ? null : new HarmonyMethod(typeof(GameplayPersistence).GetMethod(postfix)));
+                postfix == null ? null : new HarmonyMethod(typeof(GameplayPersistence).GetMethod(postfix)), null,
+                finalizer == null ? null : new HarmonyMethod(typeof(GameplayPersistence).GetMethod(finalizer)));
             return 1;
         }
 
@@ -174,6 +210,9 @@ namespace IFZ.ModPack
 
         public static void NativeSavePrefix()
         {
+            // A save may be the first callback after installing into an already loaded
+            // world. Restore its sidecars before freezing the matching native snapshot.
+            Tick();
             PendingSave pending = null;
             if (_config != null && _config.Enabled)
             {
@@ -186,6 +225,7 @@ namespace IFZ.ModPack
                         Generation = Volatile.Read(ref _generation),
                         CompleteSaveNotice = NetPatches.BeginHostSaveNotice()
                     };
+                    lock (SaveGuardLock) InFlightSaves.Add(pending);
                 }
                 catch (Exception e) { ModPackLog.Warn("save roots could not be resolved: " + e.Message); }
                 try
@@ -195,7 +235,8 @@ namespace IFZ.ModPack
                     {
                         Infection = InfectionControl.Capture(now), Veterancy = VeterancyControl.Capture(now),
                         Specialization = SpecControl.Capture(), Faction = FactionControl.Capture(),
-                        Minefield = MinefieldControl.Capture(now)
+                        Minefield = MinefieldControl.Capture(now),
+                        Security = SecurityPatches.Capture(), Contracts = ContractBoard.Capture()
                     };
                     Validate(progress);
                     if (pending != null) pending.Progress = progress;
@@ -217,27 +258,54 @@ namespace IFZ.ModPack
 
         public static void NativeSaveScopedPrefix(out object __state)
         {
-            __state = CurrentSave.Value;
+            var scope = new SaveScope { Previous = CurrentSave.Value };
+            __state = scope;
             NativeSavePrefix();
+            scope.Pending = CurrentSave.Value;
         }
 
         public static void NativeSaveScopedPostfix(object __state)
         {
             // SaveGame returns its Task before the first incomplete await finishes. Its
             // ExecutionContext retains the snapshot while the caller regains its prior scope.
-            CurrentSave.Value = __state as PendingSave;
+            SaveScope scope = __state as SaveScope;
+            CurrentSave.Value = scope == null ? __state as PendingSave : scope.Previous;
         }
 
         public static void NativeSaveTaskPostfix(object __state, Task<bool> __result)
         {
-            PendingSave pending = CurrentSave.Value;
+            SaveScope scope = __state as SaveScope;
+            PendingSave pending = scope == null ? CurrentSave.Value : scope.Pending;
             NativeSaveScopedPostfix(__state);
-            Action complete = pending == null ? null : pending.CompleteSaveNotice;
-            if (complete == null || __result == null) return;
+            if (pending == null) return;
+            if (__result == null) { CompleteSave(pending); return; }
             // SaveGame can fault before constructing OnSavedSignal (for example during
             // native cleanup). Observe completion without replacing or consuming its Task.
-            __result.ContinueWith(delegate(Task<bool> task) { complete(); }, CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            try
+            {
+                __result.ContinueWith(delegate(Task<bool> task) { CompleteSave(pending); }, CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+            catch { CompleteSave(pending); throw; }
+        }
+
+        public static Exception NativeSaveFinalizer(object __state, Exception __exception)
+        {
+            if (__exception != null)
+            {
+                SaveScope scope = __state as SaveScope;
+                PendingSave pending = scope == null ? CurrentSave.Value : scope.Pending;
+                NativeSaveScopedPostfix(__state);
+                CompleteSave(pending);
+            }
+            return __exception;
+        }
+
+        private static void CompleteSave(PendingSave pending)
+        {
+            if (pending == null || Interlocked.Exchange(ref pending.Finished, 1) != 0) return;
+            lock (SaveGuardLock) InFlightSaves.Remove(pending);
+            if (pending.CompleteSaveNotice != null) pending.CompleteSaveNotice();
         }
 
         public static void NativeSavedPostfix(bool result, string targetSaveFolderPath)
@@ -245,7 +313,7 @@ namespace IFZ.ModPack
             PendingSave pending = CurrentSave.Value;
             CurrentSave.Value = null;
             if (pending == null || Interlocked.Exchange(ref pending.Consumed, 1) != 0) return;
-            if (pending.CompleteSaveNotice != null) pending.CompleteSaveNotice();
+            CompleteSave(pending);
             if (pending.Generation != Volatile.Read(ref _generation) || !result) return;
             string directory;
             try
@@ -375,6 +443,8 @@ namespace IFZ.ModPack
                 if (config.Specialization != null && config.Specialization.Enabled) SpecControl.Restore(progress.Specialization, index);
                 if (config.Faction != null && config.Faction.Enabled) FactionControl.Restore(progress.Faction, day, config.Faction);
                 if (config.Minefield != null && config.Minefield.Enabled) MinefieldControl.Restore(progress.Minefield, now);
+                if (config.Security != null && config.Security.Enabled) SecurityPatches.Restore(progress.Security, day, config.Security);
+                if (config.Contracts != null && config.Contracts.Enabled) ContractBoard.Restore(progress.Contracts, now, day, config.Contracts);
                 return true;
             }
             catch (Exception e)
@@ -403,20 +473,21 @@ namespace IFZ.ModPack
 
         public static void ResetSession()
         {
+            // Only a native world boundary retires outstanding save identities. Loading
+            // sidecar state into the same world must not release its active save guard.
+            lock (SaveGuardLock) InFlightSaves.Clear();
             ResetState(_config);
             NetCoop.ResetSaveState();
             PerformanceHooks.ResetSession();
             GameplayPatches.ResetSession();
             CombatPatches.ResetSession();
             NoisePatches.ResetSession();
-            SecurityPatches.ResetSession();
             RationingPatches.ResetSession();
             ColonyEventPatches.ResetSession();
             WeatherPatches.ResetSession();
             LogisticsPatches.ResetSession();
             ExpeditionPatches.ResetSession();
             DisturbancePatches.ResetSession();
-            ContractPatches.ResetSession();
             DecoyPatches.ResetSession();
             BaseDamagePatches.ResetSession();
             MoralePatches.ResetSession();
@@ -430,6 +501,8 @@ namespace IFZ.ModPack
             SpecPatches.ResetSession();
             FactionPatches.ResetSession();
             MinefieldPatches.ResetSession();
+            SecurityPatches.ResetSession();
+            ContractPatches.ResetSession();
             if (config != null && config.Enabled && config.Faction != null && config.Faction.Enabled)
                 FactionControl.Seed(config.Faction);
         }
@@ -511,6 +584,27 @@ namespace IFZ.ModPack
                         || !Finite(entry.Radius) || entry.Radius <= 0f || !Nonnegative(entry.Damage)
                         || !Nonnegative(entry.ArmRemaining))
                         throw new InvalidDataException("Invalid saved mine");
+            }
+            SecurityProgress security = data.Security;
+            if (security != null && (!Nonnegative(security.Rating) || security.LairsCleared < 0
+                || security.Breaches < 0 || security.RaidsCalledOff < 0 || security.LastDecayDay < -1))
+                throw new InvalidDataException("Invalid security progress");
+            ContractProgress contracts = data.Contracts;
+            if (contracts != null)
+            {
+                if (contracts.LastDay < -1 || contracts.NextIssueDay < 0 || contracts.Issued < 0
+                    || contracts.Completed < 0 || contracts.Failed < 0
+                    || (long)contracts.Completed + contracts.Failed > contracts.Issued)
+                    throw new InvalidDataException("Invalid contract progress");
+                ContractProgressEntry entry = contracts.Active;
+                if (entry != null && (entry.Kind < (int)ContractKind.StoreFood || entry.Kind > (int)ContractKind.HoldNights
+                    || entry.IssuedDay < 0 || entry.DueDay <= entry.IssuedDay || contracts.LastDay < entry.IssuedDay
+                    || contracts.NextIssueDay <= entry.IssuedDay
+                    || (long)contracts.Completed + contracts.Failed >= contracts.Issued
+                    || !Finite(entry.Target) || entry.Target <= 0f || !Nonnegative(entry.Baseline)
+                    || !Nonnegative(entry.Progress) || !Nonnegative(entry.RewardAmount)
+                    || entry.RewardResource != ContractBoard.RewardResourceFor((ContractKind)entry.Kind)))
+                    throw new InvalidDataException("Invalid saved contract");
             }
         }
 

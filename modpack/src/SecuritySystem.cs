@@ -109,6 +109,22 @@ namespace IFZ.ModPack
             _lastDecayDay = -1;
         }
 
+        internal static SecurityProgress Capture()
+        {
+            return new SecurityProgress { Rating = _security, LairsCleared = _lairs,
+                Breaches = _breaches, RaidsCalledOff = _calledOff, LastDecayDay = _lastDecayDay };
+        }
+
+        internal static void Restore(SecurityProgress progress, int day, SecuritySection settings)
+        {
+            Reset();
+            if (progress == null) return;
+            _security = SecurityMath.Saturate(progress.Rating, settings.SecurityCap);
+            _lairs = progress.LairsCleared; _breaches = progress.Breaches; _calledOff = progress.RaidsCalledOff;
+            _lastDecayDay = progress.LastDecayDay;
+            DecayToDay(day, settings);
+        }
+
         /// <summary>Seed the rating from a save's already-cleared lairs (called on first tick).</summary>
         public static void SeedFromCleared(int cleared, SecuritySection s)
         {
@@ -179,6 +195,22 @@ namespace IFZ.ModPack
             SecurityControl.Reset();
             _seeded = false;
             _controller = null;
+        }
+
+        internal static void Restore(SecurityProgress progress, int day, SecuritySection settings)
+        {
+            SecurityControl.Restore(progress, day, settings);
+            // A saved zero is still authoritative: historical lairs cannot refund spent rating.
+            _seeded = progress != null;
+        }
+
+        internal static SecurityProgress Capture()
+        {
+            // Legacy worlds may be saved again before their hideout controller is ready.
+            // Keep that initialization pending rather than persisting an invented zero.
+            return _seeded || SecurityControl.Security != 0f || SecurityControl.LairsCleared != 0
+                || SecurityControl.Breaches != 0 || SecurityControl.RaidsCalledOff != 0
+                ? SecurityControl.Capture() : null;
         }
 
         public static int Apply(ModPackConfig cfg)

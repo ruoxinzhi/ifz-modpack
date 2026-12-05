@@ -127,9 +127,10 @@ namespace IFZ.ModPack
         private static Type _selectorType;
         private static Type _targetSelectorType;
         private static Type _characterType;
-        private static FieldInfo _opponentField;   // OpponentSelector._targetCharacter (private field)
         private static FieldInfo _characterField;  // OpponentSelector._character (private field)
         private static MethodInfo _getPosition;    // Character.Position property getter
+        private static MethodInfo _isThreat;       // Character.IsAThreat(Group)
+        private static MethodInfo _canAttack;      // OpponentSelector.CanAttack(ICharacter)
 
         public static bool Applied { get { return _applied; } }
         public static int HookCount { get; private set; }
@@ -149,22 +150,26 @@ namespace IFZ.ModPack
             _selectorType = ReflectionUtil.FindType("Gameplay.Units.Characters.OpponentSelector");
             _targetSelectorType = ReflectionUtil.FindType("Gameplay.Units.Enemy.TargetSelector");
             _characterType = ReflectionUtil.FindType("Gameplay.Units.Characters.Character");
+            Type groupType = ReflectionUtil.FindType("Gameplay.Units.Group");
+            if (_characterType != null && groupType != null) _isThreat = _characterType.GetMethod("IsAThreat",
+                BindingFlags.Public | BindingFlags.Instance, null, new[] { groupType }, null);
 
             int applied = 0;
 
             // Rule 1: soldier return-fire. postfix the public SelectTarget so we can swap the
-            // result; _targetCharacter/_character are private fields on the selector.
+            // result; LastAttackedBy belongs to the selector's owning character.
             if (s.ReturnFire && _selectorType != null && _characterType != null)
             {
-                _opponentField = _selectorType.GetField("_targetCharacter",
-                    BindingFlags.NonPublic | BindingFlags.Instance);
                 _characterField = _selectorType.GetField("_character",
                     BindingFlags.NonPublic | BindingFlags.Instance);
                 _getPosition = CharacterPositionGetter(_characterType);
+                Type iCharacterType = ReflectionUtil.FindType("Gameplay.Units.Virtual.ICharacter");
+                if (iCharacterType != null) _canAttack = _selectorType.GetMethod("CanAttack",
+                    BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { iCharacterType }, null);
                 MethodInfo select = _selectorType.GetMethod("SelectTarget",
                     BindingFlags.Public | BindingFlags.Instance);
-                if (_opponentField != null && _characterField != null && _getPosition != null
-                    && select != null)
+                if (_characterField != null && _getPosition != null && _isThreat != null
+                    && _canAttack != null && select != null)
                 {
                     Harmony.Patch(select, null, new HarmonyMethod(typeof(NpcAiPatches)
                         .GetMethod("SelectTargetPostfix", BindingFlags.Public | BindingFlags.Static)));
@@ -219,9 +224,10 @@ namespace IFZ.ModPack
             _selectorType = null;
             _targetSelectorType = null;
             _characterType = null;
-            _opponentField = null;
             _characterField = null;
             _getPosition = null;
+            _isThreat = null;
+            _canAttack = null;
         }
 
         // ---- hooks ------------------------------------------------------------
@@ -234,16 +240,22 @@ namespace IFZ.ModPack
         public static void SelectTargetPostfix(object __instance, ref object __result)
         {
             if (_s == null || !NetPatches.WorldAuthority || !_s.ReturnFire || __result == null) return;
-            object attacker = null;
             try
             {
-                if (_opponentField != null) attacker = _opponentField.GetValue(__instance);
-                // Only consider an attacker that is a different, living target.
-                if (attacker == null || ReferenceEquals(attacker, __result)) return;
-                if (!GameBridge.Alive(attacker)) return;
-
                 object self = _characterField == null ? null : _characterField.GetValue(__instance);
-                Vector3 selfPos = PositionOf(self);
+                if (!GameBridge.Alive(self) || !object.Equals(GameBridge.Member(self, "IsSoldier"), true)
+                    || !GameplayPersistence.LiveCharacter(self, GameBridge.HealthOf(self))) return;
+                object attacker = GameBridge.Member(self, "LastAttackedBy");
+                if (attacker == null || ReferenceEquals(attacker, __result)) return;
+                if (!GameplayPersistence.LiveCharacter(attacker, GameBridge.HealthOf(attacker))) return;
+                object group = GameBridge.Member(attacker, "IGroup");
+                if (!GameBridge.Alive(group) || _isThreat == null || _canAttack == null
+                    || !object.Equals(_isThreat.Invoke(self, new[] { group }), true)
+                    || !object.Equals(_canAttack.Invoke(__instance, new[] { attacker }), true)) return;
+
+                object position = _getPosition == null ? null : _getPosition.Invoke(self, null);
+                if (!(position is Vector3)) return;
+                Vector3 selfPos = (Vector3)position;
                 float currentDist = DistanceTo(selfPos, __result);
                 float attackerDist = DistanceTo(selfPos, attacker);
                 if (currentDist < 0f || attackerDist < 0f) return;
@@ -313,17 +325,6 @@ namespace IFZ.ModPack
                 BindingFlags.Public | BindingFlags.Instance)?.GetGetMethod();
         }
 
-        private static Vector3 PositionOf(object character)
-        {
-            if (character == null || _getPosition == null) return Vector3.zero;
-            try
-            {
-                object p = _getPosition.Invoke(character, null);
-                return p is Vector3 ? (Vector3)p : Vector3.zero;
-            }
-            catch (Exception) { return Vector3.zero; }
-        }
-
         /// <summary>Distance from a position to any ITargetable-like object that exposes Position.</summary>
         private static float DistanceTo(Vector3 from, object target)
         {
@@ -379,7 +380,7 @@ namespace IFZ.ModPack
         /// <summary>Nearest visible group distance; -1 when unknown (fail-safe keeps vanilla flee).</summary>
         private static float NearestThreatDistance(object character)
         {
-            if (character == null) return -1f;
+            if (character == null || _isThreat == null) return -1f;
             object self = GameBridge.Member(character, "Position");
             if (!(self is Vector3 selfPos)) return -1f;
             object groups = GameBridge.Member(character, "VisibleByGroups");
@@ -390,8 +391,13 @@ namespace IFZ.ModPack
             {
                 foreach (object g in list)
                 {
+                    if (!GameBridge.Alive(g)) continue;
+                    MethodInfo isEmpty = GameBridge.Method(g.GetType(), "IsEmpty");
+                    if (isEmpty == null) return -1f;
+                    if (object.Equals(isEmpty.Invoke(g, null), true)
+                        || !object.Equals(_isThreat.Invoke(character, new[] { g }), true)) continue;
                     object pos = GameBridge.Member(g, "Position");
-                    if (!(pos is Vector3)) continue;
+                    if (!(pos is Vector3)) return -1f;
                     float d = Vector3.Distance(selfPos, (Vector3)pos);
                     if (best < 0f || d < best) best = d;
                 }

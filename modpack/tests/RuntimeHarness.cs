@@ -915,6 +915,49 @@ public static class Program
             UnityEngine.Application.dataPath = data;
             UnityEngine.Application.persistentDataPath = root;
             ModPackLog.InitializeOnMainThread();
+            if (Array.IndexOf(args, "--functional-infection-report-only") >= 0)
+            {
+                FunctionalInfectionReportRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--functional-movement-only") >= 0)
+            {
+                FunctionalMovementAuditRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--functional-structure-only") >= 0)
+            {
+                FunctionalStructureAuditRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--functional-native-only") >= 0)
+            {
+                FunctionalNativeAuditRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--functional-gameplay-only") >= 0)
+            {
+                FunctionalGameplayAuditRegressionTests.Run(Check);
+                GameplayLedgerPersistenceRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--economy-isolation-only") >= 0)
+            {
+                EconomyIsolationRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--room-audit-only") >= 0)
+            {
+                FunctionalRoomAuditRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
             if (Array.IndexOf(args, "--settlement-only") >= 0)
             {
                 FunctionalSettlementRegressionTests.Run(Check);
@@ -1477,10 +1520,10 @@ public static class Program
             Check("Stage 13 a bite opens an infection",
                   InfectionControl.Infect(h1, new object(), 0.5f, 0f, 60f, 60f, inf)
                   && InfectionControl.Count == 1, "count=" + InfectionControl.Count);
-            InfectionControl.AdvanceHour(0f, 60f, inf, () => 1f, () => false, null, null);
+            InfectionControl.AdvanceHour(0f, 60f, inf, () => 1f, patient => false, null, null);
             Check("Stage 13 infection incubates without symptoms",
                   Math.Abs(InfectionControl.Get(h1).Severity - 0.5f) < 0.001f, "");
-            InfectionControl.AdvanceHour(120f, 60f, inf, () => 1f, () => false, null, null);
+            InfectionControl.AdvanceHour(120f, 60f, inf, () => 1f, patient => false, null, null);
             Check("Stage 13 symptomatic infection worsens hourly",
                   Math.Abs(InfectionControl.Get(h1).Severity - 0.6f) < 0.001f,
                   "severity=" + InfectionControl.Get(h1).Severity);
@@ -1491,7 +1534,7 @@ public static class Program
             object h2 = new object();
             bool killed = false;
             InfectionControl.Infect(h2, new object(), 0.95f, 0f, 0f, 60f, inf);
-            InfectionControl.AdvanceHour(1000f, 60f, inf, () => 1f, () => false, null,
+            InfectionControl.AdvanceHour(1000f, 60f, inf, () => 1f, patient => false, null,
                                          delegate(object c) { killed = true; });
             Check("Stage 13 untreated infection kills at full severity",
                   killed && InfectionControl.Get(h2) == null && InfectionControl.TotalDeaths == 1,
@@ -1499,14 +1542,14 @@ public static class Program
 
             object h3 = new object();
             InfectionControl.Infect(h3, new object(), 0.3f, 0f, 0f, 60f, inf);
-            InfectionControl.AdvanceHour(1000f, 60f, inf, () => 0f, () => false, null, null);
+            InfectionControl.AdvanceHour(1000f, 60f, inf, () => 0f, patient => false, null, null);
             Check("Stage 13 light infections can burn out on their own",
                   InfectionControl.Get(h3) == null && InfectionControl.TotalCured == 1,
                   "cured=" + InfectionControl.TotalCured);
 
             object h4 = new object();
             InfectionControl.Infect(h4, new object(), 0.6f, 0f, 0f, 60f, inf);
-            InfectionControl.AdvanceHour(200f, 60f, inf, () => 1f, () => true, null, null);
+            InfectionControl.AdvanceHour(200f, 60f, inf, () => 1f, patient => true, null, null);
             Check("Stage 13 drugs shorten an active infection",
                   InfectionControl.Get(h4) != null
                   && InfectionControl.Get(h4).Severity < 0.45f
@@ -1916,7 +1959,8 @@ public static class Program
             wc.CurrentWeather.clouds = 100f;
             EnvironmentModel.Refresh(true);
             UnityEngine.Random.Value = 0f;
-            bool allowed = WeatherPatches.MisfirePrefix(null, null);
+            bool allowed = WeatherPatches.MisfirePrefix(null,
+                new Gameplay.Units.Equipment.Weapon { IsMelee = false });
             UnityEngine.Random.Value = 0f;
             Check("Stage 15 a blizzard can jam a shot",
                   !allowed && WeatherPatches.Misfires > 0, "allowed=" + allowed);
@@ -7815,6 +7859,15 @@ public static class Program
             InfectedRegressionTests.Run(Check);
             DefenceActionRegressionTests.Run(Check);
             FunctionalSettlementRegressionTests.Run(Check);
+            FunctionalRoomAuditRegressionTests.Run(Check);
+
+            FunctionalStructureAuditRegressionTests.Run(Check);
+            FunctionalNativeAuditRegressionTests.Run(Check);
+            FunctionalGameplayAuditRegressionTests.Run(Check);
+            FunctionalInfectionReportRegressionTests.Run(Check);
+            GameplayLedgerPersistenceRegressionTests.Run(Check);
+            EconomyIsolationRegressionTests.Run(Check);
+            FunctionalMovementAuditRegressionTests.Run(Check);
 
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");

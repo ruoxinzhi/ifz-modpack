@@ -21,6 +21,8 @@ internal static class BuildingBaselineRegressionTests
     {
         public List<Structure> Objects { get; } = new List<Structure>();
     }
+    private sealed class GatesContainer
+    { public List<Structure> Gates { get; } = new List<Structure>(); }
 
     public static void Run(Action<string, bool, string> check)
     {
@@ -144,6 +146,30 @@ internal static class BuildingBaselineRegressionTests
                     removalSent && !received.ContainsKey(removed.Id)
                     && received.TryGetValue(completed.Id, out completedCopy) && completedCopy.Done,
                     "积压更新不能漏掉拆除，也不能让完工先于对应创建生效");
+                var gates = new GatesContainer();
+                var gate = new Structure { Id = "native-gate", Draft = new Draft { Id = "bld_gate" },
+                    BuildWork = new Work { Progress = 0.3f }, transform = new Transform { position = new Vector3(8f, 0f, 9f) } };
+                gates.Gates.Add(gate); router.GatesController = gates; link.Sent.Clear();
+                typeof(NetPatches).GetMethod("SendBuildingBaseline", Static).Invoke(null, new object[] { newcomer });
+                bool gateCreated = false;
+                foreach (NetMessage packet in link.Sent)
+                    if (packet.Type == NetMsg.Buildings)
+                        foreach (BuildingOp op in NetCmd.DecBuildings(packet.Payload))
+                            gateCreated |= op.Key == gate.Id && op.Op == BuildingOp.OpCreate && !op.Done && op.Progress == 0.3f;
+                check("建筑初始同步：原生仅有Gates集合的大门完整保留创建及施工进度", gateCreated,
+                    "GatesController does not implement IObjectsContainer");
+                typeof(NetPatches).GetMethod("SyncBuildings", Static).Invoke(null, new object[] { 0.5f }); link.Sent.Clear();
+                gate.IsDone = true;
+                typeof(NetPatches).GetMethod("SyncBuildings", Static).Invoke(null, new object[] { 0.5f });
+                gates.Gates.Clear();
+                typeof(NetPatches).GetMethod("SyncBuildings", Static).Invoke(null, new object[] { 0.5f });
+                bool gateCompleted = false, gateRemoved = false;
+                foreach (NetMessage packet in link.Sent)
+                    if (packet.Type == NetMsg.Buildings)
+                        foreach (BuildingOp op in NetCmd.DecBuildings(packet.Payload))
+                            if (op.Key == gate.Id) { gateCompleted |= op.Op == BuildingOp.OpComplete; gateRemoved |= op.Op == BuildingOp.OpRemove; }
+                check("建筑持续同步：原生大门完工和拆除事件均送达客机", gateCompleted && gateRemoved,
+                    "completed=" + gateCompleted + " removed=" + gateRemoved);
             }
         }
         finally

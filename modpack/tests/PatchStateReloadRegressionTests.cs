@@ -85,7 +85,7 @@ internal static class PatchStateReloadRegressionTests
         UnityEngine.Object.Destroy(person);
         int doses = 0, deaths = 0, damageCalls = 0;
         InfectionControl.AdvanceHour(300f, 60f, settings, () => 1f,
-            () => { doses++; return true; }, (target, amount) => { damageCalls++; },
+            patient => { doses++; return true; }, (target, amount) => { damageCalls++; },
             target => { deaths++; });
         check("Gameplay lifecycle: a destroyed resident cannot consume drugs or die again from infection",
             InfectionControl.Count == 0 && doses == 0 && deaths == 0

@@ -334,6 +334,7 @@ internal static class GuestFlowRegressionTests
     }
     private static void NativeReadiness(Action<string, bool, string> check)
     {
+        NetOrders.Active = () => true;
         NetOrders.GuestMode = () => true; NetOrders.CanSend = () => false;
         bool move = NetOrders.MoveSelectedPrefix(null, new UnityEngine.Vector3());
         bool intent = NetOrders.IntentPrefix(null, null, null);

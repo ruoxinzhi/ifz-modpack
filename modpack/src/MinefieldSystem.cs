@@ -369,7 +369,8 @@ namespace IFZ.ModPack
         {
             PlayExplosion(mine.Pos);
             List<object> groups = GroupsNear(mine.Pos, mine.Radius);
-            int kills = 0;
+            var targets = new List<object>();
+            var seen = new HashSet<object>();
             for (int i = 0; i < groups.Count; i++)
             {
                 IEnumerable characters;
@@ -377,21 +378,25 @@ namespace IFZ.ModPack
                 catch (Exception) { continue; }
                 if (characters == null) continue;
                 foreach (object ch in characters)
+                    if (ch != null && seen.Add(ch)) targets.Add(ch);
+            }
+
+            // Native OnDeath removes people and empty groups synchronously. Freeze all victims first.
+            int kills = 0;
+            foreach (object ch in targets)
+            {
+                try
                 {
-                    if (ch == null) continue;
-                    try
-                    {
-                        object health = _healthProp.GetValue(ch, null);
-                        if (health == null) continue;
-                        float before = _hpProp == null ? 1f : Convert.ToSingle(_hpProp.GetValue(health, null));
-                        if (before <= 0f) continue;
-                        _subtractHp.Invoke(health, new object[] {
-                            mine.Damage, _enemyReason, null, true });
-                        float after = _hpProp == null ? 0f : Convert.ToSingle(_hpProp.GetValue(health, null));
-                        if (before > 0f && after <= 0f) kills++;
-                    }
-                    catch (Exception) { }
+                    object health = _healthProp.GetValue(ch, null);
+                    if (health == null) continue;
+                    float before = _hpProp == null ? 1f : Convert.ToSingle(_hpProp.GetValue(health, null));
+                    if (before <= 0f) continue;
+                    _subtractHp.Invoke(health, new object[] {
+                        mine.Damage, _enemyReason, null, true });
+                    float after = _hpProp == null ? 0f : Convert.ToSingle(_hpProp.GetValue(health, null));
+                    if (before > 0f && after <= 0f) kills++;
                 }
+                catch (Exception) { }
             }
             return kills;
         }

@@ -154,7 +154,10 @@ namespace IFZ.ModPack
         {
             IEnumerable objects = null;
             try { objects = _objects.GetValue(controller, null) as IEnumerable; }
-            catch (Exception) { return; }
+            catch (Exception) { }
+            // GatesController is the native placeable exception: it exposes Gates,
+            // but does not implement IObjectsContainer.
+            if (objects == null) objects = GameBridge.Member(controller, "Gates") as IEnumerable;
             if (objects == null) return;
             foreach (object item in objects)
             {
