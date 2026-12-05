@@ -79,6 +79,7 @@ internal static class UiPresentationPolishRegressionTests
             ReadingAnchor(check, (UiRect)native.transform);
             DiplomacyAnchor(check);
             FullPlayerIdentity(check);
+            CompactPlayerTargets(check, (UiRect)native.transform);
         }
         finally { UiArtAuditRegressionTests.Input.DeferActivation = false; NetPeerRegistry.ApplyRoster(peers); }
     }
@@ -105,6 +106,16 @@ internal static class UiPresentationPolishRegressionTests
                 && (NetView.BoardRows + 2) * 1.25f * map.fontSize <= bounds.sizeDelta.y - 4,
             "grid font=" + map.fontSize + " area=" + bounds.sizeDelta.x + "x" + bounds.sizeDelta.y);
         surface.sizeDelta = new Vector2(1280, 900); Call("FitPanel");
+        NetView.ShowChat(new string('界', 4096));
+        board = NetView.BuildBoard(null, false, 0, 0, true, 1, 15); Call("RefreshSituation", true);
+        var boundedFooter = (Label)Get("_situationFooter");
+        check("UI polish: oversized tactical chat is capped by the actual footer rectangle",
+            boundedFooter.text.EndsWith(UiText.Ellipsis)
+                && Math.Ceiling(UiText.WidthEm(UiText.StripTags(boundedFooter.text)) / ((764f - 4f) / boundedFooter.fontSize))
+                    * boundedFooter.fontSize * 1.25f <= 94f - 4f
+                && board.Footer.Contains(new string('界', 4096)),
+            "the full report and compact footer have distinct, verified presentation budgets");
+        NetView.ShowChat("");
         NetMenus.Hosting = () => true;
     }
 
@@ -157,16 +168,27 @@ internal static class UiPresentationPolishRegressionTests
         var closed = (UiArtAuditRegressionTests.Input)Get("_chatInput");
         NetMenus.Close(); closed.CompleteActivation(); Call("TickInput");
         check("UI polish: closing chat cancels a pending input focus restoration",
-            closed.selectionAnchorPosition == closed.text.Length,
+            !closed.isFocused && !closed.ActivationPending,
             "an obsolete restoration cannot run after the room panel has closed");
         UiArtAuditRegressionTests.Input.DeferActivation = false;
         NetMenus.Open();
+        var editing = (UiArtAuditRegressionTests.Input)Get("_chatInput"); editing.isFocused = true;
+        UiArtAuditRegressionTests.Input.DeferActivation = true;
+        Call("RebuildPanel");
+        var interrupted = (UiArtAuditRegressionTests.Input)Get("_chatInput");
+        var popup = BindPopup(); DecisionPanel.ShowMessage("原生窗口正在等待操作。", "原生通知", "知道了", null);
+        Call("TickInput"); interrupted.CompleteActivation();
+        check("UI polish: a native notification cancels deferred chat activation",
+            popup.Open && !interrupted.isFocused && !interrupted.ActivationPending,
+            "chat restoration must not take keyboard focus from a native modal");
+        popup.Press("知道了"); UiArtAuditRegressionTests.Input.DeferActivation = false;
         var spaced = (UiArtAuditRegressionTests.Input)Get("_chatInput");
         spaced.text = "  正在编辑的消息  "; spaced.isFocused = true;
         spaced.caretPosition = spaced.selectionAnchorPosition = spaced.selectionFocusPosition = 2;
         Call("RebuildPanel");
         check("UI polish: rebuilding chat preserves draft whitespace and its caret position",
-            ((UiArtAuditRegressionTests.Input)Get("_chatInput")).text == "  正在编辑的消息  ",
+            ((UiArtAuditRegressionTests.Input)Get("_chatInput")).text == "  正在编辑的消息  "
+                && ((UiArtAuditRegressionTests.Input)Get("_chatInput")).caretPosition == 2,
             "draft storage must preserve what the player is editing before submission");
         Call("StepChatPage", 1);
         string read = ((Label)Get("_chatHistoryLabel")).text;
@@ -237,5 +259,19 @@ internal static class UiPresentationPolishRegressionTests
             button != null && popup.Open && popup.Body.Contains(peer.Name),
             "an ellipsis may shorten the row but must not hide the player's identity permanently");
         popup.Press("知道了"); NetMenus.Open();
+    }
+
+    private static void CompactPlayerTargets(Action<string, bool, string> check, UiRect surface)
+    {
+        surface.sizeDelta = new Vector2(640, 480); Call("FitPanel");
+        var rows = UiGo.All.Where(go => go.activeInHierarchy && go.name == "Player identity")
+            .Select(go => (UiRect)go.transform).OrderByDescending(rect => rect.anchoredPosition.y).ToList();
+        bool separate = rows.Count == 8;
+        for (int i = 1; i < rows.Count; i++)
+            separate &= rows[i - 1].anchoredPosition.y - rows[i - 1].sizeDelta.y / 2f
+                >= rows[i].anchoredPosition.y + rows[i].sizeDelta.y / 2f + 1f;
+        check("UI polish: compact eight-player identity controls never overlap adjacent rows",
+            separate, "a minimum click target must respect the fixed row slot; rows=" + rows.Count);
+        surface.sizeDelta = new Vector2(1280, 900); Call("FitPanel");
     }
 }

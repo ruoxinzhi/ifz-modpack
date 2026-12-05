@@ -21,11 +21,11 @@ namespace IFZ.ModPack
             ApplyOne(label, scale);
         }
 
-        internal static void RegisterControl(object button, float height, float scale)
+        internal static void RegisterControl(object button, float height, float scale, float maximum = float.PositiveInfinity)
         {
             if (button == null) return;
             Controls.Remove(button);
-            Controls.Add(button, new Size { Original = height, Minimum = 32f });
+            Controls.Add(button, new Size { Original = height, Minimum = 32f, Maximum = maximum });
             ApplyControl(button, scale);
         }
 
@@ -37,7 +37,7 @@ namespace IFZ.ModPack
             object rect = NativeSkin.FindMember(go, "transform");
             object delta = NativeSkin.FindMember(rect, "sizeDelta");
             if (delta == null) return;
-            NativeSkin.Set(delta, "y", Math.Max(size.Original, size.Minimum / Math.Max(.1f, scale)));
+            NativeSkin.Set(delta, "y", Math.Min(size.Maximum, Math.Max(size.Original, size.Minimum / Math.Max(.1f, scale))));
             NativeSkin.Set(rect, "sizeDelta", delta);
         }
 

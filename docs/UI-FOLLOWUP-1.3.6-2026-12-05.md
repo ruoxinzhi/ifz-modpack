@@ -1,5 +1,7 @@
 # 1.3.6 UI 补修与专项复核
 
+后续深度修复、原生资源布局核对及最新候选结果见 [UI 深度修复报告](UI-PRESENTATION-1.3.6-2026-12-05.md)。
+
 ## 基线与范围
 
 - 基线：`main` / `37712f0`（`Fix 1.3.6 native UI feedback and multiplayer confirmations`）。开始时仅三个已授权的 UI 回归测试文件未提交。

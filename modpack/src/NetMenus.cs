@@ -1033,7 +1033,7 @@ namespace IFZ.ModPack
 
         private static void ClearBodyBindings()
         {
-            _chatEdit = null;
+            CancelChatEdit();
             _chatHistoryLabel = _chatInput = _chatSendLabel = _sendChatButton = null;
             _chatPageLabel = _chatOlderButton = _chatNewerButton = null;
             _identityLabel = _territoryLabel = _copyButton = _roomCodeLabel = null;
@@ -1198,7 +1198,7 @@ namespace IFZ.ModPack
 
         private static ChatEditState CaptureChatEdit()
         {
-            if (_tab != 6 || !PanelOpen || DecisionPanel.Active || !NativeMount.Alive(_chatInput)) return null;
+            if (_tab != 6 || !PanelOpen || DecisionPanel.InputBlocked || !NativeMount.Alive(_chatInput)) return null;
             if (_chatEdit != null && ReferenceEquals(_chatEdit.Input, _chatInput)
                 && UnityEngine.Time.unscaledTime < _chatEdit.Expires) return _chatEdit;
             if (!Equals(getMember(_chatInput, "isFocused"), true)) return null;
@@ -1221,9 +1221,9 @@ namespace IFZ.ModPack
         {
             ChatEditState edit = _chatEdit;
             if (edit == null) return;
-            if (_tab != 6 || !PanelOpen || DecisionPanel.Active || !ReferenceEquals(edit.Input, _chatInput)
+            if (_tab != 6 || !PanelOpen || DecisionPanel.InputBlocked || !ReferenceEquals(edit.Input, _chatInput)
                 || !NativeMount.Alive(edit.Input) || UnityEngine.Time.unscaledTime >= edit.Expires)
-            { _chatEdit = null; return; }
+            { CancelChatEdit(); return; }
             // TMP activates in LateUpdate and moves the caret; restore only after that activation.
             if (!Equals(getMember(edit.Input, "isFocused"), true)) return;
             int length = ReadInput(edit.Input).Length;
@@ -1233,9 +1233,19 @@ namespace IFZ.ModPack
             _chatEdit = null;
         }
 
+        private static void CancelChatEdit()
+        {
+            ChatEditState edit = _chatEdit;
+            _chatEdit = null;
+            if (edit == null || !NativeMount.Alive(edit.Input)) return;
+            MethodInfo deactivate = edit.Input.GetType().GetMethod("DeactivateInputField", new[] { typeof(bool) });
+            if (deactivate != null) deactivate.Invoke(edit.Input, new object[] { false });
+            else edit.Input.GetType().GetMethod("DeactivateInputField", Type.EmptyTypes)?.Invoke(edit.Input, null);
+        }
+
         public static void ClearChatDraft()
         {
-            _chatEdit = null;
+            CancelChatEdit();
             _chatDraft = "";
             _chatPendingId = 0;
             _chatSubmitted = _chatSendStatus = "";
@@ -1875,7 +1885,7 @@ namespace IFZ.ModPack
         public static void Close()
         {
             RememberChatDraft();
-            _chatEdit = null;
+            CancelChatEdit();
             NetView.SetBoardOpen(false);
             if (_root == null) return;
             SetActive(_root, false);
@@ -2304,7 +2314,8 @@ namespace IFZ.ModPack
                     if (!Run(onClick) && revision == _feedbackRevision) ShowRoomFeedback("操作未提交，请重试。");
                 });
                 Set(btn, "interactable", wired);
-                NativeTypography.RegisterControl(btn, h, _panelTextScale);
+                // Dense rows are 42 units apart; leave a gap instead of expanding hit areas into a neighbour.
+                NativeTypography.RegisterControl(btn, h, _panelTextScale, Math.Max(h, 40f));
                 NativeButtonState.Attach(btn, image, txt, selected);
             }
             return go;

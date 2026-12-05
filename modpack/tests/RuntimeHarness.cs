@@ -967,6 +967,7 @@ public static class Program
             if (Array.IndexOf(args, "--native-dialog-only") >= 0)
             {
                 NativeDialogOverhaulRegressionTests.Run(Check);
+                NativePopupLayoutRegressionTests.Run(Check);
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
             }
@@ -999,6 +1000,7 @@ public static class Program
                 UiArtAuditRegressionTests.Run(Check);
                 NativeButtonStateRegressionTests.Run(Check);
                 NativeDialogOverhaulRegressionTests.Run(Check);
+                NativePopupLayoutRegressionTests.Run(Check);
                 HudVisualRegressionTests.Run(Check);
                 TitleLobbyRegressionTests.Run(Check);
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
@@ -3952,15 +3954,9 @@ public static class Program
                   chat31.Contains("房里说：借个火") && chat31.Contains("和平"), "");
             NetView.ShowChat(new string('x', 4096));
             string longChatBoard31 = NetView.BoardText(blips31, true, 0f, 0f, true, 1.5f, 42f);
-            int longChatWrappedLines31 = 0;
-            string[] longChatRows31 = longChatBoard31.Split('\n');
-            for (int i = 0; i < longChatRows31.Length; i++)
-                longChatWrappedLines31 += Math.Max(1, (int)Math.Ceiling(
-                    UiText.WidthEm(UiText.StripTags(longChatRows31[i])) / (540f / 12f)));
-            Check("Stage 31 oversized chat stays inside the fixed tactics page",
-                  longChatWrappedLines31 <= 28,
-                  "the 540x430 text area cannot grow into dozens of clipped lines; lines="
-                  + longChatWrappedLines31);
+            Check("Stage 31 the complete tactics report retains long chat for native pagination",
+                  longChatBoard31.Contains(new string('x', 4096)),
+                  "the report retains data; the production footer caps its own destination and native details paginate");
             NetView.ShowChat("");
             NetView.Reset();
 

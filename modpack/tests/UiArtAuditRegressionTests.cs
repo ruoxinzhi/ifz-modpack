@@ -108,6 +108,7 @@ internal static class UiArtAuditRegressionTests
     internal sealed class Input : Part
     {
         internal static bool DeferActivation;
+        internal bool ActivationPending;
         public string text { get; set; } = "";
         public UiRect textViewport { get; set; }
         public Label textComponent { get; set; }
@@ -119,12 +120,15 @@ internal static class UiArtAuditRegressionTests
         public int caretPosition { get; set; }
         public int selectionAnchorPosition { get; set; }
         public int selectionFocusPosition { get; set; }
-        public void ActivateInputField() { if (!DeferActivation) CompleteActivation(); }
+        public void ActivateInputField() { ActivationPending = true; if (!DeferActivation) CompleteActivation(); }
         internal void CompleteActivation()
         {
+            if (!ActivationPending) return;
+            ActivationPending = false;
             isFocused = true;
             caretPosition = selectionAnchorPosition = selectionFocusPosition = text.Length;
         }
+        public void DeactivateInputField(bool clearSelection = false) { ActivationPending = isFocused = false; }
         public SubmitEvent onSubmit { get; } = new SubmitEvent();
     }
     internal sealed class UiGo : UnityEngine.Object

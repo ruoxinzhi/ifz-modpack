@@ -112,6 +112,8 @@ namespace IFZ.ModPack
 
         public static bool Active
         { get { return _current != null && (!_nativeUnavailable || _recoveryShowing); } }
+        internal static bool InputBlocked
+        { get { return Active || BindPopup() && NativeBusy(); } }
         public static Decision Current { get { return _current; } }
         public static string Text { get { return _text; } }
         public static int Pending { get { return Queue.Count + (_current != null ? 1 : 0); } }

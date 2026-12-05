@@ -107,6 +107,13 @@ def main():
         if line.startswith("FAIL"):
             check("harness assertion", False, line)
 
+    ui = run([str(SDK), str(HARNESS_DLL), "--ui-art-only"])
+    ui_out = (ui.stdout or "") + (ui.stderr or "")
+    print(ui_out.rstrip())
+    check("Native UI presentation and interaction regression",
+          ui.returncode == 0 and "HARNESS: PASS (0 failures)" in ui_out,
+          "%d executed assertions" % sum(line.startswith("PASS  ") for line in ui_out.splitlines()))
+
     p = run([sys.executable, "-B", str(TESTS / "test_lobby_room_identity.py")])
     check("multi-room lobby identity HTTP / restart / validation", p.returncode == 0,
           ((p.stdout or "") + (p.stderr or ""))[-1400:] if p.returncode else "3 / 3")
@@ -137,6 +144,9 @@ def main():
     co = (p.stdout or "") + (p.stderr or "")
     check("net472 plugin compile", p.returncode == 0 and "OK:" in co,
           [l for l in co.splitlines() if l.startswith("OK:")][:1].__str__())
+    p = run([sys.executable, str(MOD / "tools" / "build_manifest.py")])
+    check("delivery manifest matches the freshly compiled candidate", p.returncode == 0,
+          "refreshed after compile" if p.returncode == 0 else ((p.stdout or "") + (p.stderr or ""))[-1200:])
 
     # Preset / biome generator (F-004).
     p = run([sys.executable, str(MOD / "tools" / "build_presets.py")])
@@ -3698,6 +3708,7 @@ def main():
         "checks": results, "passed": passed, "total": len(results),
         "all_passed": passed == len(results),
         "harness_output": harness_out,
+        "ui_output": ui_out,
     }, indent=2, ensure_ascii=False), encoding="utf-8")
     print("\nREGRESSION:", "PASS" if passed == len(results) else "FAIL",
           passed, "/", len(results), "->", REPORT.name)
