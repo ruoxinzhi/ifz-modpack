@@ -80,6 +80,7 @@ internal static class UiPresentationPolishRegressionTests
             DiplomacyAnchor(check);
             FullPlayerIdentity(check);
             CompactPlayerTargets(check, (UiRect)native.transform);
+            AdminTargets(check, (UiRect)native.transform);
         }
         finally { UiArtAuditRegressionTests.Input.DeferActivation = false; NetPeerRegistry.ApplyRoster(peers); }
     }
@@ -273,5 +274,70 @@ internal static class UiPresentationPolishRegressionTests
         check("UI polish: compact eight-player identity controls never overlap adjacent rows",
             separate, "a minimum click target must respect the fixed row slot; rows=" + rows.Count);
         surface.sizeDelta = new Vector2(1280, 900); Call("FitPanel");
+    }
+
+    private static void AdminTargets(Action<string, bool, string> check, UiRect surface)
+    {
+        var ids = (HashSet<string>)typeof(NetAdmin).GetField("BannedIds", Hidden).GetValue(null);
+        var names = (HashSet<string>)typeof(NetAdmin).GetField("BannedNames", Hidden).GetValue(null);
+        string[] savedIds = ids.ToArray(), savedNames = names.ToArray();
+        Action<string> savedUnban = NetMenus.Unban;
+        try
+        {
+            ids.Clear(); names.Clear();
+            for (int i = 1; i <= 8; i++) names.Add("placement-player-" + i);
+            string[] keys = NetAdmin.Keys().ToArray();
+            string clicked = null;
+            NetMenus.Unban = key => clicked = key;
+            Set("_tab", 3); ((int[])Get("ListPages"))[3] = 0; Call("RebuildPanel");
+            foreach (Vector2 size in new[] { new Vector2(1280, 900), new Vector2(720, 640),
+                new Vector2(640, 480), new Vector2(1280, 900) })
+            {
+                surface.sizeDelta = size; Call("FitPanel");
+                var rows = AdminRows();
+                bool separate = rows.Count == 8, correctTargets = separate;
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    UiRect row = rows[i];
+                    float bottom = row.anchoredPosition.y - row.sizeDelta.y / 2f;
+                    if (i + 1 < rows.Count)
+                        separate &= bottom >= rows[i + 1].anchoredPosition.y + rows[i + 1].sizeDelta.y / 2f + 1f;
+                    foreach (float y in new[] { row.anchoredPosition.y, bottom + 1f })
+                    {
+                        // Later siblings win raycasts where two button rectangles overlap.
+                        UiRect hit = AdminRows().LastOrDefault(rect => y <= rect.anchoredPosition.y + rect.sizeDelta.y / 2f
+                            && y >= rect.anchoredPosition.y - rect.sizeDelta.y / 2f);
+                        clicked = null;
+                        (hit?.gameObject.GetComponent(typeof(Button)) as Button)?.onClick.Invoke();
+                        correctTargets &= clicked == keys[i];
+                    }
+                }
+                string viewport = size.x + "x" + size.y;
+                check("UI placement: all eight admin buttons remain separated at " + viewport,
+                    separate && rows.All(rect => rect.anchoredPosition.y + rect.sizeDelta.y / 2f <= 102f
+                        && rect.anchoredPosition.y - rect.sizeDelta.y / 2f >= -239f),
+                    "scaled click surfaces must fit between the heading and footer; rows=" + rows.Count);
+                check("UI placement: admin row edges act on the displayed player at " + viewport,
+                    correctTargets, "clicks near a row edge must never unban its neighbour");
+                if (size.x == 1280)
+                    check("UI placement: enlarging admin restores its original button height",
+                        rows.Count == 8 && rows.All(rect => Math.Abs(rect.sizeDelta.y - 32f) < .001f),
+                        "minimum click-target compensation cannot accumulate across resizes");
+            }
+        }
+        finally
+        {
+            ids.Clear(); foreach (string id in savedIds) ids.Add(id);
+            names.Clear(); foreach (string name in savedNames) names.Add(name);
+            NetMenus.Unban = savedUnban;
+        }
+    }
+
+    private static List<UiRect> AdminRows()
+    {
+        return UiGo.All.Where(go => go.activeInHierarchy).Select(go => go.GetComponent(typeof(Label)))
+            .OfType<Label>().Where(label => label.text == "解封")
+            .Select(label => (UiRect)label.gameObject.transform.parent)
+            .OrderByDescending(rect => rect.anchoredPosition.y).ToList();
     }
 }

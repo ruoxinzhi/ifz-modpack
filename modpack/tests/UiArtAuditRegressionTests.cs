@@ -18,10 +18,27 @@ internal static class UiArtAuditRegressionTests
     internal class UiTransform
     {
         public UiGo gameObject;
-        public UiTransform parent { get; set; }
+        private UiTransform _parent;
+        internal readonly List<UiTransform> Children = new List<UiTransform>();
+        public UiTransform parent
+        {
+            get { return _parent; }
+            set
+            {
+                if (ReferenceEquals(_parent, value)) return;
+                _parent?.Children.Remove(this);
+                _parent = value;
+                _parent?.Children.Add(this);
+            }
+        }
         public Vector3 localScale { get; set; } = new Vector3(1, 1, 1);
         public void SetParent(UiTransform value, bool keepWorld) { parent = value; }
-        public void SetAsLastSibling() { }
+        public void SetAsLastSibling()
+        {
+            if (_parent == null) return;
+            _parent.Children.Remove(this);
+            _parent.Children.Add(this);
+        }
     }
     internal sealed class UiRect : UiTransform
     {
@@ -145,7 +162,12 @@ internal static class UiArtAuditRegressionTests
         public object AddComponent(Type type)
         {
             if (type == typeof(Image) || type == typeof(Label))
-                if (!(transform is UiRect)) transform = new UiRect { gameObject = this, parent = transform.parent };
+                if (!(transform is UiRect))
+                {
+                    UiTransform oldParent = transform.parent;
+                    transform.parent = null;
+                    transform = new UiRect { gameObject = this, parent = oldParent };
+                }
             object item = Activator.CreateInstance(type);
             if (item is Part part) part.gameObject = this; _parts[type] = item; return item;
         }
@@ -248,6 +270,17 @@ internal static class UiArtAuditRegressionTests
                 && UiGo.All.Any(go => go.name == "Panel" && go.transform.localScale.x < 1f
                     && ((UiRect)go.transform).sizeDelta.y * go.transform.localScale.y < pausedMenu.Surface.rect.height),
                 "a compact native parent scales the whole panel instead of creating an extra canvas or clipping the footer");
+            check("UI placement: mounting raises the room above existing native menu siblings",
+                ReferenceEquals(pausedMenu.Surface.Children.LastOrDefault(), root.transform),
+                "native controls must not paint or receive raycasts over the room");
+            NetMenus.Close();
+            var laterNative = new UiGo("later native child");
+            laterNative.transform.parent = pausedMenu.Surface;
+            NetMenus.Open();
+            check("UI placement: reopening raises the retained room above later native siblings",
+                ReferenceEquals(pausedMenu.Surface.Children.LastOrDefault(), root.transform)
+                    && root.activeInHierarchy && ReferenceEquals(root.transform.parent, pausedMenu.Surface),
+                "reusing the panel must restore both its visibility and drawing order");
             NetMenus.ShowDiag = () => {
                 NetMenus.ActionFailed = true;
                 NetMenus.ShowRoomFeedback("自检暂时无法显示。");
@@ -309,6 +342,23 @@ internal static class UiArtAuditRegressionTests
                 hostHasNoBoard && ActiveRoomLabels().Any(label => label.text == "• 态势")
                 && !ActiveRoomLabels().Any(label => label.text == "管理"),
                 "role changes replace only the navigation and body");
+            foreach (Vector2 viewport in new[] { new Vector2(1280, 900), new Vector2(720, 640),
+                new Vector2(640, 480), new Vector2(2560, 1080) })
+            {
+                pausedMenu.Surface.sizeDelta = viewport;
+                foreach (bool isHost in new[] { true, false })
+                {
+                    NetMenus.Hosting = () => isHost; NetMenus.Open();
+                    foreach (int tab in isHost ? new[] { 0, 1, 2, 3, 4, 6 } : new[] { 0, 1, 2, 4, 5, 6 })
+                    {
+                        Call(typeof(NetMenus), "SwitchTab", tab);
+                        VerifyRoomGeometry(check, (isHost ? "host" : "guest") + " tab " + tab
+                            + " at " + viewport.x + "x" + viewport.y);
+                    }
+                }
+            }
+            pausedMenu.Surface.sizeDelta = new Vector2(720, 640);
+            Call(typeof(NetMenus), "FitPanel"); Call(typeof(NetMenus), "SwitchTab", 5);
             bool escapeConsumed = !NetMenus.NativeEscapePrefix();
             check("Room UI: Esc first closes the room page and leaves the native pause menu in control",
                 escapeConsumed && !NetMenus.PanelOpen && NetMenus.NativeEscapePrefix() && pausedMenu.Resumes == 0,

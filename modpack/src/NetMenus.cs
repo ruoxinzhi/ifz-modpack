@@ -1637,7 +1637,7 @@ namespace IFZ.ModPack
                 Text(panel, UiText.Clip(EscapeRichText(key), 23), 14, -216, y, 332, 30, "Left");
                 SmallButton(panel, "解封", 7, y, 92, 32,
                     Unban == null ? null : (Action)delegate { if (Run(delegate { Unban(key); })) RebuildPanel(); });
-                y -= 34f;
+                y -= 42f;
             }
             if (keys.Count == 0) Text(panel, "暂无已封禁玩家。", 14, -216, 76, 332, 36, "Left");
             Text(panel, "房间控制", 15, 227, 117, 310, 30, "Left");
