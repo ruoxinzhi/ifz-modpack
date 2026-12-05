@@ -62,6 +62,34 @@ internal static class HudVisualRegressionTests
         TacticalBoard(check);
         ClockTooltip(check);
         MoodGuidance(check);
+        ConnectionFeedback(check);
+    }
+
+    private static void ConnectionFeedback(Action<string, bool, string> check)
+    {
+        MethodInfo explain = typeof(NetPatches).GetMethod("PlainReason", Members);
+        var cases = new[]
+        {
+            new[] { "handshake stalled", "握手", "重试" },
+            new[] { "no connection within 20s", "超时", "房主" },
+            new[] { "peer went silent for 30s", "响应", "网络" },
+            new[] { "invalid message", "联机数据", "同一份" },
+            new[] { "invalid map options", "地图参数", "重新" },
+            new[] { "version mismatch: game build", "版本", "更新" }
+        };
+        foreach (string[] item in cases)
+        {
+            bool readable = true;
+            string observed = "";
+            foreach (string prefix in new[] { "", "peer left: ", "could not reach peer: ", "connection lost: " })
+            {
+                string text = (string)explain.Invoke(null, new object[] { prefix + item[0] });
+                readable &= text.Contains(item[1]) && text.Contains(item[2]) && !text.Contains(item[0]);
+                observed += prefix + " => " + text + "; ";
+            }
+            check("HUD visual: connection failure explains " + item[0] + " before generic transport wording",
+                readable, observed);
+        }
     }
 
     private static void TacticalBoard(Action<string, bool, string> check)
@@ -238,6 +266,19 @@ internal static class HudVisualRegressionTests
             refresh.Invoke(null, new object[] { canvas });
             check("HUD visual: changing live mood reasons removes stale tips without damaging native text",
                 canvas.Label.text == "原版描述", "a live panel refresh can retire the previous note");
+
+            canvas.Label.width = 285f;
+            fixture.MoodModifiers.Add(new MoodFixture { MoodModifierId = "LivingQuarters", ModifierDescription = "住房拥挤", ModifierValue = -9 });
+            fixture.MoodModifiers.Add(new MoodFixture { MoodModifierId = "CitizenDied", ModifierDescription = "居民死亡", ModifierValue = -6 });
+            fixture.MoodModifiers.Add(new MoodFixture { MoodModifierId = "CitizenDied", ModifierDescription = "居民死亡", ModifierValue = -6 });
+            refresh.Invoke(null, new object[] { canvas });
+            check("HUD visual: stacked native mood penalties are ranked by their combined impact",
+                canvas.Label.text.Contains("为什么：居民死亡、住房拥挤"),
+                "two native resident losses total -12 and outrank a -9 housing penalty");
+            check("HUD visual: known native loss ids give advice relevant to casualties",
+                canvas.Label.text.Contains("怎么办：") && canvas.Label.text.Contains("伤亡")
+                    && MoraleView.AdviceFor("ChildDied").Contains("伤亡"),
+                "the native CitizenDied and ChildDied ids must not trigger housing or supply advice");
         }
         finally
         {

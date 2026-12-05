@@ -171,6 +171,7 @@ internal static class UiArtAuditRegressionTests
             InviteWording(check);
             LabelsAndInputs(check);
             FeedbackAndHistory(check);
+            ChatReceiptRegressionTests.Run(check);
             GuestTradeActions(check);
             PopupVisibility(check);
             PopupOwnership(check);
@@ -478,7 +479,8 @@ internal static class UiArtAuditRegressionTests
             !situation.text.Contains("Exception") && !situation.text.Contains("private"), "text=" + situation.text);
         UiGo.All.Clear(); Call(typeof(NetMenus), "BuildChat", new UiGo("chat panel"));
         var chat = (Input)typeof(NetMenus).GetField("_chatInput", Static).GetValue(null);
-        int sent = 0; NetMenus.SendChat = value => { if (value == "hello") sent++; };
+        int sent = 0, submission = 0;
+        NetMenus.SendChat = (value, id) => { submission = id; if (value == "hello") sent++; };
         chat.text = "hello"; chat.onSubmit.Invoke(chat.text);
         check("UI art: the chat field submits once through its native Enter event",
             sent == 1, "sent=" + sent);
@@ -488,17 +490,19 @@ internal static class UiArtAuditRegressionTests
         check("Room UI: pending chat disables the send button while keeping the field editable",
             !((Button)sendButton.GetComponent(typeof(Button))).interactable && chat.text == "hello",
             "the same command cannot be resubmitted until a receipt or timeout");
-        MethodInfo acknowledge = typeof(NetMenus).GetMethod("AcknowledgeChat", Static);
-        acknowledge?.Invoke(null, new object[] { "聊天未发送：发送太快" });
+        ChatBroadcastDoesNotAcknowledge(check, chat);
+        int rejected = submission;
+        NetMenus.AcknowledgeChat(rejected, false, "发送太快");
         check("UI art: rejected chat keeps its complete editable draft", chat.text == "hello", "rejection cannot erase typed text");
-        chat.text = "accepted";
-        NetMenus.SendChat = value => { };
         chat.onSubmit.Invoke(chat.text);
-        string owner = NetMenus.MySeat == null ? null : NetMenus.MySeat();
-        acknowledge?.Invoke(null, new object[] { NetPeerRegistry.NameOf(owner) + "：accepted" });
+        NetMenus.AcknowledgeChat(rejected, true, null);
+        check("Room UI: a late receipt cannot acknowledge a later submission with identical text",
+            submission != rejected && chat.text == "hello" && !((Button)sendButton.GetComponent(typeof(Button))).interactable,
+            "only the new submission id can release the draft");
+        NetMenus.AcknowledgeChat(submission, true, null);
         check("UI art: a matching host echo clears the submitted draft", chat.text == "", "clear only after the authoritative line");
         chat.text = "first"; chat.onSubmit.Invoke(chat.text); chat.text = "newer draft";
-        acknowledge?.Invoke(null, new object[] { NetPeerRegistry.NameOf(owner) + "：first" });
+        NetMenus.AcknowledgeChat(submission, true, null);
         check("UI art: a delayed chat echo cannot erase text entered afterwards", chat.text == "newer draft", "retain the newer composition");
         chat.text = "unsubmitted draft"; NetMenus.Close();
         Call(typeof(NetMenus), "BuildChat", new UiGo("reopened chat panel"));
@@ -520,6 +524,33 @@ internal static class UiArtAuditRegressionTests
         }
         check("UI art: every retained chat message is reachable through the visible history controls",
             seen.Count == 40, "reachable messages=" + seen.Count + "/40");
+    }
+
+    private static void ChatBroadcastDoesNotAcknowledge(Action<string, bool, string> check, Input chat)
+    {
+        var oldSession = typeof(NetPatches).GetField("_session", Static).GetValue(null);
+        var oldHosting = typeof(NetPatches).GetField("_hosting", Static).GetValue(null);
+        using (var session = new NetSession(NetRole.Client, ModPackInfo.Version))
+        {
+            try
+            {
+                Set(typeof(NetPatches), "_session", session);
+                Set(typeof(NetPatches), "_hosting", false);
+                Call(typeof(NetPatches), "Wire", session);
+                string owner = NetMenus.MySeat == null ? null : NetMenus.MySeat();
+                string broadcast = NetPeerRegistry.NameOf(owner) + "：hello";
+                typeof(NetSession).GetMethod("Dispatch", BindingFlags.Instance | BindingFlags.NonPublic)
+                    .Invoke(session, new object[] { new NetMessage(NetMsg.Chat, new NetWriter().Text(broadcast).Build()) });
+                check("Room UI: a matching broadcast cannot acknowledge a local chat draft",
+                    chat.text == "hello" && NetChat.History.Contains(broadcast), "draft=" + chat.text);
+            }
+            finally
+            {
+                Set(typeof(NetPatches), "_session", oldSession);
+                Set(typeof(NetPatches), "_hosting", oldHosting);
+                NetChat.Reset();
+            }
+        }
     }
 
     internal sealed class Popup
@@ -548,6 +579,74 @@ internal static class UiArtAuditRegressionTests
         Set(typeof(DecisionPanel), "_settingsAction", typeof(DecisionRecoveryRegressionTests.Button).GetMethod("SetAction"));
         return popup;
     }
+
+    internal static void DiplomacyConfirmations(Action<string, bool, string> check)
+    {
+        Set(typeof(NetMenus), "_tab", 4);
+        Set(typeof(NetMenus), "_diplomacyOwner", "p2");
+        Bind(typeof(NetMenus));
+        var popup = BindPopup();
+        Button BuildDiplomacyButton(string label)
+        {
+            UiGo.All.Clear();
+            var room = new UiGo("Diplomacy panel");
+            Set(typeof(NetMenus), "_root", room);
+            Call(typeof(NetMenus), "BuildRelations", room);
+            return (Button)ActiveRoomLabels().Single(text => text.text == label)
+                .gameObject.transform.parent.gameObject.GetComponent(typeof(Button));
+        }
+        bool OpenAndConfirm(string label, Action beforeConfirmation)
+        {
+            var button = BuildDiplomacyButton(label);
+            if (!button.interactable) return false;
+            button.onClick.Invoke();
+            var confirm = popup.Open ? popup.Buttons.Single(b => b.Text == label) : null;
+            if (confirm == null) return false;
+            beforeConfirmation?.Invoke();
+            popup.Click(confirm);
+            return true;
+        }
+        try
+        {
+            NetPact.SetTruce("p0", "p2", false);
+            NetEvents.Reset();
+            bool confirmedPeace = OpenAndConfirm("停战", () => NetPact.SetTruce("p2", "p0", true));
+            check("Room audit: a ceasefire confirmation never declares war after the other player makes peace",
+                confirmedPeace && !NetPact.CanFight("p0", "p2") && NetEvents.Count == 0,
+                "confirmed=" + confirmedPeace + " relation=" + NetPact.RelationLine("p0", "p2"));
+
+            NetPact.SetTruce("p0", "p2", true);
+            NetEvents.Reset();
+            bool confirmedWar = OpenAndConfirm("宣战", () => NetPact.SetTruce("p2", "p0", false));
+            check("Room audit: a declaration confirmation never makes peace after the other player starts a war",
+                confirmedWar && NetPact.CanFight("p0", "p2") && NetEvents.Count == 0,
+                "confirmed=" + confirmedWar + " relation=" + NetPact.RelationLine("p0", "p2"));
+
+            NetPact.SetTruce("p0", "p2", false);
+            NetPeerRegistry.Leave("p2");
+            NetEvents.Reset();
+            bool offlineCeasefire = OpenAndConfirm("停战", null);
+            check("Room audit: a player can cease hostilities with an offline colony but cannot declare war anew",
+                offlineCeasefire && !NetPact.CanFight("p0", "p2") && NetEvents.Count == 1
+                    && NetEvents.All[0].Kind == NetEvents.Peace && !BuildDiplomacyButton("宣战").interactable,
+                "confirmed=" + offlineCeasefire + " relation=" + NetPact.RelationLine("p0", "p2"));
+
+            NetPeerRegistry.Join("other", "room-audit-other");
+            NetPact.SetTruce("p0", "p2", true);
+            NetEvents.Reset();
+            bool offlineDeclaration = OpenAndConfirm("宣战", () => NetPeerRegistry.Leave("p2"));
+            check("Room audit: a war confirmation cannot start hostilities if the target has since left",
+                offlineDeclaration && !NetPact.CanFight("p0", "p2") && NetEvents.Count == 0
+                    && NetPatches.NoticeLine().Contains("离线"),
+                "confirmed=" + offlineDeclaration + " notice=" + NetPatches.NoticeLine());
+        }
+        finally
+        {
+            DecisionPanel.Reset();
+            UiGo.All.Clear();
+        }
+    }
+
     private static void PopupVisibility(Action<string, bool, string> check)
     {
         DecisionPanel.Reset(); var popup = BindPopup(); int closed = 0;

@@ -1,7 +1,7 @@
 {
   "name": "IFZ.ModPack",
   "version": "1.3.6",
-  "built_at": "2026-12-05T14:26:22+08:00",
+  "built_at": "2026-12-05T15:46:42+08:00",
   "target_game": {
     "title": "Infection Free Zone",
     "unity": "6000.0.26f1 (Unity 6)",
@@ -35,7 +35,7 @@
   "artifacts": {
     "plugin_dll": {
       "path": "modpack/bin/IFZ.ModPack.dll",
-      "sha256": "372d7d62257543a40f1b392fd7a41451487b34ffb7b9d813b40c458c7c45a349"
+      "sha256": "0ad9438eebe9d0b9c36af49824965003e160459a70948309aacbceec7db7680d"
     },
     "harmony_dll": {
       "path": "modpack/deps/harmony/lib/net472/0Harmony.dll",

@@ -247,10 +247,10 @@ public static class MultiplayerFeaturesRegressionTests
         bool delivered = false;
         try
         {
-            handler.SetValue(null, new Action<string>(delegate { delivered = true; }));
-            bool accepted = (bool)submit.Invoke(null, new object[] { "保留我的消息" });
-            handler.SetValue(null, new Action<string>(delegate { NetMenus.ActionFailed = true; }));
-            bool rejected = (bool)submit.Invoke(null, new object[] { "保留我的消息" });
+            handler.SetValue(null, new Action<string, int>(delegate { delivered = true; }));
+            bool accepted = (bool)submit.Invoke(null, new object[] { "保留我的消息", 1 });
+            handler.SetValue(null, new Action<string, int>(delegate { NetMenus.ActionFailed = true; }));
+            bool rejected = (bool)submit.Invoke(null, new object[] { "保留我的消息", 2 });
             check("聊天界面：发送失败时保留草稿", accepted && delivered && !rejected,
                   "发送结果必须控制输入框是否清空");
         }

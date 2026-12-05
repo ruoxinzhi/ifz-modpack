@@ -69,6 +69,8 @@ internal static class NativeDialogOverhaulRegressionTests
             ActionContext(popup, check);
             KeyboardRoles(popup, check);
             NoticeLifecycle(popup, check);
+            ReportFallback(popup, check);
+            MainMenuNotice(popup, check);
             NoticeOwners(popup, check);
         }
         finally
@@ -215,6 +217,17 @@ internal static class NativeDialogOverhaulRegressionTests
             popup.Find("开战")?.InputType == Input.None && popup.Find("关闭")?.InputType == Input.Cancel,
             "a shortcut must never select the dangerous action");
         DecisionPanel.Reset();
+
+        int commands = 0, cancelled = 0;
+        DecisionPanel.ShowActions("Confirm a command", "Confirmation",
+            new List<KeyValuePair<string, Action>> { new KeyValuePair<string, Action>("Execute", () => commands++) },
+            () => cancelled++);
+        Button cancel = popup.Buttons.SingleOrDefault(button => button.InputType == Input.Cancel);
+        if (cancel != null) popup.Press(cancel.Text);
+        check("Native dialog: native Escape cancels an action confirmation and restores its owner once",
+            cancel != null && cancelled == 1 && commands == 0 && !popup.Open,
+            "having an on-close callback must not disable the safe native cancel shortcut");
+        DecisionPanel.Reset();
     }
 
     private static void NoticeLifecycle(Popup popup, Action<string, bool, string> check)
@@ -259,6 +272,71 @@ internal static class NativeDialogOverhaulRegressionTests
         check("Native dialog: a player's acknowledgment is distinct from system dismissal",
             clicked && acknowledged == 1 && discarded == 3,
             "the same notice cannot complete in both ways");
+    }
+
+    private static void ReportFallback(Popup popup, Action<string, bool, string> check)
+    {
+        string report = string.Join("\n", Enumerable.Range(0, 18).Select(row => "Sector report " + row));
+        int closed = 0;
+        Action close = () => closed++;
+
+        popup.Show("Native story", new Button[0], "story");
+        bool accepted = BoardPanel.Show(report, "Report", close);
+        popup.ResetPopup();
+        for (int i = 0; i < 3; i++)
+        {
+            UnityEngine.Time.unscaledTime += 3f;
+            popup.FailNext = true;
+            DecisionPanel.Tick();
+        }
+        check("Native dialog: a report that cannot open after queuing preserves the complete report",
+            accepted && !popup.Open && closed == 1 && BoardPanel.LastFallback == report,
+            "exhausting the retries must preserve the full report and release its entry once");
+
+        bool opened = BoardPanel.Show(report, "Report", close);
+        popup.FailNext = true;
+        bool paged = popup.Press("下一页");
+        for (int i = 0; i < 2; i++)
+        {
+            UnityEngine.Time.unscaledTime += 3f;
+            popup.FailNext = true;
+            DecisionPanel.Tick();
+        }
+        check("Native dialog: a report that cannot show its next page preserves the complete report",
+            opened && paged && !popup.Open && closed == 2 && BoardPanel.LastFallback == report,
+            "the fallback must preserve every page, not just the one that failed");
+
+        popup.Show("Native story", new Button[0], "story");
+        bool cancelled = BoardPanel.Show(report, "Report", close);
+        DecisionPanel.Reset();
+        check("Native dialog: intentional reset discards a report without reporting a display failure",
+            cancelled && popup.Open && closed == 3 && BoardPanel.LastFallback.Length == 0,
+            "reset should release the report and leave the original game window alone");
+        popup.ResetPopup();
+    }
+
+    private static void MainMenuNotice(Popup popup, Action<string, bool, string> check)
+    {
+        FieldInfo bound = typeof(NativePanelInject).GetField("_bound", Static);
+        bool oldBound = (bool)bound.GetValue(null);
+        bool oldStarted = ZenjectExtensions.Installers.GameInitializer.IsGameStarted;
+        try
+        {
+            DecisionPanel.Reset();
+            NetMenus.Close();
+            bound.SetValue(null, true);
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
+            NetPatches.PushNotice("Main menu connection failure", 15f);
+            check("Native dialog: installed clock hooks cannot hide an important main-menu notice",
+                popup.Open && popup.Body.Contains("Main menu connection failure"),
+                "an installed hook does not mean the in-game clock is visible on the title screen");
+        }
+        finally
+        {
+            DecisionPanel.Reset();
+            bound.SetValue(null, oldBound);
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = oldStarted;
+        }
     }
 
     private static void NoticeOwners(Popup popup, Action<string, bool, string> check)

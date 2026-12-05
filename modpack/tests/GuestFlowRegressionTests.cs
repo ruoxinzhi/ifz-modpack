@@ -201,7 +201,7 @@ internal static class GuestFlowRegressionTests
                     NetPatches.NoticeLine().Contains("房主已确认") && NetPatches.NoticeLine().Contains("召回"),
                     "notice=" + NetPatches.NoticeLine());
             }
-            Set("_warCursor", "p0"); NetMenus.CycleTruce();
+            NetMenus.SetTruceWith("p0", false);
             check("Guest flow: diplomacy waits for the host before reporting changed relations",
                 NetPatches.NoticeLine().Contains("等待房主"), "notice=" + NetPatches.NoticeLine());
             NetMessage diplomacy = link.Sent.FindLast(m => m.Type == NetMsg.Command);

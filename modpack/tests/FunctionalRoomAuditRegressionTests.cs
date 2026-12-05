@@ -152,7 +152,7 @@ internal static class FunctionalRoomAuditRegressionTests
                 "accepted=" + allyWar + " events=" + NetEvents.Count);
 
             NetEvents.Reset();
-            NetMenus.SelectWarTarget("p1"); NetMenus.ActionFailed = false; NetMenus.CycleTruce();
+            NetMenus.ActionFailed = false; NetMenus.SetTruceWith("p1", false);
             check("Room audit: the host diplomacy button cannot announce a refused allied war",
                 NetMenus.ActionFailed && !NetPact.CanFight("p0", "p1") && NetEvents.Count == 0
                     && NetPatches.NoticeLine().Contains("同盟"),
@@ -172,14 +172,20 @@ internal static class FunctionalRoomAuditRegressionTests
                     && NetEvents.All[0].Kind == NetEvents.Peace,
                 "peace=" + peace + " repeated=" + repeatedPeace + " events=" + NetEvents.Count);
             NetEvents.Reset();
-            NetMenus.SelectWarTarget("p2"); NetMenus.ActionFailed = false; NetMenus.CycleTruce();
+            NetMenus.SelectTradeTarget("p1");
+            NetMenus.ActionFailed = false; NetMenus.SetTruceWith("p2", false);
             bool hostWar = !NetMenus.ActionFailed && NetPact.CanFight("p0", "p2")
                 && NetEvents.Count == 1 && NetEvents.All[0].Kind == NetEvents.WarDeclared;
-            NetMenus.ActionFailed = false; NetMenus.CycleTruce();
+            NetMenus.ActionFailed = false; NetMenus.SetTruceWith("p2", true);
             check("Room audit: host war and peace use the same command path without duplicate room events",
                 hostWar && !NetMenus.ActionFailed && !NetPact.CanFight("p0", "p2")
                     && NetEvents.Count == 2 && NetEvents.All[0].Kind == NetEvents.Peace,
                 "host war accepted=" + hostWar + " events=" + NetEvents.Count);
+            check("Room audit: diplomacy uses its confirmed player without replacing the trade recipient",
+                hostWar && NetEvents.All[0].Target == "p2" && NetMenus.TradeTarget() == "p1",
+                "trade recipient=" + NetMenus.TradeTarget());
+
+            UiArtAuditRegressionTests.DiplomacyConfirmations(check);
         }
         finally
         {

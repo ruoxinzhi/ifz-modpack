@@ -38,14 +38,13 @@ namespace IFZ.ModPack
         public static Action ShowModActions;
         public static Action TideUp;
         public static Action TideDown;
-        /// <summary>Flip the relation with the selected war target (default peace).</summary>
-        public static Action CycleTruce;
+        /// <summary>Set the chosen player's relation to peace (true) or war (false).</summary>
+        public static Action<string, bool> SetTruceWith;
         public static Action<string> OfferAlliance;
         public static Action<string> AcceptAlliance;
         public static Action LeaveAlliance;
-        /// <summary>Trade and war targets are chosen separately.</summary>
+        /// <summary>Select the recipient in the trade draft.</summary>
         public static Action<string> SelectTradeTarget;
-        public static Action<string> SelectWarTarget;
         public static Func<string> TradeTarget;
         /// <summary>Order my nearest squad at the nearest enemy squad.</summary>
         public static Action AttackNearest;
@@ -88,7 +87,7 @@ namespace IFZ.ModPack
         public static Action ClaimBase;
         public static Action Leave;
         public static Func<IReadOnlyList<string>> ChatHistory;
-        public static Action<string> SendChat;
+        public static Action<string, int> SendChat;
 
         private static Type _menuType, _menuButtonType, _goType, _transformType, _rectType;
         private static Type _canvasType, _imageType, _textType, _buttonType, _inputType;
@@ -115,7 +114,8 @@ namespace IFZ.ModPack
         private static bool _chatRefreshWarned;
         private static bool _situationRefreshWarned;
         private static string _chatDraft = "";
-        private static string _chatSubmitted = "", _chatPendingLine, _chatSendStatus = "";
+        private static string _chatSubmitted = "", _chatSendStatus = "";
+        private static int _chatSubmission, _chatPendingId;
         private static float _chatSubmittedAt;
         private static object _chatSendLabel;
         private static int _chatPage, _chatPageCount = 1;
@@ -1159,7 +1159,7 @@ namespace IFZ.ModPack
             catch (Exception) { return ""; }
         }
 
-        private static bool SubmitChat(string line)
+        private static bool SubmitChat(string line, int submission)
         {
             return Run(delegate
             {
@@ -1168,7 +1168,7 @@ namespace IFZ.ModPack
                     ActionFailed = true;
                     return;
                 }
-                SendChat(line);
+                SendChat(line, submission);
             });
         }
 
@@ -1180,7 +1180,7 @@ namespace IFZ.ModPack
         public static void ClearChatDraft()
         {
             _chatDraft = "";
-            _chatPendingLine = null;
+            _chatPendingId = 0;
             _chatSubmitted = _chatSendStatus = "";
             _chatPage = 0;
             SetInput(_chatInput, "");
@@ -1190,39 +1190,39 @@ namespace IFZ.ModPack
         private static void SendChatDraft()
         {
             ExpireChatReceipt();
-            if (_chatPendingLine != null) return;
+            if (_chatPendingId != 0) return;
             string line = ReadInput(_chatInput);
             if (line.Length == 0) return;
             _chatDraft = line;
             _chatSubmitted = line;
             _chatSubmittedAt = UnityEngine.Time.unscaledTime;
-            _chatPendingLine = NetChat.FormatLine(MySeat == null ? null : MySeat(), line);
+            _chatSubmission = _chatSubmission == int.MaxValue ? 1 : _chatSubmission + 1;
+            _chatPendingId = _chatSubmission;
             _chatSendStatus = "消息已提交，正在等待房主确认。";
-            if (!SubmitChat(line))
+            if (!SubmitChat(line, _chatPendingId))
             {
-                _chatPendingLine = null;
+                _chatPendingId = 0;
                 _chatSendStatus = "消息未发送，草稿已保留。";
             }
             RefreshChat();
         }
 
-        public static void AcknowledgeChat(string line)
+        internal static void AcknowledgeChat(int submission, bool accepted, string reason)
         {
-            if (_chatPendingLine == null || line == null) return;
-            bool rejected = line != _chatPendingLine && line.StartsWith("聊天未发送：", StringComparison.Ordinal);
-            if (!rejected && line != _chatPendingLine) return;
-            _chatPendingLine = null;
-            if (!rejected && ReadInput(_chatInput) == _chatSubmitted) SetInput(_chatInput, "");
-            if (!rejected && _chatDraft == _chatSubmitted) _chatDraft = "";
-            if (!rejected) _chatPage = 0;
-            _chatSendStatus = rejected ? line + "，草稿已保留。" : "消息已发送。";
+            if (submission == 0 || _chatPendingId != submission) return;
+            _chatPendingId = 0;
+            if (accepted && ReadInput(_chatInput) == _chatSubmitted) SetInput(_chatInput, "");
+            if (accepted && _chatDraft == _chatSubmitted) _chatDraft = "";
+            if (accepted) _chatPage = 0;
+            _chatSendStatus = accepted ? "消息已发送。" : string.IsNullOrEmpty(reason) ? "消息未发送，草稿已保留。"
+                : "消息未发送：" + UiText.Clip(EscapeRichText(reason), 27f) + "。草稿已保留。";
             RefreshChat();
         }
 
         private static void ExpireChatReceipt()
         {
-            if (_chatPendingLine == null || UnityEngine.Time.unscaledTime - _chatSubmittedAt < 10f) return;
-            _chatPendingLine = null;
+            if (_chatPendingId == 0 || UnityEngine.Time.unscaledTime - _chatSubmittedAt < 10f) return;
+            _chatPendingId = 0;
             _chatSendStatus = "消息尚未确认，草稿已保留。请核对聊天记录后重试。";
         }
 
@@ -1586,12 +1586,13 @@ namespace IFZ.ModPack
             Button(panel, "打开贸易货单", 268, 25, 220, 42,
                 selected.Active && SelectTradeTarget != null ? (Action)delegate
                 { if (Run(delegate { SelectTradeTarget(target); })) SwitchTab(2); } : null);
-            string war = NetPact.TruceBetween(mine, target) ? "宣战" : "停战";
-            Button(panel, war, 35, -26, 220, 40, selected.Active && !allied && CycleTruce != null && SelectWarTarget != null
+            bool makePeace = fighting;
+            string war = makePeace ? "停战" : "宣战";
+            Button(panel, war, 35, -26, 220, 40, !allied && (selected.Active || makePeace) && SetTruceWith != null
                 ? (Action)delegate
                 {
-                    Confirm(war, "确认与 " + name + " " + war + "？", delegate
-                    { SelectWarTarget(target); if (!ActionFailed) CycleTruce(); }, true);
+                    Confirm(war, (makePeace ? "确认与 " : "确认向 ") + name + " " + war + "？",
+                        delegate { SetTruceWith(target, makePeace); }, true);
                 } : null);
             if (target == "p0" && selected.Active)
             {
@@ -1676,7 +1677,7 @@ namespace IFZ.ModPack
         {
             ExpireChatReceipt();
             SetText(_chatSendLabel, _chatSendStatus);
-            SetControlEnabled(_sendChatButton, SendChat != null && _chatPendingLine == null && _chatInput != null);
+            SetControlEnabled(_sendChatButton, SendChat != null && _chatPendingId == 0 && _chatInput != null);
             if (_chatHistoryLabel == null) return;
             try
             {

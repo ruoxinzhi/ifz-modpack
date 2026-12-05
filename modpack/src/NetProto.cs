@@ -31,6 +31,7 @@ namespace IFZ.ModPack
         public const byte BaselineReady = 22; // ordered after the host's complete initial world state
         public const byte ReportState = 24; // authoritative room totals, outcome and ranking
         public const byte StructureState = 23; // host production and repair state, keyed by native structure id
+        public const byte ChatReceipt = 25; // host acceptance or refusal, sent only to the submitting guest
     }
 
     /// <summary>Immutable received message; payload is still wire bytes.</summary>

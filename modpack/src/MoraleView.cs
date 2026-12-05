@@ -56,6 +56,8 @@ namespace IFZ.ModPack
         public static string AdviceFor(string modifierId)
         {
             string t = (modifierId ?? "").ToLowerInvariant();
+            if (t == "citizendied" || t == "childdied")
+                return "先减少新的伤亡，保护居民。";
             if (t.Contains("food") || t.Contains("hunger") || t.Contains("eat") || t.Contains("ration"))
                 return "补口粮，或把配给调回正常。";
             if (t.Contains("forum") || t.Contains("gathering"))
@@ -280,21 +282,31 @@ namespace IFZ.ModPack
                 return "";
             IEnumerable modifiers = _pModifiers.GetValue(controller, null) as IEnumerable;
             if (modifiers == null) return "";
-            var pressures = new List<Pressure>();
+            // The native modifier list displays the net sum for each modifier id.
+            var totals = new Dictionary<string, Pressure>(StringComparer.Ordinal);
             foreach (object modifier in modifiers)
             {
                 if (modifier == null) continue;
                 float value = Convert.ToSingle(_pModifierValue.GetValue(modifier, null));
-                if (float.IsNaN(value) || float.IsInfinity(value) || value >= -0.01f) continue;
-                if (_mModifierVisible != null && !((bool)_mModifierVisible.Invoke(modifier, null))) continue;
+                if (float.IsNaN(value) || float.IsInfinity(value) || value == 0f) continue;
                 string id = _pModifierId.GetValue(modifier, null) as string ?? "";
-                string description = UiText.StripTags(_pModifierDesc.GetValue(modifier, null) as string).Trim();
-                if (description.Length == 0 || description.Equals(id, StringComparison.OrdinalIgnoreCase)
-                    || description.StartsWith("Code.", StringComparison.Ordinal)
-                    || description.StartsWith("StaticTranslate.", StringComparison.Ordinal)) continue;
-                description = description.Replace('\r', ' ').Replace('\n', ' ').Replace('<', '＜').Replace('>', '＞');
-                pressures.Add(new Pressure { Id = id, Description = description, Value = value });
+                if (id.Length == 0) continue;
+                totals.TryGetValue(id, out Pressure pressure);
+                pressure.Id = id;
+                pressure.Value += value;
+                if (value < -0.01f && (_mModifierVisible == null || (bool)_mModifierVisible.Invoke(modifier, null)))
+                {
+                    string description = UiText.StripTags(_pModifierDesc.GetValue(modifier, null) as string).Trim();
+                    if (description.Length != 0 && !description.Equals(id, StringComparison.OrdinalIgnoreCase)
+                        && !description.StartsWith("Code.", StringComparison.Ordinal)
+                        && !description.StartsWith("StaticTranslate.", StringComparison.Ordinal))
+                        pressure.Description = description.Replace('\r', ' ').Replace('\n', ' ').Replace('<', '＜').Replace('>', '＞');
+                }
+                totals[id] = pressure;
             }
+            var pressures = new List<Pressure>(totals.Count);
+            foreach (Pressure pressure in totals.Values)
+                if (pressure.Description != null && Math.Round(pressure.Value) < 0d) pressures.Add(pressure);
             if (pressures.Count == 0) return "";
             pressures.Sort((left, right) =>
             {

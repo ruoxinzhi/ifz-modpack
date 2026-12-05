@@ -135,7 +135,8 @@ namespace IFZ.ModPack
         // ---- events, all raised on the Unity main thread ----
         public Action OnActivated;
         public Action OnWorldReady;
-        public Action<string> OnChat;                  // peer line
+        public Action<string, int> OnChat;             // peer line and optional submission id
+        public Action<int, bool, string> OnChatReceipt;
         public Action<NetMessage> OnSnapshot;          // full state after join/reconnect
         public Action<NetMessage> OnDelta;             // 10 Hz moving units
         public Action<NetMessage> OnSlowState;         // 1 Hz resources / holds / pact
@@ -433,9 +434,20 @@ namespace IFZ.ModPack
 
         // ------------------------------------------------------ outbound
 
-        public void SendChat(string line)
+        public void SendChat(string line, int submission = 0)
         {
-            Send(Msg(NetMsg.Chat, new NetWriter().Text(line ?? "").Build()));
+            // Earlier protocol-6 hosts read the leading text and ignore its optional tail.
+            var writer = new NetWriter().Text(line ?? "");
+            if (submission > 0) writer.I32(submission);
+            Send(Msg(NetMsg.Chat, writer.Build()));
+        }
+
+        public void SendChatReceipt(int submission, bool accepted, string reason)
+        {
+            if (_role != NetRole.Host || submission <= 0) return;
+            var writer = new NetWriter().I32(submission).Bool(accepted);
+            if (!accepted) writer.Text(reason);
+            Send(Msg(NetMsg.ChatReceipt, writer.Build()));
         }
 
         public void SendCommand(NetMessage cmd)
@@ -591,8 +603,27 @@ namespace IFZ.ModPack
                     break;
                 case NetMsg.Chat:
                     {
-                        Action<string> h = OnChat;
-                        if (h != null) h(new NetReader(msg.Payload).Text());
+                        var reader = new NetReader(msg.Payload);
+                        string line = reader.Text();
+                        int submission = 0;
+                        if (_role == NetRole.Host && reader.HasMore())
+                        {
+                            submission = reader.I32();
+                            if (submission <= 0 || reader.HasMore())
+                                throw new InvalidOperationException("invalid chat submission");
+                        }
+                        OnChat?.Invoke(line, submission);
+                        break;
+                    }
+                case NetMsg.ChatReceipt:
+                    {
+                        var reader = new NetReader(msg.Payload);
+                        int submission = reader.I32();
+                        byte status = reader.U8();
+                        string reason = status == 0 ? reader.Text() : null;
+                        if (submission <= 0 || status > 1 || reader.HasMore())
+                            throw new InvalidOperationException("invalid chat receipt");
+                        OnChatReceipt?.Invoke(submission, status == 1, reason);
                         break;
                     }
                 case NetMsg.Snapshot:

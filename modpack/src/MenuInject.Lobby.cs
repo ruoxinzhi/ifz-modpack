@@ -72,6 +72,7 @@ namespace IFZ.ModPack
             BuildTitleHost(_sections[2]);
             LobbyDivider(_titlePanel, -260);
             _status = LobbyText("TitleLobby.Feedback", _titlePanel, "", 17, 0, -289, 808, 42);
+            Set(_status, "enableWordWrapping", true);
             _lobbyRooms.Clear();
             _page = _lanIndex = 0;
             _searchPending = _hasTitleSearch = _showHostPort = false;
@@ -453,6 +454,16 @@ namespace IFZ.ModPack
             SetLobbyStatus(text);
             if (!PanelOpen) NetPatches.PushNotice(text, 10f);
             return text;
+        }
+
+        internal static bool ReturnToTitleLobby(string feedback)
+        {
+            if (!NativeMount.Alive(_titleMenu)) return false;
+            NetMenus.Close();
+            Show();
+            if (!PanelOpen) return false;
+            SetLobbyStatus(feedback);
+            return true;
         }
 
         private static void FitTitleLobby()

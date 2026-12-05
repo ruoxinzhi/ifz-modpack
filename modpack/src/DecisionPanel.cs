@@ -69,7 +69,7 @@ namespace IFZ.ModPack
         }
         private sealed class NoticeCompletion
         {
-            public Action OnOk, OnDiscard;
+            public Action OnOk, OnDiscard, OnDisplayFailure;
             private bool _finished;
 
             public void Acknowledge()
@@ -79,12 +79,18 @@ namespace IFZ.ModPack
                 if (OnOk != null) OnOk();
             }
 
-            public void Discard()
+            public void Discard(bool displayFailed = false)
             {
                 if (_finished) return;
                 _finished = true;
-                try { if (OnDiscard != null) OnDiscard(); }
-                catch (Exception e) { ModPackLog.Warn("native popup discard: " + ModPackLog.Detail(e)); }
+                if (displayFailed) RunCleanup(OnDisplayFailure, "display failure");
+                RunCleanup(OnDiscard, "discard");
+            }
+
+            private static void RunCleanup(Action callback, string context)
+            {
+                try { if (callback != null) callback(); }
+                catch (Exception e) { ModPackLog.Warn("native popup " + context + ": " + ModPackLog.Detail(e)); }
             }
         }
         private enum KeyRole { None, Confirm, Cancel }
@@ -476,13 +482,14 @@ namespace IFZ.ModPack
             return ShowMessage(text, title, okLabel, onOk, null);
         }
 
-        /// <summary>The discard callback releases UI state; it does not acknowledge a notice.</summary>
-        internal static bool ShowMessage(string text, string title, string okLabel, Action onOk, Action onDiscard)
+        /// <summary>Discard releases UI state. An accepted notice also reports terminal rendering failures.</summary>
+        internal static bool ShowMessage(string text, string title, string okLabel, Action onOk, Action onDiscard,
+                                         Action onDisplayFailure = null)
         {
             if (!BindPopup()) return false;
             title = CleanLabel(title, "Mod 通知", HeadingWidth);
             List<string> pages = BodyPages(text, title);
-            var notice = new NoticeCompletion { OnOk = onOk, OnDiscard = onDiscard };
+            var notice = new NoticeCompletion { OnOk = onOk, OnDiscard = onDiscard, OnDisplayFailure = onDisplayFailure };
             Func<bool> show = delegate { return ShowMessagePage(pages, title, okLabel, notice, 0); };
             return NativeBusy() ? Defer(show, false, 0, notice) : show();
         }
@@ -621,7 +628,7 @@ namespace IFZ.ModPack
 
         private static void ReportDeferredFailure(NoticeCompletion notice)
         {
-            if (notice != null) notice.Discard();
+            if (notice != null) notice.Discard(displayFailed: true);
             const string message = "原生弹窗未能打开。需要查看时，请从原入口重试。";
             ModPackHud.SetStatus(message, 15f);
             NetPatches.PushNotice(message, 8f);
@@ -704,7 +711,7 @@ namespace IFZ.ModPack
             }
             AddNavigation(buttons, page, total, next =>
                 FollowPage(() => ShowActionPage(details, title, actions, onClose, next)));
-            buttons.Add(Button("关闭", onClose, onClose == null ? KeyRole.Cancel : KeyRole.None));
+            buttons.Add(Button("关闭", onClose, KeyRole.Cancel));
             return ShowView(PopupText(PageBody(details, page), title, page, total), title, buttons, false);
         }
 

@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using IFZ.ModPack;
 using static UiArtAuditRegressionTests;
@@ -125,6 +128,7 @@ internal static class TitleLobbyRegressionTests
                 "the dialog may not disappear or queue an unrelated game launch");
             CheckNativeEntryOwnership(type, check);
             CheckNativeSaveOwnership(type, check);
+            CheckTitleJoinFeedback(type, bind, check);
         }
         catch (Exception e) { check("UI title lobby: runtime controls are present and wired", false, e.ToString()); }
         finally
@@ -208,6 +212,113 @@ internal static class TitleLobbyRegressionTests
         {
             foreach (var entry in saved) entry.Key.SetValue(null, entry.Value);
             ModPackHud.SetNetLine("");
+        }
+    }
+
+    private static void CheckTitleJoinFeedback(Type title, MethodInfo bind, Action<string, bool, string> check)
+    {
+        Type room = typeof(NetMenus), network = typeof(NetPatches);
+        var snapshot = new[] { room, network, typeof(NativeMount), typeof(DecisionPanel) }
+            .SelectMany(t => t.GetFields(Hidden | BindingFlags.Public))
+            .Where(f => !f.IsLiteral && !f.IsInitOnly).ToDictionary(f => f, f => f.GetValue(null));
+        string oldData = UnityEngine.Application.dataPath;
+        object oldFound = UnityEngine.Object.Found;
+        bool oldStarted = ZenjectExtensions.Installers.GameInitializer.IsGameStarted;
+        string directory = Path.Combine(Path.GetTempPath(), "ifz-title-join-" + Guid.NewGuid().ToString("N"));
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        Action<string, object[]> call = (name, args) => network.GetMethod(name, Hidden).Invoke(null, args);
+        try
+        {
+            UnityEngine.Application.dataPath = Directory.CreateDirectory(Path.Combine(directory, "Game_Data")).FullName;
+            string config = NetMenuConfig.ConfigPath(directory);
+            Directory.CreateDirectory(Path.GetDirectoryName(config));
+            File.WriteAllText(config, "{}");
+            // This UI fixture supplies its own surfaces; an earlier runner stub would
+            // rebind them to the minimal non-UI Unity stubs when WriteConfig reloads.
+            UnityEngine.Object.Found = null;
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
+            Set(network, "_session", null); Set(network, "_hosting", false);
+            Set(network, "_guestRecovery", false); Set(network, "_reconnectAllowed", false);
+            NetPatches.CancelPendingSession();
+            var nativeTitle = new NativeMenu();
+            Set(title, "_titleMenu", nativeTitle);
+            NativeMount.Remember(nativeTitle);
+            bind.Invoke(null, new object[] { room });
+            Set(room, "_bound", true); Set(room, "_canvasType", typeof(Canvas)); Set(room, "_root", null);
+            NetMenus.Hosting = () => NetPatches.Hosting;
+            NetMenus.SessionActive = () => NetPatches.SessionActive;
+            NetMenus.ConnectionPending = () => NetPatches.ConnectionPending;
+            NetMenus.Leave = () => call("CancelConnectionOrLeave", new object[] { "left by player" });
+
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            Set(network, "_s", new MultiplayerSection { HostIp = "127.0.0.1", Port = port });
+            Click("TitleLobby.Tab.Direct");
+            ((Input)Find("TitleLobby.DirectInput").GetComponent(typeof(Input))).text = "192.0.2.12:" + port;
+            Click("TitleLobby.Direct.Join");
+            bool queued = NetPatches.PendingSession == NetMenuConfig.RoleJoin && NetMenus.PanelOpen;
+            call("TryPendingSession", null);
+            var session = (NetSession)network.GetField("_session", Hidden).GetValue(null);
+            bool cancelVisible = UiGo.All.Any(go => go.activeInHierarchy && go.GetComponent(typeof(Label)) is Label label
+                && label.text == "退出连接" && go.transform.parent?.gameObject.GetComponent(typeof(Button)) is Button button
+                && button.interactable);
+            check("UI title lobby: starting the first dial keeps join progress and cancel visible",
+                queued && session != null && NetPatches.ConnectionPending && NetMenus.PanelOpen && cancelVisible,
+                "queued=" + queued + " session=" + (session != null) + " pending=" + NetPatches.ConnectionPending
+                    + " panel=" + NetMenus.PanelOpen + " cancel=" + cancelVisible + " notice=" + NetPatches.NoticeLine());
+
+            session.OnPeerLeft("room full");
+            call("DrainMainThreadWork", null);
+            check("UI title lobby: room refusal returns to the original tab with the reason",
+                MenuInject.PanelOpen && !NetMenus.PanelOpen && !NetPatches.ConnectionPending
+                && Find("TitleLobby.Direct").activeInHierarchy
+                && ((Label)Find("TitleLobby.Feedback").GetComponent(typeof(Label))).text.Contains("已满"),
+                "a terminal refusal must not leave a generic or invisible connection screen");
+
+            // Start the next request from the same form and exercise the transport backoff.
+            MenuInject.Show();
+            Click("TitleLobby.Direct.Join");
+            call("TryPendingSession", null);
+            session = (NetSession)network.GetField("_session", Hidden).GetValue(null);
+            session.OnPeerLeft("could not reach peer");
+            call("DrainMainThreadWork", null);
+            check("UI title lobby: automatic retry backoff stays cancellable",
+                NetPatches.ConnectionPending && NetMenus.PanelOpen && !MenuInject.PanelOpen,
+                "the transport gap must not look like the player has returned to single-player");
+            Set(network, "_reconnectTries", int.MaxValue);
+            call("ServiceReconnect", null);
+            check("UI title lobby: exhausted retries return with a usable next step",
+                !NetPatches.ConnectionPending && !NetMenus.PanelOpen && MenuInject.PanelOpen
+                && Find("TitleLobby.Direct").activeInHierarchy
+                && ((Label)Find("TitleLobby.Feedback").GetComponent(typeof(Label))).text.Contains("重试"),
+                "a failed retry must restore the form and describe how to continue");
+
+            MenuInject.Show();
+            Click("TitleLobby.Direct.Join");
+            call("TryPendingSession", null);
+            var popup = (UiArtAuditRegressionTests.Popup)typeof(UiArtAuditRegressionTests)
+                .GetMethod("BindPopup", Hidden).Invoke(null, null);
+            Label cancel = UiGo.All.Where(go => go.activeInHierarchy)
+                .Select(go => go.GetComponent(typeof(Label)) as Label).Single(label => label?.text == "退出连接");
+            ((Button)cancel.gameObject.transform.parent.gameObject.GetComponent(typeof(Button))).onClick.Invoke();
+            bool protectedByConfirmation = popup.Open && NetPatches.ConnectionPending;
+            if (popup.Open) popup.Click(popup.Buttons.Single(button => button.Text == "退出连接"));
+            check("UI title lobby: confirming cancellation stops the connection and restores the direct form",
+                protectedByConfirmation && MenuInject.PanelOpen && !NetMenus.PanelOpen
+                    && !NetPatches.ConnectionPending && network.GetField("_session", Hidden).GetValue(null) == null
+                    && Find("TitleLobby.Direct").activeInHierarchy,
+                "the actual visible cancel control must complete the return journey");
+        }
+        finally
+        {
+            DecisionPanel.Reset();
+            call("Leave", new object[] { "title fixture cleanup", true });
+            listener.Stop();
+            foreach (var field in snapshot) field.Key.SetValue(null, field.Value);
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = oldStarted;
+            UnityEngine.Application.dataPath = oldData;
+            UnityEngine.Object.Found = oldFound;
+            if (Directory.Exists(directory)) Directory.Delete(directory, true);
         }
     }
 

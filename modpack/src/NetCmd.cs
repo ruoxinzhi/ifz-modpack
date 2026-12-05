@@ -1252,9 +1252,12 @@ namespace IFZ.ModPack
                             if (string.IsNullOrEmpty(mine)) return EncResult(id, false, "没有座位");
                             if (string.IsNullOrEmpty(other) || other == mine)
                                 return EncResult(id, false, "不能和自己定和战");
-                            // Only a seated peer can be a party to a pact.
-                            if (NetPeerRegistry.Of(other) == null)
+                            NetPeer target = NetPeerRegistry.Of(other);
+                            if (target == null)
                                 return EncResult(id, false, "没有这个玩家");
+                            // An offline colony keeps its war state, so peace must remain available.
+                            if (!truce && !target.Active)
+                                return EncResult(id, false, "对方已离线，无法宣战。");
                             if (!truce && NetPact.AreAllied(mine, other))
                                 return EncResult(id, false, "请先退出同盟，再向该玩家宣战");
                             bool changed = NetPact.SetTruce(mine, other, truce);

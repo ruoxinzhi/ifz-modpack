@@ -1430,7 +1430,7 @@ def main():
           and "_delta.Important = delegate(UnitSample u)" in patches_src,
           "player squads and anything near a base every tick; distant waves every third")
     check("Stage 65 the panel speaks in seats, not in host/guest",
-          "public static Action CycleTruce;" in pausemenu
+          verified("Room audit: a ceasefire confirmation never declares war after the other player makes peace")
           and "public static Action AttackNearest;" in pausemenu
           and "攻击最近敌队" in pausemenu and "掠夺最近敌方基地" in pausemenu
           and verified("Room UI: the host can scan all eight online seats in one page")
@@ -1633,11 +1633,7 @@ def main():
           and "public static bool AtPeace { get { return WarPairs.Count == 0; } }" in pact_src,
           "saved pairs are wars, not truces: co-op needs no setup")
     check("Stage 69 trade and war targets are chosen separately",
-          "private static string _tradeCursor" in patches_src
-          and "private static string _warCursor" in patches_src
-          and "NetMenus.SelectTradeTarget = delegate(string owner)" in patches_src
-          and "NetMenus.SelectWarTarget = delegate(string owner)" in patches_src
-          and "_pactCursor" not in patches_src,
+          verified("Room audit: diplomacy uses its confirmed player without replacing the trade recipient"),
           "buying from somebody must never change who you are at war with")
 
     check("Stage 69 the room ends the way the base game ends it",
@@ -1852,10 +1848,10 @@ def main():
     discovery_src = (MOD / "src" / "NetDiscovery.cs").read_text(encoding="utf-8")
     panel_src = (MOD / "src" / "NativePanelInject.cs").read_text(encoding="utf-8")
 
-    check("Stage 73 the war button toggles instead of writing the current state back",
-          "bool peaceNow = NetPact.TruceBetween(_mySeat, who);" in patches_src
-          and any(l.strip() == "bool peace = !peaceNow;" for l in patches_src.split("\n")),
-          "SetTruce(true) removes the war pair, so echoing the current state froze every room at peace")
+    check("Stage 73 diplomacy executes the confirmed relation even after a concurrent change",
+          verified("Room audit: a ceasefire confirmation never declares war after the other player makes peace")
+          and verified("Room audit: a declaration confirmation never makes peace after the other player starts a war"),
+          "the confirmed target state must stay fixed while the native dialog is open")
     check("Stage 73 a scene change re-arms the pause menu button",
           "object live = _placedClone != null ? _placedClone : _pendingClone;" in pausemenu
           and "_placedClone = _pendingClone;" in pausemenu
@@ -2698,7 +2694,7 @@ def main():
           "none of those could be dialed by a friend")
     check("Stage 93 misleading room/status text is gone from the pause menu",
           room_geometry["host tab 4"] and room_geometry["host tab 6"]
-          and 'Confirm(war, "确认与 " + name + " " + war + "？"' in pausemenu
+          and verified("Room audit: a declaration confirmation never makes peace after the other player starts a war")
           and verified("Room UI: the host can scan all eight online seats in one page")
           and verified("UI art: every retained chat message is reachable through the visible history controls")
           and '"扫描中"' not in diag
@@ -3104,8 +3100,9 @@ def main():
           and "reconnect gave up after" in patches,
           "losing the network meant quitting to the menu and re-joining by hand")
     check("Stage 104 leaving on purpose does not fight the player",
-          'Leave("left by player", true)' in patches
-          and 'if (guestSession && !byPlayer && IsDrop(reason))' in patches
+          verified("UI title lobby: confirming cancellation stops the connection and restores the direct form")
+          and 'if (guestSession && !byPlayer && dropped)' in patches
+          and verified("联机全流程：取消准备中的加入后恢复未联机状态")
           and 'reason.StartsWith("connection lost", StringComparison.OrdinalIgnoreCase)'
           in patches
           and 'reason.StartsWith("could not reach peer", StringComparison.OrdinalIgnoreCase)'
@@ -3660,8 +3657,7 @@ def main():
           and '"Mod 操作"' in menus123,
           "诱饵 / 地雷 / 一键维修 were registered but never read, so none of them had an entry")
     check("Stage 123 important notices have a native fallback",
-          '&& !NativePanelInject.Injected && !DecisionPanel.Active' in patches123
-          and 'DecisionPanel.ShowMessage(text, "联机提示", "知道了", null);' in patches123,
+          verified("Native dialog: installed clock hooks cannot hide an important main-menu notice"),
           "a notice kept in a hover tooltip is invisible in the main menu and during scene swaps")
     check("Stage 123 no hint points at a button that no longer exists",
           "点左下角" not in patches123

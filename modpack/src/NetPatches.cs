@@ -63,11 +63,8 @@ namespace IFZ.ModPack
         private static bool _coopSaveSessionTracked;
         private static bool _coopStartedNewGame;
         private static string _coopInitialSaveId = "";
-        /// <summary>Seat the trade panel is aiming at. Independent of the war cursor:
-        /// buying from somebody must never change who you are at war with.</summary>
+        /// <summary>Trade recipient, independent of the player selected for diplomacy.</summary>
         private static string _tradeCursor = "";
-        /// <summary>Seat the war/peace button is aiming at.</summary>
-        private static string _warCursor = "";
 
         // The cargo draft is a choice about MY goods, so it lives next to the seat state
         // rather than in the drawing code. The panel only cycles these values.
@@ -205,8 +202,8 @@ namespace IFZ.ModPack
         public static bool Hosting { get { return _hosting; } }
         public static bool ConnectionPending
         {
-            get { return _guestRecovery || _pendingSession == "join" || !_hosting && _session != null
-                && _session.Phase != NetPhase.Dropped && (!_session.Active || !_session.WorldSynchronized); }
+            get { return _guestRecovery || _pendingSession == "join" || !_hosting && (_reconnectAllowed
+                || _session != null && _session.Phase != NetPhase.Dropped && (!_session.Active || !_session.WorldSynchronized)); }
         }
 
         /// <summary>Whether this process is allowed to mutate authoritative gameplay state.</summary>
@@ -466,8 +463,12 @@ namespace IFZ.ModPack
                 if (_guestRecovery && !_reconnectAllowed && _session == null)
                     return "连接已中断，原联机世界已暂停。请回主菜单重新加入。";
                 if (ConnectionPending)
+                {
+                    if (_reconnectAllowed && _session == null)
+                        return "正在等待重连房主，可以取消连接。";
                     return _session != null && _session.Active ? "正在加载城市和同步世界，请稍等…"
                         : "正在连接房主，可以取消加入。";
+                }
                 string live = NetView.HudLine(SessionActive, PeerName,
                     _session == null ? -1f : _session.RttMs, NetPact.AtPeace,
                     _hosting, NetBases.Count > 0 ? NetBases.Line() : "");
@@ -517,14 +518,6 @@ namespace IFZ.ModPack
                 _tradeCursor = owner;
                 PushNotice("收货人：" + NetPeerRegistry.NameOf(owner), 5f);
             };
-            NetMenus.SelectWarTarget = delegate(string owner)
-            {
-                if (string.IsNullOrEmpty(owner) || owner == _mySeat)
-                { Refuse("请选择另一位玩家。"); return; }
-                _warCursor = owner;
-                PushNotice("和战对象：" + NetPeerRegistry.NameOf(owner)
-                           + " · " + NetPact.RelationLine(_mySeat, owner), 5f);
-            };
             NetMenus.TradeTarget = delegate { return _tradeCursor; };
             NetMenus.OfferAlliance = delegate(string owner)
             {
@@ -551,20 +544,8 @@ namespace IFZ.ModPack
                 if (_hosting) { NetPact.LeaveAlliance(_mySeat); BroadcastRoster(); }
                 else Issue(NetCmd.EncAlliance(NetCmd.LeaveAlliance, "", NextId()));
             };
-            NetMenus.CycleTruce = delegate
+            NetMenus.SetTruceWith = delegate(string who, bool peace)
             {
-                string who = _warCursor;
-                if (string.IsNullOrEmpty(who) || who == _mySeat)
-                {
-                    Refuse("请先在「外交」页选择对方玩家。");
-                    return;
-                }
-                // Rooms start at peace; this button toggles. Critically, the value we
-                // send is the TARGET state (!current), not the current one: SetTruce's
-                // truce=true means "remove the war pair", so writing the current state
-                // back left every room peaceful forever and locked PvP out entirely.
-                bool peaceNow = NetPact.TruceBetween(_mySeat, who);
-                bool peace = !peaceNow;
                 NetMessage command = NetCmd.EncTruceSeat(who, peace, NextId());
                 if (_hosting)
                 {
@@ -635,23 +616,23 @@ namespace IFZ.ModPack
                     Refuse("总部界面尚未就绪，请等待城市和房间状态加载完成。", 12f);
                 else NetMenus.ReturnToWorld();
             };
-            NetMenus.Leave = delegate { Leave("left by player", true); };
+            NetMenus.Leave = delegate { CancelConnectionOrLeave("left by player"); };
             NetMenus.ChatHistory = delegate { return NetChat.History; };
-            NetMenus.SendChat = delegate(string line)
+            NetMenus.SendChat = delegate(string line, int submission)
             {
                 if (_hosting)
                 {
                     string formatted, reason;
                     if (!NetChat.TryAccept(_mySeat, NetPeerRegistry.NameOf(_mySeat), line,
                                            UnityEngine.Time.unscaledTime, out formatted, out reason))
-                    { Refuse(reason); return; }
+                    { NetMenus.AcknowledgeChat(submission, false, reason); return; }
                     NetRoom.Broadcast(new NetMessage(NetMsg.Chat,
                         new NetWriter().Text(formatted).Build()));
                     NetView.ShowChat(formatted);
-                    NetMenus.AcknowledgeChat(formatted);
+                    NetMenus.AcknowledgeChat(submission, true, null);
                 }
                 else if (_session != null && _session.Active)
-                    _session.SendChat(line);
+                    _session.SendChat(line, submission);
                 else
                     Refuse("连接已断开，消息未发送；输入内容已保留。");
             };
@@ -1076,12 +1057,11 @@ namespace IFZ.ModPack
             NetMenus.Ban = null;
             NetMenus.RestoreLegacyColony = null;
             NetMenus.Unban = null;
-            NetMenus.CycleTruce = null;
+            NetMenus.SetTruceWith = null;
             NetMenus.OfferAlliance = null;
             NetMenus.AcceptAlliance = null;
             NetMenus.LeaveAlliance = null;
             NetMenus.SelectTradeTarget = null;
-            NetMenus.SelectWarTarget = null;
             NetMenus.TradeTarget = null;
             NetMenus.SendConvoy = null;
             NetMenus.RecallConvoy = null;
@@ -1324,12 +1304,15 @@ namespace IFZ.ModPack
             {
                 _reconnectAllowed = false;
                 ModPackHud.SetNetLine("");
-                PushNotice("重连失败了：网络可能不通，回主菜单再试一次", 12f);
                 ModPackLog.Warn("reconnect gave up after " + _reconnectTries + " tries");
-                if (!DecisionPanel.Active)
-                    DecisionPanel.ShowMessage((_guestRecovery ? "重连未成功，原联机世界已暂停。请回主菜单重新加入；"
-                        : "没有成功进入联机会话。请回主菜单重新加入；")
-                        + "可改用房主提供的6位中转码重试。", "联机连接失败", "知道了", null);
+                if (!TryReturnToTitleLobby("重试后仍连不上房主。请确认房间仍开放，或用房主发来的中转码重试。"))
+                {
+                    PushNotice("重连失败了：网络可能不通，回主菜单再试一次", 12f);
+                    if (!DecisionPanel.Active)
+                        DecisionPanel.ShowMessage((_guestRecovery ? "重连未成功，原联机世界已暂停。请回主菜单重新加入；"
+                            : "没有成功进入联机会话。请回主菜单重新加入；")
+                            + "可改用房主提供的6位中转码重试。", "联机连接失败", "知道了", null);
+                }
                 NetLinkStat.Fail++;
             }
             else if (Time.unscaledTime >= _reconnectAt)
@@ -1537,7 +1520,9 @@ namespace IFZ.ModPack
                 // 玩家自己点「加入」：停掉后台重连循环，别让两条路径同时建会话。
                 _reconnectAllowed = false;
                 _reconnectReason = "";
+                bool showProgress = NetMenus.PanelOpen;
                 JoinRoom();
+                if (showProgress && ConnectionPending && !NetMenus.PanelOpen) NetMenus.Open();
             }
         }
 
@@ -2400,10 +2385,10 @@ namespace IFZ.ModPack
                 string relay = _joinRelayCode;
                 if (NetMenuConfig.IsRelayCode(relay)) { JoinRelay(s, fingerprint, relay); return; }
                 s.Dispose();
-                PushNotice("Steam连接不可用。请让房主提供6位中转码，或刷新房间列表后重新加入。", 15f);
                 ModPackLog.Warn("steam connect unavailable; no remembered relay route");
                 NetLinkStat.Fail++;
                 _reconnectAllowed = false;
+                ShowJoinFailure("Steam 连接不可用。请刷新房间列表，或请房主提供中转码后重试。");
                 return;
             }
             s.Join(_s.HostIp, _s.Port, fingerprint);
@@ -2457,8 +2442,10 @@ namespace IFZ.ModPack
                 {
                     if (generation != _roomGeneration || !ReferenceEquals(_session, session)) return;
                     _session = null; session.Dispose(); NetLinkStat.Fail++;
-                    PushNotice(tried ? "中转连不上：请确认房主仍在房间内，稍后重试。"
-                        : "没有可用的中转地址，请刷新房间列表后重试。", 15f);
+                    string feedback = tried ? "连不上中转。请确认房间仍开放，稍后重试。"
+                        : "没有可用的中转地址，请刷新房间列表后重试。";
+                    if (_reconnectAllowed) PushNotice(feedback, 15f);
+                    else ShowJoinFailure(feedback);
                     ModPackHud.SetNetLine("加入失败，请重试或换一条连接路线");
                     ModPackLog.Warn("relay join failed: " + relayError);
                 });
@@ -2474,7 +2461,7 @@ namespace IFZ.ModPack
                     && session.AwaitingRoomApproval && session.Phase == NetPhase.Handshaking;
             };
             if (!current()) return;
-            Action cancel = delegate { if (current()) Leave("room confirmation cancelled", true); };
+            Action cancel = delegate { if (current()) CancelConnectionOrLeave("room confirmation cancelled"); };
             string host = UiText.Clip(session.PeerName.Replace("<", "＜").Replace(">", "＞"), 24f);
             string text = "房主：" + host + "\n城市：" + session.OfferedTx + "," + session.OfferedTy
                 + "\n请确认房主当前打开的是你要加入的存档。IP 和 Steam 号会重复使用，确认后才会加载对方的城市。";
@@ -2486,8 +2473,25 @@ namespace IFZ.ModPack
             if (!shown && current())
             {
                 Leave("room confirmation unavailable", true);
-                PushNotice("无法显示房间确认，请先关闭当前弹窗，再从房间列表选择目标重新加入。", 15f);
+                ShowJoinFailure("无法显示房间确认。请关闭当前弹窗，再从房间列表重新加入。");
             }
+        }
+
+        private static bool TryReturnToTitleLobby(string feedback)
+        {
+            return !GameStarted() && !SceneSwitching() && MenuInject.ReturnToTitleLobby(feedback);
+        }
+
+        private static void ShowJoinFailure(string feedback, float seconds = 15f)
+        {
+            if (!TryReturnToTitleLobby(feedback)) PushNotice(feedback, seconds);
+        }
+
+        private static void CancelConnectionOrLeave(string reason)
+        {
+            bool titleJoining = !GameStarted() && !_hosting && (ConnectionPending || _session != null);
+            Leave(reason, true);
+            if (titleJoining) TryReturnToTitleLobby("已取消加入。");
         }
 
         private static void SetSessionCity(NetSession session)
@@ -2523,6 +2527,18 @@ namespace IFZ.ModPack
             if (r.IndexOf("world synchronization", StringComparison.OrdinalIgnoreCase) >= 0) return "世界状态同步超时，正在重新连接原房间";
             if (r.IndexOf("version mismatch: protocol", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "联机协议不同：双方需要安装同一份 Mod 文件，仅版本号相同还不够";
+            if (r.IndexOf("version", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "两边版本不同：mod 和游戏都要更新到同一个版本";
+            if (r.IndexOf("handshake stalled", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "联机握手超时，请确认房主仍在房间内，稍后重试";
+            if (r.IndexOf("no connection within", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "连接超时，请确认房主在线，并检查地址和网络";
+            if (r.IndexOf("peer went silent", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "对方长时间未响应，请检查网络后重新加入";
+            if (r.IndexOf("invalid message", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "收到的联机数据异常，请双方安装同一份 Mod 后重新加入";
+            if (r.IndexOf("invalid map options", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "房主的地图参数无效，本次加入已停止；请房主重新加载城市后再加入";
             if (r.IndexOf("connection lost", StringComparison.OrdinalIgnoreCase) >= 0)
                 return _hosting
                     ? "有客人掉线了，房间还在，等他重连"
@@ -2531,9 +2547,6 @@ namespace IFZ.ModPack
                 return "连不上对方，确认地址对、防火墙放行";
             if (r.IndexOf("different map", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "两边城市不一样";
-            if (r.IndexOf("version", StringComparison.OrdinalIgnoreCase) >= 0)
-                // Mod build or game build (the handshake carries both since 0.26.10).
-                return "两边版本不同：mod 和游戏都要更新到同一个版本";
             if (r.IndexOf("left by player", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "你主动退出了";
             if (r.IndexOf("game ended", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -2642,7 +2655,7 @@ namespace IFZ.ModPack
                 // staring at that line forever with no way to proceed.
                 ModPackLog.Warn("host city load failed - stopping the join");
                 Leave("host city load failed");
-                PushNotice("没能加载房主的城市，本次加入已停止。请重新加入；仍失败时查看联机自检。", 20f);
+                ShowJoinFailure("没能加载房主的城市。请重新加入；仍失败时查看联机自检。", 20f);
             }
         }
 
@@ -2713,7 +2726,7 @@ namespace IFZ.ModPack
             _pendingOrders.Clear();
             if (clearInteraction)
             {
-                _tradeCursor = _warCursor = "";
+                _tradeCursor = "";
                 _giveIndex = _wantIndex = _escortIndex = 0; _amountIndex = 1;
                 NetChat.Reset();
                 NetMenus.ResetRoom();
@@ -2743,6 +2756,8 @@ namespace IFZ.ModPack
         /// <summary>退出房间；玩家主动离开时不自动重连。</summary>
         private static void Leave(string reason, bool byPlayer = false)
         {
+            bool dropped = IsDrop(reason);
+            bool showRetry = dropped && !byPlayer && !_hosting && !GameStarted() && NetMenus.PanelOpen;
             bool guestCopy = _guestRecovery || !_hosting && _guestReadySent;
             _guestRecovery = guestCopy && !byPlayer && reason != "mod reloading" && reason != "game ended";
             CancelPendingSession();
@@ -2750,10 +2765,10 @@ namespace IFZ.ModPack
             _nativeSavesInProgress = 0;
             _guestReadySent = false;
             NetHeadquarters.Reset();
-            ResetRoomTransient(byPlayer || !IsDrop(reason));
+            ResetRoomTransient(byPlayer || !dropped);
             if (_guestRecovery) HoldGuestWorld(); else NetFreeze.Thaw();
             _roomId = "";
-            if (byPlayer || !IsDrop(reason))
+            if (byPlayer || !dropped)
             {
                 _joinWorldId = _joinRoomId = _joinRelayCode = "";
                 NetMenuConfig.ClearLobbySelection();
@@ -2765,7 +2780,7 @@ namespace IFZ.ModPack
             bool retrying = _reconnectAllowed;
             if (_session == null && !_hosting && _lobbyReg == null && !NetServer.Running)
             {
-                if (byPlayer || !IsDrop(reason))
+                if (byPlayer || !dropped)
                 {
                     _reconnectAllowed = false;
                     _reconnectReason = "";
@@ -2812,7 +2827,7 @@ namespace IFZ.ModPack
             ModPackLog.Info("session closed: " + reason);
             // 客人被网络断掉时自动重连；主动退出、换图、mod 重载都不重连。
             bool guestSession = !wasHost && _s != null && !string.IsNullOrEmpty(_s.HostIp);
-            if (guestSession && !byPlayer && IsDrop(reason))
+            if (guestSession && !byPlayer && dropped)
             {
                 _reconnectAllowed = true;
                 if (!retrying) _reconnectTries = 0;
@@ -2820,6 +2835,7 @@ namespace IFZ.ModPack
                 _reconnectReason = PlainReason(reason);
                 ModPackHud.SetNetLine("断线了（" + _reconnectReason + "），正在自动重连…");
                 ModPackLog.Info("reconnect armed | tries=" + _reconnectTries);
+                if (showRetry) NetMenus.Open();
             }
             else
             {
@@ -2936,25 +2952,33 @@ namespace IFZ.ModPack
                         ? "已同步房主的城市，已恢复你的殖民地。"
                         : "已同步房主的城市。请在联机界面选择你的总部。", 12f);
             };
-            s.OnChat += delegate(string line)
+            s.OnChat += delegate(string line, int submission)
             {
                 if (!_hosting)
                 {
+                    if (!ReferenceEquals(_session, s)) return;
                     NetChat.Receive(line);
                     NetView.ShowChat(line);
-                    NetMenus.AcknowledgeChat(line);
                     return;
                 }
+                if (!ReferenceEquals(NetRoom.SessionOf(s.MyOwner), s)) return;
                 string formatted, reason;
                 if (!NetChat.TryAccept(s.MyOwner, s.PeerName, line,
                                        UnityEngine.Time.unscaledTime, out formatted, out reason))
                 {
-                    try { s.SendChat("聊天未发送：" + reason); } catch (Exception) { }
+                    if (submission > 0) s.SendChatReceipt(submission, false, reason);
+                    else s.SendChat("聊天未发送：" + reason);
                     return;
                 }
                 NetRoom.Broadcast(new NetMessage(NetMsg.Chat,
                     new NetWriter().Text(formatted).Build()));
                 NetView.ShowChat(formatted);
+                if (submission > 0) s.SendChatReceipt(submission, true, null);
+            };
+            s.OnChatReceipt += delegate(int submission, bool accepted, string reason)
+            {
+                if (!_hosting && ReferenceEquals(_session, s))
+                    NetMenus.AcknowledgeChat(submission, accepted, reason);
             };
             s.OnDelta += delegate(NetMessage m)
             {
@@ -3157,6 +3181,7 @@ namespace IFZ.ModPack
                             _s.HostIp = relayFallback;
                             ModPackLog.Info("reconnect route switched from Steam to room relay");
                         }
+                        if (!_reconnectAllowed && !GameStarted()) ShowJoinFailure(PlainReason(reason));
                     }
                     return;
                 }
@@ -3707,7 +3732,8 @@ namespace IFZ.ModPack
             // 状态行走官方时钟 Tooltip：玩家得把鼠标移上去才会看到。重要且需要
             // 立刻知道的消息（等 12 秒以上）在 Tooltip 不可用时要能弹出来，
             // 否则主菜单、场景切换那几秒里玩家完全看不到发生了什么。
-            if (seconds >= 12f && !NetMenus.PanelOpen && !NativePanelInject.Injected && !DecisionPanel.Active)
+            if (seconds >= 12f && !NetMenus.PanelOpen && !DecisionPanel.Active
+                && (!GameStarted() || SceneSwitching() || !NativePanelInject.Injected))
                 DecisionPanel.ShowMessage(text, "联机提示", "知道了", null);
         }
 
@@ -3951,14 +3977,17 @@ namespace IFZ.ModPack
         {
             LastFallback = "";
             if (string.IsNullOrEmpty(content)) return false;
-            if (!DecisionPanel.ShowMessage(content, title, "知道了", onClose, onClose))
-            {
-                LastFallback = content;
-                ModPackHud.SetNetLine("官方弹窗不可用，详细联机信息已写入日志");
-                ModPackLog.Warn("board popup unavailable; information follows:\n" + content);
-                return false;
-            }
-            return true;
+            if (DecisionPanel.ShowMessage(content, title, "知道了", onClose, onClose,
+                delegate { PreserveReport(content); })) return true;
+            PreserveReport(content);
+            return false;
+        }
+
+        private static void PreserveReport(string content)
+        {
+            LastFallback = content;
+            ModPackHud.SetNetLine("官方弹窗不可用，详细联机信息已写入日志");
+            ModPackLog.Warn("board popup unavailable; information follows:\n" + content);
         }
 
         /// <summary>官方弹窗由玩家通过其原生按钮关闭，不再拥有可隐藏的自建面板。</summary>

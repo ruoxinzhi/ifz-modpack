@@ -6,7 +6,7 @@ using System.Text;
 namespace IFZ.ModPack
 {
     /// <summary>
-    /// Host-authoritative room chat. The transport carries only a line; this layer
+    /// Host-authoritative room chat. This layer
     /// supplies identity, filtering, rate limiting and a bounded history so a guest
     /// cannot impersonate another seat or grow every client's UI without a limit.
     /// </summary>
@@ -22,9 +22,6 @@ namespace IFZ.ModPack
             new Dictionary<string, float>(StringComparer.Ordinal);
 
         public static IReadOnlyList<string> History { get { return Lines.AsReadOnly(); } }
-
-        public static string FormatLine(string owner, string text)
-        { return NetPeerRegistry.NameOf(owner) + "：" + Clean(text); }
 
         public static void Reset()
         {
