@@ -143,6 +143,13 @@ namespace IFZ.ModPack
         public static int Tick(float dt)
         {
             if (dt <= 0f) return 0;
+            if (NetPact.AtPeace)
+            {
+                NetCoop.PruneControlled();
+                Pressure.Clear();
+                Attackers.Clear();
+                return 0;
+            }
             List<GroupState> groups = Groups();
             IReadOnlyList<NetBases.Base> bases = NetBases.All;
             int captures = 0;

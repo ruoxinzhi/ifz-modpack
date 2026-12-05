@@ -116,7 +116,7 @@ namespace IFZ.ModPack
             return plain.Substring(0, low == elements.Length ? plain.Length : elements[low]) + UiText.Ellipsis;
         }
 
-        private static bool Fits(object label, string text, float width, float height, float font)
+        internal static bool Fits(object label, string text, float width, float height, float font)
         {
             if (label != null)
             {

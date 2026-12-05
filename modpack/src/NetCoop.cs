@@ -158,7 +158,7 @@ namespace IFZ.ModPack
                 || ReadBool(structure, "IsDemolished"));
         }
 
-        private static void PruneControlled()
+        internal static void PruneControlled()
         {
             List<string> removed = new List<string>();
             foreach (KeyValuePair<string, ControlledStructure> pair in Controlled)

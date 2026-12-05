@@ -24,6 +24,7 @@ internal static class WarCaptureRegressionTests
             Defenders(check, true, true);
             ChangingAttacker(check, false);
             ChangingAttacker(check, true);
+            PeacefulWorkload(check);
         }
         finally
         {
@@ -131,6 +132,66 @@ internal static class WarCaptureRegressionTests
         check((controlled ? "普通建筑" : "总部") + "：换一名围攻玩家必须重新累计占领时间",
             captures == 0 && owner == "p1" && NetWar.PressureOn(key) == 2f
             && NetWar.AttackerOn(key) == "p3", "新攻击者不能继承上一人的299秒进度");
+    }
+
+    private sealed class ControlledBuilding
+    { public bool IsRuined { get; set; } }
+
+    private static void PeacefulWorkload(Action<string, bool, string> check)
+    {
+        Room();
+        NetPact.SetTruce("p1", "p2", true);
+        const string key = "peaceful-building";
+        NetCoop.RegisterControlledStructure(key, "p1", 0f, 0f, null);
+        int snapshots = 0;
+        NetWar.Snapshot = delegate { snapshots++; return new List<GroupState> { Group(802) }; };
+        NetWar.Tick(1f);
+        check("Siege workload: a peaceful room never forces a group snapshot",
+            snapshots == 0 && NetWar.PressureOn(key) == 0f, "snapshots=" + snapshots);
+
+        NetPact.SetTruce("p1", "p2", false); snapshots = 0;
+        NetWar.Tick(120f);
+        check("Siege workload: declared war still advances the normal siege",
+            snapshots == 1 && NetWar.PressureOn(key) == 120f && NetWar.AttackerOn(key) == "p2",
+            "snapshots=" + snapshots + " pressure=" + NetWar.PressureOn(key));
+        NetWar.Tick(0f);
+        check("Siege workload: pause does not sample or advance a siege",
+            snapshots == 1 && NetWar.PressureOn(key) == 120f, "the gameplay clock remains authoritative");
+
+        NetWar.Award("p2", 7);
+        NetPact.SetTruce("p1", "p2", true); snapshots = 0;
+        var ruined = new ControlledBuilding();
+        NetCoop.RegisterControlledStructure("peaceful-ruin", "p1", 500f, 500f, ruined);
+        int revision = NetCoop.OwnershipRevision;
+        typeof(NetCoop).GetField("_worldDirty", Static).SetValue(null, false);
+        ruined.IsRuined = true;
+        NetWar.Tick(1f);
+        check("Siege workload: ceasefire clears pressure without collecting groups",
+            snapshots == 0 && NetWar.PressureOn(key) == 0f && NetWar.AttackerOn(key) == ""
+                && NetWar.ScoreOf("p2") == 7, "snapshots=" + snapshots + "; war score is retained");
+        check("Siege workload: peaceful ticks still prune ruined ownership and mark the world dirty",
+            !NetCoop.ExportStructureOwners().ContainsKey("peaceful-ruin")
+                && NetCoop.OwnershipRevision == revision + 1
+                && (bool)typeof(NetCoop).GetField("_worldDirty", Static).GetValue(null),
+            "ownership replication and persistence cannot retain the demolished building");
+
+        NetPact.SetTruce("p1", "p2", false);
+        NetWar.Tick(299f);
+        bool stillOwned = NetCoop.StructureOwner(key) == "p1" && NetWar.PressureOn(key) == 299f;
+        int captured = NetWar.Tick(1f);
+        check("Siege workload: renewed war requires all 300 game seconds before capture",
+            stillOwned && captured == 1 && NetCoop.StructureOwner(key) == "p2"
+                && NetWar.Captures == 1 && NetWar.ScoreOf("p2") == 57,
+            "the new war cannot inherit pressure from before the ceasefire");
+
+        Room();
+        NetPact.TryOfferAlliance("p2", "p3"); NetPact.TryAcceptAlliance("p3", "p2");
+        NetCoop.RegisterControlledStructure("coalition-building", "p1", 0f, 0f, null); snapshots = 0;
+        NetWar.Snapshot = delegate { snapshots++; return new List<GroupState> { Group(803) }; };
+        int alliedCapture = NetWar.Tick(300f);
+        check("Siege workload: an allied attacker still captures through a coalition war",
+            snapshots == 1 && alliedCapture == 1 && NetCoop.StructureOwner("coalition-building") == "p3",
+            "room peace is derived from the complete war table");
     }
 
     private sealed class WarehouseDraft

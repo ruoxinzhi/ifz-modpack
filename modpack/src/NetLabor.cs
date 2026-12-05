@@ -35,7 +35,7 @@ namespace IFZ.ModPack
         /// <summary>How close a builder has to be to the site to work it (metres).</summary>
         public static float Reach = 34f;
 
-        private sealed class NearEntry
+        private struct NearEntry
         {
             public object Character;
             public float X, Z;
@@ -117,15 +117,19 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
-        /// Snapshot every worker's position once per frame. Near() used to reflect each
-        /// character again for every site and every seat; an 8-seat room paid the same
-        /// roster N times per frame.
+        /// Invalidate the snapshot. Idle frames need no worker scan; the first site
+        /// requesting Near() builds it once for all sites and seats in this frame.
         /// </summary>
         public static void BeginFrame()
         {
             Frame.Clear();
             WorkerOwners.Clear();
-            if (!_bound) { _frameReady = false; return; }
+            _frameReady = false;
+        }
+
+        private static void EnsureFrame()
+        {
+            if (_frameReady) return;
             foreach (object character in All())
             {
                 if (character == null) continue;
@@ -144,33 +148,17 @@ namespace IFZ.ModPack
         public static object[] Near(float x, float z, float radius)
         {
             if (!_bound) return new object[0];
+            EnsureFrame();
             var found = new List<object>();
             float limit = radius * radius;
-            if (_frameReady)
+            for (int i = 0; i < Frame.Count; i++)
             {
-                for (int i = 0; i < Frame.Count; i++)
-                {
-                    NearEntry e = Frame[i];
-                    if (e.Owner != NetCoop.CurrentOwner) continue;
-                    float dx = e.X - x;
-                    float dz = e.Z - z;
-                    if (dx * dx + dz * dz > limit) continue;
-                    found.Add(e.Character);
-                    if (found.Count >= MaxPerSite) break;
-                }
-                return found.ToArray();
-            }
-            foreach (object character in All())
-            {
-                if (character == null) continue;
-                string owner;
-                if (!WorkerOwners.TryGetValue(character, out owner) || owner != NetCoop.CurrentOwner) continue;
-                float cx, cz;
-                if (!PositionOf(character, out cx, out cz)) continue;
-                float dx = cx - x;
-                float dz = cz - z;
+                NearEntry e = Frame[i];
+                if (e.Owner != NetCoop.CurrentOwner) continue;
+                float dx = e.X - x;
+                float dz = e.Z - z;
                 if (dx * dx + dz * dz > limit) continue;
-                found.Add(character);
+                found.Add(e.Character);
                 if (found.Count >= MaxPerSite) break;
             }
             return found.ToArray();

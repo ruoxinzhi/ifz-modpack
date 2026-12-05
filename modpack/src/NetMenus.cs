@@ -123,6 +123,12 @@ namespace IFZ.ModPack
         private static int _chatPage, _chatPageCount = 1;
         private static List<string> _chatReadingSnapshot;
         private static int _chatReadingAnchor = -1;
+        private static int _chatReadingOffset;
+        private sealed class ChatPage
+        {
+            internal string Body;
+            internal int Message, Offset;
+        }
         private sealed class ChatEditState
         {
             internal object Input;
@@ -1304,6 +1310,7 @@ namespace IFZ.ModPack
             _chatPage = 0;
             _chatReadingSnapshot = null;
             _chatReadingAnchor = -1;
+            _chatReadingOffset = 0;
             SetInput(_chatInput, "");
             SetText(_chatSendLabel, "");
         }
@@ -1336,7 +1343,7 @@ namespace IFZ.ModPack
             _chatPendingId = 0;
             if (accepted && ReadInput(_chatInput) == _chatSubmitted) SetInput(_chatInput, "");
             if (accepted && _chatDraft == _chatSubmitted) _chatDraft = "";
-            if (accepted) { _chatPage = 0; _chatReadingSnapshot = null; _chatReadingAnchor = -1; }
+            if (accepted) { _chatPage = 0; _chatReadingSnapshot = null; _chatReadingAnchor = -1; _chatReadingOffset = 0; }
             _chatSendStatus = accepted ? "消息已发送。" : string.IsNullOrEmpty(reason) ? "消息未发送，草稿已保留。"
                 : "消息未发送：" + UiText.Clip(EscapeRichText(reason), 27f) + "。草稿已保留。";
             RefreshChat();
@@ -1863,42 +1870,21 @@ namespace IFZ.ModPack
                     if (_chatReadingSnapshot != null) lines = _chatReadingSnapshot;
                 }
                 else _chatReadingSnapshot = null;
-                var pages = new List<string>();
-                var firstMessages = new List<int>();
-                List<string> visible = new List<string>();
-                int usedLines = 0;
                 float font = NativeTypography.FontSize(_chatHistoryLabel, ChatFontSize);
-                int lineBudget = Math.Max(1, (int)((ChatHeight - 8f) / (font * 1.25f)));
-                float lineWidthEm = ChatWidth / font - 1f;
-                if (lines != null)
-                {
-                    for (int i = lines.Count - 1; i >= 0; i--)
-                    {
-                        string next = lines[i] ?? "";
-                        int needed = (int)Math.Ceiling(UiText.WidthEm(UiText.StripTags(next)) / lineWidthEm);
-                        if (needed < 1) needed = 1;
-                        if (usedLines + needed > lineBudget && visible.Count > 0)
-                        {
-                            visible.Reverse(); pages.Add(string.Join("\n", visible.ToArray()));
-                            firstMessages.Add(i + 1);
-                            visible.Clear(); usedLines = 0;
-                        }
-                        visible.Add(next);
-                        usedLines += needed;
-                    }
-                }
-                visible.Reverse();
-                if (visible.Count > 0) { pages.Add(string.Join("\n", visible.ToArray())); firstMessages.Add(0); }
+                List<ChatPage> pages = MeasureChatPages(lines, font);
                 _chatPageCount = Math.Max(1, pages.Count);
                 if (_chatReadingSnapshot != null && _chatReadingAnchor >= 0)
-                    for (int i = 0; i < firstMessages.Count; i++)
-                        if (firstMessages[i] <= _chatReadingAnchor) { _chatPage = i; break; }
+                    for (int i = 0; i < pages.Count; i++)
+                        if (pages[i].Message < _chatReadingAnchor || (pages[i].Message == _chatReadingAnchor
+                            && pages[i].Offset <= _chatReadingOffset)) { _chatPage = i; break; }
                 _chatPage = Math.Max(0, Math.Min(_chatPage, _chatPageCount - 1));
-                if (_chatReadingSnapshot != null && _chatReadingAnchor < 0 && firstMessages.Count > 0)
-                    _chatReadingAnchor = firstMessages[_chatPage];
-                string body = pages.Count == 0 ? "" : pages[_chatPage];
-                SetText(_chatHistoryLabel, body.Length == 0
-                    ? "暂无消息" : NativeTypography.Cap(_chatHistoryLabel, body, ChatWidth, ChatHeight, ChatFontSize));
+                if (_chatReadingSnapshot != null && _chatReadingAnchor < 0 && pages.Count > 0)
+                {
+                    _chatReadingAnchor = pages[_chatPage].Message;
+                    _chatReadingOffset = pages[_chatPage].Offset;
+                }
+                string body = pages.Count == 0 ? "" : pages[_chatPage].Body;
+                SetText(_chatHistoryLabel, body.Length == 0 ? "暂无消息" : body);
                 SetText(_chatPageLabel, (_chatPage + 1) + "/" + _chatPageCount + (_chatReadingSnapshot != null ? " · 历史" : " · 最新"));
                 SetControlEnabled(_chatOlderButton, _chatPage + 1 < _chatPageCount);
                 SetControlEnabled(_chatNewerButton, _chatReadingSnapshot != null);
@@ -1914,10 +1900,60 @@ namespace IFZ.ModPack
             }
         }
 
+        private static List<ChatPage> MeasureChatPages(IReadOnlyList<string> lines, float font)
+        {
+            var fragments = new List<ChatPage>();
+            if (lines != null)
+                for (int i = 0; i < lines.Count; i++)
+                {
+                    string text = lines[i] ?? "";
+                    if (NativeTypography.Fits(_chatHistoryLabel, text, ChatWidth, ChatHeight, font))
+                    {
+                        fragments.Add(new ChatPage { Body = text, Message = i });
+                        continue;
+                    }
+                    // Only a single oversized message is split, at complete text
+                    // elements. Its offsets keep the same passage visible on resize.
+                    int[] elements = System.Globalization.StringInfo.ParseCombiningCharacters(text);
+                    for (int start = 0; start < elements.Length;)
+                    {
+                        int low = start + 1, high = elements.Length, end = start + 1;
+                        while (low <= high)
+                        {
+                            int mid = low + (high - low) / 2;
+                            int limit = mid == elements.Length ? text.Length : elements[mid];
+                            string part = text.Substring(elements[start], limit - elements[start]);
+                            if (NativeTypography.Fits(_chatHistoryLabel, part, ChatWidth, ChatHeight, font))
+                            { end = mid; low = mid + 1; }
+                            else high = mid - 1;
+                        }
+                        int until = end == elements.Length ? text.Length : elements[end];
+                        fragments.Add(new ChatPage { Body = text.Substring(elements[start], until - elements[start]),
+                            Message = i, Offset = elements[start] });
+                        start = end;
+                    }
+                }
+
+            var pages = new List<ChatPage>();
+            ChatPage current = null;
+            for (int i = fragments.Count - 1; i >= 0; i--)
+            {
+                ChatPage next = fragments[i];
+                string combined = next.Body + (current == null ? ""
+                    : (next.Message == current.Message ? "" : "\n") + current.Body);
+                if (current != null && !NativeTypography.Fits(_chatHistoryLabel, combined, ChatWidth, ChatHeight, font))
+                { pages.Add(current); current = null; }
+                current = new ChatPage { Body = current == null ? next.Body : combined, Message = next.Message, Offset = next.Offset };
+            }
+            if (current != null) pages.Add(current);
+            return pages;
+        }
+
         private static void StepChatPage(int direction)
         {
             _chatPage = Math.Max(0, Math.Min(_chatPage + direction, _chatPageCount - 1));
             _chatReadingAnchor = -1;
+            _chatReadingOffset = 0;
             if (_chatPage == 0 && direction < 0) _chatReadingSnapshot = null;
             RefreshChat();
         }

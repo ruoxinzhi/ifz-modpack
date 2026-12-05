@@ -17,6 +17,7 @@ internal static class FunctionalRoomAuditRegressionTests
         {
             HeadquartersHistory(check);
             RegionSettlement(check);
+            TransportCapacity(check);
             DiplomacyResults(check);
         }
         finally
@@ -192,6 +193,99 @@ internal static class FunctionalRoomAuditRegressionTests
             NetPatches.RemoveAll(); NetPeerRegistry.Reset(); NetPact.Reset(); NetEvents.Reset();
             foreach (var pair in fields) pair.Key.SetValue(null, pair.Value);
             NetEvents.Broadcast = broadcast; NetEvents.OnItem = onItem;
+        }
+    }
+
+    private sealed class TransportVehicle : UnityEngine.Object
+    {
+        public object Owner { get; set; }
+        public UnityEngine.Vector3 Position { get; set; }
+    }
+
+    private sealed class TransportVehicles
+    {
+        public readonly List<TransportVehicle> Vehicles = new List<TransportVehicle>();
+    }
+
+    private static void TransportCapacity(Action<string, bool, string> check)
+    {
+        var types = (Dictionary<string, Type>)typeof(ReflectionUtil).GetField("Resolved", Hidden).GetValue(null);
+        var oldTypes = new Dictionary<string, Type>(types);
+        FieldInfo assemblyCount = typeof(ReflectionUtil).GetField("_assemblyCount", Hidden);
+        object oldAssemblyCount = assemblyCount.GetValue(null);
+        UnityEngine.Object[] oldScenes;
+        UnityEngine.Resources.All.TryGetValue(typeof(Zenject.SceneContext), out oldScenes);
+        var snapshot = NetTrade.Snapshot; var move = NetTrade.OrderMove; var report = NetTrade.OnEvent;
+        var vehicles = new TransportVehicles();
+        var scene = new Zenject.SceneContext();
+        scene.Container.Values[typeof(TransportVehicles)] = vehicles;
+        try
+        {
+            types["Controllers.VehiclesController"] = typeof(TransportVehicles);
+            types["Gameplay.Vehicles.Vehicle"] = typeof(TransportVehicle);
+            assemblyCount.SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
+            UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = new UnityEngine.Object[] { scene };
+            GameBridge.ClearResolveCache(); NetTrade.Reset(); NetBases.Reset(); NetCoop.ResetSaveState();
+            NetBases.Register("transport-home", "p1", 0f, 0f, null);
+            NetBases.Register("transport-destination", "p2", 1000f, 0f, null);
+            NetCoop.BindSquad(917, "p1");
+            NetTrade.Snapshot = () => new List<GroupState>
+            { new GroupState { Handle = 917, Id = "transport-carrier", Members = 4, X = 0f, Z = 0f } };
+            int orders = 0; NetTrade.OrderMove = (handle, x, z) => orders++; NetTrade.OnEvent = null;
+            int near = NetTrade.VehiclesNear(0f, 0f, 150f);
+            float capacity = NetTrade.CapacityFor("p1");
+            check("Transport capacity: a resolved empty garage uses the foot limit",
+                near == 0 && capacity == 150f,
+                "controller=" + ReferenceEquals(GameBridge.Resolve("Controllers.VehiclesController"), vehicles)
+                    + " vehicles=" + near + " capacity=" + capacity);
+            using (var purse = new CapacityPurse())
+            {
+                purse.Container.Capacity = 10000f;
+                purse.Container.Stock[ResourceID.res_food_rations] = 1000f;
+                string refused = NetTrade.Dispatch("p1", "p2", "res_food_rations", 151f, "", 0f);
+                check("Transport capacity: overweight outbound cargo is refused before charging or moving",
+                    !string.IsNullOrEmpty(refused) && orders == 0 && NetTrade.Count == 0
+                        && purse.Container.GetResourceQuantity(ResourceID.res_food_rations) == 1000f,
+                    "refusal=" + (refused ?? "none") + " orders=" + orders);
+                NetTrade.Reset(); orders = 0; purse.Container.Stock[ResourceID.res_food_rations] = 1000f;
+                refused = NetTrade.Dispatch("p1", "p2", "res_food_rations", 10f, "res_ammo", 151f);
+                check("Transport capacity: overweight return cargo is refused before charging or moving",
+                    !string.IsNullOrEmpty(refused) && orders == 0 && NetTrade.Count == 0
+                        && purse.Container.GetResourceQuantity(ResourceID.res_food_rations) == 1000f,
+                    "the same walking squad cannot bring back more than it can carry");
+                NetTrade.Reset(); orders = 0; purse.Container.Stock[ResourceID.res_food_rations] = 1000f;
+                string accepted = NetTrade.Dispatch("p1", "p2", "res_food_rations", 150f, "res_ammo", 150f);
+                check("Transport capacity: the exact foot limit dispatches once with one debit",
+                    accepted == null && orders == 1 && NetTrade.Count == 1
+                        && purse.Container.GetResourceQuantity(ResourceID.res_food_rations) == 850f,
+                    "refusal=" + (accepted ?? "none"));
+                NetTrade.Reset(); orders = 0; purse.Container.Stock[ResourceID.res_food_rations] = 1000f;
+                vehicles.Vehicles.Add(new TransportVehicle { Owner = null, Position = new UnityEngine.Vector3(0f, 0f, 0f) });
+                vehicles.Vehicles.Add(new TransportVehicle { Owner = new object(), Position = new UnityEngine.Vector3(151f, 0f, 0f) });
+                check("Transport capacity: abandoned and distant vehicles do not grant a truck load",
+                    NetTrade.VehiclesNear(0f, 0f, 150f) == 0 && NetTrade.CapacityFor("p1") == 150f,
+                    "native Vector3 coordinates are fields");
+                vehicles.Vehicles.Add(new TransportVehicle { Owner = new object(), Position = new UnityEngine.Vector3(150f, 0f, 0f) });
+                accepted = NetTrade.Dispatch("p1", "p2", "res_food_rations", 500f, "res_ammo", 500f);
+                check("Transport capacity: a vehicle at the garage boundary enables both truck legs",
+                    NetTrade.VehiclesNear(0f, 0f, 150f) == 1 && NetTrade.CapacityFor("p1") == 500f
+                        && accepted == null && orders == 1 && NetTrade.Count == 1
+                        && purse.Container.GetResourceQuantity(ResourceID.res_food_rations) == 500f,
+                    "refusal=" + (accepted ?? "none"));
+            }
+            UnityEngine.Resources.All.Remove(typeof(Zenject.SceneContext)); GameBridge.ClearResolveCache();
+            check("Transport capacity: an unavailable garage retains the existing compatibility fallback",
+                NetTrade.VehiclesNear(0f, 0f, 150f) == -1 && NetTrade.CapacityFor("p1") == 500f,
+                "unknown data remains distinct from a known empty garage");
+        }
+        finally
+        {
+            NetTrade.Reset(); NetTrade.Snapshot = snapshot; NetTrade.OrderMove = move; NetTrade.OnEvent = report;
+            types.Clear(); foreach (var pair in oldTypes) types[pair.Key] = pair.Value;
+            assemblyCount.SetValue(null, oldAssemblyCount);
+            if (oldScenes == null) UnityEngine.Resources.All.Remove(typeof(Zenject.SceneContext));
+            else UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = oldScenes;
+            GameBridge.ClearResolveCache(); NetBases.Reset(); NetCoop.ResetSaveState();
         }
     }
 

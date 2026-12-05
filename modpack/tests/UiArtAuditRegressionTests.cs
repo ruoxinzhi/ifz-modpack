@@ -237,6 +237,7 @@ internal static class UiArtAuditRegressionTests
             PopupVisibility(check);
             PopupOwnership(check);
             ChatBoundaries(check);
+            ChatMeasuredPaginationRegressionTests.Run(check);
             TacticalMap(check);
             ViewportAndScale(check);
             UiPresentationPolishRegressionTests.Run(check);

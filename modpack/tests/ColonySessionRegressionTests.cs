@@ -587,7 +587,11 @@ internal static class ColonySessionRegressionTests
     }
 
     private sealed class Worker
-    { public UnityEngine.Vector3 Position { get { return new UnityEngine.Vector3(0, 0, 0); } } }
+    {
+        public int PositionReads;
+        public UnityEngine.Vector3 At;
+        public UnityEngine.Vector3 Position { get { PositionReads++; return At; } }
+    }
     private sealed class WorkersGroup
     { public object[] Characters { get; set; } }
     private static void WorkerOwnership(Action<string, bool, string> check)
@@ -595,6 +599,8 @@ internal static class ColonySessionRegressionTests
         FieldInfo bound = typeof(NetLabor).GetField("_bound", Private);
         FieldInfo characters = typeof(NetLabor).GetField("_characters", Private);
         FieldInfo position = typeof(NetLabor).GetField("_position", Private);
+        FieldInfo why = typeof(NetLabor).GetField("_why", Private);
+        object oldWhy = why.GetValue(null);
         object oldBound = bound.GetValue(null), oldCharacters = characters.GetValue(null), oldPosition = position.GetValue(null);
         try
         {
@@ -608,19 +614,69 @@ internal static class ColonySessionRegressionTests
             NetCoop.BindSquad(NetHost.HandleOf(g1), "p1");
             NetCoop.BindSquad(NetHost.HandleOf(g2), "p2");
             NetLabor.Enlist(g1); NetLabor.Enlist(g2); NetLabor.BeginFrame();
+            check("Labor workload: an idle frame does not read worker positions",
+                one.PositionReads + two.PositionReads == 0, "reads=" + (one.PositionReads + two.PositionReads));
             NetCoop.Enter("p1");
             var first = NetLabor.Near(0, 0, 34);
+            check("Labor workload: the first active site snapshots each worker once",
+                one.PositionReads + two.PositionReads == 2, "reads=" + (one.PositionReads + two.PositionReads));
             NetCoop.Enter("p2");
             var second = NetLabor.Near(0, 0, 34);
+            check("Labor workload: other seats reuse the same frame snapshot",
+                one.PositionReads + two.PositionReads == 2, "reads=" + (one.PositionReads + two.PositionReads));
             check("殖民地回归：同地点施工也只使用本玩家的人员",
                 first.Length == 1 && ReferenceEquals(first[0], one)
                     && second.Length == 1 && ReferenceEquals(second[0], two),
                 "位置相同不能跨玩家借用施工队");
+            two.At = new UnityEngine.Vector3(1000f, 0f, 0f);
+            NetLabor.BeginFrame();
+            check("Labor workload: invalidating a frame does not immediately rebuild it",
+                one.PositionReads + two.PositionReads == 2, "reads=" + (one.PositionReads + two.PositionReads));
+            var moved = NetLabor.Near(0, 0, 34);
+            check("Labor workload: the next active frame observes moved workers",
+                moved.Length == 0 && one.PositionReads + two.PositionReads == 4,
+                "near=" + moved.Length + " reads=" + (one.PositionReads + two.PositionReads));
+            for (int i = 0; i < 120; i++) NetLabor.BeginFrame();
+            check("Labor workload: repeated unused frames never scan the corps",
+                one.PositionReads + two.PositionReads == 4, "120 idle frames; reads=" + (one.PositionReads + two.PositionReads));
+            int readsBeforeUnbind = one.PositionReads + two.PositionReads;
+            NetLabor.Unbind(); NetLabor.BeginFrame();
+            check("Labor workload: unbound queries remain empty without position reads",
+                NetLabor.Near(0, 0, 34).Length == 0 && one.PositionReads + two.PositionReads == readsBeforeUnbind,
+                "unbind clears the pending snapshot");
+
+            NetLabor.Reset(); bound.SetValue(null, true);
+            var roster = new List<Worker>();
+            var byOwner = new Dictionary<string, List<Worker>>();
+            for (int seat = 0; seat < 8; seat++)
+            {
+                string owner = "p" + seat;
+                var workers = new List<Worker>();
+                for (int i = 0; i < 125; i++) { var worker = new Worker(); workers.Add(worker); roster.Add(worker); }
+                var group = new WorkersGroup { Characters = workers.ToArray() };
+                byOwner.Add(owner, workers);
+                NetCoop.BindSquad(NetHost.HandleOf(group), owner); NetLabor.Enlist(group);
+            }
+            for (int i = 0; i < 120; i++) NetLabor.BeginFrame();
+            int idleReads = 0; foreach (Worker worker in roster) idleReads += worker.PositionReads;
+            bool isolated = true;
+            for (int site = 0; site < 8; site++)
+                foreach (var pair in byOwner)
+                {
+                    NetCoop.Enter(pair.Key); object[] builders = NetLabor.Near(0, 0, 34);
+                    isolated &= builders.Length > 0;
+                    foreach (object builder in builders) isolated &= pair.Value.Contains((Worker)builder);
+                }
+            int activeReads = 0; foreach (Worker worker in roster) activeReads += worker.PositionReads;
+            check("Labor workload: 1000 workers cost zero idle reads and one snapshot for 64 site queries",
+                idleReads == 0 && activeReads == 1000 && isolated,
+                "8 seats; 120 idle frames=" + idleReads + " reads; 64 active queries=" + activeReads + " reads");
         }
         finally
         {
             NetLabor.Reset(); bound.SetValue(null, oldBound); characters.SetValue(null, oldCharacters);
             position.SetValue(null, oldPosition); NetCoop.Exit();
+            why.SetValue(null, oldWhy);
         }
     }
 

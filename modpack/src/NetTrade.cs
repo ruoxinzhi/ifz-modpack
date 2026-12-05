@@ -1,7 +1,6 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.Reflection;
 
 namespace IFZ.ModPack
 {
@@ -107,12 +106,6 @@ namespace IFZ.ModPack
 
         // ---------------------------------------------------------------- 运力
 
-        private static Type _vehCtrlType;
-        private static FieldInfo _vehListField;
-        private static MethodInfo _findTypeOf;
-        private static PropertyInfo _vehPosProp, _vehOwnerProp;
-        private static bool _vehBound;
-
         /// <summary>
         /// 基地附近有多少辆能用的车。废弃车（Owner == null）不算——那正是玩家还没
         /// 抢回来的那几辆。
@@ -122,47 +115,21 @@ namespace IFZ.ModPack
         /// </summary>
         public static int VehiclesNear(float x, float z, float radius)
         {
-            if (!_vehBound)
-            {
-                try
-                {
-                    _vehCtrlType = ReflectionUtil.FindType("Controllers.VehiclesController");
-                    if (_vehCtrlType == null) return -1;
-                    _vehListField = _vehCtrlType.GetField("Vehicles");
-                    if (_vehListField == null) return -1;
-                    _findTypeOf = typeof(UnityEngine.Object).GetMethod("FindObjectOfType",
-                        new[] { typeof(Type) });
-                    if (_findTypeOf == null) return -1;
-                    Type vt = ReflectionUtil.FindType("Gameplay.Vehicles.Vehicle");
-                    if (vt != null)
-                    {
-                        _vehPosProp = vt.GetProperty("Position");
-                        _vehOwnerProp = vt.GetProperty("Owner");
-                    }
-                    _vehBound = true;
-                }
-                catch (Exception) { return -1; }
-            }
             try
             {
-                object inst = _findTypeOf.Invoke(null, new object[] { _vehCtrlType });
-                if (inst == null) return -1;
-                IList list = _vehListField.GetValue(inst) as IList;
+                object controller = GameBridge.Resolve("Controllers.VehiclesController");
+                IList list = GameBridge.Member(controller, "Vehicles") as IList;
                 if (list == null) return -1;
                 float r2 = radius * radius;
                 int n = 0;
                 for (int i = 0; i < list.Count; i++)
                 {
                     object v = list[i];
-                    if (v == null) continue;
-                    if (_vehOwnerProp != null && _vehOwnerProp.GetValue(v, null) == null) continue;
-                    if (_vehPosProp == null) { n++; continue; }
-                    object pos = _vehPosProp.GetValue(v, null);
-                    if (pos == null) { n++; continue; }
-                    Type pt = pos.GetType();
-                    float vx = Convert.ToSingle(pt.GetProperty("x").GetValue(pos, null));
-                    float vz = Convert.ToSingle(pt.GetProperty("z").GetValue(pos, null));
-                    float dx = vx - x, dz = vz - z;
+                    if (!GameBridge.Alive(v) || GameBridge.Member(v, "Owner") == null) continue;
+                    object position = GameBridge.Member(v, "Position");
+                    if (!(position is UnityEngine.Vector3)) return -1;
+                    UnityEngine.Vector3 pos = (UnityEngine.Vector3)position;
+                    float dx = pos.x - x, dz = pos.z - z;
                     if (dx * dx + dz * dz <= r2) n++;
                 }
                 return n;
@@ -249,6 +216,8 @@ namespace IFZ.ModPack
                 return capacity < MaxCargo
                     ? "没有可用的车，一趟最多搬 " + (int)capacity + "；造一辆车，或者分两趟"
                     : "一辆车最多拉 " + (int)capacity;
+            if (!string.IsNullOrEmpty(wantResource) && wantAmount > capacity)
+                return "返程也受运力限制，一趟最多带回 " + (int)capacity + "；请减少换取数量或准备车辆";
 
             if (NetCoop.Holdings(owner, giveResource) + 0.001f < giveAmount)
                 return "你的" + Friendly(giveResource) + "不够";
