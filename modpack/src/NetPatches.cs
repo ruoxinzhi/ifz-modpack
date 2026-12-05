@@ -2312,16 +2312,7 @@ namespace IFZ.ModPack
                 }
             }
             if (choices.Count == 0) { Refuse(colony == null ? "没有需要交还的旧殖民地。" : "请先让原玩家加入房间，暂不选择总部。"); return; }
-            int pages = (choices.Count + 4) / 5;
-            page = Math.Max(0, Math.Min(page, pages - 1));
-            var visible = choices.GetRange(page * 5, Math.Min(5, choices.Count - page * 5));
-            if (pages > 1)
-            {
-                int next = (page + 1) % pages;
-                visible.Add(new KeyValuePair<string, Action>("下一页（" + (page + 1) + "/" + pages + "）",
-                    delegate { ShowLegacyRecovery(colony, next, generation); }));
-            }
-            if (!DecisionPanel.ShowActions(description, title, visible, null)) Refuse("原生选择窗口暂不可用，请稍后重试。");
+            if (!DecisionPanel.ShowActions(description, title, choices, null)) Refuse("原生选择窗口暂不可用，请稍后重试。");
         }
 
         /// <summary>
