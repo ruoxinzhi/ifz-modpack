@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Reflection;
 using UnityEngine;
 
@@ -498,6 +499,7 @@ namespace IFZ.ModPack
             if (!BindPopup()) return false;
             title = CleanLabel(title, "Mod 通知", HeadingWidth);
             List<string> pages = BodyPages(text, title);
+            if (pages == null) return false;
             var notice = new NoticeCompletion { OnOk = onOk, OnDiscard = onDiscard,
                 OnDisplayFailure = onDisplayFailure, IsCurrent = isCurrent };
             Func<bool> show = delegate { return ShowMessagePage(pages, title, okLabel, notice, 0); };
@@ -512,14 +514,192 @@ namespace IFZ.ModPack
             return plain;
         }
 
-        private static List<string> BodyPages(string text, string title)
+        private static List<string> BodyPages(string text, string title, int extraChoicePages = 0, bool reservePageCounter = false)
         {
             string body = (text ?? "").Trim('\r', '\n');
             int newline = body.IndexOf('\n');
             string first = newline < 0 ? body : body.Substring(0, newline);
             if (UiText.StripTags(first).Trim() == title)
                 body = newline < 0 ? "" : body.Substring(newline + 1).TrimStart('\r', '\n');
-            return UiText.Pages(body, BodyLines, BodyFontSize, BodyWidth);
+            PopupTextLayout layout = PopupTextLayout.Read(_popup);
+            if (layout == null) return UiText.Pages(body, BodyLines, BodyFontSize, BodyWidth);
+            try
+            {
+                int counter = 9;
+                while ((long)extraChoicePages + 1 > counter)
+                    counter = counter > int.MaxValue / 10 ? int.MaxValue : counter * 10 + 9;
+                if (layout.Fits(PopupText(body, title, reservePageCounter ? counter - 1 : 0, reservePageCounter ? counter : 1)))
+                    return new List<string> { body };
+                string plain = UiText.StripTags(body);
+                if (plain.Length == 0) return null;
+                for (int attempt = 0; attempt < 10; attempt++)
+                {
+                    List<string> pages = MeasuredBodyPages(plain, title, layout, counter);
+                    if (pages == null || (long)pages.Count + extraChoicePages <= counter) return pages;
+                    counter = counter > int.MaxValue / 10 ? int.MaxValue : counter * 10 + 9;
+                }
+                return null;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("native popup measurement failed: " + ModPackLog.Detail(e));
+                return null;
+            }
+        }
+
+        private static List<string> MeasuredBodyPages(string plain, string title, PopupTextLayout layout, int counter)
+        {
+            int[] offsets = StringInfo.ParseCombiningCharacters(plain);
+            var pages = new List<string>();
+            int start = 0;
+            while (start < offsets.Length)
+            {
+                while (start < offsets.Length && (plain[offsets[start]] == '\n' || plain[offsets[start]] == '\r')) start++;
+                if (start == offsets.Length) break;
+                // Bound each search window independently of total report length.
+                int low = 1, high = Math.Min(4096, offsets.Length - start), fit = 0;
+                while (low <= high)
+                {
+                    int count = low + (high - low) / 2;
+                    int end = start + count < offsets.Length ? offsets[start + count] : plain.Length;
+                    string candidate = plain.Substring(offsets[start], end - offsets[start]);
+                    if (layout.Fits(PopupText(candidate, title, counter - 1, counter))) { fit = count; low = count + 1; }
+                    else high = count - 1;
+                }
+                if (fit == 0) return null;
+                int endOffset = start + fit < offsets.Length ? offsets[start + fit] : plain.Length;
+                bool rowBoundary = endOffset == plain.Length || plain[endOffset] == '\n' || plain[endOffset - 1] == '\n';
+                int rowEnd = plain.LastIndexOf('\n', endOffset - 1, endOffset - offsets[start]);
+                // Do not split an authored row when a reasonably full page can retain it.
+                if (!rowBoundary && rowEnd >= offsets[start] + (endOffset - offsets[start]) / 2)
+                {
+                    endOffset = rowEnd + 1;
+                    fit = Array.BinarySearch(offsets, endOffset);
+                    fit = (fit >= 0 ? fit : ~fit) - start;
+                }
+                pages.Add(plain.Substring(offsets[start], endOffset - offsets[start]).Trim('\r', '\n'));
+                start += fit;
+            }
+            return pages.Count == 0 ? new List<string> { "" } : pages;
+        }
+
+        private sealed class PopupTextLayout
+        {
+            private object _label;
+            private MethodInfo _measure;
+            private float _width, _height;
+
+            internal static PopupTextLayout Read(object popup)
+            {
+                object window = GameBridge.Member(popup, "decisionPopupWindow");
+                object label = GameBridge.Member(window, "messageContainer");
+                object transform = GameBridge.Member(label, "rectTransform");
+                object rect = GameBridge.Member(transform, "rect");
+                float width = Number(GameBridge.Member(rect, "width"));
+                float height = Number(GameBridge.Member(rect, "height"));
+                float size = Number(GameBridge.Member(label, "fontSize"));
+                if (label == null || width <= 8f || height <= 8f || size <= 0f) return null;
+                MethodInfo measure = label.GetType().GetMethod("GetPreferredValues", BindingFlags.Public | BindingFlags.Instance,
+                    null, new[] { typeof(string), typeof(float), typeof(float) }, null);
+                if (measure == null) return null;
+                if (HeightIsDriven(transform))
+                {
+                    height = GrowingBodyHeight(window, label, transform, size);
+                    if (height <= 0f) return null; // No live canvas yet: retain bounded legacy pages.
+                }
+                return new PopupTextLayout { _label = label, _measure = measure, _width = width - 4f, _height = height - 4f };
+            }
+
+            private static bool HeightIsDriven(object transform)
+            {
+                object fitter = Component(transform, "UnityEngine.UI.ContentSizeFitter");
+                if (Enabled(fitter) && Convert.ToString(GameBridge.Member(fitter, "verticalFit"), CultureInfo.InvariantCulture) == "PreferredSize")
+                    return true;
+                object element = Component(transform, "UnityEngine.UI.LayoutElement");
+                if (Equals(GameBridge.Member(element, "ignoreLayout"), true)) return false;
+                object parent = GameBridge.Member(transform, "parent");
+                object group = Component(parent, "UnityEngine.UI.VerticalLayoutGroup")
+                    ?? Component(parent, "UnityEngine.UI.HorizontalLayoutGroup");
+                return Enabled(group) && Equals(GameBridge.Member(group, "childControlHeight"), true);
+            }
+
+            private static float GrowingBodyHeight(object window, object label, object transform, float fontSize)
+            {
+                object canvas = GameBridge.Member(label, "canvas");
+                float clippingHeight = float.PositiveInfinity, padding = 0f;
+                object current = transform;
+                for (int depth = 0; current != null && depth < 16; depth++)
+                {
+                    if (canvas == null) canvas = Component(current, "UnityEngine.Canvas");
+                    object mask = Component(current, "UnityEngine.UI.RectMask2D") ?? Component(current, "UnityEngine.UI.Mask");
+                    if (Enabled(mask))
+                    {
+                        float height = Number(GameBridge.Member(GameBridge.Member(current, "rect"), "height"));
+                        if (height > 0f) clippingHeight = Math.Min(clippingHeight, height);
+                    }
+                    object group = Component(current, "UnityEngine.UI.VerticalLayoutGroup")
+                        ?? Component(current, "UnityEngine.UI.HorizontalLayoutGroup");
+                    if (Enabled(group))
+                    {
+                        object inset = GameBridge.Member(group, "padding");
+                        padding += Number(GameBridge.Member(inset, "top")) + Number(GameBridge.Member(inset, "bottom"));
+                        padding += Math.Max(0f, Number(GameBridge.Member(group, "spacing")));
+                    }
+                    current = GameBridge.Member(current, "parent");
+                }
+                object canvasTransform = GameBridge.Member(canvas, "transform");
+                float canvasHeight = Number(GameBridge.Member(GameBridge.Member(canvasTransform, "rect"), "height"));
+                if (canvasHeight <= 0f)
+                {
+                    float pixels = Number(GameBridge.Member(GameBridge.Member(canvas, "pixelRect"), "height"));
+                    float scale = Number(GameBridge.Member(canvas, "scaleFactor"));
+                    if (pixels > 0f && scale > 0f) canvasHeight = pixels / scale;
+                }
+                if (canvasHeight <= 0f) return float.IsPositiveInfinity(clippingHeight) ? 0f : clippingHeight;
+
+                object buttons = GameBridge.Member(window, "buttonsContainer");
+                float buttonsHeight = Number(GameBridge.Member(GameBridge.Member(buttons, "rect"), "height"));
+                object prefab = GameBridge.Member(window, "buttonPrefab");
+                object buttonTransform = GameBridge.Member(prefab, "transform");
+                float buttonHeight = Number(GameBridge.Member(GameBridge.Member(buttonTransform, "rect"), "height"));
+                // Pages expose at most six native controls; reserve a full row per control
+                // even if the native wrapping layout can fit several in the same row.
+                buttonHeight = Math.Max(buttonHeight, fontSize * 2f);
+                float chrome = padding + Math.Max(buttonsHeight, buttonHeight * 6f);
+                float available = canvasHeight - Math.Max(64f, fontSize * 3f) - chrome;
+                return Math.Max(1f, Math.Min(available, clippingHeight));
+            }
+
+            private static bool Enabled(object component)
+            {
+                return component != null && !Equals(GameBridge.Member(component, "enabled"), false);
+            }
+
+            private static object Component(object transform, string name)
+            {
+                if (transform == null) return null;
+                Type type = ReflectionUtil.FindType(name);
+                if (type == null) return null;
+                MethodInfo get = transform.GetType().GetMethod("GetComponent", new[] { typeof(Type) });
+                return get == null ? null : get.Invoke(transform, new object[] { type });
+            }
+
+            internal bool Fits(string text)
+            {
+                object preferred = _measure.Invoke(_label, new object[] { text, _width, float.PositiveInfinity });
+                float width = Number(GameBridge.Member(preferred, "x"));
+                float height = Number(GameBridge.Member(preferred, "y"));
+                return width >= 0f && height > 0f && width <= _width + .5f && height <= _height + .5f;
+            }
+
+            private static float Number(object value)
+            {
+                if (value == null) return 0f;
+                float number;
+                try { number = Convert.ToSingle(value, CultureInfo.InvariantCulture); }
+                catch (Exception) { return 0f; }
+                return float.IsNaN(number) || float.IsInfinity(number) ? 0f : number;
+            }
         }
 
         private static string PopupText(string body, string title, int page, int total)
@@ -564,6 +744,8 @@ namespace IFZ.ModPack
                 Busy = _popup.GetType().GetMethod("IsLockedOrHasActivePopup", Type.EmptyTypes), Notice = notice };
             try
             {
+                PopupTextLayout layout = PopupTextLayout.Read(view.Controller);
+                if (layout != null && !layout.Fits(text)) return false;
                 Array buttons = Array.CreateInstance(_settingsType, actions.Count);
                 for (int i = 0; i < actions.Count; i++)
                 {
@@ -691,7 +873,8 @@ namespace IFZ.ModPack
                 valid[i] = new KeyValuePair<string, Action>(label, valid[i].Value);
             }
             if (context.Count > 0) text = JoinSection(text, string.Join("\n", context.ToArray()));
-            return ShowActionPage(BodyPages(text, title), title, valid, onClose, 0);
+            List<string> details = BodyPages(text, title, Math.Max(0, (valid.Count + 2) / 3 - 1), valid.Count + 1 > 6);
+            return details != null && ShowActionPage(details, title, valid, onClose, 0);
         }
 
         private static int ChoiceSize(int count, int detailPages, bool footer)
@@ -706,7 +889,8 @@ namespace IFZ.ModPack
 
         private static string PageBody(List<string> details, int page)
         {
-            return page < details.Count ? details[page] : "";
+            // Later choice pages retain the introduction instead of becoming empty.
+            return details[page < details.Count ? page : 0];
         }
 
         private static bool ShowActionPage(List<string> details, string title, List<KeyValuePair<string, Action>> actions, Action onClose, int page)
@@ -765,8 +949,11 @@ namespace IFZ.ModPack
             string body = JoinSection(_failure, d.Body);
             body = JoinSection(body, string.Join("\n", context.ToArray()));
             body = JoinSection(body, Deadline(d));
-            List<string> details = BodyPages(body, title);
             bool footer = d.OnExpire != null || options.Count == 0;
+            int perChoicePage = footer ? 3 : 4;
+            List<string> details = BodyPages(body, title, Math.Max(0, (options.Count + perChoicePage - 1) / perChoicePage - 1),
+                options.Count + (footer ? 1 : 0) > 6);
+            if (details == null) return false;
             int size = ChoiceSize(options.Count, details.Count, footer);
             int total = TotalPages(details.Count, options.Count, size);
             int page = Math.Min(_decisionPage, total - 1);
