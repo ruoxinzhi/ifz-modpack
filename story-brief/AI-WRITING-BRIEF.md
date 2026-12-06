@@ -204,4 +204,4 @@ TITLE / 命题       = 《谁在签收》。一份存续名录与一套回执流
 | §9.1 里程碑：巢穴 / 天数 / 移民 / 研究 / 迁徙 | `HideoutsController.cs:196` `OnHideoutClearedOut`；`Achievements/SurviveDaysAchievementTrigger.cs:44` `OnDayChanged`；`Gameplay/Immigrants/ImmigrantsController.cs`；`Gameplay/Research/ResearchController.cs`；`Controllers/Time/MigrationConvoyController.cs:135` |
 | 官方有电台日志面板（卷宗柜可呼应其存在，但不借来电弹窗流程） | `en-US.csv:174~175` `MainGameplayUI.RadioPanel_name = RADIO PANEL` |
 | 上一版稿子的失败点 | `评审/评审-07-游戏契合与可实现性.md` Q4、`00-总目录与阅读指南.md`、卷 0 第 01 章机器标注区 |
-| mod 已实装的十一个系统 | `SYSTEMS.md` 第 1~11 节 |
+| mod 已实装的十一个系统 | `../docs/SYSTEMS.md` 第 1~11 节 |

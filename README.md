@@ -12,7 +12,7 @@
 
 ## 安装
 
-1. 从 [Releases](../../releases) 下载 `IFZ.ModPack-v*.zip`
+1. 从 [Releases](https://github.com/ruoxinzhi/ifz-modpack/releases) 下载 `IFZ.ModPack-v*.zip`
 2. 解压，**先退出游戏**
 3. 双击 `install.cmd`
 
@@ -35,6 +35,7 @@ modpack.json」是正常的**，模组本体不在那儿。
 
 **1.3.6 已整理完整更新说明：[查看本版全部改动](docs/RELEASE-1.3.6.md)。** 覆盖感染者显示、
 高人口性能、独立殖民地与换房、存读档、外交争夺、聊天和原生 UI。
+其他长期资料统一从 [文档索引](docs/README.md) 进入，不再按每轮审计分别翻找。
 
 装好之后不用再手动下包。主菜单起来几秒后，模组自己去 GitHub 问一次最新版本，
 有新的就弹窗问一句：
@@ -119,7 +120,7 @@ python modpack/tests/run_regression.py   # 全量回归（需要离线 .NET SDK�
 python modpack/tools/build_release.py    # 打 dist/IFZ.ModPack-v*.zip + 裸 DLL
 ```
 
-发布时两个产物都传：[Releases](../../releases) 里的裸 `IFZ.ModPack.dll` 是游戏内更新器优先取的
+发布时两个产物都传：[Releases](https://github.com/ruoxinzhi/ifz-modpack/releases) 里的裸 `IFZ.ModPack.dll` 是游戏内更新器优先取的
 （不用解包），zip 留给第一次装的人。仓库改名的话记得同步 `modpack.json` 里的 `Update.Repo`，
 否则更新器会一直查一个不存在的仓库。
 
@@ -135,7 +136,7 @@ modpack/data/      生物群系覆盖数据（由游戏配置派生，构建必�
 modpack/tools/     构建、打包、离线布局预览
 modpack/tests/     离线回归与 UI 布局检查
 modpack/install/   安装器（含 PowerShell 一键安装）
-docs/              遥测说明、服务器清单
+docs/              发布、兼容、UI、联机、遥测和维护索引
 ```
 
 ## 已知限制
