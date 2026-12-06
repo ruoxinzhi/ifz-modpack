@@ -461,7 +461,7 @@ internal static class NativePopupLayoutRegressionTests
         {
             foreach (var button in popup.Buttons)
             {
-                if (button.Text.StartsWith("总部（", StringComparison.Ordinal)) seen.Add(button.Text);
+                if (button.Text.Contains("总部（")) seen.Add(button.Text);
                 if (button.Text.StartsWith("下一页（", StringComparison.Ordinal)) single = false;
             }
             single &= popup.Buttons.Length <= 6;

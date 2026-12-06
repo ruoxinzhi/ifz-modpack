@@ -96,21 +96,25 @@ internal static class UiPresentationPolishRegressionTests
         check("UI polish: long trade recipients with a shared prefix remain distinguishable",
             before != first.text && before.Contains("甲") && first.text.Contains("乙"),
             "first=" + before + " second=" + first.text);
-        check("UI polish: trade offers a visible route to the complete order identity",
-            Caption("查看完整货单") != null, "truncation must retain a full recipient and cargo inspection route");
-        var popup = BindPopup();
-        Click("查看完整货单");
+        string details = "";
+        for (int i = 0; i < 40; i++)
+        {
+            details += ((Label)Get("_tradeDetailsLabel")).text;
+            Label next = Caption("货单下一页");
+            var button = next?.gameObject.transform.parent?.gameObject.GetComponent(typeof(Button)) as Button;
+            if (button == null || !button.interactable) break;
+            button.onClick.Invoke();
+        }
         check("UI polish: the complete trade order exposes the exact untruncated recipient",
-            popup.Open && popup.Body.Contains("华北联合幸存者总部基地乙") && popup.Body.Contains("第一小队"),
-            "the actual native details action must show the chosen identity and escort");
-        popup.Press("知道了"); NetMenus.Open();
+            details.Contains("华北联合幸存者总部基地乙") && details.Contains("第一小队"),
+            "inline pages retain the chosen identity and escort");
     }
 
     private static void ReadingAnchor(Action<string, bool, string> check, UiRect surface)
     {
         var history = Enumerable.Range(1, 40).Select(i => "消息" + i.ToString("D2")).ToList();
         NetMenus.ChatHistory = () => history;
-        Set("_chatPage", 0); Set("_tab", 5); Call("RebuildPanel");
+        Set("_chatPage", 0); Set("_tab", 4); Call("RebuildPanel");
         var input = (UiArtAuditRegressionTests.Input)Get("_chatInput");
         input.text = "正在编辑的消息"; input.isFocused = true;
         input.caretPosition = 3; input.selectionAnchorPosition = 1; input.selectionFocusPosition = 3;
@@ -223,7 +227,7 @@ internal static class UiPresentationPolishRegressionTests
         if (others.Count != 9) { check("UI polish: historical diplomacy fixture has a second page", false, "count=" + others.Count); return; }
         NetPeer target = others[8]; target.Active = false;
         Set("_diplomacyOwner", target.Owner);
-        ((int[])Get("ListPages"))[4] = 1; Set("_tab", 4); Call("RebuildPanel");
+        ((int[])Get("ListPages"))[1] = 1; Set("_tab", 1); Call("RebuildPanel");
         string before = (string)Get("_diplomacyOwner");
         target.Active = true; Call("RebuildPanel");
         check("UI polish: presence sorting never silently changes the selected diplomacy target",
@@ -231,7 +235,7 @@ internal static class UiPresentationPolishRegressionTests
             "selection follows the same colony across the eight-row page boundary");
         Click("下一页");
         check("UI polish: explicit diplomacy paging can still choose the next page",
-            ((int[])Get("ListPages"))[4] == 1 && (string)Get("_diplomacyOwner") != target.Owner,
+            ((int[])Get("ListPages"))[1] == 1 && (string)Get("_diplomacyOwner") != target.Owner,
             "only deliberate paging may replace the selected page's context");
     }
 
@@ -252,16 +256,15 @@ internal static class UiPresentationPolishRegressionTests
     {
         var peer = NetPeerRegistry.Peers.First(p => p.Owner != NetMenus.MySeat());
         peer.Name = "华北联合幸存者总部基地甲";
+        Set("_diplomacyOwner", null);
         Set("_tab", 1); ((int[])Get("ListPages"))[1] = 0; Call("RebuildPanel");
         Label name = UiGo.All.Where(go => go.activeInHierarchy).Select(go => go.GetComponent(typeof(Label))).OfType<Label>()
             .FirstOrDefault(label => label.text.Contains("华北"));
         var button = name?.gameObject.transform.parent?.gameObject.GetComponent(typeof(Button)) as Button;
-        var popup = BindPopup();
         if (button != null && button.interactable) button.onClick.Invoke();
         check("UI polish: the player list exposes a complete name through its native identity action",
-            button != null && popup.Open && popup.Body.Contains(peer.Name),
+            button != null && NetMenus.PanelOpen && Caption(peer.Name) != null,
             "an ellipsis may shorten the row but must not hide the player's identity permanently");
-        popup.Press("知道了"); NetMenus.Open();
     }
 
     private static void CompactPlayerTargets(Action<string, bool, string> check, UiRect surface)

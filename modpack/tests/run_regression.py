@@ -1226,8 +1226,8 @@ def main():
     # that used to be approximated in a separate source-coordinate parser.
     room_geometry = {
         page: verified("Room UI: generated layout and click targets fit " + page)
-        for page in ("eight-seat host roster", "host tab 4", "host tab 2",
-                     "host tab 5", "host tab 3", "host tab 0", "guest overview", "guest connection progress")
+        for page in ("eight-seat host roster", "host tab 1", "host tab 2",
+                     "host tab 4", "host tab 3", "host tab 0", "guest overview", "guest connection progress")
     }
     check("Stage 62 the generated room controls fit each page",
           all(room_geometry.values()),
@@ -1448,8 +1448,8 @@ def main():
           "player squads and anything near a base every tick; distant waves every third")
     check("Stage 65 the panel speaks in seats, not in host/guest",
           verified("Room audit: a ceasefire confirmation never declares war after the other player makes peace")
-          and "public static Action AttackNearest;" in pausemenu
-          and "攻击最近敌队" in pausemenu and "掠夺最近敌方基地" in pausemenu
+          and verified("UI consolidation: trade from a selected player targets that exact player")
+          and verified("UI consolidation: combat remains on the real game map")
           and verified("Room UI: the host can scan all eight online seats in one page")
           and "对手说" not in view_src,
           "three or more players cannot be described with two words")
@@ -1597,9 +1597,9 @@ def main():
           and "private static void BuildPlayers(object panel)" in pausemenu
           and "private static void BuildTrade(object panel)" in pausemenu
           and "private static void BuildAdmin(object panel)" in pausemenu
-          and "private static void BuildRelations(object panel)" in pausemenu
+          and verified("UI consolidation: the selected peer has relation and host moderation actions")
           and "private static void BuildChat(object panel)" in pausemenu,
-          "room / players / trade / admin / relations / chat, each built on demand")
+          "overview / players with diplomacy / trade / admin / chat, each built on demand")
     check("Stage 68 the layout oracle checks every tab body",
           all(room_geometry.values()),
           "tab contents are where the layout actually lives now")
@@ -1634,9 +1634,9 @@ def main():
           and "private static void BuildPlayers(object panel)" in pausemenu
           and "private static void BuildTrade(object panel)" in pausemenu
           and "private static void BuildAdmin(object panel)" in pausemenu
-          and "private static void BuildRelations(object panel)" in pausemenu
+          and verified("UI consolidation: the selected peer has relation and host moderation actions")
           and "private static void BuildChat(object panel)" in pausemenu,
-          "room / players / trade / admin / relations / chat, each built on demand")
+          "overview / players with diplomacy / trade / admin / chat, each built on demand")
     check("Stage 68 the layout oracle checks every tab body",
           all(room_geometry.values()),
           "tab contents are where the layout actually lives now")
@@ -2708,7 +2708,7 @@ def main():
           "a guest copied their own seat and a host copied a Steam id or 127.0.0.1; "
           "none of those could be dialed by a friend")
     check("Stage 93 misleading room/status text is gone from the pause menu",
-          room_geometry["host tab 4"] and room_geometry["host tab 5"]
+          room_geometry["host tab 1"] and room_geometry["host tab 4"]
           and verified("Room audit: a declaration confirmation never makes peace after the other player starts a war")
           and verified("Room UI: the host can scan all eight online seats in one page")
           and verified("UI art: every retained chat message is reachable through the visible history controls")

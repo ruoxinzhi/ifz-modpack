@@ -1089,6 +1089,12 @@ public static class Program
                 Console.WriteLine(_failures == 0 ? "HARNESS: PASS (0 failures)" : "HARNESS: FAIL (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
             }
+            if (Array.IndexOf(args, "--ui-consolidation-only") >= 0)
+            {
+                UiConsolidationRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
             if (Array.IndexOf(args, "--ui-art-only") >= 0)
             {
                 UiArtAuditRegressionTests.Run(Check);
@@ -6098,22 +6104,6 @@ public static class Program
                 new GroupState { Handle = 42, X = 160f, Z = 0f, Members = 4 }
             };
             NetPvp.Snapshot = delegate { return stand65; };
-            // War is opt-in: without a declaration there is no enemy to target.
-            NetPvp.Pair pair65;
-            Check("Stage 65 a peaceful room has no PvP targets",
-                  !NetPvp.TryFindTarget("p1", out pair65),
-                  "co-op players cannot accidentally fight each other");
-            NetPact.SetTruce("p0", "p1", false);
-            pair65 = new NetPvp.Pair();
-            bool found65 = NetPvp.TryFindTarget("p1", out pair65);
-            Check("Stage 65 PvP finds the nearest enemy squad",
-                  found65 && pair65.Mine == 41 && pair65.Theirs == 42
-                  && pair65.EnemyOwner == "p0" && Math.Abs(pair65.Distance - 55f) < 0.5f,
-                  "enemy=" + (found65 ? pair65.EnemyOwner : "none"));
-            NetPact.SetTruce("p0", "p1", true);
-            Check("Stage 65 making peace removes the target",
-                  !NetPvp.TryFindTarget("p1", out pair65),
-                  "peace table consulted before targeting");
 
             // Standing next to an enemy base loots it once a game minute, not per frame.
             using (var nativeHost65 = new NativeHostTreasuryFixture())

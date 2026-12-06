@@ -559,40 +559,6 @@ namespace IFZ.ModPack
                 PushNotice((peace ? "已与 " : "已向 ") + NetPeerRegistry.NameOf(who)
                            + (peace ? " 停战" : " 宣战"), 8f);
             };
-            NetMenus.AttackNearest = delegate
-            {
-                NetPvp.Pair pair;
-                if (!NetPvp.TryFindTarget(_mySeat, out pair))
-                {
-                    Refuse("附近没有可以打的玩家小队");
-                    return;
-                }
-                NetMessage cmd = NetCmd.EncSquadAttack(pair.Mine, pair.Theirs, NextId());
-                if (!_hosting) { Issue(cmd); return; }
-                string res = RunLocal(cmd);
-                if (res != null) { Refuse(res, 8f); return; }
-                PushNotice("已向小队下达攻击命令，目标：" + NetPeerRegistry.NameOf(pair.EnemyOwner)
-                            + " 的小队（" + pair.Distance.ToString("0") + " 米）。", 8f);
-            };
-            NetMenus.RaidNearest = delegate
-            {
-                int handle;
-                float x, z;
-                if (!NetPvp.TryFindRaidTarget(_mySeat, out handle, out x, out z))
-                {
-                    Refuse("附近没有可抢的基地（先在地图上靠近对方基地）");
-                    return;
-                }
-                NetMessage cmd = NetCmd.EncSquadMove(handle, x, z, NextId());
-                if (!_hosting)
-                {
-                    IssueWithFeedback(cmd, "掠夺行军命令已接受；小队抵达敌方基地后开始搬运物资。");
-                    return;
-                }
-                string res = RunLocal(cmd);
-                if (res != null) { Refuse(res, 10f); return; }
-                PushNotice("已下达行军命令。小队抵达敌方基地附近后开始掠夺。", 10f);
-            };
             NetMenus.GiftFood = delegate
             {
                 Issue(NetCmd.EncGift("res_food_rations", 10f, false, NextId()));
@@ -865,7 +831,7 @@ namespace IFZ.ModPack
             NetWar.OnScore = delegate(string owner, int points) { };
             // 结局交给原版：NetBasesPatches 已经把「HQ 失守」放宽成「最后一个基地失守」，
             // 全灭/饥饿/暗杀也都由 GameOverController 自己走。这里不再自造胜利条件，
-            // 也不广播结局页——只保留战绩统计，供「战报」页查看。
+            // 持续战绩在概览中查看，结束后提供完整结算。
             NetEnding.Install();
             NetMenus.EndingLine = delegate { return NetEnding.Line(); };
             // The native notice closes through its own confirmation button.
@@ -1089,8 +1055,6 @@ namespace IFZ.ModPack
             NetMenus.RoomCode = null;
             NetMenus.CopyRoomCode = null;
             NetMenus.ScoreLine = null;
-            NetMenus.AttackNearest = null;
-            NetMenus.RaidNearest = null;
             NetMenus.GiftFood = null;
             NetMenus.GiftAmmo = null;
             NetMenus.ClaimBase = null;
