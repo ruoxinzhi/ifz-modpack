@@ -38,6 +38,10 @@ namespace IFZ.ModPack
         public const byte LeaveAlliance = 22;
         public const byte RecallConvoy = 23;
         public const byte StructureIntent = 24;
+        public const byte FactionDecision = 25;
+
+        public static NetMessage EncFactionDecision(byte faction, int issuedDay, byte choice, ushort command)
+        { return new NetMessage(NetMsg.Command, new NetWriter().U16(command).U8(FactionDecision).U8(faction).I32(issuedDay).U8(choice).Build()); }
 
         public static NetMessage EncStructureIntent(NetStructureOrders.Intent intent, ushort command)
         {
@@ -115,6 +119,7 @@ namespace IFZ.ModPack
                 case Trade: return "trade";
                 case RecallConvoy: return "recall convoy";
                 case StructureIntent: return "structure operation";
+                case FactionDecision: return "faction decision";
                 case Contribute: return "contribute";
                 case OfferAlliance: return "offer alliance";
                 case AcceptAlliance: return "accept alliance";
@@ -455,13 +460,11 @@ namespace IFZ.ModPack
             int pairs = pacts == null ? 0 : Math.Min(4096, pacts.Count);
             w.U16((ushort)pairs);
             for (int i = 0; i < pairs; i++) w.Text(pacts[i] ?? "");
-            // Identity tail: appended after the pact block so a build that predates it
-            // simply stops reading. The guest seats nobody, but it needs the keys so its
-            // seat mirror matches the host and the UI can tell two "survivor"s apart.
+            // Keep the reserved identity slots aligned with the following base block.
+            // Public rosters need owner/name only; recovery metadata remains host-side.
             for (int i = 0; i < count; i++)
             {
-                NetPeer p = peers == null || i >= peers.Count ? null : peers[i];
-                w.Text(p == null ? "" : (p.Key ?? ""));
+                w.Text("");
             }
             List<NetBases.SaveData> bases = NetBases.Export();
             w.U16((ushort)bases.Count);
@@ -944,6 +947,14 @@ namespace IFZ.ModPack
             {
                 switch (type)
                 {
+                    case FactionDecision:
+                        {
+                            byte faction = r.U8(); int issuedDay = r.I32(); byte choice = r.U8();
+                            if (faction < 1 || faction > 3 || issuedDay < 0 || choice > 2 || r.HasMore())
+                                return EncResult(id, false, "无效的派系答复。");
+                            string refusal = FactionPatches.ResolveRemote(NetCoop.CurrentOwner, (Faction)faction, issuedDay, choice);
+                            return EncResult(id, refusal == null, refusal ?? "派系答复已确认。");
+                        }
                     case StructureIntent:
                         {
                             var intent = new NetStructureOrders.Intent { Kind = r.U8(), Key = r.Text(), Recipe = r.Text(), All = r.Bool() };

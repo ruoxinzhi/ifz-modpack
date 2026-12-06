@@ -215,11 +215,12 @@ namespace IFZ.ModPack
 
         public static int Apply(ModPackConfig cfg)
         {
-            RemoveAll();
-            if (cfg == null || !cfg.Enabled) return 0;
+            RemoveHooks();
+            if (cfg == null || !cfg.Enabled) { ResetSession(); return 0; }
             SecuritySection section = cfg.Security;
             if (section == null || !section.Enabled)
             {
+                ResetSession();
                 ModPackLog.VerboseInfo("security layer disabled by config");
                 return 0;
             }
@@ -273,7 +274,6 @@ namespace IFZ.ModPack
             }
 
             _applied = applied > 0;
-            _seeded = false;
             ModPackLog.Info("security layer armed: hooks=" + applied
                             + " perLair=" + section.PerLairCleared.ToString("0.00")
                             + " decay=" + section.DecayPerDay.ToString("0.00") + "/day"
@@ -285,11 +285,16 @@ namespace IFZ.ModPack
 
         public static void RemoveAll()
         {
+            RemoveHooks();
+            ResetSession();
+        }
+
+        private static void RemoveHooks()
+        {
             try { Harmony.UnpatchAll(HarmonyId); }
             catch (Exception e) { ModPackLog.Warn("security unpatch failed: " + e.Message); }
             _applied = false;
             _s = null;
-            ResetSession();
         }
 
         /// <summary>Reward only hostile lairs; a player-owned lair changing hands is not pacification.</summary>

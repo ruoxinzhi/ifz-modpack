@@ -166,6 +166,7 @@ namespace IFZ.ModPack
         {
             public string Confirmation;
             public float SentAt;
+            public byte Kind;
         }
         private const int MaxPendingOrders = 256;
         private const float OrderAckTimeout = 30f;
@@ -280,7 +281,7 @@ namespace IFZ.ModPack
             }
             _s = section;
             _applied = NetHost.Bind() | NetWorld.Bind();
-            SteamP2P.AcceptIncoming = delegate { return _hosting; };
+            SteamP2P.AcceptIncoming = delegate { return _hosting && CanAcceptHostSession(); };
             NetTreasury.Bind();
             NetCatalogue.Load();
             NetBuild.Bind();
@@ -290,6 +291,8 @@ namespace IFZ.ModPack
             NetClock.Bind();
             NetClock.GuestMode = delegate { return _sessionActiveGuest; };
             NetClock.SendRequest = delegate(byte speed) { Issue(NetCmd.EncTimeSpeed(speed, NextId())); };
+            NetGameplay.SubmitFaction = delegate(byte faction, int issued, byte choice)
+            { return Issue(NetCmd.EncFactionDecision(faction, issued, choice, NextId())); };
             NetClock.InstallInput();
             NetUnits.Bind();
             NetUnits.Spawn = delegate(UnitState state)
@@ -457,6 +460,7 @@ namespace IFZ.ModPack
             NetMenus.ConnectionPending = delegate { return ConnectionPending; };
             NetMenus.Hosting = delegate { return _hosting; };
             NetMenus.MySeat = delegate { return _mySeat; };
+            NetMenus.IdentityCode = delegate { return !_hosting && _session != null && _session.Active ? _session.IdentityCode : ""; };
             NetMenus.StatusLine = delegate
             {
                 if (NetSelfTest.Running) return "模拟客机自检：" + NetSelfTest.Stage;
@@ -1048,6 +1052,7 @@ namespace IFZ.ModPack
             NetMenus.ConnectionPending = null;
             NetMenus.RunSelfTest = null;
             NetMenus.StatusLine = null;
+            NetMenus.IdentityCode = null;
             NetMenus.ShowDiag = null;
             NetMenus.Situation = null;
             NetMenus.TideUp = null;
@@ -1251,10 +1256,30 @@ namespace IFZ.ModPack
             catch (Exception e) { ModPackLog.Warn("net tick: " + e.Message); }
         }
 
-        private static void TrackHostSession(NetSession session)
+        private static bool CanAcceptHostSession()
         {
+            int live = 0, handshaking = 0;
+            for (int i = 0; i < _hostSessions.Count; i++)
+            {
+                NetPhase phase = _hostSessions[i].Phase;
+                if (phase == NetPhase.Idle || phase == NetPhase.Dropped) continue;
+                live++;
+                if (phase != NetPhase.Active) handshaking++;
+            }
+            return handshaking < NetPeerRegistry.MaxPeers
+                && live < NetPeerRegistry.MaxPeers - 1 + NetPeerRegistry.MaxPeers;
+        }
+
+        private static bool TrackHostSession(NetSession session)
+        {
+            if (!CanAcceptHostSession())
+            { session.RefuseAdmission("room connection limit"); return false; }
+            for (int i = _hostSessions.Count - 1; i >= 0; i--)
+                if (_hostSessions[i].Phase == NetPhase.Idle || _hostSessions[i].Phase == NetPhase.Dropped)
+                    _hostSessions.RemoveAt(i);
             _hostSessions.Add(session);
             if (_session == null) _session = session;
+            return true;
         }
 
         private static void PumpSessions(float dt)
@@ -1718,6 +1743,7 @@ namespace IFZ.ModPack
                 case NetCmd.SquadRecruit: return "兵营已接受训练请求，完成后小队归你。";
                 case NetCmd.SquadAttack: return "攻击命令已接受。";
                 case NetCmd.ClaimBase: return "总部已确认，正在同步你的基地。";
+                case NetCmd.FactionDecision: return "派系答复已处理。";
                 case NetCmd.Gift: return NetRegions.Friendly(r.Text()) + "已送出。";
                 default: return null;
             }
@@ -1737,7 +1763,9 @@ namespace IFZ.ModPack
             if (expired == null) return;
             foreach (ushort id in expired)
             {
+                PendingOrder pending = _pendingOrders[id];
                 _pendingOrders.Remove(id);
+                if (pending.Kind == NetCmd.FactionDecision) NetGameplay.CommandResult(false);
                 NetHeadquarters.OnResult(id, false, "尚未收到房主确认，请核对同步后的总部状态。");
             }
             if (visible) PushNotice("尚未收到房主的操作结果，请核对同步后的状态；不要重复提交扣费操作。", 12f);
@@ -1762,7 +1790,8 @@ namespace IFZ.ModPack
             ushort request = new NetReader(cmd.Payload).U16();
             if (request == 0 || _pendingOrders.ContainsKey(request) || _pendingOrders.Count >= MaxPendingOrders)
             { Refuse("尚有操作等待房主处理，请稍后再试。"); return false; }
-            _pendingOrders.Add(request, new PendingOrder { Confirmation = confirmation, SentAt = Time.unscaledTime });
+            _pendingOrders.Add(request, new PendingOrder
+                { Confirmation = confirmation, SentAt = Time.unscaledTime, Kind = NetCmd.KindOf(cmd.Payload) });
             // act here first when the order only moves our own troops: waiting a round
             // trip for your own soldiers to start walking is pure loss, and the host
             // receives the very same order and stays the arbiter.
@@ -2146,9 +2175,9 @@ namespace IFZ.ModPack
                     continue;
                 }
                 if (!link.HasPendingMessages) continue;
+                if (!CanAcceptHostSession()) continue;
                 NetSession s = new NetSession(NetRole.Host, ModVersion());
                 Wire(s);
-                s.SeatFor = SeatForPeer;
                 SetSessionCity(s);
                 s.HostOn(link, _hostFingerprint);
                 TrackHostSession(s);
@@ -2228,6 +2257,7 @@ namespace IFZ.ModPack
             if (!_hosting || !NetServer.Running) return;
             for (int guard = 0; guard < 4; guard++)
             {
+                if (!CanAcceptHostSession()) return;
                 System.Net.Sockets.TcpClient client = NetServer.Take();
                 if (client == null) return;
                 NetLink link = NetLink.Accepted(client);
@@ -2235,20 +2265,12 @@ namespace IFZ.ModPack
                 Wire(s);
                 // Seat the peer while it says Hello: Welcome has to carry its owner id, and
                 // a full room must be refused before any world state is shipped.
-                s.SeatFor = SeatForPeer;
                 SetSessionCity(s);
                 s.HostOn(link, _hostFingerprint);
                 // 握手之前还没有 owner，也必须保留连接供下一帧继续泵送。
                 TrackHostSession(s);
                 ModPackLog.Info("accepted a guest connection (pending handshake)");
             }
-        }
-
-        /// <summary>One seat allocator for both transports: TCP and Steam look identical.</summary>
-        private static string SeatForPeer(string name, string identity)
-        {
-            NetPeer peer = NetPeerRegistry.Join(name, identity);
-            return peer == null ? null : peer.Owner;
         }
 
         private static string RestoreLegacyColony(string owner, string recipient)
@@ -2274,13 +2296,13 @@ namespace IFZ.ModPack
             if (colony == null)
             {
                 title = "选择旧殖民地";
-                description = "旧存档没有保存玩家身份。请选择需要交还的殖民地，下一步由房主确认接收玩家。";
+                description = "旧版身份或丢失本机身份凭据时，由房主核对本人后交还。请选择离线殖民地，下一步确认接收玩家。";
                 foreach (string owner in NetPeerRegistry.UnlinkedColonies())
                 {
                     string savedOwner = owner;
                     NetBases.Base home = NetBases.Of(owner);
-                    string label = home == null ? "旧殖民地（暂无总部）"
-                        : "总部（" + home.X.ToString("0") + ", " + home.Z.ToString("0") + "）";
+                    string label = NetPeerRegistry.NameOf(owner) + (home == null ? "（暂无总部）"
+                        : " 总部（" + home.X.ToString("0") + ", " + home.Z.ToString("0") + "）");
                     choices.Add(new KeyValuePair<string, Action>(label,
                         delegate { ShowLegacyRecovery(savedOwner, 0, generation); }));
                 }
@@ -2288,12 +2310,15 @@ namespace IFZ.ModPack
             else
             {
                 title = "选择接收玩家";
-                description = "让原玩家加入房间，暂不选择新总部，再选中本人。交还后对方重新加入即可恢复旧殖民地。";
+                description = "让原玩家加入房间，暂不选择总部。核对本人画面上的身份核对码，再选择接收玩家；交还后重新入房恢复旧殖民地。";
                 foreach (NetPeer peer in NetPeerRegistry.Peers)
                 {
-                    if (!peer.Active || peer.Owner == "p0" || string.IsNullOrEmpty(peer.Key) || NetBases.Of(peer.Owner) != null) continue;
+                    if (!peer.Active || peer.Owner == "p0" || peer.AuthVersion != 1 || string.IsNullOrEmpty(peer.PublicKey) || NetBases.Of(peer.Owner) != null) continue;
                     string recipient = peer.Owner, name = UiText.Clip(UiText.StripTags(peer.Name), 18f);
-                    choices.Add(new KeyValuePair<string, Action>(name, delegate
+                    NetSession recipientSession = NetRoom.SessionOf(recipient);
+                    if (recipientSession == null || !recipientSession.Active) continue;
+                    string identityCode = recipientSession.IdentityCode;
+                    choices.Add(new KeyValuePair<string, Action>(name + " · " + identityCode, delegate
                     {
                         if (!_hosting || generation != _roomGeneration) { Refuse("房间已变化，请重新选择。"); return; }
                         NetBases.Base home = NetBases.Of(colony);
@@ -2302,11 +2327,14 @@ namespace IFZ.ModPack
                             new KeyValuePair<string, Action>("确认交还", delegate
                             {
                                 if (!_hosting || generation != _roomGeneration) { Refuse("房间已变化，请重新选择。"); return; }
+                                if (!ReferenceEquals(NetRoom.SessionOf(recipient), recipientSession) || !recipientSession.Active)
+                                { Refuse("接收玩家的连接已变化，请重新核对身份核对码。"); return; }
                                 string error = RestoreLegacyColony(colony, recipient);
                                 if (error != null) Refuse(error);
                             }) };
                         if (!DecisionPanel.ShowActions("将旧殖民地（" + where + "）交还给「" + name
-                            + "」？\n对方会离开当前房间，重新加入后恢复原总部、居民和资源。", "确认交还旧殖民地", confirm, null))
+                            + "」？\n请核对本人画面上的身份核对码：" + identityCode
+                            + "。\n对方会离开当前房间，重新加入后恢复原总部、居民和资源。", "确认交还旧殖民地", confirm, null))
                             Refuse("原生确认窗口暂不可用，请稍后重试。");
                     }));
                 }
@@ -2325,11 +2353,10 @@ namespace IFZ.ModPack
             if (!_hosting || !SteamP2P.Available) return;
             int guard = 0;
             SteamLink link;
-            while (guard++ < 4 && (link = SteamP2P.TakePending()) != null)
+            while (guard++ < 4 && CanAcceptHostSession() && (link = SteamP2P.TakePending()) != null)
             {
                 NetSession s = new NetSession(NetRole.Host, ModVersion());
                 Wire(s);
-                s.SeatFor = SeatForPeer;
                 SetSessionCity(s);
                 s.HostOn(link, _hostFingerprint);
                 TrackHostSession(s);
@@ -2364,6 +2391,7 @@ namespace IFZ.ModPack
             // generated per-install id on a build without Steam. Without it the host
             // would have only a display name - and every guest defaults to "survivor".
             s.ClientKey = SteamBridge.Identity(AssetDir());
+            s.IdentityDirectory = AssetDir();
             s.OnCityInfo += delegate { OnHostCityOffered(s); };
             // 6 位房间号 = 走服务器中转：没有 Steam、房主也不能开端口时的兜底。
             // 一条隧道只服务一个人，所以对上层来说和直连没有区别。
@@ -2522,6 +2550,10 @@ namespace IFZ.ModPack
         {
             if (string.IsNullOrEmpty(reason)) return "连接结束";
             string r = reason;
+            if (r.IndexOf("could not save player identity", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "无法保存本机玩家身份凭据，请检查 Mod 目录的写入权限和磁盘空间后重新加入";
+            if (r.IndexOf("identity", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "玩家身份验证失败，本次加入已停止；请双方安装同一份 Mod 后重新加入";
             if (r.IndexOf("room confirmation", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "本次加入尚未确认，已停止；请重新选择房间";
             if (r.IndexOf("room changed", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -2731,6 +2763,7 @@ namespace IFZ.ModPack
 
         private static void ResetRoomTransient(bool clearInteraction = true)
         {
+            NetGameplay.Disconnect();
             _pendingOrders.Clear();
             if (clearInteraction)
             {
@@ -2862,6 +2895,19 @@ namespace IFZ.ModPack
                     ? _s.PlayerName.Trim() : s.Role == NetRole.Host ? "房主" : "玩家";
             };
             s.BanCheck = NetAdmin.IsBanned;
+            if (s.Role == NetRole.Host)
+                s.AuthenticatedSeatFor = delegate(string name, string legacy, string publicKey, string steamRemote)
+                {
+                    foreach (NetPeer peer in NetPeerRegistry.Peers)
+                    {
+                        if (peer.AuthVersion != 1 || peer.PublicKey != publicKey) continue;
+                        if (peer.Owner == "p0" || NetAdmin.IsBanned(peer.SteamId ?? "", name)) return null;
+                    }
+                    NetPeer admitted = NetPeerRegistry.JoinAuthenticated(name, legacy, publicKey, steamRemote);
+                    if (admitted == null) return null;
+                    s.PeerSteamId = admitted.SteamId ?? "";
+                    return admitted.Owner;
+                };
             s.OnActivated += delegate
             {
                 ModPackLog.Info("peer joined: " + s.PeerName);
@@ -2919,6 +2965,7 @@ namespace IFZ.ModPack
                 }
                 else
                 {
+                    PushNotice("身份核对码：" + s.IdentityCode + "。需要交还旧殖民地时，请把此码告诉房主。", 18f);
                     _joinWorldId = s.WorldId; _joinRoomId = s.RoomId;
                     if (NetMenuConfig.IsRelayCode(s.RelayCode)) _joinRelayCode = s.RelayCode;
                     NetHeadquarters.Reset();
@@ -3034,6 +3081,8 @@ namespace IFZ.ModPack
                 NetUnits.Apply(NetCmd.DecUnits(m.Payload));
             };
             s.OnCombat += delegate(NetMessage m) { NetCombat.Apply(NetCmd.DecCombat(m.Payload)); };
+            s.OnGameplayState += delegate(NetMessage m)
+            { if (!_hosting && ReferenceEquals(_session, s)) NetGameplay.Apply(m.Payload); };
             s.OnGroups += delegate(NetMessage m) { NetGroups.Apply(NetCmd.DecGroups(m.Payload)); };
             s.OnWave += delegate(NetMessage m) { NetHorde.ApplyWave(NetCmd.DecWave(m.Payload)); };
             s.OnSnapshot += delegate(NetMessage m)
@@ -3074,6 +3123,7 @@ namespace IFZ.ModPack
                     if (ack.Bool()) BroadcastRoster();
                 }
                 s.SendTo(result);
+                if (kind == NetCmd.FactionDecision) NetGameplay.Send(s, owner, true);
             };
             s.OnCmdResult += delegate(NetMessage m)
             {
@@ -3086,6 +3136,7 @@ namespace IFZ.ModPack
                 PendingOrder pending;
                 if (!_pendingOrders.TryGetValue(request, out pending)) return;
                 _pendingOrders.Remove(request);
+                if (pending.Kind == NetCmd.FactionDecision) NetGameplay.CommandResult(ok);
                 NetPredict.OnResult(request, ok, buildingKey);
                 NetHeadquarters.OnResult(request, ok, detail);
                 ModPackLog.Info("order " + (ok ? "accepted" : "refused") + ": " + detail);
@@ -3362,7 +3413,8 @@ namespace IFZ.ModPack
                     MethodInfo gid = st.GetMethod("GetId", BindingFlags.Public | BindingFlags.Instance);
                     if (gid != null) id = gid.Invoke(hq, null) as string;
                 }
-                NetWorld.HqPosition(out x, out z);
+                if (!NetPick.PositionOf(hq, out x, out z))
+                { ModPackLog.Warn("two-base: host HQ position unavailable"); return; }
                 if (string.IsNullOrEmpty(id)) id = "host@" + x.ToString("0") + "," + z.ToString("0");
                 NetBases.Base record = NetBases.Register(id, _mySeat, x, z, hq);
                 if (record != null)
@@ -3531,6 +3583,7 @@ namespace IFZ.ModPack
         {
             string owner = NetRoom.OwnerOf(session);
             if (string.IsNullOrEmpty(owner) || session == null || !session.Active) return;
+            NetGameplay.Send(session, owner, force);
             string keep = NetCoop.CurrentOwner;
             NetCmd.SlowState state;
             NetCoop.Enter(owner);

@@ -115,6 +115,19 @@ namespace IFZ.ModPack
             }
         }
 
+        internal static void CollectRecoveryAssetOwners(HashSet<string> owners)
+        {
+            foreach (KeyValuePair<string, Seat> entry in Purses)
+            {
+                // A native shell can also hold in-transit virtual resources. Keep it
+                // conservatively; inspecting the list must never instantiate a purse.
+                if (entry.Value.Native || entry.Value.Controller != null || entry.Value.Virtual != null)
+                { owners.Add(entry.Key); continue; }
+                foreach (float amount in entry.Value.Ledger.Values)
+                    if (amount != 0f) { owners.Add(entry.Key); break; }
+            }
+        }
+
         private static Seat P
         {
             get
@@ -944,6 +957,28 @@ namespace IFZ.ModPack
             return P.Ledger.TryGetValue(resource, out v) ? v : 0f;
         }
 
+        /// <summary>Read a known balance without treating a failed native read as an empty store.</summary>
+        public static bool TryGet(string resource, out float amount)
+        {
+            amount = 0f;
+            if (string.IsNullOrEmpty(resource)) return false;
+            resource = CanonicalId(resource);
+            Seat seat = P;
+            if (!seat.Native)
+            {
+                seat.Ledger.TryGetValue(resource, out amount);
+                return amount >= 0f && !float.IsNaN(amount) && !float.IsInfinity(amount);
+            }
+            try
+            {
+                object id = Res(resource);
+                if (id == null || _getQuantity == null) return false;
+                amount = Convert.ToSingle(_getQuantity.Invoke(seat.Container, new[] { id }), CultureInfo.InvariantCulture);
+                return amount >= 0f && !float.IsNaN(amount) && !float.IsInfinity(amount);
+            }
+            catch (Exception e) { NativeFailure("read", e); return false; }
+        }
+
         /// <summary>A complete current-seat snapshot, including zeros that clear old client stock.</summary>
         public static Dictionary<string, float> SnapshotResources()
         {
@@ -1091,20 +1126,9 @@ namespace IFZ.ModPack
                     if (entry.Value.Borrowed) continue;
                     Enter(entry.Key);
                     if (P.Borrowed) continue;
-                    var resources = new Dictionary<string, float>(StringComparer.Ordinal);
-                    if (P.Native && _resourceIdType != null)
-                        foreach (string id in Enum.GetNames(_resourceIdType))
-                        {
-                            float amount = Get(id);
-                            if (amount > 0f) resources[id] = amount;
-                        }
-                    foreach (string id in Ids) resources[id] = Get(id);
-                    foreach (KeyValuePair<string, float> resource in P.Ledger)
-                        if (!resources.ContainsKey(resource.Key)) resources[resource.Key] = resource.Value;
-                    foreach (KeyValuePair<string, float> resource in resources)
-                        if (float.IsNaN(resource.Value) || float.IsInfinity(resource.Value) || resource.Value < 0f)
-                            throw new InvalidDataException("Invalid purse resource quantity");
-                    purses[entry.Key] = resources;
+                    // A native zero is authoritative; the pre-binding ledger is not a
+                    // fallback. Saving also must distinguish an unreadable balance from zero.
+                    purses[entry.Key] = SnapshotResources();
                 }
                 return purses;
             }

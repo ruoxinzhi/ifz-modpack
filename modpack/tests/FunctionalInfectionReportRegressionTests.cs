@@ -159,7 +159,7 @@ internal static class FunctionalInfectionReportRegressionTests
             string visible = Call("PlainReason", "peer left: " + reason) as string;
             check("Functional protocol: equal mod versions with incompatible wire formats explain the protocol difference",
                 host.Phase == NetPhase.Dropped && reason.Contains("version mismatch")
-                    && reason.Contains("protocol") && reason.Contains("5") && reason.Contains("6")
+                    && reason.Contains("protocol") && reason.Contains("5") && reason.Contains(NetSession.ProtoVersion.ToString())
                     && visible != null && visible.Contains("协议") && visible.Contains("同一份"),
                 "wire=" + reason + " visible=" + visible);
         }

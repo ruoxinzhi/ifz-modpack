@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Reflection;
 
 namespace IFZ.ModPack
 {
@@ -470,11 +471,7 @@ namespace IFZ.ModPack
                 float dx = other.X - mine.X;
                 float dz = other.Z - mine.Z;
                 if (dx * dx + dz * dz > AmbushRadius * AmbushRadius) continue;
-                string who = NetCoop.OwnerOfSquad(other.Handle);
-                if (who != null && string.Equals(who, c.Owner, StringComparison.Ordinal)) continue;
-                if (who != null && string.Equals(who, c.Target, StringComparison.Ordinal)) continue;
-                if (who != null && !NetPact.CanFight(c.Owner, who)) continue;
-                return true;
+                if (IsThreat(other.Handle, c)) return true;
             }
             return false;
         }
@@ -492,12 +489,7 @@ namespace IFZ.ModPack
                 float dz = other.Z - mine.Z;
                 if (dx * dx + dz * dz > AmbushRadius * AmbushRadius) continue;
                 string who = NetCoop.OwnerOfSquad(other.Handle);
-                // Unknown owner = horde, wildlife, NPC faction. Those are always hostile.
-                if (who != null && string.Equals(who, c.Owner, StringComparison.Ordinal)) continue;
-                // The receiver's own squad is not a threat: it is the escort waiting at the
-                // gate. Counting it made every delivery to a defended base lose 30%.
-                if (who != null && string.Equals(who, c.Target, StringComparison.Ordinal)) continue;
-                if (who != null && !NetPact.CanFight(c.Owner, who)) continue;
+                if (!IsThreat(other.Handle, c)) continue;
 
                 c.BesiegedAt = now;
                 c.Besieger = who ?? "";
@@ -508,6 +500,31 @@ namespace IFZ.ModPack
                 return 1;
             }
             return 0;
+        }
+
+        private static bool IsThreat(int handle, Convoy convoy)
+        {
+            string owner = NetCoop.OwnerOfSquad(handle);
+            if (owner != null)
+                return owner != convoy.Owner && owner != convoy.Target
+                    && NetPact.CanFight(convoy.Owner, owner);
+
+            // Enemy.GroupsController also contains neutral immigrants and friendly armies.
+            // Only the living group's native relationship can authorize a non-player siege.
+            object group = NetHost.GroupByHandle(handle);
+            if (!GameBridge.Alive(group)) return false;
+            object provider = GameBridge.Member(group, "AffiliationProvider");
+            if (provider == null) return false;
+            MethodInfo get = RefCache.Method(provider.GetType(), "Get", 1, false);
+            if (get == null) return false;
+            Type fraction = get.GetParameters()[0].ParameterType;
+            if (!fraction.IsEnum || !Enum.IsDefined(fraction, "Player")) return false;
+            try
+            {
+                object affiliation = get.Invoke(provider, new[] { Enum.Parse(fraction, "Player") });
+                return affiliation != null && affiliation.ToString() == "Hostile";
+            }
+            catch (Exception) { return false; }
         }
 
         /// <summary>

@@ -56,8 +56,8 @@ internal static class GameplayLedgerPersistenceRegressionTests
             if (move == null || (bool)move.Invoke(null, new object[] { temporary, native })) Directory.Move(temporary, native);
             return true;
         }
-        catch (TargetInvocationException e) when (e.InnerException is IOException || e.InnerException is UnauthorizedAccessException)
-        { return false; } // SaveHandler.SaveGame catches preparation I/O and emits result=false.
+        catch (TargetInvocationException)
+        { return false; } // SaveHandler.SaveGame catches exceptions from the production save boundaries.
         catch (IOException) { return false; }
         catch (UnauthorizedAccessException) { return false; }
         finally
@@ -240,6 +240,7 @@ internal static class GameplayLedgerPersistenceRegressionTests
             LateInstallationSaves(check, config, root);
             PreparedMoveBoundaries(check, root);
             AtomicNativeReplacement(check, root);
+            SnapshotCaptureFailure(check, config, root);
             SidecarWriteFailure(check, config, root);
         }
         finally
@@ -576,6 +577,76 @@ internal static class GameplayLedgerPersistenceRegressionTests
         GameplayPersistence.NativeSavedPostfix(false, native);
         GameplayPersistence.NativeSaveTaskPostfix(unrelatedScope, Task.FromResult(false));
         Directory.Delete(temporary, true);
+    }
+
+    private static void SnapshotCaptureFailure(Action<string, bool, string> check, ModPackConfig config, string root)
+    {
+        bool started = ZenjectExtensions.Installers.GameInitializer.IsGameStarted;
+        string owner = NetCoop.CurrentOwner, purseOwner = NetTreasury.CurrentOwner;
+        try
+        {
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
+            GameplayPersistence.Tick();
+            GameplayPersistence.ResetSession();
+            NetCoop.EnsureWorldId();
+            using (var purse = new FunctionalRoomAuditRegressionTests.CapacityPurse())
+            {
+                NetCoop.Enter("p1");
+                purse.Container.Stock[Gameplay.GameResources.ResourceID.res_ammo] = 17f;
+                foreach (bool failCoop in new[] { false, true })
+                {
+                    string kind = failCoop ? "coop" : "gameplay";
+                    string id = "capture-failure-" + kind;
+                    Save(root, id);
+                    string native = Path.Combine(root, "Saves", id);
+                    string sidecar = Path.Combine(root, "IFZ.ModPack", "Saves", id);
+                    string oldData = File.ReadAllText(Path.Combine(native, "data.json"));
+                    string oldIdentity = File.ReadAllText(Path.Combine(native, "IFZ.ModPack.snapshot"));
+                    string oldGameplay = File.ReadAllText(Path.Combine(sidecar, "gameplay.json"));
+                    string oldCoop = File.ReadAllText(Path.Combine(sidecar, "coop.json"));
+                    if (failCoop) purse.Container.FailReads = true;
+                    else MinefieldControl.Mines.Add(new Mine { Radius = float.NaN });
+                    object scope; GameplayPersistence.NativeSaveScopedPrefix(out scope);
+                    bool result = CommitNativeSave(root, id, 37f);
+                    GameplayPersistence.NativeSavedPostfix(result, native);
+                    GameplayPersistence.NativeSaveTaskPostfix(scope, Task.FromResult(result));
+                    check("Gameplay snapshot capture: " + kind + " failure aborts before replacing an existing native checkpoint",
+                        !result && File.ReadAllText(Path.Combine(native, "data.json")) == oldData
+                            && File.ReadAllText(Path.Combine(native, "IFZ.ModPack.snapshot")) == oldIdentity
+                            && File.ReadAllText(Path.Combine(sidecar, "gameplay.json")) == oldGameplay
+                            && File.ReadAllText(Path.Combine(sidecar, "coop.json")) == oldCoop
+                            && !GameplayPersistence.NativeSaveInProgress,
+                        "result=" + result + "; the previous native, gameplay and co-op snapshots must remain one recoverable checkpoint");
+                    string freshId = id + "-new";
+                    GameplayPersistence.NativeSaveScopedPrefix(out scope);
+                    result = CommitNativeSave(root, freshId, 37f);
+                    GameplayPersistence.NativeSavedPostfix(result, Path.Combine(root, "Saves", freshId));
+                    GameplayPersistence.NativeSaveTaskPostfix(scope, Task.FromResult(result));
+                    check("Gameplay snapshot capture: " + kind + " failure cannot create a native-only new slot",
+                        !result && !Directory.Exists(Path.Combine(root, "Saves", freshId))
+                            && !Directory.Exists(Path.Combine(root, "IFZ.ModPack", "Saves", freshId))
+                            && !GameplayPersistence.NativeSaveInProgress,
+                        "an incomplete snapshot must fail through the native save result, then release its settlement guard");
+                    purse.Container.FailReads = false; MinefieldControl.Mines.Clear();
+                    GameplayPersistence.NativeSaveScopedPrefix(out scope);
+                    result = CommitNativeSave(root, id, 49f);
+                    GameplayPersistence.NativeSavedPostfix(result, native);
+                    GameplayPersistence.NativeSaveTaskPostfix(scope, Task.FromResult(result));
+                    string identity = File.ReadAllText(Path.Combine(native, "IFZ.ModPack.snapshot"));
+                    check("Gameplay snapshot capture: a later complete " + kind + " retry commits all matching sidecars",
+                        result && identity != oldIdentity
+                            && (string)JObject.Parse(File.ReadAllText(Path.Combine(sidecar, "gameplay.json")))["NativeSnapshotId"] == identity
+                            && (string)JObject.Parse(File.ReadAllText(Path.Combine(sidecar, "coop.json")))["NativeSnapshotId"] == identity,
+                        "recovery replaces the whole checkpoint after the failing input is corrected");
+                }
+            }
+        }
+        finally
+        {
+            MinefieldControl.Mines.Clear(); NetCoop.ResetSaveState();
+            NetCoop.Enter(owner); NetTreasury.Enter(purseOwner);
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = started;
+        }
     }
 
     private static void SidecarWriteFailure(Action<string, bool, string> check, ModPackConfig config, string root)

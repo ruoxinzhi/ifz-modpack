@@ -121,7 +121,7 @@ internal static class NetworkLatencyRegressionTests
             using (var session = new NetSession(NetRole.Host, "latency-regression") { Diagnostic = true })
             {
                 session.SeatFor = delegate { return "p1"; };
-                session.HostOn(link, 42);
+                SignedHandshake.AutoHostOn(session, link, 42);
                 link.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
                     .I32(NetSession.ProtoVersion).Text("latency-regression").Text("guest")
                     .Text("").Text("").Text("latency-guest").Build()));

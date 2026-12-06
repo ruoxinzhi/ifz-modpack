@@ -617,6 +617,15 @@ namespace IFZ.ModPack
             return p is Vector3 ? (Vector3)p : new Vector3();
         }
 
+        internal static void CollectRecoveryAssetOwners(HashSet<string> owners)
+        {
+            foreach (string owner in People.Values) owners.Add(owner);
+            foreach (KeyValuePair<string, SeedState> entry in Seeds)
+                if (entry.Value != null && (entry.Value.Initialized || entry.Value.Adults > 0
+                    || entry.Value.Children > 0 || entry.Value.SquadAttempts > 0
+                    || entry.Value.Created != null && entry.Value.Created.Count > 0)) owners.Add(entry.Key);
+        }
+
         public static SaveData Export()
         {
             return Newtonsoft.Json.JsonConvert.DeserializeObject<SaveData>(

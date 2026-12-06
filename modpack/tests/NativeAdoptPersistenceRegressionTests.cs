@@ -196,6 +196,8 @@ public static class NativeAdoptPersistenceRegressionTests
             object seat = ((IDictionary)typeof(NetTreasury).GetField("Purses", Static).GetValue(null))["p2"];
             seat.GetType().GetField("Native").SetValue(seat, true); seat.GetType().GetField("Controller").SetValue(seat, Rooms);
             seat.GetType().GetField("Container").SetValue(seat, Rooms.Container);
+            Set(typeof(NetTreasury), "_resourceIdType", typeof(Gameplay.GameResources.ResourceID));
+            Set(typeof(NetTreasury), "_getQuantity", Rooms.Container.GetType().GetMethod("GetResourceQuantity"));
         }
         public NativeBuilding Start(int mode)
         {

@@ -123,7 +123,7 @@ internal static class DecisionRecoveryRegressionTests
             DecisionPanel.Tick();
             check("决策恢复：关闭失败诉求后后续派系诉求仍会出现",
                 FactionControl.HasDemand && DecisionPanel.Current != null
-                && DecisionPanel.Current.Id == "faction_Workers_3",
+                && DecisionPanel.Current.Id == "faction_p0_Workers_3",
                 "current=" + (DecisionPanel.Current == null ? "none" : DecisionPanel.Current.Id));
             DecisionPanel.Reset();
             FactionControl.Reset();

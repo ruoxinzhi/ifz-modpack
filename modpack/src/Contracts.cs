@@ -107,6 +107,12 @@ namespace IFZ.ModPack
             NextIssueDay = Armed ? today + 1 : 0;
         }
 
+        internal static void Reconfigure(ContractSection settings)
+        {
+            Settings = settings;
+            Armed = settings != null && settings.Enabled;
+        }
+
         public static void Disarm()
         {
             Armed = false;
@@ -352,11 +358,12 @@ namespace IFZ.ModPack
 
         public static int Apply(ModPackConfig cfg)
         {
-            if (cfg == null || !cfg.Enabled) return 0;
+            if (cfg == null || !cfg.Enabled) { RemoveAll(); return 0; }
             ContractSection section = cfg.Contracts;
             if (section == null || !section.Enabled) { RemoveAll(); return 0; }
             _s = section;
-            ContractBoard.Arm(section, GameBridge.Day);
+            if (_armed && ContractBoard.Armed) ContractBoard.Reconfigure(section);
+            else ContractBoard.Arm(section, GameBridge.Day);
             _armed = true;
             ModPackLog.Info("daily chores armed | every " + section.DaysBetween
                             + " days, due in " + section.DueDays);

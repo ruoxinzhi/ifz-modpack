@@ -31,6 +31,7 @@ namespace IFZ.ModPack
         /// <summary>This machine's seat id. "Do I have a base" is a question about me, not about the role.</summary>
         public static Func<string> MySeat;
         public static Func<string> StatusLine;
+        public static Func<string> IdentityCode;
         public static Action ShowDiag;
         public static Action RunSelfTest;
         internal static Func<NetView.TacticalBoard> Situation;
@@ -1439,7 +1440,9 @@ namespace IFZ.ModPack
             }
             else
             {
-                Text(panel, "房主保存地图与联机进度", 14, 235, 108, 294, 42, "Left");
+                string identityCode = CallText(IdentityCode, "");
+                Text(panel, (identityCode.Length > 0 ? "身份核对码：" + identityCode + "\n" : "")
+                    + "房主保存地图与联机进度", 14, 235, 108, 294, 42, "Left");
             }
             Button(panel, "联机自检", 235, 2, 294, 40, WithClosedPanel(ShowDiag));
             Button(panel, "查看战报", 235, -48, 294, 40, WithClosedPanel(ShowEnding));
@@ -1709,7 +1712,7 @@ namespace IFZ.ModPack
             SmallButton(panel, "提高", 307, -23, 150, 36, TideUp == null ? null : (Action)delegate
                 { if (Run(TideUp)) RebuildPanel(); });
             if (NetPeerRegistry.UnlinkedColonies().Count > 0 && RestoreLegacyColony != null)
-                Button(panel, "交还旧存档殖民地", 227, -89, 310, 40, WithClosedPanel(RestoreLegacyColony));
+                Button(panel, "交还离线殖民地", 227, -89, 310, 40, WithClosedPanel(RestoreLegacyColony));
             Button(panel, "查看最近自检结果", 227, -141, 310, 40,
                 NetSelfTest.LastResult != null && !NetSelfTest.Running
                     ? WithClosedPanel(NetPatches.ShowSelfTestResult) : null);

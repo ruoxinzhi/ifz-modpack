@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 
@@ -34,6 +35,7 @@ namespace IFZ.ModPack
         private static bool _worldReadySent;
         private static bool _hostSawWorldReady;
         private static bool _rosterReceived, _snapshotReceived, _slowStateReceived;
+        private static string _identityDirectory;
 
         public static Action<Result> OnCompleted;
         public static Result LastResult { get; private set; }
@@ -54,15 +56,19 @@ namespace IFZ.ModPack
                 _listener.Start(1);
                 int port = ((IPEndPoint)_listener.LocalEndpoint).Port;
                 string version = "IFZ.ModPack " + ModPackInfo.Version + " | local self-test";
-                _host = new NetSession(NetRole.Host, version) { Diagnostic = true };
-                _host.SeatFor = delegate(string name, string identity)
-                { return identity == SimulatedOwner ? "p1" : null; };
+                string world = Guid.NewGuid().ToString("N");
+                _identityDirectory = Path.Combine(Path.GetTempPath(), "ifz-self-test-" + Guid.NewGuid().ToString("N"));
+                string publicKey = NetIdentity.PublicKey(_identityDirectory, world);
+                _host = new NetSession(NetRole.Host, version) { Diagnostic = true, WorldId = world, RoomId = "local-self-test" };
+                _host.AuthenticatedSeatFor = delegate(string name, string legacy, string provedKey, string remote)
+                { return provedKey == publicKey ? "p1" : null; };
                 _host.PlayerLabelSource = delegate { return "模拟房主"; };
                 _host.SetCity(1, 1, 15, 1, 9);
                 _host.OnWorldReady += SendBaseline;
 
                 _guestDelta = new NetDelta();
-                _guest = new NetSession(NetRole.Client, version) { Diagnostic = true };
+                _guest = new NetSession(NetRole.Client, version) { Diagnostic = true, IdentityDirectory = _identityDirectory,
+                    ExpectedWorldId = world, ExpectedRoomId = _host.RoomId };
                 _guest.ClientKey = SimulatedOwner;
                 _guest.PlayerLabelSource = delegate { return "模拟客机"; };
                 _guest.OnActivated += delegate
@@ -256,6 +262,9 @@ namespace IFZ.ModPack
             _guestDelta = null;
             _accepted = null;
             _listener = null;
+            try { if (!string.IsNullOrEmpty(_identityDirectory) && Directory.Exists(_identityDirectory)) Directory.Delete(_identityDirectory, true); }
+            catch (Exception e) { ModPackLog.Warn("self-test credential cleanup failed: " + e.GetType().Name); }
+            _identityDirectory = null;
         }
     }
 }

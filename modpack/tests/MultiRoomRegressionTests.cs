@@ -44,7 +44,7 @@ internal static class MultiRoomRegressionTests
                     guest.OnCityInfo = delegate { loads++; };
                     guest.OnRoomInfo = delegate { Call("ConfirmManualRoom", guest); };
                     guest.JoinOn(link, 42);
-                    link.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter()
+                    SignedHandshake.Welcome(guest, link.Incoming, new NetMessage(NetMsg.Welcome, new NetWriter()
                         .I32(42).Text("host").I32(10).I32(20).I32(16).Text("p1").I32(1).I32(9)
                         .Text("manual-world").Text("manual-room").Build()));
                     guest.Tick(0.01f);
@@ -83,7 +83,7 @@ internal static class MultiRoomRegressionTests
             {
                 typeof(NetSession).GetField("OnRoomInfo")?.SetValue(guest, (Action)delegate { offers++; });
                 guest.OnCityInfo = delegate { loads++; }; guest.JoinOn(link, 42);
-                link.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter()
+                SignedHandshake.Welcome(guest, link.Incoming, new NetMessage(NetMsg.Welcome, new NetWriter()
                     .I32(42).Text("host").I32(10).I32(20).I32(16).Text("p1").I32(1).I32(9)
                     .Text("manual-world").Text("manual-room").Build()));
                 guest.Tick(0.01f);
@@ -120,10 +120,17 @@ internal static class MultiRoomRegressionTests
             using (var guest = new NetSession(NetRole.Client, "rooms") { Diagnostic = true, ClientKey = "persistent-player",
                 ExpectedWorldId = "same-city-save", ExpectedRoomId = same ? "opening-B" : "opening-A" })
             {
-                host.SeatFor = delegate(string name, string identity) { admitted = identity; return "p1"; };
+                host.AuthenticatedSeatFor = delegate(string name, string identity, string key, string remote) { admitted = identity; return "p1"; };
+                guest.IdentityDirectory = SignedHandshake.DirectoryFor("persistent-player");
                 host.HostOn(hostLink, 42); guest.JoinOn(guestLink, 42); guest.Tick(0.01f);
                 foreach (NetMessage message in guestLink.Sent) hostLink.Incoming.Enqueue(message);
+                guestLink.Sent.Clear();
                 host.Tick(0.01f);
+                foreach (NetMessage message in hostLink.Sent) guestLink.Incoming.Enqueue(message);
+                hostLink.Sent.Clear();
+                guest.Tick(0.01f);
+                foreach (NetMessage message in guestLink.Sent) hostLink.Incoming.Enqueue(message);
+                guestLink.Sent.Clear(); host.Tick(0.01f);
                 foreach (NetMessage message in hostLink.Sent) guestLink.Incoming.Enqueue(message);
                 guest.Tick(0.01f);
                 check(same ? "Multi-room: full Hello Welcome roundtrip keeps player and world identity"
@@ -140,7 +147,7 @@ internal static class MultiRoomRegressionTests
             using (var host = new NetSession(NetRole.Host, "rooms") { Diagnostic = true })
             {
                 Identity(host, "WorldId", "world-B"); Identity(host, "RoomId", "room-B");
-                host.SeatFor = delegate { seats++; return "p1"; }; host.HostOn(link, 42);
+                host.SeatFor = delegate { seats++; return "p1"; }; SignedHandshake.AutoHostOn(host, link, 42);
                 link.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
                     .I32(NetSession.ProtoVersion).Text("rooms").Text("guest")
                     .Text("").Text("").Text("stable-player")
@@ -159,7 +166,7 @@ internal static class MultiRoomRegressionTests
             {
                 Identity(guest, "ExpectedWorldId", "world-A"); Identity(guest, "ExpectedRoomId", "room-A");
                 guest.OnCityInfo = delegate { loads++; }; guest.JoinOn(link, 42);
-                link.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter()
+                SignedHandshake.Welcome(guest, link.Incoming, new NetMessage(NetMsg.Welcome, new NetWriter()
                     .I32(42).Text("host").I32(10).I32(20).I32(16).Text("p1").I32(1).I32(9)
                     .Text("world-A").Text(same ? "room-A" : "room-B").Build()));
                 guest.Tick(0.01f);
@@ -176,7 +183,7 @@ internal static class MultiRoomRegressionTests
             using (var host = new NetSession(NetRole.Host, "rooms") { Diagnostic = true })
             {
                 Identity(host, "RelayCode", "BBB234"); host.SeatFor = delegate { seats++; return "p1"; };
-                host.HostOn(link, 42);
+                SignedHandshake.AutoHostOn(host, link, 42);
                 link.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
                     .I32(NetSession.ProtoVersion).Text("rooms").Text("guest").Text("").Text("").Text("stable-player")
                     .Text("").Text("").Text(same ? "BBB234" : "AAA234").Build()));
@@ -291,7 +298,7 @@ internal static class MultiRoomRegressionTests
                 Call("Wire", guest); Set("_session", guest);
                 guest.OnCityInfo = GameplayPersistence.NativeInitPostfix;
                 guest.JoinOn(guestLink, 42);
-                guestLink.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter()
+                SignedHandshake.Welcome(guest, guestLink.Incoming, new NetMessage(NetMsg.Welcome, new NetWriter()
                     .I32(42).Text("host").I32(10).I32(20).I32(16).Text("p1").I32(1).I32(9)
                     .Text("pinned-world").Text("pinned-room").Text("ABC234").Build()));
                 guest.Tick(0.01f);

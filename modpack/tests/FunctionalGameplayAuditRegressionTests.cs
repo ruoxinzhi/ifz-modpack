@@ -56,7 +56,12 @@ internal static class FunctionalGameplayAuditRegressionTests
         public readonly List<MinePerson> People = new List<MinePerson>();
         public IReadOnlyList<MinePerson> Characters { get { return People; } }
         public Vector3 Position { get; set; }
+        public MineAffiliations AffiliationProvider { get; } = new MineAffiliations();
     }
+    private enum MineFraction { Player, Infected }
+    private enum MineAffiliation { Hostile }
+    private sealed class MineAffiliations
+    { public MineAffiliation Get(MineFraction fraction) { return MineAffiliation.Hostile; } }
 
     private sealed class MineGroups
     {
@@ -281,6 +286,10 @@ internal static class FunctionalGameplayAuditRegressionTests
             SetMine("_positionProp", typeof(MineGroup).GetProperty("Position"));
             SetMine("_isEmpty", null);
             SetMine("_charactersProp", typeof(MineGroup).GetProperty("Characters"));
+            SetMine("_affiliationProp", typeof(MineGroup).GetProperty("AffiliationProvider"));
+            SetMine("_getAffiliation", typeof(MineAffiliations).GetMethod("Get"));
+            SetMine("_playerFraction", MineFraction.Player);
+            SetMine("_affiliationArgs", new object[] { MineFraction.Player });
             SetMine("_healthProp", typeof(MinePerson).GetProperty("Health"));
             SetMine("_hpProp", typeof(MineHealth).GetProperty("Hp"));
             SetMine("_subtractHp", typeof(MineHealth).GetMethod("SubtractHp"));

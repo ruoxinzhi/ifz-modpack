@@ -20,7 +20,6 @@ namespace IFZ.ModPack
         private static PropertyInfo _position;           // Transform.position
         private static MethodInfo _spawnAt;              // GameConsoleCommandHandler.SpawnSquadAt
         private static ConstructorInfo _moveOrder;
-        private static PropertyInfo _mainHq;             // HqController.MainHq
         private static bool _bound;
         private static string _bindError = "";
 
@@ -44,10 +43,6 @@ namespace IFZ.ModPack
                     _spawnAt = handler.GetMethod("SpawnSquadAt",
                         BindingFlags.Public | BindingFlags.Instance);
                 BindMoveOrder();
-                Type hq = ReflectionUtil.FindType("Controllers.HqController");
-                if (hq != null)
-                    _mainHq = hq.GetProperty("MainHq",
-                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
                 _bound = _transform != null && _position != null;
                 return _bound;
             }
@@ -66,7 +61,6 @@ namespace IFZ.ModPack
             _transform = _position = null;
             _spawnAt = null;
             _moveOrder = null;
-            _mainHq = null;
         }
 
         /// <summary>Place one finished building. Null = success; otherwise the reason.</summary>
@@ -134,23 +128,7 @@ namespace IFZ.ModPack
         /// <summary>World anchor for the board and default placements.</summary>
         public static bool HqPosition(out float x, out float z)
         {
-            x = z = 0f;
-            try
-            {
-                object controller = GameBridge.Resolve("Controllers.HqController");
-                if (controller == null || _mainHq == null) return false;
-                object hq = _mainHq.GetValue(controller, null);
-                if (hq == null) return false;
-                object transform = _transform.GetValue(hq, null);
-                object v = transform == null || _position == null
-                    ? null : _position.GetValue(transform, null);
-                if (v == null) return false;
-                UnityEngine.Vector3 p = (UnityEngine.Vector3)v;
-                x = p.x;
-                z = p.z;
-                return true;
-            }
-            catch (Exception) { return false; }
+            return NetPick.PositionOf(NetHost.PlayerHq(), out x, out z);
         }
 
         private static object NewVector(float x, float y, float z)

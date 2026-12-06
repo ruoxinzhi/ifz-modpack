@@ -17,8 +17,8 @@ namespace IFZ.ModPack
     /// </summary>
     public sealed class NetSession : IDisposable
     {
-        // 6 adds native completion, depletion and exact repair resource presentation.
-        public const int ProtoVersion = 6;
+        // 7 requires a fresh per-world identity proof before Welcome or world authority.
+        public const int ProtoVersion = 7;
         public const float HandshakeTimeoutSec = 10f;
         public const float IdleTimeoutSec = 12f;
         public const float BaselineTimeoutSec = 120f;
@@ -47,6 +47,10 @@ namespace IFZ.ModPack
         public Action OnBaselineReady;
         private int _offeredTx, _offeredTy, _offeredZoom, _offeredFingerprint;
         private string _myOwner = "";
+        private bool _challengeIssued, _proofSent;
+        private string _identityNonce = "", _pendingIdentity = "";
+        private string _challengeWorld = "", _challengeRoom = "";
+        public string IdentityCode { get; private set; } = "";
 
         public NetPhase Phase { get { return _phase; } }
         public NetRole Role { get { return _role; } }
@@ -58,11 +62,15 @@ namespace IFZ.ModPack
         /// </summary>
         public string MyOwner { get { return _myOwner; } }
         /// <summary>
-        /// Host: seat a joining peer. (display name, stable identity) -> owner, or null
-        /// to refuse. The identity is the Steam id when present, otherwise a generated
-        /// per-install id; a display name alone must never decide whose colony a seat is.
+        /// Legacy integration callback: receives the proved public key, never the
+        /// unverified public Steam/install identifier. Production uses AuthenticatedSeatFor.
         /// </summary>
         public Func<string, string, string> SeatFor;
+        /// <summary>Host: (name, legacy hint, proved public key, actual Steam remote) -> owner.</summary>
+        public Func<string, string, string, string, string> AuthenticatedSeatFor;
+        public string IdentityDirectory = NetIdentity.DefaultDirectory;
+        /// <summary>Host: validate admission before the seat table can be changed.</summary>
+        public Func<string, string, string> AdmissionCheck;
         /// <summary>
         /// Guest: the identity this machine presents in Hello. Filled from
         /// SteamBridge.Identity before the link comes up.
@@ -144,6 +152,7 @@ namespace IFZ.ModPack
         public Action<NetMessage> OnStructureState;    // production and repair, host to guest only
         public Action<NetMessage> OnUnits;             // per-person positions for the peer's world
         public Action<NetMessage> OnCombat;            // changed wounds/deaths for the peer's world
+        public Action<NetMessage> OnGameplayState;     // private colony gameplay state
         public Action<NetMessage> OnGroups;            // squad destinations for the peer's world
         public Action<NetMessage> OnWave;              // a wave the host rolled
         public Action<NetMessage> OnRoster;            // who is seated (names, online state)
@@ -209,7 +218,7 @@ namespace IFZ.ModPack
             };
         }
 
-        private void Fail(string reason, bool peerLeft = false, bool flush = false)
+        private void Fail(string reason, bool peerLeft = false, bool flush = false, bool refused = false)
         {
             if (_phase == NetPhase.Dropped) return;
             bool wasActive = _phase == NetPhase.Active;
@@ -233,13 +242,13 @@ namespace IFZ.ModPack
             Action<string> left = OnPeerLeft;
             if (left != null)
                 left(peerLeft ? "peer left: " + reason
-                    : (wasActive ? "connection lost" : "could not reach peer") + ": " + reason);
+                    : (refused ? "join refused" : wasActive ? "connection lost" : "could not reach peer") + ": " + reason);
         }
 
         private void Reject(string reason, string localReason = null)
         {
             Send(Msg(NetMsg.Bye, new NetWriter().Text(reason).Build()));
-            Fail(localReason ?? reason, false, true);
+            Fail(localReason ?? reason, false, true, true);
         }
 
         // ------------------------------------------------------- handshake
@@ -254,16 +263,20 @@ namespace IFZ.ModPack
                     f["role"] = _role == NetRole.Host ? "host" : "guest";
                 });
             if (_role == NetRole.Client)
+            {
+                string steam = SteamBridge.MySteamIdText;
+                _pendingIdentity = string.IsNullOrEmpty(steam) ? ClientKey ?? "" : steam;
                 Send(Msg(NetMsg.Hello, new NetWriter()
                     .I32(ProtoVersion)
                     .Text(_modVersion)
                     .Text(PlayerLabel())
                     .Text(_passwordHash ?? "")
-                    .Text(SteamBridge.MySteamIdText)
+                    .Text(steam)
                     .Text(ClientKey ?? "")
                     .Text(ExpectedWorldId ?? "").Text(ExpectedRoomId ?? "")
                     .Text(ExpectedRelayCode ?? "")
                     .Build()));
+            }
         }
 
         /// <summary>What the remote side will see. Overridable for tests.</summary>
@@ -271,7 +284,7 @@ namespace IFZ.ModPack
 
         private string PlayerLabel()
         {
-            try { return PlayerLabelSource(); }
+            try { return NetPeerRegistry.NormalizeName(PlayerLabelSource()); }
             catch (Exception) { return "survivor"; }
         }
 
@@ -310,23 +323,80 @@ namespace IFZ.ModPack
                 Reject("wrong password");
                 return;
             }
+            if (_steamRemoteId != 0)
+            {
+                string authenticated = _steamRemoteId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                if (!string.Equals(steamId, authenticated, StringComparison.Ordinal))
+                { Reject("invalid player identity"); return; }
+                steamId = authenticated;
+            }
+            if (_challengeIssued) { Reject("duplicate identity request"); return; }
+            string identity = string.IsNullOrEmpty(steamId) ? clientId : steamId;
+            if (identity.Length > 512) { Reject("invalid player identity"); return; }
             Func<string, string, bool> ban = BanCheck;
             if (ban != null && ban(steamId, name))
             {
                 Reject("banned");
                 return;
             }
-            PeerSteamId = steamId ?? "";
-            _peerName = string.IsNullOrEmpty(name) ? "peer" : name;
-            string seat = "";
-            Func<string, string, string> seatFor = SeatFor;
-            if (seatFor != null)
+            PeerSteamId = _steamRemoteId == 0 ? "" : steamId;
+            _peerName = NetPeerRegistry.NormalizeName(name);
+            _pendingIdentity = identity ?? "";
+            _challengeWorld = WorldId; _challengeRoom = RoomId;
+            _identityNonce = NetIdentity.Nonce(); _challengeIssued = true;
+            Send(Msg(NetMsg.IdentityChallenge, new NetWriter().Text(WorldId ?? "").Text(RoomId ?? "")
+                .Text(_identityNonce).Text(RelayCode ?? "").Text(_pendingIdentity).Build()));
+        }
+
+        private void HandleIdentityChallenge(NetReader r)
+        {
+            if (_proofSent) { Reject("duplicate identity challenge"); return; }
+            string world = r.Text(), room = r.Text(), nonce = r.Text(), relay = r.Text();
+            string claim = r.Text();
+            if (r.HasMore() || string.IsNullOrEmpty(world) || world.Length > 256 || room.Length > 256
+                || claim.Length > 512 || !NetIdentity.IsNonce(nonce))
+            { Reject("invalid identity challenge"); return; }
+            if (claim != _pendingIdentity
+                || (!string.IsNullOrEmpty(ExpectedWorldId) && ExpectedWorldId != world)
+                || (!string.IsNullOrEmpty(ExpectedRoomId) && ExpectedRoomId != room)
+                || (!string.IsNullOrEmpty(ExpectedRelayCode) && ExpectedRelayCode != relay))
+            { Reject("room changed"); return; }
+            try
             {
-                // Prefer the Steam id; a build without Steam presents a generated id
-                // instead, so a seat is still tied to one installation rather than to a
-                // display name two people can share.
-                string identity = string.IsNullOrEmpty(steamId) ? clientId : steamId;
-                seat = seatFor(_peerName, identity) ?? "";
+                string key = NetIdentity.PublicKey(IdentityDirectory, world);
+                string proof = NetIdentity.SignClaim(IdentityDirectory, world, room, nonce, claim);
+                IdentityCode = Hash(key).Substring(0, 8).ToUpperInvariant();
+                _challengeWorld = world; _challengeRoom = room; _proofSent = true;
+                Send(Msg(NetMsg.IdentityProof, new NetWriter().Text(key).Text(proof).Build()));
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("net identity credential unavailable: " + e.GetType().Name);
+                Reject("could not save player identity");
+            }
+        }
+
+        private void HandleIdentityProof(NetReader r)
+        {
+            string nonce = _identityNonce; _identityNonce = "";
+            string key = r.Text(), proof = r.Text();
+            if (!_challengeIssued || string.IsNullOrEmpty(nonce) || r.HasMore()
+                || WorldId != _challengeWorld || RoomId != _challengeRoom
+                || !NetIdentity.VerifyClaim(key, _challengeWorld, _challengeRoom, nonce, _pendingIdentity, proof))
+            { Reject("invalid player identity proof"); return; }
+            IdentityCode = Hash(key).Substring(0, 8).ToUpperInvariant();
+            Func<string, string, string> admission = AdmissionCheck;
+            string refusal = admission == null ? null : admission(_peerName, key);
+            if (refusal != null) { Reject(refusal); return; }
+            string seat = "";
+            Func<string, string, string, string, string> authenticated = AuthenticatedSeatFor;
+            Func<string, string, string> seatFor = SeatFor;
+            if (authenticated != null || seatFor != null)
+            {
+                string remote = _steamRemoteId == 0 ? ""
+                    : _steamRemoteId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                seat = (authenticated != null ? authenticated(_peerName, _pendingIdentity, key, remote)
+                    : seatFor(_peerName, key)) ?? "";
                 if (seat.Length == 0)
                 {
                     // No seat left. Say why and close, instead of letting the guest sit in
@@ -335,7 +405,10 @@ namespace IFZ.ModPack
                     return;
                 }
             }
+            if (seat == "p0") { Reject("host identity cannot join"); return; }
             _myOwner = seat;
+            SteamLink provedSteam = _link as SteamLink;
+            if (provedSteam != null) SteamP2P.Promote(provedSteam);
             Send(Msg(NetMsg.Welcome, new NetWriter()
                 .I32(_mapFingerprint)
                 .Text(PlayerLabel())
@@ -369,12 +442,13 @@ namespace IFZ.ModPack
             string room = r.HasMore() ? r.Text() : "";
             string relay = r.HasMore() ? r.Text() : "";
             if (r.HasMore()) throw new InvalidOperationException("unexpected Welcome tail");
-            if ((!string.IsNullOrEmpty(ExpectedWorldId) && ExpectedWorldId != world)
+            if (!_proofSent || _challengeWorld != world || _challengeRoom != room
+                || (!string.IsNullOrEmpty(ExpectedWorldId) && ExpectedWorldId != world)
                 || (!string.IsNullOrEmpty(ExpectedRoomId) && ExpectedRoomId != room)
                 || (!string.IsNullOrEmpty(ExpectedRelayCode) && ExpectedRelayCode != relay))
             { Reject("room changed"); return; }
             WorldId = world; RoomId = room; RelayCode = relay;
-            _peerName = string.IsNullOrEmpty(name) ? "peer" : name;
+            _peerName = NetPeerRegistry.NormalizeName(name);
             _cityOffered = tx != 0 || ty != 0;
             _offeredTx = tx; _offeredTy = ty; _offeredZoom = zoom;
             _offeredFingerprint = fingerprint;
@@ -460,6 +534,12 @@ namespace IFZ.ModPack
             Send(msg);
         }
 
+        /// <summary>Host admission limits reject a new connection before world traffic.</summary>
+        public void RefuseAdmission(string reason)
+        {
+            if (_role == NetRole.Host) Reject(reason);
+        }
+
         /// <summary>Encode-only form, so the host can broadcast it to every seat.</summary>
         public static NetMessage EncSaveNotice(bool begin)
         {
@@ -513,6 +593,14 @@ namespace IFZ.ModPack
                         case NetMsg.Welcome:
                             if (_role == NetRole.Client && _phase == NetPhase.Handshaking)
                                 HandleWelcome(new NetReader(msg.Payload));
+                            break;
+                        case NetMsg.IdentityChallenge:
+                            if (_role == NetRole.Client && _phase == NetPhase.Handshaking)
+                                HandleIdentityChallenge(new NetReader(msg.Payload));
+                            break;
+                        case NetMsg.IdentityProof:
+                            if (_role == NetRole.Host && _phase == NetPhase.Handshaking)
+                                HandleIdentityProof(new NetReader(msg.Payload));
                             break;
                         case NetMsg.Ping:
                             Send(NetMessage.Pong(new NetReader(msg.Payload).U16()));
@@ -686,6 +774,12 @@ namespace IFZ.ModPack
                         if (h != null) h(msg);
                         break;
                     }
+                case NetMsg.GameplayState:
+                    {
+                        Action<NetMessage> h = OnGameplayState;
+                        if (h != null) h(msg);
+                        break;
+                    }
                 case NetMsg.CmdResult:
                     {
                         Action<NetMessage> h = OnCmdResult;
@@ -749,6 +843,9 @@ namespace IFZ.ModPack
             _offeredTx = _offeredTy = _offeredZoom = _offeredFingerprint = 0;
             OfferedPadding = 1; OfferedExpeditionSize = 9;
             _myOwner = "";
+            _challengeIssued = _proofSent = false;
+            _identityNonce = _pendingIdentity = _challengeWorld = _challengeRoom = "";
+            IdentityCode = "";
             _steamRemoteId = 0;
             if (_phase != NetPhase.Dropped) _phase = NetPhase.Idle;
         }
@@ -759,7 +856,7 @@ namespace IFZ.ModPack
             try
             {
                 SteamLink steam = link as SteamLink;
-                if (steam != null) SteamP2P.Forget(steam.Remote);
+                if (steam != null) SteamP2P.Forget(steam);
                 else
                 {
                     NetLink tcp = link as NetLink;

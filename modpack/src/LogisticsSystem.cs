@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
 using UnityEngine;
@@ -83,41 +84,54 @@ namespace IFZ.ModPack
     /// <summary>Colony-wide supply ledger. HeatingCoverage is read by the weather layer.</summary>
     public static class LogisticsState
     {
-        public static float HeatingCoverage { get; private set; }
-        public static float FuelBurned { get; private set; }
-        public static float WoodBurned { get; private set; }
-        public static float Spoiled { get; private set; }
-        public static int Checks { get; private set; }
-        public static int ShortChecks { get; private set; }
+        internal sealed class Ledger
+        { internal float Coverage, Fuel, Wood, Spoiled; internal int Checks, ShortChecks; }
+        private static readonly Dictionary<string, Ledger> Colonies = new Dictionary<string, Ledger>(StringComparer.Ordinal);
+        internal static Ledger For(string owner)
+        { Ledger value; return Colonies.TryGetValue(owner, out value) ? value : null; }
+        private static readonly Ledger Empty = new Ledger();
+        private static Ledger Local { get { return For(GameplayColonies.LocalOwner) ?? Empty; } }
+        public static float HeatingCoverage { get { return Local.Coverage; } }
+        public static float FuelBurned { get { return Local.Fuel; } }
+        public static float WoodBurned { get { return Local.Wood; } }
+        public static float Spoiled { get { return Local.Spoiled; } }
+        public static int Checks { get { return Local.Checks; } }
+        public static int ShortChecks { get { return Local.ShortChecks; } }
 
         // F-009: "no heating settlement" must read as "no heating", not "fully heated". The weather
         // layer multiplies the cold penalty by (1 - coverage), so a default of 1 silently cancelled
         // the whole cold mechanic whenever this layer was switched off.
-        static LogisticsState() { HeatingCoverage = 0f; }
-
         public static void Reset()
         {
-            HeatingCoverage = 0f;
-            FuelBurned = 0f;
-            WoodBurned = 0f;
-            Spoiled = 0f;
-            Checks = 0;
-            ShortChecks = 0;
+            Colonies.Clear();
         }
 
         public static void RecordHeating(float fuel, float wood, float coverage, bool shortOfFuel)
+        { RecordHeatingFor(GameplayColonies.LocalOwner, fuel, wood, coverage, shortOfFuel); }
+
+        internal static void RecordHeatingFor(string owner, float fuel, float wood, float coverage, bool shortOfFuel)
         {
-            FuelBurned += fuel;
-            WoodBurned += wood;
-            HeatingCoverage = coverage;
-            Checks++;
-            if (shortOfFuel) ShortChecks++;
+            Ledger state = For(owner);
+            if (state == null) Colonies[owner] = state = new Ledger();
+            state.Fuel += fuel; state.Wood += wood; state.Coverage = coverage; state.Checks++;
+            if (shortOfFuel) state.ShortChecks++;
         }
 
         public static void RecordSpoilage(float amount)
+        { RecordSpoilageFor(GameplayColonies.LocalOwner, amount); }
+
+        internal static void RecordSpoilageFor(string owner, float amount)
         {
-            Spoiled += amount;
+            Ledger state = For(owner);
+            if (state == null) Colonies[owner] = state = new Ledger();
+            state.Spoiled += amount;
         }
+
+        internal static float CoverageFor(string owner)
+        { Ledger state = For(owner); return state == null ? 0f : state.Coverage; }
+
+        internal static void ApplyRemote(string owner, float coverage, float fuel, float wood, float spoiled, int checks, int shortChecks)
+        { Colonies[owner] = new Ledger { Coverage = coverage, Fuel = fuel, Wood = wood, Spoiled = spoiled, Checks = checks, ShortChecks = shortChecks }; }
 
         public static string StatsLine(LogisticsSection s)
         {
@@ -135,10 +149,11 @@ namespace IFZ.ModPack
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
         private static bool _applied;
         private static LogisticsSection _s;
+        private static bool _weatherEnabled;
         private static float _accum;
         private static float _lastSample = -1f;
         private static float _lastLog = -1f;
-        private static bool _warnedShortage;
+        private static readonly HashSet<string> WarnedShortage = new HashSet<string>(StringComparer.Ordinal);
 
         private static readonly string[] Perishables =
         {
@@ -172,10 +187,11 @@ namespace IFZ.ModPack
             }
 
             _s = section;
+            _weatherEnabled = cfg.Weather != null && cfg.Weather.Enabled;
             _accum = 0f;
             _lastSample = -1f;
             _lastLog = -1f;
-            _warnedShortage = false;
+            WarnedShortage.Clear();
 
             // The demand side reads the environmental sample, which the weather layer owns. If a
             // user turns the weather layer off, heating never has a temperature to work from - say
@@ -208,6 +224,7 @@ namespace IFZ.ModPack
             catch (Exception e) { ModPackLog.Warn("logistics unpatch failed: " + e.Message); }
             _applied = false;
             _s = null;
+            _weatherEnabled = false;
             ResetSession();
         }
 
@@ -216,7 +233,7 @@ namespace IFZ.ModPack
             _accum = 0f;
             _lastSample = -1f;
             _lastLog = -1f;
-            _warnedShortage = false;
+            WarnedShortage.Clear();
             LogisticsState.Reset();
         }
 
@@ -253,13 +270,24 @@ namespace IFZ.ModPack
         /// <summary>One supply check: burn heating fuel, then let the heat rot the perishables.</summary>
         public static void Check()
         {
-            if (_s == null) return;
+            if (_s == null || !_weatherEnabled) return;
+            foreach (string owner in GameplayColonies.Owners()) CheckColony(owner);
+            float now = GameBridge.Now;
+            if (_lastLog < 0f) { _lastLog = now; return; }
+            float interval = _s.LogIntervalSeconds > 60f ? _s.LogIntervalSeconds : 60f;
+            if (now - _lastLog < interval) return;
+            _lastLog = now;
+            ModPackLog.Info(LogisticsState.StatsLine(_s));
+        }
+
+        private static void CheckColony(string owner)
+        {
             float hours = _s.CheckHours > 0f ? _s.CheckHours : 1f;
             float temperature = EnvironmentModel.Temperature;
 
-            float fuel = GameBridge.ResourceQuantity("res_fuel");
-            float wood = GameBridge.ResourceQuantity("res_wood");
-            if (fuel < 0f && wood < 0f) return;      // stockroom not resolved yet
+            float fuel = GameplayColonies.Resource(owner, "res_fuel");
+            float wood = GameplayColonies.Resource(owner, "res_wood");
+            if (fuel < 0f || wood < 0f) return;      // no settlement from an incomplete stock reading
 
             float demand = EnvironmentModel.Valid ? LogisticsMath.HeatingDemand(temperature, _s) : 0f;
             float demandUnits = demand * hours;
@@ -272,7 +300,7 @@ namespace IFZ.ModPack
             if (fuelNeed > 0.001f && fuel > 0f)
             {
                 float want = fuel < fuelNeed ? fuel : fuelNeed;
-                if (GameBridge.ConsumeResource("res_fuel", want)) burnedFuel = want;
+                if (GameplayColonies.Consume(owner, "res_fuel", want)) burnedFuel = want;
             }
             float covered = _s.FuelPerHour > 0.0001f ? burnedFuel / _s.FuelPerHour : demandUnits;
             float remaining = demandUnits - covered;
@@ -280,18 +308,18 @@ namespace IFZ.ModPack
             {
                 float want = _s.WoodPerHour > 0.0001f ? remaining * _s.WoodPerHour : woodNeed;
                 if (want > wood) want = wood;
-                if (GameBridge.ConsumeResource("res_wood", want)) burnedWood = want;
+                if (GameplayColonies.Consume(owner, "res_wood", want)) burnedWood = want;
             }
 
             float units = covered + (_s.WoodPerHour > 0.0001f ? burnedWood / _s.WoodPerHour : 0f);
             float coverage = LogisticsMath.Coverage(units, demandUnits);
             bool shortOfFuel = demandUnits > 0.001f && coverage < 0.999f;
-            LogisticsState.RecordHeating(burnedFuel, burnedWood, coverage, shortOfFuel);
+            LogisticsState.RecordHeatingFor(owner, burnedFuel, burnedWood, coverage, shortOfFuel);
 
-            if (shortOfFuel && !_warnedShortage && coverage < _s.LowCoverageWarning)
+            if (shortOfFuel && !WarnedShortage.Contains(owner) && coverage < _s.LowCoverageWarning)
             {
-                _warnedShortage = true;
-                ModPackLog.Info("logistics: heating short | " + temperature.ToString("0.0") + "C"
+                WarnedShortage.Add(owner);
+                ModPackLog.Info("logistics: heating short | owner=" + owner + " | " + temperature.ToString("0.0") + "C"
                                 + " demand=" + demandUnits.ToString("0.00")
                                 + " fuel=" + fuel.ToString("0.0") + " wood=" + wood.ToString("0.0")
                                 + " coverage=" + (coverage * 100f).ToString("0") + "%"
@@ -299,21 +327,13 @@ namespace IFZ.ModPack
             }
             else if (coverage > 0.999f)
             {
-                _warnedShortage = false;
+                WarnedShortage.Remove(owner);
             }
-
-            Spoil(temperature, hours);
-
-            float now = GameBridge.Now;
-            if (_lastLog < 0f) { _lastLog = now; return; }
-            float interval = _s.LogIntervalSeconds > 60f ? _s.LogIntervalSeconds : 60f;
-            if (now - _lastLog < interval) return;
-            _lastLog = now;
-            ModPackLog.Info(LogisticsState.StatsLine(_s));
+            Spoil(owner, temperature, hours);
         }
 
         /// <summary>Heat spoils stored food. Below the threshold nothing rots (it is a freezer out there).</summary>
-        private static void Spoil(float temperature, float hours)
+        private static void Spoil(string owner, float temperature, float hours)
         {
             float fraction = LogisticsMath.SpoilageFractionPerDay(temperature, _s);
             if (fraction <= 0f) return;
@@ -321,14 +341,14 @@ namespace IFZ.ModPack
             for (int i = 0; i < Perishables.Length; i++)
             {
                 string id = Perishables[i];
-                float quantity = GameBridge.ResourceQuantity(id);
+                float quantity = GameplayColonies.Resource(owner, id);
                 if (quantity <= 0f) continue;
                 float amount = LogisticsMath.SpoilageAmount(quantity, temperature, hours, _s);
                 if (amount < _s.MinSpoilageAmount) continue;
-                if (GameBridge.ConsumeResource(id, amount))
+                if (GameplayColonies.Consume(owner, id, amount))
                 {
                     spoiledNow += amount;
-                    LogisticsState.RecordSpoilage(amount);
+                    LogisticsState.RecordSpoilageFor(owner, amount);
                 }
             }
             if (spoiledNow > 0f)

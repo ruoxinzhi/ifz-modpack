@@ -100,7 +100,7 @@ internal static class NativeFixRegressionTests
                 int loads = 0;
                 guest.OnCityInfo += () => loads++;
                 guest.JoinOn(link, small);
-                link.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter()
+                SignedHandshake.Welcome(guest, link.Incoming, new NetMessage(NetMsg.Welcome, new NetWriter()
                     .I32(large).Text("host").I32(1234).I32(5678).I32(15)
                     .Text("p1").I32(1).I32(9).Build()));
                 guest.Tick(0.01f);
@@ -116,7 +116,7 @@ internal static class NativeFixRegressionTests
                 same.OnCityInfo += () => loads++;
                 same.OnSnapshot += message => snapshots++;
                 same.JoinOn(sameLink, large);
-                sameLink.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter()
+                SignedHandshake.Welcome(same, sameLink.Incoming, new NetMessage(NetMsg.Welcome, new NetWriter()
                     .I32(large).Text("host").I32(1234).I32(5678).I32(15).Text("p1").I32(1).I32(9).Build()));
                 sameLink.Incoming.Enqueue(new NetMessage(NetMsg.Snapshot, new byte[0]));
                 same.Tick(0.01f);

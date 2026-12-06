@@ -16,9 +16,9 @@ namespace IFZ.ModPack
     ///       is the actual harvest quantity. Several UI panels call it too, so the tooltip shows
     ///       the season-adjusted number rather than a stale base value.
     ///
-    /// Both are POSTFIXES. F-006: a prefix writing __result gets overwritten by the original.
-    /// Only crop resources are scaled and only farmland structures get the growth penalty, so
-    /// ammunition / canned-food production and ordinary workshops are untouched.
+    /// Both adjustments are postfixes. Harvest queries carry the calling production work or
+    /// native production panel's structure, so shared data cannot penalize greenhouses or
+    /// workshops which happen to produce the same resource as open farmland.
     /// </summary>
     public static class SolarTermPatches
     {
@@ -32,6 +32,7 @@ namespace IFZ.ModPack
         private static long _growthAdjusted;
         private static long _harvestAdjusted;
         private static long _stopsPrevented;
+        [ThreadStatic] private static object _profitStructure;
 
         /// <summary>
         /// ProductionWork.CanExecute (0.26.10) refuses to run when the temperature efficiency is
@@ -135,11 +136,26 @@ namespace IFZ.ModPack
             {
                 Harmony.Patch(pairs, null, new HarmonyMethod(profit));
                 applied++;
+                applied += PatchProfitContext(work, "CanExecute", false);
+                applied += PatchProfitContext(work, "CanStoreProductionProfit", false);
+                applied += PatchProfitContext(work, "ProduceResources", false);
+                applied += PatchProfitContext(ReflectionUtil.FindType("UI.InfoPanels.NestedUIElements.ProductionBar"),
+                    "RefreshBar", false);
+                applied += PatchProfitContext(ReflectionUtil.FindType("UI.InfoPanels.NestedUIElements.ProductionPanel"),
+                    "SetProduction", true);
             }
             else ModPackLog.Warn("solar terms skipped: ProductionData.GetProfitPairs not found");
 
             if (applied > 0)
             {
+                Type weather = ReflectionUtil.FindType("Controllers.Weather.WeatherController");
+                MethodInfo update = weather == null ? null : ReflectionUtil.FindMethod(weather, "Update");
+                if (update != null)
+                {
+                    Harmony.Patch(update, new HarmonyMethod(typeof(WeatherPatches).GetMethod("CapturePrefix")), null);
+                    applied++;
+                }
+                EnvironmentModel.Refresh(true);
                 _applied = true;
                 _current = SolarTerms.ForDay(DayOfYear());
                 _lastDay = DayOfYear();
@@ -149,6 +165,35 @@ namespace IFZ.ModPack
                 ModPackHud.SetSolarTerm(Display());
             }
             return applied;
+        }
+
+        private static int PatchProfitContext(Type owner, string name, bool fromArgument)
+        {
+            MethodInfo method = owner == null ? null : ReflectionUtil.FindMethod(owner, name);
+            if (method == null) return 0;
+            const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Static;
+            Harmony.Patch(method, new HarmonyMethod(typeof(SolarTermPatches).GetMethod(
+                fromArgument ? "ProfitPanelContextPrefix" : "ProfitContextPrefix", flags)), null, null,
+                new HarmonyMethod(typeof(SolarTermPatches).GetMethod("ProfitContextFinalizer", flags)));
+            return 1;
+        }
+
+        private static void ProfitContextPrefix(object __instance, out object __state)
+        {
+            __state = _profitStructure;
+            object work = GameBridge.Member(__instance, "_productionWork") ?? __instance;
+            _profitStructure = GameBridge.Member(work, "Structure");
+        }
+
+        private static void ProfitPanelContextPrefix(object productionWork, out object __state)
+        {
+            ProfitContextPrefix(productionWork, out __state);
+        }
+
+        private static Exception ProfitContextFinalizer(object __state, Exception __exception)
+        {
+            _profitStructure = __state;
+            return __exception;
         }
 
         public static void RemoveAll()
@@ -161,6 +206,7 @@ namespace IFZ.ModPack
             _lastDay = -1;
             _forcedDay = -1;
             _alertProbe = 0;
+            _profitStructure = null;
             FarmlandTypes.Clear();
             PairCtors.Clear();
             ModPackHud.SetSolarTerm("");
@@ -170,6 +216,7 @@ namespace IFZ.ModPack
         public static void Tick()
         {
             if (!_applied || _s == null) return;
+            EnvironmentModel.Refresh(false);
             _alertProbe = 0;
             int day = DayOfYear();
             if (day == _lastDay) return;
@@ -294,6 +341,7 @@ namespace IFZ.ModPack
         public static void ProfitPostfix(object __result)
         {
             if (!_applied || _s == null || !NetPatches.WorldAuthority || __result == null) return;
+            if (!IsFarmland(_profitStructure) || (_s.GreenhouseImmune && IsGreenhouse(_profitStructure))) return;
             IList list = __result as IList;
             if (list == null || list.Count == 0) return;
             float factor = YieldFactor();

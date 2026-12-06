@@ -18,6 +18,7 @@ internal static class FunctionalRoomAuditRegressionTests
             HeadquartersHistory(check);
             RegionSettlement(check);
             TransportCapacity(check);
+            PurseSnapshotIntegrity(check);
             DiplomacyResults(check);
         }
         finally
@@ -289,12 +290,42 @@ internal static class FunctionalRoomAuditRegressionTests
         }
     }
 
-    private sealed class LimitedContainer
+    private static void PurseSnapshotIntegrity(Action<string, bool, string> check)
+    {
+        using (var purse = new CapacityPurse())
+        {
+            purse.SeedLedger("res_cans", 37f);
+            purse.Container.Stock[ResourceID.res_cans] = 0f;
+            purse.Container.Stock[ResourceID.res_ammo] = 12f;
+            NetCoop.Enter("p3");
+            Dictionary<string, Dictionary<string, float>> captured = NetTreasury.CapturePurses();
+            float cans;
+            check("Purse snapshot: an exhausted native resource cannot revive its pre-binding ledger balance",
+                (!captured["p1"].TryGetValue("res_cans", out cans) || cans == 0f)
+                    && captured["p1"]["res_ammo"] == 12f,
+                "saved cans=" + (captured["p1"].TryGetValue("res_cans", out cans) ? cans.ToString() : "absent"));
+            purse.Container.FailReads = true;
+            bool rejected = false;
+            try { NetTreasury.CapturePurses(); }
+            catch (Exception) { rejected = true; }
+            check("Purse snapshot: native read failure refuses the snapshot instead of serializing invented zero balances",
+                rejected, "a failed read is not an authoritative empty warehouse");
+            check("Purse snapshot: both success and failure restore the caller's purse context",
+                NetTreasury.CurrentOwner == "p3" && NetCoop.CurrentOwner == "p3",
+                "purse=" + NetTreasury.CurrentOwner + " colony=" + NetCoop.CurrentOwner);
+        }
+    }
+
+    internal sealed class LimitedContainer
     {
         public readonly Dictionary<ResourceID, float> Stock = new Dictionary<ResourceID, float>();
         public float Capacity;
+        public bool FailReads;
         public float GetResourceQuantity(ResourceID id)
-        { float value; return Stock.TryGetValue(id, out value) ? value : 0f; }
+        {
+            if (FailReads) throw new InvalidOperationException("native warehouse read failure");
+            float value; return Stock.TryGetValue(id, out value) ? value : 0f;
+        }
         public bool TryRemoveResource(ResourceID id, float amount, bool removeAllIfNeed)
         {
             float have = GetResourceQuantity(id);
@@ -311,7 +342,7 @@ internal static class FunctionalRoomAuditRegressionTests
         { Stock[id] = GetResourceQuantity(id) + amount; }
     }
 
-    private sealed class CapacityPurse : IDisposable
+    internal sealed class CapacityPurse : IDisposable
     {
         private readonly Dictionary<FieldInfo, object> _fields = new Dictionary<FieldInfo, object>();
         private readonly IDictionary _purses = (IDictionary)typeof(NetTreasury).GetField("Purses", Hidden).GetValue(null);
@@ -335,6 +366,12 @@ internal static class FunctionalRoomAuditRegressionTests
         {
             FieldInfo field = typeof(NetTreasury).GetField(name, Hidden);
             _fields[field] = field.GetValue(null); field.SetValue(null, value);
+        }
+        public void SeedLedger(string resource, float amount)
+        {
+            object seat = _purses["p1"];
+            var ledger = (Dictionary<string, float>)seat.GetType().GetField("Ledger").GetValue(seat);
+            ledger[resource] = amount;
         }
         public void Dispose()
         {

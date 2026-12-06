@@ -49,7 +49,8 @@ internal static class NetRegressionTests
         NetSession session = new NetSession(NetRole.Host, "net-regression");
         session.SeatFor = delegate { return owner; };
         if (wire) Call("Wire", session);
-        session.HostOn(link, 42);
+        session.AuthenticatedSeatFor = delegate { return owner; };
+        SignedHandshake.AutoHostOn(session, link, 42);
         link.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
             .I32(NetSession.ProtoVersion).Text("net-regression").Text(owner)
             .Text("").Text("").Text(owner + "-key").Build()));
@@ -77,7 +78,7 @@ internal static class NetRegressionTests
         {
             int offset = i * chunkSize;
             int take = Math.Min(chunkSize, totalBytes - offset);
-            byte[] packet = new byte[8 + take];
+            byte[] packet = new byte[SteamLink.ChunkHeader + take];
             packet[0] = (byte)(frameId >> 24);
             packet[1] = (byte)(frameId >> 16);
             packet[2] = (byte)(frameId >> 8);
@@ -86,9 +87,19 @@ internal static class NetRegressionTests
             packet[5] = (byte)i;
             packet[6] = (byte)(chunks >> 8);
             packet[7] = (byte)chunks;
-            if (offset == 0) packet[8] = NetMsg.Snapshot;
+            for (int j = 0; j < 8; j++) packet[8 + j] = (byte)(link.ConnectionEpoch >> ((7 - j) * 8));
+            if (offset == 0) packet[SteamLink.ChunkHeader] = NetMsg.Snapshot;
             link.Consume(packet, packet.Length);
         }
+    }
+
+    private static byte[] EpochPacket(SteamLink link, byte[] legacy)
+    {
+        byte[] packet = new byte[legacy.Length + 8];
+        Buffer.BlockCopy(legacy, 0, packet, 0, 8);
+        for (int j = 0; j < 8; j++) packet[8 + j] = (byte)(link.ConnectionEpoch >> ((7 - j) * 8));
+        Buffer.BlockCopy(legacy, 8, packet, SteamLink.ChunkHeader, legacy.Length - 8);
+        return packet;
     }
 
     public static void Run(Action<string, bool, string> check)
@@ -170,9 +181,9 @@ internal static class NetRegressionTests
         previousProtocolLink.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
             .I32(NetSession.ProtoVersion - 1).Text("net-regression").Text("pre-wave-lifecycle-build").Build()));
         previousProtocol.Tick(0.01f);
-        check("network regression: a peer predating authoritative structure state is rejected before seating",
+        check("network regression: a peer predating proved colony identity is rejected before seating",
             previousProtocol.Phase == NetPhase.Dropped && previousProtocolSeats == 0,
-            "Depleted structures and exact repair costs require protocol 6 even within mod version 1.3.6");
+            "Saved colony identity proof requires protocol 7 even within mod version 1.3.6");
         previousProtocol.Dispose();
 
         Link missingIdentityLink = new Link();
@@ -200,8 +211,8 @@ internal static class NetRegressionTests
             oversizedVarRejected, "a uint32 varint cannot carry bits beyond its fifth byte");
 
         SteamLink malformedSteam = new SteamLink(77, false);
-        byte[] firstChunk = new byte[] { 0, 0, 0, 9, 0, 0, 0, 2, NetMsg.Snapshot };
-        byte[] mismatchedChunk = new byte[] { 0, 0, 0, 9, 0, 2, 0, 3, 0 };
+        byte[] firstChunk = EpochPacket(malformedSteam, new byte[] { 0, 0, 0, 9, 0, 0, 0, 2, NetMsg.Snapshot });
+        byte[] mismatchedChunk = EpochPacket(malformedSteam, new byte[] { 0, 0, 0, 9, 0, 2, 0, 3, 0 });
         bool steamChunkEscaped = false;
         try
         {
@@ -216,7 +227,7 @@ internal static class NetRegressionTests
         malformedSteam.Dispose();
 
         SteamLink emptyFrameSteam = new SteamLink(78, false);
-        byte[] emptyWorldReady = new byte[] { 0, 0, 0, 10, 0, 0, 0, 1, NetMsg.WorldReady };
+        byte[] emptyWorldReady = EpochPacket(emptyFrameSteam, new byte[] { 0, 0, 0, 10, 0, 0, 0, 1, NetMsg.WorldReady });
         emptyFrameSteam.Consume(emptyWorldReady, emptyWorldReady.Length);
         NetMessage emptyFrame;
         bool deliveredEmptyFrame = emptyFrameSteam.TryReceive(out emptyFrame);
@@ -226,7 +237,7 @@ internal static class NetRegressionTests
         emptyFrameSteam.Dispose();
 
         SteamLink closedSteamQueue = new SteamLink(80, false);
-        byte[] queuedSteamPing = new byte[] { 0, 0, 0, 1, 0, 0, 0, 1, NetMsg.Ping };
+        byte[] queuedSteamPing = EpochPacket(closedSteamQueue, new byte[] { 0, 0, 0, 1, 0, 0, 0, 1, NetMsg.Ping });
         closedSteamQueue.Consume(queuedSteamPing, queuedSteamPing.Length);
         closedSteamQueue.MarkClosed("steam peer silent");
         closedSteamQueue.Dispose();
@@ -322,7 +333,7 @@ internal static class NetRegressionTests
         city.OnActivated += delegate { cityActivations++; };
         city.OnCityInfo += delegate { city.Dispose(); };
         city.JoinOn(cityLink, 0);
-        cityLink.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter()
+        SignedHandshake.Welcome(city, cityLink.Incoming, new NetMessage(NetMsg.Welcome, new NetWriter()
             .I32(42).Text("host").I32(1).I32(2).I32(15).Text("p1").Build()));
         city.Tick(0.01f);
         check("网络回归：城市回调关闭后不重新激活", city.Phase == NetPhase.Idle

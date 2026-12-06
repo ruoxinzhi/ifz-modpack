@@ -39,6 +39,7 @@ namespace IFZ.ModPack
         private static bool _applied;
         private static DownloadRetrySection _s;
         private static MethodInfo _getResponse;
+        private static int _generation;
 
         /// <summary>Requests already inside a retry wrapper - the postfix must not wrap its
         /// own re-invocations, otherwise attempts would multiply per nesting level.</summary>
@@ -88,6 +89,7 @@ namespace IFZ.ModPack
 
         public static void RemoveAll()
         {
+            Interlocked.Increment(ref _generation);
             try { Harmony.UnpatchAll(HarmonyId); }
             catch (Exception e) { ModPackLog.Warn("download retry unpatch failed: " + e.Message); }
             _applied = false;
@@ -119,6 +121,11 @@ namespace IFZ.ModPack
         private static async Task<T> WrapGeneric<T>(Task<T> task, object instance,
             object request, CancellationToken token)
         {
+            int generation = Volatile.Read(ref _generation);
+            DownloadRetrySection settings = _s;
+            MethodInfo downloader = _getResponse;
+            int max = settings == null ? 1 : settings.MaxAttempts;
+            float delay = settings == null ? 3f : settings.DelaySeconds;
             try
             {
                 for (int attempt = 1; ; attempt++)
@@ -129,29 +136,30 @@ namespace IFZ.ModPack
                     }
                     catch (Exception e) when (!(e is OperationCanceledException))
                     {
-                        int max = _s != null ? _s.MaxAttempts : 1;
+                        if (generation != Volatile.Read(ref _generation)) throw;
                         if (attempt >= max || token.IsCancellationRequested)
                         {
                             ModPackLog.Warn("download failed after " + attempt + " attempt(s): "
                                             + e.Message + " - the map may come out empty");
                             throw;
                         }
-                        float delay = _s != null ? _s.DelaySeconds : 3f;
                         ModPackLog.Warn("download attempt " + attempt + "/" + max
                                         + " failed (" + e.GetType().Name + ") - retrying in "
                                         + delay.ToString("0.#") + "s");
                         await Task.Delay(TimeSpan.FromSeconds(delay), token);
+                        if (generation != Volatile.Read(ref _generation)) throw;
                         // Re-invoke the (patched) downloader: the vanilla multi-server
                         // failover runs fresh inside every try. The postfix sees the request
                         // in _inflight and returns this call's task unwrapped.
-                        task = (Task<T>)_getResponse.Invoke(instance,
+                        task = (Task<T>)downloader.Invoke(instance,
                             new object[] { request, token });
                     }
                 }
             }
             finally
             {
-                _inflight.TryRemove(request, out _);
+                if (generation == Volatile.Read(ref _generation))
+                    _inflight.TryRemove(request, out _);
             }
         }
 

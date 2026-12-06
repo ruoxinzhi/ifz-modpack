@@ -1,0 +1,294 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using IFZ.ModPack;
+
+internal static class FullAuditSteamReconnectRegressionTests
+{
+    private const BindingFlags Hidden = BindingFlags.NonPublic | BindingFlags.Static;
+    private sealed class Packet
+    {
+        public ulong Sender;
+        public byte[] Bytes;
+    }
+    private sealed class Endpoint
+    {
+        public ulong Id;
+        public readonly Queue<Packet> Incoming = new Queue<Packet>();
+        public readonly Dictionary<ulong, SteamLink> Links = new Dictionary<ulong, SteamLink>();
+        public readonly Dictionary<ulong, SteamLink> Candidates = new Dictionary<ulong, SteamLink>();
+        public readonly List<SteamLink> Pending = new List<SteamLink>();
+        public readonly List<Packet> Sent = new List<Packet>();
+        public int NativeCloses;
+    }
+    private static Endpoint Current;
+    private static Endpoint Host, Guest;
+    public static Steamworks.CSteamID Id() { return new Steamworks.CSteamID(Current.Id); }
+    public static bool Available(out uint size, int channel)
+    { size = Current.Incoming.Count == 0 ? 0u : (uint)Current.Incoming.Peek().Bytes.Length; return size > 0; }
+    public static bool Read(byte[] bytes, uint count, out uint size, out Steamworks.CSteamID sender, int channel)
+    {
+        size = 0; sender = default(Steamworks.CSteamID);
+        if (Current.Incoming.Count == 0) return false;
+        Packet packet = Current.Incoming.Dequeue();
+        if (packet.Bytes.Length > count) return false;
+        Buffer.BlockCopy(packet.Bytes, 0, bytes, 0, packet.Bytes.Length);
+        size = (uint)packet.Bytes.Length; sender = new Steamworks.CSteamID(packet.Sender); return true;
+    }
+    public static bool Close(Steamworks.CSteamID id) { Current.NativeCloses++; return true; }
+    private static IDictionary Map(string name)
+    {
+        FieldInfo field = typeof(SteamP2P).GetField(name, Hidden);
+        return field == null ? null : (IDictionary)field.GetValue(null);
+    }
+    private static void CopyIn(string name, Dictionary<ulong, SteamLink> values)
+    { IDictionary map = Map(name); if (map == null) return; map.Clear(); foreach (var pair in values) map[pair.Key] = pair.Value; }
+    private static void CopyOut(string name, Dictionary<ulong, SteamLink> values)
+    { IDictionary map = Map(name); if (map == null) return; values.Clear(); foreach (DictionaryEntry pair in map) values[(ulong)pair.Key] = (SteamLink)pair.Value; }
+    private static void At(Endpoint endpoint, Action action)
+    {
+        Current = endpoint; CopyIn("Links", endpoint.Links); CopyIn("Candidates", endpoint.Candidates);
+        var pending = (List<SteamLink>)typeof(SteamP2P).GetField("Pending", Hidden).GetValue(null);
+        pending.Clear(); pending.AddRange(endpoint.Pending);
+        try { action(); }
+        finally
+        {
+            CopyOut("Links", endpoint.Links); CopyOut("Candidates", endpoint.Candidates);
+            endpoint.Pending.Clear(); endpoint.Pending.AddRange(pending);
+        }
+    }
+
+    public static void Run(Action<string, bool, string> check)
+    {
+        bool running = Steamworks.SteamAPI.Running; var sender = Steamworks.SteamNetworking.SendPacket;
+        var accept = SteamP2P.AcceptIncoming; var peers = NetPeerRegistry.Snapshot();
+        var bridge = new Dictionary<FieldInfo, object>();
+        var savedLinks = new Dictionary<ulong, SteamLink>(); CopyOut("Links", savedLinks);
+        var savedCandidates = new Dictionary<ulong, SteamLink>(); CopyOut("Candidates", savedCandidates);
+        var pending = (List<SteamLink>)typeof(SteamP2P).GetField("Pending", Hidden).GetValue(null);
+        var savedPending = new List<SteamLink>(pending);
+        Host = new Endpoint { Id = 76561198000002001UL }; Guest = new Endpoint { Id = 76561198000002002UL };
+        var hosts = new List<NetSession>(); NetSession first = null, reconnect = null; NetSession original = null;
+        var owners = new Dictionary<string, NetSession>();
+        try
+        {
+            Steamworks.SteamAPI.Running = true; SteamBridge.Rebond(); bool ready = SteamBridge.Available;
+            foreach (string name in new[] { "_getSteamId", "_isAvailable", "_read", "_close" })
+            { FieldInfo field = typeof(SteamBridge).GetField(name, Hidden); bridge[field] = field.GetValue(null); }
+            typeof(SteamBridge).GetField("_getSteamId", Hidden).SetValue(null, typeof(FullAuditSteamReconnectRegressionTests).GetMethod("Id"));
+            typeof(SteamBridge).GetField("_isAvailable", Hidden).SetValue(null, typeof(FullAuditSteamReconnectRegressionTests).GetMethod("Available"));
+            typeof(SteamBridge).GetField("_read", Hidden).SetValue(null, typeof(FullAuditSteamReconnectRegressionTests).GetMethod("Read"));
+            typeof(SteamBridge).GetField("_close", Hidden).SetValue(null, typeof(FullAuditSteamReconnectRegressionTests).GetMethod("Close"));
+            Steamworks.SteamNetworking.SendPacket = (remote, bytes, count, mode, channel) =>
+            {
+                var copied = new byte[count]; Buffer.BlockCopy(bytes, 0, copied, 0, (int)count);
+                var packet = new Packet { Sender = Current.Id, Bytes = copied }; Current.Sent.Add(packet);
+                Endpoint recipient = remote.m_SteamID == Host.Id ? Host : remote.m_SteamID == Guest.Id ? Guest : null;
+                if (recipient == null) return false; recipient.Incoming.Enqueue(packet); return true;
+            };
+            SteamP2P.AcceptIncoming = () => Current == Host;
+            NetPeerRegistry.Reset(); NetPeerRegistry.StartHost("host", "steam-reconnect-host");
+            Action hostTick = () =>
+            {
+                SteamP2P.Pump(); SteamLink link;
+                while ((link = SteamP2P.TakePending()) != null)
+                {
+                    var session = new NetSession(NetRole.Host, "steam-reconnect-audit")
+                        { Diagnostic = true, WorldId = "steam-reconnect-world", RoomId = "steam-reconnect-room" };
+                    session.AuthenticatedSeatFor = (name, legacy, key, remote) =>
+                    { NetPeer admitted = NetPeerRegistry.JoinAuthenticated(name, legacy, key, remote); return admitted == null ? null : admitted.Owner; };
+                    session.OnActivated = () =>
+                    {
+                        NetSession prior;
+                        if (owners.TryGetValue(session.MyOwner, out prior) && !ReferenceEquals(prior, session)) prior.Dispose();
+                        owners[session.MyOwner] = session;
+                    };
+                    session.HostOn(link, 42); hosts.Add(session);
+                }
+                foreach (NetSession session in hosts.ToArray()) session.Tick(0.1f);
+            };
+            Func<NetSession> join = () =>
+            {
+                var session = new NetSession(NetRole.Client, "steam-reconnect-audit")
+                {
+                    Diagnostic = true, ClientKey = "same-steam-client",
+                    ExpectedWorldId = "steam-reconnect-world", ExpectedRoomId = "steam-reconnect-room",
+                    IdentityDirectory = SignedHandshake.DirectoryFor("steam-reconnect-" + Guid.NewGuid().ToString("N"))
+                };
+                session.JoinOn(SteamP2P.Connect(Host.Id), 42); return session;
+            };
+            At(Guest, () => first = join());
+            for (int i = 0; i < 12; i++) { At(Guest, () => { SteamP2P.Pump(); first.Tick(0.1f); }); At(Host, hostTick); }
+            original = hosts.Count == 0 ? null : hosts[0];
+            check("Steam reconnect: the two API queues complete an actual proved Steam handshake",
+                ready && first.Active && original != null && original.Active && first.MyOwner == "p1",
+                "guest=" + first.Phase + " host=" + (original == null ? "none" : original.Phase.ToString()));
+            byte[] largeState = new byte[SteamBridge.ChunkBytes * 2 + 17]; byte[] received = null;
+            for (int i = 0; i < largeState.Length; i++) largeState[i] = (byte)(i % 251);
+            first.OnSnapshot = message => received = message.Payload;
+            At(Host, () => { if (original != null) original.SendTo(new NetMessage(NetMsg.Snapshot, largeState)); });
+            At(Guest, () => { SteamP2P.Pump(); first.Tick(0.1f); });
+            bool sameState = received != null && received.Length == largeState.Length;
+            for (int i = 0; sameState && i < largeState.Length; i++) sameState = received[i] == largeState[i];
+            check("Steam reconnect: the API queues preserve a fragmented reliable session message",
+                sameState, "received=" + (received == null ? 0 : received.Length));
+            Packet hello = Guest.Sent[0];
+            Host.Incoming.Enqueue(hello); At(Host, hostTick);
+            check("Steam reconnect: a duplicate Hello from the same connection does not retire an active owner",
+                original != null && original.Active && hosts.Count == 1 && Host.Pending.Count == 0,
+                "hostSessions=" + hosts.Count);
+            var late = new List<Packet>();
+            At(Host, () =>
+            {
+                int before = Host.Sent.Count;
+                if (original != null) original.SendTo(new NetMessage(NetMsg.Bye, new NetWriter().Text("old delayed close").Build()));
+                late.AddRange(Host.Sent.GetRange(before, Host.Sent.Count - before));
+            });
+            Guest.Incoming.Clear(); Guest.Links.Clear(); Guest.Candidates.Clear(); Guest.Pending.Clear();
+            At(Guest, () =>
+            {
+                reconnect = join(); reconnect.IdentityDirectory = first.IdentityDirectory; reconnect.Tick(0.1f);
+            });
+            At(Host, hostTick);
+            check("Steam reconnect: a new unproved transport attempt cannot evict the old authenticated session",
+                original != null && original.Active && owners.Count == 1 && ReferenceEquals(owners["p1"], original),
+                "original=" + (original == null ? "none" : original.Phase.ToString()));
+            int closesBefore = Host.NativeCloses;
+            for (int i = 0; i < 40 && !reconnect.Active; i++)
+            { At(Guest, () => { SteamP2P.Pump(); reconnect.Tick(0.1f); }); At(Host, hostTick); }
+            check("Steam reconnect: a fresh attempt recovers its proved colony before either handshake timeout",
+                reconnect.Active && reconnect.MyOwner == "p1" && owners.Count == 1
+                    && !ReferenceEquals(owners["p1"], original),
+                "guest=" + reconnect.Phase + " hosts=" + hosts.Count + " reason=" + reconnect.Reason);
+            check("Steam reconnect: retiring the old session cannot close the new native Steam session",
+                reconnect.Active && Host.NativeCloses == closesBefore,
+                "nativeCloses=" + (Host.NativeCloses - closesBefore));
+            foreach (Packet packet in late) Guest.Incoming.Enqueue(packet);
+            At(Guest, () => { SteamP2P.Pump(); reconnect.Tick(0.1f); });
+            check("Steam reconnect: a delayed Bye from the old connection cannot drop the recovered guest",
+                reconnect.Active, "guest=" + reconnect.Phase + " reason=" + reconnect.Reason);
+            NetSession recovered; owners.TryGetValue("p1", out recovered);
+            int hostCloses = Host.NativeCloses;
+            var invalidAttempt = new SteamLink(Host.Id, false);
+            NetMessage opening = new NetMessage(NetMsg.Hello, new NetWriter().I32(NetSession.ProtoVersion)
+                .Text("steam-reconnect-audit").Text("new attempt").Text("").Text(Guest.Id.ToString())
+                .Text("same-steam-client").Text("steam-reconnect-world").Text("steam-reconnect-room").Text("").Build());
+            At(Guest, () => invalidAttempt.Send(opening)); At(Host, hostTick);
+            At(Guest, () => invalidAttempt.Send(new NetMessage(NetMsg.IdentityProof, new NetWriter().Text("bad key").Text("bad proof").Build())));
+            At(Host, hostTick);
+            check("Steam reconnect: rejecting an unproved replacement preserves the authenticated transport and native session",
+                recovered != null && recovered.Active && ReferenceEquals(Host.Links[Guest.Id], typeof(NetSession)
+                    .GetField("_link", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(recovered))
+                    && Host.Candidates.Count == 0 && Host.NativeCloses == hostCloses,
+                "candidates=" + Host.Candidates.Count + " nativeCloses=" + (Host.NativeCloses - hostCloses));
+            At(Guest, () => { invalidAttempt.RelinquishNativeSession(); invalidAttempt.Dispose(); });
+            int sessionsBeforeFlood = hosts.Count;
+            var attempts = new List<SteamLink>();
+            At(Guest, () =>
+            {
+                for (int i = 0; i < 24; i++)
+                { var attempt = new SteamLink(Host.Id, false); attempts.Add(attempt); attempt.Send(opening); }
+            });
+            At(Host, hostTick);
+            check("Steam reconnect: many epochs from one Steam account share one bounded proof attempt",
+                Host.Candidates.Count == 1 && hosts.Count == sessionsBeforeFlood + 1 && recovered != null && recovered.Active,
+                "candidates=" + Host.Candidates.Count + " sessionsAdded=" + (hosts.Count - sessionsBeforeFlood));
+            NetSession stalled = hosts[hosts.Count - 1];
+            At(Host, () => stalled.Tick(NetSession.HandshakeTimeoutSec + 0.1f));
+            check("Steam reconnect: an abandoned proof attempt expires without closing the old active connection",
+                stalled.Phase == NetPhase.Dropped && Host.Candidates.Count == 0 && recovered != null
+                    && recovered.Active && Host.NativeCloses == hostCloses,
+                "stalled=" + stalled.Phase + " candidates=" + Host.Candidates.Count);
+            At(Guest, () =>
+            {
+                foreach (SteamLink attempt in attempts) { attempt.RelinquishNativeSession(); attempt.Dispose(); }
+            });
+            At(Host, () => { if (original != null) original.Dispose(); });
+            check("Steam reconnect: delayed cleanup of the first session cannot delete the recovered mapping",
+                recovered != null && recovered.Active && Host.Links.ContainsKey(Guest.Id) && Host.NativeCloses == hostCloses,
+                "links=" + Host.Links.Count + " nativeCloses=" + (Host.NativeCloses - hostCloses));
+            const ulong unfinishedRemote = 76561198000002999UL;
+            At(Host, () =>
+            {
+                bool acceptedPending = SteamP2P.AcceptRequest(unfinishedRemote);
+                SteamLink incomplete = SteamP2P.LinkFor(unfinishedRemote);
+                int beforeClose = Host.NativeCloses;
+                if (incomplete != null)
+                {
+                    for (uint frame = 1; frame <= 1025; frame++)
+                    {
+                        byte[] packet = new byte[SteamLink.ChunkHeader + 3];
+                        packet[0] = (byte)(frame >> 24); packet[1] = (byte)(frame >> 16);
+                        packet[2] = (byte)(frame >> 8); packet[3] = (byte)frame;
+                        packet[7] = 1; packet[15] = 128; packet[SteamLink.ChunkHeader] = NetMsg.Ping;
+                        incomplete.Consume(packet, packet.Length);
+                    }
+                }
+                SteamLink taken = SteamP2P.TakePending();
+                check("Steam reconnect: a failed link before session wrapping releases its native session and pending budget",
+                    acceptedPending && incomplete != null && incomplete.Closed && taken == null && SteamP2P.LinkFor(unfinishedRemote) == null
+                        && SteamP2P.PendingCount == 0 && Host.NativeCloses == beforeClose + 1,
+                    "mapped=" + (SteamP2P.LinkFor(unfinishedRemote) != null) + " pending=" + SteamP2P.PendingCount
+                        + " nativeCloses=" + (Host.NativeCloses - beforeClose));
+            });
+        }
+        finally
+        {
+            At(Guest, () => { if (first != null) first.Dispose(); if (reconnect != null) reconnect.Dispose(); SteamP2P.Reset(); });
+            At(Host, () => { foreach (NetSession session in hosts) session.Dispose(); SteamP2P.Reset(); });
+            CopyIn("Links", savedLinks); CopyIn("Candidates", savedCandidates); pending.Clear(); pending.AddRange(savedPending);
+            foreach (var pair in bridge) pair.Key.SetValue(null, pair.Value);
+            SteamP2P.AcceptIncoming = accept; Steamworks.SteamNetworking.SendPacket = sender;
+            Steamworks.SteamAPI.Running = running; SteamBridge.Rebond(); NetPeerRegistry.RestoreHistory(peers, null);
+            Current = Host = Guest = null;
+        }
+        MethodInfo explain = typeof(NetPatches).GetMethod("PlainReason", Hidden);
+        string storage = (string)explain.Invoke(null, new object[] { "could not reach peer: could not save player identity" });
+        string invalid = (string)explain.Invoke(null, new object[] { "could not reach peer: invalid player identity proof" });
+        check("Identity feedback: a local credential failure explains storage instead of blaming the network",
+            storage.Contains("凭据") && storage.Contains("保存"), storage);
+        check("Identity feedback: a rejected proof names identity verification instead of the address",
+            invalid.Contains("身份") && invalid.Contains("验证"), invalid);
+        LocalIdentityRecovery(check);
+    }
+
+    private static void LocalIdentityRecovery(Action<string, bool, string> check)
+    {
+        string blocked = Path.Combine(Path.GetTempPath(), "ifz-identity-blocked-" + Guid.NewGuid().ToString("N"));
+        File.WriteAllText(blocked, "a file cannot contain a credential directory");
+        MethodInfo reconnects = typeof(NetPatches).GetMethod("IsDrop", Hidden);
+        try
+        {
+            foreach (bool badChallenge in new[] { false, true })
+            {
+                var link = new ConnectionJourneyRegressionTests.Link(); string failure = null;
+                using (var guest = new NetSession(NetRole.Client, "local-identity-recovery")
+                    { Diagnostic = true, ClientKey = "local-identity", IdentityDirectory = blocked })
+                {
+                    guest.OnPeerLeft = reason => failure = reason; guest.JoinOn(link, 42); guest.Tick(0.01f);
+                    string claim = SteamBridge.MySteamIdText; if (claim.Length == 0) claim = guest.ClientKey;
+                    link.Incoming.Enqueue(new NetMessage(NetMsg.IdentityChallenge, new NetWriter()
+                        .Text(badChallenge ? new string('w', 257) : "world-local-failure").Text("room-local-failure")
+                        .Text(NetIdentity.Nonce()).Text("").Text(claim).Build()));
+                    guest.Tick(0.01f);
+                    bool retry = failure != null && (bool)reconnects.Invoke(null, new object[] { failure });
+                    check(badChallenge ? "Identity recovery: a locally rejected malformed challenge cannot start network retries"
+                        : "Identity recovery: a local credential write failure cannot start network retries",
+                        guest.Phase == NetPhase.Dropped && failure != null && !retry,
+                        "reason=" + failure + " retry=" + retry);
+                }
+            }
+            var silent = new ConnectionJourneyRegressionTests.Link(); string timedOut = null;
+            using (var guest = new NetSession(NetRole.Client, "local-identity-recovery") { Diagnostic = true })
+            {
+                guest.OnPeerLeft = reason => timedOut = reason; guest.JoinOn(silent, 42); guest.Tick(0.01f);
+                guest.Tick(NetSession.HandshakeTimeoutSec + 0.1f);
+                check("Identity recovery: a silent transport still qualifies for bounded network recovery",
+                    timedOut != null && (bool)reconnects.Invoke(null, new object[] { timedOut }), "reason=" + timedOut);
+            }
+        }
+        finally { File.Delete(blocked); }
+    }
+}

@@ -25,11 +25,11 @@ $CfgSrc      = Join-Path $Here "modpack.json"
 function Say($t) { Write-Host $t }
 
 function Sha256($path) {
-    return (Get-FileHash -Algorithm SHA256 -Path $path).Hash.ToLower()
+    return (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLower()
 }
 
 function Read-JsonFile($path) {
-    return (Get-Content $path -Raw -Encoding UTF8 | ConvertFrom-Json)
+    return (Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json)
 }
 
 function Write-Json($path, $obj) {
@@ -69,6 +69,111 @@ function Backup-Once($path) {
     }
 }
 
+function Read-Boot($path) {
+    $value = Read-JsonFile $path
+    if ($value -isnot [PSCustomObject]) { throw "启动清单不是 JSON 对象：$path" }
+    if ((Split-Path -Leaf $path) -like 'ScriptingAssemblies.json*') {
+        if ($value.names -isnot [Array] -or $value.types -isnot [Array] -or
+            $value.names.Count -ne $value.types.Count) {
+            throw "程序集 names/types 必须是长度相同的数组：$path"
+        }
+    } elseif ($value.root -isnot [Array] -or
+              @($value.root | Where-Object { $_ -isnot [PSCustomObject] }).Count -gt 0) {
+        throw "启动入口 root 必须是对象数组：$path"
+    }
+    return $value
+}
+
+function Restore-Plan($path) {
+    $current = Read-Boot $path
+    $bak = "$path.ifz-backup"
+    if (Test-Path -LiteralPath $bak) {
+        $original = Read-Boot $bak
+        $expected = Read-Boot $bak
+        if ($path -eq $saPath) {
+            foreach ($name in @($DllName, $HarmonyName)) {
+                if (@($expected.names) -notcontains $name) {
+                    $expected.names = @($expected.names) + $name
+                    $expected.types = @($expected.types) + 16
+                }
+            }
+        } elseif (@($expected.root | Where-Object { $_.assemblyName -eq $ModName }).Count -eq 0) {
+            $expected.root = @($expected.root) + [PSCustomObject]@{
+                assemblyName=$ModName; nameSpace=$ModName; className='ModPackBootstrap'
+                methodName='Init'; loadTypes=0; isUnityClass=$false
+            }
+        }
+        if (($current | ConvertTo-Json -Depth 100 -Compress) -eq
+            ($expected | ConvertTo-Json -Depth 100 -Compress)) {
+            return @{ Bytes=[IO.File]::ReadAllBytes($bak); Value=$null }
+        }
+    } else { $original = $null }
+    # A game update or another mod may have added entries since installation.
+    # Remove only our additions, retaining registrations that existed beforehand.
+    if ($path -eq $saPath) {
+        $names = @(); $types = @()
+        for ($i = 0; $i -lt $current.names.Count; $i++) {
+            $name = $current.names[$i]
+            $ours = ($name -eq $DllName -or $name -eq $HarmonyName)
+            if (-not $ours -or ($original -and @($original.names) -contains $name)) {
+                $names += $name; $types += $current.types[$i]
+            }
+        }
+        $current.names = $names; $current.types = $types
+    } elseif (-not $original -or
+              @($original.root | Where-Object { $_.assemblyName -eq $ModName }).Count -eq 0) {
+        $current.root = @($current.root | Where-Object { $_.assemblyName -ne $ModName })
+    }
+    return @{ Bytes=$null; Value=$current }
+}
+
+function Take-Snapshot($targets) {
+    $snapshots = New-Object System.Collections.ArrayList
+    $directories = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($path in @($targets | Select-Object -Unique)) {
+        $bytes = $null; $modified = $null; $attributes = $null
+        if (Test-Path -LiteralPath $path) {
+            $bytes = [IO.File]::ReadAllBytes($path)
+            $modified = [IO.File]::GetLastWriteTimeUtc($path)
+            $attributes = [IO.File]::GetAttributes($path)
+        }
+        [void]$snapshots.Add(@{ Path=$path; Bytes=$bytes; Modified=$modified; Attributes=$attributes })
+        $parent = Split-Path -Parent $path
+        while ($parent -and -not (Test-Path -LiteralPath $parent)) {
+            [void]$directories.Add($parent)
+            $parent = Split-Path -Parent $parent
+        }
+    }
+    return @{ Files=$snapshots; Directories=$directories }
+}
+
+function Restore-Snapshot($snapshot) {
+    $errors = @()
+    for ($i = $snapshot.Files.Count - 1; $i -ge 0; $i--) {
+        $item = $snapshot.Files[$i]
+        try {
+            if ($null -eq $item.Bytes) {
+                if (Test-Path -LiteralPath $item.Path) { [IO.File]::Delete($item.Path) }
+            } else {
+                $unchanged = (Test-Path -LiteralPath $item.Path) -and
+                    [Convert]::ToBase64String([IO.File]::ReadAllBytes($item.Path)) -eq
+                    [Convert]::ToBase64String($item.Bytes)
+                if (-not $unchanged) { [IO.File]::WriteAllBytes($item.Path, $item.Bytes) }
+                [IO.File]::SetLastWriteTimeUtc($item.Path, $item.Modified)
+                [IO.File]::SetAttributes($item.Path, $item.Attributes)
+            }
+        } catch { $errors += "$($item.Path): $($_.Exception.Message)" }
+    }
+    foreach ($directory in @($snapshot.Directories | Sort-Object Length -Descending)) {
+        try {
+            if ([IO.Directory]::Exists($directory) -and [IO.Directory]::GetFileSystemEntries($directory).Length -eq 0) {
+                [IO.Directory]::Delete($directory)
+            }
+        } catch { $errors += "${directory}: $($_.Exception.Message)" }
+    }
+    if ($errors.Count -gt 0) { throw ("回滚未完成：" + ($errors -join "`n")) }
+}
+
 $game = Find-Game $GamePath
 if (-not $game) {
     Say ""
@@ -98,9 +203,50 @@ $harmonyDst   = Join-Path $managed $HarmonyName
 $manifestPath = Join-Path $modDir "install-record.json"
 $reportPath   = Join-Path $modDir "install-report.txt"
 
+# Validate every input and restoration source before changing any game file.
+$null = Read-Boot $saPath
+$null = Read-Boot $initPath
+$existingManifest = $null
+if (Test-Path -LiteralPath $manifestPath) { $existingManifest = Read-JsonFile $manifestPath }
+$restoreBoot = @{}
+if ($Uninstall) {
+    foreach ($j in @($saPath, $initPath)) { $restoreBoot[$j] = Restore-Plan $j }
+    if ($existingManifest -and $existingManifest.harmony.replaced -eq $true -and
+        -not (Test-Path -LiteralPath (Join-Path $backupDir "0Harmony.dll.orig"))) {
+        throw "无法卸载：缺少原 Harmony 备份，未更改任何文件。"
+    }
+    if ($existingManifest -and $existingManifest.modpack.replaced -eq $true -and
+        -not (Test-Path -LiteralPath (Join-Path $backupDir "IFZ.ModPack.dll.orig"))) {
+        throw "无法卸载：缺少原模组备份，未更改任何文件。"
+    }
+    if ($DryRun) { Say "  [预演] 卸载并还原启动清单；未更改任何文件。"; exit 0 }
+} else {
+    foreach ($source in @($DllSrc, $HarmonySrc, $CfgSrc)) {
+        if (-not [IO.File]::Exists($source)) { throw "安装包不完整：缺少 $source" }
+        $null = [IO.File]::ReadAllBytes($source)
+    }
+    if ((Read-JsonFile $CfgSrc) -isnot [PSCustomObject]) { throw "默认配置必须是 JSON 对象。" }
+    foreach ($j in @($saPath, $initPath)) {
+        if (Test-Path -LiteralPath "$j.ifz-backup") { $null = Read-Boot "$j.ifz-backup" }
+    }
+}
+$transaction = $null
+if (-not $DryRun) {
+    $transaction = Take-Snapshot @($dllDst, $harmonyDst, $saPath, $initPath,
+        "$saPath.ifz-backup", "$initPath.ifz-backup",
+        (Join-Path $backupDir "0Harmony.dll.orig"), (Join-Path $backupDir "IFZ.ModPack.dll.orig"),
+        (Join-Path $modDir "modpack.json"), $manifestPath, $reportPath)
+}
+try {
+
 if ($Uninstall) {
     Say "  正在卸载…"
-    if (Test-Path $dllDst) { Remove-Item $dllDst -Force; Say "  已删除 $DllName" }
+    $modSaved = Join-Path $backupDir "IFZ.ModPack.dll.orig"
+    if ($existingManifest -and $existingManifest.modpack.replaced -eq $true) {
+        Copy-Item -LiteralPath $modSaved -Destination $dllDst -Force
+        Remove-Item -LiteralPath $modSaved -Force
+        Say "  已还原原模组文件"
+    } elseif (Test-Path $dllDst) { Remove-Item $dllDst -Force; Say "  已删除 $DllName" }
 
     # Harmony 有三种来历：我们装的（可以删）、我们替换掉的别人的（要还原）、
     # 玩家自己或 BepInEx 本来就有的（绝对不许碰）。只有 manifest 记过才动它。
@@ -140,36 +286,11 @@ if ($Uninstall) {
     # 有备份就整份还原；没有备份（旧安装器装的）就主动把条目摘掉。
     # 否则：DLL 删了、启动钩子还在，Unity 会去找一个不存在的程序集。
     foreach ($j in @($saPath, $initPath)) {
-        if (Test-Path "$j.ifz-backup") {
-            Copy-Item "$j.ifz-backup" $j -Force
-            Say ("  已恢复 " + (Split-Path -Leaf $j))
-            continue
-        }
-        if (-not (Test-Path $j)) { continue }
-        if ($j -eq $saPath) {
-            $sa = Read-JsonFile $j
-            $kn = @(); $kt = @()
-            for ($i = 0; $i -lt $sa.names.Count; $i++) {
-                if ($sa.names[$i] -ne $DllName -and $sa.names[$i] -ne $HarmonyName) {
-                    $kn += $sa.names[$i]
-                    $kt += $sa.types[$i]
-                }
-            }
-            if ($kn.Count -ne $sa.names.Count) {
-                $sa.names = $kn
-                $sa.types = $kt
-                Write-Json $j $sa
-                Say "  已注销程序集"
-            }
-        } else {
-            $init = Read-JsonFile $j
-            $kept = @($init.root | Where-Object { $_.assemblyName -ne $ModName })
-            if ($kept.Count -ne @($init.root).Count) {
-                $init.root = $kept
-                Write-Json $j $init
-                Say "  已注销启动钩子"
-            }
-        }
+        $plan = $restoreBoot[$j]
+        if ($null -ne $plan.Bytes) { [IO.File]::WriteAllBytes($j, $plan.Bytes) }
+        else { Write-Json $j $plan.Value }
+        if (Test-Path -LiteralPath "$j.ifz-backup") { Remove-Item -LiteralPath "$j.ifz-backup" -Force }
+        Say ("  已恢复 " + (Split-Path -Leaf $j))
     }
     if (Test-Path $manifestPath) { Remove-Item $manifestPath -Force }
     if (Test-Path $reportPath) { Remove-Item $reportPath -Force }
@@ -208,9 +329,22 @@ function Report-Line($ok, $text) {
 }
 
 # 1) 模组本体
+$modInstalled = $false
+$modReplaced = $false
 if ($DryRun) {
     Say "  [预演] 复制 $DllName / $HarmonyName"
 } else {
+    if ($existingManifest) {
+        $modInstalled = -not $existingManifest.modpack -or $existingManifest.modpack.installed -eq $true
+        $modReplaced = $existingManifest.modpack.replaced -eq $true
+        if ($modReplaced -and -not (Test-Path -LiteralPath (Join-Path $backupDir "IFZ.ModPack.dll.orig"))) {
+            throw "无法重装：缺少原模组备份。"
+        }
+    } elseif (Test-Path -LiteralPath $dllDst) {
+        [void][IO.Directory]::CreateDirectory($backupDir)
+        Copy-Item -LiteralPath $dllDst -Destination (Join-Path $backupDir "IFZ.ModPack.dll.orig") -Force
+        $modReplaced = $true
+    } else { $modInstalled = $true }
     Copy-Item $DllSrc $dllDst -Force
     Report-Line (Test-Path $dllDst) ($DllName + " -> Managed（" + (Get-Item $dllDst).Length + " 字节, sha256 " + (Sha256 $dllDst).Substring(0,16) + "）")
 }
@@ -322,6 +456,7 @@ if (-not $DryRun) {
 
 # 6) 记账：卸载靠它判断 Harmony 该删还是该还原
 if (-not $DryRun) {
+    if ($script:failures -gt 0) { throw "安装校验失败，正在还原安装前状态。" }
     $mf = [PSCustomObject]@{
         version   = "1.3.3"
         installed = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
@@ -333,6 +468,7 @@ if (-not $DryRun) {
             sha256    = (Sha256 $HarmonySrc)
         }
         dll_sha256 = (Sha256 $DllSrc)
+        modpack = [PSCustomObject]@{ installed=$modInstalled; replaced=$modReplaced }
     }
     Write-Json $manifestPath $mf
 
@@ -358,3 +494,8 @@ Say "  自检报告：$reportPath"
 Say "  卸载：双击 uninstall.cmd"
 
 if ($script:failures -gt 0) { exit 2 }
+} catch {
+    $failure = $_
+    if ($transaction) { Restore-Snapshot $transaction }
+    throw $failure
+}

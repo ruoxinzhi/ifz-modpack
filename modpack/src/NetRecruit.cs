@@ -38,7 +38,7 @@ namespace IFZ.ModPack
         private static MethodInfo _createSquad;        // SquadsCreator.CreateSquadFromRequest
         private static FieldInfo _moduleField;         // Structure.SquadCreatorModule
         private static PropertyInfo _requestsProp;     // module.Requests
-        private static PropertyInfo _structuresProp;   // controller.StructuresWithSquadCreator
+        private static FieldInfo _structuresField;     // controller.StructuresWithSquadCreator
         private static PropertyInfo _buildingPosition;
         private static Type _squadsConfigType;         // Gameplay.Units.Player.SquadsConfig
         private static Type _skillInfoType;            // Gameplay.Units.Skills.StaticSkillInfo
@@ -106,7 +106,7 @@ namespace IFZ.ModPack
                     BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Public);
                 _requestsProp = _moduleType.GetProperty("Requests",
                     BindingFlags.Public | BindingFlags.Instance);
-                _structuresProp = _controllerType.GetProperty("StructuresWithSquadCreator",
+                _structuresField = _controllerType.GetField("StructuresWithSquadCreator",
                     BindingFlags.Public | BindingFlags.Instance);
                 Type building = ReflectionUtil.FindType("Gameplay.Buildings.Building");
                 if (building != null)
@@ -132,7 +132,8 @@ namespace IFZ.ModPack
                     _skillIdOf = _skillInfoType.GetProperty("SkillId",
                         BindingFlags.Public | BindingFlags.Instance);
 
-                return _addRequest != null && _moduleField != null && _createSquad != null;
+                return _addRequest != null && _moduleField != null && _createSquad != null
+                    && _structuresField != null && _requestsProp != null && _resourceIdType != null;
             }
             catch (Exception e)
             {
@@ -559,7 +560,7 @@ namespace IFZ.ModPack
             try
             {
                 object controller = Controller();
-                object list = _structuresProp == null ? null : _structuresProp.GetValue(controller, null);
+                object list = _structuresField == null ? null : _structuresField.GetValue(controller);
                 IEnumerable all = list as IEnumerable;
                 if (all == null) return null;
                 foreach (object structure in all)

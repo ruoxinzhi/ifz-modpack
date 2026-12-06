@@ -295,7 +295,7 @@ namespace IFZ.ModPack
 
                 float want = state.Hp01 * max;
                 if (local > want + 0.5f)
-                    Damage(health, local - want);
+                    Damage(health, local - want, want);
                 else if (want > local + 0.5f)
                     Set(health, want);
                 else
@@ -320,13 +320,13 @@ namespace IFZ.ModPack
             catch (Exception) { return false; }
         }
 
-        private static void Damage(object health, float amount)
+        private static void Damage(object health, float amount, float targetHp)
         {
             try
             {
                 if (_subtractHp == null)
                 {
-                    _setHp.Invoke(health, new object[] { 0f });
+                    _setHp.Invoke(health, new object[] { targetHp });
                     return;
                 }
                 if (_subtractHp.GetParameters().Length == 2)

@@ -76,11 +76,8 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
-        /// Stable identity for reclaiming a seat. A display name is only a label: two
-        /// players can both be "survivor", and a newcomer must never inherit a
-        /// disconnected player's colony just because the names match. The key is the
-        /// identity - the Steam id when the game runs under Steam, otherwise a generated
-        /// id persisted next to the mod data so a reconnect still lands on the same seat.
+        /// Legacy identity hint for migrating old saves. Protocol 7 proves a per-world
+        /// signing key before seating; this public Steam/install id grants no authority.
         /// </summary>
         public static string Identity(string directory)
         {
@@ -293,14 +290,14 @@ namespace IFZ.ModPack
     public static class SteamP2P
     {
         private static readonly Dictionary<ulong, SteamLink> Links = new Dictionary<ulong, SteamLink>();
+        private static readonly Dictionary<ulong, SteamLink> Candidates = new Dictionary<ulong, SteamLink>();
         private static readonly List<SteamLink> Pending = new List<SteamLink>();
-        private static readonly List<ulong> PendingIds = new List<ulong>();
         private static byte[] _buffer;
         private static int _packetsThisTick;
         public static Func<bool> AcceptIncoming;
 
         public static bool Available { get { return SteamBridge.Available; } }
-        public static int LinkCount { get { return Links.Count; } }
+        public static int LinkCount { get { return Links.Count + Candidates.Count; } }
         public static int PendingCount { get { return Pending.Count; } }
 
         public static string MyId { get { return SteamBridge.MySteamIdText; } }
@@ -308,11 +305,14 @@ namespace IFZ.ModPack
         /// <summary>Host side: take one freshly seen peer, or null.</summary>
         public static SteamLink TakePending()
         {
-            if (Pending.Count == 0) return null;
-            SteamLink link = Pending[0];
-            Pending.RemoveAt(0);
-            if (PendingIds.Count > 0) PendingIds.RemoveAt(0);
-            return link;
+            while (Pending.Count > 0)
+            {
+                SteamLink link = Pending[0];
+                Pending.RemoveAt(0);
+                if (!link.Closed) return link;
+                Forget(link);
+            }
+            return null;
         }
 
         public static SteamLink LinkFor(ulong remote)
@@ -324,11 +324,17 @@ namespace IFZ.ModPack
         public static bool AcceptRequest(ulong remote)
         {
             if (remote == 0) return false;
-            if (Links.ContainsKey(remote)) return SteamBridge.Accept(remote);
+            if (Links.ContainsKey(remote) || Candidates.ContainsKey(remote)) return SteamBridge.Accept(remote);
             bool allowed = false;
             try { allowed = AcceptIncoming != null && AcceptIncoming(); }
             catch (Exception) { }
-            return allowed && SteamBridge.Accept(remote);
+            if (!allowed || Pending.Count >= NetServer.MaxPendingConnections || !SteamBridge.Accept(remote)) return false;
+            // Session-request callbacks can arrive without a first packet. Reserve the
+            // native accepted session immediately so silent peers share the same budget
+            // and receive the ordinary bounded handshake timeout.
+            SteamLink link = new SteamLink(remote, true);
+            Links.Add(remote, link); Pending.Add(link);
+            return true;
         }
 
         /// <summary>Guest side: open a link to a known SteamID and start talking.</summary>
@@ -336,7 +342,11 @@ namespace IFZ.ModPack
         {
             if (!SteamBridge.Available || remote == 0) return null;
             SteamLink link;
-            if (Links.TryGetValue(remote, out link)) return link;
+            if (Links.TryGetValue(remote, out link))
+            {
+                if (!link.Closed) return link;
+                Forget(link);
+            }
             link = new SteamLink(remote, false);
             Links[remote] = link;
             SteamBridge.Accept(remote);
@@ -346,26 +356,62 @@ namespace IFZ.ModPack
         /// <summary>Drop a link and tell Steam to forget the session.</summary>
         public static void Forget(ulong remote)
         {
-            SteamLink link;
-            if (Links.TryGetValue(remote, out link))
+            SteamLink link, candidate;
+            bool hadLink = Links.TryGetValue(remote, out link);
+            bool hadCandidate = Candidates.TryGetValue(remote, out candidate);
+            if (hadLink) Forget(link);
+            if (hadCandidate) Forget(candidate);
+            if (!hadLink && !hadCandidate) SteamBridge.Close(remote);
+        }
+
+        /// <summary>Only the link that still owns a mapping may release it.</summary>
+        public static void Forget(SteamLink link)
+        {
+            if (link == null) return;
+            SteamLink current;
+            if (Links.TryGetValue(link.Remote, out current) && ReferenceEquals(current, link))
+                Links.Remove(link.Remote);
+            if (Candidates.TryGetValue(link.Remote, out current) && ReferenceEquals(current, link))
+                Candidates.Remove(link.Remote);
+            Pending.Remove(link);
+            if (Links.ContainsKey(link.Remote) || Candidates.ContainsKey(link.Remote)) link.RelinquishNativeSession();
+            link.MarkClosed("link forgotten");
+            link.Dispose();
+        }
+
+        /// <summary>Transfer the shared native session only after identity proof and admission.</summary>
+        public static void Promote(SteamLink link)
+        {
+            SteamLink candidate;
+            if (link == null || !Candidates.TryGetValue(link.Remote, out candidate)
+                || !ReferenceEquals(candidate, link)) return;
+            SteamLink previous;
+            Candidates.Remove(link.Remote);
+            Links.TryGetValue(link.Remote, out previous);
+            Links[link.Remote] = link;
+            Pending.Remove(link);
+            if (previous != null && !ReferenceEquals(previous, link))
             {
-                Links.Remove(remote);
-                link.MarkClosed("link forgotten");
-                link.Dispose();
+                previous.RelinquishNativeSession();
+                previous.MarkClosed("authenticated connection replaced");
+                previous.Dispose();
             }
-            else SteamBridge.Close(remote);
         }
 
         public static void Reset()
         {
-            foreach (KeyValuePair<ulong, SteamLink> kv in Links)
-            {
-                kv.Value.MarkClosed("reset");
-                kv.Value.Dispose();
-            }
+            var closing = new List<SteamLink>(Links.Values);
+            closing.AddRange(Candidates.Values);
             Links.Clear();
+            Candidates.Clear();
             Pending.Clear();
-            PendingIds.Clear();
+            var closedRemotes = new HashSet<ulong>();
+            foreach (SteamLink link in closing)
+            {
+                if (!closedRemotes.Add(link.Remote)) link.RelinquishNativeSession();
+                link.MarkClosed("reset");
+                link.Dispose();
+            }
         }
 
         /// <summary>Main thread: drain Steam's packet queue into the right link.</summary>
@@ -383,18 +429,37 @@ namespace IFZ.ModPack
                 if (!SteamBridge.Read(_buffer, out size, out remote)) break;
                 _packetsThisTick++;
                 SteamLink link;
-                if (!Links.TryGetValue(remote, out link))
+                if (!Links.TryGetValue(remote, out link) && !Candidates.TryGetValue(remote, out link))
                 {
-                    bool allowed = false;
-                    try { allowed = AcceptIncoming != null && AcceptIncoming(); }
-                    catch (Exception) { }
-                    if (!allowed) continue;
-                    // Unknown sender: accept the session so Steam stops dropping it, then
-                    // queue a link for the host to wrap in a NetSession.
-                    SteamBridge.Accept(remote);
-                    link = new SteamLink(remote, true);
-                    Links[remote] = link;
-                    Pending.Add(link);
+                    if (!SteamLink.IsOpeningPacket(_buffer, size)) continue;
+                    if (!AcceptRequest(remote) || !Links.TryGetValue(remote, out link))
+                    { SteamBridge.Close(remote); continue; }
+                }
+                ulong epoch = SteamLink.PacketEpoch(_buffer, size);
+                if (epoch == 0) continue;
+                if (link.ConnectionEpoch != 0 && link.ConnectionEpoch != epoch)
+                {
+                    // Steam routes by account, so an abrupt reconnect shares a native
+                    // session with the old connection. It gets a bounded, separate proof
+                    // attempt; its packets cannot refresh or dispatch into the old one.
+                    if (!link.HostSide) continue;
+                    SteamLink candidate;
+                    if (Candidates.TryGetValue(remote, out candidate))
+                    {
+                        if (candidate.ConnectionEpoch != epoch) continue;
+                        link = candidate;
+                    }
+                    else
+                    {
+                        bool allowed = false;
+                        try { allowed = AcceptIncoming != null && AcceptIncoming(); }
+                        catch (Exception) { }
+                        if (!allowed || Candidates.Count >= NetServer.MaxPendingConnections
+                            || Pending.Count >= NetServer.MaxPendingConnections
+                            || !SteamLink.IsOpeningPacket(_buffer, size)) continue;
+                        link = new SteamLink(remote, true, epoch);
+                        Candidates.Add(remote, link); Pending.Add(link);
+                    }
                 }
                 link.Consume(_buffer, size);
             }
@@ -403,12 +468,12 @@ namespace IFZ.ModPack
     }
 
     /// <summary>
-    /// One Steam peer as a session transport. Chunk header: uint frameId, ushort index,
-    /// ushort count, then the frame slice. A frame is [byte type][payload], same as TCP.
+    /// One Steam connection instance. Chunk header: uint frameId, ushort index, ushort
+    /// count, ulong connection epoch, then [byte type][payload] split across chunks.
     /// </summary>
     public sealed class SteamLink : INetLink
     {
-        private const int ChunkHeader = 8;
+        internal const int ChunkHeader = 16;
         private const int MaxFrame = 8 * 1024 * 1024;
         private const int MaxChunks = (MaxFrame + SteamBridge.ChunkBytes - 1) / SteamBridge.ChunkBytes;
         private const int MaxQueuedMessages = 1024;
@@ -434,6 +499,8 @@ namespace IFZ.ModPack
         private int _queuedMessageBytes;
         private int _queuedMessages;
         private volatile bool _closed;
+        private ulong _connectionEpoch;
+        private bool _ownsNativeSession = true;
         private uint _nextFrame = 1;
 
         private float _pingCountdown;
@@ -444,10 +511,44 @@ namespace IFZ.ModPack
         private float _idle;
 
         public SteamLink(ulong remote, bool hostSide)
+            : this(remote, hostSide, hostSide ? 0UL : NewEpoch())
+        {
+        }
+
+        internal SteamLink(ulong remote, bool hostSide, ulong epoch)
         {
             _remote = remote;
             _hostSide = hostSide;
+            _connectionEpoch = epoch;
         }
+
+        private static ulong NewEpoch()
+        {
+            byte[] bytes = new byte[8];
+            using (var random = System.Security.Cryptography.RandomNumberGenerator.Create())
+            {
+                do { random.GetBytes(bytes); } while (BitConverter.ToUInt64(bytes, 0) == 0);
+            }
+            return BitConverter.ToUInt64(bytes, 0);
+        }
+
+        internal static ulong PacketEpoch(byte[] buffer, int size)
+        {
+            if (buffer == null || size <= ChunkHeader || size > buffer.Length) return 0;
+            ulong value = 0;
+            for (int i = 8; i < ChunkHeader; i++) value = (value << 8) | buffer[i];
+            return value;
+        }
+
+        internal static bool IsOpeningPacket(byte[] buffer, int size)
+        {
+            return PacketEpoch(buffer, size) != 0 && size <= ChunkHeader + 4096
+                && buffer[4] == 0 && buffer[5] == 0 && buffer[6] == 0 && buffer[7] == 1
+                && buffer[ChunkHeader] == NetMsg.Hello;
+        }
+
+        internal void RelinquishNativeSession() { _ownsNativeSession = false; }
+        public ulong ConnectionEpoch { get { return _connectionEpoch; } }
 
         public ulong Remote { get { return _remote; } }
         public string RemoteText { get { return _remote == 0 ? "" : _remote.ToString(); } }
@@ -467,7 +568,7 @@ namespace IFZ.ModPack
 
         public void Send(NetMessage msg)
         {
-            if (_closed || _remote == 0) return;
+            if (_closed || _remote == 0 || _connectionEpoch == 0) return;
             byte[] payload = msg.Payload ?? new byte[0];
             int total = payload.Length + 1;
             if (total > MaxFrame) { ModPackLog.Warn("steam: frame too big " + total); return; }
@@ -491,6 +592,7 @@ namespace IFZ.ModPack
                 packet[5] = (byte)i;
                 packet[6] = (byte)(chunks >> 8);
                 packet[7] = (byte)chunks;
+                for (int j = 0; j < 8; j++) packet[8 + j] = (byte)(_connectionEpoch >> ((7 - j) * 8));
                 Buffer.BlockCopy(frame, offset, packet, ChunkHeader, take);
                 if (!SteamBridge.Send(_remote, packet, packet.Length))
                 {
@@ -507,12 +609,15 @@ namespace IFZ.ModPack
         {
             if (_closed || buffer == null || size <= ChunkHeader || size > buffer.Length
                 || size > SteamBridge.ChunkBytes + ChunkHeader) return;
-            _idle = 0f;
+            ulong epoch = PacketEpoch(buffer, size);
+            if (epoch == 0 || (_connectionEpoch != 0 && _connectionEpoch != epoch)) return;
             uint frameId = (uint)((buffer[0] << 24) | (buffer[1] << 16)
                                   | (buffer[2] << 8) | buffer[3]);
             int index = (buffer[4] << 8) | buffer[5];
             int count = (buffer[6] << 8) | buffer[7];
             if (count <= 0 || count > MaxChunks || index < 0 || index >= count) return;
+            if (_connectionEpoch == 0) _connectionEpoch = epoch;
+            _idle = 0f;
 
             Assembly asm;
             if (!_assemblies.TryGetValue(frameId, out asm))
@@ -694,7 +799,11 @@ namespace IFZ.ModPack
             _queuedMessages = 0;
             _queuedMessageBytes = 0;
             _bufferedBytes = 0;
-            SteamBridge.Close(_remote);
+            if (_ownsNativeSession)
+            {
+                _ownsNativeSession = false;
+                SteamBridge.Close(_remote);
+            }
         }
     }
 }

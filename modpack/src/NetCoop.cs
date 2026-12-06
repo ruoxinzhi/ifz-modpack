@@ -308,6 +308,27 @@ namespace IFZ.ModPack
             }
         }
 
+        internal static HashSet<string> RecoveryAssetOwners()
+        {
+            var owners = new HashSet<string>(StringComparer.Ordinal);
+            foreach (NetBases.Base home in NetBases.All) owners.Add(home.Owner);
+            foreach (string owner in SquadOwner.Values) owners.Add(owner);
+            foreach (string owner in StructureOwners.Values) owners.Add(owner);
+            foreach (KeyValuePair<string, Colony> entry in Colonies)
+            {
+                Colony colony = entry.Value;
+                if (colony.Jobs.Count > 0 || colony.SquadHandles.Count > 0) owners.Add(entry.Key);
+                foreach (float balance in colony.Ledger.Values)
+                    if (balance != 0f) { owners.Add(entry.Key); break; }
+            }
+            foreach (NetTrade.Convoy convoy in NetTrade.All)
+                if (convoy.State == 0 && convoy.Cargo != null && convoy.Cargo.Count > 0) owners.Add(convoy.Owner);
+            NetPopulation.CollectRecoveryAssetOwners(owners);
+            NetTreasury.CollectRecoveryAssetOwners(owners);
+            NetAdopt.CollectRecoveryAssetOwners(owners);
+            return owners;
+        }
+
         /// <summary>
         /// Run the following calls against one seat. Always pair with Exit in a finally:
         /// a leaked context would spend another player's supplies.

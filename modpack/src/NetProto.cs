@@ -32,6 +32,9 @@ namespace IFZ.ModPack
         public const byte ReportState = 24; // authoritative room totals, outcome and ranking
         public const byte StructureState = 23; // host production and repair state, keyed by native structure id
         public const byte ChatReceipt = 25; // host acceptance or refusal, sent only to the submitting guest
+        public const byte IdentityChallenge = 26; // world/opening-bound fresh nonce before seating
+        public const byte IdentityProof = 27; // public key and RSA proof; never the private credential
+        public const byte GameplayState = 28; // private colony rations, heating and faction decisions
     }
 
     /// <summary>Immutable received message; payload is still wire bytes.</summary>

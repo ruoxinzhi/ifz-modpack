@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
 using UnityEngine;
@@ -64,30 +65,40 @@ namespace IFZ.ModPack
 
     public static class RationingState
     {
-        public static int Level { get; private set; }
-        public static float DaysOfFood { get; private set; }
-        public static int LastCitizens { get; private set; }
-        public static int Changes { get; private set; }
+        internal sealed class Ledger
+        { internal int Level, Citizens, Changes; internal float Days; }
+        private static readonly Dictionary<string, Ledger> Colonies = new Dictionary<string, Ledger>(StringComparer.Ordinal);
+        internal static Ledger For(string owner)
+        { Ledger value; return Colonies.TryGetValue(owner, out value) ? value : null; }
+        public static int Level { get { Ledger state = For(GameplayColonies.LocalOwner); return state == null ? 0 : state.Level; } }
+        public static float DaysOfFood { get { Ledger state = For(GameplayColonies.LocalOwner); return state == null ? 0f : state.Days; } }
+        public static int LastCitizens { get { Ledger state = For(GameplayColonies.LocalOwner); return state == null ? 0 : state.Citizens; } }
+        public static int Changes { get { Ledger state = For(GameplayColonies.LocalOwner); return state == null ? 0 : state.Changes; } }
 
         public static void Reset()
         {
-            Level = 0;
-            DaysOfFood = 0f;
-            LastCitizens = 0;
-            Changes = 0;
+            Colonies.Clear();
         }
 
         /// <summary>Returns the new level when it changed, otherwise -1.</summary>
         public static int Update(float days, int citizens, RationingSection s)
+        { return UpdateFor(GameplayColonies.LocalOwner, days, citizens, s); }
+
+        internal static int UpdateFor(string owner, float days, int citizens, RationingSection s)
         {
-            DaysOfFood = days;
-            LastCitizens = citizens;
+            Ledger state = For(owner);
+            if (state == null) Colonies[owner] = state = new Ledger();
+            state.Days = days;
+            state.Citizens = citizens;
             int level = RationingMath.LevelFor(days, s);
-            if (level == Level) return -1;
-            Level = level;
-            Changes++;
+            if (level == state.Level) return -1;
+            state.Level = level;
+            state.Changes++;
             return level;
         }
+
+        internal static void ApplyRemote(string owner, int level, float days, int citizens, int changes)
+        { Colonies[owner] = new Ledger { Level = level, Days = days, Citizens = citizens, Changes = changes }; }
 
         public static float ConsumptionFactor(RationingSection s)
         {
@@ -113,6 +124,7 @@ namespace IFZ.ModPack
         private static RationingSection _s;
         private static float _checkAccum;
         private static float _lastSample = -1f;
+        [ThreadStatic] private static string _foodOwner;
 
         public static bool Applied { get { return _applied; } }
 
@@ -121,6 +133,7 @@ namespace IFZ.ModPack
             _checkAccum = 0f;
             _lastSample = -1f;
             RationingState.Reset();
+            _foodOwner = null;
         }
 
         public static int Apply(ModPackConfig cfg)
@@ -183,6 +196,15 @@ namespace IFZ.ModPack
                         BindingFlags.Public | BindingFlags.Static)));
                 applied++;
             }
+            Type consumer = ReflectionUtil.FindType("Gameplay.Units.FoodConsuming.FoodConsumer");
+            MethodInfo eat = consumer == null ? null : ReflectionUtil.FindMethod(consumer, "TryToConsume");
+            if (eat != null)
+            {
+                const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Static;
+                Harmony.Patch(eat, new HarmonyMethod(typeof(RationingPatches).GetMethod("FoodContextPrefix", hidden)),
+                    null, null, new HarmonyMethod(typeof(RationingPatches).GetMethod("FoodContextFinalizer", hidden)));
+                applied++;
+            }
 
             _applied = applied > 0;
             ModPackLog.Info("rationing layer armed: hooks=" + applied
@@ -205,7 +227,9 @@ namespace IFZ.ModPack
         public static void ConsumptionPostfix(ref float __result)
         {
             if (!_applied || _s == null || !NetPatches.WorldAuthority || __result <= 0f) return;
-            float factor = RationingState.ConsumptionFactor(_s);
+            if (_foodOwner == "") return;
+            RationingState.Ledger state = RationingState.For(_foodOwner ?? GameplayColonies.LocalOwner);
+            float factor = RationingMath.ConsumptionFactor(state == null ? 0 : state.Level, _s);
             if (factor <= 0f || factor >= 0.999f) return;
             try
             {
@@ -218,7 +242,8 @@ namespace IFZ.ModPack
         {
             if (!_applied || _s == null || !NetPatches.WorldAuthority || __result <= 0f
                 || !GameBridge.IsPlayer(__instance)) return;
-            float factor = RationingState.EfficiencyFactor(_s);
+            RationingState.Ledger state = RationingState.For(GameplayColonies.OwnerOf(__instance));
+            float factor = RationingMath.EfficiencyFactor(state == null ? 0 : state.Level, _s);
             if (factor <= 0f || factor >= 0.999f) return;
             try { __result *= factor; }
             catch (Exception e) { ModPackLog.VerboseInfo("rationing efficiency hook: " + e.Message); }
@@ -228,6 +253,16 @@ namespace IFZ.ModPack
         {
             if (__instance != null) GameBridge.CaptureStockrooms(__instance);
         }
+
+        private static void FoodContextPrefix(object __instance, out object __state)
+        {
+            __state = _foodOwner;
+            object person = GameBridge.Member(__instance, "_owner");
+            _foodOwner = GameBridge.IsPlayer(person) ? GameplayColonies.OwnerOf(person) : "";
+        }
+
+        private static Exception FoodContextFinalizer(object __state, Exception __exception)
+        { _foodOwner = __state as string; return __exception; }
 
         public static void Tick()
         {
@@ -253,19 +288,19 @@ namespace IFZ.ModPack
             if (_s == null) return;
             try
             {
-                float rations = GameBridge.ResourceQuantity("res_food_rations");
-                float cans = GameBridge.ResourceQuantity("res_cans");
-                if (rations < 0f && cans < 0f) return;      // stockroom unavailable
-                float food = (rations < 0f ? 0f : rations) + (cans < 0f ? 0f : cans);
-                int citizens = GameBridge.PlayerCitizens().Count;
-                if (citizens <= 0) return;
-                float days = RationingMath.DaysOfFood(food, citizens, _s);
-                int level = RationingState.Update(days, citizens, _s);
-                if (level >= 0)
+                foreach (KeyValuePair<string, int> colony in GameplayColonies.Population())
                 {
-                    ModPackLog.Info("rationing changed to " + RationingState.LevelName()
-                                    + " | food=" + food.ToString("0") + " citizens=" + citizens
-                                    + " days=" + days.ToString("0.0"));
+                    float rations = GameplayColonies.Resource(colony.Key, "res_food_rations");
+                    float cans = GameplayColonies.Resource(colony.Key, "res_cans");
+                    if (rations < 0f || cans < 0f) continue;
+                    float food = rations + cans;
+                    int citizens = colony.Value;
+                    float days = RationingMath.DaysOfFood(food, citizens, _s);
+                    int level = RationingState.UpdateFor(colony.Key, days, citizens, _s);
+                    if (level >= 0)
+                        ModPackLog.Info("rationing changed | owner=" + colony.Key + " level=" + level
+                                        + " | food=" + food.ToString("0") + " citizens=" + citizens
+                                        + " days=" + days.ToString("0.0"));
                 }
             }
             catch (Exception e) { ModPackLog.VerboseInfo("rationing evaluate: " + e.Message); }

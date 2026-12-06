@@ -175,12 +175,14 @@ namespace IFZ.ModPack
         }
 
         /// <summary>Cold/heat work penalty, reduced by however much heating fuel the colony could burn.</summary>
-        public static void EfficiencyPostfix(ref float __result)
+        public static void EfficiencyPostfix(object __instance, ref float __result)
         {
             if (!_applied || _s == null || !NetPatches.WorldAuthority || __result <= 0f) return;
             try
             {
-                float factor = EnvironmentModel.EfficiencyFactor(LogisticsState.HeatingCoverage);
+                float coverage = GameBridge.IsPlayer(__instance)
+                    ? LogisticsState.CoverageFor(GameplayColonies.OwnerOf(__instance)) : 0f;
+                float factor = EnvironmentModel.EfficiencyFactor(coverage);
                 if (factor > 0f && factor < 0.999f) __result *= factor;
             }
             catch (Exception e) { ModPackLog.VerboseInfo("weather efficiency hook: " + e.Message); }

@@ -19,6 +19,7 @@ namespace IFZ.ModPack
         public VeteranProgress Veterancy;
         public SpecializationProgress Specialization;
         public FactionProgress Faction;
+        public Dictionary<string, FactionProgress> FactionColonies;
         public MinefieldProgress Minefield;
         public SecurityProgress Security;
         public ContractProgress Contracts;
@@ -145,6 +146,7 @@ namespace IFZ.ModPack
             public string PreviousDirectory, CommittedDirectory;
             public int Generation, Consumed, Finished;
             public Action CompleteSaveNotice;
+            public Exception CaptureError;
         }
 
         private sealed class SaveScope
@@ -282,21 +284,30 @@ namespace IFZ.ModPack
                     pending.CompleteSaveNotice = NetPatches.BeginHostSaveNotice();
                     lock (SaveGuardLock) InFlightSaves.Add(pending);
                 }
-                catch (Exception e) { ModPackLog.Warn("save roots could not be resolved: " + e.Message); }
+                catch (Exception e)
+                {
+                    pending.CaptureError = e;
+                    ModPackLog.Warn("save roots could not be resolved: " + e.Message);
+                }
                 try
                 {
                     float now = GameBridge.Now;
                     var progress = new GameplayProgress
                     {
                         Infection = InfectionControl.Capture(now), Veterancy = VeterancyControl.Capture(now),
-                        Specialization = SpecControl.Capture(), Faction = FactionControl.Capture(),
+                        Specialization = SpecControl.Capture(), Faction = FactionControl.CaptureFor(GameplayColonies.HostOwner),
+                        FactionColonies = FactionControl.CaptureAll(),
                         Minefield = MinefieldControl.Capture(now),
                         Security = SecurityPatches.Capture(), Contracts = ContractBoard.Capture()
                     };
                     Validate(progress);
                     if (pending != null) pending.Progress = progress;
                 }
-                catch (Exception e) { ModPackLog.Warn("gameplay progress snapshot failed: " + e.Message); }
+                catch (Exception e)
+                {
+                    if (pending.CaptureError == null) pending.CaptureError = e;
+                    ModPackLog.Warn("gameplay progress snapshot failed: " + e.Message);
+                }
                 try
                 {
                     if (pending != null && NetPatches.WorldAuthority)
@@ -306,7 +317,11 @@ namespace IFZ.ModPack
                         else pending.ClearCoopSnapshot = true;
                     }
                 }
-                catch (Exception e) { ModPackLog.Warn("co-op snapshot failed: " + e.Message); }
+                catch (Exception e)
+                {
+                    if (pending.CaptureError == null) pending.CaptureError = e;
+                    ModPackLog.Warn("co-op snapshot failed: " + e.Message);
+                }
             }
             CurrentSave.Value = pending;
         }
@@ -420,6 +435,10 @@ namespace IFZ.ModPack
         {
             PendingSave pending = CurrentSave.Value;
             if (pending == null) return; // Save-info renames outside SaveGame retain native behavior.
+            // SaveGame catches this before deleting the previous native checkpoint.
+            if (pending.CaptureError != null)
+                throw new InvalidDataException("The mod snapshot could not be captured; the previous save was preserved",
+                    pending.CaptureError);
             string temporary = Path.GetFullPath(dirPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
             if (pending.Generation != Volatile.Read(ref _generation) || pending.TempRoot == null
                 || !string.Equals(Path.GetDirectoryName(temporary), pending.TempRoot, StringComparison.OrdinalIgnoreCase))
@@ -741,7 +760,8 @@ namespace IFZ.ModPack
                 if (config.Infection != null && config.Infection.Enabled) InfectionControl.Restore(progress.Infection, index, now);
                 if (config.Veterancy != null && config.Veterancy.Enabled) VeterancyControl.Restore(progress.Veterancy, index, now);
                 if (config.Specialization != null && config.Specialization.Enabled) SpecControl.Restore(progress.Specialization, index);
-                if (config.Faction != null && config.Faction.Enabled) FactionControl.Restore(progress.Faction, day, config.Faction);
+                if (config.Faction != null && config.Faction.Enabled)
+                    FactionControl.RestoreAll(progress.FactionColonies, progress.Faction, day, config.Faction);
                 if (config.Minefield != null && config.Minefield.Enabled) MinefieldControl.Restore(progress.Minefield, now);
                 if (config.Security != null && config.Security.Enabled) SecurityPatches.Restore(progress.Security, day, config.Security);
                 if (config.Contracts != null && config.Contracts.Enabled) ContractBoard.Restore(progress.Contracts, now, day, config.Contracts);
@@ -864,18 +884,19 @@ namespace IFZ.ModPack
                 if (entry == null || !IdValid(entry.Id, ids) || entry.RangedKills < 0 || entry.MeleeKills < 0
                     || entry.Hits < 0 || entry.Role < 0 || entry.Role > 3)
                     throw new InvalidDataException("Invalid specialization character");
-            if (faction.Factions == null || faction.Factions.Count > 3 || faction.LastDay < -1 || faction.LastDemandDay < -1
-                || faction.DemandFaction < 0 || faction.DemandFaction > 3 || faction.DemandExpiresOnDay < -1
-                || faction.Conceded < 0 || faction.Refused < 0 || faction.Suppressed < 0 || faction.StrikeDays < 0
-                || (faction.DemandFaction != 0 && (faction.LastDemandDay < 0 || faction.DemandExpiresOnDay <= faction.LastDemandDay)))
-                throw new InvalidDataException("Invalid faction progress");
-            int mask = 0;
-            foreach (FactionProgressEntry entry in faction.Factions)
+            ValidateFaction(faction);
+            if (data.FactionColonies != null)
             {
-                if (entry == null || entry.Faction < 1 || entry.Faction > 3 || !Finite(entry.Loyalty)
-                    || entry.Loyalty < 0f || entry.Loyalty > 1f || entry.ComplianceUntilDay < 0
-                    || (mask & (1 << entry.Faction)) != 0) throw new InvalidDataException("Invalid faction state");
-                mask |= 1 << entry.Faction;
+                if (data.FactionColonies.Count > NetPeerRegistry.MaxHistoricalPeers)
+                    throw new InvalidDataException("Too many faction colonies");
+                foreach (KeyValuePair<string, FactionProgress> colony in data.FactionColonies)
+                {
+                    int seat;
+                    if (colony.Key == null || colony.Key.Length < 2 || colony.Key[0] != 'p'
+                        || !int.TryParse(colony.Key.Substring(1), out seat) || seat < 0
+                        || colony.Key != "p" + seat) throw new InvalidDataException("Invalid faction colony owner");
+                    ValidateFaction(colony.Value);
+                }
             }
             MinefieldProgress mines = data.Minefield;
             if (mines != null)
@@ -909,6 +930,23 @@ namespace IFZ.ModPack
                     || !Nonnegative(entry.Progress) || !Nonnegative(entry.RewardAmount)
                     || entry.RewardResource != ContractBoard.RewardResourceFor((ContractKind)entry.Kind)))
                     throw new InvalidDataException("Invalid saved contract");
+            }
+        }
+
+        private static void ValidateFaction(FactionProgress faction)
+        {
+            if (faction == null || faction.Factions == null || faction.Factions.Count > 3 || faction.LastDay < -1 || faction.LastDemandDay < -1
+                || faction.DemandFaction < 0 || faction.DemandFaction > 3 || faction.DemandExpiresOnDay < -1
+                || faction.Conceded < 0 || faction.Refused < 0 || faction.Suppressed < 0 || faction.StrikeDays < 0
+                || (faction.DemandFaction != 0 && (faction.LastDemandDay < 0 || faction.DemandExpiresOnDay <= faction.LastDemandDay)))
+                throw new InvalidDataException("Invalid faction progress");
+            int mask = 0;
+            foreach (FactionProgressEntry entry in faction.Factions)
+            {
+                if (entry == null || entry.Faction < 1 || entry.Faction > 3 || !Finite(entry.Loyalty)
+                    || entry.Loyalty < 0f || entry.Loyalty > 1f || entry.ComplianceUntilDay < 0
+                    || (mask & (1 << entry.Faction)) != 0) throw new InvalidDataException("Invalid faction state");
+                mask |= 1 << entry.Faction;
             }
         }
 

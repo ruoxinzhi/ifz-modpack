@@ -120,9 +120,10 @@ namespace IFZ.ModPack
                 return RaidDecision.None;
             }
 
-            // 开局保护：游戏时间头两天不排夜袭，也不强制补一波。now 是本局累计秒数，
-            // 所以读档到第 5 天不会重新获得缓冲，只有真的从开局玩起才有。
-            if (now < hourSeconds * GraceHours) return RaidDecision.None;
+            // Day survives saving; GameplayTime starts at zero on every native load.
+            // Only a colony still in its first two days can receive opening protection.
+            if (GameBridge.Day <= GraceHours / 24f && now < hourSeconds * GraceHours)
+                return RaidDecision.None;
 
             float sinceSpawn = now - _lastSpawnTime;
             if (cfg.QuietEscalation && sinceSpawn >= cfg.QuietHoursBeforeForcedRaid * hourSeconds)

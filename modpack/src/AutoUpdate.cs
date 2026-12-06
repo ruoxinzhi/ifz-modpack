@@ -53,14 +53,16 @@ namespace IFZ.ModPack
             "raw.githubusercontent.com"
         };
 
-        private static bool _enabled = true;
+        private static readonly object Gate = new object();
+        private static int _generation;
+        private static volatile bool _enabled = true;
         private static string _repo = "ruoxinzhi/ifz-modpack";
         private static float _delay = 6f;
 
-        private static bool _booted;       // 配置读过才允许联网，别在默认值上偷偷发请求
+        private static volatile bool _booted;       // 配置读过才允许联网，别在默认值上偷偷发请求
         private static float _elapsed;
         private static bool _checked;      // 这次启动是否已经问过服务器
-        private static int _state;         // 0 空闲 1 待询问 2 下载中 3 已就绪 4 失败
+        private static volatile int _state;         // 0 空闲 1 待询问 2 下载中 3 已就绪 4 失败
         private static bool _offerTried;   // 这一轮主菜单里已经问过（或问不出来）
         private static bool _gameTold;     // 游戏里那一行提示只提一次
         private static bool _wasInGame;    // 上一帧是否在一局里，用来认「刚回到主菜单」
@@ -73,6 +75,13 @@ namespace IFZ.ModPack
         private static string _assetUrl = "";
         private static string _error = "";
         private static long _bytes;
+
+        private sealed class Work
+        {
+            internal int Generation;
+            internal string Repo, Remote, AssetName, AssetUrl, Directory;
+            internal long Bytes;
+        }
 
         /// <summary>发现新版但玩家正在玩：这只是通知，不是问题，占 HUD 一行就够。</summary>
         private const float TellSeconds = 20f;
@@ -100,18 +109,53 @@ namespace IFZ.ModPack
         public static void Boot(UpdateSection cfg)
         {
             UpdateSection c = cfg ?? new UpdateSection();
-            _enabled = c.Enabled;
-            if (!string.IsNullOrEmpty(c.Repo)) _repo = c.Repo.Trim();
-            _delay = c.DelaySeconds > 0f ? c.DelaySeconds : 0f;
-            _booted = true;
+            bool changed;
+            lock (Gate)
+            {
+                string repo = string.IsNullOrEmpty(c.Repo) ? _repo : c.Repo.Trim();
+                changed = !_booted || _enabled != c.Enabled || !string.Equals(repo, _repo, StringComparison.Ordinal);
+                if (changed) RetireWork();
+                _enabled = c.Enabled;
+                _repo = repo;
+                _delay = c.DelaySeconds > 0f ? c.DelaySeconds : 0f;
+                _booted = true;
+            }
+            if (changed) DecisionPanel.RemoveByIdPrefix("update_");
             CleanupPreviousRun();
         }
 
         /// <summary>mod 整个被关掉时调用：之后不再发任何请求。</summary>
         public static void Disable()
         {
-            _enabled = false;
-            _booted = false;
+            lock (Gate)
+            {
+                RetireWork();
+                _enabled = false;
+                _booted = false;
+            }
+            DecisionPanel.RemoveByIdPrefix("update_");
+        }
+
+        private static void RetireWork()
+        {
+            _generation++;
+            _elapsed = 0f; _checked = false; _offerTried = false;
+            _gameTold = false; _notified = false; _playerAsked = false;
+            _error = "";
+            // A successfully launched installer already owns the ready package.
+            if (_state != 3) _state = 0;
+        }
+
+        private static bool Current(Work work)
+        { return _booted && _enabled && work.Generation == _generation; }
+
+        private static void RequireCurrent(Work work)
+        { lock (Gate) if (!Current(work)) throw new OperationCanceledException(); }
+
+        private static Work CaptureWork()
+        {
+            return new Work { Generation = _generation, Repo = _repo, Remote = _remote,
+                AssetName = _assetName, AssetUrl = _assetUrl, Directory = UpdateDir() };
         }
 
         /// <summary>
@@ -205,7 +249,6 @@ namespace IFZ.ModPack
                     ? Time.unscaledTime - MenuInject.MenuAwakeAt
                     : _elapsed;
                 if (waited < _delay) return;
-                _checked = true;
                 StartCheck();
                 return;
             }
@@ -274,19 +317,26 @@ namespace IFZ.ModPack
 
         private static void StartCheck()
         {
-            if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0) return;
-            Thread t = new Thread(CheckWorker);
+            Work work;
+            lock (Gate)
+            {
+                if (!_booted || !_enabled || Interlocked.CompareExchange(ref _busy, 1, 0) != 0) return;
+                work = CaptureWork(); _checked = true;
+            }
+            Thread t = new Thread(delegate() { CheckWorker(work); });
             t.IsBackground = true;
             t.Name = "IFZ.UpdateCheck";
             t.Start();
         }
 
-        private static void CheckWorker()
+        private static void CheckWorker(Work work)
         {
             try
             {
-                string url = "https://api.github.com/repos/" + _repo + "/releases/latest";
+                RequireCurrent(work);
+                string url = "https://api.github.com/repos/" + work.Repo + "/releases/latest";
                 JObject release = JObject.Parse(HttpGetJson(url, 8000));
+                RequireCurrent(work);
                 string tag = (string)release["tag_name"];
                 if (string.IsNullOrEmpty(tag)) throw new InvalidOperationException("release 没有 tag_name");
                 bool pre = release["prerelease"] != null && (bool)release["prerelease"];
@@ -296,24 +346,29 @@ namespace IFZ.ModPack
                     return;
                 }
                 string remote = NormalizeVersion(tag);
-                _remote = remote;
                 if (!IsNewer(ModPackInfo.Version, remote))
                 {
                     Telemetry.Event("update", "current", delegate(JObject f) { f["v"] = remote; });
                     return;
                 }
-                if (IsSkipped(remote))
+                if (IsSkipped(remote, work.Directory))
                 {
                     ModPackLog.Info("update: v" + remote + " 被玩家跳过，本次不再询问");
                     return;
                 }
                 JArray assets = release["assets"] as JArray;
-                if (!PickAsset(assets))
+                string assetName, assetUrl;
+                if (!PickAsset(assets, out assetName, out assetUrl))
                 {
                     ModPackLog.Warn("update: v" + remote + " 没有可下载的附件");
                     return;
                 }
-                _state = 1;
+                lock (Gate)
+                {
+                    if (!Current(work)) return;
+                    _remote = remote; _assetName = assetName; _assetUrl = assetUrl;
+                    _state = 1;
+                }
                 Telemetry.Event("update", "found", delegate(JObject f)
                 {
                     f["from"] = ModPackInfo.Version;
@@ -323,9 +378,13 @@ namespace IFZ.ModPack
             }
             catch (Exception e)
             {
-                _error = ModPackLog.Detail(e);
-                _state = 4;
-                ModPackLog.VerboseInfo("update check: " + _error);
+                lock (Gate)
+                {
+                    if (!Current(work)) return;
+                    _error = ModPackLog.Detail(e);
+                    _state = 4;
+                }
+                ModPackLog.VerboseInfo("update check: " + ModPackLog.Detail(e));
             }
             finally
             {
@@ -334,8 +393,9 @@ namespace IFZ.ModPack
         }
 
         /// <summary>优先裸 DLL（无需解包），没有再退到发布 zip。</summary>
-        private static bool PickAsset(JArray assets)
+        private static bool PickAsset(JArray assets, out string selectedName, out string selectedUrl)
         {
+            selectedName = selectedUrl = "";
             if (assets == null) return false;
             JToken zip = null;
             for (int i = 0; i < assets.Count; i++)
@@ -348,7 +408,7 @@ namespace IFZ.ModPack
                 if (string.Equals(name, DllName, StringComparison.OrdinalIgnoreCase))
                 {
                     // 裸 DLL 的地址不可信就继续往下找 zip，别直接放弃这次更新。
-                    if (Take(name, url)) return true;
+                    if (IsTrustedDownload(url)) { selectedName = name; selectedUrl = url; return true; }
                     continue;
                 }
                 if (zip == null && name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
@@ -356,14 +416,9 @@ namespace IFZ.ModPack
                     zip = a;
             }
             if (zip == null) return false;
-            return Take((string)zip["name"], (string)zip["browser_download_url"]);
-        }
-
-        private static bool Take(string name, string url)
-        {
-            if (!IsTrustedDownload(url)) return false;
-            _assetName = name;
-            _assetUrl = url;
+            string zipUrl = (string)zip["browser_download_url"];
+            if (!IsTrustedDownload(zipUrl)) return false;
+            selectedName = (string)zip["name"]; selectedUrl = zipUrl;
             return true;
         }
 
@@ -371,6 +426,7 @@ namespace IFZ.ModPack
 
         private static void Offer()
         {
+            int generation = _generation;
             Decision d = new Decision
             {
                 Id = "update_" + _remote,
@@ -384,12 +440,12 @@ namespace IFZ.ModPack
             d.Options.Add(new DecisionOption
             {
                 Label = "现在下载 v" + _remote,
-                Resolve = delegate { StartDownload(); }
+                Resolve = delegate { if (generation == _generation) StartDownload(); }
             });
             d.Options.Add(new DecisionOption
             {
                 Label = "这个版本先不更新",
-                Resolve = delegate { Skip(); }
+                Resolve = delegate { if (_booted && _enabled && generation == _generation) Skip(); }
             });
             DecisionPanel.Push(d);
             // 「弹了没」必须留痕：这一条原来没有日志，出问题时只能从「后面什么都没有」
@@ -411,11 +467,11 @@ namespace IFZ.ModPack
             catch (Exception e) { ModPackLog.VerboseInfo("update skip: " + e.Message); }
         }
 
-        private static bool IsSkipped(string version)
+        private static bool IsSkipped(string version, string directory)
         {
             try
             {
-                string path = Path.Combine(UpdateDir(), SkipFile);
+                string path = Path.Combine(directory, SkipFile);
                 if (!File.Exists(path)) return false;
                 // 只跳过同一个版本：下一版仍然要问。
                 return string.Equals(File.ReadAllText(path).Trim(), version, StringComparison.Ordinal);
@@ -427,66 +483,74 @@ namespace IFZ.ModPack
 
         private static void StartDownload()
         {
-            if (_state == 2 || _state == 3) return;
-            if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0) return;
-            _state = 2;
-            _playerAsked = true;
-            Thread t = new Thread(DownloadWorker);
+            Work work;
+            lock (Gate)
+            {
+                if (!_booted || !_enabled || _state == 2 || _state == 3) return;
+                if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0) return;
+                work = CaptureWork(); _state = 2; _playerAsked = true;
+            }
+            Thread t = new Thread(delegate() { DownloadWorker(work); });
             t.IsBackground = true;
             t.Name = "IFZ.UpdateDownload";
             t.Start();
         }
 
-        private static void DownloadWorker()
+        private static void DownloadWorker(Work work)
         {
+            string tmp = Path.Combine(work.Directory, "download-" + work.Generation + ".tmp");
+            string candidate = Path.Combine(work.Directory, "candidate-" + work.Generation + ".dll");
             try
             {
-                string dir = UpdateDir();
+                RequireCurrent(work);
+                string dir = work.Directory;
                 Directory.CreateDirectory(dir);
-                string tmp = Path.Combine(dir, "download.tmp");
                 TryDelete(tmp);
-
-                _bytes = 0;
-                Download(_assetUrl, tmp, MaxDownloadBytes);
-
-                string staged = Path.Combine(dir, "staged");
-                Directory.CreateDirectory(staged);
-                string dll = Path.Combine(staged, DllName);
-                TryDelete(dll);
-
-                if (_assetName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                Download(work, tmp, MaxDownloadBytes);
+                RequireCurrent(work);
+                if (work.AssetName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
                 {
                     byte[] inner = ReadZipEntry(File.ReadAllBytes(tmp), DllName);
                     if (inner == null) throw new InvalidOperationException("压缩包里没有 " + DllName);
-                    File.WriteAllBytes(dll, inner);
+                    File.WriteAllBytes(candidate, inner);
                 }
                 else
                 {
-                    File.Copy(tmp, dll, true);
+                    File.Copy(tmp, candidate, true);
                 }
-                TryDelete(tmp);
-
-                if (!LooksLikeMod(dll))
+                if (!LooksLikeMod(candidate))
                     throw new InvalidOperationException("下载到的文件不是 IFZ.ModPack 程序集");
-                WriteApplyScript(dir);
-
-                _state = 3;
+                lock (Gate)
+                {
+                    if (!Current(work)) return;
+                    string staged = Path.Combine(dir, "staged");
+                    Directory.CreateDirectory(staged);
+                    File.Copy(candidate, Path.Combine(staged, DllName), true);
+                    WriteApplyScript(dir);
+                    LaunchInstaller(dir);
+                    _bytes = work.Bytes;
+                    _state = 3;
+                }
                 Telemetry.Event("update", "staged", delegate(JObject f)
                 {
-                    f["to"] = _remote;
-                    f["bytes"] = _bytes;
+                    f["to"] = work.Remote;
+                    f["bytes"] = work.Bytes;
                 });
-                ModPackLog.Info("update: v" + _remote + " 已下载并校验，等待退出安装");
-                LaunchInstaller(dir);
+                ModPackLog.Info("update: v" + work.Remote + " 已下载并校验，等待退出安装");
             }
             catch (Exception e)
             {
-                _error = ModPackLog.Detail(e);
-                _state = 4;
-                ModPackLog.Warn("update download failed: " + _error);
+                lock (Gate)
+                {
+                    if (!Current(work)) return;
+                    _error = ModPackLog.Detail(e);
+                    _state = 4;
+                }
+                ModPackLog.Warn("update download failed: " + ModPackLog.Detail(e));
             }
             finally
             {
+                TryDelete(tmp); TryDelete(candidate);
                 Interlocked.Exchange(ref _busy, 0);
             }
         }
@@ -547,7 +611,7 @@ namespace IFZ.ModPack
             return string.Join("\r\n", new[]
             {
                 "@echo off",
-                "setlocal enabledelayedexpansion",
+                "setlocal DisableDelayedExpansion",
                 "rem IFZ.ModPack updater: waits for the game to exit, then swaps the dll.",
                 "rem Every path is relative to this file, so a renamed game folder still works.",
                 "set \"ROOT=%~dp0..\\..\"",
@@ -565,7 +629,7 @@ namespace IFZ.ModPack
                 "copy /Y \"%STAGE%\" \"%DST%\" >nul 2>nul",
                 "if not errorlevel 1 goto done",
                 "set /a N+=1",
-                "if !N! GEQ " + ScriptRetries + " goto giveup",
+                "if %N% GEQ " + ScriptRetries + " goto giveup",
                 "rem ping is the only sleep that survives a window-less console.",
                 "ping -n 4 127.0.0.1 >nul 2>nul",
                 "goto retry",
@@ -595,20 +659,14 @@ namespace IFZ.ModPack
 
         private static void LaunchInstaller(string dir)
         {
-            try
-            {
                 string script = Path.Combine(dir, ScriptName);
-                if (!File.Exists(script)) return;
+                if (!File.Exists(script)) throw new FileNotFoundException("更新安装脚本不存在", script);
                 ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c call \"" + script + "\"");
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
                 psi.WorkingDirectory = dir;
-                Process.Start(psi);
-            }
-            catch (Exception e)
-            {
-                ModPackLog.VerboseInfo("update launch: " + e.Message);
-            }
+                using (Process installer = Process.Start(psi))
+                    if (installer == null) throw new IOException("更新安装进程未能启动");
         }
 
         public static string UpdateDir()
@@ -635,10 +693,12 @@ namespace IFZ.ModPack
         }
 
         /// <summary>手动跟重定向：每一跳都要重新过域名白名单，不能被 302 带去别处。</summary>
-        private static void Download(string url, string dest, long maxBytes)
+        private static void Download(Work work, string dest, long maxBytes)
         {
+            string url = work.AssetUrl;
             for (int hop = 0; hop < 4; hop++)
             {
+                RequireCurrent(work);
                 Uri uri = new Uri(url);
                 if (uri.Scheme != Uri.UriSchemeHttps)
                     throw new InvalidOperationException("只允许 https");
@@ -653,6 +713,7 @@ namespace IFZ.ModPack
                 req.AllowAutoRedirect = false;
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                 {
+                    RequireCurrent(work);
                     int code = (int)resp.StatusCode;
                     if (code >= 300 && code < 400)
                     {
@@ -671,10 +732,11 @@ namespace IFZ.ModPack
                         int n;
                         while ((n = s.Read(buf, 0, buf.Length)) > 0)
                         {
+                            RequireCurrent(work);
                             total += n;
                             if (total > maxBytes) throw new InvalidOperationException("下载超过上限");
                             fs.Write(buf, 0, n);
-                            _bytes = total;
+                            work.Bytes = total;
                         }
                     }
                     return;

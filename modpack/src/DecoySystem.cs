@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
 using UnityEngine;
@@ -163,6 +164,7 @@ namespace IFZ.ModPack
         public static void Stop(string reason, float now, DecoySection s)
         {
             if (!Active) return;
+            DecoyPatches.ReleaseTargets();
             SampleClock(now);
             _stopReason = reason;
             _cooldownRemaining = Mathf.Max(0f, s != null ? s.CooldownHours : 0f) * GameBridge.HourSeconds;
@@ -191,6 +193,7 @@ namespace IFZ.ModPack
 
         public static void Reset()
         {
+            DecoyPatches.ReleaseTargets();
             _squad = null;
             _hoursLeft = _paidHoursLeft = 0f;
             _hourSeconds = _ammoPerHour = 0f;
@@ -321,6 +324,9 @@ namespace IFZ.ModPack
         private static MethodInfo _isEmpty;
         private static PropertyInfo _groupPosition;
         private static PropertyInfo _targetHandlerProp;
+        private static PropertyInfo _handlerTargetProp;
+        private static FieldInfo _absoluteTargetField;
+        private static readonly Dictionary<object, object> AssignedTargets = new Dictionary<object, object>();
 
         public static bool Applied { get { return _applied; } }
 
@@ -364,6 +370,13 @@ namespace IFZ.ModPack
             _isEmpty = group.GetMethod("IsEmpty", BindingFlags.Public | BindingFlags.Instance);
             _groupPosition = group.GetProperty("Position", BindingFlags.Public | BindingFlags.Instance);
             _targetHandlerProp = group.GetProperty("TargetHandler", BindingFlags.Public | BindingFlags.Instance);
+            _handlerTargetProp = handler.GetProperty("Target", BindingFlags.Public | BindingFlags.Instance);
+            _absoluteTargetField = handler.GetField("_absoluteTarget", BindingFlags.NonPublic | BindingFlags.Instance);
+            if (_setTarget == null || _targetHandlerProp == null || _handlerTargetProp == null || _absoluteTargetField == null)
+            {
+                ModPackLog.Warn("decoy layer skipped: target assignment cannot be safely restored");
+                return 0;
+            }
             DecoyInput.Init(squads);
 
             int applied = 0;
@@ -400,6 +413,7 @@ namespace IFZ.ModPack
         {
             try { Harmony.UnpatchAll(HarmonyId); }
             catch (Exception e) { ModPackLog.Warn("decoy unpatch failed: " + e.Message); }
+            ResetSession();
             _applied = false;
             _s = null;
             _groupsField = null;
@@ -407,7 +421,8 @@ namespace IFZ.ModPack
             _isEmpty = null;
             _groupPosition = null;
             _targetHandlerProp = null;
-            ResetSession();
+            _handlerTargetProp = null;
+            _absoluteTargetField = null;
         }
 
         /// <summary>Per-frame: input, hourly burn, expiry, HUD line.</summary>
@@ -489,7 +504,31 @@ namespace IFZ.ModPack
             object handler = _targetHandlerProp.GetValue(group, null);
             if (handler == null) return false;
             object result = _setTarget.Invoke(handler, new object[] { target, false, true });
+            AssignedTargets[handler] = target;
             return true;
+        }
+
+        internal static void ReleaseTargets()
+        {
+            if (AssignedTargets.Count == 0) return;
+            var assignments = new List<KeyValuePair<object, object>>(AssignedTargets);
+            AssignedTargets.Clear();
+            foreach (KeyValuePair<object, object> assignment in assignments)
+            {
+                try
+                {
+                    object handler = assignment.Key;
+                    if (_absoluteTargetField == null || !ReferenceEquals(_absoluteTargetField.GetValue(handler), assignment.Value))
+                        continue;
+                    if (_handlerTargetProp != null && ReferenceEquals(_handlerTargetProp.GetValue(handler, null), assignment.Value))
+                        _setTarget.Invoke(handler, new object[] { null, false, true });
+                    else
+                        // A native temporary opponent may mask the permanent decoy.
+                        // Remove only our fallback so ending that fight cannot revive it.
+                        _absoluteTargetField.SetValue(handler, null);
+                }
+                catch (Exception e) { ModPackLog.VerboseInfo("decoy target release: " + e.Message); }
+            }
         }
 
         private static bool SquadAlive()

@@ -581,6 +581,7 @@ namespace IFZ.ModPack
                 DownloadRetryPatches.RemoveAll();
                 OverwatchPatches.RemoveAll();
                 TradePatches.RemoveAll();
+                MenuInject.RemoveAll();
                 NetPatches.RemoveAll();
                 DisturbancePatches.RemoveAll();
                 ContractPatches.RemoveAll();

@@ -32,11 +32,12 @@ internal static class MultiplayerJourneyRegressionTests
             NetPeerRegistry.RestoreHistory(null, new[] { "p0", "p1" });
             NetPeerRegistry.StartHost("host", "legacy-host");
             NetBases.Register("legacy-home", "p1", 100, 200, new object());
-            NetPeer returning = NetPeerRegistry.Join("returning player", "legacy-player");
+            string returningKey = NetIdentity.PublicKey(SignedHandshake.DirectoryFor("legacy-player"), "signed-fixture-world");
+            NetPeer returning = NetPeerRegistry.JoinAuthenticated("returning player", "legacy-player", returningKey, "");
             var link = new ConnectionJourneyRegressionTests.Link();
             using (var session = new NetSession(NetRole.Host, "legacy-test") { Diagnostic = true })
             {
-                session.SeatFor = delegate { return returning.Owner; }; session.HostOn(link, 42);
+                session.AuthenticatedSeatFor = delegate { return returning.Owner; }; SignedHandshake.AutoHostOn(session, link, 42);
                 link.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
                     .I32(NetSession.ProtoVersion).Text("legacy-test").Text("returning player")
                     .Text("").Text("").Text("legacy-player").Build()));
@@ -57,24 +58,25 @@ internal static class MultiplayerJourneyRegressionTests
                     "native pages=" + firstPage + "/" + recipientPage + "/" + confirmation);
                 Call("ShowLegacyRecovery", null, 0, generation + 1);
                 popup.Click(0); popup.Click(0); popup.Click(0);
-                string result = NetPeerRegistry.Of("p1").Key == "legacy-player" ? null : "native confirmation failed";
+                string result = NetPeerRegistry.Of("p1").PublicKey == returningKey ? null : "native confirmation failed";
                 NetPeer old = NetPeerRegistry.Of("p1");
                 check("联机全流程：旧存档殖民地只经房主明确交还后绑定到原玩家身份",
-                    result == null && old != null && old.Key == "legacy-player" && !old.Active
-                    && NetPeerRegistry.Of(returning.Owner).Key == "" && !returning.Active
+                    result == null && old != null && old.PublicKey == returningKey && !old.Active
+                    && string.IsNullOrEmpty(NetPeerRegistry.Of(returning.Owner).PublicKey) && !returning.Active
                     && NetBases.Of("p1")?.Key == "legacy-home" && link.Disposed,
                     "restore=" + result + " oldOwner=" + old?.Owner);
-                NetPeer again = NetPeerRegistry.Join("renamed after restoration", "legacy-player");
+                NetPeer again = NetPeerRegistry.JoinAuthenticated("renamed after restoration", "legacy-player", returningKey, "");
                 check("联机全流程：交还旧殖民地后重新入房恢复原总部且不混用新身份",
                     result == null && again != null && again.Owner == "p1" && NetBases.Of(again.Owner)?.Key == "legacy-home",
                     "rejoin owner=" + again?.Owner);
                 if (restore != null)
                 {
-                    NetPeer extra = NetPeerRegistry.Join("other player", "legacy-other");
+                    string extraKey = NetIdentity.PublicKey(SignedHandshake.DirectoryFor("legacy-other"), "signed-fixture-world");
+                    NetPeer extra = NetPeerRegistry.JoinAuthenticated("other player", "legacy-other", extraKey, "");
                     using (var second = new NetSession(NetRole.Host, "legacy-test") { Diagnostic = true })
                     {
                         var secondLink = new ConnectionJourneyRegressionTests.Link();
-                        second.SeatFor = delegate { return extra.Owner; }; second.HostOn(secondLink, 42);
+                        second.AuthenticatedSeatFor = delegate { return extra.Owner; }; SignedHandshake.AutoHostOn(second, secondLink, 42);
                         secondLink.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
                             .I32(NetSession.ProtoVersion).Text("legacy-test").Text("other player")
                             .Text("").Text("").Text("legacy-other").Build()));
@@ -83,7 +85,7 @@ internal static class MultiplayerJourneyRegressionTests
                         typeof(NetPatches).GetField("_hosting", Hidden).SetValue(null, false);
                         string nonhost = (string)restore.Invoke(null, new object[] { returning.Owner, extra.Owner });
                         check("联机全流程：旧弹窗不能重分配已有身份的殖民地且客人无交还权限",
-                            twice != null && nonhost != null && NetPeerRegistry.Of("p1").Key == "legacy-player" && second.Active,
+                            twice != null && nonhost != null && NetPeerRegistry.Of("p1").PublicKey == returningKey && second.Active,
                             "both stale confirmation and non-host requests must fail closed");
                     }
                 }

@@ -33,6 +33,13 @@ namespace IFZ.ModPack
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
         private static bool _applied;
         private static TradeSection _s;
+        [ThreadStatic] private static object _offerStock;
+        [ThreadStatic] private static object _scopedOffer;
+
+        private sealed class OfferContext
+        {
+            internal object Stock, Offer;
+        }
 
         private static MethodInfo _getOfferType;       // VendorConfig.GetOfferType(float)
         private static MemberInfo _resourcesMember;    // ResourcesContainer.Resources (property or field)
@@ -62,18 +69,25 @@ namespace IFZ.ModPack
             }
             MethodInfo getAttr = helper.GetMethod("GetAttractiveness",
                 BindingFlags.Public | BindingFlags.Instance);
-            if (getAttr == null)
+            Type controller = ReflectionUtil.FindType("Trade.TradingController");
+            MethodInfo updateOffer = controller == null ? null : controller.GetMethod("UpdateOffer",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null,
+                new[] { typeof(bool) }, null);
+            if (getAttr == null || updateOffer == null)
             {
-                ModPackLog.Warn("trade pricing unavailable: GetAttractiveness not found");
+                ModPackLog.Warn("trade pricing unavailable: quote or contractor context not found");
                 return 0;
             }
 
             Harmony.Patch(getAttr, null, new HarmonyMethod(typeof(TradePatches)
                 .GetMethod("GetAttractivenessPostfix", BindingFlags.Public | BindingFlags.Static)));
+            const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Static;
+            Harmony.Patch(updateOffer, new HarmonyMethod(typeof(TradePatches).GetMethod("OfferContextPrefix", hidden)),
+                null, null, new HarmonyMethod(typeof(TradePatches).GetMethod("OfferContextFinalizer", hidden)));
             _applied = true;
             ModPackLog.Info("trade pricing armed | saturationPenalty=" + section.SaturationPenalty
                             + " unstockedPremium=" + section.UnstockedPremium);
-            return 1;
+            return 2;
         }
 
         public static void RemoveAll()
@@ -85,6 +99,22 @@ namespace IFZ.ModPack
             _getOfferType = _getResourceData = null;
             _baseTradeValue = null;
             _resourcesMember = null;
+            _offerStock = _scopedOffer = null;
+        }
+
+        private static void OfferContextPrefix(object __instance, out object __state)
+        {
+            __state = new OfferContext { Stock = _offerStock, Offer = _scopedOffer };
+            _offerStock = Member(Member(__instance, "_currentContractor"), "ResourcesToTrade");
+            _scopedOffer = Member(__instance, "_vendorOffer");
+        }
+
+        private static Exception OfferContextFinalizer(object __state, Exception __exception)
+        {
+            OfferContext previous = __state as OfferContext;
+            _offerStock = previous == null ? null : previous.Stock;
+            _scopedOffer = previous == null ? null : previous.Offer;
+            return __exception;
         }
 
         private static bool PrepareMembers(Type container)
@@ -124,7 +154,8 @@ namespace IFZ.ModPack
             object contractor, ref object __result)
         {
             TradeSection s = _s;
-            if (!_applied || s == null || player == null || contractor == null || __result == null)
+            if (!_applied || s == null || player == null || contractor == null || __result == null
+                || _offerStock == null || !ReferenceEquals(_scopedOffer, contractor))
                 return;
             try
             {
@@ -134,7 +165,8 @@ namespace IFZ.ModPack
 
                 IDictionary playerRes = ReadDict(player, _resourcesMember);
                 IDictionary contractorRes = ReadDict(contractor, _resourcesMember);
-                if (playerRes == null || contractorRes == null) return;
+                IDictionary stock = ReadDict(_offerStock, _resourcesMember);
+                if (playerRes == null || contractorRes == null || stock == null) return;
 
                 object dataContainer = Member(__instance, "_resourcesDataContainer");
                 object vendorConfig = Member(__instance, "_vendorConfig");
@@ -149,7 +181,9 @@ namespace IFZ.ModPack
                     if (value <= 0f) continue;
 
                     playerSum += value * amount;
-                    float vendorAmount = VendorAmount(contractorRes, entry.Key);
+                    // Dragging reserves goods in the offer by removing them from storage.
+                    // Both containers still belong to the merchant until the trade commits.
+                    float vendorAmount = VendorAmount(stock, entry.Key) + VendorAmount(contractorRes, entry.Key);
                     float factor;
                     if (vendorAmount > 0f)
                     {

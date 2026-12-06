@@ -142,7 +142,7 @@ internal static class GuestFlowRegressionTests
     }
     private static void Activate(NetSession client, ConnectionJourneyRegressionTests.Link link)
     {
-        link.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter().I32(42).Text("host")
+        SignedHandshake.Welcome(client, link.Incoming, new NetMessage(NetMsg.Welcome, new NetWriter().I32(42).Text("host")
             .I32(0).I32(0).I32(16).Text("p1").I32(1).I32(9).Text("world").Text("room").Build()));
         client.Tick(0.01f);
     }

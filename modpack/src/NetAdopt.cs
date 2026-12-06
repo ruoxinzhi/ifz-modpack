@@ -313,6 +313,12 @@ namespace IFZ.ModPack
             catch (Exception) { return false; }
         }
 
+        internal static void CollectRecoveryAssetOwners(HashSet<string> owners)
+        {
+            foreach (Claim claim in Claims) if (claim != null) owners.Add(claim.Owner);
+            foreach (SaveData claim in PendingClaims) if (claim != null) owners.Add(claim.Owner);
+        }
+
         public static List<SaveData> ExportClaims()
         {
             if (_restoreLegacyClaims) return null;
