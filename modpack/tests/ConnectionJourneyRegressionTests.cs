@@ -73,10 +73,12 @@ internal static class ConnectionJourneyRegressionTests
             NetAdmin.Reset(); NetAdmin.Ban("76561198000000919", "banned guest");
             Set("_hosting", true);
             var baselineLink = new Link();
+            SignedHandshake.PrepareNativeWorld();
             using (var host = new NetSession(NetRole.Host, "journey") { Diagnostic = true })
             {
                 Call("Wire", host); host.SeatFor = delegate { return "p1"; };
-                host.HostOn(baselineLink, 42);
+                host.AuthenticatedSeatFor = delegate { return "p1"; };
+                SignedHandshake.AutoHostOn(host, baselineLink, 42);
                 baselineLink.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
                     .I32(NetSession.ProtoVersion).Text("journey").Text("baseline guest")
                     .Text("").Text("").Text("journey-baseline").Build()));
@@ -86,12 +88,15 @@ internal static class ConnectionJourneyRegressionTests
                     "early state can arrive late and falsely finish a later world load");
                 baselineLink.Sent.Clear();
                 baselineLink.Incoming.Enqueue(new NetMessage(NetMsg.WorldReady, new byte[0])); host.Tick(0.01f);
+                for (int tick = 0; tick < 1000 && host.SendingBaseline && host.Active; tick++) host.Tick(0f);
                 int end = baselineLink.Sent.FindIndex(m => m.Type == NetMsg.BaselineReady);
                 check("联机全流程：房主按顺序发完名单世界和资源后才确认基线完成",
-                    end > 0 && end == baselineLink.Sent.Count - 1
+                    host.Active && host.WorldSynchronized && !host.SendingBaseline
+                    && end > 0 && end == baselineLink.Sent.Count - 1
                     && baselineLink.Sent.Exists(m => m.Type == NetMsg.Roster)
                     && baselineLink.Sent.Exists(m => m.Type == NetMsg.Snapshot)
-                    && baselineLink.Sent.Exists(m => m.Type == NetMsg.SlowState),
+                    && baselineLink.Sent.Exists(m => m.Type == NetMsg.SlowState)
+                    && baselineLink.Sent.Exists(m => m.Type == NetMsg.GameplayState),
                     "baselineEnd=" + end + " messages=" + baselineLink.Sent.Count);
             }
             var bannedLink = new Link(); int seated = 0;
@@ -117,7 +122,7 @@ internal static class ConnectionJourneyRegressionTests
                 Call("Wire", guest); guest.OnActivated = delegate { activated++; };
                 guest.OnCityInfo += delegate { Call("OnHostCityOffered", guest); };
                 Set("_session", guest); guest.JoinOn(loadLink, 0);
-                loadLink.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter()
+                SignedHandshake.Welcome(guest, loadLink.Incoming, new NetMessage(NetMsg.Welcome, new NetWriter()
                     .I32(42).Text("host").I32(100).I32(200).I32(15).Text("p1").I32(1).I32(9).Build()));
                 guest.Tick(0.01f);
                 check("联机全流程：房主地图加载请求失败不能继续显示已联机",
@@ -138,7 +143,7 @@ internal static class ConnectionJourneyRegressionTests
             {
                 guest.JoinOn(resumeLink, 42);
                 Set("_session", guest); Set("_reconnectAllowed", true);
-                resumeLink.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter()
+                SignedHandshake.Welcome(guest, resumeLink.Incoming, new NetMessage(NetMsg.Welcome, new NetWriter()
                     .I32(42).Text("host").I32(0).I32(0).I32(0).Text("p1").I32(1).I32(9).Build()));
                 guest.Tick(0.01f); Call("ServiceReconnect");
                 bool waitsForWorld = (bool)typeof(NetPatches).GetField("_reconnectAllowed", Hidden).GetValue(null);
@@ -159,7 +164,7 @@ internal static class ConnectionJourneyRegressionTests
             {
                 Call("Wire", guest); guest.OnActivated = null;
                 guest.JoinOn(kickedLink, 42); Set("_session", guest);
-                kickedLink.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter()
+                SignedHandshake.Welcome(guest, kickedLink.Incoming, new NetMessage(NetMsg.Welcome, new NetWriter()
                     .I32(42).Text("host").I32(0).I32(0).I32(0).Text("p1").I32(1).I32(9).Build()));
                 guest.Tick(0.01f); Set("_reconnectAllowed", true);
                 kickedLink.Incoming.Enqueue(new NetMessage(NetMsg.Bye, new NetWriter().Text("removed by host").Build()));
@@ -242,7 +247,9 @@ internal static class ConnectionJourneyRegressionTests
             host = new NetSession(NetRole.Host, "journey-tcp") { Diagnostic = true };
             guest = new NetSession(NetRole.Client, reject ? "different-build" : "journey-tcp")
             { Diagnostic = true, ClientKey = "journey-tcp-guest" };
-            host.HostOn(hostLink, 42); guest.JoinOn(NetLink.Accepted(client), 42);
+            SignedHandshake.HostOn(host, hostLink, 42);
+            guest.IdentityDirectory = SignedHandshake.DirectoryFor("journey-tcp-guest");
+            guest.JoinOn(NetLink.Accepted(client), 42);
             string reason = ""; guest.OnPeerLeft += delegate(string why) { reason = why; };
             guest.Tick(0.01f); bool helloArrived = WaitUntil(() => hostLink.HasPendingMessages);
             host.Tick(0.01f);

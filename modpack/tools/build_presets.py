@@ -130,16 +130,15 @@ PATCHES = [
 # GroupsController, VirtualGroupsController, HideoutsController, Movement, GroupMovement,
 # WallOnPathFinder, RepathOverTimeHandler, LairFinder, SquadCreatorModule, GroupSpawnPoint,
 # FogOfWarDetectable, MachineGunHandler, BirdsController, BlipCanvas, AnalyticsSender,
-# AchievementsManager (its grenade trigger resets a per-frame kill counter).
+# AchievementsManager (its grenade trigger resets a per-frame kill counter),
+# EcoAchievementTrigger (transient movement), OnMoveValueUpdate (native simulation callbacks).
 FRAME_SKIPS = [
-    ("Achievements.EcoAchievementTrigger", "CustomUpdate", 4, 1, "环保成就轮询（空表即早退）"),
     ("Gameplay.Notifications.Notificator", "CustomUpdate", 3, 1, "通知条件刷新每 3 帧一次"),
     ("Controllers.InputTips.InputTipsConditionsHandler", "CustomUpdate", 10, 2, "输入提示条件检查每 10 帧一次"),
     ("Gameplay.Units.Spawning.SwarmGroupsToLairConverter", "CustomUpdate", 3, 0,
      "尸群转巢穴队列，用 GameplayTime 差值判定；跳帧只延迟不改语义"),
     ("Gameplay.Units.Movements.Paths.WorkerInfoPath", "CustomUpdate", 4, 2, "工人路径线绘制，纯 UI"),
     ("Gameplay.Units.Movements.Paths.WorkerInfoPathController", "CustomUpdate", 4, 2, "光标路径预览，纯 UI"),
-    ("Gameplay.Units.Movements.OnMoveValueUpdate", "CustomUpdate", 3, 2, "移动动画值，内部已有 3 秒节流"),
     ("Gameplay.Units.Player.PlayerGroupStatusHandler", "CustomUpdate", 4, 2, "小队状态显示，纯 UI"),
 ]
 
@@ -737,17 +736,17 @@ def validate(fields):
         if cls is None:
             errors.append("missing config type: " + typ)
             continue
-        # "collection[].member" addresses a nested field; both halves must be real members
-        # of the config class in the decompiled corpus. The runtime engine walks the
-        # collection and writes back value-type elements. See ConfigOverrideEngine.
+        # Collection members belong to the element type, not to the config object.
+        # The native-bound index keeps those ownership scopes separate.
         names = fld.split("[].") if "[]." in fld else [fld]
         if len(names) != 1 and len(names) != 2:
             errors.append("malformed field path: " + typ + "." + fld)
             continue
         known = {f["name"] for f in cls["fields"]}
-        for name in names:
-            if name not in known:
-                errors.append("missing field: " + typ + "." + fld + " (part: " + name + ")")
+        if names[0] not in known:
+            errors.append("missing field: " + typ + "." + fld + " (part: " + names[0] + ")")
+        elif len(names) == 2 and names[1] not in cls.get("collection_fields", {}).get(names[0], []):
+            errors.append("missing collection element field: " + typ + "." + fld)
     for group, enabled, pid, typ, method, kind, mult, add, rf, interval, note in PATCHES:
         short = typ.split(".")[-1]
         candidates = list(DEC.rglob(short + ".cs"))

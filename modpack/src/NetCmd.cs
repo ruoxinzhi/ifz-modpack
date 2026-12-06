@@ -38,6 +38,21 @@ namespace IFZ.ModPack
         public const byte LeaveAlliance = 22;
         public const byte RecallConvoy = 23;
         public const byte StructureIntent = 24;
+        public const byte FactionDecision = 25;
+        public const byte WorkIntent = 26;
+        public const byte AreaWorkIntent = NetAreaWorks.CommandKind;
+        public const byte VehicleIntent = NetVehicleRepairs.CommandKind;
+        public const byte ConstructionIntent = NetConstructionOrders.CommandKind;
+        public const byte TradeDecision = 31;
+
+        public static NetMessage EncWorkIntent(NetWorkOrders.Intent intent, ushort command)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter().U16(command).U8(WorkIntent)
+                .Text(intent.Key).Text(intent.Slot).I32(intent.Generation).U8(intent.Kind).I32(intent.Amount).Bool(intent.All).Build());
+        }
+
+        public static NetMessage EncFactionDecision(byte faction, int issuedDay, byte choice, ushort command)
+        { return new NetMessage(NetMsg.Command, new NetWriter().U16(command).U8(FactionDecision).U8(faction).I32(issuedDay).U8(choice).Build()); }
 
         public static NetMessage EncStructureIntent(NetStructureOrders.Intent intent, ushort command)
         {
@@ -113,8 +128,14 @@ namespace IFZ.ModPack
                 case SquadRecruit: return "squad recruit";
                 case TruceSeat: return "truce seat";
                 case Trade: return "trade";
+                case TradeDecision: return "trade decision";
                 case RecallConvoy: return "recall convoy";
                 case StructureIntent: return "structure operation";
+                case FactionDecision: return "faction decision";
+                case WorkIntent: return "workforce arrangement";
+                case AreaWorkIntent: return "area work";
+                case VehicleIntent: return "vehicle operation";
+                case ConstructionIntent: return "construction operation";
                 case Contribute: return "contribute";
                 case OfferAlliance: return "offer alliance";
                 case AcceptAlliance: return "accept alliance";
@@ -310,6 +331,12 @@ namespace IFZ.ModPack
                 .U16(cmdId).U8(Gift).Text(resource ?? "").F32(amount).Bool(hostToClient).Build());
         }
 
+        public static NetMessage EncTradeDecision(string offerId, NetTradeConsent.Decision choice, ushort cmdId)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter().U16(cmdId).U8(TradeDecision)
+                .Text(offerId ?? "").U8((byte)choice).Build());
+        }
+
         public static NetMessage EncSquadCreate(string draftName, float x, float z, int count, ushort cmdId)
         {
             return new NetMessage(NetMsg.Command, new NetWriter()
@@ -455,13 +482,11 @@ namespace IFZ.ModPack
             int pairs = pacts == null ? 0 : Math.Min(4096, pacts.Count);
             w.U16((ushort)pairs);
             for (int i = 0; i < pairs; i++) w.Text(pacts[i] ?? "");
-            // Identity tail: appended after the pact block so a build that predates it
-            // simply stops reading. The guest seats nobody, but it needs the keys so its
-            // seat mirror matches the host and the UI can tell two "survivor"s apart.
+            // Keep the reserved identity slots aligned with the following base block.
+            // Public rosters need owner/name only; recovery metadata remains host-side.
             for (int i = 0; i < count; i++)
             {
-                NetPeer p = peers == null || i >= peers.Count ? null : peers[i];
-                w.Text(p == null ? "" : (p.Key ?? ""));
+                w.Text("");
             }
             List<NetBases.SaveData> bases = NetBases.Export();
             w.U16((ushort)bases.Count);
@@ -593,7 +618,7 @@ namespace IFZ.ModPack
             for (int i = 0; i < count; i++)
             {
                 CombatState s = states[i];
-                byte flags = s.Dead ? (byte)1 : (byte)0;
+                byte flags = (byte)((s.Dead ? 1 : 0) | (s.NativeDeath ? 2 : 0));
                 w.Text(s.Id ?? "").U8((byte)Math.Round(Math.Max(0f, Math.Min(1f, s.Hp01)) * 255f))
                  .U8(flags);
             }
@@ -607,11 +632,15 @@ namespace IFZ.ModPack
             int count = r.U16();
             for (int i = 0; i < count; i++)
             {
+                string id = r.Text();
+                float hp = r.U8() / 255f;
+                byte flags = r.U8();
                 list.Add(new CombatState
                 {
-                    Id = r.Text(),
-                    Hp01 = r.U8() / 255f,
-                    Dead = (r.U8() & 1) != 0
+                    Id = id,
+                    Hp01 = hp,
+                    Dead = (flags & 1) != 0,
+                    NativeDeath = (flags & 2) != 0
                 });
             }
             return list;
@@ -864,6 +893,8 @@ namespace IFZ.ModPack
         /// </summary>
         public sealed class Env
         {
+            /// <summary>Granted only by the local host entry point, never by a command payload.</summary>
+            public bool HostAuthority;
             /// <summary>Group handle -> live group instance (null if gone).</summary>
             public Func<int, object> ResolveGroup;
             /// <summary>Player HQ structure instance (null outside a run).</summary>
@@ -944,6 +975,34 @@ namespace IFZ.ModPack
             {
                 switch (type)
                 {
+                    case AreaWorkIntent:
+                        {
+                            string refusal = NetAreaWorks.ExecutePayload(cmd.Payload);
+                            return EncResult(id, refusal == null, refusal ?? "区域任务已确认。");
+                        }
+                    case VehicleIntent:
+                        return NetVehicleRepairs.ExecuteCommand(cmd);
+                    case ConstructionIntent:
+                        {
+                            string refusal = NetConstructionOrders.ExecutePayload(cmd.Payload);
+                            return EncResult(id, refusal == null, refusal ?? "施工操作已确认。");
+                        }
+                    case WorkIntent:
+                        {
+                            var intent = new NetWorkOrders.Intent { Key = r.Text(), Slot = r.Text(), Generation = r.I32(),
+                                Kind = r.U8(), Amount = r.I32(), All = r.Bool() };
+                            if (r.HasMore()) return EncResult(id, false, "无效的劳工安排");
+                            string refusal = NetWorkOrders.Execute(intent);
+                            return EncResult(id, refusal == null, refusal ?? "劳工安排已确认。");
+                        }
+                    case FactionDecision:
+                        {
+                            byte faction = r.U8(); int issuedDay = r.I32(); byte choice = r.U8();
+                            if (faction < 1 || faction > 3 || issuedDay < 0 || choice > 2 || r.HasMore())
+                                return EncResult(id, false, "无效的派系答复。");
+                            string refusal = FactionPatches.ResolveRemote(NetCoop.CurrentOwner, (Faction)faction, issuedDay, choice);
+                            return EncResult(id, refusal == null, refusal ?? "派系答复已确认。");
+                        }
                     case StructureIntent:
                         {
                             var intent = new NetStructureOrders.Intent { Kind = r.U8(), Key = r.Text(), Recipe = r.Text(), All = r.Bool() };
@@ -994,6 +1053,7 @@ namespace IFZ.ModPack
                         }
                     case Tide:
                         {
+                            if (!env.HostAuthority) return EncResult(id, false, "只有房主能调整尸潮压力");
                             float mult = r.F32();
                             if (float.IsNaN(mult) || float.IsInfinity(mult) || mult < 0.5f || mult > 3f)
                                 return EncResult(id, false, "尸潮压力须在0.5至3倍之间");
@@ -1004,6 +1064,7 @@ namespace IFZ.ModPack
                         }
                     case Pact:
                         {
+                            if (!env.HostAuthority) return EncResult(id, false, "只有房主能修改全房停战规则");
                             bool truce = r.Bool();
                             if (env.GetTruce != null && env.GetTruce() == truce)
                                 return EncResult(id, true, "already " + (truce ? "truce" : "hostile"));
@@ -1099,7 +1160,9 @@ namespace IFZ.ModPack
                             string resource = r.Text();
                             float amount = r.F32();
                             bool toClient = r.Bool();
-                            if (amount <= 0f || amount > 500f)
+                            if (toClient && !env.HostAuthority)
+                                return EncResult(id, false, "只能赠送自己拥有的物资");
+                            if (float.IsNaN(amount) || float.IsInfinity(amount) || amount <= 0f || amount > 500f)
                                 return EncResult(id, false, "amount out of range");
                             // Only a real resource id may reach the ledger lookup; an
                             // arbitrary string used to travel straight into the dictionary.
@@ -1232,17 +1295,25 @@ namespace IFZ.ModPack
                             float giveAmount = r.F32();
                             string want = r.Text();
                             float wantAmount = r.F32();
-                            int escort = 0;
-                            try { if (r.HasMore()) escort = r.I32(); }
-                            catch (Exception) { }   // an older client has no escort field
+                            int escort = r.HasMore() ? r.I32() : 0;
+                            if (r.HasMore()) return EncResult(id, false, "无效的贸易提案");
                             string mine = NetCoop.CurrentOwner;
                             if (string.IsNullOrEmpty(mine)) return EncResult(id, false, "没有座位");
                             // The sender pays, so the sender is the seat, never the payload.
-                            string refusal = NetTrade.Dispatch(mine, target, give, giveAmount,
-                                                               want, wantAmount, escort);
+                            string offerId;
+                            string refusal = NetTradeConsent.Request(mine, target, give, giveAmount,
+                                                               want, wantAmount, escort, out offerId);
                             return refusal == null
-                                ? EncResult(id, true, "convoy sent")
+                                ? EncResult(id, true, "贸易提案已送达，等待对方接受")
                                 : EncResult(id, false, refusal);
+                        }
+                    case TradeDecision:
+                        {
+                            string offerId = r.Text(); byte choice = r.U8(); Guid parsed;
+                            if (!Guid.TryParseExact(offerId, "N", out parsed) || choice < 1 || choice > 3 || r.HasMore())
+                                return EncResult(id, false, "无效的贸易答复");
+                            string refusal = NetTradeConsent.Decide(NetCoop.CurrentOwner, offerId, (NetTradeConsent.Decision)choice);
+                            return EncResult(id, refusal == null, refusal ?? "贸易答复已确认");
                         }
                     case TruceSeat:
                         {

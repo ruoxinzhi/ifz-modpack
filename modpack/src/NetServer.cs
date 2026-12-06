@@ -18,6 +18,7 @@ namespace IFZ.ModPack
     /// </summary>
     public static class NetServer
     {
+        public const int MaxPendingConnections = NetPeerRegistry.MaxPeers;
         private static TcpListener _listener;
         private static Thread _thread;
         private static volatile bool _running;
@@ -25,6 +26,7 @@ namespace IFZ.ModPack
         private static int _acceptLoopCount;
         private static readonly ConcurrentQueue<TcpClient> Pending =
             new ConcurrentQueue<TcpClient>();
+        private static readonly object PendingGate = new object();
         private static int _refused;
         private static string _lastError = "";
         private static int _port;
@@ -101,16 +103,15 @@ namespace IFZ.ModPack
                         // Stop/restart invalidates this accept before it can leak into a
                         // later room's pending queue.
                         if (!IsCurrent(generation)) { client.Close(); return; }
-                        if (NetPeerRegistry.Full)
+                        // A proved reconnect may replace its own half-open connection
+                        // even when eight seats are active. Decide occupancy after proof.
+                        bool queued = false;
+                        lock (PendingGate)
                         {
-                            Interlocked.Increment(ref _refused);
-                            ModPackLog.Warn("net server: refused a connection, room full ("
-                                            + NetPeerRegistry.ActiveCount + "/"
-                                            + NetPeerRegistry.MaxPeers + ")");
-                            client.Close();
-                            continue;
+                            if (IsCurrent(generation) && Pending.Count < MaxPendingConnections)
+                            { Pending.Enqueue(client); queued = true; }
                         }
-                        Pending.Enqueue(client);
+                        if (!queued) Refuse(client, "room connection limit");
                     }
                     catch (Exception e)
                     {
@@ -128,8 +129,31 @@ namespace IFZ.ModPack
         /// </summary>
         public static TcpClient Take()
         {
-            TcpClient client;
-            return Pending.TryDequeue(out client) ? client : null;
+            lock (PendingGate)
+            {
+                TcpClient client;
+                return Pending.TryDequeue(out client) ? client : null;
+            }
+        }
+
+        private static void Refuse(TcpClient client, string reason)
+        {
+            Interlocked.Increment(ref _refused);
+            try
+            {
+                byte[] payload = new NetWriter().Text(reason).Build();
+                int length = payload.Length + 1;
+                byte[] frame = new byte[payload.Length + NetLink.HeaderBytes];
+                frame[0] = (byte)(length >> 24); frame[1] = (byte)(length >> 16);
+                frame[2] = (byte)(length >> 8); frame[3] = (byte)length; frame[4] = NetMsg.Bye;
+                Buffer.BlockCopy(payload, 0, frame, NetLink.HeaderBytes, payload.Length);
+                // Rejection must not create reader/writer threads for an excess socket.
+                client.SendTimeout = 100;
+                client.GetStream().Write(frame, 0, frame.Length);
+                client.Client.Shutdown(SocketShutdown.Send);
+            }
+            catch (Exception) { }
+            finally { try { client.Close(); } catch (Exception) { } }
         }
 
         public static void Stop()
@@ -148,9 +172,12 @@ namespace IFZ.ModPack
                     thread.Join(1000);
             }
             catch (Exception) { }
-            TcpClient leftover;
-            while (Pending.TryDequeue(out leftover))
-                try { leftover.Close(); } catch (Exception) { }
+            lock (PendingGate)
+            {
+                TcpClient leftover;
+                while (Pending.TryDequeue(out leftover))
+                    try { leftover.Close(); } catch (Exception) { }
+            }
         }
 
         public static void Reset()

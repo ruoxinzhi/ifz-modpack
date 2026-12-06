@@ -1054,13 +1054,6 @@
     ],
     "FrameSkips": [
       {
-        "Type": "Achievements.EcoAchievementTrigger",
-        "Method": "CustomUpdate",
-        "Interval": 4,
-        "Priority": 1,
-        "Note": "环保成就轮询（空表即早退）"
-      },
-      {
         "Type": "Gameplay.Notifications.Notificator",
         "Method": "CustomUpdate",
         "Interval": 3,
@@ -1094,13 +1087,6 @@
         "Interval": 4,
         "Priority": 2,
         "Note": "光标路径预览，纯 UI"
-      },
-      {
-        "Type": "Gameplay.Units.Movements.OnMoveValueUpdate",
-        "Method": "CustomUpdate",
-        "Interval": 3,
-        "Priority": 2,
-        "Note": "移动动画值，内部已有 3 秒节流"
       },
       {
         "Type": "Gameplay.Units.Player.PlayerGroupStatusHandler",

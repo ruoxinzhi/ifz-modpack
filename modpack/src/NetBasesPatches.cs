@@ -234,6 +234,8 @@ namespace IFZ.ModPack
                 return "认领接口未就绪";
             string keep = NetCoop.CurrentOwner;
             NetCoop.Enter(owner);
+            NetAdopt.NativeMutation before = null;
+            bool nativeCompleted = false;
             try
             {
                 string id = _getId == null ? null : _getId.Invoke(building, null) as string;
@@ -242,13 +244,15 @@ namespace IFZ.ModPack
                 if (existing != null && existing.Owner != owner) return "这座总部属于其他玩家";
                 string assigned = NetCoop.OwnerOfStructure(building);
                 if (assigned != null && assigned != owner) return "这栋建筑属于其他玩家";
-                PropertyInfo isHq = building.GetType().GetProperty("IsHq");
-                bool alreadyHq = isHq != null && (bool)isHq.GetValue(building, null);
+                if (NetAdopt.RecoveryPending(id, owner, "bld_hq"))
+                    return "上次总部转换的原建筑尚未恢复，请等待恢复或点击重试建筑恢复";
+                if (HasIncompleteHeadquarters(owner, id))
+                    return "你上次选定的总部尚未完成初始化，请重新选择那栋总部继续恢复";
+                bool alreadyHq = CompletedHeadquarters(building);
                 PropertyInfo claimed = building.GetType().GetProperty("IsClaimedByPlayer");
                 if (claimed != null && (bool)claimed.GetValue(building, null) && !(alreadyHq && assigned == owner))
                     return "这栋建筑已被占用，请选择一栋空楼";
                 if (!NetTreasury.Native) return "独立库房尚未就绪，请稍后重试";
-                if (!NetBuild.AttachPurse(building)) return "无法接入总部的独立库房";
                 object datas = _datasInstance == null ? null : _datasInstance.GetValue(null, null);
                 object draft = datas == null || _getDraftById == null
                     ? null : _getDraftById.Invoke(datas, new object[] { "bld_hq" });
@@ -262,13 +266,26 @@ namespace IFZ.ModPack
                 args[2] = partialValue;
                 for (int i = 3; i < args.Length; i++)
                     args[i] = i == 3 ? (object)true : (i == 4 ? (object)true : null);
-                if (!NetCoop.BindStructure(building, owner)) return "总部归属无法登记";
+                if (owner != (NetBases.HostSeat ?? "p0"))
+                {
+                    string readiness = NetPopulation.ValidateInitialization();
+                    if (readiness != null) return readiness;
+                }
+                if (!alreadyHq) before = new NetAdopt.NativeMutation(building, owner);
+                if (!NetBuild.AttachPurse(building)) throw new InvalidOperationException("无法接入总部的独立库房");
+                if (!NetCoop.BindStructure(building, owner)) throw new InvalidOperationException("总部归属无法登记");
                 if (!alreadyHq)
                 {
                     ApplyGeometry(building, length, rotation);
-                    _adaptImmediately.Invoke(building, args);
+                    try { _adaptImmediately.Invoke(building, args); }
+                    catch (Exception e)
+                    {
+                        if (!CompletedHeadquarters(building)) throw;
+                        ModPackLog.Warn("HQ native conversion completed; terminal callback failed: " + (e.InnerException ?? e).Message);
+                    }
                 }
-                if (isHq == null || !(bool)isHq.GetValue(building, null)) return "原生总部改造未完成";
+                if (!CompletedHeadquarters(building)) throw new InvalidOperationException("原生总部改造未完成");
+                nativeCompleted = true;
                 if (!NetBuild.CompleteOwnedStructure(building)) return "总部库房登记失败";
                 if (owner != (NetBases.HostSeat ?? "p0"))
                 {
@@ -289,9 +306,42 @@ namespace IFZ.ModPack
             }
             catch (Exception e)
             {
-                return "认领失败：" + e.Message;
+                if (before != null && !nativeCompleted)
+                {
+                    float x, z; ReadPosition(building, out x, out z);
+                    return NetAdopt.StartFailure(before, "认领失败：", e, "bld_hq", x, z, false);
+                }
+                return "认领失败：" + (e.InnerException ?? e).Message;
             }
             finally { NetCoop.Enter(keep); }
+        }
+
+        private static bool CompletedHeadquarters(object building)
+        {
+            return object.Equals(GameBridge.Member(building, "IsHq"), true)
+                && object.Equals(GameBridge.Member(building, "IsDone"), true);
+        }
+
+        private static bool HasIncompleteHeadquarters(string owner, string selectedKey)
+        {
+            // Structure ownership and the native HQ are both saved already. This also
+            // recognizes an interrupted initialization after loading, without a second ledger.
+            Dictionary<string, string> ownership = NetCoop.ExportStructureOwners();
+            object controller = GameBridge.Resolve("Controllers.BuildingsController");
+            IEnumerable buildings = GameBridge.Member(controller, "Buildings") as IEnumerable;
+            if (buildings == null) return false;
+            foreach (object candidate in buildings)
+            {
+                if (!GameBridge.Alive(candidate)) continue;
+                string key = NetHeadquarters.Key(candidate), assigned;
+                if (string.IsNullOrEmpty(key) || key == selectedKey || NetBases.Find(key) != null
+                    || !ownership.TryGetValue(key, out assigned) || assigned != owner) continue;
+                PropertyInfo isHq = candidate.GetType().GetProperty("IsHq");
+                if ((isHq != null && object.Equals(isHq.GetValue(candidate, null), true))
+                    || string.Equals(GameBridge.Member(GameBridge.Member(candidate, "Draft"), "Id") as string,
+                        "bld_hq", StringComparison.Ordinal)) return true;
+            }
+            return false;
         }
 
         /// <summary>
@@ -491,13 +541,16 @@ namespace IFZ.ModPack
             {
                 NetBases.Base b = NetBases.All[i];
                 if (!b.Alive || b.Structure == null) continue;
-                bool dead = false;
-                try
+                bool dead = !GameBridge.Alive(b.Structure);
+                if (!dead)
                 {
-                    if (_isRuined != null && (bool)_isRuined.GetValue(b.Structure, null)) dead = true;
-                    if (_isDemolished != null && (bool)_isDemolished.GetValue(b.Structure, null)) dead = true;
+                    try
+                    {
+                        if (_isRuined != null && (bool)_isRuined.GetValue(b.Structure, null)) dead = true;
+                        if (_isDemolished != null && (bool)_isDemolished.GetValue(b.Structure, null)) dead = true;
+                    }
+                    catch (Exception) { }
                 }
-                catch (Exception) { }
                 if (!dead) continue;
                 int day = CurrentDay == null ? 0 : CurrentDay();
                 NetBases.Fallen(b.Key, day);
@@ -551,6 +604,9 @@ namespace IFZ.ModPack
         public static bool HandleHqFallenPrefix()
         {
             if (Active == null || !Active()) return true;
+            // HqController raises this synchronously inside the native destruction
+            // callback, before the regular per-frame base watcher gets a chance to run.
+            Watch();
             return NetBases.ShouldLose();
         }
     }

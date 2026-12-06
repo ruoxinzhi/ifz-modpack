@@ -279,6 +279,13 @@ namespace UnityEngine
 
 namespace HarmonyLib
 {
+    public sealed class CodeInstruction
+    {
+        public System.Reflection.Emit.OpCode opcode;
+        public object operand;
+        public CodeInstruction(System.Reflection.Emit.OpCode opcode, object operand = null)
+        { this.opcode = opcode; this.operand = operand; }
+    }
     public sealed class HarmonyMethod
     {
         public MethodInfo Method;
@@ -433,7 +440,7 @@ namespace Gameplay.Rebuilding
         public virtual bool IsInValidPosition(out BuildBlockReason buildBlockReason,
             List<UnityEngine.Collider> exclude = null)
         {
-            if (!StubSlopeValid)
+            if (!IsTerrainSlopeValid())
             {
                 buildBlockReason = StubOwnReason == BuildBlockReason.None
                     ? BuildBlockReason.InvalidSlope
@@ -442,6 +449,9 @@ namespace Gameplay.Rebuilding
             }
             return MapObjectValidator.IsInValidPosition(out buildBlockReason, exclude);
         }
+        public bool IsTerrainSlopeValid() { return StubSlopeValid; }
+        private bool IsInCorrectDistanceFromOtherStructures(out BuildBlockReason reason)
+        { reason = BuildBlockReason.None; return true; }
     }
 }
 
@@ -488,6 +498,10 @@ namespace Gameplay.ObjectOnMap
         }
 
         private bool IsInMapBound(Utilities.ValueTypes.BoundingBox boundingBox) { return true; }
+        private bool IsBlockingConstruction(UnityEngine.Collider c) { return true; }
+        public bool IsInWater(Utilities.ValueTypes.BoundingBox boundingBox) { return true; }
+        public bool IsOnWater(object nodesCache) { return true; }
+        public bool IsInsideBuilding(object nodesCache) { return true; }
     }
 }
 
@@ -530,6 +544,9 @@ namespace Gameplay.Rebuilding.CustomBuildings
         }
 
         public void RunTestIsValid() { TestIsValid(); }
+        private bool IsSlopeCorrect() { return true; }
+        private bool ArePointsOnGround() { return true; }
+        private bool FilterWaterTag(object node) { return true; }
     }
 }
 
@@ -555,6 +572,9 @@ namespace Gameplay.Production
     {
         public Gameplay.Rebuilding.Structure Structure;
         public float GetCurrentTemperatureEfficiency() { return 1f; }
+        public bool CanExecute() { return true; }
+        private bool CanStoreProductionProfit() { return true; }
+        private void ProduceResources(ProductionData productionData) { }
     }
 }
 
@@ -572,12 +592,15 @@ namespace Gameplay.Units.Enemy
     public class TargetHandler
     {
         public object LastTarget;
+        private object _absoluteTarget;
+        public object Target { get { return LastTarget; } }
         public bool LastTemporary = true;
         public bool LastCanBeInterrupt = true;
 
         public void SetTarget(object value, bool temporary = true, bool canBeInterrupt = true)
         {
-            LastTarget = value;
+            if (!temporary) _absoluteTarget = value;
+            LastTarget = value ?? _absoluteTarget;
             LastTemporary = temporary;
             LastCanBeInterrupt = canBeInterrupt;
         }
@@ -588,6 +611,7 @@ namespace Gameplay.Units
 {
     public class Group : UnityEngine.MonoBehaviour
     {
+        private void HandleShowGroupCharacters(System.Collections.Generic.IReadOnlyList<Gameplay.Units.Characters.Character> characters) { }
         public string Id { get; set; }
         public string Type { get; set; }
         public UnityEngine.Vector3 StubPos;
@@ -998,6 +1022,13 @@ namespace Trade
             if (ratio >= 0.8f) return OfferType.Acceptable;
             return OfferType.Unacceptable;
         }
+    }
+
+    public class TradingController
+    {
+        private object _currentContractor;
+        private Gameplay.GameResources.ResourcesContainer _vendorOffer;
+        private void UpdateOffer(bool force = false) { }
     }
 
     public class TradeHelper

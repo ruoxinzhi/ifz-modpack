@@ -16,6 +16,7 @@ namespace IFZ.ModPack
         public static Func<bool> Active, GuestMode;
         public static bool Bound { get; private set; }
         public static bool Authoritative { get { return Bound && Enabled() && !IsGuest(); } }
+        internal static int OwnershipRevision { get; private set; }
         private static readonly Dictionary<string, string> People = new Dictionary<string, string>();
         private static readonly Dictionary<string, SeedState> Seeds = new Dictionary<string, SeedState>();
         private static readonly Dictionary<string, object> Homes = new Dictionary<string, object>();
@@ -47,6 +48,11 @@ namespace IFZ.ModPack
             int count = 0;
             count += Hook("Controllers.CharacterLogic.CitizensController", "AddCitizen", "CitizenPrefix");
             count += Hook("Gameplay.Units.Workers.WorkSystem.WorkController", "AssignWorker", "AssignWorkerPrefix");
+            Type workController = ReflectionUtil.FindType("Gameplay.Units.Workers.WorkSystem.WorkController");
+            MethodInfo priorityChange = workController == null ? null : workController.GetMethod("OnPriorityChange", Instance);
+            if (priorityChange != null)
+                Harmony.Patch(priorityChange, new HarmonyMethod(typeof(NetPopulation).GetMethod("WorkPriorityChangePrefix")),
+                    null, null, new HarmonyMethod(typeof(NetPopulation).GetMethod("WorkPriorityChangeFinalizer")));
             count += Hook("Gameplay.Units.Player.Workers.WorkSystem.WorkBase", "AddWorker", "AssignmentPrefix");
             count += Hook("Gameplay.Buildings.HouseAssigner", "AssignHouse", "HousePrefix");
             count += Hook("Gameplay.Buildings.HouseRequest", "AssignFoundHouse", "HouseRequestPrefix");
@@ -101,7 +107,8 @@ namespace IFZ.ModPack
                         null, null, new HarmonyMethod(typeof(NetPopulation).GetMethod("SelectionFinalizer")));
                 }
             }
-            Bound = count == 9 && consumers == 3 && toWorker != null && priorityHooks == 3;
+            Bound = count == 9 && consumers == 3 && toWorker != null && priorityHooks == 3 && priorityChange != null
+                && GameplayPersistence.NativeWorkRestoreBound;
             ModPackLog.Info("population ownership hooks=" + count + " | ready=" + Bound);
             return count;
         }
@@ -123,7 +130,11 @@ namespace IFZ.ModPack
             string id = Id(person), previous;
             if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(owner)) return false;
             if (People.TryGetValue(id, out previous) && previous != owner) return false;
-            if (previous != owner) NetCoop.MarkDirty();
+            if (previous != owner)
+            {
+                OwnershipRevision = unchecked(OwnershipRevision + 1);
+                NetCoop.MarkDirty();
+            }
             People[id] = owner;
             object sickness = GameBridge.Member(person, "Sickness");
             if (sickness != null) ConsumerOwners[sickness] = owner;
@@ -256,9 +267,9 @@ namespace IFZ.ModPack
 
         public static bool AssignmentPrefix(object __instance, object __0, ref bool __result)
         {
+            if (GameplayPersistence.RestoringNativeWorkforce) return true;
             if (!Enabled()) return true;
-            object structure = RelatedStructure(__instance);
-            string owner = NetCoop.OwnerOfStructure(structure) ?? Host;
+            string owner = WorkOwner(__instance);
             if (!IsGuest() && __0 != null && OwnerOf(__0) == owner) return true;
             __result = false; return false;
         }
@@ -269,15 +280,22 @@ namespace IFZ.ModPack
             return method == null ? GameBridge.Member(work, "_structure") : method.Invoke(work, null);
         }
 
+        private static string WorkOwner(object work)
+        {
+            return NetAreaWorks.OwnerOfWork(work) ?? NetVehicleRepairs.OwnerOfWork(work)
+                ?? NetCoop.OwnerOfStructure(RelatedStructure(work)) ?? Host;
+        }
+
         public static bool AssignWorkerPrefix(object __instance, object __0)
         {
+            if (GameplayPersistence.RestoringNativeWorkforce) return false;
             if (!Enabled()) return true;
             if (IsGuest()) return false;
             IEnumerable available = GameBridge.Member(__instance, "AvailableWorkers") as IEnumerable;
-            string owner = NetCoop.OwnerOfStructure(RelatedStructure(__0)) ?? Host;
+            string owner = WorkOwner(__0);
             object best = null; float distance = float.MaxValue;
-            object structure = RelatedStructure(__0);
-            Vector3 point = Position(structure);
+            MethodInfo position = __0 == null ? null : __0.GetType().GetMethod("GetPosition", Instance, null, Type.EmptyTypes, null);
+            Vector3 point = position == null ? Position(RelatedStructure(__0)) : (Vector3)position.Invoke(__0, null);
             if (available != null)
                 foreach (object person in available)
                 {
@@ -288,6 +306,32 @@ namespace IFZ.ModPack
             MethodInfo add = __0 == null ? null : __0.GetType().GetMethod("AddWorker", Instance);
             if (best != null && add != null) add.Invoke(__0, new[] { best });
             return false;
+        }
+
+        public static bool WorkPriorityChangePrefix(object __instance, object __0, out object[] __state)
+        {
+            __state = null;
+            if (GameplayPersistence.RestoringNativeWorkforce) return true;
+            if (!Enabled()) return true;
+            if (IsGuest()) return false;
+            if (!Equals(GameBridge.Member(__0, "AllBuildings"), true)) return true;
+            object source = GameBridge.Member(__0, "WorkBase");
+            string owner = WorkOwner(source);
+            FieldInfo field = __instance.GetType().GetField("_works", Instance);
+            IList all = field == null ? null : field.GetValue(__instance) as IList;
+            if (all == null) throw new InvalidOperationException("Native worker list unavailable");
+            IList owned = (IList)Activator.CreateInstance(all.GetType());
+            foreach (object work in all)
+                if (WorkOwner(work) == owner) owned.Add(work);
+            __state = new object[] { __instance, field, all };
+            field.SetValue(__instance, owned);
+            return true;
+        }
+
+        public static Exception WorkPriorityChangeFinalizer(Exception __exception, object[] __state)
+        {
+            if (__state != null) ((FieldInfo)__state[1]).SetValue(__state[0], __state[2]);
+            return __exception;
         }
 
         private static List<object[]> ScopePriorities(object manager, string owner)
@@ -304,7 +348,7 @@ namespace IFZ.ModPack
                     if (works == null) throw new InvalidOperationException("Native priority work list unavailable");
                     IList filtered = (IList)Activator.CreateInstance(works.GetType());
                     foreach (object work in works)
-                        if ((NetCoop.OwnerOfStructure(RelatedStructure(work)) ?? Host) == owner) filtered.Add(work);
+                        if (WorkOwner(work) == owner) filtered.Add(work);
                     saved.Add(new object[] { group, field, works });
                     field.SetValue(group, filtered);
                     FieldInfo stockrooms = group.GetType().GetField("_stockroomsController", Instance);
@@ -349,7 +393,7 @@ namespace IFZ.ModPack
             {
                 IEnumerable works = GameBridge.Member(group, "_works") as IEnumerable;
                 if (works == null) continue;
-                foreach (object work in works) owners.Add(NetCoop.OwnerOfStructure(RelatedStructure(work)) ?? Host);
+                foreach (object work in works) owners.Add(WorkOwner(work));
             }
             MethodInfo method = __instance.GetType().GetMethod("RealignWorkers", Instance);
             foreach (string owner in owners)
@@ -486,11 +530,18 @@ namespace IFZ.ModPack
                 MethodInfo create = workers.GetType().GetMethod("CreateNewWorkers", Instance);
                 MethodInfo babies = citizens.GetType().GetMethod("MakeBabies", Instance);
                 if (create == null || babies == null) return "原生居民创建接口不可用";
+                // Native creation can register a citizen before a later housing callback
+                // fails. Repair that same citizen before granting the remaining quota.
+                CompleteSeedResidents(owner, home, seed, citizens, workers);
                 while (seed.Adults < adults)
                 {
                     int before = seed.Adults;
                     IEnumerable created = create.Invoke(workers, new object[] { 1, Position(home) }) as IEnumerable;
-                    if (created != null) foreach (object person in created) { Bind(person, owner); SetHouse(person, home); }
+                    if (created != null) foreach (object person in created)
+                    {
+                        if (!Bind(person, owner)) return "原生新居民的归属无法登记";
+                        AssignSeedHouse(person, home);
+                    }
                     if (seed.Adults <= before) return "原生接口未返回有效居民";
                 }
                 while (seed.Children < children)
@@ -502,10 +553,14 @@ namespace IFZ.ModPack
                         foreach (object person in all)
                         {
                             string id = Id(person);
-                            if (id != null && !People.ContainsKey(id)) { Bind(person, owner); SetHouse(person, home); }
+                            if (id != null && !People.ContainsKey(id))
+                            {
+                                if (!Bind(person, owner)) return "原生新儿童的归属无法登记";
+                            }
                         }
                     if (seed.Children <= before) return "原生接口未返回有效儿童";
                 }
+                CompleteSeedResidents(owner, home, seed, citizens, workers);
                 seed.Initialized = true;
                 NetCoop.MarkDirty();
                 return null;
@@ -514,10 +569,59 @@ namespace IFZ.ModPack
             finally { _creatingOwner = previousOwner; _creatingSeed = previousSeed; }
         }
 
-        public static string EnsureInitialized(string owner, object home)
+        private static void CompleteSeedResidents(string owner, object home, SeedState seed, params object[] registries)
+        {
+            var completed = new HashSet<string>(StringComparer.Ordinal);
+            foreach (object registry in registries)
+            {
+                IEnumerable people = (GameBridge.Member(registry, "Citizens")
+                    ?? GameBridge.Member(registry, "Workers")) as IEnumerable;
+                if (people == null) continue;
+                foreach (object person in people)
+                {
+                    string id = Id(person);
+                    if (id == null || !seed.Created.Contains(id) || !completed.Add(id)) continue;
+                    if (!Bind(person, owner))
+                        throw new InvalidOperationException("已创建居民的归属发生变化，不能继续初始化");
+                    AssignSeedHouse(person, home);
+                }
+            }
+        }
+
+        private static void AssignSeedHouse(object person, object home)
+        {
+            SetHouse(person, home);
+            object data = GameBridge.Member(person, "HouseData");
+            PropertyInfo house = data == null ? null : data.GetType().GetProperty("House", Instance);
+            if (house == null || !ReferenceEquals(house.GetValue(data, null), home))
+                throw new InvalidOperationException("开局居民尚未住进所选总部");
+        }
+
+        public static string ValidateInitialization()
         {
             if (!Enabled() || IsGuest()) return null;
             if (!Bound) return "独立居民接口未就绪，不能完成总部认领";
+            object workers = GameBridge.Resolve("Gameplay.Units.Player.Workers.WorkersController");
+            object citizens = GameBridge.Resolve("Controllers.CharacterLogic.CitizensController");
+            if (workers == null || citizens == null
+                || workers.GetType().GetMethod("CreateNewWorkers", Instance) == null
+                || citizens.GetType().GetMethod("MakeBabies", Instance) == null)
+                return "原生居民创建服务尚未就绪";
+            Type type = ReflectionUtil.FindType("Game.GameConfig");
+            object config = type == null ? null : NetTreasury.Config(type);
+            object customize = GameBridge.Resolve("GameCustomization.GameCustomize");
+            if (config == null || customize == null) return "开局人口配置尚未就绪";
+            object creator = GameBridge.Resolve("Gameplay.Units.SquadsCreator");
+            if (creator == null || creator.GetType().GetMethod("TransformCiviliansToSquadAtBuilding", Instance) == null)
+                return "原生开局小队接口尚未就绪";
+            return null;
+        }
+
+        public static string EnsureInitialized(string owner, object home)
+        {
+            if (!Enabled() || IsGuest()) return null;
+            string readiness = ValidateInitialization();
+            if (readiness != null) return readiness;
             object workers = GameBridge.Resolve("Gameplay.Units.Player.Workers.WorkersController");
             object citizens = GameBridge.Resolve("Controllers.CharacterLogic.CitizensController");
             Type type = ReflectionUtil.FindType("Game.GameConfig");
@@ -617,6 +721,15 @@ namespace IFZ.ModPack
             return p is Vector3 ? (Vector3)p : new Vector3();
         }
 
+        internal static void CollectRecoveryAssetOwners(HashSet<string> owners)
+        {
+            foreach (string owner in People.Values) owners.Add(owner);
+            foreach (KeyValuePair<string, SeedState> entry in Seeds)
+                if (entry.Value != null && (entry.Value.Initialized || entry.Value.Adults > 0
+                    || entry.Value.Children > 0 || entry.Value.SquadAttempts > 0
+                    || entry.Value.Created != null && entry.Value.Created.Count > 0)) owners.Add(entry.Key);
+        }
+
         public static SaveData Export()
         {
             return Newtonsoft.Json.JsonConvert.DeserializeObject<SaveData>(
@@ -630,7 +743,9 @@ namespace IFZ.ModPack
             if (data.Seeds != null) foreach (var s in data.Seeds) Seeds[s.Key] = s.Value;
         }
         public static void Reset()
-        { People.Clear(); Seeds.Clear(); Homes.Clear(); ConsumerOwners.Clear();
+        {
+            OwnershipRevision = unchecked(OwnershipRevision + 1);
+            People.Clear(); Seeds.Clear(); Homes.Clear(); ConsumerOwners.Clear();
             _creatingOwner = _selectionOwner = null; _creatingSeed = null; _realigning = 0; }
     }
 }

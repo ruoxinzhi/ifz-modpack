@@ -566,7 +566,7 @@ internal static class CoopNativeSaveRegressionTests
     private static void WarPersistence(Action<string, bool, string> check, string root)
     {
         Func<List<GroupState>> snapshot = NetWar.Snapshot;
-        Action<string, string, string> capture = NetWar.OnCapture;
+        Action<string, string, string, NetWar.CaptureTarget> capture = NetWar.OnCapture;
         Action<string, int> score = NetWar.OnScore;
         string directory = Path.Combine(root, "IFZ.ModPack", "Saves", "war-save");
         try

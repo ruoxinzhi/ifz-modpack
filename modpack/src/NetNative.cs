@@ -291,11 +291,14 @@ namespace IFZ.ModPack
             }
             if (_partialHook != null)
             {
+                MethodInfo partialPrefix = typeof(NetNative).GetMethod("PartialPrefix",
+                    BindingFlags.NonPublic | BindingFlags.Static);
                 MethodInfo partialPost = typeof(NetNative).GetMethod("PartialPost",
                     BindingFlags.NonPublic | BindingFlags.Static);
                 try
                 {
-                    harmony.Patch(_partialHook, null, new HarmonyLib.HarmonyMethod(partialPost));
+                    harmony.Patch(_partialHook, new HarmonyLib.HarmonyMethod(partialPrefix),
+                        new HarmonyLib.HarmonyMethod(partialPost));
                     ok++;
                 }
                 catch (Exception e) { ModPackLog.Warn("native hook partial: " + e.Message); }
@@ -365,10 +368,22 @@ namespace IFZ.ModPack
             OnPlaced(__instance, placed);
         }
 
-        /// <summary>Harmony postfix on PartialAdaptCursor.OnReleasedPrimary.</summary>
-        private static void PartialPost(object __instance)
+        private sealed class PartialOrder
         {
-            OnPartialReleased(__instance);
+            public string BuildingId, DraftId;
+            public bool Horizontal, Extra;
+            public float Length, Rotation;
+        }
+
+        // Native Reset deselects the cursor and clears Building before the postfix.
+        private static void PartialPrefix(object __instance, out PartialOrder __state)
+        {
+            __state = CapturePartial(__instance);
+        }
+
+        private static void PartialPost(object __instance, PartialOrder __state)
+        {
+            ForwardPartial(__instance, __state);
         }
 
         /// <summary>Wall creation is a preview; StartBuilding commits its draft and geometry.</summary>
@@ -440,18 +455,42 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
-        /// The player dragged a share of a building and let go. A quick click means "all of
-        /// it" and is already routed by the StartFullAdapt hook, so only a real share is
-        /// forwarded here.
+        /// The release owns both dragged shares and full clicks on large buildings.
         /// </summary>
         public static void OnPartialReleased(object cursor)
         {
-            if (cursor == null)
+            ForwardPartial(cursor, CapturePartial(cursor));
+        }
+
+        private static PartialOrder CapturePartial(object cursor)
+        {
+            if (cursor == null || ShouldRoute == null || !ShouldRoute()) return null;
+            try
             {
-                Skipped++;
-                return;
+                object building = _cursorBuilding == null ? null : _cursorBuilding.GetValue(cursor, null);
+                if (building == null) { Fail("没有目标建筑"); return null; }
+                string buildingId = _getId == null ? null : _getId.Invoke(building, null) as string;
+                if (string.IsNullOrEmpty(buildingId)) { Fail("建筑没有编号"); return null; }
+                object controller = GameBridge.Resolve("Controllers.AdaptController");
+                object draft = controller == null || _currentDraft == null
+                    ? null : _currentDraft.GetValue(controller, null);
+                string draftId = draft == null || _draftId == null
+                    ? null : _draftId.GetValue(draft, null) as string;
+                if (string.IsNullOrEmpty(draftId)) { Fail("不知道要改成什么"); return null; }
+                float current, length, rotation; bool currentStyle;
+                NetBasesPatches.ReadGeometry(building, out current, out currentStyle, out length, out rotation);
+                return new PartialOrder { BuildingId = buildingId, DraftId = draftId,
+                    Horizontal = cursor.GetType().Name.IndexOf("Horizontal", StringComparison.OrdinalIgnoreCase) >= 0,
+                    Extra = _extraAdapt != null && (bool)_extraAdapt.GetValue(cursor, null),
+                    Length = length, Rotation = rotation };
             }
-            if (ShouldRoute == null || !ShouldRoute())
+            catch (Exception e) { Fail(e.Message); return null; }
+        }
+
+        private static void ForwardPartial(object cursor, PartialOrder order)
+        {
+            if (order == null || ShouldRoute == null || !ShouldRoute()
+                || object.Equals(GameBridge.Member(cursor, "IsAdaptationCanceled"), true))
             {
                 Skipped++;
                 return;
@@ -460,36 +499,14 @@ namespace IFZ.ModPack
             {
                 float value = _adaptValue == null ? 1f
                     : Convert.ToSingle(_adaptValue.GetValue(cursor, null));
-                if (value >= 0.995f)
-                {
-                    Skipped++;      // "the whole building" - routed as a full claim
-                    return;
-                }
-                object building = _cursorBuilding == null ? null : _cursorBuilding.GetValue(cursor, null);
-                if (building == null) { Fail("没有目标建筑"); return; }
-                string buildingId = _getId == null ? null : _getId.Invoke(building, null) as string;
-                if (string.IsNullOrEmpty(buildingId)) { Fail("建筑没有编号"); return; }
-
-                object controller = GameBridge.Resolve("Controllers.AdaptController");
-                object draft = controller == null || _currentDraft == null
-                    ? null : _currentDraft.GetValue(controller, null);
-                string draftId = draft == null || _draftId == null
-                    ? null : _draftId.GetValue(draft, null) as string;
-                if (string.IsNullOrEmpty(draftId)) { Fail("不知道要改成什么"); return; }
-
-                bool horizontal = cursor.GetType().Name.IndexOf("Horizontal",
-                    StringComparison.OrdinalIgnoreCase) >= 0;
-                bool extra = _extraAdapt != null && (bool)_extraAdapt.GetValue(cursor, null);
                 if (OrderPartial == null && OrderPartialGeometry == null) { Fail("没有局部改造通道"); return; }
-                float current, length, rotation; bool currentStyle;
-                NetBasesPatches.ReadGeometry(building, out current, out currentStyle, out length, out rotation);
                 if (OrderPartialGeometry != null)
-                    OrderPartialGeometry(draftId, buildingId, horizontal, value, extra, length, rotation);
-                else OrderPartial(draftId, buildingId, horizontal, value, extra);
+                    OrderPartialGeometry(order.DraftId, order.BuildingId, order.Horizontal, value, order.Extra, order.Length, order.Rotation);
+                else OrderPartial(order.DraftId, order.BuildingId, order.Horizontal, value, order.Extra);
                 Routed++;
-                ModPackLog.Info("native partial: " + draftId + " " + value.ToString("0.00")
-                                + (horizontal ? " horizontal" : " vertical")
-                                + (extra ? " extra" : ""));
+                ModPackLog.Info("native partial: " + order.DraftId + " " + value.ToString("0.00")
+                                + (order.Horizontal ? " horizontal" : " vertical")
+                                + (order.Extra ? " extra" : ""));
             }
             catch (Exception e) { Fail(e.Message); }
         }

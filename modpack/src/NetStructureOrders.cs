@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
 using HarmonyLib;
 
@@ -23,6 +24,7 @@ namespace IFZ.ModPack
             public float Time, ProductionProgress, ProductionLimit, RepairProgress, Hp;
             public float SentAt;
             public bool CanCancel, HasProduction;
+            public List<NetWorkOrders.WorkState> Workforce;
             public readonly Dictionary<string, float> RepairCosts = new Dictionary<string, float>(StringComparer.Ordinal);
             public readonly Dictionary<string, int> RepairRemaining = new Dictionary<string, int>(StringComparer.Ordinal);
             public readonly Dictionary<string, int> RepairTotal = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -37,10 +39,14 @@ namespace IFZ.ModPack
         private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
         private const string HarmonyId = "ifz.modpack.structure-orders";
         private const int MaxStates = 16384, BatchSize = 32, MaxRepairResources = 256;
+        private const int PreferredPacketBytes = 256 * 1024;
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
         private static readonly Dictionary<string, State> Last = new Dictionary<string, State>(StringComparer.Ordinal);
         private static readonly Dictionary<string, State> Pending = new Dictionary<string, State>(StringComparer.Ordinal);
         private static readonly Queue<string> PendingKeys = new Queue<string>();
+        private static readonly Dictionary<string, long> Removed = new Dictionary<string, long>(StringComparer.Ordinal);
+        private static readonly Queue<KeyValuePair<string, long>> RemovalOrder = new Queue<KeyValuePair<string, long>>();
+        private static long _removalGeneration;
         private static readonly Dictionary<string, object> CandidateIndex = new Dictionary<string, object>(StringComparer.Ordinal);
         private static readonly Dictionary<string, RepairPresentation> RepairDisplays = new Dictionary<string, RepairPresentation>(StringComparer.Ordinal);
         private static List<object> _candidates;
@@ -91,12 +97,42 @@ namespace IFZ.ModPack
         }
         public static void Reset()
         {
+            NetWorkOrders.Reset();
             Last.Clear(); Pending.Clear(); PendingKeys.Clear(); CandidateIndex.Clear(); _candidates = null; _refreshAt = 0f;
+            Removed.Clear(); RemovalOrder.Clear(); _removalGeneration = 0;
             RepairDisplays.Clear();
             _clock = _fullClock = 0f; _cursor = _mirror = 0;
         }
         private static bool IsActive() { return Active != null && Active(); }
         private static bool IsGuest() { return GuestMode != null && GuestMode(); }
+        internal static void StructureCreated(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return;
+            Removed.Remove(key); _candidates = null; _refreshAt = 0f;
+        }
+        internal static void StructureRemoved(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return;
+            Pending.Remove(key); Last.Remove(key); CandidateIndex.Remove(key); RepairDisplays.Remove(key);
+            NetWorkOrders.ForgetStructure(key);
+            long generation = ++_removalGeneration; Removed[key] = generation;
+            RemovalOrder.Enqueue(new KeyValuePair<string, long>(key, generation));
+            // Cover a full supported world of recent removals without retaining
+            // every historical native id for the lifetime of a long-running room.
+            while (RemovalOrder.Count > MaxStates)
+            {
+                KeyValuePair<string, long> old = RemovalOrder.Dequeue(); long current;
+                if (Removed.TryGetValue(old.Key, out current) && current == old.Value) Removed.Remove(old.Key);
+            }
+            if (PendingKeys.Count > MaxStates)
+            {
+                var live = new Queue<string>(); var seen = new HashSet<string>(StringComparer.Ordinal);
+                while (PendingKeys.Count > 0)
+                { string pending = PendingKeys.Dequeue(); if (Pending.ContainsKey(pending) && seen.Add(pending)) live.Enqueue(pending); }
+                while (live.Count > 0) PendingKeys.Enqueue(live.Dequeue());
+            }
+            _candidates = null; _refreshAt = 0f;
+        }
         public static bool MutationPrefix() { return _mirror > 0 || !IsGuest(); }
         public static bool SimulationPrefix() { return !IsGuest(); }
 
@@ -254,6 +290,29 @@ namespace IFZ.ModPack
             { State state = Describe(structure); if (state != null) states.Add(state); }
             return Pack(states);
         }
+        public static IEnumerable<NetMessage> BaselineStream()
+        {
+            var bodies = new List<byte[]>(); var workforces = new List<byte[]>(); int bytes = 4, visited = 0, scanned = 0, owned = 0;
+            foreach (object structure in Structures(false))
+            {
+                if (++scanned == 128) { scanned = 0; yield return null; }
+                if (!GameBridge.Alive(structure) || NetCoop.OwnerOfStructure(structure) == null) continue;
+                if (owned++ == MaxStates) break;
+                List<NetWorkOrders.WorkState> workforce = null;
+                foreach (bool step in NetWorkOrders.DescribeSteps(structure, value => workforce = value)) yield return null;
+                State state = DescribeCaptured(structure, workforce, true); if (state == null) continue;
+                byte[] body = EncodeBody(state); var workers = new NetWriter().Text(state.Key);
+                foreach (bool step in NetWorkOrders.WriteStatesSteps(workers, workforce)) yield return null;
+                byte[] roster = workers.Build(); int entryBytes = checked(body.Length + roster.Length);
+                if ((long)entryBytes + 4 >= NetLink.MaxFrameBytes)
+                    throw new InvalidOperationException("Native structure workforce exceeds the transport frame limit");
+                if (bodies.Count > 0 && (bodies.Count >= BatchSize || (long)bytes + entryBytes > PreferredPacketBytes))
+                { yield return PackBatch(bodies, workforces, bytes); bodies.Clear(); workforces.Clear(); bytes = 4; }
+                bodies.Add(body); workforces.Add(roster); bytes += entryBytes;
+                if (++visited == BatchSize) { visited = 0; yield return null; }
+            }
+            if (bodies.Count > 0) yield return PackBatch(bodies, workforces, bytes);
+        }
         public static void Tick(float dt, Action<NetMessage> broadcast)
         {
             if (!IsActive() || IsGuest() || broadcast == null) return;
@@ -284,7 +343,8 @@ namespace IFZ.ModPack
                 || Math.Abs(a.ProductionLimit - b.ProductionLimit) >= 0.002f
                 || Math.Abs(a.RepairProgress - b.RepairProgress) >= 0.002f || RepairCostsChanged(a, b)
                 || WorkLedgerChanged(a.RepairRemaining, b.RepairRemaining) || WorkLedgerChanged(a.RepairTotal, b.RepairTotal)
-                || WorkLedgerChanged(a.RepairUsed, b.RepairUsed) || WorkLedgerChanged(a.RepairCrates, b.RepairCrates);
+                || WorkLedgerChanged(a.RepairUsed, b.RepairUsed) || WorkLedgerChanged(a.RepairCrates, b.RepairCrates)
+                || NetWorkOrders.Changed(a.Workforce, b.Workforce);
         }
         private static bool RepairCostsChanged(State a, State b)
         {
@@ -299,7 +359,8 @@ namespace IFZ.ModPack
             foreach (var cost in a) { int previous; if (!b.TryGetValue(cost.Key, out previous) || cost.Value != previous) return true; }
             return false;
         }
-        private static State Describe(object structure)
+        private static State Describe(object structure) { return DescribeCaptured(structure, null, false); }
+        private static State DescribeCaptured(object structure, List<NetWorkOrders.WorkState> workforce, bool captured)
         {
             if (!GameBridge.Alive(structure)) return null;
             string key = Key(structure);
@@ -307,6 +368,7 @@ namespace IFZ.ModPack
             object work = GameBridge.Member(structure, "ProductionWork"), repair = GameBridge.Member(structure, "RepairWork");
             object machine = GameBridge.Member(structure, "StateMachine");
             var state = new State { Key = key, Draft = Id(GameBridge.Member(structure, "Draft")),
+                Workforce = captured ? workforce : NetWorkOrders.Describe(structure),
                 Current = Id(GameBridge.Member(work, "ProductionData")), Next = Id(GameBridge.Member(work, "NextProductionData")),
                 Time = Number(work, "CurrentProductionTime"), ProductionProgress = Number(work, "Progress"),
                 ProductionLimit = Number(work, "ProductionLimit"),
@@ -334,22 +396,42 @@ namespace IFZ.ModPack
         private static List<NetMessage> Pack(List<State> states)
         {
             var packets = new List<NetMessage>();
-            for (int start = 0; start < states.Count; start += BatchSize)
+            var bodies = new List<byte[]>(); var workforces = new List<byte[]>();
+            int bytes = 4;
+            foreach (State s in states)
             {
-                int count = Math.Min(BatchSize, states.Count - start); var writer = new NetWriter().U16((ushort)count);
-                for (int i = start; i < start + count; i++)
-                {
-                    State s = states[i]; writer.Text(s.Key).Text(s.Draft).Bool(s.HasProduction).Text(s.Current).Text(s.Next)
-                        .F32(s.Time).F32(s.ProductionProgress).F32(s.ProductionLimit)
-                        .U8(s.RepairState).F32(s.RepairProgress).Bool(s.CanCancel).F32(s.Hp)
-                        .U16((ushort)s.RepairCosts.Count);
-                    foreach (var cost in s.RepairCosts) writer.Text(cost.Key).F32(cost.Value);
-                    PackWorkLedger(writer, s.RepairRemaining); PackWorkLedger(writer, s.RepairTotal); PackWorkLedger(writer, s.RepairUsed);
-                    PackWorkLedger(writer, s.RepairCrates);
-                }
-                packets.Add(new NetMessage(NetMsg.StructureState, writer.Build()));
+                // The workforce is an independent extension: a production/repair-only
+                // snapshot never fabricates an empty authoritative worker roster.
+                var workforce = new NetWriter().Text(s.Key); NetWorkOrders.WriteStates(workforce, s.Workforce);
+                byte[] body = EncodeBody(s), workers = workforce.Build();
+                int entryBytes = checked(body.Length + workers.Length);
+                if ((long)entryBytes + 4 >= NetLink.MaxFrameBytes)
+                    throw new InvalidOperationException("Native structure workforce exceeds the transport frame limit");
+                if (bodies.Count > 0 && (bodies.Count >= BatchSize || (long)bytes + entryBytes > PreferredPacketBytes))
+                { packets.Add(PackBatch(bodies, workforces, bytes)); bodies.Clear(); workforces.Clear(); bytes = 4; }
+                bodies.Add(body); workforces.Add(workers); bytes += entryBytes;
             }
+            if (bodies.Count > 0) packets.Add(PackBatch(bodies, workforces, bytes));
             return packets;
+        }
+        private static byte[] EncodeBody(State s)
+        {
+            var writer = new NetWriter().Text(s.Key).Text(s.Draft).Bool(s.HasProduction).Text(s.Current).Text(s.Next)
+                .F32(s.Time).F32(s.ProductionProgress).F32(s.ProductionLimit).U8(s.RepairState)
+                .F32(s.RepairProgress).Bool(s.CanCancel).F32(s.Hp).U16((ushort)s.RepairCosts.Count);
+            foreach (var cost in s.RepairCosts) writer.Text(cost.Key).F32(cost.Value);
+            PackWorkLedger(writer, s.RepairRemaining); PackWorkLedger(writer, s.RepairTotal); PackWorkLedger(writer, s.RepairUsed);
+            PackWorkLedger(writer, s.RepairCrates); return writer.Build();
+        }
+        private static NetMessage PackBatch(List<byte[]> bodies, List<byte[]> workforces, int bytes)
+        {
+            using (var stream = new MemoryStream(bytes))
+            using (var writer = new BinaryWriter(stream))
+            {
+                writer.Write((ushort)bodies.Count); foreach (byte[] body in bodies) writer.Write(body);
+                writer.Write((ushort)workforces.Count); foreach (byte[] workforce in workforces) writer.Write(workforce);
+                writer.Flush(); return new NetMessage(NetMsg.StructureState, stream.ToArray());
+            }
         }
         private static void PackWorkLedger(NetWriter writer, Dictionary<string, int> ledger)
         { writer.U16((ushort)ledger.Count); foreach (var entry in ledger) writer.Text(entry.Key).I32(entry.Value); }
@@ -414,11 +496,31 @@ namespace IFZ.ModPack
                 }
                 decoded.Add(s);
             }
+            if (reader.HasMore())
+            {
+                int workStructures = reader.U16();
+                if (workStructures != decoded.Count) throw new InvalidOperationException("invalid workforce structure count");
+                var keys = new HashSet<string>(StringComparer.Ordinal);
+                for (int i = 0; i < workStructures; i++)
+                {
+                    string key = reader.Text(); State target = decoded.Find(s => s.Key == key);
+                    if (target == null || !keys.Add(key)) throw new InvalidOperationException("invalid workforce structure");
+                    target.Workforce = NetWorkOrders.ReadStates(reader);
+                }
+            }
             if (reader.HasMore()) throw new InvalidOperationException("unexpected structure state tail");
+            int additions = 0; var incoming = new HashSet<string>(StringComparer.Ordinal);
             foreach (State s in decoded)
             {
+                if (!incoming.Add(s.Key)) throw new InvalidOperationException("duplicate structure state");
+                if (!Removed.ContainsKey(s.Key) && !Pending.ContainsKey(s.Key)) additions++;
+            }
+            if (additions > MaxStates - Pending.Count) throw new InvalidOperationException("too many pending structures");
+            foreach (State s in decoded)
+            {
+                if (Removed.ContainsKey(s.Key)) continue;
                 if (!Pending.ContainsKey(s.Key))
-                { if (Pending.Count >= MaxStates) throw new InvalidOperationException("too many pending structures"); PendingKeys.Enqueue(s.Key); }
+                    PendingKeys.Enqueue(s.Key);
                 Pending[s.Key] = s;
             }
         }
@@ -445,12 +547,13 @@ namespace IFZ.ModPack
             foreach (object structure in Structures())
             {
                 string key = Key(structure);
-                if (string.IsNullOrEmpty(key) || NetCoop.OwnerOfStructure(structure) == null || ambiguous.Contains(key)) continue;
+                if (string.IsNullOrEmpty(key) || ambiguous.Contains(key) || Removed.ContainsKey(key)) continue;
                 if (CandidateIndex.ContainsKey(key)) { CandidateIndex.Remove(key); ambiguous.Add(key); continue; }
                 CandidateIndex[key] = structure;
             }
             candidates.AddRange(CandidateIndex.Values);
             _candidates = candidates;
+            NetWorkOrders.Prune(CandidateIndex);
             var retired = new List<string>();
             foreach (string key in Last.Keys) if (!CandidateIndex.ContainsKey(key)) retired.Add(key);
             foreach (string key in retired) Last.Remove(key);
@@ -483,6 +586,7 @@ namespace IFZ.ModPack
                     object previous = GameBridge.Member(structure, "RepairWork");
                     IDictionary used = GameBridge.Member(previous, "UsedResources") as IDictionary;
                     if (used != null) used.Clear();
+                    NetWorkOrders.ClearReplicaWorkers(previous);
                     Invoke(previous, "DeleteWork");
                 }
                 // A native saved ruined/repairing structure may not retain its deleted production work.
@@ -524,7 +628,7 @@ namespace IFZ.ModPack
                     RepairDisplays[state.Key] = new RepairPresentation { Structure = structure, Work = repair, State = state };
                 else RepairDisplays.Remove(state.Key);
                 RefreshPanels(structure, refreshProduction);
-                return true;
+                return NetWorkOrders.Apply(structure, state.Workforce);
             }
             catch (Exception e) { ModPackLog.Warn("structure mirror: " + e.Message); return false; }
             finally { _mirror--; }
@@ -538,6 +642,7 @@ namespace IFZ.ModPack
             // Gate animation, Tower capacity and Farmland's crop-progress subscription.
             IDictionary used = GameBridge.Member(work, "UsedResources") as IDictionary;
             if (used != null) used.Clear();
+            NetWorkOrders.ClearReplicaWorkers(work);
             Invoke(work, "SetProgress", 1f, true);
             Write(work, "_isDone", true);
             Invoke(structure, "OnConstructionDone", work);
@@ -610,28 +715,67 @@ namespace IFZ.ModPack
             object state = Enum.Parse(method.GetParameters()[0].ParameterType, name);
             method.Invoke(machine, method.GetParameters().Length == 2 ? new[] { state, (object)false } : new[] { state });
         }
-        private static List<object> Structures()
+        private static List<object> Structures(bool ownedOnly = true)
         {
             var result = new List<object>(); var seen = new HashSet<object>();
-            if (Snapshot != null) { CollectOwned(Snapshot(), result, seen); return result; }
+            if (Snapshot != null) { CollectOwned(Snapshot(), result, seen, ownedOnly); return result; }
             object router = GameBridge.Resolve("Gameplay.ObjectOnMap.PlaceableObjectsController");
             foreach (string field in Controllers)
             {
                 object controller = GameBridge.Member(router, field);
                 if (controller == null && field == "BuildingsController") controller = GameBridge.Resolve("Controllers.BuildingsController");
+                // Native Buildings includes the whole city. Its ID dictionary also retains
+                // construction, repair and ruin states that AdaptedBuildings deliberately drops.
+                IDictionary indexed = field == "BuildingsController"
+                    ? GameBridge.Member(controller, "BuildingsToId") as IDictionary : null;
+                if (indexed != null)
+                { CollectIndexedBuildings(indexed, result, seen, ownedOnly); continue; }
                 IEnumerable items = (GameBridge.Member(controller, "Objects") ?? GameBridge.Member(controller, "Buildings")
                     ?? GameBridge.Member(controller, "Gates")) as IEnumerable;
-                CollectOwned(items, result, seen);
+                CollectOwned(items, result, seen, ownedOnly);
             }
             return result;
         }
-        private static void CollectOwned(IEnumerable items, List<object> result, HashSet<object> seen)
+        private static void CollectIndexedBuildings(IDictionary indexed, List<object> result, HashSet<object> seen, bool ownedOnly)
+        {
+            Dictionary<string, string> owners = NetCoop.ExportStructureOwners();
+            foreach (NetBases.Base home in NetBases.All)
+                if (!string.IsNullOrEmpty(home.Key) && !owners.ContainsKey(home.Key)) owners.Add(home.Key, home.Owner);
+            foreach (string key in owners.Keys)
+            {
+                if (ownedOnly && result.Count >= MaxStates) break;
+                long id; if (!long.TryParse(key, out id)) continue;
+                object structure = indexed[id];
+                // The baseline iterator performs ownership/ID reflection after its own
+                // per-frame yield; collecting references here must not bypass that budget.
+                if (GameBridge.Alive(structure) && (!ownedOnly || NetCoop.OwnerOfStructure(structure) != null)
+                    && seen.Add(structure)) result.Add(structure);
+            }
+        }
+        internal static object FindOwnedStructure(string key)
+        { RefreshCandidates(); object structure; return CandidateIndex.TryGetValue(key, out structure) && GameBridge.Alive(structure) ? structure : null; }
+        internal static void PublishWorkChanges(object source, bool all)
+        {
+            if (Broadcast == null) return;
+            var changed = new List<State>();
+            RefreshCandidates();
+            foreach (object structure in _candidates)
+            {
+                if (!ReferenceEquals(structure, source) && (!all || NetCoop.OwnerOfStructure(structure) != NetCoop.CurrentOwner
+                    || Id(GameBridge.Member(structure, "Draft")) != Id(GameBridge.Member(source, "Draft")))) continue;
+                State state = Describe(structure), previous;
+                if (state != null && (!Last.TryGetValue(state.Key, out previous) || Changed(state, previous)))
+                { changed.Add(state); Remember(state); }
+            }
+            foreach (NetMessage message in Pack(changed)) Broadcast(message);
+        }
+        private static void CollectOwned(IEnumerable items, List<object> result, HashSet<object> seen, bool ownedOnly)
         {
             if (items == null) return;
             foreach (object item in items)
             {
-                if (result.Count >= MaxStates) break;
-                if (GameBridge.Alive(item) && NetCoop.OwnerOfStructure(item) != null && seen.Add(item)) result.Add(item);
+                if (ownedOnly && result.Count >= MaxStates) break;
+                if (GameBridge.Alive(item) && (!ownedOnly || NetCoop.OwnerOfStructure(item) != null) && seen.Add(item)) result.Add(item);
             }
         }
         private static object Find(List<object> structures, string key)

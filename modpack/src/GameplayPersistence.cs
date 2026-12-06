@@ -19,6 +19,7 @@ namespace IFZ.ModPack
         public VeteranProgress Veterancy;
         public SpecializationProgress Specialization;
         public FactionProgress Faction;
+        public Dictionary<string, FactionProgress> FactionColonies;
         public MinefieldProgress Minefield;
         public SecurityProgress Security;
         public ContractProgress Contracts;
@@ -126,6 +127,7 @@ namespace IFZ.ModPack
         private const string NativeSnapshotFileName = "IFZ.ModPack.snapshot";
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
         private static readonly AsyncLocal<PendingSave> CurrentSave = new AsyncLocal<PendingSave>();
+        private static readonly AsyncLocal<WorkLoadScope> CurrentWorkLoad = new AsyncLocal<WorkLoadScope>();
         private static readonly object SaveGuardLock = new object();
         private static readonly HashSet<PendingSave> InFlightSaves = new HashSet<PendingSave>();
         private static ModPackConfig _config;
@@ -135,6 +137,23 @@ namespace IFZ.ModPack
         private static bool _wasGameStarted, _observedWorldBoundary;
         private static FieldInfo _gameStartedField;
         private static int _generation;
+        private static int _workLoadGeneration;
+        public static bool NativeWorkRestoreBound { get; private set; }
+        internal static bool RestoringNativeWorkforce
+        {
+            get
+            {
+                WorkLoadScope scope = CurrentWorkLoad.Value;
+                return _config != null && _config.Enabled && scope != null
+                    && scope.Generation == Volatile.Read(ref _workLoadGeneration);
+            }
+        }
+
+        private sealed class WorkLoadScope
+        {
+            public WorkLoadScope Previous;
+            public int Generation;
+        }
 
         private sealed class PendingSave
         {
@@ -145,6 +164,7 @@ namespace IFZ.ModPack
             public string PreviousDirectory, CommittedDirectory;
             public int Generation, Consumed, Finished;
             public Action CompleteSaveNotice;
+            public Exception CaptureError;
         }
 
         private sealed class SaveScope
@@ -193,6 +213,7 @@ namespace IFZ.ModPack
         public static int Apply(ModPackConfig config)
         {
             RemoveHooks();
+            NativeWorkRestoreBound = false;
             _config = config;
             if (config == null || !config.Enabled) { RemoveAll(); return 0; }
             CacheRoots();
@@ -244,7 +265,64 @@ namespace IFZ.ModPack
                 }
             }
             if (applied < 10) ModPackLog.Warn("gameplay persistence: native save hooks incomplete (" + applied + "/10)");
+            Type serializer = ReflectionUtil.FindType("Serialization.SaveLoaders.WorkSerializer");
+            const BindingFlags instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            MethodInfo load = serializer == null ? null : serializer.GetMethod("Load", instance, null, Type.EmptyTypes, null);
+            MethodInfo prepare = serializer == null ? null : serializer.GetMethod("GetWorkBase", instance);
+            PropertyInfo capacity = prepare == null ? null : prepare.ReturnType.GetProperty("MaxWorkers", instance);
+            Type workers = ReflectionUtil.FindType("Gameplay.Units.Workers.WorkSystem.WorkController");
+            MethodInfo automatic = workers == null ? null : workers.GetMethod("AssignWorker", instance);
+            if (load != null && load.ReturnType == typeof(Task) && prepare != null && prepare.GetParameters().Length == 1
+                && serializer.GetField("_gameCustomize", instance) != null
+                && capacity != null && capacity.PropertyType == typeof(int) && capacity.CanWrite
+                && automatic != null && automatic.ReturnType == typeof(void) && automatic.GetParameters().Length == 1)
+            {
+                applied += Patch(load, "NativeWorkLoadPrefix", "NativeWorkLoadPostfix", "NativeWorkLoadFinalizer");
+                applied += Patch(prepare, null, "NativeWorkPreparedPostfix");
+                applied += Patch(automatic, "NativeAutomaticAssignmentPrefix", null);
+                NativeWorkRestoreBound = true;
+            }
+            else ModPackLog.Warn("gameplay persistence: native workforce restore hooks incomplete");
             return applied;
+        }
+
+        public static void NativeWorkLoadPrefix(out object __state)
+        {
+            __state = null;
+            if (_config == null || !_config.Enabled) return;
+            var scope = new WorkLoadScope { Previous = CurrentWorkLoad.Value, Generation = Volatile.Read(ref _workLoadGeneration) };
+            CurrentWorkLoad.Value = scope;
+            __state = scope;
+        }
+
+        public static void NativeWorkLoadPostfix(object __state)
+        {
+            // The native async body keeps its captured scope; only its caller is restored here.
+            WorkLoadScope scope = __state as WorkLoadScope;
+            if (scope != null) CurrentWorkLoad.Value = scope.Previous;
+        }
+
+        public static Exception NativeWorkLoadFinalizer(Exception __exception, object __state)
+        {
+            NativeWorkLoadPostfix(__state);
+            return __exception;
+        }
+
+        public static bool NativeAutomaticAssignmentPrefix() { return !RestoringNativeWorkforce; }
+
+        public static void NativeWorkPreparedPostfix(object __instance, object __0, object __result)
+        {
+            if (!RestoringNativeWorkforce || __result == null) return;
+            object mode = GameBridge.Member(GameBridge.Member(__instance, "_gameCustomize"), "WorkManagement");
+            if (!(mode is int)) throw new InvalidOperationException("Native work management binding unavailable during restore");
+            if ((int)mode != 1) return;
+            object saved = GameBridge.Member(__0, "MaxWorkers");
+            if (!(saved is int) || (int)saved < 0) throw new InvalidDataException("Invalid saved native worker capacity");
+            PropertyInfo capacity = __result.GetType().GetProperty("MaxWorkers", BindingFlags.Instance | BindingFlags.Public);
+            if (capacity == null || capacity.PropertyType != typeof(int) || !capacity.CanWrite)
+                throw new InvalidOperationException("Native worker capacity setter unavailable during restore");
+            // Keep the native setter's notifications while the loader still owns assignment.
+            capacity.SetValue(__result, saved, null);
         }
 
         private static int Patch(MethodBase target, string prefix, string postfix, string finalizer = null)
@@ -282,21 +360,30 @@ namespace IFZ.ModPack
                     pending.CompleteSaveNotice = NetPatches.BeginHostSaveNotice();
                     lock (SaveGuardLock) InFlightSaves.Add(pending);
                 }
-                catch (Exception e) { ModPackLog.Warn("save roots could not be resolved: " + e.Message); }
+                catch (Exception e)
+                {
+                    pending.CaptureError = e;
+                    ModPackLog.Warn("save roots could not be resolved: " + e.Message);
+                }
                 try
                 {
                     float now = GameBridge.Now;
                     var progress = new GameplayProgress
                     {
                         Infection = InfectionControl.Capture(now), Veterancy = VeterancyControl.Capture(now),
-                        Specialization = SpecControl.Capture(), Faction = FactionControl.Capture(),
+                        Specialization = SpecControl.Capture(), Faction = FactionControl.CaptureFor(GameplayColonies.HostOwner),
+                        FactionColonies = FactionControl.CaptureAll(),
                         Minefield = MinefieldControl.Capture(now),
                         Security = SecurityPatches.Capture(), Contracts = ContractBoard.Capture()
                     };
                     Validate(progress);
                     if (pending != null) pending.Progress = progress;
                 }
-                catch (Exception e) { ModPackLog.Warn("gameplay progress snapshot failed: " + e.Message); }
+                catch (Exception e)
+                {
+                    if (pending.CaptureError == null) pending.CaptureError = e;
+                    ModPackLog.Warn("gameplay progress snapshot failed: " + e.Message);
+                }
                 try
                 {
                     if (pending != null && NetPatches.WorldAuthority)
@@ -306,7 +393,11 @@ namespace IFZ.ModPack
                         else pending.ClearCoopSnapshot = true;
                     }
                 }
-                catch (Exception e) { ModPackLog.Warn("co-op snapshot failed: " + e.Message); }
+                catch (Exception e)
+                {
+                    if (pending.CaptureError == null) pending.CaptureError = e;
+                    ModPackLog.Warn("co-op snapshot failed: " + e.Message);
+                }
             }
             CurrentSave.Value = pending;
         }
@@ -420,6 +511,10 @@ namespace IFZ.ModPack
         {
             PendingSave pending = CurrentSave.Value;
             if (pending == null) return; // Save-info renames outside SaveGame retain native behavior.
+            // SaveGame catches this before deleting the previous native checkpoint.
+            if (pending.CaptureError != null)
+                throw new InvalidDataException("The mod snapshot could not be captured; the previous save was preserved",
+                    pending.CaptureError);
             string temporary = Path.GetFullPath(dirPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
             if (pending.Generation != Volatile.Read(ref _generation) || pending.TempRoot == null
                 || !string.Equals(Path.GetDirectoryName(temporary), pending.TempRoot, StringComparison.OrdinalIgnoreCase))
@@ -741,7 +836,8 @@ namespace IFZ.ModPack
                 if (config.Infection != null && config.Infection.Enabled) InfectionControl.Restore(progress.Infection, index, now);
                 if (config.Veterancy != null && config.Veterancy.Enabled) VeterancyControl.Restore(progress.Veterancy, index, now);
                 if (config.Specialization != null && config.Specialization.Enabled) SpecControl.Restore(progress.Specialization, index);
-                if (config.Faction != null && config.Faction.Enabled) FactionControl.Restore(progress.Faction, day, config.Faction);
+                if (config.Faction != null && config.Faction.Enabled)
+                    FactionControl.RestoreAll(progress.FactionColonies, progress.Faction, day, config.Faction);
                 if (config.Minefield != null && config.Minefield.Enabled) MinefieldControl.Restore(progress.Minefield, now);
                 if (config.Security != null && config.Security.Enabled) SecurityPatches.Restore(progress.Security, day, config.Security);
                 if (config.Contracts != null && config.Contracts.Enabled) ContractBoard.Restore(progress.Contracts, now, day, config.Contracts);
@@ -773,6 +869,8 @@ namespace IFZ.ModPack
 
         public static void ResetSession()
         {
+            Interlocked.Increment(ref _workLoadGeneration);
+            CurrentWorkLoad.Value = null;
             Interlocked.Exchange(ref _pendingSaveError, null);
             // Only a native world boundary retires outstanding save identities. Loading
             // sidecar state into the same world must not release its active save guard.
@@ -864,18 +962,19 @@ namespace IFZ.ModPack
                 if (entry == null || !IdValid(entry.Id, ids) || entry.RangedKills < 0 || entry.MeleeKills < 0
                     || entry.Hits < 0 || entry.Role < 0 || entry.Role > 3)
                     throw new InvalidDataException("Invalid specialization character");
-            if (faction.Factions == null || faction.Factions.Count > 3 || faction.LastDay < -1 || faction.LastDemandDay < -1
-                || faction.DemandFaction < 0 || faction.DemandFaction > 3 || faction.DemandExpiresOnDay < -1
-                || faction.Conceded < 0 || faction.Refused < 0 || faction.Suppressed < 0 || faction.StrikeDays < 0
-                || (faction.DemandFaction != 0 && (faction.LastDemandDay < 0 || faction.DemandExpiresOnDay <= faction.LastDemandDay)))
-                throw new InvalidDataException("Invalid faction progress");
-            int mask = 0;
-            foreach (FactionProgressEntry entry in faction.Factions)
+            ValidateFaction(faction);
+            if (data.FactionColonies != null)
             {
-                if (entry == null || entry.Faction < 1 || entry.Faction > 3 || !Finite(entry.Loyalty)
-                    || entry.Loyalty < 0f || entry.Loyalty > 1f || entry.ComplianceUntilDay < 0
-                    || (mask & (1 << entry.Faction)) != 0) throw new InvalidDataException("Invalid faction state");
-                mask |= 1 << entry.Faction;
+                if (data.FactionColonies.Count > NetPeerRegistry.MaxHistoricalPeers)
+                    throw new InvalidDataException("Too many faction colonies");
+                foreach (KeyValuePair<string, FactionProgress> colony in data.FactionColonies)
+                {
+                    int seat;
+                    if (colony.Key == null || colony.Key.Length < 2 || colony.Key[0] != 'p'
+                        || !int.TryParse(colony.Key.Substring(1), out seat) || seat < 0
+                        || colony.Key != "p" + seat) throw new InvalidDataException("Invalid faction colony owner");
+                    ValidateFaction(colony.Value);
+                }
             }
             MinefieldProgress mines = data.Minefield;
             if (mines != null)
@@ -912,6 +1011,23 @@ namespace IFZ.ModPack
             }
         }
 
+        private static void ValidateFaction(FactionProgress faction)
+        {
+            if (faction == null || faction.Factions == null || faction.Factions.Count > 3 || faction.LastDay < -1 || faction.LastDemandDay < -1
+                || faction.DemandFaction < 0 || faction.DemandFaction > 3 || faction.DemandExpiresOnDay < -1
+                || faction.Conceded < 0 || faction.Refused < 0 || faction.Suppressed < 0 || faction.StrikeDays < 0
+                || (faction.DemandFaction != 0 && (faction.LastDemandDay < 0 || faction.DemandExpiresOnDay <= faction.LastDemandDay)))
+                throw new InvalidDataException("Invalid faction progress");
+            int mask = 0;
+            foreach (FactionProgressEntry entry in faction.Factions)
+            {
+                if (entry == null || entry.Faction < 1 || entry.Faction > 3 || !Finite(entry.Loyalty)
+                    || entry.Loyalty < 0f || entry.Loyalty > 1f || entry.ComplianceUntilDay < 0
+                    || (mask & (1 << entry.Faction)) != 0) throw new InvalidDataException("Invalid faction state");
+                mask |= 1 << entry.Faction;
+            }
+        }
+
         private static void RemoveHooks()
         {
             try { Harmony.UnpatchAll(HarmonyId); }
@@ -921,6 +1037,7 @@ namespace IFZ.ModPack
         public static void RemoveAll()
         {
             RemoveHooks();
+            NativeWorkRestoreBound = false;
             _config = null; _loadingDirectory = null;
             Interlocked.Exchange(ref _pendingSaveError, null);
             _wasGameStarted = _observedWorldBoundary = false; _gameStartedField = null;

@@ -182,6 +182,7 @@ namespace IFZ.ModPack
             public byte Kind;
             public byte Count;
             public int Tick;
+            public int PreviousTick;
             public float X, Z;          // metres at Tick
             public float Px, Pz;        // metres at Tick-1 (previous)
         }
@@ -196,6 +197,8 @@ namespace IFZ.ModPack
         {
             NetReader r = new NetReader(msg.Payload);
             int tick = r.I32();
+            if (tick <= _latestTick) return;
+            _latestTick = tick;
             int moved = (int)r.Var();
             for (int i = 0; i < moved && r.HasMore(); i++)
             {
@@ -223,6 +226,7 @@ namespace IFZ.ModPack
         {
             NetReader r = new NetReader(msg.Payload);
             int tick = r.I32();
+            if (tick < _latestTick) return;
             int n = (int)r.Var();
             _tracks.Clear();
             for (int i = 0; i < n && r.HasMore(); i++)
@@ -237,6 +241,7 @@ namespace IFZ.ModPack
                     Kind = kind,
                     Count = count,
                     Tick = tick,
+                    PreviousTick = tick,
                     X = x,
                     Z = z,
                     Px = x,
@@ -254,12 +259,13 @@ namespace IFZ.ModPack
             {
                 // first sighting: no history, so the "previous" sample equals the
                 // current one and interpolation can never drag it toward the origin
-                t = new Track { Px = x, Pz = z };
+                t = new Track { Px = x, Pz = z, PreviousTick = tick };
             }
             else
             {
                 t.Px = t.X;
                 t.Pz = t.Z;
+                t.PreviousTick = t.Tick;
             }
             t.X = x;
             t.Z = z;
@@ -286,8 +292,8 @@ namespace IFZ.ModPack
             if (t.Tick >= _latestTick)
             {
                 // blend inside the newest sample pair, then extrapolate
-                int prevTick = t.Tick - 1;
-                float alpha = r - prevTick;
+                int interval = Math.Max(1, t.Tick - t.PreviousTick);
+                float alpha = (r - t.PreviousTick) / interval;
                 if (alpha <= 0f) { x = t.Px; z = t.Pz; return true; }
                 if (alpha <= 1f)
                 {
@@ -295,10 +301,10 @@ namespace IFZ.ModPack
                     z = t.Pz + (t.Z - t.Pz) * alpha;
                     return true;
                 }
-                float ext = alpha - 1f;
+                float ext = r - t.Tick;
                 if (ext > ExtrapolateTicks) return false;
-                x = t.X + (t.X - t.Px) * ext;
-                z = t.Z + (t.Z - t.Pz) * ext;
+                x = t.X + (t.X - t.Px) * ext / interval;
+                z = t.Z + (t.Z - t.Pz) * ext / interval;
                 return true;
             }
             // no updates since: the unit is standing still where it was last seen

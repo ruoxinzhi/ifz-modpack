@@ -116,6 +116,15 @@ namespace IFZ.ModPack
 
         private static int SweepHeavyComponents(PerformanceSection p, bool log)
         {
+            List<UnityEngine.Object> destroyed = null;
+            foreach (UnityEngine.Object component in Disabled.Keys)
+                if (component == null)
+                {
+                    if (destroyed == null) destroyed = new List<UnityEngine.Object>();
+                    destroyed.Add(component);
+                }
+            if (destroyed != null)
+                foreach (UnityEngine.Object component in destroyed) Disabled.Remove(component);
             int applied = 0;
             if (p.DisableComponents == null) return 0;
             foreach (string typeName in p.DisableComponents)

@@ -149,17 +149,37 @@ namespace IFZ.ModPack
         public int ComplianceUntilDay;
     }
 
-    /// <summary>Colony-wide faction ledger. Single instance, reset on reload/uninstall.</summary>
+    /// <summary>Independent colony ledgers; native player fraction does not imply shared politics.</summary>
     public static class FactionControl
     {
-        private static readonly Dictionary<Faction, FactionState> States =
-            new Dictionary<Faction, FactionState>();
-
-        private static int _lastDay = -1;
-        private static int _lastDemandDay = -1;
-        private static Faction _demandFaction = Faction.None;
-        private static int _demandExpiresOnDay = -1;
-        private static int _conceded, _refused, _suppressed, _strikeDays;
+        private sealed class Ledger
+        {
+            internal readonly Dictionary<Faction, FactionState> States = new Dictionary<Faction, FactionState>();
+            internal int LastDay = -1, LastDemandDay = -1, DemandExpiresOnDay = -1;
+            internal Faction DemandFaction;
+            internal int Conceded, Refused, Suppressed, StrikeDays;
+        }
+        private static readonly Dictionary<string, Ledger> Colonies = new Dictionary<string, Ledger>(StringComparer.Ordinal);
+        [ThreadStatic] private static string _owner;
+        private static string Owner { get { return _owner ?? GameplayColonies.LocalOwner; } }
+        private static Ledger Current
+        {
+            get
+            {
+                Ledger ledger; string owner = Owner;
+                if (!Colonies.TryGetValue(owner, out ledger)) Colonies[owner] = ledger = new Ledger();
+                return ledger;
+            }
+        }
+        private static Dictionary<Faction, FactionState> States { get { return Current.States; } }
+        private static int _lastDay { get { return Current.LastDay; } set { Current.LastDay = value; } }
+        private static int _lastDemandDay { get { return Current.LastDemandDay; } set { Current.LastDemandDay = value; } }
+        private static Faction _demandFaction { get { return Current.DemandFaction; } set { Current.DemandFaction = value; } }
+        private static int _demandExpiresOnDay { get { return Current.DemandExpiresOnDay; } set { Current.DemandExpiresOnDay = value; } }
+        private static int _conceded { get { return Current.Conceded; } set { Current.Conceded = value; } }
+        private static int _refused { get { return Current.Refused; } set { Current.Refused = value; } }
+        private static int _suppressed { get { return Current.Suppressed; } set { Current.Suppressed = value; } }
+        private static int _strikeDays { get { return Current.StrikeDays; } set { Current.StrikeDays = value; } }
 
         public static int Conceded { get { return _conceded; } }
         public static int Refused { get { return _refused; } }
@@ -170,12 +190,7 @@ namespace IFZ.ModPack
 
         public static void Reset()
         {
-            States.Clear();
-            _lastDay = -1;
-            _lastDemandDay = -1;
-            _demandFaction = Faction.None;
-            _demandExpiresOnDay = -1;
-            _conceded = _refused = _suppressed = _strikeDays = 0;
+            Colonies.Clear(); _owner = null;
         }
 
         public static void Seed(FactionSection s)
@@ -231,8 +246,13 @@ namespace IFZ.ModPack
             if (s == null) return 1f;
             Faction f = FactionOf(character, s);
             if (f == Faction.None) return 1f;
-            FactionState st = Ensure(f, s);
-            return FactionMath.EfficiencyMultiplier(st.Loyalty, st.ComplianceUntilDay > day, s);
+            string keep = _owner; _owner = GameplayColonies.OwnerOf(character);
+            try
+            {
+                FactionState st = Ensure(f, s);
+                return FactionMath.EfficiencyMultiplier(st.Loyalty, st.ComplianceUntilDay > day, s);
+            }
+            finally { _owner = keep; }
         }
 
         /// <summary>Deterministic per-soldier refusal roll; no per-frame randomness.</summary>
@@ -240,12 +260,22 @@ namespace IFZ.ModPack
         {
             if (s == null || character == null || !GameBridge.IsPlayer(character)) return false;
             if (!IsTrue(GameBridge.Member(character, "IsSoldier"))) return false;
-            FactionState st = Ensure(Faction.Soldiers, s);
-            if (st.ComplianceUntilDay > day) return false;
-            if (st.Loyalty >= s.StrikeThreshold) return false;
-            float chance = s.SoldierRefusalChance * (1f - st.Loyalty);
-            if (chance <= 0f) return false;
-            return StableBucket(character) < (int)(chance * 100f);
+            string keep = _owner; _owner = GameplayColonies.OwnerOf(character);
+            try
+            {
+                FactionState st = Ensure(Faction.Soldiers, s);
+                if (st.ComplianceUntilDay > day || st.Loyalty >= s.StrikeThreshold) return false;
+                float chance = s.SoldierRefusalChance * (1f - st.Loyalty);
+                return chance > 0f && StableBucket(character) < (int)(chance * 100f);
+            }
+            finally { _owner = keep; }
+        }
+
+        internal static void OnDayFor(string owner, int day, FactionSection settings)
+        {
+            string keep = _owner; _owner = owner;
+            try { OnDay(day, settings); }
+            finally { _owner = keep; }
         }
 
         /// <summary>Advances recovery, counts strike-days and raises one demand when due.</summary>
@@ -277,6 +307,8 @@ namespace IFZ.ModPack
             foreach (FactionState st in States.Values)
                 if (st.Loyalty < s.StrikeThreshold && st.ComplianceUntilDay <= day) anyStrike = true;
             if (anyStrike) _strikeDays++;
+            if (_demandFaction != Faction.None && day > _demandExpiresOnDay)
+                ResolveRefuse(_demandFaction, s);
 
             if (_demandFaction == Faction.None && day - _lastDemandDay >= s.DaysBetweenDemands)
                 StartDemand(day, s);
@@ -294,35 +326,37 @@ namespace IFZ.ModPack
             _demandFaction = f;
             _lastDemandDay = day;
             _demandExpiresOnDay = expiresOnDay;
+            string owner = Owner;
+            if (owner != GameplayColonies.LocalOwner) return;
 
             Decision d = new Decision
             {
-                Id = "faction_" + f + "_" + day,
+                Id = "faction_" + owner + "_" + f + "_" + day,
                 Title = FactionMath.FactionName(f) + "提出诉求",
                 Body = DemandBody(f),
                 ExpiresOnDay = expiresOnDay,
                 Hint = "逾期视为拒绝。",
-                OnExpire = delegate { ResolveRefuse(f, s); },
-                OnCancel = ClearDemand
+                OnExpire = delegate { ExpireFor(owner, f, day, s); },
+                OnCancel = delegate { CancelFor(owner, f, day); }
             };
             d.Options.Add(new DecisionOption
             {
                 Label = "让步",
                 Detail = "交付 " + FactionMath.DemandCost(f, s).ToString("0.##") + " "
                          + FactionMath.DemandResourceName(f) + "，提高忠诚度。库存不足时视为拒绝。",
-                Resolve = delegate { ResolveConcede(f, s); }
+                Resolve = delegate { ResolveFor(owner, f, day, 0, s); }
             });
             d.Options.Add(new DecisionOption
             {
                 Label = "拒绝",
                 Detail = "保留物资，忠诚度下降。",
-                Resolve = delegate { ResolveRefuse(f, s); }
+                Resolve = delegate { ResolveFor(owner, f, day, 1, s); }
             });
             d.Options.Add(new DecisionOption
             {
                 Label = "压下",
                 Detail = "暂保 " + s.SuppressComplianceDays + " 天服从，忠诚度降幅更大。",
-                Resolve = delegate { ResolveSuppress(f, s); }
+                Resolve = delegate { ResolveFor(owner, f, day, 2, s); }
             });
             DecisionPanel.Push(d);
             ModPackLog.Info("faction demand | " + f + " | day=" + day
@@ -352,7 +386,7 @@ namespace IFZ.ModPack
             FactionState st = Ensure(f, s);
             string resource = FactionMath.DemandResourceId(f);
             float cost = FactionMath.DemandCost(f, s);
-            bool paid = GameBridge.ConsumeResource(resource, cost);
+            bool paid = GameplayColonies.Consume(Owner, resource, cost);
             if (!paid)
             {
                 // A paid option that silently fails is worse than a disabled one: the panel
@@ -395,6 +429,41 @@ namespace IFZ.ModPack
             _demandExpiresOnDay = -1;
         }
 
+        private static void CancelFor(string owner, Faction faction, int issuedDay)
+        {
+            Ledger ledger;
+            if (!Colonies.TryGetValue(owner, out ledger) || ledger.DemandFaction != faction || ledger.LastDemandDay != issuedDay) return;
+            ledger.DemandFaction = Faction.None; ledger.DemandExpiresOnDay = -1;
+        }
+
+        private static void ExpireFor(string owner, Faction faction, int issuedDay, FactionSection settings)
+        {
+            Ledger ledger;
+            if (!Colonies.TryGetValue(owner, out ledger) || ledger.DemandFaction != faction || ledger.LastDemandDay != issuedDay) return;
+            string keep = _owner; _owner = owner;
+            try { ResolveRefuse(faction, settings); }
+            finally { _owner = keep; }
+        }
+
+        internal static string ResolveFor(string owner, Faction faction, int issuedDay, byte choice, FactionSection settings)
+        {
+            Ledger ledger;
+            if (settings == null || !settings.Enabled || !Colonies.TryGetValue(owner, out ledger)
+                || ledger.DemandFaction != faction || faction == Faction.None || ledger.LastDemandDay != issuedDay
+                || GameBridge.Day > ledger.DemandExpiresOnDay || choice > 2)
+                return "这条诉求已失效，请查看最新的派系消息。";
+            string keep = _owner; _owner = owner;
+            try
+            {
+                if (choice == 0) ResolveConcede(faction, settings);
+                else if (choice == 1) ResolveRefuse(faction, settings);
+                else ResolveSuppress(faction, settings);
+                DecisionPanel.RemoveByIdPrefix("faction_" + owner + "_");
+                return null;
+            }
+            finally { _owner = keep; }
+        }
+
         internal static FactionProgress Capture()
         {
             var data = new FactionProgress
@@ -409,14 +478,35 @@ namespace IFZ.ModPack
             return data;
         }
 
+        internal static FactionProgress CaptureFor(string owner)
+        {
+            string keep = _owner; _owner = owner;
+            try { return Capture(); }
+            finally { _owner = keep; }
+        }
+
+        internal static Dictionary<string, FactionProgress> CaptureAll()
+        {
+            var result = new Dictionary<string, FactionProgress>(StringComparer.Ordinal);
+            foreach (string owner in new List<string>(Colonies.Keys)) result[owner] = CaptureFor(owner);
+            return result;
+        }
+
+        internal static void RestoreAll(Dictionary<string, FactionProgress> colonies, FactionProgress legacy, int day, FactionSection settings)
+        {
+            if (colonies == null || colonies.Count == 0)
+                colonies = new Dictionary<string, FactionProgress> { { GameplayColonies.HostOwner, legacy } };
+            foreach (KeyValuePair<string, FactionProgress> colony in colonies)
+            {
+                string keep = _owner; _owner = colony.Key;
+                try { Restore(colony.Value, day, settings); }
+                finally { _owner = keep; }
+            }
+        }
+
         internal static void Restore(FactionProgress data, int day, FactionSection section)
         {
-            _lastDay = data.LastDay; _lastDemandDay = data.LastDemandDay;
-            _conceded = data.Conceded; _refused = data.Refused;
-            _suppressed = data.Suppressed; _strikeDays = data.StrikeDays;
-            foreach (FactionProgressEntry entry in data.Factions)
-                States[(Faction)entry.Faction] = new FactionState
-                { Faction = (Faction)entry.Faction, Loyalty = entry.Loyalty, ComplianceUntilDay = entry.ComplianceUntilDay };
+            LoadLedger(data);
             Seed(section);
             if (data.DemandFaction == 0) return;
             Faction faction = (Faction)data.DemandFaction;
@@ -424,6 +514,25 @@ namespace IFZ.ModPack
                 ResolveRefuse(faction, section);
             else
                 CreateDemand(faction, data.LastDemandDay, data.DemandExpiresOnDay, section);
+        }
+
+        internal static void ApplyRemote(string owner, FactionProgress data)
+        {
+            string keep = _owner; _owner = owner;
+            try { LoadLedger(data); }
+            finally { _owner = keep; }
+        }
+
+        private static void LoadLedger(FactionProgress data)
+        {
+            _lastDay = data.LastDay; _lastDemandDay = data.LastDemandDay;
+            _demandFaction = (Faction)data.DemandFaction; _demandExpiresOnDay = data.DemandExpiresOnDay;
+            _conceded = data.Conceded; _refused = data.Refused;
+            _suppressed = data.Suppressed; _strikeDays = data.StrikeDays;
+            States.Clear();
+            foreach (FactionProgressEntry entry in data.Factions)
+                States[(Faction)entry.Faction] = new FactionState
+                { Faction = (Faction)entry.Faction, Loyalty = entry.Loyalty, ComplianceUntilDay = entry.ComplianceUntilDay };
         }
 
         public static string StatsLine()
@@ -464,7 +573,7 @@ namespace IFZ.ModPack
             return bucket < 0 ? -bucket : bucket;
         }
 
-        private static string DemandBody(Faction f)
+        internal static string DemandBody(Faction f)
         {
             switch (f)
             {
@@ -486,6 +595,7 @@ namespace IFZ.ModPack
         private static FactionSection _s;
 
         public static bool Applied { get { return _applied; } }
+        internal static FactionSection Settings { get { return _s; } }
 
         public static int Apply(ModPackConfig cfg)
         {
@@ -569,9 +679,15 @@ namespace IFZ.ModPack
             if (_applied && _s != null)
             {
                 int day = GameBridge.Day;
-                FactionControl.OnDay(day, _s);
+                foreach (string owner in GameplayColonies.Owners()) FactionControl.OnDayFor(owner, day, _s);
             }
             DecisionPanel.Expire(GameBridge.Day);
+        }
+
+        internal static string ResolveRemote(string owner, Faction faction, int issuedDay, byte choice)
+        {
+            if (!_applied || !NetPatches.WorldAuthority) return "派系系统当前不可用。";
+            return FactionControl.ResolveFor(owner, faction, issuedDay, choice, _s);
         }
 
         public static void EfficiencyPostfix(object __instance, ref float __result)

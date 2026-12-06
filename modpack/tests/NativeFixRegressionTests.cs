@@ -100,7 +100,7 @@ internal static class NativeFixRegressionTests
                 int loads = 0;
                 guest.OnCityInfo += () => loads++;
                 guest.JoinOn(link, small);
-                link.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter()
+                SignedHandshake.Welcome(guest, link.Incoming, new NetMessage(NetMsg.Welcome, new NetWriter()
                     .I32(large).Text("host").I32(1234).I32(5678).I32(15)
                     .Text("p1").I32(1).I32(9).Build()));
                 guest.Tick(0.01f);
@@ -116,7 +116,7 @@ internal static class NativeFixRegressionTests
                 same.OnCityInfo += () => loads++;
                 same.OnSnapshot += message => snapshots++;
                 same.JoinOn(sameLink, large);
-                sameLink.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter()
+                SignedHandshake.Welcome(same, sameLink.Incoming, new NetMessage(NetMsg.Welcome, new NetWriter()
                     .I32(large).Text("host").I32(1234).I32(5678).I32(15).Text("p1").I32(1).I32(9).Build()));
                 sameLink.Incoming.Enqueue(new NetMessage(NetMsg.Snapshot, new byte[0]));
                 same.Tick(0.01f);
@@ -347,7 +347,12 @@ internal static class NativeFixRegressionTests
         public PartialBuilding(Rooms rooms) : base(rooms) { }
         internal Material BuildingMaterialChanger = new Material();
         public PartialHandler PartialBuildingHandler { get; } = new PartialHandler();
+        public float Volume { get; } = 1000f;
         public bool IsDone { get; set; }
+        // Native Structure exposes these from its state machine; the adoption bridge
+        // requires a real active state as well as a non-null work reference.
+        public bool IsConstructing { get { return !IsDone && BuildWork != null && ExtraAdaptationWork == null; } }
+        public bool IsExtraAdapting { get { return !IsDone && ExtraAdaptationWork != null; } }
         public bool CanAdapt { get { return !IsDone; } }
         public bool CanExtraAdapt { get { return IsDone; } }
         public bool IsClaimedByPlayer { get; set; }
@@ -382,6 +387,7 @@ internal static class NativeFixRegressionTests
             var scene = new Zenject.SceneContext();
             scene.Container.Values[typeof(Controllers.BuildingsController)] =
                 new Controllers.BuildingsController { Buildings = new[] { building } };
+            scene.Container.Values[typeof(Controllers.AdaptController)] = new Controllers.AdaptController();
             UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = new UnityEngine.Object[] { scene };
             GameBridge.ClearResolveCache();
             var seatType = typeof(NetTreasury).GetNestedType("Seat", BindingFlags.NonPublic);

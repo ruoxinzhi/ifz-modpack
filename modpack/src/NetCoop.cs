@@ -220,12 +220,24 @@ namespace IFZ.ModPack
             {
                 string keep = _current;
                 bool transferred = false;
+                bool ownershipCommitted = false;
                 try
                 {
                     Enter(newOwner);
-                    transferred = NetTreasury.TransferStructure(c.Native, oldOwner, newOwner);
+                    transferred = NetTreasury.TransferStructure(c.Native, oldOwner, newOwner, delegate {
+                        c.Owner = newOwner;
+                        StructureOwners[key] = newOwner;
+                        OwnershipRevision++;
+                        MarkDirty();
+                        ownershipCommitted = true;
+                    });
                 }
-                catch (Exception e) { ModPackLog.Warn("structure transfer: " + e.Message); }
+                catch (Exception e)
+                {
+                    if (ownershipCommitted)
+                        throw new InvalidOperationException("Structure ownership transferred; native workforce handover failed", e);
+                    ModPackLog.Warn("structure transfer: " + e.Message);
+                }
                 finally { Enter(keep); }
                 if (!transferred)
                 {
@@ -233,10 +245,13 @@ namespace IFZ.ModPack
                     return false;
                 }
             }
-            c.Owner = newOwner;
-            StructureOwners[key] = newOwner;
-            OwnershipRevision++;
-            MarkDirty();
+            if (c.Native == null)
+            {
+                c.Owner = newOwner;
+                StructureOwners[key] = newOwner;
+                OwnershipRevision++;
+                MarkDirty();
+            }
             return true;
         }
 
@@ -306,6 +321,30 @@ namespace IFZ.ModPack
                 foreach (KeyValuePair<string, Colony> kv in Colonies) list.Add(kv.Key);
                 return list;
             }
+        }
+
+        internal static HashSet<string> RecoveryAssetOwners()
+        {
+            var owners = new HashSet<string>(StringComparer.Ordinal);
+            foreach (NetBases.Base home in NetBases.All) owners.Add(home.Owner);
+            foreach (string owner in SquadOwner.Values) owners.Add(owner);
+            foreach (string owner in StructureOwners.Values) owners.Add(owner);
+            foreach (KeyValuePair<string, Colony> entry in Colonies)
+            {
+                Colony colony = entry.Value;
+                if (colony.Jobs.Count > 0 || colony.SquadHandles.Count > 0) owners.Add(entry.Key);
+                foreach (float balance in colony.Ledger.Values)
+                    if (balance != 0f) { owners.Add(entry.Key); break; }
+            }
+            foreach (NetTrade.Convoy convoy in NetTrade.All)
+                if (convoy.State == 0 && convoy.Cargo != null && convoy.Cargo.Count > 0) owners.Add(convoy.Owner);
+            NetPopulation.CollectRecoveryAssetOwners(owners);
+            NetTreasury.CollectRecoveryAssetOwners(owners);
+            NetAdopt.CollectRecoveryAssetOwners(owners);
+            NetAreaWorks.CollectRecoveryAssetOwners(owners);
+            NetVehicleRepairs.CollectRecoveryAssetOwners(owners);
+            foreach (RewardPayment payment in PendingRewards) owners.Add(payment.Owner);
+            return owners;
         }
 
         /// <summary>
@@ -382,17 +421,181 @@ namespace IFZ.ModPack
         }
 
         internal static bool GrantReward(string owner, string resource, float amount)
+        { return GrantReward(owner, resource, amount, null); }
+
+        private static bool GrantReward(string owner, string resource, float amount, Action committed)
         {
             if (string.IsNullOrEmpty(owner)) return false;
             string keep = _current;
             try
             {
                 Enter(owner);
-                if (!NetTreasury.ForceGain(resource, amount)) return false;
+                if (!NetTreasury.ForceGain(resource, amount, delegate
+                {
+                    C.Dirty = true;
+                    if (committed != null) committed();
+                })) return false;
                 C.Dirty = true;
                 return true;
             }
             finally { Enter(keep); }
+        }
+
+        public sealed class RewardPayment
+        {
+            public string Owner, Resource;
+            public float Amount;
+            public int Attempts;
+            public bool Paid;
+            [Newtonsoft.Json.JsonIgnore] internal float RetryAt;
+        }
+        public sealed class RewardBatch
+        {
+            public string Key, Label;
+            public List<RewardPayment> Payments = new List<RewardPayment>();
+        }
+        private static readonly Dictionary<string, RewardBatch> RewardBatches = new Dictionary<string, RewardBatch>(StringComparer.Ordinal);
+        private static readonly List<RewardPayment> PendingRewards = new List<RewardPayment>();
+        private static int _rewardCursor, _rewardGeneration;
+        private static bool _payingRewards, _rewardActionShown;
+        private const int RewardAttempts = 5;
+        private const string RewardAction = "coop_reward_retry";
+
+        internal static void QueueRewards(string key, string label, List<string> owners, string[] pairs)
+        {
+            if (RewardBatches.ContainsKey(key)) return;
+            var batch = new RewardBatch { Key = key, Label = label };
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string owner in owners)
+            {
+                if (string.IsNullOrWhiteSpace(owner) || !seen.Add(owner)) continue;
+                for (int i = 0; i + 1 < pairs.Length; i += 2)
+                {
+                    float amount;
+                    if (string.IsNullOrWhiteSpace(pairs[i]) || !float.TryParse(pairs[i + 1],
+                        System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out amount)
+                        || float.IsNaN(amount) || float.IsInfinity(amount) || amount <= 0f)
+                        throw new ArgumentException("Invalid room reward");
+                    batch.Payments.Add(new RewardPayment { Owner = owner, Resource = NetTreasury.CanonicalId(pairs[i]), Amount = amount });
+                }
+            }
+            RewardBatches.Add(key, batch); PendingRewards.AddRange(batch.Payments); MarkDirty();
+        }
+
+        internal static string RewardSummary(string key)
+        {
+            RewardBatch batch; if (!RewardBatches.TryGetValue(key, out batch)) return "";
+            int paid = 0; foreach (RewardPayment payment in batch.Payments) if (payment.Paid) paid++;
+            return paid == batch.Payments.Count ? "补给已全部到账"
+                : "补给已到账 " + paid + "/" + batch.Payments.Count + " 笔，未到账部分已保留";
+        }
+
+        internal static void TrimCompletedRewards(string prefix)
+        {
+            var remove = new List<string>();
+            foreach (var pair in RewardBatches)
+            {
+                if (!pair.Key.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                bool complete = true; foreach (RewardPayment payment in pair.Value.Payments) if (!payment.Paid) complete = false;
+                if (complete) remove.Add(pair.Key);
+            }
+            foreach (string key in remove) RewardBatches.Remove(key);
+            if (remove.Count > 0) MarkDirty();
+        }
+
+        public static void RetryRewards()
+        {
+            if (_payingRewards || PendingRewards.Count == 0) return;
+            _payingRewards = true; int generation = _rewardGeneration;
+            try
+            {
+                int budget = Math.Min(16, PendingRewards.Count);
+                for (int i = 0; i < budget && PendingRewards.Count > 0; i++)
+                {
+                    if (_rewardCursor >= PendingRewards.Count) _rewardCursor = 0;
+                    RewardPayment payment = PendingRewards[_rewardCursor];
+                    if (payment.Attempts >= RewardAttempts || UnityEngine.Time.unscaledTime < payment.RetryAt)
+                    { _rewardCursor++; continue; }
+                    payment.Attempts++; payment.RetryAt = UnityEngine.Time.unscaledTime + 5f; MarkDirty();
+                    bool paid = GrantReward(payment.Owner, payment.Resource, payment.Amount, delegate
+                    {
+                        payment.Paid = true; PendingRewards.Remove(payment); MarkDirty();
+                    });
+                    if (generation != _rewardGeneration) return;
+                    if (!paid)
+                    {
+                        _rewardCursor++;
+                        ModPackLog.Warn("room reward retained | owner=" + payment.Owner + " resource=" + payment.Resource
+                            + " amount=" + payment.Amount + " attempt=" + payment.Attempts);
+                    }
+                }
+                UpdateRewardAction();
+            }
+            finally { _payingRewards = false; }
+        }
+
+        private static void UpdateRewardAction()
+        {
+            bool stopped = false;
+            foreach (RewardPayment payment in PendingRewards) if (payment.Attempts >= RewardAttempts) { stopped = true; break; }
+            if (!stopped)
+            {
+                if (_rewardActionShown) ModPackHud.HideAction2(RewardAction);
+                _rewardActionShown = false; return;
+            }
+            if (_rewardActionShown) return;
+            _rewardActionShown = true;
+            int generation = _rewardGeneration;
+            ModPackHud.SetStatus("补给暂未到账，记录已保留，可点击重试补给发放。", 20f);
+            ModPackHud.SetAction2(RewardAction, "重试补给发放", delegate
+            {
+                if (generation != _rewardGeneration) return;
+                foreach (RewardPayment payment in PendingRewards) { payment.Attempts = 0; payment.RetryAt = 0f; }
+                _rewardActionShown = false; ModPackHud.HideAction2(RewardAction); MarkDirty(); RetryRewards();
+            });
+        }
+
+        private static List<RewardBatch> ExportRewards()
+        {
+            var result = new List<RewardBatch>();
+            foreach (RewardBatch batch in RewardBatches.Values)
+            {
+                var copy = new RewardBatch { Key = batch.Key, Label = batch.Label };
+                foreach (RewardPayment payment in batch.Payments)
+                    copy.Payments.Add(new RewardPayment { Owner = payment.Owner, Resource = payment.Resource, Amount = payment.Amount,
+                        Attempts = payment.Attempts, Paid = payment.Paid });
+                result.Add(copy);
+            }
+            return result;
+        }
+
+        private static void ImportRewards(List<RewardBatch> saved)
+        {
+            ResetRewards(); if (saved == null) return;
+            foreach (RewardBatch batch in saved)
+            {
+                if (batch == null || string.IsNullOrWhiteSpace(batch.Key) || batch.Payments == null || RewardBatches.ContainsKey(batch.Key))
+                    throw new InvalidDataException("Invalid room reward batch");
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (RewardPayment payment in batch.Payments)
+                {
+                    if (payment == null || string.IsNullOrWhiteSpace(payment.Owner) || string.IsNullOrWhiteSpace(payment.Resource)
+                        || payment.Amount <= 0f || float.IsNaN(payment.Amount) || float.IsInfinity(payment.Amount)
+                        || payment.Attempts < 0 || payment.Attempts > RewardAttempts
+                        || !seen.Add(payment.Owner + "|" + payment.Resource))
+                        throw new InvalidDataException("Invalid room reward payment");
+                    if (!payment.Paid) PendingRewards.Add(payment);
+                }
+                RewardBatches.Add(batch.Key, batch);
+            }
+            UpdateRewardAction();
+        }
+
+        private static void ResetRewards()
+        {
+            RewardBatches.Clear(); PendingRewards.Clear(); _rewardCursor = 0; _rewardGeneration++;
+            _rewardActionShown = false;
+            ModPackHud.HideAction2(RewardAction);
         }
 
         /// <summary>
@@ -738,6 +941,22 @@ namespace IFZ.ModPack
             finally { NetTreasury.Enter(keep); }
         }
 
+        /// <summary>Debit into a caller-owned manifest before native resource notifications can save the world.</summary>
+        internal static bool MoveExact(string from, string to, string resource, float amount, Action committed)
+        {
+            if (string.IsNullOrEmpty(from) || !string.IsNullOrEmpty(to) || string.IsNullOrEmpty(resource)
+                || amount <= 0f || float.IsNaN(amount) || float.IsInfinity(amount)) return false;
+            string keep = _current;
+            try
+            {
+                NetTreasury.Enter(from);
+                if (NetTreasury.Get(resource) + 0.001f < amount) return false;
+                return NetTreasury.TrySpend(resource, amount, delegate
+                { MarkDirty(); if (committed != null) committed(); });
+            }
+            finally { NetTreasury.Enter(keep); }
+        }
+
         /// <summary>Live ledger of one seat, or null. Raiding reads and writes this.</summary>
         public static Dictionary<string, float> LedgerOf(string owner)
         {
@@ -923,7 +1142,8 @@ namespace IFZ.ModPack
             get
             {
                 if (WorldId.Length > 0 || NetPeerRegistry.Count > 1 || NetBases.Count > 0 || StructureOwners.Count > 0 || Colonies.Count > 1
-                    || NetObjective.Current != null || NetObjective.Completed > 0 || NetWar.HasSaveState) return true;
+                    || NetObjective.Current != null || NetObjective.Completed > 0 || RewardBatches.Count > 0 || NetWar.HasSaveState
+                    || NetAreaWorks.HasSaveState || NetVehicleRepairs.HasSaveState) return true;
                 foreach (KeyValuePair<string, Colony> entry in Colonies)
                     if (entry.Key != DefaultOwner || entry.Value.Jobs.Count > 0
                         || entry.Value.SquadHandles.Count > 0 || entry.Value.Ledger.Count > 0) return true;
@@ -951,7 +1171,11 @@ namespace IFZ.ModPack
                 Structures = ExportStructureOwners(),
                 Population = NetPopulation.Export(),
                 Adoptions = NetAdopt.ExportClaims(),
+                AreaWorks = NetAreaWorks.Export(),
+                AreaWorld = NetAreaWorks.ExportWorld(),
+                VehicleOwners = NetVehicleRepairs.ExportOwners(),
                 Objective = NetObjective.Export(),
+                Rewards = ExportRewards(),
                 War = NetWar.Export(),
                 Purses = NetTreasury.CapturePurses()
             };
@@ -1043,11 +1267,20 @@ namespace IFZ.ModPack
                 NetBases.Import(paper.Bases);
                 ImportStructureOwners(paper.Structures);
                 NetPopulation.Import(paper.Population);
+                NetAreaWorks.Import(paper.AreaWorks);
+                NetAreaWorks.ImportWorld(paper.AreaWorld);
+                NetVehicleRepairs.ImportOwners(paper.VehicleOwners);
                 var reservedOwners = new HashSet<string>(Colonies.Keys, StringComparer.Ordinal);
                 foreach (NetBases.SaveData b in NetBases.Export()) reservedOwners.Add(b.Owner);
                 foreach (string owner in StructureOwners.Values) reservedOwners.Add(owner);
+                if (paper.AreaWorks != null)
+                    foreach (NetAreaWorks.SaveData work in paper.AreaWorks) reservedOwners.Add(work.Owner);
+                if (paper.VehicleOwners != null)
+                    foreach (string owner in paper.VehicleOwners.Values) reservedOwners.Add(owner);
                 if (paper.Population?.People != null)
                     foreach (string owner in paper.Population.People.Values) reservedOwners.Add(owner);
+                ImportRewards(paper.Rewards);
+                foreach (RewardPayment payment in PendingRewards) reservedOwners.Add(payment.Owner);
                 NetPeerRegistry.RestoreHistory(paper.Players, reservedOwners);
                 NetAdopt.ImportClaims(paper.Adoptions);
                 NetObjective.Import(paper.Objective);
@@ -1083,12 +1316,16 @@ namespace IFZ.ModPack
             OwnershipRevision++;
             _worldDirty = false;
             _current = DefaultOwner;
+            ResetRewards();
             NetTreasury.ClearSidecarSeats();
             NetBases.Reset();
             NetPeerRegistry.Reset();
             NetPopulation.Reset();
             NetBuild.Reset();
             NetAdopt.Reset();
+            NetAreaWorks.Reset();
+            NetVehicleRepairs.Reset();
+            NetConstructionOrders.Reset();
             NetPact.ImportPairs(null);
             NetPact.RestoreTide(1f);
             NetTrade.Reset();
@@ -1121,6 +1358,7 @@ namespace IFZ.ModPack
 
         public static void Reset()
         {
+            ResetRewards();
             WorldId = "";
             // Every seat, not just the one the context happens to point at: leaving a
             // stale colony behind would hand a reconnecting player someone else's queue.
@@ -1135,6 +1373,9 @@ namespace IFZ.ModPack
             NetTreasury.Reset();
             NetBuild.Reset();
             NetAdopt.Reset();
+            NetAreaWorks.Reset();
+            NetVehicleRepairs.Reset();
+            NetConstructionOrders.Reset();
             Armed = false;
         }
 
@@ -1155,7 +1396,11 @@ namespace IFZ.ModPack
             public Dictionary<string, string> Structures;
             public NetPopulation.SaveData Population;
             public List<NetAdopt.SaveData> Adoptions;
+            public List<NetAreaWorks.SaveData> AreaWorks;
+            public List<NetAreaWorks.WorldData> AreaWorld;
+            public Dictionary<string, string> VehicleOwners;
             public NetObjective.SaveData Objective;
+            public List<RewardBatch> Rewards;
             public NetWar.SaveData War;
             // Peace table. Saved with the colony file because a truce is a property of the
             // room, not of the running process: a reload used to put everyone back to war.

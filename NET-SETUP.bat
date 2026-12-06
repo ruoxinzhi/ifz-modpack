@@ -23,4 +23,6 @@ if not defined TOOL (
 )
 
 %PY% "%TOOL%" %*
+set "IFZ_SETUP_EXIT=%errorlevel%"
 pause
+exit /b %IFZ_SETUP_EXIT%

@@ -107,7 +107,7 @@ internal static class LiveSessionRegressionTests
         offeredSession.JoinOn(offerLink, 0);
         offeredSession.OnCityInfo += delegate { Call("LoadCity", 1234, 5678, 15); };
         Field("_session").SetValue(null, offeredSession);
-        offerLink.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter()
+        SignedHandshake.Welcome(offeredSession, offerLink.Incoming, new NetMessage(NetMsg.Welcome, new NetWriter()
             .I32(42).Text("host").I32(1234).I32(5678).I32(15).Text("p1")
             .I32(2).I32(15).Build()));
         offeredSession.Tick(0.01f);
@@ -125,6 +125,8 @@ internal static class LiveSessionRegressionTests
         IList seats = (IList)Field("_relaySeats").GetValue(null);
         var hostSessions = (List<NetSession>)Field("_hostSessions").GetValue(null);
         object oldHosting = Field("_hosting").GetValue(null);
+        object oldRoomId = Field("_roomId").GetValue(null);
+        string oldWorldId = NetCoop.WorldId;
         try
         {
             relay.Start();
@@ -149,25 +151,26 @@ internal static class LiveSessionRegressionTests
 
             NetPeerRegistry.Reset();
             NetPeerRegistry.Join("host", "live-host");
+            NetCoop.EnsureWorldId();
+            Field("_roomId").SetValue(null, "live-relay-opening");
             guest = new NetSession(NetRole.Client, (string)Call("ModVersion"));
             int snapshots = 0;
             guest.OnSnapshot += delegate { snapshots++; };
             guest.ClientKey = "live-guest";
+            guest.IdentityDirectory = SignedHandshake.DirectoryFor("live-guest");
             guest.JoinOn(NetLink.Accepted(peer), 0);
             guest.Tick(0.01f);
-            Thread.Sleep(30);
-            Call("ServiceRelayHosts");
-            Call("PumpSessions", 0.01f);
-            Thread.Sleep(30);
-            guest.Tick(0.01f);
+            for (int i = 0; i < 1000 && !guest.Active && guest.Phase != NetPhase.Dropped; i++)
+            {
+                Call("ServiceRelayHosts"); Call("PumpSessions", 0.005f);
+                guest.Tick(0.005f); Thread.Sleep(1);
+            }
             check("实机回归：真正到达的中转客人能够收到Welcome",
                 guest.Active, "等到首个协议帧后才启动主机握手");
             int beforeReady = snapshots;
             guest.SendTo(new NetMessage(NetMsg.WorldReady, new byte[0]));
-            Thread.Sleep(30);
-            Call("PumpSessions", 0.01f);
-            Thread.Sleep(30);
-            guest.Tick(0.01f);
+            for (int i = 0; i < 1000 && !guest.WorldSynchronized && guest.Phase != NetPhase.Dropped; i++)
+            { Call("PumpSessions", 0.005f); guest.Tick(0.005f); Thread.Sleep(1); }
             check("实机回归：客人地图加载完成后可以重新请求初始状态",
                 beforeReady == 0 && snapshots == 1 && guest.WorldSynchronized,
                 "地图就绪后才发送一次完整基线，且客机必须收到结束确认");
@@ -183,6 +186,8 @@ internal static class LiveSessionRegressionTests
             seats.Clear();
             Field("_session").SetValue(null, null);
             Field("_hosting").SetValue(null, oldHosting);
+            Field("_roomId").SetValue(null, oldRoomId);
+            typeof(NetCoop).GetProperty("WorldId").SetValue(null, oldWorldId);
             Field("_s").SetValue(null, oldSettings);
             Call("DrainMainThreadWork");
             NetRoom.Reset();

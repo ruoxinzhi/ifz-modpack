@@ -201,6 +201,7 @@ def main():
         if host_bad:
             print(">> Mod 和 AI 已启动, 但没有看到房主监听/发现信号(缺 hosting/beacon)。")
             print("   可能没走到开房那一步, 或开房失败 —— 看上面报错行, 或直接把日志发我。")
+            return 1
         else:
             print(">> Mod、AI 和本机开房监听已启动。")
             lobby_missing = all(results.get(k, ("x",))[0] == "env"

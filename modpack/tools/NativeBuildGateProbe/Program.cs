@@ -1,0 +1,275 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.Loader;
+using HarmonyLib;
+
+internal static class Program
+{
+    private static int Main(string[] args)
+    {
+        if (args.Length != 1) throw new ArgumentException("pass the repository root");
+        string root = Path.GetFullPath(args[0]);
+        string managed = Path.Combine(root, "binaries", "managed");
+        AssemblyLoadContext.Default.Resolving += (context, name) =>
+        {
+            string path = Path.Combine(managed, name.Name + ".dll");
+            return File.Exists(path) ? context.LoadFromAssemblyPath(path) : null;
+        };
+        Assembly game = Assembly.LoadFrom(Path.Combine(managed, "Ifz.dll"));
+        Assembly mod = Assembly.LoadFrom(Path.Combine(root, "modpack", "bin", "IFZ.ModPack.dll"));
+        Type gates = mod.GetType("IFZ.ModPack.BuildPlacementGates", true);
+        string[][] cases = {
+            new[] { "Gameplay.Rebuilding.ValidatableStructure", "IsInValidPosition", "StructureRules", "2" },
+            new[] { "Gameplay.Rebuilding.ValidatableStructure", "IsInCorrectDistanceFromOtherStructures", "SpacingRules", "3" },
+            new[] { "Gameplay.Rebuilding.Farmlands.AreaStructure", "IsInValidPosition", "AreaRoadRules", "2" },
+            new[] { "Gameplay.Rebuilding.CustomBuildings.CustomBuildingData", "TestIsValid", "CustomCollisionRules", "1" },
+            new[] { "Gameplay.Rebuilding.CustomBuildings.CustomBuildingData", "ArePointsOnGround", "CustomWaterRules", "1" },
+            new[] { "Gameplay.Rebuilding.CustomBuildings.CustomBuildingData", "FilterWaterTag", "CustomWaterRules", "1" },
+            new[] { "Gameplay.Rebuilding.Walls.WallConstructor", "IsValid", "WallRules", "4" }
+        };
+        foreach (string[] sample in cases)
+        {
+            MethodInfo native = game.GetType(sample[0], true).GetMethod(sample[1],
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            List<CodeInstruction> original = PatchProcessor.GetOriginalInstructions(native, out var generator);
+            MethodInfo patch = gates.GetMethod(sample[2], BindingFlags.Static | BindingFlags.NonPublic);
+            object[] arguments = sample[2] == "SpacingRules" ? new object[] { original, native } : new object[] { original };
+            var transformed = ((IEnumerable<CodeInstruction>)patch.Invoke(null, arguments)).ToList();
+            int expected = int.Parse(sample[3]);
+            if (transformed.Count - original.Count != expected) throw new InvalidDataException("unexpected inserted instruction count");
+            int index = 0;
+            foreach (CodeInstruction instruction in transformed)
+                if (index < original.Count && ReferenceEquals(instruction, original[index])) index++;
+            if (index != original.Count) throw new InvalidDataException("native instructions, labels or exception regions were replaced");
+            Console.WriteLine("PASS " + sample[0] + "." + sample[1] + " native=" + original.Count + " inserted=" + expected);
+        }
+        Console.WriteLine("PASS native build IL: 7 consumers, all native instructions retained");
+        Type npc = game.GetType("NpcZoneController", true);
+        MethodInfo factory = npc.GetMethod("MeasurePlaceForFarm", BindingFlags.Instance | BindingFlags.NonPublic);
+        Type structure = game.GetType("Gameplay.Rebuilding.ValidatableStructure", true);
+        MethodInfo npcHook = gates.GetMethod("NpcFarmPostfix", BindingFlags.Static | BindingFlags.NonPublic);
+        if (factory == null || !structure.IsAssignableFrom(factory.ReturnType) || npcHook == null
+            || npcHook.GetParameters().Length != 1 || npcHook.GetParameters()[0].Name != "__result"
+            || npcHook.GetParameters()[0].ParameterType != typeof(object))
+            throw new InvalidDataException("NPC farmland factory no longer supplies the retained validation subject");
+        Type iterator = npc.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic)
+            .Single(t => t.Name.StartsWith("<TryMeasurePlaceForFarm>d__", StringComparison.Ordinal));
+        MethodInfo moveNext = iterator.GetMethod("MoveNext", BindingFlags.Instance | BindingFlags.NonPublic);
+        List<CodeInstruction> farmSteps = PatchProcessor.GetOriginalInstructions(moveNext, out _);
+        if (!farmSteps.Any(i => Equals(i.operand, factory))
+            || !farmSteps.Any(i => i.operand is MethodInfo m && m.Name == "IsInValidPosition"))
+            throw new InvalidDataException("NPC factory/coroutine validation path changed");
+        Console.WriteLine("PASS native NPC isolation: factory returns a real ValidatableStructure, retained through coroutine validation");
+        Type fish = game.GetType("Gameplay.ObjectOnMap.FishermanValidator", true);
+        string[][] fishHooks = {
+            new[] { "IsBlockingConstruction", "FisherCollisionPostfix" },
+            new[] { "IsInMapBound", "FisherMapBoundPrefix" },
+            new[] { "IsOnWater", "FisherWaterPostfix" },
+            new[] { "IsWaterAreaOnWater", "FisherWaterAreaPostfix" }
+        };
+        foreach (string[] pair in fishHooks)
+        {
+            MethodInfo native = fish.GetMethod(pair[0], BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            MethodInfo hook = gates.GetMethod(pair[1], BindingFlags.Static | BindingFlags.NonPublic);
+            if (native == null || native.ReturnType != typeof(bool) || hook == null)
+                throw new InvalidDataException("individual fisherman gate unavailable: " + pair[0]);
+            ParameterInfo[] expected = native.GetParameters(), actual = hook.GetParameters();
+            if (actual[actual.Length - 1].Name != "__result"
+                || actual[actual.Length - 1].ParameterType != typeof(bool).MakeByRefType())
+                throw new InvalidDataException("fisherman hook cannot receive native gate result");
+            if ((pair[0] == "IsBlockingConstruction" || pair[0] == "IsInMapBound")
+                && (expected.Length != 1 || actual.Length != 2 || expected[0].ParameterType != actual[0].ParameterType))
+                throw new InvalidDataException("fisherman collider/bounds hook signature mismatch");
+        }
+        MethodInfo status = fish.GetMethod("GetPlaceStatus");
+        List<CodeInstruction> fishing = PatchProcessor.GetOriginalInstructions(status, out _);
+        if (fishing.Count(i => i.operand is MethodInfo m && m.Name == "IsInMapBound") != 2
+            || !fishing.Any(i => i.operand is MethodInfo m && m.Name == "IsOnWater")
+            || !fishing.Any(i => i.operand is MethodInfo m && m.Name == "IsWaterAreaOnWater"))
+            throw new InvalidDataException("fisherman aggregate no longer executes the expected independent gates");
+        Console.WriteLine("PASS native fisherman: individual collision, both map bounds and water hooks; aggregate/height logic retained");
+        Type consumer = game.GetType("Gameplay.Units.FoodConsuming.FoodConsumer", true);
+        Type rationing = mod.GetType("IFZ.ModPack.RationingPatches", true);
+        MethodInfo eat = consumer.GetMethod("TryToConsume", BindingFlags.Instance | BindingFlags.Public);
+        FieldInfo owner = consumer.GetField("_owner", BindingFlags.Instance | BindingFlags.NonPublic);
+        if (eat == null || owner == null || owner.FieldType.FullName != "Gameplay.Units.Characters.Character"
+            || !eat.GetParameters().Select(p => p.ParameterType.FullName).SequenceEqual(new[]
+                { "Gameplay.GameResources.ResourcesContainer", "Gameplay.Units.FoodConsuming.FoodConsumingData" }))
+            throw new InvalidDataException("native food consumer ownership/signature changed");
+        MethodInfo prefix = rationing.GetMethod("FoodContextPrefix", BindingFlags.Static | BindingFlags.NonPublic);
+        MethodInfo finalizer = rationing.GetMethod("FoodContextFinalizer", BindingFlags.Static | BindingFlags.NonPublic);
+        if (prefix == null || prefix.ReturnType != typeof(void) || prefix.GetParameters().Length != 2
+            || prefix.GetParameters()[0].Name != "__instance" || prefix.GetParameters()[0].ParameterType != typeof(object)
+            || prefix.GetParameters()[1].Name != "__state" || !prefix.GetParameters()[1].IsOut
+            || finalizer == null || finalizer.ReturnType != typeof(Exception)
+            || !finalizer.GetParameters().Select(p => p.ParameterType).SequenceEqual(new[] { typeof(object), typeof(Exception) }))
+            throw new InvalidDataException("rationing context prefix/finalizer contract changed");
+        Type laws = game.GetType("Gameplay.Laws.LawsController", true);
+        MethodInfo modifier = laws.GetMethod("GetConsumptionModifier", Type.EmptyTypes);
+        List<CodeInstruction> eating = PatchProcessor.GetOriginalInstructions(eat, out _);
+        if (modifier == null || !eating.Any(i => Equals(i.operand, modifier)))
+            throw new InvalidDataException("native consumption no longer invokes the scoped laws consumer");
+        Console.WriteLine("PASS native rationing: FoodConsumer owner, two-argument entry, laws call and exception-safe context contract");
+        VerifyRepath(game, mod);
+        VerifyPartialAdaptation(game, mod);
+        VerifyRewardNotifications(game);
+        VerifyNativeConstruction(game);
+        ConstructionHookContracts.Verify(game, mod);
+        VehicleNativeContracts.Verify(game);
+        AreaNativeContracts.Verify(game);
+        PopulationNativeContracts.Verify(game);
+        return 0;
+    }
+
+    private static void VerifyNativeConstruction(Assembly game)
+    {
+        string[][] methods = {
+            new[] { "Gameplay.GameResources.ResourcesContainer", "ForceAddResource", "System.Void", "Gameplay.GameResources.ResourceID", "System.Single", "Gameplay.GameResources.ResourceAddReason" },
+            new[] { "Gameplay.Units.Workers.WorkSystem.Works.ExtraAdaptationWork", "SetStartPartialValue", "System.Void", "System.Single" },
+            new[] { "Gameplay.Units.Workers.WorkSystem.Works.ExtraAdaptationWork", "SetStartHealthDiff", "System.Void", "System.Single" },
+            new[] { "Gameplay.Units.Health", "SetMaxHpWithoutIncrease", "System.Void", "System.Single" },
+            new[] { "Gameplay.Units.Workers.WorkSystem.Works.ConstructableWork", "CancelWork", "System.Void" },
+            new[] { "Gameplay.Units.Workers.WorkSystem.Works.ConstructableWork", "DeleteWork", "System.Void" },
+            new[] { "Gameplay.Units.Workers.WorkSystem.Works.ConstructableWork", "Execute", "Gameplay.Units.Player.Workers.WorkSystem.WorkStatus", "Gameplay.Units.Characters.Character" },
+            new[] { "Gameplay.Units.Workers.WorkSystem.Works.BuildStructureWork", "Execute", "Gameplay.Units.Player.Workers.WorkSystem.WorkStatus", "Gameplay.Units.Characters.Character" },
+            new[] { "Gameplay.Units.Workers.WorkSystem.Works.ExtraAdaptationWork", "DeleteWork", "System.Void" },
+            new[] { "Gameplay.Rebuilding.Structure", "DropResources", "System.Void" },
+            new[] { "Gameplay.Scavenge.ScavengeWork", "Execute", "System.Void", "Gameplay.Units.Characters.Character", "System.Single" },
+            new[] { "Gameplay.Buildings.Building", "InitializeScavengeWorkAndGenerateResources", "System.Void" }
+        };
+        foreach (string[] entry in methods)
+        {
+            Type type = game.GetType(entry[0], true);
+            MethodInfo method = type.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                .SingleOrDefault(m => m.Name == entry[1] && m.GetParameters().Select(p => p.ParameterType.FullName).SequenceEqual(entry.Skip(3)));
+            if (method == null || method.ReturnType.FullName != entry[2])
+                throw new InvalidDataException("native construction signature changed: " + entry[0] + "." + entry[1]
+                    + "; actual=" + string.Join(";", type.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).Where(m => m.Name == entry[1]).Select(m => m.ToString())));
+        }
+        Console.WriteLine("PASS native construction: cancellation, refund, extension rollback, health and scavenge signatures verified");
+    }
+
+    private static void VerifyPartialAdaptation(Assembly game, Assembly mod)
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        Type adapt = game.GetType("Controllers.AdaptController", true);
+        Type config = game.GetType("Gameplay.Buildings.AdaptConfig", true);
+        FieldInfo settings = adapt.GetField("_adaptConfig", instance);
+        MethodInfo minimumVolume = config.GetProperty("MinVolumeForPartialAdapt").GetMethod;
+        MethodInfo minimumDifference = config.GetProperty("MinimalRatioDiffForExtraAdapt").GetMethod;
+        if (settings == null || settings.FieldType != config
+            || !PatchProcessor.GetOriginalInstructions(adapt.GetMethod("CanBeFullyAdapted"), out _)
+                .Any(i => Equals(i.operand, minimumVolume))
+            || !PatchProcessor.GetOriginalInstructions(adapt.GetMethod("HandleOnDeselect", instance), out _)
+                .Any(i => Equals(i.operand, minimumDifference)))
+            throw new InvalidDataException("native partial-adaptation configuration or extension gate changed");
+        Type cursor = game.GetType("UI.PartialAdaptCursor", true);
+        MethodInfo release = cursor.GetMethod("OnReleasedPrimary");
+        MethodInfo reset = cursor.GetMethod("Reset");
+        if (!PatchProcessor.GetOriginalInstructions(release, out _).Any(i => Equals(i.operand, reset))
+            || cursor.GetProperty("AdaptValue")?.PropertyType != typeof(float)
+            || game.GetType("Gameplay.Rebuilding.PartialBuildingHandler", true)
+                .GetProperty("CurrentPartialValue")?.PropertyType != typeof(float))
+            throw new InvalidDataException("native cursor cleanup or authoritative share contract changed");
+        Type bridge = mod.GetType("IFZ.ModPack.NetNative", true);
+        MethodInfo forward = bridge.GetMethod("ForwardPartial", BindingFlags.Static | BindingFlags.NonPublic);
+        if (forward == null || PatchProcessor.GetOriginalInstructions(forward, out _)
+            .Any(i => i.operand is FieldInfo field && field.Name == "OrderAdopt"))
+            throw new InvalidDataException("exact partial target can escape into the small-building proximity search");
+        Console.WriteLine("PASS native partial adaptation: cursor cleanup, volume split, extension threshold and exact-target routing verified");
+    }
+
+    private static void VerifyRewardNotifications(Assembly game)
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        Type container = game.GetType("Gameplay.GameResources.ResourcesContainer", true);
+        FieldInfo added = container.GetField("OnResourceAdded", instance);
+        FieldInfo updated = container.GetField("OnResourcesUpdated", instance);
+        if (added == null || added.FieldType.GetMethod("Invoke").GetParameters().Length != 4
+            || updated == null || updated.FieldType != typeof(Action))
+            throw new InvalidDataException("native resource notification backing fields changed");
+        MethodInfo deposit = container.GetMethod("ForceAddResource");
+        List<CodeInstruction> body = PatchProcessor.GetOriginalInstructions(deposit, out _);
+        int written = body.FindIndex(i => i.operand is MethodInfo method && method.Name == "AddUsedCapacity");
+        int addedAt = body.FindIndex(i => Equals(i.operand, added));
+        int updatedAt = body.FindIndex(i => Equals(i.operand, updated));
+        Type main = game.GetType("Gameplay.GameResources.MainResourcesContainer", true);
+        List<CodeInstruction> mainBody = PatchProcessor.GetOriginalInstructions(main.GetMethod("ForceAddResource"), out _);
+        int baseDeposit = mainBody.FindIndex(i => Equals(i.operand, deposit));
+        int shelfLife = mainBody.FindIndex(i => i.operand is FieldInfo field && field.Name == "_foodQuantityPerShelfTime");
+        if (written < 0 || addedAt <= written || updatedAt <= addedAt || baseDeposit < 0 || shelfLife <= baseDeposit)
+            throw new InvalidDataException("native resource commit, notification order or derived shelf-life boundary changed");
+        Console.WriteLine("PASS native rewards: commit precedes added/updated notifications; derived food bookkeeping follows the base deposit");
+    }
+
+    private static void VerifyRepath(Assembly game, Assembly mod)
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        const BindingFlags hooks = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        Type movement = game.GetType("Gameplay.Units.Movements.Movement", true);
+        Type finder = game.GetType("Gameplay.Units.Movements.Paths.PathFinder", true);
+        MethodInfo outer = movement.GetMethod("Repath", Type.EmptyTypes);
+        MethodInfo request = finder.GetMethods(instance).Single(m => m.Name == "Repath");
+        if (outer == null || outer.ReturnType != typeof(void) || request.ReturnType != typeof(void)
+            || !request.GetParameters().Select(p => p.ParameterType.FullName).SequenceEqual(new[] { "UnityEngine.Vector3" }))
+            throw new InvalidDataException("native repath signatures changed");
+        List<CodeInstruction> body = PatchProcessor.GetOriginalInstructions(outer, out _);
+        int work = body.FindIndex(i => i.operand is MethodInfo m && m.Name == "OnRepath"
+            && m.DeclaringType.FullName == "Gameplay.Units.Workers.WorkModule");
+        int leaf = body.FindIndex(i => Equals(i.operand, request));
+        if (work < 0 || leaf <= work) throw new InvalidDataException("Movement work refresh no longer precedes leaf path calculation");
+        string[][] force = {
+            new[] { "Gameplay.Units.Movements.RepathModifier", "OnGraphsPostUpdate", "Gameplay.Units.Movements.Movement" },
+            new[] { "Gameplay.Units.Movements.GroupRepathModifier", "OnGraphsPostUpdate", "Gameplay.Units.Movements.GroupMovement" },
+            new[] { "Gameplay.Units.Group", "HandleShowGroupCharacters", "Gameplay.Units.Movements.GroupMovement" }
+        };
+        foreach (string[] boundary in force)
+        {
+            MethodInfo method = game.GetType(boundary[0], true).GetMethod(boundary[1], instance);
+            if (method == null || method.ReturnType != typeof(void)
+                || !PatchProcessor.GetOriginalInstructions(method, out _).Any(i => i.operand is MethodInfo m
+                    && m.Name == "Repath" && m.DeclaringType.FullName == boundary[2]))
+                throw new InvalidDataException("forced native path boundary changed: " + boundary[0]);
+        }
+        Type perf = mod.GetType("IFZ.ModPack.PerformanceHooks", true);
+        foreach (string prefix in new[] { "MovementRepathPrefix", "ForcedRepathPrefix" })
+        {
+            MethodInfo method = perf.GetMethod(prefix, hooks);
+            ParameterInfo[] args = method?.GetParameters();
+            if (method == null || method.ReturnType != typeof(void) || args.Length != 1
+                || args[0].Name != "__state" || !args[0].IsOut || args[0].ParameterType != typeof(bool).MakeByRefType())
+                throw new InvalidDataException("unsafe movement scope prefix: " + prefix);
+        }
+        foreach (string finalizer in new[] { "MovementRepathFinalizer", "ForcedRepathFinalizer" })
+        {
+            MethodInfo method = perf.GetMethod(finalizer, hooks);
+            if (method == null || method.ReturnType != typeof(Exception)
+                || !method.GetParameters().Select(p => p.ParameterType).SequenceEqual(new[] { typeof(bool), typeof(Exception) }))
+                throw new InvalidDataException("unsafe movement scope finalizer: " + finalizer);
+        }
+        MethodInfo gate = perf.GetMethod("PathRepathPrefix", hooks);
+        if (gate == null || gate.ReturnType != typeof(bool)
+            || !gate.GetParameters().Select(p => p.ParameterType).SequenceEqual(new[] { typeof(object) }))
+            throw new InvalidDataException("leaf repath hook cannot receive native finder instance");
+        MethodInfo eco = game.GetType("Achievements.EcoAchievementTrigger", true).GetMethod("CustomUpdate");
+        object protection = perf.GetMethod("NativeCadenceRequirement", hooks).Invoke(null, new object[] { eco });
+        if (protection == null || !PatchProcessor.GetOriginalInstructions(eco, out _).Any(i => i.operand is MethodInfo m
+            && m.Name == "IsMoving" && m.DeclaringType == movement))
+            throw new InvalidDataException("transient native vehicle movement is not protected from old throttle configs");
+        Type movingValues = game.GetType("Gameplay.Units.Movements.OnMoveValueUpdate", true);
+        MethodInfo movingUpdate = movingValues.GetMethod("CustomUpdate");
+        FieldInfo callbacks = movingValues.GetField("OnPositionChanged");
+        List<CodeInstruction> awake = PatchProcessor.GetOriginalInstructions(movement.GetMethod("Awake", instance), out _);
+        if (callbacks == null || movingUpdate == null
+            || perf.GetMethod("NativeCadenceRequirement", hooks).Invoke(null, new object[] { movingUpdate }) == null
+            || !awake.Any(i => i.operand is MethodInfo m && m.Name == "UpdateNodeTag")
+            || !awake.Any(i => i.operand is MethodInfo m && m.Name == "UpdateIsOnExpedition")
+            || !awake.Any(i => i.operand is MethodInfo m && m.Name == "UpdateIsOnGround"))
+            throw new InvalidDataException("movement state callbacks are not protected from presentation throttling");
+        Console.WriteLine("PASS native performance: work refresh precedes leaf Repath; 3 forced boundaries, exception-safe scopes and ecological movement consumer verified");
+        Console.WriteLine("PASS native movement: position refresh owns navigation, expedition and ground-state callbacks; old configs cannot skip it");
+    }
+}

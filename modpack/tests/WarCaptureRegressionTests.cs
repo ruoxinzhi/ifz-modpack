@@ -12,7 +12,7 @@ internal static class WarCaptureRegressionTests
     public static void Run(Action<string, bool, string> check)
     {
         Func<List<GroupState>> previousSnapshot = NetWar.Snapshot;
-        Action<string, string, string> previousCapture = NetWar.OnCapture;
+        Action<string, string, string, NetWar.CaptureTarget> previousCapture = NetWar.OnCapture;
         Action<string, int> previousScore = NetWar.OnScore;
         try
         {
@@ -25,6 +25,8 @@ internal static class WarCaptureRegressionTests
             ChangingAttacker(check, false);
             ChangingAttacker(check, true);
             PeacefulWorkload(check);
+            CaptureFeedback(check, false);
+            CaptureFeedback(check, true);
         }
         finally
         {
@@ -69,7 +71,7 @@ internal static class WarCaptureRegressionTests
         NetBases.Register("war-hq", "p1", 0f, 0f, structure);
         string reportedOldOwner = null;
         int notices = 0, awards = 0;
-        NetWar.OnCapture = delegate(string key, string owner, string previous)
+        NetWar.OnCapture = delegate(string key, string owner, string previous, NetWar.CaptureTarget targetKind)
         { notices++; reportedOldOwner = previous; };
         NetWar.OnScore = delegate { awards++; };
         NetWar.Snapshot = delegate { return new List<GroupState> { Group(802) }; };
@@ -136,6 +138,52 @@ internal static class WarCaptureRegressionTests
 
     private sealed class ControlledBuilding
     { public bool IsRuined { get; set; } }
+
+    private static void CaptureFeedback(Action<string, bool, string> check, bool headquarters)
+    {
+        FieldInfo mySeat = typeof(NetPatches).GetField("_mySeat", Static);
+        object savedSeat = mySeat.GetValue(null);
+        try
+        {
+            Room();
+            // Keep the actual production callback installed by Apply, while arranging a real siege.
+            NetPatches.Apply(new ModPackConfig { Multiplayer = new MultiplayerSection { Enabled = true } });
+            mySeat.SetValue(null, "p1");
+            NetEvents.Reset();
+            var original = new WarehouseController();
+            var destination = new WarehouseController();
+            var structure = new Warehouse(original);
+            original.Add(structure); original.Add(new object());
+            if (headquarters) NetBases.Register("feedback-hq", "p1", 0f, 0f, structure);
+            else NetCoop.RegisterControlledStructure("feedback-workshop", "p1", 0f, 0f, null);
+            NetWar.Snapshot = delegate { return new List<GroupState> { Group(802) }; };
+            using (var purses = new NativePurses(original, destination))
+            {
+                int captured = NetWar.Tick(NetWar.CaptureSeconds);
+                string notice = NetPatches.NoticeLine();
+                string feed = NetEvents.Count > 0 ? NetEvents.Line(NetEvents.All[0]) : "";
+                check(headquarters ? "Capture feedback: losing a headquarters reports the headquarters and recovery step"
+                    : "Capture feedback: losing an ordinary building never reports a lost headquarters",
+                    captured == 1 && NetEvents.Count == 1
+                        && (headquarters ? notice.Contains("总部") && notice.Contains("认领") && feed.Contains("总部")
+                            : notice.Contains("建筑") && !notice.Contains("总部") && !notice.Contains("认领")
+                                && feed.Contains("建筑") && !feed.Contains("总部")),
+                    "captures=" + captured + " notice=" + notice + " feed=" + feed);
+                if (!headquarters && NetEvents.Count == 1)
+                {
+                    NetEvents.Item received = NetEvents.Decode(NetEvents.Encode(NetEvents.All[0]).Payload);
+                    check("Capture feedback: guests receive the same ordinary-building event type",
+                        NetEvents.Line(received).Contains("建筑") && !NetEvents.Line(received).Contains("总部"),
+                        NetEvents.Line(received));
+                }
+            }
+        }
+        finally
+        {
+            NetPatches.RemoveAll();
+            mySeat.SetValue(null, savedSeat);
+        }
+    }
 
     private static void PeacefulWorkload(Action<string, bool, string> check)
     {

@@ -22,11 +22,19 @@ namespace IFZ.ModPack
 
         private static readonly Dictionary<string, float> Pressure = new Dictionary<string, float>();
         private static readonly Dictionary<string, string> Attackers = new Dictionary<string, string>();
+        private sealed class SiegeSubject
+        {
+            public string Owner;
+            public object Native;
+            public CaptureTarget Kind;
+        }
+        private static readonly Dictionary<string, SiegeSubject> Subjects = new Dictionary<string, SiegeSubject>();
         private static readonly Dictionary<string, int> Score = new Dictionary<string, int>();
 
         public static Func<List<GroupState>> Snapshot;
-        /// <summary>(baseKey, newOwner, oldOwner)</summary>
-        public static Action<string, string, string> OnCapture;
+        public enum CaptureTarget { Headquarters, ControlledBuilding }
+        /// <summary>(structureKey, newOwner, oldOwner, targetKind)</summary>
+        public static Action<string, string, string, CaptureTarget> OnCapture;
         public static Action<string, int> OnScore;
 
         public static int Captures { get; private set; }
@@ -64,6 +72,7 @@ namespace IFZ.ModPack
         {
             Pressure.Clear();
             Attackers.Clear();
+            Subjects.Clear();
             Score.Clear();
             Captures = 0;
         }
@@ -133,6 +142,19 @@ namespace IFZ.ModPack
                     return "你正在围攻 " + NetPeerRegistry.NameOf(b.Owner) + "："
                            + p.ToString("0") + "/" + CaptureSeconds.ToString("0") + " 秒";
             }
+            foreach (KeyValuePair<string, SiegeSubject> entry in Subjects)
+            {
+                SiegeSubject target = entry.Value;
+                if (target.Kind != CaptureTarget.ControlledBuilding) continue;
+                string attacker = AttackerOn(entry.Key);
+                float progress = PressureOn(entry.Key);
+                if (string.IsNullOrEmpty(attacker) || progress <= 0f) continue;
+                string time = progress.ToString("0") + "/" + CaptureSeconds.ToString("0") + " 秒";
+                if (target.Owner == owner)
+                    return "你的建筑正被 " + NetPeerRegistry.NameOf(attacker) + " 围攻：" + time;
+                if (attacker == owner)
+                    return "你正在围攻 " + NetPeerRegistry.NameOf(target.Owner) + " 的建筑：" + time;
+            }
             return "";
         }
 
@@ -143,42 +165,53 @@ namespace IFZ.ModPack
         public static int Tick(float dt)
         {
             if (dt <= 0f) return 0;
-            if (NetPact.AtPeace)
+            if (!NetPvp.Enabled || NetPact.AtPeace)
             {
                 NetCoop.PruneControlled();
                 Pressure.Clear();
                 Attackers.Clear();
+                Subjects.Clear();
                 return 0;
             }
             List<GroupState> groups = Groups();
             IReadOnlyList<NetBases.Base> bases = NetBases.All;
+            HashSet<string> live = Pressure.Count == 0 ? null : new HashSet<string>(StringComparer.Ordinal);
             int captures = 0;
             for (int b = 0; b < bases.Count; b++)
             {
                 NetBases.Base target = bases[b];
                 if (target == null || !target.Alive) continue;
                 string key = target.Key;
+                if (live != null) live.Add(key);
                 string holder;
-                if (!AdvanceSiege(key, target.Owner, target.X, target.Z, groups, dt, out holder)) continue;
+                if (!AdvanceSiege(key, target.Owner, target.Structure, CaptureTarget.Headquarters,
+                    target.X, target.Z, groups, dt, out holder)) continue;
                 ClearSiege(key);
                 string oldOwner = target.Owner;
                 if (!NetBases.Capture(key, holder)) continue;
                 Captures++;
                 Award(holder, 50);
                 ModPackLog.Info("base captured: " + key + " -> " + holder);
-                Action<string, string, string> h = OnCapture;
+                Action<string, string, string, CaptureTarget> h = OnCapture;
                 if (h != null)
                 {
-                    try { h(key, holder, oldOwner); }
+                    try { h(key, holder, oldOwner, CaptureTarget.Headquarters); }
                     catch (Exception e) { ModPackLog.Warn("capture notice: " + e.Message); }
                 }
                 captures++;
             }
-            captures += TickControlledStructures(groups, dt);
+            captures += TickControlledStructures(groups, dt, live);
+            if (live != null)
+            {
+                var retired = new List<string>();
+                foreach (string key in Pressure.Keys)
+                    if (!live.Contains(key)) retired.Add(key);
+                foreach (string key in retired) ClearSiege(key);
+            }
             return captures;
         }
 
-        private static int TickControlledStructures(List<GroupState> groups, float dt)
+        private static int TickControlledStructures(List<GroupState> groups, float dt, HashSet<string> live)
         {
             int captures = 0;
             IReadOnlyList<NetCoop.ControlledStructureView> structures = NetCoop.ControlledStructures;
@@ -187,17 +220,19 @@ namespace IFZ.ModPack
                 NetCoop.ControlledStructureView target = structures[s];
                 if (target == null || string.IsNullOrEmpty(target.Owner)) continue;
                 string key = target.Key;
+                if (live != null) live.Add(key);
                 string holder;
-                if (!AdvanceSiege(key, target.Owner, target.X, target.Z, groups, dt, out holder)) continue;
+                if (!AdvanceSiege(key, target.Owner, target.Native, CaptureTarget.ControlledBuilding,
+                    target.X, target.Z, groups, dt, out holder)) continue;
                 ClearSiege(key);
                 string oldOwner = target.Owner;
                 if (!NetCoop.TransferControlledStructure(key, holder)) continue;
                 Captures++;
                 Award(holder, 50);
-                Action<string, string, string> h = OnCapture;
+                Action<string, string, string, CaptureTarget> h = OnCapture;
                 if (h != null)
                 {
-                    try { h(key, holder, oldOwner); }
+                    try { h(key, holder, oldOwner, CaptureTarget.ControlledBuilding); }
                     catch (Exception e) { ModPackLog.Warn("structure capture notice: " + e.Message); }
                 }
                 captures++;
@@ -205,9 +240,12 @@ namespace IFZ.ModPack
             return captures;
         }
 
-        private static bool AdvanceSiege(string key, string targetOwner, float x, float z,
+        private static bool AdvanceSiege(string key, string targetOwner, object targetNative, CaptureTarget targetKind, float x, float z,
             List<GroupState> groups, float dt, out string holder)
         {
+            SiegeSubject subject;
+            if (!Subjects.TryGetValue(key, out subject) || subject.Owner != targetOwner
+                || subject.Kind != targetKind || !ReferenceEquals(subject.Native, targetNative)) ClearSiege(key);
             string previous = AttackerOn(key);
             holder = null;
             for (int i = 0; i < groups.Count; i++)
@@ -236,6 +274,9 @@ namespace IFZ.ModPack
             float now = (holder == previous ? PressureOn(key) : 0f) + dt;
             Pressure[key] = now;
             Attackers[key] = holder;
+            if (subject == null || subject.Owner != targetOwner || subject.Kind != targetKind
+                || !ReferenceEquals(subject.Native, targetNative))
+                Subjects[key] = new SiegeSubject { Owner = targetOwner, Native = targetNative, Kind = targetKind };
             return now >= CaptureSeconds;
         }
 
@@ -243,6 +284,7 @@ namespace IFZ.ModPack
         {
             Pressure.Remove(key);
             Attackers.Remove(key);
+            Subjects.Remove(key);
         }
 
         private static List<GroupState> Groups()

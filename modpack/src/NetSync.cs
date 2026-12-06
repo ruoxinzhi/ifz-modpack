@@ -138,19 +138,34 @@ namespace IFZ.ModPack
         public static List<WorldBuilding> Scan()
         {
             var result = new List<WorldBuilding>();
-            if (!_bound) return result;
+            foreach (WorldBuilding record in ScanStream()) if (record != null) result.Add(record);
+            return result;
+        }
+
+        /// <summary>Null entries yield the main thread even when no native item is usable.</summary>
+        public static IEnumerable<WorldBuilding> ScanStream()
+        {
+            if (!_bound) yield break;
             object router = GameBridge.Resolve("Gameplay.ObjectOnMap.PlaceableObjectsController");
-            if (router == null) return result;
+            if (router == null) yield break;
+            int examined = 0;
             for (int i = 0; i < ControllerFields.Length; i++)
             {
                 object controller = ReadField(router, ControllerFields[i]);
                 if (controller == null) continue;
-                AddFrom(controller, result);
+                foreach (object item in CaptureFrom(controller))
+                {
+                    if (item != null && _structureType.IsAssignableFrom(item.GetType()))
+                    {
+                        WorldBuilding record = Describe(item);
+                        if (record != null) yield return record;
+                    }
+                    if (++examined == 128) { examined = 0; yield return null; }
+                }
             }
-            return result;
         }
 
-        private static void AddFrom(object controller, List<WorldBuilding> into)
+        private static object[] CaptureFrom(object controller)
         {
             IEnumerable objects = null;
             try { objects = _objects.GetValue(controller, null) as IEnumerable; }
@@ -158,14 +173,17 @@ namespace IFZ.ModPack
             // GatesController is the native placeable exception: it exposes Gates,
             // but does not implement IObjectsContainer.
             if (objects == null) objects = GameBridge.Member(controller, "Gates") as IEnumerable;
-            if (objects == null) return;
-            foreach (object item in objects)
+            if (objects == null) return new object[0];
+            // Native lists can change between generated frames. Capture their references
+            // once; reflection and serialization remain bounded by ScanStream steps.
+            ICollection collection = objects as ICollection;
+            if (collection != null)
             {
-                if (item == null) continue;
-                if (!_structureType.IsAssignableFrom(item.GetType())) continue;
-                WorldBuilding record = Describe(item);
-                if (record != null) into.Add(record);
+                var snapshot = new object[collection.Count]; collection.CopyTo(snapshot, 0); return snapshot;
             }
+            var captured = new List<object>();
+            foreach (object item in objects) captured.Add(item);
+            return captured.ToArray();
         }
 
         private static WorldBuilding Describe(object structure)

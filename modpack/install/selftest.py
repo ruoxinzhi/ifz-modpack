@@ -17,6 +17,9 @@ from unittest import mock
 import install as installer
 
 MOD = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(MOD / "tools"))
+from verification_inputs import candidate_snapshot
+
 INSTALL = Path(__file__).resolve().parent / "install.py"
 DATA_NAME = "Infection Free Zone_Data"
 MOCK = None  # 仅在 main() 的 TemporaryDirectory 内赋值。
@@ -222,12 +225,13 @@ def failure_regressions(results):
 
     data = build_mock()
     p = installer.paths(MOCK)
-    p["bepinex_dir"].mkdir()
+    p["bepinex_core"].parent.mkdir(parents=True)
     p["bepinex_core"].write_bytes(b"framework")
     p["doorstop"][0].write_bytes(b"doorstop")
     for installed in (False, True):
         if installed:
-            rc, _ = run("--bepinex")
+            with mock.patch.object(installer, "build_bepinex_adapter", return_value=b"MZ test adapter"):
+                rc, _ = run_in_process("--bepinex")
             results.append(check("BepInEx failure fixture installed", rc == 0))
         before = tree_state()
         real_write = installer.write_json
@@ -239,7 +243,8 @@ def failure_regressions(results):
             return real_write(path, value, *args, **kwargs)
 
         failed = False
-        with mock.patch.object(installer, "write_json", side_effect=fail_manifest):
+        with mock.patch.object(installer, "write_json", side_effect=fail_manifest), \
+                mock.patch.object(installer, "build_bepinex_adapter", return_value=b"MZ test adapter"):
             try:
                 run_in_process("--bepinex", "--force")
             except OSError as exc:
@@ -249,6 +254,7 @@ def failure_regressions(results):
 
 
 def run_selftests():
+    candidate_before = candidate_snapshot(MOD.parent)
     data = build_mock()
     before = snapshot(data)
     print("mock tree built:", len(before), "tracked files")
@@ -337,7 +343,11 @@ def run_selftests():
     results.append(check("F-001 manifest preserved for retry", mf.exists()))
 
     failure_regressions(results)
-    report = {"passed": sum(results), "total": len(results), "all_passed": all(results)}
+    candidate = candidate_snapshot(MOD.parent)
+    stable = candidate_before == candidate and candidate.get("plugin_sha256") is not None
+    results.append(check("installer verification inputs stayed unchanged", stable))
+    report = {"passed": sum(results), "total": len(results), "all_passed": all(results),
+              "candidate": candidate, "inputs_stable": stable}
     (MOD / "install" / "selftest-report.json").write_text(
         json.dumps(report, indent=2), encoding="utf-8")
     print("\nSELFTEST:", "PASS" if all(results) else "FAIL",

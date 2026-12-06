@@ -18,6 +18,7 @@ internal static class FunctionalRoomAuditRegressionTests
             HeadquartersHistory(check);
             RegionSettlement(check);
             TransportCapacity(check);
+            PurseSnapshotIntegrity(check);
             DiplomacyResults(check);
         }
         finally
@@ -216,6 +217,7 @@ internal static class FunctionalRoomAuditRegressionTests
         UnityEngine.Object[] oldScenes;
         UnityEngine.Resources.All.TryGetValue(typeof(Zenject.SceneContext), out oldScenes);
         var snapshot = NetTrade.Snapshot; var move = NetTrade.OrderMove; var report = NetTrade.OnEvent;
+        var ready = NetTradeConsent.IsReady; var changed = NetTradeConsent.OnChanged; NetTradeConsent.OnChanged = null;
         var vehicles = new TransportVehicles();
         var scene = new Zenject.SceneContext();
         scene.Container.Values[typeof(TransportVehicles)] = vehicles;
@@ -226,6 +228,8 @@ internal static class FunctionalRoomAuditRegressionTests
             assemblyCount.SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
             UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = new UnityEngine.Object[] { scene };
             GameBridge.ClearResolveCache(); NetTrade.Reset(); NetBases.Reset(); NetCoop.ResetSaveState();
+            NetPeerRegistry.Join("transport-host"); NetPeerRegistry.Join("transport-sender"); NetPeerRegistry.Join("transport-target");
+            NetTradeConsent.IsReady = owner => true;
             NetBases.Register("transport-home", "p1", 0f, 0f, null);
             NetBases.Register("transport-destination", "p2", 1000f, 0f, null);
             NetCoop.BindSquad(917, "p1");
@@ -242,19 +246,20 @@ internal static class FunctionalRoomAuditRegressionTests
             {
                 purse.Container.Capacity = 10000f;
                 purse.Container.Stock[ResourceID.res_food_rations] = 1000f;
-                string refused = NetTrade.Dispatch("p1", "p2", "res_food_rations", 151f, "", 0f);
+                NetTreasury.Enter("p2"); NetTreasury.Set("res_ammo", 1000f); NetTreasury.Enter(NetCoop.CurrentOwner);
+                string refused = AcceptedTransport(151f, "", 0f);
                 check("Transport capacity: overweight outbound cargo is refused before charging or moving",
                     !string.IsNullOrEmpty(refused) && orders == 0 && NetTrade.Count == 0
                         && purse.Container.GetResourceQuantity(ResourceID.res_food_rations) == 1000f,
                     "refusal=" + (refused ?? "none") + " orders=" + orders);
                 NetTrade.Reset(); orders = 0; purse.Container.Stock[ResourceID.res_food_rations] = 1000f;
-                refused = NetTrade.Dispatch("p1", "p2", "res_food_rations", 10f, "res_ammo", 151f);
+                refused = AcceptedTransport(10f, "res_ammo", 151f);
                 check("Transport capacity: overweight return cargo is refused before charging or moving",
                     !string.IsNullOrEmpty(refused) && orders == 0 && NetTrade.Count == 0
                         && purse.Container.GetResourceQuantity(ResourceID.res_food_rations) == 1000f,
                     "the same walking squad cannot bring back more than it can carry");
                 NetTrade.Reset(); orders = 0; purse.Container.Stock[ResourceID.res_food_rations] = 1000f;
-                string accepted = NetTrade.Dispatch("p1", "p2", "res_food_rations", 150f, "res_ammo", 150f);
+                string accepted = AcceptedTransport(150f, "res_ammo", 150f);
                 check("Transport capacity: the exact foot limit dispatches once with one debit",
                     accepted == null && orders == 1 && NetTrade.Count == 1
                         && purse.Container.GetResourceQuantity(ResourceID.res_food_rations) == 850f,
@@ -266,7 +271,15 @@ internal static class FunctionalRoomAuditRegressionTests
                     NetTrade.VehiclesNear(0f, 0f, 150f) == 0 && NetTrade.CapacityFor("p1") == 150f,
                     "native Vector3 coordinates are fields");
                 vehicles.Vehicles.Add(new TransportVehicle { Owner = new object(), Position = new UnityEngine.Vector3(150f, 0f, 0f) });
-                accepted = NetTrade.Dispatch("p1", "p2", "res_food_rations", 500f, "res_ammo", 500f);
+                string pending;
+                string proposal = NetTradeConsent.Request("p1", "p2", "res_food_rations", 500f, "res_ammo", 500f, 0, out pending);
+                vehicles.Vehicles.RemoveAt(vehicles.Vehicles.Count - 1);
+                string changedCapacity = NetTradeConsent.Decide("p2", pending, NetTradeConsent.Decision.Accept);
+                check("Transport capacity: losing the available truck after proposal prevents acceptance and debit",
+                    proposal == null && changedCapacity != null && orders == 0 && NetTrade.Count == 0
+                        && purse.Container.GetResourceQuantity(ResourceID.res_food_rations) == 1000f, "refusal=" + changedCapacity);
+                vehicles.Vehicles.Add(new TransportVehicle { Owner = new object(), Position = new UnityEngine.Vector3(150f, 0f, 0f) });
+                accepted = AcceptedTransport(500f, "res_ammo", 500f);
                 check("Transport capacity: a vehicle at the garage boundary enables both truck legs",
                     NetTrade.VehiclesNear(0f, 0f, 150f) == 1 && NetTrade.CapacityFor("p1") == 500f
                         && accepted == null && orders == 1 && NetTrade.Count == 1
@@ -281,6 +294,7 @@ internal static class FunctionalRoomAuditRegressionTests
         finally
         {
             NetTrade.Reset(); NetTrade.Snapshot = snapshot; NetTrade.OrderMove = move; NetTrade.OnEvent = report;
+            NetTradeConsent.IsReady = ready; NetTradeConsent.OnChanged = changed;
             types.Clear(); foreach (var pair in oldTypes) types[pair.Key] = pair.Value;
             assemblyCount.SetValue(null, oldAssemblyCount);
             if (oldScenes == null) UnityEngine.Resources.All.Remove(typeof(Zenject.SceneContext));
@@ -289,12 +303,48 @@ internal static class FunctionalRoomAuditRegressionTests
         }
     }
 
-    private sealed class LimitedContainer
+    private static string AcceptedTransport(float amount, string want, float wanted)
+    {
+        string id; string error = NetTradeConsent.Request("p1", "p2", "res_food_rations", amount, want, wanted, 0, out id);
+        return error ?? NetTradeConsent.Decide("p2", id, NetTradeConsent.Decision.Accept);
+    }
+
+    private static void PurseSnapshotIntegrity(Action<string, bool, string> check)
+    {
+        using (var purse = new CapacityPurse())
+        {
+            purse.SeedLedger("res_cans", 37f);
+            purse.Container.Stock[ResourceID.res_cans] = 0f;
+            purse.Container.Stock[ResourceID.res_ammo] = 12f;
+            NetCoop.Enter("p3");
+            Dictionary<string, Dictionary<string, float>> captured = NetTreasury.CapturePurses();
+            float cans;
+            check("Purse snapshot: an exhausted native resource cannot revive its pre-binding ledger balance",
+                (!captured["p1"].TryGetValue("res_cans", out cans) || cans == 0f)
+                    && captured["p1"]["res_ammo"] == 12f,
+                "saved cans=" + (captured["p1"].TryGetValue("res_cans", out cans) ? cans.ToString() : "absent"));
+            purse.Container.FailReads = true;
+            bool rejected = false;
+            try { NetTreasury.CapturePurses(); }
+            catch (Exception) { rejected = true; }
+            check("Purse snapshot: native read failure refuses the snapshot instead of serializing invented zero balances",
+                rejected, "a failed read is not an authoritative empty warehouse");
+            check("Purse snapshot: both success and failure restore the caller's purse context",
+                NetTreasury.CurrentOwner == "p3" && NetCoop.CurrentOwner == "p3",
+                "purse=" + NetTreasury.CurrentOwner + " colony=" + NetCoop.CurrentOwner);
+        }
+    }
+
+    internal sealed class LimitedContainer
     {
         public readonly Dictionary<ResourceID, float> Stock = new Dictionary<ResourceID, float>();
         public float Capacity;
+        public bool FailReads;
         public float GetResourceQuantity(ResourceID id)
-        { float value; return Stock.TryGetValue(id, out value) ? value : 0f; }
+        {
+            if (FailReads) throw new InvalidOperationException("native warehouse read failure");
+            float value; return Stock.TryGetValue(id, out value) ? value : 0f;
+        }
         public bool TryRemoveResource(ResourceID id, float amount, bool removeAllIfNeed)
         {
             float have = GetResourceQuantity(id);
@@ -311,7 +361,7 @@ internal static class FunctionalRoomAuditRegressionTests
         { Stock[id] = GetResourceQuantity(id) + amount; }
     }
 
-    private sealed class CapacityPurse : IDisposable
+    internal sealed class CapacityPurse : IDisposable
     {
         private readonly Dictionary<FieldInfo, object> _fields = new Dictionary<FieldInfo, object>();
         private readonly IDictionary _purses = (IDictionary)typeof(NetTreasury).GetField("Purses", Hidden).GetValue(null);
@@ -335,6 +385,12 @@ internal static class FunctionalRoomAuditRegressionTests
         {
             FieldInfo field = typeof(NetTreasury).GetField(name, Hidden);
             _fields[field] = field.GetValue(null); field.SetValue(null, value);
+        }
+        public void SeedLedger(string resource, float amount)
+        {
+            object seat = _purses["p1"];
+            var ledger = (Dictionary<string, float>)seat.GetType().GetField("Ledger").GetValue(seat);
+            ledger[resource] = amount;
         }
         public void Dispose()
         {

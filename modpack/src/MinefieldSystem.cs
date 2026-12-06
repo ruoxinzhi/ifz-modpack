@@ -148,7 +148,10 @@ namespace IFZ.ModPack
 
         private static Type _groupType, _healthType, _enemyReasonType;
         private static PropertyInfo _groupsProp, _charactersProp, _positionProp, _healthProp, _hpProp;
-        private static MethodInfo _isEmpty, _subtractHp;
+        private static MethodInfo _isEmpty, _subtractHp, _getAffiliation;
+        private static PropertyInfo _affiliationProp;
+        private static object _playerFraction;
+        private static object[] _affiliationArgs;
         private static object _enemyReason;
         private static object _explosionsController, _applierInstance;
         private static Type _settingsType;
@@ -194,6 +197,20 @@ namespace IFZ.ModPack
             _isEmpty = _groupType.GetMethod("IsEmpty", BindingFlags.Public | BindingFlags.Instance,
                 null, Type.EmptyTypes, null);
             _charactersProp = _groupType.GetProperty("Characters", BindingFlags.Public | BindingFlags.Instance);
+            _affiliationProp = _groupType.GetProperty("AffiliationProvider", BindingFlags.Public | BindingFlags.Instance);
+            if (_affiliationProp != null)
+            {
+                foreach (MethodInfo method in _affiliationProp.PropertyType.GetMethods(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    ParameterInfo[] args = method.GetParameters();
+                    if (method.Name != "Get" || args.Length != 1 || !args[0].ParameterType.IsEnum
+                        || !Enum.IsDefined(args[0].ParameterType, "Player")) continue;
+                    _getAffiliation = method;
+                    _playerFraction = Enum.Parse(args[0].ParameterType, "Player");
+                    _affiliationArgs = new[] { _playerFraction };
+                    break;
+                }
+            }
             if (_groupsProp == null || _positionProp == null || _charactersProp == null)
             {
                 ModPackLog.Warn("minefield skipped: group members not readable");
@@ -356,6 +373,7 @@ namespace IFZ.ModPack
                 foreach (object g in groups)
                 {
                     if (g == null) continue;
+                    if (!IsHostileToPlayer(g)) continue;
                     if (_isEmpty != null && (bool)_isEmpty.Invoke(g, null)) continue;
                     Vector3 p = (Vector3)_positionProp.GetValue(g, null);
                     if (Vector3.Distance(p, center) <= radius) found.Add(g);
@@ -363,6 +381,18 @@ namespace IFZ.ModPack
             }
             catch (Exception) { }
             return found;
+        }
+
+        private static bool IsHostileToPlayer(object group)
+        {
+            if (_affiliationProp == null || _getAffiliation == null || _playerFraction == null) return false;
+            try
+            {
+                object provider = _affiliationProp.GetValue(group, null);
+                object relation = provider == null ? null : _getAffiliation.Invoke(provider, _affiliationArgs);
+                return relation != null && relation.ToString() == "Hostile";
+            }
+            catch (Exception) { return false; }
         }
 
         private static int DetonateAt(Mine mine)
@@ -443,6 +473,10 @@ namespace IFZ.ModPack
             _groupsProp = null;
             _positionProp = null;
             _isEmpty = null;
+            _affiliationProp = null;
+            _getAffiliation = null;
+            _playerFraction = null;
+            _affiliationArgs = null;
             _charactersProp = null;
             _healthProp = null;
             _hpProp = null;

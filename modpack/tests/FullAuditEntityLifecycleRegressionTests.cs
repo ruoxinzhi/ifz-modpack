@@ -1,0 +1,359 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Reflection;
+using IFZ.ModPack;
+using UnityEngine;
+
+internal static class FullAuditEntityLifecycleRegressionTests
+{
+    private const BindingFlags Hidden = BindingFlags.Static | BindingFlags.NonPublic;
+    public sealed class Person : Gameplay.Units.Characters.Character
+    {
+        public Group NativeGroup;
+        public int Deaths;
+        public Vector3 Position { get; set; }
+        public void Kill(Gameplay.Units.SubtractionHpReason reason)
+        { Deaths++; Health.Kill(reason); if (NativeGroup != null) NativeGroup.Remove(this); }
+        public void AssignGroup(Group group, bool silent, int indexToAssign = -1)
+        {
+            if (NativeGroup != null) NativeGroup.People.Remove(this);
+            NativeGroup = group;
+            if (group != null) group.People.Add(this);
+        }
+    }
+    public sealed class Group : Gameplay.Units.Group
+    {
+        public readonly List<Person> People = new List<Person>();
+        public int EmptyEvents;
+        public bool FailRetirementOnce;
+        public IReadOnlyList<Person> Characters { get { return People; } }
+        public void MoveTo(Vector3 position) { }
+        public void KillAllCharacters(Gameplay.Units.SubtractionHpReason reason)
+        {
+            if (FailRetirementOnce) { FailRetirementOnce = false; throw new InvalidOperationException("native retirement failed"); }
+            foreach (Person person in People.ToArray()) person.Kill(reason);
+        }
+        public Person Add(string id)
+        { var person = new Person { Id = id, NativeGroup = this }; People.Add(person); return person; }
+        public void Remove(Person person)
+        { People.Remove(person); if (People.Count == 0) EmptyEvents++; }
+    }
+    public sealed class Builder
+    {
+        private int _members;
+        private Vector3 _position;
+        public readonly List<Group> Created = new List<Group>();
+        public void Clear() { _members = 0; }
+        public void SetCharactersCountToCreate(int count) { _members = count; }
+        public void SetPosition(Vector3 position) { _position = position; }
+        public Group Build(object draft)
+        {
+            var group = new Group { Id = "audit-built-" + Created.Count, Type = "inf_human" };
+            group.transform.position = _position;
+            for (int i = 0; i < _members; i++) group.Add(group.Id + "-person-" + i);
+            Created.Add(group); return group;
+        }
+    }
+    public sealed class ThrowingSwarm : Gameplay.Units.Swarms.Swarm
+    {
+        public bool FailNextPhysical = true;
+        public new void Add(Gameplay.Units.Group group)
+        {
+            base.Add(group);
+            if (FailNextPhysical) { FailNextPhysical = false; throw new InvalidOperationException("native add failed after attachment"); }
+        }
+    }
+    public sealed class ThrowingSwarmFactory
+    {
+        public readonly List<ThrowingSwarm> Created = new List<ThrowingSwarm>();
+        public ThrowingSwarm Create(string id)
+        { var swarm = new ThrowingSwarm { Id = id }; Created.Add(swarm); return swarm; }
+    }
+    internal static void Run(Action<string, bool, string> check)
+    {
+        var saved = new Dictionary<FieldInfo, object>();
+        Action<Type, string, object> set = (type, name, value) => {
+            FieldInfo field = type.GetField(name, Hidden);
+            if (!saved.ContainsKey(field)) saved[field] = field.GetValue(null);
+            field.SetValue(null, value);
+        };
+        UnityEngine.Object[] originalScenes;
+        Resources.All.TryGetValue(typeof(Zenject.SceneContext), out originalScenes);
+        Func<UnitState, object> originalSpawn = NetUnits.Spawn;
+        float originalTime = UnityEngine.Time.unscaledTime;
+        try
+        {
+            NetGroups.Reset(); NetUnits.Unbind(); NetCombat.Reset();
+            set(typeof(NetGroups), "_bound", true);
+            set(typeof(NetGroups), "_id", typeof(Group).GetProperty("Id"));
+            set(typeof(NetGroups), "_type", typeof(Group).GetProperty("Type"));
+            set(typeof(NetGroups), "_characters", typeof(Group).GetProperty("Characters"));
+            set(typeof(NetGroups), "_moveTo", typeof(Group).GetMethod("MoveTo"));
+            set(typeof(NetGroups), "_characterKill", typeof(Person).GetMethod("Kill"));
+            set(typeof(NetGroups), "_killAll", typeof(Group).GetMethod("KillAllCharacters"));
+            set(typeof(NetGroups), "_transform", typeof(UnityEngine.Component).GetProperty("transform"));
+            set(typeof(NetGroups), "_position", typeof(UnityEngine.Transform).GetProperty("position"));
+            set(typeof(NetUnits), "_bound", true);
+            set(typeof(NetUnits), "_characterType", typeof(Person));
+            set(typeof(NetUnits), "_id", typeof(Person).GetProperty("Id"));
+            set(typeof(NetUnits), "_position", typeof(Person).GetProperty("Position"));
+            set(typeof(NetUnits), "_transform", null);
+            set(typeof(NetUnits), "_citizens", null); set(typeof(NetUnits), "_workers", null);
+            set(typeof(NetUnits), "_groupType", typeof(Group));
+            set(typeof(NetUnits), "_groupCharacters", typeof(Group).GetProperty("Characters"));
+            NetCombat.Bind();
+            var scene = new Zenject.SceneContext();
+            var squads = new Gameplay.Units.SquadsController();
+            scene.Container.Values[squads.GetType()] = squads;
+            var builder = new Builder();
+            scene.Container.Values[typeof(Gameplay.Units.GroupBuilder)] = builder;
+            var drafts = new InfectedRegressionTests.Drafts();
+            set(typeof(NetGroups), "_build", typeof(Builder).GetMethod("Build"));
+            set(typeof(NetGroups), "_groupsConfig", drafts);
+            set(typeof(NetGroups), "_getDraftByName", typeof(InfectedRegressionTests.Drafts).GetMethod("GetDraftByName"));
+            Resources.All[typeof(Zenject.SceneContext)] = new UnityEngine.Object[] { scene };
+            GameBridge.ClearResolveCache(); UnityEngine.Time.unscaledTime = 100f;
+
+            var host = new Group { Id = "audit-enemy-host", Type = "inf_human" };
+            host.Add("host-enemy-1").Health.SetHp(30f); host.Add("host-enemy-2"); squads.StubSquads.Add(host);
+            List<GroupState> snapshot = NetGroups.Collect();
+            List<CombatState> hostWounds = NetCmd.DecCombat(NetCmd.EncCombat(NetCombat.Collect()).Payload);
+            check("Entity identity: native unowned groups transmit individual identities through the real wire",
+                snapshot.Count == 1 && NetCmd.DecGroups(NetCmd.EncGroups(snapshot).Payload)[0].CharacterIds.Length == 2,
+                "groups=" + snapshot.Count + " identities=" + (snapshot.Count == 0 ? -1 : snapshot[0].CharacterIds.Length));
+            squads.StubSquads.Clear();
+            List<GroupState> gone = NetGroups.Collect();
+            check("Entity retirement: removing the last native group sends one zero-member state instead of only clearing the cache",
+                gone.Count == 1 && gone[0].Id == host.Id && gone[0].Members == 0 && NetGroups.Collect().Count == 0,
+                "retirements=" + gone.Count);
+
+            var local = new Group { Id = "random-local-enemy", Type = "inf_human" };
+            Person first = local.Add("local-enemy-1"), second = local.Add("local-enemy-2");
+            NetGroups.Register(host.Id, local);
+            var state = new GroupState { Id = host.Id, Draft = "inf_human", Handle = 190061, Members = 2,
+                CharacterIds = new[] { "host-enemy-1", "host-enemy-2" } };
+            NetGroups.Apply(NetCmd.DecGroups(NetCmd.EncGroups(new List<GroupState> { state }).Payload));
+            hostWounds.RemoveAll(wound => wound.Id != "host-enemy-1");
+            int wounds = NetCombat.Apply(hostWounds);
+            check("Entity combat: host infected wounds reach the corresponding native guest body with a different local ID",
+                wounds == 1 && Math.Abs(first.Health.Hp - 30f) < .4f && second.Health.Hp == 100f,
+                "wounds=" + wounds + " firstHp=" + first.Health.Hp + " secondHp=" + second.Health.Hp);
+            check("Entity identity: an NPC mapping preserves native local identities and resolves the host combat identity",
+                first.Id == "local-enemy-1" && ReferenceEquals(NetUnits.Find("host-enemy-1"), first),
+                "nativeId=" + first.Id);
+            state.Members = 1; state.CharacterIds = new[] { "host-enemy-2" };
+            NetGroups.Apply(new List<GroupState> { state });
+            check("Entity survivors: an omitted host member dies while the identified survivor keeps its native body and health",
+                first.Health.Hp == 0f && second.Health.Hp == 100f && local.People.Count == 1 && ReferenceEquals(local.People[0], second),
+                "firstHp=" + first.Health.Hp + " secondHp=" + second.Health.Hp + " members=" + local.People.Count);
+            state.Members = 0; state.CharacterIds = new string[0];
+            NetGroups.Apply(new List<GroupState> { state });
+            float retiredX, retiredZ;
+            check("Entity retirement: native death also clears host group, handle, target and personal lookup mappings",
+                local.People.Count == 0 && NetGroups.ByHostId(host.Id) == null && NetGroups.ByHandle(state.Handle) == null
+                    && NetUnits.Find("host-enemy-2") == null && !NetGroups.LastTargetOf(host.Id, out retiredX, out retiredZ),
+                "members=" + local.People.Count + " retainedGroup=" + (NetGroups.ByHostId(host.Id) != null));
+            NetGroups.Apply(new List<GroupState> { state });
+            check("Entity retirement: duplicate zero-member state never respawns or kills native bodies twice",
+                first.Deaths == 1 && second.Deaths == 1 && NetGroups.ByHostId(host.Id) == null,
+                "firstDeaths=" + first.Deaths + " secondDeaths=" + second.Deaths);
+
+            state.Members = 1; state.CharacterIds = new[] { "host-new-1" };
+            NetGroups.Apply(new List<GroupState> { state });
+            var rebuilt = NetGroups.ByHostId(host.Id) as Group;
+            object originalMember = NetUnits.Find("host-new-1");
+            check("Entity rebuild: a retired host ID creates a fresh native group and maps its random character ID",
+                rebuilt != null && !ReferenceEquals(rebuilt, local) && originalMember != null
+                    && ReferenceEquals(originalMember, rebuilt.People[0]), "rebuilt=" + (rebuilt != null));
+            state.Members = 2; state.CharacterIds = new[] { "host-new-1", "host-new-2" };
+            NetGroups.Apply(new List<GroupState> { state });
+            var extraMember = NetUnits.Find("host-new-2") as Person;
+            check("Entity growth: a new host member joins the existing group without replacing its survivor",
+                rebuilt != null && rebuilt.People.Count == 2 && extraMember != null
+                    && ReferenceEquals(NetUnits.Find("host-new-1"), originalMember)
+                    && ReferenceEquals(extraMember.NativeGroup, rebuilt),
+                "members=" + (rebuilt == null ? -1 : rebuilt.People.Count));
+            if (extraMember != null) extraMember.Health.SetHp(63f);
+            state.CharacterIds = new[] { "host-new-2", "host-new-3" };
+            NetGroups.Apply(new List<GroupState> { state });
+            check("Entity replacement: same-size membership changes retire only the omitted body and keep survivor health",
+                originalMember is Person && ((Person)originalMember).Health.Hp == 0f
+                    && extraMember != null && extraMember.Health.Hp == 63f
+                    && NetUnits.Find("host-new-1") == null && NetUnits.Find("host-new-3") != null
+                    && ReferenceEquals(NetUnits.Find("host-new-2"), extraMember),
+                "survivorHp=" + (extraMember == null ? -1f : extraMember.Health.Hp));
+            state.CharacterIds = new[] { "host-all-new-1", "host-all-new-2" };
+            NetGroups.Apply(new List<GroupState> { state });
+            check("Entity replacement: replacing every member never emits native empty-group lifecycle midway",
+                rebuilt != null && rebuilt.EmptyEvents == 0 && rebuilt.People.Count == 2
+                    && NetUnits.Find("host-all-new-1") != null && NetUnits.Find("host-all-new-2") != null,
+                "emptyEvents=" + (rebuilt == null ? -1 : rebuilt.EmptyEvents));
+
+            int originalCap = NetGroups.MaxPerMessage;
+            try
+            {
+                NetGroups.Reset(); NetGroups.MaxPerMessage = 2;
+                for (int i = 0; i < 5; i++)
+                { var g = new Group { Id = "audit-private-" + i, Type = "inf_human" }; g.Add(g.Id + "-person"); squads.StubSquads.Add(g); }
+                List<GroupState> privateOnly = NetGroups.Collect(true);
+                squads.StubSquads.Clear();
+                var retiredIds = new HashSet<string>();
+                bool bounded = true;
+                for (int i = 0; i < 3; i++)
+                {
+                    List<GroupState> batch = NetGroups.Collect(); bounded &= batch.Count <= 2;
+                    foreach (GroupState g in batch) bounded &= g.Members == 0 && retiredIds.Add(g.Id);
+                }
+                check("Entity retirement: private-only baseline groups retire exactly once across capped batches",
+                    privateOnly.Count == 5 && bounded && retiredIds.Count == 5 && NetGroups.Collect().Count == 0,
+                    "baseline=" + privateOnly.Count + " distinctRetirements=" + retiredIds.Count);
+            }
+            finally { NetGroups.MaxPerMessage = originalCap; }
+
+            var shared = new Group { Id = "audit-shared-native" };
+            Person sharedIdentity = shared.Add("shared-person"), randomIdentity = shared.Add("random-person");
+            NetGroups.Register(shared.Id, shared);
+            NetGroups.Apply(new List<GroupState> { new GroupState { Id = shared.Id, Members = 2,
+                CharacterIds = new[] { "host-added-person", "shared-person" } } });
+            check("Entity identity: native shared-save identities are matched before allocating random bodies to new host IDs",
+                ReferenceEquals(NetUnits.Find("shared-person"), sharedIdentity)
+                    && ReferenceEquals(NetUnits.Find("host-added-person"), randomIdentity), "sharedBodyPreserved");
+
+            var owned = new Group { Id = "audit-owned-disband" };
+            Person resident = owned.Add("audit-owned-resident");
+            NetGroups.Register(owned.Id, owned);
+            NetGroups.Apply(new List<GroupState> { new GroupState { Id = owned.Id, Owner = "p1", Members = 0 } });
+            check("Entity owned retirement: disbanding a player squad detaches its resident without killing it",
+                owned.People.Count == 0 && resident.Health.Hp == 100f && resident.Deaths == 0
+                    && NetGroups.ByHostId(owned.Id) == null, "hp=" + resident.Health.Hp + " deaths=" + resident.Deaths);
+
+            var capped = new Group { Id = "audit-capped-members" };
+            Person cappedFirst = capped.Add("random-capped-first"), cappedSecond = capped.Add("random-capped-second"),
+                cappedSurvivor = capped.Add("random-capped-survivor");
+            NetGroups.Register(capped.Id, capped);
+            var cappedState = new GroupState { Id = capped.Id, Members = 3,
+                CharacterIds = new[] { "capped-first", "capped-second", "capped-survivor" } };
+            NetGroups.Apply(new List<GroupState> { cappedState });
+            int originalTrim = NetGroups.TrimPerTick;
+            try
+            {
+                NetGroups.TrimPerTick = 1; cappedState.Members = 1;
+                cappedState.CharacterIds = new[] { "capped-survivor" };
+                NetGroups.Apply(new List<GroupState> { cappedState });
+                bool firstPass = cappedFirst.Deaths + cappedSecond.Deaths == 1 && capped.People.Count == 2;
+                NetGroups.ApplyPending();
+                check("Entity trimming: pending reconciliation respects its per-apply death cap and keeps the exact survivor",
+                    firstPass && capped.People.Count == 1 && ReferenceEquals(capped.People[0], cappedSurvivor)
+                        && cappedFirst.Deaths == 1 && cappedSecond.Deaths == 1 && cappedSurvivor.Health.Hp == 100f,
+                    "members=" + capped.People.Count + " deaths=" + (cappedFirst.Deaths + cappedSecond.Deaths));
+            }
+            finally { NetGroups.TrimPerTick = originalTrim; }
+
+            var failedRetirement = new Group { Id = "audit-failed-retirement", FailRetirementOnce = true };
+            Person retiring = failedRetirement.Add("audit-retiring-person");
+            NetGroups.Register(failedRetirement.Id, failedRetirement);
+            NetGroups.Apply(new List<GroupState> { new GroupState { Id = failedRetirement.Id, Members = 0 } });
+            bool retainedForRetry = ReferenceEquals(NetGroups.ByHostId(failedRetirement.Id), failedRetirement)
+                && retiring.Health.Hp == 100f;
+            NetGroups.ApplyPending();
+            check("Entity retirement recovery: a native failure keeps the body pending until retirement actually succeeds",
+                retainedForRetry && retiring.Deaths == 1 && failedRetirement.People.Count == 0
+                    && NetGroups.ByHostId(failedRetirement.Id) == null,
+                "pending=" + retainedForRetry + " deaths=" + retiring.Deaths);
+
+            var destroyed = new Person { Id = "audit-destroyed-resident" };
+            ((IDictionary)typeof(NetUnits).GetField("Index", Hidden).GetValue(null))[destroyed.Id] = destroyed;
+            UnityEngine.Object.Destroy(destroyed);
+            int spawned = 0; Person replacement = null;
+            NetUnits.Spawn = definition => { spawned++; return replacement = new Person { Id = definition.Id }; };
+            NetUnits.Apply(new List<UnitState> { new UnitState { Id = destroyed.Id, Info = "{}", X = 12f, Z = 34f } });
+            check("Entity lifetime: a destroyed Unity wrapper is replaced from the authoritative definition",
+                spawned == 1 && replacement != null && ReferenceEquals(NetUnits.Find(destroyed.Id), replacement)
+                    && replacement.Position.x == 12f, "spawned=" + spawned);
+            UnityEngine.Object.Destroy(replacement);
+            check("Entity lifetime: Find refuses a destroyed cached wrapper before a replacement packet arrives",
+                NetUnits.Find(destroyed.Id) == null, "destroyedWrapperRejected");
+            var deathAnimation = new Person { Id = "audit-death-animation" }; deathAnimation.Health.Kill(Gameplay.Units.SubtractionHpReason.Enemy);
+            ((IDictionary)typeof(NetUnits).GetField("Index", Hidden).GetValue(null))[deathAnimation.Id] = deathAnimation;
+            NetUnits.Apply(new List<UnitState> { new UnitState { Id = deathAnimation.Id, Info = "{}", X = 21f } });
+            check("Entity lifetime: a native death-animation wrapper stays the same body until Unity destroys it",
+                spawned == 1 && ReferenceEquals(NetUnits.Find(deathAnimation.Id), deathAnimation) && deathAnimation.Position.x == 21f,
+                "spawned=" + spawned);
+
+            NetGroups.Reset(); NetHorde.Reset(); NetHorde.Bind();
+            var factory = new Gameplay.Units.Swarms.Swarm.Factory();
+            set(typeof(NetHorde), "_factoryInstance", factory);
+            set(typeof(NetHorde), "_swarmFactoryCreate", factory.GetType().GetMethod("Create"));
+            set(typeof(NetHorde), "_spawnerCreate", null);
+            set(typeof(NetHorde), "_groupsConfig", drafts);
+            set(typeof(NetHorde), "_getDraftByName", typeof(InfectedRegressionTests.Drafts).GetMethod("GetDraftByName"));
+            set(typeof(NetHorde), "_build", typeof(Builder).GetMethod("Build"));
+            var wave = new WaveState { Id = "audit-destroyed-wave" };
+            wave.Groups.Add(new WaveGroup { HostGroupId = "audit-wave-group", Draft = "inf_human", Members = 2 });
+            NetHorde.ApplyWave(wave);
+            object oldPhysical = NetGroups.ByHostId("audit-wave-group");
+            var waveRoster = new GroupState { Id = "audit-wave-group", Draft = "inf_human", Members = 2,
+                CharacterIds = new[] { "audit-wave-person-1", "audit-wave-person-2" } };
+            NetGroups.Apply(new List<GroupState> { waveRoster });
+            int waveWounds = NetCombat.Apply(NetCmd.DecCombat(NetCmd.EncCombat(new List<CombatState> {
+                new CombatState { Id = "audit-wave-person-1", Hp01 = .4f } }).Payload));
+            check("Entity message order: Wave before Groups reuses its native body and binds later combat identities",
+                ReferenceEquals(NetGroups.ByHostId("audit-wave-group"), oldPhysical) && waveWounds == 1
+                    && Math.Abs(((Group)oldPhysical).People[0].Health.Hp - 40f) < .4f
+                    && factory.Created[0].Groups.Count == 1, "wounds=" + waveWounds);
+            UnityEngine.Object.Destroy((UnityEngine.Object)oldPhysical);
+            NetHorde.ApplyWave(wave);
+            object freshPhysical = NetGroups.ByHostId("audit-wave-group");
+            check("Entity wave lifetime: a destroyed physical group is rebuilt on the same authoritative wave",
+                GameBridge.Alive(freshPhysical) && !ReferenceEquals(oldPhysical, freshPhysical)
+                    && NetUnits.Find("audit-wave-person-1") == null,
+                "freshPhysical=" + GameBridge.Alive(freshPhysical));
+            UnityEngine.Object.Destroy(factory.Created[0]);
+            NetHorde.ApplyWave(wave);
+            check("Entity wave lifetime: a destroyed swarm is recreated and adopts its surviving native physical group",
+                factory.Created.Count == 2 && factory.Created[1].Groups.Count == 1
+                    && ReferenceEquals(factory.Created[1].Groups[0], freshPhysical), "swarms=" + factory.Created.Count);
+            wave.Groups.Clear(); NetHorde.ApplyWave(wave);
+            check("Entity wave retirement: removing a physical wave group clears the destination mapping",
+                NetGroups.ByHostId("audit-wave-group") == null, "retainedGroup=" + (NetGroups.ByHostId("audit-wave-group") != null));
+
+            var virtuals = new Gameplay.Units.Enemy.VirtualGroupsController();
+            scene.Container.Values[virtuals.GetType()] = virtuals; GameBridge.ClearResolveCache();
+            var partial = new WaveState { Id = "audit-partial-conversion" };
+            partial.Groups.Add(new WaveGroup { HostGroupId = "audit-pending-virtual", Draft = "missing-draft", Members = 2, Virtual = true });
+            partial.Groups.Add(new WaveGroup { HostGroupId = "audit-ready-physical", Draft = "inf_human", Members = 2 });
+            NetHorde.ApplyWave(partial);
+            var partialSwarm = factory.Created[factory.Created.Count - 1];
+            partial.Groups[0].Draft = "inf_human";
+            NetHorde.ApplyWave(partial);
+            check("Entity wave recovery: a failed virtual build cannot let physical attachment permanently block its retry",
+                partialSwarm.VirtualGroups.Count == 1 && partialSwarm.Groups.Count == 1,
+                "virtual=" + partialSwarm.VirtualGroups.Count + " physical=" + partialSwarm.Groups.Count);
+
+            NetGroups.Reset(); NetHorde.Reset();
+            var failingFactory = new ThrowingSwarmFactory();
+            set(typeof(NetHorde), "_factoryInstance", failingFactory);
+            set(typeof(NetHorde), "_swarmFactoryCreate", failingFactory.GetType().GetMethod("Create"));
+            set(typeof(NetHorde), "_swarmAdd", typeof(ThrowingSwarm).GetMethod("Add", new[] { typeof(Gameplay.Units.Group) }));
+            var failedWave = new WaveState { Id = "audit-add-failure" };
+            failedWave.Groups.Add(new WaveGroup { HostGroupId = "audit-add-group", Draft = "inf_human", Members = 2 });
+            NetHorde.ApplyWave(failedWave);
+            bool rolledBack = failingFactory.Created.Count == 1 && failingFactory.Created[0].Groups.Count == 0
+                && NetGroups.ByHostId("audit-add-group") == null;
+            NetHorde.ApplyWave(failedWave);
+            check("Entity wave recovery: native Add failure rolls back its partial attachment and a later snapshot retries once",
+                rolledBack && failingFactory.Created[0].Groups.Count == 1
+                    && GameBridge.Alive(NetGroups.ByHostId("audit-add-group")),
+                "rolledBack=" + rolledBack + " physical=" + failingFactory.Created[0].Groups.Count);
+        }
+        finally
+        {
+            NetGroups.Reset(); NetUnits.Unbind(); NetCombat.Reset(); NetHorde.Reset(); NetUnits.Spawn = originalSpawn;
+            foreach (var field in saved) field.Key.SetValue(null, field.Value);
+            if (originalScenes == null) Resources.All.Remove(typeof(Zenject.SceneContext));
+            else Resources.All[typeof(Zenject.SceneContext)] = originalScenes;
+            UnityEngine.Time.unscaledTime = originalTime; GameBridge.ClearResolveCache();
+        }
+    }
+}

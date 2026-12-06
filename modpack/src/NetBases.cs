@@ -41,6 +41,7 @@ namespace IFZ.ModPack
         }
 
         private static readonly List<Base> Bases = new List<Base>();
+        private static readonly Dictionary<string, Base> ByKey = new Dictionary<string, Base>(StringComparer.Ordinal);
 
         /// <summary>How the next horde wave is split. -1 = alternate, 0..1 = share to guest.</summary>
         public static float GuestShare = 0.5f;
@@ -100,6 +101,7 @@ namespace IFZ.ModPack
                 Structure = structure, Alive = true, FallenDay = -1
             };
             Bases.Add(b);
+            ByKey.Add(key, b);
             Revision++;
             return b;
         }
@@ -125,26 +127,24 @@ namespace IFZ.ModPack
             Base b = Find(key);
             if (b == null || !b.Alive || string.IsNullOrEmpty(newOwner)) return false;
             if (b.Owner == newOwner) return false;
-            if (b.Structure == null || !NetTreasury.TransferStructure(b.Structure, b.Owner, newOwner))
-                return false;
-            for (int i = 0; i < Bases.Count; i++)
-                if (Bases[i].Owner == newOwner && Bases[i].Key != key && Bases[i].Alive)
-                {
-                    Bases[i].Alive = false;
-                    Bases[i].FallenDay = -1;      // moved, not destroyed
-                }
-            b.Owner = newOwner;
-            b.FallenDay = -1;                     // the world object stays where it is
-            Revision++;
-            NetCoop.MarkDirty();
-            return true;
+            return b.Structure != null && NetTreasury.TransferStructure(b.Structure, b.Owner, newOwner, delegate {
+                for (int i = 0; i < Bases.Count; i++)
+                    if (Bases[i].Owner == newOwner && Bases[i].Key != key && Bases[i].Alive)
+                    {
+                        Bases[i].Alive = false;
+                        Bases[i].FallenDay = -1;      // moved, not destroyed
+                    }
+                b.Owner = newOwner;
+                b.FallenDay = -1;                     // the world object stays where it is
+                Revision++;
+                NetCoop.MarkDirty();
+            });
         }
 
         public static Base Find(string key)
         {
-            for (int i = 0; i < Bases.Count; i++)
-                if (Bases[i].Key == key) return Bases[i];
-            return null;
+            Base home;
+            return key != null && ByKey.TryGetValue(key, out home) ? home : null;
         }
 
         /// <summary>The one base belonging to an owner, if it is still standing.</summary>
@@ -170,6 +170,7 @@ namespace IFZ.ModPack
         public static void Reset()
         {
             Bases.Clear();
+            ByKey.Clear();
             _waveCounter = 0;
             Revision++;
         }
@@ -291,6 +292,7 @@ namespace IFZ.ModPack
         public static void Import(List<SaveData> list)
         {
             Bases.Clear();
+            ByKey.Clear();
             Revision++;
             if (list == null) return;
             for (int i = 0; i < list.Count; i++)
@@ -303,6 +305,7 @@ namespace IFZ.ModPack
                 {
                     b = new Base { Key = s.Key, Owner = s.Owner };
                     Bases.Add(b);
+                    ByKey.Add(s.Key, b);
                 }
                 b.X = s.X; b.Z = s.Z; b.Structure = null;
                 b.Alive = s.Alive; b.FallenDay = s.FallenDay;
@@ -321,14 +324,6 @@ namespace IFZ.ModPack
             }
         }
 
-        /// <summary>Newest record for an owner, alive or not. Used for the status line.</summary>
-        private static Base Latest(string owner)
-        {
-            for (int i = Bases.Count - 1; i >= 0; i--)
-                if (Bases[i].Owner == owner) return Bases[i];
-            return null;
-        }
-
         /// <summary>
         /// One entry per living seat, named - not one per side. The 1v1 wording (host /
         /// guest) lied as soon as a third player claimed a building.
@@ -339,8 +334,10 @@ namespace IFZ.ModPack
             List<string> owners = AliveOwners();
             if (owners.Count == 0)
             {
-                Base last = Latest(HostOwner);
-                return last == null ? "无基地" : "全部失守（" + Bases.Count + " 座记录）";
+                for (int i = 0; i < Bases.Count; i++)
+                    if (Bases[i].FallenDay >= 0)
+                        return "全部失守（" + Bases.Count + " 座记录）";
+                return "无基地";
             }
             string s = "";
             for (int i = 0; i < owners.Count; i++)

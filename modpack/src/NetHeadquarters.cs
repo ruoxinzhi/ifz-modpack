@@ -22,6 +22,9 @@ namespace IFZ.ModPack
         private static string _selectionHomeKey = "";
         private static ushort _request;
         private static string _pendingKey = "";
+        private static long _rosterGeneration, _requestRosterGeneration = -1;
+        private static NetBases.SaveData _claimBaseline;
+        private static bool _claimRosterSeen, _awaitingSelectionRetry;
         private static string _homeKey = "";
         private static bool _homeTracked;
         private static int _homeRevision = -1;
@@ -86,6 +89,8 @@ namespace IFZ.ModPack
             _selectionRequested = false;
             _selectionHomeKey = "";
             _request = 0; _pendingKey = _homeKey = "";
+            _rosterGeneration = 0; _requestRosterGeneration = -1;
+            _claimBaseline = null; _claimRosterSeen = _awaitingSelectionRetry = false;
             _homeTracked = false; _homeRevision = -1;
             _retryAt = 0; _mirrorAttempts = 0; _selectAttempts = 0; _basesDirty = false;
             _completionAttempts = _homeAttempts = 0;
@@ -93,7 +98,16 @@ namespace IFZ.ModPack
 
         public static void WorldReady() { _worldReady = true; _mirrorAttempts = 0; _selectAttempts = 0; _retryAt = 0; }
         public static void RosterReceived()
-        { _rosterSeen = true; _basesDirty = true; _retryAt = 0; _mirrorAttempts = 0; _selectAttempts = 0; }
+        {
+            _rosterSeen = true; _basesDirty = true; _retryAt = 0; _mirrorAttempts = 0; _selectAttempts = 0;
+            _rosterGeneration++;
+            if (_pending)
+            {
+                NetBases.Base claimed = NetBases.Find(_pendingKey);
+                if (claimed != null && claimed.Alive && MySeat != null && claimed.Owner == MySeat())
+                    _claimRosterSeen = true;
+            }
+        }
 
         // The guest must not enter a separate single-player HQ initialization before
         // its seat and the host's existing headquarters have arrived.
@@ -115,6 +129,11 @@ namespace IFZ.ModPack
             if (string.IsNullOrEmpty(seat)) return;
             if (!guest && !_selectionRequested) { SyncLocalHome(); return; }
             NetBases.Base mine = NetBases.Of(seat);
+            if (_pending && _accepted && ClaimInvalidated(guest, seat, mine))
+            {
+                InvalidateAcceptedClaim();
+                return;
+            }
             if (_selectionRequested && !_pending && mine != null && mine.Key != _selectionHomeKey)
             {
                 // Authority may restore an HQ by capture while its native picker is open.
@@ -143,10 +162,10 @@ namespace IFZ.ModPack
             if (mine == null)
             {
                 SyncLocalHome();
-                if (!_selecting && _selectAttempts < 10) BeginSelection();
+                if (!_selecting && !_awaitingSelectionRetry && _selectAttempts < 10) BeginSelection();
                 return;
             }
-            if (mine.Structure == null || _selecting && !_pending) return;
+            if (!GameBridge.Alive(mine.Structure) || _selecting && !_pending) return;
             if (_pending && (!_accepted || mine.Key != _pendingKey)) return;
             if (_selecting)
             {
@@ -156,6 +175,7 @@ namespace IFZ.ModPack
                 _selecting = _pending = _accepted = false;
                 _selectionRequested = false;
                 _selectionHomeKey = "";
+                _requestRosterGeneration = -1; _claimBaseline = null; _claimRosterSeen = false;
                 ClearFailureFor(FailureStage.Completion);
                 ClearFailureFor(FailureStage.Confirmation);
                 ModPackLog.Info("local HQ ready | seat=" + seat);
@@ -235,6 +255,7 @@ namespace IFZ.ModPack
             if (guest ? !_worldReady || !_rosterSeen
                 : !IsHost() || !_homeTracked || NetBases.Of(seat) != null) return false;
             if (_selecting) return true;
+            _awaitingSelectionRetry = false;
             _selectionRequested = true;
             NetBases.Base previous = NetBases.Of(seat);
             _selectionHomeKey = previous == null ? "" : previous.Key;
@@ -294,6 +315,10 @@ namespace IFZ.ModPack
                 _selecting = true;
                 _pendingKey = key;
                 _accepted = false;
+                _requestRosterGeneration = _rosterGeneration;
+                _claimRosterSeen = false;
+                _claimBaseline = existing == null ? null : new NetBases.SaveData
+                    { Owner = existing.Owner, Alive = existing.Alive, FallenDay = existing.FallenDay };
                 _request = SendClaim(building, partial, horizontal);
                 _pending = _request != 0;
                 if (!_pending) throw new InvalidOperationException("总部请求没有发出，请检查联机连接");
@@ -316,13 +341,62 @@ namespace IFZ.ModPack
         public static void OnResult(ushort request, bool accepted, string detail)
         {
             if (!_pending || request != _request) return;
+            if (_accepted) return;
             _accepted = accepted;
-            if (accepted) ClearFailureFor(FailureStage.Confirmation);
+            if (accepted)
+            {
+                ClearFailureFor(FailureStage.Confirmation);
+            }
             if (!accepted)
             {
                 _pending = false;
+                _requestRosterGeneration = -1; _claimBaseline = null; _claimRosterSeen = false;
                 ReportFailure(detail);
             }
+        }
+
+        private static bool ClaimInvalidated(bool guest, string seat, NetBases.Base mine)
+        {
+            if (mine != null && mine.Key == _pendingKey) return false;
+            if (!guest) return true;
+            if (_rosterGeneration <= _requestRosterGeneration) return false;
+            if (_claimRosterSeen) return true;
+            NetBases.Base record = NetBases.Find(_pendingKey);
+            if (record == null || record.Alive && record.Owner == seat) return false;
+            // A queued pre-claim roster can overtake the control ACK. Only a changed
+            // terminal record proves loss before this claim's live roster is observed.
+            return _claimBaseline == null || record.Owner != _claimBaseline.Owner
+                || record.Alive != _claimBaseline.Alive || record.FallenDay != _claimBaseline.FallenDay;
+        }
+
+        private static void InvalidateAcceptedClaim()
+        {
+            bool hadSelection = _selecting;
+            bool restoreNative = hadSelection || _presentationCaptured;
+            ++_generation;
+            ClearFailure();
+            _selectionRequested = _pending = _accepted = _selecting = false;
+            _request = 0;
+            _pendingKey = _selectionHomeKey = "";
+            _requestRosterGeneration = -1; _claimBaseline = null; _claimRosterSeen = false;
+            _awaitingSelectionRetry = true;
+            _retryAt = 0f;
+            _basesDirty = true;
+
+            if (restoreNative && NativeMount.Alive(_controller))
+            {
+                if (hadSelection)
+                {
+                    try { Invoke(_controller, "OnSelectionDenied", new object[0]); }
+                    catch (Exception e) { ModPackLog.Warn("guest HQ invalidation: " + Detail(e)); }
+                }
+                CancelNative();
+            }
+            else if (_presentationCaptured) RestorePresentation();
+
+            ShowFailure("房主确认总部时，这处总部已失效或归属已经改变。请重新选择总部。",
+                FailureStage.Confirmation);
+            ModPackLog.Info("HQ claim invalidated by authoritative roster update");
         }
 
         private static bool CompleteNative(NetBases.Base mine)
@@ -371,7 +445,7 @@ namespace IFZ.ModPack
                 { return _generation == generation && ReferenceEquals(_failureNotice, notice); };
             Action retry = delegate { if (current()) RetrySetup(); };
             Action close = delegate { if (current()) CloseFailure(); };
-            bool choosing = IsGuest() || _selectionRequested;
+            bool choosing = IsGuest() || _selectionRequested || _awaitingSelectionRetry;
             ModPackHud.SetAction2(RetryAction, choosing ? "重新打开总部选择" : "重试绑定总部", retry);
             ModPackHud.SetStatus(message, 20f);
             NetPatches.PushNotice(message, 8f);
@@ -385,7 +459,7 @@ namespace IFZ.ModPack
         private static void RetrySetup()
         {
             ClearFailure();
-            if (!IsGuest() && !_selectionRequested)
+            if (!IsGuest() && !_selectionRequested && !_awaitingSelectionRetry)
             {
                 _homeAttempts = 0; _retryAt = 0f;
                 SyncLocalHome();

@@ -18,6 +18,8 @@ modpack/tools/ui-game-preview.html
 modpack/bin/
 modpack/tests/bin/
 modpack/tests/obj/
+modpack/tools/**/bin/
+modpack/tools/**/obj/
 **/__pycache__/
 *.pyc
 *.pdb

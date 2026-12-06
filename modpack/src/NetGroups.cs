@@ -64,7 +64,8 @@ namespace IFZ.ModPack
             new Dictionary<string, GroupState>(StringComparer.Ordinal);
         private static readonly Dictionary<string, float> LastSentAt =
             new Dictionary<string, float>(StringComparer.Ordinal);
-        private static float _lastPrune = -999f;
+        private static readonly Dictionary<string, GroupState> KnownGroups =
+            new Dictionary<string, GroupState>(StringComparer.Ordinal);
         private static int _cursor;
         /// <summary>How many groups the last Collect() put on the wire.</summary>
         public static int LastSent;
@@ -97,6 +98,10 @@ namespace IFZ.ModPack
         private static readonly Dictionary<string, object> Index = new Dictionary<string, object>();
         private static readonly Dictionary<string, GroupState> PendingGroups = new Dictionary<string, GroupState>();
         private static readonly Dictionary<string, float[]> LastTarget = new Dictionary<string, float[]>();
+        private static readonly Dictionary<string, Dictionary<string, object>> GroupCharacters =
+            new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
+        private static readonly Dictionary<string, object> CharacterAliases =
+            new Dictionary<string, object>(StringComparer.Ordinal);
         private static int _driven;
         private static int _spawned;
         private static int _ordered;
@@ -186,11 +191,11 @@ namespace IFZ.ModPack
             LastTarget.Clear();
             ByHandleMap.Clear();
             HandleIds.Clear();
+            GroupCharacters.Clear(); CharacterAliases.Clear(); KnownGroups.Clear();
             // Match NetCombat.Unbind(): a room that ends must not leave the next room
             // a change baseline built from the previous run's squads.
             LastSentState.Clear();
             LastSentAt.Clear();
-            _lastPrune = -999f;
             _cursor = 0;
             LastSent = 0;
             _driven = _spawned = _ordered = _trimmed = _wiped = 0;
@@ -204,9 +209,9 @@ namespace IFZ.ModPack
             LastTarget.Clear();
             ByHandleMap.Clear();
             HandleIds.Clear();
+            GroupCharacters.Clear(); CharacterAliases.Clear(); KnownGroups.Clear();
             LastSentState.Clear();
             LastSentAt.Clear();
-            _lastPrune = -999f;
             _cursor = 0;
             LastSent = 0;
             _driven = _spawned = _ordered = _trimmed = _wiped = 0;
@@ -294,14 +299,39 @@ namespace IFZ.ModPack
                 return result;
             }
             float now = UnityEngine.Time.unscaledTime;
+            int cap = Math.Min(ushort.MaxValue, Math.Max(0, MaxPerMessage));
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (object group in all)
+            {
+                try
+                {
+                    string id = _id.GetValue(group, null) as string;
+                    if (!string.IsNullOrEmpty(id)) seen.Add(id);
+                }
+                catch (Exception) { }
+            }
+            var retired = new List<string>();
+            foreach (KeyValuePair<string, GroupState> known in KnownGroups)
+            {
+                if (seen.Contains(known.Key)) continue;
+                if (known.Value.Members > 0)
+                {
+                    if (result.Count >= cap) continue;
+                    GroupState previous = known.Value;
+                    result.Add(new GroupState { Id = previous.Id, Draft = previous.Draft,
+                        Handle = previous.Handle, Owner = previous.Owner, X = previous.X, Z = previous.Z });
+                }
+                retired.Add(known.Key);
+            }
+            foreach (string id in retired)
+            { KnownGroups.Remove(id); LastSentState.Remove(id); LastSentAt.Remove(id); }
             if (all.Count == 0)
             {
-                LastSentState.Clear(); LastSentAt.Clear(); _cursor = 0; LastSent = 0;
+                _cursor = 0; LastSent = result.Count;
                 return result;
             }
             int start = _cursor >= 0 && _cursor < all.Count ? _cursor : 0;
             int examined = 0;
-            int cap = Math.Min(ushort.MaxValue, Math.Max(0, MaxPerMessage));
             for (; examined < all.Count && result.Count < cap; examined++)
             {
                 GroupState state = Describe(all[(start + examined) % all.Count]);
@@ -324,26 +354,6 @@ namespace IFZ.ModPack
                 LastSentAt[state.Id] = now;
             }
             _cursor = (start + examined) % all.Count;
-            // Only a complete live-id scan can evict dead entries. The send cap must
-            // never make a live squad beyond this packet look dead.
-            if (now - _lastPrune >= FullResyncSeconds || now < _lastPrune)
-            {
-                _lastPrune = now;
-                var seen = new HashSet<string>(StringComparer.Ordinal);
-                foreach (object group in all)
-                {
-                    try
-                    {
-                        string id = _id.GetValue(group, null) as string;
-                        if (!string.IsNullOrEmpty(id)) seen.Add(id);
-                    }
-                    catch (Exception) { }
-                }
-                var dead = new List<string>();
-                foreach (KeyValuePair<string, GroupState> kv in LastSentState)
-                    if (!seen.Contains(kv.Key)) dead.Add(kv.Key);
-                foreach (string id in dead) { LastSentState.Remove(id); LastSentAt.Remove(id); }
-            }
             LastSent = result.Count;
             return result;
         }
@@ -351,6 +361,7 @@ namespace IFZ.ModPack
         private static List<object> Gather()
         {
             var all = new List<object>();
+            var seen = new HashSet<object>(GroupReferences.Instance);
             if (!_bound) return all;
             object controller = GameBridge.Resolve("Gameplay.Units.Enemy.GroupsController");
             IEnumerable groups = null;
@@ -358,7 +369,7 @@ namespace IFZ.ModPack
             catch (Exception) { groups = null; }
             if (groups != null)
                 foreach (object g in groups)
-                    if (g != null) all.Add(g);
+                    if (GameBridge.Alive(g) && seen.Add(g)) all.Add(g);
 
             // the player's own squads may be tracked by a separate controller
             try
@@ -374,11 +385,7 @@ namespace IFZ.ModPack
                 {
                     foreach (object s in squads)
                     {
-                        if (s == null) continue;
-                        bool known = false;
-                        for (int i = 0; i < all.Count; i++)
-                            if (ReferenceEquals(all[i], s)) { known = true; break; }
-                        if (!known) all.Add(s);
+                        if (GameBridge.Alive(s) && seen.Add(s)) all.Add(s);
                     }
                 }
             }
@@ -386,7 +393,52 @@ namespace IFZ.ModPack
             return all;
         }
 
+        private sealed class GroupReferences : IEqualityComparer<object>
+        {
+            internal static readonly GroupReferences Instance = new GroupReferences();
+            public new bool Equals(object a, object b) { return ReferenceEquals(a, b); }
+            public int GetHashCode(object value) { return System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(value); }
+        }
+
+        public static IEnumerable<NetMessage> BaselineStream()
+        {
+            if (!_bound) yield break;
+            var batch = new List<GroupState>(); int visited = 0;
+            int cap = Math.Min(ushort.MaxValue, Math.Max(1, MaxPerMessage));
+            foreach (object group in Gather())
+            {
+                GroupState state = null;
+                foreach (bool step in DescribeSteps(group, value => state = value)) yield return null;
+                if (state != null) batch.Add(state);
+                if (batch.Count == cap) { yield return NetCmd.EncGroups(batch); batch.Clear(); }
+                if (++visited == 128) { visited = 0; yield return null; }
+            }
+            if (batch.Count > 0) yield return NetCmd.EncGroups(batch);
+        }
+
+        private static IEnumerable<bool> DescribeSteps(object group, Action<GroupState> completed)
+        {
+            GroupState state = DescribeHeader(group); if (state == null) yield break;
+            IEnumerable people = null;
+            try { people = _characters.GetValue(group, null) as IEnumerable; }
+            catch (Exception) { }
+            var snapshot = new List<object>(); if (people != null) foreach (object person in people) snapshot.Add(person);
+            var identities = new List<string>(); int visited = 0;
+            foreach (object person in snapshot)
+            {
+                string id = GameBridge.Member(person, "Id") as string; if (!string.IsNullOrEmpty(id)) identities.Add(id);
+                if (++visited == 128) { visited = 0; yield return true; }
+            }
+            state.CharacterIds = identities.ToArray(); KnownGroups[state.Id] = state; completed(state);
+        }
+
         private static GroupState Describe(object group)
+        {
+            GroupState state = null; foreach (bool step in DescribeSteps(group, value => state = value)) { }
+            return state;
+        }
+
+        private static GroupState DescribeHeader(object group)
         {
             try
             {
@@ -405,18 +457,7 @@ namespace IFZ.ModPack
                 }
                 catch (Exception) { }
                 int handle = NetHost.HandleOf(group);
-                var identities = new List<string>();
-                if (NetCoop.OwnerOfSquad(handle) != null)
-                {
-                    IEnumerable people = _characters.GetValue(group, null) as IEnumerable;
-                    if (people != null)
-                        foreach (object person in people)
-                        {
-                            string identity = GameBridge.Member(person, "Id") as string;
-                            if (!string.IsNullOrEmpty(identity)) identities.Add(identity);
-                        }
-                }
-                return new GroupState
+                var state = new GroupState
                 {
                     Id = id,
                     Draft = draft,
@@ -424,8 +465,9 @@ namespace IFZ.ModPack
                     Z = z,
                     Members = members,
                     Handle = handle,
-                    Owner = NetCoop.OwnerOfSquad(handle), CharacterIds = identities.ToArray()
+                    Owner = NetCoop.OwnerOfSquad(handle)
                 };
+                return state;
             }
             catch (Exception) { return null; }
         }
@@ -446,8 +488,22 @@ namespace IFZ.ModPack
                 GroupState state = states[i];
                 if (state == null || string.IsNullOrEmpty(state.Id)) continue;
                 object group;
+                if (state.Members <= 0)
+                {
+                    if (Index.TryGetValue(state.Id, out group) && GameBridge.Alive(group))
+                    {
+                        if (!string.IsNullOrEmpty(state.Owner))
+                        {
+                            if (!ReconcileMembers(state, group)) { PendingGroups[state.Id] = state; continue; }
+                        }
+                        else if (!Reconcile(state, group)) { PendingGroups[state.Id] = state; continue; }
+                    }
+                    Forget(state.Id, null);
+                    continue;
+                }
                 if (!Index.TryGetValue(state.Id, out group) || !GameBridge.Alive(group))
                 {
+                    Forget(state.Id, null);
                     group = Spawn(state);
                     if (group == null) { PendingGroups[state.Id] = state; continue; }
                     Index[state.Id] = group;
@@ -465,7 +521,11 @@ namespace IFZ.ModPack
                 {
                     if (!ReconcileMembers(state, group)) { PendingGroups[state.Id] = state; continue; }
                 }
-                else Reconcile(state, group);
+                else if (state.CharacterIds != null && state.CharacterIds.Length > 0)
+                {
+                    if (!ReconcileNpcMembers(state, group)) { PendingGroups[state.Id] = state; continue; }
+                }
+                else if (!Reconcile(state, group)) { PendingGroups[state.Id] = state; continue; }
                 if (Follow(state)) followed++;
             }
             _driven = followed;
@@ -476,6 +536,110 @@ namespace IFZ.ModPack
         {
             if (PendingGroups.Count == 0) return;
             Apply(new List<GroupState>(PendingGroups.Values));
+        }
+
+        private static bool ReconcileNpcMembers(GroupState state, object group)
+        {
+            if (state.CharacterIds.Length != state.Members) return false;
+            var wanted = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string id in state.CharacterIds)
+                if (string.IsNullOrEmpty(id) || !wanted.Add(id)) return false;
+            try
+            {
+                IList people = _characters.GetValue(group, null) as IList;
+                if (people == null) return false;
+                Dictionary<string, object> members;
+                if (!GroupCharacters.TryGetValue(state.Id, out members))
+                    GroupCharacters[state.Id] = members = new Dictionary<string, object>(StringComparer.Ordinal);
+                var stale = new List<string>();
+                foreach (var member in members)
+                    if (!GameBridge.Alive(member.Value) || !people.Contains(member.Value)) stale.Add(member.Key);
+                foreach (string id in stale) RemoveCharacterAlias(members, id);
+
+                var used = new HashSet<object>(members.Values);
+                foreach (string id in state.CharacterIds)
+                {
+                    if (members.ContainsKey(id)) continue;
+                    object match = null;
+                    foreach (object person in people)
+                        if (GameBridge.Alive(person) && !used.Contains(person)
+                            && string.Equals(GameBridge.Member(person, "Id") as string, id, StringComparison.Ordinal))
+                        { match = person; break; }
+                    if (match == null) continue;
+                    members[id] = match; CharacterAliases[id] = match; used.Add(match);
+                }
+                foreach (string id in state.CharacterIds)
+                {
+                    if (members.ContainsKey(id)) continue;
+                    foreach (object person in people)
+                    {
+                        if (!GameBridge.Alive(person) || used.Contains(person)) continue;
+                        members[id] = person; CharacterAliases[id] = person; used.Add(person); break;
+                    }
+                }
+
+                var keep = new HashSet<object>();
+                foreach (string id in state.CharacterIds)
+                { object person; if (members.TryGetValue(id, out person)) keep.Add(person); }
+                var remove = new List<object>();
+                foreach (object person in people) if (!keep.Contains(person)) remove.Add(person);
+                int missing = 0;
+                foreach (string id in state.CharacterIds) if (!members.ContainsKey(id)) missing++;
+                if (missing > 0)
+                {
+                    // GroupBuilder owns character construction and equipment. Transfer
+                    // only its new members so existing survivors keep their native body.
+                    object additions = Spawn(new GroupState { Id = state.Id, Draft = state.Draft,
+                        X = state.X, Z = state.Z, Members = missing });
+                    if (!GameBridge.Alive(additions)) return false;
+                    IEnumerable added = _characters.GetValue(additions, null) as IEnumerable;
+                    var replacements = new List<object>();
+                    if (added != null)
+                        foreach (object person in added) if (GameBridge.Alive(person)) replacements.Add(person);
+                    int next = 0;
+                    foreach (string id in state.CharacterIds)
+                    {
+                        if (members.ContainsKey(id) || next >= replacements.Count) continue;
+                        object person = replacements[next++];
+                        AssignGroup(person, group);
+                        members[id] = person; CharacterAliases[id] = person;
+                    }
+                }
+                // Adding first preserves native OnEmpty/Swarm retirement ordering
+                // when the authoritative group replaces every member at once.
+                int limit = TrimCount(remove.Count, 0, TrimPerTick);
+                for (int i = 0; i < limit; i++)
+                {
+                    if (!KillOne(remove[i])) return false;
+                    _trimmed++;
+                    stale.Clear();
+                    foreach (var member in members)
+                        if (ReferenceEquals(member.Value, remove[i])) stale.Add(member.Key);
+                    foreach (string id in stale) RemoveCharacterAlias(members, id);
+                }
+                if (remove.Count > limit) return false;
+                foreach (string id in state.CharacterIds) if (!members.ContainsKey(id)) return false;
+                return true;
+            }
+            catch (Exception e)
+            { ModPackLog.Warn("group identities: " + (e.InnerException ?? e).Message); return false; }
+        }
+
+        private static void RemoveCharacterAlias(Dictionary<string, object> members, string id)
+        {
+            object previous, current;
+            if (members.TryGetValue(id, out previous) && CharacterAliases.TryGetValue(id, out current)
+                && ReferenceEquals(previous, current)) CharacterAliases.Remove(id);
+            members.Remove(id);
+        }
+
+        public static object FindCharacter(string id)
+        {
+            object person;
+            if (string.IsNullOrEmpty(id) || !CharacterAliases.TryGetValue(id, out person)) return null;
+            if (GameBridge.Alive(person)) return person;
+            CharacterAliases.Remove(id);
+            return null;
         }
 
         private static bool ReconcileMembers(GroupState state, object group)
@@ -520,13 +684,13 @@ namespace IFZ.ModPack
         /// killed here too, through the game's own Kill, so the death animation and the
         /// drop are the game's - not a silent disappearance.
         /// </summary>
-        private static void Reconcile(GroupState state, object group)
+        private static bool Reconcile(GroupState state, object group)
         {
-            if (group == null || _characters == null) return;
+            if (!GameBridge.Alive(group) || _characters == null) return false;
             try
             {
                 IList list = _characters.GetValue(group, null) as IList;
-                if (list == null) return;
+                if (list == null) return false;
                 int local = list.Count;
                 if (state.Members <= 0)
                 {
@@ -535,7 +699,7 @@ namespace IFZ.ModPack
                         _killAll.Invoke(group, new[] { Reason(_killAll) });
                         _wiped++;
                     }
-                    return;
+                    return list.Count == 0;
                 }
                 int remove = TrimCount(local, state.Members, TrimPerTick);
                 for (int i = 0; i < remove && list.Count > state.Members; i++)
@@ -548,8 +712,10 @@ namespace IFZ.ModPack
                     }
                     _trimmed++;
                 }
+                return list.Count <= state.Members;
             }
-            catch (Exception) { }
+            catch (Exception e)
+            { ModPackLog.Warn("group retirement: " + (e.InnerException ?? e).Message); return false; }
         }
 
         private static bool KillOne(object character)
@@ -621,6 +787,10 @@ namespace IFZ.ModPack
         public static void IndexHandle(int handle, string id, object group)
         {
             if (handle == 0 || group == null) return;
+            var previous = new List<int>();
+            foreach (var pair in HandleIds)
+                if (pair.Value == id && pair.Key != handle) previous.Add(pair.Key);
+            foreach (int old in previous) { HandleIds.Remove(old); ByHandleMap.Remove(old); }
             ByHandleMap[handle] = group;
             if (!string.IsNullOrEmpty(id)) HandleIds[handle] = id;
         }
@@ -641,14 +811,14 @@ namespace IFZ.ModPack
         {
             if (string.IsNullOrEmpty(id)) return null;
             object group;
-            return Index.TryGetValue(id, out group) ? group : null;
+            return Index.TryGetValue(id, out group) && GameBridge.Alive(group) ? group : null;
         }
 
         /// <summary>Our own copy of the group the host calls <paramref name="handle"/>.</summary>
         public static object ByHandle(int handle)
         {
             object group;
-            return ByHandleMap.TryGetValue(handle, out group) ? group : null;
+            return ByHandleMap.TryGetValue(handle, out group) && GameBridge.Alive(group) ? group : null;
         }
 
         /// <summary>
@@ -672,8 +842,27 @@ namespace IFZ.ModPack
         /// </summary>
         public static void Register(string hostId, object group)
         {
-            if (string.IsNullOrEmpty(hostId) || group == null) return;
+            if (string.IsNullOrEmpty(hostId) || !GameBridge.Alive(group)) return;
+            object previous;
+            if (Index.TryGetValue(hostId, out previous) && !ReferenceEquals(previous, group)) Forget(hostId, previous);
             Index[hostId] = group;
+        }
+
+        public static void Forget(string hostId, object group)
+        {
+            if (string.IsNullOrEmpty(hostId)) return;
+            object current;
+            if (group != null && Index.TryGetValue(hostId, out current) && !ReferenceEquals(current, group)) return;
+            Index.Remove(hostId); LastTarget.Remove(hostId); PendingGroups.Remove(hostId);
+            Dictionary<string, object> members;
+            if (GroupCharacters.TryGetValue(hostId, out members))
+            {
+                foreach (string id in new List<string>(members.Keys)) RemoveCharacterAlias(members, id);
+                GroupCharacters.Remove(hostId);
+            }
+            var handles = new List<int>();
+            foreach (var handle in HandleIds) if (handle.Value == hostId) handles.Add(handle.Key);
+            foreach (int handle in handles) { HandleIds.Remove(handle); ByHandleMap.Remove(handle); }
         }
 
         public static bool ShouldIssueMove(float lastX, float lastZ, float x, float z, bool hasLast)
@@ -714,7 +903,7 @@ namespace IFZ.ModPack
                 if (builder == null) return null;
                 Type t = builder.GetType();
                 Call(t, builder, "Clear");
-                if (state.CharacterIds != null && state.CharacterIds.Length > 0)
+                if (!string.IsNullOrEmpty(state.Owner) && state.CharacterIds != null && state.CharacterIds.Length > 0)
                 {
                     Type characterType = NetUnits.CharacterType;
                     if (characterType == null || state.CharacterIds.Length != state.Members) return null;

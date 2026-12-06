@@ -196,6 +196,8 @@ public static class NativeAdoptPersistenceRegressionTests
             object seat = ((IDictionary)typeof(NetTreasury).GetField("Purses", Static).GetValue(null))["p2"];
             seat.GetType().GetField("Native").SetValue(seat, true); seat.GetType().GetField("Controller").SetValue(seat, Rooms);
             seat.GetType().GetField("Container").SetValue(seat, Rooms.Container);
+            Set(typeof(NetTreasury), "_resourceIdType", typeof(Gameplay.GameResources.ResourceID));
+            Set(typeof(NetTreasury), "_getQuantity", Rooms.Container.GetType().GetMethod("GetResourceQuantity"));
         }
         public NativeBuilding Start(int mode)
         {
@@ -258,11 +260,16 @@ public static class NativeAdoptPersistenceRegressionTests
     public sealed class NativeWork { public NativeRooms Purse; public float Progress; public bool Done; public bool IsDone { get { return Done; } } }
     public enum AdaptationStyle { Vertical, Horizontal }
     public sealed class NativeMaterial { public void SetAdaptationStyle(AdaptationStyle style) { } }
-    public sealed class NativePartial { public void SetTargetValue(float value) { } }
+    public sealed class NativePartial
+    {
+        public float CurrentPartialValue { get; set; } = 0.2f;
+        public void SetTargetValue(float value) { }
+    }
     public sealed class NativeDraft { public string Id = "factory"; }
     public sealed class NativeBuilding : UnityEngine.MonoBehaviour
     {
         public string Id = "native-adoption"; public bool Done, Claimed, Extra; public int StartCalls;
+        public float Volume { get; } = 1000f;
         public NativeRooms Purse; public NativeWork ProductionWork; public NativeMachine StateMachine = new NativeMachine();
         public NativeMaterial BuildingMaterialChanger = new NativeMaterial();
         public NativePartial PartialBuildingHandler { get; } = new NativePartial();
@@ -285,6 +292,12 @@ namespace Controllers
 {
     public sealed class AdaptController
     {
+        public sealed class NativeAdaptConfig
+        {
+            public float MinimalRatioDiffForExtraAdapt { get; set; } = 0.075f;
+            public int MinVolumeForPartialAdapt { get; set; }
+        }
+        public NativeAdaptConfig _adaptConfig = new NativeAdaptConfig();
         public bool CanBeFullyAdapted(object building) { return true; }
         public void StartFullAdapt(object building, object draft)
         { building.GetType().GetMethod("StartAdapt").Invoke(building, new[] { draft }); }

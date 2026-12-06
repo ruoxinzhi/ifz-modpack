@@ -60,10 +60,12 @@ namespace IFZ.ModPack
         private static readonly ConditionalWeakTable<object, FrameCadence>.CreateValueCallback FrameCadenceFactory =
             NewFrameCadence;
 
-        // Repath debounce: the same Movement asking A* for a new path twice within a short
-        // window is pure waste. Keyed by the live instance so squads never share a budget.
+        // Limit only PathFinder calls nested in Movement.Repath. The outer native method
+        // must still reopen rejected work positions, even when its A* request is redundant.
         private static ConditionalWeakTable<object, RepathCadence> LastRepath =
             new ConditionalWeakTable<object, RepathCadence>();
+        [ThreadStatic] private static int _movementRepathDepth;
+        [ThreadStatic] private static int _forcedRepathDepth;
         private static float _minRepathInterval;
         private static bool _pathApplied;
         private static long _skipped;
@@ -155,6 +157,10 @@ namespace IFZ.ModPack
                     return "native delta-time accumulation for turret targeting and attacks";
                 if (owner == "Achievements.AchievementsManager")
                     return "native per-frame achievement counters";
+                if (owner == "Achievements.EcoAchievementTrigger")
+                    return "native observation of transient vehicle movement";
+                if (owner == "Gameplay.Units.Movements.OnMoveValueUpdate")
+                    return "native navigation, expedition and character ground-state callbacks";
             }
             if (method.Name == "Update"
                 && (owner == "Controllers.Birds.BirdsController"
@@ -171,17 +177,42 @@ namespace IFZ.ModPack
             MethodInfo repath = movement == null ? null
                 : movement.GetMethod("Repath", BindingFlags.Public | BindingFlags.Instance,
                                      null, Type.EmptyTypes, null);
-            if (repath == null)
+            Type finder = ReflectionUtil.FindType("Gameplay.Units.Movements.Paths.PathFinder");
+            MethodInfo request = finder == null ? null : finder.GetMethod("Repath",
+                BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(Vector3) }, null);
+            Type workerGraph = ReflectionUtil.FindType("Gameplay.Units.Movements.RepathModifier");
+            Type groupGraph = ReflectionUtil.FindType("Gameplay.Units.Movements.GroupRepathModifier");
+            Type group = ReflectionUtil.FindType("Gameplay.Units.Group");
+            MethodInfo workerUpdate = workerGraph == null ? null : workerGraph.GetMethod("OnGraphsPostUpdate", Type.EmptyTypes);
+            MethodInfo groupUpdate = groupGraph == null ? null : groupGraph.GetMethod("OnGraphsPostUpdate", Type.EmptyTypes);
+            MethodInfo shown = group == null ? null : ReflectionUtil.FindMethod(group, "HandleShowGroupCharacters");
+            if (repath == null || repath.ReturnType != typeof(void) || request == null || request.ReturnType != typeof(void)
+                || workerUpdate == null || groupUpdate == null || shown == null)
             {
-                ModPackLog.Warn("repath debounce skipped: Gameplay.Units.Movements.Movement.Repath not found");
+                ModPackLog.Warn("repath debounce skipped: native path request or forced refresh boundaries unavailable");
                 _minRepathInterval = 0f;
                 return;
             }
-            MethodInfo prefix = typeof(PerformanceHooks).GetMethod(
-                "RepathDebouncePrefix", BindingFlags.Public | BindingFlags.Static);
-            PathHarmony.Patch(repath, new HarmonyMethod(prefix), null);
-            _pathApplied = true;
-            ModPackLog.Info("repath debounce armed: minGameSeconds=" + _minRepathInterval.ToString("0.0"));
+            try
+            {
+                BindingFlags hooks = BindingFlags.Public | BindingFlags.Static;
+                var enter = new HarmonyMethod(typeof(PerformanceHooks).GetMethod("MovementRepathPrefix", hooks));
+                var leave = new HarmonyMethod(typeof(PerformanceHooks).GetMethod("MovementRepathFinalizer", hooks));
+                var force = new HarmonyMethod(typeof(PerformanceHooks).GetMethod("ForcedRepathPrefix", hooks));
+                var release = new HarmonyMethod(typeof(PerformanceHooks).GetMethod("ForcedRepathFinalizer", hooks));
+                PathHarmony.Patch(repath, enter, null, null, leave);
+                PathHarmony.Patch(request, new HarmonyMethod(typeof(PerformanceHooks).GetMethod("PathRepathPrefix", hooks)), null);
+                foreach (MethodInfo boundary in new[] { workerUpdate, groupUpdate, shown })
+                    PathHarmony.Patch(boundary, force, null, null, release);
+                _pathApplied = true;
+                ModPackLog.Info("repath debounce armed: minGameSeconds=" + _minRepathInterval.ToString("0.0"));
+            }
+            catch (Exception e)
+            {
+                PathHarmony.UnpatchAll(PathHarmonyId);
+                _minRepathInterval = 0f;
+                ModPackLog.Warn("repath debounce skipped: " + e.Message);
+            }
         }
 
         public static void RemoveAll()
@@ -205,6 +236,37 @@ namespace IFZ.ModPack
                 entry.Static = new FrameCadence();
             }
             LastRepath = new ConditionalWeakTable<object, RepathCadence>();
+            _movementRepathDepth = 0;
+            _forcedRepathDepth = 0;
+        }
+
+        public static void MovementRepathPrefix(out bool __state)
+        {
+            __state = true;
+            _movementRepathDepth++;
+        }
+
+        public static Exception MovementRepathFinalizer(bool __state, Exception __exception)
+        {
+            if (__state && _movementRepathDepth > 0) _movementRepathDepth--;
+            return __exception;
+        }
+
+        public static void ForcedRepathPrefix(out bool __state)
+        {
+            __state = true;
+            _forcedRepathDepth++;
+        }
+
+        public static Exception ForcedRepathFinalizer(bool __state, Exception __exception)
+        {
+            if (__state && _forcedRepathDepth > 0) _forcedRepathDepth--;
+            return __exception;
+        }
+
+        public static bool PathRepathPrefix(object __instance)
+        {
+            return _movementRepathDepth == 0 || RepathDebouncePrefix(__instance);
         }
 
         private static FrameCadence NewFrameCadence(object instance) { return new FrameCadence(); }
@@ -249,6 +311,7 @@ namespace IFZ.ModPack
                 LastRepath.Add(__instance, new RepathCadence { LastTime = now });
                 return true;
             }
+            if (_forcedRepathDepth > 0) { cadence.LastTime = now; return true; }
             if (now < cadence.LastTime) { cadence.LastTime = now; return true; }
             if (now - cadence.LastTime < _minRepathInterval)
             {

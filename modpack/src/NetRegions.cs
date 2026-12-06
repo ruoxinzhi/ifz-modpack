@@ -159,12 +159,13 @@ namespace IFZ.ModPack
         {
             var list = new List<string>();
             if (d == null) return list;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
             IReadOnlyList<NetBases.Base> bases = NetBases.All;
             for (int i = 0; i < bases.Count; i++)
             {
                 NetBases.Base b = bases[i];
                 if (b == null || !b.Alive) continue;
-                if (ReferenceEquals(ProfileFor(b.X, b.Z), d) && !list.Contains(b.Owner))
+                if (ReferenceEquals(ProfileFor(b.X, b.Z), d) && seen.Add(b.Owner))
                     list.Add(b.Owner);
             }
             return list;

@@ -518,6 +518,8 @@ namespace Controllers.CharacterLogic
     internal sealed class CitizensController
     {
         public List<PopulationRegressionTests.Resident> Citizens { get; } = new List<PopulationRegressionTests.Resident>();
+        public void RemoveCitizen(Gameplay.Units.Characters.Character citizen)
+        { Citizens.RemoveAll(person => person.Id == citizen.Id); }
         private void SpawnChild(CharacterInfo info)
         { Citizens.Add(new PopulationRegressionTests.Resident { Id = info.CharacterId, IsChild = true,
             CharacterInfo = info, TextureApplied = true, ModelScaled = true }); }

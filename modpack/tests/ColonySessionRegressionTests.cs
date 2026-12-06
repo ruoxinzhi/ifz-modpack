@@ -30,10 +30,12 @@ internal static class ColonySessionRegressionTests
 
     private static NetSession Host(Link link, string seat)
     {
+        SignedHandshake.PrepareNativeWorld();
         var session = new NetSession(NetRole.Host, "colony-regression");
         session.SeatFor = delegate { return seat; };
         Call("Wire", session);
-        session.HostOn(link, 42);
+        session.AuthenticatedSeatFor = delegate { return seat; };
+        SignedHandshake.AutoHostOn(session, link, 42);
         link.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
             .I32(NetSession.ProtoVersion).Text("colony-regression").Text(seat)
             .Text("").Text("").Text(seat + "-client").Build()));
@@ -83,8 +85,10 @@ internal static class ColonySessionRegressionTests
                 && NetCmd.DecSlowState(two.Payload).Food == 222, "p1=111, p2=222");
             second.Sent.Clear();
             Call("SendInitialState", s2);
+            for (int tick = 0; tick < 1000 && s2.SendingBaseline && s2.Active; tick++) s2.Tick(0f);
             check("殖民地回归：晚加入初始库存属于该客人",
-                NetCmd.DecSlowState(second.Last(NetMsg.SlowState).Payload).Food == 222,
+                s2.Active && s2.WorldSynchronized && !s2.SendingBaseline
+                    && NetCmd.DecSlowState(second.Last(NetMsg.SlowState).Payload).Food == 222,
                 "初始快照也必须使用p2上下文");
             check("殖民地回归：初始归属表先于需要玩家编号的世界数据",
                 second.Sent.Count > 0 && second.Sent[0].Type == NetMsg.Roster,
@@ -148,7 +152,7 @@ internal static class ColonySessionRegressionTests
             Call("Wire", feedback);
             Set("_hosting", false); Set("_session", feedback);
             feedback.JoinOn(clientLink, 42);
-            clientLink.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter()
+            SignedHandshake.Welcome(feedback, clientLink.Incoming, new NetMessage(NetMsg.Welcome, new NetWriter()
                 .I32(42).Text("host").I32(0).I32(0).I32(0).Text("p1").I32(1).I32(9).Build()));
             feedback.Tick(0.01f);
             feedback.SendTo(new NetMessage(NetMsg.WorldReady, new byte[0])); Set("_guestReadySent", true);
@@ -568,7 +572,7 @@ internal static class ColonySessionRegressionTests
             client.OnCityInfo += () => Call("OnHostCityOffered", client);
             Set("_session", client);
             client.JoinOn(link, 0);
-            link.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter()
+            SignedHandshake.Welcome(client, link.Incoming, new NetMessage(NetMsg.Welcome, new NetWriter()
                 .I32(42).Text("host").I32(1234).I32(5678).I32(15).Text("p1").I32(1).I32(9).Build()));
             client.Tick(0.01f);
             check("殖民地回归：主菜单残留同城坐标时仍自动加载房主城市",

@@ -20,6 +20,7 @@
   - TTL 过期自动清理；房间数、单 IP 房间数、房间名长度都有限制。
 """
 import io
+import ipaddress
 import json
 import os
 import secrets
@@ -726,6 +727,21 @@ def _tel_safe_session(value):
     return value if all(c in "0123456789abcdef" for c in value) else None
 
 
+def _valid_tel_payload(body):
+    if not isinstance(body, dict):
+        return False
+    env = body.get("env")
+    if env is not None and not isinstance(env, dict):
+        return False
+    if isinstance(env, dict) and env.get("net") is not None and not isinstance(env["net"], dict):
+        return False
+    events = body.get("events")
+    return (isinstance(events, list) and len(events) <= 2000
+            and all(isinstance(event, dict) and
+                    (event.get("f") is None or isinstance(event["f"], dict))
+                    for event in events))
+
+
 def _tel_allow(ip):
     """单 IP 每分钟 N 次。不做的话一个死循环客户端能把磁盘写满。"""
     now = time.time()
@@ -821,6 +837,8 @@ def _admin_sessions(day):
                         payload = json.loads(line)
                     except ValueError:
                         continue
+                    if not _valid_tel_payload(payload):
+                        continue
                     if env is None:
                         env = payload.get("env")
                         ip = payload.get("ip", "")
@@ -903,6 +921,8 @@ def _tel_session(day, session, limit=600):
                     payload = json.loads(line)
                 except ValueError:
                     continue
+                if not _valid_tel_payload(payload):
+                    continue
                 batches += 1
                 if env is None:
                     env = payload.get("env")
@@ -953,6 +973,8 @@ def _tel_summary(days=7):
                         try:
                             payload = json.loads(line)
                         except ValueError:
+                            continue
+                        if not _valid_tel_payload(payload):
                             continue
                         _tel_absorb(out, payload)
             except OSError:
@@ -1153,7 +1175,7 @@ def _clean_relay(value):
 class RelayPeer:
     """一条隧道端点。房主预留 3 条，每条对应一个座位；客人连上来按顺序配对。"""
 
-    __slots__ = ("conn", "addr", "role", "room", "paired", "ready", "write_lock", "partner")
+    __slots__ = ("conn", "addr", "role", "room", "paired", "accepted", "ready", "write_lock", "partner")
 
     def __init__(self, conn, addr, role, room):
         self.conn = conn
@@ -1161,6 +1183,7 @@ class RelayPeer:
         self.role = role
         self.room = room
         self.paired = False
+        self.accepted = False
         self.ready = threading.Event()
         self.write_lock = threading.Lock()
         self.partner = None
@@ -1250,7 +1273,7 @@ def _relay_pair(host_peer, guest_peer):
     guest_peer.partner = host_peer
     host_peer.paired = True
     guest_peer.paired = True
-    host_peer.ready.set()
+    # Wake the host only after the guest's CONNECT response has been flushed.
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1381,7 +1404,7 @@ class Handler(BaseHTTPRequestHandler):
             _tel_stats["rejects"]["bad"] += 1
             return self._send({"ok": False, "error": "bad session"}, 400)
         events = body.get("events")
-        if not isinstance(events, list) or len(events) > 2000:
+        if not _valid_tel_payload(body):
             _tel_stats["rejects"]["bad"] += 1
             return self._send({"ok": False, "error": "bad events"}, 400)
 
@@ -1411,16 +1434,27 @@ class Handler(BaseHTTPRequestHandler):
         走 Cloudflare Tunnel 时 client_address 是本地回环（隧道自己连过来的），
         必须读 CF-Connecting-IP，否则房间会登记成 127.0.0.1，客人根本连不上。
         """
+        ip = self.client_address[0]
+        try:
+            local_proxy = ipaddress.ip_address(ip).is_loopback
+        except ValueError:
+            local_proxy = False
+        if not local_proxy:
+            return ip
         for head in ("CF-Connecting-IP", "X-Forwarded-For"):
             raw = self.headers.get(head, "")
             if not raw:
                 continue
             candidate = raw.split(",")[0].strip()
-            if candidate and all(c.isdigit() or c == "." for c in candidate):
-                return candidate[:64]
-        ip = self.client_address[0]
-        if ip in ("127.0.0.1", "::1") and isinstance(body.get("ip"), str):
-            return body["ip"].strip()[:64]
+            try:
+                return str(ipaddress.ip_address(candidate))
+            except ValueError:
+                continue
+        if isinstance(body.get("ip"), str):
+            try:
+                return str(ipaddress.ip_address(body["ip"].strip()))
+            except ValueError:
+                pass
         return ip
 
     def log_message(self, fmt, *args):
@@ -1631,43 +1665,53 @@ class Handler(BaseHTTPRequestHandler):
         if role not in ("host", "guest"):
             self.send_error(400, "bad role")
             return
+        peer = RelayPeer(self.connection, self.client_address, role, room)
+        host_peer = None
+        slot = -1
         with _relay_lock:
             st = _relay_rooms.get(room)
             if role == "host":
                 if st is None:
+                    if len(_relay_rooms) >= MAX_ROOMS:
+                        self.send_error(503, "relay full")
+                        return
                     st = {"hosts": [None] * MAX_RELAY_GUESTS,
                           "pairs": [], "created": _now()}
                     _relay_rooms[room] = st
                 if all(h is not None for h in st["hosts"]):
                     self.send_error(409, "no free host slot")
                     return
+                slot = next(i for i, h in enumerate(st["hosts"]) if h is None)
+                st["hosts"][slot] = peer
             else:
                 if st is None:
                     self.send_error(404, "room has no host")
                     return
-                if not any(h is not None and not h.paired for h in st["hosts"]):
+                for i, h in enumerate(st["hosts"]):
+                    if h is not None and h.accepted and not h.paired:
+                        host_peer, slot = h, i
+                        break
+                if host_peer is None:
                     self.send_error(404, "no host waiting")
                     return
-        self.send_response(200, "Connection Established")
-        self.end_headers()
-        self.wfile.flush()
-        peer = RelayPeer(self.connection, self.client_address, role, room)
+                st["pairs"].append((host_peer, peer))
+                _relay_pair(host_peer, peer)
+        self.close_connection = True
+        try:
+            self.send_response(200, "Connection Established")
+            self.end_headers()
+            self.wfile.flush()
+        except OSError:
+            peer.leave()
+            if peer.partner is not None:
+                peer.partner.close_quiet()
+                peer.partner.ready.set()
+                peer.partner.leave()
+            return
         _count("tunnels")
         if role == "host":
             with _relay_lock:
-                st = _relay_rooms.get(room)
-                if st is None:
-                    peer.close_quiet()
-                    return
-                slot = -1
-                for i in range(len(st["hosts"])):
-                    if st["hosts"][i] is None:
-                        slot = i
-                        break
-                if slot < 0:
-                    peer.close_quiet()
-                    return
-                st["hosts"][slot] = peer
+                peer.accepted = True
             print("[relay] host slot %d ready in %s from %s"
                   % (slot, room, self.client_address[0]), flush=True)
             if not peer.wait_pairing():
@@ -1675,23 +1719,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             _relay_pump(peer, peer.partner)
             return
-        with _relay_lock:
-            st = _relay_rooms.get(room)
-            host_peer = None
-            slot = -1
-            if st is not None:
-                for i in range(len(st["hosts"])):
-                    h = st["hosts"][i]
-                    if h is not None and not h.paired:
-                        host_peer = h
-                        slot = i
-                        break
-            if host_peer is None:
-                peer.close_quiet()
-                return
-            st["pairs"].append((host_peer, peer))
         _count("pairs")
-        _relay_pair(host_peer, peer)
+        host_peer.ready.set()
         print("[relay] guest paired slot %d in %s from %s"
               % (slot, room, self.client_address[0]), flush=True)
         _relay_pump(peer, peer.partner)

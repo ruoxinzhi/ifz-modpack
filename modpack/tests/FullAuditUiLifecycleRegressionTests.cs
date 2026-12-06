@@ -1,0 +1,269 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using IFZ.ModPack;
+using static UiArtAuditRegressionTests;
+
+internal static class FullAuditUiLifecycleRegressionTests
+{
+    private const BindingFlags Hidden = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+    private const BindingFlags Instance = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+
+    internal static void Run(Action<string, bool, string> check)
+    {
+        PickerRestoration(check);
+        PickerOwnership(check);
+        PickerWeakLifetime(check);
+        GlobalDisableTitle(check);
+    }
+
+    private static ModPackConfig PickerConfig(int concurrency)
+    {
+        return new ModPackConfig { Enabled = true, LoadSpeed = new LoadSpeedSection {
+            Enabled = true, FastCityPicker = true, CityPickerConcurrency = concurrency,
+            SkipIntro = false, ParallelDiskLoad = false } };
+    }
+
+    private static FieldInfo Verdict(Type type)
+    { return type.GetField("_compilationVersionIsValid", Instance); }
+
+    private static void PickerRestoration(Action<string, bool, string> check)
+    {
+        LoadSpeedPatches.RemoveAll();
+        int original = TilesGraphicManager.MaxDownloadTiles;
+        try
+        {
+            TilesGraphicManager.MaxDownloadTiles = 7;
+            LoadSpeedPatches.Apply(PickerConfig(12));
+            var tiles = new TilesGraphicManager();
+            var stats = new MapTiler.TilesStatsManager();
+            LoadSpeedPatches.TilesCtorPostfix(tiles);
+            LoadSpeedPatches.StatsAwakePostfix(stats);
+            bool applied = TilesGraphicManager.MaxDownloadTiles == 12
+                && tiles.CompilationVersionIsValid && stats.CompilationVersionIsValid;
+            LoadSpeedPatches.RemoveAll();
+            check("Full audit UI lifecycle: removing load speed restores the prior cap and both live verdicts",
+                applied && TilesGraphicManager.MaxDownloadTiles == 7
+                    && !tiles.CompilationVersionIsValid && !stats.CompilationVersionIsValid,
+                "prior cap=7 current=" + TilesGraphicManager.MaxDownloadTiles
+                    + " tile=" + tiles.CompilationVersionIsValid + " stats=" + stats.CompilationVersionIsValid);
+
+            TilesGraphicManager.MaxDownloadTiles = 7;
+            LoadSpeedPatches.Apply(PickerConfig(12));
+            LoadSpeedPatches.Apply(PickerConfig(0));
+            check("Full audit UI lifecycle: zero concurrency retires the previous override",
+                TilesGraphicManager.MaxDownloadTiles == 7,
+                "zero must preserve the native or external baseline, current=" + TilesGraphicManager.MaxDownloadTiles);
+            LoadSpeedPatches.RemoveAll();
+
+            TilesGraphicManager.MaxDownloadTiles = 7;
+            LoadSpeedPatches.Apply(PickerConfig(12));
+            var disabledTiles = new TilesGraphicManager();
+            LoadSpeedPatches.TilesCtorPostfix(disabledTiles);
+            LoadSpeedPatches.Apply(new ModPackConfig { Enabled = true,
+                LoadSpeed = new LoadSpeedSection { Enabled = false } });
+            check("Full audit UI lifecycle: disabling the load-speed section restores existing instances",
+                !LoadSpeedPatches.Applied && TilesGraphicManager.MaxDownloadTiles == 7
+                    && !disabledTiles.CompilationVersionIsValid,
+                "cap=" + TilesGraphicManager.MaxDownloadTiles + " verdict=" + disabledTiles.CompilationVersionIsValid);
+        }
+        finally { LoadSpeedPatches.RemoveAll(); TilesGraphicManager.MaxDownloadTiles = original; }
+    }
+
+    private static void PickerOwnership(Action<string, bool, string> check)
+    {
+        LoadSpeedPatches.RemoveAll();
+        int original = TilesGraphicManager.MaxDownloadTiles;
+        try
+        {
+            TilesGraphicManager.MaxDownloadTiles = 7;
+            LoadSpeedPatches.Apply(PickerConfig(12));
+            var changed = new TilesGraphicManager();
+            var nativeTrue = new TilesGraphicManager();
+            Verdict(typeof(TilesGraphicManager)).SetValue(nativeTrue, true);
+            LoadSpeedPatches.TilesCtorPostfix(changed);
+            LoadSpeedPatches.TilesCtorPostfix(nativeTrue);
+            TilesGraphicManager.MaxDownloadTiles = 23;
+            Verdict(typeof(TilesGraphicManager)).SetValue(changed, false);
+            LoadSpeedPatches.RemoveAll();
+            check("Full audit UI lifecycle: unload preserves externally changed cap and instance verdicts",
+                TilesGraphicManager.MaxDownloadTiles == 23 && !changed.CompilationVersionIsValid
+                    && nativeTrue.CompilationVersionIsValid,
+                "cap=" + TilesGraphicManager.MaxDownloadTiles + " changed=" + changed.CompilationVersionIsValid
+                    + " nativeTrue=" + nativeTrue.CompilationVersionIsValid);
+            LoadSpeedPatches.Apply(PickerConfig(12));
+            LoadSpeedPatches.TilesCtorPostfix(changed);
+            LoadSpeedPatches.RemoveAll();
+            check("Full audit UI lifecycle: reapplying starts from the current external baseline",
+                TilesGraphicManager.MaxDownloadTiles == 23 && !changed.CompilationVersionIsValid,
+                "the previous generation cannot restore its stale cap=7 over cap=23");
+        }
+        finally { LoadSpeedPatches.RemoveAll(); TilesGraphicManager.MaxDownloadTiles = original; }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference TemporaryPicker()
+    {
+        var tiles = new TilesGraphicManager();
+        LoadSpeedPatches.TilesCtorPostfix(tiles);
+        return new WeakReference(tiles);
+    }
+
+    private static void PickerWeakLifetime(Action<string, bool, string> check)
+    {
+        LoadSpeedPatches.RemoveAll();
+        int original = TilesGraphicManager.MaxDownloadTiles;
+        try
+        {
+            LoadSpeedPatches.Apply(PickerConfig(12));
+            WeakReference released = TemporaryPicker();
+            GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+            check("Full audit UI lifecycle: restoration bookkeeping does not retain a released downloader",
+                !released.IsAlive, "live=" + released.IsAlive);
+            LoadSpeedPatches.RemoveAll();
+        }
+        finally { LoadSpeedPatches.RemoveAll(); TilesGraphicManager.MaxDownloadTiles = original; }
+    }
+
+    private sealed class EngineApi
+    {
+        public static T Instantiate<T>(T original) { return original; }
+        public static object[] FindObjectsOfType(Type type) { return new object[0]; }
+    }
+    private sealed class TitleKeyboard
+    {
+        public void KeyboardUpdate() { }
+        public bool IsCancelAction() { return false; }
+    }
+    private sealed class NativeButton : Part
+    {
+        private Label buttonText;
+        private Action<object> _onClickListener;
+        public Button Button { get; private set; }
+        public NativeButton() { }
+        public void Initialize(UiGo host, string caption, Action<object> listener)
+        {
+            gameObject = host;
+            buttonText = (Label)host.AddComponent(typeof(Label)); buttonText.text = caption;
+            Button = (Button)host.AddComponent(typeof(Button)); _onClickListener = listener;
+        }
+        public void AddClickListener(Action<object> listener) { _onClickListener = listener; }
+        public void ForceUnhighlight() { }
+        public Action<object> Listener { get { return _onClickListener; } }
+        public string Caption { get { return buttonText.text; } }
+    }
+    private sealed class TitleMenu
+    {
+        private NativeButton settingsBtn, bugReportBtn, exitBtn;
+        private UiRect menuPanel, panelsParent;
+        public TitleMenu(NativeButton button, UiRect surface)
+        { settingsBtn = bugReportBtn = exitBtn = button; menuPanel = panelsParent = surface; }
+        public void ShowPanel() { }
+        public void OnChildPanelClose() { }
+        public void ChangeWindowState() { }
+    }
+
+    private static void GlobalDisableTitle(Action<string, bool, string> check)
+    {
+        Type[] owners = { typeof(MenuInject), typeof(NativeMount), typeof(NativeSkin) };
+        var saved = owners.SelectMany(type => type.GetFields(Hidden))
+            .Where(field => !field.IsLiteral && !field.IsInitOnly).ToDictionary(field => field, field => field.GetValue(null));
+        var lists = owners.SelectMany(type => type.GetFields(Hidden)).Where(field => field.IsInitOnly)
+            .Select(field => field.GetValue(null)).OfType<IList>().ToDictionary(list => list, list => list.Cast<object>().ToArray());
+        var types = (Dictionary<string, Type>)typeof(ReflectionUtil).GetField("Resolved", Hidden).GetValue(null);
+        var savedTypes = new Dictionary<string, Type>(types);
+        FieldInfo assemblyCount = typeof(ReflectionUtil).GetField("_assemblyCount", Hidden);
+        object savedCount = assemblyCount.GetValue(null);
+        var savedObjects = UiGo.All.ToArray();
+        string savedPath = UnityEngine.Application.dataPath;
+        string temporary = Path.Combine(Path.GetTempPath(), "ifz-ui-lifecycle-" + Guid.NewGuid().ToString("N"));
+        bool wasStarted = ZenjectExtensions.Installers.GameInitializer.IsGameStarted;
+        try
+        {
+            MenuInject.RemoveAll(); NativeMount.Reset(); UiGo.All.Clear();
+            var aliases = new Dictionary<string, Type> {
+                { "UnityEngine.Object", typeof(EngineApi) }, { "UnityEngine.GameObject", typeof(UiGo) },
+                { "UnityEngine.Transform", typeof(UiTransform) }, { "UnityEngine.RectTransform", typeof(UiRect) },
+                { "UnityEngine.Canvas", typeof(Canvas) }, { "UnityEngine.UI.Image", typeof(Image) },
+                { "UnityEngine.UI.Button", typeof(Button) }, { "TMPro.TextMeshProUGUI", typeof(Label) },
+                { "TMPro.TMP_InputField", typeof(Input) }, { "UnityEngine.CanvasGroup", typeof(Group) },
+                { "UnityEngine.UI.RectMask2D", typeof(Mask) }, { "UnityEngine.UI.GraphicRaycaster", typeof(Raycaster) },
+                { "UI.EscMenu.MenuCanvas", typeof(TitleMenu) }, { "UI.EscMenu.MenuButton", typeof(NativeButton) },
+                { "GameInput.MainMenuKeyboardController", typeof(TitleKeyboard) } };
+            foreach (var pair in aliases) types[pair.Key] = pair.Value;
+            assemblyCount.SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
+            var surface = new UiGo("native title", new[] { typeof(UiRect) });
+            ((UiRect)surface.transform).sizeDelta = new UnityEngine.Vector2(1280, 900);
+            var entry = new UiGo("native feedback", new[] { typeof(UiRect) });
+            entry.transform.parent = surface.transform;
+            var rect = (UiRect)entry.transform; rect.sizeDelta = new UnityEngine.Vector2(300, 60);
+            rect.anchoredPosition = new UnityEngine.Vector2(20, -100);
+            int nativeClicks = 0; Action<object> original = unused => nativeClicks++;
+            var button = (NativeButton)entry.AddComponent(typeof(NativeButton));
+            button.Initialize(entry, "native feedback", original);
+            var menu = new TitleMenu(button, (UiRect)surface.transform);
+            FieldInfo tab = typeof(MenuInject).GetField("_selectedTitleTab", Hidden);
+            tab.SetValue(null, Enum.Parse(tab.FieldType, "Host"));
+            typeof(MenuInject).GetField("_root", Hidden).SetValue(null, null);
+            int hooks = MenuInject.Apply(true);
+            MenuInject.ShowPanelPostfix(menu); MenuInject.Show();
+            bool active = hooks > 0 && MenuInject.EntryTaken && MenuInject.PanelOpen
+                && HarmonyLib.Harmony.CountFor("ifz.modpack.menu") >= 2;
+            var root = typeof(MenuInject).GetField("_root", Hidden).GetValue(null) as UiGo;
+
+            Directory.CreateDirectory(Path.Combine(temporary, "Game_Data"));
+            Directory.CreateDirectory(Path.Combine(temporary, ModPackInfo.ConfigFolder));
+            UnityEngine.Application.dataPath = Path.Combine(temporary, "Game_Data");
+            File.WriteAllText(ModPackConfig.ConfigPath, "{\"Enabled\":false}");
+            new ModPackRunner().Reload();
+            check("Full audit UI lifecycle: global disable restores the native title listener and label",
+                active && ReferenceEquals(button.Listener, original) && button.Caption == "native feedback"
+                    && !entry.activeSelf && !MenuInject.EntryTaken && !MenuInject.Applied,
+                "precondition=" + active + " caption=" + button.Caption + " entryTaken=" + MenuInject.EntryTaken);
+            check("Full audit UI lifecycle: global disable removes title keyboard hooks and hides its hit surface",
+                HarmonyLib.Harmony.CountFor("ifz.modpack.menu") == 0 && !MenuInject.PanelOpen
+                    && root != null && !root.activeInHierarchy,
+                "hooks=" + HarmonyLib.Harmony.CountFor("ifz.modpack.menu") + " panelOpen=" + MenuInject.PanelOpen);
+            check("Full audit UI lifecycle: unloading title UI preserves native button geometry",
+                rect.sizeDelta.x == 300 && rect.sizeDelta.y == 60
+                    && rect.anchoredPosition.x == 20 && rect.anchoredPosition.y == -100,
+                "native prefab position and dimensions must remain owned by the game");
+
+            MenuInject.Apply(true); MenuInject.ShowPanelPostfix(menu); MenuInject.Show();
+            bool restarted = MenuInject.EntryTaken && MenuInject.PanelOpen;
+            MenuInject.RemoveAll();
+            button.Listener?.Invoke(null);
+            check("Full audit UI lifecycle: title UI can reapply and return the original action once",
+                restarted && ReferenceEquals(button.Listener, original) && nativeClicks == 1 && !MenuInject.PanelOpen,
+                "restarted=" + restarted + " nativeClicks=" + nativeClicks);
+            MenuInject.Apply(true); MenuInject.ShowPanelPostfix(menu);
+            Action<object> replacement = unused => nativeClicks += 10;
+            button.AddClickListener(replacement);
+            MenuInject.RemoveAll();
+            check("Full audit UI lifecycle: title cleanup preserves a listener replaced by another owner",
+                ReferenceEquals(button.Listener, replacement),
+                "the saved native listener may only replace our own still-current delegate");
+        }
+        finally
+        {
+            MenuInject.RemoveAll(); NetDiscovery.Reset();
+            UnityEngine.Application.dataPath = savedPath;
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = wasStarted;
+            foreach (var pair in saved) pair.Key.SetValue(null, pair.Value);
+            foreach (var pair in lists)
+            {
+                if (pair.Key.IsFixedSize) for (int i = 0; i < pair.Value.Length; i++) pair.Key[i] = pair.Value[i];
+                else { pair.Key.Clear(); foreach (object value in pair.Value) pair.Key.Add(value); }
+            }
+            types.Clear(); foreach (var pair in savedTypes) types[pair.Key] = pair.Value;
+            assemblyCount.SetValue(null, savedCount);
+            UiGo.All.Clear(); UiGo.All.AddRange(savedObjects);
+            if (Directory.Exists(temporary)) Directory.Delete(temporary, true);
+        }
+    }
+}

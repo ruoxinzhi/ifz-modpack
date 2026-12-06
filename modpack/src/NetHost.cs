@@ -36,6 +36,35 @@ namespace IFZ.ModPack
             new Dictionary<object, int>();
         private static readonly Dictionary<int, object> ByHandle =
             new Dictionary<int, object>();
+        private sealed class PlayerSquadOwnership
+        {
+            public bool Dirty = true;
+            public bool HasMemberEvents;
+            public bool Mixed;
+            public long SeenGeneration;
+            public int PopulationRevision;
+            public string Owner;
+            public SquadOwnershipListener Listener;
+            public readonly List<SquadOwnershipSubscription> Subscriptions =
+                new List<SquadOwnershipSubscription>();
+        }
+        private sealed class SquadOwnershipSubscription
+        {
+            public EventInfo Event;
+            public object Target;
+            public Delegate Handler;
+        }
+        private sealed class SquadOwnershipListener
+        {
+            private readonly object _squad;
+            public SquadOwnershipListener(object squad) { _squad = squad; }
+            public void MembershipChanged(int count) { MarkPlayerSquadDirty(_squad); }
+            public void CharactersSwapped() { MarkPlayerSquadDirty(_squad); }
+        }
+        private static readonly Dictionary<object, PlayerSquadOwnership> PlayerSquadOwners =
+            new Dictionary<object, PlayerSquadOwnership>();
+        private static readonly List<object> RetiredPlayerSquads = new List<object>();
+        private static long _playerSquadGeneration;
         private static int _nextHandle = 1;
 
         public static bool Bound { get; private set; }
@@ -93,6 +122,7 @@ namespace IFZ.ModPack
             _groupTargetHandler = _groupCount = _hqProperty2 = null;
             _setTarget = _affSetPair = null;
             _groupIsEmpty = null;
+            ClearPlayerSquadOwners();
             Handles.Clear();
             ByHandle.Clear();
             _nextHandle = 1;
@@ -150,30 +180,112 @@ namespace IFZ.ModPack
         public static void AttributePlayerSquads()
         {
             object controller = GameBridge.Resolve("Gameplay.Units.SquadsController");
-            PropertyInfo property = controller == null ? null : controller.GetType().GetProperty("Squads");
+            PropertyInfo property = controller == null ? null : _squadGroups
+                ?? controller.GetType().GetProperty("Squads");
             IEnumerable squads = property == null ? null : property.GetValue(controller, null) as IEnumerable;
-            if (squads == null) return;
+            if (squads == null) { ClearPlayerSquadOwners(); return; }
+            long generation = unchecked(++_playerSquadGeneration);
+            int populationRevision = NetPopulation.OwnershipRevision;
             foreach (object squad in squads)
             {
                 if (squad == null) continue;
+                PlayerSquadOwnership cached;
+                if (!PlayerSquadOwners.TryGetValue(squad, out cached))
+                {
+                    cached = TrackPlayerSquad(squad);
+                    PlayerSquadOwners.Add(squad, cached);
+                }
+                cached.SeenGeneration = generation;
                 int handle = HandleOf(squad);
                 string current = NetCoop.OwnerOfSquad(handle);
-                string owner = null; bool mixed = false;
-                IEnumerable people = GameBridge.Member(squad, "Characters") as IEnumerable;
-                if (people != null)
-                    foreach (object person in people)
-                    {
-                        string known = NetPopulation.AttributedOwner(person);
-                        if (known == null) continue;
-                        if (owner != null && owner != known) { mixed = true; break; }
-                        owner = known;
-                    }
-                if (mixed) continue;
+                if (cached.PopulationRevision != populationRevision) cached.Dirty = true;
+                // Older bindings without native membership events keep the exact scan path.
+                if (!cached.HasMemberEvents) cached.Dirty = true;
+                if (cached.Dirty)
+                {
+                    string owner = null; bool mixed = false;
+                    IEnumerable people = GameBridge.Member(squad, "Characters") as IEnumerable;
+                    if (people != null)
+                        foreach (object person in people)
+                        {
+                            string known = NetPopulation.AttributedOwner(person);
+                            if (known == null) continue;
+                            if (owner != null && owner != known) { mixed = true; break; }
+                            owner = known;
+                        }
+                    cached.Owner = owner;
+                    cached.Mixed = mixed;
+                    cached.Dirty = false;
+                    cached.PopulationRevision = populationRevision;
+                }
+                if (cached.Mixed) continue;
                 // Native load order can reuse another squad's previous wire handle.
                 // The persisted character identity takes precedence over that handle.
-                string resolved = owner ?? current ?? NetBases.HostSeat ?? "p0";
+                string resolved = cached.Owner ?? current ?? NetBases.HostSeat ?? "p0";
                 if (resolved != current) NetCoop.BindSquad(handle, resolved);
             }
+            RetiredPlayerSquads.Clear();
+            foreach (KeyValuePair<object, PlayerSquadOwnership> entry in PlayerSquadOwners)
+                if (entry.Value.SeenGeneration != generation) RetiredPlayerSquads.Add(entry.Key);
+            for (int i = 0; i < RetiredPlayerSquads.Count; i++)
+            {
+                object squad = RetiredPlayerSquads[i];
+                PlayerSquadOwnership cached = PlayerSquadOwners[squad];
+                UnsubscribePlayerSquad(cached);
+                PlayerSquadOwners.Remove(squad);
+            }
+        }
+
+        private static PlayerSquadOwnership TrackPlayerSquad(object squad)
+        {
+            var cached = new PlayerSquadOwnership { Listener = new SquadOwnershipListener(squad) };
+            SubscribePlayerSquadEvent(squad, cached, "CharactersNumberChanged", "MembershipChanged");
+            SubscribePlayerSquadEvent(squad, cached, "OnCharactersSwaped", "CharactersSwapped");
+            cached.HasMemberEvents = cached.Subscriptions.Exists(s => s.Event.Name == "CharactersNumberChanged");
+            return cached;
+        }
+
+        private static void SubscribePlayerSquadEvent(object squad, PlayerSquadOwnership cached,
+            string eventName, string callbackName)
+        {
+            try
+            {
+                EventInfo eventInfo = squad.GetType().GetEvent(eventName,
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                MethodInfo callback = cached.Listener.GetType().GetMethod(callbackName,
+                    BindingFlags.Public | BindingFlags.Instance);
+                if (eventInfo == null || callback == null || eventInfo.EventHandlerType == null) return;
+                Delegate handler = Delegate.CreateDelegate(eventInfo.EventHandlerType, cached.Listener, callback, false);
+                if (handler == null) return;
+                eventInfo.AddEventHandler(squad, handler);
+                cached.Subscriptions.Add(new SquadOwnershipSubscription
+                { Event = eventInfo, Target = squad, Handler = handler });
+            }
+            catch (Exception) { }
+        }
+
+        private static void MarkPlayerSquadDirty(object squad)
+        {
+            PlayerSquadOwnership cached;
+            if (squad != null && PlayerSquadOwners.TryGetValue(squad, out cached)) cached.Dirty = true;
+        }
+
+        private static void UnsubscribePlayerSquad(PlayerSquadOwnership cached)
+        {
+            for (int i = 0; i < cached.Subscriptions.Count; i++)
+            {
+                SquadOwnershipSubscription subscription = cached.Subscriptions[i];
+                try { subscription.Event.RemoveEventHandler(subscription.Target, subscription.Handler); }
+                catch (Exception) { }
+            }
+            cached.Subscriptions.Clear();
+        }
+
+        private static void ClearPlayerSquadOwners()
+        {
+            foreach (PlayerSquadOwnership cached in PlayerSquadOwners.Values) UnsubscribePlayerSquad(cached);
+            PlayerSquadOwners.Clear();
+            RetiredPlayerSquads.Clear();
         }
 
         private static void AppendEnemies(List<UnitSample> list)

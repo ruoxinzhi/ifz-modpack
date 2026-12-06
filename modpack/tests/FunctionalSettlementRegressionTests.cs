@@ -75,6 +75,7 @@ internal static class FunctionalSettlementRegressionTests
     public static void Run(Action<string, bool, string> check)
     {
         var snapshot = NetTrade.Snapshot; var move = NetTrade.OrderMove; var notice = NetTrade.OnEvent;
+        var ready = NetTradeConsent.IsReady; var changed = NetTradeConsent.OnChanged; NetTradeConsent.OnChanged = null;
         try
         {
             TransferCapacity(check);
@@ -90,7 +91,16 @@ internal static class FunctionalSettlementRegressionTests
         {
             NetTrade.Reset(); NetBases.Reset(); NetCoop.ResetSaveState();
             NetTrade.Snapshot = snapshot; NetTrade.OrderMove = move; NetTrade.OnEvent = notice;
+            NetTradeConsent.IsReady = ready; NetTradeConsent.OnChanged = changed;
         }
+    }
+
+    private static string AcceptedTrade(string owner, string target, string resource, float amount, string want, float wanted, int escort = 0)
+    {
+        while (NetPeerRegistry.Count < 4) NetPeerRegistry.Join("settlement-seat-" + NetPeerRegistry.Count);
+        NetTradeConsent.IsReady = who => true;
+        string id; string error = NetTradeConsent.Request(owner, target, resource, amount, want, wanted, escort, out id);
+        return error ?? NetTradeConsent.Decide(target, id, NetTradeConsent.Decision.Accept);
     }
 
     private static void TransferCapacity(Action<string, bool, string> check)
@@ -144,19 +154,24 @@ internal static class FunctionalSettlementRegressionTests
             NetTrade.Snapshot = () => new List<GroupState> { group };
             NetTrade.OrderMove = delegate { };
             int deliveries = 0; NetTrade.OnEvent = (kind, item) => { if (kind == "returned" || kind == "delivered") deliveries++; };
-            var convoy = new NetTrade.Convoy { Id = 1, Owner = "p1", Target = "p2", Handle = 301,
-                ToX = 500f, BornAt = 1f, WantResource = "res_ammo", WantAmount = 10f };
-            convoy.Cargo["res_wood"] = 20f;
-            NetTrade.Import(new List<NetTrade.Convoy> { convoy });
+            purses.Sender.Stock[ResourceID.res_wood] = 20f;
+            string approval = AcceptedTrade("p1", "p2", "res_wood", 20f, "res_ammo", 10f);
+            var convoy = NetTrade.All[0];
             NetCoop.Enter("p3"); NetTrade.Tick(100f); NetTrade.Tick(101f);
             check("Functional settlement: blocked outbound unloading keeps cargo and does not charge the recipient",
-                convoy.State == 0 && convoy.Leg == 0 && convoy.Cargo.ContainsKey("res_wood")
+                approval == null && convoy.State == 0 && convoy.Leg == 1 && convoy.Cargo.ContainsKey("res_wood")
                     && convoy.Cargo["res_wood"] == 20f && purses.Receiver.GetResourceQuantity(ResourceID.res_ammo) == 50f
                     && deliveries == 0,
                 "leg=" + convoy.Leg + " cargo=" + convoy.Cargo.Count + " ammo=" + purses.Receiver.GetResourceQuantity(ResourceID.res_ammo));
-            purses.Receiver.Capacity = 1000f; NetTrade.Tick(102f);
+            group.X = 0f; NetTrade.Tick(102f);
+            check("Functional settlement: a rejected exchange returns the sender goods and requires fresh consent",
+                convoy.State == 1 && purses.Sender.GetResourceQuantity(ResourceID.res_wood) == 20f
+                    && purses.Receiver.GetResourceQuantity(ResourceID.res_wood) == 0f, "returned original cargo");
+            NetTrade.Reset(); deliveries = 0; purses.Receiver.Capacity = 1000f;
+            approval = AcceptedTrade("p1", "p2", "res_wood", 20f, "res_ammo", 10f);
+            convoy = NetTrade.All[0]; group.X = 500f; NetTrade.Tick(102f); NetTrade.Tick(102.5f);
             check("Functional settlement: freeing destination storage unloads once and starts the paid return leg",
-                convoy.Leg == 1 && convoy.Cargo.ContainsKey("res_ammo") && convoy.Cargo["res_ammo"] == 10f
+                approval == null && convoy.Leg == 1 && convoy.Cargo.ContainsKey("res_ammo") && convoy.Cargo["res_ammo"] == 10f
                     && purses.Receiver.GetResourceQuantity(ResourceID.res_wood) == 20f
                     && purses.Receiver.GetResourceQuantity(ResourceID.res_ammo) == 40f,
                 "wood=" + purses.Receiver.GetResourceQuantity(ResourceID.res_wood));
@@ -171,17 +186,17 @@ internal static class FunctionalSettlementRegressionTests
             check("Functional settlement: convoy unloading restores the enclosing player context",
                 NetCoop.CurrentOwner == "p3" && NetTreasury.CurrentOwner == "p3", NetCoop.CurrentOwner);
 
-            NetTrade.Reset(); purses.Receiver.Stock.Clear(); purses.Receiver.Capacity = 10f;
-            group.X = 500f;
+            NetTrade.Reset(); purses.Sender.Stock.Clear(); purses.Receiver.Stock.Clear(); purses.Sender.Capacity = 10f;
+            group.X = 0f;
             convoy = new NetTrade.Convoy { Id = 2, Owner = "p1", Target = "p2", Handle = 301, ToX = 500f, BornAt = 1f };
             convoy.Cargo["res_wood"] = 7f; convoy.Cargo["res_ammo"] = 9f;
             NetTrade.Import(new List<NetTrade.Convoy> { convoy }); NetTrade.Tick(110f); NetTrade.Tick(111f);
-            purses.Receiver.Capacity = 100f; NetTrade.Tick(112f); NetTrade.Tick(113f);
-            check("Functional settlement: partially accepted saved cargo retries only the undelivered resources",
+            purses.Sender.Capacity = 100f; NetTrade.Tick(112f); NetTrade.Tick(113f);
+            check("Functional settlement: legacy cargo returns home and retries only undelivered resources",
                 convoy.State == 1 && convoy.Cargo.Count == 0
-                    && purses.Receiver.GetResourceQuantity(ResourceID.res_wood) == 7f
-                    && purses.Receiver.GetResourceQuantity(ResourceID.res_ammo) == 9f,
-                "wood=" + purses.Receiver.GetResourceQuantity(ResourceID.res_wood) + " ammo=" + purses.Receiver.GetResourceQuantity(ResourceID.res_ammo));
+                    && purses.Sender.GetResourceQuantity(ResourceID.res_wood) == 7f
+                    && purses.Sender.GetResourceQuantity(ResourceID.res_ammo) == 9f
+                    && purses.Receiver.GetResourceQuantity(ResourceID.res_wood) == 0f, "legacy cargo returns without recipient authorization");
 
             NetTrade.Reset(); NetBases.Reset(); purses.Sender.Stock.Clear(); group.X = 500f;
             convoy = new NetTrade.Convoy { Id = 3, Owner = "p1", Target = "p2", Handle = 301,
@@ -211,24 +226,24 @@ internal static class FunctionalSettlementRegressionTests
             new GroupState { Handle = 402, Members = 4, X = 20f } };
         NetTrade.Snapshot = () => groups; NetTrade.OrderMove = delegate { }; NetTrade.OnEvent = null;
         NetCoop.Enter("p1"); NetTreasury.Set("res_wood", 100f);
-        string first = NetTrade.Dispatch("p1", "p2", "res_wood", 20f, "", 0f);
+        string first = AcceptedTrade("p1", "p2", "res_wood", 20f, "", 0f);
         check("Functional settlement: automatic convoy assignment skips an empty nearest squad",
             first == null && NetTrade.Count == 1 && NetTrade.All[0].Handle == 402,
             "chosen=" + (NetTrade.Count == 0 ? 0 : NetTrade.All[0].Handle));
         float afterFirst = NetCoop.Holdings("p1", "res_wood");
-        string repeated = NetTrade.Dispatch("p1", "p2", "res_wood", 20f, "", 0f);
+        string repeated = AcceptedTrade("p1", "p2", "res_wood", 20f, "", 0f);
         check("Functional settlement: a squad already carrying cargo cannot be booked for a second convoy",
             repeated != null && NetTrade.Count == 1 && NetCoop.Holdings("p1", "res_wood") == afterFirst,
             "refusal=" + repeated + " convoys=" + NetTrade.Count);
         NetTrade.Reset();
         NetTreasury.Set("res_wood", afterFirst);
-        string invalid = NetTrade.Dispatch("p1", "p2", "res_wood", 20f, "res_ammo", float.NaN);
+        string invalid = AcceptedTrade("p1", "p2", "res_wood", 20f, "res_ammo", float.NaN);
         check("Functional settlement: nonfinite return amounts are rejected before dispatch charges any cargo",
             invalid != null && NetTrade.Count == 0 && NetCoop.Holdings("p1", "res_wood") == afterFirst,
             "refusal=" + invalid);
 
         groups[1].Id = "stable-settlement-carrier";
-        string restoredDispatch = NetTrade.Dispatch("p1", "p2", "res_wood", 20f, "", 0f, 402);
+        string restoredDispatch = AcceptedTrade("p1", "p2", "res_wood", 20f, "", 0f, 402);
         var saved = Newtonsoft.Json.JsonConvert.DeserializeObject<List<NetTrade.Convoy>>(
             Newtonsoft.Json.JsonConvert.SerializeObject(NetTrade.Export()));
         NetTrade.Reset(); NetTrade.Import(saved);
@@ -241,9 +256,10 @@ internal static class FunctionalSettlementRegressionTests
             restoredDispatch == null && NetTrade.Count == 1 && NetTrade.All[0].Handle == 602
                 && NetTrade.All[0].State == 0 && NetCoop.Holdings("p2", "res_wood") == received,
             "handle=" + NetTrade.All[0].Handle + " state=" + NetTrade.All[0].State);
-        groups[1].X = 500f; NetTrade.Tick(202f); NetTrade.Tick(203f);
-        check("Functional settlement: only the restored real carrier can complete the saved delivery",
-            NetTrade.All[0].State == 1 && NetCoop.Holdings("p2", "res_wood") == received + 20f,
+        groups[1].X = 0f; NetTrade.Tick(202f); NetTrade.Tick(203f);
+        check("Functional settlement: restored real carrier returns goods after transport consent expires on load",
+            NetTrade.All[0].State == 1 && NetCoop.Holdings("p2", "res_wood") == received
+                && NetCoop.Holdings("p1", "res_wood") == afterFirst,
             "received=" + NetCoop.Holdings("p2", "res_wood"));
     }
 
@@ -427,7 +443,7 @@ internal static class FunctionalSettlementRegressionTests
             NetTrade.Snapshot = () => new List<GroupState> { new GroupState { Handle = handle, Members = 4 } };
             NetTrade.OnEvent = null;
             NetCoop.Enter("p2"); NetTreasury.Set("res_wood", 100f);
-            string refusal = NetTrade.Dispatch("p2", "p3", "res_wood", 20f, "", 0f);
+            string refusal = AcceptedTrade("p2", "p3", "res_wood", 20f, "", 0f);
             check("Functional settlement: the installed host bridge moves a guest convoy as its real owner",
                 refusal == null && group.Moves == 1 && group.Owner == "p2" && group.Destination.x == 500f,
                 "moves=" + group.Moves + " owner=" + group.Owner + " refusal=" + refusal);
@@ -438,7 +454,7 @@ internal static class FunctionalSettlementRegressionTests
                 group.Moves == 2 && group.Owner == "p2" && group.Destination.x == 0f, "moves=" + group.Moves);
             NetTrade.Reset(); typeof(NetWorld).GetField("_bound", Hidden).SetValue(null, false);
             NetCoop.Enter("p2"); float before = NetCoop.Holdings("p2", "res_wood");
-            refusal = NetTrade.Dispatch("p2", "p3", "res_wood", 20f, "", 0f);
+            refusal = AcceptedTrade("p2", "p3", "res_wood", 20f, "", 0f);
             check("Functional settlement: a missing native movement bridge refuses dispatch and restores loaded goods",
                 refusal != null && NetTrade.Count == 0 && NetCoop.Holdings("p2", "res_wood") == before,
                 "refusal=" + refusal + " wood=" + NetCoop.Holdings("p2", "res_wood"));

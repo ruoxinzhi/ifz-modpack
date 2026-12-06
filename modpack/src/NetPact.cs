@@ -130,6 +130,10 @@ namespace IFZ.ModPack
         private static readonly HashSet<string> WarPairs = new HashSet<string>();
         private static readonly HashSet<string> AlliancePairs = new HashSet<string>();
         private static readonly HashSet<string> AllianceOffers = new HashSet<string>();
+        private static readonly Dictionary<string, int> Components = new Dictionary<string, int>(StringComparer.Ordinal);
+        private static readonly List<HashSet<string>> ComponentMembers = new List<HashSet<string>>();
+        private static readonly HashSet<long> ComponentWars = new HashSet<long>();
+        private static bool _relationsDirty = true;
 
         private static string PairKey(string a, string b)
         {
@@ -167,11 +171,12 @@ namespace IFZ.ModPack
             }
             else
             {
-                if (Coalition(a).Contains(b)) return false;
+                if (AreAllied(a, b)) return false;
                 changed = WarPairs.Add(key);
             }
             if (changed)
             {
+                _relationsDirty = true;
                 NetCoop.MarkDirty();
                 ModPackLog.Info("pact " + a + " <-> " + b + ": "
                                 + (truce ? "peace" : "war"));
@@ -199,7 +204,7 @@ namespace IFZ.ModPack
                     doomed.Add(key);
             }
             for (int i = 0; i < doomed.Count; i++) WarPairs.Remove(doomed[i]);
-            if (doomed.Count > 0) NetCoop.MarkDirty();
+            if (doomed.Count > 0) { _relationsDirty = true; NetCoop.MarkDirty(); }
             return doomed.Count + LeaveAlliance(owner);
         }
 
@@ -214,19 +219,19 @@ namespace IFZ.ModPack
         {
             if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
             if (string.Equals(a, b, StringComparison.Ordinal)) return false;
-            HashSet<string> left = Coalition(a);
-            HashSet<string> right = Coalition(b);
-            foreach (string x in left)
-                foreach (string y in right)
-                    if (WarPairs.Contains(PairKey(x, y))) return true;
-            return false;
+            EnsureRelations();
+            int left, right;
+            return Components.TryGetValue(a, out left) && Components.TryGetValue(b, out right)
+                && ComponentWars.Contains(ComponentPair(left, right));
         }
 
         /// <summary>Allies are explicit bilateral agreements, not the default room peace.</summary>
         public static bool AreAllied(string a, string b)
         {
             if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b) || a == b) return false;
-            return Coalition(a).Contains(b);
+            EnsureRelations();
+            int left, right;
+            return Components.TryGetValue(a, out left) && Components.TryGetValue(b, out right) && left == right;
         }
 
         private static bool IsActiveSeat(string owner)
@@ -259,6 +264,7 @@ namespace IFZ.ModPack
             if (CanFight(from, recipient)) return "交战中不能结盟，请先停战";
             AllianceOffers.Remove(offer);
             AlliancePairs.Add(PairKey(from, recipient));
+            _relationsDirty = true;
             NetCoop.MarkDirty();
             ModPackLog.Info("alliance accepted: " + from + " <-> " + recipient);
             return null;
@@ -302,7 +308,7 @@ namespace IFZ.ModPack
             }
             foreach (string key in remove) AllianceOffers.Remove(key);
             removed += remove.Count;
-            if (removed > 0) NetCoop.MarkDirty();
+            if (removed > 0) { _relationsDirty = true; NetCoop.MarkDirty(); }
             return removed;
         }
 
@@ -314,19 +320,64 @@ namespace IFZ.ModPack
 
         private static HashSet<string> Coalition(string owner)
         {
-            var result = new HashSet<string>(StringComparer.Ordinal) { owner };
-            bool changed;
-            do
+            EnsureRelations();
+            int component;
+            return Components.TryGetValue(owner, out component) ? ComponentMembers[component]
+                : new HashSet<string>(StringComparer.Ordinal) { owner };
+        }
+
+        private static long ComponentPair(int left, int right)
+        {
+            return left <= right ? ((long)left << 32) | (uint)right : ((long)right << 32) | (uint)left;
+        }
+
+        // Native target acquisition asks these relations for every nearby group. Build the
+        // coalition graph once per edit instead of splitting every historical edge per query.
+        private static void EnsureRelations()
+        {
+            if (!_relationsDirty) return;
+            Components.Clear(); ComponentMembers.Clear(); ComponentWars.Clear();
+            var graph = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            foreach (string key in AlliancePairs)
             {
-                changed = false;
-                foreach (string key in AlliancePairs)
+                string[] parts = key.Split('|');
+                if (parts.Length != 2) continue;
+                Neighbors(graph, parts[0]).Add(parts[1]);
+                Neighbors(graph, parts[1]).Add(parts[0]);
+            }
+            var wars = new List<string[]>();
+            foreach (string key in WarPairs)
+            {
+                string[] parts = key.Split('|');
+                if (parts.Length != 2) continue;
+                Neighbors(graph, parts[0]); Neighbors(graph, parts[1]); wars.Add(parts);
+            }
+            var pending = new Stack<string>();
+            foreach (string owner in graph.Keys)
+            {
+                if (Components.ContainsKey(owner)) continue;
+                int component = ComponentMembers.Count;
+                var members = new HashSet<string>(StringComparer.Ordinal);
+                ComponentMembers.Add(members); Components.Add(owner, component); pending.Push(owner);
+                while (pending.Count > 0)
                 {
-                    string[] parts = key.Split('|');
-                    if (parts.Length != 2) continue;
-                    if (result.Contains(parts[0])) changed |= result.Add(parts[1]);
-                    if (result.Contains(parts[1])) changed |= result.Add(parts[0]);
+                    string current = pending.Pop(); members.Add(current);
+                    foreach (string neighbor in graph[current])
+                    {
+                        if (Components.ContainsKey(neighbor)) continue;
+                        Components.Add(neighbor, component); pending.Push(neighbor);
+                    }
                 }
-            } while (changed);
+            }
+            foreach (string[] war in wars)
+                ComponentWars.Add(ComponentPair(Components[war[0]], Components[war[1]]));
+            _relationsDirty = false;
+        }
+
+        private static List<string> Neighbors(Dictionary<string, List<string>> graph, string owner)
+        {
+            List<string> result;
+            if (!graph.TryGetValue(owner, out result)) { result = new List<string>(); graph.Add(owner, result); }
             return result;
         }
 
@@ -336,6 +387,7 @@ namespace IFZ.ModPack
         public static int ImportAlliances(List<string> alliances, List<string> offers)
         {
             AlliancePairs.Clear(); AllianceOffers.Clear();
+            _relationsDirty = true;
             if (alliances != null)
                 foreach (string pair in alliances) if (ValidPair(pair)) AlliancePairs.Add(PairKey(pair.Split('|')[0], pair.Split('|')[1]));
             if (offers != null)
@@ -383,6 +435,7 @@ namespace IFZ.ModPack
             WarPairs.Clear();
             AlliancePairs.Clear();
             AllianceOffers.Clear();
+            _relationsDirty = true;
             if (pairs == null) return 0;
             for (int i = 0; i < pairs.Count; i++)
             {
@@ -405,6 +458,7 @@ namespace IFZ.ModPack
             WarPairs.Clear();
             AlliancePairs.Clear();
             AllianceOffers.Clear();
+            Components.Clear(); ComponentMembers.Clear(); ComponentWars.Clear(); _relationsDirty = true;
             _affiliationType = null;
             _groupType = null;
             _groupFraction = null;

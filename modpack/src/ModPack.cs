@@ -581,6 +581,7 @@ namespace IFZ.ModPack
                 DownloadRetryPatches.RemoveAll();
                 OverwatchPatches.RemoveAll();
                 TradePatches.RemoveAll();
+                MenuInject.RemoveAll();
                 NetPatches.RemoveAll();
                 DisturbancePatches.RemoveAll();
                 ContractPatches.RemoveAll();
@@ -808,6 +809,9 @@ namespace IFZ.ModPack
         private const int MaxPending = 256;
         private const int PumpBudget = 32;
         private static readonly Queue<Entry> Pending = new Queue<Entry>();
+        private const int MaxDiskPending = 1024;
+        private static readonly Queue<DiskEntry> DiskPending = new Queue<DiskEntry>();
+        private static System.Threading.Thread _diskThread;
         private static int _mainThread;
         private static bool _stopped;
         private static string _directory;
@@ -820,6 +824,11 @@ namespace IFZ.ModPack
             public string Line;
             public Exception Error;
             public bool NeedsFile;
+        }
+
+        private sealed class DiskEntry
+        {
+            internal string Path, Text;
         }
 
         internal static string PersistentDirectory
@@ -851,7 +860,7 @@ namespace IFZ.ModPack
                     early.Append(entry.Line).Append(Environment.NewLine);
                     entry.NeedsFile = false;
                 }
-                if (early.Length > 0) AppendFile(early.ToString());
+                if (early.Length > 0) QueueFile(early.ToString());
             }
         }
 
@@ -874,11 +883,14 @@ namespace IFZ.ModPack
         /// <summary>Late worker diagnostics still reach disk after Unity begins unloading.</summary>
         public static void Shutdown()
         {
+            System.Threading.Thread writer;
             lock (Gate)
             {
                 _stopped = true;
                 Pending.Clear();
+                writer = _diskThread;
             }
+            if (writer != null && writer != System.Threading.Thread.CurrentThread) writer.Join(250);
         }
 
         public static void Info(string message) { Write("INFO ", message, null); }
@@ -934,7 +946,7 @@ namespace IFZ.ModPack
             lock (Gate)
             {
                 entry.NeedsFile = _logPath == null;
-                if (!entry.NeedsFile) AppendFile(entry.Line + Environment.NewLine);
+                if (!entry.NeedsFile) QueueFile(entry.Line + Environment.NewLine);
                 if (_stopped) return;
                 publish = _mainThread != 0
                     && System.Threading.Thread.CurrentThread.ManagedThreadId == _mainThread;
@@ -947,10 +959,34 @@ namespace IFZ.ModPack
             if (publish) Publish(entry);
         }
 
-        private static void AppendFile(string text)
+        // Gate protects queue ownership only; disk latency never holds gameplay callers.
+        private static void QueueFile(string text)
         {
-            try { File.AppendAllText(_logPath, text); }
-            catch (Exception) { /* disk full / permissions - never break the game */ }
+            if (DiskPending.Count >= MaxDiskPending) DiskPending.Dequeue();
+            DiskPending.Enqueue(new DiskEntry { Path = _logPath, Text = text });
+            if (_diskThread != null) return;
+            _diskThread = new System.Threading.Thread(WriteFiles);
+            _diskThread.IsBackground = true;
+            _diskThread.Name = "IFZ.LogDisk";
+            _diskThread.Start();
+        }
+
+        private static void WriteFiles()
+        {
+            while (true)
+            {
+                string path;
+                var text = new System.Text.StringBuilder();
+                lock (Gate)
+                {
+                    if (DiskPending.Count == 0) { _diskThread = null; return; }
+                    path = DiskPending.Peek().Path;
+                    while (DiskPending.Count > 0 && string.Equals(DiskPending.Peek().Path, path, StringComparison.Ordinal))
+                        text.Append(DiskPending.Dequeue().Text);
+                }
+                try { File.AppendAllText(path, text.ToString()); }
+                catch (Exception) { /* disk full / permissions - never break the game */ }
+            }
         }
 
         private static void Publish(Entry entry)

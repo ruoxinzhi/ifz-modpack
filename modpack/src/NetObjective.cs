@@ -100,6 +100,7 @@ namespace IFZ.ModPack
         /// <summary>Start the next order. Deterministic in the cycle index.</summary>
         public static State Begin(int hour, int seats, int index)
         {
+            NetCoop.TrimCompletedRewards("objective:");
             var s = new State
             {
                 Id = index,
@@ -148,14 +149,9 @@ namespace IFZ.ModPack
             // a room achievement, not a competition.
             List<string> owners = NetPeerRegistry.ActiveOwners();
             string payout = Rotation[(s.Id + 2) % Rotation.Length];
-            int paid = 0;
-            for (int i = 0; i < owners.Count; i++)
-            {
-                if (NetCoop.GrantReward(owners[i], payout, Reward)) paid++;
-                else ModPackLog.Warn("joint order reward deposit failed: " + owners[i]);
-            }
-            ModPackLog.Info("joint order " + s.Id + " complete | paid "
-                            + paid + "/" + owners.Count + " seats " + payout + "x" + Reward);
+            NetCoop.QueueRewards(RewardKey(s), "全房任务", owners, new[] { payout, Reward.ToString(System.Globalization.CultureInfo.InvariantCulture) });
+            NetCoop.RetryRewards();
+            ModPackLog.Info("joint order " + s.Id + " complete | " + NetCoop.RewardSummary(RewardKey(s)));
             Action<State> h = OnComplete;
             if (h != null)
             {
@@ -170,6 +166,7 @@ namespace IFZ.ModPack
         public static int Tick(int hourKey, int seats)
         {
             if (hourKey < 0) { _lastHour = hourKey; return 0; }
+            NetCoop.RetryRewards();
             if (_lastHour < 0)
             {
                 _lastHour = hourKey;
@@ -229,10 +226,20 @@ namespace IFZ.ModPack
             // 「全房任务」这个名字要能直接读出该做什么，玩家读不出要做什么。说成「全房任务 + 差多少」，
             // 一眼就知道该往公共箱里放东西。
             if (s == null) return "全房任务：等开局";
-            if (s.Done) return "全房任务：已完成 " + s.Id + " 单";
+            if (s.Done)
+            {
+                string summary = NetCoop.RewardSummary(RewardKey(s));
+                return "全房任务：已完成" + (summary.Length > 0 ? "，" + summary : "");
+            }
             return "全房任务：凑 " + NetRegions.Friendly(s.Resource) + " "
                    + s.Pool.ToString("0") + "/" + s.Goal.ToString("0");
         }
+
+        private static string RewardKey(State state) { return "objective:" + state.Id + ":" + state.StartHour; }
+        public static string CompletionDetail(State state)
+        { return NetRegions.Friendly(state.Resource) + "，" + NetCoop.RewardSummary(RewardKey(state)); }
+        public static string CompletionNotice(State state)
+        { return "全房任务完成：" + CompletionDetail(state); }
 
         /// <summary>Progress 0..1, for a bar or a colour.</summary>
         public static float Progress

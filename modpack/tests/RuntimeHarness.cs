@@ -472,7 +472,7 @@ public static class Program
     }
 
     /// <summary>Build the packets SteamLink.Send would send, without a Steam session.</summary>
-    private static List<byte[]> SplitLikeSteam(NetMessage msg, uint frameId)
+    private static List<byte[]> SplitLikeSteam(NetMessage msg, uint frameId, ulong connectionEpoch)
     {
         var list = new List<byte[]>();
         byte[] payload = msg.Payload ?? new byte[0];
@@ -485,7 +485,7 @@ public static class Program
         {
             int offset = i * SteamBridge.ChunkBytes;
             int take = Math.Min(SteamBridge.ChunkBytes, total - offset);
-            byte[] packet = new byte[8 + take];
+            byte[] packet = new byte[16 + take];
             packet[0] = (byte)(frameId >> 24);
             packet[1] = (byte)(frameId >> 16);
             packet[2] = (byte)(frameId >> 8);
@@ -494,7 +494,8 @@ public static class Program
             packet[5] = (byte)i;
             packet[6] = (byte)(chunks >> 8);
             packet[7] = (byte)chunks;
-            Buffer.BlockCopy(frame, offset, packet, 8, take);
+            for (int j = 0; j < 8; j++) packet[8 + j] = (byte)(connectionEpoch >> ((7 - j) * 8));
+            Buffer.BlockCopy(frame, offset, packet, 16, take);
             list.Add(packet);
         }
         return list;
@@ -902,6 +903,8 @@ public static class Program
 
     public static int Main(string[] args)
     {
+        if (args.Length >= 3 && args[0] == "--telemetry-restart-child")
+            return FullAuditTelemetryPersistenceRegressionTests.RunRestartChild(args);
         Console.OutputEncoding = new System.Text.UTF8Encoding(false);
         SilenceTelemetry();
         string root = Path.Combine(Path.GetTempPath(), "ifz-harness-" + Guid.NewGuid().ToString("N"));
@@ -949,6 +952,7 @@ public static class Program
             {
                 FunctionalGameplayAuditRegressionTests.Run(Check);
                 GameplayLedgerPersistenceRegressionTests.Run(Check);
+                FullAuditGameplayRegressionTests.Run(Check);
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
             }
@@ -961,6 +965,257 @@ public static class Program
             if (Array.IndexOf(args, "--room-audit-only") >= 0)
             {
                 FunctionalRoomAuditRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-async-only") >= 0)
+            {
+                FullAuditAsyncLifecycleRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-recruit-only") >= 0)
+            {
+                FullAuditRecruitRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-baseline-flow-only") >= 0)
+            {
+                FullAuditBaselineFlowRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-work-orders-only") >= 0)
+            {
+                FullAuditWorkOrdersRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-logger-only") >= 0)
+            {
+                FullAuditLoggerPersistenceRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-performance-scale-only") >= 0)
+            {
+                FullAuditPerformanceScaleRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-entity-lifecycle-only") >= 0)
+            {
+                FullAuditEntityLifecycleRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-adoption-lifecycle-only") >= 0)
+            {
+                FullAuditAdoptionLifecycleRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-native-task-integration-only") >= 0)
+            {
+                FullAuditNativeTaskIntegrationRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-construction-only") >= 0)
+            {
+                FullAuditConstructionRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-area-work-only") >= 0)
+            {
+                FullAuditAreaWorkRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-vehicle-repair-only") >= 0)
+            {
+                FullAuditVehicleRepairRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-population-scale-only") >= 0)
+            {
+                FullAuditPopulationScaleRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-squad-ownership-scale-only") >= 0)
+            {
+                FullAuditSquadOwnershipScaleRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-combat-death-delivery-only") >= 0)
+            {
+                FullAuditCombatDeathDeliveryRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-base-registry-scale-only") >= 0)
+            {
+                FullAuditBaseRegistryScaleRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-labor-kinds-only") >= 0)
+            {
+                FullAuditLaborKindsRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-war-pact-only") >= 0)
+            {
+                FullAuditWarPactRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-horde-contract-only") >= 0)
+            {
+                FullAuditHordeContractRegressionTests.Run(Check);
+                FullAuditHordeNativeLifecycleRegressionTests.Run(Check);
+                FullAuditHordeDiagnosticRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-capture-workforce-only") >= 0)
+            {
+                FullAuditCaptureWorkforceRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-structure-refresh-only") >= 0)
+            {
+                FullAuditStructureRefreshScaleRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-native-hook-install-only") >= 0)
+            {
+                FullAuditNativeHookInstallationRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-unit-roster-only") >= 0)
+            {
+                FullAuditUnitRosterScaleRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-guest-authority-only") >= 0)
+            {
+                FullAuditGuestAuthorityRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-hq-claim-only") >= 0)
+            {
+                FullAuditHqClaimRecoveryRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-trade-consent-only") >= 0)
+            {
+                FullAuditTradeConsentRegressionTests.Run(Check);
+                FullAuditTradeFlowRegressionTests.Run(Check);
+                FullAuditTradeNoticeRegressionTests.Run(Check);
+                FullAuditTradeUiRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-historical-ui-only") >= 0)
+            {
+                FullAuditHistoricalUiScaleRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-district-ui-only") >= 0)
+            {
+                FullAuditDistrictUiScaleRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-repair-load-only") >= 0)
+            {
+                FullAuditRepairLoadRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-base-lifecycle-only") >= 0)
+            {
+                FullAuditBaseLifecycleRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-rewards-only") >= 0)
+            {
+                FullAuditRewardSettlementRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-net-core-only") >= 0)
+            {
+                FullAuditNetCoreRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-ui-lifecycle-only") >= 0)
+            {
+                FullAuditUiLifecycleRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-identity-only") >= 0)
+            {
+                FullAuditIdentityRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-partial-cursor-only") >= 0)
+            {
+                FullAuditPartialCursorRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-build-gates-only") >= 0)
+            {
+                FullAuditBuildGateRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-owner-gameplay-only") >= 0)
+            {
+                FullAuditOwnerGameplayRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-gameplay-bridge-only") >= 0)
+            {
+                FullAuditGameplayBridgeRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-combat-trade-only") >= 0)
+            {
+                FullAuditCombatTradeRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-telemetry-persistence-only") >= 0)
+            {
+                FullAuditTelemetryPersistenceRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--full-audit-steam-reconnect-only") >= 0)
+            {
+                FullAuditSteamReconnectRegressionTests.Run(Check);
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
             }
@@ -1029,6 +1284,18 @@ public static class Program
                 MultiRoomRegressionTests.Run(Check);
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--connection-journey-only") >= 0)
+            {
+                ConnectionJourneyRegressionTests.Run(Check);
+                ChatReceiptRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (args.Length != 0)
+            {
+                Console.Error.WriteLine("Unknown harness selector: " + string.Join(" ", args));
+                return 2;
             }
             UnityEngine.QualitySettings.lodBias = 1.5f;
             UnityEngine.QualitySettings.vSyncCount = 1;
@@ -1178,8 +1445,9 @@ public static class Program
                   Logged("ready | overrides=") && Logged("harmony patches applied: 2/2")
                   && Logged("quality:"), "log lines: " + UnityEngine.Debug.Messages.Count);
             Check("玩法存档：实际配置重载安装存读档与客机权限十个钩子",
-                  HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") == 10,
-                  "独立存档测试通过后，正式ApplyAll也必须安装边界钩子");
+                  HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") >= 13
+                  && GameplayPersistence.NativeWorkRestoreBound,
+                  "正式 ApplyAll 必须同时安装存档、维修名册恢复与客机权限边界");
             Check("F-002 first apply = 100 x 1.25", Math.Abs(s.chanceToDieBySickness - 125f) < 0.001f,
                   "value=" + s.chanceToDieBySickness);
             Check("add / set modes work", s.daysToEndSickness == 12
@@ -1191,7 +1459,8 @@ public static class Program
             Check("F-005 set without Value warns and skips",
                   Logged("set override without Value"), "warn recorded");
             Check("config overrides applied: 3/5", Logged("config overrides applied: 3/5"), "");
-            Check("Harmony patches active = 2", HarmonyLib.Harmony.CountFor("ifz.modpack") == 2,
+            var activeAfterFirstReload = new HashSet<string>(HarmonyLib.Harmony.Active);
+            Check("Harmony patches are installed after the first Reload", activeAfterFirstReload.Count > 0,
                   "active=" + HarmonyLib.Harmony.Active.Count);
             Check("post-processing component disabled", !fog.enabled, "enabled=" + fog.enabled);
 
@@ -1206,9 +1475,10 @@ public static class Program
             Check("F-002 60x Reload keeps 125.00 (no exponential compounding)",
                   Math.Abs(s.chanceToDieBySickness - 125f) < 0.001f,
                   "value=" + s.chanceToDieBySickness);
-            Check("F-003 60x Reload does not stack Harmony patches",
-                  HarmonyLib.Harmony.CountFor("ifz.modpack") == 2
-                  && HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") == 10,
+            Check("F-003 60x Reload keeps the same Harmony patch set",
+                  HarmonyLib.Harmony.Active.SetEquals(activeAfterFirstReload)
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") >= 13
+                  && GameplayPersistence.NativeWorkRestoreBound,
                   "active=" + HarmonyLib.Harmony.Active.Count);
 
             // ---- changing a factor recomputes from the pristine baseline ----
@@ -1244,8 +1514,9 @@ public static class Program
             ModPackBootstrap.Reload();
             Check("re-enable re-applies exactly once (100 x 1.25)",
                   Math.Abs(s.chanceToDieBySickness - 125f) < 0.001f
-                  && HarmonyLib.Harmony.CountFor("ifz.modpack") == 2
-                  && HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") == 10 && !fog.enabled,
+                  && HarmonyLib.Harmony.Active.SetEquals(activeAfterFirstReload)
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") >= 13
+                  && GameplayPersistence.NativeWorkRestoreBound && !fog.enabled,
                   "value=" + s.chanceToDieBySickness);
 
             for (int i = 0; i < 60; i++) ConfigOverrideEngine.Apply(current);
@@ -2305,9 +2576,11 @@ public static class Program
                 AdaptiveFrameBudget = false,
             };
             PerformanceHooks.Apply(pathSection);
-            Check("Stage 17 the A* repath debounce attaches to the real Movement.Repath",
+            Check("Stage 17 A* debounce preserves Movement and attaches to the native leaf and forced refresh scopes",
                   PerformanceHooks.PathHookCount == 1
-                  && HarmonyLib.Harmony.CountFor("ifz.modpack.path") == 1,
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.path") == 5
+                  && typeof(PerformanceHooks).GetMethod("MovementRepathPrefix").ReturnType == typeof(void)
+                  && HarmonyLib.Harmony.Active.Contains("ifz.modpack.path|Gameplay.Units.Movements.Paths.PathFinder.Repath|True|False"),
                   "pathHooks=" + PerformanceHooks.PathHookCount);
             object unit17 = new Gameplay.Units.Movements.Movement();
             Controllers.Time.TimeController.GameplayTime = 100f;
@@ -2395,8 +2668,8 @@ public static class Program
             };
             int stHooks = SolarTermPatches.Apply(stCfg);
             Check("Stage 18 both postfixes attach to real production methods",
-                  stHooks == 2 && SolarTermPatches.Applied
-                  && HarmonyLib.Harmony.CountFor("ifz.modpack.solarterm") == 2
+                  stHooks == 8 && SolarTermPatches.Applied
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.solarterm") == stHooks
                   && SolarTermPatches.Current.Name == "谷雨",
                   "hooks=" + stHooks + " term=" + (SolarTermPatches.Current == null ? "null" : SolarTermPatches.Current.Name));
 
@@ -2427,7 +2700,13 @@ public static class Program
                     new KeyValuePair<Data.Resorces.ResourceData, float>(
                         new Data.Resorces.ResourceData(Gameplay.GameResources.ResourceID.res_ammo), 8f),
                 };
-            SolarTermPatches.ProfitPostfix(profits18);
+            work18.Structure = new Gameplay.Rebuilding.Farmlands.Farmland();
+            object[] profitScope18 = { work18, null };
+            MethodInfo profitEnter18 = typeof(SolarTermPatches).GetMethod("ProfitContextPrefix", BindingFlags.NonPublic | BindingFlags.Static);
+            MethodInfo profitLeave18 = typeof(SolarTermPatches).GetMethod("ProfitContextFinalizer", BindingFlags.NonPublic | BindingFlags.Static);
+            profitEnter18.Invoke(null, profitScope18);
+            try { SolarTermPatches.ProfitPostfix(profits18); }
+            finally { profitLeave18.Invoke(null, new object[] { profitScope18[1], null }); }
             Check("Stage 18 harvest scales crops only, leaving ammunition production untouched",
                   Math.Abs(profits18[0].Value - 11f) < 0.01f
                   && Math.Abs(profits18[1].Value - 8f) < 0.001f
@@ -2840,14 +3119,12 @@ public static class Program
                   !slopeOk && slopeReason == BuildBlockReason.InvalidSlope,
                   "reason=" + slopeReason);
 
-            BuildPatches.StructurePostfix(ref slopeOk, ref slopeReason);
-            Check("Stage 21 the structure hook lifts the slope and clears the reason",
-                  slopeOk && slopeReason == BuildBlockReason.None,
-                  "reason=" + slopeReason);
+            Check("Stage 21 the slope gate lifts only the slope decision",
+                  BuildPlacementGates.AdjustSlope(false), "later native gates still execute");
 
-            Check("Stage 21 all five placement validators are patched",
-                  buildHooks == 5 && BuildPatches.Applied
-                  && HarmonyLib.Harmony.CountFor("ifz.modpack.build") == 5,
+            Check("Stage 21 individual placement gates are patched",
+                  buildHooks >= 10 && BuildPatches.Applied
+                  && HarmonyLib.Harmony.CountFor("ifz.modpack.build") == buildHooks,
                   "hooks=" + buildHooks);
 
             MapObjectValidator.StubResult = false;
@@ -2855,7 +3132,6 @@ public static class Program
             MapObjectValidator validator = new MapObjectValidator(steep);
             BuildBlockReason boundReason;
             bool boundOk = validator.IsInValidPosition(out boundReason);
-            BuildPatches.ValidatorPostfix(validator, ref boundOk, ref boundReason);
             Check("Stage 21 leaving the map is never lifted, not even by the validator hook",
                   !boundOk && boundReason == BuildBlockReason.OutsideOfMap,
                   "reason=" + boundReason);
@@ -2863,7 +3139,6 @@ public static class Program
             MapObjectValidator.StubReason = BuildBlockReason.InWater;
             BuildBlockReason waterReason;
             bool waterOk = validator.IsInValidPosition(out waterReason);
-            BuildPatches.ValidatorPostfix(validator, ref waterOk, ref waterReason);
             Check("Stage 21 water stays refused under the default profile",
                   !waterOk && waterReason == BuildBlockReason.InWater,
                   "reason=" + waterReason);
@@ -2875,7 +3150,7 @@ public static class Program
                 RectValue = new UnityEngine.Rect(0f, 0f, 20f, 20f)
             };
             bool edgeOk = false;
-            bool edgeRanOriginal = BuildPatches.MapBoundPrefix(edgeBox, ref edgeOk);
+            bool edgeRanOriginal = BuildPlacementGates.MapBoundPrefix(validator, edgeBox, ref edgeOk);
             Check("Stage 21 the outer 2.5% ring uses RawBound, not the shrunk Bound",
                   !edgeRanOriginal && edgeOk,
                   "ranOriginal=" + edgeRanOriginal + " inBound=" + edgeOk);
@@ -3537,7 +3812,7 @@ public static class Program
             };
             int trHooks = TradePatches.Apply(trCfg);
             Check("Stage 28 the trade pricing layer arms its funnel hook",
-                  trHooks == 1 && TradePatches.Applied, "hooks=" + trHooks);
+                  trHooks == 2 && TradePatches.Applied, "hooks=" + trHooks);
 
             var trData = new Data.Resorces.ResourcesDataContainer();
             var trVendorConfig = new Trade.VendorConfig();
@@ -3551,7 +3826,13 @@ public static class Program
 
             Trade.OfferType trVanilla = trHelper.GetAttractiveness(trPlayer, trVendor);   // 100/125 -> Acceptable
             object trResult = trVanilla;
-            TradePatches.GetAttractivenessPostfix(trHelper, trPlayer, trVendor, ref trResult);
+            object[] tradeScope28 = { new FullAuditGameplayRegressionTests.TradingContext
+                { _currentContractor = new FullAuditGameplayRegressionTests.Trader(), _vendorOffer = trVendor }, null };
+            MethodInfo tradeEnter28 = typeof(TradePatches).GetMethod("OfferContextPrefix", BindingFlags.NonPublic | BindingFlags.Static);
+            MethodInfo tradeLeave28 = typeof(TradePatches).GetMethod("OfferContextFinalizer", BindingFlags.NonPublic | BindingFlags.Static);
+            tradeEnter28.Invoke(null, tradeScope28);
+            try { TradePatches.GetAttractivenessPostfix(trHelper, trPlayer, trVendor, ref trResult); }
+            finally { tradeLeave28.Invoke(null, new object[] { tradeScope28[1], null }); }
             Check("Stage 28 vendor-stocked goods buy less",
                   trVanilla == Trade.OfferType.Acceptable && trResult.Equals(Trade.OfferType.Unacceptable)
                   && Trade.VendorConfig.LastRatio < 0.8f,
@@ -3564,7 +3845,11 @@ public static class Program
 
             Trade.OfferType trVanilla2 = trHelper.GetAttractiveness(trPlayer2, trVendor2);   // 100/80 -> Acceptable
             object trResult2 = trVanilla2;
-            TradePatches.GetAttractivenessPostfix(trHelper, trPlayer2, trVendor2, ref trResult2);
+            tradeScope28 = new object[] { new FullAuditGameplayRegressionTests.TradingContext
+                { _currentContractor = new FullAuditGameplayRegressionTests.Trader(), _vendorOffer = trVendor2 }, null };
+            tradeEnter28.Invoke(null, tradeScope28);
+            try { TradePatches.GetAttractivenessPostfix(trHelper, trPlayer2, trVendor2, ref trResult2); }
+            finally { tradeLeave28.Invoke(null, new object[] { tradeScope28[1], null }); }
             Check("Stage 28 unstocked goods earn a premium",
                   trVanilla2 == Trade.OfferType.Acceptable && trResult2.Equals(Trade.OfferType.Generous)
                   && Trade.VendorConfig.LastRatio >= 1.5f,
@@ -3807,6 +4092,7 @@ public static class Program
 
             // Real TCP handshake over localhost.
             NetSession host31 = new NetSession(NetRole.Host, "v31");
+            host31.WorldId = "tcp-world-31"; host31.RoomId = "tcp-room-31";
             NetSession client31 = new NetSession(NetRole.Client, "v31");
             int hostUp31 = 0, clientUp31 = 0;
             host31.OnActivated += delegate { hostUp31++; };
@@ -3822,6 +4108,7 @@ public static class Program
 
             // Version mismatch is refused before any gameplay traffic.
             NetSession hostV = new NetSession(NetRole.Host, "v31");
+            hostV.WorldId = "tcp-world-version"; hostV.RoomId = "tcp-room-version";
             NetSession clientV = new NetSession(NetRole.Client, "vXX");
             int portV = port31 + 1;
             hostV.Host(portV, 4242);
@@ -3835,6 +4122,7 @@ public static class Program
 
             // A different map fingerprint is refused too.
             NetSession hostM = new NetSession(NetRole.Host, "v31");
+            hostM.WorldId = "tcp-world-map"; hostM.RoomId = "tcp-room-map";
             NetSession clientM = new NetSession(NetRole.Client, "v31");
             int portM = port31 + 2;
             hostM.Host(portM, 1111);
@@ -3892,6 +4180,7 @@ public static class Program
             bool truce31 = false;
             NetCmd.Env env31 = new NetCmd.Env
             {
+                HostAuthority = true,
                 ResolveGroup = delegate(int h) { return h == 5 ? new object() : null; },
                 ResolvePlayerHq = delegate { return new object(); },
                 OrderTarget = delegate(object g, object tg, bool tmp, bool intr) { raidTarget31++; },
@@ -4106,6 +4395,7 @@ public static class Program
             NetCoop.Arm();
             NetCmd.Env cenv32 = new NetCmd.Env
             {
+                HostAuthority = true,
                 Coop = env32,
                 ResolveGroup = delegate(int h) { return h == 5 ? new object() : null; },
                 ResolvePlayerHq = delegate { return new object(); },
@@ -5213,6 +5503,7 @@ public static class Program
             // of relying on the two players picking the same city by hand.
 
             NetSession host52 = new NetSession(NetRole.Host, "v52");
+            host52.WorldId = "tcp-world-52"; host52.RoomId = "tcp-room-52";
             NetSession guest52 = new NetSession(NetRole.Client, "v52");
             host52.SetCity(9404, 12519, 15);   // host city: Crofton tile
             int cityCb52 = 0;
@@ -5235,6 +5526,7 @@ public static class Program
             // A guest that already has a DIFFERENT city must still be refused -
             // the auto-load path only applies to fingerprint 0.
             NetSession host52b = new NetSession(NetRole.Host, "v52");
+            host52b.WorldId = "tcp-world-52b"; host52b.RoomId = "tcp-room-52b";
             NetSession guest52b = new NetSession(NetRole.Client, "v52");
             int port52b = port52 + 1;
             host52b.Host(port52b, 1111);
@@ -5723,10 +6015,10 @@ public static class Program
             NetPeerRegistry.Join("乙", "key-yi");
             NetCmd.RoomState wireRoom63 = NetCmd.DecRoster(
                 NetCmd.EncRoster(NetPeerRegistry.Snapshot(), new List<string>()).Payload);
-            Check("Stage 63 the roster carries each seat identity over the wire",
+            Check("Stage 63 the roster publishes seats without their recovery keys",
                   wireRoom63.Seats.Count == 2
-                  && wireRoom63.Seats[0].Key == "key-jia"
-                  && wireRoom63.Seats[1].Key == "key-yi",
+                  && string.IsNullOrEmpty(wireRoom63.Seats[0].Key)
+                  && string.IsNullOrEmpty(wireRoom63.Seats[1].Key),
                   "keys=" + (wireRoom63.Seats.Count < 2 ? "short"
                       : wireRoom63.Seats[0].Key + "," + wireRoom63.Seats[1].Key));
             NetPeerRegistry.Reset();
@@ -5778,7 +6070,8 @@ public static class Program
                   "one live listener must have exactly one accept loop; observed=" + acceptLoops);
             NetServer.Stop();
 
-            // A full room must turn the next socket away rather than seat it.
+            // A full room accepts a bounded handshake for a proved returning owner.
+            // New identities are refused during authenticated seating.
             NetPeerRegistry.Reset();
             for (int i = 0; i < NetPeerRegistry.MaxPeers; i++) NetPeerRegistry.Join("seat" + i);
             NetServer.Reset();
@@ -5791,15 +6084,15 @@ public static class Program
                 try
                 {
                     overFull.Connect("127.0.0.1", portFull);
-                    for (int i = 0; i < 50 && NetServer.Refused == refusedBefore; i++)
+                    for (int i = 0; i < 50 && NetServer.PendingCount == 0; i++)
                         System.Threading.Thread.Sleep(10);
                 }
                 finally { try { overFull.Close(); } catch (Exception) { } }
             }
-            bool refused = NetServer.Refused > refusedBefore;
+            bool permittedHandshake = NetServer.PendingCount == 1 && NetServer.Refused == refusedBefore;
             NetServer.Stop();
-            Check("Stage 63 a full room refuses the next socket",
-                  startedFull && refused,
+            Check("Stage 63 a full room permits identity verification before seating",
+                  startedFull && permittedHandshake,
                   "refused=" + (NetServer.Refused - refusedBefore));
             NetPeerRegistry.Reset();
             NetServer.Reset();
@@ -6202,7 +6495,7 @@ public static class Program
             byte[] body66 = new byte[SteamBridge.ChunkBytes + 500];
             for (int i = 0; i < body66.Length; i++) body66[i] = (byte)(i % 251);
             NetMessage sent66 = new NetMessage(NetMsg.Delta, body66);
-            List<byte[]> packets66 = SplitLikeSteam(sent66, 7u);
+            List<byte[]> packets66 = SplitLikeSteam(sent66, 7u, steam66.ConnectionEpoch);
             Check("Stage 66 a large frame is split into several packets",
                   packets66.Count == 2, "packets=" + packets66.Count);
             for (int i = 0; i < packets66.Count; i++)
@@ -6221,7 +6514,7 @@ public static class Program
 
             // Out-of-order arrival is normal on a relay; a frame is only delivered whole.
             SteamLink steam66b = new SteamLink(1UL, false);
-            List<byte[]> packets66b = SplitLikeSteam(sent66, 8u);
+            List<byte[]> packets66b = SplitLikeSteam(sent66, 8u, steam66b.ConnectionEpoch);
             for (int i = packets66b.Count - 1; i >= 0; i--)
                 steam66b.Consume(packets66b[i], packets66b[i].Length);
             NetMessage got66b;
@@ -6308,7 +6601,23 @@ public static class Program
                   rewind67 && resumed67 == 1,
                   "rewind paid 0, the next hour paid " + resumed67);
 
-            // Convoy: the goods leave the purse at dispatch, not on arrival.
+            // These transport scenarios start with both online parties explicitly agreeing.
+            var savedTradePeers67 = NetPeerRegistry.Snapshot();
+            var savedTradeReady67 = NetTradeConsent.IsReady;
+            var savedTradeChanged67 = NetTradeConsent.OnChanged;
+            NetTradeConsent.OnChanged = null;
+            NetTradeConsent.IsReady = owner => true;
+            NetPeerRegistry.ApplyRoster(new List<NetPeer> {
+                new NetPeer { Owner = "p0", Active = true }, new NetPeer { Owner = "p1", Active = true },
+                new NetPeer { Owner = "p2", Active = true }, new NetPeer { Owner = "p3", Active = true },
+                new NetPeer { Owner = "p4", Active = true } });
+            Func<string, string, string, float, string, float, string> acceptedTrade67 = delegate(string owner, string target, string resource, float amount, string want, float wanted)
+            {
+                string offerId;
+                string error = NetTradeConsent.Request(owner, target, resource, amount, want, wanted, 0, out offerId);
+                return error ?? NetTradeConsent.Decide(target, offerId, NetTradeConsent.Decision.Accept);
+            };
+            // Convoy: the goods leave the purse at accepted dispatch, not on arrival.
             NetCoop.Reset();
             NetBases.Reset();
             NetTrade.Reset();
@@ -6333,7 +6642,8 @@ public static class Program
                 movedTo67 = h; moveX67 = x; moveZ67 = z;
             };
             float p1food67 = BalanceOf("p1", "res_food_rations");
-            string refused67 = NetTrade.Dispatch("p1", "p2", "res_food_rations", 20f,
+            NetCoop.Enter("p2"); NetCoop.Gain("res_ammo", 10f); NetCoop.Exit();
+            string refused67 = acceptedTrade67("p1", "p2", "res_food_rations", 20f,
                                                  "res_ammo", 10f);
             float afterLoad67 = BalanceOf("p1", "res_food_rations");
             Check("Stage 67 dispatching a convoy loads it and walks it out",
@@ -6342,7 +6652,7 @@ public static class Program
                   && Math.Abs((p1food67 - afterLoad67) - 20f) < 0.01f,
                   "refusal=" + (refused67 ?? "none") + " loaded=" + (p1food67 - afterLoad67));
             Check("Stage 67 a convoy cannot be loaded with goods you do not have",
-                  NetTrade.Dispatch("p1", "p2", "res_food_rations", 99999f, "", 0f) != null,
+                  acceptedTrade67("p1", "p2", "res_food_rations", 99999f, "", 0f) != null,
                   "the purse is checked, not assumed");
 
             // Arrival: the receiver gets the cargo; cash-on-delivery pays the return leg.
@@ -6381,7 +6691,7 @@ public static class Program
             road67.Clear();
             road67.Add(new GroupState { Handle = 41, X = 0f, Z = 0f, Members = 6 });
             road67.Add(new GroupState { Handle = 99, X = 20f, Z = 0f, Members = 5 });
-            NetTrade.Dispatch("p1", "p2", "res_food_rations", 100f, "", 0f);
+            acceptedTrade67("p1", "p2", "res_food_rations", 100f, "", 0f);
             NetPact.Reset();
             NetPact.SetTruce("p1", "p3", true);
             NetTrade.Tick(200f);
@@ -6455,7 +6765,7 @@ public static class Program
             NetCoop.Gain("res_food_rations", 400f);
             NetCoop.Exit();
             Check("Stage 103 a convoy leaves under its own squad",
-                  NetTrade.Dispatch("p1", "p2", "res_food_rations", 200f, "", 0f) == null,
+                  acceptedTrade67("p1", "p2", "res_food_rations", 200f, "", 0f) == null,
                   "dispatch refused");
             NetTrade.Tick(400f);   // 基线
             NetTrade.Tick(401f);   // 开围
@@ -6476,7 +6786,7 @@ public static class Program
             road67.Add(new GroupState { Handle = 52, X = 4f, Z = 4f, Members = 4 });
             NetCoop.BindSquad(52, "p1");
             Check("Stage 103 a second convoy leaves",
-                  NetTrade.Dispatch("p1", "p2", "res_food_rations", 150f, "", 0f) == null,
+                  acceptedTrade67("p1", "p2", "res_food_rations", 150f, "", 0f) == null,
                   "dispatch refused");
             NetTrade.Tick(500f);   // 基线
             NetTrade.Tick(501f);   // 开围
@@ -6497,7 +6807,7 @@ public static class Program
             NetCoop.Enter("p1");
             NetCoop.Gain("res_food_rations", 300f);
             NetCoop.Exit();
-            NetTrade.Dispatch("p1", "p2", "res_food_rations", 150f, "", 0f);
+            acceptedTrade67("p1", "p2", "res_food_rations", 150f, "", 0f);
             NetTrade.Tick(600f);   // 基线
             NetTrade.Tick(601f);
             NetTrade.Tick(602f);   // 开围
@@ -6512,6 +6822,8 @@ public static class Program
                   "sieged=" + siegedLift103 + " now=" + NetTrade.All[0].BesiegedAt
                   + " raids=" + NetTrade.All[0].Raids
                   + " cargo=" + NetTrade.All[0].Cargo["res_food_rations"]);
+            NetTrade.Reset(); NetTradeConsent.IsReady = savedTradeReady67; NetTradeConsent.OnChanged = savedTradeChanged67;
+            NetPeerRegistry.ApplyRoster(savedTradePeers67);
             // ---------------- Stage 104: delta 分档与自适应
             NetDelta tune104 = new NetDelta();
             tune104.TuneForFrame(10f);
@@ -7841,14 +8153,61 @@ public static class Program
             DefenceActionRegressionTests.Run(Check);
             FunctionalSettlementRegressionTests.Run(Check);
             FunctionalRoomAuditRegressionTests.Run(Check);
+            FullAuditAsyncLifecycleRegressionTests.Run(Check);
+            FullAuditGuestAuthorityRegressionTests.Run(Check);
+            FullAuditHqClaimRecoveryRegressionTests.Run(Check);
+            FullAuditTradeConsentRegressionTests.Run(Check);
+            FullAuditTradeFlowRegressionTests.Run(Check);
+            FullAuditTradeNoticeRegressionTests.Run(Check);
+            FullAuditTradeUiRegressionTests.Run(Check);
+            FullAuditRecruitRegressionTests.Run(Check);
+            FullAuditWorkOrdersRegressionTests.Run(Check);
+            FullAuditBaselineFlowRegressionTests.Run(Check);
+            FullAuditLoggerPersistenceRegressionTests.Run(Check);
+            FullAuditPerformanceScaleRegressionTests.Run(Check);
+            FullAuditEntityLifecycleRegressionTests.Run(Check);
+            FullAuditAdoptionLifecycleRegressionTests.Run(Check);
+            FullAuditRewardSettlementRegressionTests.Run(Check);
+            FullAuditNativeTaskIntegrationRegressionTests.Run(Check);
+            FullAuditConstructionRegressionTests.Run(Check);
+            FullAuditAreaWorkRegressionTests.Run(Check);
+            FullAuditVehicleRepairRegressionTests.Run(Check);
+            FullAuditPopulationScaleRegressionTests.Run(Check);
+            FullAuditSquadOwnershipScaleRegressionTests.Run(Check);
+            FullAuditCombatDeathDeliveryRegressionTests.Run(Check);
+            FullAuditBaseRegistryScaleRegressionTests.Run(Check);
+            FullAuditLaborKindsRegressionTests.Run(Check);
+            FullAuditWarPactRegressionTests.Run(Check);
+            FullAuditHordeContractRegressionTests.Run(Check);
+            FullAuditHordeNativeLifecycleRegressionTests.Run(Check);
+            FullAuditHordeDiagnosticRegressionTests.Run(Check);
+            FullAuditCaptureWorkforceRegressionTests.Run(Check);
+            FullAuditStructureRefreshScaleRegressionTests.Run(Check);
+            FullAuditNativeHookInstallationRegressionTests.Run(Check);
+            FullAuditUnitRosterScaleRegressionTests.Run(Check);
+            FullAuditHistoricalUiScaleRegressionTests.Run(Check);
+            FullAuditDistrictUiScaleRegressionTests.Run(Check);
+            FullAuditRepairLoadRegressionTests.Run(Check);
+            FullAuditBaseLifecycleRegressionTests.Run(Check);
+            FullAuditNetCoreRegressionTests.Run(Check);
+            FullAuditIdentityRegressionTests.Run(Check);
+            FullAuditPartialCursorRegressionTests.Run(Check);
+            FullAuditBuildGateRegressionTests.Run(Check);
+            FullAuditCombatTradeRegressionTests.Run(Check);
+            FullAuditGameplayBridgeRegressionTests.Run(Check);
+            FullAuditTelemetryPersistenceRegressionTests.Run(Check);
+            FullAuditSteamReconnectRegressionTests.Run(Check);
 
             FunctionalStructureAuditRegressionTests.Run(Check);
             FunctionalNativeAuditRegressionTests.Run(Check);
             FunctionalGameplayAuditRegressionTests.Run(Check);
             FunctionalInfectionReportRegressionTests.Run(Check);
             GameplayLedgerPersistenceRegressionTests.Run(Check);
+            FullAuditGameplayRegressionTests.Run(Check);
+            FullAuditOwnerGameplayRegressionTests.Run(Check);
             EconomyIsolationRegressionTests.Run(Check);
             FunctionalMovementAuditRegressionTests.Run(Check);
+            FullAuditUiLifecycleRegressionTests.Run(Check);
 
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");

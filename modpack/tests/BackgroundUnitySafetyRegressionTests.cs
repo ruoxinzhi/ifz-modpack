@@ -54,7 +54,7 @@ internal static class BackgroundUnitySafetyRegressionTests
             Call(initialize);
             for (int i = 0; i < 10; i++) Call(pump);
             string firstFile = Path.Combine(first, "IFZ.ModPack.log");
-            bool earlyRetained = File.Exists(firstFile) && File.ReadAllText(firstFile).Contains(early);
+            bool earlyRetained = WaitUntil(() => ReadActiveLog(firstFile).Contains(early));
             UnityEngine.Application.persistentDataPath = later;
             int messagesBefore = UnityEngine.Debug.Messages.Count;
             int telemetryBefore = Telemetry.Queued;
@@ -63,7 +63,7 @@ internal static class BackgroundUnitySafetyRegressionTests
             worker.Start(); bool stopped = worker.Join(2000);
             bool noWorkerUnity = UnityEngine.Debug.Messages.Count == messagesBefore
                 && Telemetry.Queued == telemetryBefore;
-            bool stablePath = File.Exists(firstFile) && File.ReadAllText(firstFile).Contains(warning)
+            bool stablePath = WaitUntil(() => ReadActiveLog(firstFile).Contains(warning))
                 && !File.Exists(Path.Combine(later, "IFZ.ModPack.log"));
             Call(pump);
             bool delivered = UnityEngine.Debug.Messages.Count > messagesBefore
@@ -80,12 +80,12 @@ internal static class BackgroundUnitySafetyRegressionTests
             worker = new Thread(() => ModPackLog.Warn(late));
             worker.Start(); stopped = worker.Join(2000);
             Call(pump);
+            bool lateRetained = WaitUntil(() => ReadActiveLog(firstFile).Contains(late));
             check("Background logging: shutdown retains file diagnostics without reopening Unity sinks",
-                shutdown != null && stopped && File.Exists(firstFile)
-                    && File.ReadAllText(firstFile).Contains(late)
+                shutdown != null && stopped && lateRetained
                     && UnityEngine.Debug.Messages.Count == messagesBefore
                     && Telemetry.Queued == telemetryBefore,
-                "fileRetained=" + (File.Exists(firstFile) && File.ReadAllText(firstFile).Contains(late))
+                "fileRetained=" + lateRetained
                     + " consoleDelta=" + (UnityEngine.Debug.Messages.Count - messagesBefore)
                     + " telemetryDelta=" + (Telemetry.Queued - telemetryBefore));
         }
@@ -225,6 +225,23 @@ internal static class BackgroundUnitySafetyRegressionTests
         return ready();
     }
 
+    private static string ReadActiveLog(string path)
+    {
+        try
+        {
+            using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var reader = new StreamReader(file, Encoding.UTF8))
+                return reader.ReadToEnd();
+        }
+        catch (FileNotFoundException) { return ""; }
+    }
+
+    private static bool WaitForTelemetryPersistence()
+    {
+        FieldInfo disk = typeof(Telemetry).GetField("_diskBusy", Private);
+        return disk == null || WaitUntil(() => !(bool)disk.GetValue(null));
+    }
+
     private static void TelemetryBatchRecovery(Action<string, bool, string> check)
     {
         string root = Path.Combine(Path.GetTempPath(), "ifz-telemetry-batches-" + Guid.NewGuid().ToString("N"));
@@ -239,11 +256,14 @@ internal static class BackgroundUnitySafetyRegressionTests
         var oldEndpoints = new List<string>(endpoints);
         var written = TelemetryField("LocallyWritten") as HashSet<JObject>;
         var oldWritten = written == null ? null : new List<JObject>(written);
+        var pendingLocal = TelemetryField("PendingLocal") as List<JObject>;
+        var oldPendingLocal = pendingLocal == null ? null : new List<JObject>(pendingLocal);
         string pending = Path.Combine(root, "IFZ.Telemetry.pending.jsonl");
         try
         {
             queue.Clear(); endpoints.Clear();
             if (written != null) written.Clear();
+            if (pendingLocal != null) pendingLocal.Clear();
             SetTelemetryField("_booted", true);
             SetTelemetryField("_enabled", true);
             SetTelemetryField("_storageDirectory", root);
@@ -253,6 +273,7 @@ internal static class BackgroundUnitySafetyRegressionTests
             string held = "held-" + Guid.NewGuid().ToString("N");
             Telemetry.Event("batch-regression", held);
             Telemetry.Flush(true);
+            WaitForTelemetryPersistence();
             check("Telemetry batches: an occupied uploader cannot consume a later batch",
                 queue.Count == 1 && (string)queue[0]["ev"] == held,
                 "queued=" + queue.Count);
@@ -262,6 +283,7 @@ internal static class BackgroundUnitySafetyRegressionTests
             var failed = new JArray(new JObject { ["t"] = 1, ["cat"] = "batch-regression", ["ev"] = retry });
             SetTelemetryField("_inFlight", failed);
             typeof(Telemetry).GetMethod("Post", Private).Invoke(null, new object[] { "{}", failed });
+            WaitForTelemetryPersistence();
             bool returned = queue.Exists(ev => (string)ev["ev"] == retry);
             using (var server = new TelemetryServer(false))
             {
@@ -270,8 +292,9 @@ internal static class BackgroundUnitySafetyRegressionTests
                 Telemetry.Tick();
                 bool sent = WaitUntil(() => server.Requests == 1);
                 bool idle = WaitUntil(() => !(bool)TelemetryField("_busy"));
+                bool persistedAck = WaitForTelemetryPersistence();
                 check("Telemetry batches: failed uploads return to the queue and retry without restarting the game",
-                    returned && sent && idle && !queue.Exists(ev => (string)ev["ev"] == retry)
+                    returned && sent && idle && persistedAck && !queue.Exists(ev => (string)ev["ev"] == retry)
                         && server.Contains(retry)
                         && (!File.Exists(pending) || !File.ReadAllText(pending).Contains(retry)),
                     "returned=" + returned + " sent=" + sent + " idle=" + idle);
@@ -292,14 +315,17 @@ internal static class BackgroundUnitySafetyRegressionTests
                 Telemetry.Flush(true);
                 Telemetry.Shutdown();
                 Telemetry.Shutdown();
+                bool shutdownPersisted = WaitForTelemetryPersistence();
                 string before = File.Exists(pending) ? File.ReadAllText(pending) : "";
                 bool persisted = before.Contains(active) && before.Contains(waiting);
                 server.Release();
                 bool idle = WaitUntil(() => !(bool)TelemetryField("_busy"));
+                bool persistedAck = WaitForTelemetryPersistence();
                 string after = File.Exists(pending) ? File.ReadAllText(pending) : "";
                 Telemetry.Flush(true);
+                WaitForTelemetryPersistence();
                 check("Telemetry batches: shutdown persists both batches and an older acknowledgement cannot delete newer events",
-                    received && persisted && idle && server.Requests == 1
+                    received && persisted && idle && shutdownPersisted && persistedAck && server.Requests == 1
                         && after.Contains(waiting) && !after.Contains(active)
                         && queue.Exists(ev => (string)ev["ev"] == waiting),
                     "received=" + received + " durable=" + persisted + " requests=" + server.Requests
@@ -313,6 +339,7 @@ internal static class BackgroundUnitySafetyRegressionTests
             SetTelemetryField("_inFlight", bounded);
             for (int i = 0; i < 390; i++) queue.Add(new JObject { ["t"] = 2, ["ev"] = "new-" + i });
             typeof(Telemetry).GetMethod("Post", Private).Invoke(null, new object[] { "{}", bounded });
+            WaitForTelemetryPersistence();
             var unique = new HashSet<string>();
             foreach (JObject ev in queue) unique.Add((string)ev["ev"]);
             check("Telemetry batches: failure recovery remains bounded and does not duplicate events",
@@ -324,11 +351,16 @@ internal static class BackgroundUnitySafetyRegressionTests
         finally
         {
             WaitUntil(() => !(bool)TelemetryField("_busy"));
+            WaitForTelemetryPersistence();
             queue.Clear(); queue.AddRange(oldQueue);
             if (written != null)
             {
                 written.Clear();
                 foreach (JObject ev in oldWritten) written.Add(ev);
+            }
+            if (pendingLocal != null)
+            {
+                pendingLocal.Clear(); pendingLocal.AddRange(oldPendingLocal);
             }
             endpoints.Clear(); endpoints.AddRange(oldEndpoints);
             foreach (KeyValuePair<string, object> item in saved) SetTelemetryField(item.Key, item.Value);

@@ -117,7 +117,7 @@ internal static class HordePressureRegressionTests
         try
         {
             int applied = 0;
-            var env = new NetCmd.Env { SetTide = delegate(float pressure) { applied++; NetPact.SetTide(pressure); } };
+            var env = new NetCmd.Env { HostAuthority = true, SetTide = delegate(float pressure) { applied++; NetPact.SetTide(pressure); } };
             NetPact.SetTide(1f); dirty.SetValue(null, false);
             bool refused = true;
             foreach (float invalid in new[] { float.NaN, float.PositiveInfinity, float.NegativeInfinity, 0.25f, 4f })
@@ -129,7 +129,7 @@ internal static class HordePressureRegressionTests
             check("尸潮压力：非法倍率在指令边界拒绝且不污染世界状态",
                 refused && applied == 0 && NetPact.Tide == 1f && !(bool)dirty.GetValue(null),
                 "NaN和无穷不能绕过范围判断");
-            NetMessage missing = NetCmd.Execute(NetCmd.EncTide(2f, 8), new NetCmd.Env());
+            NetMessage missing = NetCmd.Execute(NetCmd.EncTide(2f, 8), new NetCmd.Env { HostAuthority = true });
             var missingReader = new NetReader(missing.Payload); missingReader.U16();
             check("尸潮压力：房主控制器不可用时明确拒绝而不是显示成功",
                 !missingReader.Bool() && NetPact.Tide == 1f && !(bool)dirty.GetValue(null),

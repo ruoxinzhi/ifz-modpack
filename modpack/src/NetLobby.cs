@@ -390,6 +390,7 @@ namespace IFZ.ModPack
         // ---------------------------------------------------------- 后台心跳
 
         private static Thread _hbThread;
+        private static ManualResetEvent _hbStop;
         private static volatile bool _hbRunning;
         private static int _hbGeneration;
         private static readonly object HeartbeatGate = new object();
@@ -463,7 +464,20 @@ namespace IFZ.ModPack
             _hbRunning = true;
             int generation = Volatile.Read(ref _hbGeneration);
             Lease[] snapshot = _hbLeases.ToArray();
-            _hbThread = new Thread(delegate() { HeartbeatLoop(generation, snapshot, players); });
+            var stop = new ManualResetEvent(false);
+            _hbStop = stop;
+            _hbThread = new Thread(delegate()
+            {
+                try { HeartbeatLoop(generation, snapshot, players, stop); }
+                finally
+                {
+                    lock (HeartbeatGate)
+                    {
+                        if (ReferenceEquals(_hbStop, stop)) _hbStop = null;
+                        stop.Dispose();
+                    }
+                }
+            });
             _hbThread.IsBackground = true;
             _hbThread.Start();
             ModPackLog.Info("lobby heartbeat started | " + _hbLeases.Count
@@ -476,6 +490,7 @@ namespace IFZ.ModPack
             {
                 _hbRunning = false;
                 Interlocked.Increment(ref _hbGeneration);
+                if (_hbStop != null) _hbStop.Set();
                 Thread t = _hbThread;
                 _hbThread = null;
                 _hbLastError = "";
@@ -486,14 +501,10 @@ namespace IFZ.ModPack
             }
         }
 
-        private static void HeartbeatLoop(int generation, Lease[] snapshot, Func<int> playerCount)
+        private static void HeartbeatLoop(int generation, Lease[] snapshot, Func<int> playerCount, WaitHandle stop)
         {
-            // 分段 sleep：停服后最多 1 秒退出，不会吊着一个 30 秒的后台线程。
-            for (int tick = 0; tick < HeartbeatSeconds && Volatile.Read(ref _hbGeneration) == generation; tick++)
-            {
-                for (int s = 0; s < 10 && Volatile.Read(ref _hbGeneration) == generation; s++) Thread.Sleep(100);
-            }
-            while (Volatile.Read(ref _hbGeneration) == generation)
+            // One cancelable interval avoids accumulating scheduler delay across 300 sleeps.
+            while (!stop.WaitOne(HeartbeatSeconds * 1000) && Volatile.Read(ref _hbGeneration) == generation)
             {
                 int players = playerCount == null ? 1 : playerCount();
                 int ok = 0;
@@ -508,10 +519,6 @@ namespace IFZ.ModPack
                         ? ""
                         : (ok == 0 ? "暂时联系不上大厅（会重试）"
                                    : (snapshot.Length - ok) + "/" + snapshot.Length + " 台掉线（会重试）");
-                }
-                for (int tick = 0; tick < HeartbeatSeconds && Volatile.Read(ref _hbGeneration) == generation; tick++)
-                {
-                    for (int s = 0; s < 10 && Volatile.Read(ref _hbGeneration) == generation; s++) Thread.Sleep(100);
                 }
             }
         }

@@ -24,6 +24,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -70,8 +71,11 @@ def config_path(game):
 
 
 def read_cfg(path):
-    with path.open("r", encoding="utf-8") as fh:
-        return json.load(fh)
+    with path.open("r", encoding="utf-8-sig") as fh:
+        value = json.load(fh)
+    if not isinstance(value, dict):
+        raise ValueError("configuration root must be an object")
+    return value
 
 
 def backup(path):
@@ -88,12 +92,17 @@ def backup(path):
 
 def write_cfg(path, cfg):
     """校验后原子替换，避免中途写坏配置文件。"""
-    tmp = path.with_name(path.name + ".tmp")
     text = json.dumps(cfg, ensure_ascii=False, indent=2)
     json.loads(text)                      # 写盘前先自证合法
-    tmp.write_text(text, encoding="utf-8")
-    read_cfg(tmp)                         # 落盘后再读一遍确认
-    os.replace(str(tmp), str(path))
+    descriptor, name = tempfile.mkstemp(prefix=".ifz-config-", dir=path.parent)
+    tmp = Path(name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as output:
+            output.write(text)
+        read_cfg(tmp)                     # 落盘后再读一遍确认
+        os.replace(str(tmp), str(path))
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def apply(game, role, ip=None):
@@ -118,21 +127,26 @@ def apply(game, role, ip=None):
         mp["HostIp"] = ip.strip()
     mp["Enabled"] = (role != "off")
 
-    bak = backup(path)
+    try:
+        bak = backup(path)
+    except OSError as exc:
+        return False, "备份失败，原配置未改动：" + str(exc), before
     try:
         write_cfg(path, cfg)
     except Exception as exc:
-        shutil.copy2(bak, path)           # 失败立刻回滚
-        return False, "写入失败，已还原原配置：" + str(exc), before
+        return False, "写入失败，原配置未改动：" + str(exc), before
     return True, "已备份到 " + bak.name, before
 
 
 def launch(game):
     exe = Path(game) / EXE_NAME
-    if not exe.exists():
-        return "找不到游戏程序：" + str(exe)
-    subprocess.Popen([str(exe)], cwd=str(game))
-    return "游戏已启动"
+    if not exe.is_file():
+        return False, "找不到游戏程序：" + str(exe)
+    try:
+        subprocess.Popen([str(exe)], cwd=str(game))
+    except OSError as exc:
+        return False, "游戏启动失败：" + str(exc)
+    return True, "游戏已启动"
 
 
 def banner(game, mp):
@@ -192,7 +206,8 @@ def interactive(game):
             print("进游戏后按 Alt+O 开房；客机按 Alt+I 加入。")
 
         if ok and ask("现在启动游戏吗？（y/N）：", "n").lower().startswith("y"):
-            print(launch(game))
+            ok, message = launch(game)
+            print(message)
 
         if path.exists():
             mp = read_cfg(path).get("Multiplayer")
@@ -216,7 +231,11 @@ def main(argv=None):
             print("找不到游戏配置：" + str(path))
             print("请先运行安装器：python modpack/install/install.py --profile complete --sync-config")
             return 2
-        return interactive(args.game)
+        try:
+            return interactive(args.game)
+        except (OSError, ValueError) as exc:
+            print("配置文件读不了：" + str(exc))
+            return 2
 
     ok, msg, _ = apply(args.game, args.role, args.ip)
     print(("完成：" if ok else "失败：") + msg)
@@ -227,7 +246,10 @@ def main(argv=None):
         if ips:
             print("本机地址：" + " / ".join(ips))
     if args.launch:
-        print(launch(args.game))
+        started, message = launch(args.game)
+        print(message)
+        if not started:
+            return 1
     return 0
 
 

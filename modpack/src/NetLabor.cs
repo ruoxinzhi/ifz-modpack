@@ -21,7 +21,7 @@ namespace IFZ.ModPack
     public static class NetLabor
     {
         private static readonly List<object> Corps = new List<object>();
-        private static readonly Dictionary<object, string> WorkerOwners = new Dictionary<object, string>();
+        private static readonly Dictionary<object, object> WorkerGroups = new Dictionary<object, object>();
         private static PropertyInfo _characters;      // Group.Characters
         private static PropertyInfo _position;        // Character.Position
         private static readonly List<NearEntry> Frame = new List<NearEntry>();
@@ -39,7 +39,7 @@ namespace IFZ.ModPack
         {
             public object Character;
             public float X, Z;
-            public string Owner;
+            public object Group;
         }
 
         public static bool Bound { get { return _bound; } }
@@ -87,22 +87,25 @@ namespace IFZ.ModPack
         /// <summary>A freshly spawned group becomes B's workforce.</summary>
         public static void Enlist(object group)
         {
-            if (group == null) return;
+            if (!AvailableGroup(group)) return;
             for (int i = 0; i < Corps.Count; i++)
                 if (ReferenceEquals(Corps[i], group)) return;
             Corps.Add(group);
+            BeginFrame();
         }
 
         public static void Discharge(object group)
         {
+            bool removed = false;
             for (int i = Corps.Count - 1; i >= 0; i--)
-                if (ReferenceEquals(Corps[i], group)) Corps.RemoveAt(i);
+                if (ReferenceEquals(Corps[i], group)) { Corps.RemoveAt(i); removed = true; }
+            if (removed) BeginFrame();
         }
 
         public static void Reset()
         {
             Corps.Clear();
-            WorkerOwners.Clear();
+            WorkerGroups.Clear();
             Frame.Clear();
             _frameReady = false;
         }
@@ -123,7 +126,7 @@ namespace IFZ.ModPack
         public static void BeginFrame()
         {
             Frame.Clear();
-            WorkerOwners.Clear();
+            WorkerGroups.Clear();
             _frameReady = false;
         }
 
@@ -135,9 +138,9 @@ namespace IFZ.ModPack
                 if (character == null) continue;
                 float cx, cz;
                 if (!PositionOf(character, out cx, out cz)) continue;
-                string owner;
-                WorkerOwners.TryGetValue(character, out owner);
-                Frame.Add(new NearEntry { Character = character, X = cx, Z = cz, Owner = owner });
+                object group;
+                WorkerGroups.TryGetValue(character, out group);
+                Frame.Add(new NearEntry { Character = character, X = cx, Z = cz, Group = group });
             }
             _frameReady = true;
         }
@@ -154,7 +157,8 @@ namespace IFZ.ModPack
             for (int i = 0; i < Frame.Count; i++)
             {
                 NearEntry e = Frame[i];
-                if (e.Owner != NetCoop.CurrentOwner) continue;
+                if (!AvailableWorker(e.Character, e.Group)
+                    || NetCoop.OwnerOfGroup(e.Group) != NetCoop.CurrentOwner) continue;
                 float dx = e.X - x;
                 float dz = e.Z - z;
                 if (dx * dx + dz * dz > limit) continue;
@@ -166,20 +170,42 @@ namespace IFZ.ModPack
 
         private static IEnumerable All()
         {
+            var seen = new HashSet<object>();
             for (int i = Corps.Count - 1; i >= 0; i--)
             {
                 object group = Corps[i];
+                if (!AvailableGroup(group)) { Corps.RemoveAt(i); continue; }
                 IEnumerable list = null;
                 try { list = _characters.GetValue(group, null) as IEnumerable; }
                 catch (Exception) { list = null; }
                 if (list == null) { Corps.RemoveAt(i); continue; }
                 foreach (object c in list)
-                    if (c != null)
+                    if (AvailableWorker(c, group) && seen.Add(c))
                     {
-                        WorkerOwners[c] = NetCoop.OwnerOfGroup(group);
+                        WorkerGroups[c] = group;
                         yield return c;
                     }
             }
+        }
+
+        private static bool AvailableGroup(object group)
+        { return GameBridge.Alive(group) && !Equals(GameBridge.Member(group, "IsDestroying"), true); }
+
+        private static bool AvailableWorker(object character, object group)
+        {
+            if (!AvailableGroup(group) || !GameBridge.Alive(character)) return false;
+            // Native AssignGroup removes deaths, disbands and transfers immediately;
+            // a position sampled earlier in the frame must not retain that membership.
+            if (GameBridge.HasMember(character, "IGroup")
+                && !ReferenceEquals(GameBridge.Member(character, "IGroup"), group)) return false;
+            MethodInfo isDead = GameBridge.Method(character.GetType(), "IsDead");
+            if (isDead != null)
+            {
+                try { return !Convert.ToBoolean(isDead.Invoke(character, null)); }
+                catch (Exception) { return false; }
+            }
+            object health = GameBridge.HealthOf(character);
+            return health == null || !GameBridge.HasMember(health, "Hp") || GameBridge.HpOf(health) > 0f;
         }
 
         private static bool PositionOf(object character, out float x, out float z)

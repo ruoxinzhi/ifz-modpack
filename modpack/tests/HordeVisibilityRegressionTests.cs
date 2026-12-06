@@ -109,6 +109,8 @@ internal static class HordeVisibilityRegressionTests
         try
         {
             NetHorde.Reset();
+            set("_harmony", new HarmonyLib.Harmony("ifz.audit.visible-models"));
+            set("_suppress", true);
             set("_groupCharacters", typeof(Group).GetProperty("Characters"));
             set("_groupIsVisible", typeof(Group).GetField("_isVisible", Instance));
             set("_groupShow", typeof(Group).GetMethod("Show"));

@@ -115,6 +115,19 @@ namespace IFZ.ModPack
             }
         }
 
+        internal static void CollectRecoveryAssetOwners(HashSet<string> owners)
+        {
+            foreach (KeyValuePair<string, Seat> entry in Purses)
+            {
+                // A native shell can also hold in-transit virtual resources. Keep it
+                // conservatively; inspecting the list must never instantiate a purse.
+                if (entry.Value.Native || entry.Value.Controller != null || entry.Value.Virtual != null)
+                { owners.Add(entry.Key); continue; }
+                foreach (float amount in entry.Value.Ledger.Values)
+                    if (amount != 0f) { owners.Add(entry.Key); break; }
+            }
+        }
+
         private static Seat P
         {
             get
@@ -672,14 +685,25 @@ namespace IFZ.ModPack
         /// authoritative rather than pretending the native move succeeded.
         /// </summary>
         public static bool TransferStructure(object structure, string oldOwner, string newOwner)
+        { return TransferStructure(structure, oldOwner, newOwner, null); }
+
+        private static readonly HashSet<object> StructureTransfers = new HashSet<object>(NetEconomy.ReferenceComparer.Instance);
+
+        // The owner registry must be committed before native UnassignWork callbacks can
+        // request another job or reenter capture. The callback only writes that registry.
+        internal static bool TransferStructure(object structure, string oldOwner, string newOwner, Action commitOwnership)
         {
             if (structure == null || string.IsNullOrEmpty(oldOwner)
                 || string.IsNullOrEmpty(newOwner) || oldOwner == newOwner) return false;
+            if (!StructureTransfers.Add(structure)) return false;
             string keep = _current;
             object oldController = null;
+            NetEconomy.StructureTransfer transfer = null;
+            bool committed = false;
             try
             {
                 if (!ResolveTypes() || _tryAddStockroom == null) return false;
+                transfer = new NetEconomy.StructureTransfer(structure, newOwner);
                 bool isStockroom = IsStockroom(structure);
                 if (!isStockroom)
                 {
@@ -690,17 +714,16 @@ namespace IFZ.ModPack
                     Seat destination = P;
                     if (destination == null || !destination.Native || destination.Controller == null)
                         return false;
-                    try { NetEconomy.BindStructure(structure, destination.Controller); }
+                    try { transfer.Bind(destination.Controller); }
                     catch (Exception e)
                     {
                         ModPackLog.Warn("structure consumer transfer failed: " + e.Message);
-                        if (previousController != null)
-                        {
-                            try { NetEconomy.BindStructure(structure, previousController); }
-                            catch (Exception rollback) { ModPackLog.Warn("structure consumer rollback: " + rollback.Message); }
-                        }
+                        transfer.RestoreBindings();
                         return false;
                     }
+                    if (commitOwnership != null) commitOwnership();
+                    committed = true;
+                    transfer.ReleaseWorkers();
                     return true;
                 }
 
@@ -728,28 +751,37 @@ namespace IFZ.ModPack
                 if (HasStockroom(oldController, structure)) return false;
 
                 Enter(newOwner);
-                try { NetEconomy.BindStructure(structure, newController); }
+                try { transfer.Bind(newController); }
                 catch (Exception e)
                 {
                     ModPackLog.Warn("stockroom consumer transfer failed: " + e.Message);
                     RestoreStockroomOwner(structure, oldController);
+                    transfer.RestoreBindings();
                     return false;
                 }
                 if (!AdoptStockroom(structure) || !HasStockroom(newController, structure))
                 {
                     RestoreStockroomOwner(structure, oldController);
+                    transfer.RestoreBindings();
                     return false;
                 }
+                if (commitOwnership != null) commitOwnership();
+                committed = true;
+                transfer.ReleaseWorkers();
                 return true;
             }
             catch (Exception e)
             {
+                if (committed)
+                    throw new InvalidOperationException("Structure owner committed but native workforce handover failed", e);
                 ModPackLog.Warn("stockroom transfer failed: " + e.Message);
+                if (transfer != null) transfer.RestoreBindings();
                 return false;
             }
             finally
             {
                 _current = keep;
+                StructureTransfers.Remove(structure);
             }
         }
 
@@ -944,6 +976,28 @@ namespace IFZ.ModPack
             return P.Ledger.TryGetValue(resource, out v) ? v : 0f;
         }
 
+        /// <summary>Read a known balance without treating a failed native read as an empty store.</summary>
+        public static bool TryGet(string resource, out float amount)
+        {
+            amount = 0f;
+            if (string.IsNullOrEmpty(resource)) return false;
+            resource = CanonicalId(resource);
+            Seat seat = P;
+            if (!seat.Native)
+            {
+                seat.Ledger.TryGetValue(resource, out amount);
+                return amount >= 0f && !float.IsNaN(amount) && !float.IsInfinity(amount);
+            }
+            try
+            {
+                object id = Res(resource);
+                if (id == null || _getQuantity == null) return false;
+                amount = Convert.ToSingle(_getQuantity.Invoke(seat.Container, new[] { id }), CultureInfo.InvariantCulture);
+                return amount >= 0f && !float.IsNaN(amount) && !float.IsInfinity(amount);
+            }
+            catch (Exception e) { NativeFailure("read", e); return false; }
+        }
+
         /// <summary>A complete current-seat snapshot, including zeros that clear old client stock.</summary>
         public static Dictionary<string, float> SnapshotResources()
         {
@@ -990,32 +1044,109 @@ namespace IFZ.ModPack
         public static bool Gain(string resource, float amount)
         { return Deposit(resource, amount, false); }
 
+        internal static bool Gain(string resource, float amount, Action committed)
+        { return Deposit(resource, amount, false, committed); }
+
+        /// <summary>Commit an external cargo record before the native inventory notification can save it.</summary>
+        internal static bool TrySpend(string resource, float amount, Action committed)
+        {
+            if (committed == null) return TrySpend(resource, amount);
+            if (string.IsNullOrEmpty(resource) || amount <= 0f || float.IsNaN(amount) || float.IsInfinity(amount)) return false;
+            Seat seat = P; DepositNotifications notifications = null;
+            bool spent;
+            try
+            {
+                if (seat.Native) notifications = new DepositNotifications(seat.Container, new[] { "OnResourcesUpdated" });
+                spent = TrySpend(resource, amount);
+            }
+            finally { if (notifications != null) notifications.Restore(); }
+            if (!spent) return false;
+            committed();
+            if (notifications != null) notifications.Publish(seat.Container, null, amount, null);
+            return true;
+        }
+
         // Native quest rewards and exact refunds retain their full value even at capacity.
         internal static bool ForceGain(string resource, float amount)
         { return Deposit(resource, amount, true); }
 
-        private static bool Deposit(string resource, float amount, bool force)
+        internal static bool ForceGain(string resource, float amount, Action committed)
+        { return Deposit(resource, amount, true, committed); }
+
+        private static bool Deposit(string resource, float amount, bool force, Action committed = null)
         {
             if (string.IsNullOrEmpty(resource) || amount <= 0f || float.IsNaN(amount) || float.IsInfinity(amount)) return false;
             resource = CanonicalId(resource);
-            if (P.Native)
+            Seat seat = P;
+            if (seat.Native)
             {
+                DepositNotifications notifications = null;
+                object nativeResource = null, reason = null;
                 try
                 {
                     MethodInfo deposit = force ? _forceAdd : _add;
                     if (deposit == null) return false;
                     ParameterInfo[] ps = deposit.GetParameters();
-                    object reason = Enum.ToObject(ps[2].ParameterType, 0);
-                    object ok = deposit.Invoke(P.Container,
-                        new[] { Res(resource), (object)amount, reason });
-                    return deposit.ReturnType == typeof(void) || (ok is bool && (bool)ok);
+                    reason = Enum.ToObject(ps[2].ParameterType, 0); nativeResource = Res(resource);
+                    // MainResourcesContainer finishes its shelf-life bookkeeping after the
+                    // base resource write. Publish notifications only after that full commit.
+                    notifications = new DepositNotifications(seat.Container);
+                    object ok = deposit.Invoke(seat.Container, new[] { nativeResource, (object)amount, reason });
+                    if (deposit.ReturnType != typeof(void) && !(ok is bool && (bool)ok)) return false;
                 }
                 catch (Exception e) { NativeFailure("deposit", e); return false; }
+                finally { if (notifications != null) notifications.Restore(); }
+                if (committed != null) committed();
+                notifications.Publish(seat.Container, nativeResource, amount, reason);
+                return true;
             }
             float v;
-            P.Ledger.TryGetValue(resource, out v);
-            P.Ledger[resource] = v + amount;
+            seat.Ledger.TryGetValue(resource, out v);
+            float total = v + amount;
+            if (float.IsInfinity(total)) return false;
+            seat.Ledger[resource] = total;
+            if (committed != null) committed();
             return true;
+        }
+
+        private sealed class DepositNotifications
+        {
+            private readonly object _container;
+            private readonly List<KeyValuePair<FieldInfo, Delegate>> _handlers = new List<KeyValuePair<FieldInfo, Delegate>>();
+            internal DepositNotifications(object container, string[] events = null)
+            {
+                _container = container;
+                try
+                {
+                    foreach (string name in events ?? new[] { "OnResourceAdded", "OnResourcesUpdated" })
+                        for (Type type = container.GetType(); type != null; type = type.BaseType)
+                        {
+                            FieldInfo field = type.GetField(name, BindingFlags.Instance | BindingFlags.NonPublic
+                                | BindingFlags.Public | BindingFlags.DeclaredOnly);
+                            if (field == null || !typeof(Delegate).IsAssignableFrom(field.FieldType)) continue;
+                            _handlers.Add(new KeyValuePair<FieldInfo, Delegate>(field, field.GetValue(container) as Delegate));
+                            field.SetValue(container, null); break;
+                        }
+                }
+                catch { Restore(); throw; }
+            }
+            internal void Restore()
+            { foreach (var pair in _handlers) pair.Key.SetValue(_container, pair.Value); }
+            internal void Publish(object container, object resource, float amount, object reason)
+            {
+                foreach (var pair in _handlers)
+                {
+                    // The preceding event may replace this event's subscriptions.
+                    // Native code reads each delegate only when that event is reached.
+                    Delegate listeners = pair.Key.GetValue(container) as Delegate;
+                    if (listeners == null) continue;
+                    object[] args = pair.Key.Name == "OnResourceAdded"
+                        ? new[] { container, resource, (object)amount, reason } : new object[0];
+                    foreach (Delegate listener in listeners.GetInvocationList())
+                        try { listener.DynamicInvoke(args); }
+                        catch (Exception e) { ModPackLog.Warn("stockroom notification failed after committed mutation: " + (e.InnerException ?? e).Message); }
+                }
+            }
         }
 
         private static void NativeFailure(string operation, Exception error)
@@ -1091,20 +1222,9 @@ namespace IFZ.ModPack
                     if (entry.Value.Borrowed) continue;
                     Enter(entry.Key);
                     if (P.Borrowed) continue;
-                    var resources = new Dictionary<string, float>(StringComparer.Ordinal);
-                    if (P.Native && _resourceIdType != null)
-                        foreach (string id in Enum.GetNames(_resourceIdType))
-                        {
-                            float amount = Get(id);
-                            if (amount > 0f) resources[id] = amount;
-                        }
-                    foreach (string id in Ids) resources[id] = Get(id);
-                    foreach (KeyValuePair<string, float> resource in P.Ledger)
-                        if (!resources.ContainsKey(resource.Key)) resources[resource.Key] = resource.Value;
-                    foreach (KeyValuePair<string, float> resource in resources)
-                        if (float.IsNaN(resource.Value) || float.IsInfinity(resource.Value) || resource.Value < 0f)
-                            throw new InvalidDataException("Invalid purse resource quantity");
-                    purses[entry.Key] = resources;
+                    // A native zero is authoritative; the pre-binding ledger is not a
+                    // fallback. Saving also must distinguish an unreadable balance from zero.
+                    purses[entry.Key] = SnapshotResources();
                 }
                 return purses;
             }

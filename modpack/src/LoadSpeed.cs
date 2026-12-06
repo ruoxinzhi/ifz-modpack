@@ -78,6 +78,13 @@ namespace IFZ.ModPack
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
         private static bool _applied;
         private static LoadSpeedSection _s;
+        private sealed class NativeFieldChange
+        {
+            public FieldInfo Field;
+            public WeakReference Target;
+            public object Original, Written;
+        }
+        private static readonly List<NativeFieldChange> NativeChanges = new List<NativeFieldChange>();
 
         public static bool Applied { get { return _applied; } }
 
@@ -152,6 +159,7 @@ namespace IFZ.ModPack
         {
             try { Harmony.UnpatchAll(HarmonyId); }
             catch (Exception e) { ModPackLog.Warn("load-speed unpatch failed: " + e.Message); }
+            RestoreNativeFields();
             _applied = false;
             _s = null;
             _diskReady = false;
@@ -206,7 +214,7 @@ namespace IFZ.ModPack
                     BindingFlags.Public | BindingFlags.Static);
                 if (concurrency > 0 && maxTiles != null)
                 {
-                    try { maxTiles.SetValue(null, concurrency); }
+                    try { SetNativeField(maxTiles, null, concurrency); }
                     catch (Exception e)
                     {
                         ModPackLog.Warn("city-picker concurrency not applied: " + e.Message);
@@ -304,7 +312,7 @@ namespace IFZ.ModPack
                 if (cache == null) return;
                 object current = cache.GetValue(instance);
                 if (current is bool && (bool)current) return;   // nothing to lift
-                cache.SetValue(instance, true);
+                SetNativeField(cache, instance, true);
                 ModPackLog.Info("city-picker throttle lifted | " + label
                                 + " (10 s per tile / 1 s x tiles / one request at a time)");
             }
@@ -312,6 +320,56 @@ namespace IFZ.ModPack
             {
                 ModPackLog.Warn("city-picker throttle not lifted (" + label + "): " + e.Message);
             }
+        }
+
+        private static bool LiveTarget(NativeFieldChange change, out object target)
+        {
+            target = change.Target == null ? null : change.Target.Target;
+            return change.Field.IsStatic || target != null && GameBridge.Alive(target);
+        }
+
+        private static void SetNativeField(FieldInfo field, object target, object value)
+        {
+            object current = field.GetValue(target);
+            if (Equals(current, value)) return;
+            NativeFieldChange owned = null;
+            for (int i = NativeChanges.Count - 1; i >= 0; i--)
+            {
+                NativeFieldChange change = NativeChanges[i];
+                object live;
+                if (!LiveTarget(change, out live)) { NativeChanges.RemoveAt(i); continue; }
+                if (change.Field == field && ReferenceEquals(live, target)) owned = change;
+            }
+            // An external write ends the old baseline before this module takes ownership again.
+            object original = owned != null && Equals(current, owned.Written) ? owned.Original : current;
+            field.SetValue(target, value);
+            if (owned == null)
+            {
+                owned = new NativeFieldChange { Field = field,
+                    Target = field.IsStatic ? null : new WeakReference(target) };
+                NativeChanges.Add(owned);
+            }
+            owned.Original = original;
+            owned.Written = value;
+        }
+
+        private static void RestoreNativeFields()
+        {
+            foreach (NativeFieldChange change in NativeChanges)
+            {
+                object target;
+                if (!LiveTarget(change, out target)) continue;
+                try
+                {
+                    if (Equals(change.Field.GetValue(target), change.Written))
+                        change.Field.SetValue(target, change.Original);
+                }
+                catch (Exception e)
+                {
+                    ModPackLog.Warn("load-speed native restore failed (" + change.Field.Name + "): " + e.Message);
+                }
+            }
+            NativeChanges.Clear();
         }
 
         private static object FindLive(Type type)
@@ -586,23 +644,28 @@ namespace IFZ.ModPack
                 Action<float> progress = progressUpdated as Action<float>;
                 int tilesCount = ResolveTilesCount(tileGrid, total);
 
-                // Phase 1 (parallel, IO only): reads are independent per tile. The serializers
-                // are never touched here - they are not thread-safe.
-                List<Task<TileBlob>> reads = new List<Task<TileBlob>>(total);
-                for (int i = 0; i < total; i++)
-                    reads.Add(ReadTile(cacheParameters, TileName(tileList[i]), token));
-                TileBlob[] blobs = await Task.WhenAll(reads);
-
-                // Phase 2 (ordered): vanilla's per-tile loop, mirrored line by line. A failed
-                // tile logs and turns into `return false` - the same outcome vanilla produces,
-                // never an exception escaping into the game's await.
+                // Keep raw disk buffers bounded independently of map size. Deserialization stays
+                // ordered on the captured Unity context; serializers are not thread-safe.
+                const int readWindow = 4;
+                TileBlob[] blobs = null;
                 object idAssigner = _idAssigner.GetValue(instance, null);
                 object byteSerializer = _byteSerializer.GetValue(instance);
                 object jsonSerializer = _jsonSerializer.GetValue(instance);
                 List<object> dataTiles = new List<object>(total);
                 for (int j = 0; j < total; j++)
                 {
-                    TileBlob blob = blobs[j];
+                    if (j % readWindow == 0)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        int count = Math.Min(readWindow, total - j);
+                        var reads = new Task<TileBlob>[count];
+                        for (int i = 0; i < count; i++)
+                            reads[i] = ReadTile(cacheParameters, TileName(tileList[j + i]), token);
+                        blobs = await Task.WhenAll(reads);
+                    }
+                    token.ThrowIfCancellationRequested();
+                    TileBlob blob = blobs[j % readWindow];
+                    blobs[j % readWindow] = null;
                     object dataTile = null;
                     if (blob == null || blob.Data == null || blob.Data.Length == 0)
                     {
@@ -627,6 +690,7 @@ namespace IFZ.ModPack
                             ModPackLog.Error("exception during loading file: " + blob.Name, e);
                         }
                     }
+                    if (blob != null) blob.Data = null;
                     if (dataTile == null)
                     {
                         // vanilla logs before returning false; a silent false here would be
@@ -643,6 +707,7 @@ namespace IFZ.ModPack
 
                 // Vanilla's second loop: Add() runs only after every tile has loaded, so a
                 // failed load leaves the map data untouched (nothing half-added).
+                token.ThrowIfCancellationRequested();
                 foreach (object dataTile in dataTiles)
                     _add.Invoke(instance, new object[] { dataTile });
                 return true;

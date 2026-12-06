@@ -242,10 +242,13 @@ internal static class FunctionalStructureAuditRegressionTests
                 new Dictionary<Gameplay.GameResources.ResourceID, int> { { Gameplay.GameResources.ResourceID.res_wood, 7 } };
             public float Progress;
             public event Action<Construction> OnDone;
+            public readonly List<MirrorWorker> _workers = new List<MirrorWorker>();
+            public readonly HashSet<MirrorWorker> _workersWorking = new HashSet<MirrorWorker>();
             public Construction(LifecycleStructure structure) { _structure = structure; }
             public void SetProgress(float progress, bool silent = false) { Progress = progress; }
             public void DeleteWork()
-            { if (!_isDone) foreach (int amount in UsedResources.Values) _structure.RefundedResources += amount; UsedResources.Clear(); }
+            { if (!_isDone) foreach (int amount in UsedResources.Values) _structure.RefundedResources += amount; UsedResources.Clear();
+                foreach (MirrorWorker person in _workers) person.UnassignCalls++; _workers.Clear(); _workersWorking.Clear(); }
             public void BuildImmediately() { _isDone = true; OnDone?.Invoke(this); }
         }
         public sealed class LifecycleRepair
@@ -258,6 +261,8 @@ internal static class FunctionalStructureAuditRegressionTests
             public IReadOnlyDictionary<Gameplay.GameResources.ResourceID, int> ConstructionCost { get { return Cost; } }
             public Action<LifecycleStructure, Gameplay.GameResources.ResourceID, float, float> ResourceUsed;
             public bool CanCancel = true; public float Progress;
+            public readonly List<MirrorWorker> _workers = new List<MirrorWorker>();
+            public readonly HashSet<MirrorWorker> _workersWorking = new HashSet<MirrorWorker>();
             public LifecycleRepair(LifecycleStructure structure)
             {
                 Structure = structure; InitialCost = new Dictionary<Gameplay.GameResources.ResourceID, float>(structure.RepairCost);
@@ -266,6 +271,7 @@ internal static class FunctionalStructureAuditRegressionTests
             public void DeleteWork()
             {
                 foreach (int amount in UsedResources.Values) Structure.RefundedResources += amount; UsedResources.Clear();
+                foreach (MirrorWorker person in _workers) person.UnassignCalls++; _workers.Clear(); _workersWorking.Clear();
                 Structure.Cancellations++; Structure.StateMachine.ChangeTo(StateKind.Completed);
             }
             public void SetProgress(float progress, bool silent = false) { Progress = progress; }
@@ -279,6 +285,7 @@ internal static class FunctionalStructureAuditRegressionTests
                 }
             }
         }
+        public sealed class MirrorWorker { public int UnassignCalls; }
         public sealed class LifecyclePanelController { public LifecycleRepairPanel CurrentDisplayedPanel; }
         public sealed class LifecycleRepairPanel
         {
@@ -614,6 +621,9 @@ internal static class FunctionalStructureAuditRegressionTests
                 "delta=" + Broadcasts.Count + " shown=" + repairPanel.DisplayedUsed[Gameplay.GameResources.ResourceID.res_wood]);
             Set(module, "GuestMode", (Func<bool>)(() => false)); structures = new List<object> { nativeHost };
             nativeHost.RepairWork.DeleteWork(); packets = Call(module, "Baseline");
+            var repairWorker = new LifecycleStructure.MirrorWorker();
+            nativeReplica.RepairWork._workers.Add(repairWorker); nativeReplica.RepairWork._workersWorking.Add(repairWorker);
+            LifecycleStructure.LifecycleRepair retiredRepair = nativeReplica.RepairWork;
             structures = new List<object> { nativeReplica }; Set(module, "GuestMode", (Func<bool>)(() => true));
             foreach (NetMessage packet in (IEnumerable)packets) Call(module, "Receive", packet);
             Call(module, "ApplyPending");
@@ -621,6 +631,9 @@ internal static class FunctionalStructureAuditRegressionTests
                 nativeReplica.Cancellations == 1 && nativeReplica.RefundedResources == 0
                     && nativeReplica.ResourceCrates[Gameplay.GameResources.ResourceID.res_wood] == 5,
                 "cancellations=" + nativeReplica.Cancellations + " refunds=" + nativeReplica.RefundedResources);
+            check("Functional structure: retiring a repair display does not unassign a resident's native work",
+                repairWorker.UnassignCalls == 0 && retiredRepair._workers.Count == 0 && retiredRepair._workersWorking.Count == 0,
+                "unassign=" + repairWorker.UnassignCalls + " roster=" + retiredRepair._workers.Count + " working=" + retiredRepair._workersWorking.Count);
             Set(module, "GuestMode", (Func<bool>)(() => false)); structures = new List<object> { nativeHost };
             nativeHost.StateMachine.ChangeTo(StateKind.Completed); nativeHost.Health.SetHp(100f);
             nativeHost.RepairCost.Clear(); packets = Call(module, "Baseline");
@@ -639,12 +652,18 @@ internal static class FunctionalStructureAuditRegressionTests
             Call(module, "Reset"); Set(module, "GuestMode", (Func<bool>)(() => false));
             structures = new List<object> { nativeHost }; packets = Call(module, "Baseline");
             nativeReplica = new TowerLifecycleStructure(nativeHost.Id); nativeReplica.StartConstruction();
+            var constructionWorker = new LifecycleStructure.MirrorWorker();
+            nativeReplica.BuildStructureWork._workers.Add(constructionWorker); nativeReplica.BuildStructureWork._workersWorking.Add(constructionWorker);
+            LifecycleStructure.Construction retiredConstruction = nativeReplica.BuildStructureWork;
             structures = new List<object> { nativeReplica }; Set(module, "GuestMode", (Func<bool>)(() => true));
             foreach (NetMessage packet in (IEnumerable)packets) Call(module, "Receive", packet);
             Call(module, "ApplyPending");
             check("Functional structure: native tower completion initializes storage capacity before entering repair",
                 nativeReplica.IsRepairing && nativeReplica.Capacity == 40 && nativeReplica.CompletionCallbacks == 1,
                 "capacity=" + nativeReplica.Capacity + " callbacks=" + nativeReplica.CompletionCallbacks);
+            check("Functional structure: fallback construction completion clears display workers before the native transition",
+                constructionWorker.UnassignCalls == 0 && retiredConstruction._workers.Count == 0 && retiredConstruction._workersWorking.Count == 0,
+                "unassign=" + constructionWorker.UnassignCalls + " roster=" + retiredConstruction._workers.Count + " working=" + retiredConstruction._workersWorking.Count);
 
             nativeHost = new FarmLifecycleStructure("native-farm");
             nativeHost.ProductionWork.BeginCycle(4f); nativeHost.StartRepairing();

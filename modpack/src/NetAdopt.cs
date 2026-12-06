@@ -35,6 +35,12 @@ namespace IFZ.ModPack
             /// <summary>Seat that ordered the takeover; the tick only advances its own.</summary>
             public string Owner;
             public bool Extra;
+            internal string Key;
+            internal NativeMutation Before;
+            internal bool ReportedFailure;
+            internal bool Recovering;
+            internal int RecoveryAttempts;
+            internal float RetryAt;
         }
 
         public sealed class SaveData
@@ -42,6 +48,15 @@ namespace IFZ.ModPack
             public string Key, Owner, DraftId;
             public float X, Z;
             public bool Extra;
+            public RecoveryData Recovery;
+        }
+
+        public sealed class RecoveryData
+        {
+            public string State, DraftId, Owner, Style;
+            public bool Claimed, Done, RestoreState;
+            public float? Target, Partial, Length, Rotation, Volume;
+            public int? Capacity;
         }
 
         private static readonly List<Claim> Claims = new List<Claim>();
@@ -153,7 +168,7 @@ namespace IFZ.ModPack
         public static void Unbind()
         {
             _bound = false;
-            Claims.Clear();
+            Reset();
             ExecuteCache.Clear();
             _nextHandle = 1;
             _why = "unbound";
@@ -161,6 +176,7 @@ namespace IFZ.ModPack
 
         public static void Reset()
         {
+            for (int i = 0; i < Claims.Count; i++) if (Claims[i].Recovering) HideRecovery(Claims[i]);
             Claims.Clear();
             PendingClaims.Clear();
             RestoreBuildings.Clear();
@@ -190,6 +206,7 @@ namespace IFZ.ModPack
             building = FindTarget(draftId, x, z, out draft, out draftError, out findError);
             if (building == null) return findError ?? draftError ?? "附近没有可接管的建筑";
 
+            NativeMutation before = null;
             try
             {
                 // Resolve before mutating: a missing controller used to be discovered
@@ -197,32 +214,256 @@ namespace IFZ.ModPack
                 // building the protocol knew nothing about.
                 object adapt = GameBridge.Resolve("Controllers.AdaptController");
                 if (adapt == null) return "接管失败：适配控制器不在场景里";
-                if (!NetBuild.AttachPurse(building)) return "接管失败：钱包无法接入";
-                if (!NetCoop.BindStructure(building, NetCoop.CurrentOwner)) return "接管失败：无法登记归属";
+                before = new NativeMutation(building, NetCoop.CurrentOwner);
+                if (!NetBuild.AttachPurse(building)) throw new InvalidOperationException("钱包无法接入");
+                if (!NetCoop.BindStructure(building, NetCoop.CurrentOwner)) throw new InvalidOperationException("无法登记归属");
                 _startFullAdapt.Invoke(adapt, new[] { building, draft });
-
-                object work = _buildWork.GetValue(building, null);
-                NetBuild.IsolateFromHost(work);
-
-                var claim = new Claim
-                {
-                    Handle = _nextHandle++,
-                    Building = building,
-                    Work = work,
-                    DraftId = draftId,
-                    X = x,
-                    Z = z,
-                    Owner = NetCoop.CurrentOwner
-                };
-                Claims.Add(claim);
-                handle = claim.Handle;
-                ModPackLog.Info("adopting #" + claim.Handle + " " + draftId
-                                + " at " + x.ToString("0") + "," + z.ToString("0"));
+                handle = TrackStarted(building, draftId, x, z, false, before);
+                if (handle == 0) throw new InvalidOperationException("原生改造没有创建有效施工任务");
                 return null;
             }
             catch (Exception e)
             {
-                return "接管失败：" + e.Message;
+                // Native presentation callbacks run after the work was created. A live
+                // native job is committed work, even if deselection or logging then failed.
+                if (before != null && handle == 0)
+                {
+                    try { handle = TrackStarted(building, draftId, x, z, false, before); }
+                    catch (Exception status) { ModPackLog.Warn("adopt start status: " + Detail(status)); }
+                    if (handle != 0)
+                    { ModPackLog.Warn("adopt started; native completion callback failed: " + Detail(e)); return null; }
+                }
+                return StartFailure(before, "接管失败：", e, draftId, x, z, false);
+            }
+        }
+
+        private static int TrackStarted(object building, string draftId, float x, float z, bool extra, NativeMutation before)
+        {
+            object work = WorkFor(building, extra);
+            if (work == null || !(ReadFlag(building, extra ? "IsExtraAdapting" : "IsConstructing")
+                || ReadFlag(building, "IsDone") && ReadFlag(work, "IsDone"))) return 0;
+            for (int i = 0; i < Claims.Count; i++)
+                if (ReferenceEquals(Claims[i].Building, building)) return Claims[i].Handle;
+            NetBuild.IsolateFromHost(work);
+            var claim = new Claim { Handle = _nextHandle++, Building = building, Work = work, DraftId = draftId,
+                X = x, Z = z, Extra = extra, Owner = NetCoop.CurrentOwner, Before = before,
+                Key = before == null ? NetHeadquarters.Key(building) : before.Key };
+            Claims.Add(claim);
+            ModPackLog.Info("adopting #" + claim.Handle + " " + draftId + " at " + x.ToString("0") + "," + z.ToString("0"));
+            return claim.Handle;
+        }
+
+        internal static string StartFailure(NativeMutation before, string prefix, Exception error,
+            string draftId, float x, float z, bool extra)
+        {
+            if (before != null)
+                try { before.Restore(); }
+                catch (Exception rollback)
+                {
+                    ModPackLog.Warn("adoption rollback failed: " + Detail(rollback));
+                    RetainRecovery(before, draftId, x, z, extra);
+                    return prefix + Detail(error) + "；原建筑恢复暂未完成，已保留恢复任务";
+                }
+            return prefix + Detail(error);
+        }
+
+        private static void RetainRecovery(NativeMutation before, string draftId, float x, float z, bool extra)
+        {
+            for (int i = 0; i < Claims.Count; i++)
+                if (ReferenceEquals(Claims[i].Building, before.Building)) return;
+            Claims.Add(new Claim { Handle = _nextHandle++, Building = before.Building, Owner = before.Owner,
+                Key = before.Key, DraftId = draftId, X = x, Z = z, Extra = extra, Before = before, Recovering = true });
+            NetCoop.MarkDirty();
+        }
+
+        private static string RecoveryAction(Claim claim) { return "adoption_recovery_" + claim.Handle; }
+        private static void HideRecovery(Claim claim) { ModPackHud.HideAction2(RecoveryAction(claim)); }
+        private static void ShowRecovery(Claim claim)
+        {
+            const string message = "这栋建筑的改造恢复暂未完成，进度已经保留，可点击重试恢复。";
+            ModPackHud.SetStatus(message, 20f);
+            ModPackHud.SetAction2(RecoveryAction(claim), "重试建筑恢复", delegate
+            {
+                if (!Claims.Contains(claim)) return;
+                claim.RecoveryAttempts = 0; claim.RetryAt = 0f; claim.ReportedFailure = false;
+                HideRecovery(claim);
+            });
+        }
+
+        private static string Detail(Exception error)
+        { return (error is TargetInvocationException && error.InnerException != null ? error.InnerException : error).Message; }
+
+        private static bool ReadFlag(object target, string name)
+        {
+            if (target == null) return false;
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            PropertyInfo property = target.GetType().GetProperty(name, flags);
+            return property != null && object.Equals(property.GetValue(target, null), true);
+        }
+
+        // A city building is an existing world object. A failed claim must restore its
+        // native state/dependencies, rather than destroying it like a new placed prefab.
+        internal sealed class NativeMutation
+        {
+            private const BindingFlags Fields = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            private readonly object _building, _machine, _state, _draft, _handler, _material;
+            private readonly string _owner, _previousOwner;
+            private readonly bool _claimed, _done;
+            private readonly RecoveryData _recovery;
+            private readonly FieldInfo _volumeField;
+            private readonly object _volume, _storage, _capacity;
+            private bool _restoreState;
+            private readonly List<object[]> _bindings = new List<object[]>();
+            private readonly object _target, _partial, _style, _length, _rotation;
+            internal readonly string Key;
+            internal object Building { get { return _building; } }
+            internal string Owner { get { return _owner; } }
+
+            internal NativeMutation(object building, string owner) : this(building, owner, null) { }
+
+            internal NativeMutation(object building, string owner, RecoveryData recovery)
+            {
+                _building = building; _owner = owner; Key = NetHeadquarters.Key(building);
+                _recovery = recovery;
+                _previousOwner = recovery == null ? NetCoop.OwnerOfStructure(building) : recovery.Owner;
+                _machine = GameBridge.Member(building, "StateMachine");
+                _state = GameBridge.Member(GameBridge.Member(_machine, "CurrentState"), "StateType");
+                _draft = GameBridge.Member(building, "Draft");
+                _claimed = ReadFlag(building, "IsClaimedByPlayer"); _done = ReadFlag(building, "IsDone");
+                _handler = GameBridge.Member(building, "PartialBuildingHandler");
+                _material = GameBridge.Member(building, "BuildingMaterialChanger");
+                _target = GameBridge.Member(_handler, "TargetValue");
+                _partial = GameBridge.Member(_handler, "CurrentPartialValue");
+                _style = GameBridge.Member(_handler, "AdaptationStyle");
+                _length = GameBridge.Member(_handler, "Lenght"); _rotation = GameBridge.Member(_handler, "Rotation");
+                for (Type type = building.GetType(); type != null && _volumeField == null; type = type.BaseType)
+                    _volumeField = type.GetField("_volume", Fields | BindingFlags.DeclaredOnly);
+                _volume = _volumeField == null ? null : _volumeField.GetValue(building);
+                _storage = GameBridge.Member(building, "StructureResourceContainer");
+                _capacity = GameBridge.Member(_storage, "Capacity");
+                if (recovery != null)
+                {
+                    if (_state == null) throw new InvalidOperationException("原生建筑状态尚未就绪");
+                    _state = _state.GetType().IsEnum ? Enum.Parse(_state.GetType(), recovery.State) : (object)recovery.State;
+                    _draft = string.Equals(GameBridge.Member(_draft, "Id") as string, recovery.DraftId, StringComparison.Ordinal)
+                        ? _draft : string.IsNullOrEmpty(recovery.DraftId) ? null : DraftById(recovery.DraftId);
+                    _claimed = recovery.Claimed; _done = recovery.Done;
+                    _target = recovery.Target.HasValue ? (object)recovery.Target.Value : null;
+                    _partial = recovery.Partial.HasValue ? (object)recovery.Partial.Value : null;
+                    _length = recovery.Length.HasValue ? (object)recovery.Length.Value : null;
+                    _rotation = recovery.Rotation.HasValue ? (object)recovery.Rotation.Value : null;
+                    _volume = recovery.Volume.HasValue ? (object)recovery.Volume.Value : null;
+                    _capacity = recovery.Capacity.HasValue ? (object)recovery.Capacity.Value : null;
+                    _restoreState = recovery.RestoreState;
+                    if (_style != null && _style.GetType().IsEnum && !string.IsNullOrEmpty(recovery.Style))
+                        _style = Enum.Parse(_style.GetType(), recovery.Style);
+                    return;
+                }
+                object purse = NetTreasury.Purse;
+                if (purse == null) throw new InvalidOperationException("独立库房尚未就绪");
+                CaptureConsumer(building, purse.GetType());
+                object states = GameBridge.Member(_machine, "_structureStates");
+                IDictionary dictionary = states as IDictionary;
+                IEnumerable values = dictionary == null ? states as IEnumerable : dictionary.Values;
+                if (values != null) foreach (object state in values) CaptureConsumer(state, purse.GetType());
+                foreach (string member in new[] { "ProductionWork", "BuildWork", "ExtraAdaptationWork",
+                    "RepairWork", "DefenseWork", "CollectingWork", "ForesterWork", "SawmillWork",
+                    "ResearchWork", "ForecastWork", "HandymanWork", "CurrentWork" })
+                    CaptureConsumer(GameBridge.Member(building, member), purse.GetType());
+            }
+
+            private void CaptureConsumer(object consumer, Type purseType)
+            {
+                CaptureFields(consumer, purseType);
+                foreach (string name in new[] { "_resourcesDispatcher", "ResourcesDispatcher" })
+                    CaptureFields(GameBridge.Member(consumer, name), purseType);
+            }
+            private void CaptureFields(object target, Type purseType)
+            {
+                if (target == null) return;
+                for (Type type = target.GetType(); type != null && type != typeof(object); type = type.BaseType)
+                    foreach (FieldInfo field in type.GetFields(Fields | BindingFlags.DeclaredOnly))
+                    {
+                        if (field.FieldType != purseType) continue;
+                        bool present = false;
+                        for (int i = 0; i < _bindings.Count; i++)
+                            if (ReferenceEquals(_bindings[i][0], target) && Equals(_bindings[i][1], field)) { present = true; break; }
+                        if (!present) _bindings.Add(new object[] { target, field, field.GetValue(target) });
+                    }
+            }
+
+            internal void Restore()
+            {
+                if (!GameBridge.Alive(_building))
+                { if (_previousOwner == null) NetCoop.ForgetStructure(Key, _owner); return; }
+                object restoredPurse = null;
+                if (_recovery != null)
+                {
+                    restoredPurse = _previousOwner == null ? GameBridge.Stockrooms() : NetEconomy.PurseFor(_previousOwner);
+                    if (restoredPurse == null) throw new InvalidOperationException("原有库房尚未就绪，暂不能恢复建筑");
+                }
+                object current = GameBridge.Member(GameBridge.Member(_machine, "CurrentState"), "StateType");
+                if (_volume != null && _volumeField != null) _volumeField.SetValue(_building, _volume);
+                if (_state != null && (_restoreState || !Equals(_state, current)))
+                {
+                    MethodInfo change = _machine.GetType().GetMethod("ChangeTo", Fields, null,
+                        new[] { _state.GetType(), typeof(bool) }, null);
+                    if (change == null) throw new MissingMethodException("原生建筑状态恢复接口缺失");
+                    _restoreState = true;
+                    change.Invoke(_machine, new[] { _state, (object)false });
+                    _restoreState = false;
+                }
+                if (_draft != null && !ReferenceEquals(_draft, GameBridge.Member(_building, "Draft")))
+                {
+                    MethodInfo setDraft = _building.GetType().GetMethod("SetDraft", Fields);
+                    if (setDraft == null) throw new MissingMethodException("原生建筑蓝图恢复接口缺失");
+                    setDraft.Invoke(_building, new[] { _draft });
+                }
+                if (_capacity != null)
+                {
+                    MethodInfo setCapacity = _storage.GetType().GetMethod("SetCapacity", Fields, null,
+                        new[] { typeof(int), typeof(bool) }, null);
+                    if (setCapacity == null) throw new MissingMethodException("原生建筑容量恢复接口缺失");
+                    if (object.Equals(setCapacity.Invoke(_storage, new[] { _capacity, (object)false }), false))
+                        throw new InvalidOperationException("原有建筑容量暂不能恢复");
+                }
+                foreach (object[] binding in _bindings) ((FieldInfo)binding[1]).SetValue(binding[0], binding[2]);
+                if (restoredPurse != null && !NetEconomy.BindStructure(_building, restoredPurse))
+                    throw new InvalidOperationException("未能恢复原有建筑库房");
+                RestoreValue(_handler, "SetTargetValue", _target);
+                RestoreValue(_handler, "SetCurrentPartialValue", _partial);
+                RestoreValue(_material, "SetAdaptationStyle", _style);
+                RestoreValue(_material, "SetLength", _length); RestoreValue(_material, "SetRotation", _rotation);
+                RestoreValue(_material, "SetAdaptationValue", _partial);
+                RestoreValue(_material, "SetShowingAdaptationProgress", false);
+                RestoreValue(_material, "SetAdaptationCompleted", _done);
+                if (_claimed != ReadFlag(_building, "IsClaimedByPlayer"))
+                {
+                    MethodInfo mark = _building.GetType().GetMethod(_claimed ? "MarkAsClaimedByPlayer" : "MarkAsUnclaimedByPlayer", Fields);
+                    if (mark == null) throw new MissingMethodException("原生建筑认领状态恢复接口缺失");
+                    mark.Invoke(_building, null);
+                }
+                if (_previousOwner == null) NetCoop.ForgetStructure(Key, _owner);
+            }
+            internal RecoveryData Export()
+            {
+                if (_recovery != null)
+                {
+                    RecoveryData saved = CopyRecovery(_recovery); saved.RestoreState = _restoreState; return saved;
+                }
+                return new RecoveryData { State = _state == null ? null : _state.ToString(),
+                    DraftId = GameBridge.Member(_draft, "Id") as string, Owner = _previousOwner,
+                    Claimed = _claimed, Done = _done, Style = _style == null ? null : _style.ToString(),
+                    Target = AsFloat(_target), Partial = AsFloat(_partial), Length = AsFloat(_length), Rotation = AsFloat(_rotation),
+                    Volume = AsFloat(_volume), Capacity = _capacity == null ? (int?)null : Convert.ToInt32(_capacity),
+                    RestoreState = _restoreState };
+            }
+            private static float? AsFloat(object value) { return value == null ? (float?)null : Convert.ToSingle(value); }
+            private static void RestoreValue(object target, string methodName, object value)
+            {
+                if (target == null || value == null) return;
+                MethodInfo method = target.GetType().GetMethod(methodName, Fields, null, new[] { value.GetType() }, null);
+                if (method != null) method.Invoke(target, new[] { value });
             }
         }
 
@@ -266,9 +507,12 @@ namespace IFZ.ModPack
 
                 object best = null;
                 float bestDistance = Reach * Reach;
+                var reserved = new HashSet<object>();
+                for (int i = 0; i < Claims.Count; i++) reserved.Add(Claims[i].Building);
                 foreach (object item in list)
                 {
                     if (item == null) continue;
+                    if (reserved.Contains(item)) continue;
                     if (!_buildingType.IsInstanceOfType(item)) continue;
                     if (!(bool)_isStanding.Invoke(item, null)) continue;
                     if (_isClaimed != null && (bool)_isClaimed.GetValue(item, null)) continue;
@@ -313,6 +557,21 @@ namespace IFZ.ModPack
             catch (Exception) { return false; }
         }
 
+        internal static void CollectRecoveryAssetOwners(HashSet<string> owners)
+        {
+            foreach (Claim claim in Claims) if (claim != null) owners.Add(claim.Owner);
+            foreach (SaveData claim in PendingClaims) if (claim != null) owners.Add(claim.Owner);
+        }
+
+        internal static bool RecoveryPending(string key, string owner, string draftId)
+        {
+            foreach (Claim claim in Claims)
+                if (claim.Recovering && (claim.Key == key || claim.Owner == owner && claim.DraftId == draftId)) return true;
+            foreach (SaveData claim in PendingClaims)
+                if (claim.Recovery != null && (claim.Key == key || claim.Owner == owner && claim.DraftId == draftId)) return true;
+            return false;
+        }
+
         public static List<SaveData> ExportClaims()
         {
             if (_restoreLegacyClaims) return null;
@@ -325,7 +584,8 @@ namespace IFZ.ModPack
                 string key = _getId == null ? null : _getId.Invoke(claim.Building, null) as string;
                 if (string.IsNullOrEmpty(key)) continue;
                 result.Add(new SaveData { Key = key, Owner = claim.Owner, DraftId = claim.DraftId,
-                    X = claim.X, Z = claim.Z, Extra = claim.Extra });
+                    X = claim.X, Z = claim.Z, Extra = claim.Extra,
+                    Recovery = claim.Recovering && claim.Before != null ? claim.Before.Export() : null });
             }
             return result;
         }
@@ -343,7 +603,7 @@ namespace IFZ.ModPack
                 if (record == null || string.IsNullOrWhiteSpace(record.Key)
                     || string.IsNullOrWhiteSpace(record.Owner) || string.IsNullOrWhiteSpace(record.DraftId)
                     || float.IsNaN(record.X) || float.IsInfinity(record.X)
-                    || float.IsNaN(record.Z) || float.IsInfinity(record.Z) || !keys.Add(record.Key))
+                    || float.IsNaN(record.Z) || float.IsInfinity(record.Z) || !ValidRecovery(record.Recovery) || !keys.Add(record.Key))
                     throw new System.IO.InvalidDataException("Invalid native adaptation record");
                 PendingClaims.Add(Copy(record));
             }
@@ -352,7 +612,29 @@ namespace IFZ.ModPack
         private static SaveData Copy(SaveData record)
         {
             return new SaveData { Key = record.Key, Owner = record.Owner, DraftId = record.DraftId,
-                X = record.X, Z = record.Z, Extra = record.Extra };
+                X = record.X, Z = record.Z, Extra = record.Extra, Recovery = CopyRecovery(record.Recovery) };
+        }
+
+        private static RecoveryData CopyRecovery(RecoveryData recovery)
+        {
+            return recovery == null ? null : new RecoveryData { State = recovery.State, DraftId = recovery.DraftId,
+                Owner = recovery.Owner, Style = recovery.Style, Claimed = recovery.Claimed, Done = recovery.Done,
+                Target = recovery.Target, Partial = recovery.Partial, Length = recovery.Length, Rotation = recovery.Rotation,
+                Volume = recovery.Volume, Capacity = recovery.Capacity, RestoreState = recovery.RestoreState };
+        }
+
+        private static bool ValidRecovery(RecoveryData recovery)
+        {
+            if (recovery == null) return true;
+            if (recovery.State != "Abandoned" && recovery.State != "Completed") return false;
+            if (recovery.Style != null && recovery.Style != "Horizontal" && recovery.Style != "Vertical") return false;
+            foreach (float? value in new[] { recovery.Target, recovery.Partial, recovery.Length, recovery.Rotation, recovery.Volume })
+                if (value.HasValue && (float.IsNaN(value.Value) || float.IsInfinity(value.Value))) return false;
+            return (!recovery.Target.HasValue || recovery.Target.Value >= 0f && recovery.Target.Value <= 1f)
+                && (!recovery.Partial.HasValue || recovery.Partial.Value >= 0f && recovery.Partial.Value <= 1f)
+                && (!recovery.Volume.HasValue || recovery.Volume.Value >= 0f)
+                && (!recovery.Capacity.HasValue || recovery.Capacity.Value >= 0)
+                && NetBasesPatches.ValidGeometry(recovery.Length ?? 0f, recovery.Rotation ?? 0f);
         }
 
         private static object WorkFor(object building, bool extra)
@@ -414,13 +696,21 @@ namespace IFZ.ModPack
                 try
                 {
                     NetCoop.Enter(record.Owner);
+                    if (record.Recovery != null)
+                    {
+                        Claims.Add(new Claim { Handle = _nextHandle++, Building = building, Key = record.Key,
+                            Owner = record.Owner, DraftId = record.DraftId, X = record.X, Z = record.Z, Extra = record.Extra,
+                            Recovering = true, Before = new NativeMutation(building, record.Owner, record.Recovery) });
+                        PendingClaims.RemoveAt(i);
+                        continue;
+                    }
                     if (!NetTreasury.Native || !NetCoop.BindStructure(building, record.Owner)) continue;
                     object work = WorkFor(building, record.Extra);
                     if (work == null && !object.Equals(_isDone.Invoke(building, null), true)) continue;
                     if (!NetBuild.AttachPurse(building)) continue;
                     NetBuild.IsolateFromHost(work);
                     Claims.Add(new Claim { Handle = _nextHandle++, Building = building, Work = work,
-                        DraftId = record.DraftId, Owner = record.Owner, X = record.X, Z = record.Z, Extra = record.Extra });
+                        DraftId = record.DraftId, Owner = record.Owner, X = record.X, Z = record.Z, Extra = record.Extra, Key = record.Key });
                     PendingClaims.RemoveAt(i);
                 }
                 catch (Exception e) { ModPackLog.Warn("native adaptation restore: " + e.Message); }
@@ -461,8 +751,26 @@ namespace IFZ.ModPack
                 try
                 {
                     NetCoop.Enter(claim.Owner);
+                    if (claim.Recovering)
+                    {
+                        if (claim.RecoveryAttempts >= 10 || UnityEngine.Time.unscaledTime < claim.RetryAt) continue;
+                        claim.Before.Restore(); HideRecovery(claim); Claims.RemoveAt(i); NetCoop.MarkDirty();
+                        continue;
+                    }
+                    if (!GameBridge.Alive(claim.Building))
+                    {
+                        Retire(claim, true); Claims.RemoveAt(i); continue;
+                    }
+                    string assigned = NetCoop.OwnerOfStructure(claim.Building);
+                    if (assigned != null && assigned != claim.Owner) { Claims.RemoveAt(i); continue; }
                     if (claim.Work == null) claim.Work = WorkFor(claim.Building, claim.Extra);
-                    if (claim.Work == null || (bool)_isDone.Invoke(claim.Building, null))
+                    bool done = (bool)_isDone.Invoke(claim.Building, null);
+                    bool active = ReadFlag(claim.Building, claim.Extra ? "IsExtraAdapting" : "IsConstructing");
+                    if (!done && !active || done && claim.Extra && claim.Work != null && !ReadFlag(claim.Work, "IsDone"))
+                    {
+                        Retire(claim, !claim.Extra); Claims.RemoveAt(i); continue;
+                    }
+                    if (done)
                     {
                         if (!Finish(claim)) continue;
                         Claims.RemoveAt(i);
@@ -481,6 +789,7 @@ namespace IFZ.ModPack
                         }
                         continue;
                     }
+                    if (claim.Work == null) continue;
                     if (NetPopulation.Authoritative) continue;
                     object[] builders = NetBuild.BuilderSource == null
                         ? null : NetBuild.BuilderSource(claim.X, claim.Z);
@@ -489,13 +798,40 @@ namespace IFZ.ModPack
                     for (int b = 0; b < builders.Length; b++)
                         Execute(claim.Work, builders[b]);
                 }
-                catch (Exception)
+                catch (Exception e)
                 {
-                    Claims.RemoveAt(i);
+                    if (claim.Recovering)
+                    {
+                        claim.RecoveryAttempts++; claim.RetryAt = UnityEngine.Time.unscaledTime + 1f;
+                        if (claim.RecoveryAttempts == 10) ShowRecovery(claim);
+                    }
+                    if (!claim.ReportedFailure)
+                    {
+                        claim.ReportedFailure = true;
+                        ModPackLog.Warn("native adaptation tick retained for retry: " + claim.DraftId + " (" + Detail(e) + ")");
+                    }
                 }
                 finally { NetCoop.Enter(keep); }
             }
             return finished;
+        }
+
+        private static void Retire(Claim claim, bool restoreUnclaimed)
+        {
+            if (restoreUnclaimed && claim.Before != null) claim.Before.Restore();
+            else if (restoreUnclaimed)
+            {
+                string key = claim.Key;
+                if (string.IsNullOrEmpty(key) && GameBridge.Alive(claim.Building)) key = NetHeadquarters.Key(claim.Building);
+                NetCoop.ForgetStructure(key, claim.Owner);
+                if (GameBridge.Alive(claim.Building))
+                {
+                    object original = GameBridge.Stockrooms();
+                    if (original != null && !NetEconomy.BindStructure(claim.Building, original))
+                        throw new InvalidOperationException("取消接管后未能恢复原生库房");
+                }
+            }
+            ModPackLog.Info("native adaptation retired: " + claim.DraftId);
         }
 
         private static bool Finish(Claim claim)
@@ -516,32 +852,45 @@ namespace IFZ.ModPack
         public static List<BuildingOp> CompletedSnapshot()
         {
             var result = new List<BuildingOp>();
-            if (!_bound || _buildings == null || _draft == null || _isClaimed == null || _isDone == null) return result;
+            foreach (BuildingOp op in CompletedStream()) if (op != null) result.Add(op);
+            return result;
+        }
+
+        public static IEnumerable<BuildingOp> CompletedStream()
+        {
+            if (!_bound || _buildings == null || _draft == null || _isClaimed == null || _isDone == null) yield break;
             object controller = GameBridge.Resolve("Controllers.BuildingsController");
             IEnumerable buildings = controller == null ? null : _buildings.GetValue(controller, null) as IEnumerable;
-            if (buildings == null) return result;
-            foreach (object building in buildings)
+            if (buildings == null) yield break;
+            // Native controllers can change their list between generated frames.
+            var snapshot = new List<object>(); foreach (object building in buildings) snapshot.Add(building);
+            int visited = 0;
+            foreach (object building in snapshot)
             {
-                if (building == null) continue;
-                try
-                {
-                    if (!(bool)_isClaimed.GetValue(building, null) || !(bool)_isDone.Invoke(building, null)) continue;
-                    string key = _getId.Invoke(building, null) as string;
-                    string draft = GameBridge.Member(_draft.GetValue(building, null), "Id") as string;
-                    if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(draft)) continue;
-                    if (NetCoop.OwnerOfStructure(building) == null && NetBases.HostSeat != null)
-                        NetCoop.BindStructure(building, NetBases.HostSeat);
-                    string owner = NetCoop.OwnerOfStructure(building) ?? NetBases.HostSeat;
-                    if (!string.IsNullOrEmpty(owner))
-                        NetCoop.TryRegisterCompletedStructure(building, owner, true);
-                    float partial, length, rotation; bool horizontal;
-                    NetBasesPatches.ReadGeometry(building, out partial, out horizontal, out length, out rotation);
-                    result.Add(new BuildingOp { Op = BuildingOp.OpAdopted, Key = key, DraftId = draft,
-                        Partial = partial, Horizontal = horizontal, Length = length, Rotation = rotation });
-                }
-                catch (Exception e) { ModPackLog.VerboseInfo("city building snapshot: " + e.Message); }
+                BuildingOp op = DescribeCompleted(building); if (op != null) yield return op;
+                if (++visited == 128) { visited = 0; yield return null; }
             }
-            return result;
+        }
+
+        private static BuildingOp DescribeCompleted(object building)
+        {
+            if (!GameBridge.Alive(building)) return null;
+            try
+            {
+                if (!(bool)_isClaimed.GetValue(building, null) || !(bool)_isDone.Invoke(building, null)) return null;
+                string key = _getId.Invoke(building, null) as string;
+                string draft = GameBridge.Member(_draft.GetValue(building, null), "Id") as string;
+                if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(draft)) return null;
+                if (NetCoop.OwnerOfStructure(building) == null && NetBases.HostSeat != null)
+                    NetCoop.BindStructure(building, NetBases.HostSeat);
+                string owner = NetCoop.OwnerOfStructure(building) ?? NetBases.HostSeat;
+                if (!string.IsNullOrEmpty(owner)) NetCoop.TryRegisterCompletedStructure(building, owner, true);
+                float partial, length, rotation; bool horizontal;
+                NetBasesPatches.ReadGeometry(building, out partial, out horizontal, out length, out rotation);
+                return new BuildingOp { Op = BuildingOp.OpAdopted, Key = key, DraftId = draft,
+                    Partial = partial, Horizontal = horizontal, Length = length, Rotation = rotation };
+            }
+            catch (Exception e) { ModPackLog.VerboseInfo("city building snapshot: " + e.Message); return null; }
         }
 
         private static bool Remember(BuildingOp op)
@@ -601,7 +950,7 @@ namespace IFZ.ModPack
         /// </summary>
         private static bool BindPartial()
         {
-            if (_partialBound) return _materialField != null;
+            if (_partialBound) return HasPartialBindings();
             _partialBound = true;
             Type building = _buildingType ?? ReflectionUtil.FindType("Gameplay.Buildings.Building");
             if (building == null) return false;
@@ -628,9 +977,11 @@ namespace IFZ.ModPack
                 _setTarget = handler.GetMethod("SetTargetValue",
                     BindingFlags.Public | BindingFlags.Instance);
 
-            return _materialField != null && _partialProp != null && _setTarget != null
-                   && _startAdapt != null && _setStyle != null;
+            return HasPartialBindings();
         }
+
+        private static bool HasPartialBindings()
+        { return _materialField != null && _partialProp != null && _setTarget != null && _startAdapt != null && _setStyle != null; }
 
         /// <summary>Is a partial adaptation something this build can carry out?</summary>
         /// <summary>Takeovers a seat still has in flight (diagnostics, regression).</summary>
@@ -672,53 +1023,86 @@ namespace IFZ.ModPack
                 if (ReferenceEquals(Claims[i].Building, building)) return "这栋建筑已经在改造中";
             if (!NetTreasury.Native) return "独立库房尚未就绪";
 
-            if (value < 0.05f) value = 0.05f;
-            if (value > 0.99f) value = 0.99f;
-
+            NativeMutation before = null;
+            float x = 0f, z = 0f;
             try
             {
-                if (!NetCoop.BindStructure(building, NetCoop.CurrentOwner)) return "局部改造无法登记归属";
-                if (!NetBuild.AttachPurse(building)) return "无法接入改造使用的库房";
+                if (extra && _startExtraAdapt == null) return "这台版本不支持追加改造";
                 object material = _materialField.GetValue(building);
                 if (material == null) return "没有材质组件";
+                object handler = _partialProp.GetValue(building, null);
+                if (handler == null) return "没有局部改造组件";
+                object adapt = GameBridge.Resolve("Controllers.AdaptController");
+                object config = GameBridge.Member(adapt, "_adaptConfig");
+                if (config == null) return "原生改造规则尚未就绪，请稍后重试";
+                if (extra)
+                {
+                    if (!string.Equals(GameBridge.Member(GameBridge.Member(building, "Draft"), "Id") as string,
+                        draftId, StringComparison.Ordinal)) return "建筑用途已经变化，请重新选择追加改造";
+                    object currentValue = GameBridge.Member(handler, "CurrentPartialValue");
+                    object nativeMinimum = GameBridge.Member(config, "MinimalRatioDiffForExtraAdapt");
+                    if (currentValue == null || nativeMinimum == null) return "原生追加改造规则尚未就绪";
+                    float current = Convert.ToSingle(currentValue), minimum = Convert.ToSingle(nativeMinimum);
+                    if (float.IsNaN(current) || float.IsInfinity(current) || current < 0f || current > 1f
+                        || float.IsNaN(minimum) || float.IsInfinity(minimum) || minimum < 0f || minimum > 1f)
+                        return "原生追加改造面积状态无效";
+                    // Native work derives both price and duration from this difference.
+                    // The cursor's threshold must also hold at the host command boundary.
+                    if (value - current <= minimum) return "追加改造面积不足，请选择更大的改造范围";
+                }
+                else
+                {
+                    object nativeMinimum = GameBridge.Member(config, "MinVolumeForPartialAdapt");
+                    object nativeVolume = GameBridge.Member(building, "Volume");
+                    if (nativeMinimum == null || nativeVolume == null) return "原生改造体积规则尚未就绪";
+                    float minimum = Convert.ToSingle(nativeMinimum), volume = Convert.ToSingle(nativeVolume);
+                    if (float.IsNaN(minimum) || float.IsInfinity(minimum) || minimum < 0f
+                        || float.IsNaN(volume) || float.IsInfinity(volume) || volume <= 0f)
+                        return "原生改造体积状态无效";
+                    if (value < minimum / volume) return "改造范围小于原生允许的最小面积";
+                }
+                if (!NetPick.PositionOf(building, out x, out z)) return "无法取得工地位置";
                 ParameterInfo[] styleParams = _setStyle.GetParameters();
                 if (styleParams.Length != 1 || !styleParams[0].ParameterType.IsEnum)
                     return "改造样式接口不对";
                 object style = Enum.Parse(styleParams[0].ParameterType,
                     horizontal ? "Horizontal" : "Vertical");
+                before = new NativeMutation(building, NetCoop.CurrentOwner);
+                if (!NetCoop.BindStructure(building, NetCoop.CurrentOwner)) throw new InvalidOperationException("局部改造无法登记归属");
+                if (!NetBuild.AttachPurse(building)) throw new InvalidOperationException("无法接入改造使用的库房");
                 _setStyle.Invoke(material, new[] { style });
                 NetBasesPatches.ApplyGeometry(building, length, rotation);
                 if (_setProgress != null) _setProgress.Invoke(material, new object[] { true });
                 if (_setCompleted != null) _setCompleted.Invoke(material, new object[] { false });
 
-                object handler = _partialProp.GetValue(building, null);
-                if (handler == null) return "没有局部改造组件";
                 _setTarget.Invoke(handler, new object[] { value });
 
                 if (extra)
                 {
-                    if (_startExtraAdapt == null) return "这台版本不支持追加改造";
                     _startExtraAdapt.Invoke(building, null);
                 }
                 else
                 {
                     _startAdapt.Invoke(building, new[] { draft });
                 }
-                object work = extra ? GameBridge.Member(building, "ExtraAdaptationWork")
-                    : _buildWork.GetValue(building, null);
-                if (work == null) return "原生改造没有创建施工任务";
-                NetBuild.IsolateFromHost(work);
-                float x, z;
-                if (!NetPick.PositionOf(building, out x, out z)) return "无法取得工地位置";
-                Claims.Add(new Claim { Handle = _nextHandle++, Building = building, Work = work,
-                    DraftId = draftId, Owner = NetCoop.CurrentOwner, X = x, Z = z, Extra = extra });
+                if (TrackStarted(building, draftId, x, z, extra, before) == 0)
+                    throw new InvalidOperationException("原生改造没有创建有效施工任务");
                 ModPackLog.Info("partial adapt: " + draftId + " at " + value.ToString("0.00")
                                 + (extra ? " (extra)" : ""));
                 return null;
             }
             catch (Exception e)
             {
-                return "局部改造失败：" + e.Message;
+                if (before != null)
+                {
+                    try
+                    {
+                        if (TrackStarted(building, draftId, x, z, extra, before) != 0)
+                        { ModPackLog.Warn("partial adapt started; native completion callback failed: " + Detail(e)); return null; }
+                    }
+                    catch (Exception status) { ModPackLog.Warn("partial adapt start status: " + Detail(status)); }
+                }
+                return StartFailure(before, "局部改造失败：", e, draftId, x, z, extra);
             }
         }
 
@@ -830,6 +1214,7 @@ namespace IFZ.ModPack
         {
             if (Claims.Count == 0) return "";
             Claim claim = Claims[0];
+            if (claim.Recovering) return "改造尚未开始，正在恢复原建筑";
             float progress = 0f;
             try
             {

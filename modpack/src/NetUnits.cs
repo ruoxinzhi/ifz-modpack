@@ -51,6 +51,7 @@ namespace IFZ.ModPack
         private static readonly Dictionary<string, float> Definitions = new Dictionary<string, float>();
         private static readonly Dictionary<string, UnitState> LastSentState = new Dictionary<string, UnitState>();
         private static readonly Dictionary<string, float> LastSentAt = new Dictionary<string, float>();
+        private static readonly Dictionary<string, object> LastSentCharacters = new Dictionary<string, object>();
         private static readonly Dictionary<string, UnitState> Pending = new Dictionary<string, UnitState>();
         private static readonly Dictionary<string, bool> Roles = new Dictionary<string, bool>();
         private static readonly List<object> RosterCache = new List<object>();
@@ -66,6 +67,34 @@ namespace IFZ.ModPack
         private static float _rosterCacheAt = -999f;
         private static bool _rosterCacheReady;
         private static int _rosterRefreshes;
+        private sealed class CombatGroupWatch
+        {
+            public EventInfo CountEvent, SwapEvent;
+            public List<object> Members = new List<object>();
+            public HashSet<object> MemberSet = new HashSet<object>();
+            public readonly List<object> Visible = new List<object>();
+            public Action<int> CountHandler;
+            public Action SwapHandler;
+            public int Order;
+            public bool Dirty = true, MergeDirty = true;
+            public bool Complete { get { return CountEvent != null && SwapEvent != null; } }
+            public void CountChanged(int count) { Changed(); }
+            public void Changed() { Dirty = true; _combatRosterDirty = true; }
+        }
+        private static readonly Dictionary<object, CombatGroupWatch> CombatWatches = new Dictionary<object, CombatGroupWatch>();
+        private static readonly List<object> CombatGroups = new List<object>();
+        private static readonly List<object> GatheredCombatGroups = new List<object>();
+        private static readonly List<object> RetiredCombatGroups = new List<object>();
+        private static readonly HashSet<object> CombatGroupSeen = new HashSet<object>();
+        // A null owner means the resident prefix already contains this identity.
+        private static readonly Dictionary<object, CombatGroupWatch> CombatOwners = new Dictionary<object, CombatGroupWatch>();
+        private static List<object> GatheredCombatMembers = new List<object>();
+        private static HashSet<object> GatheredCombatMemberSeen = new HashSet<object>();
+        private static readonly List<object> CombatSegmentTail = new List<object>();
+        private static bool _combatRosterReady, _combatRosterDirty = true;
+        private static bool _combatStructureDirty = true;
+        private static int _combatResidentCount;
+        private static float _combatGroupsAt = -999f;
         public static Func<UnitState, object> Spawn;
         private static int _cursor;
         private static int _driven;
@@ -141,9 +170,11 @@ namespace IFZ.ModPack
         public static void Unbind()
         {
             _bound = false;
+            ClearCombatGroups();
             Index.Clear();
             Definitions.Clear(); Pending.Clear();
             LastSentState.Clear(); LastSentAt.Clear();
+            LastSentCharacters.Clear();
             Roles.Clear();
             RosterCache.Clear();
             CombatRosterCache.Clear();
@@ -198,6 +229,7 @@ namespace IFZ.ModPack
                 LastSentState[state.Id] = new UnitState
                 { Id = state.Id, X = state.X, Z = state.Z, Owner = state.Owner, Soldier = state.Soldier };
                 LastSentAt[state.Id] = now;
+                LastSentCharacters[state.Id] = character;
                 if (!string.IsNullOrEmpty(state.Info)) Definitions[state.Id] = now;
             }
             return result;
@@ -222,7 +254,7 @@ namespace IFZ.ModPack
                 IEnumerable list = prop.GetValue(controller, null) as IEnumerable;
                 if (list == null) return;
                 foreach (object item in list)
-                    if (item != null && seen.Add(item)) into.Add(item);
+                    if (GameBridge.Alive(item) && seen.Add(item)) into.Add(item);
             }
             catch (Exception) { }
         }
@@ -239,8 +271,46 @@ namespace IFZ.ModPack
             return result;
         }
 
+        public static IEnumerable<NetMessage> BaselineStream()
+        {
+            if (!_bound) yield break;
+            object[][] sources = { CaptureRosterSource(_citizens, "Controllers.CharacterLogic.CitizensController"),
+                CaptureRosterSource(_workers, "Gameplay.Units.Player.Workers.WorkersController") };
+            var seen = new HashSet<object>(); var batch = new List<UnitState>(); int visited = 0;
+            foreach (object[] source in sources)
+            foreach (object character in source)
+            {
+                if (GameBridge.Alive(character) && seen.Add(character))
+                { UnitState state = Describe(character, true); if (state != null) batch.Add(state); }
+                if (batch.Count == 32) { yield return NetCmd.EncUnits(batch); batch.Clear(); }
+                if (++visited == 32) { visited = 0; yield return null; }
+            }
+            if (batch.Count > 0) yield return NetCmd.EncUnits(batch);
+        }
+
+        private static object[] CaptureRosterSource(PropertyInfo property, string controllerName)
+        {
+            if (property == null) return new object[0];
+            try
+            {
+                object controller = GameBridge.Resolve(controllerName);
+                IEnumerable source = controller == null ? null : property.GetValue(controller, null) as IEnumerable;
+                if (source == null) return new object[0];
+                // Native rosters are List<Character>; copy references before yielding so
+                // recruitment or role changes cannot invalidate a suspended enumerator.
+                ICollection collection = source as ICollection;
+                if (collection != null)
+                { var captured = new object[collection.Count]; collection.CopyTo(captured, 0); return captured; }
+                var items = new List<object>();
+                foreach (object item in source) items.Add(item);
+                return items.ToArray();
+            }
+            catch (Exception) { return new object[0]; }
+        }
+
         private static UnitState Describe(object character, bool full = false)
         {
+            if (!GameBridge.Alive(character)) return null;
             try
             {
                 string id = _id.GetValue(character, null) as string;
@@ -295,14 +365,23 @@ namespace IFZ.ModPack
                 UnitState state = units[i];
                 if (state == null || string.IsNullOrEmpty(state.Id)) continue;
                 object character;
-                if (!Index.TryGetValue(state.Id, out character) || character == null)
+                if (NetCombat.ResidentDeathReceived(state.Id))
                 {
+                    Pending.Remove(state.Id);
+                    if (Index.TryGetValue(state.Id, out character)) NetCombat.ApplyResidentDeath(state.Id, character);
+                    Index.Remove(state.Id); Roles.Remove(state.Id);
+                    continue;
+                }
+                if (!Index.TryGetValue(state.Id, out character) || !GameBridge.Alive(character))
+                {
+                    Index.Remove(state.Id);
+                    Roles.Remove(state.Id);
                     UnitState definition;
                     if (!string.IsNullOrEmpty(state.Info)) Pending[state.Id] = state;
                     if (!Pending.TryGetValue(state.Id, out definition)) definition = state;
                     definition.X = state.X; definition.Z = state.Z;
                     character = Spawn == null || string.IsNullOrEmpty(definition.Info) ? null : Spawn(definition);
-                    if (character == null) { _missing++; continue; }
+                    if (!GameBridge.Alive(character)) { _missing++; continue; }
                     Index[state.Id] = character;
                     Pending.Remove(state.Id);
                 }
@@ -367,7 +446,7 @@ namespace IFZ.ModPack
             for (int i = 0; i < all.Count; i++)
             {
                 object character = all[i];
-                if (character == null) continue;
+                if (!GameBridge.Alive(character)) continue;
                 try
                 {
                     string id = _id.GetValue(character, null) as string;
@@ -395,6 +474,24 @@ namespace IFZ.ModPack
         {
             if (!_bound) return new List<object>();
             CachedRoster(false);
+            float now;
+            try { now = UnityEngine.Time.unscaledTime; }
+            catch (Exception) { now = 0f; }
+            if (!_combatRosterReady || ShouldRefreshRosterCache(now, _combatGroupsAt, RosterCacheIntervalSeconds, false))
+                RefreshCombatGroups(now);
+            if (!_combatRosterReady || _combatRosterDirty)
+            {
+                foreach (object group in CombatGroups)
+                {
+                    if (!GameBridge.Alive(group)) { _combatStructureDirty = true; continue; }
+                    CombatGroupWatch watch = CombatWatches[group];
+                    if (watch.Dirty) RefreshCombatMembers(group, watch);
+                }
+                if (_combatStructureDirty) RebuildCombatRoster();
+                else UpdateCombatSegments();
+                _combatRosterDirty = false;
+                _combatRosterReady = true;
+            }
             return CombatRosterCache;
         }
 
@@ -407,16 +504,10 @@ namespace IFZ.ModPack
                                                                RosterCacheIntervalSeconds, force))
             {
                 Gather(GatherCache);
+                if (!SameRoster(RosterCache, GatherCache)) _combatRosterDirty = _combatStructureDirty = true;
                 RosterCache.Clear();
                 RosterCache.AddRange(GatherCache);
                 PruneSentState();
-                CombatRosterCache.Clear();
-                CombatRosterCache.AddRange(RosterCache);
-                for (int i = 0; i < CombatRosterCache.Count; i++) RosterSeen.Add(CombatRosterCache[i]);
-                AddGroupCharacters("Gameplay.Units.Enemy.GroupsController", "Groups",
-                                   CombatRosterCache, RosterSeen);
-                AddGroupCharacters("Gameplay.Units.SquadsController", "Squads",
-                                   CombatRosterCache, RosterSeen);
                 _rosterCacheAt = now;
                 _rosterCacheReady = true;
                 _rosterRefreshes++;
@@ -424,27 +515,215 @@ namespace IFZ.ModPack
             return RosterCache;
         }
 
+        private static bool SameRoster(List<object> first, List<object> second)
+        {
+            if (first.Count != second.Count) return false;
+            for (int i = 0; i < first.Count; i++) if (!ReferenceEquals(first[i], second[i])) return false;
+            return true;
+        }
+
+        private static void RefreshCombatMembers(object group, CombatGroupWatch watch)
+        {
+            GatheredCombatMembers.Clear();
+            GatheredCombatMemberSeen.Clear();
+            watch.Dirty = false;
+            try
+            {
+                IEnumerable people = _groupCharacters == null ? null : _groupCharacters.GetValue(group, null) as IEnumerable;
+                if (people != null)
+                    foreach (object person in people)
+                        if (GameBridge.Alive(person) && GatheredCombatMemberSeen.Add(person)) GatheredCombatMembers.Add(person);
+            }
+            catch (Exception) { }
+            List<object> previous = watch.Members;
+            HashSet<object> previousSet = watch.MemberSet;
+            watch.Members = GatheredCombatMembers;
+            watch.MemberSet = GatheredCombatMemberSeen;
+            GatheredCombatMembers = previous;
+            GatheredCombatMemberSeen = previousSet;
+            watch.MergeDirty = true;
+            if (_combatStructureDirty) return;
+
+            foreach (object person in previous)
+            {
+                if (watch.MemberSet.Contains(person)) continue;
+                CombatGroupWatch owner;
+                if (!CombatOwners.TryGetValue(person, out owner) || !ReferenceEquals(owner, watch)) continue;
+                CombatOwners.Remove(person);
+                // A member can also be a resident or be in both groups during a transfer.
+                foreach (object otherGroup in CombatGroups)
+                {
+                    CombatGroupWatch other = CombatWatches[otherGroup];
+                    if (!GameBridge.Alive(otherGroup) || !other.MemberSet.Contains(person)) continue;
+                    CombatOwners[person] = other;
+                    other.MergeDirty = true;
+                    break;
+                }
+            }
+            foreach (object person in watch.Members)
+            {
+                if (previousSet.Contains(person)) continue;
+                CombatGroupWatch owner;
+                if (!CombatOwners.TryGetValue(person, out owner)) CombatOwners[person] = watch;
+                else if (owner != null && owner.Order > watch.Order)
+                {
+                    owner.MergeDirty = true;
+                    CombatOwners[person] = watch;
+                }
+            }
+        }
+
+        private static void RebuildCombatRoster()
+        {
+            CombatOwners.Clear();
+            CombatRosterCache.Clear();
+            foreach (object person in RosterCache)
+                if (GameBridge.Alive(person) && !CombatOwners.ContainsKey(person))
+                { CombatOwners.Add(person, null); CombatRosterCache.Add(person); }
+            _combatResidentCount = CombatRosterCache.Count;
+            foreach (object group in CombatGroups)
+            {
+                CombatGroupWatch watch = CombatWatches[group];
+                watch.Visible.Clear();
+                watch.MergeDirty = false;
+                if (!GameBridge.Alive(group)) continue;
+                foreach (object person in watch.Members)
+                    if (!CombatOwners.ContainsKey(person))
+                    { CombatOwners.Add(person, watch); watch.Visible.Add(person); CombatRosterCache.Add(person); }
+            }
+            _combatStructureDirty = false;
+        }
+
+        private static void UpdateCombatSegments()
+        {
+            // Preserve source order while rewriting only changed group segments.
+            int start = _combatResidentCount;
+            foreach (object group in CombatGroups)
+            {
+                CombatGroupWatch watch = CombatWatches[group];
+                if (watch.MergeDirty)
+                {
+                    int previousCount = watch.Visible.Count;
+                    watch.Visible.Clear();
+                    foreach (object person in watch.Members)
+                    {
+                        CombatGroupWatch owner;
+                        if (CombatOwners.TryGetValue(person, out owner) && ReferenceEquals(owner, watch)) watch.Visible.Add(person);
+                    }
+                    int common = Math.Min(previousCount, watch.Visible.Count);
+                    for (int i = 0; i < common; i++) CombatRosterCache[start + i] = watch.Visible[i];
+                    if (previousCount > common) CombatRosterCache.RemoveRange(start + common, previousCount - common);
+                    else if (watch.Visible.Count > common)
+                    {
+                        CombatSegmentTail.Clear();
+                        for (int i = common; i < watch.Visible.Count; i++) CombatSegmentTail.Add(watch.Visible[i]);
+                        CombatRosterCache.InsertRange(start + common, CombatSegmentTail);
+                    }
+                    watch.MergeDirty = false;
+                }
+                start += watch.Visible.Count;
+            }
+        }
+
+        private static void RefreshCombatGroups(float now)
+        {
+            GatheredCombatGroups.Clear();
+            CombatGroupSeen.Clear();
+            AddCombatGroups("Gameplay.Units.Enemy.GroupsController", "Groups", GatheredCombatGroups, CombatGroupSeen);
+            AddCombatGroups("Gameplay.Units.SquadsController", "Squads", GatheredCombatGroups, CombatGroupSeen);
+            if (!SameRoster(CombatGroups, GatheredCombatGroups)) _combatRosterDirty = _combatStructureDirty = true;
+            int order = 0;
+            foreach (object group in GatheredCombatGroups)
+            {
+                CombatGroupWatch watch;
+                if (!CombatWatches.TryGetValue(group, out watch))
+                {
+                    watch = WatchCombatGroup(group);
+                    CombatWatches.Add(group, watch);
+                }
+                watch.Order = order++;
+                // Incomplete native bindings retain the existing bounded membership poll.
+                if (!watch.Complete) watch.Changed();
+            }
+            RetiredCombatGroups.Clear();
+            foreach (object group in CombatWatches.Keys)
+                if (!CombatGroupSeen.Contains(group)) RetiredCombatGroups.Add(group);
+            foreach (object group in RetiredCombatGroups)
+            {
+                UnwatchCombatGroup(group, CombatWatches[group]);
+                CombatWatches.Remove(group);
+            }
+            CombatGroups.Clear();
+            CombatGroups.AddRange(GatheredCombatGroups);
+            _combatGroupsAt = now;
+        }
+
+        private static CombatGroupWatch WatchCombatGroup(object group)
+        {
+            var watch = new CombatGroupWatch();
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            try
+            {
+                EventInfo count = group.GetType().GetEvent("CharactersNumberChanged", flags);
+                EventInfo swap = group.GetType().GetEvent("OnCharactersSwaped", flags);
+                if (count == null || count.EventHandlerType != typeof(Action<int>)
+                    || swap == null || swap.EventHandlerType != typeof(Action)) return watch;
+                watch.CountHandler = watch.CountChanged;
+                watch.SwapHandler = watch.Changed;
+                count.AddEventHandler(group, watch.CountHandler);
+                watch.CountEvent = count;
+                swap.AddEventHandler(group, watch.SwapHandler);
+                watch.SwapEvent = swap;
+            }
+            catch (Exception) { UnwatchCombatGroup(group, watch); }
+            return watch;
+        }
+
+        private static void UnwatchCombatGroup(object group, CombatGroupWatch watch)
+        {
+            try { if (watch.CountEvent != null) watch.CountEvent.RemoveEventHandler(group, watch.CountHandler); }
+            catch (Exception) { }
+            try { if (watch.SwapEvent != null) watch.SwapEvent.RemoveEventHandler(group, watch.SwapHandler); }
+            catch (Exception) { }
+            watch.CountEvent = watch.SwapEvent = null;
+            watch.CountHandler = null;
+            watch.SwapHandler = null;
+            watch.Members.Clear();
+            watch.MemberSet.Clear();
+            watch.Visible.Clear();
+        }
+
+        private static void ClearCombatGroups()
+        {
+            foreach (KeyValuePair<object, CombatGroupWatch> entry in CombatWatches) UnwatchCombatGroup(entry.Key, entry.Value);
+            CombatWatches.Clear();
+            CombatGroups.Clear();
+            GatheredCombatGroups.Clear();
+            RetiredCombatGroups.Clear();
+            CombatGroupSeen.Clear();
+            CombatOwners.Clear();
+            GatheredCombatMembers.Clear();
+            GatheredCombatMemberSeen.Clear();
+            CombatSegmentTail.Clear();
+            _combatRosterReady = false;
+            _combatRosterDirty = true;
+            _combatStructureDirty = true;
+            _combatResidentCount = 0;
+            _combatGroupsAt = -999f;
+        }
+
         private static void PruneSentState()
         {
             if (LastSentState.Count == 0) return;
-            var live = new HashSet<string>(StringComparer.Ordinal);
-            foreach (object character in RosterCache)
-            {
-                try
-                {
-                    string id = _id.GetValue(character, null) as string;
-                    if (!string.IsNullOrEmpty(id)) live.Add(id);
-                }
-                catch (Exception) { }
-            }
             var dead = new List<string>();
-            foreach (string id in LastSentState.Keys) if (!live.Contains(id)) dead.Add(id);
+            foreach (KeyValuePair<string, object> sent in LastSentCharacters)
+                if (!RosterSeen.Contains(sent.Value)) dead.Add(sent.Key);
             foreach (string id in dead)
-            { LastSentState.Remove(id); LastSentAt.Remove(id); Definitions.Remove(id); }
+            { LastSentState.Remove(id); LastSentAt.Remove(id); LastSentCharacters.Remove(id); Definitions.Remove(id); }
         }
 
-        private static void AddGroupCharacters(string controllerName, string listName,
-                                               List<object> into, HashSet<object> seen)
+        private static void AddCombatGroups(string controllerName, string listName,
+                                            List<object> into, HashSet<object> seen)
         {
             try
             {
@@ -489,11 +768,7 @@ namespace IFZ.ModPack
                 if (groups == null || chars == null) return;
                 foreach (object g in groups)
                 {
-                    if (g == null) continue;
-                    IEnumerable people = chars.GetValue(g, null) as IEnumerable;
-                    if (people == null) continue;
-                    foreach (object person in people)
-                        if (person != null && seen.Add(person)) into.Add(person);
+                    if (GameBridge.Alive(g) && seen.Add(g)) into.Add(g);
                 }
             }
             catch (Exception) { }
@@ -505,7 +780,12 @@ namespace IFZ.ModPack
             if (!_bound || string.IsNullOrEmpty(id)) return null;
             if (Index.Count == 0) RebuildIndex();
             object character;
-            return Index.TryGetValue(id, out character) ? character : null;
+            if (Index.TryGetValue(id, out character))
+            {
+                if (GameBridge.Alive(character)) return character;
+                Index.Remove(id); Roles.Remove(id);
+            }
+            return NetGroups.FindCharacter(id);
         }
 
         public static Type CharacterType { get { return _characterType; } }

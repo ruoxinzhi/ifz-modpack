@@ -151,6 +151,7 @@ namespace IFZ.ModPack
     {
         private static object _controller;
         private static WeatherSection _section;
+        private static readonly WeatherSection SamplingDefaults = new WeatherSection();
         private static EnvSnapshot _current = new EnvSnapshot();
         private static float _lastRefresh = -1f;
         private static float _nextResolve = -1f;
@@ -194,8 +195,9 @@ namespace IFZ.ModPack
         /// <summary>Re-reads the weather controller. Cheap: six field reads, sampled at most every few seconds.</summary>
         public static void Refresh(bool force)
         {
-            WeatherSection s = _section;
-            if (s == null) return;
+            // Calendar and physical samples remain available to independent consumers.
+            // Weather modifiers still require _section in their own accessors.
+            WeatherSection s = _section ?? SamplingDefaults;
             float now = GameBridge.Now;
             float interval = s.SampleSeconds > 0.5f ? s.SampleSeconds : 0.5f;
             if (!force && _lastRefresh >= 0f && now >= _lastRefresh && now - _lastRefresh < interval) return;

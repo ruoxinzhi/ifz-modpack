@@ -212,6 +212,16 @@ namespace IFZ.ModPack
         private static string DistrictWords(IReadOnlyList<NetBases.Base> bases)
         {
             if (bases == null || bases.Count == 0) return "";
+            // This is a point-in-time roster snapshot. Names may be mutated in place or
+            // replaced when a room changes, so a cross-refresh cache would go stale.
+            IReadOnlyList<NetPeer> peers = NetPeerRegistry.Peers;
+            var peersByOwner = new Dictionary<string, NetPeer>(StringComparer.Ordinal);
+            for (int i = 0; i < peers.Count; i++)
+            {
+                NetPeer peer = peers[i];
+                if (peer != null && !string.IsNullOrEmpty(peer.Owner) && !peersByOwner.ContainsKey(peer.Owner))
+                    peersByOwner.Add(peer.Owner, peer);
+            }
             var s = new StringBuilder();
             for (int i = 0; i < bases.Count; i++)
             {
@@ -220,7 +230,9 @@ namespace IFZ.ModPack
                 NetRegions.District d = NetRegions.ProfileFor(b.X, b.Z);
                 if (d == null) continue;
                 if (s.Length > 0) s.Append(" · ");
-                s.Append(SingleLine(NetPeerRegistry.NameOf(b.Owner))).Append("=").Append(d.Name);
+                NetPeer peer;
+                peersByOwner.TryGetValue(b.Owner ?? "", out peer);
+                s.Append(SingleLine(NetPeerRegistry.DisplayNameOf(b.Owner, peer))).Append("=").Append(d.Name);
             }
             return s.ToString();
         }

@@ -95,6 +95,9 @@ internal static class NativeButtonStateRegressionTests
         float oldTime = UnityEngine.Time.unscaledTime;
         try
         {
+            // NativeSkin logs through Thread; load it before installing aliases that
+            // ReflectionUtil invalidates when the runtime discovers another assembly.
+            GC.KeepAlive(System.Threading.Thread.CurrentThread.ManagedThreadId);
             types["UnityEngine.UI.Image"] = typeof(Image);
             types["UITools.EventTriggerComponent"] = typeof(Trigger);
             types["UnityEngine.EventSystems.EventTrigger"] = typeof(UnityTrigger);

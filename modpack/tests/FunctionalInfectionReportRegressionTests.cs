@@ -159,7 +159,7 @@ internal static class FunctionalInfectionReportRegressionTests
             string visible = Call("PlainReason", "peer left: " + reason) as string;
             check("Functional protocol: equal mod versions with incompatible wire formats explain the protocol difference",
                 host.Phase == NetPhase.Dropped && reason.Contains("version mismatch")
-                    && reason.Contains("protocol") && reason.Contains("5") && reason.Contains("6")
+                    && reason.Contains("protocol") && reason.Contains("5") && reason.Contains(NetSession.ProtoVersion.ToString())
                     && visible != null && visible.Contains("协议") && visible.Contains("同一份"),
                 "wire=" + reason + " visible=" + visible);
         }
@@ -176,12 +176,19 @@ internal static class FunctionalInfectionReportRegressionTests
         NetMessage baseline;
         using (var host = new NetSession(NetRole.Host, "report") { Diagnostic = true })
         {
-            host.HostOn(link, 42); Call("SendInitialState", host);
+            SignedHandshake.AutoHostOn(host, link, 42);
+            link.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
+                .I32(NetSession.ProtoVersion).Text("report").Text("report guest")
+                .Text("").Text("").Text("report-baseline-guest").Build()));
+            host.Tick(0.01f); link.Sent.Clear();
+            Call("SendInitialState", host);
+            for (int tick = 0; tick < 1000 && host.SendingBaseline && host.Active; tick++) host.Tick(0f);
             baseline = link.Sent.Find(packet => packet.Type == 24);
             int reportAt = link.Sent.FindIndex(packet => packet.Type == 24);
             int readyAt = link.Sent.FindIndex(packet => packet.Type == NetMsg.BaselineReady);
             check("Functional report: a fresh guest receives the authoritative report before baseline ready",
-                reportAt >= 0 && readyAt > reportAt, "report=" + reportAt + " ready=" + readyAt);
+                host.Active && host.WorldSynchronized && !host.SendingBaseline && reportAt >= 0 && readyAt > reportAt,
+                "report=" + reportAt + " ready=" + readyAt + " active=" + host.Active);
         }
         NetEnding.Track(8, 4); NetWar.Award("p1", 5);
         NetMessage early = EndingCall("PollReport", 0.25f) as NetMessage;

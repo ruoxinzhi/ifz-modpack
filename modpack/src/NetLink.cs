@@ -27,6 +27,12 @@ namespace IFZ.ModPack
         event Action<string> OnDropped;
     }
 
+    /// <summary>A full sender queue postpones a bulk frame without closing a healthy link.</summary>
+    public interface INetBackpressureLink
+    {
+        bool TrySend(NetMessage message);
+    }
+
     /// <summary>
     /// One TCP connection = one multiplayer link. Frames are
     /// [int32 big-endian length][byte type][payload] where length counts the
@@ -35,7 +41,7 @@ namespace IFZ.ModPack
     /// roles (host/client) use the same class - the only
     /// difference is who called Listen() and who called Connect().
     /// </summary>
-    public sealed class NetLink : INetLink
+    public sealed class NetLink : INetLink, INetBackpressureLink
     {
         public const int HeaderBytes = 5;               // int32 length + byte type
         public const int MaxFrameBytes = 8 * 1024 * 1024; // full snapshot headroom
@@ -364,8 +370,14 @@ namespace IFZ.ModPack
 
         /// <summary>Queue one frame without waiting for a remote socket to accept it.</summary>
         public void Send(NetMessage msg)
+        { QueueFrame(msg, true); }
+
+        public bool TrySend(NetMessage msg)
+        { return QueueFrame(msg, false); }
+
+        private bool QueueFrame(NetMessage msg, bool disconnectOnOverflow)
         {
-            if (msg == null || _closed || _closing || _stream == null) return;
+            if (msg == null || _closed || _closing || _stream == null) return false;
             int frameBytes = 0;
             bool reserved = false;
             try
@@ -376,15 +388,15 @@ namespace IFZ.ModPack
                 if (totalLong > MaxFrameBytes)
                 {
                     Fail("send: frame size " + totalLong + " out of range");
-                    return;
+                    return false;
                 }
                 int total = (int)totalLong;
                 frameBytes = HeaderBytes + payloadLength;
                 bool overflow;
-                if (!TryReserveOutbound(frameBytes, out overflow))
+                if (!TryReserveOutbound(frameBytes, out overflow, !disconnectOnOverflow))
                 {
-                    if (overflow) Fail("send queue limit exceeded");
-                    return;
+                    if (overflow && disconnectOnOverflow) Fail("send queue limit exceeded");
+                    return false;
                 }
                 reserved = true;
 
@@ -401,21 +413,23 @@ namespace IFZ.ModPack
                     {
                         ReleaseOutbound(frameBytes);
                         reserved = false;
-                        return;
+                        return false;
                     }
                     _outbox.Enqueue(frame);
                     SignalWriterLocked();
                     reserved = false;
                 }
+                return true;
             }
             catch (Exception e)
             {
                 if (reserved) ReleaseOutbound(frameBytes);
                 Fail("send: " + e.Message);
+                return false;
             }
         }
 
-        private bool TryReserveOutbound(int bytes, out bool overflow)
+        private bool TryReserveOutbound(int bytes, out bool overflow, bool bulk = false)
         {
             overflow = false;
             lock (_outboxGate)
@@ -426,8 +440,11 @@ namespace IFZ.ModPack
                 int queuedBytes = Interlocked.Add(ref _queuedOutboundBytes, bytes);
                 // One legal full snapshot may exceed the queue budget on its own.
                 // Allow that single frame, but never let it accumulate behind more data.
-                if (frames > MaxQueuedOutboundFrames
-                    || (currentBytes > 0 && queuedBytes > MaxQueuedOutboundBytes))
+                int limit = bulk ? MaxQueuedOutboundBytes - 64 * 1024 : MaxQueuedOutboundBytes;
+                bool smallControlBehindSnapshot = !bulk && bytes <= 4096 && currentBytes >= MaxQueuedOutboundBytes
+                    && queuedBytes <= MaxFrameBytes + 64 * 1024;
+                if (frames > MaxQueuedOutboundFrames - (bulk ? 8 : 0)
+                    || (currentBytes > 0 && queuedBytes > limit && !smallControlBehindSnapshot))
                 {
                     ReleaseOutbound(bytes);
                     overflow = true;

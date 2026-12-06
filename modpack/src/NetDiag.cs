@@ -27,6 +27,7 @@ namespace IFZ.ModPack
 
             /// <summary>True when this layer is not used by the current role.</summary>
             public bool NotNeeded;
+            public bool Pending;
         }
 
         // ------------------------------------------------------------ collecting
@@ -125,15 +126,16 @@ namespace IFZ.ModPack
                     : Safe(NetGroups.Unavailable)
             });
 
+            bool hordeHealthy = NetHorde.Installed && !NetHorde.Suppressed;
+            bool hordePending = false;
+            string hordeDetail = NetHorde.Installed ? "房主决定" : "未接入";
+            if (!hosting) NetHorde.Diagnose(out hordeHealthy, out hordePending, out hordeDetail);
             items.Add(new Item
             {
                 Label = "尸潮",
-                Ok = hosting
-                    ? NetHorde.Installed && !NetHorde.Suppressed
-                    : NetHorde.DiagnosticHealthy,
-                Detail = hosting
-                    ? (NetHorde.Installed ? "房主决定" : "未接入")
-                    : NetHorde.DiagnosticLine()
+                Ok = hordeHealthy,
+                Pending = hordePending,
+                Detail = hordeDetail
             });
 
             items.Add(GuestOnly(hosting, "原生建造菜单",
@@ -273,7 +275,7 @@ namespace IFZ.ModPack
                 // A row the current role does not need must not be counted as a fault:
                 // "会话" is excused for a host waiting alone, and role-only layers are
                 // already marked NotNeeded where they are built.
-                if (!items[i].NotNeeded && !items[i].Ok) n++;
+                if (!items[i].NotNeeded && !items[i].Pending && !items[i].Ok) n++;
             return n;
         }
 
@@ -297,25 +299,27 @@ namespace IFZ.ModPack
         {
             List<Item> items = Collect(hosting);
             List<Item> broken = new List<Item>();
+            List<Item> pending = new List<Item>();
             int fine = 0;
             for (int i = 0; i < items.Count; i++)
             {
                 Item item = items[i];
                 if (item.NotNeeded) { fine++; continue; }
+                if (item.Pending) { pending.Add(item); continue; }
                 if (item.Ok) { fine++; continue; }
                 broken.Add(item);
             }
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("联机自检　" + (hosting ? "房主" : "客机"));
             sb.AppendLine();
-            if (broken.Count == 0)
+            if (broken.Count == 0 && pending.Count == 0)
             {
                 sb.AppendLine("✓ 全部就绪，可以放心玩。");
                 sb.AppendLine();
                 sb.AppendLine("点击官方弹窗里的「知道了」关闭这一页。");
                 return sb.ToString();
             }
-            sb.AppendLine("！有 " + broken.Count + " 项没起来：");
+            sb.AppendLine(broken.Count > 0 ? "！有 " + broken.Count + " 项没起来：" : "已接入的联机链路正常，部分项目等待游戏内样本：");
             sb.AppendLine();
             for (int i = 0; i < broken.Count; i++)
             {
@@ -324,8 +328,14 @@ namespace IFZ.ModPack
                 sb.Append("　");
                 sb.AppendLine(Safe(broken[i].Detail));
             }
+            if (pending.Count > 0)
+            {
+                if (broken.Count > 0) sb.AppendLine();
+                foreach (Item item in pending)
+                    sb.AppendLine(Safe(item.Label) + "　" + Safe(item.Detail));
+            }
             sb.AppendLine();
-            sb.AppendLine("其余 " + fine + " 项正常。把这一页发给我就能定位；"
+            sb.AppendLine("其余 " + fine + " 项正常。" + (broken.Count > 0 ? "把这一页发给我就能定位；" : "")
                           + "点击官方弹窗里的「知道了」关闭。");
             return sb.ToString();
         }

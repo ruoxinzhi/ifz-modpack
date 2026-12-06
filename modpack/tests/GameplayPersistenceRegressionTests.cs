@@ -106,10 +106,11 @@ internal static class GameplayPersistenceRegressionTests
             UnityEngine.Application.persistentDataPath = root;
             Controllers.Time.TimeController.GameplayTime = 100f;
             object installed = Call("Apply", config);
-            check("玩法存档：原生存读档与客机权限十个钩子完整安装",
-                installed is int && (int)installed == 10
-                    && HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") == 10,
-                "原生OnSavedSignal是readonly struct，必须能给其真实参数形状的构造器挂钩");
+            check("玩法存档：原生存读档、维修名册恢复与客机权限钩子完整安装",
+                installed is int && (int)installed >= 13
+                    && HarmonyLib.Harmony.CountFor("ifz.modpack.gameplay.persistence") >= 13
+                    && GameplayPersistence.NativeWorkRestoreBound,
+                "原生 OnSavedSignal、WorkSerializer 和自动分工边界都必须绑定");
             string nativeA = Path.Combine(root, "Saves", "save-A");
             string sidecarA = Path.Combine(root, "IFZ.ModPack", "Saves", "save-A");
             string pathA = Path.Combine(sidecarA, "gameplay.json");

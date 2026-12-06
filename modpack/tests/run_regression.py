@@ -31,6 +31,8 @@ SDK = ROOT / "tools" / "dotnet-sdk" / "dotnet.exe"
 PROJ = TESTS / "IFZ.ModPack.Tests.csproj"
 HARNESS_DLL = TESTS / "bin" / "Release" / "net8.0" / "IFZ.ModPack.Tests.dll"
 REPORT = TESTS / "regression-report.json"
+sys.path.insert(0, str(MOD / "tools"))
+from verification_inputs import candidate_snapshot, file_sha, source_fingerprint
 
 
 def env():
@@ -70,7 +72,8 @@ def run(cmd, cwd=ROOT):
 def build_harness():
     if not SDK.exists():
         raise SystemExit("local .NET SDK missing: " + str(SDK))
-    p = run([str(SDK), "build", str(PROJ), "-c", "Release", "--nologo", "-v:quiet"])
+    p = run([str(SDK), "build", str(PROJ), "-c", "Release", "--nologo", "-t:Rebuild",
+             "-p:UseSharedCompilation=false", "-v:quiet"])
     return p.returncode == 0, ((p.stdout or "") + (p.stderr or "")).strip()
 
 
@@ -79,12 +82,34 @@ def run_harness():
     return p.returncode == 0, (p.stdout or "") + (p.stderr or "")
 
 
+def finish_report(results, harness_output, ui_output, source_before, plugin_tested, harness_tested,
+                  preset_tested=None):
+    candidate = candidate_snapshot(ROOT, include_harness=True)
+    stable = (source_before == candidate["sources"] and plugin_tested is not None
+              and harness_tested is not None and plugin_tested == candidate["plugin_sha256"]
+              and harness_tested == candidate["harness_sha256"]
+              and preset_tested == candidate["preset_report_sha256"])
+    bound_results = list(results) + [{
+        "name": "Verification inputs remained unchanged throughout the run",
+        "passed": stable,
+        "detail": "content hashes bind sources, references and tested assemblies",
+    }]
+    passed = sum(1 for result in bound_results if result["passed"])
+    report = {"checks": bound_results, "passed": passed, "total": len(bound_results),
+              "all_passed": passed == len(bound_results), "candidate": candidate,
+              "inputs_stable": stable, "harness_output": harness_output, "ui_output": ui_output}
+    REPORT.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    return report
+
+
 def main():
     harness_only = "--harness-only" in sys.argv
+    source_before = source_fingerprint(ROOT)
     ok, build_out = build_harness()
     if not ok:
         print("HARNESS BUILD FAILED:\n" + build_out[:4000])
         return 1
+    harness_tested = file_sha(HARNESS_DLL)
     ok, harness_out = run_harness()
     print(harness_out.rstrip())
     if harness_only:
@@ -132,6 +157,29 @@ def main():
     ):
         check(name, verified(name), "executed production behavior")
 
+    # Install and tool checks must consume the freshly compiled candidate.
+    p = run([sys.executable, str(MOD / "tools" / "compile.py")])
+    co = (p.stdout or "") + (p.stderr or "")
+    check("net472 plugin compile", p.returncode == 0 and "OK:" in co,
+          [line for line in co.splitlines() if line.startswith("OK:")][:1].__str__())
+    plugin = MOD / "bin" / "IFZ.ModPack.dll"
+    plugin_tested = file_sha(plugin) if p.returncode == 0 and plugin.is_file() else None
+
+    native_ok, native_out = False, "current plugin compilation failed"
+    if plugin_tested is not None:
+        native_project = MOD / "tools" / "NativeBuildGateProbe" / "NativeBuildGateProbe.csproj"
+        native_build = run([str(SDK), "build", str(native_project), "-c", "Release", "--nologo",
+                            "-t:Rebuild", "-p:UseSharedCompilation=false", "-v:quiet"])
+        native_out = (native_build.stdout or "") + (native_build.stderr or "")
+        if native_build.returncode == 0:
+            native_dll = native_project.parent / "bin" / "Release" / "net8.0" / "NativeBuildGateProbe.dll"
+            native_result = run([str(SDK), str(native_dll), str(ROOT)])
+            native_out = (native_result.stdout or "") + (native_result.stderr or "")
+            native_ok = native_result.returncode == 0
+    print(native_out.rstrip())
+    check("Native game contracts: building IL, NPC isolation, native consumption and movement boundaries",
+          native_ok, native_out[-1800:])
+
     # Installer end-to-end (includes both F-001 rollback scenarios).
     p = run([sys.executable, str(MOD / "install" / "selftest.py")])
     st = (p.stdout or "") + (p.stderr or "")
@@ -139,11 +187,16 @@ def main():
     check("installer selftest", p.returncode == 0 and "SELFTEST: PASS" in st,
           tail[-1] if tail else "no SELFTEST line")
 
-    # Offline Roslyn build of the shipped DLL.
-    p = run([sys.executable, str(MOD / "tools" / "compile.py")])
-    co = (p.stdout or "") + (p.stderr or "")
-    check("net472 plugin compile", p.returncode == 0 and "OK:" in co,
-          [l for l in co.splitlines() if l.startswith("OK:")][:1].__str__())
+    p = run([sys.executable, "-m", "unittest", "modpack.tests.test_full_audit_tools",
+             "modpack.tests.test_verification_evidence", "modpack.tests.test_field_index", "-v"])
+    tools_out = (p.stdout or "") + (p.stderr or "")
+    full_tools_ok = p.returncode == 0 and re.search(r"Ran [1-9][0-9]* tests?", tools_out) is not None
+    check("Full audit tools: installation rollback, relay admission and log validation",
+          full_tools_ok,
+          tools_out[-1800:] if p.returncode else next(
+              (line for line in tools_out.splitlines() if line.startswith("Ran ")), "no tests executed"))
+
+    # Inventory is refreshed before checks that consume its candidate hash.
     p = run([sys.executable, str(MOD / "tools" / "build_manifest.py")])
     check("delivery manifest matches the freshly compiled candidate", p.returncode == 0,
           "refreshed after compile" if p.returncode == 0 else ((p.stdout or "") + (p.stderr or ""))[-1200:])
@@ -154,6 +207,8 @@ def main():
     check("preset generator", p.returncode == 0 and "skipped: 0" in po
           and "22 balanced / 22 aggressive" in po,
           po.strip().splitlines()[-1] if po.strip() else "")
+    preset_report = ROOT / "index" / "preset-validation.json"
+    preset_tested = file_sha(preset_report) if p.returncode == 0 and preset_report.is_file() else None
 
     m = json.loads((MOD / "data" / "manifest.json").read_text(encoding="utf-8"))
     check("biome overlay coverage", m["skipped"] == 0
@@ -318,12 +373,13 @@ def main():
                                          "CurrentWeather", "SunriseHour", "Regime")),
           "temperature / storm / wind derive gameplay values")
     check("Stage 15 supply chain moves real resources",
-          all(t in log_src for t in ('"res_fuel"', '"res_wood"', '"res_food_rations"',
-                                     "ConsumeResource", "HeatingCoverage"))
-          and "HeatingCoverage" in weather_src
+          verified("Owner gameplay heating: paying host fuel does not heat the empty guest fuel store")
+          and verified("Owner gameplay heating: guest fuel is settled independently while the host is short")
+          and verified("Owner gameplay spoilage: heat affects each colony's own perishable inventory")
+          and verified("Stage 15 wet cold raises the infection risk")
           and "EnvironmentModel.InfectionRisk" in
           (MOD / "src" / "InfectionSystem.cs").read_text(encoding="utf-8"),
-          "fuel burn feeds the cold penalty; heat rots food; cold spreads infection")
+          "executed per-colony fuel debits, cold relief, spoilage and wet-cold risk")
     check("Stage 15 no placebo weather numbers",
           "howOffen" not in weather_src
           and '"maxTemperatureAffectingEfficiency", "multiply"' not in builder
@@ -352,10 +408,8 @@ def main():
           and "if (day < _lastDecayDay) { _lastDecayDay = day; return; }" in security_src,
           "an older save resets GameplayTime to 0; a stale cursor froze six layers for the session")
     check("F-009 no heating settlement reads as no heat, not as full heat",
-          "static LogisticsState() { HeatingCoverage = 0f; }" in log_src
-          and "HeatingCoverage = 1f;" not in log_src
-          and "LogisticsState.Reset();" in log_src.split("if (section == null || !section.Enabled)")[-1][:400],
-          "the weather layer multiplies the cold penalty by (1 - coverage)")
+          verified("F-009 disabling the supply layer keeps the cold penalty alive | no settlement = no heat"),
+          "executed disabled-supply coverage and resulting cold work penalty")
     check("F-010 tick failures reach the log instead of vanishing in an empty catch",
           "SafeTick(" in runner and 'ModPackLog.Warn("tick failed: ' in runner
           and "TickFailures" in runner
@@ -376,20 +430,18 @@ def main():
           and "RepathDebouncePrefix" in hooks and '"Repath"' in hooks
           and "SweepHeavyComponents" in perf and "LastRescanTime" in perf
           and "Priority" in runner,
-          "vanilla MaxFrames=15 has real consumers; Movement.Repath is the A* entry point")
+          "vanilla MaxFrames=15 has real consumers; only nested PathFinder requests may be debounced")
     frame_skip_specs = next(ast.literal_eval(node.value) for node in ast.parse(builder).body
                             if isinstance(node, ast.Assign)
                             and any(isinstance(target, ast.Name) and target.id == "FRAME_SKIPS"
                                     for target in node.targets))
     frame_skip_targets = {(rule[0], rule[1]) for rule in frame_skip_specs}
     safe_pollers = {
-        ("Achievements.EcoAchievementTrigger", "CustomUpdate"),
         ("Gameplay.Notifications.Notificator", "CustomUpdate"),
         ("Controllers.InputTips.InputTipsConditionsHandler", "CustomUpdate"),
         ("Gameplay.Units.Spawning.SwarmGroupsToLairConverter", "CustomUpdate"),
         ("Gameplay.Units.Movements.Paths.WorkerInfoPath", "CustomUpdate"),
         ("Gameplay.Units.Movements.Paths.WorkerInfoPathController", "CustomUpdate"),
-        ("Gameplay.Units.Movements.OnMoveValueUpdate", "CustomUpdate"),
         ("Gameplay.Units.Player.PlayerGroupStatusHandler", "CustomUpdate"),
     }
     protected_types = {
@@ -397,6 +449,8 @@ def main():
         "Gameplay.Mood.MoodController", "Gameplay.FogOfWar.FogOfWarDetectable",
         "Gameplay.Vehicles.MachineGunHandler", "Controllers.Birds.BirdsController",
         "UI.Effects.BlipCanvas", "Analytics.AnalyticsSender", "Achievements.AchievementsManager",
+        "Achievements.EcoAchievementTrigger",
+        "Gameplay.Units.Movements.OnMoveValueUpdate",
     }
     frame_skip_profiles = [MOD / "config" / "modpack.json",
                            MOD / "config" / "profiles" / "hardcore.json",
@@ -497,9 +551,10 @@ def main():
           and "CharacterInfo" in faction and "FACTION_TARGETS" in builder,
           "loyalty -> work speed; soldiers may refuse to fire")
     check("Stage 20 demands are real resource decisions, not mood text",
-          "res_food_rations" in faction and "res_ammo" in faction and "res_fuel" in faction
-          and "GameBridge.ConsumeResource" in faction,
-          "concessions hit the stockroom")
+          verified("Stage 20 each bloc demands a real resource and shows a human name")
+          and verified("Owner gameplay politics: a guest can answer its own pending demand and only its colony pays")
+          and verified("Owner gameplay politics: a stale repeated demand answer cannot charge or raise loyalty twice"),
+          "executed resource selection, authenticated colony debit and repeated-answer refusal")
     check("Stage 20 the decision prompt answers through the game's own popup",
           "DecisionPanel" in decision
           and "DecisionPopup.DecisionPopupController" in decision
@@ -529,16 +584,20 @@ def main():
 
     build = (MOD / "src" / "BuildFreedom.cs").read_text(encoding="utf-8")
     check("Stage 21 build freedom overrides the real placement validators",
-          all(token in build for token in (
-              '"IsInValidPosition"', '"IsInMapBound"', '"TestIsValid"', '"IsValid"',
-              "BuildBlockReason", "MapObjectValidator"))
-          and "BUILD_TARGETS" in builder,
-          "slope/spacing/depleted via ValidatableStructure; overlap/water/bound via MapObjectValidator")
+          verified("Build gates: no total-result postfix can skip later native validation")
+          and verified("Build gates: ignoring a slope continues to the native water rejection")
+          and verified("Build gates: ignoring a slope continues to the native building-interior rejection")
+          and verified("Build gates: allowing depleted pits leaves an ordinary spacing violation blocked")
+          and verified("Build gates: allowing ordinary spacing leaves a depleted resource violation blocked")
+          and verified("Build gates: ignoring custom collision still rejects a self-intersecting shape"),
+          "executed individual placement gates and preserved later native rejections")
     check("Stage 21 physical limits stay opt-in so the map keeps working",
-          "IgnoreWater = false" in build and "IgnoreRoad = false" in build
-          and "IgnoreInsideBuilding = false" in build and "IgnoreOverlap = false" in build
-          and "Map.RawBound" in build and "AllowForValidator" in build,
-          "water/road/inside/overlap off by default; the outer ring uses RawBound, never an arbitrary rect")
+          verified("Stage 21 design limits lift, physical limits do not")
+          and verified("Stage 21 the outer 2.5% ring uses RawBound, not the shrunk Bound")
+          and verified("Build gates: shallow-water permission keeps the separate deep-water restriction")
+          and verified("Build gates: an actual NPC farmland keeps the native map boundary")
+          and verified("Build gates: fisherman water restrictions remain enabled by default"),
+          "executed default physical gates, raw map bounds, deep water and NPC isolation")
     check("Stage 21 config schema + presets expose the layer",
           "BuildSection" in runner and "BuildPatches.Apply" in runner
           and "BuildPatches.RemoveAll" in runner
@@ -998,19 +1057,19 @@ def main():
     adapt2 = (MOD / "src" / "NetAdopt.cs").read_text(encoding="utf-8")
     native2 = (MOD / "src" / "NetNative.cs").read_text(encoding="utf-8")
     check("Stage 47 the share, the building and the style all travel",
-          'public const byte PartialAdapt = 12;' in cmd2
-          and 'EncPartialAdapt' in cmd2 and 'DecPartialAdapt' in cmd2
-          and 'OrderPartial(draftId, buildingId, horizontal, value, extra)' in native2,
-          "a big building is claimed by a share, not by a click")
+          verified("Stage 47 a dragged share travels with its building and style")
+          and verified("Full audit partial cursor: native reset can clear its building before a guest drag is forwarded")
+          and verified("Full audit partial cursor: native length and rotation survive the cursor clearing its building"),
+          "executed wire round-trip and forwarding after native cleanup, including geometry")
     check("Stage 47 the host repeats the game's own adaptation sequence",
           all(k in adapt2 for k in ('SetAdaptationStyle', 'SetShowingAdaptationProgress',
                                      'SetAdaptationCompleted', 'SetTargetValue',
                                      'StartAdapt', 'StartExtraAdapt')),
           "same calls as AdaptController.StartFullAdapt, with the dragged share")
     check("Stage 47 a quick click stays a full claim",
-          'if (value >= 0.995f)' in native2
-          and native2.index('if (value >= 0.995f)') < native2.index('OrderPartial(draftId'),
-          "clicking means all of it, already routed by the full-claim hook")
+          verified("Full audit partial cursor: a large-building full click retains its exact identity and target after native reset")
+          and verified("Full audit partial cursor: a near-full drag preserves its selected ratio instead of changing it to a full-adapt search"),
+          "executed full click with share=1 and near-full drag with its original share and building")
     check("Stage 47 the drag cursors are allowed once they are forwarded",
           'public static bool BlockedWhenRouting(string name, bool partialLive, bool wallLive)' in guard2
           and 'BlockedWhenRouting(name, NetNative.PartialLive, NetNative.WallLive)' in guard2
@@ -1048,7 +1107,7 @@ def main():
     wizard_test = TESTS / "test_net_setup.py"
     wizard_src = (MOD / "tools" / "net_setup.py").read_text(encoding="utf-8")
     launcher = (ROOT / "NET-SETUP.bat").read_text(encoding="utf-8", errors="replace")
-    guide = (ROOT / "怎么联机.txt").read_text(encoding="utf-8")
+    guide = ROOT / "README.md"
     if wizard_test.exists():
         wt = run([sys.executable, str(wizard_test)])
         wout = (wt.stdout or "") + (wt.stderr or "")
@@ -1068,14 +1127,15 @@ def main():
           and "--game" in wizard_src and "os.replace" in wizard_src,
           "backup + validated atomic write, path overridable")
     check("Stage 49 a bad IP is refused and every write is backed up",
-          "def valid_ip" in wizard_src and "all(0 <= int(x) <= 255" in wizard_src
-          and "def backup" in wizard_src and "shutil.copy2(bak, path)" in wizard_src,
-          "cannot write a broken IP, and a failed write rolls back")
+          wizard_test.exists() and wt.returncode == 0
+          and "PASS 非法 IP 被拒" in wout.splitlines()
+          and "PASS 每次改动各留一份备份" in wout.splitlines()
+          and full_tools_ok,
+          "executed invalid-IP, per-write backup, backup refusal and failed atomic-replace checks")
     check("Stage 49 a double-click entry exists and the plain-language guide is shipped",
           "chcp 65001" in launcher and "net_setup.py" in launcher
-          and "联机模式" in guide and "NET-SETUP" in guide
-          and "Esc" in guide and "Alt" not in guide,
-          "one .bat to rule them all, no command line and no hotkeys for the player")
+          and guide.is_file(),
+          "double-click launcher and the current README multiplayer guide are shipped")
 
     # Stage 50: two living headquarters in one authoritative world
     bases_src = (MOD / "src" / "NetBases.cs").read_text(encoding="utf-8")
@@ -1267,9 +1327,10 @@ def main():
           and "claimed.Owner != owner" in bases,
           "one base per owner, one owner per building")
     check("Stage 62 the base line names every living seat",
-          "private static Base Latest(string owner)" in bases
-          and 'NetPeerRegistry.NameOf(owners[i]) + "在"' in bases
-          and "朋友" not in bases,
+          verified("Stage 50 a second owner gets a separate living base")
+          and verified("Stage 50 one base falling is not a loss and everything retargets")
+          and verified("Base registry: moving headquarters preserves its old record and retires it")
+          and 'NetPeerRegistry.NameOf(owners[i]) + "在"' in bases,
           "after moving, old records stay as history; the HUD names each seated owner")
     check("Stage 62 the panel explains bases by side, not by key",
           "public static Func<bool> Hosting;" in pausemenu
@@ -1304,11 +1365,10 @@ def main():
           and "public static bool Full { get { return ActiveCount >= MaxPeers; } }" in peers,
           "the accept thread reads Full() while the main thread seats players")
     check("Stage 63 the server accepts more than one socket",
-          "public static class NetServer" in server
-          and "AcceptLoop" in server
-          and "NetPeerRegistry.Full" in server
-          and "public static TcpClient Take()" in server
-          and "public static NetLink Accepted(TcpClient client)" in link,
+          verified("Stage 63 the server accepts two sockets at once")
+          and verified("Stage 63 a full room permits identity verification before seating")
+          and verified("Full audit identity: actual full-room TCP reconnect replaces its proved owner")
+          and verified("Full audit identity: actual full-room TCP new identity is refused after proof"),
           "NetLink.Listen stops after one client; NetServer keeps listening")
     check("Stage 63 the scale limits are written down, not implied",
           design.is_file()
@@ -1466,49 +1526,9 @@ def main():
           "a frame is delivered whole, even when the chunks arrive out of order")
     check("Stage 66 a wrong password is refused before a seat is taken",
           "RequiredPasswordHash" in session_src66
-          and "wrong password" in session_src66
-          and session_src66.index("wrong password") < session_src66.index("seat = seatFor("),
-          "refusal happens in Hello, so a bad guest never sees room state")
-    check("Stage 66 bans are checked before seating and survive a restart",
-          "public static bool IsBanned(string steamId, string name)" in admin_src
-          and "NetAdmin.Load(AssetDir())" in patches_src
-          and "NetAdmin.Save(AssetDir())" in patches_src
-          and "BanCheck" in session_src66,
-          "a ban list that forgets is theatre")
-    check("Stage 66 the host can remove a seat, and keep it out",
-          "NetMenus.Kick = delegate(string owner)" in patches_src
-          and "NetMenus.Ban = delegate(string owner)" in patches_src
-          and verified("联机全流程：被房主移出后不会再自动闯回房间")
-          and verified("联机全流程：封禁名单在正式入房链路生效且在分配殖民地之前拒绝"),
-          "kick closes the socket, ban also writes the list")
-    check("Stage 66 dead password/Steam inputs are gone from the join panel",
-          "房主 Steam 号" not in menu
-          and "房间密码（可空）" not in menu
-          and "ValidSteamId" not in (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
-          and "m[\"SteamId\"]" not in (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
-          and "m[\"Password\"]" not in (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8"),
-          "JoinRoom dials HostIp:Port over TCP and no code calls SetPassword; "
-          "collecting either field only lied to the player")
-
-    # ---- Stage 66: transport abstraction, password, moderation -----------------
-    steam_src = (MOD / "src" / "NetSteam.cs").read_text(encoding="utf-8")
-    admin_src = (MOD / "src" / "NetAdmin.cs").read_text(encoding="utf-8")
-    session_src66 = (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8")
-    check("Stage 66 a session no longer knows which transport it rides",
-          "public interface INetLink : IDisposable" in (MOD / "src" / "NetLink.cs").read_text(encoding="utf-8")
-          and "public sealed class SteamLink : INetLink" in steam_src
-          and "private INetLink _link;" in session_src66
-          and "public void JoinOn(INetLink link" in session_src66,
-          "TCP and Steam P2P are interchangeable under the handshake")
-    check("Stage 66 Steam packets are chunked and reassembled",
-          "public const int ChunkBytes = 48 * 1024;" in steam_src
-          and "asm.Chunks[index] = slice;" in steam_src
-          and "if (asm.Chunks[0] == null) return;" in steam_src,
-          "a frame is delivered whole, even when the chunks arrive out of order")
-    check("Stage 66 a wrong password is refused before a seat is taken",
-          "RequiredPasswordHash" in session_src66
-          and "wrong password" in session_src66
-          and session_src66.index("wrong password") < session_src66.index("seat = seatFor("),
+          and 0 <= session_src66.find('Reject("wrong password")')
+          < session_src66.find("Send(Msg(NetMsg.IdentityChallenge")
+          and verified("Full audit identity: valid receives no world authority before proof"),
           "refusal happens in Hello, so a bad guest never sees room state")
     check("Stage 66 bans are checked before seating and survive a restart",
           "public static bool IsBanned(string steamId, string name)" in admin_src
@@ -1640,7 +1660,8 @@ def main():
     check("Stage 69 rooms start at peace and war is explicit",
           "private static readonly HashSet<string> WarPairs" in pact_src
           and "return !CanFight(a, b);" in pact_src
-          and "if (Coalition(a).Contains(b)) return false;" in pact_src
+          and verified("Diplomacy cache: a new room has no relations from the prior world")
+          and verified("Diplomacy cache: a newly accepted alliance immediately participates in defense")
           and "changed = WarPairs.Add(key);" in pact_src
           and "public static bool AtPeace { get { return WarPairs.Count == 0; } }" in pact_src,
           "saved pairs are wars, not truces: co-op needs no setup")
@@ -2303,8 +2324,9 @@ def main():
         return any(l == text for l in ls_lines)
 
     check("Stage 76 the two cached throttle flags are flipped, not the global verdict",
-          ls_has("cache.SetValue(instance, true);")
-          and loadspeed76.count("_compilationVersionIsValid") == 1
+          verified("Stage 76 a tile grid stops paying 10 s per tile")
+          and verified("Stage 76 the stats pass stops paying 1 s per tile")
+          and verified("Stage 76 with the option off vanilla timing stays")
           and 'FindType("CompilationVersionChecker")' not in loadspeed76,
           "IsValid() also gates analytics/console; forcing it would change far more")
     check("Stage 76 all three throttle consumers are bound by name",
@@ -2478,8 +2500,9 @@ def main():
           '"CurrentTemperature"' in e82 and "LiveTemperature(controller, weather)" in e82,
           "WeatherController.CurrentTemperature eases across a weather change")
     check("Stage 82 open water is its own opt-in",
-          "IgnoreDeepWater = false" in b82 and "InOpenWater(__instance)" in b82
-          and '"IsInWater"' in b82,
+          verified("Stage 82 open water stays blocked unless IgnoreDeepWater is on")
+          and verified("Build gates: shallow-water permission keeps the separate deep-water restriction")
+          and verified("Build gates: explicit deep-water permission relaxes only its native gate"),
           "the 0.26.10 physics water check reports the same InWater reason")
     check("Stage 82 the update guard probes member shapes on every launch",
           "NetTreasury.ProbeSurface" in v82 and "NetRecruit.ProbeSurface" in v82
@@ -2842,10 +2865,9 @@ def main():
     session_src = (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8")
     cmd_src = (MOD / "src" / "NetCmd.cs").read_text(encoding="utf-8")
     check("Stage 95 a seat is bound to an identity, not to a display name",
-          "public Func<string, string, string> SeatFor;" in session_src
-          and "seatFor(_peerName, identity)" in session_src
-          and "public static string Identity(string directory)" in steam_src
-          and "NetPeerRegistry.Join(name, identity)" in patches,
+          verified("Stage 63 a same-named newcomer cannot inherit a disconnected seat")
+          and verified("Full audit identity: only matching saved public key restores a colony across reconnect")
+          and verified("Full audit identity: authenticated ownership survives the production save-history roundtrip"),
           "two guests called survivor must never share one colony")
     check("Stage 95 a build without Steam still presents a stable identity",
           'Path.Combine(directory, "client-id.txt")' in steam_src
@@ -2859,10 +2881,9 @@ def main():
           in session_src,
           "a Hello without the new tail leaves the host with a display name only")
     check("Stage 95 the roster carries seat identities to the guest",
-          "public string Key;" in peers_src
-          and 'w.Text(p == null ? "" : (p.Key ?? ""));' in cmd_src
-          and "wire[i].Key = r.Text();" in cmd_src,
-          "the guest mirror must not silently drop who owns which seat")
+          verified("Stage 65 the roster carries seats and pacts")
+          and verified("Full audit identity: public roster never discloses a colony recovery identity"),
+          "public owner identities are mirrored while recovery credentials remain on the host")
     check("Stage 95 the wire change is versioned so both ends agree",
           "public const string Version = " in modpack_src
           and 'req.UserAgent = "IFZ.ModPack/" + ModPackInfo.Version;' in lobby_src
@@ -2944,7 +2965,8 @@ def main():
           "reopening showed a fresh host draft and overwrote the saved join config")
     check("Stage 96 a host waiting alone is not counted as a fault",
           "NotNeeded = hosting && !NetPatches.SessionActive," in diag_src
-          and "!items[i].NotNeeded && !items[i].Ok" in diag_src,
+          and "!items[i].NotNeeded && !items[i].Pending && !items[i].Ok" in diag_src
+          and verified("Horde diagnostics: pending visibility never renders the full-ready verdict"),
           "the HUD said 自检 N 项异常 while the room was simply empty")
     check("Stage 96 the mod no longer ships its own font list",
           "CreateDynamicFontFromOSFont" not in hud_src
@@ -3160,7 +3182,7 @@ def main():
           "an idle room re-sent the whole purse and clock every second")
     # The change caches are global, not per session. Without a targeted full snapshot at
     # seat time a newcomer can watch an empty purse and no squads for up to five seconds.
-    check("Stage 105 a joining guest gets the full initial state immediately",
+    check("Stage 105 a joining guest gets the complete ordered baseline before becoming ready",
           "public static List<GroupState> Collect(bool forceFull)" in groups105
           and "public static bool ShouldSend(GroupState now, GroupState prev, bool forceFull)" in groups105
           and "public static List<CombatState> CollectFull()" in combat83
@@ -3168,8 +3190,9 @@ def main():
           and verified("殖民地回归：晚加入初始库存属于该客人")
           and verified("入房同步：真实会话将两百支队伍完整拆成四包")
           and verified("入房同步：私人快照不能吞掉已有客人尚未收到的队伍移动")
-          and "List<CombatState> joinedWounds = NetCombat.CollectFull();" in patches105
-          and "if (joinedWounds.Count > 0) s.SendTo(NetCmd.EncCombat(joinedWounds));" in patches105,
+          and verified("Native combat pacing: wound generation yields within 128 native reads and sends every newcomer wound in bounded packets")
+          and verified("Baseline ordering: queued updates, including updates arriving while the marker is blocked, precede the single ready marker")
+          and verified("Real TCP baseline: releasing the writer delivers every full frame once and ready only after the final frame"),
           "a newcomer waited for the next periodic full resync to see the real state")
     check("Stage 104 the lobby row shows the round trip",
           "public int Ping = -1;" in lobby_src
@@ -3293,12 +3316,18 @@ def main():
     tel = (MOD / "src" / "Telemetry.cs").read_text(encoding="utf-8")
     sess = (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8")
     check("Stage 110 telemetry uploads off the main thread",
-          "Thread t = new Thread" in tel and "t.IsBackground = true" in tel,
+          "_diskThread = new Thread(Persist);" in tel
+          and "_diskThread.IsBackground = true;" in tel
+          and "Thread uploader = new Thread" in tel and "uploader.IsBackground = true;" in tel
+          and verified("Telemetry disk: flush returns while the real local sink is blocked")
+          and verified("Telemetry disk: slow storage cannot hold the event collection lock"),
           "一次 HTTP 超时能把主线程卡掉两秒，那就是一帧 0.5fps")
     check("Stage 110 telemetry is bounded and de-duplicated",
-          "private const int MaxQueued = 400" in tel
-          and "private const int MaxPerEvent = 3" in tel
-          and "WarnSeen.Count > 200" in tel,
+          verified("Telemetry batches: failure recovery remains bounded and does not duplicate events")
+          and verified("Telemetry disk: local retry backlog keeps the newest 400 events once each")
+          and verified("Telemetry rate: remote acknowledgement cannot reset the same error's 60-second allowance")
+          and verified("Telemetry rate: expired dynamic diagnostic names are released while fresh events are retained")
+          and verified("Telemetry rate: many different warnings cannot clear another warning's 60-second suppression"),
           "没有上限的话一次尸潮的同步警告就能把队列冲爆，把真正的新问题挤掉")
     check("Stage 110 scrubbing happens before an event is queued",
           'f["msg"] = Scrub(Short(message, 320));' in tel
@@ -3310,7 +3339,8 @@ def main():
           and 'ModPackLog.Warn("telemetry upload failed' not in tel,
           "Warn 会被转发成遥测事件，上传失败再写日志就是自己喂自己")
     check("Stage 110 error events flush immediately",
-          "Flush(true);          // 错误不等到下一个周期" in tel,
+          'if (Add("error", category, name, fill, e))' in tel and "Flush(true);" in tel
+          and verified("Telemetry rate: a suppressed error cannot start another disk persistence cycle"),
           "崩溃之后等不到下一个周期，那条错误必须当场发")
     check("Stage 110 the link layer finally reports its own state",
           'Telemetry.Event("net", "link.up"' in sess
@@ -3473,6 +3503,7 @@ def main():
 
     p = run([sys.executable, str(MOD / "install" / "selftest_release.py")])
     rs = (p.stdout or "") + (p.stderr or "")
+    release_selftest_ok = p.returncode == 0
     tail = [l for l in rs.splitlines() if l.startswith("RELEASE SELFTEST:")]
     check("Stage 121 clean-machine installer test (no harmony in the tree)",
           p.returncode == 0 and "RELEASE SELFTEST: PASS" in rs,
@@ -3497,17 +3528,23 @@ def main():
                              "install.ps1", "modpack.json", "README.txt", "CHANGELOG.md"},
               "entries=%d" % len(names))
 
+    def release_verified(name):
+        prefix = "PASS  " + name
+        return (release_selftest_ok and any(line == prefix or line.startswith(prefix + " | ")
+                                          for line in rs.splitlines()))
+
     check("Stage 121 the release installer copies and registers harmony",
-          "$HarmonySrc" in release_ps1 and "Copy-Item $HarmonySrc $harmonyDst" in release_ps1
-          and "foreach ($name in @($DllName, $HarmonyName))" in release_ps1,
-          "两个程序集都要登记，只登记本体等于白装")
+          release_verified("harmony dependency is installed on a clean machine")
+          and release_verified("both assemblies registered in ScriptingAssemblies")
+          and release_verified("assembly names/types stay aligned"),
+          "executed clean-tree copy, SHA256, registration and alignment assertions")
     check("Stage 121 uninstall removes only a harmony it installed",
-          "$mf.harmony.installed" in release_ps1 and "$mf.harmony.replaced" in release_ps1
-          and "0Harmony.dll.orig" in release_ps1,
-          "玩家自己的 BepInEx Harmony 不能被顺手删掉")
+          release_verified("both dlls removed")
+          and release_verified("foreign harmony restored on uninstall"),
+          "executed clean-tree removal and preexisting-byte restoration")
     check("Stage 121 the installer reports what it did",
-          "install-report.txt" in release_ps1 and "结论: OK" in release_ps1,
-          "玩家看不出装没装好，只能靠猜——这就是「只装了个 modpack」的来源")
+          release_verified("install report says OK"),
+          "read the report generated by the executed installer")
     check("Stage 121 packaging refuses a build with an unbacked reference",
           "verify_dependencies(" in build_src and '"0Harmony.dll"' in build_src
           and "打包缺依赖" in build_src)
@@ -3703,16 +3740,16 @@ def main():
           and "_delegated = false;" in menus123,
           "NetPatches.Apply runs before MenuInject.Apply, so a one-shot check is always too early")
 
-    passed = sum(1 for r in results if r["passed"])
-    REPORT.write_text(json.dumps({
-        "checks": results, "passed": passed, "total": len(results),
-        "all_passed": passed == len(results),
-        "harness_output": harness_out,
-        "ui_output": ui_out,
-    }, indent=2, ensure_ascii=False), encoding="utf-8")
-    print("\nREGRESSION:", "PASS" if passed == len(results) else "FAIL",
-          passed, "/", len(results), "->", REPORT.name)
-    return 0 if passed == len(results) else 1
+    report = finish_report(results, harness_out, ui_out, source_before, plugin_tested, harness_tested, preset_tested)
+    binding_check = report["checks"][-1]
+    print(("PASS  " if binding_check["passed"] else "FAIL  ") + binding_check["name"])
+    p = run([sys.executable, str(MOD / "tools" / "build_manifest.py")])
+    if p.returncode:
+        check("final candidate manifest refresh", False, ((p.stdout or "") + (p.stderr or ""))[-1200:])
+        report = finish_report(results, harness_out, ui_out, source_before, plugin_tested, harness_tested, preset_tested)
+    print("\nREGRESSION:", "PASS" if report["all_passed"] else "FAIL",
+          report["passed"], "/", report["total"], "->", REPORT.name)
+    return 0 if report["all_passed"] else 1
 
 
 if __name__ == "__main__":

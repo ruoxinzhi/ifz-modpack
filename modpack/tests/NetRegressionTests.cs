@@ -48,8 +48,9 @@ internal static class NetRegressionTests
     {
         NetSession session = new NetSession(NetRole.Host, "net-regression");
         session.SeatFor = delegate { return owner; };
-        if (wire) Call("Wire", session);
-        session.HostOn(link, 42);
+        if (wire) { SignedHandshake.PrepareNativeWorld(); Call("Wire", session); }
+        session.AuthenticatedSeatFor = delegate { return owner; };
+        SignedHandshake.AutoHostOn(session, link, 42);
         link.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
             .I32(NetSession.ProtoVersion).Text("net-regression").Text(owner)
             .Text("").Text("").Text(owner + "-key").Build()));
@@ -69,6 +70,16 @@ internal static class NetRegressionTests
         return false;
     }
 
+    private static bool RosterReportsWar(Link link, string first, string second, bool atWar)
+    {
+        NetMessage message = link.Sent.FindLast(m => m.Type == NetMsg.Roster);
+        if (message == null) return false;
+        NetCmd.RoomState room = NetCmd.DecRoster(message.Payload);
+        bool hasPair = room.Pacts.Contains(first + "|" + second) || room.Pacts.Contains(second + "|" + first);
+        return room.Seats.Exists(peer => peer.Owner == first) && room.Seats.Exists(peer => peer.Owner == second)
+            && hasPair == atWar;
+    }
+
     private static void FeedSteamFrame(SteamLink link, uint frameId, int totalBytes)
     {
         int chunkSize = SteamBridge.ChunkBytes;
@@ -77,7 +88,7 @@ internal static class NetRegressionTests
         {
             int offset = i * chunkSize;
             int take = Math.Min(chunkSize, totalBytes - offset);
-            byte[] packet = new byte[8 + take];
+            byte[] packet = new byte[SteamLink.ChunkHeader + take];
             packet[0] = (byte)(frameId >> 24);
             packet[1] = (byte)(frameId >> 16);
             packet[2] = (byte)(frameId >> 8);
@@ -86,9 +97,19 @@ internal static class NetRegressionTests
             packet[5] = (byte)i;
             packet[6] = (byte)(chunks >> 8);
             packet[7] = (byte)chunks;
-            if (offset == 0) packet[8] = NetMsg.Snapshot;
+            for (int j = 0; j < 8; j++) packet[8 + j] = (byte)(link.ConnectionEpoch >> ((7 - j) * 8));
+            if (offset == 0) packet[SteamLink.ChunkHeader] = NetMsg.Snapshot;
             link.Consume(packet, packet.Length);
         }
+    }
+
+    private static byte[] EpochPacket(SteamLink link, byte[] legacy)
+    {
+        byte[] packet = new byte[legacy.Length + 8];
+        Buffer.BlockCopy(legacy, 0, packet, 0, 8);
+        for (int j = 0; j < 8; j++) packet[8 + j] = (byte)(link.ConnectionEpoch >> ((7 - j) * 8));
+        Buffer.BlockCopy(legacy, 8, packet, SteamLink.ChunkHeader, legacy.Length - 8);
+        return packet;
     }
 
     public static void Run(Action<string, bool, string> check)
@@ -170,9 +191,9 @@ internal static class NetRegressionTests
         previousProtocolLink.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
             .I32(NetSession.ProtoVersion - 1).Text("net-regression").Text("pre-wave-lifecycle-build").Build()));
         previousProtocol.Tick(0.01f);
-        check("network regression: a peer predating authoritative structure state is rejected before seating",
+        check("network regression: a peer predating proved colony identity is rejected before seating",
             previousProtocol.Phase == NetPhase.Dropped && previousProtocolSeats == 0,
-            "Depleted structures and exact repair costs require protocol 6 even within mod version 1.3.6");
+            "Saved colony identity proof requires protocol 7 even within mod version 1.3.6");
         previousProtocol.Dispose();
 
         Link missingIdentityLink = new Link();
@@ -200,8 +221,8 @@ internal static class NetRegressionTests
             oversizedVarRejected, "a uint32 varint cannot carry bits beyond its fifth byte");
 
         SteamLink malformedSteam = new SteamLink(77, false);
-        byte[] firstChunk = new byte[] { 0, 0, 0, 9, 0, 0, 0, 2, NetMsg.Snapshot };
-        byte[] mismatchedChunk = new byte[] { 0, 0, 0, 9, 0, 2, 0, 3, 0 };
+        byte[] firstChunk = EpochPacket(malformedSteam, new byte[] { 0, 0, 0, 9, 0, 0, 0, 2, NetMsg.Snapshot });
+        byte[] mismatchedChunk = EpochPacket(malformedSteam, new byte[] { 0, 0, 0, 9, 0, 2, 0, 3, 0 });
         bool steamChunkEscaped = false;
         try
         {
@@ -216,7 +237,7 @@ internal static class NetRegressionTests
         malformedSteam.Dispose();
 
         SteamLink emptyFrameSteam = new SteamLink(78, false);
-        byte[] emptyWorldReady = new byte[] { 0, 0, 0, 10, 0, 0, 0, 1, NetMsg.WorldReady };
+        byte[] emptyWorldReady = EpochPacket(emptyFrameSteam, new byte[] { 0, 0, 0, 10, 0, 0, 0, 1, NetMsg.WorldReady });
         emptyFrameSteam.Consume(emptyWorldReady, emptyWorldReady.Length);
         NetMessage emptyFrame;
         bool deliveredEmptyFrame = emptyFrameSteam.TryReceive(out emptyFrame);
@@ -226,7 +247,7 @@ internal static class NetRegressionTests
         emptyFrameSteam.Dispose();
 
         SteamLink closedSteamQueue = new SteamLink(80, false);
-        byte[] queuedSteamPing = new byte[] { 0, 0, 0, 1, 0, 0, 0, 1, NetMsg.Ping };
+        byte[] queuedSteamPing = EpochPacket(closedSteamQueue, new byte[] { 0, 0, 0, 1, 0, 0, 0, 1, NetMsg.Ping });
         closedSteamQueue.Consume(queuedSteamPing, queuedSteamPing.Length);
         closedSteamQueue.MarkClosed("steam peer silent");
         closedSteamQueue.Dispose();
@@ -322,7 +343,7 @@ internal static class NetRegressionTests
         city.OnActivated += delegate { cityActivations++; };
         city.OnCityInfo += delegate { city.Dispose(); };
         city.JoinOn(cityLink, 0);
-        cityLink.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter()
+        SignedHandshake.Welcome(city, cityLink.Incoming, new NetMessage(NetMsg.Welcome, new NetWriter()
             .I32(42).Text("host").I32(1).I32(2).I32(15).Text("p1").Build()));
         city.Tick(0.01f);
         check("网络回归：城市回调关闭后不重新激活", city.Phase == NetPhase.Idle
@@ -575,9 +596,32 @@ internal static class NetRegressionTests
             first.Sent.Clear();
             second.Sent.Clear();
             NetPact.SetTruce(p1.Owner, p2.Owner, false);
-            s1.OnCommand(NetCmd.EncTruceSeat(p2.Owner, true, 900));
+            first.Incoming.Enqueue(NetCmd.EncTruceSeat(p2.Owner, true, 899));
+            Call("PumpSessions", 0.01f);
+            NetMessage refused = first.Sent.FindLast(m => m.Type == NetMsg.CmdResult);
+            NetReader refusal = refused == null ? null : new NetReader(refused.Payload);
+            check("网络回归：世界基线完成前拒绝停战且不广播关系变化",
+                !s1.WorldSynchronized && refusal != null && refusal.U16() == 899 && !refusal.Bool()
+                    && !string.IsNullOrEmpty(refusal.Text()) && !NetPact.TruceBetween(p1.Owner, p2.Owner)
+                    && !Has(first.Sent, NetMsg.Roster) && !Has(second.Sent, NetMsg.Roster),
+                "明确拒绝未同步命令，关系保持交战");
+            first.Incoming.Enqueue(new NetMessage(NetMsg.WorldReady, new byte[0]));
+            second.Incoming.Enqueue(new NetMessage(NetMsg.WorldReady, new byte[0]));
+            for (int tick = 0; tick < 1000 && s1.Active && s2.Active
+                && (!s1.WorldSynchronized || !s2.WorldSynchronized); tick++) Call("PumpSessions", 0f);
+            check("网络回归：双方通过真实WorldReady完成基线后才能提交命令",
+                s1.WorldSynchronized && s2.WorldSynchronized
+                    && Has(first.Sent, NetMsg.BaselineReady) && Has(second.Sent, NetMsg.BaselineReady)
+                    && RosterReportsWar(first, p1.Owner, p2.Owner, true)
+                    && RosterReportsWar(second, p1.Owner, p2.Owner, true),
+                "两名客人先收到交战关系和基线完成标记");
+            first.Sent.Clear();
+            second.Sent.Clear();
+            first.Incoming.Enqueue(NetCmd.EncTruceSeat(p2.Owner, true, 900));
+            Call("PumpSessions", 0f);
             check("网络回归：客人停战同步给所有连接", NetPact.TruceBetween(p1.Owner, p2.Owner)
-                && Has(first.Sent, NetMsg.Roster) && Has(second.Sent, NetMsg.Roster), "双方收到roster");
+                && RosterReportsWar(first, p1.Owner, p2.Owner, false)
+                && RosterReportsWar(second, p1.Owner, p2.Owner, false), "双方收到包含实际停战关系的roster");
             NetBases.Register("net-regression-base", p1.Owner, 1f, 1f, new object());
             NetPact.SetTruce(p1.Owner, "p0", false);
             Call("HandlePeerLeft", s1, "connection lost: test");

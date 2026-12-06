@@ -78,6 +78,27 @@ namespace IFZ.ModPack
             return null;
         }
 
+        public static void Pay(int day)
+        {
+            string[] pairs = RewardFor(day);
+            if (pairs == null) return;
+            NetCoop.QueueRewards("milestone:" + day, "第 " + day + " 天里程碑", NetPeerRegistry.ActiveOwners(), pairs);
+            NetCoop.RetryRewards();
+        }
+
+        internal static void Pay(string[] pairs)
+        {
+            if (pairs == null || pairs.Length < 2) return;
+            for (int i = 0; i < Rewards.Length; i++)
+            {
+                if (Rewards[i].Length != pairs.Length) continue;
+                bool same = true; for (int p = 0; p < pairs.Length; p++) if (Rewards[i][p] != pairs[p]) same = false;
+                if (same) { Pay(Days[i]); return; }
+            }
+            NetCoop.QueueRewards("milestone:custom:" + string.Join(":", pairs), "里程碑", NetPeerRegistry.ActiveOwners(), pairs);
+            NetCoop.RetryRewards();
+        }
+
         /// <summary>One line for the room page and the HUD; empty before the first day is known.</summary>
         public static string Line(int today)
         {
@@ -95,8 +116,9 @@ namespace IFZ.ModPack
         {
             string[] reward = RewardFor(day);
             if (reward == null) return "撑过了第 " + day + " 天";
-            return "全房撑过第 " + day + " 天：每人一份补给（"
-                   + DescribeReward(reward) + "）";
+            string summary = NetCoop.RewardSummary("milestone:" + day);
+            return "全房撑过第 " + day + " 天：" + (summary.Length > 0 ? summary : "补给待发")
+                   + "（每份 " + DescribeReward(reward) + "）";
         }
 
         private static string DescribeReward(string[] pairs)

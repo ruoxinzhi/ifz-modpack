@@ -142,7 +142,7 @@ internal static class GuestFlowRegressionTests
     }
     private static void Activate(NetSession client, ConnectionJourneyRegressionTests.Link link)
     {
-        link.Incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter().I32(42).Text("host")
+        SignedHandshake.Welcome(client, link.Incoming, new NetMessage(NetMsg.Welcome, new NetWriter().I32(42).Text("host")
             .I32(0).I32(0).I32(16).Text("p1").I32(1).I32(9).Text("world").Text("room").Build()));
         client.Tick(0.01f);
     }
@@ -183,9 +183,10 @@ internal static class GuestFlowRegressionTests
             if (convoy != null)
             {
                 ushort id = new NetReader(convoy.Payload).U16();
-                link.Incoming.Enqueue(NetCmd.EncResult(id, true, "convoy sent")); client.Tick(0.01f);
-                check("Guest flow: convoy success is visible only after its host acknowledgement",
-                    NetPatches.NoticeLine().Contains("房主已确认") && NetPatches.NoticeLine().Contains("车队"),
+                link.Incoming.Enqueue(NetCmd.EncResult(id, true, "贸易提案已送达，等待对方接受")); client.Tick(0.01f);
+                check("Guest flow: trade proposal success waits for host acknowledgement and recipient acceptance",
+                    NetPatches.NoticeLine().Contains("房主已确认") && NetPatches.NoticeLine().Contains("贸易提案已发送")
+                        && NetPatches.NoticeLine().Contains("接受") && !NetPatches.NoticeLine().Contains("出发"),
                     "notice=" + NetPatches.NoticeLine());
             }
             link.Sent.Clear(); NetMenus.RecallConvoy();

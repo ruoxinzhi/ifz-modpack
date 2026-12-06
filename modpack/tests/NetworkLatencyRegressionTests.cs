@@ -121,12 +121,13 @@ internal static class NetworkLatencyRegressionTests
             using (var session = new NetSession(NetRole.Host, "latency-regression") { Diagnostic = true })
             {
                 session.SeatFor = delegate { return "p1"; };
-                session.HostOn(link, 42);
+                SignedHandshake.AutoHostOn(session, link, 42);
                 link.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
                     .I32(NetSession.ProtoVersion).Text("latency-regression").Text("guest")
                     .Text("").Text("").Text("latency-guest").Build()));
                 session.Tick(0.01f); link.Sent.Clear();
                 typeof(NetPatches).GetMethod("SendInitialState", Hidden).Invoke(null, new object[] { session });
+                for (int tick = 0; tick < 1000 && session.SendingBaseline && session.Active; tick++) session.Tick(0f);
                 int packets = 0; var joined = new HashSet<string>(); bool packetCap = true;
                 foreach (NetMessage message in link.Sent)
                 {
@@ -136,7 +137,8 @@ internal static class NetworkLatencyRegressionTests
                     foreach (GroupState group in decoded) joined.Add(group.Id);
                 }
                 check("入房同步：真实会话将两百支队伍完整拆成四包",
-                    packetCap && packets == 4 && joined.Count == 200,
+                    session.Active && session.WorldSynchronized && !session.SendingBaseline
+                        && packetCap && packets == 4 && joined.Count == 200,
                     "packets=" + packets + " received=" + joined.Count + "/200");
             }
 

@@ -22,7 +22,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -108,7 +110,9 @@ README_TXT = """IFZ.ModPack —— 安装说明
 def version():
     text = INFO.read_text(encoding="utf-8")
     m = re.search(r'public const string Version = "([^"]+)"', text)
-    return m.group(1) if m else "0.0.0"
+    if m is None:
+        raise SystemExit("missing ModPackInfo.Version in modpack/src/ModPack.cs")
+    return m.group(1)
 
 
 # 框架程序集由 Unity 的 Mono 自带，不用放进包里。
@@ -122,12 +126,13 @@ FRAMEWORK = {
 
 
 def assembly_refs(dll):
-    """DLL 里引用了哪些程序集。拿不到就返回 None（下面会退化成只报警不拦截）。"""
+    """Return assembly references, or None when metadata cannot be inspected."""
     ps = shutil.which("powershell") or shutil.which("pwsh")
     if not ps:
         return None
     script = ("[Reflection.Assembly]::ReflectionOnlyLoadFrom('%s')"
-              ".GetReferencedAssemblies() | ForEach-Object { $_.Name }" % str(dll))
+              ".GetReferencedAssemblies() | ForEach-Object { $_.Name }"
+              % str(dll.resolve()).replace("'", "''"))
     r = subprocess.run([ps, "-NoProfile", "-Command", script],
                        capture_output=True, text=True, errors="replace")
     if r.returncode != 0:
@@ -143,8 +148,7 @@ def verify_dependencies(dll, packaged):
     """
     refs = assembly_refs(dll)
     if refs is None:
-        print("[release] 警告：读不出程序集引用，跳过依赖校验")
-        return []
+        raise SystemExit("[release] cannot inspect assembly references; refusing an unverified package: " + str(dll))
     vanilla = {p.name.lower() for p in (ROOT / "binaries" / "managed").glob("*.dll")}
     shipped = {name.lower() for name in packaged}
     gaps = []
@@ -158,6 +162,55 @@ def verify_dependencies(dll, packaged):
                          "补进 stage 再打。" % ", ".join(sorted(gaps)))
     print("[release] 依赖校验通过：%d 个引用全部有落点" % len(refs))
     return refs
+
+
+class DeliveryRecoveryRequired(RuntimeError):
+    pass
+
+
+@contextmanager
+def delivery_workspace():
+    work = Path(tempfile.mkdtemp(prefix=".ifz-release-", dir=DIST))
+    preserve = False
+    try:
+        yield work
+    except DeliveryRecoveryRequired:
+        preserve = True
+        raise
+    finally:
+        if not preserve:
+            shutil.rmtree(work)
+
+
+def commit_delivery(artifacts, backup_root):
+    """Publish only complete files; restore the previous pair if a rename fails."""
+    backups = {}
+    for index, (_, target) in enumerate(artifacts):
+        if target.exists():
+            backup = backup_root / ("previous-" + str(index))
+            shutil.copy2(target, backup)
+            backups[target] = backup
+        else:
+            backups[target] = None
+    committed = []
+    try:
+        for candidate, target in artifacts:
+            os.replace(candidate, target)
+            committed.append(target)
+    except BaseException as failure:
+        problems = []
+        for target in reversed(committed):
+            try:
+                if backups[target] is None:
+                    target.unlink()
+                else:
+                    os.replace(backups[target], target)
+            except OSError as error:
+                problems.append(str(target) + ": " + str(error))
+        if problems:
+            raise DeliveryRecoveryRequired("delivery commit failed; rollback incomplete: "
+                + "; ".join(problems) + "; recovery files retained at " + str(backup_root)) from failure
+        raise
 
 
 def build():
@@ -190,40 +243,35 @@ def main():
         if not src.is_file():
             raise SystemExit("缺少 modpack/install/release/%s" % name)
 
-    stage = DIST / "stage"
-    if stage.exists():
-        shutil.rmtree(stage)
-    stage.mkdir()
-
-    shutil.copy2(BIN, stage / "IFZ.ModPack.dll")
-    shutil.copy2(HARMONY, stage / "0Harmony.dll")
-    shutil.copy2(CFG, stage / "modpack.json")
-    for name in ("install.cmd", "uninstall.cmd", "install.ps1"):
-        shutil.copy2(RELEASE_SRC / name, stage / name)
-
-    # 安装器里写死的版本号（install-record.json 用），跟着源码走，别手改两处。
-    ps1 = stage / "install.ps1"
-    ps1_text = ps1.read_text(encoding="utf-8-sig")
-    ps1_text, n_sub = re.subn(r'version\s*=\s*"[^"]*"', 'version   = "%s"' % ver,
-                              ps1_text, count=1)
-    if n_sub != 1:
-        raise SystemExit("install.ps1 里找不到 version = \"...\"，无法同步版本号")
-    ps1.write_text(ps1_text, encoding="utf-8-sig")
-
-    readme = README_TXT.replace("IFZ.ModPack —— 安装说明", "IFZ.ModPack %s —— 安装说明" % ver, 1)
-    (stage / "README.txt").write_text(readme, encoding="utf-8-sig", newline="\r\n")
-    (stage / "CHANGELOG.md").write_text(notes.read_text(encoding="utf-8"), encoding="utf-8-sig", newline="\n")
-
-    packaged = [p.name for p in stage.iterdir()]
-    verify_dependencies(stage / "IFZ.ModPack.dll", packaged)
-
     zip_path = DIST / ("IFZ.ModPack-v%s.zip" % ver)
-    if zip_path.exists():
-        zip_path.unlink()
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
-        for f in sorted(stage.iterdir()):
-            z.write(f, arcname=f.name)
-    shutil.rmtree(stage)
+    bare = DIST / "IFZ.ModPack.dll"
+    with delivery_workspace() as work:
+        stage = work / "stage"
+        stage.mkdir()
+        shutil.copy2(BIN, stage / "IFZ.ModPack.dll")
+        shutil.copy2(HARMONY, stage / "0Harmony.dll")
+        shutil.copy2(CFG, stage / "modpack.json")
+        for name in ("install.cmd", "uninstall.cmd", "install.ps1"):
+            shutil.copy2(RELEASE_SRC / name, stage / name)
+
+        # The source version owns both the package filename and installer receipt.
+        ps1 = stage / "install.ps1"
+        ps1_text = ps1.read_text(encoding="utf-8-sig")
+        ps1_text, n_sub = re.subn(r'version\s*=\s*"[^"]*"', 'version   = "%s"' % ver,
+                                  ps1_text, count=1)
+        if n_sub != 1:
+            raise SystemExit("install.ps1 里找不到 version = \"...\"，无法同步版本号")
+        ps1.write_text(ps1_text, encoding="utf-8-sig")
+        readme = README_TXT.replace("IFZ.ModPack —— 安装说明", "IFZ.ModPack %s —— 安装说明" % ver, 1)
+        (stage / "README.txt").write_text(readme, encoding="utf-8-sig", newline="\r\n")
+        (stage / "CHANGELOG.md").write_text(notes.read_text(encoding="utf-8"), encoding="utf-8-sig", newline="\n")
+        packaged = [path.name for path in stage.iterdir()]
+        verify_dependencies(stage / "IFZ.ModPack.dll", packaged)
+        candidate_zip = work / zip_path.name
+        with zipfile.ZipFile(candidate_zip, "w", zipfile.ZIP_DEFLATED) as archive:
+            for path in sorted(stage.iterdir()):
+                archive.write(path, arcname=path.name)
+        commit_delivery([(candidate_zip, zip_path), (stage / bare.name, bare)], work)
 
     size = zip_path.stat().st_size
     print("[release] %s  (%.1f KB, %d 个文件)" % (zip_path.name, size / 1024.0, len(packaged)))
@@ -232,8 +280,6 @@ def main():
 
     # 裸 DLL 一起放进 dist：游戏内更新器优先拉它（不用解包），README 里也让人能
     # 手动替换。发布时两个附件都传上去。
-    bare = DIST / "IFZ.ModPack.dll"
-    shutil.copy2(BIN, bare)
     print("[release] %s  (%.1f KB, 更新器直接取这个)"
           % (bare.name, bare.stat().st_size / 1024.0))
     return 0

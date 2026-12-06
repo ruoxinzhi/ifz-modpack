@@ -107,11 +107,14 @@ internal static class NativePopupLayoutRegressionTests
     {
         var fields = new Dictionary<FieldInfo, object>();
         var lists = new Dictionary<IList, object[]>();
+        var dictionaries = new Dictionary<IDictionary, DictionaryEntry[]>();
         foreach (Type type in new[] { typeof(DecisionPanel), typeof(NetBases), typeof(ModPackHud) })
             foreach (FieldInfo field in type.GetFields(Hidden))
                 if (!field.IsInitOnly && !field.IsLiteral) fields[field] = field.GetValue(null);
                 else if (field.IsInitOnly && field.GetValue(null) is IList list)
                 { var copy = new object[list.Count]; list.CopyTo(copy, 0); lists[list] = copy; }
+                else if (field.IsInitOnly && field.GetValue(null) is IDictionary dictionary)
+                { var copy = new DictionaryEntry[dictionary.Count]; dictionary.CopyTo(copy, 0); dictionaries[dictionary] = copy; }
         foreach (string name in new[] { "_notice", "_noticeUntil" })
         { FieldInfo field = typeof(NetPatches).GetField(name, Hidden); fields[field] = field.GetValue(null); }
         foreach (string name in new[] { "_noticeLabel", "_roomFeedback", "_roomFeedbackUntil", "_feedbackRevision" })
@@ -125,6 +128,7 @@ internal static class NativePopupLayoutRegressionTests
             Set("_view", null); Set("_current", null); Set("_recoveryCanvas", null);
             typeof(NetMenus).GetField("_noticeLabel", Hidden).SetValue(null, null);
             foreach (IList list in lists.Keys) list.Clear();
+            foreach (IDictionary dictionary in dictionaries.Keys) dictionary.Clear();
             ShortActionContext(check);
             ShortDecisionContext(check);
             NativeMeasurements(check);
@@ -142,6 +146,8 @@ internal static class NativePopupLayoutRegressionTests
             foreach (var entry in fields) entry.Key.SetValue(null, entry.Value);
             foreach (var entry in lists)
             { entry.Key.Clear(); foreach (object item in entry.Value) entry.Key.Add(item); }
+            foreach (var entry in dictionaries)
+            { entry.Key.Clear(); foreach (DictionaryEntry item in entry.Value) entry.Key.Add(item.Key, item.Value); }
         }
     }
 
@@ -451,8 +457,10 @@ internal static class NativePopupLayoutRegressionTests
         var popup = new Popup(); Bind(popup);
         NetPeerRegistry.RestoreHistory(null, Enumerable.Range(0, 9).Select(i => "p" + i).ToArray());
         NetPeerRegistry.StartHost("房主", "popup-layout-host");
-        var bases = (IList)typeof(NetBases).GetField("Bases", Hidden).GetValue(null); bases.Clear();
+        NetBases.Reset();
         for (int i = 1; i <= 8; i++) NetBases.Register("popup-old-" + i, "p" + i, i * 100, 200, null);
+        var expected = Enumerable.Range(1, 8).ToDictionary(i => i,
+            i => NetPeerRegistry.NameOf("p" + i) + " 总部（" + i * 100 + ", 200）");
         typeof(NetPatches).GetField("_hosting", Hidden).SetValue(null, true);
         int generation = (int)typeof(NetPatches).GetField("_roomGeneration", Hidden).GetValue(null);
         typeof(NetPatches).GetMethod("ShowLegacyRecovery", Hidden).Invoke(null, new object[] { null, 0, generation });
@@ -461,7 +469,7 @@ internal static class NativePopupLayoutRegressionTests
         {
             foreach (var button in popup.Buttons)
             {
-                if (button.Text.StartsWith("总部（", StringComparison.Ordinal)) seen.Add(button.Text);
+                if (expected.Values.Contains(button.Text)) seen.Add(button.Text);
                 if (button.Text.StartsWith("下一页（", StringComparison.Ordinal)) single = false;
             }
             single &= popup.Buttons.Length <= 6;
@@ -469,5 +477,50 @@ internal static class NativePopupLayoutRegressionTests
         }
         check("Native popup layout: legacy colonies use one consistent native pagination", single && seen.Count == 8, "pages=" + pages + " colonies=" + seen.Count + "/8");
         DecisionPanel.Reset();
+
+        List<NetRoom.Entry> rooms = NetRoom.Snapshot; NetRoom.Reset();
+        using (var session = new NetSession(NetRole.Host, ModPackInfo.Version) { Diagnostic = true })
+        {
+            try
+            {
+                var link = new ConnectionJourneyRegressionTests.Link();
+                session.AuthenticatedSeatFor = (name, hint, key, steam) => NetPeerRegistry.JoinAuthenticated(name, hint, key, steam)?.Owner;
+                SignedHandshake.AutoHostOn(session, link, 42, "popup-layout-recipient");
+                link.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter().I32(NetSession.ProtoVersion)
+                    .Text(ModPackInfo.Version).Text("接收玩家").Text("").Text("").Text("popup-layout-recipient").Build()));
+                session.Tick(.01f);
+                if (!session.Active) throw new InvalidOperationException("legacy popup fixture admission: " + session.Reason);
+                NetRoom.Add(session.MyOwner, session);
+                bool mapped = true; int selected = 0;
+                for (int i = 1; i <= 8; i++)
+                {
+                    DecisionPanel.Reset(); popup.ResetPopup();
+                    typeof(NetPatches).GetMethod("ShowLegacyRecovery", Hidden).Invoke(null, new object[] { null, 0, generation });
+                    int steps = 0;
+                    while (popup.Open && !popup.Buttons.Any(b => b.Text == expected[i]) && steps++ < 10)
+                        if (!popup.Press("下一页")) break;
+                    bool colony = popup.Press(expected[i]);
+                    string recipient = "接收玩家 · " + session.IdentityCode;
+                    bool player = colony && popup.Press(recipient);
+                    mapped &= player && popup.CurrentContainerLabel == "确认交还旧殖民地"
+                        && popup.Body.Contains("总部坐标 " + i * 100 + ", 200")
+                        && popup.Body.Contains("「接收玩家」") && popup.Body.Contains(session.IdentityCode)
+                        && NetBases.Find("popup-old-" + i).Owner == "p" + i;
+                    if (player) selected++;
+                }
+                check("Native popup layout: every named historical colony maps to its exact HQ and authenticated recipient",
+                    mapped && selected == 8, "mapped=" + selected + "/8; no ownership changes before confirmation");
+                NetRoom.Remove(session.MyOwner);
+                bool confirmed = popup.Press("确认交还");
+                check("Native popup layout: a stale recipient connection cannot receive the selected historical colony",
+                    confirmed && NetPatches.NoticeLine().Contains("连接已变化")
+                        && NetBases.Find("popup-old-8").Owner == "p8", "confirmation rechecks the selected live session");
+            }
+            finally
+            {
+                DecisionPanel.Reset(); NetRoom.Reset();
+                foreach (var room in rooms) NetRoom.Add(room.Owner, room.Session);
+            }
+        }
     }
 }

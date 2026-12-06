@@ -12,11 +12,13 @@ namespace IFZ.ModPack
         public string Owner;
         public string Name;
         /// <summary>
-        /// Who this seat belongs to: a Steam id, or a generated per-install id when the
-        /// game runs without Steam. Name is a label; Key is the identity. Empty only for
-        /// a seat created before its peer ever presented one.
+        /// Legacy migration hint. Never sufficient to restore a colony over the network.
         /// </summary>
         public string Key;
+        public int AuthVersion;
+        public string PublicKey;
+        public string SteamId;
+        public bool RecoverySource;
         public bool Active;
         public float JoinedAt;
         public int Drops;
@@ -91,8 +93,17 @@ namespace IFZ.ModPack
             lock (Gate)
             {
                 var owners = new List<string>();
+                HashSet<string> assets = null;
                 foreach (NetPeer peer in Seats)
-                    if (peer.Owner != "p0" && !peer.Active && string.IsNullOrEmpty(peer.Key)) owners.Add(peer.Owner);
+                    if (peer.Owner != "p0" && !peer.Active)
+                    {
+                        if (peer.RecoverySource)
+                        {
+                            if (assets == null) assets = NetCoop.RecoveryAssetOwners();
+                            if (!assets.Contains(peer.Owner)) continue;
+                        }
+                        owners.Add(peer.Owner);
+                    }
                 return owners;
             }
         }
@@ -103,12 +114,15 @@ namespace IFZ.ModPack
             lock (Gate)
             {
                 NetPeer old = OfLocked(owner), current = OfLocked(recipient);
-                if (old == null || owner == "p0" || old.Active || !string.IsNullOrEmpty(old.Key))
-                    return "该殖民地已有玩家身份或正在使用，请重新选择。";
-                if (current == null || recipient == "p0" || !current.Active || string.IsNullOrEmpty(current.Key))
+                if (old == null || owner == "p0" || old.Active || owner == recipient)
+                    return "该殖民地正在使用或不可交还，请重新选择。";
+                if (current == null || recipient == "p0" || !current.Active
+                    || current.AuthVersion != 1 || !NetIdentity.IsPublicKey(current.PublicKey))
                     return "接收玩家已离房或身份不可用，请重新选择。";
-                old.Key = current.Key; old.Name = current.Name;
-                current.Key = ""; current.Active = false;
+                old.Key = ""; old.Name = current.Name;
+                old.AuthVersion = 1; old.PublicKey = current.PublicKey; old.SteamId = current.SteamId;
+                old.RecoverySource = false; current.RecoverySource = true;
+                current.Key = current.PublicKey = current.SteamId = ""; current.AuthVersion = 0; current.Active = false;
                 NetCoop.MarkDirty();
                 return null;
             }
@@ -126,7 +140,7 @@ namespace IFZ.ModPack
                     host = new NetPeer { Owner = "p0" };
                     Seats.Insert(0, host);
                 }
-                host.Name = string.IsNullOrWhiteSpace(name) ? "房主" : name.Trim();
+                host.Name = string.IsNullOrWhiteSpace(name) ? "房主" : NormalizeName(name);
                 host.Key = key ?? ""; host.Active = true;
                 _nextSlot = Math.Max(1, _nextSlot);
                 NetCoop.MarkDirty();
@@ -142,6 +156,7 @@ namespace IFZ.ModPack
             {
                 var owners = new HashSet<string>(StringComparer.Ordinal);
                 var keys = new HashSet<string>(StringComparer.Ordinal);
+                var publicKeys = new HashSet<string>(StringComparer.Ordinal);
                 if (peers != null)
                     foreach (NetPeer peer in peers)
                     {
@@ -149,7 +164,14 @@ namespace IFZ.ModPack
                         if (Seats.Count >= MaxHistoricalPeers) throw new InvalidDataException("too many saved player identities");
                         string key = peer.Key ?? "";
                         if (key.Length > 0 && !keys.Add(key)) throw new InvalidDataException("duplicate saved player identity");
-                        Seats.Add(new NetPeer { Owner = peer.Owner, Name = peer.Name, Key = key, Drops = peer.Drops });
+                        if (peer.AuthVersion != 0 && peer.AuthVersion != 1) throw new InvalidDataException("unsupported player identity version");
+                        if (peer.AuthVersion == 1 && (!NetIdentity.IsPublicKey(peer.PublicKey) || !publicKeys.Add(peer.PublicKey)))
+                            throw new InvalidDataException("invalid saved player authentication");
+                        if (peer.AuthVersion == 0 && !string.IsNullOrEmpty(peer.PublicKey))
+                            throw new InvalidDataException("invalid legacy player authentication");
+                        Seats.Add(new NetPeer { Owner = peer.Owner, Name = NormalizeName(peer.Name), Key = key, Drops = peer.Drops,
+                            AuthVersion = peer.AuthVersion, PublicKey = peer.PublicKey ?? "", SteamId = peer.SteamId ?? "",
+                            RecoverySource = peer.RecoverySource });
                         _nextSlot = Math.Max(_nextSlot, ParseSlot(peer.Owner) + 1);
                     }
                 // Old saves contain colony owners but no identity table. Reserve those
@@ -196,9 +218,43 @@ namespace IFZ.ModPack
             }
         }
 
+        /// <summary>Only called after the session has verified possession of this public key.</summary>
+        public static NetPeer JoinAuthenticated(string name, string legacyHint, string publicKey, string steamRemote)
+        {
+            if (!NetIdentity.IsPublicKey(publicKey)) return null;
+            lock (Gate)
+            {
+                string clean = NormalizeName(name);
+                foreach (NetPeer peer in Seats)
+                    if (peer.AuthVersion == 1 && peer.PublicKey == publicKey)
+                    {
+                        if (peer.Owner == "p0" || !peer.Active && Full) return null;
+                        if (!string.IsNullOrEmpty(steamRemote) && !string.IsNullOrEmpty(peer.SteamId) && peer.SteamId != steamRemote) return null;
+                        peer.Active = true;
+                        if (peer.Name != clean) { peer.Name = clean; NetCoop.MarkDirty(); }
+                        return peer;
+                    }
+                // A real Steam transport can establish a legacy binding. A TCP payload
+                // claiming the same public Steam id cannot take this branch. Existing
+                // proved keys are changed only by the explicit host recovery action.
+                if (!string.IsNullOrEmpty(steamRemote) && steamRemote == legacyHint)
+                    foreach (NetPeer peer in Seats)
+                        if (peer.Owner != "p0" && peer.AuthVersion == 0 && peer.Key == steamRemote)
+                        {
+                            if (!peer.Active && Full) return null;
+                            peer.AuthVersion = 1; peer.PublicKey = publicKey; peer.SteamId = steamRemote;
+                            peer.Active = true; peer.Name = clean; NetCoop.MarkDirty(); return peer;
+                        }
+                NetPeer created = CreateLocked(clean, "");
+                if (created == null || created.Owner == "p0") return null;
+                created.AuthVersion = 1; created.PublicKey = publicKey; created.SteamId = steamRemote ?? "";
+                NetCoop.MarkDirty(); return created;
+            }
+        }
+
         private static NetPeer JoinLocked(string name, string key)
         {
-            string clean = string.IsNullOrEmpty(name) ? "玩家" : name.Trim();
+            string clean = NormalizeName(name);
             string id = string.IsNullOrEmpty(key) ? "" : key.Trim();
             // 1. Same identity = same person: take the old seat back, even after a
             //    rename. This is the only path allowed to reclaim an occupied seat, so
@@ -229,6 +285,11 @@ namespace IFZ.ModPack
                         return Seats[i];
                     }
             }
+            return CreateLocked(clean, id);
+        }
+
+        private static NetPeer CreateLocked(string clean, string id)
+        {
             if (Full || Seats.Count >= MaxHistoricalPeers || _nextSlot == int.MaxValue) return null;
             int slot = _nextSlot++;
             NetPeer peer = new NetPeer
@@ -355,9 +416,35 @@ namespace IFZ.ModPack
         }
 
         /// <summary>Display name for a seat, falling back to the raw owner id.</summary>
+        internal static string NormalizeName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return "玩家";
+            string trimmed = name.Trim();
+            int limit = Math.Min(trimmed.Length, 64);
+            if (limit < trimmed.Length && char.IsHighSurrogate(trimmed[limit - 1])) limit--;
+            var clean = new StringBuilder(limit);
+            for (int i = 0; i < limit; i++)
+            {
+                char c = trimmed[i];
+                if (char.IsControl(c))
+                {
+                    if (clean.Length > 0 && clean[clean.Length - 1] != ' ') clean.Append(' ');
+                }
+                else clean.Append(c);
+            }
+            string result = clean.ToString().Trim();
+            return result.Length == 0 ? "玩家" : result;
+        }
+
+        /// <summary>Display name for a seat, falling back to the raw owner id.</summary>
         public static string NameOf(string owner)
         {
-            NetPeer peer = Of(owner);
+            return DisplayNameOf(owner, Of(owner));
+        }
+
+        /// <summary>Format a known seat without repeating the registry lookup.</summary>
+        internal static string DisplayNameOf(string owner, NetPeer peer)
+        {
             string name = peer == null || string.IsNullOrEmpty(peer.Name) ? (owner ?? "?") : peer.Name;
             if (string.IsNullOrEmpty(name)) return "?";
 
@@ -393,6 +480,10 @@ namespace IFZ.ModPack
                         Owner = Seats[i].Owner,
                         Name = Seats[i].Name,
                         Key = Seats[i].Key,
+                        AuthVersion = Seats[i].AuthVersion,
+                        PublicKey = Seats[i].PublicKey,
+                        SteamId = Seats[i].SteamId,
+                        RecoverySource = Seats[i].RecoverySource,
                         Active = Seats[i].Active,
                         JoinedAt = Seats[i].JoinedAt,
                         Drops = Seats[i].Drops

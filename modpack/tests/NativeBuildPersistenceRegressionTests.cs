@@ -712,6 +712,8 @@ public static class NativeBuildPersistenceRegressionTests
             type.GetField("Native").SetValue(seat, true);
             type.GetField("Controller").SetValue(seat, Rooms);
             type.GetField("Container").SetValue(seat, Rooms.Container);
+            Set(typeof(NetTreasury), "_resourceIdType", typeof(Gameplay.GameResources.ResourceID));
+            Set(typeof(NetTreasury), "_getQuantity", Rooms.Container.GetType().GetMethod("GetResourceQuantity"));
         }
 
         public NativeStructure Start(string id, float x, float z)

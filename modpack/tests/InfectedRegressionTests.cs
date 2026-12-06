@@ -77,6 +77,8 @@ public static class InfectedRegressionTests
         {
             Resources.All[typeof(Zenject.SceneContext)] = new UnityEngine.Object[] { scene };
             GameBridge.ClearResolveCache(); NetGroups.Reset(); NetHorde.Reset(); NetHorde.Bind();
+            set("_harmony", new HarmonyLib.Harmony("ifz.audit.infected-guest"));
+            set("_suppress", true);
             var drafts = new Drafts();
             set("_groupsConfig", drafts);
             set("_getDraftByName", typeof(Drafts).GetMethod("GetDraftByName"));

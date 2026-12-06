@@ -10,6 +10,7 @@ namespace IFZ.ModPack
         public string Id;
         public float Hp01;   // 0..1 of MaxHp
         public bool Dead;
+        public bool NativeDeath;
     }
 
     /// <summary>
@@ -35,6 +36,18 @@ namespace IFZ.ModPack
         public static float ChangeEpsilon = 0.01f;
         /// <summary>Correct any drift with a full pass this often (real seconds).</summary>
         public static float FullResyncSeconds = 8f;
+        private static readonly int MaxPendingDeaths = 32768;
+
+        private static readonly string HarmonyId = "ifz.modpack.net.combat";
+        private static HarmonyLib.Harmony _harmony;
+        private static MethodInfo _deathHook;
+        private static Type _deathControllerType;
+        private static readonly Queue<string> PendingDeaths = new Queue<string>();
+        private static readonly HashSet<string> PendingDeathIds = new HashSet<string>(StringComparer.Ordinal);
+        private static readonly List<string> DeathTombstones = new List<string>();
+        private static readonly HashSet<string> DeathTombstoneIds = new HashSet<string>(StringComparer.Ordinal);
+        private static readonly HashSet<string> ReceivedResidentDeaths = new HashSet<string>(StringComparer.Ordinal);
+        private static bool _terminalHistoryOverflow;
 
         private static Type _characterType;
         private static PropertyInfo _health;
@@ -61,13 +74,22 @@ namespace IFZ.ModPack
         private static int _fullPassRemaining;
 
         public static bool Bound { get { return _bound; } }
+        public static bool DeathCaptureReady { get { return _bound && _harmony != null; } }
+        public static string HostAdmissionRefusal
+        {
+            get
+            {
+                if (_terminalHistoryOverflow) return "combat death history exceeded; reopen the room";
+                return DeathCaptureReady ? null : "native resident death capture unavailable: " + _why;
+            }
+        }
         public static string Unavailable { get { return _why; } }
         public static int Sent { get { return _sent; } }
         public static int Applied { get { return _applied; } }
         public static int Deaths { get { return _deaths; } }
-
         public static bool Bind()
         {
+            _bound = false;
             _why = "";
             try
             {
@@ -98,6 +120,7 @@ namespace IFZ.ModPack
                 _bound = _id != null && _hp != null && _maxHp != null
                          && _setHp != null && _kill != null;
                 if (!_bound) _why = "health spine incomplete";
+                else InstallDeathCapture();
                 return _bound;
             }
             catch (Exception e)
@@ -118,9 +141,67 @@ namespace IFZ.ModPack
             return null;
         }
 
+        private static void InstallDeathCapture()
+        {
+            _deathControllerType = ReflectionUtil.FindType("Controllers.CharacterLogic.CitizensController");
+            MethodInfo target = null;
+            if (_deathControllerType != null)
+                foreach (MethodInfo method in _deathControllerType.GetMethods(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    ParameterInfo[] parameters = method.GetParameters();
+                    if (method.Name == "RemoveCitizen" && parameters.Length == 1
+                        && parameters[0].ParameterType.IsAssignableFrom(_characterType))
+                    { target = method; break; }
+                }
+            if (_harmony != null && target == _deathHook) return;
+            RemoveDeathCapture();
+            if (target == null) { _why = "native resident removal boundary unavailable"; return; }
+            var harmony = new HarmonyLib.Harmony(HarmonyId);
+            try
+            {
+                harmony.Patch(target, new HarmonyLib.HarmonyMethod(typeof(NetCombat).GetMethod(
+                    "ResidentRemovalPrefix", BindingFlags.NonPublic | BindingFlags.Static)), null);
+                _deathHook = target; _harmony = harmony;
+            }
+            catch (Exception e)
+            {
+                harmony.UnpatchAll(HarmonyId);
+                _why = "character death capture: " + e.Message; ModPackLog.Warn(_why);
+            }
+        }
+
+        private static void RemoveDeathCapture()
+        {
+            if (_harmony != null) _harmony.UnpatchAll(HarmonyId);
+            _harmony = null; _deathHook = null;
+        }
+
+        // Native death removes every roster entry and destroys the wrapper before the
+        // next poll. Capture the identity here; roster disappearance is never a death.
+        private static void ResidentRemovalPrefix(object __0)
+        {
+            if (!_bound || !NetPatches.Hosting || !NetPatches.WorldAuthority) return;
+            CombatState state = Describe(__0);
+            if (state == null || !state.Dead || state.Hp01 > 0f || DeathTombstoneIds.Contains(state.Id)) return;
+            if (DeathTombstones.Count >= MaxPendingDeaths)
+            {
+                _terminalHistoryOverflow = true;
+                ModPackLog.Warn("combat death backlog exceeded; ending guest synchronization");
+                foreach (NetRoom.Entry peer in NetRoom.Snapshot)
+                    peer.Session.Disconnect("combat death backlog exceeded");
+                return;
+            }
+            PendingDeaths.Enqueue(state.Id); PendingDeathIds.Add(state.Id);
+            DeathTombstones.Add(state.Id); DeathTombstoneIds.Add(state.Id);
+        }
+
+        private static CombatState DeathState(string id)
+        { return new CombatState { Id = id, Hp01 = 0f, Dead = true, NativeDeath = true }; }
+
         public static void Unbind()
         {
             _bound = false;
+            RemoveDeathCapture();
             Reset();
             _why = "unbound";
         }
@@ -129,6 +210,9 @@ namespace IFZ.ModPack
         {
             LastHp.Clear();
             LastDead.Clear();
+            PendingDeaths.Clear(); PendingDeathIds.Clear();
+            DeathTombstones.Clear(); DeathTombstoneIds.Clear();
+            ReceivedResidentDeaths.Clear(); _terminalHistoryOverflow = false;
             _cursor = 0;
             _sent = _applied = _deaths = 0;
             _lastFull = -999f;
@@ -164,26 +248,63 @@ namespace IFZ.ModPack
         {
             var result = new List<CombatState>();
             if (!_bound) return result;
+            var tombstones = new HashSet<string>(DeathTombstoneIds, StringComparer.Ordinal);
+            foreach (string id in DeathTombstones) result.Add(DeathState(id));
             IList<object> all = NetUnits.CombatRoster();
             if (all == null) return result;
             for (int i = 0; i < all.Count; i++)
             {
                 CombatState state = Describe(all[i]);
-                if (state == null) continue;
+                if (state == null || tombstones.Contains(state.Id)) continue;
                 result.Add(state);
             }
             _sent += result.Count;
             return result;
         }
 
+        /// <summary>Private newcomer state, without acknowledging room broadcast wounds.</summary>
+        public static IEnumerable<NetMessage> BaselineStream()
+        {
+            if (!_bound) yield break;
+            var deaths = new List<string>(DeathTombstones);
+            var deathIds = new HashSet<string>(deaths, StringComparer.Ordinal);
+            var roster = new List<object>(NetUnits.CombatRoster());
+            var batch = new List<CombatState>(); int examined = 0;
+            int cap = Math.Min(ushort.MaxValue, Math.Max(1, MaxPerTick));
+            foreach (string id in deaths)
+            {
+                batch.Add(DeathState(id));
+                if (batch.Count == cap)
+                { _sent += batch.Count; yield return NetCmd.EncCombat(batch); batch.Clear(); }
+                if (++examined == 128) { examined = 0; yield return null; }
+            }
+            foreach (object character in roster)
+            {
+                CombatState state = Describe(character);
+                if (state != null && !deathIds.Contains(state.Id)) batch.Add(state);
+                if (batch.Count == cap)
+                { _sent += batch.Count; yield return NetCmd.EncCombat(batch); batch.Clear(); }
+                if (++examined == 128) { examined = 0; yield return null; }
+            }
+            if (batch.Count > 0) { _sent += batch.Count; yield return NetCmd.EncCombat(batch); }
+        }
+
         /// <summary>Same walk over an explicit roster; the host passes the live one.</summary>
         public static List<CombatState> CollectFrom(IList<object> all)
         {
             var result = new List<CombatState>();
-            if (!_bound || all == null) return result;
-            if (all.Count == 0)
+            if (!_bound) return result;
+            int cap = Math.Min(ushort.MaxValue, Math.Max(1, MaxPerTick));
+            var terminal = new HashSet<string>(StringComparer.Ordinal);
+            while (PendingDeaths.Count > 0 && result.Count < cap)
+            {
+                string id = PendingDeaths.Dequeue(); PendingDeathIds.Remove(id); terminal.Add(id);
+                LastHp[id] = 0f; LastDead.Add(id); result.Add(DeathState(id));
+            }
+            if (all == null || all.Count == 0)
             {
                 _cursor = 0; _fullPassPending = false; _fullPassRemaining = 0;
+                _sent += result.Count;
                 return result;
             }
 
@@ -201,10 +322,11 @@ namespace IFZ.ModPack
             int examined = 0;
             int budget = ExaminationBudget(all.Count, MaxExaminedPerTick);
             if (full) budget = Math.Min(budget, _fullPassRemaining);
-            for (; examined < budget && result.Count < MaxPerTick; examined++)
+            for (; examined < budget && result.Count < cap; examined++)
             {
                 CombatState state = Describe(all[(start + examined) % all.Count]);
-                if (state == null) continue;
+                if (state == null || DeathTombstoneIds.Contains(state.Id) || PendingDeathIds.Contains(state.Id)
+                    || terminal.Contains(state.Id)) continue;
 
                 float last;
                 bool had = LastHp.TryGetValue(state.Id, out last);
@@ -230,6 +352,7 @@ namespace IFZ.ModPack
 
         private static CombatState Describe(object character)
         {
+            if (!GameBridge.Alive(character)) return null;
             try
             {
                 string id = _id.GetValue(character, null) as string;
@@ -272,6 +395,12 @@ namespace IFZ.ModPack
             {
                 CombatState state = states[i];
                 if (state == null || string.IsNullOrEmpty(state.Id)) continue;
+                if (state.Dead && state.NativeDeath)
+                {
+                    if (ReceivedResidentDeaths.Count >= MaxPendingDeaths && !ReceivedResidentDeaths.Contains(state.Id))
+                        throw new InvalidOperationException("resident death history exceeded");
+                    ReceivedResidentDeaths.Add(state.Id);
+                }
                 object character = lookup(state.Id);
                 if (character == null) continue;
                 object health;
@@ -285,9 +414,19 @@ namespace IFZ.ModPack
                 }
                 catch (Exception) { continue; }
                 if (max <= 0f) continue;
+                if (!state.Dead && ReceivedResidentDeaths.Contains(state.Id)) continue;
 
                 if (state.Dead)
                 {
+                    if (state.NativeDeath)
+                    {
+                        try
+                        {
+                            string actualId = _id.GetValue(character, null) as string;
+                            if (!string.Equals(actualId, state.Id, StringComparison.Ordinal)) continue;
+                        }
+                        catch (Exception) { continue; }
+                    }
                     if (local > 0.01f && Kill(health)) _deaths++;
                     touched++;
                     continue;
@@ -295,7 +434,7 @@ namespace IFZ.ModPack
 
                 float want = state.Hp01 * max;
                 if (local > want + 0.5f)
-                    Damage(health, local - want);
+                    Damage(health, local - want, want);
                 else if (want > local + 0.5f)
                     Set(health, want);
                 else
@@ -309,6 +448,15 @@ namespace IFZ.ModPack
             return touched;
         }
 
+        internal static bool ResidentDeathReceived(string id)
+        { return id != null && ReceivedResidentDeaths.Contains(id); }
+
+        internal static void ApplyResidentDeath(string id, object character)
+        {
+            if (!_bound || !ResidentDeathReceived(id) || !GameBridge.Alive(character)) return;
+            ApplyTo(new List<CombatState> { DeathState(id) }, ignored => character);
+        }
+
         private static bool Kill(object health)
         {
             try
@@ -320,13 +468,13 @@ namespace IFZ.ModPack
             catch (Exception) { return false; }
         }
 
-        private static void Damage(object health, float amount)
+        private static void Damage(object health, float amount, float targetHp)
         {
             try
             {
                 if (_subtractHp == null)
                 {
-                    _setHp.Invoke(health, new object[] { 0f });
+                    _setHp.Invoke(health, new object[] { targetHp });
                     return;
                 }
                 if (_subtractHp.GetParameters().Length == 2)

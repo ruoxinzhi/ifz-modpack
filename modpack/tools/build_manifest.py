@@ -2,8 +2,12 @@
 import hashlib
 import json
 import re
+import sys
 from datetime import datetime
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from verification_inputs import candidate_snapshot, read_report, report_summary
 
 ROOT = Path(__file__).resolve().parents[2]
 MOD = ROOT / "modpack"
@@ -34,8 +38,7 @@ def verified_build():
 
 
 def load(name):
-    p = IDX / name
-    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    return read_report(IDX / name)
 
 
 def count(pattern):
@@ -46,13 +49,33 @@ def main():
     presets = load("preset-validation.json")
     summary = load("summary.json")
     selfreport = MOD / "install" / "selftest-report.json"
-    selftest = json.loads(selfreport.read_text(encoding="utf-8")) if selfreport.exists() else {}
+    selftest = read_report(selfreport)
     regreport = MOD / "tests" / "regression-report.json"
-    regression = json.loads(regreport.read_text(encoding="utf-8")) if regreport.exists() else {}
-    runtime_checks = [check for check in regression.get("checks", [])
-                      if check.get("name", "").startswith("C# runtime harness")]
-    runtime_verified = (bool(runtime_checks)
+    regression = read_report(regreport)
+    current = candidate_snapshot(ROOT, include_harness=True)
+    installer_current = dict(current)
+    installer_current.pop("harness_sha256", None)
+    installer_current.pop("preset_report_sha256", None)
+    regression_summary = report_summary(regression, current)
+    installer_summary = report_summary(selftest, installer_current)
+    checks = regression.get("checks")
+    runtime_checks = ([check for check in checks if isinstance(check, dict)
+                       and str(check.get("name", "")).startswith("C# runtime harness")]
+                      if isinstance(checks, list) else [])
+    runtime_verified = (regression_summary["freshness"]["matches_candidate"]
+                        and bool(runtime_checks)
                         and all(check.get("passed") is True for check in runtime_checks))
+    current_checks = (checks if regression_summary["freshness"]["matches_candidate"]
+                      and isinstance(checks, list) else [])
+    compiled_verified = any(check.get("name") == "net472 plugin compile"
+                            and check.get("passed") is True for check in current_checks)
+    override_count, patch_count = presets.get("override_rules"), presets.get("patch_rules")
+    preset_count = (override_count + patch_count if type(override_count) is int
+                    and type(patch_count) is int and override_count >= 0 and patch_count >= 0 else None)
+    preset_errors = presets.get("validation_errors")
+    presets_verified = (preset_count is not None and preset_errors == []
+                        and any(check.get("name") == "preset generator"
+                                and check.get("passed") is True for check in current_checks))
     dll = MOD / "bin" / "IFZ.ModPack.dll"
     harmony = MOD / "deps" / "harmony" / "lib" / "net472" / "0Harmony.dll"
 
@@ -70,16 +93,15 @@ def main():
             "compat_gate": "python modpack/tools/compat_check.py",
         },
         "verification": {
-            "compiled": dll.exists(),
+            "compiled": compiled_verified,
+            "plugin_present": dll.is_file(),
             "compiler": "localized .NET 8.0.427 SDK Roslyn, net472, C# 7.3",
-            "preset_rules_validated": presets.get("override_rules", 0) + presets.get("patch_rules", 0),
-            "preset_validation_errors": presets.get("validation_errors", []),
-            "installer_selftest": selftest,
-            "regression_gate": {
-                "passed": regression.get("passed"),
-                "total": regression.get("total"),
-                "all_passed": regression.get("all_passed"),
-            },
+            "preset_rules_validated": preset_count if presets_verified else None,
+            "preset_validation_errors": preset_errors if presets_verified else None,
+            "historical_preset_validation": {"rules": preset_count, "errors": preset_errors},
+            "candidate": current,
+            "installer_selftest": installer_summary,
+            "regression_gate": regression_summary,
             "csharp_runtime_harness": {
                 "passed": runtime_verified,
                 "report": "modpack/tests/regression-report.json",
@@ -88,7 +110,7 @@ def main():
             "runtime_game_test": "NOT PERFORMED - requires launching the game",
         },
         "artifacts": {
-            "plugin_dll": {"path": "modpack/bin/IFZ.ModPack.dll", "sha256": sha(dll) if dll.exists() else None},
+            "plugin_dll": {"path": "modpack/bin/IFZ.ModPack.dll", "sha256": current["plugin_sha256"]},
             "harmony_dll": {"path": "modpack/deps/harmony/lib/net472/0Harmony.dll",
                             "sha256": sha(harmony) if harmony.exists() else None},
             "source_files": count("src/*.cs"),
@@ -105,7 +127,7 @@ def main():
             "tools": "compile.py, build_presets.py, extract_fields.py, build_manifest.py, "
                      "compat_check.py (game-update gate); ../tools/refresh_game.py syncs a new game build",
             "tests": "run_regression.py + UnityStubs.cs + RuntimeHarness.cs (real C# runtime checks)",
-            "optional": "BepInExEntry.cs.example - fallback loader if Unity ignores ScriptingAssemblies.json",
+            "optional": "BepInExEntry.cs - compiled against installed BepInEx 5 by install.py --bepinex",
         },
         "how_to_use": [
             "python modpack/install/install.py --dry-run",
@@ -126,7 +148,8 @@ def main():
     (MOD / "manifest.json").write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
     print("manifest written:", manifest["verification"]["preset_rules_validated"], "validated rules,",
-          "selftest", selftest.get("passed"), "/", selftest.get("total"))
+          "selftest", installer_summary["passed"], "/", installer_summary["total"],
+          "-", installer_summary["freshness"]["reason"])
 
 
 if __name__ == "__main__":

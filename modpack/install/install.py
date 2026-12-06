@@ -15,14 +15,22 @@ import argparse
 import base64
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
+import tempfile
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
 MOD = Path(__file__).resolve().parents[1]
-PLUGIN = "IFZ.ModPack 1.3.5"
+_version = re.search(r'public const string Version = "([^"]+)"',
+                     (MOD / "src" / "ModPack.cs").read_text(encoding="utf-8"))
+if _version is None:
+    raise SystemExit("missing ModPackInfo.Version in modpack/src/ModPack.cs")
+PLUGIN = "IFZ.ModPack " + _version.group(1)
+ADAPTER_NAME = "IFZ.ModPack.BepInEx.dll"
 GAME_FOLDER = "Infection Free Zone"
 # Where Steam usually puts the game; the first one that exists wins.
 GAME_CANDIDATES = [
@@ -82,7 +90,7 @@ def paths(game):
         "manifest": game / "IFZ.ModPack" / MANIFEST,
         # BepInEx layout (industry-standard plugin loading)
         "bepinex_dir": game / "BepInEx",
-        "bepinex_core": game / "BepInEx" / "BepInEx.dll",
+        "bepinex_core": game / "BepInEx" / "core" / "BepInEx.dll",
         "doorstop": [game / "winhttp.dll", game / "version.dll"],
         "plugins": game / "BepInEx" / "plugins" / "IFZ.ModPack",
         "plugins_manifest": game / "BepInEx" / "plugins" / "IFZ.ModPack" / MANIFEST,
@@ -152,12 +160,12 @@ def install_inputs(args, p):
         if not dll.is_file():
             raise SystemExit("missing build output: " + str(dll))
         dll.read_bytes()
-    if args.bepinex:
-        return [], []
     cfg = PROFILE_FILES[args.profile]
     if not cfg.is_file():
         raise SystemExit("missing profile: " + str(cfg))
     read_json(cfg)
+    if args.bepinex:
+        return [], []
     for key in ("scripting", "init"):
         validate_boot_json(p[key], p[key].read_bytes())
     overlay = MOD / "data" / ("Biomes-aggressive" if args.profile == "performance-first" else "Biomes")
@@ -228,13 +236,18 @@ def install(args):
     if manifest_path.exists() and not args.force and not args.dry_run:
         raise SystemExit("already installed. Use --force or --uninstall.\nmanifest: " + str(manifest_path))
     inputs = install_inputs(args, p)
-    rollback = (prepare_uninstall(args) if not args.bepinex and args.force
+    adapter = build_bepinex_adapter(p) if args.bepinex else None
+    rollback = (prepare_uninstall(args) if args.force
                 and not args.dry_run and manifest_path.exists() else None)
     targets = [manifest_path]
     for dll in DLLS:
         targets.extend([(p["plugins"] if args.bepinex else p["managed"]) / dll.name,
                         p["backup"] / ("plugins" if args.bepinex else "Managed") / dll.name])
-    if not args.bepinex:
+    if args.bepinex:
+        targets.extend([p["plugins"] / ADAPTER_NAME,
+                        p["backup"] / "plugins" / ADAPTER_NAME,
+                        p["mod_dir"] / "modpack.json", p["backup"] / "modpack.json"])
+    else:
         targets.extend([p["scripting"], p["init"], p["backup"] / p["scripting"].name,
                         p["backup"] / p["init"].name, p["mod_dir"] / "modpack.json",
                         p["backup"] / "modpack.json"])
@@ -242,13 +255,13 @@ def install(args):
             targets.extend([p["biomes"] / src.name, p["backup"] / "Biomes" / src.name])
         for src in inputs[1]:
             targets.extend([p["mod_dir"] / "assets" / src.name, p["backup"] / "assets" / src.name])
-        if rollback is not None:
-            targets.extend(Path(a["dst"]) for a, _ in rollback[2])
+    if rollback is not None:
+        targets.extend(Path(a["dst"]) for a, _ in rollback[2])
     with installation_transaction(targets, args.dry_run):
         if rollback is not None:
             uninstall(args, rollback)
         if args.bepinex:
-            install_bepinex(args, p)
+            install_bepinex(args, p, adapter)
         else:
             install_user_assemblies(args, p, inputs)
 
@@ -376,7 +389,38 @@ def install_user_assemblies(args, p, inputs):
     print("If the log is missing, the assembly was not loaded - see the delivery notes for the BepInEx fallback.")
 
 
-def install_bepinex(args, p):
+def build_bepinex_adapter(p):
+    """Compile against this game's installed framework without changing its files."""
+    root = MOD.parent
+    sdk = root / "tools" / "dotnet-sdk"
+    compiler = next((sdk / "sdk").glob("*/Roslyn/bincore/csc.dll"), None)
+    framework = MOD / "deps" / "ref472" / "build" / ".NETFramework" / "v4.7.2"
+    source = MOD / "optional" / "BepInExEntry.cs"
+    references = [framework / name for name in ("mscorlib.dll", "System.dll")]
+    references += [p["bepinex_core"], DLLS[0],
+                   p["managed"] / "UnityEngine.dll",
+                   p["managed"] / "UnityEngine.CoreModule.dll"]
+    missing = [str(path) for path in [sdk / "dotnet.exe", source] + references
+               if not path.is_file()]
+    if compiler is None or missing:
+        raise SystemExit("cannot build BepInEx 5 bootstrap; missing compiler/references:\n  "
+                         + "\n  ".join(missing or [str(sdk / "sdk")]))
+    with tempfile.TemporaryDirectory(prefix="ifz-bepinex-build-") as directory:
+        output = Path(directory) / ADAPTER_NAME
+        command = [str(sdk / "dotnet.exe"), str(compiler), "/noconfig", "/nostdlib+",
+                   "/target:library", "/langversion:7.3", "/optimize+", "/deterministic+",
+                   "/nowarn:1701,1702", "/out:" + str(output)]
+        command += ["/r:" + str(path) for path in references]
+        command.append(str(source))
+        result = subprocess.run(command, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace")
+        if result.returncode or not output.is_file():
+            raise SystemExit("BepInEx 5 (Unity Mono) bootstrap compilation failed; no game files changed.\n"
+                             + ((result.stdout or "") + (result.stderr or ""))[-4000:])
+        return output.read_bytes()
+
+
+def install_bepinex(args, p, adapter):
     require_bepinex(p)
     if p["plugins_manifest"].exists() and not args.force and not args.dry_run:
         raise SystemExit("already installed (BepInEx mode). Use --force or --uninstall.\n"
@@ -402,9 +446,27 @@ def install_bepinex(args, p):
         actions.append({"kind": "copy", "dst": str(dst), "backup": bak, "existed": existed})
         print(("DRY  " if dry else "OK   ") + "plugin -> " + str(dst))
 
-    # 2. config + HUD art are NO LONGER copied here - they are embedded in the DLL and
-    #    released at runtime by EmbeddedResources. Install = drop the two DLLs into plugins.
-    print("SKIP config/art (embedded, auto-released on first run)")
+    dst = p["plugins"] / ADAPTER_NAME
+    existed = dst.exists()
+    bak = backup(dst, p["backup"], "plugins/" + ADAPTER_NAME, dry, actions) if existed else None
+    if not dry:
+        dst.write_bytes(adapter)
+    actions.append({"kind": "copy", "dst": str(dst), "backup": bak, "existed": existed})
+    print(("DRY  " if dry else "OK   ") + "BepInEx bootstrap -> " + str(dst))
+
+    config = p["mod_dir"] / "modpack.json"
+    if not config.exists() or args.sync_config:
+        existed = config.exists()
+        bak = backup(config, p["backup"], "modpack.json", dry, actions) if existed else None
+        if not dry:
+            config.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(PROFILE_FILES[args.profile], config)
+        actions.append({"kind": "copy", "dst": str(config), "backup": bak,
+                        "existed": existed, "keep_on_uninstall": True})
+        print(("DRY  " if dry else "OK   ") + "config (" + args.profile + ") -> " + str(config))
+    else:
+        print("KEEP existing config " + str(config))
+    print("SKIP art (embedded, auto-released on first run)")
 
     # Biome overlays are NOT handled here: they are loader-independent install.py payloads
     # and the game reads StreamingAssets/Biomes before our Init runs (timing-sensitive).
@@ -440,31 +502,21 @@ def verify_bepinex(args):
         "bepinex_framework": framework,
         "installed": p["plugins_manifest"].exists(),
         "dlls": {d.name: (p["plugins"] / d.name).exists() for d in DLLS},
+        "bootstrap": (p["plugins"] / ADAPTER_NAME).is_file(),
         "config": (p["mod_dir"] / "modpack.json").exists(),
     }
     if report["installed"]:
         report["profile"] = read_json(p["plugins_manifest"]).get("profile")
     print(json.dumps(report, indent=2, ensure_ascii=False))
-    # config is released at runtime from the DLL; its absence at install time is expected.
-    ok = framework and report["installed"] and all(report["dlls"].values())
+    ok = (framework and report["installed"] and all(report["dlls"].values())
+          and report["bootstrap"] and report["config"])
     print("VERIFY:", "PASS" if ok else "INCOMPLETE")
     return 0 if ok else 2
 
 
 def uninstall_bepinex(args):
-    p = paths(args.game)
-    plugins = p["plugins"]
-    runtime = p["mod_dir"]
-    if not plugins.exists() and not runtime.exists():
-        raise SystemExit("nothing to uninstall (BepInEx mode): "
-                         + str(plugins) + " and " + str(runtime) + " are absent")
-    if plugins.exists():
-        shutil.rmtree(plugins)
-        print("removed " + str(plugins))
-    if runtime.exists():
-        shutil.rmtree(runtime)
-        print("removed " + str(runtime) + " (runtime-released config/art)")
-    print("UNINSTALLED (BepInEx mode). BepInEx framework left intact.")
+    uninstall(args)
+    print("BepInEx framework, player settings and unrecorded files left intact.")
 
 
 def prepare_uninstall(args):
@@ -473,7 +525,11 @@ def prepare_uninstall(args):
     if not manifest_path.exists():
         raise SystemExit("no installation manifest found at " + str(manifest_path))
     manifest = read_json(manifest_path)
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("actions"), list):
+        raise SystemExit("rollback ABORTED - invalid installation manifest: " + str(manifest_path))
     actions = manifest.get("actions", [])
+    if not all(isinstance(action, dict) for action in actions):
+        raise SystemExit("rollback ABORTED - invalid installation actions: " + str(manifest_path))
     restorable = [a for a in actions if not a.get("keep_on_uninstall")]
     critical = {str(p["scripting"]).lower(), str(p["init"]).lower()}
 
@@ -486,6 +542,11 @@ def prepare_uninstall(args):
         dst = str(a.get("dst", ""))
         bak = a.get("backup")
         try:
+            # A copied/moved game tree still contains absolute paths in old receipts.
+            # Never apply that receipt to a different installation or follow links out.
+            Path(dst).resolve().relative_to(p["game"].resolve())
+            if bak:
+                Path(bak).resolve().relative_to(p["backup"].resolve())
             original = None
             if a.get("original_b64") is not None:
                 original = base64.b64decode(a["original_b64"], validate=True)
@@ -516,25 +577,29 @@ def prepare_uninstall(args):
 def uninstall(args, rollback=None):
     p = paths(args.game)
     manifest_path, actions, prepared = rollback if rollback is not None else prepare_uninstall(args)
+    if args.dry_run:
+        print("DRY RUN COMPLETE - would restore " + str(len(prepared)) + " recorded changes; nothing was written.")
+        return
     critical = {str(p["scripting"]).lower(), str(p["init"]).lower()}
     restored = 0
-    for a, original in reversed(prepared):
-        dst = Path(a["dst"])
-        if original is not None:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes(original)
-            restored += 1
-        elif not a.get("existed"):
-            # Only files the installer created (DLLs / overlays) may be removed, and
-            # never the two Unity boot manifests.
-            if str(dst).lower() in critical:
-                raise SystemExit("rollback ABORTED - refusing to delete " + str(dst))
-            if dst.exists():
-                dst.unlink()
+    targets = [Path(action["dst"]) for action, _ in prepared] + [manifest_path]
+    with installation_transaction(targets, False):
+        for a, original in reversed(prepared):
+            dst = Path(a["dst"])
+            if original is not None:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(original)
                 restored += 1
-        else:
-            raise SystemExit("rollback ABORTED - pre-existing file has no backup: " + str(dst))
-    manifest_path.unlink()
+            elif not a.get("existed"):
+                # Only recorded installer-created files may be removed.
+                if str(dst).lower() in critical:
+                    raise SystemExit("rollback ABORTED - refusing to delete " + str(dst))
+                if dst.exists():
+                    dst.unlink()
+                    restored += 1
+            else:
+                raise SystemExit("rollback ABORTED - pre-existing file has no backup: " + str(dst))
+        manifest_path.unlink()
     kept = len(actions) - len(prepared)
     print("ROLLED BACK " + str(restored) + "/" + str(len(prepared)) + " changes"
           + (" (" + str(kept) + " kept by design)" if kept else "") + ".")
@@ -579,8 +644,8 @@ def main():
     ap.add_argument("--uninstall", action="store_true")
     ap.add_argument("--verify", action="store_true")
     ap.add_argument("--bepinex", action="store_true",
-                   help="load via BepInEx/plugins (industry standard): only copies the two "
-                        "DLLs into BepInEx/plugins/IFZ.ModPack, no Managed/JSON edits")
+                   help="load via BepInEx 5 (Unity Mono): builds the loader adapter and copies "
+                        "the plugin into BepInEx/plugins/IFZ.ModPack, no Managed/JSON edits")
     args = ap.parse_args()
     if args.game is None:
         args.game = detect_game()

@@ -29,13 +29,15 @@ internal static class ChatReceiptRegressionTests
             NetPeer second = NetPeerRegistry.Join("same name", "chat-receipt-second");
             Set("_s", new MultiplayerSection { PlayerName = "host" });
             Set("_hosting", true);
+            SignedHandshake.PrepareNativeWorld();
             var firstLink = new ConnectionJourneyRegressionTests.Link();
             var secondLink = new ConnectionJourneyRegressionTests.Link();
             using (var host = new NetSession(NetRole.Host, ModPackInfo.Version) { Diagnostic = true })
             using (var other = new NetSession(NetRole.Host, ModPackInfo.Version) { Diagnostic = true })
             {
                 Wire(host); host.OnActivated = null; host.SeatFor = (name, identity) => first.Owner;
-                host.HostOn(firstLink, 42);
+                host.AuthenticatedSeatFor = delegate { return first.Owner; };
+                SignedHandshake.AutoHostOn(host, firstLink, 42);
                 firstLink.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
                     .I32(NetSession.ProtoVersion).Text(ModPackInfo.Version).Text(first.Name)
                     .Text("").Text("").Text("chat-receipt-first").Build()));
@@ -64,7 +66,7 @@ internal static class ChatReceiptRegressionTests
 
                 firstLink.Sent.Clear(); NetChat.Reset();
                 Dispatch(host, new NetMessage(NetMsg.Chat, new NetWriter().Text("legacy message").Build()));
-                check("Chat receipt: protocol 6 legacy guests can chat without requesting an unknown receipt",
+                check("Chat receipt: admitted guests can chat without requesting a submission receipt",
                     firstLink.Sent.Count(m => m.Type == NetMsg.Chat) == 1
                         && !firstLink.Sent.Any(m => m.Type == NetMsg.ChatReceipt) && NetChat.History.Count == 1,
                     "an absent submission tail stays supported");
@@ -81,9 +83,9 @@ internal static class ChatReceiptRegressionTests
                 guest.JoinOn(guestLink, 42);
                 guest.SendChat("compatible", 88);
                 var payload = new NetReader(guestLink.Sent.Single().Payload);
-                check("Chat receipt: new requests retain the text prefix understood by earlier protocol 6 hosts",
+                check("Chat receipt: submitted text retains its optional receipt tail",
                     payload.Text() == "compatible" && payload.I32() == 88 && !payload.HasMore(),
-                    "old hosts can display the message even without receipt support");
+                    "the text and its submission id retain their distinct wire fields");
                 Set("_hosting", false); Set("_session", guest); Wire(guest); Wire(stale);
                 int seen = 0; guest.OnChatReceipt += (id, ok, why) => { if (id == 88 && ok) seen++; };
                 Dispatch(guest, new NetMessage(NetMsg.ChatReceipt, new NetWriter().I32(88).Bool(true).Build()));
