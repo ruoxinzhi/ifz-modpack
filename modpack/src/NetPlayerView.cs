@@ -26,14 +26,29 @@ namespace IFZ.ModPack
             public object Label;
             public string WrittenName;
             public object Arrow, ArrowController;
+            public bool Spotted;
         }
         private sealed class PointerState { public bool Compact, StatusVisible; }
-        private sealed class PanelState { public object EditButton; public bool EditVisible; }
+        private sealed class PanelState
+        {
+            public object Group, EditButton;
+            public bool EditVisible;
+            public string WrittenName;
+        }
         private static ConditionalWeakTable<object, Entry> _entries = new ConditionalWeakTable<object, Entry>();
         private static ConditionalWeakTable<object, PointerState> _pointerStates = new ConditionalWeakTable<object, PointerState>();
         private static ConditionalWeakTable<object, PanelState> _panelStates = new ConditionalWeakTable<object, PanelState>();
         private static readonly List<WeakReference> Groups = new List<WeakReference>();
         private static readonly List<WeakReference> Panels = new List<WeakReference>();
+        private static readonly List<WeakReference> StructureIcons = new List<WeakReference>();
+        private sealed class HeaderState
+        {
+            public object Structure, Edit;
+            public bool EditVisible;
+            public string WrittenName;
+        }
+        private static ConditionalWeakTable<object, HeaderState> _headers = new ConditionalWeakTable<object, HeaderState>();
+        private static readonly List<WeakReference> Headers = new List<WeakReference>();
         private static readonly Dictionary<string, Relation> Relations = new Dictionary<string, Relation>(StringComparer.Ordinal);
         private static Func<string> _localOwner;
         private static Func<bool> _active;
@@ -45,7 +60,7 @@ namespace IFZ.ModPack
         private static PropertyInfo _skinInstance;
         private static string _observer;
         private static bool _live, _pvp, _dirty, _refreshing, _discover;
-        private static int _relationsRevision, _squadsRevision;
+        private static int _relationsRevision, _squadsRevision, _structuresRevision;
         private static float _nextDiscovery;
         private static float _retryAt = -1f;
         private static int _retryPasses;
@@ -106,6 +121,20 @@ namespace IFZ.ModPack
                 count += PatchOptional(vehicle, "SetVehicleStatus", "PointerPartsPostfix", false);
                 Type holder = ReflectionUtil.FindType("Gameplay.Units.Icons.HumanPointerReferenceHolder");
                 count += PatchOptional(holder, "Select", "BoxSelectPrefix", true);
+                Type handler = ReflectionUtil.FindType("Gameplay.Units.MouseEventHandlers.PlayerMouseEventsHandler");
+                count += PatchOptional(handler, "OnHovered", "HoverPrefix", true);
+                count += PatchOptional(_groupType, "HandleGroupSpotted", "SpottedPrefix", true);
+                MethodInfo hide = _groupType.GetMethod("Hide", Instance, null, new[] { typeof(bool) }, null);
+                if (hide != null) { Patch(hide, "HiddenPostfix"); count++; }
+                Type icon = ReflectionUtil.FindType("UI.MapIcons.StructureIcon");
+                count += PatchOptional(icon, "AssignStructure", "StructureAssignedPostfix", false);
+                count += PatchOptional(icon, "SetIconColor", "StructureColorPrefix", true);
+                count += PatchOptional(icon, "SetVisualsColor", "StructureColorPrefix", true);
+                Type header = ReflectionUtil.FindType("UI.InfoPanels.InfoPanelHeader");
+                Type structure = ReflectionUtil.FindType("Gameplay.Rebuilding.Structure");
+                MethodInfo module = header == null || structure == null ? null
+                    : header.GetMethod("ShowModule", Instance, null, new[] { structure }, null);
+                if (module != null) { Patch(module, "StructureHeaderPostfix"); count++; }
                 _discover = _dirty = true;
                 return count;
             }
@@ -293,6 +322,127 @@ namespace IFZ.ModPack
             return !OtherPlayer(GameBridge.Member(pointer, "Group"));
         }
 
+        public static bool HoverPrefix(object __instance)
+        {
+            object group = GameBridge.Member(__instance, "Group");
+            if (!OtherPlayer(group)) return true;
+            Invoke(group, "RefreshCirclesColor");
+            object range = GameBridge.Member(group, "FieldOfViewVisualizer");
+            if (range != null) { Invoke(range, "DisableThrowableWeaponVisualization"); SetPartActive(range, false); }
+            return false;
+        }
+
+        public static bool SpottedPrefix(object __instance)
+        {
+            if (NetVision.Active && !NetVision.Visible(__instance)) return false;
+            if (!OtherPlayer(__instance)) return true;
+            Entry entry = Observe(__instance);
+            if (entry == null || entry.Spotted || RelationTo(NetCoop.OwnerOfGroup(__instance)) == Relation.Allied) return false;
+            MethodInfo visible = __instance.GetType().GetMethod("IsVisible", Instance, null, Type.EmptyTypes, null);
+            if (visible != null && !object.Equals(visible.Invoke(__instance, null), true)) return false;
+            try
+            {
+                object sender = GameBridge.Member(__instance, "_gameCommunicatesSender");
+                Type builderType = ReflectionUtil.FindType("UI.TransmissionLogLogic.LogDialogueLineData+Builder");
+                if (sender == null || builderType == null) return false;
+                object builder = Activator.CreateInstance(builderType, true);
+                object position = GameBridge.Member(__instance, "Position");
+                builderType.GetMethod("SetPositionToShow").Invoke(builder, new[] { position });
+                builderType.GetMethod("SetTextToShow").Invoke(builder, new object[] { "发现玩家：" + DisplayName(__instance, false) });
+                object line = builderType.GetMethod("Build").Invoke(builder, null);
+                sender.GetType().GetMethod("SetCenterPosition").Invoke(sender, new[] { position });
+                sender.GetType().GetMethod("SetTransmissionLog").Invoke(sender, new[] { line });
+                MethodInfo send = sender.GetType().GetMethod("Send");
+                Type kind = send.GetParameters()[0].ParameterType;
+                bool hostile = RelationTo(NetCoop.OwnerOfGroup(__instance)) == Relation.Hostile;
+                send.Invoke(sender, new[] { Enum.Parse(kind, hostile ? "EnemySpotted" : "NeutralSpotted") });
+                entry.Spotted = true;
+            }
+            catch (Exception e) { ModPackLog.VerboseInfo("native player discovery: " + ModPackLog.Detail(e)); }
+            return false;
+        }
+
+        public static void HiddenPostfix(object __instance)
+        {
+            Entry entry;
+            if (_entries.TryGetValue(__instance, out entry)) entry.Spotted = false;
+        }
+
+        public static void StructureAssignedPostfix(object __instance)
+        {
+            StructureIcons.RemoveAll(reference => !GameBridge.Alive(reference.Target));
+            foreach (WeakReference reference in StructureIcons)
+                if (ReferenceEquals(reference.Target, __instance)) { RefreshStructure(__instance); return; }
+            StructureIcons.Add(new WeakReference(__instance));
+            RefreshStructure(__instance);
+        }
+
+        public static void StructureColorPrefix(object __instance, ref Color __0)
+        {
+            if (!Context()) return;
+            string owner = NetCoop.OwnerOfStructure(GameBridge.Member(__instance, "_structure"));
+            if (string.IsNullOrEmpty(owner) || owner == _observer || IsGray(__0)) return;
+            Relation relation = RelationTo(owner);
+            if (relation == Relation.Neutral) __0 = Neutral;
+            else if (ReadPalette()) __0 = relation == Relation.Hostile ? _red : _green;
+        }
+
+        private static void RefreshStructure(object icon)
+        {
+            object painter = GameBridge.Member(icon, "Painter");
+            if (GameBridge.Alive(painter)) Invoke(painter, "SetCurrentColor");
+        }
+
+        public static void StructureHeaderPostfix(object __instance, object __0)
+        {
+            RestoreHeader(__instance);
+            if (!Context() || NetCoop.OwnerOfStructure(__0) == null) return;
+            object edit = GameBridge.Member(__instance, "editNameBtn");
+            _headers.Add(__instance, new HeaderState { Structure = __0, Edit = edit,
+                EditVisible = object.Equals(GameBridge.Member(GameBridge.Member(edit, "gameObject"), "activeSelf"), true) });
+            Headers.Add(new WeakReference(__instance));
+            PresentHeader(__instance);
+        }
+
+        private static void PresentHeader(object header)
+        {
+            HeaderState state;
+            if (!_headers.TryGetValue(header, out state)) return;
+            if (!ReferenceEquals(GameBridge.Member(header, "_displayedStructure"), state.Structure)) return;
+            string owner = NetCoop.OwnerOfStructure(state.Structure);
+            bool other = _live && !string.IsNullOrEmpty(owner) && owner != _observer;
+            MethodInfo getName = state.Structure.GetType().GetMethod("GetName", Instance, null, Type.EmptyTypes, null);
+            string name = getName == null ? "" : getName.Invoke(state.Structure, null) as string;
+            if (other)
+            {
+                string relation = RelationTo(owner) == Relation.Hostile ? "敌对"
+                    : RelationTo(owner) == Relation.Allied ? "同盟" : "中立";
+                name = Clean(name) + " · [" + relation + "] " + Clean(NetPeerRegistry.NameOf(owner)) + " (" + owner + ")";
+            }
+            SetPartActive(state.Edit, other ? false : state.EditVisible);
+            if (state.WrittenName == name) return;
+            MethodInfo fill = header.GetType().GetMethod("FillName", Instance, null,
+                new[] { typeof(string), typeof(Action<string>) }, null);
+            if (fill != null) fill.Invoke(header, new object[] { name, null });
+            state.WrittenName = name;
+        }
+
+        private static void RestoreHeader(object header)
+        {
+            HeaderState state;
+            if (!_headers.TryGetValue(header, out state)) return;
+            SetPartActive(state.Edit, state.EditVisible);
+            if (ReferenceEquals(GameBridge.Member(header, "_displayedStructure"), state.Structure))
+            {
+                state.WrittenName = null;
+                bool live = _live; _live = false;
+                try { PresentHeader(header); }
+                finally { _live = live; }
+            }
+            _headers.Remove(header);
+            Headers.RemoveAll(reference => !GameBridge.Alive(reference.Target) || ReferenceEquals(reference.Target, header));
+        }
+
         public static void ShowGroupInfo(object group)
         {
             object controller = GameBridge.Resolve("Gameplay.Units.Enemy.GroupsController");
@@ -307,19 +457,25 @@ namespace IFZ.ModPack
             RestorePanel(__instance);
             if (!OtherPlayer(__0)) return;
             object edit = GameBridge.Member(GameBridge.Member(__instance, "header"), "editNameBtn");
-            if (GameBridge.Alive(edit))
+            var state = new PanelState { Group = __0, EditButton = edit,
+                EditVisible = object.Equals(GameBridge.Member(GameBridge.Member(edit, "gameObject"), "activeSelf"), true) };
+            _panelStates.Add(__instance, state);
+            Panels.Add(new WeakReference(__instance));
+            PresentPanel(__instance, state);
+        }
+
+        private static void PresentPanel(object panel, PanelState state)
+        {
+            SetPartActive(state.EditButton, false);
+            string name = DisplayName(state.Group, false);
+            if (state.WrittenName != name)
             {
-                object go = GameBridge.Member(edit, "gameObject");
-                var state = new PanelState { EditButton = edit,
-                    EditVisible = object.Equals(GameBridge.Member(go, "activeSelf"), true) };
-                _panelStates.Add(__instance, state);
-                Panels.Add(new WeakReference(__instance));
-                SetPartActive(edit, false);
+                MethodInfo fill = panel.GetType().GetMethod("FillName", Instance, null, new[] { typeof(string) }, null);
+                if (fill != null) fill.Invoke(panel, new object[] { name });
+                state.WrittenName = name;
             }
-            MethodInfo fill = __instance.GetType().GetMethod("FillName", Instance, null, new[] { typeof(string) }, null);
-            if (fill != null) fill.Invoke(__instance, new object[] { DisplayName(__0) });
-            Invoke(__instance, "HideNextPrevButtons");
-            object storage = GameBridge.Member(__instance, "storagePanel");
+            Invoke(panel, "HideNextPrevButtons");
+            object storage = GameBridge.Member(panel, "storagePanel");
             if (GameBridge.Alive(storage))
             {
                 Invoke(storage, "OnPanelClose");
@@ -349,6 +505,21 @@ namespace IFZ.ModPack
             }
         }
 
+        private static void RefreshPanels()
+        {
+            for (int i = Panels.Count - 1; i >= 0; i--)
+            {
+                object panel = Panels[i].Target;
+                if (!GameBridge.Alive(panel)) { Panels.RemoveAt(i); continue; }
+                PanelState state;
+                if (!_panelStates.TryGetValue(panel, out state)) { Panels.RemoveAt(i); continue; }
+                if (!OtherPlayer(state.Group) || object.Equals(GameBridge.Member(panel, "IsPanelClose"), true)
+                    || !ReferenceEquals(GameBridge.Member(panel, "_group"), state.Group))
+                { RestorePanel(panel); continue; }
+                PresentPanel(panel, state);
+            }
+        }
+
         public static void NamePostfix(object __instance)
         { PresentName(__instance, GameBridge.Member(__instance, "Group")); }
 
@@ -362,20 +533,21 @@ namespace IFZ.ModPack
             string owner;
             if (!Context() || !Identify(group, out owner) || RelationTo(owner) == Relation.Own)
             { RestoreName(entry, group); return; }
-            string value = DisplayName(group);
+            string value = DisplayName(group, true);
             SetText(label, value);
             entry.Label = label; entry.WrittenName = value;
         }
 
-        private static string DisplayName(object group)
+        private static string DisplayName(object group, bool compact)
         {
             string owner = NetCoop.OwnerOfGroup(group);
             string name = Clean(NetPeerRegistry.NameOf(owner));
             string squad = Clean(GameBridge.Member(group, "GroupName") as string);
             string relation = RelationTo(owner) == Relation.Allied ? "\u540c\u76df"
                 : RelationTo(owner) == Relation.Hostile ? "\u654c\u5bf9" : "\u4e2d\u7acb";
-            return "[" + relation + "] " + UiText.Clip(name, 8f)
-                + (squad.Length == 0 ? "" : " \u00b7 " + UiText.Clip(squad, 10f));
+            return "[" + relation + "] " + (compact ? UiText.ClipMiddle(name, 8f) : name)
+                + " (" + owner + ")"
+                + (squad.Length == 0 ? "" : " \u00b7 " + (compact ? UiText.ClipMiddle(squad, 10f) : squad));
         }
 
         private static string Clean(string value)
@@ -421,7 +593,8 @@ namespace IFZ.ModPack
             // Player groups are visible before SetGroup subscribes to fog events.
             // Seed the same native gate; subsequent Show/Hide events keep it current.
             MethodInfo visible = group.GetType().GetMethod("IsVisible", Instance, null, Type.EmptyTypes, null);
-            if (visible != null) _arrowFog.SetValue(__instance, visible.Invoke(group, null));
+            if (visible != null) _arrowFog.SetValue(__instance,
+                object.Equals(visible.Invoke(group, null), true) && NetVision.Visible(group));
             _updateArrowVisibility.Invoke(__instance, null);
         }
 
@@ -457,6 +630,8 @@ namespace IFZ.ModPack
                 bool live = Context();
                 if (_squadsRevision != NetCoop.SquadOwnershipRevision)
                 { _squadsRevision = NetCoop.SquadOwnershipRevision; _discover = true; _nextDiscovery = 0f; Invalidate(); }
+                if (_structuresRevision != NetCoop.OwnershipRevision)
+                { _structuresRevision = NetCoop.OwnershipRevision; Invalidate(); }
                 if (live && _discover && Time.unscaledTime >= _nextDiscovery)
                 {
                     _nextDiscovery = Time.unscaledTime + 1f;
@@ -483,6 +658,19 @@ namespace IFZ.ModPack
                         if (!_warned) ModPackLog.Warn("native player view refresh: " + ModPackLog.Detail(e));
                         _warned = true;
                     }
+                }
+                RefreshPanels();
+                for (int i = StructureIcons.Count - 1; i >= 0; i--)
+                {
+                    object icon = StructureIcons[i].Target;
+                    if (!GameBridge.Alive(icon)) { StructureIcons.RemoveAt(i); continue; }
+                    RefreshStructure(icon);
+                }
+                for (int i = Headers.Count - 1; i >= 0; i--)
+                {
+                    object header = Headers[i].Target;
+                    if (!GameBridge.Alive(header)) { Headers.RemoveAt(i); continue; }
+                    PresentHeader(header);
                 }
                 if (failed && _retryPasses < 3)
                 { _retryPasses++; _retryAt = Time.unscaledTime + 1f; }
@@ -524,6 +712,11 @@ namespace IFZ.ModPack
         {
             _active = null; _localOwner = null; _live = false;
             RestorePanels();
+            for (int i = Headers.Count - 1; i >= 0; i--)
+                if (GameBridge.Alive(Headers[i].Target)) RestoreHeader(Headers[i].Target);
+            foreach (WeakReference reference in StructureIcons)
+                if (GameBridge.Alive(reference.Target)) RefreshStructure(reference.Target);
+            StructureIcons.Clear(); Headers.Clear(); _headers = new ConditionalWeakTable<object, HeaderState>();
             if (_groupType != null)
             {
                 foreach (WeakReference reference in Groups)
@@ -544,7 +737,7 @@ namespace IFZ.ModPack
             _fullInfoLayer = null;
             _arrowGroup = _arrowEnemy = _arrowFog = _nameLabel = null;
             _dirty = _discover = _refreshing = _paletteReady = _warned = false;
-            _relationsRevision = _squadsRevision = -1; _nextDiscovery = 0f;
+            _relationsRevision = _squadsRevision = _structuresRevision = -1; _nextDiscovery = 0f;
             _retryAt = -1f; _retryPasses = 0;
         }
     }

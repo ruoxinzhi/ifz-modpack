@@ -430,6 +430,8 @@ internal static class NativeFixRegressionTests
             using (var client = new NetSession(NetRole.Client, "baseline"))
             {
                 client.JoinOn(link, 0);
+                NetSession previousRoom = NetRoom.SessionOf("p1");
+                NetRoom.Add("p1", client);
                 Call("SendBuildingBaseline", client);
                 bool delivered = false;
                 foreach (NetMessage message in link.Sent)
@@ -438,6 +440,8 @@ internal static class NativeFixRegressionTests
                             delivered |= op.Key == building.GetId() && op.Op == BuildingOp.OpAdopted;
                 check("原生改造：晚加入基线包含已经接管的城市建筑", delivered,
                     "不能只补发独立放置物而丢掉已改造楼房");
+                NetRoom.Remove("p1");
+                if (previousRoom != null) NetRoom.Add("p1", previousRoom);
             }
             string malformed = NetAdopt.StartPartial(building.GetId(), "factory", true, float.NaN, true);
             check("原生改造：非有限面积在触碰原生状态前拒绝", malformed != null

@@ -14,6 +14,27 @@ internal static class UiConsolidationRegressionTests
         private readonly UiRect panelsParent;
         internal Menu(UiRect parent) { panelsParent = parent; }
     }
+    private sealed class SummaryButton : Part
+    {
+        public ClickEvent onClick { get; set; } = new ClickEvent();
+        public bool interactable { get; set; } = true;
+    }
+    private sealed class NativeSummary
+    {
+        public SummaryButton sendFeedbackBtn;
+        public SummaryButton okBtn;
+        public SummaryButton exitToMenuButton, quitBtn, continueBtn;
+        public void ShowNextPanel()
+        {
+            Type adapter = typeof(NetMenus).Assembly.GetType("IFZ.ModPack.NetSummaryView");
+            adapter?.GetMethod("ResetPrefix", Hidden)?.Invoke(null, new object[] { this });
+            sendFeedbackBtn.gameObject.SetActive(true);
+            okBtn.gameObject.SetActive(false);
+            exitToMenuButton.gameObject.SetActive(true); quitBtn.gameObject.SetActive(true);
+            continueBtn.gameObject.SetActive(false);
+            adapter?.GetMethod("SummaryPostfix", Hidden)?.Invoke(null, new object[] { this });
+        }
+    }
     private static void Set(string name, object value) { typeof(NetMenus).GetField(name, Hidden).SetValue(null, value); }
     private static object Call(string name, params object[] args)
     { return typeof(NetMenus).GetMethods(Hidden).Single(m => m.Name == name && m.GetParameters().Length == args.Length).Invoke(null, args); }
@@ -142,11 +163,82 @@ internal static class UiConsolidationRegressionTests
             MeasuredTrade(check);
             LiveState(check, guest);
             CompactIdentity(check, guest);
+            NativeSettlement(check);
+            NetSummaryViewRegressionTests.Run(check);
         }
         finally
         {
             NetMenus.Close(); DecisionPanel.Reset(); NetPact.Reset();
             NetEnding.Import(ending); NetPeerRegistry.ApplyRoster(peers);
+        }
+    }
+
+    private static void NativeSettlement(Action<string, bool, string> check)
+    {
+        Type adapter = typeof(NetMenus).Assembly.GetType("IFZ.ModPack.NetSummaryView");
+        var resolved = (Dictionary<string, Type>)typeof(ReflectionUtil).GetField("Resolved", Hidden).GetValue(null);
+        resolved.TryGetValue("UI.InfoPanels.GameSummaryPanel", out Type previous);
+        resolved.TryGetValue("TMPro.TMP_Text", out Type previousText);
+        resolved["UI.InfoPanels.GameSummaryPanel"] = typeof(NativeSummary);
+        resolved["TMPro.TMP_Text"] = typeof(Label);
+        var go = new UiGo("native feedback", new[] { typeof(UiRect) });
+        var button = (SummaryButton)go.AddComponent(typeof(SummaryButton));
+        var textGo = new UiGo("native feedback text"); textGo.transform.parent = go.transform;
+        var text = (Label)textGo.AddComponent(typeof(Label)); text.text = "发送反馈";
+        var nextGo = new UiGo("native next", new[] { typeof(UiRect) });
+        var next = (SummaryButton)nextGo.AddComponent(typeof(SummaryButton));
+        var nextTextGo = new UiGo("native next text"); nextTextGo.transform.parent = nextGo.transform;
+        var nextText = (Label)nextTextGo.AddComponent(typeof(Label)); nextText.text = "确定";
+        int feedback = 0, reports = 0;
+        button.onClick.AddListener(() => feedback++);
+        object oldClick = button.onClick;
+        NetMenus.ShowEnding = () => reports++;
+        NetMenus.SessionActive = () => true;
+        NetEnding.Current.Result = 2;
+        var exitGo = new UiGo("native exit", new[] { typeof(UiRect) });
+        var quitGo = new UiGo("native quit", new[] { typeof(UiRect) });
+        var continueGo = new UiGo("native continue", new[] { typeof(UiRect) });
+        var summary = new NativeSummary { sendFeedbackBtn = button, okBtn = next,
+            exitToMenuButton = (SummaryButton)exitGo.AddComponent(typeof(SummaryButton)),
+            quitBtn = (SummaryButton)quitGo.AddComponent(typeof(SummaryButton)),
+            continueBtn = (SummaryButton)continueGo.AddComponent(typeof(SummaryButton)) };
+        var footer = new UiGo("native summary footer", new[] { typeof(UiRect) });
+        ((UiRect)footer.transform).sizeDelta = new Vector2(800f, 50.025024f);
+        ((UiRect)footer.transform).pivot = new Vector2(0.5f, 0.5f);
+        foreach (SummaryButton action in new[] { button, next, summary.exitToMenuButton, summary.quitBtn, summary.continueBtn })
+        {
+            var rect = (UiRect)action.gameObject.transform; rect.parent = footer.transform;
+            rect.anchorMin = rect.anchorMax = new Vector2(0.5f, 1f); rect.pivot = new Vector2(0.5f, 0.5f);
+            rect.sizeDelta = new Vector2(185f, 25f);
+            rect.anchoredPosition = new Vector2(action == button ? -250f : action == summary.quitBtn ? 250f : 0f, -25f);
+        }
+        try
+        {
+            adapter?.GetMethod("Install", Hidden)?.Invoke(null, null);
+            // At this point the native game has hidden gameplay UI and disabled Esc.
+            summary.ShowNextPanel(); summary.ShowNextPanel();
+            next.onClick.Invoke();
+            check("UI consolidation: the native defeat page opens the multiplayer report without Esc",
+                reports == 1 && feedback == 0 && next.gameObject.activeSelf,
+                "reportClicks=" + reports + " nativeFeedbackClicks=" + feedback);
+            button.onClick.Invoke();
+            check("UI consolidation: native settlement feedback remains independent of the report",
+                feedback == 1 && reports == 1 && ReferenceEquals(button.onClick, oldClick) && text.text == "发送反馈",
+                "reportClicks=" + reports + " nativeFeedbackClicks=" + feedback);
+            adapter?.GetMethod("RemoveAll", Hidden)?.Invoke(null, null);
+            button.onClick.Invoke();
+            check("UI consolidation: removing multiplayer restores the original native settlement action",
+                ReferenceEquals(button.onClick, oldClick) && feedback == 2 && text.text == "发送反馈"
+                    && !next.gameObject.activeSelf && nextText.text == "确定",
+                "native listeners and localized text must survive repeated installation and removal");
+        }
+        finally
+        {
+            adapter?.GetMethod("RemoveAll", Hidden)?.Invoke(null, null);
+            if (previous == null) resolved.Remove("UI.InfoPanels.GameSummaryPanel");
+            else resolved["UI.InfoPanels.GameSummaryPanel"] = previous;
+            if (previousText == null) resolved.Remove("TMPro.TMP_Text");
+            else resolved["TMPro.TMP_Text"] = previousText;
         }
     }
 

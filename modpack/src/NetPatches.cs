@@ -439,6 +439,8 @@ namespace IFZ.ModPack
             };
             NetOrders.SendIntent = delegate(NetOrders.Intent intent)
             { Issue(NetCmd.EncSquadIntent(intent, NextId())); };
+            NetOrders.SendRename = delegate(int handle, string name)
+            { Issue(NetCmd.EncSquadRename(handle, name, NextId())); };
             NetOrders.Say = PushNotice;
             int orderHooks = NetOrders.Apply();
             NetStructureOrders.Active = delegate { return SessionActive; };
@@ -929,6 +931,8 @@ namespace IFZ.ModPack
             };
             int pvpHooks = NetPvp.Apply();
             int viewHooks = NetPlayerView.Apply(delegate { return _mySeat; }, delegate { return SessionActive; });
+            NetVision.Apply(delegate { return _mySeat; }, delegate { return SessionActive; }, delegate { return _hosting; });
+            NetVision.SendRevealBaseline = SendRevealedGroups;
 
             int pickHooks = NetPick.Apply();
             int menuHooks = NetMenus.Apply();
@@ -998,6 +1002,8 @@ namespace IFZ.ModPack
             _eventClock = -1f;
             NetPvp.RemoveAll();
             NetPlayerView.RemoveAll();
+            NetVision.RemoveAll();
+            NetVision.SendRevealBaseline = null;
             NetPvp.Reset();
             NetDifficulty.RemoveAll();
             NetRecruit.Notify = null;
@@ -1007,6 +1013,7 @@ namespace IFZ.ModPack
             NetOrders.CanSend = null;
             NetOrders.CanControl = null;
             NetOrders.HandleOf = null;
+            NetOrders.SendRename = null;
             NetOrders.SendMove = null;
             NetOrders.SendGround = null;
             NetOrders.Say = null;
@@ -1323,6 +1330,7 @@ namespace IFZ.ModPack
             ExpirePendingOrders();
             NetView.Tick(Time.unscaledDeltaTime);
             NetPlayerView.Tick();
+            NetVision.Tick(Time.unscaledDeltaTime);
             ServiceReconnect();
 
             if (!SessionActive)
@@ -2725,6 +2733,7 @@ namespace IFZ.ModPack
 
         private static void ResetRoomTransient(bool clearInteraction = true)
         {
+            NetVision.ResetSession();
             NetGameplay.Disconnect();
             _pendingOrders.Clear();
             if (clearInteraction)
@@ -3022,6 +3031,10 @@ namespace IFZ.ModPack
                 if (_hosting || !ReferenceEquals(_session, s)) return;
                 NetEnding.ApplyReport(m);
             };
+            s.OnSightState += delegate(NetMessage message)
+            {
+                if (!_hosting && ReferenceEquals(_session, s)) NetVision.Receive(message);
+            };
             s.OnRoster += delegate(NetMessage m)
             {
                 NetCmd.RoomState room = NetCmd.DecRoster(m.Payload);
@@ -3128,23 +3141,80 @@ namespace IFZ.ModPack
             // Owner slots must exist before Groups/Wave decoders resolve their bytes.
             NetAdopt.CompletedSnapshot();
             s.SendTo(NetCmd.EncRoster(NetPeerRegistry.Snapshot(), NetPact.ExportPairs()));
-            s.SendTo(_delta.BuildSnapshot());
-            SendBuildingBaseline(s);
-            foreach (NetMessage state in NetStructureOrders.Baseline()) s.SendTo(state);
+            string owner = NetRoom.OwnerOf(s);
+            NetMessage sight = NetVision.SightFor(owner, NetGroups.Collect(true), NetHost.CollectUnits(), true);
+            if (sight != null) s.SendTo(sight);
+            HashSet<string> visible = NetVision.TakeNewlyVisible(owner);
+            SendScoutingBaseline(s);
             SendSlowState(s, true);
-            List<UnitState> people = NetUnits.CollectFull();
-            for (int i = 0; i < people.Count; i += 64)
-                s.SendTo(NetCmd.EncUnits(people.GetRange(i, Math.Min(64, people.Count-i))));
-            List<GroupState> joinedGroups = NetGroups.Collect(true);
-            int groupBatch = Math.Min(ushort.MaxValue, Math.Max(1, NetGroups.MaxPerMessage));
-            for (int i = 0; i < joinedGroups.Count; i += groupBatch)
-                s.SendTo(NetCmd.EncGroups(joinedGroups.GetRange(i, Math.Min(groupBatch, joinedGroups.Count - i))));
-            foreach (WaveState wave in NetHorde.Collect()) s.SendTo(NetCmd.EncWave(wave));
-            List<CombatState> joinedWounds = NetCombat.CollectFull();
-            if (joinedWounds.Count > 0) s.SendTo(NetCmd.EncCombat(joinedWounds));
             NetEnding.Track(GameBridge.Day, NetObjective.Completed);
             s.SendTo(NetEnding.Report());
             s.SendTo(new NetMessage(NetMsg.BaselineReady, new byte[0]));
+        }
+
+        private static void SendScoutingBaseline(NetSession s)
+        {
+            if (_delta.Source == null) _delta.Source = NetHost.CollectUnits;
+            string owner = NetRoom.OwnerOf(s);
+            List<GroupState> visibleGroups = NetGroups.Collect(true).FindAll(g => NetVision.VisibleGroupFor(owner, g));
+            List<string> characters = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (GroupState group in visibleGroups)
+                foreach (string id in group.CharacterIds ?? new string[0]) if (seen.Add(id)) characters.Add(id);
+            s.SendTo(NetVision.SnapshotFor(owner, _delta));
+            SendBuildingBaseline(s);
+            HashSet<string> visibleStructures = NetVision.VisibleStructureKeys(owner);
+            foreach (NetMessage state in NetStructureOrders.Baseline(visibleStructures.Contains,
+                         key => NetVision.NoteStructure(owner, key))) s.SendTo(state);
+            List<UnitState> people = NetUnits.CollectFull().FindAll(p =>
+                NetVision.VisibleCharacterFor(owner, p) || seen.Contains(p.Id));
+            for (int i = 0; i < people.Count; i += 64)
+                s.SendTo(NetCmd.EncUnits(people.GetRange(i, Math.Min(64, people.Count-i))));
+            int groupBatch = Math.Min(ushort.MaxValue, Math.Max(1, NetGroups.MaxPerMessage));
+            for (int i = 0; i < visibleGroups.Count; i += groupBatch)
+                s.SendTo(NetCmd.EncGroups(visibleGroups.GetRange(i, Math.Min(groupBatch, visibleGroups.Count - i))));
+            foreach (WaveState wave in NetHorde.Collect())
+            { WaveState visible = NetVision.WaveFor(owner, wave); if (visible != null) s.SendTo(NetCmd.EncWave(visible)); }
+            List<CombatState> joinedWounds = NetCombat.CollectFull().FindAll(c => seen.Contains(c.Id));
+            if (joinedWounds.Count > 0) s.SendTo(NetCmd.EncCombat(joinedWounds));
+        }
+
+        private static void SendRevealedGroups(NetSession session, HashSet<string> ids)
+        {
+            if (!_hosting || session == null || !session.Active || ids == null) return;
+            List<GroupState> revealed = NetGroups.Collect(true).FindAll(g => ids.Contains(g.Id));
+            string recipient = NetRoom.OwnerOf(session);
+            var characters = new HashSet<string>(StringComparer.Ordinal);
+            foreach (GroupState group in revealed)
+            {
+                foreach (string id in group.CharacterIds ?? new string[0]) characters.Add(id);
+                object native = NetHost.GroupByHandle(group.Handle);
+                System.Collections.IEnumerable people = GameBridge.Member(native, "Characters") as System.Collections.IEnumerable;
+                if (people != null) foreach (object person in people)
+                {
+                    string id = GameBridge.Member(person, "Id") as string;
+                    if (!string.IsNullOrEmpty(id)) characters.Add(id);
+                }
+            }
+            List<UnitState> definitions = NetUnits.CollectFull().FindAll(p =>
+                characters.Contains(p.Id) || NetVision.VisibleCharacterFor(recipient, p));
+            for (int i = 0; i < definitions.Count; i += 64)
+                session.SendTo(NetCmd.EncUnits(definitions.GetRange(i, Math.Min(64, definitions.Count - i))));
+            int batch = Math.Max(1, NetGroups.MaxPerMessage);
+            for (int i = 0; i < revealed.Count; i += batch)
+                session.SendTo(NetCmd.EncGroups(revealed.GetRange(i, Math.Min(batch, revealed.Count - i))));
+            List<CombatState> wounds = NetCombat.CollectFull().FindAll(c => characters.Contains(c.Id));
+            if (wounds.Count > 0) session.SendTo(NetCmd.EncCombat(wounds));
+            NetMessage movement = NetVision.RevealMovement(NetRoom.OwnerOf(session), revealed);
+            if (movement != null) session.SendTo(movement);
+            HashSet<string> visibleStructures = NetVision.VisibleStructureKeys(recipient);
+            foreach (NetMessage state in NetStructureOrders.Baseline(
+                         key => visibleStructures.Contains(key) && NetVision.NeedsStructureBaseline(recipient, key),
+                         key => NetVision.NoteStructure(recipient, key)))
+                session.SendTo(state);
+            foreach (WaveState wave in NetHorde.Collect())
+            { WaveState visible = NetVision.WaveFor(NetRoom.OwnerOf(session), wave); if (visible != null) session.SendTo(NetCmd.EncWave(visible)); }
+            SendBuildingBaseline(session);
         }
 
         /// <summary>Main-thread half of a peer drop.</summary>
@@ -3850,7 +3920,9 @@ namespace IFZ.ModPack
         /// </summary>
         private static void SendBuildingBaseline(NetSession s)
         {
-            List<BuildingOp> cities = NetAdopt.CompletedSnapshot();
+            string owner = NetRoom.OwnerOf(s);
+            List<BuildingOp> cities = NetAdopt.CompletedSnapshot().FindAll(op =>
+                NetVision.VisibleAdoptedBuilding(owner, op, null));
             for (int i = 0; i < cities.Count; i += NetSync.MaxOpsPerMessage)
                 s.SendTo(NetCmd.EncBuildings(cities.GetRange(i, Math.Min(NetSync.MaxOpsPerMessage, cities.Count-i))));
             List<WorldBuilding> current = NetSync.Scan();
@@ -3858,6 +3930,7 @@ namespace IFZ.ModPack
             for (int i = 0; i < current.Count; i++)
             {
                 WorldBuilding building = current[i];
+                if (!NetVision.VisibleBuilding(owner, building, null)) continue;
                 creates.Add(new BuildingOp
                 {
                     Op = BuildingOp.OpCreate, Key = building.Key, DraftId = building.DraftId,

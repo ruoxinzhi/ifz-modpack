@@ -159,6 +159,7 @@ namespace IFZ.ModPack
         public Action<NetMessage> OnEvent;             // named room event from the host
         public Action<NetMessage> OnEnding;            // the room's verdict
         public Action<NetMessage> OnReportState;       // running/final authoritative room report
+        public Action<NetMessage> OnSightState;
         public Action<NetMessage> OnCommand;           // client intent (host side)
         public Action<NetMessage> OnCmdResult;         // host ack (client side)
         public Action<string> OnPeerLeft;              // graceful or dropped
@@ -531,6 +532,18 @@ namespace IFZ.ModPack
 
         public void SendTo(NetMessage msg)
         {
+            if (_role == NetRole.Host && _phase == NetPhase.Active)
+            {
+                if (NetRoom.OwnerOf(this) == null) return;
+                msg = NetVision.FilterFor(NetRoom.OwnerOf(this), msg);
+            }
+            if (msg == null) return;
+            Send(msg);
+        }
+
+        internal void SendDiagnostic(NetMessage msg)
+        {
+            if (!Diagnostic || _role != NetRole.Host || _phase != NetPhase.Active || msg == null) return;
             Send(msg);
         }
 
@@ -810,6 +823,9 @@ namespace IFZ.ModPack
                         if (h != null) h(msg);
                         break;
                     }
+                case NetMsg.SightState:
+                    if (_role == NetRole.Client && OnSightState != null) OnSightState(msg);
+                    break;
                 case NetMsg.SaveNotice:
                     {
                         Action<NetMessage> h = OnSnapshot;   // view treats it as a pause banner

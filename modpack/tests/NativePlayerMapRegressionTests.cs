@@ -39,6 +39,11 @@ internal static class NativePlayerMapRegressionTests
         public readonly Dictionary<string, string> Affiliation = new Dictionary<string, string> { { "Player", "Own" } };
         public int Orders;
         public readonly Draft Draft = new Draft();
+        public Vector3 Position { get; set; }
+        public readonly RangeView FieldOfViewVisualizer = new RangeView();
+        private readonly Communicates _gameCommunicatesSender = new Communicates();
+        public Communicates Messages { get { return _gameCommunicatesSender; } }
+        public void Spotted() { Optional("SpottedPrefix", this); }
         public NativeHandler OrdersHandlers { get; } = new NativeHandler();
         public NativeGroup() { Pointer = new NativePointer(this); GroupPointerAim = new NativeArrow(this); }
         public Color GetColor(bool gameCamera = false)
@@ -47,6 +52,76 @@ internal static class NativePlayerMapRegressionTests
         public void RefreshCirclesColor() { Circle = Paint(this, true); HighlightedAtRefresh = Pointer.IsHighlighted; }
     }
     private sealed class Draft { public bool ShowPanelOnClick = true; }
+    private sealed class RangeView
+    {
+        public DisplayObject gameObject = new DisplayObject();
+        public void DisableThrowableWeaponVisualization() { }
+    }
+    private sealed class HoverHandler
+    {
+        public readonly object Group;
+        public HoverHandler(object group) { Group = group; }
+        public void OnHovered()
+        {
+            if (Prefix("HoverPrefix", this)) ((NativeGroup)Group).FieldOfViewVisualizer.gameObject.SetActive(true);
+        }
+    }
+    private sealed class LogLine { public string Text; }
+    private sealed class LogBuilder
+    {
+        private readonly LogLine _line = new LogLine();
+        public LogBuilder SetTextToShow(string text) { _line.Text = text; return this; }
+        public LogBuilder SetPositionToShow(Vector3 position) { return this; }
+        public LogLine Build() { return _line; }
+    }
+    private enum MessageKind { EnemySpotted, NeutralSpotted }
+    private sealed class Communicates
+    {
+        public readonly List<MessageKind> Sent = new List<MessageKind>();
+        public LogLine Log;
+        public void SetCenterPosition(Vector3 position) { }
+        public void SetTransmissionLog(LogLine log) { Log = log; }
+        public void Send(MessageKind kind) { Sent.Add(kind); }
+    }
+    private sealed class NativeStructure
+    {
+        public readonly string Id;
+        public NativeStructure(string id) { Id = id; }
+        public string GetId() { return Id; }
+        public string GetName() { return "仓库"; }
+    }
+    private sealed class StructureMarker
+    {
+        private object _structure;
+        public Color Color = new Color(.2f, .5f, .8f);
+        public StructurePainter Painter;
+        public StructureMarker(object structure)
+        { Painter = new StructurePainter(this); AssignStructure(structure); }
+        public void AssignStructure(object structure) { _structure = structure; Optional("StructureAssignedPostfix", this); }
+        public void SetIconColor(Color color)
+        {
+            object[] args = { this, color }; Optional("StructureColorPrefix", args); Color = (Color)args[1];
+        }
+    }
+    private sealed class StructurePainter
+    {
+        private readonly StructureMarker _icon;
+        public StructurePainter(StructureMarker icon) { _icon = icon; }
+        private void SetCurrentColor() { _icon.SetIconColor(new Color(.2f, .5f, .8f)); }
+    }
+    private sealed class StructureHeader
+    {
+        private object _displayedStructure;
+        public DisplayPart editNameBtn = new DisplayPart();
+        public string Name;
+        public void FillName(string name, Action<string> callback = null) { Name = name; }
+        public void ShowModule(NativeStructure structure)
+        {
+            _displayedStructure = structure;
+            FillName(structure.GetName());
+            Optional("StructureHeaderPostfix", this, structure);
+        }
+    }
     private sealed class DisplayObject
     {
         public bool activeSelf = true;
@@ -220,6 +295,8 @@ internal static class NativePlayerMapRegressionTests
 
     internal static void Run(Action<string, bool, string> check)
     {
+        SquadNameSyncRegressionTests.Run(check);
+        PlayerVisionRegressionTests.Run(check);
         NativeTargetClick(check);
         _view = typeof(NetPvp).Assembly.GetType("IFZ.ModPack.NetPlayerView");
         check("Native player map: observer-relative presentation is wired to native rendering boundaries",
@@ -241,6 +318,11 @@ internal static class NativePlayerMapRegressionTests
             resolved["ColorsMaterialsConfig"] = typeof(Skin);
             resolved["Controllers.DistancePointerController"] = typeof(DistanceController);
             resolved["UI.InfoPanels.GroupInfoPanel"] = typeof(GroupPanel);
+            resolved["Gameplay.Units.MouseEventHandlers.PlayerMouseEventsHandler"] = typeof(HoverHandler);
+            resolved["UI.TransmissionLogLogic.LogDialogueLineData+Builder"] = typeof(LogBuilder);
+            resolved["Gameplay.Rebuilding.Structure"] = typeof(NativeStructure);
+            resolved["UI.MapIcons.StructureIcon"] = typeof(StructureMarker);
+            resolved["UI.InfoPanels.InfoPanelHeader"] = typeof(StructureHeader);
             count.SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
             var distance = new DistanceController();
             var cache = (Dictionary<Type, object>)typeof(GameBridge).GetField("Resolved", Static).GetValue(null);
@@ -255,6 +337,8 @@ internal static class NativePlayerMapRegressionTests
                 "registered native hooks=" + hooks);
             if (hooks == 0) return;
 
+            MapOwnershipAndDiscovery(check);
+            Call("Apply", (Func<string>)(() => _observer), (Func<bool>)(() => _active));
             NativeGroup mine = GroupFor("p0"), target = GroupFor("p1"), npc = new NativeGroup { Fraction = "Bandits" };
             Color yellow = new Color(83f / 85f, .7843137f, .02352941f);
             check("Native player map: another peaceful player's squad uses the game's neutral yellow",
@@ -303,9 +387,28 @@ internal static class NativePlayerMapRegressionTests
                 panel.header.editNameBtn.gameObject.activeSelf && panel.storagePanel.gameObject.activeSelf,
                 "read-only player details must not disable later native panels");
 
+            NetPeerRegistry.Of("p1").Name = "华北联合幸存者总部甲";
+            target.GroupName = "东部远征侦察行动队甲";
+            target.Pointer.UpdateState(target);
+            string firstIdentity = target.Pointer.unitNameText.text;
+            NetPeerRegistry.Of("p1").Name = "华北联合幸存者总部乙";
+            target.Pointer.UpdateState(target);
+            check("Native player map: long player names with different suffixes remain distinguishable",
+                firstIdentity != target.Pointer.unitNameText.text
+                    && firstIdentity.Contains("甲") && target.Pointer.unitNameText.text.Contains("乙"),
+                firstIdentity + " / " + target.Pointer.unitNameText.text);
+            panel.Reuse(target);
+            check("Native player map: native details retain the complete player and squad identity",
+                panel.Name.Contains("华北联合幸存者总部乙") && panel.Name.Contains("东部远征侦察行动队甲"),
+                panel.Name);
             NetPact.SetTruce("p0", "p1", false);
             target.Pointer.UpdateState(target); target.Pointer.HighlightIcon();
             Call("Tick");
+            check("Native player map: declaring war updates an already open information panel",
+                panel.Name.Contains("敌对") && !panel.header.editNameBtn.gameObject.activeSelf
+                    && !panel.storagePanel.gameObject.activeSelf,
+                panel.Name);
+            NetPeerRegistry.Of("p1").Name = "Player 1"; target.GroupName = "Squad 1";
             check("Native player map: declaration refreshes the native marker, circle and enemy arrow",
                 Same(target.Pointer.Color, Skin.Instance.dictionaryColors.colorRed)
                     && Same(target.Circle, Skin.Instance.dictionaryColors.colorRed) && target.GroupPointerAim.Visible,
@@ -370,6 +473,7 @@ internal static class NativePlayerMapRegressionTests
                 allObservers, "owner, ally, enemy and five neutral observers");
 
             _observer = "p0"; Call("Tick");
+            panel.Reuse(target);
             NetPeerRegistry.Of("p1").Name = "Guest <b>\nOne";
             FieldInfo hosting = typeof(NetPatches).GetField("_hosting", Static);
             object wasHosting = hosting.GetValue(null);
@@ -385,6 +489,9 @@ internal static class NativePlayerMapRegressionTests
                 target.Pointer.unitNameText.text.Contains("Guest") && !target.Pointer.unitNameText.text.Contains("<b>")
                     && !target.Pointer.unitNameText.text.Contains("\n") && target.GroupName == originalName,
                 target.Pointer.unitNameText.text);
+            check("Native player map: roster changes refresh identity in an already open information panel",
+                panel.Name.Contains("Guest") && !panel.Name.Contains("<b>") && !panel.Name.Contains("\n"),
+                panel.Name);
             target.GroupName = "Scout"; target.Pointer.NativeNameChange("Scout");
             check("Native player map: native squad renaming retains the current player attribution",
                 target.Pointer.unitNameText.text.Contains("Guest") && target.Pointer.unitNameText.text.Contains("Scout"),
@@ -450,6 +557,45 @@ internal static class NativePlayerMapRegressionTests
             NetPvp.Enabled = pvp;
             GameBridge.ClearResolveCache();
         }
+    }
+
+    private static void MapOwnershipAndDiscovery(Action<string, bool, string> check)
+    {
+        var foreign = GroupFor("p1"); new HoverHandler(foreign).OnHovered();
+        check("Native player map: hovering another player cannot expose the own-squad weapon range",
+            !foreign.FieldOfViewVisualizer.gameObject.activeSelf, "the native player handler otherwise reveals ammunition-dependent ranges");
+        var mine = GroupFor("p0"); mine.FieldOfViewVisualizer.gameObject.SetActive(false);
+        new HoverHandler(mine).OnHovered();
+        check("Native player map: hovering an owned squad preserves its native weapon range",
+            mine.FieldOfViewVisualizer.gameObject.activeSelf, "own controls stay native");
+        foreign.Spotted(); foreign.Spotted();
+        check("Native player map: a newly spotted peaceful player uses one native neutral notification",
+            foreign.Messages.Sent.Count == 1 && foreign.Messages.Sent[0] == MessageKind.NeutralSpotted
+                && foreign.Messages.Log.Text.Contains("Player 1"), "native discovery includes the real player identity");
+        var hostile = GroupFor("p2"); NetPact.SetTruce("p0", "p2", false); hostile.Spotted();
+        check("Native player map: a newly spotted hostile player uses the native enemy notification",
+            hostile.Messages.Sent.Count == 1 && hostile.Messages.Sent[0] == MessageKind.EnemySpotted,
+            "faction tables remain unchanged");
+        NetPact.SetTruce("p0", "p2", true);
+        var structure = new NativeStructure("native-map-owner-test");
+        NetCoop.BindStructure(structure, "p1");
+        var marker = new StructureMarker(structure);
+        marker.Painter.GetType().GetMethod("SetCurrentColor", Instance).Invoke(marker.Painter, null);
+        var header = new StructureHeader(); header.ShowModule(structure);
+        check("Native player map: a foreign building uses neutral map coloring and names its actual owner",
+            Same(marker.Color, new Color(83f / 85f, .7843137f, .02352941f))
+                && header.Name.Contains("Player 1") && !header.editNameBtn.gameObject.activeSelf,
+            header.Name);
+        NetPact.SetTruce("p0", "p1", false); Call("Tick");
+        check("Native player map: diplomacy updates an existing building marker and its open native header",
+            Same(marker.Color, Skin.Instance.dictionaryColors.colorRed) && header.Name.Contains("敌对"),
+            header.Name);
+        NetPact.SetTruce("p0", "p1", true);
+        _active = false; Call("Tick");
+        check("Native player map: leaving restores building colors, native title and editing",
+            Same(marker.Color, new Color(.2f, .5f, .8f)) && header.Name == "仓库"
+                && header.editNameBtn.gameObject.activeSelf, header.Name);
+        _active = true; Call("Tick");
     }
 
     private static void NativeTargetClick(Action<string, bool, string> check)

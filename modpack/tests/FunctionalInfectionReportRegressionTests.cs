@@ -176,7 +176,7 @@ internal static class FunctionalInfectionReportRegressionTests
         NetMessage baseline;
         using (var host = new NetSession(NetRole.Host, "report") { Diagnostic = true })
         {
-            host.HostOn(link, 42); Call("SendInitialState", host);
+            host.HostOn(link, 42); NetRoom.Add("p1", host); Call("SendInitialState", host);
             baseline = link.Sent.Find(packet => packet.Type == 24);
             int reportAt = link.Sent.FindIndex(packet => packet.Type == 24);
             int readyAt = link.Sent.FindIndex(packet => packet.Type == NetMsg.BaselineReady);

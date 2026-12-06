@@ -120,6 +120,10 @@ internal static class NetworkLatencyRegressionTests
             var link = new Link();
             using (var session = new NetSession(NetRole.Host, "latency-regression") { Diagnostic = true })
             {
+                NetSession previous = NetRoom.SessionOf("p1");
+                NetRoom.Add("p1", session);
+                try
+                {
                 session.SeatFor = delegate { return "p1"; };
                 SignedHandshake.AutoHostOn(session, link, 42);
                 link.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
@@ -138,6 +142,12 @@ internal static class NetworkLatencyRegressionTests
                 check("入房同步：真实会话将两百支队伍完整拆成四包",
                     packetCap && packets == 4 && joined.Count == 200,
                     "packets=" + packets + " received=" + joined.Count + "/200");
+                }
+                finally
+                {
+                    NetRoom.Remove("p1");
+                    if (previous != null) NetRoom.Add("p1", previous);
+                }
             }
 
             controller.StubSquads.RemoveRange(1, 199); NetGroups.Reset();

@@ -39,6 +39,10 @@ namespace IFZ.ModPack
         public const byte RecallConvoy = 23;
         public const byte StructureIntent = 24;
         public const byte FactionDecision = 25;
+        public const byte SquadRename = 32;
+
+        public static NetMessage EncSquadRename(int handle, string name, ushort command)
+        { return new NetMessage(NetMsg.Command, new NetWriter().U16(command).U8(SquadRename).I32(handle).Text(name).Build()); }
 
         public static NetMessage EncFactionDecision(byte faction, int issuedDay, byte choice, ushort command)
         { return new NetMessage(NetMsg.Command, new NetWriter().U16(command).U8(FactionDecision).U8(faction).I32(issuedDay).U8(choice).Build()); }
@@ -120,6 +124,7 @@ namespace IFZ.ModPack
                 case RecallConvoy: return "recall convoy";
                 case StructureIntent: return "structure operation";
                 case FactionDecision: return "faction decision";
+                case SquadRename: return "squad rename";
                 case Contribute: return "contribute";
                 case OfferAlliance: return "offer alliance";
                 case AcceptAlliance: return "accept alliance";
@@ -361,6 +366,16 @@ namespace IFZ.ModPack
                  .U16((ushort)Math.Max(0, g.Members))
                  .Var(NetPeerRegistry.SlotOf(g.TargetOwner)).Bool(g.Virtual);
             }
+            if (wave.Partial)
+            {
+                if (wave.Retired.Count > 4096) throw new InvalidOperationException("too many retired wave groups");
+                w.Bool(true).U16((ushort)wave.Retired.Count);
+                foreach (string id in wave.Retired)
+                {
+                    if (string.IsNullOrEmpty(id) || id.Length > 256) throw new InvalidOperationException("invalid retired wave group");
+                    w.Text(id);
+                }
+            }
             return new NetMessage(NetMsg.Wave, w.Build());
         }
 
@@ -381,6 +396,21 @@ namespace IFZ.ModPack
                     TargetOwner = NetPeerRegistry.OwnerAtSlot(r.Var()), Virtual = r.Bool()
                 });
             }
+            if (r.HasMore()) wave.Partial = r.Bool();
+            if (wave.Partial && r.HasMore())
+            {
+                int retired = r.U16();
+                if (retired > 4096) throw new InvalidOperationException("too many retired wave groups");
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                for (int i = 0; i < retired; i++)
+                {
+                    string id = r.Text();
+                    if (string.IsNullOrEmpty(id) || id.Length > 256 || !seen.Add(id))
+                        throw new InvalidOperationException("invalid retired wave group");
+                    wave.Retired.Add(id);
+                }
+            }
+            if (r.HasMore()) throw new InvalidOperationException("unexpected wave data");
             return wave;
         }
 
@@ -400,6 +430,17 @@ namespace IFZ.ModPack
                 string[] people = g.CharacterIds ?? new string[0];
                 w.U16((ushort)people.Length);
                 foreach (string id in people) w.Text(id);
+            }
+            // A tail preserves the existing protocol-7 group records for older readers.
+            int names = 0;
+            if (groups != null) foreach (GroupState group in groups)
+                if (!string.IsNullOrEmpty(group.Owner) && !string.IsNullOrEmpty(group.Name)) names++;
+            if (names > 0)
+            {
+                w.I32(0x4E414D45).U8(1).U16((ushort)names);
+                foreach (GroupState group in groups)
+                    if (!string.IsNullOrEmpty(group.Owner) && !string.IsNullOrEmpty(group.Name))
+                        w.Text(group.Id).Text(group.Name);
             }
             return new NetMessage(NetMsg.Groups, w.Build());
         }
@@ -427,6 +468,25 @@ namespace IFZ.ModPack
                 for (int p = 0; p < people; p++) group.CharacterIds[p] = r.Text();
                 list.Add(group);
             }
+            if (r.HasMore())
+            {
+                if (r.I32() != 0x4E414D45 || r.U8() != 1) throw new InvalidOperationException("invalid squad name extension");
+                int names = r.U16();
+                if (names > list.Count) throw new InvalidOperationException("invalid squad name count");
+                var indexed = new Dictionary<string, GroupState>(StringComparer.Ordinal);
+                foreach (GroupState group in list) indexed.Add(group.Id, group);
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                for (int i = 0; i < names; i++)
+                {
+                    string id = r.Text(), name = r.Text();
+                    GroupState group;
+                    if (!indexed.TryGetValue(id, out group) || !seen.Add(id)
+                        || string.IsNullOrEmpty(group.Owner) || !NetGroups.ValidName(name))
+                        throw new InvalidOperationException("invalid squad name");
+                    group.Name = name;
+                }
+                if (r.HasMore()) throw new InvalidOperationException("unexpected squad name data");
+            }
             return list;
         }
 
@@ -446,6 +506,15 @@ namespace IFZ.ModPack
         }
 
         public static NetMessage EncRoster(List<NetPeer> peers, List<string> pacts)
+        { return EncRoster(peers, pacts, NetBases.Export(), NetCoop.ExportStructureOwners(),
+            NetPact.ExportAlliances(), NetPact.ExportAllianceOffers()); }
+
+        public static NetMessage EncRoster(RoomState state)
+        { return EncRoster(state.Seats, state.Pacts, state.Bases, state.Structures, state.Alliances, state.AllianceOffers); }
+
+        private static NetMessage EncRoster(List<NetPeer> peers, List<string> pacts,
+            List<NetBases.SaveData> bases, Dictionary<string, string> structures,
+            List<string> alliances, List<string> offers)
         {
             NetWriter w = new NetWriter();
             int count = peers == null ? 0 : peers.Count;
@@ -466,7 +535,7 @@ namespace IFZ.ModPack
             {
                 w.Text("");
             }
-            List<NetBases.SaveData> bases = NetBases.Export();
+            bases = bases ?? new List<NetBases.SaveData>();
             w.U16((ushort)bases.Count);
             for (int i = 0; i < bases.Count; i++)
             {
@@ -474,13 +543,13 @@ namespace IFZ.ModPack
                 w.Text(b.Key).Text(b.Owner).F32(b.X).F32(b.Z).Bool(b.Alive).I32(b.FallenDay)
                  .F32(b.Partial).Bool(b.Horizontal).F32(b.Length).F32(b.Rotation);
             }
-            Dictionary<string, string> structures = NetCoop.ExportStructureOwners();
+            structures = structures ?? new Dictionary<string, string>(StringComparer.Ordinal);
             w.I32(structures.Count);
             foreach (var entry in structures) w.Text(entry.Key).Text(entry.Value);
-            List<string> alliances = NetPact.ExportAlliances();
+            alliances = alliances ?? new List<string>();
             w.U16((ushort)Math.Min(4096, alliances.Count));
             for (int i = 0; i < alliances.Count && i < 4096; i++) w.Text(alliances[i] ?? "");
-            List<string> offers = NetPact.ExportAllianceOffers();
+            offers = offers ?? new List<string>();
             w.U16((ushort)Math.Min(4096, offers.Count));
             for (int i = 0; i < offers.Count && i < 4096; i++) w.Text(offers[i] ?? "");
             return new NetMessage(NetMsg.Roster, w.Build());
@@ -947,6 +1016,17 @@ namespace IFZ.ModPack
             {
                 switch (type)
                 {
+                    case SquadRename:
+                        {
+                            int handle = r.I32(); string name = r.Text();
+                            if (r.HasMore() || !NetGroups.ValidName(name))
+                                return EncResult(id, false, "小队名称为空、过长或含控制字符");
+                            string wrong = NotMine(handle);
+                            if (wrong != null) return EncResult(id, false, wrong);
+                            return NetGroups.SetName(GroupOrThrow(env, handle), name)
+                                ? EncResult(id, true, "小队名称已更新")
+                                : EncResult(id, false, "小队改名接口尚未就绪");
+                        }
                     case FactionDecision:
                         {
                             byte faction = r.U8(); int issuedDay = r.I32(); byte choice = r.U8();

@@ -324,7 +324,7 @@ def main():
           "temperature / storm / wind derive gameplay values")
     check("Stage 15 supply chain moves real resources",
           all(t in log_src for t in ('"res_fuel"', '"res_wood"', '"res_food_rations"',
-                                     "ConsumeResource", "HeatingCoverage"))
+                                     "GameplayColonies.Consume", "HeatingCoverage"))
           and "HeatingCoverage" in weather_src
           and "EnvironmentModel.InfectionRisk" in
           (MOD / "src" / "InfectionSystem.cs").read_text(encoding="utf-8"),
@@ -357,9 +357,10 @@ def main():
           and "if (day < _lastDecayDay) { _lastDecayDay = day; return; }" in security_src,
           "an older save resets GameplayTime to 0; a stale cursor froze six layers for the session")
     check("F-009 no heating settlement reads as no heat, not as full heat",
-          "static LogisticsState() { HeatingCoverage = 0f; }" in log_src
-          and "HeatingCoverage = 1f;" not in log_src
-          and "LogisticsState.Reset();" in log_src.split("if (section == null || !section.Enabled)")[-1][:400],
+          "private static readonly Ledger Empty = new Ledger();" in log_src
+          and "return For(GameplayColonies.LocalOwner) ?? Empty;" in log_src
+          and "return state == null ? 0f : state.Coverage;" in log_src
+          and "public static void Reset()" in log_src and "Colonies.Clear();" in log_src,
           "the weather layer multiplies the cold penalty by (1 - coverage)")
     check("F-010 tick failures reach the log instead of vanishing in an empty catch",
           "SafeTick(" in runner and 'ModPackLog.Warn("tick failed: ' in runner
@@ -502,8 +503,9 @@ def main():
           and "CharacterInfo" in faction and "FACTION_TARGETS" in builder,
           "loyalty -> work speed; soldiers may refuse to fire")
     check("Stage 20 demands are real resource decisions, not mood text",
-          "res_food_rations" in faction and "res_ammo" in faction and "res_fuel" in faction
-          and "GameBridge.ConsumeResource" in faction,
+          "DemandResourceId(f)" in faction and "DemandCost(f, s)" in faction
+          and "bool paid = GameplayColonies.Consume(Owner, resource, cost);" in faction
+          and "if (!paid)" in faction and "ResolveRefuse(f, s);" in faction,
           "concessions hit the stockroom")
     check("Stage 20 the decision prompt answers through the game's own popup",
           "DecisionPanel" in decision
@@ -533,16 +535,20 @@ def main():
           "all four profiles carry the faction block")
 
     build = (MOD / "src" / "BuildFreedom.cs").read_text(encoding="utf-8")
+    build_gates = (MOD / "src" / "BuildPlacementGates.cs").read_text(encoding="utf-8")
     check("Stage 21 build freedom overrides the real placement validators",
-          all(token in build for token in (
-              '"IsInValidPosition"', '"IsInMapBound"', '"TestIsValid"', '"IsValid"',
-              "BuildBlockReason", "MapObjectValidator"))
+          all(token in build_gates for token in (
+              'Patch(_structure, "IsInValidPosition"', 'Patch(_structure, "IsInCorrectDistanceFromOtherStructures"',
+              'Patch(validator, "IsBlockingConstruction"', 'Patch(validator, "IsInMapBound"',
+              'Patch(custom, "TestIsValid"', 'Patch(wallConstructor, "IsValid"'))
+          and "BuildBlockReason" in build and "AllowForValidator" in build
           and "BUILD_TARGETS" in builder,
           "slope/spacing/depleted via ValidatableStructure; overlap/water/bound via MapObjectValidator")
     check("Stage 21 physical limits stay opt-in so the map keeps working",
           "IgnoreWater = false" in build and "IgnoreRoad = false" in build
           and "IgnoreInsideBuilding = false" in build and "IgnoreOverlap = false" in build
-          and "Map.RawBound" in build and "AllowForValidator" in build,
+          and "IgnoreDeepWater = false" in build and "Map.RawBound" in build_gates
+          and "AllowForValidator" in build,
           "water/road/inside/overlap off by default; the outer ring uses RawBound, never an arbitrary rect")
     check("Stage 21 config schema + presets expose the layer",
           "BuildSection" in runner and "BuildPatches.Apply" in runner
@@ -1005,7 +1011,8 @@ def main():
     check("Stage 47 the share, the building and the style all travel",
           'public const byte PartialAdapt = 12;' in cmd2
           and 'EncPartialAdapt' in cmd2 and 'DecPartialAdapt' in cmd2
-          and 'OrderPartial(draftId, buildingId, horizontal, value, extra)' in native2,
+          and 'OrderPartialGeometry(order.DraftId, order.BuildingId, order.Horizontal, value, order.Extra, order.Length, order.Rotation)' in native2
+          and '.Bool(horizontal).F32(value).Bool(extra).F32(length).F32(rotation)' in cmd2,
           "a big building is claimed by a share, not by a click")
     check("Stage 47 the host repeats the game's own adaptation sequence",
           all(k in adapt2 for k in ('SetAdaptationStyle', 'SetShowingAdaptationProgress',
@@ -1013,8 +1020,10 @@ def main():
                                      'StartAdapt', 'StartExtraAdapt')),
           "same calls as AdaptController.StartFullAdapt, with the dragged share")
     check("Stage 47 a quick click stays a full claim",
-          'if (value >= 0.995f)' in native2
-          and native2.index('if (value >= 0.995f)') < native2.index('OrderPartial(draftId'),
+          'if (value >= 0.995f && !order.Extra)' in native2
+          and 'OrderAdopt(order.DraftId, order.X, order.Z);' in native2
+          and native2.index('if (value >= 0.995f && !order.Extra)')
+          < native2.index('OrderPartialGeometry(order.DraftId'),
           "clicking means all of it, already routed by the full-claim hook")
     check("Stage 47 the drag cursors are allowed once they are forwarded",
           'public static bool BlockedWhenRouting(string name, bool partialLive, bool wallLive)' in guard2
@@ -1311,9 +1320,12 @@ def main():
     check("Stage 63 the server accepts more than one socket",
           "public static class NetServer" in server
           and "AcceptLoop" in server
-          and "NetPeerRegistry.Full" in server
+          and "while (IsCurrent(generation))" in server
+          and "Pending.Count < MaxPendingConnections" in server
           and "public static TcpClient Take()" in server
-          and "public static NetLink Accepted(TcpClient client)" in link,
+          and "public static NetLink Accepted(TcpClient client)" in link
+          and "NetServer.Take()" in patches_src
+          and "CanAcceptHostSession()" in patches_src,
           "NetLink.Listen stops after one client; NetServer keeps listening")
     check("Stage 63 the scale limits are written down, not implied",
           design.is_file()
@@ -1458,6 +1470,8 @@ def main():
     steam_src = (MOD / "src" / "NetSteam.cs").read_text(encoding="utf-8")
     admin_src = (MOD / "src" / "NetAdmin.cs").read_text(encoding="utf-8")
     session_src66 = (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8")
+    hello66 = session_src66.split("private void HandleHello(NetReader r)", 1)[1].split(
+        "private void HandleIdentityChallenge", 1)[0]
     check("Stage 66 a session no longer knows which transport it rides",
           "public interface INetLink : IDisposable" in (MOD / "src" / "NetLink.cs").read_text(encoding="utf-8")
           and "public sealed class SteamLink : INetLink" in steam_src
@@ -1470,9 +1484,8 @@ def main():
           and "if (asm.Chunks[0] == null) return;" in steam_src,
           "a frame is delivered whole, even when the chunks arrive out of order")
     check("Stage 66 a wrong password is refused before a seat is taken",
-          "RequiredPasswordHash" in session_src66
-          and "wrong password" in session_src66
-          and source_before(session_src66, "wrong password", "seat = seatFor("),
+          "RequiredPasswordHash" in hello66 and 'Reject("wrong password")' in hello66
+          and hello66.index('Reject("wrong password")') < hello66.index("Send(Msg(NetMsg.IdentityChallenge"),
           "refusal happens in Hello, so a bad guest never sees room state")
     check("Stage 66 bans are checked before seating and survive a restart",
           "public static bool IsBanned(string steamId, string name)" in admin_src
@@ -1499,6 +1512,8 @@ def main():
     steam_src = (MOD / "src" / "NetSteam.cs").read_text(encoding="utf-8")
     admin_src = (MOD / "src" / "NetAdmin.cs").read_text(encoding="utf-8")
     session_src66 = (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8")
+    hello66 = session_src66.split("private void HandleHello(NetReader r)", 1)[1].split(
+        "private void HandleIdentityChallenge", 1)[0]
     check("Stage 66 a session no longer knows which transport it rides",
           "public interface INetLink : IDisposable" in (MOD / "src" / "NetLink.cs").read_text(encoding="utf-8")
           and "public sealed class SteamLink : INetLink" in steam_src
@@ -1511,9 +1526,8 @@ def main():
           and "if (asm.Chunks[0] == null) return;" in steam_src,
           "a frame is delivered whole, even when the chunks arrive out of order")
     check("Stage 66 a wrong password is refused before a seat is taken",
-          "RequiredPasswordHash" in session_src66
-          and "wrong password" in session_src66
-          and source_before(session_src66, "wrong password", "seat = seatFor("),
+          "RequiredPasswordHash" in hello66 and 'Reject("wrong password")' in hello66
+          and hello66.index('Reject("wrong password")') < hello66.index("Send(Msg(NetMsg.IdentityChallenge"),
           "refusal happens in Hello, so a bad guest never sees room state")
     check("Stage 66 bans are checked before seating and survive a restart",
           "public static bool IsBanned(string steamId, string name)" in admin_src
@@ -2303,14 +2317,18 @@ def main():
     # must NOT touch IsValid() itself, which also gates analytics and the console.
     loadspeed76 = (MOD / "src" / "LoadSpeed.cs").read_text(encoding="utf-8")
     ls_lines = [l.strip() for l in loadspeed76.splitlines()]
+    throttle_field76 = loadspeed76.split("private static FieldInfo ThrottleField(Type type)", 1)[1].split(
+        "private static void DisableThrottle", 1)[0]
+    disable_throttle76 = loadspeed76.split("private static void DisableThrottle", 1)[1].split(
+        "private static bool LiveTarget", 1)[0]
 
     def ls_has(text):
         return any(l == text for l in ls_lines)
 
     check("Stage 76 the two cached throttle flags are flipped, not the global verdict",
-          ls_has("cache.SetValue(instance, true);")
-          and loadspeed76.count("_compilationVersionIsValid") == 1
-          and 'FindType("CompilationVersionChecker")' not in loadspeed76,
+          'type.GetField("_compilationVersionIsValid"' in throttle_field76
+          and "SetNativeField(cache, instance, true);" in disable_throttle76
+          and "FindType(\"CompilationVersionChecker\")" not in loadspeed76,
           "IsValid() also gates analytics/console; forcing it would change far more")
     check("Stage 76 all three throttle consumers are bound by name",
           ls_has("Harmony.Patch(ctor, null, new HarmonyMethod(typeof(LoadSpeedPatches)")
@@ -2481,8 +2499,9 @@ def main():
           '"CurrentTemperature"' in e82 and "LiveTemperature(controller, weather)" in e82,
           "WeatherController.CurrentTemperature eases across a weather change")
     check("Stage 82 open water is its own opt-in",
-          "IgnoreDeepWater = false" in b82 and "InOpenWater(__instance)" in b82
-          and '"IsInWater"' in b82,
+          "IgnoreDeepWater = false" in b82 and "AllowWater(bool openWater, BuildSection s)" in b82
+          and 'Patch(validator, "IsInWater", "DeepWaterPostfix"' in build_gates
+          and 'Patch(validator, "IsOnWater", "WaterPostfix"' in build_gates,
           "the 0.26.10 physics water check reports the same InWater reason")
     check("Stage 82 the update guard probes member shapes on every launch",
           "NetTreasury.ProbeSurface" in v82 and "NetRecruit.ProbeSurface" in v82
@@ -2845,10 +2864,11 @@ def main():
     session_src = (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8")
     cmd_src = (MOD / "src" / "NetCmd.cs").read_text(encoding="utf-8")
     check("Stage 95 a seat is bound to an identity, not to a display name",
-          "public Func<string, string, string> SeatFor;" in session_src
-          and "seatFor(_peerName, identity)" in session_src
+          "AuthenticatedSeatFor;" in session_src
+          and "authenticated(_peerName, _pendingIdentity, key, remote)" in session_src
+          and "NetPeerRegistry.JoinAuthenticated(name, legacy, publicKey, steamRemote)" in patches
           and "public static string Identity(string directory)" in steam_src
-          and "NetPeerRegistry.Join(name, identity)" in patches,
+          and "NetIdentity.VerifyClaim(key" in session_src,
           "two guests called survivor must never share one colony")
     check("Stage 95 a build without Steam still presents a stable identity",
           'Path.Combine(directory, "client-id.txt")' in steam_src
@@ -2863,9 +2883,10 @@ def main():
           "a Hello without the new tail leaves the host with a display name only")
     check("Stage 95 the roster carries seat identities to the guest",
           "public string Key;" in peers_src
-          and 'w.Text(p == null ? "" : (p.Key ?? ""));' in cmd_src
+          and 'w.Text(p.Owner ?? "").Text(p.Name ?? "").Bool(p.Active);' in cmd_src
+          and 'w.Text("");' in cmd_src
           and "wire[i].Key = r.Text();" in cmd_src,
-          "the guest mirror must not silently drop who owns which seat")
+          "stable owner/name seats are mirrored while legacy recovery credentials stay host-side")
     check("Stage 95 the wire change is versioned so both ends agree",
           "public const string Version = " in modpack_src
           and 'req.UserAgent = "IFZ.ModPack/" + ModPackInfo.Version;' in lobby_src
@@ -3168,10 +3189,12 @@ def main():
           and "public static bool ShouldSend(GroupState now, GroupState prev, bool forceFull)" in groups105
           and "public static List<CombatState> CollectFull()" in combat83
           and re.search(r"LastSentState\.Clear\(\);[\s\S]*?_why = \"unbound\";", groups105) is not None
+          and "SendScoutingBaseline(s);" in patches105
+          and "SendTo(NetVision.SnapshotFor(owner, _delta))" in patches105
           and verified("殖民地回归：晚加入初始库存属于该客人")
           and verified("入房同步：真实会话将两百支队伍完整拆成四包")
           and verified("入房同步：私人快照不能吞掉已有客人尚未收到的队伍移动")
-          and "List<CombatState> joinedWounds = NetCombat.CollectFull();" in patches105
+          and "List<CombatState> joinedWounds = NetCombat.CollectFull().FindAll(c => seen.Contains(c.Id));" in patches105
           and "if (joinedWounds.Count > 0) s.SendTo(NetCmd.EncCombat(joinedWounds));" in patches105,
           "a newcomer waited for the next periodic full resync to see the real state")
     check("Stage 104 the lobby row shows the round trip",
@@ -3296,12 +3319,18 @@ def main():
     tel = (MOD / "src" / "Telemetry.cs").read_text(encoding="utf-8")
     sess = (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8")
     check("Stage 110 telemetry uploads off the main thread",
-          "Thread t = new Thread" in tel and "t.IsBackground = true" in tel,
+          "_diskThread = new Thread(Persist);" in tel
+          and "_diskThread.IsBackground = true;" in tel
+          and "Thread uploader = new Thread" in tel
+          and "uploader.IsBackground = true;" in tel,
           "一次 HTTP 超时能把主线程卡掉两秒，那就是一帧 0.5fps")
     check("Stage 110 telemetry is bounded and de-duplicated",
           "private const int MaxQueued = 400" in tel
           and "private const int MaxPerEvent = 3" in tel
-          and "WarnSeen.Count > 200" in tel,
+          and "private const int MaxHistoryKeys = 2048" in tel
+          and "if (WarnSeen.Count >= MaxHistoryKeys) return false;" in tel
+          and "if (Recent.Count >= MaxHistoryKeys) return false;" in tel
+          and "while (Queue.Count > capacity)" in tel,
           "没有上限的话一次尸潮的同步警告就能把队列冲爆，把真正的新问题挤掉")
     check("Stage 110 scrubbing happens before an event is queued",
           'f["msg"] = Scrub(Short(message, 320));' in tel
@@ -3313,7 +3342,8 @@ def main():
           and 'ModPackLog.Warn("telemetry upload failed' not in tel,
           "Warn 会被转发成遥测事件，上传失败再写日志就是自己喂自己")
     check("Stage 110 error events flush immediately",
-          "Flush(true);          // 错误不等到下一个周期" in tel,
+          'if (Add("error", category, name, fill, e))' in tel
+          and "Flush(true);" in tel,
           "崩溃之后等不到下一个周期，那条错误必须当场发")
     check("Stage 110 the link layer finally reports its own state",
           'Telemetry.Event("net", "link.up"' in sess

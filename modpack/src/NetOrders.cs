@@ -69,6 +69,7 @@ namespace IFZ.ModPack
         public static Action<int, float, float> SendMove;
         public static Func<GroundMove, bool> SendGround;
         public static Action<Intent> SendIntent;
+        public static Action<int, string> SendRename;
         /// <summary>One line for the player.</summary>
         public static Action<string> Say;
 
@@ -163,6 +164,13 @@ namespace IFZ.ModPack
                     Harmony.Patch(selectGroup, new HarmonyMethod(typeof(NetOrders).GetMethod("SelectGroupPrefix")), null);
                     applied++;
                 }
+                Type group = ReflectionUtil.FindType("Gameplay.Units.Group");
+                MethodInfo rename = group == null ? null : group.GetMethod("SetGroupName", new[] { typeof(string) });
+                if (rename != null)
+                {
+                    Harmony.Patch(rename, new HarmonyMethod(typeof(NetOrders).GetMethod("RenamePrefix")), null);
+                    applied++;
+                }
             }
             catch (Exception e) { ModPackLog.Warn("order patch failed: " + e.Message); }
             _applied = applied;
@@ -180,6 +188,21 @@ namespace IFZ.ModPack
             _groundInputDepth = 0;
             _giveOrder = null;
             _orderGroup = null;
+        }
+
+        public static bool RenamePrefix(object __instance, ref string __0)
+        {
+            if (_mirror > 0 || Active == null || !Active() || !GameBridge.IsPlayer(__instance)) return true;
+            if (CanControl == null || !CanControl(__instance))
+            { Notify("那是别人的小队"); return false; }
+            if (!NetGroups.ValidName(__0)) { Notify("小队名称为空、过长或含控制字符"); return false; }
+            __0 = __0.Trim().Replace('<', '\uff1c').Replace('>', '\uff1e');
+            if (!IsGuest()) { NetPlayerView.Invalidate(); return true; }
+            int handle = HandleOf == null ? 0 : HandleOf(__instance);
+            if (handle == 0 || SendRename == null || CanSend == null || !CanSend())
+            { Notify("联机指令尚未就绪，请稍后再改名"); return false; }
+            SendRename(handle, __0);
+            return false;
         }
 
         /// <summary>

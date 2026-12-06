@@ -128,7 +128,7 @@ internal static class FullAuditSteamReconnectRegressionTests
             byte[] largeState = new byte[SteamBridge.ChunkBytes * 2 + 17]; byte[] received = null;
             for (int i = 0; i < largeState.Length; i++) largeState[i] = (byte)(i % 251);
             first.OnSnapshot = message => received = message.Payload;
-            At(Host, () => { if (original != null) original.SendTo(new NetMessage(NetMsg.Snapshot, largeState)); });
+            At(Host, () => { if (original != null) original.SendDiagnostic(new NetMessage(NetMsg.Snapshot, largeState)); });
             At(Guest, () => { SteamP2P.Pump(); first.Tick(0.1f); });
             bool sameState = received != null && received.Length == largeState.Length;
             for (int i = 0; sameState && i < largeState.Length; i++) sameState = received[i] == largeState[i];

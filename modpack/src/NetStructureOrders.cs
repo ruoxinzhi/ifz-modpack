@@ -248,10 +248,18 @@ namespace IFZ.ModPack
         }
 
         public static List<NetMessage> Baseline()
+        { return Baseline(null); }
+
+        public static List<NetMessage> Baseline(Func<string, bool> include, Action<string> included = null)
         {
             var states = new List<State>();
             foreach (object structure in Structures())
-            { State state = Describe(structure); if (state != null) states.Add(state); }
+            {
+                if (include != null && !include(Key(structure))) continue;
+                State state = Describe(structure);
+                if (state != null)
+                { states.Add(state); if (included != null) included(state.Key); }
+            }
             return Pack(states);
         }
         public static void Tick(float dt, Action<NetMessage> broadcast)
@@ -369,6 +377,26 @@ namespace IFZ.ModPack
         public static void Receive(NetMessage message)
         {
             if (!IsActive() || !IsGuest() || message == null || message.Type != NetMsg.StructureState) return;
+            foreach (State s in Decode(message))
+            {
+                if (!Pending.ContainsKey(s.Key))
+                { if (Pending.Count >= MaxStates) throw new InvalidOperationException("too many pending structures"); PendingKeys.Enqueue(s.Key); }
+                Pending[s.Key] = s;
+            }
+        }
+
+        public static NetMessage FilterFor(NetMessage message, Func<string, bool> include,
+                                           Action<string> included = null)
+        {
+            if (message == null || message.Type != NetMsg.StructureState) return null;
+            List<State> kept = Decode(message).FindAll(s => include != null && include(s.Key));
+            if (included != null) foreach (State state in kept) included(state.Key);
+            List<NetMessage> packets = Pack(kept);
+            return packets.Count == 0 ? null : packets[0];
+        }
+
+        private static List<State> Decode(NetMessage message)
+        {
             var reader = new NetReader(message.Payload); int count = reader.U16();
             if (count > BatchSize) throw new InvalidOperationException("invalid structure state batch");
             var decoded = new List<State>();
@@ -415,12 +443,7 @@ namespace IFZ.ModPack
                 decoded.Add(s);
             }
             if (reader.HasMore()) throw new InvalidOperationException("unexpected structure state tail");
-            foreach (State s in decoded)
-            {
-                if (!Pending.ContainsKey(s.Key))
-                { if (Pending.Count >= MaxStates) throw new InvalidOperationException("too many pending structures"); PendingKeys.Enqueue(s.Key); }
-                Pending[s.Key] = s;
-            }
+            return decoded;
         }
         public static void ApplyPending()
         {

@@ -10,6 +10,8 @@ namespace IFZ.ModPack
     {
         public string Id;
         public readonly List<WaveGroup> Groups = new List<WaveGroup>();
+        public bool Partial; // a scouting update must not kill groups outside this recipient's view
+        public readonly List<string> Retired = new List<string>();
     }
 
     public sealed class WaveGroup
@@ -468,9 +470,10 @@ namespace IFZ.ModPack
                     if (!string.IsNullOrEmpty(g.TargetOwner)) AimAt(group, g.TargetOwner);
                 }
             }
+            for (int i = 0; i < wave.Retired.Count; i++) RetireKnown(mirror, wave.Retired[i]);
             // Add the replacements first. Killing the last virtual member first would
             // make the native swarm destroy itself before its physical groups arrive.
-            if (complete)
+            if (complete && !wave.Partial)
             {
                 RetireMissing(mirror.Virtuals, virtualIds, mirror.Swarm, _swarmVirtualGroups);
                 RetireMissing(mirror.Physical, physicalIds, mirror.Swarm, _swarmGroups);
@@ -478,7 +481,7 @@ namespace IFZ.ModPack
             _groupsBuilt += built;
             RefreshVisibility();
             if (first && built > 0) _wavesApplied++;
-            if (wave.Groups.Count == 0)
+            if (wave.Groups.Count == 0 && mirror.Virtuals.Count == 0 && mirror.Physical.Count == 0)
             {
                 Mirrors.Remove(wave.Id); Seen.Remove(wave.Id);
             }
@@ -693,6 +696,27 @@ namespace IFZ.ModPack
                 removed.Add(group.Key);
             }
             foreach (string id in removed) groups.Remove(id);
+        }
+
+        private static void RetireKnown(MirrorWave mirror, string id)
+        {
+            object group;
+            if (mirror.Physical.TryGetValue(id, out group))
+            {
+                Retire(group); RemoveFromSwarm(mirror.Swarm, _swarmGroups, group);
+                mirror.Physical.Remove(id); NetGroups.Forget(id);
+            }
+            if (mirror.Virtuals.TryGetValue(id, out group))
+            {
+                Retire(group); RemoveFromSwarm(mirror.Swarm, _swarmVirtualGroups, group);
+                mirror.Virtuals.Remove(id);
+            }
+        }
+
+        private static void RemoveFromSwarm(object swarm, PropertyInfo collection, object group)
+        {
+            System.Collections.IList list = collection == null ? null : collection.GetValue(swarm, null) as System.Collections.IList;
+            if (list != null && list.Contains(group)) list.Remove(group);
         }
 
         private static void Retire(object group)
