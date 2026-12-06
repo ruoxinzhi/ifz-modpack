@@ -474,7 +474,7 @@ internal static class GuestFlowRegressionTests
             var tradeSource = typeof(NetMenus).GetField("TradeStatus");
             tradeSource?.SetValue(null, new Func<string>(() => "在途 2"));
             NetMenus.ScoreLine = () => "战功：host 30"; NetMenus.NetWarSiegeLine = () => "围攻：45/300 秒";
-            TickTab(6); TickTab(2); TickTab(4);
+            TickTab(5); TickTab(2); TickTab(4);
             check("Guest flow: native entry delegation still refreshes newly received chat without reopening the panel",
                 label.text != null && label.text.Contains("new incoming chat"), "chat=" + label.text);
             check("Guest flow: open trade and relations labels refresh as authoritative progress changes",

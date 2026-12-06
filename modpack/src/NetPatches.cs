@@ -33,12 +33,8 @@ namespace IFZ.ModPack
     }
 
     /// <summary>
-    /// Facade wired into ModPack's Apply/Tick/RemoveAll. Keybinds (all Alt-guarded,
-    /// clear of the squad 1-9 and F1-F3 maps):
-    ///   Alt+O  host a room        Alt+I  join the configured host
-    ///   Alt+K  leave              Alt+M  toggle the battle board (client)
-    /// Client orders on the board: R raid HQ, T tide up, G tide down,
-    /// C truce/backstab, X recall. Every order executes on the host.
+    /// Session lifecycle and native gameplay adapters, wired into Apply/Tick/RemoveAll.
+    /// Room actions live in the native pause menu; units remain on the native world map.
     /// </summary>
     public static class NetPatches
     {
@@ -501,7 +497,6 @@ namespace IFZ.ModPack
                 ShowSelfTestResult();
             };
             NetMenus.ShowModActions = delegate { if (!ModActionHub.Show()) NetMenus.ActionFailed = true; };
-            NetMenus.Situation = SituationBoard;
             NetMenus.TideUp = delegate
             {
                 if (_hosting) NetPact.SetTide(NetPact.Tide + _s.TideStep);
@@ -967,6 +962,7 @@ namespace IFZ.ModPack
                 return _hosting ? NetGroups.Collect(true) : NetGroups.Mirror();
             };
             int pvpHooks = NetPvp.Apply();
+            int viewHooks = NetPlayerView.Apply(delegate { return _mySeat; }, delegate { return SessionActive; });
 
             int pickHooks = NetPick.Apply();
             int menuHooks = NetMenus.Apply();
@@ -985,6 +981,7 @@ namespace IFZ.ModPack
                             + " | pausemenu=" + (NetMenus.Installed ? "button" : "pending")
                             + " | difficulty=" + difficultyHooks + " hooks"
                             + " | pvp=" + pvpHooks + " hooks"
+                            + " | player-view=" + viewHooks + " hooks"
                             + (NetPvp.Enabled ? "" : " (off)"));
             return _applied ? 1 : 0;
         }
@@ -1034,6 +1031,7 @@ namespace IFZ.ModPack
             _warClock = -1f;
             _eventClock = -1f;
             NetPvp.RemoveAll();
+            NetPlayerView.RemoveAll();
             NetPvp.Reset();
             NetDifficulty.RemoveAll();
             NetRecruit.Notify = null;
@@ -1054,7 +1052,6 @@ namespace IFZ.ModPack
             NetMenus.StatusLine = null;
             NetMenus.IdentityCode = null;
             NetMenus.ShowDiag = null;
-            NetMenus.Situation = null;
             NetMenus.TideUp = null;
             NetMenus.TideDown = null;
             NetMenus.Kick = null;
@@ -1361,6 +1358,7 @@ namespace IFZ.ModPack
             PumpSessions(Time.unscaledDeltaTime);
             ExpirePendingOrders();
             NetView.Tick(Time.unscaledDeltaTime);
+            NetPlayerView.Tick();
             ServiceReconnect();
 
             if (!SessionActive)
@@ -2847,7 +2845,6 @@ namespace IFZ.ModPack
             NetNative.Uninstall();
             LocalOrders = 0;
             _delta.Clear();
-            NetView.SetBoardOpen(false);
             _lastHudText = null;
             NetDiscovery.StopBeacon();
             LobbyUnregister();          // 大厅里也下架，别留搜得到却连不上的幽灵房间
@@ -3393,7 +3390,9 @@ namespace IFZ.ModPack
 
         private static void BroadcastRoster()
         {
-            if (!_hosting || NetRoom.Count == 0) return;
+            if (!_hosting) return;
+            NetPlayerView.Invalidate();
+            if (NetRoom.Count == 0) return;
             NetRoom.Broadcast(NetCmd.EncRoster(NetPeerRegistry.Snapshot(), NetPact.ExportPairs()));
             _rosterBaseRevision = NetBases.Revision;
             _rosterOwnershipRevision = NetCoop.OwnershipRevision;
@@ -3993,28 +3992,6 @@ namespace IFZ.ModPack
             return "库房 " + NetTreasury.Word("res_food_rations") + " " + _food
                    + " · " + NetTreasury.Word("res_ammo") + " " + _ammo
                    + " · " + NetTreasury.Word("res_wood") + " " + _wood;
-        }
-
-        public static string SituationBoardText() { return SituationBoard().ToString(); }
-
-        private static NetView.TacticalBoard SituationBoard()
-        {
-            List<NetView.Blip> blips = new List<NetView.Blip>();
-            foreach (int id in _delta.KnownIds)
-            {
-                float x, z;
-                if (!_delta.TryRender(id, _sinceDelta, out x, out z)) continue;
-                blips.Add(new NetView.Blip
-                {
-                    X = x,
-                    Z = z,
-                    Kind = _delta.KindOf(id),
-                    Count = _delta.CountOf(id)
-                });
-            }
-            return NetView.BuildBoard(blips, _hasHq, _hqX, _hqZ,
-                NetPact.AtPeace, NetPact.Tide, _session == null ? -1f : _session.RttMs,
-                NetBases.All, NetRegions.TradeHintLine(_mySeat), _mySeat);
         }
 
         private static bool GameStarted()

@@ -238,7 +238,6 @@ internal static class UiArtAuditRegressionTests
             PopupOwnership(check);
             ChatBoundaries(check);
             ChatMeasuredPaginationRegressionTests.Run(check);
-            TacticalMap(check);
             ViewportAndScale(check);
             UiPresentationPolishRegressionTests.Run(check);
             TextBoundaries(check);
@@ -324,6 +323,9 @@ internal static class UiArtAuditRegressionTests
             check("两人房：关系和聊天入口均可见",
                 ActiveRoomLabels().Any(label => label.text == "外交") && ActiveRoomLabels().Any(label => label.text == "聊天"),
                 "two-player guest has both functions without host administration");
+            check("Native player map: guest navigation relies on the native world map without a duplicate tactical page",
+                !ActiveRoomLabels().Any(label => label.text == "态势" || label.text == "• 态势"),
+                "the multiplayer menu must not add a second character-grid world view");
             Call(typeof(NetMenus), "SwitchTab", 4);
             check("Room UI: food and ammunition gifts are available on the host's diplomacy card",
                 ActiveRoomLabels().Any(label => label.text == "赠粮 ×10")
@@ -343,7 +345,7 @@ internal static class UiArtAuditRegressionTests
                         .All(label => UiText.WidthEm(label.text) * label.fontSize <= ((UiRect)label.gameObject.transform).sizeDelta.x),
                 "the full roster is present and player text is not interpreted as TMP markup");
             VerifyRoomGeometry(check, "eight-seat host roster");
-            foreach (int tab in new[] { 4, 2, 6, 3, 0 })
+            foreach (int tab in new[] { 4, 2, 5, 3, 0 })
             {
                 Call(typeof(NetMenus), "SwitchTab", tab);
                 VerifyRoomGeometry(check, "host tab " + tab);
@@ -352,9 +354,10 @@ internal static class UiArtAuditRegressionTests
             NetMenus.Hosting = () => false;
             Call(typeof(NetMenus), "TickRefresh", 1f);
             Call(typeof(NetMenus), "SwitchTab", 5);
-            VerifyRoomGeometry(check, "guest tactical view");
-            check("Room UI: guests see the tactical view and cannot open host management",
-                hostHasNoBoard && ActiveRoomLabels().Any(label => label.text == "• 态势")
+            VerifyRoomGeometry(check, "guest overview");
+            check("Room UI: guests keep chat and diplomacy without host management or a duplicate map",
+                hostHasNoBoard && ActiveRoomLabels().Any(label => label.text == "• 聊天")
+                && !ActiveRoomLabels().Any(label => label.text == "态势")
                 && !ActiveRoomLabels().Any(label => label.text == "管理"),
                 "role changes replace only the navigation and body");
             foreach (Vector2 viewport in new[] { new Vector2(1280, 900), new Vector2(720, 640),
@@ -364,7 +367,7 @@ internal static class UiArtAuditRegressionTests
                 foreach (bool isHost in new[] { true, false })
                 {
                     NetMenus.Hosting = () => isHost; NetMenus.Open();
-                    foreach (int tab in isHost ? new[] { 0, 1, 2, 3, 4, 6 } : new[] { 0, 1, 2, 4, 5, 6 })
+                    foreach (int tab in isHost ? new[] { 0, 1, 2, 3, 4, 5 } : new[] { 0, 1, 2, 4, 5 })
                     {
                         Call(typeof(NetMenus), "SwitchTab", tab);
                         VerifyRoomGeometry(check, (isHost ? "host" : "guest") + " tab " + tab
@@ -395,7 +398,8 @@ internal static class UiArtAuditRegressionTests
             Call(typeof(NetMenus), "TickRefresh", 0.1f);
             check("Room UI: finishing a join retires the progress view and exposes the guest pages",
                 pending && !ActiveRoomLabels().Any(label => label.text == "退出连接")
-                && ActiveRoomLabels().Any(label => label.text == "态势"),
+                && ActiveRoomLabels().Any(label => label.text == "外交")
+                && ActiveRoomLabels().Any(label => label.text == "聊天"),
                 "connection stage transitions are not stuck behind a build-time role");
         }
         finally
@@ -699,11 +703,6 @@ internal static class UiArtAuditRegressionTests
         var refusal = (Label)UiGo.All.Last(g => g.name == "Label").GetComponent(typeof(Label));
         check("UI art: a refused button action displays failure rather than submitted success",
             receipt.text.Contains("未提交") && refusal.text == "拒绝的请求", "feedback=" + receipt.text);
-        var situation = new Label(); Set(typeof(NetMenus), "_situationLabel", situation);
-        NetMenus.Situation = () => { throw new InvalidOperationException("internal private detail"); };
-        Call(typeof(NetMenus), "RefreshSituation", true);
-        check("UI art: a failed tactical view offers a readable hint without exception names",
-            !situation.text.Contains("Exception") && !situation.text.Contains("private"), "text=" + situation.text);
         UiGo.All.Clear(); Call(typeof(NetMenus), "BuildChat", new UiGo("chat panel"));
         var chat = (Input)typeof(NetMenus).GetField("_chatInput", Static).GetValue(null);
         int sent = 0, submission = 0;
@@ -918,19 +917,6 @@ internal static class UiArtAuditRegressionTests
         DecisionPanel.Reset();
         check("UI art: clearing a waiting mod decision never dismisses a native game story popup",
             popup.Open && popup.CurrentContainerLabel == "vanilla story", "native popup remains visible");
-    }
-    private static void TacticalMap(Action<string, bool, string> check)
-    {
-        var bases = new List<NetBases.Base> { new NetBases.Base { Key = "my home", Owner = "p1", X = 0, Z = 0, Structure = new object() } };
-        NetView.TacticalBoard board = NetView.BuildBoard(new List<NetView.Blip>(), true, 0, 0, true, 1, 25, bases, localOwner: "p1");
-        string[] lines = UiText.StripTags(board.Map).Split('\n');
-        check("UI art: the tactical map keeps the own-HQ symbol instead of overwriting it as another base",
-            lines.Length == NetView.BoardRows + 2 && lines[1 + NetView.BoardRows / 2][1 + NetView.BoardCols / 2] == 'H',
-            "center glyph=" + lines[1 + NetView.BoardRows / 2][1 + NetView.BoardCols / 2]);
-        check("UI art: tactical map cells request fixed-width TMP spacing with a balanced scope",
-            board.Map.Contains("<mspace=") && board.Map.Contains("</mspace>"), "the native proportional font must not collapse columns");
-        check("UI art: the tactical legend identifies all replicated player squads accurately",
-            UiText.StripTags(board.Legend).Contains("P 玩家小队"), "kind zero is not filtered to the local owner");
     }
     private static void PopupOwnership(Action<string, bool, string> check)
     {

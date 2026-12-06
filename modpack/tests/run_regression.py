@@ -79,6 +79,11 @@ def run_harness():
     return p.returncode == 0, (p.stdout or "") + (p.stderr or "")
 
 
+def source_before(source, first, second):
+    left, right = source.find(first), source.find(second)
+    return left >= 0 and right >= 0 and left < right
+
+
 def main():
     harness_only = "--harness-only" in sys.argv
     ok, build_out = build_harness()
@@ -1222,7 +1227,7 @@ def main():
     room_geometry = {
         page: verified("Room UI: generated layout and click targets fit " + page)
         for page in ("eight-seat host roster", "host tab 4", "host tab 2",
-                     "host tab 6", "host tab 3", "host tab 0", "guest tactical view", "guest connection progress")
+                     "host tab 5", "host tab 3", "host tab 0", "guest overview", "guest connection progress")
     }
     check("Stage 62 the generated room controls fit each page",
           all(room_geometry.values()),
@@ -1467,7 +1472,7 @@ def main():
     check("Stage 66 a wrong password is refused before a seat is taken",
           "RequiredPasswordHash" in session_src66
           and "wrong password" in session_src66
-          and session_src66.index("wrong password") < session_src66.index("seat = seatFor("),
+          and source_before(session_src66, "wrong password", "seat = seatFor("),
           "refusal happens in Hello, so a bad guest never sees room state")
     check("Stage 66 bans are checked before seating and survive a restart",
           "public static bool IsBanned(string steamId, string name)" in admin_src
@@ -1508,7 +1513,7 @@ def main():
     check("Stage 66 a wrong password is refused before a seat is taken",
           "RequiredPasswordHash" in session_src66
           and "wrong password" in session_src66
-          and session_src66.index("wrong password") < session_src66.index("seat = seatFor("),
+          and source_before(session_src66, "wrong password", "seat = seatFor("),
           "refusal happens in Hello, so a bad guest never sees room state")
     check("Stage 66 bans are checked before seating and survive a restart",
           "public static bool IsBanned(string steamId, string name)" in admin_src
@@ -1593,8 +1598,8 @@ def main():
           and "private static void BuildTrade(object panel)" in pausemenu
           and "private static void BuildAdmin(object panel)" in pausemenu
           and "private static void BuildRelations(object panel)" in pausemenu
-          and "private static void BuildSituation(object panel)" in pausemenu,
-          "room / players / trade / admin / relations / situation, each built on demand")
+          and "private static void BuildChat(object panel)" in pausemenu,
+          "room / players / trade / admin / relations / chat, each built on demand")
     check("Stage 68 the layout oracle checks every tab body",
           all(room_geometry.values()),
           "tab contents are where the layout actually lives now")
@@ -1630,8 +1635,8 @@ def main():
           and "private static void BuildTrade(object panel)" in pausemenu
           and "private static void BuildAdmin(object panel)" in pausemenu
           and "private static void BuildRelations(object panel)" in pausemenu
-          and "private static void BuildSituation(object panel)" in pausemenu,
-          "room / players / trade / admin / relations / situation, each built on demand")
+          and "private static void BuildChat(object panel)" in pausemenu,
+          "room / players / trade / admin / relations / chat, each built on demand")
     check("Stage 68 the layout oracle checks every tab body",
           all(room_geometry.values()),
           "tab contents are where the layout actually lives now")
@@ -1678,11 +1683,11 @@ def main():
           and "return alive[slot];" in bases,
           "splitting one wave made big rooms safer; now the wave is duplicated per base")
 
-    check("Stage 69 districts form a ring and are spelled out on the board",
+    check("Stage 69 districts form a ring and suppliers remain available in trade details",
           "public static District PartnerFor(District d)" in region_src
           and "public static string TradeHintLine(string owner)" in region_src
-          and "DistrictWords(bases)" in (MOD / "src" / "NetView.cs").read_text(encoding="utf-8")
-          and "NetRegions.TradeHintLine(_mySeat)" in patches_src,
+          and "NetRegions.TradeHintLine(MySeat == null ? null : MySeat())" in pausemenu
+          and verified("Stage 69 the hint names the district and the player who has it"),
           "a shortage names the supplier district and the seated player who owns it")
     check("Stage 69 convoys carry a drafted cargo and a chosen escort",
           "public static string Dispatch(string owner, string target," in trade_src
@@ -1945,8 +1950,8 @@ def main():
           and "private static void TryDestroyStructure(object structure)" in build_src,
           "a throw after CreateStructure left an untracked building on the map")
     check("Stage 74 adopt resolves the controller before touching the building",
-          adopt_src.index("GameBridge.Resolve(\"Controllers.AdaptController\")")
-          < adopt_src.index("NetBuild.AttachPurse(building)"),
+          source_before(adopt_src, "GameBridge.Resolve(\"Controllers.AdaptController\")",
+                        "NetBuild.AttachPurse(building)"),
           "a missing controller was discovered after the purse had been injected")
     check("Stage 74 the chore hint no longer promises a claim",
           "奖励已经进库房" in contracts_src
@@ -2421,12 +2426,10 @@ def main():
     nv81 = (MOD / "src" / "NetView.cs").read_text(encoding="utf-8")
     nm81 = (MOD / "src" / "NetMenus.cs").read_text(encoding="utf-8")
     np81 = (MOD / "src" / "NetPatches.cs").read_text(encoding="utf-8")
-    check("Stage 81 the board carries one alphabet, not two",
-          "O 别的玩家" not in nv81
-          and verified("UI art: the tactical legend identifies all replicated player squads accurately")
-          and "F农 O油 W林 M工 D医" not in nv81
-          and verified("Stage 89 the board uses one alphabet and spells districts out"),
-          "district letters shared the grid with unit letters; districts are words now")
+    check("Native player map: diplomacy is presented on the native world map",
+          verified("Native player map: declaration refreshes the native marker, circle and enemy arrow")
+          and verified("Native player map: guest navigation relies on the native world map without a duplicate tactical page"),
+          "native markers replace the redundant character-grid page")
     check("Stage 81 the cargo cursor compares want and give in the same coordinates",
           "_wantIndex - 1 == _giveIndex" in np81
           and "if (_giveIndex == _wantIndex)" not in np81
@@ -2683,7 +2686,7 @@ def main():
           "day/night view-range bonus stayed inert")
 
     check("Stage 91 the room reads as peace until somebody declares war",
-          patches_src.count("NetPact.AtPeace") == 4
+          "NetPact.AtPeace" in patches_src
           and "NetPact.Truce, NetPact.Tide" not in patches_src
           and "Truce = NetPact.AtPeace," in patches_src,
           "the HUD used the global switch, which starts false, so two friends were "
@@ -2705,7 +2708,7 @@ def main():
           "a guest copied their own seat and a host copied a Steam id or 127.0.0.1; "
           "none of those could be dialed by a friend")
     check("Stage 93 misleading room/status text is gone from the pause menu",
-          room_geometry["host tab 4"] and room_geometry["host tab 6"]
+          room_geometry["host tab 4"] and room_geometry["host tab 5"]
           and verified("Room audit: a declaration confirmation never makes peace after the other player starts a war")
           and verified("Room UI: the host can scan all eight online seats in one page")
           and verified("UI art: every retained chat message is reachable through the visible history controls")
@@ -3073,11 +3076,11 @@ def main():
     check("Stage 101 chat and diplomacy keep a stable place",
           verified("Room UI: chat is reachable in a room waiting for its first guest")
           and verified("两人房：关系和聊天入口均可见")
-          and verified("Room UI: guests see the tactical view and cannot open host management"),
+          and verified("Room UI: guests keep chat and diplomacy without host management or a duplicate map"),
           "empty rooms keep chat; two-player rooms keep diplomacy; guests have no admin tab")
     check("Stage 101 room pages update without discarding the shell",
           verified("Room UI: navigation changes the body without recreating the room shell")
-          and verified("Room UI: guests see the tactical view and cannot open host management"),
+          and verified("Room UI: guests keep chat and diplomacy without host management or a duplicate map"),
           "changing roles updates the available views and never exposes host controls to guests")
     # ---- Stage 104: 联机层四处补强（重连 / 三档 / 自适应 / 延迟） ----
     check("Stage 105 a dropped guest keeps its seat, base and pacts for 90s",

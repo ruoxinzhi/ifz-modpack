@@ -74,7 +74,6 @@ internal static class UiPresentationPolishRegressionTests
                 Math.Abs(panel.transform.localScale.x - 1f) < .001f && Math.Abs(identity.fontSize - 16f) < .001f,
                 "font compensation must not accumulate after a resize");
 
-            TacticalFooter(check, (UiRect)native.transform);
             TradeIdentity(check);
             ReadingAnchor(check, (UiRect)native.transform);
             DiplomacyAnchor(check);
@@ -85,40 +84,6 @@ internal static class UiPresentationPolishRegressionTests
         finally { UiArtAuditRegressionTests.Input.DeferActivation = false; NetPeerRegistry.ApplyRoster(peers); }
     }
 
-    private static void TacticalFooter(Action<string, bool, string> check, UiRect surface)
-    {
-        string hint = new string('辖', 80);
-        var board = NetView.BuildBoard(null, false, 0, 0, true, 1, 15, null, hint);
-        check("UI polish: tactical footer retains text for its actual full-width destination",
-            board.Footer.Contains(hint), "80 characters fit the two full-width rows instead of a retired side column");
-        NetMenus.Hosting = () => false; NetMenus.Situation = () => board;
-        Set("_tab", 5); Call("RebuildPanel");
-        var map = (Label)Get("_situationLabel");
-        var bounds = (UiRect)map.gameObject.transform;
-        check("UI polish: tactical map is centered in a column proportionate to the square map",
-            map.alignment == Align.Center && bounds.sizeDelta.x - 29f * .6f * map.fontSize <= 48f,
-            "column=" + bounds.sizeDelta.x + " glyph span=" + 29f * .6f * map.fontSize);
-        check("UI polish: full-width tactical footer displays the retained long hint",
-            ((Label)Get("_situationFooter")).text.Contains(hint), "the display layer must use the same width budget as the data");
-        surface.sizeDelta = new Vector2(640, 480); Call("FitPanel");
-        map = (Label)Get("_situationLabel"); bounds = (UiRect)map.gameObject.transform;
-        check("UI polish: compact tactical maps retain every grid column and row",
-            (NetView.BoardCols + 2) * .6f * map.fontSize <= bounds.sizeDelta.x - 4
-                && (NetView.BoardRows + 2) * 1.25f * map.fontSize <= bounds.sizeDelta.y - 4,
-            "grid font=" + map.fontSize + " area=" + bounds.sizeDelta.x + "x" + bounds.sizeDelta.y);
-        surface.sizeDelta = new Vector2(1280, 900); Call("FitPanel");
-        NetView.ShowChat(new string('界', 4096));
-        board = NetView.BuildBoard(null, false, 0, 0, true, 1, 15); Call("RefreshSituation", true);
-        var boundedFooter = (Label)Get("_situationFooter");
-        check("UI polish: oversized tactical chat is capped by the actual footer rectangle",
-            boundedFooter.text.EndsWith(UiText.Ellipsis)
-                && Math.Ceiling(UiText.WidthEm(UiText.StripTags(boundedFooter.text)) / ((764f - 4f) / boundedFooter.fontSize))
-                    * boundedFooter.fontSize * 1.25f <= 94f - 4f
-                && board.Footer.Contains(new string('界', 4096)),
-            "the full report and compact footer have distinct, verified presentation budgets");
-        NetView.ShowChat("");
-        NetMenus.Hosting = () => true;
-    }
 
     private static void TradeIdentity(Action<string, bool, string> check)
     {
@@ -145,7 +110,7 @@ internal static class UiPresentationPolishRegressionTests
     {
         var history = Enumerable.Range(1, 40).Select(i => "消息" + i.ToString("D2")).ToList();
         NetMenus.ChatHistory = () => history;
-        Set("_chatPage", 0); Set("_tab", 6); Call("RebuildPanel");
+        Set("_chatPage", 0); Set("_tab", 5); Call("RebuildPanel");
         var input = (UiArtAuditRegressionTests.Input)Get("_chatInput");
         input.text = "正在编辑的消息"; input.isFocused = true;
         input.caretPosition = 3; input.selectionAnchorPosition = 1; input.selectionFocusPosition = 3;

@@ -34,7 +34,6 @@ namespace IFZ.ModPack
         public static Func<string> IdentityCode;
         public static Action ShowDiag;
         public static Action RunSelfTest;
-        internal static Func<NetView.TacticalBoard> Situation;
         /// <summary>Esc 菜单里的「Mod 操作」入口，交给官方弹窗呈现动作按钮。</summary>
         public static Action ShowModActions;
         public static Action TideUp;
@@ -101,21 +100,19 @@ namespace IFZ.ModPack
         private static bool _bound;
         private static bool _hasButton;
         private static float _injectClock;
-        private static object _root, _statusLabel, _roleLabel, _situationLabel, _chatInput, _chatHistoryLabel;
+        private static object _root, _statusLabel, _roleLabel, _chatInput, _chatHistoryLabel;
         private static object _tradeStatusLabel, _warStatusLabel, _siegeStatusLabel, _eventsLabel, _objectiveLabel;
         private static object _body, _tabs, _noticeLabel, _identityLabel, _territoryLabel, _copyButton;
-        private static object _situationHeading, _situationLegend, _situationSummary, _situationFooter;
         private static object _sendChatButton;
         private static readonly object[] _tradeValues = new object[5];
-        private static readonly object[] _tabLabels = new object[7];
-        private static readonly object[] _tabButtons = new object[7];
+        private static readonly object[] _tabLabels = new object[6];
+        private static readonly object[] _tabButtons = new object[6];
         private static float _panelTextScale = 1f;
         private static string _roomFeedback = "";
         private static float _roomFeedbackUntil;
         private static int _feedbackRevision;
         private const float PanelWidth = 840f, PanelHeight = 744f;
         private static bool _chatRefreshWarned;
-        private static bool _situationRefreshWarned;
         private static string _chatDraft = "";
         private static string _chatSubmitted = "", _chatSendStatus = "";
         private static int _chatSubmission, _chatPendingId;
@@ -140,7 +137,6 @@ namespace IFZ.ModPack
         private const int ChatFontSize = 15;
         private const float ChatWidth = 744f, ChatHeight = 272f;
         private static object _chatPageLabel, _chatOlderButton, _chatNewerButton;
-        private static string _lastSituationText;
         private static float _openClock;
         private static bool _builtForLive;
         private static bool _builtForConnecting;
@@ -233,8 +229,6 @@ namespace IFZ.ModPack
             _pendingFrames = 0;
             _nativeEscapeHook = _titleEscapeHook = false;
             _chatRefreshWarned = false;
-            _lastSituationText = null;
-            NetView.SetBoardOpen(false);
             _injectClock = _openClock = _refreshClock = 0f;
             _scalerTried = _raycasterTried = false;
             _builtForLive = false;
@@ -244,7 +238,6 @@ namespace IFZ.ModPack
         internal static void ResetRoom()
         {
             ClearChatDraft();
-            NetView.SetBoardOpen(false);
             Retire(_root);
             _root = _panel = _body = _tabs = _noticeLabel = _statusLabel = _roleLabel = null;
             _mountedInNative = false;
@@ -895,7 +888,6 @@ namespace IFZ.ModPack
             if (!live || connecting)
             {
                 _tab = 0;
-                NetView.SetBoardOpen(false);
             }
             // A scene change destroys the root while its C# reference stays non-null.
             // Without this check Open() would "reuse" a dead object and show nothing.
@@ -912,7 +904,6 @@ namespace IFZ.ModPack
                     SetSiblingLast(GetTransform(_root));
                     if (live && !connecting && _tabSig != TabSignature())
                         RebuildBody(_tabs == null || _builtTabsForHost != IsHost());
-                    NetView.SetBoardOpen(_tab == SituationTab);
                     FitPanel();
                     Refresh();
                     return;
@@ -1033,10 +1024,9 @@ namespace IFZ.ModPack
         private static string _tabSig = "";
         private static object _panel;
 
-        private const int SituationTab = 5;
-        private static readonly string[] TabNames = { "概览", "玩家", "贸易", "管理", "外交", "态势", "聊天" };
-        private static readonly int[] HostTabs = { 0, 1, 4, 2, 6, 3 };
-        private static readonly int[] GuestTabs = { 0, 1, 4, 2, 6, SituationTab };
+        private static readonly string[] TabNames = { "概览", "玩家", "贸易", "管理", "外交", "聊天" };
+        private static readonly int[] HostTabs = { 0, 1, 4, 2, 5, 3 };
+        private static readonly int[] GuestTabs = { 0, 1, 4, 2, 5 };
         private static bool _builtTabsForHost;
 
         private static void BuildTabs(object panel)
@@ -1091,10 +1081,8 @@ namespace IFZ.ModPack
             _chatHistoryLabel = _chatInput = _chatSendLabel = _sendChatButton = null;
             _chatPageLabel = _chatOlderButton = _chatNewerButton = null;
             _identityLabel = _territoryLabel = _copyButton = _roomCodeLabel = null;
-            _situationLabel = _situationHeading = _situationLegend = _situationSummary = _situationFooter = null;
             _tradeStatusLabel = _warStatusLabel = _siegeStatusLabel = _eventsLabel = _objectiveLabel = null;
             _contributeButton = _sendConvoyButton = null;
-            _lastSituationText = null;
             Array.Clear(_tradeValues, 0, _tradeValues.Length);
         }
 
@@ -1111,7 +1099,6 @@ namespace IFZ.ModPack
                 BuildTabs(_tabs);
             }
             RefreshTabs();
-            NetView.SetBoardOpen(_tab == SituationTab);
             Retire(_body);
             _body = NewGo("Room content", _panel);
             RectStretch(_body);
@@ -1131,8 +1118,7 @@ namespace IFZ.ModPack
                 case 2: BuildTrade(panel); break;
                 case 3: BuildAdmin(panel); break;
                 case 4: BuildRelations(panel); break;
-                case SituationTab: BuildSituation(panel); break;
-                case 6: BuildChat(panel); break;
+                case 5: BuildChat(panel); break;
                 default: BuildRoom(panel); break;
             }
         }
@@ -1252,7 +1238,7 @@ namespace IFZ.ModPack
 
         private static ChatEditState CaptureChatEdit()
         {
-            if (_tab != 6 || !PanelOpen || DecisionPanel.InputBlocked || !NativeMount.Alive(_chatInput)) return null;
+            if (_tab != 5 || !PanelOpen || DecisionPanel.InputBlocked || !NativeMount.Alive(_chatInput)) return null;
             if (_chatEdit != null && ReferenceEquals(_chatEdit.Input, _chatInput)
                 && UnityEngine.Time.unscaledTime < _chatEdit.Expires) return _chatEdit;
             if (!Equals(getMember(_chatInput, "isFocused"), true)) return null;
@@ -1264,7 +1250,7 @@ namespace IFZ.ModPack
 
         private static void RestoreChatEdit(ChatEditState edit)
         {
-            if (edit == null || _tab != 6 || !NativeMount.Alive(_chatInput)) return;
+            if (edit == null || _tab != 5 || !NativeMount.Alive(_chatInput)) return;
             edit.Input = _chatInput;
             _chatEdit = edit;
             _chatInput.GetType().GetMethod("ActivateInputField", Type.EmptyTypes)?.Invoke(_chatInput, null);
@@ -1275,7 +1261,7 @@ namespace IFZ.ModPack
         {
             ChatEditState edit = _chatEdit;
             if (edit == null) return;
-            if (_tab != 6 || !PanelOpen || DecisionPanel.InputBlocked || !ReferenceEquals(edit.Input, _chatInput)
+            if (_tab != 5 || !PanelOpen || DecisionPanel.InputBlocked || !ReferenceEquals(edit.Input, _chatInput)
                 || !NativeMount.Alive(edit.Input) || UnityEngine.Time.unscaledTime >= edit.Expires)
             { CancelChatEdit(); return; }
             // TMP activates in LateUpdate and moves the caret; restore only after that activation.
@@ -1366,52 +1352,6 @@ namespace IFZ.ModPack
                 if (p != null && p.CanWrite) p.SetValue(input, value ?? "", null);
             }
             catch (Exception) { }
-        }
-
-        private static void BuildSituation(object panel)
-        {
-            _situationHeading = Text(panel, "", 18, -70, 166, 624, 32, "Left");
-            SmallButton(panel, "详细态势", 326, 166, 112, 34, WithClosedPanel(delegate
-            {
-                NetView.TacticalBoard details = Situation == null ? null : Situation();
-                if (details == null || !BoardPanel.Show(details.ToString(), "战场态势详情")) ActionFailed = true;
-            }));
-            Rule(panel, 0, 143, 764);
-            _situationLabel = Text(panel, "", 14, -240, -5, 284, 276, "Center");
-            // The fixed-width grid must retain all 29 columns and 15 rows at every panel scale.
-            NativeTypography.Register(_situationLabel, 14f, _panelTextScale, 12f, 14f);
-            _situationLegend = Text(panel, "", 14, 159, 63, 446, 140, "TopLeft");
-            _situationSummary = Text(panel, "", 14, 159, -81, 446, 124, "TopLeft");
-            _situationFooter = Text(panel, "", 14, 0, -193, 764, 94, "TopLeft");
-            RefreshSituation(true);
-        }
-
-        private static void RefreshSituation(bool force)
-        {
-            if (_situationLabel == null) return;
-            NetView.TacticalBoard board = null;
-            string text;
-            try
-            {
-                board = Situation == null ? null : Situation();
-                text = board == null ? "" : board.ToString();
-                _situationRefreshWarned = false;
-            }
-            catch (Exception e)
-            {
-                text = "态势暂时无法刷新。请稍候，或打开联机自检。";
-                if (!_situationRefreshWarned) ModPackLog.Warn("tactical view refresh failed: " + ModPackLog.Detail(e));
-                _situationRefreshWarned = true;
-            }
-            if (text.Length == 0) text = "还没有收到战场态势。";
-            if (!force && string.Equals(text, _lastSituationText, System.StringComparison.Ordinal)) return;
-            _lastSituationText = text;
-            SetText(_situationHeading, NativeTypography.Cap(_situationHeading,
-                board == null ? "战术态势" : board.Header, 624, 32, 18));
-            SetText(_situationLabel, board == null ? text : board.Map);
-            SetText(_situationLegend, board == null ? "" : NativeTypography.Cap(_situationLegend, board.Legend, 446, 140, 14));
-            SetText(_situationSummary, board == null ? "" : NativeTypography.Cap(_situationSummary, board.Summary, 446, 124, 14));
-            SetText(_situationFooter, board == null ? "" : NativeTypography.Cap(_situationFooter, board.Footer, 764, 94, 14));
         }
 
         private static void BuildRoom(object panel)
@@ -1676,6 +1616,8 @@ namespace IFZ.ModPack
             if (values == null) { ActionFailed = true; ShowRoomFeedback("货单尚未准备好，请稍后重试。"); return; }
             string body = "收货玩家：" + values.Recipient + "\n运出货物：" + values.Cargo
                 + "\n运出数量：" + values.Amount + "\n带回货物：" + values.ReturnCargo + "\n承运小队：" + values.Escort;
+            string hint = NetRegions.TradeHintLine(MySeat == null ? null : MySeat());
+            if (!string.IsNullOrEmpty(hint)) body += "\n\n" + hint;
             if (!BoardPanel.Show(EscapeRichText(body), "完整贸易货单")) ActionFailed = true;
         }
 
@@ -1829,7 +1771,7 @@ namespace IFZ.ModPack
                 RefreshLine(_warStatusLabel, ScoreLine, 14, 58f, 454f);
                 RefreshLine(_siegeStatusLabel, NetWarSiegeLine, 14, 62f, 454f);
             }
-            else if (_tab == 6) RefreshChat();
+            else if (_tab == 5) RefreshChat();
         }
 
         private static string CallText(Func<string> source, string fallback)
@@ -1978,7 +1920,6 @@ namespace IFZ.ModPack
         {
             RememberChatDraft();
             CancelChatEdit();
-            NetView.SetBoardOpen(false);
             if (_root == null) return;
             SetActive(_root, false);
         }
@@ -2447,7 +2388,6 @@ namespace IFZ.ModPack
             if (!PanelOpen)
             {
                 _refreshClock = 0f;
-                if (NetView.BoardOpen) NetView.SetBoardOpen(false);
                 return;
             }
             bool connecting = ConnectionPending != null && ConnectionPending();
@@ -2456,7 +2396,6 @@ namespace IFZ.ModPack
                 Open();
                 return;
             }
-            if (NetView.BoardRefreshDue(dt)) RefreshSituation(false);
             _refreshClock += dt;
             if (_refreshClock < 1f) return;
             _refreshClock = 0f;
