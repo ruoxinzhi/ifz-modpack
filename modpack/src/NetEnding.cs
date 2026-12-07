@@ -49,6 +49,7 @@ namespace IFZ.ModPack
 
         public static void ResetTransport()
         {
+            NetSummaryView.ResetBindings();
             if (_remote) _state = new State();
             _remote = false; _remoteRanking = null;
             _remoteRevision = _revision = _publishedRevision = 0;
@@ -58,6 +59,7 @@ namespace IFZ.ModPack
         public static void Install()
         {
             Uninstall();
+            NetSummaryView.Install();
             Type type = ReflectionUtil.FindType("Controllers.GameOverController");
             if (type == null) return;
             const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
@@ -71,6 +73,7 @@ namespace IFZ.ModPack
         public static void Uninstall()
         {
             Harmony.UnpatchAll(HarmonyId);
+            NetSummaryView.RemoveAll();
         }
 
         public static void NativeEndingPrefix(object __instance, out bool __state)

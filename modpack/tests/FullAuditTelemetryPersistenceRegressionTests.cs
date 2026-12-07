@@ -34,6 +34,8 @@ internal static class FullAuditTelemetryPersistenceRegressionTests
         ExpiredDiagnosticKeysAreReleased(check);
         SuppressedErrorsDoNotStartDiskWork(check);
         WarningHistoryCannotBeResetByOtherNames(check);
+        DiagnosticNamesHaveIndependentAllowances(check);
+        ActiveDiagnosticHistoryRemainsBounded(check);
         CompletedAppendSurvivesInterruptedBacklogCleanup(check);
         UploadBacklogDoesNotDuplicateLocalHistory(check, false);
         UploadBacklogDoesNotDuplicateLocalHistory(check, true);
@@ -310,6 +312,47 @@ internal static class FullAuditTelemetryPersistenceRegressionTests
             int local = CountLocalEvent(Path.Combine(fixture.Root, "IFZ.Telemetry.jsonl"), "first-warning-before-many-names");
             check("Telemetry rate: many different warnings cannot clear another warning's 60-second suppression",
                 drained && remote == 1 && local == 1, "remote=" + remote + " local=" + local);
+        }
+    }
+
+    private static void DiagnosticNamesHaveIndependentAllowances(Action<string, bool, string> check)
+    {
+        using (var fixture = new Fixture())
+        {
+            for (int i = 0; i < 3; i++) Telemetry.Event("colony.repairs", "failed");
+            Telemetry.Event("colony", "repairs.failed");
+            Telemetry.Flush(true); WaitForDisk();
+            int copies = CountLocalEvent(Path.Combine(fixture.Root, "IFZ.Telemetry.jsonl"), "repairs.failed");
+            check("Telemetry rate: category and event names cannot share another event's suppression allowance",
+                copies == 1, "independentLocalCopies=" + copies);
+        }
+    }
+
+    private static void ActiveDiagnosticHistoryRemainsBounded(Action<string, bool, string> check)
+    {
+        using (var fixture = new Fixture())
+        {
+            for (int i = 0; i < 2100; i++) Telemetry.Event("storage-audit", "active-name-" + i);
+            IDictionary recent = (IDictionary)Get("Recent");
+            bool bounded = recent.Count <= 2048;
+            ExpireRecentHistory();
+            Telemetry.Event("storage-audit", "admitted-after-history-expiry");
+            bool recovered = ((List<JObject>)Get("Queue")).Exists(ev => (string)ev["ev"] == "admitted-after-history-expiry");
+            check("Telemetry rate: a storm of live event names stays bounded and admission recovers after expiry",
+                bounded && recovered, "bounded=" + bounded + " recovered=" + recovered);
+
+            for (int i = 0; i < 2100; i++) Telemetry.WarnOnce("active-warning-" + i, "history-cap-fixture");
+            IDictionary warnings = (IDictionary)Get("WarnSeen");
+            bool warningsBounded = warnings.Count <= 2048;
+            var names = new List<object>();
+            foreach (object key in warnings.Keys) names.Add(key);
+            float expired = (float)typeof(Telemetry).GetMethod("Now", Private).Invoke(null, null) - 61f;
+            foreach (object key in names) warnings[key] = expired;
+            ExpireRecentHistory();
+            Telemetry.WarnOnce("warning-after-history-expiry", "history-cap-fixture");
+            bool warningRecovered = ((List<JObject>)Get("Queue")).Exists(ev => (string)ev["ev"] == "warning-after-history-expiry");
+            check("Telemetry rate: a storm of warning names stays bounded and fresh warnings resume after expiry",
+                warningsBounded && warningRecovered, "bounded=" + warningsBounded + " recovered=" + warningRecovered);
         }
     }
 

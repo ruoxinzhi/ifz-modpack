@@ -135,12 +135,19 @@ internal static class DecisionRecoveryRegressionTests
             check("原生弹窗：动作打开的下一层窗口不会被旧回调误关",
                 popup.Open && popup.Title == "Second", "原生按钮在业务回调前已经 ResetPopup");
 
-            ModPackHud.RemoveAll();
-            bool emptyShown = ModActionHub.Show();
-            check("原生操作菜单：没有可用动作时仍显示原因",
-                emptyShown && popup.Open && popup.Title == "Mod 操作"
-                && popup.Body.Contains(ModActionHub.EmptyHint) && popup.Body.Contains("Mod 操作") && popup.Buttons.Length == 1,
-                "正常空状态不能误报为官方弹窗故障");
+            popup.Click(0);
+            FieldInfo warning = Field(typeof(GameplayPersistence), "_pendingSaveError");
+            object savedWarning = warning.GetValue(null);
+            try
+            {
+                warning.SetValue(null, null);
+                ModPackHud.RemoveAll();
+                bool emptyShown = ModActionHub.Show();
+                check("原生操作菜单：没有可用动作时仍显示原因",
+                    !emptyShown && !popup.Open && NetPatches.NoticeLine().Contains("没有可执行"),
+                    "空状态通过当前页面提示，不占用决定弹窗");
+            }
+            finally { warning.SetValue(null, savedWarning); }
 
             GuestDecisionDriver(popup, check);
 

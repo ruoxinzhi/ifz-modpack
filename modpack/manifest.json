@@ -1,7 +1,7 @@
 {
   "name": "IFZ.ModPack",
   "version": "1.3.6",
-  "built_at": "2026-12-07T05:54:58+08:00",
+  "built_at": "2026-12-07T19:03:06+08:00",
   "target_game": {
     "title": "Infection Free Zone",
     "unity": "6000.0.26f1 (Unity 6)",
@@ -23,11 +23,11 @@
     "candidate": {
       "schema": 1,
       "sources": {
-        "sha256": "31eed54ec2ef85103ab6a75806d1ab8b3088f798e09159115cb3a2f3ffec306b",
-        "files": 912
+        "sha256": "7ebb010bed8656e80b11a2131e06cdac34c239f8b1e2ec0c82f531b58c79feaf",
+        "files": 923
       },
-      "plugin_sha256": "b50e0069d8d8ed56abf46b62642b2a60bca00c980fa05e03a147c4d15837f798",
-      "harness_sha256": "4f7c9b6606aa7422ed7f3c8a29e2ab25d9e2ca8c2cff55da97d86dd4191239f6",
+      "plugin_sha256": "5898de177caa2c322e20985467dec0dc141519704d893a826d8cf84f6ec482b5",
+      "harness_sha256": "699d145e0594650554b46b7d1dcb5da81daac5931414d0588ae99f6cd23fe2cc",
       "preset_report_sha256": "109224df8950022b154f7ab544eff89163b60759fe31fa57a563389425220a81"
     },
     "installer_selftest": {
@@ -45,16 +45,16 @@
       }
     },
     "regression_gate": {
-      "passed": 568,
-      "total": 568,
+      "passed": 570,
+      "total": 570,
       "all_passed": true,
       "freshness": {
         "matches_candidate": true,
         "reason": "matched tested candidate inputs"
       },
       "historical": {
-        "passed": 568,
-        "total": 568,
+        "passed": 570,
+        "total": 570,
         "all_passed": true
       }
     },
@@ -68,13 +68,13 @@
   "artifacts": {
     "plugin_dll": {
       "path": "modpack/bin/IFZ.ModPack.dll",
-      "sha256": "b50e0069d8d8ed56abf46b62642b2a60bca00c980fa05e03a147c4d15837f798"
+      "sha256": "5898de177caa2c322e20985467dec0dc141519704d893a826d8cf84f6ec482b5"
     },
     "harmony_dll": {
       "path": "modpack/deps/harmony/lib/net472/0Harmony.dll",
       "sha256": "8ac54fdf0fab257148d68bc744d67609b74554ee72a4f3452e32030eaad009c6"
     },
-    "source_files": 124,
+    "source_files": 128,
     "config_profiles": 3,
     "biome_overlay_balanced": 22,
     "biome_overlay_aggressive": 22

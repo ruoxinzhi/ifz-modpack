@@ -15,7 +15,7 @@ namespace IFZ.ModPack
     {
         /// <summary>没有可执行动作时给玩家的说明，避免弹一个空窗口。</summary>
         internal const string EmptyHint =
-            "现在没有可执行的操作。\n选一支小队再来看诱饵或地雷；有建筑破损时会出现一键维修。";
+            "没有可执行的操作：先选小队，或检查受损建筑。";
 
         public static bool Show()
         {
@@ -30,10 +30,13 @@ namespace IFZ.ModPack
                 if (actions == null) actions = new List<KeyValuePair<string, Action>>();
                 actions.Add(new KeyValuePair<string, Action>("查看未保存警告", GameplayPersistence.ShowUnsavedWarning));
             }
+            if (actions == null || actions.Count == 0)
+            {
+                NetPatches.PushNotice(EmptyHint, 6f);
+                return false;
+            }
             string text = ComposeText(actions);
-            bool shown = actions == null || actions.Count == 0
-                ? DecisionPanel.ShowMessage(text, "Mod 操作", "关闭", null)
-                : DecisionPanel.ShowActions(text, "Mod 操作", actions, null);
+            bool shown = DecisionPanel.ShowActions(text, "Mod 操作", actions, null);
             if (!shown)
             {
                 NetPatches.PushNotice("官方弹窗暂时打不开，操作没被触发", 6f);

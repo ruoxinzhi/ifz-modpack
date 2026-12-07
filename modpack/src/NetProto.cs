@@ -35,10 +35,12 @@ namespace IFZ.ModPack
         public const byte IdentityChallenge = 26; // world/opening-bound fresh nonce before seating
         public const byte IdentityProof = 27; // public key and RSA proof; never the private credential
         public const byte GameplayState = 28; // private colony rations, heating and faction decisions
+        public const byte SightState = 29; // recipient-specific visible group identities
         public const byte AreaWorkState = 30; // native area work and changed map resources
         public const byte VehicleState = 31; // native vehicle and repair work state
         public const byte ConstructionState = 32; // native construction and adaptation state
         public const byte TradeState = 33; // private proposals and settlement feedback for each participant
+        public const byte AssetSight = 34; // recipient-specific native task visibility lifecycle
     }
 
     /// <summary>Immutable received message; payload is still wire bytes.</summary>

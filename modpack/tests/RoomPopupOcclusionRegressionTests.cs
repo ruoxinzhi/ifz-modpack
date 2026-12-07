@@ -46,7 +46,7 @@ internal static class RoomPopupOcclusionRegressionTests
             Set(typeof(DecisionPanel), "_settingsText", typeof(NativeDialogOverhaulRegressionTests.Button).GetMethod("SetText"));
             Set(typeof(DecisionPanel), "_settingsAction", typeof(NativeDialogOverhaulRegressionTests.Button).GetMethod("SetAction"));
             Set(typeof(NetMenus), "_bound", true); Set(typeof(NetMenus), "_canvasType", typeof(Canvas));
-            Set(typeof(NetMenus), "_root", null); Set(typeof(NetMenus), "_tab", 6); Set(typeof(NetMenus), "_chatDraft", "");
+            Set(typeof(NetMenus), "_root", null); Set(typeof(NetMenus), "_tab", 4); Set(typeof(NetMenus), "_chatDraft", "");
             NetMenus.SessionActive = () => true; NetMenus.Hosting = () => true; NetMenus.ConnectionPending = () => false;
             NetMenus.MySeat = () => "p0"; NetMenus.ChatHistory = () => new string[0]; NetMenus.StatusLine = () => "房间正常";
             UiGo.All.Clear(); NetMenus.Open();

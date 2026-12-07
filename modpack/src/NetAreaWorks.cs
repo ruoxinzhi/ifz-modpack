@@ -92,7 +92,7 @@ namespace IFZ.ModPack
         private static readonly Dictionary<string,Item> SavedNativeItems = new Dictionary<string,Item>(StringComparer.Ordinal);
         private static readonly HashSet<string> MapManifest = new HashSet<string>(StringComparer.Ordinal);
         private static bool _hasMapManifest;
-        private static bool _receivingBaseline;
+        private static bool _receivingBaseline, _visionBaseline;
         private static Context _creating;
         private static int _mirror, _generation, _worldCursor;
         private static float _nextSample;
@@ -158,9 +158,9 @@ namespace IFZ.ModPack
         public static void RemoveAll()
         { Harmony.UnpatchAll(HarmonyId); Reset(); Active = GuestMode = CanSend = null; MySeat = null; Submit = null; Publish = null; Say = null; }
         public static void Reset()
-        { Tasks.Clear(); Owners.Clear(); Pending.Clear(); Retired.Clear(); Gathered.Clear(); Restoring.Clear(); World.Clear();PendingWorld.Clear();LastWorld.Clear();WorldOrder.Clear();DirtyWorld.Clear();DirtyWorldKeys.Clear(); BaselineKeys.Clear();SavedNativeItems.Clear();MapManifest.Clear();_hasMapManifest=false;_receivingBaseline=false; _creating = null; _mirror = _generation = _worldCursor = 0; _nextSample = 0f; }
+        { Tasks.Clear(); Owners.Clear(); Pending.Clear(); Retired.Clear(); Gathered.Clear(); Restoring.Clear(); World.Clear();PendingWorld.Clear();LastWorld.Clear();WorldOrder.Clear();DirtyWorld.Clear();DirtyWorldKeys.Clear(); BaselineKeys.Clear();SavedNativeItems.Clear();MapManifest.Clear();_hasMapManifest=false;_receivingBaseline=_visionBaseline=false; _creating = null; _mirror = _generation = _worldCursor = 0; _nextSample = 0f; }
         public static void ResetTransport()
-        { Pending.Clear(); PendingWorld.Clear(); LastWorld.Clear(); BaselineKeys.Clear(); _receivingBaseline=false; foreach(Record record in Tasks.Values)record.Last=null; _nextSample=0f; }
+        { Pending.Clear(); PendingWorld.Clear(); LastWorld.Clear(); BaselineKeys.Clear(); _receivingBaseline=_visionBaseline=false; foreach(Record record in Tasks.Values)record.Last=null; _nextSample=0f; }
         public static bool HasSaveState { get { return Tasks.Count != 0 || Restoring.Count != 0 || World.Count != 0; } }
         public static void CollectRecoveryAssetOwners(HashSet<string> owners)
         { if(owners==null)return;foreach(Record record in Tasks.Values)if(!string.IsNullOrEmpty(record.State.Owner))owners.Add(record.State.Owner);foreach(SaveData saved in Restoring)if(!string.IsNullOrEmpty(saved.Owner))owners.Add(saved.Owner); }
@@ -798,24 +798,94 @@ namespace IFZ.ModPack
             byte[] payload = writer.Build(); if (payload.Length > 4*1024*1024) throw new InvalidOperationException("区域任务状态超过传输限制");
             return new NetMessage(MessageType, payload);
         }
+        internal static NetMessage FilterVision(NetMessage message, Func<NetAssetVision.Entry, bool> include)
+        {
+            if (message == null || message.Type != MessageType) return message;
+            var reader = new NetReader(message.Payload); byte format = reader.U8();
+            if (format != 1) return message;
+            State state = ReadState(reader);
+            var positions = new List<Vector3>();
+            foreach (Item item in state.Items)
+                if (!item.Gathered && item.Progress < 1f) positions.Add(new Vector3(item.X, item.Y, item.Z));
+            return include(new NetAssetVision.Entry { Channel = MessageType, Key = state.Key, Owner = state.Owner,
+                Generation = state.Generation, Terminal = state.Retired, Positions = positions.ToArray(), Message = message }) ? message : null;
+        }
+        internal static bool VisionExists(string key)
+        { Record record; return key != null && Tasks.TryGetValue(key, out record) && record.Work != null && !record.State.Retired; }
+        internal static void HideForVision(string key)
+        {
+            if (!IsGuest() || string.IsNullOrEmpty(key)) return;
+            Pending.Remove(key); Record record;
+            if (Tasks.TryGetValue(key, out record)) { RetireReplica(record.Work); RemoveRecord(key); }
+        }
+        private static void RetireReplica(object work)
+        {
+            if (work == null) return;
+            NetAssetVision.ClosePanels(GameBridge.Resolve("Controllers.InfoPanelController"), work, work);
+            NetWorkOrders.ClearReplicaWorkers(work);
+            IEnumerable children = GameBridge.Member(work, "Works") as IEnumerable;
+            if (children != null) foreach (object child in children) NetWorkOrders.ClearReplicaWorkers(child);
+            // Native removal credits StartingProfit to collection statistics.
+            // A visibility withdrawal is not a completed collection task.
+            IDictionary profit = GameBridge.Member(work, "_profit") as IDictionary;
+            IDictionary starting = GameBridge.Member(work, "_startingProfit") as IDictionary;
+            if (profit != null) profit.Clear(); if (starting != null) starting.Clear();
+            _mirror++; try { Invoke(work, "DeleteWork"); } finally { _mirror--; }
+        }
+        internal static void ResetVision()
+        {
+            if (!IsGuest()) return;
+            var keys = new HashSet<string>(Tasks.Keys, StringComparer.Ordinal); keys.UnionWith(Pending.Keys);
+            foreach (string key in keys)
+                try { HideForVision(key); } catch (Exception error) { ModPackLog.Warn("area visibility cleanup: " + Detail(error)); }
+        }
+        internal static void BeginVisionBaseline()
+        { if (Enabled() && IsGuest()) BeginBaseline(true); }
+        internal static void EndVisionBaseline()
+        { if (Enabled() && IsGuest() && _visionBaseline) FinishBaseline(); }
+        private static void BeginBaseline(bool vision)
+        { BaselineKeys.Clear(); MapManifest.Clear(); _hasMapManifest = false; _receivingBaseline = true; _visionBaseline = vision; }
+        private static void FinishBaseline()
+        {
+            if (!_receivingBaseline) return;
+            try
+            {
+                if (_visionBaseline)
+                {
+                    var hidden = new HashSet<string>(Tasks.Keys, StringComparer.Ordinal); hidden.UnionWith(Pending.Keys);
+                    foreach (string key in hidden) if (!BaselineKeys.Contains(key)) HideForVision(key);
+                }
+                else foreach (Record record in Tasks.Values) if (!BaselineKeys.Contains(record.State.Key))
+                    Pending[record.State.Key] = new State { Key = record.State.Key, Owner = record.State.Owner, Generation = record.State.Generation, Retired = true };
+                IEnumerable loaded = GameBridge.Member(Controller(), "_areaWorks") as IEnumerable; var unmatched = new List<object>();
+                if (loaded != null) foreach (object work in loaded) if (ForWork(work) == null)
+                {
+                    bool claimed = false;
+                    foreach (State waiting in Pending.Values) if (!waiting.Retired && SameNative(work, waiting.Type, waiting.Items)) { claimed = true; break; }
+                    if (!claimed) unmatched.Add(work);
+                }
+                foreach (object work in unmatched)
+                {
+                    if (_visionBaseline) RetireReplica(work);
+                    else { _mirror++; try { Invoke(work, "DeleteWork"); } finally { _mirror--; } }
+                }
+                if (_hasMapManifest)
+                {
+                    IDictionary objects = MapObjects(); var removed = new List<string>();
+                    if (objects != null) foreach (DictionaryEntry entry in objects)
+                    { string id = Convert.ToString(entry.Key, CultureInfo.InvariantCulture); if (!MapManifest.Contains(id)) removed.Add(id); }
+                    foreach (string id in removed) ApplyGather(new Item { MapId = id, Gathered = true });
+                }
+            }
+            finally { _receivingBaseline = _visionBaseline = false; BaselineKeys.Clear(); }
+        }
         public static void Receive(byte[] payload)
         {
             if (!Enabled() || !IsGuest()) return; var reader = new NetReader(payload);byte format=reader.U8();
             if(format==3||format==4)
             {
                 if(reader.HasMore())throw new InvalidOperationException("区域基线标记含额外数据");
-                if(format==3){BaselineKeys.Clear();MapManifest.Clear();_hasMapManifest=false;_receivingBaseline=true;}
-                else if(_receivingBaseline)
-                {
-                    foreach(Record record in Tasks.Values)if(!BaselineKeys.Contains(record.State.Key))
-                        Pending[record.State.Key]=new State{Key=record.State.Key,Owner=record.State.Owner,Generation=record.State.Generation,Retired=true};
-                    IEnumerable loaded=GameBridge.Member(Controller(),"_areaWorks") as IEnumerable;var unmatched=new List<object>();
-                    if(loaded!=null)foreach(object work in loaded)if(ForWork(work)==null)
-                    {bool claimed=false;foreach(State waitingState in Pending.Values)if(!waitingState.Retired&&SameNative(work,waitingState.Type,waitingState.Items)){claimed=true;break;}if(!claimed)unmatched.Add(work);}
-                    _mirror++;try{foreach(object work in unmatched)Invoke(work,"DeleteWork");}finally{_mirror--;}
-                    if(_hasMapManifest){IDictionary objects=MapObjects();var removed=new List<string>();if(objects!=null)foreach(DictionaryEntry entry in objects){string id=Convert.ToString(entry.Key,CultureInfo.InvariantCulture);if(!MapManifest.Contains(id))removed.Add(id);}foreach(string id in removed)ApplyGather(new Item{MapId=id,Gathered=true});}
-                    _receivingBaseline=false;BaselineKeys.Clear();
-                }return;
+                if (format == 3) BeginBaseline(false); else FinishBaseline(); return;
             }
             if(format==2){ReceiveWorld(reader);return;}
             if(format==5)
@@ -825,6 +895,15 @@ namespace IFZ.ModPack
                 if(reader.HasMore()||MapManifest.Count+ids.Count>1000000)throw new InvalidOperationException("地图名册无效");foreach(string id in ids)MapManifest.Add(id);_hasMapManifest=true;return;
             }
             if (format != 1) throw new InvalidOperationException("未知区域任务状态");
+            State state = ReadState(reader);
+            if(_receivingBaseline)BaselineKeys.Add(state.Key);
+            int retired; if (Retired.TryGetValue(state.Key, out retired) && retired >= state.Generation) return;
+            State waiting; if (Pending.TryGetValue(state.Key, out waiting) && waiting.Generation > state.Generation) return;
+            Record current; if (Tasks.TryGetValue(state.Key, out current) && current.State.Generation > state.Generation) return;
+            if (!Pending.ContainsKey(state.Key) && Pending.Count >= MaxTasks) throw new InvalidOperationException("区域任务等待队列已满"); Pending[state.Key] = state;
+        }
+        private static State ReadState(NetReader reader)
+        {
             var state = new State { Key = reader.Text(), Owner = reader.Text(), Generation = reader.I32(), Retired = reader.Bool(), Type = reader.Text(),
                 Resource = reader.Text(), Maximum = reader.I32(), Initial = reader.I32(), Priority = reader.U8(), Tired = reader.U16(), Completed = reader.I32(), Progress = reader.F32() };
             if (string.IsNullOrEmpty(state.Key) || state.Key.Length > 128 || string.IsNullOrEmpty(state.Owner) || state.Owner.Length > 128
@@ -835,11 +914,7 @@ namespace IFZ.ModPack
             var seen = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < count; i++) { string id = reader.Text(); if (string.IsNullOrEmpty(id) || id.Length > 256 || !seen.Add(id)) throw new InvalidOperationException("无效区域居民身份"); state.People.Add(id); }
             ReadAmounts(reader, state.Profit); ReadAmounts(reader, state.StartingProfit); if (reader.HasMore()) throw new InvalidOperationException("区域任务状态含多余数据");
-            if(_receivingBaseline)BaselineKeys.Add(state.Key);
-            int retired; if (Retired.TryGetValue(state.Key, out retired) && retired >= state.Generation) return;
-            State waiting; if (Pending.TryGetValue(state.Key, out waiting) && waiting.Generation > state.Generation) return;
-            Record current; if (Tasks.TryGetValue(state.Key, out current) && current.State.Generation > state.Generation) return;
-            if (!Pending.ContainsKey(state.Key) && Pending.Count >= MaxTasks) throw new InvalidOperationException("区域任务等待队列已满"); Pending[state.Key] = state;
+            return state;
         }
         public static void ApplyPending()
         {

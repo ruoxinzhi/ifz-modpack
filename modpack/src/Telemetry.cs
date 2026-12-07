@@ -31,6 +31,7 @@ namespace IFZ.ModPack
 
         private const int MaxQueued = 400;          // 内存队列上限，超了丢最旧的
         private const int MaxPerEvent = 3;          // 同名事件 60 秒内最多几条
+        private const int MaxHistoryKeys = 2048;
         private const float FlushEvery = 60f;       // 常态上传间隔
         private const int MaxBatchBytes = 96 * 1024; // 单次上传上限
         private const long MaxFileBytes = 2 * 1024 * 1024;
@@ -62,7 +63,8 @@ namespace IFZ.ModPack
         private static readonly List<JObject> Queue = new List<JObject>();
         private static readonly List<JObject> PendingLocal = new List<JObject>();
         private static readonly HashSet<JObject> LocallyWritten = new HashSet<JObject>();
-        private static readonly Dictionary<string, Queue<float>> Recent = new Dictionary<string, Queue<float>>();
+        private static readonly Dictionary<string, Queue<float>> Recent =
+            new Dictionary<string, Queue<float>>(StringComparer.Ordinal);
         private static readonly object Gate = new object();
         private static bool _diskBusy;
         private static bool _persistRequested, _flushRequested, _forceRequested;
@@ -169,7 +171,7 @@ namespace IFZ.ModPack
                                  Action<JObject> fill = null)
         {
             if (Add("error", category, name, fill, e))
-                Flush(true);          // 错误不等到下一个周期，否则崩溃时这条就丢了
+                Flush(true);      // 被限流拦下的错误不再触发写盘或上传
         }
 
         /// <summary>
@@ -205,6 +207,7 @@ namespace IFZ.ModPack
                             expired.Add(pair.Key);
                         }
                     if (expired != null) foreach (string old in expired) WarnSeen.Remove(old);
+                    if (WarnSeen.Count >= MaxHistoryKeys) return false;
                 }
                 WarnSeen[key] = now;
                 return true;
@@ -235,7 +238,7 @@ namespace IFZ.ModPack
                                 Action<JObject> fill, Exception e)
         {
             if (!_booted) return false;
-            string key = category + "." + name;
+            string key = category + "\0" + name;
             float now = Now();
 
             lock (Gate)
@@ -246,15 +249,16 @@ namespace IFZ.ModPack
                     List<string> expired = null;
                     foreach (var pair in Recent)
                     {
-                        while (pair.Value.Count > 0 && now - pair.Value.Peek() >= 60f) pair.Value.Dequeue();
+                        ExpireTimes(pair.Value, now);
                         if (pair.Value.Count != 0) continue;
                         if (expired == null) expired = new List<string>();
                         expired.Add(pair.Key);
                     }
                     if (expired != null) foreach (string old in expired) Recent.Remove(old);
-                    times = new Queue<float>(); Recent.Add(key, times);
+                    if (Recent.Count >= MaxHistoryKeys) return false;
+                    times = new Queue<float>(MaxPerEvent); Recent.Add(key, times);
                 }
-                while (times.Count > 0 && now - times.Peek() >= 60f) times.Dequeue();
+                ExpireTimes(times, now);
                 if (times.Count >= MaxPerEvent) return false;
                 times.Enqueue(now);
 
@@ -285,6 +289,11 @@ namespace IFZ.ModPack
             }
 
             return true;
+        }
+
+        private static void ExpireTimes(Queue<float> times, float now)
+        {
+            while (times.Count > 0 && now - times.Peek() >= 60f) times.Dequeue();
         }
 
         private static float _bootAt = -1f;

@@ -59,7 +59,7 @@ internal static class HudVisualRegressionTests
 
     internal static void Run(Action<string, bool, string> check)
     {
-        TacticalBoard(check);
+        LatencyState(check);
         ClockTooltip(check);
         MoodGuidance(check);
         ConnectionFeedback(check);
@@ -92,63 +92,12 @@ internal static class HudVisualRegressionTests
         }
     }
 
-    private static void TacticalBoard(Action<string, bool, string> check)
+    private static void LatencyState(Action<string, bool, string> check)
     {
-        var units = new List<NetView.Blip>
-        {
-            new NetView.Blip { X = 600, Z = 600, Kind = 0, Count = 4 },
-            new NetView.Blip { X = -600, Z = -600, Kind = 1, Count = 5 },
-            new NetView.Blip { X = 210, Z = 200, Kind = 0, Count = 1 },
-            new NetView.Blip { X = 210, Z = 200, Kind = 2, Count = 25 },
-            new NetView.Blip { X = 0, Z = 0, Kind = 2, Count = 15 },
-            new NetView.Blip { X = 601, Z = 0, Kind = 2, Count = 7 },
-            new NetView.Blip { X = float.NaN, Z = 0, Kind = 2, Count = 50 }
-        };
-        string board = NetView.BoardText(units, true, 0f, 0f, true, 1f, 42f);
-        List<string> map = MapRows(board);
-        check("HUD visual: tactical map includes contacts on all four exact range edges",
-            map.Count == NetView.BoardRows + 2 && map[1][map[1].Length - 2] == 'P'
-                && map[map.Count - 2][1] == 'B', "the +600m and -600m edges are both drawable");
-        units.Reverse();
-        string reversed = NetView.BoardText(units, true, 0f, 0f, true, 1f, 42f);
-        check("HUD visual: overlapping tactical contacts are marked independent of packet order",
-            board == reversed && string.Join("\n", map).Contains("!"),
-            "a squad and horde in one cell cannot hide whichever was received first");
-        check("HUD visual: the map preserves the headquarters and reports covered and out-of-range contacts",
-            map.Exists(row => row.Contains("H")) && board.Contains("重叠 2") && board.Contains("范围外 1"),
-            "the local HQ keeps its symbol; hidden contacts and invalid positions are accounted for separately");
-        string noHeadquarters = NetView.BoardText(new[] { new NetView.Blip { X = 2150f, Z = -820f, Kind = 0, Count = 4 } },
-            false, 0f, 0f, true, 1f, -1f);
-        check("HUD visual: before choosing a headquarters, the tactical map centers valid visible contacts",
-            MapRows(noHeadquarters).Exists(row => row.Contains("P")) && noHeadquarters.Contains("尚未选定总部"),
-            "the map must not silently center at the arbitrary world origin");
-        var scattered = new[]
-        {
-            new NetView.Blip { X = -1500f, Z = -520f, Kind = 0 },
-            new NetView.Blip { X = 1500f, Z = 520f, Kind = 2 }
-        };
-        string before = NetView.BoardText(scattered, false, 0f, 0f, true, 1f, -1f);
-        Array.Reverse(scattered);
-        check("HUD visual: widely separated contacts cannot leave an unfocused tactical map empty",
-            before == NetView.BoardText(scattered, false, 0f, 0f, true, 1f, -1f)
-                && MapRows(before).Exists(row => row.Contains("P")) && before.Contains("范围外 1"),
-            "centre on a stable contact if the synchronized set cannot fit before HQ selection");
-        string waiting = NetView.BoardText(Array.Empty<NetView.Blip>(), false, 0f, 0f, true, 1f, -1f);
-        check("HUD visual: unsynchronized tactical data has a clear empty state",
-            waiting.Contains("还没有收到战场态势") && !waiting.Contains("范围外 0"),
-            "an empty frame is distinguishable from zero contacts after joining");
         check("HUD visual: unmeasured latency is distinct from the host or guest connecting",
             !NetView.HudLine(true, "房间", -1f, true, true, "").Contains("延迟 等客人")
                 && !NetView.HudLine(true, "房主", -1f, true, false, "").Contains("连接中"),
             "a live room is waiting for a peer or its first latency measurement");
-    }
-
-    private static List<string> MapRows(string text)
-    {
-        int from = text.IndexOf("<mspace=", StringComparison.Ordinal);
-        int to = text.IndexOf("</mspace>", StringComparison.Ordinal);
-        return from < 0 || to <= from ? new List<string>() : new List<string>(
-            UiText.StripTags(text.Substring(from, to - from)).Trim('\n').Split('\n'));
     }
 
     private static void ClockTooltip(Action<string, bool, string> check)

@@ -460,13 +460,12 @@ internal static class GuestFlowRegressionTests
                 if (!field.IsLiteral && !field.IsInitOnly) saved[field] = field.GetValue(null);
         try
         {
-            var label = new Label(); var trade = new Label(); var war = new Label(); var siege = new Label();
+            var label = new Label(); var trade = new Label(); var war = new Label();
             typeof(MenuInject).GetField("_takenGo", Hidden).SetValue(null, new object());
             typeof(NetMenus).GetField("_root", Hidden).SetValue(null, new Panel());
             typeof(NetMenus).GetField("_chatHistoryLabel", Hidden).SetValue(null, label);
             typeof(NetMenus).GetField("_tradeStatusLabel", Hidden)?.SetValue(null, trade);
             typeof(NetMenus).GetField("_warStatusLabel", Hidden)?.SetValue(null, war);
-            typeof(NetMenus).GetField("_siegeStatusLabel", Hidden)?.SetValue(null, siege);
             NetMenus.SessionActive = () => true; NetMenus.Hosting = () => false; NetMenus.ConnectionPending = () => false;
             typeof(NetMenus).GetField("_builtForLive", Hidden).SetValue(null, true);
             typeof(NetMenus).GetField("_builtForConnecting", Hidden).SetValue(null, false);
@@ -475,12 +474,14 @@ internal static class GuestFlowRegressionTests
             var tradeSource = typeof(NetMenus).GetField("TradeStatus");
             tradeSource?.SetValue(null, new Func<string>(() => "在途 2"));
             NetMenus.ScoreLine = () => "战功：host 30"; NetMenus.NetWarSiegeLine = () => "围攻：45/300 秒";
-            TickTab(6); TickTab(2); TickTab(4);
+            TickTab(4); TickTab(2); TickTab(1);
+            typeof(NetMenus).GetField("_identityLabel", Hidden).SetValue(null, new Label());
+            TickTab(0);
             check("Guest flow: native entry delegation still refreshes newly received chat without reopening the panel",
                 label.text != null && label.text.Contains("new incoming chat"), "chat=" + label.text);
             check("Guest flow: open trade and relations labels refresh as authoritative progress changes",
-                trade.text == "在途 2" && war.text == "战功：host 30" && siege.text == "围攻：45/300 秒",
-                "trade=" + trade.text + " war=" + war.text + " siege=" + siege.text);
+                trade.text == "在途 2" && war.text.Contains("战功：host 30") && war.text.Contains("围攻：45/300 秒"),
+                "trade=" + trade.text + " overview=" + war.text);
 
             void TickTab(int tab)
             {

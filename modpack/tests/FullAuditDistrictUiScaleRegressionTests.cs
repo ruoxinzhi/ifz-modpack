@@ -61,8 +61,8 @@ internal static class FullAuditDistrictUiScaleRegressionTests
         NetPeerRegistry.ApplyRoster(peers);
     }
 
-    private static NetView.TacticalBoard Board()
-    { return NetView.BuildBoard(null, true, 0, 0, true, 1, 10, Bases, "", "p0"); }
+    private static List<string> DistrictOwners()
+    { return NetRegions.SeatsIn(NetRegions.Districts[0]); }
 
     private static Sample Measure(Func<string> render)
     {
@@ -81,53 +81,50 @@ internal static class FullAuditDistrictUiScaleRegressionTests
 
     private static void CheckScale(Action<string, bool, string> check)
     {
-        Populate(500); Board(); NetRegions.TradeHintLine("p0");
-        Sample smallBoard = Measure(() => Board().ToString());
+        Populate(500); DistrictOwners(); NetRegions.TradeHintLine("p0");
+        Sample smallDistricts = Measure(() => DistrictOwners().Count.ToString(CultureInfo.InvariantCulture));
         Sample smallTrade = Measure(() => NetRegions.TradeHintLine("p0"));
         Populate(5000);
-        Sample largeBoard = Measure(() => Board().ToString());
+        Sample largeDistricts = Measure(() => DistrictOwners().Count.ToString(CultureInfo.InvariantCulture));
         Sample largeTrade = Measure(() => NetRegions.TradeHintLine("p0"));
-        check("Full audit district UI: four refreshes scale below quadratic across 500 and 5000 historical headquarters",
-            largeBoard.Ticks < smallBoard.Ticks * 25, "median of three; 500: " + smallBoard + "; 5000: " + largeBoard);
-        check("Full audit district UI: full board allocation stays linear with retained history",
-            largeBoard.Bytes < smallBoard.Bytes * 15 && largeBoard.Bytes < 32L * 1024 * 1024,
-            "four refreshes; 500: " + smallBoard + "; 5000: " + largeBoard);
+        check("Full audit district UI: district membership scales below quadratic across 500 and 5000 historical headquarters",
+            largeDistricts.Ticks < smallDistricts.Ticks * 25, "median of three, four refreshes; 500: " + smallDistricts + "; 5000: " + largeDistricts);
+        check("Full audit district UI: district membership allocation stays linear with retained history",
+            largeDistricts.Bytes < smallDistricts.Bytes * 15 && largeDistricts.Bytes < 32L * 1024 * 1024,
+            "four refreshes; 500: " + smallDistricts + "; 5000: " + largeDistricts);
         check("Full audit district UI: the adjacent trade hint scales below quadratic across historical headquarters",
             largeTrade.Ticks < smallTrade.Ticks * 25, "median of three, four hints; 500: " + smallTrade + "; 5000: " + largeTrade);
-        NetView.TacticalBoard board = Board();
-        check("Full audit district UI: all 5000 historical headquarters retain their district details with eight online seats",
+        List<string> owners = DistrictOwners();
+        check("Full audit district UI: all 5000 historical headquarters retain their economic profiles with eight online seats",
             NetPeerRegistry.Count == 5000 && NetPeerRegistry.ActiveCount == 8
-                && board.Summary.Contains("图内 5000 ") && board.Footer.Count(c => c == '=') == 5000
-                && board.Footer.Contains("Colony00000=油料区") && board.Footer.Contains("Colony04999=农业区"),
-            "the local HQ is painted once and no offline district is hidden");
+                && owners.Count == 4999 && owners[0] == "p1" && owners[4998] == "p4999"
+                && NetRegions.Line("p0").Contains("油料区") && NetRegions.Line("p4999").Contains("农业区"),
+            "the native player details and trade hint consume the same retained economic profiles");
     }
 
     private static void CheckFreshNames(Action<string, bool, string> check)
     {
-        NetPeerRegistry.Of("p4999").Name = " <b>A</b>\nB ";
-        string footer = Board().Footer;
+        NetPeerRegistry.Of("p1").Name = " <b>A</b>\nB ";
+        string hint = NetRegions.TradeHintLine("p0");
         check("Full audit district UI: a mutable offline display name appears on the next render with rich text escaped",
-            footer.Contains("＜b＞A＜/b＞ B=农业区") && !footer.Contains("Colony04999")
-                && NetPeerRegistry.NameOf("p4999") == "＜b＞A＜/b＞ B",
+            hint.Contains("＜b＞A＜/b＞ B") && !hint.Contains("Colony00001")
+                && NetPeerRegistry.NameOf("p1") == "＜b＞A＜/b＞ B",
             "offline owners and current name sanitization remain visible without a roster revision");
-        NetPeerRegistry.Of("p4999").Name = "";
-        Bases.Add(new NetBases.Base { Owner = "unregistered", X = 25, Z = 0 });
-        Bases.Add(new NetBases.Base { Owner = null, X = 25, Z = 0 });
+        NetPeerRegistry.Of("p1").Name = "";
+        Bases.Insert(2, new NetBases.Base { Owner = "unregistered", X = 25, Z = 0 });
         Bases.Add(new NetBases.Base { Owner = "fallen", X = 25, Z = 0, Alive = false });
-        Bases.Add(new NetBases.Base { Owner = "invalid", X = float.NaN, Z = 0 });
-        footer = Board().Footer;
-        check("Full audit district UI: missing names and unknown owners retain fallbacks while invalid or fallen headquarters stay excluded",
-            footer.Contains("p4999=农业区") && footer.Contains("unregistered=农业区")
-                && footer.Contains("?=农业区") && !footer.Contains("fallen=") && !footer.Contains("invalid="),
-            "only valid standing headquarters contribute district details");
+        hint = NetRegions.TradeHintLine("p0");
+        check("Full audit district UI: missing names and unknown historical owners retain fallbacks while fallen headquarters stay excluded",
+            hint.Contains("p1、unregistered、Colony00002") && !DistrictOwners().Contains("fallen"),
+            "only standing headquarters contribute economic membership");
         NetPeerRegistry.ApplyRoster(new List<NetPeer> { new NetPeer { Owner = "p0", Name = "Other room", Active = true } });
-        footer = Board().Footer;
         check("Full audit district UI: roster replacement cannot reuse a name from the previous room",
-            footer.Contains("Other room=油料区") && footer.Contains("p1=农业区") && !footer.Contains("Colony00001"),
+            NetPeerRegistry.NameOf("p0") == "Other room" && NetRegions.TradeHintLine("p0").Contains("p1、unregistered、p2")
+                && !NetRegions.TradeHintLine("p0").Contains("Colony00002"),
             "same owner identifiers can acquire different names in a new room");
         NetPeerRegistry.Reset();
         check("Full audit district UI: registry reset removes all previous room display names",
-            Board().Footer.Contains("p0=油料区") && !Board().Footer.Contains("Other room"),
+            NetPeerRegistry.NameOf("p0") == "p0" && !NetRegions.TradeHintLine("p0").Contains("Other room"),
             "no display-name cache survives the room table");
     }
 
@@ -139,7 +136,7 @@ internal static class FullAuditDistrictUiScaleRegressionTests
         check("Full audit district UI: the full district membership and first three trade names keep their original order",
             owners.Count == 4999 && owners[0] == "p1" && owners[4998] == "p4999"
                 && hint.EndsWith("Colony00001、Colony00002、Colony00003", StringComparison.Ordinal),
-            "offline partner colonies remain eligible; hint=" + hint);
+            "retained colony economic profiles remain inspectable; hint=" + hint);
         Bases.Add(new NetBases.Base { Owner = "p2", X = 25, Z = 0 });
         check("Full audit district UI: repeated membership does not duplicate a partner identity",
             NetRegions.SeatsIn(NetRegions.Districts[0]).Count == 4999, "first appearance determines membership order");
@@ -156,13 +153,14 @@ internal static class FullAuditDistrictUiScaleRegressionTests
         for (int i = 1; i < 8; i++) NetPeerRegistry.Join("Guest" + i, "key-" + i);
         bool capped = NetPeerRegistry.Join("Ninth", "ninth-key") == null;
         NetPeerRegistry.Leave("p1");
+        Bases.Add(new NetBases.Base { Owner = "p0", X = 0, Z = 0 });
         Bases.Add(new NetBases.Base { Owner = "p1", X = 25, Z = 0 });
-        bool offlineVisible = Board().Footer.Contains("Guest1=农业区");
+        bool offlineVisible = NetRegions.TradeHintLine("p0").Contains("Guest1");
         NetPeer rejoined = NetPeerRegistry.Join("Returned guest", "key-1");
         check("Full audit district UI: leaving and rejoining preserve the historical identity and current display name under the eight-player cap",
             capped && offlineVisible && rejoined != null && rejoined.Owner == "p1"
                 && NetPeerRegistry.Count == 8 && NetPeerRegistry.ActiveCount == 8
-                && Board().Footer.Contains("Returned guest=农业区"),
+                && NetRegions.TradeHintLine("p0").Contains("Returned guest"),
             "no admission or stable-owner behavior changes");
     }
 }

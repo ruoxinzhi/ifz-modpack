@@ -89,6 +89,7 @@ namespace IFZ.ModPack
         private static readonly Dictionary<string, ControlledStructure> Controlled =
             new Dictionary<string, ControlledStructure>(System.StringComparer.Ordinal);
         public static int OwnershipRevision { get; private set; }
+        public static int SquadOwnershipRevision { get; private set; }
 
         /// <summary>Register a player-controlled ordinary building for PvP occupation.</summary>
         public static bool RegisterControlledStructure(string key, string owner,
@@ -834,6 +835,7 @@ namespace IFZ.ModPack
             if (sameOwner && Colonies.TryGetValue(seat, out destination)
                 && destination.SquadHandles.Contains(handle)) return;
             SquadOwner[handle] = seat;
+            if (!sameOwner) SquadOwnershipRevision++;
             string keep = _current;
             try
             {
@@ -852,7 +854,10 @@ namespace IFZ.ModPack
         public static void NoteSquadOwner(int handle, string owner)
         {
             if (handle == 0 || string.IsNullOrEmpty(owner)) return;
+            string previous;
+            if (SquadOwner.TryGetValue(handle, out previous) && previous == owner) return;
             SquadOwner[handle] = owner;
+            SquadOwnershipRevision++;
         }
 
         /// <summary>The seat a squad belongs to, or null when this handle is unknown.</summary>
@@ -1311,6 +1316,7 @@ namespace IFZ.ModPack
             WorldId = "";
             Colonies.Clear();
             SquadOwner.Clear();
+            SquadOwnershipRevision++;
             StructureOwners.Clear();
             Controlled.Clear();
             OwnershipRevision++;
@@ -1364,6 +1370,7 @@ namespace IFZ.ModPack
             // stale colony behind would hand a reconnecting player someone else's queue.
             Colonies.Clear();
             SquadOwner.Clear();
+            SquadOwnershipRevision++;
             StructureOwners.Clear();
             Controlled.Clear();
             OwnershipRevision++;

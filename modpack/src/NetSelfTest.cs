@@ -194,7 +194,7 @@ namespace IFZ.ModPack
             Result result = EnsureResult();
             result.HostReceivedWorldReady = true;
             result.WorldReady = result.WorldReadySent && result.HostReceivedWorldReady;
-            _host.SendTo(EncodeRoster());
+            _host.SendDiagnostic(EncodeRoster());
             var source = new NetDelta
             {
                 Source = delegate
@@ -205,8 +205,8 @@ namespace IFZ.ModPack
                     };
                 }
             };
-            _host.SendTo(source.BuildSnapshot());
-            _host.SendTo(NetCmd.EncSlowState(new NetCmd.SlowState
+            _host.SendDiagnostic(source.BuildSnapshot());
+            _host.SendDiagnostic(NetCmd.EncSlowState(new NetCmd.SlowState
             {
                 Food = 137, Day = 4, Hour = 9, Speed = 1f
             }));

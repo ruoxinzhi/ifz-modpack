@@ -196,6 +196,14 @@ namespace UnityEngine
         }
     }
 
+    public struct Color
+    {
+        public float r, g, b, a;
+        public Color(float red, float green, float blue, float alpha = 1f)
+        { r = red; g = green; b = blue; a = alpha; }
+        public static Color gray { get { return new Color(.5f, .5f, .5f); } }
+    }
+
     public struct Vector2
     {
         public float x, y;

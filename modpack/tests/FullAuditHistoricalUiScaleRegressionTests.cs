@@ -12,6 +12,8 @@ internal static class FullAuditHistoricalUiScaleRegressionTests
     private const BindingFlags Hidden = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
     private static readonly Func<string> Signature = (Func<string>)Delegate.CreateDelegate(
         typeof(Func<string>), typeof(NetMenus).GetMethod("TabSignature", Hidden));
+    private static readonly List<NetBases.Base> Bases = (List<NetBases.Base>)typeof(NetBases)
+        .GetField("Bases", Hidden).GetValue(null);
 
     private sealed class NativeMenu
     {
@@ -37,6 +39,7 @@ internal static class FullAuditHistoricalUiScaleRegressionTests
     internal static void Run(Action<string, bool, string> check)
     {
         List<NetPeer> savedPeers = NetPeerRegistry.Snapshot();
+        var savedBases = new List<NetBases.Base>(Bases);
         List<string> wars = NetPact.ExportPairs(), alliances = NetPact.ExportAlliances(), offers = NetPact.ExportAllianceOffers();
         var fields = new Dictionary<FieldInfo, object>();
         var arrays = new Dictionary<Array, Array>();
@@ -50,8 +53,8 @@ internal static class FullAuditHistoricalUiScaleRegressionTests
             NetPact.ImportPairs(new List<string>());
             NetMenus.Hosting = () => true; NetMenus.MySeat = () => "p0";
             NetMenus.SessionActive = () => true; NetMenus.ConnectionPending = () => false;
-            Populate(8); Set("_tab", 1); Signature(); Set("_tab", 4); Signature();
-            foreach (int tab in new[] { 1, 4 })
+            Populate(8); Set("_tab", 1); Signature(); Set("_tab", 3); Signature();
+            foreach (int tab in new[] { 1, 3 })
             {
                 Set("_tab", tab);
                 Sample small = Measure(500), large = Measure(5000);
@@ -65,12 +68,13 @@ internal static class FullAuditHistoricalUiScaleRegressionTests
             foreach (int count in new[] { 500, 5000 }) CheckPages(check, count);
             CheckLiveRefresh(check);
             CheckPermissionsAndIdentity(check);
-            CheckSituationScale(check);
+            CheckPlayerDetailsScale(check);
         }
         finally
         {
             NetMenus.ResetRoom();
             NetPeerRegistry.ApplyRoster(savedPeers);
+            Bases.Clear(); Bases.AddRange(savedBases);
             NetPact.ImportPairs(wars); NetPact.ImportAlliances(alliances, offers);
             foreach (var item in fields) item.Key.SetValue(null, item.Value);
             foreach (var item in arrays) Array.Copy(item.Value, item.Key, item.Key.Length);
@@ -115,12 +119,12 @@ internal static class FullAuditHistoricalUiScaleRegressionTests
     {
         Populate(count);
         NetMenus.Hosting = () => true; NetMenus.MySeat = () => "p0";
-        Set("_tab", 1); ((int[])Get("ListPages"))[1] = 0; Call("RebuildPanel");
-        var listed = (List<NetPeer>)Call("ListedPeers", false);
+        Set("_tab", 1); Set("_diplomacyOwner", null); ((int[])Get("ListPages"))[1] = 0; Call("RebuildPanel");
+        var listed = (List<NetPeer>)Call("ListedPeers");
         check("Full audit historical UI: " + count + " saved identities retain all seats and put the eight online players first",
             listed.Count == count && listed[0].Owner == "p0" && listed.Take(8).All(peer => peer.Active)
                 && listed.Skip(8).All(peer => !peer.Active), "rows=" + listed.Count + " online=" + NetPeerRegistry.ActiveCount);
-        ((int[])Get("ListPages"))[1] = (count - 1) / 8; Call("RebuildPanel");
+        Set("_diplomacyOwner", null); ((int[])Get("ListPages"))[1] = (count - 1) / 8; Call("RebuildPanel");
         int visible = UiGo.All.Count(go => go.activeInHierarchy && go.name == "Player identity");
         string last = count == 500 ? "Colony00099" : "Colony00999";
         check("Full audit historical UI: " + count + " saved identities expose the final page through the native player controls",
@@ -129,20 +133,20 @@ internal static class FullAuditHistoricalUiScaleRegressionTests
             "page=" + ((int[])Get("ListPages"))[1] + " visible=" + visible + " last=" + last);
 
         string owner = count == 500 ? "p400" : "p4500";
-        Set("_tab", 4); Set("_diplomacyOwner", owner); Call("RebuildPanel");
-        int oldPage = ((int[])Get("ListPages"))[4];
+        Set("_tab", 1); Set("_diplomacyOwner", owner); Call("RebuildPanel");
+        int oldPage = ((int[])Get("ListPages"))[1];
         NetPeerRegistry.Of("p" + (count - 1)).Active = false;
         NetPeerRegistry.Of(owner).Active = true;
         Call("TickRefresh", 1f);
         check("Full audit historical UI: " + count + " identities keep the selected colony when reconnection moves it across pages",
-            (string)Get("_diplomacyOwner") == owner && oldPage > 0 && ((int[])Get("ListPages"))[4] == 0
+            (string)Get("_diplomacyOwner") == owner && oldPage > 0 && ((int[])Get("ListPages"))[1] == 0
                 && Caption("Colony" + (count == 500 ? "00400" : "04500")) != null,
-            "selected=" + Get("_diplomacyOwner") + " oldPage=" + oldPage + " current=" + ((int[])Get("ListPages"))[4]);
+            "selected=" + Get("_diplomacyOwner") + " oldPage=" + oldPage + " current=" + ((int[])Get("ListPages"))[1]);
     }
 
     private static void CheckLiveRefresh(Action<string, bool, string> check)
     {
-        foreach (int tab in new[] { 0, 1, 4, 6 })
+        foreach (int tab in new[] { 0, 1, 2, 4 })
         {
             Set("_tab", tab); Call("RebuildPanel");
             object body = Get("_body");
@@ -159,6 +163,7 @@ internal static class FullAuditHistoricalUiScaleRegressionTests
 
     private static void CheckPermissionsAndIdentity(Action<string, bool, string> check)
     {
+        NetPeerRegistry.Of("p1").Key = "";
         NetMenus.RestoreLegacyColony = () => { }; NetMenus.Hosting = () => true;
         Set("_tab", 3); Call("RebuildPanel");
         check("Full audit historical UI: historical colonies keep the host recovery action reachable",
@@ -174,27 +179,29 @@ internal static class FullAuditHistoricalUiScaleRegressionTests
                 .Any(label => label.text.Contains("AB12CD34")), "host confirmation is tied to the displayed connection identity");
     }
 
-    private static void CheckSituationScale(Action<string, bool, string> check)
+    private static void CheckPlayerDetailsScale(Action<string, bool, string> check)
     {
         NetMenus.Hosting = () => false; NetMenus.MySeat = () => "p0";
         foreach (int count in new[] { 500, 5000 })
         {
             Populate(count);
-            var bases = new List<NetBases.Base>(count);
+            Bases.Clear();
             for (int i = 0; i < count; i++)
-                bases.Add(new NetBases.Base { Owner = "p" + i, X = (i % 20 - 10) * 20, Z = (i % 19 - 9) * 20 });
-            NetView.TacticalBoard board = null;
-            NetMenus.Situation = () => board = NetView.BuildBoard(null, true, 0, 0, true, 1, 10, bases, "", "p0");
-            Set("_tab", 5); Call("RebuildPanel");
+                Bases.Add(new NetBases.Base { Key = "history-hq-" + i, Owner = "p" + i, X = i == 0 ? 0 : 25, Z = 0 });
+            Set("_tab", 1); Set("_diplomacyOwner", "p" + (count - 1)); Call("RebuildPanel");
+            object body = Get("_body");
             long bytes = GC.GetAllocatedBytesForCurrentThread(), start = Stopwatch.GetTimestamp();
             for (int i = 0; i < 4; i++) Call("TickRefresh", .25f);
+            string text = string.Join("\n", UiGo.All.Where(go => go.activeInHierarchy)
+                .Select(go => go.GetComponent(typeof(Label))).OfType<Label>().Select(label => label.text));
             var sample = new Sample { Bytes = GC.GetAllocatedBytesForCurrentThread() - bytes,
-                Ticks = Stopwatch.GetTimestamp() - start, Characters = board?.ToString().Length ?? 0 };
-            check("Full audit historical UI: " + count + " retained headquarters stay in the tactical board and complete details",
-                board != null && board.Summary.Contains("图内 " + count + " ")
-                    && board.Footer.Contains("Colony00000") && board.Footer.Contains(count == 500 ? "Colony00499" : "Colony04999")
-                    && Caption("详细态势") != null,
-                "four 0.25-second refreshes: " + sample);
+                Ticks = Stopwatch.GetTimestamp() - start, Characters = text.Length };
+            check("Full audit historical UI: " + count + " retained headquarters keep the selected native player details complete without rebuilding",
+                ReferenceEquals(body, Get("_body")) && NetPeerRegistry.Count == count
+                    && Caption(count == 500 ? "Colony00499" : "Colony04999") != null
+                    && text.Contains("辖区：农业区")
+                    && UiGo.All.Count(go => go.activeInHierarchy && go.name == "Player identity") == 8,
+                "four 0.25-second refreshes, eight native roster controls: " + sample);
         }
     }
 }

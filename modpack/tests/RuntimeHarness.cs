@@ -918,6 +918,12 @@ public static class Program
             UnityEngine.Application.dataPath = data;
             UnityEngine.Application.persistentDataPath = root;
             ModPackLog.InitializeOnMainThread();
+            if (Array.IndexOf(args, "--native-player-map-only") >= 0)
+            {
+                NativePlayerMapRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
             if (Array.IndexOf(args, "--coop-native-save-only") >= 0)
             {
                 CoopNativeSaveRegressionTests.Run(Check);
@@ -1262,6 +1268,24 @@ public static class Program
                 Console.WriteLine(_failures == 0 ? "HARNESS: PASS (0 failures)" : "HARNESS: FAIL (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
             }
+            if (Array.IndexOf(args, "--ui-consolidation-only") >= 0)
+            {
+                UiConsolidationRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--branch-integration-only") >= 0)
+            {
+                NativePlayerMapRegressionTests.Run(Check);
+                UiConsolidationRegressionTests.Run(Check);
+                PlayerVisionRegressionTests.Run(Check);
+                PlayerVisionBoundaryRegressionTests.Run(Check);
+                SquadNameSyncRegressionTests.Run(Check);
+                NetSummaryViewRegressionTests.Run(Check);
+                FullAuditAssetVisionRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
             if (Array.IndexOf(args, "--ui-art-only") >= 0)
             {
                 UiArtAuditRegressionTests.Run(Check);
@@ -1361,7 +1385,6 @@ public static class Program
                 typeof(DecisionPanel).GetField("_popupShow", staticPrivate).SetValue(null, null);
                 typeof(DecisionPanel).GetField("_settingsText", staticPrivate).SetValue(null, null);
                 typeof(DecisionPanel).GetField("_settingsAction", staticPrivate).SetValue(null, null);
-                NetView.SetBoardOpen(false);
             }
 
             // ---- EmbeddedResources: self-contained delivery (config + HUD art) ----
@@ -4238,26 +4261,10 @@ public static class Program
                   back31 != null && back31.CommandedFraction == "Bandits"
                   && back31.TruceAtSave && Math.Abs(back31.TideAtSave - 1.5f) < 0.01f, "");
 
-            // Battle board: pure text, player-facing, no internal ids.
-            List<NetView.Blip> blips31 = new List<NetView.Blip>();
-            blips31.Add(new NetView.Blip { X = 10f, Z = 20f, Kind = 0, Count = 3 });
-            blips31.Add(new NetView.Blip { X = -50f, Z = 30f, Kind = 1, Count = 2 });
-            blips31.Add(new NetView.Blip { X = 100f, Z = -80f, Kind = 2, Count = 40 });
-            string board31 = NetView.BoardText(blips31, true, 0f, 0f, false, 1.5f, 42f);
-            Check("Stage 31 the battle board renders both sides around the HQ",
-                  board31.Contains("P") && board31.Contains("B") && board31.Contains("Z")
-                  && board31.Contains("H") && board31.Contains("交战")
-                  && !board31.Contains("res_") && !board31.Contains("Fraction")
-                  && board31.Contains("房里说：") == false, "");
             NetView.ShowChat("借个火");
-            string chat31 = NetView.BoardText(blips31, true, 0f, 0f, true, 1.5f, 42f);
-            Check("Stage 31 chat reaches the board in plain words",
+            string chat31 = NetView.HudLine(true, "朋友", 42f, true);
+            Check("Stage 31 recent chat reaches the native clock tooltip in plain words",
                   chat31.Contains("房里说：借个火") && chat31.Contains("和平"), "");
-            NetView.ShowChat(new string('x', 4096));
-            string longChatBoard31 = NetView.BoardText(blips31, true, 0f, 0f, true, 1.5f, 42f);
-            Check("Stage 31 the complete tactics report retains long chat for native pagination",
-                  longChatBoard31.Contains(new string('x', 4096)),
-                  "the report retains data; the production footer caps its own destination and native details paginate");
             NetView.ShowChat("");
             NetView.Reset();
 
@@ -5692,23 +5699,6 @@ public static class Program
                   hudFirst && !hudTooSoon && hudNext,
                   "first update is immediate, intermediate frames skip, next quarter-second refreshes");
 
-            // Role-specific tab behavior is covered by the generated room navigation fixture.
-            MethodInfo boardRefreshDue55 = typeof(NetView).GetMethod("BoardRefreshDue",
-                BindingFlags.Public | BindingFlags.Static);
-            bool boardFirst55 = false, boardTooSoon55 = true, boardNext55 = false, boardClosed55 = true;
-            if (boardRefreshDue55 != null)
-            {
-                NetView.SetBoardOpen(true);
-                boardFirst55 = (bool)boardRefreshDue55.Invoke(null, new object[] { 0f });
-                boardTooSoon55 = (bool)boardRefreshDue55.Invoke(null, new object[] { 0.1f });
-                boardNext55 = (bool)boardRefreshDue55.Invoke(null, new object[] { 0.15f });
-                NetView.SetBoardOpen(false);
-                boardClosed55 = (bool)boardRefreshDue55.Invoke(null, new object[] { 1f });
-            }
-            Check("Stage 55 live situation view renders at most 4 Hz and stops when closed",
-                  boardFirst55 && !boardTooSoon55 && boardNext55 && !boardClosed55,
-                  "immediate first render, paced updates, no work after leaving the tab");
-
             Check("Stage 55 a claim is acknowledged before the round trip",
                   NetBases.Of(NetBases.GuestOwner) == null,
                   "no guest base yet -> the guide fires once");
@@ -6325,22 +6315,6 @@ public static class Program
                 new GroupState { Handle = 42, X = 160f, Z = 0f, Members = 4 }
             };
             NetPvp.Snapshot = delegate { return stand65; };
-            // War is opt-in: without a declaration there is no enemy to target.
-            NetPvp.Pair pair65;
-            Check("Stage 65 a peaceful room has no PvP targets",
-                  !NetPvp.TryFindTarget("p1", out pair65),
-                  "co-op players cannot accidentally fight each other");
-            NetPact.SetTruce("p0", "p1", false);
-            pair65 = new NetPvp.Pair();
-            bool found65 = NetPvp.TryFindTarget("p1", out pair65);
-            Check("Stage 65 PvP finds the nearest enemy squad",
-                  found65 && pair65.Mine == 41 && pair65.Theirs == 42
-                  && pair65.EnemyOwner == "p0" && Math.Abs(pair65.Distance - 55f) < 0.5f,
-                  "enemy=" + (found65 ? pair65.EnemyOwner : "none"));
-            NetPact.SetTruce("p0", "p1", true);
-            Check("Stage 65 making peace removes the target",
-                  !NetPvp.TryFindTarget("p1", out pair65),
-                  "peace table consulted before targeting");
 
             // Standing next to an enemy base loots it once a game minute, not per frame.
             using (var nativeHost65 = new NativeHostTreasuryFixture())
@@ -7727,15 +7701,6 @@ public static class Program
             NetBases.Reset();
             object hq89 = new object();
             NetBases.Register("base-89", "p1", 120f, 80f, hq89);
-            List<NetView.Blip> blips89 = new List<NetView.Blip>();
-            NetView.TacticalBoard board89 = NetView.BuildBoard(blips89, true, 0f, 0f, false,
-                1.4f, 30f, NetBases.All, "辖区 · 农业区");
-            Check("Stage 89 the board uses one alphabet and spells districts out",
-                  UiText.StripTags(board89.Map).Contains("#")
-                  && board89.Legend.Contains("其他总部")
-                  && board89.Footer.Contains("辖区 · 农业区")
-                  && !board89.Map.Contains("F农 O油"),
-                  board89.Header + " / " + board89.Footer);
             NetBases.Reset();
 
             // The question goes to the game's own popup, so the text carries no key and
@@ -8139,6 +8104,13 @@ public static class Program
             UpdateTests(Check);
             TelemetryTests(Check);
             GameplayAuditRegressionTests.Run(Check);
+            NativePlayerMapRegressionTests.Run(Check);
+            UiConsolidationRegressionTests.Run(Check);
+            PlayerVisionRegressionTests.Run(Check);
+            PlayerVisionBoundaryRegressionTests.Run(Check);
+            SquadNameSyncRegressionTests.Run(Check);
+            NetSummaryViewRegressionTests.Run(Check);
+            FullAuditAssetVisionRegressionTests.Run(Check);
             NetRegressionTests.Run(Check);
             MultiplayerFeaturesRegressionTests.Run(Check);
             StructureControlRegressionTests.Run(Check);

@@ -57,6 +57,7 @@ namespace IFZ.ModPack
         /// </summary>
         public static bool AtPeace { get { return WarPairs.Count == 0; } }
         public static float Tide { get { return _tide; } }
+        public static int RelationRevision { get; private set; }
 
         // ------------------------------------------------------------ bind
 
@@ -177,6 +178,7 @@ namespace IFZ.ModPack
             if (changed)
             {
                 _relationsDirty = true;
+                RelationRevision++;
                 NetCoop.MarkDirty();
                 ModPackLog.Info("pact " + a + " <-> " + b + ": "
                                 + (truce ? "peace" : "war"));
@@ -204,7 +206,7 @@ namespace IFZ.ModPack
                     doomed.Add(key);
             }
             for (int i = 0; i < doomed.Count; i++) WarPairs.Remove(doomed[i]);
-            if (doomed.Count > 0) { _relationsDirty = true; NetCoop.MarkDirty(); }
+            if (doomed.Count > 0) { _relationsDirty = true; RelationRevision++; NetCoop.MarkDirty(); }
             return doomed.Count + LeaveAlliance(owner);
         }
 
@@ -265,6 +267,7 @@ namespace IFZ.ModPack
             AllianceOffers.Remove(offer);
             AlliancePairs.Add(PairKey(from, recipient));
             _relationsDirty = true;
+            RelationRevision++;
             NetCoop.MarkDirty();
             ModPackLog.Info("alliance accepted: " + from + " <-> " + recipient);
             return null;
@@ -308,7 +311,7 @@ namespace IFZ.ModPack
             }
             foreach (string key in remove) AllianceOffers.Remove(key);
             removed += remove.Count;
-            if (removed > 0) { _relationsDirty = true; NetCoop.MarkDirty(); }
+            if (removed > 0) { _relationsDirty = true; RelationRevision++; NetCoop.MarkDirty(); }
             return removed;
         }
 
@@ -386,6 +389,7 @@ namespace IFZ.ModPack
 
         public static int ImportAlliances(List<string> alliances, List<string> offers)
         {
+            RelationRevision++;
             AlliancePairs.Clear(); AllianceOffers.Clear();
             _relationsDirty = true;
             if (alliances != null)
@@ -432,6 +436,7 @@ namespace IFZ.ModPack
         /// </summary>
         public static int ImportPairs(List<string> pairs)
         {
+            RelationRevision++;
             WarPairs.Clear();
             AlliancePairs.Clear();
             AllianceOffers.Clear();
@@ -453,6 +458,7 @@ namespace IFZ.ModPack
         /// <summary>Reset after a run or a disconnect.</summary>
         public static void Reset()
         {
+            RelationRevision++;
             _truce = false;
             _tide = 1f;
             WarPairs.Clear();

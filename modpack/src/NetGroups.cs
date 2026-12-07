@@ -14,6 +14,7 @@ namespace IFZ.ModPack
         public int Members;
         public int Handle;        // the host's order handle: lets the guest act at once
         public string Owner;      // seat that owns this squad (null = unclaimed / horde)
+        public string Name;       // null when a legacy sender supplied no custom name
         public string[] CharacterIds = new string[0];
     }
 
@@ -267,6 +268,7 @@ namespace IFZ.ModPack
             if (!string.Equals(now.Id, prev.Id, StringComparison.Ordinal)) return true;
             if (!string.Equals(now.Owner, prev.Owner, StringComparison.Ordinal)) return true;
             if (!string.Equals(now.Draft, prev.Draft, StringComparison.Ordinal)) return true;
+            if (!string.Equals(now.Name, prev.Name, StringComparison.Ordinal)) return true;
             string[] a = now.CharacterIds ?? new string[0], b = prev.CharacterIds ?? new string[0];
             if (a.Length != b.Length) return true;
             for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return true;
@@ -349,6 +351,7 @@ namespace IFZ.ModPack
                 {
                     Id = state.Id, Draft = state.Draft, X = state.X, Z = state.Z,
                     Members = state.Members, Handle = state.Handle, Owner = state.Owner,
+                    Name = state.Name,
                     CharacterIds = (string[])state.CharacterIds.Clone()
                 };
                 LastSentAt[state.Id] = now;
@@ -465,7 +468,8 @@ namespace IFZ.ModPack
                     Z = z,
                     Members = members,
                     Handle = handle,
-                    Owner = NetCoop.OwnerOfSquad(handle)
+                    Owner = NetCoop.OwnerOfSquad(handle),
+                    Name = GameBridge.Member(group, "GroupName") as string
                 };
                 return state;
             }
@@ -509,6 +513,7 @@ namespace IFZ.ModPack
                     Index[state.Id] = group;
                 }
                 PendingGroups.Remove(state.Id);
+                NetVision.NoteGroup(state.Id, group);
                 if (state.Handle != 0)
                 {
                     IndexHandle(state.Handle, state.Id, group);
@@ -519,6 +524,8 @@ namespace IFZ.ModPack
                 }
                 if (!string.IsNullOrEmpty(state.Owner))
                 {
+                    if (state.Name != null && !SetName(group, state.Name))
+                    { PendingGroups[state.Id] = state; continue; }
                     if (!ReconcileMembers(state, group)) { PendingGroups[state.Id] = state; continue; }
                 }
                 else if (state.CharacterIds != null && state.CharacterIds.Length > 0)
@@ -640,6 +647,28 @@ namespace IFZ.ModPack
             if (GameBridge.Alive(person)) return person;
             CharacterAliases.Remove(id);
             return null;
+        }
+
+        public const int MaxNameLength = 256;
+
+        public static bool ValidName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name) || name.Length > MaxNameLength) return false;
+            foreach (char c in name) if (char.IsControl(c)) return false;
+            return true;
+        }
+
+        public static bool SetName(object group, string name)
+        {
+            if (!GameBridge.Alive(group) || !ValidName(name)) return false;
+            name = name.Trim().Replace('<', '\uff1c').Replace('>', '\uff1e');
+            if (string.Equals(GameBridge.Member(group, "GroupName") as string, name, StringComparison.Ordinal)) return true;
+            MethodInfo rename = group.GetType().GetMethod("SetGroupName",
+                BindingFlags.Instance | BindingFlags.Public, null, new[] { typeof(string) }, null);
+            if (rename == null) return false;
+            NetOrders.BeginMirror();
+            try { rename.Invoke(group, new object[] { name }); NetPlayerView.Invalidate(); return true; }
+            finally { NetOrders.EndMirror(); }
         }
 
         private static bool ReconcileMembers(GroupState state, object group)
@@ -846,6 +875,19 @@ namespace IFZ.ModPack
             object previous;
             if (Index.TryGetValue(hostId, out previous) && !ReferenceEquals(previous, group)) Forget(hostId, previous);
             Index[hostId] = group;
+            NetVision.NoteGroup(hostId, group);
+        }
+
+        public static void Forget(string hostId)
+        {
+            if (string.IsNullOrEmpty(hostId)) return;
+            object group;
+            if (!Index.TryGetValue(hostId, out group)) return;
+            Index.Remove(hostId); PendingGroups.Remove(hostId); LastTarget.Remove(hostId);
+            var handles = new List<int>();
+            foreach (var pair in ByHandleMap) if (ReferenceEquals(pair.Value, group)) handles.Add(pair.Key);
+            foreach (int handle in handles) { ByHandleMap.Remove(handle); HandleIds.Remove(handle); }
+            NetVision.ForgetGroup(group);
         }
 
         public static void Forget(string hostId, object group)

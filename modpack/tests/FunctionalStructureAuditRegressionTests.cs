@@ -873,7 +873,17 @@ internal static class FunctionalStructureAuditRegressionTests
     private static void Set(Type type, string name, object value)
     { FieldInfo field = type?.GetField(name, Static); if (field != null) field.SetValue(null, value); }
     private static object Call(Type type, string name, params object[] args)
-    { return type?.GetMethod(name, Static)?.Invoke(null, args); }
+    {
+        if (type == null) return null;
+        MethodInfo match = null;
+        foreach (MethodInfo method in type.GetMethods(Static))
+        {
+            if (method.Name != name || method.GetParameters().Length != args.Length) continue;
+            if (match != null) throw new AmbiguousMatchException(type.FullName + "." + name);
+            match = method;
+        }
+        return match == null ? null : match.Invoke(null, args);
+    }
     private sealed class UpgradedBuilding : Structure
     { public UpgradedBuilding(string id) : base(id) { } }
 }

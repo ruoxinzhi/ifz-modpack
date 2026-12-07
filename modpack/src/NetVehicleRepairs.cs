@@ -26,7 +26,7 @@ namespace IFZ.ModPack
         private static readonly HashSet<string> Seen = new HashSet<string>(StringComparer.Ordinal);
         private static readonly Dictionary<string, Motion> Motions = new Dictionary<string, Motion>(StringComparer.Ordinal);
         private static readonly List<WeakReference> Panels = new List<WeakReference>();
-        private static bool _receivingBaseline;
+        private static bool _receivingBaseline, _visionBaseline;
         private static int _generation, _mirror, _executing, _cursor, _bindingVisuals;
         private static float _nextTick;
         public static Func<bool> Active, GuestMode, CanSend;
@@ -58,7 +58,7 @@ namespace IFZ.ModPack
         }
         private sealed class State
         {
-            public string Key, Owner, VehicleJson; public int OwnerHandle; public WorkState Work;
+            public string Key, Owner, VehicleJson; public int OwnerHandle; public WorkState Work; public Vector3 Position;
         }
         private static bool Enabled() { return Active != null && Active(); }
         private static bool Guest() { return GuestMode != null && GuestMode(); }
@@ -109,9 +109,9 @@ namespace IFZ.ModPack
         public static void RemoveAll()
         { Harmony.UnpatchAll(HarmonyId); Reset(); Active = GuestMode = CanSend = null; MySeat = null; Submit = null; Publish = null; Say = null; Snapshot = null; }
         public static void Reset()
-        { Owners.Clear(); Jobs.Clear(); Pending.Clear(); Last.Clear(); Known.Clear(); Seen.Clear(); Motions.Clear(); Panels.Clear(); _receivingBaseline = false; _generation = _mirror = _executing = _cursor = _bindingVisuals = 0; _nextTick = 0f; }
+        { Owners.Clear(); Jobs.Clear(); Pending.Clear(); Last.Clear(); Known.Clear(); Seen.Clear(); Motions.Clear(); Panels.Clear(); _receivingBaseline = _visionBaseline = false; _generation = _mirror = _executing = _cursor = _bindingVisuals = 0; _nextTick = 0f; }
         public static void ResetTransport()
-        { Pending.Clear(); Last.Clear(); Known.Clear(); Seen.Clear(); Motions.Clear(); Panels.Clear(); _receivingBaseline = false; _mirror = _executing = _cursor = _bindingVisuals = 0; _nextTick = 0f; }
+        { Pending.Clear(); Last.Clear(); Known.Clear(); Seen.Clear(); Motions.Clear(); Panels.Clear(); _receivingBaseline = _visionBaseline = false; _mirror = _executing = _cursor = _bindingVisuals = 0; _nextTick = 0f; }
         public static bool HasSaveState { get { return Owners.Count > 0; } }
         public static void CollectRecoveryAssetOwners(HashSet<string> into)
         { if (into != null) foreach (string owner in Owners.Values) if (!string.IsNullOrEmpty(owner)) into.Add(owner); }
@@ -491,6 +491,73 @@ namespace IFZ.ModPack
             }
             yield return new NetMessage(StateMessage, new NetWriter().U8(2).Build());
         }
+        internal static NetMessage FilterVision(NetMessage message, Func<NetAssetVision.Entry, bool> include)
+        {
+            if (message == null || message.Type != StateMessage) return message;
+            var reader = new NetReader(message.Payload); byte op = reader.U8();
+            if (op == 0 || op == 2) return message;
+            NetAssetVision.Entry entry;
+            if (op == 3)
+            {
+                string key = reader.Text();
+                if (string.IsNullOrEmpty(key) || key.Length > 512 || reader.HasMore()) throw new InvalidOperationException("车辆删除状态无效");
+                entry = new NetAssetVision.Entry { Channel = StateMessage, Key = key, Terminal = true, Message = message };
+            }
+            else
+            {
+                if (op != 1) throw new InvalidOperationException("未知车辆状态");
+                State state = Read(reader); if (reader.HasMore()) throw new InvalidOperationException("车辆状态包含额外数据");
+                entry = new NetAssetVision.Entry { Channel = StateMessage, Key = state.Key, Owner = state.Owner,
+                    Generation = state.Work == null ? 0 : state.Work.Generation, Positions = new[] { state.Position }, Message = message };
+            }
+            return include(entry) ? message : null;
+        }
+        internal static bool VisionExists(string key) { return key != null && Known.Contains(key); }
+        internal static void HideForVision(string key)
+        {
+            if (!Guest() || string.IsNullOrEmpty(key)) return;
+            Motion motion; object vehicle = Motions.TryGetValue(key, out motion) ? motion.Vehicle.Target : null;
+            if (!GameBridge.Alive(vehicle)) vehicle = Find(key);
+            HideReplica(key, vehicle);
+        }
+        private static void HideReplica(string key, object vehicle)
+        {
+            _mirror++;
+            try
+            {
+                if (GameBridge.Alive(vehicle))
+                {
+                    NetAssetVision.ClosePanels(GameBridge.Resolve("Controllers.InfoPanelController"), vehicle, GameBridge.Member(vehicle, "RepairWork"));
+                    DestroyReplica(vehicle);
+                }
+                else ForgetReplica(key);
+            }
+            finally { _mirror--; }
+        }
+        internal static void ResetVision()
+        {
+            if (!Guest()) return;
+            foreach (object vehicle in Vehicles())
+                try { HideReplica(Key(vehicle), vehicle); } catch (Exception error) { ModPackLog.Warn("vehicle visibility cleanup: " + Detail(error)); }
+            var keys = new HashSet<string>(Pending.Keys, StringComparer.Ordinal); keys.UnionWith(Owners.Keys); keys.UnionWith(Jobs.Keys); keys.UnionWith(Motions.Keys);
+            foreach (string key in keys) ForgetReplica(key);
+        }
+        internal static void BeginVisionBaseline() { if (Enabled() && Guest()) BeginBaseline(true); }
+        internal static void EndVisionBaseline() { if (Enabled() && Guest() && _visionBaseline) FinishBaseline(); }
+        private static void BeginBaseline(bool vision)
+        { Seen.Clear(); Pending.Clear(); Motions.Clear(); _receivingBaseline = true; _visionBaseline = vision; }
+        private static void FinishBaseline()
+        {
+            if (!_receivingBaseline) return;
+            _mirror++;
+            try
+            {
+                foreach (object vehicle in Vehicles()) if (!Seen.Contains(Key(vehicle)))
+                { if (_visionBaseline) HideReplica(Key(vehicle), vehicle); else DestroyReplica(vehicle); }
+                foreach (string key in new List<string>(Owners.Keys)) if (!Seen.Contains(key)) ForgetReplica(key);
+            }
+            finally { _mirror--; _receivingBaseline = _visionBaseline = false; Seen.Clear(); }
+        }
         public static void Receive(NetMessage message)
         {
             if (!Enabled() || !Guest() || message == null || message.Type != StateMessage) return;
@@ -498,17 +565,7 @@ namespace IFZ.ModPack
             if (op == 0 || op == 2)
             {
                 if (reader.HasMore()) throw new InvalidOperationException("车辆基线标记包含额外数据");
-                if (op == 0) { Seen.Clear(); Pending.Clear(); Motions.Clear(); _receivingBaseline = true; }
-                else if (_receivingBaseline)
-                {
-                    _mirror++;
-                    try
-                    {
-                        foreach (object vehicle in Vehicles()) if (!Seen.Contains(Key(vehicle))) DestroyReplica(vehicle);
-                        foreach (string key in new List<string>(Owners.Keys)) if (!Seen.Contains(key)) ForgetReplica(key);
-                    }
-                    finally { _mirror--; _receivingBaseline = false; Seen.Clear(); }
-                }
+                if (op == 0) BeginBaseline(false); else FinishBaseline();
                 return;
             }
             if (op == 3)
@@ -529,6 +586,10 @@ namespace IFZ.ModPack
             if (string.IsNullOrEmpty(state.Key) || state.Key.Length > 512 || state.Owner.Length > 128 || state.OwnerHandle < 0) throw new InvalidOperationException("车辆身份无效");
             JObject native = JObject.Parse(state.VehicleJson);
             if ((string)native["Id"] != state.Key) throw new InvalidOperationException("车辆原生编号与传输编号不一致");
+            JToken position = native["MapObject"] == null ? null : native["MapObject"]["Position"];
+            if (position == null) throw new InvalidOperationException("车辆原生位置缺失");
+            state.Position = position.ToObject<Vector3>();
+            if (!Finite(state.Position.x) || !Finite(state.Position.y) || !Finite(state.Position.z)) throw new InvalidOperationException("车辆原生位置无效");
             if (!reader.Bool()) return state;
             var w = new WorkState { Generation = reader.I32(), Maximum = reader.I32(), Initial = reader.I32(), Priority = reader.U8(), Tired = reader.U16(),
                 Progress = reader.F32(), Repairing = reader.F32(), RepairTime = reader.F32(), ResourceTime = reader.F32(), ConsumeTime = reader.F32(), Previous = reader.F32(), HealthDiff = reader.F32(), Resources = reader.Text() };

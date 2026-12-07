@@ -102,6 +102,11 @@ def finish_report(results, harness_output, ui_output, source_before, plugin_test
     return report
 
 
+def source_precedes(source, first, second):
+    left, right = source.find(first), source.find(second)
+    return left >= 0 and right >= 0 and left < right
+
+
 def main():
     harness_only = "--harness-only" in sys.argv
     source_before = source_fingerprint(ROOT)
@@ -583,6 +588,7 @@ def main():
           "all four profiles carry the faction block")
 
     build = (MOD / "src" / "BuildFreedom.cs").read_text(encoding="utf-8")
+    build_gates = (MOD / "src" / "BuildPlacementGates.cs").read_text(encoding="utf-8")
     check("Stage 21 build freedom overrides the real placement validators",
           verified("Build gates: no total-result postfix can skip later native validation")
           and verified("Build gates: ignoring a slope continues to the native water rejection")
@@ -1281,8 +1287,8 @@ def main():
     # that used to be approximated in a separate source-coordinate parser.
     room_geometry = {
         page: verified("Room UI: generated layout and click targets fit " + page)
-        for page in ("eight-seat host roster", "host tab 4", "host tab 2",
-                     "host tab 6", "host tab 3", "host tab 0", "guest tactical view", "guest connection progress")
+        for page in ("eight-seat host roster", "host tab 1", "host tab 2",
+                     "host tab 4", "host tab 3", "host tab 0", "guest overview", "guest connection progress")
     }
     check("Stage 62 the generated room controls fit each page",
           all(room_geometry.values()),
@@ -1503,8 +1509,8 @@ def main():
           "player squads and anything near a base every tick; distant waves every third")
     check("Stage 65 the panel speaks in seats, not in host/guest",
           verified("Room audit: a ceasefire confirmation never declares war after the other player makes peace")
-          and "public static Action AttackNearest;" in pausemenu
-          and "攻击最近敌队" in pausemenu and "掠夺最近敌方基地" in pausemenu
+          and verified("UI consolidation: trade from a selected player targets that exact player")
+          and verified("UI consolidation: combat remains on the real game map")
           and verified("Room UI: the host can scan all eight online seats in one page")
           and "对手说" not in view_src,
           "three or more players cannot be described with two words")
@@ -1513,6 +1519,8 @@ def main():
     steam_src = (MOD / "src" / "NetSteam.cs").read_text(encoding="utf-8")
     admin_src = (MOD / "src" / "NetAdmin.cs").read_text(encoding="utf-8")
     session_src66 = (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8")
+    hello66 = session_src66.split("private void HandleHello(NetReader r)", 1)[1].split(
+        "private void HandleIdentityChallenge", 1)[0]
     check("Stage 66 a session no longer knows which transport it rides",
           "public interface INetLink : IDisposable" in (MOD / "src" / "NetLink.cs").read_text(encoding="utf-8")
           and "public sealed class SteamLink : INetLink" in steam_src
@@ -1612,9 +1620,9 @@ def main():
           and "private static void BuildPlayers(object panel)" in pausemenu
           and "private static void BuildTrade(object panel)" in pausemenu
           and "private static void BuildAdmin(object panel)" in pausemenu
-          and "private static void BuildRelations(object panel)" in pausemenu
-          and "private static void BuildSituation(object panel)" in pausemenu,
-          "room / players / trade / admin / relations / situation, each built on demand")
+          and verified("UI consolidation: the selected peer has relation and host moderation actions")
+          and "private static void BuildChat(object panel)" in pausemenu,
+          "overview / players with diplomacy / trade / admin / chat, each built on demand")
     check("Stage 68 the layout oracle checks every tab body",
           all(room_geometry.values()),
           "tab contents are where the layout actually lives now")
@@ -1649,9 +1657,9 @@ def main():
           and "private static void BuildPlayers(object panel)" in pausemenu
           and "private static void BuildTrade(object panel)" in pausemenu
           and "private static void BuildAdmin(object panel)" in pausemenu
-          and "private static void BuildRelations(object panel)" in pausemenu
-          and "private static void BuildSituation(object panel)" in pausemenu,
-          "room / players / trade / admin / relations / situation, each built on demand")
+          and verified("UI consolidation: the selected peer has relation and host moderation actions")
+          and "private static void BuildChat(object panel)" in pausemenu,
+          "overview / players with diplomacy / trade / admin / chat, each built on demand")
     check("Stage 68 the layout oracle checks every tab body",
           all(room_geometry.values()),
           "tab contents are where the layout actually lives now")
@@ -1699,11 +1707,11 @@ def main():
           and "return alive[slot];" in bases,
           "splitting one wave made big rooms safer; now the wave is duplicated per base")
 
-    check("Stage 69 districts form a ring and are spelled out on the board",
+    check("Stage 69 districts form a ring and suppliers remain available in trade details",
           "public static District PartnerFor(District d)" in region_src
           and "public static string TradeHintLine(string owner)" in region_src
-          and "DistrictWords(bases)" in (MOD / "src" / "NetView.cs").read_text(encoding="utf-8")
-          and "NetRegions.TradeHintLine(_mySeat)" in patches_src,
+          and "NetRegions.TradeHintLine(MySeat == null ? null : MySeat())" in pausemenu
+          and verified("Stage 69 the hint names the district and the player who has it"),
           "a shortage names the supplier district and the seated player who owns it")
     check("Stage 69 convoys carry a drafted cargo and a chosen escort",
           "public static string Dispatch(string owner, string target," in trade_src
@@ -1966,8 +1974,8 @@ def main():
           and "private static void TryDestroyStructure(object structure)" in build_src,
           "a throw after CreateStructure left an untracked building on the map")
     check("Stage 74 adopt resolves the controller before touching the building",
-          adopt_src.index("GameBridge.Resolve(\"Controllers.AdaptController\")")
-          < adopt_src.index("NetBuild.AttachPurse(building)"),
+          source_precedes(adopt_src, "GameBridge.Resolve(\"Controllers.AdaptController\")",
+                        "NetBuild.AttachPurse(building)"),
           "a missing controller was discovered after the purse had been injected")
     check("Stage 74 the chore hint no longer promises a claim",
           "奖励已经进库房" in contracts_src
@@ -2319,6 +2327,10 @@ def main():
     # must NOT touch IsValid() itself, which also gates analytics and the console.
     loadspeed76 = (MOD / "src" / "LoadSpeed.cs").read_text(encoding="utf-8")
     ls_lines = [l.strip() for l in loadspeed76.splitlines()]
+    throttle_field76 = loadspeed76.split("private static FieldInfo ThrottleField(Type type)", 1)[1].split(
+        "private static void DisableThrottle", 1)[0]
+    disable_throttle76 = loadspeed76.split("private static void DisableThrottle", 1)[1].split(
+        "private static bool LiveTarget", 1)[0]
 
     def ls_has(text):
         return any(l == text for l in ls_lines)
@@ -2443,12 +2455,10 @@ def main():
     nv81 = (MOD / "src" / "NetView.cs").read_text(encoding="utf-8")
     nm81 = (MOD / "src" / "NetMenus.cs").read_text(encoding="utf-8")
     np81 = (MOD / "src" / "NetPatches.cs").read_text(encoding="utf-8")
-    check("Stage 81 the board carries one alphabet, not two",
-          "O 别的玩家" not in nv81
-          and verified("UI art: the tactical legend identifies all replicated player squads accurately")
-          and "F农 O油 W林 M工 D医" not in nv81
-          and verified("Stage 89 the board uses one alphabet and spells districts out"),
-          "district letters shared the grid with unit letters; districts are words now")
+    check("Native player map: diplomacy is presented on the native world map",
+          verified("Native player map: declaration refreshes the native marker, circle and enemy arrow")
+          and verified("Native player map: guest navigation relies on the native world map without a duplicate tactical page"),
+          "native markers replace the redundant character-grid page")
     check("Stage 81 the cargo cursor compares want and give in the same coordinates",
           "_wantIndex - 1 == _giveIndex" in np81
           and "if (_giveIndex == _wantIndex)" not in np81
@@ -2706,7 +2716,7 @@ def main():
           "day/night view-range bonus stayed inert")
 
     check("Stage 91 the room reads as peace until somebody declares war",
-          patches_src.count("NetPact.AtPeace") == 4
+          "NetPact.AtPeace" in patches_src
           and "NetPact.Truce, NetPact.Tide" not in patches_src
           and "Truce = NetPact.AtPeace," in patches_src,
           "the HUD used the global switch, which starts false, so two friends were "
@@ -2728,7 +2738,7 @@ def main():
           "a guest copied their own seat and a host copied a Steam id or 127.0.0.1; "
           "none of those could be dialed by a friend")
     check("Stage 93 misleading room/status text is gone from the pause menu",
-          room_geometry["host tab 4"] and room_geometry["host tab 6"]
+          room_geometry["host tab 1"] and room_geometry["host tab 4"]
           and verified("Room audit: a declaration confirmation never makes peace after the other player starts a war")
           and verified("Room UI: the host can scan all eight online seats in one page")
           and verified("UI art: every retained chat message is reachable through the visible history controls")
@@ -3095,11 +3105,11 @@ def main():
     check("Stage 101 chat and diplomacy keep a stable place",
           verified("Room UI: chat is reachable in a room waiting for its first guest")
           and verified("两人房：关系和聊天入口均可见")
-          and verified("Room UI: guests see the tactical view and cannot open host management"),
+          and verified("Room UI: guests keep chat and diplomacy without host management or a duplicate map"),
           "empty rooms keep chat; two-player rooms keep diplomacy; guests have no admin tab")
     check("Stage 101 room pages update without discarding the shell",
           verified("Room UI: navigation changes the body without recreating the room shell")
-          and verified("Room UI: guests see the tactical view and cannot open host management"),
+          and verified("Room UI: guests keep chat and diplomacy without host management or a duplicate map"),
           "changing roles updates the available views and never exposes host controls to guests")
     # ---- Stage 104: 联机层四处补强（重连 / 三档 / 自适应 / 延迟） ----
     check("Stage 105 a dropped guest keeps its seat, base and pacts for 90s",
@@ -3187,6 +3197,8 @@ def main():
           and "public static bool ShouldSend(GroupState now, GroupState prev, bool forceFull)" in groups105
           and "public static List<CombatState> CollectFull()" in combat83
           and re.search(r"LastSentState\.Clear\(\);[\s\S]*?_why = \"unbound\";", groups105) is not None
+          and verified("Player vision transport: generated initial baselines exclude hidden groups before the ready marker")
+          and verified("Player vision transport: a deferred update is filtered once and precedes ready")
           and verified("殖民地回归：晚加入初始库存属于该客人")
           and verified("入房同步：真实会话将两百支队伍完整拆成四包")
           and verified("入房同步：私人快照不能吞掉已有客人尚未收到的队伍移动")
@@ -3194,6 +3206,21 @@ def main():
           and verified("Baseline ordering: queued updates, including updates arriving while the marker is blocked, precede the single ready marker")
           and verified("Real TCP baseline: releasing the writer delivers every full frame once and ready only after the final frame"),
           "a newcomer waited for the next periodic full resync to see the real state")
+    check("Recipient baselines reset knowledge per connection and preserve live sequence order",
+          all(verified(name) for name in (
+              "Player vision transport: replacing a connection for the same owner resends its full building baseline",
+              "Player vision transport: city-loading broadcasts cannot consume the subsequent complete building baseline",
+              "Player vision transport: a repeated baseline keeps the same connection's sight revision increasing",
+              "Player vision transport: a repeated baseline replaces prior movement tracks despite a lower source tick",
+              "Player vision transport: movement after a repeated baseline advances the actual receiver",
+              "Player vision transport: a replacement connection cannot inherit the old movement sequence exhaustion")),
+          "executed production transport and receiver behavior")
+    check("Construction visibility withdrawal clears older queued workforce without blocking restoration",
+          all(verified(name) for name in (
+              "Asset vision construction: an older queued structure channel cannot restore workers after ordered withdrawal",
+              "Asset vision construction: refreshing the original native worker counter cannot resurrect a hidden roster",
+              "Asset vision construction: the same structure workforce can return after a temporary withdrawal")),
+          "ordered structure state, withdrawal, native counter refresh and same-generation reveal")
     check("Stage 104 the lobby row shows the round trip",
           "public int Ping = -1;" in lobby_src
           and "LastRoundTripMs = (int)watch.ElapsedMilliseconds;" in lobby_src

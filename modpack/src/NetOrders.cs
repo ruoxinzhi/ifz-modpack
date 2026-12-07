@@ -69,6 +69,7 @@ namespace IFZ.ModPack
         public static Action<int, float, float> SendMove;
         public static Func<GroundMove, bool> SendGround;
         public static Action<Intent> SendIntent;
+        public static Action<int, string> SendRename;
         /// <summary>One line for the player.</summary>
         public static Action<string> Say;
 
@@ -156,6 +157,20 @@ namespace IFZ.ModPack
                     Harmony.Patch(select, new HarmonyMethod(typeof(NetOrders).GetMethod("SelectPrefix")), null);
                     applied++;
                 }
+                Type selection = ReflectionUtil.FindType("Gameplay.Units.Player.GroupSelectionHandler");
+                MethodInfo selectGroup = selection == null ? null : selection.GetMethod("Select");
+                if (selectGroup != null)
+                {
+                    Harmony.Patch(selectGroup, new HarmonyMethod(typeof(NetOrders).GetMethod("SelectGroupPrefix")), null);
+                    applied++;
+                }
+                Type group = ReflectionUtil.FindType("Gameplay.Units.Group");
+                MethodInfo rename = group == null ? null : group.GetMethod("SetGroupName", new[] { typeof(string) });
+                if (rename != null)
+                {
+                    Harmony.Patch(rename, new HarmonyMethod(typeof(NetOrders).GetMethod("RenamePrefix")), null);
+                    applied++;
+                }
             }
             catch (Exception e) { ModPackLog.Warn("order patch failed: " + e.Message); }
             _applied = applied;
@@ -173,6 +188,21 @@ namespace IFZ.ModPack
             _groundInputDepth = 0;
             _giveOrder = null;
             _orderGroup = null;
+        }
+
+        public static bool RenamePrefix(object __instance, ref string __0)
+        {
+            if (_mirror > 0 || Active == null || !Active() || !GameBridge.IsPlayer(__instance)) return true;
+            if (CanControl == null || !CanControl(__instance))
+            { Notify("那是别人的小队"); return false; }
+            if (!NetGroups.ValidName(__0)) { Notify("小队名称为空、过长或含控制字符"); return false; }
+            __0 = __0.Trim().Replace('<', '\uff1c').Replace('>', '\uff1e');
+            if (!IsGuest()) { NetPlayerView.Invalidate(); return true; }
+            int handle = HandleOf == null ? 0 : HandleOf(__instance);
+            if (handle == 0 || SendRename == null || CanSend == null || !CanSend())
+            { Notify("联机指令尚未就绪，请稍后再改名"); return false; }
+            SendRename(handle, __0);
+            return false;
         }
 
         /// <summary>
@@ -239,6 +269,12 @@ namespace IFZ.ModPack
             return false;
         }
 
+        public static bool SelectGroupPrefix(object __instance)
+        {
+            if (_mirror > 0 || CanControl == null || Active != null && !Active()) return true;
+            return CanControl(GameBridge.Member(__instance, "_group"));
+        }
+
         public static bool IntentPrefix(object __instance, MethodBase __originalMethod, object[] __args)
         {
             if (!IsGuest() && Active != null && !Active()) return true;
@@ -246,15 +282,20 @@ namespace IFZ.ModPack
             if (_mirror > 0 || !GuardSelectionPrefix(__instance)) return _mirror > 0;
             string name = __originalMethod.Name;
             bool guest = IsGuest();
-            if (!guest && name != "MoveToHqAllSquads") return true;
-            byte kind = name == "MoveSelected" ? Enter : name == "AttackBuildingSelected" ? AttackBuilding
-                : name == "AttackGroupSelected" ? AttackGroup : name == "FollowWithSelected" ? Follow
-                : name == "DisbandAllSquads" ? Disband : ReturnHome;
             object target = __args != null && __args.Length > 0 ? __args[0] : null;
+            string targetOwner = name == "FollowWithSelected" ? NetCoop.OwnerOfGroup(target) : null;
+            IList selected = _selectedSquads.GetValue(__instance) as IList;
+            bool attackPlayer = false;
+            if (NetPvp.Enabled && targetOwner != null && selected != null)
+                foreach (object group in selected)
+                    if (NetPact.CanFight(NetCoop.OwnerOfGroup(group), targetOwner)) { attackPlayer = true; break; }
+            if (!guest && name != "MoveToHqAllSquads" && !attackPlayer) return true;
+            byte kind = name == "MoveSelected" ? Enter : name == "AttackBuildingSelected" ? AttackBuilding
+                : name == "AttackGroupSelected" || attackPlayer ? AttackGroup : name == "FollowWithSelected" ? Follow
+                : name == "DisbandAllSquads" ? Disband : ReturnHome;
             if (kind == Enter && (target == null || !GameBridge.HasMember(target, "GetId")
                 && target.GetType().GetMethod("GetId", Type.EmptyTypes) == null))
             { Notify("这项远征操作还不能同步，未执行本地指令"); return false; }
-            IList selected = _selectedSquads.GetValue(__instance) as IList;
             if (selected == null || guest && SendIntent == null) { Notify("原生操作通道未就绪"); return false; }
             string key = kind == Enter || kind == AttackBuilding ? NetHeadquarters.Key(target) : "";
             int targetHandle = kind == Follow || kind == AttackGroup

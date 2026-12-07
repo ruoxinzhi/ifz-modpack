@@ -10,6 +10,8 @@ namespace IFZ.ModPack
     {
         public string Id;
         public readonly List<WaveGroup> Groups = new List<WaveGroup>();
+        public bool Partial; // a scouting update must not kill groups outside this recipient's view
+        public readonly List<string> Retired = new List<string>();
     }
 
     public sealed class WaveGroup
@@ -664,9 +666,10 @@ namespace IFZ.ModPack
                     if (!string.IsNullOrEmpty(g.TargetOwner)) AimAt(group, g.TargetOwner);
                 }
             }
+            for (int i = 0; i < wave.Retired.Count; i++) complete = RetireKnown(mirror, wave.Retired[i]) & complete;
             // Add the replacements first. Killing the last virtual member first would
             // make the native swarm destroy itself before its physical groups arrive.
-            if (complete)
+            if (complete && !wave.Partial)
             {
                 complete = RetireMissing(mirror.Virtuals, virtualIds, mirror.Swarm, _swarmVirtualGroups)
                     & RetireMissing(mirror.Physical, physicalIds, mirror.Swarm, _swarmGroups);
@@ -674,7 +677,7 @@ namespace IFZ.ModPack
             _groupsBuilt += built;
             RefreshVisibility();
             if (first && built > 0) _wavesApplied++;
-            if (wave.Groups.Count == 0 && complete)
+            if (wave.Groups.Count == 0 && complete && mirror.Virtuals.Count == 0 && mirror.Physical.Count == 0)
             {
                 UnityEngine.Component empty = mirror.Swarm as UnityEngine.Component;
                 if (empty != null) UnityEngine.Object.Destroy(empty.gameObject);
@@ -1040,6 +1043,24 @@ namespace IFZ.ModPack
             if (list != null)
                 foreach (object member in list) if (ReferenceEquals(member, group)) return true;
             return false;
+        }
+
+        private static bool RetireKnown(MirrorWave mirror, string id)
+        {
+            return RetireKnown(mirror.Physical, id, mirror.Swarm, _swarmGroups, _groupChars)
+                & RetireKnown(mirror.Virtuals, id, mirror.Swarm, _swarmVirtualGroups, _virtualChars);
+        }
+
+        private static bool RetireKnown(Dictionary<string, object> groups, string id, object swarm,
+                                         PropertyInfo collection, PropertyInfo characters)
+        {
+            object group;
+            if (!groups.TryGetValue(id, out group)) return true;
+            Retire(group);
+            if (GameBridge.Alive(group) && CountMembers(group, characters) > 0) return false;
+            RemoveNativeGroup(swarm, collection, group);
+            groups.Remove(id); NetGroups.Forget(id, group);
+            return true;
         }
 
         private static void Retire(object group)

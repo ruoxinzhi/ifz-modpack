@@ -23,7 +23,7 @@ namespace IFZ.ModPack
         private static readonly HashSet<string> BaselineSeen = new HashSet<string>(StringComparer.Ordinal);
         private static int _generation, _revision, _mirror, _cursor, _pendingCursor;
         private static float _nextSample;
-        private static bool _inBaseline;
+        private static bool _inBaseline, _visionBaseline;
         public static Func<bool> Active, GuestMode, CanSend;
         public static Func<string> MySeat;
         public static Func<List<object>> Snapshot;
@@ -173,7 +173,7 @@ namespace IFZ.ModPack
         public static void RemoveAll()
         { Harmony.UnpatchAll(HarmonyId); Reset(); Active = GuestMode = CanSend = null; MySeat = null; Snapshot = null; Submit = null; Publish = null; Say = null; }
         public static void Reset()
-        { Records.Clear(); Pending.Clear(); Applied.Clear(); Displays.Clear(); BaselineSeen.Clear(); _generation = _revision = _mirror = _cursor = _pendingCursor = 0; _nextSample = 0f; _inBaseline = false; }
+        { Records.Clear(); Pending.Clear(); Applied.Clear(); Displays.Clear(); BaselineSeen.Clear(); _generation = _revision = _mirror = _cursor = _pendingCursor = 0; _nextSample = 0f; _inBaseline = _visionBaseline = false; }
         public static int PendingCount() { return Pending.Count; }
         public static bool SimulationPrefix() { return !Enabled() || !Guest(); }
         public static bool ExecutePrefix<T>(ref T __result)
@@ -396,6 +396,96 @@ namespace IFZ.ModPack
         }
         private static void WriteLedger(NetWriter writer, Dictionary<string, int> ledger)
         { writer.U16((ushort)ledger.Count); foreach (var item in ledger) writer.Text(item.Key).I32(item.Value); }
+        internal static NetMessage FilterVision(NetMessage message, Func<NetAssetVision.Entry, bool> include)
+        {
+            if (message == null || message.Type != StateMessage) return message;
+            if (message.Payload == null || message.Payload.Length == 0 || message.Payload.Length > MaximumPacketBytes) throw new InvalidOperationException("施工状态消息长度无效");
+            var reader = new NetReader(message.Payload); byte kind = reader.U8();
+            if (kind == 0 || kind == 2) return message;
+            if (kind != 1) throw new InvalidOperationException("施工状态消息种类无效");
+            int count = reader.U8(); if (count == 0 || count > BatchSize) throw new InvalidOperationException("施工状态数量无效");
+            var states = new List<State>(); var keys = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < count; i++)
+            { State state = ReadState(reader); if (!keys.Add(state.Key)) throw new InvalidOperationException("施工状态编号重复"); states.Add(state); }
+            if (reader.HasMore()) throw new InvalidOperationException("施工状态不完整或包含多余数据");
+            var bodies = new List<byte[]>();
+            foreach (State state in states)
+            {
+                byte[] body = EncodeBody(state, true); NetMessage single = count == 1 ? message : Packet(new[] { body });
+                if (include(new NetAssetVision.Entry { Channel = StateMessage, Key = state.Key, Owner = state.Owner,
+                    Generation = state.Generation, Revision = state.Revision, Terminal = !Running(state.Phase), Message = single })) bodies.Add(body);
+            }
+            return bodies.Count == 0 ? null : bodies.Count == count ? message : Packet(bodies);
+        }
+        internal static bool VisionExists(string key)
+        {
+            Record record;
+            return key != null && Records.TryGetValue(key, out record) && record.Structure != null
+                && GameBridge.Alive(record.Structure.Target) && record.State != null && Running(record.State.Phase);
+        }
+        internal static void HideForVision(string key)
+        {
+            if (!Guest() || string.IsNullOrEmpty(key)) return;
+            Record record; object structure = Records.TryGetValue(key, out record) && record.Structure != null ? record.Structure.Target : null;
+            if (!GameBridge.Alive(structure)) structure = Find(key);
+            HideForVision(key, structure);
+        }
+        private static void HideForVision(string key, object structure)
+        {
+            Record record; Records.TryGetValue(key, out record);
+            if (GameBridge.Alive(structure))
+            {
+                object work = record != null && record.Work != null ? record.Work.Target : GameBridge.Member(structure, Slot(structure));
+                NetAssetVision.ClosePanels(GameBridge.Member(structure, "InfoPanelController") ?? GameBridge.Resolve("Controllers.InfoPanelController"), structure, work);
+                if (record != null && record.State != null && record.State.Workforce != null)
+                    foreach (NetWorkOrders.WorkState state in record.State.Workforce) NetWorkOrders.ClearReplicaWorkers(GameBridge.Member(structure, state.Slot));
+                foreach (string slot in new[] { "BuildWork", "ExtraAdaptationWork" })
+                {
+                    object native = GameBridge.Member(structure, slot); NetWorkOrders.ClearReplicaWorkers(native);
+                    foreach (string ledger in new[] { "Cost", "TotalCost", "UsedResources" })
+                    { IDictionary values = GameBridge.Member(native, ledger) as IDictionary; if (values != null) values.Clear(); }
+                }
+                object container = GameBridge.Member(structure, "ResourcesContainer");
+                IDictionary resources = GameBridge.Member(container, "_resources") as IDictionary, locked = GameBridge.Member(container, "_lr") as IDictionary;
+                if (resources != null)
+                { var resourcesKeys = new List<object>(); foreach (object resource in resources.Keys) resourcesKeys.Add(resource); foreach (object resource in resourcesKeys) resources[resource] = 0f; }
+                if (locked != null) locked.Clear(); if (container != null) WriteOptional(container, "_usedCapacity", 0);
+                object scavenge = GameBridge.Member(structure, "ScavengeWork");
+                IList crates = GameBridge.Member(scavenge, "ResourcesToFind") as IList; if (crates != null) crates.Clear();
+                InvokeOptional(GameBridge.Member(structure, "BuildingMaterialChanger"), "SetShowingAdaptationProgress", false);
+            }
+            NetStructureOrders.HideForVision(key);
+            Pending.Remove(key); Records.Remove(key); Applied.Remove(key); Displays.Remove(key);
+        }
+        internal static void ResetVision()
+        {
+            if (!Guest()) return;
+            var keys = new HashSet<string>(Records.Keys, StringComparer.Ordinal); keys.UnionWith(Pending.Keys); keys.UnionWith(Displays.Keys); keys.UnionWith(Applied.Keys);
+            Dictionary<string, object> structures = IndexStructures();
+            foreach (string key in keys)
+            {
+                object structure; structures.TryGetValue(key, out structure);
+                try { HideForVision(key, structure); } catch (Exception error) { ModPackLog.Warn("construction visibility cleanup: " + Detail(error)); }
+            }
+        }
+        internal static void BeginVisionBaseline() { if (Enabled() && Guest()) BeginBaseline(true); }
+        internal static void EndVisionBaseline() { if (Enabled() && Guest() && _visionBaseline) EndBaseline(); }
+        private static void BeginBaseline(bool vision)
+        { BaselineSeen.Clear(); Pending.Clear(); Applied.Clear(); Displays.Clear(); _pendingCursor = 0; _inBaseline = true; _visionBaseline = vision; }
+        private static void EndBaseline()
+        {
+            if (!_inBaseline) return;
+            try
+            {
+                if (!_visionBaseline) { FinishBaseline(); return; }
+                Dictionary<string, object> structures = IndexStructures();
+                var hidden = new HashSet<string>(Records.Keys, StringComparer.Ordinal); hidden.UnionWith(Pending.Keys); hidden.UnionWith(Applied.Keys); hidden.UnionWith(Displays.Keys);
+                foreach (var pair in structures) if (Running(Phase(pair.Value))) hidden.Add(pair.Key);
+                foreach (string key in hidden) if (!BaselineSeen.Contains(key))
+                { object structure; structures.TryGetValue(key, out structure); HideForVision(key, structure); }
+            }
+            finally { _inBaseline = _visionBaseline = false; BaselineSeen.Clear(); }
+        }
         public static void Receive(NetMessage message)
         {
             if (!Enabled() || !Guest() || message == null || message.Type != StateMessage) return;
@@ -404,8 +494,7 @@ namespace IFZ.ModPack
             if (kind == 0 || kind == 2)
             {
                 if (reader.HasMore()) throw new InvalidOperationException("施工基线标记含有多余数据");
-                if (kind == 0) { BaselineSeen.Clear(); Pending.Clear(); Applied.Clear(); Displays.Clear(); _pendingCursor = 0; _inBaseline = true; }
-                else if (_inBaseline) { FinishBaseline(); _inBaseline = false; }
+                if (kind == 0) BeginBaseline(false); else EndBaseline();
                 return;
             }
             if (kind != 1) throw new InvalidOperationException("施工状态消息种类无效");

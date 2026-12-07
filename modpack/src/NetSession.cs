@@ -171,6 +171,8 @@ namespace IFZ.ModPack
         public Action<NetMessage> OnEvent;             // named room event from the host
         public Action<NetMessage> OnEnding;            // the room's verdict
         public Action<NetMessage> OnReportState;       // running/final authoritative room report
+        public Action<NetMessage> OnSightState;
+        public Action<NetMessage> OnAssetSight;
         public Action<NetMessage> OnCommand;           // client intent (host side)
         public Action<NetMessage> OnCmdResult;         // host ack (client side)
         public Action<string> OnPeerLeft;              // graceful or dropped
@@ -552,7 +554,14 @@ namespace IFZ.ModPack
             if (_role != NetRole.Host || !Active || _link == null || source == null || _baselineSource != null
                 || _sendingBaseline && !_capturingBaseline) return false;
             _baselineSource = source.GetEnumerator(); _sendingBaseline = true; WorldSynchronized = false;
+            NetVision.BeginBaseline(NetRoom.OwnerOf(this));
             PumpOutbound(); return true;
+        }
+
+        internal void SendDiagnostic(NetMessage msg)
+        {
+            if (!Diagnostic || _role != NetRole.Host || _phase != NetPhase.Active || msg == null) return;
+            Send(msg, false);
         }
 
         /// <summary>Host admission limits reject a new connection before world traffic.</summary>
@@ -573,8 +582,15 @@ namespace IFZ.ModPack
             Send(Msg(NetMsg.SaveNotice, new NetWriter().Bool(begin).Build()));
         }
 
-        private void Send(NetMessage msg)
+        private NetMessage PrepareOutbound(NetMessage msg)
         {
+            return _role == NetRole.Host && Active
+                ? NetVision.FilterFor(NetRoom.OwnerOf(this), msg) : msg;
+        }
+
+        private void Send(NetMessage msg, bool scope = true)
+        {
+            if (scope) msg = PrepareOutbound(msg);
             if (msg == null) return;
             if (_role == NetRole.Client && msg != null && msg.Type == NetMsg.WorldReady)
             { _loadingCity = false; _worldReadySent = true; WorldSynchronized = false; _baselineClock = 0f; }
@@ -620,7 +636,8 @@ namespace IFZ.ModPack
                             NetMessage next = _baselineSource.Current;
                             if (next == null) return;
                             if (next.Type == NetMsg.BaselineReady) { _baselineMarker = next; continue; }
-                            _outgoing = next;
+                            _outgoing = PrepareOutbound(next);
+                            if (_outgoing == null) continue;
                         }
                         else if (_deferred.Count > 0)
                         { _outgoing = _deferred.Dequeue(); _deferredBytes -= _outgoing.Payload.Length + 1; }
@@ -917,6 +934,12 @@ namespace IFZ.ModPack
                         if (h != null) h(msg);
                         break;
                     }
+                case NetMsg.SightState:
+                    if (_role == NetRole.Client && OnSightState != null) OnSightState(msg);
+                    break;
+                case NetMsg.AssetSight:
+                    if (_role == NetRole.Client && OnAssetSight != null) OnAssetSight(msg);
+                    break;
                 case NetMsg.SaveNotice:
                     {
                         Action<NetMessage> h = OnSnapshot;   // view treats it as a pause banner
