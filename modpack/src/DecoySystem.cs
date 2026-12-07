@@ -69,10 +69,12 @@ namespace IFZ.ModPack
         private static string _stopReason = "";
 
         public static object Squad { get { return _squad; } }
+        internal static string Owner { get { return NetCoop.OwnerOfGroup(_squad) ?? GameplayColonies.HostOwner; } }
         public static bool Active { get { return _squad != null; } }
         public static float HoursLeft { get { return _hoursLeft; } }
         public static int Redirects { get { return _redirects; } }
         public static string StopReason { get { return _stopReason; } }
+        internal static float CooldownHoursRemaining { get { return _cooldownRemaining / Math.Max(0.01f, GameBridge.HourSeconds); } }
 
         // A rewind changes the clock origin, never the time still owed. Sample even
         // while inactive so the cooldown cannot stay anchored to an older save.
@@ -329,6 +331,7 @@ namespace IFZ.ModPack
         private static readonly Dictionary<object, object> AssignedTargets = new Dictionary<object, object>();
 
         public static bool Applied { get { return _applied; } }
+        internal static DecoySection Settings { get { return _s; } }
 
         internal static bool CanUse(DecoySection section)
         {
@@ -436,7 +439,7 @@ namespace IFZ.ModPack
                 if (toggle != null) ModPackLog.Info(toggle);
 
                 DecoyControl.Tick(_s, GameBridge.Now, SquadAlive(),
-                    delegate (float amount) { return GameBridge.ConsumeResource("res_ammo", amount); });
+                    delegate (float amount) { return GameplayColonies.Consume(DecoyControl.Owner, "res_ammo", amount); });
 
                 ModPackHud.SetDecoyLine(DecoyControl.StatusLine());
             }

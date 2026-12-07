@@ -241,15 +241,17 @@ internal static class MultiRoomRegressionTests
             UnityEngine.Application.dataPath = Path.Combine(directory, "Game_Data");
             Set("_hosting", false); Set("_session", null);
             Set("_s", new MultiplayerSection { LobbyEnabled = false, HostIp = "10.0.0.9" });
-            Set("_tradeCursor", "p1"); Set("_escortIndex", 2);
-            Set("_giveIndex", 3); Set("_wantIndex", 1); Set("_amountIndex", 3);
+            Set("_tradeCursor", "p1");
+            BindingFlags menuFlags = BindingFlags.NonPublic | BindingFlags.Static;
+            typeof(NetMenus).GetField("_tradeEscort", menuFlags).SetValue(null, 42);
+            typeof(NetMenus).GetField("_tradeGiveText", menuFlags).SetValue(null, "37.5");
             Set("_purseSeen", true); Set("_food", 987); Set("_hasHq", true); Set("_syncSeeded", true);
             ((IList)Get("_carriedOps")).Add(new BuildingOp()); NetChat.Receive("old room chat");
             Call("Leave", "left by player", true);
             check("Multi-room: even an already closed room clears chat and command targets",
                 NetChat.History.Count == 0 && (string)Get("_tradeCursor") == ""
-                    && (int)Get("_escortIndex") == 0 && (int)Get("_giveIndex") == 0
-                    && (int)Get("_amountIndex") == 1 && (int)Get("_wantIndex") == 0,
+                    && (int)typeof(NetMenus).GetField("_tradeEscort", menuFlags).GetValue(null) == 0
+                    && (string)typeof(NetMenus).GetField("_tradeGiveText", menuFlags).GetValue(null) == "20",
                 "chat=" + NetChat.History.Count + " target=" + Get("_tradeCursor"));
             check("Multi-room: leave discards stale building deltas and displayed stock",
                 !(bool)Get("_syncSeeded") && ((IList)Get("_carriedOps")).Count == 0

@@ -340,7 +340,7 @@ internal static class UiArtAuditRegressionTests
             Call(typeof(NetMenus), "SwitchTab", 1);
             Call(typeof(NetMenus), "TickRefresh", 1f);
             check("Room UI: the host can scan all eight online seats in one page",
-                ActiveRoomLabels().Count(label => label.text == "在线") == 8
+                ActiveRoomLabels().Count(label => label.text == "在线" && ((UiRect)label.gameObject.transform).anchoredPosition.x == -132) == 8
                     && ActiveRoomLabels().Any(label => label.text.Contains("在线 8 / 8"))
                     && ActiveRoomLabels().All(label => !label.text.Contains("<color=red>"))
                     && ActiveRoomLabels().Where(label => label.text.StartsWith("很长"))
@@ -1017,8 +1017,9 @@ internal static class UiArtAuditRegressionTests
             check("UI art: a 32-by-9 screen keeps the entire co-op panel inside the viewport",
                 780f * wideScale <= 1080f, "3840x1080 panel height=" + 780f * wideScale);
             string guide = string.Join("\n", UiGo.All.Select(g => (g.GetComponent(typeof(Label)) as Label)?.text ?? ""));
-            check("UI art: the offline guide distinguishes hosting from automatic guest city loading",
-                guide.Contains("自动加载") && !guide.Contains("然后正常进一局"), "guest instructions must follow the implemented connection flow");
+            check("UI art: singleplayer opens colony status without disabled multiplayer controls",
+                guide.Contains("单人游戏") && guide.Contains("食品") && guide.Contains("供暖") && !guide.Contains("然后正常进一局"),
+                "colony features do not require creating or joining a room");
             var draft = new Input { text = "draft during roster rebuild" };
             Set(typeof(NetMenus), "_chatInput", draft);
             Set(typeof(NetMenus), "_builtForLive", true);

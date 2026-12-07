@@ -16,20 +16,22 @@ namespace IFZ.ModPack
         private static readonly List<NetLobby.Room> _lobbyRooms = new List<NetLobby.Room>();
         private static NetMenuConfig.Draft _draft = new NetMenuConfig.Draft();
         private static TitleTab _selectedTitleTab;
-        private static object _root, _titlePanel, _titleGroup, _ipField, _portField, _roomField, _roomCodeText;
+        private static object _root, _titlePanel, _titleGroup, _ipField, _portField, _roomField, _roomCodeText, _playerNameField;
         private static object _status, _searchStatus, _searchField, _searchButton, _roomPageText, _previousRooms, _nextRooms;
         private static object[] _sections, _tabIndicators;
         private static object[] _titleTabButtons;
         private static float _titleTextScale = 1f;
         private static TitleRoomRow[] _roomRows;
         private static object _lanPanel, _lanState, _lanName, _lanDetails, _lanCount, _lanJoin, _lanJoinText, _previousLan, _nextLan;
-        private static object _portRow, _hostAdvancedText;
+        private static object _portRow, _portLabel, _portError, _hostAdvancedText, _titleErrorFocus;
         private static object _titlePopup;
         private static MethodInfo _titlePopupBusy, _titleCancelInput;
         private static NetDiscovery.Peer _lanSelected;
         private static float _roomClock, _openClock, _fitClock, _titleWidth, _titleHeight, _lastTitleSearchAt;
         private static bool _searchPending, _hasTitleSearch, _scanningTitleLan, _showHostPort, _titleInputSuppressed;
         private static int _page, _lanIndex;
+        private static NetLobby.Room _selectedTitleRoom, _pendingTitleRoom;
+        private static int _pendingTitleRoomGeneration;
 
         private sealed class TitleRoomRow
         {
@@ -50,7 +52,9 @@ namespace IFZ.ModPack
             Set(bg, "raycastTarget", true);
             _titleWidth = _titleHeight = -1;
 
-            LobbyText("TitleLobby.Title", _titlePanel, "联机大厅", 32, -207, 277, 414, 46);
+            LobbyText("TitleLobby.Title", _titlePanel, "联机大厅", 32, -294, 277, 240, 46);
+            LobbyText("TitleLobby.PlayerNameLabel", _titlePanel, "昵称", 17, -124, 277, 72, 32);
+            _playerNameField = LobbyInput("TitleLobby.PlayerName", _titlePanel, "玩家昵称", 74, 277, 300, 64);
             LobbyButton("TitleLobby.Solo", _titlePanel, "切回单机", 313, 277, 116, 42,
                 delegate { StartMode(NetMenuConfig.RoleOff); });
             LobbyButton("TitleLobby.Close", _titlePanel, "×", 392, 277, 44, 42, Hide, size: 23);
@@ -144,9 +148,11 @@ namespace IFZ.ModPack
             LobbyButton("TitleLobby.Host.Advanced", parent, "连接端口", 336, 151, 156, 40,
                 delegate { _showHostPort = !_showHostPort; RefreshHostPort(); }, out _hostAdvancedText);
             LobbyDivider(parent, 93);
-            _portRow = LobbyRect("TitleLobby.Host.PortRow", parent, 0, 52, ContentWidth, 50);
-            LobbyText("TitleLobby.Host.PortLabel", _portRow, "监听端口", 17, -353, 0, 122, 30);
+            _portRow = LobbyRect("TitleLobby.Host.PortRow", parent, 0, 52, ContentWidth, 80);
+            _portLabel = LobbyText("TitleLobby.Host.PortLabel", _portRow, "监听端口", 17, -353, 0, 122, 30);
             _portField = LobbyInput("TitleLobby.Host.Port", _portRow, "7777", -214, 0, 145, 5);
+            _portError = LobbyText("TitleLobby.Host.PortError", _portRow, "", 15, -154, -30, 520, 20);
+            LobbyColor(_portError, 234, 164, 130);
             _roomCodeText = LobbyText("TitleLobby.Host.Code", parent, "", 16, 253, 52, 320, 35, "Right", true);
 
             LobbyText("TitleLobby.Host.StartLabel", parent, "从哪里开始", 23, -229, -7, 370, 35);
@@ -175,6 +181,11 @@ namespace IFZ.ModPack
 
         private static void SelectTitleTab(TitleTab tab)
         {
+            if (_selectedTitleTab != tab)
+            {
+                ReleaseTitleErrorFocus();
+                _pendingTitleRoom = null;
+            }
             _selectedTitleTab = tab;
             for (int i = 0; i < _sections.Length; i++)
             {
@@ -193,7 +204,13 @@ namespace IFZ.ModPack
         {
             if (_statusSearchGeneration != 0 && _statusSearchGeneration == _lobbySearchGeneration)
                 SetLobbyStatus("");
-            ++_lobbySearchGeneration;
+            lock (LobbySearchGate)
+            {
+                ++_lobbySearchGeneration;
+                _lobbySearch = null;
+            }
+            _pendingTitleRoom = null;
+            _selectedTitleRoom = null;
             if (!_hasTitleSearch) return;
             bool wasPending = _searchPending;
             _hasTitleSearch = false;
@@ -219,6 +236,7 @@ namespace IFZ.ModPack
                 NetLobby.Room room = _lobbyRooms[index];
                 string target = TitleRoomTarget(room, out string route);
                 bool full = room.Players >= NetPeerRegistry.MaxPeers;
+                bool checking = SameTitleRoom(room, _pendingTitleRoom);
                 SetText(row.Name, LobbyInline(room.Name, "未命名房间"));
                 string meta = LobbyInline(room.Code, "无房间号");
                 if (!string.IsNullOrEmpty(room.City)) meta += "  ·  " + LobbyInline(room.City, "未知城市");
@@ -226,8 +244,9 @@ namespace IFZ.ModPack
                 SetText(row.Players, Math.Max(0, room.Players) + " / " + NetPeerRegistry.MaxPeers);
                 SetText(row.Route, route);
                 SetText(row.Rtt, room.Ping >= 0 ? "大厅 " + room.Ping + " ms" : "");
-                SetText(row.JoinText, full ? "已满" : target == null ? "不可加入" : "加入");
-                SetLobbyButton(row.Join, !full && target != null);
+                SetText(row.JoinText, checking ? "核对中" : full ? "已满" : target == null ? "不可加入" : "加入");
+                SetLobbyButton(row.Join, !checking && !full && target != null);
+                NativeButtonState.SetSelected(row.Join, SameTitleRoom(room, _selectedTitleRoom));
             }
             SetText(_roomPageText, pages > 1 ? (_page + 1) + " / " + pages : "");
             SetActive(GoOf(_previousRooms), pages > 1);
@@ -241,6 +260,8 @@ namespace IFZ.ModPack
             SetLobbyStatus("");
             _page += direction;
             RenderRoomPage();
+            if (_searchPending && _lobbySearch != null)
+                _lobbySearch.Anchor = _page * RoomsPerPage < _lobbyRooms.Count ? _lobbyRooms[_page * RoomsPerPage] : null;
         }
 
         private static string TitleRoomTarget(NetLobby.Room room, out string route)
@@ -258,18 +279,52 @@ namespace IFZ.ModPack
         private static string PickLobbyRoom(int row)
         {
             int index = _page * RoomsPerPage + row;
-            if (_selectedTitleTab != TitleTab.Browse || _searchPending || row < 0
+            if (_selectedTitleTab != TitleTab.Browse || row < 0
                 || row >= RoomsPerPage || index >= _lobbyRooms.Count) return null;
-            if (UnityEngine.Time.unscaledTime - _lastTitleSearchAt >= TitleSearchFreshSeconds)
-            {
-                SearchLobby();
-                return TitleError("正在更新房间列表，完成后请重新选择。", _lobbySearchGeneration);
-            }
+            if (_pendingTitleRoom != null) return null;
             NetLobby.Room room = _lobbyRooms[index];
+            _selectedTitleRoom = room;
+            float observed = room.ObservedAt >= 0f ? room.ObservedAt : _lastTitleSearchAt;
+            if (UnityEngine.Time.unscaledTime - observed >= TitleSearchFreshSeconds)
+            {
+                _pendingTitleRoom = new NetLobby.Room { WorldId = room.WorldId, RoomId = room.RoomId, Code = room.Code,
+                    Ip = room.Ip, Port = room.Port, SteamId = room.SteamId, Relay = room.Relay };
+                if (!_searchPending) BeginTitleSearch(_titleSearchQuery, true);
+                _pendingTitleRoomGeneration = _lobbySearchGeneration;
+                RenderRoomPage();
+                return TitleError("正在核对房间，确认后自动加入。", _lobbySearchGeneration);
+            }
+            return JoinSelectedTitleRoom(room);
+        }
+
+        private static string JoinSelectedTitleRoom(NetLobby.Room room)
+        {
             string target = TitleRoomTarget(room, out _);
             if (room.Players >= NetPeerRegistry.MaxPeers) return TitleError("该房间已满。");
             if (target == null) return TitleError("该房间没有可用的连接入口。");
             return JoinFromTitle(target, room.Port, room);
+        }
+
+        private static bool SameTitleRoom(NetLobby.Room first, NetLobby.Room second)
+        {
+            if (first == null || second == null) return false;
+            if (!string.IsNullOrEmpty(first.RoomId) || !string.IsNullOrEmpty(second.RoomId)
+                || !string.IsNullOrEmpty(first.WorldId) || !string.IsNullOrEmpty(second.WorldId))
+                return first.RoomId == second.RoomId && first.WorldId == second.WorldId;
+            return first.Code == second.Code && first.Ip == second.Ip && first.Port == second.Port
+                && first.SteamId == second.SteamId && first.Relay == second.Relay;
+        }
+
+        private static void ContinueTitleRoomJoin(TitleLobbySearch search, bool finished)
+        {
+            if (_pendingTitleRoom == null || search.Generation != _pendingTitleRoomGeneration || TitleNativePopup()) return;
+            NetLobby.Room matched = search.Found.Find(room => SameTitleRoom(room, _pendingTitleRoom));
+            if (matched == null && !finished) return;
+            _pendingTitleRoom = null;
+            if (matched == null)
+                TitleError(search.Answered == 0 ? "暂时无法核对房间，请重试加入。" : "房间已离线或身份已变化，请重新选择。");
+            else JoinSelectedTitleRoom(matched);
+            RenderRoomPage();
         }
 
         private static void SyncTitleScan(bool active)
@@ -507,7 +562,8 @@ namespace IFZ.ModPack
 
         private static bool TitleInputFocused()
         {
-            return Get(_searchField, "isFocused") is bool search && search
+            return Get(_playerNameField, "isFocused") is bool player && player
+                || Get(_searchField, "isFocused") is bool search && search
                 || Get(_ipField, "isFocused") is bool ip && ip
                 || Get(_roomField, "isFocused") is bool name && name
                 || Get(_portField, "isFocused") is bool port && port;
@@ -531,6 +587,7 @@ namespace IFZ.ModPack
         {
             if (blocked == _titleInputSuppressed) return;
             _titleInputSuppressed = blocked;
+            if (blocked) ReleaseTitleErrorFocus();
             Set(_titleGroup, "alpha", blocked ? 0f : 1f);
             Set(_titleGroup, "blocksRaycasts", !blocked);
             Set(_titleGroup, "interactable", !blocked);
@@ -540,8 +597,48 @@ namespace IFZ.ModPack
         {
             return new NetMenuConfig.Draft
             {
-                Role = role, HostIp = _draft.HostIp, Port = _draft.Port, RoomName = _draft.RoomName, PlayerName = _draft.PlayerName
+                Role = role, HostIp = _draft.HostIp, Port = _draft.Port, RoomName = _draft.RoomName,
+                PlayerName = GetInput(_playerNameField, _draft.PlayerName).Trim()
             };
+        }
+
+        private static string ValidateTitleDraft(NetMenuConfig.Draft draft)
+        {
+            NetMenuConfig.ValidationError error = NetMenuConfig.Validate(draft);
+            bool hostPort = error?.Field == NetMenuConfig.DraftField.Port && draft.Role == NetMenuConfig.RoleHost;
+            SetText(_portLabel, hostPort ? "端口有误" : "监听端口");
+            SetText(_portError, hostPort ? "请输入 1 到 65535 的端口。" : "");
+            if (error == null) return null;
+            object focus = null;
+            if (hostPort)
+            {
+                if (_selectedTitleTab != TitleTab.Host) SelectTitleTab(TitleTab.Host);
+                _showHostPort = true;
+                RefreshHostPort();
+                focus = _portField;
+            }
+            else if (error.Field == NetMenuConfig.DraftField.RoomName) focus = _roomField;
+            else if (error.Field == NetMenuConfig.DraftField.HostIp || error.Field == NetMenuConfig.DraftField.Port) focus = _ipField;
+            if (focus != null && PanelOpen && !TitleNativePopup())
+            {
+                ReleaseTitleErrorFocus();
+                _titleErrorFocus = focus;
+                focus.GetType().GetMethod("ActivateInputField", Type.EmptyTypes)?.Invoke(focus, null);
+            }
+            return TitleError(error.Message);
+        }
+
+        private static void ReleaseTitleErrorFocus()
+        {
+            object input = _titleErrorFocus;
+            _titleErrorFocus = null;
+            if (input == null) return;
+            foreach (MethodInfo method in input.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance))
+                if (method.Name == "DeactivateInputField")
+                {
+                    int count = method.GetParameters().Length;
+                    if (count <= 1) { method.Invoke(input, count == 0 ? null : new object[] { false }); break; }
+                }
         }
 
         private static string DirectTarget() { return GetInput(_ipField, _draft.HostIp).Trim(); }
@@ -569,10 +666,10 @@ namespace IFZ.ModPack
             join.HostIp = target;
             join.Port = port;
             if (room == null) SplitTitleAddress(ref join.HostIp, ref join.Port);
-            string refusal = NetMenuConfig.Refusal(join);
-            if (refusal != null) return TitleError(refusal);
+            string refusal = ValidateTitleDraft(join);
+            if (refusal != null) return refusal;
             string error = WriteConfig(join);
-            if (error != null) { if (_root != null) RevealTitleLobby(); return TitleError(error); }
+            if (error != null) { _draft = join; if (_root != null) RevealTitleLobby(); return TitleError(error); }
             if (room == null) NetMenuConfig.ClearLobbySelection();
             else NetMenuConfig.RememberRoom(join.HostIp, join.Port, room);
             _draft = join;
@@ -652,10 +749,10 @@ namespace IFZ.ModPack
                 return TitleError(fromSave ? "无法打开联机读档。请选择新游戏或返回主菜单重试。" : "无法打开城市选择。请返回主菜单重试。");
             var host = TitleDraft(NetMenuConfig.RoleHost);
             ReadTitleHostFields(host);
-            string refusal = NetMenuConfig.Refusal(host);
-            if (refusal != null) return TitleError(refusal);
+            string refusal = ValidateTitleDraft(host);
+            if (refusal != null) return refusal;
             string error = WriteConfig(host);
-            if (error != null) { if (_root != null) RevealTitleLobby(); return TitleError(error); }
+            if (error != null) { _draft = host; if (_root != null) RevealTitleLobby(); return TitleError(error); }
             try
             {
                 Hide();

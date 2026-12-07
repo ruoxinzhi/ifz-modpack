@@ -60,6 +60,22 @@ namespace IFZ.ModPack
             public bool Decision;
             public MethodInfo Busy;
             public NoticeCompletion Notice;
+            public LiveActionView Live;
+        }
+        private sealed class LiveActionView
+        {
+            public Func<string> Body;
+            public Func<List<KeyValuePair<string, Action>>> Actions;
+            public Action Back;
+            public string Title, Signature;
+            public ChoiceContent Content;
+            public int Page;
+            public float RefreshAt;
+        }
+        private sealed class ChoiceContent
+        {
+            public List<string> Details, Labels;
+            public int Size;
         }
         private sealed class DeferredView
         {
@@ -105,6 +121,7 @@ namespace IFZ.ModPack
             public KeyRole Role;
         }
         private static NativeView _view;
+        private static LiveActionView _liveActions;
         private static readonly List<DeferredView> Deferred = new List<DeferredView>();
         private const int BodyLines = 10, BodyFontSize = 16;
         private const float BodyWidth = 716f, HeadingWidth = 36f, ActionWidth = 22f;
@@ -125,6 +142,7 @@ namespace IFZ.ModPack
             Deferred.Clear();
             Queue.Clear();
             _current = null;
+            _liveActions = null;
             _text = "";
             _failure = "";
             _resolving = _refresh = false;
@@ -219,6 +237,7 @@ namespace IFZ.ModPack
         public static void Tick()
         {
             ObserveNative();
+            TickLiveActions();
             TickDeferred();
             if (_current == null && Queue.Count > 0) Advance();
             else if (_current != null && _refresh)
@@ -833,12 +852,12 @@ namespace IFZ.ModPack
         }
 
         private static bool ShowView(string text, string label, List<PopupAction> actions, bool decision,
-                                     NoticeCompletion notice = null)
+                                     NoticeCompletion notice = null, LiveActionView live = null)
         {
             if (!BindPopup() || NativeBusy()) return false;
             ObserveNative();
             var view = new NativeView { Controller = _popup, Label = label, Decision = decision,
-                Busy = _popup.GetType().GetMethod("IsLockedOrHasActivePopup", Type.EmptyTypes), Notice = notice };
+                Busy = _popup.GetType().GetMethod("IsLockedOrHasActivePopup", Type.EmptyTypes), Notice = notice, Live = live };
             try
             {
                 PopupTextLayout layout = PopupTextLayout.Read(view.Controller);
@@ -849,7 +868,8 @@ namespace IFZ.ModPack
                 {
                     PopupAction action = actions[i];
                     object settings = Activator.CreateInstance(_settingsType);
-                    _settingsText.Invoke(settings, new object[] { captions == null ? action.Label : captions.Caption(action.Label) });
+                    _settingsText.Invoke(settings, new object[] { captions == null
+                        ? CleanLabel(action.Label, "", ActionWidth) : captions.Caption(action.Label) });
                     SetKeyRole(settings, action.Role);
                     _settingsAction.Invoke(settings, new object[] { (Action)delegate
                     {
@@ -869,6 +889,7 @@ namespace IFZ.ModPack
                     } });
                     buttons.SetValue(settings, i);
                 }
+                if (live == null) _liveActions = null;
                 _view = view;
                 _popupShow.Invoke(view.Controller, new object[] { text, buttons, label });
                 return true;
@@ -939,7 +960,7 @@ namespace IFZ.ModPack
             AddNavigation(buttons, page, pages.Count, next =>
                 FollowPage(() => ShowMessagePage(pages, title, okLabel, notice, next), notice));
             KeyRole role = notice.OnOk == null && page == pages.Count - 1 ? KeyRole.Confirm : KeyRole.None;
-            buttons.Add(Button(CleanLabel(okLabel, "知道了", ActionWidth), notice.Acknowledge, role));
+            buttons.Add(Button(CleanLabel(okLabel, "知道了", float.PositiveInfinity), notice.Acknowledge, role));
             return ShowView(PopupText(pages[page], title, page, pages.Count), title, buttons, false, notice);
         }
 
@@ -959,27 +980,170 @@ namespace IFZ.ModPack
             if (valid.Count == 0) return false;
             if (!BindPopup()) return false;
             title = CleanLabel(title, "操作", HeadingWidth);
-            var context = new List<string>();
-            PopupButtonLayout captions = PopupButtonLayout.Read(_popup, 6);
+            var labels = new List<string>();
             for (int i = 0; i < valid.Count; i++)
             {
                 string label = CleanLabel(valid[i].Key, "", float.PositiveInfinity);
-                if (captions == null ? UiText.WidthEm(label) > ActionWidth : !captions.Fits(label))
-                {
-                    label = (i + 1) + " · " + label;
-                    context.Add(label);
-                    label = captions == null ? CleanLabel(label, "", ActionWidth) : captions.Caption(label);
-                }
+                labels.Add(label);
                 valid[i] = new KeyValuePair<string, Action>(label, valid[i].Value);
             }
-            if (context.Count > 0) text = JoinSection(text, string.Join("\n", context.ToArray()));
-            List<string> details = BodyPages(text, title, Math.Max(0, (valid.Count + 2) / 3 - 1), valid.Count + 1 > 6);
-            return details != null && ShowActionPage(details, title, valid, onClose, 0);
+            ChoiceContent content = ChoicePages(text, title, labels, true);
+            return content != null && ShowActionPage(content, title, valid, onClose, 0);
+        }
+
+        /// <summary>Retain a native detail view whose facts and available actions can change.</summary>
+        public static bool ShowLiveActions(Func<string> body, string title,
+            Func<List<KeyValuePair<string, Action>>> actions, Action back)
+        {
+            if (body == null || actions == null || !BindPopup() || NativeBusy()) return false;
+            var live = new LiveActionView { Body = body, Actions = actions, Back = back,
+                Title = CleanLabel(title, "操作", HeadingWidth) };
+            _liveActions = live;
+            if (ShowLivePage(live)) return true;
+            if (ReferenceEquals(_liveActions, live)) _liveActions = null;
+            return false;
+        }
+
+        private static List<KeyValuePair<string, Action>> CurrentLiveActions(LiveActionView live)
+        {
+            var valid = new List<KeyValuePair<string, Action>>();
+            foreach (var action in live.Actions() ?? new List<KeyValuePair<string, Action>>())
+                if (!string.IsNullOrWhiteSpace(action.Key) && action.Value != null)
+                    valid.Add(new KeyValuePair<string, Action>(CleanLabel(action.Key, "", float.PositiveInfinity), action.Value));
+            return valid;
+        }
+
+        private static string LiveSignature(string body, List<KeyValuePair<string, Action>> actions)
+        {
+            var signature = new System.Text.StringBuilder();
+            signature.Append((body ?? "").Length).Append(':').Append(body).Append('|').Append(actions.Count);
+            foreach (var action in actions) signature.Append('|').Append(action.Key.Length).Append(':').Append(action.Key);
+            return signature.ToString();
+        }
+
+        private static bool ShowLivePage(LiveActionView live)
+        {
+            if (!ReferenceEquals(_liveActions, live)) return false;
+            try
+            {
+                string body = live.Body() ?? "";
+                List<KeyValuePair<string, Action>> current = CurrentLiveActions(live);
+                var labels = new List<string>();
+                var guarded = new List<KeyValuePair<string, Action>>();
+                for (int i = 0; i < current.Count; i++)
+                {
+                    int index = i; string key = current[i].Key;
+                    labels.Add(key);
+                    guarded.Add(new KeyValuePair<string, Action>(key, delegate
+                    {
+                        if (!ReferenceEquals(_liveActions, live)) return;
+                        List<KeyValuePair<string, Action>> fresh = CurrentLiveActions(live);
+                        if (index >= fresh.Count || fresh[index].Key != key)
+                        { ShowLivePage(live); return; }
+                        _liveActions = null;
+                        fresh[index].Value();
+                    }));
+                }
+                ChoiceContent content = ChoicePages(body, live.Title, labels, true);
+                if (content == null) return false;
+                live.Signature = LiveSignature(body, current);
+                live.RefreshAt = Time.unscaledTime + .5f;
+                int page = Math.Min(live.Page, TotalPages(content.Details.Count, guarded.Count, content.Size) - 1);
+                bool samePlan = live.Content != null && live.Content.Size == content.Size
+                    && live.Content.Details.Count == content.Details.Count && live.Content.Labels.Count == content.Labels.Count;
+                if (samePlan)
+                    for (int i = 0; i < content.Labels.Count; i++)
+                        if (content.Labels[i] != live.Content.Labels[i]) { samePlan = false; break; }
+                if (_view != null && ReferenceEquals(_view.Live, live) && StillOwned(_view))
+                {
+                    MethodInfo update = _view.Controller.GetType().GetMethod("UpdateCurrentPopupText", new[] { typeof(string) });
+                    if (samePlan && update != null)
+                    {
+                        string text = PopupText(PageBody(content.Details, page), live.Title, page,
+                            TotalPages(content.Details.Count, guarded.Count, content.Size));
+                        PopupTextLayout layout = PopupTextLayout.Read(_view.Controller);
+                        if (layout != null && !layout.Fits(text)) return false;
+                        update.Invoke(_view.Controller, new object[] { text });
+                        live.Content = content;
+                        return true;
+                    }
+                    CloseNative(false);
+                }
+                live.Content = content;
+                return ShowActionPage(content, live.Title, guarded, delegate
+                {
+                    if (!ReferenceEquals(_liveActions, live)) return;
+                    _liveActions = null;
+                    if (live.Back != null) live.Back();
+                }, live.Page, live);
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("native live actions refresh: " + ModPackLog.Detail(e));
+                return false;
+            }
+        }
+
+        private static void TickLiveActions()
+        {
+            LiveActionView live = _liveActions;
+            if (live == null || Time.unscaledTime < live.RefreshAt) return;
+            live.RefreshAt = Time.unscaledTime + .5f;
+            if (_view == null || !ReferenceEquals(_view.Live, live) || !StillOwned(_view))
+            { _liveActions = null; return; }
+            try
+            {
+                string body = live.Body() ?? "";
+                if (live.Signature == LiveSignature(body, CurrentLiveActions(live))) return;
+                if (!ShowLivePage(live))
+                {
+                    _liveActions = null;
+                    ReportDeferredFailure(null);
+                }
+            }
+            catch (Exception e) { ModPackLog.Warn("native live actions update: " + ModPackLog.Detail(e)); }
         }
 
         private static int ChoiceSize(int count, int detailPages, bool footer)
         {
             return detailPages == 1 && count + (footer ? 1 : 0) <= 6 ? 6 : footer ? 3 : 4;
+        }
+
+        private static ChoiceContent ChoicePages(string body, string title, List<string> labels, bool footer)
+        {
+            int choiceSize = footer ? 3 : 4;
+            List<string> details = BodyPages(body, title, Math.Max(0, (labels.Count + choiceSize - 1) / choiceSize - 1),
+                labels.Count + (footer ? 1 : 0) > 6);
+            if (details == null) return null;
+            int size = ChoiceSize(labels.Count, details.Count, footer);
+            string previousContext = null;
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                int total = TotalPages(details.Count, labels.Count, size);
+                var shown = new List<string>(labels);
+                var context = new List<string>();
+                for (int i = 0; i < labels.Count; i++)
+                {
+                    int page = details.Count - 1 + i / size;
+                    int count = Math.Min(size, labels.Count - i / size * size) + (footer ? 1 : 0)
+                        + (page > 0 ? 1 : 0) + (page + 1 < total ? 1 : 0);
+                    PopupButtonLayout captions = PopupButtonLayout.Read(_popup, count);
+                    if (captions == null ? UiText.WidthEm(labels[i]) <= ActionWidth : captions.Fits(labels[i])) continue;
+                    shown[i] = (i + 1) + " · " + labels[i];
+                    context.Add(shown[i]);
+                }
+                string currentContext = string.Join("\n", context.ToArray());
+                if (currentContext == previousContext)
+                    return new ChoiceContent { Details = details, Labels = shown, Size = size };
+                previousContext = currentContext;
+                details = BodyPages(JoinSection(body, currentContext), title,
+                    Math.Max(0, (labels.Count + size - 1) / size - 1), total > 1);
+                if (details == null) return null;
+                // Once details need separate pages, keep that choice-page capacity. This
+                // avoids a narrow-caption/context loop as full mappings add body pages.
+                if (details.Count > 1) size = Math.Min(size, choiceSize);
+            }
+            return null;
         }
 
         private static int TotalPages(int detailPages, int count, int size)
@@ -993,10 +1157,14 @@ namespace IFZ.ModPack
             return details[page < details.Count ? page : 0];
         }
 
-        private static bool ShowActionPage(List<string> details, string title, List<KeyValuePair<string, Action>> actions, Action onClose, int page)
+        private static bool ShowActionPage(ChoiceContent content, string title, List<KeyValuePair<string, Action>> actions,
+            Action onClose, int page, LiveActionView live = null)
         {
-            int size = ChoiceSize(actions.Count, details.Count, true);
+            List<string> details = content.Details;
+            int size = content.Size;
             int total = TotalPages(details.Count, actions.Count, size);
+            page = Math.Min(page, total - 1);
+            if (live != null) live.Page = page;
             int first = (page - details.Count + 1) * size;
             var buttons = new List<PopupAction>();
             if (first >= 0)
@@ -1004,17 +1172,21 @@ namespace IFZ.ModPack
                 for (int i = first; i < Math.Min(actions.Count, first + size); i++)
                 {
                     var item = actions[i];
-                    buttons.Add(Button(item.Key, delegate
+                    buttons.Add(Button(content.Labels[i], delegate
                     {
+                        if (live != null) { item.Value(); return; }
                         try { item.Value(); }
                         finally { if (onClose != null) onClose(); }
                     }));
                 }
             }
             AddNavigation(buttons, page, total, next =>
-                FollowPage(() => ShowActionPage(details, title, actions, onClose, next)));
-            buttons.Add(Button("关闭", onClose, KeyRole.Cancel));
-            return ShowView(PopupText(PageBody(details, page), title, page, total), title, buttons, false);
+            {
+                if (live != null) { live.Page = next; FollowPage(() => ShowLivePage(live)); }
+                else FollowPage(() => ShowActionPage(content, title, actions, onClose, next));
+            });
+            buttons.Add(Button(live == null ? "关闭" : "返回", onClose, KeyRole.Cancel));
+            return ShowView(PopupText(PageBody(details, page), title, page, total), title, buttons, false, null, live);
         }
 
         private static bool ShowNative(Decision d)
@@ -1024,7 +1196,6 @@ namespace IFZ.ModPack
             if (NativeBusy()) { _waitingForNative = true; return true; }
             var options = new List<KeyValuePair<string, int>>();
             var context = new List<string>();
-            PopupButtonLayout captions = PopupButtonLayout.Read(_popup, 6);
             for (int i = 0; i < d.Options.Count; i++)
             {
                 DecisionOption option = d.Options[i];
@@ -1037,12 +1208,6 @@ namespace IFZ.ModPack
                 }
                 if (!string.IsNullOrWhiteSpace(option.Detail))
                     context.Add(label + "：" + option.Detail);
-                if (captions == null ? UiText.WidthEm(label) > ActionWidth : !captions.Fits(label))
-                {
-                    label = (i + 1) + " · " + label;
-                    context.Add(label);
-                    label = captions == null ? CleanLabel(label, "", ActionWidth) : captions.Caption(label);
-                }
                 options.Add(new KeyValuePair<string, int>(label, i));
             }
 
@@ -1051,11 +1216,12 @@ namespace IFZ.ModPack
             body = JoinSection(body, string.Join("\n", context.ToArray()));
             body = JoinSection(body, Deadline(d));
             bool footer = d.OnExpire != null || options.Count == 0;
-            int perChoicePage = footer ? 3 : 4;
-            List<string> details = BodyPages(body, title, Math.Max(0, (options.Count + perChoicePage - 1) / perChoicePage - 1),
-                options.Count + (footer ? 1 : 0) > 6);
-            if (details == null) return false;
-            int size = ChoiceSize(options.Count, details.Count, footer);
+            var labels = new List<string>();
+            foreach (var option in options) labels.Add(option.Key);
+            ChoiceContent content = ChoicePages(body, title, labels, footer);
+            if (content == null) return false;
+            List<string> details = content.Details;
+            int size = content.Size;
             int total = TotalPages(details.Count, options.Count, size);
             int page = Math.Min(_decisionPage, total - 1);
             _decisionPage = page;
@@ -1066,7 +1232,7 @@ namespace IFZ.ModPack
                 for (int i = first; i < Math.Min(options.Count, first + size); i++)
                 {
                     var option = options[i];
-                    buttons.Add(Button(option.Key, delegate
+                    buttons.Add(Button(content.Labels[i], delegate
                     {
                         if (_current == d && !Choose(option.Value)) _refresh = true;
                     }));

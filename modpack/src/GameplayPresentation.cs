@@ -1,0 +1,634 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Text;
+using HarmonyLib;
+using UnityEngine;
+
+namespace IFZ.ModPack
+{
+    /// <summary>Read-only native presentation; all gameplay mutations remain in the owning systems.</summary>
+    public static class GameplayPresentation
+    {
+        private const string HarmonyId = "ifz.modpack.gameplaypresentation";
+        private const int HistoryLimit = 40, PersonLimit = 64;
+        private static readonly Harmony Harmony = new Harmony(HarmonyId);
+        private static ModPackConfig _config;
+        private static int _nextEvent;
+        private static float _requestWindow;
+        private static int _requestsInWindow;
+        private static WeakReference _personTooltip, _tooltipPerson;
+        private static float _tooltipRefreshedAt = -1f;
+        private static bool _refreshingTooltip;
+        public static Action<string, string> NotificationSink;
+        public static Func<string, bool> RequestPerson;
+        public static string LastActionResult { get; private set; }
+
+        internal sealed class EventEntry
+        {
+            internal int Id, Day;
+            internal float Until;
+            internal string Title, Body;
+            internal bool Notify = true;
+        }
+        internal sealed class ColonyView
+        {
+            internal readonly string[] Sections = new string[4];
+            internal readonly List<EventEntry> History = new List<EventEntry>();
+            internal float ColdUntil, QuietUntil;
+            internal string Solar;
+            internal bool MineAvailable, DecoyAvailable, DecoyActive;
+            internal int MinesRemaining, DecoyHandle;
+            internal float MineCost, MineArm, DecoyCost, DecoyDuration, DecoyRadius, DecoyUntil, DecoyCooldown, Capacity;
+            internal FactionSection Rules;
+        }
+        private sealed class PersonView
+        {
+            internal string Owner, Body;
+            internal float RequestedAt, ReceivedAt = -1f;
+            internal bool Submitted;
+        }
+        private static readonly Dictionary<string, List<EventEntry>> History = new Dictionary<string, List<EventEntry>>(StringComparer.Ordinal);
+        private static readonly Dictionary<string, PersonView> People = new Dictionary<string, PersonView>(StringComparer.Ordinal);
+        private static ColonyView _remote;
+        private static string _remoteOwner;
+
+        public static int Apply(ModPackConfig config)
+        {
+            try { Harmony.UnpatchAll(HarmonyId); } catch (Exception) { }
+            _config = config;
+            if (config == null || !config.Enabled) { RemoveAll(); return 0; }
+            Type tooltip = ReflectionUtil.FindType("UI.Tooltips.SquadMemberTooltip");
+            MethodInfo description = tooltip == null ? null : tooltip.GetMethod("GetSoldierDescription", BindingFlags.NonPublic | BindingFlags.Instance);
+            if (description == null) return 0;
+            Harmony.Patch(description, null, new HarmonyMethod(typeof(GameplayPresentation).GetMethod(nameof(PersonTooltipPostfix))));
+            var retire = new HarmonyMethod(typeof(GameplayPresentation).GetMethod(nameof(PersonTooltipRetiredPostfix)));
+            int applied = 1;
+            MethodInfo hide = tooltip.GetMethod("Hide", BindingFlags.Public | BindingFlags.Instance);
+            if (hide != null) { Harmony.Patch(hide, null, retire); applied++; }
+            MethodInfo text = tooltip.GetMethod("Show", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(string) }, null);
+            if (text != null) { Harmony.Patch(text, retire, null); applied++; }
+            return applied;
+        }
+
+        public static void RemoveAll()
+        {
+            try { Harmony.UnpatchAll(HarmonyId); } catch (Exception) { }
+            _config = null;
+            RefreshPersonTooltip(null);
+            ResetSession();
+        }
+
+        public static void ResetSession()
+        {
+            History.Clear(); _nextEvent = 0; LastActionResult = null;
+            NetGameplay.Disconnect();
+        }
+
+        internal static void ClearRemote()
+        {
+            _remote = null; _remoteOwner = null; People.Clear();
+            _requestWindow = 0f; _requestsInWindow = 0;
+            ClearPersonTooltip();
+        }
+
+        public static void Tick(float deltaTime)
+        {
+            if (_config == null || !_config.Enabled) return;
+            float now = Time.unscaledTime;
+            if (_tooltipRefreshedAt < 0f || now < _tooltipRefreshedAt || now - _tooltipRefreshedAt >= .5f)
+            {
+                _tooltipRefreshedAt = now;
+                RefreshPersonTooltip(null);
+            }
+            if (People.Count == 0) return;
+            var expired = new List<string>();
+            foreach (KeyValuePair<string, PersonView> person in People)
+                if (now < person.Value.RequestedAt || now - person.Value.RequestedAt > 120f) expired.Add(person.Key);
+            foreach (string id in expired) People.Remove(id);
+        }
+
+        public static void ShowNotice(string title, string body)
+        {
+            if (string.IsNullOrEmpty(body)) return;
+            Action<string, string> sink = NotificationSink;
+            if (sink != null)
+            {
+                try { sink(title ?? "殖民地", body); return; }
+                catch (Exception e) { ModPackLog.VerboseInfo("gameplay notice: " + e.Message); }
+            }
+            ModPackHud.SetStatus((title ?? "殖民地") + "：" + body, 10f);
+        }
+
+        public static void RecordEvent(string owner, string title, string body, float until)
+        {
+            Record(owner, title, body, until, true);
+        }
+
+        internal static void RecordActionOutcome(string owner, string title, string body)
+        {
+            Record(owner, title, body, 0f, false);
+            if (owner == GameplayColonies.LocalOwner) ShowNotice(title, body);
+        }
+
+        private static void Record(string owner, string title, string body, float until, bool notify)
+        {
+            if (!NetPatches.WorldAuthority || string.IsNullOrEmpty(title) || string.IsNullOrEmpty(body)) return;
+            owner = owner ?? "";
+            List<EventEntry> events;
+            if (!History.TryGetValue(owner, out events)) History[owner] = events = new List<EventEntry>();
+            var entry = new EventEntry { Id = ++_nextEvent, Day = Math.Max(0, GameBridge.Day), Until = Math.Max(0f, until),
+                Title = Bound(title, 96), Body = Bound(body, 768), Notify = notify };
+            events.Add(entry);
+            if (events.Count > HistoryLimit) events.RemoveAt(0);
+            if (notify && (owner.Length == 0 || owner == GameplayColonies.LocalOwner)) ShowNotice(entry.Title, entry.Body);
+        }
+
+        private static List<EventEntry> EventsFor(string owner)
+        {
+            var result = new List<EventEntry>(); List<EventEntry> events;
+            if (History.TryGetValue("", out events)) result.AddRange(events);
+            if (History.TryGetValue(owner, out events)) result.AddRange(events);
+            result.Sort((a, b) => b.Id.CompareTo(a.Id));
+            if (result.Count > HistoryLimit) result.RemoveRange(HistoryLimit, result.Count - HistoryLimit);
+            return result;
+        }
+
+        public static string ColonySection(string owner, int section)
+        {
+            if (string.IsNullOrEmpty(owner) || section < 0 || section > 4) return "";
+            ColonyView view;
+            if (!NetPatches.WorldAuthority)
+            {
+                if (owner != NetPatches.CurrentSeat) return "仅可查看自己的殖民地状态。";
+                if (_remote == null || _remoteOwner != owner) return "正在等待房主发送殖民地状态。";
+                view = _remote;
+            }
+            else view = CaptureColony(owner);
+            if (section == 4) return HistoryBody(view.History);
+            string body = view.Sections[section] ?? "尚未取得状态。";
+            if (section == 3)
+            {
+                if ((_config == null || _config.Hud == null || _config.Hud.ShowSolarTerm) && !string.IsNullOrEmpty(view.Solar))
+                    body += "\n" + view.Solar;
+                body += "\n寒潮修正：" + Remaining(view.ColdUntil) + "。";
+                body += "\n额外夜袭与静默催生暂缓期：" + Remaining(view.QuietUntil) + "。";
+            }
+            return body;
+        }
+
+        private static ColonyView CaptureColony(string owner)
+        {
+            ModPackConfig cfg = _config ?? new ModPackConfig();
+            var view = new ColonyView { Rules = FactionPatches.Settings ?? cfg.Faction ?? new FactionSection(),
+                ColdUntil = ColonyEventDirector.ColdActive(GameBridge.Now) ? ColonyEventDirector.ColdUntil : 0f,
+                QuietUntil = ThreatDirector.SuppressedUntil, Solar = SolarTermPatches.Display() };
+            CaptureActions(view, owner, cfg);
+            RationingState.Ledger ration = RationingState.For(owner);
+            RationingSection r = cfg.Rationing ?? new RationingSection();
+            bool rationing = RationingPatches.Applied;
+            int level = ration == null ? 0 : ration.Level;
+            float dailyFood = r.DailyFoodPerCitizen > 0f ? r.DailyFoodPerCitizen : 1f;
+            view.Sections[0] = ration == null ? "配给尚未完成首次评估，当前食物天数未知。"
+                : "口粮储备约 " + ration.Days.ToString("0.0") + " 天；评估人数 " + ration.Citizens
+                    + "。\n配给评估基准：每人每日 " + dailyFood.ToString("0.##")
+                    + " 份，合计 " + (Math.Max(1, ration.Citizens) * dailyFood).ToString("0.##")
+                    + " 份。口粮和罐头共同计入储备。";
+            float stockRations = GameplayColonies.Resource(owner, "res_food_rations"), stockCans = GameplayColonies.Resource(owner, "res_cans");
+            if (stockRations >= 0f && stockCans >= 0f) view.Sections[0] += "\n当前口粮 " + stockRations.ToString("0.##")
+                + "，罐头 " + stockCans.ToString("0.##") + "。";
+            view.Sections[0] += "\n自动配给：" + (!rationing ? "未启用" : level == 0 ? "全额" : level == 1 ? "半额" : "紧急配给")
+                + "；配给消耗系数 " + Percent(rationing ? RationingMath.ConsumptionFactor(level, r) : 1f)
+                + "，工作效率系数 " + Percent(rationing ? RationingMath.EfficiencyFactor(level, r) : 1f)
+                + "。手动口粮法律更严格时优先采用法律。\n寒潮额外食物消耗系数 "
+                + Percent(ColonyEventDirector.ColdConsumptionFactor(GameBridge.Now)) + "。";
+            float? nativeConsumption = RationingPatches.ConsumptionFor(owner);
+            view.Sections[0] += nativeConsumption.HasValue ? "\n原生当前食物消耗系数 " + Percent(nativeConsumption.Value) + "。"
+                : "\n原生食物消耗尚未读取，按法律与当前修正结算。";
+            LogisticsState.Ledger supply = LogisticsState.For(owner);
+            LogisticsSection s = cfg.Logistics ?? new LogisticsSection();
+            float demand = LogisticsPatches.Applied && cfg.Weather != null && cfg.Weather.Enabled && EnvironmentModel.Valid
+                ? LogisticsMath.HeatingDemand(EnvironmentModel.Temperature, s) : 0f;
+            view.Sections[1] = "气温：" + (EnvironmentModel.Valid ? EnvironmentModel.Temperature.ToString("0.0") + " C" : "尚未取得")
+                + "；供暖系统" + (LogisticsPatches.Applied ? "已启用" : "未启用") + "。\n当前每游戏小时供暖需求：燃料 "
+                + LogisticsMath.FuelNeed(demand, 1f, s).ToString("0.##") + "；不足部分可用木材，全部用木材需 "
+                + LogisticsMath.WoodNeed(demand, 1f, s).ToString("0.##") + "。先消耗燃料，再消耗木材。\n"
+                + (supply == null ? "尚未完成供暖结算。" : "最近供暖覆盖 " + Percent(supply.Coverage)
+                    + "；累计燃料 " + supply.Fuel.ToString("0.##") + "、木材 " + supply.Wood.ToString("0.##")
+                    + "，不足 " + supply.ShortChecks + "/" + supply.Checks + " 次。")
+                + "\n当前易腐食物每日腐坏比例 " + Percent(LogisticsPatches.Applied && cfg.Weather != null && cfg.Weather.Enabled && EnvironmentModel.Valid
+                    ? LogisticsMath.SpoilageFractionPerDay(EnvironmentModel.Temperature, s) : 0f)
+                + "；累计损失 " + (supply == null ? "0" : supply.Spoiled.ToString("0.##")) + "。罐头不在腐坏清单内。";
+            FactionProgress factions = FactionControl.CaptureFor(owner);
+            var politics = new StringBuilder();
+            politics.Append(FactionPatches.Applied ? "派系已启用。" : "派系未启用。");
+            foreach (FactionProgressEntry entry in factions.Factions)
+            {
+                bool compliant = entry.ComplianceUntilDay > GameBridge.Day;
+                politics.Append("\n").Append(FactionMath.FactionName((Faction)entry.Faction)).Append("：忠诚 ").Append(Percent(entry.Loyalty))
+                    .Append("，效率 ").Append(Percent(FactionMath.EfficiencyMultiplier(entry.Loyalty, compliant, view.Rules)));
+                if (compliant) politics.Append("，强制服从还剩 ").Append(entry.ComplianceUntilDay - GameBridge.Day).Append(" 天");
+            }
+            if (factions.Factions.Count == 0) politics.Append("\n尚未完成首次派系评估。");
+            if (factions.DemandFaction != 0) politics.Append("\n待答复：").Append(FactionMath.FactionName((Faction)factions.DemandFaction))
+                .Append("，第 ").Append(factions.DemandExpiresOnDay).Append(" 天后逾期。逾期按拒绝处理。");
+            politics.Append("\n忠诚低于 ").Append(Percent(view.Rules.StrikeThreshold)).Append(" 且未被强制服从时效率为 ")
+                .Append(Percent(view.Rules.StrikeEfficiency)).Append("；士兵拒射按身份稳定判定。");
+            view.Sections[2] = politics.ToString();
+            view.Sections[3] = "天气工作效率系数 " + Percent(cfg.Weather != null && cfg.Weather.Enabled
+                ? EnvironmentModel.EfficiencyFactor(supply == null ? 0f : supply.Coverage) : 1f)
+                + "；寒潮工作效率系数 " + Percent(ColonyEventDirector.ColdEfficiencyFactor(GameBridge.Now)) + "。"
+                + "\n" + (DecoyControl.Active && DecoyControl.Owner == owner ? DecoyControl.StatusLine() : "本殖民地没有运作中的诱饵。")
+                + "\n地雷全局剩余额度 " + (MinefieldControl.MaxMines - MinefieldControl.Mines.Count) + " 枚。";
+            view.History.AddRange(EventsFor(owner));
+            return view;
+        }
+
+        private static string HistoryBody(List<EventEntry> events)
+        {
+            if (events.Count == 0) return "本局尚无已记录事件。";
+            var body = new StringBuilder();
+            foreach (EventEntry entry in events)
+            {
+                if (body.Length > 0) body.Append("\n\n");
+                body.Append("第 ").Append(entry.Day).Append(" 天 · ").Append(entry.Title).Append('\n').Append(entry.Body);
+                if (entry.Until > 0f) body.Append("\n有效时段：").Append(Remaining(entry.Until)).Append("。");
+            }
+            return body.ToString();
+        }
+
+        private static string Remaining(float until)
+        {
+            if (until <= 0f || until <= GameBridge.Now) return "当前无有效修正";
+            return "还剩 " + ((until - GameBridge.Now) / Math.Max(0.01f, GameBridge.HourSeconds)).ToString("0.0") + " 游戏小时";
+        }
+
+        internal static void WriteColonyTail(NetWriter writer, string owner)
+        {
+            ColonyView view = CaptureColony(owner); FactionSection s = view.Rules;
+            writer.U8(1).F32(s.ConcedeGain).F32(s.RefuseLoss).F32(s.SuppressLoss).F32(s.RecoveryPerDay)
+                .F32(s.StrikeThreshold).F32(s.StrikeEfficiency).F32(s.HighLoyaltyThreshold).F32(s.HighLoyaltyBonus)
+                .F32(s.SoldierRefusalChance).F32(view.ColdUntil).F32(view.QuietUntil);
+            foreach (string section in view.Sections) writer.Text(Bound(section, 3072));
+            writer.Text(Bound(view.Solar, 512));
+            writer.Bool(view.MineAvailable).Bool(view.DecoyAvailable).Bool(view.DecoyActive).I32(view.MinesRemaining).I32(view.DecoyHandle)
+                .F32(view.MineCost).F32(view.MineArm).F32(view.DecoyCost).F32(view.DecoyDuration).F32(view.DecoyRadius)
+                .F32(view.DecoyUntil).F32(view.DecoyCooldown).F32(view.Capacity);
+            writer.U8((byte)view.History.Count);
+            foreach (EventEntry entry in view.History)
+                writer.I32(entry.Id).I32(entry.Day).F32(entry.Until).Text(entry.Title).Text(entry.Body).Bool(entry.Notify);
+        }
+
+        internal static bool ReadColonyTail(NetReader reader, FactionSection rules, out ColonyView view)
+        {
+            view = null;
+            if (!reader.HasMore()) return true;
+            if (reader.U8() != 1) return false;
+            var candidate = new ColonyView { Rules = rules };
+            rules.ConcedeGain = reader.F32(); rules.RefuseLoss = reader.F32(); rules.SuppressLoss = reader.F32();
+            rules.RecoveryPerDay = reader.F32(); rules.StrikeThreshold = reader.F32(); rules.StrikeEfficiency = reader.F32();
+            rules.HighLoyaltyThreshold = reader.F32(); rules.HighLoyaltyBonus = reader.F32(); rules.SoldierRefusalChance = reader.F32();
+            candidate.ColdUntil = reader.F32(); candidate.QuietUntil = reader.F32();
+            foreach (float value in new[] { rules.ConcedeGain, rules.RefuseLoss, rules.SuppressLoss, rules.RecoveryPerDay,
+                rules.StrikeThreshold, rules.StrikeEfficiency, rules.HighLoyaltyThreshold, rules.HighLoyaltyBonus, rules.SoldierRefusalChance })
+                if (!Finite(value) || value < 0f) return false;
+            if (!Finite(candidate.ColdUntil) || !Finite(candidate.QuietUntil) || candidate.ColdUntil < 0f || candidate.QuietUntil < 0f) return false;
+            for (int i = 0; i < 4; i++)
+            {
+                candidate.Sections[i] = reader.Text();
+                if (candidate.Sections[i].Length > 3072) return false;
+            }
+            candidate.Solar = reader.Text();
+            if (candidate.Solar.Length > 512) return false;
+            candidate.MineAvailable = reader.Bool(); candidate.DecoyAvailable = reader.Bool(); candidate.DecoyActive = reader.Bool();
+            candidate.MinesRemaining = reader.I32(); candidate.DecoyHandle = reader.I32();
+            candidate.MineCost = reader.F32(); candidate.MineArm = reader.F32(); candidate.DecoyCost = reader.F32();
+            candidate.DecoyDuration = reader.F32(); candidate.DecoyRadius = reader.F32(); candidate.DecoyUntil = reader.F32();
+            candidate.DecoyCooldown = reader.F32(); candidate.Capacity = reader.F32();
+            if (candidate.MinesRemaining < 0 || candidate.MinesRemaining > MinefieldControl.MaxMines || candidate.DecoyHandle < 0
+                || candidate.Capacity > 500f) return false;
+            foreach (float value in new[] { candidate.MineCost, candidate.MineArm, candidate.DecoyCost, candidate.DecoyDuration,
+                candidate.DecoyRadius, candidate.DecoyUntil, candidate.DecoyCooldown, candidate.Capacity })
+                if (!Finite(value) || value < 0f) return false;
+            int count = reader.U8();
+            if (count > HistoryLimit) return false;
+            int previous = int.MaxValue;
+            for (int i = 0; i < count; i++)
+            {
+                var entry = new EventEntry { Id = reader.I32(), Day = reader.I32(), Until = reader.F32(), Title = reader.Text(), Body = reader.Text(), Notify = reader.Bool() };
+                if (entry.Id <= 0 || entry.Id >= previous || entry.Day < 0 || !Finite(entry.Until) || entry.Until < 0f
+                    || entry.Title.Length == 0 || entry.Title.Length > 96 || entry.Body.Length == 0 || entry.Body.Length > 768) return false;
+                candidate.History.Add(entry); previous = entry.Id;
+            }
+            view = candidate;
+            return !reader.HasMore();
+        }
+
+        internal static void ApplyRemoteColony(string owner, ColonyView view)
+        {
+            int previous = _remote != null && _remoteOwner == owner ? (_remote.History.Count > 0 ? _remote.History[0].Id : 0) : -1;
+            _remote = view; _remoteOwner = owner;
+            if (view == null || previous < 0) return;
+            for (int i = view.History.Count - 1; i >= 0; i--)
+                if (view.History[i].Id > previous && view.History[i].Notify) ShowNotice(view.History[i].Title, view.History[i].Body);
+        }
+
+        public static float? TradeCapacity(string owner)
+        {
+            if (string.IsNullOrEmpty(owner)) return null;
+            if (NetPatches.WorldAuthority) return NetTrade.CapacityFor(owner);
+            return _remote != null && _remoteOwner == owner && owner == NetPatches.CurrentSeat ? (float?)_remote.Capacity : null;
+        }
+
+        private static void CaptureActions(ColonyView view, string owner, ModPackConfig cfg)
+        {
+            DecoySection decoy = DecoyPatches.Settings ?? cfg.Decoy ?? new DecoySection();
+            view.MineAvailable = MinefieldPatches.Applied; view.DecoyAvailable = DecoyPatches.Applied;
+            view.MinesRemaining = Math.Max(0, MinefieldControl.MaxMines - MinefieldControl.Mines.Count);
+            view.MineCost = Math.Max(0f, MinefieldControl.CostAmmo); view.MineArm = Math.Max(0f, MinefieldControl.ArmSeconds);
+            view.DecoyCost = Math.Max(0f, decoy.AmmoPerHour); view.DecoyDuration = Math.Max(0f, decoy.DurationHours);
+            view.DecoyRadius = Math.Max(0f, decoy.RadiusMeters); view.DecoyCooldown = DecoyControl.CooldownHoursRemaining;
+            view.Capacity = NetTrade.CapacityFor(owner);
+            view.DecoyActive = DecoyControl.Active && DecoyControl.Owner == owner;
+            if (!view.DecoyActive) return;
+            int handle;
+            if (!NetHost.TryHandleOf(DecoyControl.Squad, out handle)) handle = NetGroups.HandleOf(DecoyControl.Squad);
+            view.DecoyHandle = handle;
+            view.DecoyUntil = GameBridge.Now + DecoyControl.HoursLeft * GameBridge.HourSeconds;
+        }
+
+        public static string SquadSummary(object target)
+        {
+            if (!GameBridge.Alive(target)) return "小队已失效。";
+            string owner = NetPatches.SessionActive ? NetCoop.OwnerOfGroup(target) : GameplayColonies.LocalOwner;
+            if (owner != GameplayColonies.LocalOwner) return string.IsNullOrEmpty(owner) ? "小队归属尚未同步。" : "仅可操作自己的小队。";
+            ColonyView view;
+            if (NetPatches.WorldAuthority)
+            {
+                view = new ColonyView(); CaptureActions(view, owner, _config ?? new ModPackConfig());
+            }
+            else
+            {
+                if (_remote == null || _remoteOwner != owner) return "正在等待房主同步小队操作状态。";
+                view = _remote;
+            }
+            int handle;
+            if (!NetHost.TryHandleOf(target, out handle)) handle = NetGroups.HandleOf(target);
+            bool thisDecoy = NetPatches.WorldAuthority ? ReferenceEquals(DecoyControl.Squad, target)
+                : view.DecoyActive && handle != 0 && handle == view.DecoyHandle;
+            string decoyStatus = !view.DecoyAvailable ? "未启用" : thisDecoy ? "本队正在执行，" + Remaining(view.DecoyUntil)
+                : view.DecoyActive ? "已有其他小队正在执行" : view.DecoyCooldown > 0f ? "冷却还剩 " + view.DecoyCooldown.ToString("0.0") + " 游戏小时" : "本队尚未执行";
+            return TargetName(target) + "\n诱饵：" + decoyStatus + "。每游戏小时 " + view.DecoyCost.ToString("0.##")
+                + " 弹药，最多 " + view.DecoyDuration.ToString("0.#") + " 游戏小时，作用半径 " + view.DecoyRadius.ToString("0.#")
+                + " 米；开始时预付至多一小时，最后不足一小时按比例结算。\n布雷：" + (view.MineAvailable ? "可用" : "未启用")
+                + "；每枚 " + view.MineCost.ToString("0.##") + " 弹药，布防需 " + view.MineArm.ToString("0.#")
+                + " 游戏秒，放在本队当前位置。全局还可布置 " + view.MinesRemaining + " 枚。";
+        }
+
+        public static string PersonSummary(object person)
+        {
+            if (_config == null || !_config.Enabled || !GameBridge.Alive(person) || !GameBridge.IsPlayer(person)) return "";
+            string owner = GameplayColonies.OwnerOf(person);
+            if (owner != GameplayColonies.LocalOwner) return "";
+            if (NetPatches.WorldAuthority) return BuildPerson(person);
+            string id = GameplayPersistence.CharacterId(person);
+            if (string.IsNullOrEmpty(id) || id.Length > 128) return "人物身份尚未同步。";
+            float now = Time.unscaledTime; PersonView view;
+            People.TryGetValue(id, out view);
+            if (view == null || now < view.RequestedAt || now - view.RequestedAt >= 2f)
+            {
+                if (now < _requestWindow || now - _requestWindow >= 1f) { _requestWindow = now; _requestsInWindow = 0; }
+                if (_requestsInWindow < 8 && RequestPerson != null)
+                {
+                    if (view == null)
+                    {
+                        if (People.Count >= PersonLimit) EvictPerson();
+                        People[id] = view = new PersonView { Owner = owner };
+                    }
+                    view.RequestedAt = now; _requestsInWindow++;
+                    try { view.Submitted = RequestPerson(id); }
+                    catch (Exception e) { view.Submitted = false; ModPackLog.VerboseInfo("person query: " + e.Message); }
+                }
+            }
+            if (view != null && view.Owner == owner && view.ReceivedAt >= 0f) return "房主状态\n" + view.Body;
+            return view != null && view.Submitted ? "正在查询房主人物状态。" : "人物状态查询尚未提交，请稍后重试。";
+        }
+
+        private static void EvictPerson()
+        {
+            string oldest = null; float at = float.MaxValue;
+            foreach (KeyValuePair<string, PersonView> person in People)
+                if (person.Value.RequestedAt < at) { at = person.Value.RequestedAt; oldest = person.Key; }
+            if (oldest != null) People.Remove(oldest);
+        }
+
+        private static string BuildPerson(object person)
+        {
+            ModPackConfig cfg = _config ?? new ModPackConfig();
+            object health = GameBridge.HealthOf(person); float now = GameBridge.Now, hour = Math.Max(0.01f, GameBridge.HourSeconds);
+            var body = new StringBuilder();
+            InfectionSection infection = cfg.Infection;
+            if (infection != null && infection.Enabled)
+            {
+                InfectionCase state = InfectionControl.Get(health);
+                body.Append("感染：");
+                if (state == null) body.Append("无咬伤感染记录。");
+                else
+                {
+                    body.Append(state.Symptomatic(now) ? "已发病" : "潜伏期").Append("，严重度 ").Append(Percent(state.Severity))
+                        .Append("，工作效率 ").Append(Percent(InfectionControl.EfficiencyFor(health, now, infection))).Append("。");
+                    if (!state.Symptomatic(now)) body.Append(" 距发病 ").Append(((state.SymptomaticAt - now) / hour).ToString("0.0")).Append(" 游戏小时。");
+                    if (infection.DrugsCure) body.Append("\n治疗：发病后每 ").Append(Math.Max(0.5f, infection.DrugCheckHours).ToString("0.#"))
+                        .Append(" 游戏小时尝试消耗所属殖民地 1 份药品，严重度减少 ").Append(Percent(infection.DrugCureSeverity))
+                        .Append("；下次检查还剩 ").Append((Math.Max(0f, state.NextDrugCheck - now) / hour).ToString("0.0")).Append(" 游戏小时。");
+                    else body.Append("\n药品治疗未启用。");
+                    body.Append(" 严重度低于 60% 时每游戏小时自然恢复概率 ").Append(Percent(infection.NaturalRecoveryChancePerHour)).Append("。");
+                }
+            }
+            VeterancySection veteran = cfg.Veterancy;
+            if (veteran != null && veteran.Enabled)
+            {
+                VeteranState state = VeterancyControl.Get(health);
+                int rank = state == null ? 0 : state.Rank, kills = state == null ? 0 : state.Kills;
+                float stress = state == null ? 0f : state.Stress;
+                body.Append("\n老兵：等级 ").Append(rank).Append("，击杀 ").Append(kills).Append("；压力 ").Append(stress.ToString("0.#"))
+                    .Append("/").Append(veteran.MaxStress.ToString("0.#")).Append("。伤害系数 ")
+                    .Append(Percent(VeterancyMath.DamageMultiplier(rank, stress, veteran))).Append("，工作效率 ")
+                    .Append(Percent(VeterancyMath.EfficiencyMultiplier(stress, veteran))).Append("。");
+                if (state != null && state.ShellShockUntil > now) body.Append("\n休克：暂时无法射击，还剩 ")
+                    .Append((state.ShellShockUntil - now).ToString("0.#")).Append(" 游戏秒。");
+                body.Append("\n恢复：每游戏小时压力减少 ").Append(veteran.StressDecayPerHour.ToString("0.#"))
+                    .Append("；受伤会累积压力，达到 ").Append(veteran.ShellShockAt.ToString("0.#")).Append(" 时触发休克。");
+            }
+            SpecializationSection spec = cfg.Specialization;
+            if (spec != null && spec.Enabled)
+            {
+                SpecState state = SpecControl.Get(health); int role = state == null ? 0 : state.Role;
+                body.Append("\n专精：").Append(role == 1 ? "神射手" : role == 2 ? "突击手" : role == 3 ? "坚守者" : "尚未形成").Append("。");
+                if (role == 1) body.Append(" 远程距离至少 ").Append(spec.LongRangeMeters).Append(" 米时伤害 +").Append(Percent(spec.LongRangeBonus))
+                    .Append("；至多 ").Append(spec.CloseRangeMeters).Append(" 米时伤害 -").Append(Percent(spec.CloseRangePenalty)).Append("。");
+                else if (role == 2) body.Append(" 近战伤害 +").Append(Percent(spec.BreacherMeleeBonus)).Append("，承伤 -").Append(Percent(spec.BreacherIncomingReduction)).Append("。");
+                else if (role == 3) body.Append(" 承伤 -").Append(Percent(spec.AnchorIncomingReduction)).Append("。");
+                else body.Append(" 远程或近战击杀达到 ").Append(spec.KillsToSpecialise).Append(" 次，或受击达到 ").Append(spec.HitsToAnchor).Append(" 次时形成专精。");
+                body.Append(" 同队每多一种专精伤害增加 ").Append(Percent(spec.SquadSynergyBonus)).Append("，最多计 ").Append(spec.SquadSynergyMaxRoles).Append(" 种。");
+            }
+            return body.ToString().Trim();
+        }
+
+        public static void PersonTooltipPostfix(object __instance, object soldier, ref string __result)
+        {
+            try
+            {
+                string addon = PersonSummary(soldier);
+                if (string.IsNullOrEmpty(addon)) { PersonTooltipRetiredPostfix(__instance); return; }
+                __result = (__result ?? "") + "\n\n" + addon;
+                if (__instance != null && (_personTooltip == null || !ReferenceEquals(_personTooltip.Target, __instance)
+                    || _tooltipPerson == null || !ReferenceEquals(_tooltipPerson.Target, soldier)))
+                {
+                    _personTooltip = new WeakReference(__instance); _tooltipPerson = new WeakReference(soldier);
+                    _tooltipRefreshedAt = -1f;
+                }
+            }
+            catch (Exception e) { ModPackLog.VerboseInfo("person tooltip: " + e.Message); }
+        }
+
+        public static void PersonTooltipRetiredPostfix(object __instance)
+        {
+            if (_personTooltip != null && ReferenceEquals(_personTooltip.Target, __instance)) ClearPersonTooltip();
+        }
+
+        private static void ClearPersonTooltip()
+        {
+            _personTooltip = _tooltipPerson = null;
+            _tooltipRefreshedAt = -1f;
+        }
+
+        private static void RefreshPersonTooltip(string id)
+        {
+            if (_refreshingTooltip || _personTooltip == null) return;
+            object tooltip = _personTooltip.Target, person = _tooltipPerson == null ? null : _tooltipPerson.Target;
+            if (!GameBridge.Alive(tooltip) || !GameplayPersistence.LiveCharacter(person, GameBridge.HealthOf(person))
+                || !Equals(GameBridge.Member(tooltip, "Shown"), true)
+                || !ReferenceEquals(GameBridge.Member(tooltip, "_soldier"), person)
+                || !GameBridge.IsPlayer(person) || GameplayColonies.OwnerOf(person) != GameplayColonies.LocalOwner)
+            { ClearPersonTooltip(); return; }
+            if (id != null && GameplayPersistence.CharacterId(person) != id) return;
+            MethodInfo update = RefCache.Method(tooltip.GetType(), "UpdateDescription", 0, false);
+            if (update == null) { ClearPersonTooltip(); return; }
+            try
+            {
+                _refreshingTooltip = true;
+                _tooltipRefreshedAt = Time.unscaledTime;
+                update.Invoke(tooltip, null);
+            }
+            catch (Exception e) { ClearPersonTooltip(); ModPackLog.VerboseInfo("person tooltip refresh: " + e.Message); }
+            finally { _refreshingTooltip = false; }
+        }
+
+        internal static NetMessage EncodePerson(string owner, string id)
+        {
+            if (!NetPatches.WorldAuthority || string.IsNullOrEmpty(owner) || string.IsNullOrEmpty(id) || id.Length > 128) return null;
+            object person = NetUnits.Find(id);
+            if (!GameplayPersistence.LiveCharacter(person, GameBridge.HealthOf(person))
+                || !GameBridge.IsPlayer(person) || GameplayColonies.OwnerOf(person) != owner) return null;
+            return new NetMessage(NetMsg.PersonState, new NetWriter().U8(1).Text(owner).Text(id).Text(Bound(BuildPerson(person), 3072)).Build());
+        }
+
+        internal static bool ApplyPerson(byte[] payload)
+        {
+            if (NetPatches.WorldAuthority || payload == null || payload.Length > 13000) return false;
+            try
+            {
+                var reader = new NetReader(payload);
+                if (reader.U8() != 1) return false;
+                string owner = reader.Text(), id = reader.Text(), body = reader.Text(); PersonView view;
+                if (reader.HasMore() || owner != NetPatches.CurrentSeat || id.Length == 0 || id.Length > 128 || body.Length > 3072
+                    || !People.TryGetValue(id, out view) || view.Owner != owner) return false;
+                view.Body = body; view.ReceivedAt = Time.unscaledTime;
+                RefreshPersonTooltip(id);
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        public static string ExecuteSquad(string owner, object target, byte action)
+        {
+            LastActionResult = null;
+            string refusal = null;
+            if (!NetPatches.WorldAuthority || _config == null || !_config.Enabled) refusal = "操作系统当前不可用。";
+            else if (!GameBridge.Alive(target) || EmptySquad(target)) refusal = "小队已失效或已无成员。";
+            else if (NetPatches.SessionActive && NetCoop.OwnerOfGroup(target) != owner) refusal = "只能操作自己当前拥有的小队。";
+            else if (action == 1)
+            {
+                if (!MinefieldPatches.Applied) refusal = "布雷未启用。";
+                else
+                {
+                    object position = GameBridge.Member(target, "Position");
+                    if (!(position is Vector3)) refusal = "无法取得当前小队位置。";
+                    else refusal = MinefieldControl.TryPlace((Vector3)position, GameBridge.Now,
+                        amount => GameplayColonies.Consume(owner, "res_ammo", amount));
+                    if (refusal == null) LastActionResult = TargetName(target) + "已布置 1 枚地雷；消耗 " + MinefieldControl.CostAmmo.ToString("0.##")
+                        + " 弹药，" + MinefieldControl.ArmSeconds.ToString("0.#") + " 游戏秒后完成布防。全局还可布置 "
+                        + (MinefieldControl.MaxMines - MinefieldControl.Mines.Count) + " 枚。";
+                }
+            }
+            else if (action == 0)
+            {
+                DecoySection settings = DecoyPatches.Settings;
+                if (!DecoyPatches.CanUse(settings)) refusal = "诱饵当前不可用。";
+                else if (DecoyControl.Active)
+                {
+                    if (!ReferenceEquals(DecoyControl.Squad, target) || DecoyControl.Owner != owner) refusal = "已有其他小队正在执行诱饵任务。";
+                    else { DecoyControl.Stop("手动取消", GameBridge.Now, settings); LastActionResult = TargetName(target) + "的诱饵任务已撤销。"; }
+                }
+                else
+                {
+                    refusal = DecoyControl.TryStart(target, settings, GameBridge.Now, GameplayColonies.Resource(owner, "res_ammo"),
+                        amount => GameplayColonies.Consume(owner, "res_ammo", amount));
+                    if (refusal == null) LastActionResult = TargetName(target) + "已启用诱饵，最多持续 " + DecoyControl.HoursLeft.ToString("0.#")
+                        + " 游戏小时，每游戏小时消耗 " + settings.AmmoPerHour.ToString("0.##") + " 弹药。";
+                }
+            }
+            else refusal = "未知的小队操作。";
+            FinishAction(owner, action == 1 ? "布雷结果" : "诱饵结果", refusal);
+            return refusal;
+        }
+
+        public static string ExecuteRepair(string owner)
+        {
+            LastActionResult = null;
+            string refusal = BaseDamagePatches.RepairFor(owner);
+            if (refusal == null) LastActionResult = BaseDamagePatches.LastRepairBatch > 0
+                ? "已向 " + BaseDamagePatches.LastRepairBatch + " 处建筑发起原生维修。材料与劳工由原生施工系统处理。"
+                : "已检查本殖民地，没有可发起维修的受损建筑。";
+            FinishAction(owner, "维修结果", refusal);
+            return refusal;
+        }
+
+        private static void FinishAction(string owner, string title, string refusal)
+        {
+            if (refusal != null) LastActionResult = refusal;
+            RecordActionOutcome(owner, title, LastActionResult);
+            if (owner == GameplayColonies.LocalOwner)
+                ModPackHud.SetStatus(LastActionResult, 8f);
+        }
+
+        private static string TargetName(object target)
+        {
+            string name = GameBridge.Member(target, "Name") as string;
+            return string.IsNullOrEmpty(name) ? "所选小队" : Bound(UiText.StripTags(name), 80);
+        }
+        private static bool EmptySquad(object target)
+        {
+            try
+            {
+                MethodInfo method = RefCache.Method(target.GetType(), "IsEmpty", 0, false);
+                return method != null && Equals(method.Invoke(target, null), true);
+            }
+            catch (Exception) { return true; }
+        }
+        private static string Percent(float value) { return (value * 100f).ToString("0.#") + "%"; }
+        private static string Bound(string text, int limit) { return text == null ? "" : text.Length <= limit ? text : text.Substring(0, limit); }
+        private static bool Finite(float value) { return !float.IsNaN(value) && !float.IsInfinity(value); }
+    }
+}

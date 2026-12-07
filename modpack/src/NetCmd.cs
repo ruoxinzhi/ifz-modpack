@@ -51,6 +51,14 @@ namespace IFZ.ModPack
                 .Text(intent.Key).Text(intent.Slot).I32(intent.Generation).U8(intent.Kind).I32(intent.Amount).Bool(intent.All).Build());
         }
         public const byte SquadRename = 32;
+        public const byte InspectPerson = 33;
+        public const byte GameplayAction = 34;
+
+        public static NetMessage EncInspectPerson(string personId, ushort command)
+        { return new NetMessage(NetMsg.Command, new NetWriter().U16(command).U8(InspectPerson).Text(personId).Build()); }
+
+        public static NetMessage EncGameplayAction(byte action, int handle, ushort command)
+        { return new NetMessage(NetMsg.Command, new NetWriter().U16(command).U8(GameplayAction).U8(action).I32(handle).Build()); }
 
         public static NetMessage EncSquadRename(int handle, string name, ushort command)
         { return new NetMessage(NetMsg.Command, new NetWriter().U16(command).U8(SquadRename).I32(handle).Text(name).Build()); }
@@ -141,6 +149,8 @@ namespace IFZ.ModPack
                 case VehicleIntent: return "vehicle operation";
                 case ConstructionIntent: return "construction operation";
                 case SquadRename: return "squad rename";
+                case InspectPerson: return "inspect person";
+                case GameplayAction: return "colony gameplay operation";
                 case Contribute: return "contribute";
                 case OfferAlliance: return "offer alliance";
                 case AcceptAlliance: return "accept alliance";
@@ -962,6 +972,8 @@ namespace IFZ.ModPack
         /// </summary>
         public sealed class Env
         {
+            public Func<string, bool> CanInspectPerson;
+            public Func<byte, object, string> GameplayAction;
             /// <summary>Granted only by the local host entry point, never by a command payload.</summary>
             public bool HostAuthority;
             /// <summary>Group handle -> live group instance (null if gone).</summary>
@@ -1044,6 +1056,30 @@ namespace IFZ.ModPack
             {
                 switch (type)
                 {
+                    case InspectPerson:
+                        {
+                            string person = r.Text();
+                            if (string.IsNullOrEmpty(person) || person.Length > 128 || r.HasMore())
+                                return EncResult(id, false, "人物身份无效。");
+                            bool allowed = env.CanInspectPerson != null && env.CanInspectPerson(person);
+                            return EncResult(id, allowed, allowed ? "人物状态已发送。" : "只能查看自己殖民地中仍存在的人物。");
+                        }
+                    case GameplayAction:
+                        {
+                            byte action = r.U8(); int handle = r.I32();
+                            if (action > 2 || (action == 2 ? handle != 0 : handle <= 0) || r.HasMore())
+                                return EncResult(id, false, "无效的殖民地操作。");
+                            object target = null;
+                            if (action != 2)
+                            {
+                                string wrong = NotMine(handle);
+                                if (wrong != null) return EncResult(id, false, wrong);
+                                target = GroupOrThrow(env, handle);
+                            }
+                            if (env.GameplayAction == null) return EncResult(id, false, "玩法操作通道尚未就绪。");
+                            string refusal = env.GameplayAction(action, target);
+                            return EncResult(id, refusal == null, refusal ?? GameplayPresentation.LastActionResult ?? "操作已完成。");
+                        }
                     case AreaWorkIntent:
                         {
                             string refusal = NetAreaWorks.ExecutePayload(cmd.Payload);

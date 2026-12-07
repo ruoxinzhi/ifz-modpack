@@ -117,8 +117,11 @@ internal static class UiConsolidationRegressionTests
                 "no global target-search command is offered by a player card");
 
             string recipient = "同名收货总部甲", escort = "运输队甲" + new string('长', 160) + "队尾乙";
-            NetMenus.TradeSelection = () => new NetMenus.TradeFields {
-                Recipient = recipient, Cargo = "罐头", Amount = "30", ReturnCargo = "弹药", Escort = escort };
+            guest.Name = recipient;
+            NetMenus.TradeTarget = () => guest.Owner;
+            NetMenus.TradeCarriers = () => new List<NetMenus.ManagementChoice> { new NetMenus.ManagementChoice { Key="42", Label=escort } };
+            Set("_tradeEscort", 42); Set("_tradeGive", "res_food_rations"); Set("_tradeGiveText", "30");
+            Set("_tradeWant", "res_ammo"); Set("_tradeWantText", "10");
             NetMenus.TradeStatus = () => "在途车队 1";
             Call("SwitchTab", 2);
             string manifest = string.Join("\n", Labels().Select(l => l.text));
@@ -126,7 +129,7 @@ internal static class UiConsolidationRegressionTests
                 manifest += "\n" + string.Join("\n", Labels().Select(l => l.text));
             check("UI consolidation: inline trade pages retain the full cargo and escort",
                 Find("查看完整货单") == null && manifest.Contains(recipient) && manifest.Contains("运出货物")
-                    && manifest.Contains("罐头") && manifest.Contains("30") && manifest.Contains("弹药")
+                    && manifest.Contains(NetRegions.Friendly("res_food_rations")) && manifest.Contains("30") && manifest.Contains("弹药")
                     && manifest.Contains("队尾乙") && !popup.Open && NetMenus.PanelOpen,
                 "long fields must stay inspectable without leaving trade");
 
@@ -278,17 +281,16 @@ internal static class UiConsolidationRegressionTests
             before != after && after == NetRegions.Line(guest.Owner),
             "inline identity must refresh its district after authoritative HQ registration");
         bool ready = true;
-        NetMenus.TradeSelection = () => ready ? new NetMenus.TradeFields {
-            Recipient = guest.Name, Cargo = "罐头", Amount = "10", ReturnCargo = "弹药", Escort = "承运队" } : null;
+        NetMenus.CommandsReady = () => ready;
         NetMenus.TradeTarget = () => guest.Owner;
-        int sent = 0; NetMenus.SendConvoy = () => sent++;
+        int sent = 0; NetMenus.SubmitTrade = draft => { sent++; return true; };
         Call("SwitchTab", 2);
         ready = false; Call("Refresh");
-        Click("派出车队");
+        Click("提出贸易");
         check("UI consolidation: unavailable trade drafts clear stale details and disable dispatch",
-            sent == 0 && Labels().Any(l => l.text.Contains("货单尚未准备好"))
-                && !Labels().Any(l => l.text.Contains("承运小队：承运队")),
-            "a missing draft cannot leave a paid action enabled against obsolete fields");
+            sent == 0 && Labels().Any(l => l.text.Contains("尚未同步")),
+            "losing world readiness retains the editable draft and refuses a paid submission");
+        NetMenus.CommandsReady = null;
         NetBases.Fallen("consolidation-live-hq", 0);
     }
 

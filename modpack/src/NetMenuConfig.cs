@@ -59,6 +59,15 @@ namespace IFZ.ModPack
             public string RoomName = "";
         }
 
+        public enum DraftField { None, Role, HostIp, Port, RoomName }
+
+        public sealed class ValidationError
+        {
+            public readonly DraftField Field;
+            public readonly string Message;
+            public ValidationError(DraftField field, string message) { Field = field; Message = message; }
+        }
+
         // Password and Steam id were collected here but had no consumer: JoinRoom always
         // dials HostIp:Port over TCP, and no code ever calls NetSession.SetPassword. A
         // player who typed a Steam id had the IP requirement waived and then connected to
@@ -139,22 +148,28 @@ namespace IFZ.ModPack
         /// </summary>
         public static string Refusal(Draft d)
         {
-            if (d == null) return "没有配置";
-            if (d.Role != RoleHost && d.Role != RoleJoin && d.Role != RoleOff) return "没选模式";
+            return Validate(d)?.Message;
+        }
+
+        public static ValidationError Validate(Draft d)
+        {
+            if (d == null) return new ValidationError(DraftField.None, "没有配置");
+            if (d.Role != RoleHost && d.Role != RoleJoin && d.Role != RoleOff)
+                return new ValidationError(DraftField.Role, "没选模式");
             // The join box takes an IPv4, a Steam id, or a 6-character relay code.
             if (d.Role == RoleJoin && !ValidIp(d.HostIp) && !IsSteamId(d.HostIp)
                 && !IsRelayCode(d.HostIp))
-                return "请输入 6 位中转码、Steam ID 或有效的 IPv4 地址。";
+                return new ValidationError(DraftField.HostIp, "请输入 6 位中转码、Steam ID 或有效的 IPv4 地址。");
             // Loopback is a valid address but never the host: dialing it connects the
             // guest to their own machine. Say so instead of letting them guess.
             if (d.Role == RoleJoin && d.HostIp.Trim() == "127.0.0.1")
-                return "127.0.0.1 是这台电脑自己，要填房主给你的 IP";
-            if (!ValidPort(d.Port)) return "端口不对（1 到 65535）";
+                return new ValidationError(DraftField.HostIp, "127.0.0.1 是这台电脑自己，要填房主给你的 IP");
+            if (!ValidPort(d.Port)) return new ValidationError(DraftField.Port, "端口不对（1 到 65535）");
             // Empty room name is allowed (a default is generated). A non-empty one must
             // obey the same rule the lobby server enforces, or registration would fail.
             if (d.Role == RoleHost && !string.IsNullOrEmpty(d.RoomName)
                 && !ValidRoomName(d.RoomName))
-                return "房间名最多 24 个字，且不能有换行等控制字符";
+                return new ValidationError(DraftField.RoomName, "房间名最多 24 个字，且不能有换行等控制字符");
             return null;
         }
 

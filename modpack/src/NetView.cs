@@ -40,6 +40,11 @@ namespace IFZ.ModPack
         {
             _chat = SingleLine(line);
             _chatHold = ChatHoldSeconds;
+            if (_chat.Length > 0)
+            {
+                NetMenus.ReceiveMessage("房间聊天", _chat, "chat", "");
+                NativeMessageEntry.ShowNotice("房间聊天", _chat);
+            }
         }
 
         public static void Tick(float unscaledDt)

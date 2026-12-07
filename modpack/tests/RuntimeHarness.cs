@@ -918,6 +918,37 @@ public static class Program
             UnityEngine.Application.dataPath = data;
             UnityEngine.Application.persistentDataPath = root;
             ModPackLog.InitializeOnMainThread();
+            if (Array.IndexOf(args, "--ui-rectification-only") >= 0)
+            {
+                UiManagementRectificationRegressionTests.Run(Check);
+                UiManagementLifecycleRegressionTests.Run(Check);
+                UiRoomEventRegressionTests.Run(Check);
+                UiManagementChoiceRegressionTests.Run(Check);
+                UiRecoveryRectificationRegressionTests.Run(Check);
+                UiCommandFeedbackRegressionTests.Run(Check);
+                UiNativeMenuRoutingRegressionTests.Run(Check);
+                UiManagementLayoutRegressionTests.Run(Check);
+                UiAuthorityRectificationRegressionTests.Run(Check);
+                UiRectificationLobbyRegressionTests.Run(Check);
+                NativeUiRectificationRegressionTests.Run(Check);
+                NativeGameplayModuleRegressionTests.Run(Check);
+                NativeMessageEntryRegressionTests.Run(Check);
+                GameplayPresentationRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--ui-authority-rectification-only") >= 0)
+            {
+                UiAuthorityRectificationRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--ui-management-rectification-only") >= 0)
+            {
+                UiManagementRectificationRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
             if (Array.IndexOf(args, "--native-player-map-only") >= 0)
             {
                 NativePlayerMapRegressionTests.Run(Check);
@@ -7730,10 +7761,9 @@ public static class Program
                   "expired=" + expired89 + " active=" + DecisionPanel.Active);
             DecisionPanel.Reset();
 
-            Check("Stage 89 the back arrow wraps instead of clamping",
-                  NetPatches.Wrap(-1, 5) == 4 && NetPatches.Wrap(5, 5) == 0
-                  && NetPatches.Wrap(0, 0) == 0,
-                  "wrap(-1,5)=" + NetPatches.Wrap(-1, 5));
+            Check("Stage 89 independent trade quantities replace cycling presets",
+                  NetMenus.ReadTradeTerms("p1", "res_wood", "37.5", "res_ammo", "12.25", 42)?.WantAmount == 12.25f,
+                  "outbound and return amounts are independently editable");
 
             // ---- Stage 91: a fresh room is peaceful, and it says so ------------------
             NetPact.Reset();
@@ -8104,6 +8134,20 @@ public static class Program
             UpdateTests(Check);
             TelemetryTests(Check);
             GameplayAuditRegressionTests.Run(Check);
+            UiManagementRectificationRegressionTests.Run(Check);
+            UiManagementLifecycleRegressionTests.Run(Check);
+            UiRoomEventRegressionTests.Run(Check);
+            UiManagementChoiceRegressionTests.Run(Check);
+            UiRecoveryRectificationRegressionTests.Run(Check);
+            UiCommandFeedbackRegressionTests.Run(Check);
+            UiNativeMenuRoutingRegressionTests.Run(Check);
+            UiManagementLayoutRegressionTests.Run(Check);
+            UiAuthorityRectificationRegressionTests.Run(Check);
+            UiRectificationLobbyRegressionTests.Run(Check);
+            NativeUiRectificationRegressionTests.Run(Check);
+            NativeGameplayModuleRegressionTests.Run(Check);
+            NativeMessageEntryRegressionTests.Run(Check);
+            GameplayPresentationRegressionTests.Run(Check);
             NativePlayerMapRegressionTests.Run(Check);
             UiConsolidationRegressionTests.Run(Check);
             PlayerVisionRegressionTests.Run(Check);

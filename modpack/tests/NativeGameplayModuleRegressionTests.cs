@@ -1,0 +1,215 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using IFZ.ModPack;
+using UnityEngine;
+using static UiArtAuditRegressionTests;
+
+internal static class NativeGameplayModuleRegressionTests
+{
+    private const BindingFlags Hidden = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+    internal sealed class Layout : Part
+    {
+        public bool enabled = true, childControlWidth = true, childControlHeight = true;
+        public bool childForceExpandWidth = true, childForceExpandHeight;
+        public float spacing;
+    }
+    private sealed class BlockingPopup
+    {
+        public bool IsLockedOrHasActivePopup() { return true; }
+        public int QueueCount { get { return 0; } }
+    }
+    internal sealed class Element : Part
+    {
+        public float minHeight, preferredHeight, flexibleHeight, minWidth, preferredWidth, flexibleWidth;
+    }
+    private sealed class Target : UnityEngine.Object { public string GroupName { get; set; } }
+    private sealed class Header
+    {
+        public UiGo gameObject;
+        public UiTransform transform { get { return gameObject.transform; } }
+    }
+    private sealed class SquadPanel
+    {
+        public UiGo gameObject;
+        public UiTransform transform { get { return gameObject.transform; } }
+        public Header header;
+        public Target Squad { get; set; }
+        public bool IsPanelClose { get { return !gameObject.activeInHierarchy; } }
+        public int Rebuilds;
+        internal void SetSquad(Target target, object vehicles) { Squad = target; }
+        public void RebuildLayout() { Rebuilds++; }
+        public void ClosePanel() { gameObject.SetActive(false); }
+    }
+    private sealed class StructurePanel
+    {
+        public UiGo gameObject;
+        public UiTransform transform { get { return gameObject.transform; } }
+        public Header header;
+        public Target Structure { get; set; }
+        public bool IsPanelClose { get { return !gameObject.activeInHierarchy; } }
+        public void PreparePanel(Target structure, object center = null) { Structure = structure; }
+        public void RebuildLayout() { }
+        public void ClosePanel() { gameObject.SetActive(false); }
+    }
+
+    private static Type _module;
+    private static void Call(string name, params object[] args)
+    { RegisterUiBoundary(); _module.GetMethod(name, Hidden).Invoke(null, args); }
+    private static void RegisterUiBoundary()
+    {
+        var types = (Dictionary<string, Type>)typeof(ReflectionUtil).GetField("Resolved", Hidden).GetValue(null);
+        types["UnityEngine.GameObject"] = typeof(UiGo);
+        types["UnityEngine.RectTransform"] = typeof(UiRect);
+        types["UnityEngine.UI.Image"] = typeof(Image);
+        types["UnityEngine.UI.Button"] = typeof(Button);
+        types["TMPro.TextMeshProUGUI"] = typeof(Label);
+        types["UnityEngine.UI.VerticalLayoutGroup"] = typeof(Layout);
+        types["UnityEngine.UI.HorizontalLayoutGroup"] = typeof(Layout);
+        types["UnityEngine.UI.LayoutElement"] = typeof(Element);
+        types["UI.InfoPanels.SquadPanelInfo"] = typeof(SquadPanel);
+        types["UI.InfoPanels.NewStructurePanelInfo"] = typeof(StructurePanel);
+        typeof(ReflectionUtil).GetField("_assemblyCount", Hidden).SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
+    }
+    private static void Set(string name, object value)
+    {
+        var field = _module.GetField(name, Hidden);
+        if (field != null) field.SetValue(null, value);
+        else _module.GetProperty(name, Hidden).SetValue(null, value);
+    }
+    private static Header CreateHeader(UiGo panel)
+    {
+        var go = new UiGo("Native header", new[] { typeof(UiRect) }); go.transform.parent = panel.transform;
+        return new Header { gameObject = go };
+    }
+    private static SquadPanel CreateSquad(Target target)
+    {
+        var go = new UiGo("Squad panel", new[] { typeof(UiRect) });
+        ((UiRect)go.transform).sizeDelta = new Vector2(360, 600); go.AddComponent(typeof(Layout));
+        return new SquadPanel { gameObject = go, header = CreateHeader(go), Squad = target };
+    }
+    private static Button FindButton(UiGo panel, string caption)
+    {
+        return UiGo.All.Where(go => go.activeInHierarchy && Descendant(go, panel))
+            .Select(go => go.GetComponent(typeof(Button)) as Button).Where(button => button != null)
+            .FirstOrDefault(button => UiGo.All.Where(go => Descendant(go, button.gameObject))
+                .Select(go => go.GetComponent(typeof(Label)) as Label).Any(label => label?.text == caption));
+    }
+    private static bool Descendant(UiGo child, UiGo ancestor)
+    {
+        for (UiTransform node = child.transform; node != null; node = node.parent)
+            if (ReferenceEquals(node, ancestor.transform)) return true;
+        return false;
+    }
+
+    public static void Run(Action<string, bool, string> check)
+    {
+        _module = typeof(DecisionPanel).Assembly.GetType("IFZ.ModPack.NativeGameplayModule");
+        check("Native gameplay module: squad and colony actions have an object-owned native entry", _module != null,
+            "the implementation must be present before it can be bound");
+        if (_module == null) return;
+        using (new NativeUiRectificationRegressionTests.Scope(typeof(ReflectionUtil), typeof(NativeSkin), typeof(DecisionPanel)))
+        {
+            var types = (Dictionary<string, Type>)typeof(ReflectionUtil).GetField("Resolved", Hidden).GetValue(null);
+            types["UnityEngine.GameObject"] = typeof(UiGo);
+            types["UnityEngine.RectTransform"] = typeof(UiRect);
+            types["UnityEngine.UI.Image"] = typeof(Image);
+            types["UnityEngine.UI.Button"] = typeof(Button);
+            types["TMPro.TextMeshProUGUI"] = typeof(Label);
+            types["UnityEngine.UI.VerticalLayoutGroup"] = typeof(Layout);
+            types["UnityEngine.UI.HorizontalLayoutGroup"] = typeof(Layout);
+            types["UnityEngine.UI.LayoutElement"] = typeof(Element);
+            types["UI.InfoPanels.SquadPanelInfo"] = typeof(SquadPanel);
+            types["UI.InfoPanels.NewStructurePanelInfo"] = typeof(StructurePanel);
+            typeof(ReflectionUtil).GetField("_assemblyCount", Hidden).SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
+            float oldTime = Time.unscaledTime;
+            try { Lifecycle(check); }
+            finally { Call("RemoveAll"); UiGo.All.Clear(); Time.unscaledTime = oldTime; }
+        }
+    }
+
+    private static void Lifecycle(Action<string, bool, string> check)
+    {
+        Call("Apply");
+        var first = new Target { GroupName = "东部巡逻队" };
+        var second = new Target { GroupName = "西部巡逻队" };
+        var main = CreateSquad(first); var secondary = CreateSquad(second);
+        bool allowed = true, ready = true;
+        var submitted = new List<string>();
+        Set("CanControl", (Func<object, bool>)(target => allowed));
+        Set("CanSubmit", (Func<bool>)(() => ready));
+        Set("SquadSummary", (Func<object, string>)(target => ((Target)target).GroupName + "：布雷需6发弹药，布防10秒"));
+        Set("SubmitSquad", (Action<object, string>)((target, action) => submitted.Add(((Target)target).GroupName + "/" + action)));
+        Call("SquadPreparedPostfix", main, first); Call("SquadPreparedPostfix", secondary, second);
+        Button mainMine = FindButton(main.gameObject, "布雷"), secondaryDecoy = FindButton(secondary.gameObject, "诱饵");
+        check("Native gameplay module: main and secondary panels bind separate squad controls",
+            mainMine != null && secondaryDecoy != null && main.Rebuilds > 0 && secondary.Rebuilds > 0,
+            "both native panel instances keep their own target and layout");
+        mainMine?.onClick.Invoke(); secondaryDecoy?.onClick.Invoke();
+        check("Native gameplay module: each native command submits the panel's exact target",
+            submitted.SequenceEqual(new[] { "东部巡逻队/mine", "西部巡逻队/decoy" }), string.Join(",", submitted));
+        var canvas = new UiGo("Native info panels canvas", new[] { typeof(UiRect) });
+        main.transform.parent = canvas.transform; secondary.transform.parent = canvas.transform;
+        canvas.SetActive(false); Time.unscaledTime += 1; Call("Tick");
+        mainMine?.onClick.Invoke();
+        canvas.SetActive(true); Time.unscaledTime += 1; Call("Tick");
+        check("Native gameplay module: restoring the native UI layer retains both instance bindings and controls",
+            ReferenceEquals(FindButton(main.gameObject, "布雷"), mainMine)
+                && ReferenceEquals(FindButton(secondary.gameObject, "诱饵"), secondaryDecoy) && submitted.Count == 2,
+            "native OnLayersUpdated restores the canvas without SetSquad or PreparePanel");
+        main.Squad = second;
+        mainMine?.onClick.Invoke();
+        check("Native gameplay module: stale controls cannot command a target after a native swap", submitted.Count == 2,
+            "target identity is rechecked at dispatch, before any resource command");
+        Call("SquadPreparedPostfix", main, second);
+        Button nextMine = FindButton(main.gameObject, "布雷");
+        allowed = false; nextMine?.onClick.Invoke();
+        ready = false; allowed = true; nextMine?.onClick.Invoke();
+        check("Native gameplay module: permission changes and baseline readiness reject stale clicks", submitted.Count == 2,
+            "permission and readiness are read again even before the next display tick");
+        Time.unscaledTime += 1; Call("Tick");
+        check("Native gameplay module: waiting controls visibly disable while retaining object status",
+            nextMine != null && !nextMine.interactable && UiGo.All.Select(go => go.GetComponent(typeof(Label)) as Label)
+                .Any(label => label?.text.Contains("西部巡逻队") == true), "pending state is visible beside the target");
+        ready = true; Time.unscaledTime += 1; Call("Tick"); nextMine?.onClick.Invoke();
+        check("Native gameplay module: a recovered baseline restores the existing native command", submitted.LastOrDefault() == "西部巡逻队/mine" && submitted.Count == 3,
+            "ready recovery enables one current command");
+        Call("PanelClosedPostfix", main); main.ClosePanel();
+        nextMine?.onClick.Invoke();
+        check("Native gameplay module: closing a panel immediately retires its old command", submitted.Count == 3
+            && !UiGo.All.Any(go => go.activeInHierarchy && Descendant(go, main.gameObject) && go.name.StartsWith("IFZ.ModPack.")),
+            "no visible module or live callback remains");
+
+        int opened = 0, repaired = 0;
+        Set("OpenColony", (Action)(() => opened++)); Set("Repair", (Action)(() => repaired++));
+        var buildingGo = new UiGo("Structure panel", new[] { typeof(UiRect) }); buildingGo.AddComponent(typeof(Layout));
+        var building = new StructurePanel { gameObject = buildingGo, header = CreateHeader(buildingGo), Structure = first };
+        Call("StructurePreparedPostfix", building, first);
+        FindButton(buildingGo, "殖民地")?.onClick.Invoke(); FindButton(buildingGo, "维修")?.onClick.Invoke();
+        check("Native gameplay module: the structure maintenance entry opens colony state and repair", opened == 1 && repaired == 1,
+            "the original structure remains bound while dispatch uses the shared authority path");
+        Button repairButton = FindButton(buildingGo, "维修");
+        buildingGo.transform.parent = canvas.transform;
+        canvas.SetActive(false); Time.unscaledTime += 1; Call("Tick");
+        building.Structure = second;
+        canvas.SetActive(true); Time.unscaledTime += 1; Call("Tick");
+        repairButton?.onClick.Invoke();
+        check("Native gameplay module: a target replaced while hidden retires the previous structure binding",
+            repaired == 1 && FindButton(buildingGo, "维修") == null,
+            "temporary hiding must not extend the old target's authority");
+        Call("StructurePreparedPostfix", building, second);
+        var popupField = typeof(DecisionPanel).GetField("_popup", Hidden);
+        object popup = popupField.GetValue(null);
+        popupField.SetValue(null, new BlockingPopup());
+        FindButton(buildingGo, "殖民地")?.onClick.Invoke();
+        secondaryDecoy?.onClick.Invoke();
+        check("Native gameplay module: a newly opened native popup owns input before the next module refresh",
+            opened == 1 && submitted.Count == 3, "stale native callbacks cannot replace the active popup with colony or squad actions");
+        popupField.SetValue(null, popup);
+        canvas.SetActive(false); Time.unscaledTime += 1; Call("Tick");
+        Call("RemoveAll"); canvas.SetActive(true); secondaryDecoy?.onClick.Invoke();
+        check("Native gameplay module: unload removes all instance modules and old listeners", submitted.Count == 3
+            && !UiGo.All.Any(go => go.activeInHierarchy && go.name.StartsWith("IFZ.ModPack.")), "all owned UI is retired without touching native controls");
+    }
+}

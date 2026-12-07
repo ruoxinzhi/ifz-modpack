@@ -156,17 +156,24 @@ namespace IFZ.ModPack
 
         /// <summary>Which seated players are standing in a district, for a trade hint.</summary>
         public static List<string> SeatsIn(District d)
+        { return SeatsIn(d, 0); }
+
+        private static List<string> SeatsIn(District d, int limit)
         {
-            var list = new List<string>();
-            if (d == null) return list;
-            var seen = new HashSet<string>(StringComparer.Ordinal);
+            if (d == null) return new List<string>();
             IReadOnlyList<NetBases.Base> bases = NetBases.All;
+            int capacity = limit > 0 ? Math.Min(limit, bases.Count) : bases.Count;
+            var list = new List<string>(capacity);
+            var seen = new HashSet<string>(capacity, StringComparer.Ordinal);
             for (int i = 0; i < bases.Count; i++)
             {
                 NetBases.Base b = bases[i];
                 if (b == null || !b.Alive) continue;
                 if (ReferenceEquals(ProfileFor(b.X, b.Z), d) && seen.Add(b.Owner))
+                {
                     list.Add(b.Owner);
+                    if (limit > 0 && list.Count >= limit) break;
+                }
             }
             return list;
         }
@@ -179,7 +186,7 @@ namespace IFZ.ModPack
             District here = ProfileFor(mine.X, mine.Z);
             District partner = PartnerFor(here);
             if (partner == null) return "";
-            List<string> seats = SeatsIn(partner);
+            List<string> seats = SeatsIn(partner, 3);
             if (seats.Count == 0)
                 return "缺" + Friendly(here.Wants) + "：房里没有" + partner.Name + "，先交易再说";
             string names = "";

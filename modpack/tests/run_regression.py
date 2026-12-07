@@ -936,7 +936,7 @@ def main():
     check("Stage 42 a refused order is shown on screen",
           verified("殖民地回归：收到拒绝后提供面向玩家的失败原因"),
           "the player sees why nothing happened (res_* ids translated to Chinese)")
-    pausemenu = (MOD / "src" / "NetMenus.cs").read_text(encoding="utf-8")
+    pausemenu = (MOD / "src" / "NetMenus.cs").read_text(encoding="utf-8") + "\n" + (MOD / "src" / "NetMenus.Management.cs").read_text(encoding="utf-8")
     check("Stage 42 every command is discoverable in game",
           'MenuButton' in pausemenu and 'EscMenuCanvas' in pausemenu
           and '联机' in pausemenu and 'NetMenus.Apply()' in patches,
@@ -1227,7 +1227,7 @@ def main():
     check("Stage 51 starting a session shows the next step",
            verified("UI title lobby: unavailable native picker leaves an actionable error and an open lobby")
            and verified("UI title lobby: hosting reaches the native city picker and private native load path")
-          and verified("UI art: the offline guide distinguishes hosting from automatic guest city loading"),
+          and verified("UI art: singleplayer opens colony status without disabled multiplayer controls"),
           "the old silent Hide() left the player on the main menu with no feedback")
     # 2026-11-18 hidden-bug-hunt fixes: the default role must match the action (no silent
     # Off->Host), the native self-check must not reopen after dismissal, and stale Alt
@@ -1683,11 +1683,15 @@ def main():
           and "NetEnding.OnEnd = " not in patches_src
           and "HandleHqFallenPrefix" in (MOD / "src" / "NetBasesPatches.cs").read_text(encoding="utf-8"),
           "a self-made 21-day victory had replaced the game's own ending")
-    check("Stage 69 named events and sieges are visible in the hub",
-          "NetEvents.Lines(5)" in pausemenu
-          and verified("Guest flow: open trade and relations labels refresh as authoritative progress changes")
+    check("Stage 69 named events are visible in the room history",
+          all(verified(name) for name in (
+              "UI room events: a named room event reaches the host message history exactly once after reapply",
+              "UI room events: the message detail retains the actor, victim and exact cargo",
+              "UI room events: the guest wire receive exposes the named raid in message history",
+              "UI room events: changing rooms clears the prior room event history and unread count",
+              "UI room events: bridge teardown stops recording while retaining another event consumer"))
           and "NetEvents.Emit(NetEvents.Ambush, c.RaiderOwner" in patches_src,
-          "a raid names who took it; a siege shows the 0/300 progress")
+          "host emit and guest receive expose full actor/victim details through the native message page")
 
     check("Stage 69 the room ends the way the base game ends it",
           "GoalDays" not in (MOD / "src" / "NetEnding.cs").read_text(encoding="utf-8")
@@ -1695,11 +1699,10 @@ def main():
           and "NetEnding.OnEnd = " not in patches_src
           and "HandleHqFallenPrefix" in (MOD / "src" / "NetBasesPatches.cs").read_text(encoding="utf-8"),
           "a self-made 21-day victory had replaced the game's own ending")
-    check("Stage 69 named events and sieges are visible in the hub",
-          "NetEvents.Lines(5)" in pausemenu
-          and verified("Guest flow: open trade and relations labels refresh as authoritative progress changes")
-          and "NetEvents.Emit(NetEvents.Ambush, c.RaiderOwner" in patches_src,
-          "a raid names who took it; a siege shows the 0/300 progress")
+    check("Stage 69 active sieges refresh in the hub",
+          verified("Stage 69 both sides can see the siege and its number")
+          and verified("Guest flow: open trade and relations labels refresh as authoritative progress changes"),
+          "live siege progress remains visible in the overview as authoritative state changes")
 
     check("Stage 69 each standing base gets its own wave quota",
           "public static float AmountMultiplier(int seats, int bases)" in diff_src
@@ -1716,7 +1719,7 @@ def main():
     check("Stage 69 convoys carry a drafted cargo and a chosen escort",
           "public static string Dispatch(string owner, string target," in trade_src
           and "int escort, ushort cmdId" in cmd_src
-          and "NetMenus.CycleEscort" in patches_src,
+          and verified("UI management: trade resource and carrier choices are direct list controls"),
           "the player picks what goes in the carts and which squad walks with it")
 
     # ---- Stage 70: native UI material skin ---------------------------------------
@@ -2438,9 +2441,12 @@ def main():
           and "这次交换没做成" in s80["night"],
           "TakeFood used to fail silently while GiveAmmo still landed")
     check("Stage 80 the gift delegates finally have buttons",
-          verified("Room UI: food and ammunition gifts are available on the host's diplomacy card")
-          and "GiftFood);" in s80["menus"] and "GiftAmmo);" in s80["menus"],
-          "both delegates were assigned in Apply and never invoked; the gift goes to the host")
+          all(verified(name) for name in (
+              "Room UI: food and ammunition gifts are available on the host's diplomacy card",
+              "UI room gifts: visible host-card gifts dispatch the chosen action and reject a second pending request",
+              "UI room gifts: ammunition keeps its distinct action after the prior request completes",
+              "UI room gifts: an unsynchronized guest cannot activate either gift from the host card")),
+          "both visible host-card gifts invoke their own action and preserve readiness/acknowledgement guards")
     check("Stage 80 the convoy recall has a button, a delegate and a real Cancel call",
           all(verified(name) for name in (
               "UI art: guests have a reachable native-style convoy recall button",
@@ -2459,11 +2465,11 @@ def main():
           verified("Native player map: declaration refreshes the native marker, circle and enemy arrow")
           and verified("Native player map: guest navigation relies on the native world map without a duplicate tactical page"),
           "native markers replace the redundant character-grid page")
-    check("Stage 81 the cargo cursor compares want and give in the same coordinates",
-          "_wantIndex - 1 == _giveIndex" in np81
-          and "if (_giveIndex == _wantIndex)" not in np81
-          and "回程货不能和装车货是同一种" in np81,
-          "want index 0 means none, n means CargoIds[n-1] - the old check was one slot off")
+    check("Stage 81 trade terms validate real resource identities and independent quantities",
+          verified("UI management: custom independent trade quantities are accepted without cycling presets")
+          and verified("UI management: a gift cannot silently retain a requested payment quantity")
+          and verified("UI management: nonfinite trade quantities cannot be submitted"),
+          "direct resource IDs replace offset-dependent cycling indices")
     check("Stage 81 a refused button does not flash success",
           "public static bool ActionFailed;" in nm81
           and "return !ActionFailed;" in nm81
@@ -2656,16 +2662,11 @@ def main():
           and "BindClick" not in hud89,
           "verbs are registered for the official popup menu, not drawn as uGUI buttons")
 
-    check("Stage 89 trade selectors step both ways",
-          "CycleGiveBack" in menus89 and "CycleGiveBack" in patch89
-          and "CycleTradeTargetBack" in menus89
-          and "Wrap(_giveIndex + dir, CargoIds.Length)" in patch89
-          and "Wrap(at + dir * step, others.Count)" in patch89
-          and "SmallButton(panel, \"◀\"" in menus89
-          and "SmallButton(panel, \"▶\"" in menus89
-          and "NetMenus.CycleGiveBack = null;" in patch89
-          and "NetMenus.CycleTradeTargetBack = null;" in patch89,
-          "one-way cycling made an overshoot cost a full lap")
+    check("Stage 89 trade choices and quantities are directly editable",
+          verified("UI management: trade exposes independent outbound and return numeric inputs")
+          and verified("UI management: trade resource and carrier choices are direct list controls")
+          and verified("Stage 89 independent trade quantities replace cycling presets"),
+          "the explicit selection lists replace both cycling directions")
 
 
     # Stage 90: everything here came out of one real launch log.
@@ -2943,9 +2944,8 @@ def main():
           and "_roomCodeLabel" in pausemenu,
           "the room code stayed on 稍等 and counters froze")
     check("Stage 96 trade rows speak the player's words",
-          "NetRegions.Friendly(CargoIds[_giveIndex])" in patches
-          and "不带回货物" in patches
-          and '"第 " + ((_escortIndex % list.Count) + 1) + " 支"' in patches,
+          verified("UI polish: the complete trade order exposes the exact untruncated recipient")
+          and verified("UI consolidation: inline trade pages retain the full cargo and escort"),
           "res_ ids and squad handles leaked into the draft row")
     check("Stage 96 button feedback is not always 已发送",
           verified("UI art: generic button feedback never claims a remote operation already executed")

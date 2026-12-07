@@ -380,6 +380,7 @@ namespace IFZ.ModPack
         {
             ModPackLog.Shutdown();
             NetDiscovery.Reset();
+            UiGameplayBridge.RemoveAll();
             GameplayPersistence.RemoveAll();
             try { Telemetry.Shutdown(); }
             catch (Exception e) { ModPackLog.Info("telemetry shutdown skipped: " + e.Message); }
@@ -490,6 +491,7 @@ namespace IFZ.ModPack
             }
             SafeTick("net", NetPatches.Tick);
             SafeTick("decision", DecisionPanel.Tick);
+            SafeTick("gameplay-ui", UiGameplayBridge.Tick);
             SafeTick("telemetry", Telemetry.Tick);
             SafeTick("notice", TelemetryNotice.Tick);
             SafeTick("update", AutoUpdate.Tick);
@@ -583,6 +585,7 @@ namespace IFZ.ModPack
                 TradePatches.RemoveAll();
                 MenuInject.RemoveAll();
                 NetPatches.RemoveAll();
+                UiGameplayBridge.RemoveAll();
                 DisturbancePatches.RemoveAll();
                 ContractPatches.RemoveAll();
                 AutoUpdate.Disable();
@@ -689,6 +692,7 @@ namespace IFZ.ModPack
             int overwatch = OverwatchPatches.Apply(_config);
             int trade = TradePatches.Apply(_config);
             int net = NetPatches.Apply(_config);
+            UiGameplayBridge.Apply(_config);
             int nativePanel = NativePanelInject.Apply();
             // The main-menu entry must stay reachable: choosing 单机 used to write
             // Enabled=false, after which the button vanished and the only way back was
@@ -714,7 +718,6 @@ namespace IFZ.ModPack
                 && (_config.Hud == null || !_config.Hud.Enabled))
                 ModPackLog.Warn("faction layer is on but the HUD is off - demands cannot be shown");
             int solar = SolarTermPatches.Apply(_config);
-            if (_config.Hud != null && !_config.Hud.ShowSolarTerm) ModPackHud.SetSolarTerm("");
             ModPackLog.Info("ready | overrides=" + overrides + " patches=" + patches
                             + " gameplay=" + gameplay + " combat=" + combat
                             + " noise=" + noise + " infection=" + infection

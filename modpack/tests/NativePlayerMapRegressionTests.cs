@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using IFZ.ModPack;
 using UnityEngine;
@@ -25,7 +26,21 @@ internal static class NativePlayerMapRegressionTests
         public Color colorRed = new Color(.81f, .13f, .09f);
         public Color colorGreen = new Color(.12f, .72f, .31f);
     }
-    private sealed class Label { public string text { get; set; } }
+    private sealed class Label
+    {
+        public string text { get; set; }
+        public float fontSize { get; set; } = 16;
+        public LabelRect rectTransform = new LabelRect();
+        public int Measures;
+        public UnityEngine.Vector2 GetPreferredValues(string value, float width, float height)
+        {
+            Measures++;
+            float length = 0;
+            foreach (char c in value) length += c > 0x2e80 ? fontSize : fontSize * .55f;
+            return new UnityEngine.Vector2(length, fontSize * 1.4f);
+        }
+    }
+    private sealed class LabelRect { public UnityEngine.Rect rect = new UnityEngine.Rect(0, 0, 700, 32); }
     private sealed class NativeGroup : UnityEngine.Object
     {
         public string Fraction { get; set; } = "Player";
@@ -114,6 +129,15 @@ internal static class NativePlayerMapRegressionTests
         private object _displayedStructure;
         public DisplayPart editNameBtn = new DisplayPart();
         public string Name;
+        public UiArtAuditRegressionTests.UiGo gameObject;
+        public UiArtAuditRegressionTests.UiTransform transform { get { return gameObject.transform; } }
+        public StructureHeader()
+        {
+            var panel = new UiArtAuditRegressionTests.UiGo("Structure panel", new[] { typeof(UiArtAuditRegressionTests.UiRect) });
+            panel.AddComponent(typeof(NativeGameplayModuleRegressionTests.Layout));
+            gameObject = new UiArtAuditRegressionTests.UiGo("Header", new[] { typeof(UiArtAuditRegressionTests.UiRect) });
+            gameObject.transform.parent = panel.transform;
+        }
         public void FillName(string name, Action<string> callback = null) { Name = name; }
         public void ShowModule(NativeStructure structure)
         {
@@ -131,6 +155,14 @@ internal static class NativePlayerMapRegressionTests
     {
         public DisplayObject gameObject = new DisplayObject();
         public DisplayObject cachedGameObject { get { return gameObject; } }
+    }
+    private sealed class StoragePart
+    {
+        public DisplayObject gameObject = new DisplayObject();
+        public bool Bound;
+        public int Closes;
+        public void ShowModule() { Bound = true; }
+        public void OnPanelClose() { Bound = false; Closes++; }
     }
     private sealed class NativeHandler
     {
@@ -251,28 +283,74 @@ internal static class NativePlayerMapRegressionTests
     private sealed class GroupPanel : PanelBase
     {
         private object _group;
-        public PanelHeader header = new PanelHeader();
-        public DisplayPart storagePanel = new DisplayPart();
+        public PanelHeader header;
+        public StoragePart storagePanel = new StoragePart();
+        public UiArtAuditRegressionTests.UiGo gameObject;
         public string Name;
         public bool Arrows = true;
-        public GroupPanel(object group) { _group = group; }
+        public bool IsPanelClose { get { return !gameObject.activeInHierarchy; } }
+        public int Closes;
+        public GroupPanel(object group)
+        {
+            _group = group;
+            gameObject = new UiArtAuditRegressionTests.UiGo("Group panel", new[] { typeof(UiArtAuditRegressionTests.UiRect) });
+            gameObject.AddComponent(typeof(NativeGameplayModuleRegressionTests.Layout));
+            header = new PanelHeader(gameObject);
+        }
         public void FillName(string name) { Name = name; }
-        public void HideNextPrevButtons() { Arrows = false; }
+        public void HideNextPrevButtons()
+        { Arrows = false; header.nextPanelBtn.gameObject.SetActive(false); header.previousPanelBtn.gameObject.SetActive(false); }
         public void Prepare()
-        { storagePanel.gameObject.SetActive(true); Optional("GroupPanelPostfix", this, _group); }
+        { gameObject.SetActive(true); storagePanel.gameObject.SetActive(true); storagePanel.ShowModule(); Optional("GroupPanelPostfix", this, _group); }
+        public void ClosePanel() { Closes++; gameObject.SetActive(false); storagePanel.OnPanelClose(); Optional("GroupPanelClosedPostfix", this); }
         private void PreparePanel(NativeGroup group) { }
         public void SetName(string name)
         { if (Prefix("GroupPanelNamePrefix", this)) ((NativeGroup)_group).GroupName = name; }
         public void Reuse(object group) { _group = group; Prepare(); }
     }
-    private sealed class PanelHeader { public DisplayPart editNameBtn = new DisplayPart(); }
+    private sealed class PanelHeader
+    {
+        public DisplayPart editNameBtn = new DisplayPart(), nextPanelBtn = new DisplayPart(), previousPanelBtn = new DisplayPart();
+        public UiArtAuditRegressionTests.UiGo gameObject;
+        public UiArtAuditRegressionTests.UiTransform transform { get { return gameObject.transform; } }
+        public PanelHeader(UiArtAuditRegressionTests.UiGo panel)
+        {
+            gameObject = new UiArtAuditRegressionTests.UiGo("Header", new[] { typeof(UiArtAuditRegressionTests.UiRect) });
+            gameObject.transform.parent = panel.transform;
+        }
+    }
+
+    private static string Identity(object panelOrHeader)
+    {
+        object header = GameBridge.Member(panelOrHeader, "header") ?? panelOrHeader;
+        object go = GameBridge.Member(header, "gameObject");
+        object parent = GameBridge.Member(GameBridge.Member(go, "transform"), "parent");
+        return string.Join("\n", UiArtAuditRegressionTests.UiGo.All.Where(item => item.activeInHierarchy
+            && ReferenceEquals(item.transform.parent, parent) && item.name.StartsWith("IFZ.ModPack.Identity"))
+            .SelectMany(item => (object[])item.GetComponentsInChildren(typeof(UiArtAuditRegressionTests.Label), true))
+            .Cast<UiArtAuditRegressionTests.Label>().Select(label => label.text));
+    }
 
     private static object Call(string name, params object[] arguments)
-    { return _view.GetMethod(name, Static).Invoke(null, arguments); }
+    { RegisterUiBoundary(); return _view.GetMethod(name, Static).Invoke(null, arguments); }
     private static object Optional(string name, params object[] arguments)
     {
         MethodInfo method = _view.GetMethod(name, Static);
+        RegisterUiBoundary();
         return method == null ? null : method.Invoke(null, arguments);
+    }
+    private static void RegisterUiBoundary()
+    {
+        var resolved = (Dictionary<string, Type>)typeof(ReflectionUtil).GetField("Resolved", Static).GetValue(null);
+        resolved["UnityEngine.GameObject"] = typeof(UiArtAuditRegressionTests.UiGo);
+        resolved["UnityEngine.RectTransform"] = typeof(UiArtAuditRegressionTests.UiRect);
+        resolved["UnityEngine.UI.Image"] = typeof(UiArtAuditRegressionTests.Image);
+        resolved["UnityEngine.UI.Button"] = typeof(UiArtAuditRegressionTests.Button);
+        resolved["TMPro.TextMeshProUGUI"] = typeof(UiArtAuditRegressionTests.Label);
+        resolved["UnityEngine.UI.VerticalLayoutGroup"] = typeof(NativeGameplayModuleRegressionTests.Layout);
+        resolved["UnityEngine.UI.HorizontalLayoutGroup"] = typeof(NativeGameplayModuleRegressionTests.Layout);
+        resolved["UnityEngine.UI.LayoutElement"] = typeof(NativeGameplayModuleRegressionTests.Element);
+        typeof(ReflectionUtil).GetField("_assemblyCount", Static).SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
     }
     private static bool Prefix(string name, params object[] arguments)
     { return !object.Equals(Optional(name, arguments), false); }
@@ -309,6 +387,9 @@ internal static class NativePlayerMapRegressionTests
         var saved = new Dictionary<string, Type>(resolved);
         FieldInfo count = typeof(ReflectionUtil).GetField("_assemblyCount", Static);
         object oldCount = count.GetValue(null);
+        float oldTime = Time.unscaledTime;
+        UnityEngine.Object[] oldScenes;
+        UnityEngine.Resources.All.TryGetValue(typeof(Zenject.SceneContext), out oldScenes);
         try
         {
             resolved["Gameplay.Units.Group"] = typeof(NativeGroup);
@@ -323,8 +404,19 @@ internal static class NativePlayerMapRegressionTests
             resolved["Gameplay.Rebuilding.Structure"] = typeof(NativeStructure);
             resolved["UI.MapIcons.StructureIcon"] = typeof(StructureMarker);
             resolved["UI.InfoPanels.InfoPanelHeader"] = typeof(StructureHeader);
+            resolved["UnityEngine.GameObject"] = typeof(UiArtAuditRegressionTests.UiGo);
+            resolved["UnityEngine.RectTransform"] = typeof(UiArtAuditRegressionTests.UiRect);
+            resolved["UnityEngine.UI.Image"] = typeof(UiArtAuditRegressionTests.Image);
+            resolved["UnityEngine.UI.Button"] = typeof(UiArtAuditRegressionTests.Button);
+            resolved["TMPro.TextMeshProUGUI"] = typeof(UiArtAuditRegressionTests.Label);
+            resolved["UnityEngine.UI.VerticalLayoutGroup"] = typeof(NativeGameplayModuleRegressionTests.Layout);
+            resolved["UnityEngine.UI.HorizontalLayoutGroup"] = typeof(NativeGameplayModuleRegressionTests.Layout);
+            resolved["UnityEngine.UI.LayoutElement"] = typeof(NativeGameplayModuleRegressionTests.Element);
             count.SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
             var distance = new DistanceController();
+            var scene = new Zenject.SceneContext();
+            scene.Container.Values[typeof(DistanceController)] = distance;
+            UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = new UnityEngine.Object[] { scene };
             var cache = (Dictionary<Type, object>)typeof(GameBridge).GetField("Resolved", Static).GetValue(null);
             var cacheAt = (Dictionary<Type, float>)typeof(GameBridge).GetField("ResolvedAt", Static).GetValue(null);
             cache[typeof(DistanceController)] = distance; cacheAt[typeof(DistanceController)] = Time.unscaledTime;
@@ -370,6 +462,7 @@ internal static class NativePlayerMapRegressionTests
                 "the presentation adapter must not restore a saved player profile over a newly assigned NPC");
             pooled.Pointer.SetGroup(pooled);
             var controller = new GroupController();
+            scene.Container.Values[typeof(GroupController)] = controller;
             resolved["Gameplay.Units.Enemy.GroupsController"] = typeof(GroupController);
             cache[typeof(GroupController)] = controller; cacheAt[typeof(GroupController)] = Time.unscaledTime;
             object nativeClick = Optional("SquadClickPrefix", target);
@@ -380,12 +473,21 @@ internal static class NativePlayerMapRegressionTests
             check("Native player map: another player's information panel hides inventory actions and renaming",
                 !panel.storagePanel.gameObject.activeSelf && !panel.Arrows && target.GroupName == "Squad 1"
                     && !panel.header.editNameBtn.gameObject.activeSelf
-                    && panel.Name.Contains("中立") && panel.Name.Contains("Player 1"),
+                    && panel.Name == "Squad 1" && Identity(panel).Contains("中立") && Identity(panel).Contains("Player 1"),
                 "the native squad storage template enables drag, use and discard controls by default");
             panel.Reuse(mine);
             check("Native player map: reused native information panels restore their original edit control",
-                panel.header.editNameBtn.gameObject.activeSelf && panel.storagePanel.gameObject.activeSelf,
+                panel.header.editNameBtn.gameObject.activeSelf && panel.storagePanel.gameObject.activeSelf
+                    && panel.header.nextPanelBtn.gameObject.activeSelf && panel.header.previousPanelBtn.gameObject.activeSelf && panel.storagePanel.Bound,
                 "read-only player details must not disable later native panels");
+            var secondPanel = new GroupPanel(target);
+            secondPanel.header.nextPanelBtn.gameObject.SetActive(false);
+            secondPanel.Prepare();
+            secondPanel.Reuse(npc);
+            check("Native player map: each reused panel restores its exact next and previous visibility",
+                !secondPanel.header.nextPanelBtn.gameObject.activeSelf && secondPanel.header.previousPanelBtn.gameObject.activeSelf
+                    && panel.header.nextPanelBtn.gameObject.activeSelf && panel.header.previousPanelBtn.gameObject.activeSelf,
+                "main and secondary instances cannot share saved native button state");
 
             NetPeerRegistry.Of("p1").Name = "华北联合幸存者总部甲";
             target.GroupName = "东部远征侦察行动队甲";
@@ -399,13 +501,20 @@ internal static class NativePlayerMapRegressionTests
                 firstIdentity + " / " + target.Pointer.unitNameText.text);
             panel.Reuse(target);
             check("Native player map: native details retain the complete player and squad identity",
-                panel.Name.Contains("华北联合幸存者总部乙") && panel.Name.Contains("东部远征侦察行动队甲"),
-                panel.Name);
+                panel.Name == "东部远征侦察行动队甲" && Identity(panel).Contains("华北联合幸存者总部乙") && Identity(panel).Contains("p1"),
+                panel.Name + " / " + Identity(panel));
+            target.Pointer.unitNameText.rectTransform.rect = new UnityEngine.Rect(0, 0, 180, 32);
+            Time.unscaledTime += 1f; Call("Tick");
+            UnityEngine.Vector2 captionSize = target.Pointer.unitNameText.GetPreferredValues(target.Pointer.unitNameText.text, float.PositiveInfinity, float.PositiveInfinity);
+            check("Native player map: the complete map caption is measured against its native TMP rectangle",
+                target.Pointer.unitNameText.Measures > 1 && captionSize.x <= 180 && captionSize.y <= 32,
+                target.Pointer.unitNameText.text + " width=" + captionSize.x + "; the native panel did not reopen");
+            target.Pointer.unitNameText.rectTransform.rect = new UnityEngine.Rect(0, 0, 700, 32);
             NetPact.SetTruce("p0", "p1", false);
             target.Pointer.UpdateState(target); target.Pointer.HighlightIcon();
             Call("Tick");
             check("Native player map: declaring war updates an already open information panel",
-                panel.Name.Contains("敌对") && !panel.header.editNameBtn.gameObject.activeSelf
+                Identity(panel).Contains("敌对") && !panel.header.editNameBtn.gameObject.activeSelf
                     && !panel.storagePanel.gameObject.activeSelf,
                 panel.Name);
             NetPeerRegistry.Of("p1").Name = "Player 1"; target.GroupName = "Squad 1";
@@ -490,8 +599,8 @@ internal static class NativePlayerMapRegressionTests
                     && !target.Pointer.unitNameText.text.Contains("\n") && target.GroupName == originalName,
                 target.Pointer.unitNameText.text);
             check("Native player map: roster changes refresh identity in an already open information panel",
-                panel.Name.Contains("Guest") && !panel.Name.Contains("<b>") && !panel.Name.Contains("\n"),
-                panel.Name);
+                panel.Name == originalName && Identity(panel).Contains("Guest") && !Identity(panel).Contains("<b>") && !Identity(panel).Contains("\n<b>"),
+                panel.Name + " / " + Identity(panel));
             target.GroupName = "Scout"; target.Pointer.NativeNameChange("Scout");
             check("Native player map: native squad renaming retains the current player attribution",
                 target.Pointer.unitNameText.text.Contains("Guest") && target.Pointer.unitNameText.text.Contains("Scout"),
@@ -530,13 +639,46 @@ internal static class NativePlayerMapRegressionTests
             Call("Invalidate"); Call("Tick");
             check("Native player map: a new relation refresh recovers an object after exhausted retries",
                 Same(broken.Pointer.Color, Skin.Instance.dictionaryColors.colorRed), "a new event starts a new bounded cycle");
+            panel.Reuse(target);
+            int storageCloses = panel.storagePanel.Closes;
+            Call("Invalidate"); Call("Tick");
+            check("Native player map: refreshing read-only details does not repeatedly close the same storage binding",
+                panel.storagePanel.Closes == storageCloses && !panel.storagePanel.Bound, "release the foreign resource subscription exactly once");
+            var panelsCanvas = new UiArtAuditRegressionTests.UiGo("Native info panels canvas", new[] { typeof(UiArtAuditRegressionTests.UiRect) });
+            panel.gameObject.transform.parent = panelsCanvas.transform;
+            panelsCanvas.SetActive(false); Time.unscaledTime += 1; Call("Invalidate"); Call("Tick");
+            panelsCanvas.SetActive(true); Time.unscaledTime += 1; Call("Tick");
+            check("Native player map: restoring a hidden native UI layer retains foreign identity and read-only controls",
+                Identity(panel).Contains("p1") && !panel.header.editNameBtn.gameObject.activeSelf
+                    && !panel.header.nextPanelBtn.gameObject.activeSelf && !panel.storagePanel.Bound,
+                "the same panel reappears without another native PreparePanel call");
+            string playerName = NetPeerRegistry.Of("p1").Name;
+            panelsCanvas.SetActive(false);
+            NetPeerRegistry.Of("p1").Name = "界面隐藏期间更新的玩家";
+            Call("Invalidate"); Time.unscaledTime += 1; Call("Tick");
+            panelsCanvas.SetActive(true); Time.unscaledTime += 1; Call("Tick");
+            check("Native player map: a retained hidden panel receives roster changes before it reappears",
+                Identity(panel).Contains("界面隐藏期间更新的玩家"), "hidden identity cannot remain at the previous player's name");
+            NetPeerRegistry.Of("p1").Name = playerName; Call("Invalidate"); Call("Tick");
+            panelsCanvas.SetActive(false); Time.unscaledTime += 1; Call("Tick");
             _active = false; Call("Tick");
             check("Native player map: ending the session restores native markers, names and direction state",
                 Same(target.Pointer.Color, target.GetColor()) && target.Pointer.unitNameText.text == "Scout"
                     && !target.GroupPointerAim.Visible && !target.Pointer.EnemyStack
                     && target.Pointer.status.gameObject.activeSelf && distance.PointerAims.Count == 0,
                 target.Pointer.unitNameText.text);
+            check("Native player map: ending adaptation closes the native panel and releases its subscriptions",
+                !panel.gameObject.activeSelf && panel.Closes > 0 && !panel.storagePanel.Bound
+                    && panel.header.nextPanelBtn.gameObject.activeSelf && panel.header.previousPanelBtn.gameObject.activeSelf,
+                "native ClosePanel must release group, vehicle and storage bindings before reopening");
+            panelsCanvas.SetActive(true); _active = true; panel.Reuse(target); Call("Tick");
+            check("Native player map: a closed adapted panel can bind and display again", !panel.IsPanelClose
+                && !panel.storagePanel.Bound && Identity(panel).Contains("p1"), "opening creates one current identity row");
+            panelsCanvas.SetActive(false); Time.unscaledTime += 1; Call("Tick");
+            int beforeUnload = panel.Closes;
             Call("RemoveAll");
+            check("Native player map: unload closes an open adapted native panel", !panel.gameObject.activeSelf && panel.Closes == beforeUnload + 1 && !panel.storagePanel.Bound,
+                "unload follows the same native lifecycle as leaving the room");
             check("Native player map: teardown removes only its native presentation hooks",
                 HarmonyLib.Harmony.CountFor("ifz.modpack.player-view") == 0, "presentation hooks removed");
             resolved["Gameplay.Units.Group"] = typeof(NativeGroup);
@@ -555,6 +697,9 @@ internal static class NativePlayerMapRegressionTests
             Call("RemoveAll"); resolved.Clear(); foreach (var entry in saved) resolved[entry.Key] = entry.Value;
             count.SetValue(null, oldCount); NetPact.Reset(); NetCoop.Reset(); NetPeerRegistry.ApplyRoster(peers);
             NetPvp.Enabled = pvp;
+            Time.unscaledTime = oldTime;
+            if (oldScenes == null) UnityEngine.Resources.All.Remove(typeof(Zenject.SceneContext));
+            else UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = oldScenes;
             GameBridge.ClearResolveCache();
         }
     }
@@ -584,12 +729,12 @@ internal static class NativePlayerMapRegressionTests
         var header = new StructureHeader(); header.ShowModule(structure);
         check("Native player map: a foreign building uses neutral map coloring and names its actual owner",
             Same(marker.Color, new Color(83f / 85f, .7843137f, .02352941f))
-                && header.Name.Contains("Player 1") && !header.editNameBtn.gameObject.activeSelf,
-            header.Name);
+                && header.Name == "仓库" && Identity(header).Contains("Player 1") && !header.editNameBtn.gameObject.activeSelf,
+            header.Name + " / " + Identity(header));
         NetPact.SetTruce("p0", "p1", false); Call("Tick");
         check("Native player map: diplomacy updates an existing building marker and its open native header",
-            Same(marker.Color, Skin.Instance.dictionaryColors.colorRed) && header.Name.Contains("敌对"),
-            header.Name);
+            Same(marker.Color, Skin.Instance.dictionaryColors.colorRed) && header.Name == "仓库" && Identity(header).Contains("敌对"),
+            header.Name + " / " + Identity(header));
         NetPact.SetTruce("p0", "p1", true);
         _active = false; Call("Tick");
         check("Native player map: leaving restores building colors, native title and editing",

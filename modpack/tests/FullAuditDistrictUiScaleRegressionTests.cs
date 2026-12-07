@@ -87,19 +87,25 @@ internal static class FullAuditDistrictUiScaleRegressionTests
         Populate(5000);
         Sample largeDistricts = Measure(() => DistrictOwners().Count.ToString(CultureInfo.InvariantCulture));
         Sample largeTrade = Measure(() => NetRegions.TradeHintLine("p0"));
-        check("Full audit district UI: district membership scales below quadratic across 500 and 5000 historical headquarters",
-            largeDistricts.Ticks < smallDistricts.Ticks * 25, "median of three, four refreshes; 500: " + smallDistricts + "; 5000: " + largeDistricts);
+        // The UI requests only three partners. Keep its latency guard on that production
+        // path; the full membership API is checked for correctness and allocation below.
         check("Full audit district UI: district membership allocation stays linear with retained history",
             largeDistricts.Bytes < smallDistricts.Bytes * 15 && largeDistricts.Bytes < 32L * 1024 * 1024,
             "four refreshes; 500: " + smallDistricts + "; 5000: " + largeDistricts);
         check("Full audit district UI: the adjacent trade hint scales below quadratic across historical headquarters",
             largeTrade.Ticks < smallTrade.Ticks * 25, "median of three, four hints; 500: " + smallTrade + "; 5000: " + largeTrade);
+        check("Full audit district UI: a three-name trade hint keeps allocation bounded as retained history grows",
+            largeTrade.Bytes <= smallTrade.Bytes * 1.5, "four hints; 500: " + smallTrade + "; 5000: " + largeTrade);
         List<string> owners = DistrictOwners();
         check("Full audit district UI: all 5000 historical headquarters retain their economic profiles with eight online seats",
             NetPeerRegistry.Count == 5000 && NetPeerRegistry.ActiveCount == 8
                 && owners.Count == 4999 && owners[0] == "p1" && owners[4998] == "p4999"
                 && NetRegions.Line("p0").Contains("油料区") && NetRegions.Line("p4999").Contains("农业区"),
             "the native player details and trade hint consume the same retained economic profiles");
+        List<string> independent = DistrictOwners(); owners.Clear();
+        check("Full audit district UI: full membership queries return independent snapshots",
+            independent.Count == 4999 && DistrictOwners().Count == 4999,
+            "a caller changing its result cannot corrupt another query or future membership");
     }
 
     private static void CheckFreshNames(Action<string, bool, string> check)

@@ -62,74 +62,6 @@ namespace IFZ.ModPack
         /// <summary>Trade recipient, independent of the player selected for diplomacy.</summary>
         private static string _tradeCursor = "";
 
-        // The cargo draft is a choice about MY goods, so it lives next to the seat state
-        // rather than in the drawing code. The panel only cycles these values.
-        private static readonly string[] CargoIds =
-        {
-            "res_food_rations", "res_ammo", "res_wood", "res_fuel", "res_drugs"
-        };
-        private static readonly float[] CargoAmounts = { 10f, 20f, 50f, 100f };
-        private static int _giveIndex = 0, _amountIndex = 1, _wantIndex = 0, _escortIndex = 0;
-
-        /// <summary>
-        /// _wantIndex is 0 = "no return cargo", n = CargoIds[n-1]. Compared with the give
-        /// index it sits one slot to the right, which the old check forgot.
-        /// </summary>
-        internal static int Wrap(int value, int count)
-        {
-            if (count <= 0) return 0;
-            int v = value % count;
-            return v < 0 ? v + count : v;
-        }
-
-        private static void StepGive(int dir)
-        {
-            _giveIndex = Wrap(_giveIndex + dir, CargoIds.Length);
-            AvoidSameCargo();
-            NetMenus.Redraw();
-        }
-
-        private static void StepAmount(int dir)
-        {
-            _amountIndex = Wrap(_amountIndex + dir, CargoAmounts.Length);
-            NetMenus.Redraw();
-        }
-
-        private static void StepWant(int dir)
-        {
-            _wantIndex = Wrap(_wantIndex + dir, CargoIds.Length + 1);
-            AvoidSameCargo();
-            NetMenus.Redraw();
-        }
-
-        private static void StepEscort(int dir)
-        {
-            List<int> mine = NetCoop.SquadsOf(_mySeat);
-            if (mine.Count > 0) _escortIndex = Wrap(_escortIndex + dir, mine.Count);
-            NetMenus.Redraw();
-        }
-
-        private static void StepTradeTarget(int dir)
-        {
-            List<string> others = NetPeerRegistry.ActiveOwners();
-            if (others.Count <= 1) return;
-            int at = others.IndexOf(_tradeCursor);
-            if (at < 0) at = dir > 0 ? -1 : 0;
-            for (int step = 1; step <= others.Count; step++)
-            {
-                string candidate = others[Wrap(at + dir * step, others.Count)];
-                if (candidate == _mySeat) continue;
-                NetMenus.SelectTradeTarget(candidate);
-                NetMenus.Redraw();
-                return;
-            }
-        }
-
-        private static void AvoidSameCargo()
-        {
-            if (_wantIndex != 0 && _wantIndex - 1 == _giveIndex)
-                _wantIndex = (_wantIndex + 1) % (CargoIds.Length + 1);
-        }
         /// <summary>Anything within this radius of a base is streamed at full rate.</summary>
         private const float InterestRadius = 300f;
         /// <summary>中距离档的外沿：600 米内每 2 tick 发一次。</summary>
@@ -163,6 +95,7 @@ namespace IFZ.ModPack
             public string Confirmation;
             public float SentAt;
             public byte Kind;
+            public byte[] Payload;
         }
         private const int MaxPendingOrders = 256;
         private const float OrderAckTimeout = 30f;
@@ -488,6 +421,9 @@ namespace IFZ.ModPack
             // Session commands live in the pause menu, not on Alt+ letters.
             NetMenus.SessionActive = delegate { return SessionActive; };
             NetMenus.ConnectionPending = delegate { return ConnectionPending; };
+            NetMenus.CommandsReady = delegate { return _hosting || GuestCommandsReady; };
+            NetMenus.CommandPending = HasPendingCommand;
+            NetMenus.ConnectionStage = ConnectionStageLine;
             NetMenus.Hosting = delegate { return _hosting; };
             NetMenus.MySeat = delegate { return _mySeat; };
             NetMenus.IdentityCode = delegate { return !_hosting && _session != null && _session.Active ? _session.IdentityCode : ""; };
@@ -689,18 +625,6 @@ namespace IFZ.ModPack
                 else Refuse("未能写入剪贴板。请手动分享邀请：" + text, 10f);
             };
             NetMenus.ScoreLine = delegate { return _hosting ? NetWar.ScoreLine() : _remoteWarLine ?? "战功：等待房主同步"; };
-            // Both directions for every selector, so overshooting costs one click, not a
-            // full lap through the list. The button pair is wired in NetMenus.
-            NetMenus.CycleGive = delegate { StepGive(1); };
-            NetMenus.CycleGiveBack = delegate { StepGive(-1); };
-            NetMenus.CycleAmount = delegate { StepAmount(1); };
-            NetMenus.CycleAmountBack = delegate { StepAmount(-1); };
-            NetMenus.CycleWant = delegate { StepWant(1); };
-            NetMenus.CycleWantBack = delegate { StepWant(-1); };
-            NetMenus.CycleEscort = delegate { StepEscort(1); };
-            NetMenus.CycleEscortBack = delegate { StepEscort(-1); };
-            NetMenus.CycleTradeTarget = delegate { StepTradeTarget(1); };
-            NetMenus.CycleTradeTargetBack = delegate { StepTradeTarget(-1); };
             NetMenus.NetWarSiegeLine = delegate { return _hosting ? NetWar.SiegeLine(_mySeat) : _remoteSiegeLine ?? ""; };
             NetMenus.TradeStatus = delegate { return _hosting ? LocalTradeStatus() : _remoteTradeLine ?? "等待房主同步车队状态"; };
             NetMenus.TradeOffers = delegate { return NetTradeProtocol.Snapshot(_mySeat, _hosting); };
@@ -713,41 +637,25 @@ namespace IFZ.ModPack
                 else PushNotice(decision == NetTradeConsent.Decision.Accept ? "已接受贸易，车队出发。"
                     : decision == NetTradeConsent.Decision.Reject ? "已拒绝贸易。" : "已撤回贸易提案。", 8f);
             };
-            NetMenus.TradeSelection = delegate
+            NetMenus.SubmitTrade = delegate(NetMenus.TradeTerms draft)
             {
-                return new NetMenus.TradeFields
-                {
-                    Recipient = TradeTargetLabel(),
-                    Cargo = NetRegions.Friendly(CargoIds[_giveIndex]),
-                    Amount = CargoAmounts[_amountIndex].ToString("0"),
-                    ReturnCargo = _wantIndex == 0 ? "不带回货物" : NetRegions.Friendly(CargoIds[_wantIndex - 1]) + " ×10",
-                    Escort = EscortLabel()
-                };
+                if (draft == null || HasPendingCommand(NetCmd.Trade)) return false;
+                NetMessage command = NetCmd.EncTrade(draft.Recipient, draft.Give, draft.GiveAmount,
+                    draft.Want, draft.WantAmount, draft.Escort, NextId());
+                bool sent = Issue(command);
+                if (sent && _hosting) PushNotice("贸易提案已发给 " + NetPeerRegistry.NameOf(draft.Recipient) + "，等待对方接受。", 10f);
+                return sent;
             };
-            NetMenus.SendConvoy = delegate
+            NetMenus.TradeResources = TradeResourceChoices;
+            NetMenus.TradeCarriers = TradeCarrierChoices;
+            NetMenus.TradeStock = delegate(string resource)
             {
-                if (string.IsNullOrEmpty(_tradeCursor) || _tradeCursor == _mySeat)
-                {
-                    Refuse("先在「贸易」页选一个收货人");
-                    return;
-                }
-                List<int> escortList = NetCoop.SquadsOf(_mySeat);
-                int escort = escortList.Count == 0 ? 0 : escortList[_escortIndex % escortList.Count];
-                string want = _wantIndex == 0 ? "" : CargoIds[_wantIndex - 1];
-                if (want == CargoIds[_giveIndex])
-                {
-                    Refuse("回程货不能和装车货是同一种");
-                    return;
-                }
-                NetMessage cmd = NetCmd.EncTrade(_tradeCursor,
-                    CargoIds[_giveIndex], CargoAmounts[_amountIndex],
-                    want, want == "" ? 0f : 10f, escort, NextId());
-                if (!_hosting) { Issue(cmd); return; }
-                string res = RunLocal(cmd);
-                string who = NetPeerRegistry.NameOf(_tradeCursor);
-                if (!string.IsNullOrEmpty(res)) { Refuse(res, 10f); return; }
-                PushNotice("贸易提案已发给 " + who + "，等待对方接受。", 10f);
+                if (!_hosting && !_purseSeen) return null;
+                string keep = NetTreasury.CurrentOwner;
+                try { NetTreasury.Enter(_mySeat); float quantity; return NetTreasury.TryGet(resource, out quantity) ? (float?)quantity : null; }
+                finally { NetTreasury.Enter(keep); }
             };
+            NetMenus.TradeCapacity = delegate { return GameplayPresentation.TradeCapacity(_mySeat); };
             NetMenus.RecallConvoy = delegate
             {
                 NetMessage cmd = NetCmd.EncRecallConvoy(NextId());
@@ -772,7 +680,11 @@ namespace IFZ.ModPack
                 BroadcastRoster();
                 ModPackLog.Info("kicked " + owner);
             };
-            NetMenus.RestoreLegacyColony = delegate { ShowLegacyRecovery(null, 0, _roomGeneration); };
+            NetMenus.RestoreLegacyColony = delegate
+            {
+                int generation = _roomGeneration;
+                NetMenus.OpenRecovery(owner => ShowLegacyRecovery(owner, 0, generation));
+            };
             NetMenus.Ban = delegate(string owner)
             {
                 if (!_hosting) { Refuse("只有房主能封禁"); return; }
@@ -1085,6 +997,9 @@ namespace IFZ.ModPack
             NetConstructionOrders.RemoveAll();
             NetMenus.SessionActive = null;
             NetMenus.ConnectionPending = null;
+            NetMenus.CommandsReady = null; NetMenus.CommandPending = null; NetMenus.ConnectionStage = null;
+            NetMenus.SubmitTrade = null; NetMenus.TradeResources = NetMenus.TradeCarriers = null;
+            NetMenus.TradeStock = null; NetMenus.TradeCapacity = null;
             NetMenus.RunSelfTest = null;
             NetMenus.StatusLine = null;
             NetMenus.IdentityCode = null;
@@ -1101,19 +1016,7 @@ namespace IFZ.ModPack
             NetMenus.LeaveAlliance = null;
             NetMenus.SelectTradeTarget = null;
             NetMenus.TradeTarget = null;
-            NetMenus.SendConvoy = null;
             NetMenus.RecallConvoy = null;
-            NetMenus.CycleGive = null;
-            NetMenus.CycleGiveBack = null;
-            NetMenus.CycleAmount = null;
-            NetMenus.CycleAmountBack = null;
-            NetMenus.CycleWant = null;
-            NetMenus.CycleWantBack = null;
-            NetMenus.CycleEscort = null;
-            NetMenus.CycleEscortBack = null;
-            NetMenus.CycleTradeTarget = null;
-            NetMenus.CycleTradeTargetBack = null;
-            NetMenus.TradeSelection = null;
             NetMenus.NetWarSiegeLine = null;
             NetMenus.TradeStatus = null;
             NetMenus.TradeOffers = null;
@@ -1768,6 +1671,91 @@ namespace IFZ.ModPack
         private static bool Issue(NetMessage cmd)
         { return IssueWithFeedback(cmd, CommandConfirmation(cmd)); }
 
+        internal static bool HasPendingCommand(byte kind)
+        {
+            foreach (PendingOrder pending in _pendingOrders.Values) if (pending.Kind == kind) return true;
+            return false;
+        }
+
+        private static bool IsMenuCommand(byte kind)
+        {
+            return kind == NetCmd.Trade || kind == NetCmd.TradeDecision || kind == NetCmd.Contribute
+                || kind == NetCmd.Gift || kind == NetCmd.TruceSeat || kind == NetCmd.OfferAlliance
+                || kind == NetCmd.AcceptAlliance || kind == NetCmd.LeaveAlliance || kind == NetCmd.RecallConvoy
+                || kind == NetCmd.GameplayAction || kind == NetCmd.FactionDecision || kind == NetCmd.InspectPerson;
+        }
+
+        private static bool SameCommand(byte[] left, byte[] right)
+        {
+            if (left == null || right == null || left.Length != right.Length) return false;
+            for (int i = 2; i < left.Length; i++) if (left[i] != right[i]) return false;
+            return true;
+        }
+
+        internal static string ConnectionStageLine()
+        {
+            if (_hosting) return "房间已开放，等待其他玩家加入。";
+            if (_guestRecovery && !_reconnectAllowed) return "连接已中断，当前世界已暂停。请回主菜单重新加入。";
+            if (_session == null) return _reconnectAllowed ? "正在等待重连房主。" : "正在建立与房主的连接。";
+            if (_session.AwaitingRoomApproval) return "已找到房间，等待你确认房间信息。";
+            if (_session.Phase == NetPhase.Linking) return "正在建立连接。";
+            if (_session.Phase == NetPhase.Handshaking) return "连接已建立，正在核对身份与版本。";
+            if (_session.Phase == NetPhase.Dropped) return "连接已断开。";
+            if (_session.CityOffered && !_guestReadySent) return "身份已确认，正在加载房主的城市。";
+            if (!_session.WorldSynchronized) return "城市已加载，正在接收房主的初始世界状态。";
+            if (NetHeadquarters.Pending) return "世界已同步，正在等待房主确认你的总部。";
+            return NetBases.Of(_mySeat) == null ? "世界已同步，请选择并确认自己的总部。" : "总部已确认，已进入房间。";
+        }
+
+        private static List<NetMenus.ManagementChoice> TradeResourceChoices()
+        {
+            var ids = new HashSet<string>(NetTreasury.Resources, StringComparer.Ordinal);
+            Type type = ReflectionUtil.FindType("Gameplay.GameResources.ResourceID");
+            if (type != null && type.IsEnum)
+                foreach (string id in Enum.GetNames(type)) if (id.StartsWith("res_", StringComparison.Ordinal)) ids.Add(NetTreasury.CanonicalId(id));
+            var keys = new List<string>(ids); keys.Sort(StringComparer.Ordinal);
+            var choices = new List<NetMenus.ManagementChoice>();
+            foreach (string key in keys) choices.Add(new NetMenus.ManagementChoice { Key = key, Label = NetRegions.Friendly(key) });
+            return choices;
+        }
+
+        private static List<NetMenus.ManagementChoice> TradeCarrierChoices()
+        {
+            var choices = new List<NetMenus.ManagementChoice>();
+            foreach (int handle in NetCoop.SquadsOf(_mySeat))
+            {
+                object group = _hosting ? NetHost.GroupByHandle(handle) : NetGroups.ByHandle(handle);
+                if (!GameBridge.Alive(group)) continue;
+                string name = GameBridge.Member(group, "Name") as string;
+                bool busy = false;
+                foreach (NetTrade.Convoy convoy in NetTrade.All) if (convoy.Handle == handle) { busy = true; break; }
+                choices.Add(new NetMenus.ManagementChoice { Key = handle.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    Label = (string.IsNullOrWhiteSpace(name) ? "小队 " + handle : UiText.StripTags(name)) + (busy ? " · 运输中" : ""), Enabled = !busy });
+            }
+            return choices;
+        }
+
+        internal static bool RequestPersonDetails(string id)
+        {
+            if (!GuestCommandsReady || string.IsNullOrEmpty(id) || id.Length > 128) return false;
+            return IssueWithFeedback(NetCmd.EncInspectPerson(id, NextId()), null, false);
+        }
+
+        internal static void SubmitGameplayAction(object group, byte action)
+        {
+            if (WorldAuthority)
+            {
+                string owner = SessionActive ? _mySeat : GameplayColonies.LocalOwner;
+                string refusal = action == 2 ? GameplayPresentation.ExecuteRepair(owner) : GameplayPresentation.ExecuteSquad(owner, group, action);
+                NetMenus.ActionFailed = refusal != null;
+                return;
+            }
+            if (HasPendingCommand(NetCmd.GameplayAction)) { Refuse("这项操作正在等待房主确认。"); return; }
+            int handle = action == 2 ? 0 : _hosting ? NetHost.HandleOf(group) : NetGroups.HandleOf(group);
+            if (action != 2 && handle <= 0) { Refuse("小队身份尚未同步，请稍后重试。"); return; }
+            IssueWithFeedback(NetCmd.EncGameplayAction(action, handle, NextId()), "殖民地操作已处理。", false);
+        }
+
         private static string CommandConfirmation(NetMessage cmd)
         {
             if (cmd == null || cmd.Payload == null || cmd.Payload.Length < 3) return null;
@@ -1792,6 +1780,7 @@ namespace IFZ.ModPack
                 case NetCmd.SquadAttack: return "攻击命令已接受。";
                 case NetCmd.ClaimBase: return "总部已确认，正在同步你的基地。";
                 case NetCmd.FactionDecision: return "派系答复已处理。";
+                case NetCmd.GameplayAction: return "殖民地操作已处理。";
                 case NetCmd.Gift: return NetRegions.Friendly(r.Text()) + "已送出。";
                 default: return null;
             }
@@ -1836,10 +1825,14 @@ namespace IFZ.ModPack
             }
             ExpirePendingOrders();
             ushort request = new NetReader(cmd.Payload).U16();
+            byte commandKind = NetCmd.KindOf(cmd.Payload);
+            foreach (PendingOrder pending in _pendingOrders.Values)
+                if (IsMenuCommand(commandKind) && SameCommand(pending.Payload, cmd.Payload))
+                { Refuse("这项操作已提交，正在等待房主确认。", 8f); return false; }
             if (request == 0 || _pendingOrders.ContainsKey(request) || _pendingOrders.Count >= MaxPendingOrders)
             { Refuse("尚有操作等待房主处理，请稍后再试。"); return false; }
             _pendingOrders.Add(request, new PendingOrder
-                { Confirmation = confirmation, SentAt = Time.unscaledTime, Kind = NetCmd.KindOf(cmd.Payload) });
+                { Confirmation = confirmation, SentAt = Time.unscaledTime, Kind = commandKind, Payload = (byte[])cmd.Payload.Clone() });
             // act here first when the order only moves our own troops: waiting a round
             // trip for your own soldiers to start walking is pure loss, and the host
             // receives the very same order and stays the arbiter.
@@ -2822,7 +2815,6 @@ namespace IFZ.ModPack
             NetAssetVision.Reset();
             NetTradeConsent.Reset();
             NetTradeProtocol.Reset();
-            _tradeIncoming.Clear();
             NetHorde.ResetRoomTransient(_guestRecovery, _hosting);
             NetCombat.Reset();
             NetVision.ResetSession();
@@ -2831,7 +2823,6 @@ namespace IFZ.ModPack
             if (clearInteraction)
             {
                 _tradeCursor = "";
-                _giveIndex = _wantIndex = _escortIndex = 0; _amountIndex = 1;
                 NetChat.Reset();
                 NetMenus.ResetRoom();
             }
@@ -3127,7 +3118,7 @@ namespace IFZ.ModPack
             {
                 if (_hosting || !ReferenceEquals(_session, s)) return;
                 string notice = NetTradeProtocol.Receive(message, _mySeat);
-                ObserveTradeOffers(NetTradeProtocol.Snapshot(_mySeat, false));
+                NetMenus.SynchronizeTasks(true);
                 if (!string.IsNullOrEmpty(notice)) PushNotice(notice, 12f);
             };
             // The roster is what lets a guest name other players, know which squad belongs
@@ -3176,6 +3167,8 @@ namespace IFZ.ModPack
             s.OnCombat += delegate(NetMessage m) { NetCombat.Apply(NetCmd.DecCombat(m.Payload)); };
             s.OnGameplayState += delegate(NetMessage m)
             { if (!_hosting && ReferenceEquals(_session, s)) NetGameplay.Apply(m.Payload); };
+            s.OnPersonState += delegate(NetMessage m)
+            { if (!_hosting && ReferenceEquals(_session, s)) NetGameplay.ApplyPerson(m.Payload); };
             s.OnGroups += delegate(NetMessage m) { NetHorde.ApplyPhysicalGroups(m.Payload); };
             s.OnWave += delegate(NetMessage m) { NetHorde.ApplyWaveMessage(m); };
             s.OnSnapshot += delegate(NetMessage m)
@@ -3225,6 +3218,17 @@ namespace IFZ.ModPack
                     if (ack.Bool()) BroadcastRoster();
                 }
                 s.SendTo(result);
+                if (kind == NetCmd.InspectPerson && result != null)
+                {
+                    var reply = new NetReader(result.Payload); reply.U16();
+                    if (reply.Bool())
+                    {
+                        var query = new NetReader(m.Payload); query.U16(); query.U8();
+                        NetMessage person = NetGameplay.EncodePerson(owner, query.Text());
+                        if (person != null) s.SendTo(person);
+                    }
+                }
+                if (kind == NetCmd.GameplayAction) NetGameplay.Send(s, owner, true);
                 if (kind == NetCmd.FactionDecision) NetGameplay.Send(s, owner, true);
             };
             s.OnCmdResult += delegate(NetMessage m)
@@ -3253,7 +3257,7 @@ namespace IFZ.ModPack
                     PushNotice(friendly);
                 }
                 else if (pending.Confirmation != null)
-                    PushNotice("房主已确认：" + pending.Confirmation, 8f);
+                    PushNotice("房主已确认：" + (pending.Kind == NetCmd.GameplayAction ? detail : pending.Confirmation), 8f);
             };
             s.OnPeerLeft += delegate(string reason)
             {
@@ -3447,22 +3451,6 @@ namespace IFZ.ModPack
         /// and defeat verdict have a starting point. The guest base is added when its
         /// claim order arrives.
         /// </summary>
-        private static string EscortLabel()
-        {
-            List<int> list = NetCoop.SquadsOf(_mySeat);
-            if (list.Count == 0) return "自动";
-            // A squad handle is an internal id; the player counts squads, not handles.
-            return "第 " + ((_escortIndex % list.Count) + 1) + " 支";
-        }
-
-        private static string TradeTargetLabel()
-        {
-            return string.IsNullOrEmpty(_tradeCursor) ? "未选"
-                                                      : NetPeerRegistry.NameOf(_tradeCursor);
-        }
-
-        private static readonly HashSet<string> _tradeIncoming = new HashSet<string>(StringComparer.Ordinal);
-
         private static bool TradePeerReady(string owner)
         {
             if (!_hosting || string.IsNullOrEmpty(owner)) return false;
@@ -3479,20 +3467,10 @@ namespace IFZ.ModPack
             NetTradeConsent.OnChanged = RefreshTradeOffers;
         }
 
-        private static void ObserveTradeOffers(List<NetTradeConsent.OfferSnapshot> offers)
-        {
-            bool incoming = false; var current = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var offer in offers)
-                if (offer.Target == _mySeat)
-                { current.Add(offer.Id); if (!_tradeIncoming.Contains(offer.Id)) incoming = true; }
-            _tradeIncoming.Clear(); foreach (string id in current) _tradeIncoming.Add(id);
-            if (incoming) PushNotice("收到新的贸易提案，请在联机「贸易」页查看并答复。", 12f);
-        }
-
         private static void RefreshTradeOffers()
         {
             if (!_hosting) return;
-            ObserveTradeOffers(NetTradeConsent.SnapshotFor(_mySeat));
+            NetMenus.SynchronizeTasks(true);
             foreach (string owner in NetRoom.Owners)
             {
                 NetSession session = NetRoom.SessionOf(owner);
@@ -3940,6 +3918,12 @@ namespace IFZ.ModPack
             return new NetCmd.Env
             {
                 HostAuthority = hostAuthority,
+                CanInspectPerson = delegate(string id) { return NetGameplay.EncodePerson(NetCoop.CurrentOwner, id) != null; },
+                GameplayAction = delegate(byte action, object target)
+                {
+                    return action == 2 ? GameplayPresentation.ExecuteRepair(NetCoop.CurrentOwner)
+                        : GameplayPresentation.ExecuteSquad(NetCoop.CurrentOwner, target, action);
+                },
                 ResolveGroup = delegate(int handle) { return NetHost.GroupByHandle(handle); },
                 GroundMove = NetWorld.MoveGround,
                 ResolvePlayerHq = delegate { return NetHost.PlayerHq(); },
@@ -4007,6 +3991,8 @@ namespace IFZ.ModPack
         {
             if (string.IsNullOrEmpty(text)) return;
             NetMenus.ShowRoomFeedback(text, seconds);
+            NetMenus.ReceiveMessage("联机提示", text, "notice", "");
+            NativeMessageEntry.ShowNotice("联机提示", text);
             _notice = text;
             _noticeUntil = Time.unscaledTime + Mathf.Max(1f, seconds);
             // 状态行走官方时钟 Tooltip：玩家得把鼠标移上去才会看到。重要且需要
@@ -4203,9 +4189,8 @@ namespace IFZ.ModPack
             string line = NetView.HudLine(SessionActive, PeerName,
                 _session == null ? -1f : _session.RttMs, NetPact.AtPeace,
                 _hosting, NetBases.Count > 0 ? NetBases.Line() : "");
-            if (NetCoop.Armed) line += " · " + (_hosting ? NetTreasury.Line() : GuestPurseLine());
-            if (NetBuild.SiteCount > 0) line += " · 工地 " + NetBuild.SiteCount;
-            if (NetHorde.Line().Length > 0) line += " · 尸潮 " + NetHorde.Line();
+            int unread = NetMenus.UnreadCount();
+            if (unread > 0) line += " · 未读 " + unread;
 
             // Line two: only what needs attention right now.
             string alert = NoticeLine();

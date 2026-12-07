@@ -1,0 +1,561 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Reflection;
+using IFZ.ModPack;
+
+internal static class GameplayPresentationRegressionTests
+{
+    private const BindingFlags All = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+
+    private static object Call(Type type, string name, params object[] args)
+    {
+        if (type == null) return null;
+        foreach (MethodInfo method in type.GetMethods(All))
+            if (method.Name == name && method.GetParameters().Length == args.Length)
+                return method.Invoke(null, args);
+        return null;
+    }
+
+    public static void Run(Action<string, bool, string> check)
+    {
+        SolarVisibility(check);
+        FactionFacts(check);
+        PersonDetails(check);
+        ColonyHistory(check);
+        ColonyWeatherDisabled(check);
+        GuestSnapshots(check);
+        GuestTooltipLifecycle(check);
+        SquadFacts(check);
+        ActionOutcomes(check);
+        RepairOutcomes(check);
+        EventDelivery(check);
+        OutcomeNotifications(check);
+        SessionLifecycle(check);
+        HostPersonOwnership(check);
+    }
+
+    private static void SolarVisibility(Action<string, bool, string> check)
+    {
+        ModPackHud.RemoveAll();
+        try
+        {
+            ModPackHud.Apply(new HudSection { ShowSolarTerm = false });
+            ModPackHud.SetSolarTerm("立冬 | 农作物生长 80%");
+            check("UI gameplay solar: hidden preference survives a later calendar refresh",
+                Array.IndexOf(ModPackHud.ClockRows(), "立冬 | 农作物生长 80%") < 0
+                    && !ModPackHud.Combine().Contains("立冬"), "final presentation must filter the latest simulation sample");
+            ModPackHud.Apply(new HudSection { ShowSolarTerm = true });
+            check("UI gameplay solar: re-enabling restores the retained current term",
+                Array.IndexOf(ModPackHud.ClockRows(), "立冬 | 农作物生长 80%") >= 0,
+                "a display toggle must not clear the simulation sample");
+            ModPackHud.SetStatus("日常摘要");
+            ModPackHud.SetDamageLine("破损 2 处");
+            ModPackHud.SetMoraleLine("士气平稳");
+            ModPackHud.SetDecoyLine("诱饵运作中");
+            ModPackHud.SetNetLine("联机正常\n聊天通知");
+            string addon = NativePanelInject.BuildAddon();
+            check("UI gameplay clock: retains one summary and one priority alert without every subsystem row",
+                addon.Split('\n').Length <= 3 && addon.Contains("破损 2 处"), addon);
+        }
+        finally { ModPackHud.RemoveAll(); ModPackHud.Apply(new HudSection()); }
+    }
+
+    private static void FactionFacts(Action<string, bool, string> check)
+    {
+        string body = Call(typeof(FactionControl), "DemandBody", Faction.Soldiers, 0.22f,
+            new FactionSection(), 10, 0) as string ?? "";
+        check("UI gameplay faction: demand names actual loyalty, cost and refusal rule",
+            body.Contains("22%") && body.Contains("25") && body.Contains("弹药")
+                && body.Contains("30%") && body.Contains("27.3%") && body.Contains("12%")
+                && !body.Contains("见底") && !body.Contains("搬走") && !body.Contains("不出墙"), body);
+    }
+
+    private static void PersonDetails(Action<string, bool, string> check)
+    {
+        Type presentation = typeof(NetGameplay).Assembly.GetType("IFZ.ModPack.GameplayPresentation");
+        var person = new Gameplay.Units.Characters.Character("Player") { Id = "presentation-person" };
+        InfectionControl.Reset(); VeterancyControl.Reset(); SpecControl.Reset();
+        try
+        {
+            Call(presentation, "Apply", new ModPackConfig());
+            InfectionControl.Infect(person.Health, person, 0.35f, GameBridge.Now, 0f,
+                GameBridge.HourSeconds, new InfectionSection());
+            VeteranState veteran = VeterancyControl.Ensure(person.Health, person);
+            veteran.Kills = 9; veteran.Rank = 2; veteran.Stress = 40f;
+            veteran.ShellShockUntil = GameBridge.Now + 10f;
+            SpecControl.Ensure(person.Health, person).Role = (int)SpecRole.Anchor;
+            string body = Call(presentation, "PersonSummary", person) as string ?? "";
+            check("UI gameplay person: exposes infection, treatment, rank, stress and specialization",
+                body.Contains("35%") && body.Contains("药品") && body.Contains("等级 2")
+                    && body.Contains("压力 40") && body.Contains("休克") && body.Contains("坚守"), body);
+            int before = VeterancyControl.Tracked;
+            var untouched = new Gameplay.Units.Characters.Character("Player") { Id = "untracked-person" };
+            Call(presentation, "PersonSummary", untouched);
+            check("UI gameplay person: inspection does not add people to gameplay ledgers",
+                VeterancyControl.Tracked == before && SpecControl.Tracked == 1 && InfectionControl.Count == 1,
+                "read-only UI must not call Ensure or alter combat progression");
+            string rejected = Call(presentation, "PersonSummary", new Gameplay.Units.Characters.Character("Enemy")) as string ?? "";
+            check("UI gameplay person: native foreign tooltip reveals no private ledgers",
+                rejected.Length == 0, rejected);
+        }
+        finally
+        {
+            Call(presentation, "RemoveAll"); InfectionControl.Reset(); VeterancyControl.Reset(); SpecControl.Reset();
+        }
+    }
+
+    private static void ColonyHistory(Action<string, bool, string> check)
+    {
+        Type presentation = typeof(NetGameplay).Assembly.GetType("IFZ.ModPack.GameplayPresentation");
+        Call(presentation, "Apply", new ModPackConfig());
+        try
+        {
+            for (int i = 0; i < 45; i++) Call(presentation, "RecordEvent", "p0", "事件 " + i, "结果 " + i, 0f);
+            string history = Call(presentation, "ColonySection", "p0", 4) as string ?? "";
+            check("UI gameplay colony: recent history retains forty outcomes in newest-first order",
+                history.Contains("事件 44") && history.Contains("事件 5") && !history.Contains("事件 4\n")
+                    && history.IndexOf("事件 44", StringComparison.Ordinal) < history.IndexOf("事件 5", StringComparison.Ordinal), history);
+            string food = Call(presentation, "ColonySection", "p0", 0) as string ?? "";
+            check("UI gameplay colony: unavailable settlement remains explicit rather than pretending full food",
+                food.Contains("尚未") || food.Contains("口粮"), food);
+            NetMessage encoded = NetGameplay.Encode("p0");
+            check("UI gameplay colony: authority view and history are carried in the owner packet",
+                encoded.Payload.Length > 600, "versioned extension must include the actual recorded outcomes");
+        }
+        finally { Call(presentation, "RemoveAll"); }
+    }
+
+    private static void GuestSnapshots(Action<string, bool, string> check)
+    {
+        Type presentation = typeof(NetGameplay).Assembly.GetType("IFZ.ModPack.GameplayPresentation");
+        FieldInfo guest = typeof(NetPatches).GetField("_guestReadySent", All);
+        FieldInfo hosting = typeof(NetPatches).GetField("_hosting", All);
+        FieldInfo seat = typeof(NetPatches).GetField("_mySeat", All);
+        object oldGuest = guest.GetValue(null), oldHosting = hosting.GetValue(null), oldSeat = seat.GetValue(null);
+        float oldTime = UnityEngine.Time.unscaledTime;
+        FieldInfo requests = presentation == null ? null : presentation.GetField("RequestPerson", All);
+        object oldRequests = requests == null ? null : requests.GetValue(null);
+        try
+        {
+            hosting.SetValue(null, false); guest.SetValue(null, false); seat.SetValue(null, "p0");
+            Call(presentation, "Apply", new ModPackConfig());
+            RationingState.ApplyRemote("p0", 2, 1.5f, 12, 3);
+            NetMessage good = NetGameplay.Encode("p0");
+            guest.SetValue(null, true);
+            bool applied = NetGameplay.Apply(good.Payload);
+            byte[] broken = new byte[good.Payload.Length - 1]; Array.Copy(good.Payload, broken, broken.Length);
+            broken[7] = 0;
+            bool rejected = !NetGameplay.Apply(broken);
+            check("UI gameplay colony: malformed extension cannot partially replace an accepted private snapshot",
+                presentation != null && applied && rejected && RationingState.Level == 2 && RationingState.LastCitizens == 12,
+                "truncated tail contains a different legacy ration level and must commit neither half");
+            check("UI gameplay colony: guest view rejects another seat's private colony",
+                ((string)Call(presentation, "ColonySection", "p1", 0) ?? "").Contains("自己的"),
+                "view routing cannot expose another owner's economy");
+            int sent = 0;
+            if (requests != null) requests.SetValue(null, new Func<string, bool>(id => { sent++; return true; }));
+            UnityEngine.Time.unscaledTime = 20f;
+            var person = new Gameplay.Units.Characters.Character("Player") { Id = "guest-person" };
+            string waiting = Call(presentation, "PersonSummary", person) as string ?? "";
+            for (int i = 0; i < 5; i++) Call(presentation, "PersonSummary", person);
+            byte[] answer = new NetWriter().U8(1).Text("p0").Text("guest-person").Text("感染严重度 64%；老兵等级 3").Build();
+            bool accepted = (bool?)(Call(presentation, "ApplyPerson", answer)) ?? false;
+            string details = Call(presentation, "PersonSummary", person) as string ?? "";
+            check("UI gameplay person: guest waits for and displays authority rather than reading empty local combat ledgers",
+                waiting.Contains("查询") && accepted && details.Contains("64%") && details.Contains("等级 3") && sent == 1,
+                "repeated native tooltip refreshes share one bounded request");
+            byte[] foreign = new NetWriter().U8(1).Text("p1").Text("guest-person").Text("foreign secret").Build();
+            byte[] unsolicited = new NetWriter().U8(1).Text("p0").Text("not-requested").Text("secret").Build();
+            bool foreignAccepted = (bool?)(Call(presentation, "ApplyPerson", foreign)) ?? false;
+            bool unsolicitedAccepted = (bool?)(Call(presentation, "ApplyPerson", unsolicited)) ?? false;
+            check("UI gameplay person: wrong-seat and unsolicited responses leave the accepted own-person detail intact",
+                presentation != null && !foreignAccepted && !unsolicitedAccepted
+                    && ((string)Call(presentation, "PersonSummary", person) ?? "").Contains("64%"), "private cache validates recipient and request identity");
+            for (int i = 0; i < 100; i++) Call(presentation, "PersonSummary",
+                new Gameplay.Units.Characters.Character("Player") { Id = "bounded-person-" + i });
+            check("UI gameplay person: a burst of tooltip identities is capped at eight outbound requests per second",
+                sent == 8, "sent=" + sent);
+        }
+        finally
+        {
+            Call(presentation, "RemoveAll");
+            if (requests != null) requests.SetValue(null, oldRequests);
+            guest.SetValue(null, oldGuest); hosting.SetValue(null, oldHosting); seat.SetValue(null, oldSeat);
+            UnityEngine.Time.unscaledTime = oldTime; RationingState.Reset(); NetGameplay.Disconnect();
+        }
+    }
+
+    private static void ColonyWeatherDisabled(Action<string, bool, string> check)
+    {
+        Type presentation = typeof(NetGameplay).Assembly.GetType("IFZ.ModPack.GameplayPresentation");
+        var fields = new Dictionary<FieldInfo, object>();
+        foreach (Type type in new[] { typeof(EnvironmentModel), typeof(LogisticsPatches) })
+            foreach (FieldInfo field in type.GetFields(All))
+                if (!field.IsInitOnly && !field.IsLiteral) fields[field] = field.GetValue(null);
+        try
+        {
+            var config = new ModPackConfig { Weather = new WeatherSection { Enabled = false } };
+            Call(presentation, "Apply", config);
+            typeof(LogisticsPatches).GetField("_applied", All).SetValue(null, true);
+            typeof(LogisticsPatches).GetField("_s", All).SetValue(null, config.Logistics);
+            typeof(LogisticsPatches).GetField("_weatherEnabled", All).SetValue(null, false);
+            var weather = new Controllers.Weather.WeatherController();
+            weather.CurrentWeather.temperature = 30f;
+            EnvironmentModel.Configure(null); EnvironmentModel.Capture(weather); EnvironmentModel.Refresh(true);
+            int checks = LogisticsState.Checks;
+            float spoiled = LogisticsState.Spoiled;
+            LogisticsPatches.Check();
+            string disabled = Call(presentation, "ColonySection", "p0", 1) as string ?? "";
+            check("UI gameplay colony: independent warm calendar samples do not imply spoilage while weather gameplay is disabled",
+                EnvironmentModel.Valid && LogisticsState.Checks == checks && LogisticsState.Spoiled == spoiled
+                    && disabled.Contains("每日腐坏比例 0%"), disabled);
+            config.Weather.Enabled = true;
+            typeof(LogisticsPatches).GetField("_weatherEnabled", All).SetValue(null, true);
+            string enabled = Call(presentation, "ColonySection", "p0", 1) as string ?? "";
+            check("UI gameplay colony: active weather retains the actual six-percent daily spoilage cap at thirty degrees",
+                enabled.Contains("每日腐坏比例 6%"), enabled);
+        }
+        finally
+        {
+            Call(presentation, "RemoveAll");
+            foreach (KeyValuePair<FieldInfo, object> field in fields) field.Key.SetValue(null, field.Value);
+        }
+    }
+
+    private sealed class PersonTooltip
+    {
+        private object _soldier;
+        public bool Shown { get; set; }
+        internal string Description;
+
+        internal void Show(object person)
+        {
+            _soldier = person;
+            UpdateDescription();
+            Shown = true;
+        }
+
+        public void UpdateDescription()
+        {
+            if (_soldier == null) return;
+            string body = "native person " + GameBridge.Member(_soldier, "Id");
+            MethodInfo postfix = typeof(GameplayPresentation).GetMethod("PersonTooltipPostfix", All);
+            ParameterInfo[] parameters = postfix.GetParameters();
+            var arguments = new object[parameters.Length];
+            int result = -1;
+            for (int i = 0; i < parameters.Length; i++)
+            {
+                if (parameters[i].Name == "__instance") arguments[i] = this;
+                else if (parameters[i].Name == "soldier") arguments[i] = _soldier;
+                else if (parameters[i].ParameterType.IsByRef) { arguments[i] = body; result = i; }
+            }
+            postfix.Invoke(null, arguments);
+            Description = (string)arguments[result];
+        }
+
+        internal void ShowText(string body)
+        {
+            Call(typeof(GameplayPresentation), "PersonTooltipRetiredPostfix", this);
+            Description = body; Shown = true;
+        }
+    }
+
+    private static void GuestTooltipLifecycle(Action<string, bool, string> check)
+    {
+        FieldInfo guest = typeof(NetPatches).GetField("_guestReadySent", All), hosting = typeof(NetPatches).GetField("_hosting", All),
+            seat = typeof(NetPatches).GetField("_mySeat", All);
+        object oldGuest = guest.GetValue(null), oldHosting = hosting.GetValue(null), oldSeat = seat.GetValue(null);
+        Func<string, bool> oldRequest = GameplayPresentation.RequestPerson;
+        float oldTime = UnityEngine.Time.unscaledTime;
+        try
+        {
+            hosting.SetValue(null, false); guest.SetValue(null, true); seat.SetValue(null, "p0");
+            GameplayPresentation.Apply(new ModPackConfig());
+            int sent = 0;
+            GameplayPresentation.RequestPerson = id => { sent++; return true; };
+            UnityEngine.Time.unscaledTime = 50f;
+            var first = new Gameplay.Units.Characters.Character("Player") { Id = "tooltip-person-a" };
+            var second = new Gameplay.Units.Characters.Character("Player") { Id = "tooltip-person-b" };
+            var tooltip = new PersonTooltip();
+            Func<string, string, byte[]> answer = (id, body) => new NetWriter().U8(1).Text("p0").Text(id).Text(body).Build();
+            tooltip.Show(first);
+            bool waiting = tooltip.Description.Contains("正在查询");
+            bool received = NetGameplay.ApplyPerson(answer(first.Id, "authority severity 37%"));
+            GameplayPresentation.Tick(0f);
+            check("UI gameplay tooltip: a visible own-person tooltip replaces its first waiting text when authority data arrives",
+                waiting && received && tooltip.Description.Contains("authority severity 37%") && sent == 1,
+                tooltip.Description + "; requests=" + sent);
+            UnityEngine.Time.unscaledTime = 52.1f;
+            GameplayPresentation.Tick(0f);
+            check("UI gameplay tooltip: a retained visible tooltip refreshes its owned identity through the bounded query path",
+                sent == 2 && tooltip.Description.Contains("authority severity 37%"), "requests=" + sent);
+            tooltip.Show(second);
+            NetGameplay.ApplyPerson(answer(first.Id, "stale first-person response"));
+            check("UI gameplay tooltip: a delayed response for the previous target cannot replace the currently shown person",
+                tooltip.Description.Contains("tooltip-person-b") && !tooltip.Description.Contains("stale first-person response"), tooltip.Description);
+            NetGameplay.ApplyPerson(answer(second.Id, "authority second-person rank 4"));
+            check("UI gameplay tooltip: the replacement target receives its own authority detail without another hover",
+                tooltip.Description.Contains("authority second-person rank 4"), tooltip.Description);
+            tooltip.Shown = false;
+            string hidden = tooltip.Description; int before = sent;
+            NetGameplay.ApplyPerson(answer(second.Id, "hidden response"));
+            UnityEngine.Time.unscaledTime = 55f; GameplayPresentation.Tick(0f);
+            check("UI gameplay tooltip: hidden native tooltips receive neither presentation writes nor new person queries",
+                tooltip.Description == hidden && sent == before, tooltip.Description + "; requests=" + sent);
+            tooltip.Show(first); tooltip.ShowText("native generic tooltip");
+            NetGameplay.ApplyPerson(answer(first.Id, "outdated person after generic tooltip"));
+            UnityEngine.Time.unscaledTime = 57.1f; GameplayPresentation.Tick(0f);
+            check("UI gameplay tooltip: a generic native tooltip retires the prior person binding",
+                tooltip.Description == "native generic tooltip", tooltip.Description);
+            tooltip.Show(first); before = sent;
+            GameplayPresentation.ResetSession();
+            bool stale = NetGameplay.ApplyPerson(answer(first.Id, "previous world response"));
+            UnityEngine.Time.unscaledTime = 60f; GameplayPresentation.Tick(0f);
+            check("UI gameplay tooltip: a world reset retires the visible prior-world query binding",
+                !stale && sent == before && !tooltip.Description.Contains("previous world response"), tooltip.Description + "; requests=" + sent);
+            tooltip.Show(first);
+            GameplayPresentation.RemoveAll(); before = sent;
+            bool removed = NetGameplay.ApplyPerson(answer(first.Id, "response after unload"));
+            UnityEngine.Time.unscaledTime = 63f; GameplayPresentation.Tick(0f);
+            check("UI gameplay tooltip: unloading restores visible native text and rejects late details without more queries",
+                !removed && sent == before && tooltip.Description == "native person tooltip-person-a", tooltip.Description + "; requests=" + sent);
+        }
+        finally
+        {
+            GameplayPresentation.RemoveAll(); GameplayPresentation.RequestPerson = oldRequest;
+            guest.SetValue(null, oldGuest); hosting.SetValue(null, oldHosting); seat.SetValue(null, oldSeat);
+            UnityEngine.Time.unscaledTime = oldTime;
+        }
+    }
+
+    private static void EventDelivery(Action<string, bool, string> check)
+    {
+        Type presentation = typeof(NetGameplay).Assembly.GetType("IFZ.ModPack.GameplayPresentation");
+        FieldInfo sink = presentation == null ? null : presentation.GetField("NotificationSink", All);
+        object oldSink = sink == null ? null : sink.GetValue(null);
+        try
+        {
+            Call(presentation, "Apply", new ModPackConfig());
+            int notifications = 0;
+            if (sink != null) sink.SetValue(null, new Action<string, string>((title, body) => notifications++));
+            ColonyEventDirector.Arm(new EventSection(), GameBridge.Day);
+            ColonyEventDirector.OnDefenceSuccess(GameBridge.Now);
+            string history = Call(presentation, "ColonySection", "p0", 4) as string ?? "";
+            check("UI gameplay event: defence reprieve has a nonblocking notice and retained effective duration",
+                notifications == 1 && history.Contains("防守成功") && history.Contains("2") && history.Contains("有效时段"), history);
+        }
+        finally
+        {
+            ColonyEventDirector.Disarm(); ThreatDirector.Reset(); Call(presentation, "RemoveAll");
+            if (sink != null) sink.SetValue(null, oldSink);
+        }
+    }
+
+    private static void SquadFacts(Action<string, bool, string> check)
+    {
+        Type presentation = typeof(NetGameplay).Assembly.GetType("IFZ.ModPack.GameplayPresentation");
+        Call(presentation, "Apply", new ModPackConfig());
+        try
+        {
+            string body = Call(presentation, "SquadSummary", new Gameplay.Units.Group { Id = "squad-facts" }) as string ?? "";
+            check("UI gameplay squad: native actions describe real ammo cost, arming delay and shared capacity",
+                body.Contains("6") && body.Contains("1.5") && body.Contains("8") && body.Contains("弹药") && body.Contains("诱饵"), body);
+            string refusal = Call(presentation, "ExecuteSquad", "p0", null, (byte)1) as string;
+            check("UI gameplay squad: a vanished target returns a visible reason before charging resources",
+                refusal != null && refusal.Contains("小队") && MinefieldControl.Mines.Count == 0, refusal);
+        }
+        finally { Call(presentation, "RemoveAll"); }
+    }
+
+    private static void ActionOutcomes(Action<string, bool, string> check)
+    {
+        Type presentation = typeof(NetGameplay).Assembly.GetType("IFZ.ModPack.GameplayPresentation");
+        FieldInfo enabled = typeof(MinefieldPatches).GetField("<Applied>k__BackingField", All);
+        bool priorEnabled = (bool)enabled.GetValue(null);
+        MinefieldProgress mines = MinefieldControl.Capture(GameBridge.Now);
+        var bridge = new Dictionary<FieldInfo, object>();
+        foreach (FieldInfo field in typeof(GameBridge).GetFields(All))
+            if (!field.IsInitOnly && !field.IsLiteral) bridge[field] = field.GetValue(null);
+        try
+        {
+            Call(presentation, "Apply", new ModPackConfig());
+            enabled.SetValue(null, true); MinefieldControl.ResetSession();
+            var stockroom = new Controllers.StockroomsController();
+            stockroom.Container.Resources[Gameplay.GameResources.ResourceID.res_ammo] = 20f;
+            typeof(GameBridge).GetField("_pContainer", All).SetValue(null, null);
+            GameBridge.CaptureStockrooms(stockroom);
+            string placed = Call(presentation, "ExecuteSquad", "p0", new Gameplay.Units.Group { Id = "mine-live" }, (byte)1) as string;
+            check("UI gameplay mine: the explicit target creates one mine and pays the existing six-ammo cost once",
+                placed == null && MinefieldControl.Mines.Count == 1
+                    && stockroom.Container.GetResourceQuantity(Gameplay.GameResources.ResourceID.res_ammo) == 14f,
+                placed ?? "actual mine count=" + MinefieldControl.Mines.Count);
+            string empty = Call(presentation, "ExecuteSquad", "p0", new Gameplay.Units.Group { Id = "mine-empty", StubEmpty = true }, (byte)1) as string;
+            check("UI gameplay mine: a squad emptied after its native panel opened is rejected without spending",
+                empty != null && empty.Contains("小队") && MinefieldControl.Mines.Count == 1
+                    && stockroom.Container.GetResourceQuantity(Gameplay.GameResources.ResourceID.res_ammo) == 14f,
+                empty ?? "an empty but still live native group was accepted");
+            stockroom.Container.Resources[Gameplay.GameResources.ResourceID.res_ammo] = 0f;
+            int count = MinefieldControl.Mines.Count;
+            string unpaid = Call(presentation, "ExecuteSquad", "p0", new Gameplay.Units.Group { Id = "mine-unpaid" }, (byte)1) as string;
+            check("UI gameplay mine: inventory refusal remains visible and does not create a free mine",
+                unpaid != null && unpaid.Contains("弹药") && MinefieldControl.Mines.Count == count, unpaid);
+        }
+        finally
+        {
+            MinefieldControl.Restore(mines, GameBridge.Now); enabled.SetValue(null, priorEnabled);
+            foreach (KeyValuePair<FieldInfo, object> field in bridge) field.Key.SetValue(null, field.Value);
+            Call(presentation, "RemoveAll");
+        }
+    }
+
+    private static void OutcomeNotifications(Action<string, bool, string> check)
+    {
+        Type presentation = typeof(NetGameplay).Assembly.GetType("IFZ.ModPack.GameplayPresentation");
+        FieldInfo guest = typeof(NetPatches).GetField("_guestReadySent", All), hosting = typeof(NetPatches).GetField("_hosting", All),
+            seat = typeof(NetPatches).GetField("_mySeat", All), sink = presentation.GetField("NotificationSink", All);
+        object priorGuest = guest.GetValue(null), priorHosting = hosting.GetValue(null), priorSeat = seat.GetValue(null), priorSink = sink.GetValue(null);
+        try
+        {
+            hosting.SetValue(null, false); guest.SetValue(null, false); seat.SetValue(null, "p1");
+            Call(presentation, "Apply", new ModPackConfig());
+            int notifications = 0;
+            sink.SetValue(null, new Action<string, string>((title, body) => notifications++));
+            NetMessage baseline = NetGameplay.Encode("p1"); guest.SetValue(null, true); NetGameplay.Apply(baseline.Payload);
+            guest.SetValue(null, false);
+            Call(presentation, "RecordActionOutcome", "p1", "布雷结果", "remote outcome");
+            NetMessage action = NetGameplay.Encode("p1"); guest.SetValue(null, true); NetGameplay.Apply(action.Payload);
+            string history = Call(presentation, "ColonySection", "p1", 4) as string ?? "";
+            check("UI gameplay receipt: remote action history is retained without duplicating its command acknowledgement notice",
+                history.Contains("remote outcome") && notifications == 0, history + "; notices=" + notifications);
+            guest.SetValue(null, false); Call(presentation, "RecordEvent", null, "世界变化", "world outcome", 0f);
+            notifications = 0;
+            NetMessage world = NetGameplay.Encode("p1"); guest.SetValue(null, true); NetGameplay.Apply(world.Payload);
+            check("UI gameplay receipt: first real world event after an empty baseline still notifies once",
+                notifications == 1, "notices=" + notifications);
+            guest.SetValue(null, false);
+            sink.SetValue(null, new Action<string, string>((title, body) => { throw new InvalidOperationException("notification surface unavailable"); }));
+            bool escaped = false;
+            try { Call(presentation, "RecordEvent", null, "通知回退", "persistent outcome", 0f); }
+            catch (TargetInvocationException) { escaped = true; }
+            check("UI gameplay notice: presentation failure does not abort the gameplay event that produced it",
+                !escaped && ((string)Call(presentation, "ColonySection", "p0", 4) ?? "").Contains("persistent outcome"),
+                "a destroyed native notification surface must leave the retained outcome and clock fallback");
+        }
+        finally
+        {
+            guest.SetValue(null, priorGuest); hosting.SetValue(null, priorHosting); seat.SetValue(null, priorSeat); sink.SetValue(null, priorSink);
+            Call(presentation, "RemoveAll"); NetGameplay.Disconnect();
+        }
+    }
+
+    private sealed class RepairCandidate
+    {
+        internal bool Accept, Throws;
+        public bool IsRepairing { get; private set; }
+        internal void Start()
+        {
+            if (Throws) throw new InvalidOperationException("native repair unavailable");
+            IsRepairing = Accept;
+        }
+    }
+
+    private static void RepairOutcomes(Action<string, bool, string> check)
+    {
+        Type presentation = typeof(NetGameplay).Assembly.GetType("IFZ.ModPack.GameplayPresentation");
+        var fields = new Dictionary<FieldInfo, object>();
+        foreach (Type type in new[] { typeof(BaseDamageControl), typeof(BaseDamagePatches) })
+            foreach (FieldInfo field in type.GetFields(All))
+                if (!field.IsInitOnly && !field.IsLiteral) fields[field] = field.GetValue(null);
+        var damaged = new List<StructureDamage>(BaseDamageControl.Damaged);
+        FieldInfo enabled = typeof(BaseDamagePatches).GetField("<Applied>k__BackingField", All);
+        FieldInfo cooldown = typeof(BaseDamagePatches).GetField("_repairAt", All);
+        try
+        {
+            Call(presentation, "Apply", new ModPackConfig());
+            enabled.SetValue(null, true);
+            var target = new RepairCandidate();
+            object[] targets = { target };
+            BaseDamageControl.Structures = () => targets;
+            BaseDamageControl.IsRepairable = value => true;
+            BaseDamageControl.HealthRatio = value => .5f;
+            BaseDamageControl.LabelOf = value => "围墙";
+            BaseDamageControl.Repair = value => ((RepairCandidate)value).Start();
+            cooldown.SetValue(null, -1f);
+            string declined = Call(presentation, "ExecuteRepair", "p0") as string;
+            check("UI gameplay repair: a damaged target whose native repair did not start is refused visibly",
+                declined != null && BaseDamagePatches.LastRepairBatch == 0
+                    && !(presentation.GetProperty("LastActionResult").GetValue(null) as string ?? "").Contains("没有可发起维修"),
+                declined ?? "a damaged target was reported as absent");
+            target.Throws = true; cooldown.SetValue(null, -1f);
+            string threw = Call(presentation, "ExecuteRepair", "p0") as string;
+            check("UI gameplay repair: native start exceptions cannot be acknowledged as an empty successful scan",
+                threw != null && BaseDamagePatches.LastRepairBatch == 0, threw ?? "native failure became success");
+            targets = new object[0]; cooldown.SetValue(null, -1f);
+            string empty = Call(presentation, "ExecuteRepair", "p0") as string;
+            check("UI gameplay repair: an actual empty scan remains a visible no-work outcome",
+                empty == null && (presentation.GetProperty("LastActionResult").GetValue(null) as string ?? "").Contains("没有可发起维修"),
+                empty ?? "no targets should not be reported as a failed native start");
+            target.Throws = false; target.Accept = true; targets = new object[] { target }; cooldown.SetValue(null, -1f);
+            string started = Call(presentation, "ExecuteRepair", "p0") as string;
+            check("UI gameplay repair: a successful native start reports its actual building count",
+                started == null && target.IsRepairing && BaseDamagePatches.LastRepairBatch == 1,
+                started ?? "started=" + BaseDamagePatches.LastRepairBatch);
+        }
+        finally
+        {
+            Call(presentation, "RemoveAll");
+            BaseDamageControl.Damaged.Clear(); BaseDamageControl.Damaged.AddRange(damaged);
+            foreach (KeyValuePair<FieldInfo, object> field in fields) field.Key.SetValue(null, field.Value);
+        }
+    }
+
+    private static void SessionLifecycle(Action<string, bool, string> check)
+    {
+        Type presentation = typeof(NetGameplay).Assembly.GetType("IFZ.ModPack.GameplayPresentation");
+        Call(presentation, "Apply", new ModPackConfig());
+        int pending = DecisionPanel.Pending;
+        try
+        {
+            DecisionPanel.Push(new Decision { Id = "net_faction_old_world", Title = "old colony", Body = "old demand" });
+            DecisionPanel.Push(new Decision { Id = "presentation_lifecycle_other", Title = "unrelated", Body = "other system" });
+            Call(presentation, "RecordEvent", "p0", "previous world", "previous result", 0f);
+            Call(presentation, "ResetSession");
+            check("UI gameplay lifecycle: a world reset removes old remote faction prompts and preserves unrelated decisions",
+                DecisionPanel.Pending == pending + 1 && !(DecisionPanel.Current != null && DecisionPanel.Current.Id == "net_faction_old_world"),
+                "pending=" + DecisionPanel.Pending + "; expected=" + (pending + 1));
+            check("UI gameplay lifecycle: a new world has no previous colony history",
+                !((string)Call(presentation, "ColonySection", "p0", 4) ?? "").Contains("previous result"), "session data is separate from enabled hooks");
+        }
+        finally { DecisionPanel.RemoveByIdPrefix("presentation_lifecycle_"); DecisionPanel.RemoveByIdPrefix("net_faction_old_world"); Call(presentation, "RemoveAll"); }
+    }
+
+    private static void HostPersonOwnership(Action<string, bool, string> check)
+    {
+        Type presentation = typeof(NetGameplay).Assembly.GetType("IFZ.ModPack.GameplayPresentation");
+        FieldInfo bound = typeof(NetUnits).GetField("_bound", All); object priorBound = bound.GetValue(null);
+        IDictionary index = (IDictionary)typeof(NetUnits).GetField("Index", All).GetValue(null);
+        IDictionary owners = (IDictionary)typeof(NetPopulation).GetField("People", All).GetValue(null);
+        var priorIndex = new Dictionary<object, object>(); foreach (DictionaryEntry entry in index) priorIndex[entry.Key] = entry.Value;
+        var priorOwners = new Dictionary<object, object>(); foreach (DictionaryEntry entry in owners) priorOwners[entry.Key] = entry.Value;
+        try
+        {
+            Call(presentation, "Apply", new ModPackConfig()); bound.SetValue(null, true);
+            var own = new Gameplay.Units.Characters.Character("Player") { Id = "private-host-person" };
+            index[own.Id] = own; owners[own.Id] = "p0";
+            object accepted = Call(presentation, "EncodePerson", "p0", own.Id);
+            object foreign = Call(presentation, "EncodePerson", "p1", own.Id);
+            check("UI gameplay person: authority encodes an owned stable identity and refuses another seat",
+                accepted is NetMessage && foreign == null, "permission is checked at the actual response encoder");
+            own.Health.SetHp(0f);
+            check("UI gameplay person: a dead resident awaiting native disposal cannot return private live status",
+                Call(presentation, "EncodePerson", "p0", own.Id) == null, "native reference lifetime is longer than living-resident eligibility");
+        }
+        finally
+        {
+            index.Clear(); foreach (var entry in priorIndex) index[entry.Key] = entry.Value;
+            owners.Clear(); foreach (var entry in priorOwners) owners[entry.Key] = entry.Value;
+            bound.SetValue(null, priorBound); Call(presentation, "RemoveAll");
+        }
+    }
+}
