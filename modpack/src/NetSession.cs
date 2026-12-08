@@ -169,6 +169,7 @@ namespace IFZ.ModPack
         public Action<NetMessage> OnUnits;             // per-person positions for the peer's world
         public Action<NetMessage> OnCombat;            // changed wounds/deaths for the peer's world
         public Action<NetMessage> OnGameplayState;     // private colony gameplay state
+        public Action<NetMessage> OnPersonState;
         public Action<NetMessage> OnTradeState;        // private trade proposals and feedback
         public Action<NetMessage> OnGroups;            // squad destinations for the peer's world
         public Action<NetMessage> OnWave;              // a wave the host rolled
@@ -918,6 +919,9 @@ namespace IFZ.ModPack
                         if (h != null) h(msg);
                         break;
                     }
+                case NetMsg.PersonState:
+                    if (_role == NetRole.Client) OnPersonState?.Invoke(msg);
+                    break;
                 case NetMsg.TradeState:
                     {
                         Action<NetMessage> h = OnTradeState;

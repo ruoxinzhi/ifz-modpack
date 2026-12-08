@@ -31,6 +31,7 @@ namespace IFZ.ModPack
 
         /// <summary>True when the last attempted mount found a native parent.</summary>
         public static bool Mounted { get; private set; }
+        internal static object CurrentMenu { get { return Resolve() ? _lastMenu : null; } }
 
         internal static bool MainMenuActive()
         {

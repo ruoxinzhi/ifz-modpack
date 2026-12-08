@@ -106,6 +106,8 @@ namespace IFZ.ModPack
                     float ratio;
                     if (!CanRepair(structure, out ratio)) continue;
                     repair(structure);
+                    if (GameBridge.HasMember(structure, "IsRepairing")
+                        && !Equals(GameBridge.Member(structure, "IsRepairing"), true)) continue;
                     done++;
                 }
                 catch (Exception e)
@@ -150,8 +152,10 @@ namespace IFZ.ModPack
         private static PropertyInfo _idProp;
         private static Type _structureType;
         private static float _nextScan;
-        private static float _repairAt = -1f;
+        private static readonly Dictionary<string, float> RepairUntilByOwner =
+            new Dictionary<string, float>(StringComparer.Ordinal);
         private static bool _actionOwned;
+        [ThreadStatic] private static string _repairOwner;
 
         public static bool Applied { get; private set; }
         public static int LastRepairBatch { get; private set; }
@@ -160,7 +164,8 @@ namespace IFZ.ModPack
         {
             BaseDamageControl.ResetSession();
             _nextScan = 0f;
-            _repairAt = -1f;
+            RepairUntilByOwner.Clear();
+            _repairOwner = null;
             LastRepairBatch = 0;
             ModPackHud.HideAction2(RepairActionKey);
             _actionOwned = false;
@@ -203,7 +208,7 @@ namespace IFZ.ModPack
             BaseDamageControl.LabelOf = LabelOf;
             BaseDamageControl.Repair = _repairMethod == null ? null : new Action<object>(DoRepair);
             _nextScan = 0f;
-            _repairAt = -1f;
+            RepairUntilByOwner.Clear();
             Applied = true;
             ModPackLog.Info("base damage layer armed | repair=" + (_repairMethod != null));
             return 1;
@@ -231,7 +236,7 @@ namespace IFZ.ModPack
             if (!NetPatches.SessionActive) return true;
             string owner = NetCoop.OwnerOfStructure(structure);
             return !string.IsNullOrEmpty(owner)
-                   && string.Equals(owner, NetPatches.CurrentSeat, StringComparison.Ordinal);
+                   && string.Equals(owner, _repairOwner ?? NetPatches.CurrentSeat, StringComparison.Ordinal);
         }
 
         public static void Tick()
@@ -244,7 +249,7 @@ namespace IFZ.ModPack
             int count = BaseDamageControl.Scan();
             ModPackHud.SetDamageLine(BaseDamageControl.Summary());
 
-            bool cooling = _repairAt > 0f && now < _repairAt;
+            bool cooling = RepairCooling(GameplayColonies.LocalOwner, now);
             if (count > 0 && BaseDamageControl.Repair != null && !cooling)
             {
                 ModPackHud.SetAction2(RepairActionKey, "一键维修", ClickRepair);
@@ -262,11 +267,36 @@ namespace IFZ.ModPack
 
         private static void ClickRepair()
         {
-            if (!Applied || !NetPatches.WorldAuthority) return;
-            LastRepairBatch = BaseDamageControl.RepairAll();
-            _repairAt = Time.unscaledTime + RepairCooldown;
-            _nextScan = 0f;                 // 立刻重扫，按钮跟着数字走
-            if (LastRepairBatch > 0) ModPackHud.SetStatus("已派人修 " + LastRepairBatch + " 处", 4f);
+            GameplayPresentation.ExecuteRepair(GameplayColonies.LocalOwner);
+        }
+
+        private static bool RepairCooling(string owner, float now)
+        {
+            float until;
+            if (string.IsNullOrEmpty(owner) || !RepairUntilByOwner.TryGetValue(owner, out until)) return false;
+            if (now < until) return true;
+            RepairUntilByOwner.Remove(owner);
+            return false;
+        }
+
+        internal static string RepairFor(string owner)
+        {
+            LastRepairBatch = 0;
+            if (!Applied || !NetPatches.WorldAuthority || BaseDamageControl.Repair == null) return "维修系统当前不可用。";
+            if (string.IsNullOrEmpty(owner)) return "殖民地身份无效。";
+            if (RepairCooling(owner, Time.unscaledTime)) return "维修操作正在冷却，请稍后重试。";
+            string previous = _repairOwner;
+            try
+            {
+                _repairOwner = owner;
+                int damaged = BaseDamageControl.Scan();
+                LastRepairBatch = BaseDamageControl.RepairAll();
+                RepairUntilByOwner[owner] = Time.unscaledTime + RepairCooldown;
+                _nextScan = 0f;
+                return damaged > 0 && LastRepairBatch == 0
+                    ? "检测到 " + damaged + " 处受损建筑，但原生系统未能启动维修；请检查建筑状态后重试。" : null;
+            }
+            finally { _repairOwner = previous; }
         }
 
         private static IEnumerable<object> AllStructures()

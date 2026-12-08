@@ -156,16 +156,15 @@ namespace IFZ.ModPack
 
         /// <summary>Which seated players are standing in a district, for a trade hint.</summary>
         public static List<string> SeatsIn(District d)
-        {
-            return SeatsIn(d, int.MaxValue);
-        }
+        { return SeatsIn(d, 0); }
 
         private static List<string> SeatsIn(District d, int limit)
         {
-            var list = new List<string>();
-            if (d == null) return list;
-            var seen = new HashSet<string>(StringComparer.Ordinal);
+            if (d == null) return new List<string>();
             IReadOnlyList<NetBases.Base> bases = NetBases.All;
+            int capacity = limit > 0 ? Math.Min(limit, bases.Count) : bases.Count;
+            var list = new List<string>(capacity);
+            var seen = new HashSet<string>(capacity, StringComparer.Ordinal);
             for (int i = 0; i < bases.Count; i++)
             {
                 NetBases.Base b = bases[i];
@@ -173,7 +172,7 @@ namespace IFZ.ModPack
                 if (ReferenceEquals(ProfileFor(b.X, b.Z), d) && seen.Add(b.Owner))
                 {
                     list.Add(b.Owner);
-                    if (list.Count >= limit) break;
+                    if (limit > 0 && list.Count >= limit) break;
                 }
             }
             return list;

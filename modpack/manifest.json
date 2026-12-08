@@ -45,16 +45,16 @@
       }
     },
     "regression_gate": {
-      "passed": 570,
-      "total": 570,
+      "passed": 568,
+      "total": 568,
       "all_passed": true,
       "freshness": {
         "matches_candidate": true,
         "reason": "matched tested candidate inputs"
       },
       "historical": {
-        "passed": 570,
-        "total": 570,
+        "passed": 568,
+        "total": 568,
         "all_passed": true
       }
     },
@@ -74,7 +74,7 @@
       "path": "modpack/deps/harmony/lib/net472/0Harmony.dll",
       "sha256": "8ac54fdf0fab257148d68bc744d67609b74554ee72a4f3452e32030eaad009c6"
     },
-    "source_files": 128,
+    "source_files": 133,
     "config_profiles": 3,
     "biome_overlay_balanced": 22,
     "biome_overlay_aggressive": 22

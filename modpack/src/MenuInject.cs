@@ -813,6 +813,7 @@ namespace IFZ.ModPack
                 SetInputText(_ipField, DirectDraftAddress());
                 SetInputText(_portField, _draft.Port.ToString());
                 SetInputText(_roomField, _draft.RoomName);
+                SetInputText(_playerNameField, _draft.PlayerName);
                 RevealTitleLobby();
                 ModPackLog.Info("net menu panel opened");
             }
@@ -876,6 +877,7 @@ namespace IFZ.ModPack
             bool popup = TitleNativePopup();
             UpdateTitleInputState(popup);
             if (popup) return;
+            TickTitleLobbyRefresh();
             _openClock += UnityEngine.Time.unscaledDeltaTime;
             if (_openClock < 0.2f) return;   // ignore the keypress that opened it
             try
@@ -902,6 +904,7 @@ namespace IFZ.ModPack
 
         public static void Hide()
         {
+            ReleaseTitleErrorFocus();
             CancelTitleSearch();
             if (_root != null) SetActive(_root, false);
             SyncTitleScan(false);
@@ -991,38 +994,153 @@ namespace IFZ.ModPack
 
         /// <summary>按房间名或房间号搜索大厅，把结果填进列表行。</summary>
         private static int _lobbySearchGeneration;
+        private static readonly object LobbySearchGate = new object();
+        private static TitleLobbySearch _lobbySearch;
+        private static int _lobbySearchWorkers;
+        private static string _titleSearchQuery = "", _titleSearchSummary = "搜索公开房间";
+        private static float _lastTitleRefreshAttemptAt = -TitleSearchFreshSeconds, _titleFreshnessClock;
+
+        private sealed class TitleLobbySearch
+        {
+            public int Generation, Next, Completed, Answered;
+            public string Query;
+            public bool Preserve;
+            public NetLobby.Room Anchor;
+            public List<string> Urls;
+            public readonly List<NetLobby.Room> Found = new List<NetLobby.Room>();
+        }
+
         public static string SearchLobby()
         {
-            if (_searchPending) return null;
             string q = _searchField == null ? "" : GetInput(_searchField, "").Trim();
-            List<string> urls = LobbyUrls();
-            int generation = ++_lobbySearchGeneration;
+            if (_searchPending && q == _titleSearchQuery) return null;
+            _pendingTitleRoom = null;
             SetLobbyStatus("");
-            _lobbyRooms.Clear();
-            _page = 0;
+            BeginTitleSearch(q, _hasTitleSearch && q == _titleSearchQuery);
+            return null;
+        }
+
+        private static void BeginTitleSearch(string query, bool preserve)
+        {
+            var search = new TitleLobbySearch { Query = query, Urls = LobbyUrls(), Preserve = preserve,
+                Anchor = preserve && _page * RoomsPerPage < _lobbyRooms.Count ? _lobbyRooms[_page * RoomsPerPage] : null };
+            if (!preserve) { _lobbyRooms.Clear(); _page = 0; _selectedTitleRoom = null; }
+            _titleSearchQuery = query;
+            _lastTitleRefreshAttemptAt = UnityEngine.Time.unscaledTime;
             _hasTitleSearch = true;
             _searchPending = true;
-            SetText(_searchStatus, "正在搜索房间…");
-            SetLobbyButton(_searchButton, false);
-            RenderRoomPage();
-            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            lock (LobbySearchGate)
             {
-                var found = new List<NetLobby.Room>();
-                int answered = 0;
-                for (int u = 0; u < urls.Count; u++)
+                search.Generation = ++_lobbySearchGeneration;
+                _lobbySearch = search;
+                // Workers also serve a newer generation after an old request finishes.
+                // Closing and reopening the lobby therefore cannot exceed three HTTP requests.
+                while (_lobbySearchWorkers < 3 && _lobbySearchWorkers < search.Urls.Count)
                 {
-                    if (System.Threading.Volatile.Read(ref _lobbySearchGeneration) != generation) return;
-                    List<NetLobby.Room> one = NetLobby.Search(urls[u], q);
-                    if (string.IsNullOrEmpty(NetLobby.LastError)) answered++;
-                    for (int i = 0; i < one.Count; i++) MergeRoom(found, one[i]);
+                    _lobbySearchWorkers++;
+                    System.Threading.ThreadPool.QueueUserWorkItem(delegate { SearchTitleLobbyNodes(); });
                 }
-                NetPatches.Post(delegate
+            }
+            if (search.Urls.Count == 0) ShowLobbyResults(search.Found, 0, 0, query);
+            else RefreshTitleSearchStatus();
+            SetLobbyButton(_searchButton, true);
+            RenderRoomPage();
+        }
+
+        private static void SearchTitleLobbyNodes()
+        {
+            while (true)
+            {
+                TitleLobbySearch search;
+                string url;
+                lock (LobbySearchGate)
                 {
-                    if (_lobbySearchGeneration != generation) return;
-                    ShowLobbyResults(found, answered, urls.Count, q);
-                });
-            });
-            return null;
+                    search = _lobbySearch;
+                    if (search == null || search.Generation != _lobbySearchGeneration || search.Next >= search.Urls.Count)
+                    { _lobbySearchWorkers--; return; }
+                    url = search.Urls[search.Next++];
+                }
+                List<NetLobby.Room> rooms;
+                bool answered;
+                try
+                {
+                    rooms = NetLobby.Search(url, search.Query);
+                    answered = string.IsNullOrEmpty(NetLobby.LastError);
+                }
+                catch (Exception error)
+                {
+                    rooms = new List<NetLobby.Room>(); answered = false;
+                    ModPackLog.Warn("lobby search node: " + ModPackLog.Detail(error));
+                }
+                NetPatches.Post(delegate { ApplyTitleLobbyNode(search, rooms, answered); });
+            }
+        }
+
+        private static void ApplyTitleLobbyNode(TitleLobbySearch search, List<NetLobby.Room> rooms, bool answered)
+        {
+            if (_lobbySearchGeneration != search.Generation || !ReferenceEquals(_lobbySearch, search)) return;
+            search.Completed++;
+            if (answered) search.Answered++;
+            for (int i = 0; i < rooms.Count; i++)
+            {
+                rooms[i].ObservedAt = UnityEngine.Time.unscaledTime;
+                MergeRoom(search.Found, rooms[i]);
+            }
+            for (int i = 0; i < search.Found.Count; i++)
+            {
+                NetLobby.Room fresh = search.Found[i];
+                int old = _lobbyRooms.FindIndex(room => SameTitleRoom(room, fresh));
+                if (old >= 0) _lobbyRooms[old] = fresh;
+                else MergeRoom(_lobbyRooms, fresh);
+            }
+            bool finished = search.Completed == search.Urls.Count;
+            if (finished)
+            {
+                var visible = new List<NetLobby.Room>();
+                for (int i = 0; i < _lobbyRooms.Count; i++)
+                {
+                    NetLobby.Room old = _lobbyRooms[i];
+                    NetLobby.Room fresh = search.Found.Find(room => SameTitleRoom(room, old));
+                    if (fresh != null) MergeRoom(visible, fresh);
+                    else if (search.Preserve && search.Answered < search.Urls.Count) MergeRoom(visible, old);
+                }
+                for (int i = 0; i < search.Found.Count; i++) MergeRoom(visible, search.Found[i]);
+                if (search.Anchor != null)
+                {
+                    int anchor = visible.FindIndex(room => SameTitleRoom(room, search.Anchor));
+                    if (anchor >= 0) _page = anchor / RoomsPerPage;
+                }
+                ShowLobbyResults(visible, search.Answered, search.Urls.Count, search.Query);
+            }
+            else { RefreshTitleSearchStatus(); RenderRoomPage(); }
+            ContinueTitleRoomJoin(search, finished);
+        }
+
+        private static void TickTitleLobbyRefresh()
+        {
+            if (_selectedTitleTab != TitleTab.Browse) return;
+            if (_lobbySearch != null && _pendingTitleRoom != null)
+                ContinueTitleRoomJoin(_lobbySearch, !_searchPending);
+            if (!PanelOpen) return;
+            float now = UnityEngine.Time.unscaledTime;
+            if (!_searchPending && _hasTitleSearch && now - _lastTitleSearchAt >= TitleSearchFreshSeconds
+                && now - _lastTitleRefreshAttemptAt >= TitleSearchFreshSeconds)
+                BeginTitleSearch(_titleSearchQuery, true);
+            _titleFreshnessClock += UnityEngine.Time.unscaledDeltaTime;
+            if (_titleFreshnessClock >= 1f) { _titleFreshnessClock = 0f; RefreshTitleSearchStatus(); }
+        }
+
+        private static void RefreshTitleSearchStatus()
+        {
+            if (_searchPending && _lobbySearch != null)
+            {
+                SetText(_searchStatus, (_lobbySearch.Preserve ? "正在更新房间" : "正在搜索房间")
+                    + "  ·  " + _lobbySearch.Completed + "/" + _lobbySearch.Urls.Count + " 台大厅"
+                    + (_lobbyRooms.Count == 0 ? "" : "  ·  " + _lobbyRooms.Count + " 间房间"));
+                return;
+            }
+            int age = Math.Max(0, (int)(UnityEngine.Time.unscaledTime - _lastTitleSearchAt));
+            SetText(_searchStatus, _titleSearchSummary + (_hasTitleSearch ? "  ·  " + (age == 0 ? "刚刚更新" : age + " 秒前更新") : ""));
         }
 
         private static void ShowLobbyResults(List<NetLobby.Room> found, int answered, int searched, string query)
@@ -1030,15 +1148,19 @@ namespace IFZ.ModPack
             _searchPending = false;
             if (_statusSearchGeneration != 0 && _statusSearchGeneration == _lobbySearchGeneration)
                 SetLobbyStatus("");
-            _lastTitleSearchAt = UnityEngine.Time.unscaledTime;
-            _page = 0;
+            if (answered > 0) _lastTitleSearchAt = UnityEngine.Time.unscaledTime;
+            _hasTitleSearch = true;
+            _titleSearchQuery = query;
+            for (int i = 0; i < found.Count; i++)
+                if (answered > 0 && found[i].ObservedAt < 0f) found[i].ObservedAt = UnityEngine.Time.unscaledTime;
             _lobbyRooms.Clear();
             _lobbyRooms.AddRange(found);
             SetLobbyButton(_searchButton, true);
-            SetText(_searchStatus, answered == 0 ? "连不上大厅。可重试，也可直接加入。"
+            _titleSearchSummary = answered == 0 ? "连不上大厅。可重试，也可直接加入。"
                 : found.Count == 0 ? (string.IsNullOrWhiteSpace(query) ? "目前没有公开房间。" : "没有找到匹配的房间。")
                     + (answered < searched ? " 部分大厅暂不可用。" : "")
-                : found.Count + " 间房间" + (answered < searched ? "  ·  部分大厅暂不可用" : ""));
+                : found.Count + " 间房间" + (answered < searched ? "  ·  部分大厅暂不可用" : "");
+            RefreshTitleSearchStatus();
             RenderRoomPage();
             ModPackLog.Info("lobby search q=" + query + " hits=" + found.Count
                             + " answered=" + answered + "/" + searched);
@@ -1236,14 +1358,15 @@ namespace IFZ.ModPack
                     draft.Port = DefaultTitlePort;
                     SplitTitleAddress(ref draft.HostIp, ref draft.Port);
                 }
-                string refusal = NetMenuConfig.Refusal(draft);
-                if (refusal != null) return TitleError(refusal);
+                string refusal = ValidateTitleDraft(draft);
+                if (refusal != null) return refusal;
                 string error = WriteConfig(draft);
+                _draft = draft;
                 if (error == null) Hide();
                 else TitleError(error);
                 return error;
             }
-            catch (Exception e) { return "保存失败：" + e.Message; }
+            catch (Exception e) { return TitleError(ConfigWriteFailure(e)); }
         }
 
         public static string WriteConfig(NetMenuConfig.Draft d)
@@ -1253,7 +1376,8 @@ namespace IFZ.ModPack
                 string busy = NetPatches.SessionRequestRefusal(d == null ? "" : d.Role);
                 if (busy != null) return busy;
                 string path = NetMenuConfig.ConfigPath(EmbeddedResources.GameRoot());
-                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return "找不到配置文件";
+                if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                    throw new FileNotFoundException("Multiplayer configuration is missing", path);
                 string json = File.ReadAllText(path);
                 JObject root = JObject.Parse(json);
                 JObject mp = root["Multiplayer"] as JObject;
@@ -1274,7 +1398,30 @@ namespace IFZ.ModPack
                                 + " port=" + d.Port + " enabled=" + (d.Role != NetMenuConfig.RoleOff));
                 return null;
             }
-            catch (Exception e) { return "写入失败：" + e.Message; }
+            catch (Exception e) { return ConfigWriteFailure(e); }
+        }
+
+        private static string ConfigWriteFailure(Exception error)
+        {
+            ModPackLog.Error("net menu configuration save failed", error);
+            Exception cause = error;
+            while (cause is TargetInvocationException && cause.InnerException != null) cause = cause.InnerException;
+            if (cause is FileNotFoundException || cause is DirectoryNotFoundException)
+                return "配置文件缺失，请修复安装后重试。";
+            if (cause is UnauthorizedAccessException)
+                return "没有配置写入权限，请允许游戏修改配置后重试。";
+            if (cause is JsonException)
+                return "配置格式有误，请修复或恢复配置后重试。";
+            if (cause is IOException)
+            {
+                int code = cause.HResult & 0xffff;
+                if (code == 32 || code == 33)
+                    return "配置文件被占用，请关闭正在编辑它的程序后重试。";
+                if (code == 112 || code == 39)
+                    return "磁盘空间不足，请释放空间后重试。";
+                return "配置读写失败，请检查磁盘和文件状态后重试。";
+            }
+            return "保存配置失败，请查看日志并重试。";
         }
 
         // --------------------------------------------------------------- reflection helpers

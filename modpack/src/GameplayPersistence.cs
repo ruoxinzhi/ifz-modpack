@@ -869,6 +869,8 @@ namespace IFZ.ModPack
 
         public static void ResetSession()
         {
+            GameplayPresentation.ResetSession();
+            NetMenus.ResetRoom();
             Interlocked.Increment(ref _workLoadGeneration);
             CurrentWorkLoad.Value = null;
             Interlocked.Exchange(ref _pendingSaveError, null);

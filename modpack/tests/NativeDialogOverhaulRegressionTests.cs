@@ -91,6 +91,7 @@ internal static class NativeDialogOverhaulRegressionTests
             NoticeLifecycle(popup, check);
             SceneLifecycle(popup, check);
             RecoverySceneLifecycle(popup, check);
+            SceneMenuLifecycle(popup, check);
             ReportFallback(popup, check);
             MainMenuNotice(popup, check);
             NoticeOwners(popup, check);
@@ -289,6 +290,68 @@ internal static class NativeDialogOverhaulRegressionTests
             resolved.Clear(); foreach (var entry in oldResolved) resolved.Add(entry.Key, entry.Value);
             times.Clear(); foreach (var entry in oldTimes) times.Add(entry.Key, entry.Value);
             selecting.SetValue(null, oldSelecting);
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = started;
+            ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = switching;
+        }
+    }
+
+    private static void SceneMenuLifecycle(Popup popup, Action<string, bool, string> check)
+    {
+        Type[] owners = { typeof(NetMenus), typeof(NativeMount), typeof(NativeMessageEntry) };
+        var fields = owners.SelectMany(type => type.GetFields(Static | BindingFlags.Public))
+            .Where(field => !field.IsLiteral && !field.IsInitOnly).ToDictionary(field => field, field => field.GetValue(null));
+        var lists = owners.SelectMany(type => type.GetFields(Static | BindingFlags.Public)).Where(field => field.IsInitOnly)
+            .Select(field => field.GetValue(null)).OfType<System.Collections.IList>()
+            .ToDictionary(list => list, list => list.Cast<object>().ToArray());
+        var maps = owners.SelectMany(type => type.GetFields(Static | BindingFlags.Public)).Where(field => field.IsInitOnly)
+            .Select(field => field.GetValue(null)).OfType<System.Collections.IDictionary>()
+            .ToDictionary(map => map, map => map.Cast<System.Collections.DictionaryEntry>().ToArray());
+        var objects = UiArtAuditRegressionTests.UiGo.All.ToArray();
+        bool started = ZenjectExtensions.Installers.GameInitializer.IsGameStarted;
+        bool switching = ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching;
+        try
+        {
+            DecisionPanel.Reset(); popup.ResetPopup();
+            typeof(NetMenus).GetField("_root", Static).SetValue(null, null);
+            NetMenus.ResetRoom(); NativeMount.Reset(); UiArtAuditRegressionTests.UiGo.All.Clear();
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = true;
+            ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = false;
+            typeof(UiArtAuditRegressionTests).GetMethod("Bind", Static).Invoke(null, new object[] { typeof(NetMenus) });
+            typeof(NetMenus).GetField("_bound", Static).SetValue(null, true);
+            typeof(NetMenus).GetField("_canvasType", Static).SetValue(null, typeof(UiArtAuditRegressionTests.Canvas));
+            NetMenus.SessionActive = () => false; NetMenus.Hosting = () => false; NetMenus.ConnectionPending = () => false;
+            NetMenus.Open();
+            int executed = 0;
+            typeof(NetMenus).GetMethod("Confirm", Static).Invoke(null,
+                new object[] { "确认操作", "切场景前尚未执行的房间操作", (Action)(() => executed++), true });
+            Button retired = popup.Find("确认操作");
+            check("Native dialog: a native room confirmation closes its owner until the player decides",
+                popup.Open && !NetMenus.PanelOpen && retired != null && executed == 0,
+                "the fixture uses the real Confirm, ShowActions and room-panel ownership path");
+            DecisionPanel.OnSceneChanging(); retired?.Click();
+            check("Native dialog: pre-load confirmation cleanup cannot reopen its old room panel",
+                !popup.Open && !NetMenus.PanelOpen && executed == 0
+                    && !ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching,
+                "discard must release the owner without treating scene retirement as a return command");
+
+            NetMenus.Close(); ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = true;
+            NetMenus.Open();
+            check("Native dialog: room panels cannot open while the native scene is loading",
+                !NetMenus.PanelOpen, "both retained panels and new panels wait for SceneReady");
+            NetMenus.Close(); ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = false;
+            NetMenus.Open();
+            check("Native dialog: a room panel remains available when the scene becomes interactive again",
+                NetMenus.PanelOpen, "scene retirement must not permanently disable the ordinary menu entry");
+        }
+        finally
+        {
+            DecisionPanel.Reset(); popup.ResetPopup(); NetMenus.ResetRoom();
+            foreach (var entry in fields) entry.Key.SetValue(null, entry.Value);
+            foreach (var entry in lists)
+                if (entry.Key.IsFixedSize) for (int i = 0; i < entry.Value.Length; i++) entry.Key[i] = entry.Value[i];
+                else { entry.Key.Clear(); foreach (object value in entry.Value) entry.Key.Add(value); }
+            foreach (var entry in maps) { entry.Key.Clear(); foreach (var value in entry.Value) entry.Key.Add(value.Key, value.Value); }
+            UiArtAuditRegressionTests.UiGo.All.Clear(); UiArtAuditRegressionTests.UiGo.All.AddRange(objects);
             ZenjectExtensions.Installers.GameInitializer.IsGameStarted = started;
             ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = switching;
         }

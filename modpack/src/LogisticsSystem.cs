@@ -319,6 +319,8 @@ namespace IFZ.ModPack
             if (shortOfFuel && !WarnedShortage.Contains(owner) && coverage < _s.LowCoverageWarning)
             {
                 WarnedShortage.Add(owner);
+                GameplayPresentation.RecordEvent(owner, "供暖不足", "本次供暖需求覆盖 " + (coverage * 100f).ToString("0")
+                    + "%；气温 " + temperature.ToString("0.0") + " C。燃料不足时会改用木材，未满足的供暖需求会保留寒冷效率惩罚。", 0f);
                 ModPackLog.Info("logistics: heating short | owner=" + owner + " | " + temperature.ToString("0.0") + "C"
                                 + " demand=" + demandUnits.ToString("0.00")
                                 + " fuel=" + fuel.ToString("0.0") + " wood=" + wood.ToString("0.0")
@@ -327,7 +329,9 @@ namespace IFZ.ModPack
             }
             else if (coverage > 0.999f)
             {
-                WarnedShortage.Remove(owner);
+                if (WarnedShortage.Remove(owner)) GameplayPresentation.RecordEvent(owner, "供暖不再短缺",
+                    "本次热量需求已完全覆盖；累计燃料 " + LogisticsState.For(owner).Fuel.ToString("0.##")
+                    + "、木材 " + LogisticsState.For(owner).Wood.ToString("0.##") + "。", 0f);
             }
             Spoil(owner, temperature, hours);
         }

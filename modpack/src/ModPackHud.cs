@@ -25,6 +25,7 @@ namespace IFZ.ModPack
         private static string _netLine = "";
         private static int _maxLines = 5;
         private static int _fontSize = 15;
+        private static bool _showSolarTerm = true;
 
         /// <summary>自建画布已经撤掉，永远没有 mod 自己的界面浮在游戏上面。</summary>
         public static bool Created { get { return false; } }
@@ -53,7 +54,7 @@ namespace IFZ.ModPack
         {
             // 面板能放几行由字号决定，不能写死。文字本身仍按优先级裁剪，
             // 因为官方悬浮面板的正文长度同样有限，最不重要的行先让路。
-            string[] display = { _line1, _line2, _damageLine, _moraleLine, _line3, _netLine };
+            string[] display = { _showSolarTerm ? _line1 : "", _line2, _damageLine, _moraleLine, _line3, _netLine };
             int[] priority = { 6, 1, 3, 5, 4, 2 };
             return Compose(display, priority, _maxLines);
         }
@@ -63,7 +64,11 @@ namespace IFZ.ModPack
             int split = _netLine.IndexOf('\n');
             string net = split < 0 ? _netLine : _netLine.Substring(0, split);
             string networkNotice = split < 0 ? "" : _netLine.Substring(split + 1);
-            return new[] { net, networkNotice, _line2, _damageLine, _moraleLine, _line1, _line3 };
+            string alert = !string.IsNullOrEmpty(_damageLine) ? _damageLine
+                : StatusHeld ? _line2 : !string.IsNullOrEmpty(networkNotice) ? networkNotice : "";
+            string summary = !string.IsNullOrEmpty(net) ? net : _line2;
+            if (summary == alert) summary = "";
+            return new[] { summary, alert, _showSolarTerm ? _line1 : "" };
         }
 
         internal static int MaxLines(float height, int fontSize)
@@ -183,6 +188,7 @@ namespace IFZ.ModPack
         {
             RemoveView();
             _fontSize = section == null ? 15 : section.FontSize;
+            _showSolarTerm = section == null || section.ShowSolarTerm;
             float h = section == null ? 96f : section.Height;
             if (h < 96f) h = 96f;
             _maxLines = MaxLines(h, _fontSize);

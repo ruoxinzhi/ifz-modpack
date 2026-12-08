@@ -176,7 +176,9 @@ internal static class GuestFlowRegressionTests
                 !NetFreeze.Frozen && Controllers.Time.TimeController.SpeedMultiplier == 3f,
                 "frozen=" + NetFreeze.Frozen + " speed=" + Controllers.Time.TimeController.SpeedMultiplier);
 
-            Set("_tradeCursor", "p0"); link.Sent.Clear(); NetMenus.SendConvoy();
+            Set("_tradeCursor", "p0"); link.Sent.Clear();
+            NetMenus.SubmitTrade(new NetMenus.TradeTerms { Recipient="p0", Give="res_food_rations", GiveAmount=20,
+                Want="", WantAmount=0, Escort=0 });
             NetMessage convoy = link.Sent.FindLast(m => m.Type == NetMsg.Command);
             check("Guest flow: convoy UI waits for authority instead of claiming dispatch immediately",
                 convoy != null && NetPatches.NoticeLine().Contains("等待房主"), "notice=" + NetPatches.NoticeLine());
@@ -464,7 +466,9 @@ internal static class GuestFlowRegressionTests
             typeof(MenuInject).GetField("_takenGo", Hidden).SetValue(null, new object());
             typeof(NetMenus).GetField("_root", Hidden).SetValue(null, new Panel());
             typeof(NetMenus).GetField("_chatHistoryLabel", Hidden).SetValue(null, label);
-            typeof(NetMenus).GetField("_tradeStatusLabel", Hidden)?.SetValue(null, trade);
+            typeof(NetMenus).GetField("_tradeGiveInput", Hidden).SetValue(null, new Label { text = "20" });
+            typeof(NetMenus).GetField("_tradeDetailsLabel", Hidden).SetValue(null, trade);
+            typeof(NetMenus).GetField("_tradeDetailsPage", Hidden).SetValue(null, 0);
             typeof(NetMenus).GetField("_warStatusLabel", Hidden)?.SetValue(null, war);
             NetMenus.SessionActive = () => true; NetMenus.Hosting = () => false; NetMenus.ConnectionPending = () => false;
             typeof(NetMenus).GetField("_builtForLive", Hidden).SetValue(null, true);
@@ -480,7 +484,7 @@ internal static class GuestFlowRegressionTests
             check("Guest flow: native entry delegation still refreshes newly received chat without reopening the panel",
                 label.text != null && label.text.Contains("new incoming chat"), "chat=" + label.text);
             check("Guest flow: open trade and relations labels refresh as authoritative progress changes",
-                trade.text == "在途 2" && war.text.Contains("战功：host 30") && war.text.Contains("围攻：45/300 秒"),
+                trade.text != null && trade.text.Contains("在途 2") && war.text.Contains("战功：host 30") && war.text.Contains("围攻：45/300 秒"),
                 "trade=" + trade.text + " overview=" + war.text);
 
             void TickTab(int tab)

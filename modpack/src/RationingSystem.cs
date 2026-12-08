@@ -264,6 +264,22 @@ namespace IFZ.ModPack
         private static Exception FoodContextFinalizer(object __state, Exception __exception)
         { _foodOwner = __state as string; return __exception; }
 
+        internal static float? ConsumptionFor(string owner)
+        {
+            string previous = _foodOwner;
+            try
+            {
+                _foodOwner = owner;
+                object laws = GameBridge.Resolve("Gameplay.Laws.LawsController");
+                MethodInfo method = laws == null ? null : RefCache.Method(laws.GetType(), "GetConsumptionModifier", 0, false);
+                if (method == null) return null;
+                float value = Convert.ToSingle(method.Invoke(laws, null));
+                return float.IsNaN(value) || float.IsInfinity(value) || value < 0f ? (float?)null : value;
+            }
+            catch (Exception) { return null; }
+            finally { _foodOwner = previous; }
+        }
+
         public static void Tick()
         {
             if (!_applied || _s == null) return;
@@ -298,9 +314,15 @@ namespace IFZ.ModPack
                     float days = RationingMath.DaysOfFood(food, citizens, _s);
                     int level = RationingState.UpdateFor(colony.Key, days, citizens, _s);
                     if (level >= 0)
+                    {
                         ModPackLog.Info("rationing changed | owner=" + colony.Key + " level=" + level
                                         + " | food=" + food.ToString("0") + " citizens=" + citizens
                                         + " days=" + days.ToString("0.0"));
+                        GameplayPresentation.RecordEvent(colony.Key, "自动配给变化",
+                            "口粮和罐头约可维持 " + days.ToString("0.0") + " 天，评估人数 " + citizens
+                            + "；配给消耗系数 " + (RationingMath.ConsumptionFactor(level, _s) * 100f).ToString("0.#")
+                            + "%，工作效率系数 " + (RationingMath.EfficiencyFactor(level, _s) * 100f).ToString("0.#") + "%。", 0f);
+                    }
                 }
             }
             catch (Exception e) { ModPackLog.VerboseInfo("rationing evaluate: " + e.Message); }

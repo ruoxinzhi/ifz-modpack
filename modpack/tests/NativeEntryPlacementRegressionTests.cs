@@ -245,7 +245,8 @@ internal static class NativeEntryPlacementRegressionTests
                         && (go.GetComponent(typeof(Label)) as Label)?.text == "联机大厅")
                 : NetMenus.PanelOpen && !MenuInject.PanelOpen
                     && UiGo.All.Any(go => go.activeInHierarchy
-                        && (go.GetComponent(typeof(Label)) as Label)?.text == "当前是单人游戏"),
+                        && (go.GetComponent(typeof(Label)) as Label)?.text == "单人游戏")
+                    && UiGo.All.Any(go => go.activeInHierarchy && (go.GetComponent(typeof(Label)) as Label)?.text == "食品"),
             title ? "the title entry must reach the real lobby builder" : "the pause entry must reach the real in-game panel builder");
         MenuInject.Hide(); NetMenus.Close();
     }

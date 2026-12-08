@@ -32,12 +32,34 @@ internal static class UiArtAuditRegressionTests
             }
         }
         public Vector3 localScale { get; set; } = new Vector3(1, 1, 1);
+        public Vector3 lossyScale
+        {
+            get
+            {
+                Vector3 parentScale = parent == null ? new Vector3(1, 1, 1) : parent.lossyScale;
+                return new Vector3(parentScale.x * localScale.x, parentScale.y * localScale.y, parentScale.z * localScale.z);
+            }
+        }
         public string name { get { return gameObject.name; } }
         public int childCount { get { return Children.Count; } }
         public UiTransform GetChild(int index) { return Children[index]; }
         public UiTransform Find(string value) { return Children.FirstOrDefault(child => child.name == value); }
         public object GetComponent(Type type) { return gameObject.GetComponent(type); }
-        public Vector3 position { get { return this is UiRect rect ? new Vector3(rect.anchoredPosition.x, rect.anchoredPosition.y, 0) : new Vector3(); } }
+        public Vector3 position
+        {
+            get
+            {
+                if (parent is UiRect parentRect && this is UiRect rect)
+                {
+                    Vector3 origin = parent.position; Vector3 scale = parent.lossyScale;
+                    Vector2 size = parentRect.rect == null ? new Vector2() : new Vector2(parentRect.rect.width, parentRect.rect.height);
+                    return new Vector3(origin.x + (size.x * (rect.anchorMin.x - parentRect.pivot.x) + rect.anchoredPosition.x) * scale.x,
+                        origin.y + (size.y * (rect.anchorMin.y - parentRect.pivot.y) + rect.anchoredPosition.y) * scale.y, origin.z);
+                }
+                return this is UiRect root ? root.WorldPosition : new Vector3();
+            }
+            set { if (this is UiRect rect) rect.WorldPosition = value; }
+        }
         public void SetParent(UiTransform value, bool keepWorld) { parent = value; }
         public void SetAsLastSibling()
         {
@@ -48,6 +70,7 @@ internal static class UiArtAuditRegressionTests
     }
     internal sealed class UiRect : UiTransform
     {
+        internal Vector3 WorldPosition;
         public Vector2 anchorMin { get; set; }
         public Vector2 anchorMax { get; set; }
         public Vector2 pivot { get; set; }
@@ -63,6 +86,18 @@ internal static class UiArtAuditRegressionTests
                     height = sizeDelta.y + (parentBounds?.height ?? 0) * (anchorMax.y - anchorMin.y)
                 };
             }
+        }
+
+        public void GetWorldCorners(Vector3[] corners)
+        {
+            if (corners == null || corners.Length < 4) throw new ArgumentException("four corners required", "corners");
+            Vector3 p = position, scale = lossyScale;
+            float left = -pivot.x * rect.width * scale.x, bottom = -pivot.y * rect.height * scale.y;
+            float right = left + rect.width * scale.x, top = bottom + rect.height * scale.y;
+            corners[0] = new Vector3(p.x + left, p.y + bottom, p.z);
+            corners[1] = new Vector3(p.x + left, p.y + top, p.z);
+            corners[2] = new Vector3(p.x + right, p.y + top, p.z);
+            corners[3] = new Vector3(p.x + right, p.y + bottom, p.z);
         }
     }
     internal sealed class Bounds { public float width, height; }
@@ -340,7 +375,7 @@ internal static class UiArtAuditRegressionTests
             Call(typeof(NetMenus), "SwitchTab", 1);
             Call(typeof(NetMenus), "TickRefresh", 1f);
             check("Room UI: the host can scan all eight online seats in one page",
-                ActiveRoomLabels().Count(label => label.text == "在线") == 8
+                ActiveRoomLabels().Count(label => label.text == "在线" && ((UiRect)label.gameObject.transform).anchoredPosition.x == -132) == 8
                     && ActiveRoomLabels().Any(label => label.text.Contains("在线 8 / 8"))
                     && ActiveRoomLabels().All(label => !label.text.Contains("<color=red>"))
                     && ActiveRoomLabels().Where(label => label.text.StartsWith("很长"))
@@ -1017,8 +1052,9 @@ internal static class UiArtAuditRegressionTests
             check("UI art: a 32-by-9 screen keeps the entire co-op panel inside the viewport",
                 780f * wideScale <= 1080f, "3840x1080 panel height=" + 780f * wideScale);
             string guide = string.Join("\n", UiGo.All.Select(g => (g.GetComponent(typeof(Label)) as Label)?.text ?? ""));
-            check("UI art: the offline guide distinguishes hosting from automatic guest city loading",
-                guide.Contains("自动加载") && !guide.Contains("然后正常进一局"), "guest instructions must follow the implemented connection flow");
+            check("UI art: singleplayer opens colony status without disabled multiplayer controls",
+                guide.Contains("单人游戏") && guide.Contains("食品") && guide.Contains("供暖") && !guide.Contains("然后正常进一局"),
+                "colony features do not require creating or joining a room");
             var draft = new Input { text = "draft during roster rebuild" };
             Set(typeof(NetMenus), "_chatInput", draft);
             Set(typeof(NetMenus), "_builtForLive", true);

@@ -63,6 +63,7 @@ namespace IFZ.ModPack
             /// </summary>
             public string Relay = "";
 
+            internal float ObservedAt = -1f;
             public string Address { get { return Ip + ":" + Port; } }
             public bool HasSteam { get { return !string.IsNullOrEmpty(SteamId); } }
             public bool HasRelay { get { return !string.IsNullOrEmpty(Relay); } }

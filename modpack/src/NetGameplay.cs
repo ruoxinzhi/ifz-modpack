@@ -24,6 +24,7 @@ namespace IFZ.ModPack
             _displayed = _submitted = _expired = null;
             _remoteOwner = null; _remoteFaction = null; _remoteSettings = null;
             _factionEnabled = false; Last.Clear();
+            GameplayPresentation.ClearRemote();
             DecisionPanel.RemoveByIdPrefix(DecisionPrefix);
         }
 
@@ -46,6 +47,7 @@ namespace IFZ.ModPack
                 w.U8((byte)entry.Faction).F32(entry.Loyalty).I32(entry.ComplianceUntilDay);
             w.F32(settings.WorkerFoodCost).F32(settings.SoldierAmmoCost).F32(settings.OldTimerFuelCost)
                 .I32(settings.SuppressComplianceDays);
+            GameplayPresentation.WriteColonyTail(w, owner);
             return new NetMessage(NetMsg.GameplayState, w.Build());
         }
 
@@ -99,7 +101,9 @@ namespace IFZ.ModPack
                 }
                 var settings = new FactionSection
                 { WorkerFoodCost = r.F32(), SoldierAmmoCost = r.F32(), OldTimerFuelCost = r.F32(), SuppressComplianceDays = r.I32() };
-                if (r.HasMore() || level > 2 || !Nonnegative(days) || citizens < 0 || changes < 0
+                GameplayPresentation.ColonyView presentation;
+                if (!GameplayPresentation.ReadColonyTail(r, settings, out presentation)
+                    || r.HasMore() || level > 2 || !Nonnegative(days) || citizens < 0 || changes < 0
                     || !Unit(coverage) || !Nonnegative(fuel) || !Nonnegative(wood) || !Nonnegative(spoiled)
                     || checks < 0 || shortChecks < 0 || shortChecks > checks
                     || politics.LastDay < -1 || politics.LastDemandDay < -1 || politics.DemandFaction > 3
@@ -115,6 +119,7 @@ namespace IFZ.ModPack
                 LogisticsState.ApplyRemote(owner, coverage, fuel, wood, spoiled, checks, shortChecks);
                 FactionControl.ApplyRemote(owner, politics);
                 _remoteOwner = owner; _remoteFaction = politics; _remoteSettings = settings; _factionEnabled = enabled;
+                GameplayPresentation.ApplyRemoteColony(owner, presentation);
                 Present();
                 return true;
             }
@@ -140,7 +145,8 @@ namespace IFZ.ModPack
             var card = new Decision
             {
                 Id = DecisionPrefix + key, Title = FactionMath.FactionName(faction) + "提出诉求",
-                Body = FactionControl.DemandBody(faction), ExpiresOnDay = _remoteFaction.DemandExpiresOnDay,
+                Body = FactionControl.DemandBody(faction, LoyaltyOf(_remoteFaction, faction), settings,
+                    GameBridge.Day, ComplianceOf(_remoteFaction, faction)), ExpiresOnDay = _remoteFaction.DemandExpiresOnDay,
                 Hint = "答复由房主确认；逾期视为拒绝。",
                 OnExpire = delegate { if (generation == _generation) { _expired = key; _displayed = null; } },
                 OnCancel = delegate { if (generation == _generation) _displayed = null; }
@@ -176,5 +182,20 @@ namespace IFZ.ModPack
             _submitted = null;
             Present();
         }
+
+        private static float LoyaltyOf(FactionProgress data, Faction faction)
+        {
+            foreach (FactionProgressEntry entry in data.Factions) if (entry.Faction == (int)faction) return entry.Loyalty;
+            return 0f;
+        }
+
+        private static int ComplianceOf(FactionProgress data, Faction faction)
+        {
+            foreach (FactionProgressEntry entry in data.Factions) if (entry.Faction == (int)faction) return entry.ComplianceUntilDay;
+            return 0;
+        }
+
+        public static NetMessage EncodePerson(string owner, string id) { return GameplayPresentation.EncodePerson(owner, id); }
+        public static bool ApplyPerson(byte[] payload) { return GameplayPresentation.ApplyPerson(payload); }
     }
 }

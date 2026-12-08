@@ -45,8 +45,13 @@ namespace IFZ.ModPack
 
         public static string TryPlace(Vector3 pos, float now)
         {
+            return TryPlace(pos, now, Consume);
+        }
+
+        internal static string TryPlace(Vector3 pos, float now, Func<float, bool> consume)
+        {
             if (Mines.Count >= MaxMines) return "地雷已经布满了";
-            Func<float, bool> pay = Consume;
+            Func<float, bool> pay = consume;
             if (pay != null && !pay(CostAmmo)) return "弹药不够布雷";
             Mines.Add(new Mine
             {
@@ -328,13 +333,16 @@ namespace IFZ.ModPack
         private static void ClickPlace()
         {
             if (!Applied || !NetPatches.WorldAuthority) return;
-            Vector3? pos = SelectedSquadPosition();
-            if (!pos.HasValue) { ModPackHud.SetStatus("先选一队人，地雷埋在队伍脚下", 4f); return; }
-            string err = MinefieldControl.TryPlace(pos.Value, GameBridge.Now);
-            if (err != null) { ModPackHud.SetStatus(err, 4f); return; }
-            ModPackHud.SetStatus("地雷已布好 · 还剩 " +
-                (MinefieldControl.MaxMines - MinefieldControl.Mines.Count) + " 枚", 3f);
+            GameplayPresentation.ExecuteSquad(GameplayColonies.LocalOwner, SelectedSquad(), 1);
             PresentPlacement();
+        }
+
+        private static object SelectedSquad()
+        {
+            object controller = GameBridge.Resolve("Gameplay.Units.SquadsController");
+            IEnumerable selected = GameBridge.Member(controller, "SelectedSquads") as IEnumerable;
+            if (selected != null) foreach (object squad in selected) if (squad != null) return squad;
+            return null;
         }
 
         private static Vector3? SelectedSquadPosition()

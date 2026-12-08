@@ -188,6 +188,8 @@ namespace IFZ.ModPack
             int hours = Mathf.Max(1, s.ReprieveAfterDefenceHours);
             ThreatDirector.Suppress(now, hours * GameBridge.HourSeconds);
             NoiseHeat.Reset();
+            GameplayPresentation.RecordEvent(null, "防守成功", "额外夜袭与静默催生暂缓 " + hours
+                + " 游戏小时，噪声热度已清零。", ThreatDirector.SuppressedUntil);
             ModPackLog.Info("horde repelled: " + hours + "h of relative quiet, noise heat cleared");
         }
 
@@ -340,6 +342,9 @@ namespace IFZ.ModPack
                     ModPackLog.Info("event [supply drop] day " + GameBridge.Day + ": +"
                                     + (food ? s.SupplyFoodAmount.ToString("0") + " rations" : "rations(unavailable)")
                                     + " +" + (drugs ? s.SupplyDrugsAmount.ToString("0") + " drugs" : "drugs(unavailable)"));
+                    GameplayPresentation.RecordEvent(GameplayColonies.HostOwner, "补给空投",
+                        (food ? "口粮补给 " + s.SupplyFoodAmount.ToString("0.##") : "口粮未能入库") + "；"
+                        + (drugs ? "药品补给 " + s.SupplyDrugsAmount.ToString("0.##") : "药品未能入库") + "。", 0f);
                     break;
                 }
                 case ColonyEventType.HerdSurge:
@@ -347,6 +352,7 @@ namespace IFZ.ModPack
                     bool spawned = GameplayPatches.SpawnSwarmNow();
                     ModPackLog.Info("event [herd surge] day " + GameBridge.Day + ": "
                                     + (spawned ? "a wave is moving in" : "spawn unavailable"));
+                    GameplayPresentation.RecordEvent(null, "尸潮异动", spawned ? "已生成一波额外尸潮。" : "本次未生成尸潮，生成通道不可用。", 0f);
                     break;
                 }
                 case ColonyEventType.Outbreak:
@@ -354,6 +360,7 @@ namespace IFZ.ModPack
                     int infected = StartOutbreak(s.OutbreakVictims, s.OutbreakSeverity, now);
                     ModPackLog.Info("event [outbreak] day " + GameBridge.Day + ": "
                                     + infected + " civilian(s) infected");
+                    GameplayPresentation.RecordEvent(null, "感染暴发", "本次新增 " + infected + " 名居民感染。治疗与严重度可在人物条目查看。", 0f);
                     break;
                 }
                 case ColonyEventType.Reprieve:
@@ -362,6 +369,8 @@ namespace IFZ.ModPack
                     NoiseHeat.Reset();
                     ModPackLog.Info("event [reprieve] day " + GameBridge.Day + ": "
                                     + s.ReprieveHours + "h without organized attacks");
+                    GameplayPresentation.RecordEvent(null, "喘息期", "额外夜袭与静默催生暂缓 " + Mathf.Max(1, s.ReprieveHours)
+                        + " 游戏小时，噪声热度已清零。", ThreatDirector.SuppressedUntil);
                     break;
                 }
                 case ColonyEventType.ColdSnap:
@@ -369,6 +378,10 @@ namespace IFZ.ModPack
                                     + s.ColdSnapHours + "h of cold, work -"
                                     + (s.ColdEfficiencyPenalty * 100f).ToString("0") + "%, food +"
                                     + (s.ColdConsumptionBonus * 100f).ToString("0") + "%");
+                    GameplayPresentation.RecordEvent(null, "寒潮", "工作效率系数 "
+                        + (ColonyEventDirector.ColdEfficiencyFactor(now) * 100f).ToString("0.#")
+                        + "%，食物消耗系数 " + (ColonyEventDirector.ColdConsumptionFactor(now) * 100f).ToString("0.#")
+                        + "%。", ColonyEventDirector.ColdUntil);
                     break;
             }
         }

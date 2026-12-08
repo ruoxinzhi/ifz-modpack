@@ -41,6 +41,7 @@ namespace IFZ.ModPack
         public const byte ConstructionState = 32; // native construction and adaptation state
         public const byte TradeState = 33; // private proposals and settlement feedback for each participant
         public const byte AssetSight = 34; // recipient-specific native task visibility lifecycle
+        public const byte PersonState = 35; // private on-demand gameplay detail for an owned person
     }
 
     /// <summary>Immutable received message; payload is still wire bytes.</summary>

@@ -39,6 +39,7 @@ internal static class UiPresentationPolishRegressionTests
         var peers = NetPeerRegistry.Snapshot();
         try
         {
+            NetMenus.ResetRoom();
             var tight = new MeasuredLabel { rectTransform = new UiRect { sizeDelta = new Vector2(138, 20) } };
             NativeTypography.Register(tight, 14f, .7f);
             check("UI polish: font compensation respects a fixed native line height",
@@ -47,6 +48,7 @@ internal static class UiPresentationPolishRegressionTests
             typeof(UiArtAuditRegressionTests).GetMethod("Bind", Hidden).Invoke(null, new object[] { typeof(NetMenus) });
             NetPeerRegistry.Reset();
             var host = NetPeerRegistry.Join("房主", "ui-polish-host");
+            NetPeerRegistry.Join("贸易收件人", "ui-polish-recipient");
             NetMenus.Hosting = () => true; NetMenus.SessionActive = () => true; NetMenus.ConnectionPending = () => false;
             NetMenus.MySeat = () => host.Owner; NetMenus.RoomCode = () => "ABC234";
             NetMenus.StatusLine = () => "房间正常运行";
@@ -88,11 +90,15 @@ internal static class UiPresentationPolishRegressionTests
     private static void TradeIdentity(Action<string, bool, string> check)
     {
         string recipient = "华北联合幸存者总部基地甲";
-        NetMenus.TradeSelection = () => new NetMenus.TradeFields { Recipient = recipient, Cargo = "罐头", Amount = "10", ReturnCargo = "弹药", Escort = "第一小队" };
+        NetPeer destination = NetPeerRegistry.Peers.First(p => p.Owner != NetMenus.MySeat());
+        destination.Name = recipient;
+        NetMenus.TradeTarget = () => destination.Owner;
+        NetMenus.TradeCarriers = () => new List<NetMenus.ManagementChoice> { new NetMenus.ManagementChoice { Key="42", Label="第一小队" } };
+        Set("_tradeEscort", 42);
         Set("_tab", 2); Call("RebuildPanel");
         var first = ((object[])Get("_tradeValues"))[0] as Label;
         string before = first?.text;
-        recipient = "华北联合幸存者总部基地乙"; Call("RefreshTradeSelection");
+        recipient = "华北联合幸存者总部基地乙"; destination.Name = recipient; Call("RefreshTradeForm");
         check("UI polish: long trade recipients with a shared prefix remain distinguishable",
             before != first.text && before.Contains("甲") && first.text.Contains("乙"),
             "first=" + before + " second=" + first.text);

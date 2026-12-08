@@ -44,6 +44,7 @@ namespace IFZ.ModPack
 
         public static int NightRaids { get { return _nightRaids; } }
         public static int ForcedRaids { get { return _forcedRaids; } }
+        internal static float SuppressedUntil { get { return _suppressUntil > 0f ? _suppressUntil : 0f; } }
 
         public static void Reset()
         {

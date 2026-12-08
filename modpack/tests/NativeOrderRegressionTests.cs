@@ -34,6 +34,9 @@ internal static class NativeOrderRegressionTests
         const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Static;
         var selected = typeof(NetOrders).GetField("_selectedSquads", flags);
         object oldSelected = selected.GetValue(null);
+        var mirror = typeof(NetOrders).GetField("_mirror", flags);
+        object oldMirror = mirror.GetValue(null);
+        var oldActive = NetOrders.Active; var oldCanSend = NetOrders.CanSend;
         var oldGuest = NetOrders.GuestMode; var oldControl = NetOrders.CanControl;
         var oldHandle = NetOrders.HandleOf;
         var send = typeof(NetOrders).GetField("SendIntent");
@@ -45,6 +48,8 @@ internal static class NativeOrderRegressionTests
             var mine = new Group { Handle = 801 }; var theirs = new Group { Handle = 802 };
             var controller = new Controller();
             controller.Selected.Add(mine); controller.Selected.Add(theirs);
+            NetOrders.Active = () => true; NetOrders.CanSend = () => true;
+            mirror.SetValue(null, 0);
             NetOrders.GuestMode = () => true;
             NetOrders.CanControl = value => ReferenceEquals(value, mine);
             NetOrders.HandleOf = value => value is Group ? ((Group)value).Handle : 0;
@@ -110,6 +115,7 @@ internal static class NativeOrderRegressionTests
         finally
         {
             selected.SetValue(null, oldSelected); NetOrders.GuestMode = oldGuest;
+            mirror.SetValue(null, oldMirror); NetOrders.Active = oldActive; NetOrders.CanSend = oldCanSend;
             NetOrders.CanControl = oldControl; NetOrders.HandleOf = oldHandle;
             if (send != null) send.SetValue(null, oldSend); NetCoop.Enter(owner); Intents.Clear();
         }
