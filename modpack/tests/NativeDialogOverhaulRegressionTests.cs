@@ -20,6 +20,8 @@ internal static class NativeDialogOverhaulRegressionTests
 
     public sealed class Popup
     {
+        public sealed class Window { public readonly List<Button> _buttons = new List<Button>(); }
+        public readonly Window decisionPopupWindow = new Window();
         public bool Open, FailNext;
         public string Body, CurrentContainerLabel;
         public Button[] Buttons;
@@ -33,10 +35,13 @@ internal static class NativeDialogOverhaulRegressionTests
             if (FailNext) { FailNext = false; throw new InvalidOperationException("native view not ready"); }
             Body = text;
             Buttons = buttons;
+            decisionPopupWindow._buttons.Clear();
+            decisionPopupWindow._buttons.AddRange(buttons);
             CurrentContainerLabel = label;
             Open = true;
         }
         public void ResetPopup() { Open = false; }
+        public void ClearReferences() { decisionPopupWindow._buttons.Clear(); Buttons = new Button[0]; }
         public Button Find(string label) { return Buttons?.FirstOrDefault(button => button.Text == label); }
         public bool Press(string label)
         {
@@ -72,9 +77,11 @@ internal static class NativeDialogOverhaulRegressionTests
             ActionContext(popup, check);
             KeyboardRoles(popup, check);
             NoticeLifecycle(popup, check);
+            SceneLifecycle(popup, check);
             ReportFallback(popup, check);
             MainMenuNotice(popup, check);
             NoticeOwners(popup, check);
+            StartupNoticeBoundaries(popup, check);
             SaveFailureDelivery(popup, check);
             HeadquartersFailureDelivery(popup, check);
             HeadquartersMirrorRecovery(popup, check);
@@ -115,6 +122,89 @@ internal static class NativeDialogOverhaulRegressionTests
             storyIntact && popup.Open && popup.Body.Contains("决定仍未作出") && popup.QueueCount == 0,
             "the decision remains pending without replacing or joining the native story queue");
         DecisionPanel.Reset();
+    }
+
+    private static void SceneLifecycle(Popup popup, Action<string, bool, string> check)
+    {
+        bool oldSwitching = ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching;
+        float oldTime = UnityEngine.Time.unscaledTime;
+        try
+        {
+            DecisionPanel.Reset();
+            int acknowledged = 0, discarded = 0;
+            DecisionPanel.ShowMessage("旧场景中的联机提示", "联机提示", "知道了", () => acknowledged++, () => discarded++);
+            Button oldButton = popup.Find("知道了");
+            popup.ClearReferences(); DecisionPanel.Tick(); oldButton?.Click();
+            check("Native dialog: native reference clearing cannot strand a buttonless Mod modal",
+                !popup.Open && !DecisionPanel.InputBlocked && acknowledged == 0 && discarded == 1,
+                "only a live player acknowledgment can run OnOk; a dead modal must release input");
+            DecisionPanel.Reset(); popup.ResetPopup();
+
+            int closed = 0, commands = 0;
+            DecisionPanel.ShowActions("旧房间操作", "房间操作",
+                new List<KeyValuePair<string, Action>> { new KeyValuePair<string, Action>("执行", () => commands++) },
+                () => closed++);
+            oldButton = popup.Find("执行"); popup.ClearReferences(); DecisionPanel.Tick(); oldButton?.Click();
+            check("Native dialog: cleared action windows release their owner without executing stale commands",
+                !popup.Open && closed == 1 && commands == 0, "a dead action menu must release its UI owner exactly once");
+            DecisionPanel.Reset(); popup.ResetPopup();
+
+            popup.Show("原版剧情", new Button[0], "story");
+            bool queued = DecisionPanel.ShowMessage("旧场景排队提示", "旧提示", "知道了", null, () => discarded++);
+            ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = true; DecisionPanel.Tick();
+            check("Native dialog: scene change retires queued Mod notices while preserving the native story",
+                queued && popup.Open && popup.CurrentContainerLabel == "story" && discarded == 2,
+                "scene cleanup is scoped to Mod-owned views and notices");
+            popup.ResetPopup(); ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = false; DecisionPanel.Tick();
+            check("Native dialog: old-scene deferred notices cannot reappear over the new world",
+                !popup.Open, "accepted notices expire with their scene instead of leaking into another map");
+
+            int resolved = 0;
+            DecisionPanel.Push(new Decision { Id = "scene-pending", Title = "尚未作出的决定",
+                Options = { new DecisionOption { Label = "同意", Resolve = () => resolved++ } } });
+            DecisionPanel.Tick();
+            ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = true;
+            popup.ClearReferences(); DecisionPanel.Tick();
+            bool held = !popup.Open && DecisionPanel.Pending == 1 && resolved == 0;
+            ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = false; DecisionPanel.Tick();
+            check("Native dialog: scene cleanup preserves a gameplay decision without answering or reopening during loading",
+                held && popup.Open && DecisionPanel.Pending == 1 && resolved == 0,
+                "the owning gameplay system still controls whether its pending decision survives a world change");
+            DecisionPanel.Reset();
+
+            NetMenus.Close();
+            bool oldStarted = ZenjectExtensions.Installers.GameInitializer.IsGameStarted;
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
+            NetPatches.PushNotice("本次连接错误", 15f);
+            bool visible = popup.Open;
+            UnityEngine.Time.unscaledTime += 16f; DecisionPanel.Tick();
+            check("Native dialog: temporary connection notices retire their visible modal when their lifetime ends",
+                visible && !popup.Open, "expiring the status line must also retire its native fallback");
+            DecisionPanel.Reset(); popup.ResetPopup();
+            DecisionPanel.ShowMessage("Mod message", "Shared heading", "知道了", null);
+            popup.ResetPopup();
+            popup.Show("Native message with the same heading", new[] { new Button { Text = "Native choice" } }, "Shared heading");
+            DecisionPanel.Tick(); DecisionPanel.Reset();
+            check("Native dialog: native button identity preserves a replacing story even when its heading is identical",
+                popup.Open && popup.Body == "Native message with the same heading",
+                "matching container labels alone do not prove ownership of the current native controls");
+            popup.ResetPopup();
+            bool reopened = false;
+            DecisionPanel.ShowMessage("连接前的旧提示", "旧提示", "知道了", null,
+                () => reopened = DecisionPanel.ShowMessage("过期回调重新打开的提示", "过期提示", "知道了", null));
+            DecisionPanel.OnSceneChanging();
+            check("Native dialog: scene-retirement callbacks cannot reopen another old-scene modal",
+                !reopened && !popup.Open,
+                "the explicit pre-load boundary must reject reentrant presentation before the native transition flag is set");
+            DecisionPanel.Reset(); popup.ResetPopup();
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = oldStarted;
+        }
+        finally
+        {
+            DecisionPanel.Reset();
+            ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = oldSwitching;
+            UnityEngine.Time.unscaledTime = oldTime;
+        }
     }
 
     private static void Deferred(Popup popup, Action<string, bool, string> check)
@@ -400,6 +490,67 @@ internal static class NativeDialogOverhaulRegressionTests
             foreach (var saved in savedNotice) saved.Key.SetValue(null, saved.Value);
             UnityEngine.Time.unscaledDeltaTime = oldDelta;
             ZenjectExtensions.Installers.GameInitializer.IsGameStarted = oldGame;
+        }
+    }
+
+    private static void StartupNoticeBoundaries(Popup popup, Action<string, bool, string> check)
+    {
+        var saved = new Dictionary<FieldInfo, object>();
+        foreach (Type type in new[] { typeof(AutoUpdate), typeof(TelemetryNotice), typeof(Telemetry) })
+            foreach (FieldInfo field in type.GetFields(Static | BindingFlags.Public))
+                if (!field.IsLiteral && !field.IsInitOnly) saved[field] = field.GetValue(null);
+        bool started = ZenjectExtensions.Installers.GameInitializer.IsGameStarted;
+        bool switching = ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching;
+        bool main = ZenjectExtensions.Installers.ScenesManager.IsMainSceneActive;
+        float time = UnityEngine.Time.unscaledTime, delta = UnityEngine.Time.unscaledDeltaTime;
+        Action<Type, string, object> set = (type, name, value) => type.GetField(name, Static).SetValue(null, value);
+        try
+        {
+            DecisionPanel.Reset(); popup.ResetPopup(); TelemetryNotice.ResetForTests();
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
+            ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = false;
+            ZenjectExtensions.Installers.ScenesManager.IsMainSceneActive = false;
+            set(typeof(AutoUpdate), "_booted", true); set(typeof(AutoUpdate), "_enabled", true);
+            set(typeof(AutoUpdate), "_checked", true); set(typeof(AutoUpdate), "_state", 1);
+            set(typeof(AutoUpdate), "_offerTried", false); set(typeof(AutoUpdate), "_wasInGame", false);
+            set(typeof(AutoUpdate), "_remote", "9.9.9");
+            AutoUpdate.Tick();
+            check("Native dialog: a loading game scene cannot queue a main-menu update offer",
+                DecisionPanel.Pending == 0 && !(bool)typeof(AutoUpdate).GetField("_offerTried", Static).GetValue(null),
+                "GameStarted=false also covers map generation; only the actual Main scene may offer an update");
+            DecisionPanel.Reset(); set(typeof(AutoUpdate), "_offerTried", false);
+
+            set(typeof(Telemetry), "_booted", true); set(typeof(Telemetry), "_enabled", true);
+            UnityEngine.Time.unscaledDeltaTime = 3f;
+            UnityEngine.Time.unscaledTime = Math.Max(time, MenuInject.MenuAwakeAt + 3f);
+            TelemetryNotice.Tick();
+            check("Native dialog: a loading game scene cannot consume or show its startup notice",
+                !popup.Open && !TelemetryNotice.Pending
+                    && !(bool)typeof(TelemetryNotice).GetField("_done", Static).GetValue(null),
+                "an invisible loading-stage attempt must not count as the launch notice");
+            DecisionPanel.Reset(); popup.ResetPopup(); TelemetryNotice.ResetForTests();
+
+            ZenjectExtensions.Installers.ScenesManager.IsMainSceneActive = true;
+            TelemetryNotice.Tick();
+            bool startup = popup.Open && TelemetryNotice.Pending;
+            popup.Press("我知道了"); AutoUpdate.Tick(); DecisionPanel.Tick();
+            check("Native dialog: startup disclosure and update offer still appear in order on the real main menu",
+                startup && popup.Open && DecisionPanel.Current != null && DecisionPanel.Current.Id.StartsWith("update_"),
+                "deferral must preserve the player's ordinary main-menu notifications");
+            ZenjectExtensions.Installers.ScenesManager.IsMainSceneActive = false;
+            AutoUpdate.Tick(); DecisionPanel.Tick();
+            check("Native dialog: leaving the main scene retires an already queued or visible update decision",
+                !popup.Open && DecisionPanel.Pending == 0,
+                "a main-menu offer must not follow the guest into HQ selection");
+        }
+        finally
+        {
+            DecisionPanel.Reset(); popup.ResetPopup();
+            foreach (var entry in saved) entry.Key.SetValue(null, entry.Value);
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = started;
+            ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = switching;
+            ZenjectExtensions.Installers.ScenesManager.IsMainSceneActive = main;
+            UnityEngine.Time.unscaledTime = time; UnityEngine.Time.unscaledDeltaTime = delta;
         }
     }
 

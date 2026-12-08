@@ -24,6 +24,7 @@ namespace IFZ.ModPack
         public const float HandshakeTimeoutSec = 10f;
         public const float IdleTimeoutSec = 12f;
         public const float BaselineTimeoutSec = 120f;
+        public const float WorldLoadTimeoutSec = 600f;
         private const int MaxMessagesPerTick = 32;
         private const int OutboundBytesPerTick = 64 * 1024, MaxDeferredBytes = 16 * 1024 * 1024;
         private const int MaxDeferredMessages = 4096;
@@ -45,13 +46,15 @@ namespace IFZ.ModPack
         private int _mapFingerprint;
         private string _modVersion = "";
         private ulong _steamRemoteId;
-        // Host: our city tile, sent in Welcome so the guest can load the same map.
+        // Host: Map.Coordinate grid origin (not the center), preserved on the wire.
         private int _cityTx, _cityTy, _cityZoom;
         private int _cityPadding = 1, _cityExpeditionSize = 9;
         // Guest: city announced by the host when we joined without a map yet.
         private bool _cityOffered;
         private bool _loadingCity;
         private bool _worldReadySent;
+        private bool _peerWorldReady;
+        private float _worldLoadClock;
         private float _baselineClock;
         public bool WorldSynchronized { get; private set; }
         public Action OnBaselineReady;
@@ -131,7 +134,7 @@ namespace IFZ.ModPack
         {
             get { return _steamRemoteId; }
         }
-        /// <summary>Set by the host before Host(): the city tile to offer to guests.</summary>
+        /// <summary>Set before Host(): the loaded grid origin and native map options.</summary>
         public void SetCity(int tx, int ty, int zoom, int padding = 1, int expeditionSize = 9)
         {
             _cityTx = tx; _cityTy = ty; _cityZoom = zoom;
@@ -147,6 +150,8 @@ namespace IFZ.ModPack
         public int OfferedExpeditionSize { get; private set; } = 9;
         /// <summary>Guest: once our city is loaded, call this to accept the offered map.</summary>
         public Action OnCityInfo;
+        /// <summary>Only a retained guest scene from this exact world/opening may be reused.</summary>
+        internal Func<bool> CanReuseWorld;
         public Action OnRoomInfo;
         public bool AwaitingRoomApproval { get; private set; }
 
@@ -486,7 +491,10 @@ namespace IFZ.ModPack
         private void CompleteWelcome()
         {
             int fingerprint = _offeredFingerprint, tx = _offeredTx, ty = _offeredTy, zoom = _offeredZoom;
-            if (_mapFingerprint == 0 || fingerprint != _mapFingerprint || _cityOffered && OnCityInfo != null)
+            bool retainedWorld = _mapFingerprint != 0 && fingerprint == _mapFingerprint
+                && CanReuseWorld != null && CanReuseWorld();
+            if (_mapFingerprint == 0 || fingerprint != _mapFingerprint
+                || _cityOffered && OnCityInfo != null && !retainedWorld)
             {
                 ModPackLog.Info("host city offered: " + tx + "," + ty + "@" + zoom);
                 INetLink link = _link;
@@ -506,6 +514,7 @@ namespace IFZ.ModPack
         {
             _phase = NetPhase.Active;
             _sinceLastRecv = 0f;
+            _worldLoadClock = 0f;
             if (!Diagnostic)
                 Telemetry.Event("net", "active", delegate(Newtonsoft.Json.Linq.JObject f)
                 {
@@ -672,6 +681,7 @@ namespace IFZ.ModPack
             _phaseClock += unscaledDt;
             _sinceLastRecv += unscaledDt;
             if (_role == NetRole.Client && _worldReadySent && !WorldSynchronized) _baselineClock += unscaledDt;
+            if (_role == NetRole.Host && Active && !_peerWorldReady) _worldLoadClock += unscaledDt;
 
             if (_phase == NetPhase.Linking && _link.Connected) OnLinkUp();
 
@@ -757,9 +767,15 @@ namespace IFZ.ModPack
                 Fail("handshake stalled");
                 return;
             }
-            if (_phase == NetPhase.Active && _sinceLastRecv > IdleTimeoutSec)
+            if (_phase == NetPhase.Active && _role == NetRole.Host && !_peerWorldReady
+                && _worldLoadClock > WorldLoadTimeoutSec)
+            { Fail("world loading stalled"); return; }
+            // Native map generation can block the guest's Unity update (and heartbeat)
+            // for more than twelve seconds. Its one-time loading budget ends at WorldReady.
+            float idleLimit = _role == NetRole.Host && !_peerWorldReady ? WorldLoadTimeoutSec : IdleTimeoutSec;
+            if (_phase == NetPhase.Active && _sinceLastRecv > idleLimit)
             {
-                Fail("peer went silent for " + (int)IdleTimeoutSec + "s");
+                Fail("peer went silent for " + (int)idleLimit + "s");
                 return;
             }
             if (_phase == NetPhase.Active && _role == NetRole.Client && _worldReadySent
@@ -791,12 +807,16 @@ namespace IFZ.ModPack
                     }
                     break;
                 case NetMsg.WorldReady:
-                    if (_role == NetRole.Host && OnWorldReady != null && !SendingBaseline)
+                    if (_role == NetRole.Host)
                     {
                         if (msg.Payload.Length != 0) throw new InvalidOperationException("invalid world-ready marker");
-                        _capturingBaseline = true; _sendingBaseline = true; WorldSynchronized = false;
-                        try { OnWorldReady(); }
-                        finally { _capturingBaseline = false; }
+                        _peerWorldReady = true;
+                        if (OnWorldReady != null && !SendingBaseline)
+                        {
+                            _capturingBaseline = true; _sendingBaseline = true; WorldSynchronized = false;
+                            try { OnWorldReady(); }
+                            finally { _capturingBaseline = false; }
+                        }
                     }
                     break;
                 case NetMsg.Chat:
@@ -969,6 +989,7 @@ namespace IFZ.ModPack
             }
             _loadingCity = _cityOffered = false;
             _worldReadySent = WorldSynchronized = false;
+            _peerWorldReady = false; _worldLoadClock = 0f;
             _baselineClock = 0f;
             AwaitingRoomApproval = false;
             _offeredTx = _offeredTy = _offeredZoom = _offeredFingerprint = 0;

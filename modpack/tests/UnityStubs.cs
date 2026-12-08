@@ -750,6 +750,12 @@ namespace UI
 
 namespace ZenjectExtensions.Installers
 {
+    public static class ScenesManager
+    {
+        public static bool IsSceneSwitching;
+        public static bool IsMainSceneActive { get; set; } = true;
+    }
+
     // The game's own "a run is underway" switch - the mod reads it (static field) to defer
     // HUD creation until the player actually enters a game.
     public class GameInitializer

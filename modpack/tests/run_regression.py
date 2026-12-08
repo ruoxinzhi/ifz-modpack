@@ -2051,9 +2051,10 @@ def main():
           and "LoadCity(s.OfferedTx, s.OfferedTy, s.OfferedZoom)" in patches_src,
           "fingerprint 0 means waiting to load; an existing different map is replaced by the host world")
     check("Stage 52 the auto-load call cannot be short-circuited",
-          "if (LoadCity(s.OfferedTx, s.OfferedTy, s.OfferedZoom))" in patches_src
-          and "false && LoadCity" not in patches_src,
-          "a compile-valid guard must not disable the automatic city load")
+          verified("Guest city: the queued host load starts exactly once after the prior transition")
+          and verified("Guest city: matching initialized map requests one authoritative baseline p=1")
+          and verified("Guest city: an unaccepted load preserves the existing solo world no-start"),
+          "execute accepted, deferred and refused native loads instead of matching a particular if statement")
     check("Stage 52 the guest auto-loads the offered city, no hand-picking",
           "OnHostCityOffered" in patches_src and "LoadTileWithConfiguration" in patches_src
           and "s.OnCityInfo +=" in patches_src,
@@ -2850,7 +2851,8 @@ def main():
     check("Stage 94 a tunneled host declares its own dialable address",
           'payload["ip"] = ip;' in lobby_src
           and "public static bool DialableIp" in lobby_src
-          and "ip = LanAddress(), steam = SteamP2P.MyId, relay = _relayCode;" in patches
+          and verified("Room address: native room rendering uses the completed room address without another DNS lookup")
+          and verified("联机全流程：register遇到慢服务器时不阻塞玩家界面")
           and "city, players, ip, steam, relay, worldId, roomId);" in patches,
           "the tunnel arrives from loopback; without a declared address every room would point at 127.0.0.1")
     lobby_cfg = json.loads((MOD / "config" / "modpack.json").read_text(encoding="utf-8"))

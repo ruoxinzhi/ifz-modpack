@@ -94,6 +94,9 @@ internal static class FullAuditDistrictUiScaleRegressionTests
             "four refreshes; 500: " + smallDistricts + "; 5000: " + largeDistricts);
         check("Full audit district UI: the adjacent trade hint scales below quadratic across historical headquarters",
             largeTrade.Ticks < smallTrade.Ticks * 25, "median of three, four hints; 500: " + smallTrade + "; 5000: " + largeTrade);
+        check("Full audit district UI: a three-name trade hint stops collecting after its visible partners",
+            largeTrade.Bytes < 16L * 1024 && largeTrade.Bytes <= smallTrade.Bytes * 2,
+            "four hints; 500: " + smallTrade + "; 5000: " + largeTrade);
         List<string> owners = DistrictOwners();
         check("Full audit district UI: all 5000 historical headquarters retain their economic profiles with eight online seats",
             NetPeerRegistry.Count == 5000 && NetPeerRegistry.ActiveCount == 8

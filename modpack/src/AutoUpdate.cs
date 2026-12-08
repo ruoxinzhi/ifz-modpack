@@ -226,8 +226,15 @@ namespace IFZ.ModPack
 
             // GameStarted() 是一次反射静态字段读，一帧只取一次，下面各分支共用。
             bool inGame = ModPackRunner.GameStarted();
+            if (!inGame && !NativeMount.MainMenuActive())
+            {
+                DecisionPanel.RemoveByIdPrefix("update_");
+                _offerTried = false;
+                return;
+            }
             if (inGame)
             {
+                if (!_wasInGame) DecisionPanel.RemoveByIdPrefix("update_");
                 _wasInGame = true;
             }
             else if (_wasInGame)

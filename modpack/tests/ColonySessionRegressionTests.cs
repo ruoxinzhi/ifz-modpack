@@ -555,10 +555,19 @@ internal static class ColonySessionRegressionTests
     {
         object oldCoordinate = MapEssentials.Map.Coordinate;
         bool oldStarted = ZenjectExtensions.Installers.GameInitializer.IsGameStarted;
+        Action oldLoad = Commands.MenuConsoleCommandsHandler.OnLoad;
+        var oldRoom = new Dictionary<FieldInfo, object>();
+        foreach (string name in new[] { "_hosting", "_guestRecovery", "_guestReadySent", "_guestCityLoad", "_guestScenePending" })
+        {
+            FieldInfo field = typeof(NetPatches).GetField(name, Private);
+            oldRoom[field] = field.GetValue(null);
+        }
         var link = new Link();
         var client = new NetSession(NetRole.Client, "colony-regression");
         try
         {
+            Set("_hosting", false); Set("_guestRecovery", false); Set("_guestReadySent", false);
+            Set("_guestCityLoad", null); Set("_guestScenePending", false);
             MapEssentials.Map.Coordinate = new Coordinate();
             object[] coordinates = { 0, 0, 0 };
             bool read = (bool)Call("ReadCityCoordinate", coordinates);
@@ -569,6 +578,12 @@ internal static class ColonySessionRegressionTests
             Commands.MenuConsoleCommandsHandler.Padding = -1;
             var stalePerson = new PopulationRegressionTests.Resident { Id = "previous-room-person" };
             NetPopulation.Bind(stalePerson, "p2");
+            bool previousWorldIntact = false;
+            Commands.MenuConsoleCommandsHandler.OnLoad = delegate
+            {
+                previousWorldIntact = NetPopulation.AttributedOwner(stalePerson) == "p2";
+                NetPatches.OnWorldInitializing();
+            };
             client.OnCityInfo += () => Call("OnHostCityOffered", client);
             Set("_session", client);
             client.JoinOn(link, 0);
@@ -579,12 +594,14 @@ internal static class ColonySessionRegressionTests
                 client.Active && Commands.MenuConsoleCommandsHandler.Padding == 1,
                 "有坐标不等于已加载可玩的地图");
             check("殖民地回归：进入另一房间前释放旧人物和席位归属",
-                NetPopulation.AttributedOwner(stalePerson) == null,
+                previousWorldIntact && NetPopulation.AttributedOwner(stalePerson) == null,
                 "另一房间的相同人物ID不能继承旧房间的p2归属");
         }
         finally
         {
             client.Dispose(); Set("_session", null);
+            Commands.MenuConsoleCommandsHandler.OnLoad = oldLoad;
+            foreach (var entry in oldRoom) entry.Key.SetValue(null, entry.Value);
             MapEssentials.Map.Coordinate = oldCoordinate;
             ZenjectExtensions.Installers.GameInitializer.IsGameStarted = oldStarted;
         }

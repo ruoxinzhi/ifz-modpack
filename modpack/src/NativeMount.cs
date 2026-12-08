@@ -32,6 +32,22 @@ namespace IFZ.ModPack
         /// <summary>True when the last attempted mount found a native parent.</summary>
         public static bool Mounted { get; private set; }
 
+        internal static bool MainMenuActive()
+        {
+            if (NetPatches.SceneSwitching()) return false;
+            Type scenes = ReflectionUtil.FindType("ZenjectExtensions.Installers.ScenesManager");
+            PropertyInfo main = scenes == null ? null : scenes.GetProperty("IsMainSceneActive",
+                BindingFlags.Public | BindingFlags.Static);
+            return main != null && Equals(main.GetValue(null, null), true);
+        }
+
+        // GameStarted=false also covers the Game scene while its map is generating.
+        // Neither that interval nor the transition scene owns interactive Mod windows.
+        internal static bool SceneReady()
+        {
+            return !NetPatches.SceneSwitching() && (ModPackRunner.GameStarted() || MainMenuActive());
+        }
+
         public static string Diagnostics()
         {
             return "mount=" + (Mounted ? "native" : "own-canvas")

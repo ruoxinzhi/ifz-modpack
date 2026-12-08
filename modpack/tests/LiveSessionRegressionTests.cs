@@ -267,14 +267,18 @@ namespace Commands
     public static class MenuConsoleCommandsHandler
     {
         public static bool ThrowOnLoad;
-        public static int Padding, ExpeditionSize;
+        public static int Padding, ExpeditionSize, X, Y, Zoom, LoadCalls;
+        public static Action OnLoad;
         public static void LoadTileWithConfiguration(int x, int y, int zoom, int padding,
             int expeditionSize, object offset, bool fromSuggestedCitiesList,
             object cacheParameters = null, string saveFolderPath = null)
         {
             if (ThrowOnLoad) throw new InvalidOperationException("native city loader unavailable");
+            if (ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching) return;
+            LoadCalls++; X = x; Y = y; Zoom = zoom;
             Padding = padding;
             ExpeditionSize = expeditionSize;
+            if (OnLoad != null) OnLoad();
         }
     }
 }

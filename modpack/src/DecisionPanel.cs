@@ -45,7 +45,7 @@ namespace IFZ.ModPack
         private static Decision _current;
         private static string _text = "";
         private static string _failure = "";
-        private static bool _resolving, _refresh;
+        private static bool _resolving, _refresh, _retiringViews;
         private static bool _waitingForNative;
         private static int _decisionPage;
         private static int _failedExpiryDay = int.MinValue;
@@ -59,6 +59,8 @@ namespace IFZ.ModPack
             public string Label;
             public bool Decision;
             public MethodInfo Busy;
+            public System.Collections.IList Buttons;
+            public object FirstButton;
             public NoticeCompletion Notice;
         }
         private sealed class DeferredView
@@ -138,9 +140,33 @@ namespace IFZ.ModPack
                 if (item.Notice != null) item.Notice.Discard();
         }
 
+        /// <summary>Retire scene-bound views without answering or deleting gameplay decisions.</summary>
+        internal static void OnSceneChanging()
+        {
+            if (_retiringViews || _view == null && Deferred.Count == 0) return;
+            _retiringViews = true;
+            try
+            {
+                NativeView visible = _view;
+                DeferredView[] waiting = Deferred.ToArray();
+                Deferred.Clear();
+                CloseNative(false);
+                if (visible != null)
+                {
+                    if (visible.Decision && _current != null) _refresh = true;
+                    if (visible.Notice != null) visible.Notice.Discard();
+                }
+                foreach (DeferredView item in waiting)
+                    if (item.Notice != null) item.Notice.Discard();
+            }
+            finally { _retiringViews = false; }
+        }
+
         private static bool StillOwned(NativeView view)
         {
             if (!ReferenceEquals(view.Controller, _popup) || !NativeMount.Alive(view.Controller)) return false;
+            if (view.Buttons != null && view.Buttons.Count > 0 && view.FirstButton != null
+                && !ReferenceEquals(view.Buttons[0], view.FirstButton)) return false;
             string label = GameBridge.Member(view.Controller, "CurrentContainerLabel") as string;
             return label == null || label == view.Label;
         }
@@ -171,8 +197,14 @@ namespace IFZ.ModPack
                     view.Notice.Discard();
                     return;
                 }
-                if (StillOwned(view) && (view.Busy == null || Equals(view.Busy.Invoke(view.Controller, null), true))) return;
-                _view = null;
+                if (StillOwned(view) && (view.Busy == null || Equals(view.Busy.Invoke(view.Controller, null), true)))
+                {
+                    // GameManager.OnDestroy calls ClearReferences: the controller stays
+                    // alive/busy, but its buttons and keyboard bindings have been cleared.
+                    if (view.Buttons == null || view.Buttons.Count > 0) return;
+                    CloseNative(false);
+                }
+                else _view = null;
                 if (view.Decision && _current != null) _refresh = true;
                 else if (view.Notice != null) view.Notice.Discard();
             }
@@ -218,6 +250,8 @@ namespace IFZ.ModPack
         /// <summary>Called once per frame from ModPackRunner.Update.</summary>
         public static void Tick()
         {
+            if (_retiringViews) return;
+            if (!NativeMount.SceneReady()) { OnSceneChanging(); return; }
             ObserveNative();
             TickDeferred();
             if (_current == null && Queue.Count > 0) Advance();
@@ -303,6 +337,7 @@ namespace IFZ.ModPack
 
         private static void Show()
         {
+            if (_retiringViews || !NativeMount.SceneReady()) { _refresh = _current != null; return; }
             _text = Compose(_current);
             if (!string.IsNullOrEmpty(_failure)) _text += "\n" + _failure;
             if (ShowNative(_current)) { ClearRecovery(); return; }
@@ -498,7 +533,7 @@ namespace IFZ.ModPack
         internal static bool ShowMessage(string text, string title, string okLabel, Action onOk, Action onDiscard,
                                          Action onDisplayFailure = null, Func<bool> isCurrent = null)
         {
-            if (!BindPopup()) return false;
+            if (_retiringViews || !NativeMount.SceneReady() || !BindPopup()) return false;
             title = CleanLabel(title, "Mod 通知", HeadingWidth);
             List<string> pages = BodyPages(text, title);
             if (pages == null) return false;
@@ -835,7 +870,7 @@ namespace IFZ.ModPack
         private static bool ShowView(string text, string label, List<PopupAction> actions, bool decision,
                                      NoticeCompletion notice = null)
         {
-            if (!BindPopup() || NativeBusy()) return false;
+            if (_retiringViews || !NativeMount.SceneReady() || !BindPopup() || NativeBusy()) return false;
             ObserveNative();
             var view = new NativeView { Controller = _popup, Label = label, Decision = decision,
                 Busy = _popup.GetType().GetMethod("IsLockedOrHasActivePopup", Type.EmptyTypes), Notice = notice };
@@ -871,6 +906,9 @@ namespace IFZ.ModPack
                 }
                 _view = view;
                 _popupShow.Invoke(view.Controller, new object[] { text, buttons, label });
+                view.Buttons = GameBridge.Member(GameBridge.Member(view.Controller, "decisionPopupWindow"), "_buttons")
+                    as System.Collections.IList;
+                if (view.Buttons != null && view.Buttons.Count > 0) view.FirstButton = view.Buttons[0];
                 return true;
             }
             catch (Exception e)
@@ -957,7 +995,7 @@ namespace IFZ.ModPack
             foreach (var action in actions)
                 if (!string.IsNullOrWhiteSpace(action.Key) && action.Value != null) valid.Add(action);
             if (valid.Count == 0) return false;
-            if (!BindPopup()) return false;
+            if (_retiringViews || !NativeMount.SceneReady() || !BindPopup()) return false;
             title = CleanLabel(title, "操作", HeadingWidth);
             var context = new List<string>();
             PopupButtonLayout captions = PopupButtonLayout.Read(_popup, 6);
@@ -974,7 +1012,8 @@ namespace IFZ.ModPack
             }
             if (context.Count > 0) text = JoinSection(text, string.Join("\n", context.ToArray()));
             List<string> details = BodyPages(text, title, Math.Max(0, (valid.Count + 2) / 3 - 1), valid.Count + 1 > 6);
-            return details != null && ShowActionPage(details, title, valid, onClose, 0);
+            var notice = new NoticeCompletion { OnDiscard = onClose };
+            return details != null && ShowActionPage(details, title, valid, notice, 0);
         }
 
         private static int ChoiceSize(int count, int detailPages, bool footer)
@@ -993,8 +1032,9 @@ namespace IFZ.ModPack
             return details[page < details.Count ? page : 0];
         }
 
-        private static bool ShowActionPage(List<string> details, string title, List<KeyValuePair<string, Action>> actions, Action onClose, int page)
+        private static bool ShowActionPage(List<string> details, string title, List<KeyValuePair<string, Action>> actions, NoticeCompletion notice, int page)
         {
+            if (!notice.Current) { notice.Discard(); return true; }
             int size = ChoiceSize(actions.Count, details.Count, true);
             int total = TotalPages(details.Count, actions.Count, size);
             int first = (page - details.Count + 1) * size;
@@ -1007,14 +1047,14 @@ namespace IFZ.ModPack
                     buttons.Add(Button(item.Key, delegate
                     {
                         try { item.Value(); }
-                        finally { if (onClose != null) onClose(); }
+                        finally { notice.Discard(); }
                     }));
                 }
             }
             AddNavigation(buttons, page, total, next =>
-                FollowPage(() => ShowActionPage(details, title, actions, onClose, next)));
-            buttons.Add(Button("关闭", onClose, KeyRole.Cancel));
-            return ShowView(PopupText(PageBody(details, page), title, page, total), title, buttons, false);
+                FollowPage(() => ShowActionPage(details, title, actions, notice, next), notice));
+            buttons.Add(Button("关闭", delegate { notice.Discard(); }, KeyRole.Cancel));
+            return ShowView(PopupText(PageBody(details, page), title, page, total), title, buttons, false, notice);
         }
 
         private static bool ShowNative(Decision d)

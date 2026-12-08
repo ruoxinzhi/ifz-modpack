@@ -296,12 +296,15 @@ internal static class MultiRoomRegressionTests
             using (var guest = new NetSession(NetRole.Client, "rooms") { Diagnostic = true })
             {
                 Call("Wire", guest); Set("_session", guest);
-                guest.OnCityInfo = GameplayPersistence.NativeInitPostfix;
+                guest.OnCityInfo = delegate { Call("OnHostCityOffered", guest); };
+                Action oldLoad = Commands.MenuConsoleCommandsHandler.OnLoad;
+                Commands.MenuConsoleCommandsHandler.OnLoad = GameplayPersistence.NativeInitPostfix;
                 guest.JoinOn(guestLink, 42);
                 SignedHandshake.Welcome(guest, guestLink.Incoming, new NetMessage(NetMsg.Welcome, new NetWriter()
                     .I32(42).Text("host").I32(10).I32(20).I32(16).Text("p1").I32(1).I32(9)
                     .Text("pinned-world").Text("pinned-room").Text("ABC234").Build()));
-                guest.Tick(0.01f);
+                try { guest.Tick(0.01f); }
+                finally { Commands.MenuConsoleCommandsHandler.OnLoad = oldLoad; }
                 check("Multi-room: native initialization of an offered host city keeps the guest connection",
                     guest.Active && !guestLink.Disposed && ReferenceEquals(Get("_session"), guest), "phase=" + guest.Phase);
                 check("Multi-room: a manual Steam join learns only the current room relay from Welcome",

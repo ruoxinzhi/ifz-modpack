@@ -1,0 +1,353 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using IFZ.ModPack;
+using ZenjectExtensions.Installers;
+using Loader = Commands.MenuConsoleCommandsHandler;
+
+internal static class GuestJoinLifecycleRegressionTests
+{
+    private const BindingFlags Hidden = BindingFlags.NonPublic | BindingFlags.Static;
+    private static object Get(string name) { return typeof(NetPatches).GetField(name, Hidden).GetValue(null); }
+    private static void Set(string name, object value) { typeof(NetPatches).GetField(name, Hidden).SetValue(null, value); }
+    private static object Call(string name, params object[] args)
+    { return typeof(NetPatches).GetMethod(name, Hidden).Invoke(null, args); }
+
+    private static NetMessage Welcome(int fingerprint, int x = 100, int y = 200, int padding = 2,
+                                      string world = "world-A", string room = "room-A")
+    {
+        return new NetMessage(NetMsg.Welcome, new NetWriter().I32(fingerprint).Text("host")
+            .I32(x).I32(y).I32(15).Text("p1").I32(padding).I32(9).Text(world).Text(room).Build());
+    }
+
+    private static int Map(int x = 100, int y = 200, int padding = 2)
+    {
+        MapEssentials.Map.Coordinate = new MultiRoomRegressionTests.MapCoord { Tx = x, Ty = y, Zoom = 15 };
+        GameInitializer.Padding = padding; GameInitializer.ExpeditionSize = 9;
+        return (int)Call("MapFingerprint");
+    }
+
+    private static NetSession Join(ConnectionJourneyRegressionTests.Link link, int fingerprint, NetMessage welcome)
+    {
+        var session = new NetSession(NetRole.Client, "guest-city") { Diagnostic = true, ClientKey = "guest-city" };
+        Call("Wire", session); Set("_session", session);
+        session.OnCityInfo += delegate { Call("OnHostCityOffered", session); };
+        session.JoinOn(link, fingerprint);
+        SignedHandshake.Welcome(session, link.Incoming, welcome); session.Tick(0.01f);
+        return session;
+    }
+
+    private static void Reset()
+    {
+        Call("Leave", "left by player", true); Call("DrainMainThreadWork");
+        ScenesManager.IsSceneSwitching = false; GameInitializer.IsGameStarted = false;
+        Loader.OnLoad = null; Loader.ThrowOnLoad = false; Loader.LoadCalls = 0;
+        Set("_s", new MultiplayerSection()); Set("_reconnectAllowed", false);
+    }
+
+    public static void Run(Action<string, bool, string> check)
+    {
+        var saved = new Dictionary<FieldInfo, object>();
+        foreach (Type type in new[] { typeof(NetPatches), typeof(NetClock), typeof(NetFreeze), typeof(NetHeadquarters) })
+            foreach (FieldInfo field in type.GetFields(Hidden | BindingFlags.Public))
+                if (!field.IsLiteral && !field.IsInitOnly) saved[field] = field.GetValue(null);
+        bool started = GameInitializer.IsGameStarted, switching = ScenesManager.IsSceneSwitching;
+        int padding = GameInitializer.Padding, expedition = GameInitializer.ExpeditionSize;
+        object coordinate = MapEssentials.Map.Coordinate;
+        float now = UnityEngine.Time.unscaledTime;
+        try
+        {
+            NetPatches.Apply(new ModPackConfig { Enabled = true });
+            RoomAddressSnapshot(check);
+            OriginAndReadiness(check);
+            ProgressDoesNotBlock(check);
+            RetainedWorld(check);
+            SwitchingAndCancellation(check);
+            RefusedAndMismatchedLoad(check);
+            InterruptedLoad(check);
+            HostLoadingGrace(check);
+        }
+        finally
+        {
+            Reset(); NetPatches.RemoveAll();
+            foreach (var entry in saved) entry.Key.SetValue(null, entry.Value);
+            GameInitializer.IsGameStarted = started; ScenesManager.IsSceneSwitching = switching;
+            GameInitializer.Padding = padding; GameInitializer.ExpeditionSize = expedition;
+            MapEssentials.Map.Coordinate = coordinate; UnityEngine.Time.unscaledTime = now;
+        }
+    }
+
+    private static void RoomAddressSnapshot(Action<string, bool, string> check)
+    {
+        Reset();
+        FieldInfo bound = typeof(SteamBridge).GetField("_bound", Hidden);
+        FieldInfo tried = typeof(SteamBridge).GetField("_tried", Hidden);
+        object oldBound = bound.GetValue(null), oldTried = tried.GetValue(null);
+        try
+        {
+            bound.SetValue(null, false); tried.SetValue(null, true);
+            Set("_hosting", true); Set("_relayCode", ""); Set("_lobbyReg", null);
+            Set("_s", new MultiplayerSection { HostIp = "", Port = 7777 });
+            FieldInfo address = typeof(NetPatches).GetField("_hostLanAddress", Hidden);
+            if (address != null) address.SetValue(null, "192.0.2.10");
+            check("Room address: native room rendering uses the completed room address without another DNS lookup",
+                NetMenus.RoomCode != null && NetMenus.RoomCode() == "192.0.2.10:7777",
+                "drawing the room address must consume its snapshot rather than resolve this machine again");
+            Call("Leave", "left by player", true);
+            Set("_hosting", true);
+            check("Room address: a later room cannot display the previous opening's local address",
+                NetMenus.RoomCode != null && NetMenus.RoomCode() == "",
+                "leaving retires the address before another room can render");
+        }
+        finally
+        {
+            Reset(); bound.SetValue(null, oldBound); tried.SetValue(null, oldTried);
+        }
+    }
+
+    private static void ProgressDoesNotBlock(Action<string, bool, string> check)
+    {
+        var saved = new Dictionary<FieldInfo, object>();
+        foreach (string name in new[] { "_popup", "_settingsType", "_popupShow", "_settingsText", "_settingsAction", "_bindFailures", "_bindRetryAt" })
+        {
+            FieldInfo field = typeof(DecisionPanel).GetField(name, Hidden);
+            saved[field] = field.GetValue(null);
+        }
+        var popup = new NativeDialogOverhaulRegressionTests.Popup();
+        Action<string, object> bind = (name, value) => typeof(DecisionPanel).GetField(name, Hidden).SetValue(null, value);
+        try
+        {
+            Reset(); DecisionPanel.Reset(); NetMenus.Close();
+            bind("_popup", popup); bind("_settingsType", typeof(NativeDialogOverhaulRegressionTests.Button));
+            bind("_popupShow", popup.GetType().GetMethod("Show"));
+            bind("_settingsText", typeof(NativeDialogOverhaulRegressionTests.Button).GetMethod("SetText"));
+            bind("_settingsAction", typeof(NativeDialogOverhaulRegressionTests.Button).GetMethod("SetAction"));
+            bind("_bindFailures", 0); bind("_bindRetryAt", 0f);
+            NetPatches.PushNotice("连接前尚未关闭的提示", 180f);
+            bool initiallyVisible = popup.Open, blockedAtLoad = true;
+            Loader.OnLoad = delegate { blockedAtLoad = popup.Open; ScenesManager.IsSceneSwitching = true; };
+            var link = new ConnectionJourneyRegressionTests.Link();
+            using (var guest = Join(link, 0, Welcome(Map())))
+            {
+                check("Guest city: starting the host load retires an unacknowledged connection popup before native cleanup",
+                    initiallyVisible && !blockedAtLoad && !popup.Open, "the loading stage does not ask the player to dismiss a modal");
+                popup.ClearReferences();
+                Map(Loader.X - Loader.Padding, Loader.Y + Loader.Padding, Loader.Padding);
+                NetPatches.OnWorldInitializing(); ScenesManager.IsSceneSwitching = false; GameInitializer.IsGameStarted = true;
+                Call("TickInner");
+                link.Incoming.Enqueue(new NetMessage(NetMsg.BaselineReady, new byte[0])); guest.Tick(.01f);
+                DecisionPanel.Tick();
+                check("Guest city: join completion leaves the native headquarters stage unobstructed",
+                    guest.WorldSynchronized && !popup.Open && !DecisionPanel.InputBlocked
+                        && NetPatches.NoticeLine().Contains("总部"),
+                    "progress and completion remain visible status, without resurrecting an old connecting window");
+            }
+        }
+        finally
+        {
+            Reset(); DecisionPanel.Reset();
+            foreach (var entry in saved) entry.Key.SetValue(null, entry.Value);
+        }
+    }
+
+    private static void OriginAndReadiness(Action<string, bool, string> check)
+    {
+        foreach (int padding in new[] { 0, 1, 4 })
+        {
+            Reset(); int hostFingerprint = Map(100, 200, padding);
+            Loader.OnLoad = delegate { ScenesManager.IsSceneSwitching = true; };
+            var link = new ConnectionJourneyRegressionTests.Link();
+            using (var guest = Join(link, hostFingerprint, Welcome(hostFingerprint, padding: padding)))
+            {
+                ScenesManager.IsSceneSwitching = false;
+                GameInitializer.IsGameStarted = true; Call("TickInner");
+                check("Guest city: old matching terrain cannot announce readiness before the requested scene initializes p=" + padding,
+                    !link.Sent.Exists(m => m.Type == NetMsg.WorldReady), "readiness belongs to the requested scene");
+                // Native ScenesManager.LoadGame subtracts/adds padding from the requested center.
+                Map(Loader.X - Loader.Padding, Loader.Y + Loader.Padding, Loader.Padding);
+                NetPatches.OnWorldInitializing();
+                ScenesManager.IsSceneSwitching = false; GameInitializer.IsGameStarted = true;
+                Call("TickInner");
+                check("Guest city: native center conversion reproduces the host grid origin p=" + padding,
+                    Loader.X == 100 + padding && Loader.Y == 200 - padding
+                    && (int)Call("MapFingerprint") == hostFingerprint,
+                    "requested center=" + Loader.X + "," + Loader.Y);
+                check("Guest city: matching initialized map requests one authoritative baseline p=" + padding,
+                    guest.Active && link.Sent.FindAll(m => m.Type == NetMsg.WorldReady).Count == 1,
+                    "phase=" + guest.Phase + " ready=" + link.Sent.FindAll(m => m.Type == NetMsg.WorldReady).Count);
+                link.Incoming.Enqueue(new NetMessage(NetMsg.BaselineReady, new byte[0])); guest.Tick(0.01f);
+                check("Guest city: baseline completion unlocks the headquarters stage p=" + padding,
+                    guest.WorldSynchronized && (bool)typeof(NetHeadquarters).GetField("_worldReady", Hidden).GetValue(null),
+                    "the normal baseline acknowledgment opens the HQ stage without a second load");
+            }
+        }
+    }
+
+    private static void InterruptedLoad(Action<string, bool, string> check)
+    {
+        Reset(); Loader.OnLoad = delegate { ScenesManager.IsSceneSwitching = true; };
+        var link = new ConnectionJourneyRegressionTests.Link();
+        using (var guest = Join(link, 0, Welcome(Map())))
+        {
+            guest.Tick(13f);
+                Call("TickInner");
+            check("Guest city: a drop during native loading never briefly grants solo authority",
+                guest.Phase == NetPhase.Dropped && !NetPatches.WorldAuthority,
+                "the cleanup callback has not run yet");
+            Call("DrainMainThreadWork"); Set("_reconnectAt", float.PositiveInfinity);
+            NetPatches.OnWorldInitializing();
+            ScenesManager.IsSceneSwitching = false; GameInitializer.IsGameStarted = true;
+            Call("TickInner");
+            check("Guest city: finishing an interrupted native load preserves recovery and the paused guest world",
+                (bool)Get("_reconnectAllowed") && !NetPatches.WorldAuthority && NetFreeze.Frozen,
+                "late native initialization cannot cancel reconnect or start a solo shadow simulation");
+        }
+    }
+
+    private static void HostLoadingGrace(Action<string, bool, string> check)
+    {
+        foreach (bool ready in new[] { false, true })
+        {
+            var link = new ConnectionJourneyRegressionTests.Link();
+            using (var host = new NetSession(NetRole.Host, "load-grace") { Diagnostic = true })
+            {
+                host.SeatFor = delegate { return "p1"; };
+                host.OnWorldReady = delegate { };
+                SignedHandshake.AutoHostOn(host, link, 42);
+                link.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter().I32(NetSession.ProtoVersion)
+                    .Text("load-grace").Text("guest").Text("").Text("").Text("loading-guest").Build()));
+                host.Tick(.01f);
+                if (ready) { link.Incoming.Enqueue(new NetMessage(NetMsg.WorldReady, new byte[0])); host.Tick(.01f); }
+                host.Tick(13f);
+                check(ready ? "Guest city: normal idle timeout still applies after the guest declares its world ready"
+                    : "Guest city: the host tolerates a native loading hitch before WorldReady",
+                    ready ? !host.Active : host.Active, "phase=" + host.Phase + " reason=" + host.Reason);
+                if (!ready)
+                {
+                    // Heartbeats cannot reserve a seat forever without ever producing a world.
+                    for (int i = 0; i < 61 && host.Active; i++)
+                    { link.Incoming.Enqueue(NetMessage.Ping(1)); host.Tick(10f); }
+                    check("Guest city: heartbeats cannot keep an unready guest admitted indefinitely",
+                        !host.Active && host.Reason.Contains("world loading"), "reason=" + host.Reason);
+                }
+            }
+        }
+    }
+
+    private static void RetainedWorld(Action<string, bool, string> check)
+    {
+        foreach (string scenario in new[] { "same", "other-save", "other-opening", "solo", "other-map" })
+        {
+            Reset(); int fingerprint = Map(); GameInitializer.IsGameStarted = true;
+            Set("_guestRecovery", scenario != "solo");
+            Set("_joinWorldId", "world-A"); Set("_joinRoomId", "room-A");
+            Loader.OnLoad = delegate { ScenesManager.IsSceneSwitching = true; };
+            var link = new ConnectionJourneyRegressionTests.Link();
+            using (var guest = Join(link, scenario == "other-map" ? fingerprint + 1 : fingerprint,
+                Welcome(fingerprint, world: scenario == "other-save" ? "world-B" : "world-A",
+                    room: scenario == "other-opening" ? "room-B" : "room-A")))
+            {
+                check("Guest city: only the retained world and opening may skip loading " + scenario,
+                    guest.Active && Loader.LoadCalls == (scenario == "same" ? 0 : 1),
+                    "loads=" + Loader.LoadCalls + " phase=" + guest.Phase);
+                if (scenario == "same")
+                {
+                    Call("TickInner");
+                    check("Guest city: retained-scene reconnect still requests a fresh authoritative baseline",
+                        link.Sent.FindAll(m => m.Type == NetMsg.WorldReady).Count == 1,
+                        "skipping terrain reload never skips world synchronization");
+                }
+            }
+        }
+    }
+
+    private static void SwitchingAndCancellation(Action<string, bool, string> check)
+    {
+        Reset(); ScenesManager.IsSceneSwitching = true;
+        var link = new ConnectionJourneyRegressionTests.Link();
+        using (var guest = Join(link, 0, Welcome(Map())))
+        {
+            check("Guest city: an existing transition defers the host load without cancelling the join",
+                guest.Active && Loader.LoadCalls == 0 && ReferenceEquals(Get("_session"), guest), "phase=" + guest.Phase);
+            ScenesManager.IsSceneSwitching = false;
+            Loader.OnLoad = delegate { ScenesManager.IsSceneSwitching = true; };
+            Call("TickInner"); Call("TickInner");
+            check("Guest city: the queued host load starts exactly once after the prior transition",
+                Loader.LoadCalls == 1, "loads=" + Loader.LoadCalls);
+        }
+        Reset(); ScenesManager.IsSceneSwitching = true;
+        link = new ConnectionJourneyRegressionTests.Link();
+        using (var guest = Join(link, 0, Welcome(Map())))
+        {
+            Call("Leave", "left by player", true); ScenesManager.IsSceneSwitching = false;
+            Call("OnHostCityOffered", guest); Call("TickInner");
+            check("Guest city: cancellation retires a deferred load and every stale offer callback",
+                Loader.LoadCalls == 0 && Get("_session") == null, "loads=" + Loader.LoadCalls);
+        }
+        Reset(); ScenesManager.IsSceneSwitching = true;
+        link = new ConnectionJourneyRegressionTests.Link();
+        using (var guest = Join(link, 0, Welcome(Map())))
+        {
+            UnityEngine.Time.unscaledTime += 31f; Call("TickInner");
+            check("Guest city: a preceding transition cannot hold a queued join indefinitely",
+                Get("_session") == null && !guest.Active && Loader.LoadCalls == 0,
+                "a rejected native load is not retried every frame");
+        }
+    }
+
+    private static void RefusedAndMismatchedLoad(Action<string, bool, string> check)
+    {
+        foreach (bool throws in new[] { false, true })
+        {
+            Reset(); GameInitializer.IsGameStarted = true;
+            NetFreeze.Thaw(); Controllers.Time.TimeController.SpeedMultiplier = 2f;
+            string soloWorld = NetCoop.EnsureWorldId();
+            NetBases.Reset(); NetBases.Register("solo-existing-base", "p0", 5f, 6f, new object());
+            Loader.ThrowOnLoad = throws;
+            var failedLink = new ConnectionJourneyRegressionTests.Link();
+            using (var failed = Join(failedLink, 0, Welcome(Map())))
+            {
+                UnityEngine.Time.unscaledTime += 11f; Call("TickInner");
+                check("Guest city: an unaccepted load preserves the existing solo world " + (throws ? "throw" : "no-start"),
+                    !failed.Active && NetPatches.WorldAuthority && !NetFreeze.Frozen
+                    && NetCoop.WorldId == soloWorld && NetBases.Find("solo-existing-base") != null
+                    && Controllers.Time.TimeController.SpeedMultiplier == 2f,
+                    "failed joining cannot erase the current colony or leave it frozen");
+            }
+        }
+        Reset(); var link = new ConnectionJourneyRegressionTests.Link();
+        using (var guest = Join(link, 0, Welcome(Map())))
+        {
+            // The native void wrapper can return while the actual async loader never starts.
+            UnityEngine.Time.unscaledTime += 11f; Call("TickInner");
+            check("Guest city: a native load that never starts cannot wait indefinitely or gain world authority",
+                Get("_session") == null && !guest.Active && !link.Sent.Exists(m => m.Type == NetMsg.WorldReady),
+                "phase=" + guest.Phase + " notice=" + NetPatches.NoticeLine());
+        }
+        Reset(); Loader.OnLoad = delegate { ScenesManager.IsSceneSwitching = true; };
+        link = new ConnectionJourneyRegressionTests.Link();
+        using (var guest = Join(link, 0, Welcome(Map())))
+        {
+            NetPatches.OnWorldInitializing(); Map(999, 999);
+            ScenesManager.IsSceneSwitching = false; GameInitializer.IsGameStarted = true; Call("TickInner");
+            check("Guest city: a completed wrong map stops joining instead of silently waiting for HQ forever",
+                Get("_session") == null && !guest.Active && !link.Sent.Exists(m => m.Type == NetMsg.WorldReady),
+                "phase=" + guest.Phase);
+        }
+        Reset(); Loader.OnLoad = delegate { ScenesManager.IsSceneSwitching = true; };
+        link = new ConnectionJourneyRegressionTests.Link();
+        using (var guest = Join(link, 0, Welcome(Map())))
+        {
+            UnityEngine.Time.unscaledTime += 601f; Call("TickInner");
+            check("Guest city: an unfinished native load has a bounded lifetime",
+                Get("_session") == null && !guest.Active, "a loading screen cannot keep a guest session forever");
+            NetPatches.OnWorldInitializing();
+            ScenesManager.IsSceneSwitching = false; GameInitializer.IsGameStarted = true;
+            Call("TickInner");
+            check("Guest city: a native scene completing after the loading deadline remains a paused guest copy",
+                !NetPatches.WorldAuthority && NetFreeze.Frozen && (bool)Get("_guestRecovery")
+                    && !(bool)Get("_reconnectAllowed") && Loader.LoadCalls == 1,
+                "terminal loading failure cannot turn its late scene into an independent solo world");
+        }
+    }
+}

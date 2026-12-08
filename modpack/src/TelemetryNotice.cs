@@ -45,6 +45,7 @@ namespace IFZ.ModPack
             _elapsed += Time.unscaledDeltaTime;
             if (!Telemetry.Enabled) { _done = true; return; }
             if (ModPackRunner.GameStarted()) return;
+            if (!NativeMount.MainMenuActive()) return;
             // 起点是主菜单真正建好的那一刻：loading 屏上弹出来玩家看不见，
             // 场景一重建还会把它跟着销毁。
             float since = MenuInject.MenuAwakeAt > 0f

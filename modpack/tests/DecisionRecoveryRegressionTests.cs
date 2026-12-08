@@ -197,13 +197,13 @@ internal static class DecisionRecoveryRegressionTests
             appliedField.SetValue(null, false); trackedField.SetValue(null, false);
             ZenjectExtensions.Installers.GameInitializer.IsGameStarted = true;
             DecisionPanel.Reset();
-            DecisionPanel.Push(new Decision { Id = "update_ready_guest", Title = "Guest update",
+            DecisionPanel.Push(new Decision { Id = "guest_local_notice", Title = "Guest notice",
                 Options = new List<DecisionOption> { new DecisionOption { Label = "OK" } } });
             typeof(ModPackRunner).GetMethod("Update", BindingFlags.NonPublic | BindingFlags.Instance)
                 .Invoke(new ModPackRunner(), null);
             check("原生决定：客机也能显示本机通知队列",
                 DecisionPanel.Current != null && popup.Open && popup.Title == "你的决定"
-                    && popup.Body.Contains("Guest update"),
+                    && popup.Body.Contains("Guest notice"),
                 "本机界面驱动不能被房主世界权威开关一起停掉");
         }
         finally

@@ -142,6 +142,7 @@ namespace IFZ.ModPack
         private static float _sinceDelta;
         private static string _notice = "";
         private static float _noticeUntil;
+        private static int _noticeRevision;
         private static float _groupClock;
         private static float _unitClock;
         private static float _combatClock;
@@ -188,6 +189,16 @@ namespace IFZ.ModPack
         private static string _lastHudText;
         private static bool _guestReadySent;
         private static bool _guestRecovery;
+        private sealed class GuestCityLoad
+        {
+            public NetSession Session;
+            public float QueuedAt, RequestedAt;
+            public bool Requested, Started, Initialized;
+        }
+        private static GuestCityLoad _guestCityLoad;
+        private static bool _guestScenePending;
+        private const float CityTransitionTimeout = 30f, CityStartTimeout = 10f,
+            CityLoadTimeout = NetSession.WorldLoadTimeoutSec;
         private static float _detachedUntil;
         private static bool _applied;
 
@@ -210,7 +221,8 @@ namespace IFZ.ModPack
 
         private static bool _sessionActiveGuest
         {
-            get { return !_hosting && (_guestRecovery || _guestReadySent || _session != null && _session.Active); }
+            get { return !_hosting && (_guestRecovery || _guestReadySent
+                || _guestCityLoad != null && _guestCityLoad.Requested || _session != null && _session.Active); }
         }
 
         public static string CurrentSeat { get { return _mySeat; } }
@@ -670,7 +682,7 @@ namespace IFZ.ModPack
                 // host is reachable, which most home connections are not.
                 string steamId = SteamP2P.MyId;
                 if (!string.IsNullOrEmpty(steamId)) return steamId;
-                string ip = LanAddress();
+                string ip = _hostLanAddress;
                 if (string.IsNullOrEmpty(ip)) ip = _s == null ? "" : _s.HostIp;
                 if (string.IsNullOrEmpty(ip) || ip == "127.0.0.1") return "";
                 return ip + ":" + (_s == null ? 7777 : _s.Port);
@@ -1393,6 +1405,7 @@ namespace IFZ.ModPack
             LateBind(Time.unscaledDeltaTime);
 
             PumpSessions(Time.unscaledDeltaTime);
+            ServiceGuestCityLoad();
             ExpirePendingOrders();
             NetView.Tick(Time.unscaledDeltaTime);
             NetPlayerView.Tick();
@@ -1524,7 +1537,7 @@ namespace IFZ.ModPack
             else
             {
                 _sinceDelta += Time.unscaledDeltaTime;
-                if (!_guestReadySent && GameStarted() && !SceneSwitching()
+                if (!_guestReadySent && _guestCityLoad == null && GameStarted() && !SceneSwitching()
                     && (_session.OfferedFingerprint == 0 || MapFingerprint() == _session.OfferedFingerprint))
                 {
                     GameBridge.ClearResolveCache();
@@ -1905,6 +1918,7 @@ namespace IFZ.ModPack
         private static int _hostPort;
         private static int _hostFingerprint;
         private static int _hostCityTx, _hostCityTy, _hostCityZoom;
+        private static string _hostLanAddress = "";
         // 中继座位：每台大厅各预留一组隧道，一条隧道只服务一个客人。
         // 两台各 4 个座位 = 8 条，配合 MaxPeers=8（含房主）刚好够 7 个客人，
         // 多出来的一条是冗余：某台掉线时客人有地方可去。
@@ -2023,16 +2037,18 @@ namespace IFZ.ModPack
             _lobbyReg = null;
             _lobbyLeases.Clear();
             ForgetLobbyLeases(previousLeases, previousHeartbeat);
-            if (_s == null || !_hosting || !_s.LobbyEnabled) return;
+            if (_s == null || !_hosting) return;
+            bool publish = _s.LobbyEnabled;
             string name = _s.RoomName;
             if (string.IsNullOrEmpty(name)) name = PlayerLabelForRoom();
             if (string.IsNullOrEmpty(name)) name = "IFZ 房间";
-            List<string> urls = MenuInject.LobbyUrls();
+            List<string> urls = publish ? MenuInject.LobbyUrls() : new List<string>();
             int generation = _roomGeneration, port = _s.Port, players = NetPeerRegistry.ActiveCount;
-            string city = CityName(), ip = LanAddress(), steam = SteamP2P.MyId, relay = _relayCode;
+            string city = CityName(), steam = SteamP2P.MyId, relay = _relayCode;
             string worldId = NetCoop.WorldId, roomId = _roomId;
             System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
+                string ip = LanAddress();
                 var leases = new List<NetLobby.Lease>();
                 NetLobby.Registration first = null;
                 for (int i = 0; i < urls.Count; i++)
@@ -2057,6 +2073,8 @@ namespace IFZ.ModPack
                         ForgetLobbyLeases(leases);
                         return;
                     }
+                    _hostLanAddress = ip;
+                    if (!publish) return;
                     if (leases.Count == 0)
                     {
                         ModPackLog.Warn("no lobby accepted the room; LAN and manual IP still work");
@@ -2616,6 +2634,8 @@ namespace IFZ.ModPack
             if (r.IndexOf("room full", StringComparison.OrdinalIgnoreCase) >= 0) return "房间已满（最多 8 人），等空位后再加入";
             if (r.IndexOf("wrong password", StringComparison.OrdinalIgnoreCase) >= 0) return "房间密码不正确";
             if (r.IndexOf("host city load failed", StringComparison.OrdinalIgnoreCase) >= 0) return "没有成功加载房主的城市，请重新加入";
+            if (r.IndexOf("world loading stalled", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "城市加载超时，请回主菜单后重新加入房间";
             if (r.IndexOf("world synchronization backlog", StringComparison.OrdinalIgnoreCase) >= 0) return "连接积压过多，世界同步已停止；请稍后重新加入房间";
             if (r.IndexOf("world synchronization could not be generated", StringComparison.OrdinalIgnoreCase) >= 0) return "房主生成世界状态失败，请让房主检查日志后重新加入";
             if (r.IndexOf("world synchronization", StringComparison.OrdinalIgnoreCase) >= 0) return "世界状态同步超时，正在重新连接原房间";
@@ -2735,23 +2755,79 @@ namespace IFZ.ModPack
         /// </summary>
         private static void OnHostCityOffered(NetSession s)
         {
-            if (s == null || !ReferenceEquals(_session, s) || !s.CityOffered) return;
-            NetHorde.ResetRoomTransient(false, false);
-            NetCoop.Reset(); NetCoop.Arm();
-            NetBases.Reset(); NetUnits.Unbind(); NetGroups.Reset(); NetClock.Unbind();
-            ModPackLog.Info("auto-loading host city " + s.OfferedTx + ","
-                            + s.OfferedTy + "@" + s.OfferedZoom);
-            PushNotice("正在加载房主的城市，请稍等（可能要几分钟）…", 180f);
-            if (LoadCity(s.OfferedTx, s.OfferedTy, s.OfferedZoom))
-                ModPackLog.Info("host city load requested");
-            else
+            if (s == null || !ReferenceEquals(_session, s) || !s.CityOffered
+                || s.AwaitingRoomApproval || s.Phase != NetPhase.Handshaking && !s.Active) return;
+            if (_guestCityLoad != null && ReferenceEquals(_guestCityLoad.Session, s)) return;
+            _guestReadySent = false;
+            _guestCityLoad = new GuestCityLoad { Session = s, QueuedAt = Time.unscaledTime };
+            PushStatus("正在加载房主的城市，请稍等…", CityLoadTimeout);
+            ServiceGuestCityLoad();
+        }
+
+        private static void ServiceGuestCityLoad()
+        {
+            GuestCityLoad load = _guestCityLoad;
+            if (load == null) return;
+            NetSession s = load.Session;
+            if (!ReferenceEquals(_session, s))
+            { _guestCityLoad = null; return; }
+            // Keep the native-load ownership until the posted disconnect callback has
+            // captured it. Dropping it here would briefly enable solo simulation.
+            if (s.Phase == NetPhase.Idle || s.Phase == NetPhase.Dropped) return;
+            if (!load.Requested)
             {
-                // The player was told "loading, please wait" - silence here left them
-                // staring at that line forever with no way to proceed.
-                ModPackLog.Warn("host city load failed - stopping the join");
-                Leave("host city load failed");
-                ShowJoinFailure("没能加载房主的城市。请重新加入；仍失败时查看联机自检。", 20f);
+                // The native loader silently refuses while a preceding transition is active.
+                if (SceneSwitching())
+                {
+                    if (Time.unscaledTime - load.QueuedAt > CityTransitionTimeout)
+                        StopGuestCityLoad("previous scene transition stalled");
+                    return;
+                }
+                load.Requested = true; load.RequestedAt = Time.unscaledTime;
+                DecisionPanel.OnSceneChanging();
+                ModPackLog.Info("auto-loading host city " + s.OfferedTx + ","
+                    + s.OfferedTy + "@" + s.OfferedZoom + " padding=" + s.OfferedPadding
+                    + " expedition=" + s.OfferedExpeditionSize);
+                bool invoked = LoadCity(s.OfferedTx, s.OfferedTy, s.OfferedZoom);
+                if (!ReferenceEquals(_guestCityLoad, load) || !ReferenceEquals(_session, s)) return;
+                // ScenesManager sets IsSceneSwitching before its first await. Returning
+                // from the void console wrapper alone does not mean the load was accepted.
+                load.Started = load.Initialized || SceneSwitching();
+                if (invoked && load.Started) ModPackLog.Info("host city load requested");
+                else
+                {
+                    if (!load.Started) load.Requested = false;
+                    StopGuestCityLoad(invoked ? "native loader did not start" : "native loader invocation failed");
+                }
+                return;
             }
+            if (Time.unscaledTime - load.QueuedAt > CityLoadTimeout)
+            { StopGuestCityLoad("native city load timed out"); return; }
+            if (SceneSwitching()) return;
+            if (!load.Initialized)
+            {
+                if (Time.unscaledTime - load.RequestedAt > CityStartTimeout)
+                    StopGuestCityLoad("native loader did not initialize a scene");
+                return;
+            }
+            if (!GameStarted()) return;
+            int fingerprint = MapFingerprint();
+            if (fingerprint == 0 || fingerprint != s.OfferedFingerprint)
+            { StopGuestCityLoad("loaded map differs from host: " + fingerprint + " != " + s.OfferedFingerprint); return; }
+            _guestCityLoad = null;
+            PushStatus("房主的城市已加载，正在同步世界状态…", NetSession.BaselineTimeoutSec);
+            ModPackLog.Info("guest city verified | fingerprint=" + fingerprint);
+        }
+
+        private static void StopGuestCityLoad(string detail)
+        {
+            GuestCityLoad load = _guestCityLoad;
+            if (load == null || !ReferenceEquals(load.Session, _session)) return;
+            // A partially loaded guest scene must not start simulating as a solo world.
+            if (load.Initialized || load.Requested && SceneSwitching()) _guestRecovery = true;
+            ModPackLog.Warn("host city load failed: " + detail);
+            Leave("host city load failed");
+            ShowJoinFailure("没能完成房主城市的加载。请回主菜单重新加入；仍失败时查看联机自检。", 20f);
         }
 
         /// <summary>Invoke the game's public city loader by reflection.</summary>
@@ -2759,6 +2835,8 @@ namespace IFZ.ModPack
         {
             try
             {
+                if (SceneSwitching()) return false;
+                int padding = _session == null ? 1 : _session.OfferedPadding;
                 Type h = ReflectionUtil.FindType("Commands.MenuConsoleCommandsHandler");
                 if (h == null) return false;
                 MethodInfo m = h.GetMethod("LoadTileWithConfiguration",
@@ -2776,12 +2854,14 @@ namespace IFZ.ModPack
                             ? Activator.CreateInstance(ps[i].ParameterType) : null;
                     args[i] = def;
                     if (ps[i].Name == "padding")
-                        args[i] = _session == null ? 1 : _session.OfferedPadding;
+                        args[i] = padding;
                     else if (ps[i].Name == "expeditionSize")
                         args[i] = _session == null ? 9 : _session.OfferedExpeditionSize;
                 }
-                if (ps.Length > 0) args[0] = tx;
-                if (ps.Length > 1) args[1] = ty;
+                // Welcome carries Map.Coordinate (the grid origin). The native loader
+                // accepts its center and applies (-padding,+padding) in Map.SetData.
+                if (ps.Length > 0) args[0] = checked(tx + padding);
+                if (ps.Length > 1) args[1] = checked(ty - padding);
                 if (ps.Length > 2) args[2] = zoom;
                 // offset(Vector2Int) + fromSuggested(bool) come from defaults above
                 m.Invoke(null, args);
@@ -2794,7 +2874,7 @@ namespace IFZ.ModPack
             }
         }
 
-        private static bool SceneSwitching()
+        internal static bool SceneSwitching()
         {
             Type type = ReflectionUtil.FindType("ZenjectExtensions.Installers.ScenesManager");
             FieldInfo field = type == null ? null : type.GetField("IsSceneSwitching", BindingFlags.Public | BindingFlags.Static);
@@ -2804,11 +2884,24 @@ namespace IFZ.ModPack
         // Transport-local state must never be interpreted against a later world's owners.
         public static void OnWorldInitializing()
         {
+            DecisionPanel.OnSceneChanging();
             NetHorde.ResetRoomTransient(false, _hosting);
             // The guest's offered-city loader initializes a new local scene while its
             // handshake remains live. Every other world replacement ends the old room.
-            bool offeredCity = !_hosting && _session != null && _session.CityOffered
-                && !_session.AwaitingRoomApproval && !_guestReadySent;
+            bool offeredCity = !_hosting && _session != null && _guestCityLoad != null
+                && ReferenceEquals(_guestCityLoad.Session, _session);
+            if (offeredCity && _guestCityLoad.Requested)
+            {
+                _guestCityLoad.Started = _guestCityLoad.Initialized = true;
+                // Clear the old world only after the game actually initializes its
+                // replacement. A refused/throwing loader must leave a solo save intact.
+                NetCoop.Reset(); NetCoop.Arm();
+                NetBases.Reset(); NetUnits.Unbind(); NetGroups.Reset(); NetClock.Unbind();
+            }
+            // A transport failure cannot cancel a native async load that already started.
+            // Its late SaveHandler.Init still belongs to the paused guest, not a new solo run.
+            offeredCity |= _guestScenePending && _guestRecovery;
+            _guestScenePending = false;
             if (!offeredCity) NetEnding.Reset();
             if (!offeredCity && (_hosting || _session != null || _reconnectAllowed || _guestRecovery || NetServer.Running))
                 Leave("game ended", true);
@@ -2865,10 +2958,16 @@ namespace IFZ.ModPack
         {
             bool dropped = IsDrop(reason);
             bool showRetry = dropped && !byPlayer && !_hosting && !GameStarted() && NetMenus.PanelOpen;
-            bool guestCopy = _guestRecovery || !_hosting && _guestReadySent;
+            bool guestCopy = _guestRecovery || !_hosting && (_guestReadySent
+                || _guestCityLoad != null && _guestCityLoad.Started);
             _guestRecovery = guestCopy && !byPlayer && reason != "mod reloading" && reason != "game ended";
+            _guestScenePending = _guestRecovery && (_guestScenePending
+                || _guestCityLoad != null && _guestCityLoad.Started && !_guestCityLoad.Initialized);
             CancelPendingSession();
             unchecked { _roomGeneration++; }
+            _hostLanAddress = "";
+            _guestCityLoad = null;
+            _notice = ""; _noticeUntil = 0f;
             _nativeSavesInProgress = 0;
             _guestReadySent = false;
             NetHeadquarters.Reset();
@@ -2957,6 +3056,18 @@ namespace IFZ.ModPack
                 s.WorldId = NetCoop.WorldId; s.RoomId = _roomId; s.RelayCode = _relayCode;
                 s.AdmissionCheck = delegate { return NetCombat.HostAdmissionRefusal; };
             }
+            else
+            {
+                string retainedWorld = _guestRecovery ? _joinWorldId : "";
+                string retainedRoom = _guestRecovery ? _joinRoomId : "";
+                s.CanReuseWorld = delegate
+                {
+                    return ReferenceEquals(_session, s) && _guestRecovery && _guestCityLoad == null && !_guestScenePending
+                        && !string.IsNullOrEmpty(retainedWorld) && !string.IsNullOrEmpty(retainedRoom)
+                        && retainedWorld == s.WorldId && retainedRoom == s.RoomId
+                        && GameStarted() && !SceneSwitching() && MapFingerprint() == s.OfferedFingerprint;
+                };
+            }
             s.PlayerLabelSource = delegate
             {
                 return _s != null && !string.IsNullOrWhiteSpace(_s.PlayerName)
@@ -3033,7 +3144,8 @@ namespace IFZ.ModPack
                 }
                 else
                 {
-                    PushNotice("身份核对码：" + s.IdentityCode + "。需要交还旧殖民地时，请把此码告诉房主。", 18f);
+                    if (_guestCityLoad == null)
+                        PushStatus("已连接房主，正在恢复世界状态…", NetSession.BaselineTimeoutSec);
                     _joinWorldId = s.WorldId; _joinRoomId = s.RoomId;
                     if (NetMenuConfig.IsRelayCode(s.RelayCode)) _joinRelayCode = s.RelayCode;
                     NetHeadquarters.Reset();
@@ -3074,7 +3186,7 @@ namespace IFZ.ModPack
                 NetHeadquarters.WorldReady();
                 ModPackLog.Info("guest world baseline complete | seat=" + s.MyOwner);
                 if (!_reconnectAllowed)
-                    PushNotice(NetBases.Of(_mySeat) != null && NetBases.Of(_mySeat).Alive
+                    PushStatus(NetBases.Of(_mySeat) != null && NetBases.Of(_mySeat).Alive
                         ? "已同步房主的城市，已恢复你的殖民地。"
                         : "已同步房主的城市。请在联机界面选择你的总部。", 12f);
             };
@@ -4006,15 +4118,26 @@ namespace IFZ.ModPack
         public static void PushNotice(string text, float seconds)
         {
             if (string.IsNullOrEmpty(text)) return;
+            PushStatus(text, seconds);
+            int generation = _roomGeneration;
+            int revision = _noticeRevision;
+            float until = _noticeUntil;
+            // Progress belongs in the native loading screen / room status. A modal
+            // cannot survive native ClearReferences during a scene transition.
+            if (seconds >= 12f && _guestCityLoad == null && !SceneSwitching()
+                && !NetMenus.PanelOpen && !DecisionPanel.Active
+                && (!GameStarted() || !NativePanelInject.Injected))
+                DecisionPanel.ShowMessage(text, "联机提示", "知道了", null, null, null,
+                    delegate { return generation == _roomGeneration && revision == _noticeRevision
+                        && Time.unscaledTime <= until; });
+        }
+
+        private static void PushStatus(string text, float seconds)
+        {
             NetMenus.ShowRoomFeedback(text, seconds);
             _notice = text;
             _noticeUntil = Time.unscaledTime + Mathf.Max(1f, seconds);
-            // 状态行走官方时钟 Tooltip：玩家得把鼠标移上去才会看到。重要且需要
-            // 立刻知道的消息（等 12 秒以上）在 Tooltip 不可用时要能弹出来，
-            // 否则主菜单、场景切换那几秒里玩家完全看不到发生了什么。
-            if (seconds >= 12f && !NetMenus.PanelOpen && !DecisionPanel.Active
-                && (!GameStarted() || SceneSwitching() || !NativePanelInject.Injected))
-                DecisionPanel.ShowMessage(text, "联机提示", "知道了", null);
+            unchecked { _noticeRevision++; }
         }
 
         /// <summary>Current on-screen notice (empty when nothing to say).</summary>

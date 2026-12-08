@@ -918,6 +918,12 @@ public static class Program
             UnityEngine.Application.dataPath = data;
             UnityEngine.Application.persistentDataPath = root;
             ModPackLog.InitializeOnMainThread();
+            if (Array.IndexOf(args, "--guest-join-lifecycle-only") >= 0)
+            {
+                GuestJoinLifecycleRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
             if (Array.IndexOf(args, "--native-player-map-only") >= 0)
             {
                 NativePlayerMapRegressionTests.Run(Check);
@@ -8180,6 +8186,7 @@ public static class Program
             EconomyIsolationRegressionTests.Run(Check);
             FunctionalMovementAuditRegressionTests.Run(Check);
             FullAuditUiLifecycleRegressionTests.Run(Check);
+            GuestJoinLifecycleRegressionTests.Run(Check);
 
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");
