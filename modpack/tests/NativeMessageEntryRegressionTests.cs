@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -44,12 +45,19 @@ internal static class NativeMessageEntryRegressionTests
         check("Native message entry: unread messages have a visible gameplay HUD entry", _entry != null,
             "Esc and clock hover do not provide a persistent message affordance");
         if (_entry == null) return;
+        var menuFields = typeof(NetMenus).GetFields(Hidden).Where(field => !field.IsLiteral && !field.IsInitOnly)
+            .ToDictionary(field => field, field => field.GetValue(null));
+        var menuLists = typeof(NetMenus).GetFields(Hidden).Where(field => field.IsInitOnly).Select(field => field.GetValue(null))
+            .OfType<IList>().ToDictionary(list => list, list => list.Cast<object>().ToArray());
+        var menuMaps = typeof(NetMenus).GetFields(Hidden).Where(field => field.IsInitOnly).Select(field => field.GetValue(null))
+            .OfType<IDictionary>().ToDictionary(map => map, map => map.Cast<DictionaryEntry>().ToArray());
         using (new NativeUiRectificationRegressionTests.Scope(typeof(ReflectionUtil), typeof(GameBridge), typeof(DecisionPanel), typeof(ModPackRunner), typeof(FocusSystem)))
         {
             bool wasStarted = ZenjectExtensions.Installers.GameInitializer.IsGameStarted;
             float time = Time.unscaledTime;
             try
             {
+                NetMenus.ResetRoom();
                 ZenjectExtensions.Installers.GameInitializer.IsGameStarted = true;
                 Type runner = typeof(ModPackRunner);
                 object gameField = runner.GetField("_gameStartedField", Hidden).GetValue(null);
@@ -104,6 +112,29 @@ internal static class NativeMessageEntryRegressionTests
                     "arrival does not open a blocking popup or steal text input");
                 check("Native message entry: binding and notice updates preserve another native input's focus",
                     ReferenceEquals(FocusSystem.current.currentSelectedGameObject, textInput), "an incoming message cannot take over typing");
+
+                Set("Unread", (Func<int>)NetMenus.UnreadCount);
+                NetMenus.ReceiveMessage("Old room", "Old cargo.", "notice", "");
+                Call("ShowNotice", "Old room", "Old cargo.");
+                Register(); Time.unscaledTime += 1; Call("Tick");
+                Button roomMessage = ButtonNamed("消息 1");
+                Button roomSummary = ButtonNamed("Old room：Old cargo.");
+                NetMenus.ResetRoom();
+                Register(); Time.unscaledTime += 1; Call("Tick");
+                check("Native message entry: a room reset clears its transient HUD notice while gameplay stays loaded",
+                    NetMenus.MessageCount() == 0 && ButtonNamed("消息 0") != null && ButtonNamed("查看消息") != null
+                        && !UiGo.All.Where(go => go.activeInHierarchy).Select(go => go.GetComponent(typeof(Label)) as Label)
+                            .Any(label => label?.text.Contains("Old cargo.") == true),
+                    "resetting room history must also retire the old room's visible one-line notification");
+                int afterReset = messages;
+                ButtonNamed("查看消息")?.onClick.Invoke();
+                check("Native message entry: a room reset retains the same native controls and their current click callbacks",
+                    ReferenceEquals(roomMessage, ButtonNamed("消息 0")) && ReferenceEquals(roomSummary, ButtonNamed("查看消息"))
+                        && ReferenceEquals(root, UiGo.All.FirstOrDefault(go => go.activeInHierarchy && go.name == "IFZ.ModPack.Messages"))
+                        && messages == afterReset + 1 && ReferenceEquals(FocusSystem.current.currentSelectedGameObject, textInput),
+                    "session cleanup removes transient text without rebuilding the scene entry or stealing focus");
+                Set("Unread", (Func<int>)(() => unread));
+                Register(); Time.unscaledTime += 1; Call("Tick");
                 native.SetActive(false);
                 int before = messages;
                 ButtonNamed("消息 3")?.onClick.Invoke();
@@ -152,7 +183,15 @@ internal static class NativeMessageEntryRegressionTests
                 Call("RemoveAll");
                 runner.GetField("_gameStartedField", Hidden).SetValue(null, gameField);
             }
-            finally { Call("RemoveAll"); Time.unscaledTime = time; ZenjectExtensions.Installers.GameInitializer.IsGameStarted = wasStarted; UiGo.All.Clear(); }
+            finally
+            {
+                Call("RemoveAll"); Time.unscaledTime = time; ZenjectExtensions.Installers.GameInitializer.IsGameStarted = wasStarted; UiGo.All.Clear();
+                foreach (var pair in menuFields) pair.Key.SetValue(null, pair.Value);
+                foreach (var pair in menuLists)
+                    if (pair.Key.IsFixedSize) for (int i = 0; i < pair.Value.Length; i++) pair.Key[i] = pair.Value[i];
+                    else { pair.Key.Clear(); foreach (object value in pair.Value) pair.Key.Add(value); }
+                foreach (var pair in menuMaps) { pair.Key.Clear(); foreach (DictionaryEntry value in pair.Value) pair.Key.Add(value.Key, value.Value); }
+            }
         }
     }
 }

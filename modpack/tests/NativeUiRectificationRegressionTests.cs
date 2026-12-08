@@ -50,16 +50,34 @@ internal static class NativeUiRectificationRegressionTests
     private sealed class Popup
     {
         private readonly Window decisionPopupWindow = new Window();
+        private readonly Queue<Tuple<string, NativeDialogOverhaulRegressionTests.Button[], string>> _queued
+            = new Queue<Tuple<string, NativeDialogOverhaulRegressionTests.Button[], string>>();
         public string Body, CurrentContainerLabel;
-        public bool Open;
-        public int Shows, TextUpdates;
+        public bool Open, FailNext, FailNextUpdate;
+        public int Shows, TextUpdates, ShowAttempts, UpdateAttempts;
         public NativeDialogOverhaulRegressionTests.Button[] Buttons;
-        public int QueueCount { get { return 0; } }
+        public int QueueCount { get { return _queued.Count; } }
         public bool IsLockedOrHasActivePopup() { return Open; }
         public void Show(string text, NativeDialogOverhaulRegressionTests.Button[] buttons, string label)
-        { Body = text; Buttons = buttons; CurrentContainerLabel = label; Open = true; Shows++; }
+        {
+            ShowAttempts++;
+            if (Open) { _queued.Enqueue(Tuple.Create(text, buttons, label)); return; }
+            if (FailNext) { FailNext = false; throw new InvalidOperationException("native view not ready"); }
+            Body = text; Buttons = buttons; CurrentContainerLabel = label; Open = true; Shows++;
+        }
+        public void Tick()
+        {
+            if (Open || _queued.Count == 0) return;
+            var next = _queued.Dequeue();
+            Show(next.Item1, next.Item2, next.Item3);
+        }
         public void ResetPopup() { Open = false; }
-        public void UpdateCurrentPopupText(string text) { Body = text; TextUpdates++; }
+        public void UpdateCurrentPopupText(string text)
+        {
+            UpdateAttempts++;
+            if (FailNextUpdate) { FailNextUpdate = false; throw new InvalidOperationException("native text not ready"); }
+            Body = text; TextUpdates++;
+        }
         public bool Press(string label)
         {
             var button = Open ? Buttons.FirstOrDefault(item => item.Text == label) : null;
@@ -116,6 +134,10 @@ internal static class NativeUiRectificationRegressionTests
             {
                 Captions(check);
                 LiveActions(check);
+                LivePageContinuations(check);
+                LiveRefreshRecovery(check);
+                LiveRecoveryBoundaries(check);
+                LiveInvalidatedActionRecovery(check);
             }
             finally { DecisionPanel.Reset(); UnityEngine.Time.unscaledTime = oldTime; }
         }
@@ -196,5 +218,182 @@ internal static class NativeUiRectificationRegressionTests
         check("UI rectification: live refresh retains the selected native page and never executes navigation",
             navigated && heading == paged.Body.Split('\n')[0] && actionsRun == 0,
             "a changing countdown cannot send the reader back to page one");
+    }
+
+    private static void LivePageContinuations(Action<string, bool, string> check)
+    {
+        string records = string.Join("\n", Enumerable.Range(1, 24).Select(i => "完整货单记录" + i + "：保留当前阅读位置。"));
+        int accepted = 0, returned = 0;
+        Func<List<KeyValuePair<string, Action>>> actions = () => new List<KeyValuePair<string, Action>> {
+            new KeyValuePair<string, Action>("接受贸易", () => accepted++) };
+        var popup = new Popup(); Bind(popup);
+        bool opened = DecisionPanel.ShowLiveActions(() => records, "贸易货单", actions, () => returned++);
+        popup.FailNext = true;
+        bool navigated = popup.Press("下一页");
+        bool failedFirst = !popup.Open && !popup.FailNext;
+        UnityEngine.Time.unscaledTime += 1f; DecisionPanel.Tick();
+        UnityEngine.Time.unscaledTime += 2f; DecisionPanel.Tick();
+        check("UI rectification: a failed live next page recovers the selected page after the refresh tick",
+            opened && navigated && failedFirst && popup.Open && popup.Body.Contains("　2 / ")
+                && popup.Buttons.Any(button => button.Text == "上一页") && accepted == 0,
+            "a temporary native Show failure must retain page two while the deferred retry waits");
+        bool returnedAfterFailure = popup.Press("返回");
+        UnityEngine.Time.unscaledTime += 3f; DecisionPanel.Tick();
+        check("UI rectification: a recovered live next page keeps its return route",
+            returnedAfterFailure && returned == 1 && accepted == 0 && !popup.Open,
+            "return executes once and the live refresh cannot reopen the closed detail view");
+
+        popup = new Popup(); Bind(popup); returned = 0;
+        opened = DecisionPanel.ShowLiveActions(() => records, "贸易货单", actions, () => returned++);
+        popup.Show("原生剧情暂时占用弹窗", new NativeDialogOverhaulRegressionTests.Button[0], "native story");
+        navigated = popup.Press("下一页");
+        popup.Tick();
+        UnityEngine.Time.unscaledTime += 1f; DecisionPanel.Tick();
+        check("UI rectification: a live page continuation leaves the queued native story in control",
+            opened && navigated && popup.Open && popup.CurrentContainerLabel == "native story"
+                && popup.Body == "原生剧情暂时占用弹窗" && accepted == 0 && returned == 0,
+            "the live continuation waits outside the native queue while the story owns input");
+        popup.ResetPopup();
+        UnityEngine.Time.unscaledTime += 1f; DecisionPanel.Tick();
+        check("UI rectification: a live page continuation resumes the selected page after native story dismissal",
+            popup.Open && popup.CurrentContainerLabel == "贸易货单" && popup.Body.Contains("　2 / ")
+                && popup.Buttons.Any(button => button.Text == "上一页") && accepted == 0,
+            "the reader resumes page two without repeating the trade action");
+        var retiredNext = popup.Buttons.FirstOrDefault(button => button.Text == "下一页");
+        bool closed = popup.Press("返回");
+        retiredNext?.Click();
+        UnityEngine.Time.unscaledTime += 3f; DecisionPanel.Tick();
+        check("UI rectification: returning from a resumed live detail retires old navigation",
+            closed && returned == 1 && accepted == 0 && !popup.Open,
+            "an old next-page callback and later live ticks cannot reopen a dismissed detail");
+    }
+
+    private static void LiveRefreshRecovery(Action<string, bool, string> check)
+    {
+        var popup = new Popup(); Bind(popup);
+        int seconds = 5, accepted = 0, returned = 0;
+        Func<List<KeyValuePair<string, Action>>> actions = () => new List<KeyValuePair<string, Action>> {
+            new KeyValuePair<string, Action>("接受贸易", () => accepted++) };
+        bool opened = DecisionPanel.ShowLiveActions(() => "剩余答复时间 " + seconds + " 秒", "贸易提案", actions, () => returned++);
+        popup.FailNextUpdate = true; seconds = 4;
+        UnityEngine.Time.unscaledTime += 1f; DecisionPanel.Tick();
+        bool failedOnce = !popup.FailNextUpdate;
+        for (int attempt = 0; attempt < 3; attempt++)
+        { UnityEngine.Time.unscaledTime += 3f; DecisionPanel.Tick(); }
+        check("UI rectification: a live text refresh failure retries the unrendered body",
+            opened && failedOnce && popup.Open && popup.Body.Contains("4 秒") && accepted == 0 && returned == 0,
+            "a failed native text update cannot commit the displayed signature or retire its live actions");
+        var retiredAccept = popup.Buttons.FirstOrDefault(button => button.Text == "接受贸易");
+        bool closed = popup.Press("返回");
+        retiredAccept?.Click();
+        UnityEngine.Time.unscaledTime += 3f; DecisionPanel.Tick();
+        check("UI rectification: a recovered live text refresh retains return and retires dismissed actions",
+            closed && returned == 1 && accepted == 0 && !popup.Open,
+            "return remains executable once and the dismissed view cannot accept or reopen later");
+
+        popup = new Popup(); Bind(popup); seconds = 5;
+        opened = DecisionPanel.ShowLiveActions(() => "剩余答复时间 " + seconds + " 秒", "贸易提案", actions, () => returned++);
+        popup.FailNextUpdate = true; seconds = 4;
+        UnityEngine.Time.unscaledTime += 1f; DecisionPanel.Tick();
+        bool refreshFailed = !popup.FailNextUpdate;
+        DecisionPanel.Reset();
+        for (int attempt = 0; attempt < 3; attempt++)
+        { UnityEngine.Time.unscaledTime += 3f; DecisionPanel.Tick(); }
+        check("UI rectification: resetting a pending live text refresh prevents later reopening",
+            opened && refreshFailed && !popup.Open && returned == 1 && accepted == 0,
+            "reset cancels any queued text recovery without executing a dismissed action or return");
+    }
+
+    private static void LiveRecoveryBoundaries(Action<string, bool, string> check)
+    {
+        string records = string.Join("\n", Enumerable.Range(1, 24).Select(i => "完整货单记录" + i + "：保留当前阅读位置。"));
+        int accepted = 0, returned = 0;
+        Func<List<KeyValuePair<string, Action>>> actions = () => new List<KeyValuePair<string, Action>> {
+            new KeyValuePair<string, Action>("接受贸易", () => accepted++) };
+        var popup = new Popup(); Bind(popup);
+        bool opened = DecisionPanel.ShowLiveActions(() => records, "贸易货单", actions, () => returned++);
+        int showsBefore = popup.ShowAttempts;
+        var retiredNext = popup.Buttons.FirstOrDefault(button => button.Text == "下一页");
+        popup.FailNext = true;
+        bool navigated = popup.Press("下一页");
+        popup.FailNext = true; UnityEngine.Time.unscaledTime += 2f; DecisionPanel.Tick();
+        check("UI rectification: a live page keeps its return owner until the third failed render",
+            opened && navigated && popup.ShowAttempts - showsBefore == 2 && returned == 0 && !popup.Open,
+            "the initial failure and first retry cannot terminate the reading session early");
+        popup.FailNext = true; UnityEngine.Time.unscaledTime += 2f; DecisionPanel.Tick();
+        check("UI rectification: three failed live page renders return once",
+            popup.ShowAttempts - showsBefore == 3 && returned == 1 && accepted == 0 && !popup.Open,
+            "exhausted page recovery releases the unavailable detail and returns exactly once");
+        retiredNext?.Click();
+        UnityEngine.Time.unscaledTime += 10f; DecisionPanel.Tick();
+        check("UI rectification: an exhausted live page cannot retry or navigate again",
+            popup.ShowAttempts - showsBefore == 3 && returned == 1 && accepted == 0 && !popup.Open,
+            "terminal failure retires both the deferred render and the prior page's navigation");
+
+        popup = new Popup(); Bind(popup); returned = 0;
+        opened = DecisionPanel.ShowLiveActions(() => records, "贸易货单", actions, () => returned++);
+        showsBefore = popup.ShowAttempts;
+        retiredNext = popup.Buttons.FirstOrDefault(button => button.Text == "下一页");
+        popup.FailNext = true; navigated = popup.Press("下一页");
+        DecisionPanel.Reset(); retiredNext?.Click();
+        UnityEngine.Time.unscaledTime += 10f; DecisionPanel.Tick();
+        check("UI rectification: resetting a pending live page cancels its deferred render",
+            opened && navigated && popup.ShowAttempts - showsBefore == 1 && returned == 0 && accepted == 0 && !popup.Open,
+            "reset drops the unavailable next page and invalidates its previous navigation callbacks");
+
+        popup = new Popup(); Bind(popup); int seconds = 5;
+        opened = DecisionPanel.ShowLiveActions(() => "剩余答复时间 " + seconds + " 秒", "贸易提案", actions, () => returned++);
+        var retiredAccept = popup.Buttons.FirstOrDefault(button => button.Text == "接受贸易");
+        seconds = 4; popup.FailNextUpdate = true;
+        UnityEngine.Time.unscaledTime += 1f; DecisionPanel.Tick();
+        popup.FailNextUpdate = true; UnityEngine.Time.unscaledTime += 2f; DecisionPanel.Tick();
+        check("UI rectification: a live text refresh keeps its return owner until the third failure",
+            opened && popup.UpdateAttempts == 2 && returned == 0 && accepted == 0,
+            "a still-owned native window must permit its own deferred update retry");
+        popup.FailNextUpdate = true; UnityEngine.Time.unscaledTime += 2f; DecisionPanel.Tick();
+        check("UI rectification: three failed live text refreshes close the detail and return once",
+            popup.UpdateAttempts == 3 && returned == 1 && accepted == 0 && !popup.Open,
+            "terminal text failure cannot leave a visible window whose return button has lost ownership");
+        retiredAccept?.Click();
+        UnityEngine.Time.unscaledTime += 10f; DecisionPanel.Tick();
+        check("UI rectification: an exhausted live text refresh retires its old action and retries",
+            popup.UpdateAttempts == 3 && returned == 1 && accepted == 0 && !popup.Open,
+            "neither an old accept callback nor a later tick can revive an exhausted detail");
+
+        popup = new Popup(); Bind(popup); returned = 0; seconds = 5;
+        opened = DecisionPanel.ShowLiveActions(() => "剩余答复时间 " + seconds + " 秒", "贸易提案", actions, () => returned++);
+        popup.FailNextUpdate = true; seconds = 4;
+        UnityEngine.Time.unscaledTime += 1f; DecisionPanel.Tick();
+        UnityEngine.Time.unscaledTime += 3f; DecisionPanel.Tick();
+        retiredAccept = popup.Buttons.FirstOrDefault(button => button.Text == "接受贸易");
+        bool recovered = popup.Open && popup.Body.Contains("4 秒");
+        bool submitted = popup.Press("接受贸易"); retiredAccept?.Click();
+        UnityEngine.Time.unscaledTime += 3f; DecisionPanel.Tick();
+        check("UI rectification: a recovered live refresh executes its current action once",
+            opened && recovered && submitted && accepted == 1 && returned == 0 && !popup.Open,
+            "render recovery preserves the active action while its retired callback cannot submit twice");
+    }
+
+    private static void LiveInvalidatedActionRecovery(Action<string, bool, string> check)
+    {
+        var popup = new Popup(); Bind(popup);
+        bool expired = false; int accepted = 0, returned = 0;
+        Func<List<KeyValuePair<string, Action>>> actions = () => expired
+            ? new List<KeyValuePair<string, Action>>() : new List<KeyValuePair<string, Action>> {
+                new KeyValuePair<string, Action>("接受贸易", () => accepted++) };
+        bool opened = DecisionPanel.ShowLiveActions(() => expired ? "提案已过期" : "等待答复", "贸易提案", actions, () => returned++);
+        expired = true; popup.FailNext = true;
+        bool clicked = popup.Press("接受贸易");
+        bool failedOnce = !popup.FailNext;
+        UnityEngine.Time.unscaledTime += 3f; DecisionPanel.Tick();
+        check("UI rectification: rejecting an expired live action recovers a failed replacement view",
+            opened && clicked && failedOnce && accepted == 0 && popup.Open && popup.Body.Contains("过期")
+                && popup.Buttons.All(button => button.Text != "接受贸易"),
+            "a stale accept is rejected even when rendering its expired state initially fails");
+        bool closed = popup.Press("返回");
+        UnityEngine.Time.unscaledTime += 3f; DecisionPanel.Tick();
+        check("UI rectification: an expired live action recovery preserves return once",
+            closed && returned == 1 && accepted == 0 && !popup.Open,
+            "the expired view retains its return route without reviving the rejected action");
     }
 }

@@ -1726,11 +1726,11 @@ namespace IFZ.ModPack
             {
                 object group = _hosting ? NetHost.GroupByHandle(handle) : NetGroups.ByHandle(handle);
                 if (!GameBridge.Alive(group)) continue;
-                string name = GameBridge.Member(group, "Name") as string;
+                string name = GameplayPresentation.TargetName(group);
                 bool busy = false;
                 foreach (NetTrade.Convoy convoy in NetTrade.All) if (convoy.Handle == handle) { busy = true; break; }
                 choices.Add(new NetMenus.ManagementChoice { Key = handle.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                    Label = (string.IsNullOrWhiteSpace(name) ? "小队 " + handle : UiText.StripTags(name)) + (busy ? " · 运输中" : ""), Enabled = !busy });
+                    Label = name + (busy ? " · 运输中" : ""), Enabled = !busy });
             }
             return choices;
         }

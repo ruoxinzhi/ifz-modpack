@@ -9,6 +9,12 @@ using static UiArtAuditRegressionTests;
 internal static class UiManagementChoiceRegressionTests
 {
     private const BindingFlags Flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+    private sealed class NamedCarrier
+    {
+        public string Name { get { return "同类型巡逻队"; } }
+        public string GroupName { get; set; }
+        public bool IsEmpty() { return false; }
+    }
 
     public static void Run(Action<string, bool, string> check)
     {
@@ -33,6 +39,7 @@ internal static class UiManagementChoiceRegressionTests
             CheckRecipientRefresh(check);
             CheckCarrierBoundary(check);
             CheckCarrierRefresh(check);
+            CheckNamedCarriers(check);
             CheckProviderCollectionOwnership(check);
             CheckRecoveryRefresh(check);
             CheckChatHistoricalUnread(check);
@@ -123,6 +130,42 @@ internal static class UiManagementChoiceRegressionTests
         check("UI management choices: an open carrier picker refreshes same-count replacements",
             ChoiceButton("CarrierFortyTwo") == null && ChoiceButton("CarrierFortyThree") != null,
             "visible=" + string.Join(",", ActiveCaptions()));
+    }
+
+    private static void CheckNamedCarriers(Action<string, bool, string> check)
+    {
+        using (new NativeUiRectificationRegressionTests.Scope(typeof(NetPatches), typeof(NetHost), typeof(NetCoop)))
+        {
+            Prepare();
+            typeof(NetPatches).GetField("_hosting", Flags).SetValue(null, true);
+            typeof(NetPatches).GetField("_session", Flags).SetValue(null, null);
+            typeof(NetPatches).GetField("_guestReadySent", Flags).SetValue(null, false);
+            typeof(NetPatches).GetField("_mySeat", Flags).SetValue(null, "p0");
+            var east = new NamedCarrier { GroupName = "东岸运输队" };
+            var west = new NamedCarrier { GroupName = "西岸运输队" };
+            int eastHandle = NetHost.HandleOf(east), westHandle = NetHost.HandleOf(west);
+            NetCoop.NoteSquadOwner(eastHandle, "p0"); NetCoop.NoteSquadOwner(westHandle, "p0");
+            Func<List<NetMenus.ManagementChoice>> choices = () => (List<NetMenus.ManagementChoice>)typeof(NetPatches)
+                .GetMethod("TradeCarrierChoices", Flags).Invoke(null, null);
+            var listed = choices();
+            check("UI management choices: same-type carriers retain their distinct player-assigned squad names",
+                listed.Any(choice => choice.Key == eastHandle.ToString() && choice.Label == "东岸运输队")
+                    && listed.Any(choice => choice.Key == westHandle.ToString() && choice.Label == "西岸运输队"),
+                string.Join(",", listed.Select(choice => choice.Label)));
+            NetMenus.TradeCarriers = choices;
+            Call("OpenPicker", "escort");
+            ChoiceButton("西岸运输队")?.onClick.Invoke();
+            string preview = Call("CarrierName", westHandle) as string;
+            string summary = GameplayPresentation.SquadSummary(west);
+            check("UI management choices: selecting a named carrier preserves its identity in the preview and tactical summary",
+                Equals(Get("_tradeEscort"), westHandle) && preview == "西岸运输队" && summary.StartsWith("西岸运输队\n", StringComparison.Ordinal),
+                "escort=" + Get("_tradeEscort") + " preview=" + preview + " summary=" + summary);
+            west.GroupName = "西岸补给队";
+            check("UI management choices: renaming a carrier refreshes the current native squad identity",
+                Call("CarrierName", westHandle) as string == "西岸补给队"
+                    && GameplayPresentation.SquadSummary(west).StartsWith("西岸补给队\n", StringComparison.Ordinal),
+                "renames must not leave a cached type name in the management page");
+        }
     }
 
     private static void CheckProviderCollectionOwnership(Action<string, bool, string> check)

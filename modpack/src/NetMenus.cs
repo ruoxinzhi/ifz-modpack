@@ -1720,6 +1720,7 @@ namespace IFZ.ModPack
                 ReturnToTrade(generation, mine);
                 ActionFailed = true; ShowRoomFeedback("贸易确认窗口暂时无法显示，请稍后重试。");
             }
+            else MarkTaskRead("trade", id);
         }
 
         private static void BuildAdmin(object panel)

@@ -33,6 +33,12 @@ namespace IFZ.ModPack
             _refreshAt = 0f;
         }
 
+        internal static void ResetSession()
+        {
+            _noticeTitle = _noticeBody = null;
+            _noticeUntil = _refreshAt = 0f;
+        }
+
         private static bool Live()
         {
             return _applied && ModPackRunner.GameStarted() && NativeMount.Alive(_transmission)

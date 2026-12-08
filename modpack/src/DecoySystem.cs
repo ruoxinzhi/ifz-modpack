@@ -226,12 +226,16 @@ namespace IFZ.ModPack
 
         private static DecoySection _section;
         private static Action _startAction, _stopAction;
+        private static object _actionSquad;
+        private static bool _actionStops;
         private static int _generation;
 
         public static void ResetSession()
         {
             _section = null;
             _startAction = _stopAction = null;
+            _actionSquad = null;
+            _actionStops = false;
             unchecked { _generation++; }
             ModPackHud.HideAction();
         }
@@ -246,20 +250,38 @@ namespace IFZ.ModPack
             _section = s;
             try
             {
-                if (_startAction == null)
+                bool stopping = DecoyControl.Active;
+                object squad = stopping ? DecoyControl.Squad : FirstSelectedSquad();
+                if (squad == null || NetPatches.SessionActive && NetCoop.OwnerOfGroup(squad) != GameplayColonies.LocalOwner)
                 {
-                    // Native popup buttons retain these delegates after their HUD entry is removed.
-                    int generation = _generation;
-                    _startAction = delegate { if (generation == _generation) Use(); };
-                    _stopAction = delegate { if (generation == _generation) Use(); };
-                }
-                if (DecoyControl.Active)
-                {
-                    ModPackHud.SetAction("撤销诱饵", _stopAction);
+                    if (_actionSquad != null) unchecked { _generation++; }
+                    _actionSquad = null; _startAction = _stopAction = null;
+                    ModPackHud.HideAction();
                     return;
                 }
-                if (FirstSelectedSquad() == null) { ModPackHud.HideAction(); return; }
-                ModPackHud.SetAction("布诱饵", _startAction);
+                if (!ReferenceEquals(_actionSquad, squad) || _actionStops != stopping
+                    || (stopping ? _stopAction : _startAction) == null)
+                {
+                    unchecked { _generation++; }
+                    _actionSquad = squad; _actionStops = stopping;
+                    int generation = _generation;
+                    Action action = delegate
+                    {
+                        if (generation != _generation || !DecoyPatches.CanUse(s)) return;
+                        if (stopping)
+                        {
+                            if (DecoyControl.Active && ReferenceEquals(DecoyControl.Squad, squad)) Execute(squad);
+                            return;
+                        }
+                        if (DecoyControl.Active) return;
+                        object selected = FirstSelectedSquad();
+                        if (selected != null && !ReferenceEquals(selected, squad)) return;
+                        Execute(selected);
+                    };
+                    _startAction = stopping ? null : action;
+                    _stopAction = stopping ? action : null;
+                }
+                ModPackHud.SetAction(stopping ? "撤销诱饵" : "布诱饵", stopping ? _stopAction : _startAction);
             }
             catch (Exception)
             {
@@ -270,35 +292,20 @@ namespace IFZ.ModPack
         /// <summary>Click handler: toggle the decoy on the selected squad.</summary>
         public static string Use()
         {
-            if (_section == null) return null;
-            string result = ToggleNow(_section);
-            if (!string.IsNullOrEmpty(result))
-            {
-                ModPackLog.Info("decoy: " + result);
-                ModPackHud.SetStatus(result, 6f);
-                if (!DecisionPanel.ShowMessage(result, "诱饵", "知道了", null))
-                    NetPatches.PushNotice(result, 8f);
-            }
-            return result;
+            return _section == null ? null : ToggleNow(_section);
         }
 
         public static string ToggleNow(DecoySection s)
         {
             if (!DecoyPatches.CanUse(s)) return "操作已失效，请重新打开 Mod 操作。";
-            if (DecoyControl.Active)
-            {
-                DecoyControl.Stop("手动取消", GameBridge.Now, s);
-                return "诱饵已撤销。";
-            }
+            return Execute(DecoyControl.Active ? DecoyControl.Squad : FirstSelectedSquad());
+        }
 
-            object squad = FirstSelectedSquad();
-            if (squad == null) return "请先选择小队，再布置诱饵。";
-
-            string refusal = DecoyControl.TryStart(squad, s, GameBridge.Now,
-                GameBridge.ResourceQuantity("res_ammo"),
-                delegate (float amount) { return GameBridge.ConsumeResource("res_ammo", amount); });
-            if (refusal != null) return refusal;
-            return "诱饵已启用。";
+        private static string Execute(object squad)
+        {
+            string owner = NetPatches.SessionActive ? NetPatches.CurrentSeat : GameplayColonies.LocalOwner;
+            string refusal = GameplayPresentation.ExecuteSquad(owner, squad, 0);
+            return refusal ?? GameplayPresentation.LastActionResult;
         }
 
         private static object FirstSelectedSquad()

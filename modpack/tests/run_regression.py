@@ -617,13 +617,17 @@ def main():
               '"_groups"', "Gameplay.Units.Swarms.Swarm"))
           and "DECOY_TARGETS" in builder,
           "Swarm.Add postfix + StartAttackingHq prefix, aimed through TargetHandler.SetTarget")
+    gameplay22 = (MOD / "src" / "GameplayPresentation.cs").read_text(encoding="utf-8")
     check("Stage 22 the decoy costs something real and can fail",
-          "res_ammo" in decoy and "GameBridge.ConsumeResource" in decoy
+          "GameplayPresentation.ExecuteSquad(owner, squad, 0)" in decoy
+          and 'GameplayColonies.Consume(owner, "res_ammo", amount)' in gameplay22
           and "CooldownHours" in decoy and "StopReason" in decoy
-          and "float elapsed = _hasSample && now > _lastSample ? now - _lastSample : 0f;"
-          in decoy,
-          "ammunition per hour, cooldown, squad death, rewind re-anchor (F-008): "
-          "a backwards clock yields zero elapsed instead of a negative one")
+          and verified("Stage 22 one hour of decoy burns one hour of ammunition")
+          and verified("Stage 22 an empty stockroom stops the decoy and starts a cooldown")
+          and verified("Stage 22 a GameplayTime rewind re-anchors instead of freezing")
+          and verified("Stage 22 remote-owner isolation keeps guest ammo scoped"),
+          "the selected-squad UI routes through the authoritative owner-scoped resource debit; "
+          "executed checks cover cost, refusal, expiry, clock rewind, and remote-owner isolation")
 
     loadspeed = (MOD / "src" / "LoadSpeed.cs").read_text(encoding="utf-8")
     check("Stage 22 load speed cuts waits structurally, no caches",
@@ -2656,10 +2660,12 @@ def main():
           and "GetKeyDown(KeyCode.Alpha" not in decision89
           and "GetKeyDown(KeyCode.D" not in decoy89
           and "public static void Poll(DecoySection s)" in decoy89
-          and "ModPackHud.SetAction(\"布诱饵\"" in decoy89
+          and 'ModPackHud.SetAction(stopping ? "撤销诱饵" : "布诱饵"' in decoy89
+          and "GameplayPresentation.ExecuteSquad(owner, squad, 0)" in decoy89
           and "public static void SetAction(string label, Action onClick)" in hud89
           and "AvailableActions()" in hud89
-          and "BindClick" not in hud89,
+          and "BindClick" not in hud89
+          and verified("诱饵旧入口：房主启动只扣一次弹药且产生一条统一历史和通知"),
           "verbs are registered for the official popup menu, not drawn as uGUI buttons")
 
     check("Stage 89 trade choices and quantities are directly editable",

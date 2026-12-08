@@ -1,8 +1,10 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using IFZ.ModPack;
+using static UiArtAuditRegressionTests;
 
 internal static class GameplayPresentationRegressionTests
 {
@@ -26,6 +28,7 @@ internal static class GameplayPresentationRegressionTests
         ColonyWeatherDisabled(check);
         GuestSnapshots(check);
         GuestTooltipLifecycle(check);
+        WorkerTooltipLifecycle(check);
         SquadFacts(check);
         ActionOutcomes(check);
         RepairOutcomes(check);
@@ -329,6 +332,262 @@ internal static class GameplayPresentationRegressionTests
         }
     }
 
+    private sealed class Worker : Gameplay.Units.Characters.Character
+    {
+        public bool IsWorker { get; set; } = true;
+        public bool Inside, FailInside;
+        public bool IsInsideEnterable()
+        { if (FailInside) throw new InvalidOperationException("worker is retiring"); return Inside; }
+        internal Worker(string id, string fraction = "Player") : base(fraction) { Id = id; }
+    }
+
+    private sealed class WorkerTooltip : UnityEngine.Object
+    {
+        private object _workersHealth;
+        private readonly Label workerName, workerJob;
+        public UiGo gameObject { get; }
+        public UiTransform transform { get { return gameObject.transform; } }
+        public bool Shown { get; private set; }
+        public bool FailUpdate;
+        internal string NativeJob { get { return workerJob.text; } }
+        internal UiRect WorkerStateRect
+        {
+            get { return UiGo.All.Where(go => go.name == "IFZ.ModPack.WorkerState" && go.activeInHierarchy).Select(go => go.transform as UiRect).FirstOrDefault(); }
+        }
+        internal Label WorkerStateLabel
+        {
+            get { return WorkerStateRect == null ? null : WorkerStateRect.gameObject.GetComponentsInChildren(typeof(Label), true).Cast<Label>().FirstOrDefault(); }
+        }
+        internal Image WorkerStateImage { get { return WorkerStateRect == null ? null : (Image)WorkerStateRect.gameObject.GetComponent(typeof(Image)); } }
+        internal WorkerBlocker WorkerStateBlocker { get { return WorkerStateRect == null ? null : (WorkerBlocker)WorkerStateRect.gameObject.GetComponent(typeof(WorkerBlocker)); } }
+
+        internal WorkerTooltip()
+        {
+            gameObject = new UiGo("Native WorkerTooltip", new[] { typeof(UiRect) });
+            ((UiRect)transform).sizeDelta = new UnityEngine.Vector2(310, 70);
+            ((UiRect)transform).pivot = new UnityEngine.Vector2(0f, 1f);
+            transform.localScale = new UnityEngine.Vector3(.385f, .385f, 1f);
+            var name = new UiGo("WorkerNameText", new[] { typeof(UiRect) }); name.transform.parent = transform;
+            workerName = (Label)name.AddComponent(typeof(Label)); workerName.fontSize = 16;
+            ((UiRect)name.transform).sizeDelta = new UnityEngine.Vector2(209, 24);
+            var job = new UiGo("WorkText", new[] { typeof(UiRect) }); job.transform.parent = transform;
+            workerJob = (Label)job.AddComponent(typeof(Label)); workerJob.fontSize = 14;
+            ((UiRect)job.transform).sizeDelta = new UnityEngine.Vector2(195, 43);
+            gameObject.SetActive(false);
+        }
+
+        public void Show(Gameplay.Units.Characters.Character worker)
+        {
+            _workersHealth = worker.Health;
+            workerName.text = worker.Id; workerJob.text = "native employment " + worker.Id;
+            Shown = true; gameObject.SetActive(true);
+            Call(typeof(GameplayPresentation), "WorkerTooltipPostfix", this, worker);
+        }
+
+        public void Hide(bool canShowLog = true)
+        {
+            _workersHealth = null; Shown = false; gameObject.SetActive(false);
+            Call(typeof(GameplayPresentation), "WorkerTooltipRetiredPostfix", this);
+        }
+
+        public void Update()
+        { if (FailUpdate) throw new InvalidOperationException("native cursor surface is retiring"); }
+
+        internal string AddedText()
+        {
+            return string.Join("\n", gameObject.GetComponentsInChildren(typeof(Label), false).Cast<Label>()
+                .Where(label => !ReferenceEquals(label, workerName) && !ReferenceEquals(label, workerJob)).Select(label => label.text));
+        }
+
+        internal int AddedLabels()
+        {
+            return gameObject.GetComponentsInChildren(typeof(Label), true).Cast<Label>()
+                .Count(label => !ReferenceEquals(label, workerName) && !ReferenceEquals(label, workerJob)
+                    && label.gameObject.activeInHierarchy);
+        }
+    }
+
+    private sealed class WorkerBlocker : Part { public bool enabled = true; }
+    private sealed class WorkerScreen
+    {
+        public static int width { get; set; } = 640;
+        public static int height { get; set; } = 480;
+    }
+
+    private static void WorkerTooltipLifecycle(Action<string, bool, string> check)
+    {
+        UiGo[] oldObjects = UiGo.All.ToArray();
+        float oldTime = UnityEngine.Time.unscaledTime;
+        int oldScreenWidth = WorkerScreen.width, oldScreenHeight = WorkerScreen.height;
+        Func<string, bool> oldRequest = GameplayPresentation.RequestPerson;
+        using (new NativeUiRectificationRegressionTests.Scope(typeof(ReflectionUtil), typeof(NativeSkin), typeof(NetPatches),
+            typeof(NetPopulation), typeof(GameBridge), typeof(InfectionControl)))
+        {
+            var types = (Dictionary<string, Type>)typeof(ReflectionUtil).GetField("Resolved", All).GetValue(null);
+            types["UnityEngine.GameObject"] = typeof(UiGo); types["UnityEngine.RectTransform"] = typeof(UiRect);
+            types["UnityEngine.UI.Image"] = typeof(Image); types["TMPro.TextMeshProUGUI"] = typeof(Label);
+            types["UnityEngine.UI.VerticalLayoutGroup"] = typeof(NativeGameplayModuleRegressionTests.Layout);
+            types["UnityEngine.UI.HorizontalLayoutGroup"] = typeof(NativeGameplayModuleRegressionTests.Layout);
+            types["UnityEngine.UI.LayoutElement"] = typeof(NativeGameplayModuleRegressionTests.Element);
+            types["UI.Tooltips.WorkerTooltip"] = typeof(WorkerTooltip);
+            types["UnityEngine.Screen"] = typeof(WorkerScreen);
+            types["CameraMovementBlockerUI"] = typeof(WorkerBlocker);
+            typeof(ReflectionUtil).GetField("_assemblyCount", All).SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
+            FieldInfo hosting = typeof(NetPatches).GetField("_hosting", All), guest = typeof(NetPatches).GetField("_guestReadySent", All),
+                seat = typeof(NetPatches).GetField("_mySeat", All);
+            IDictionary owners = (IDictionary)typeof(NetPopulation).GetField("People", All).GetValue(null);
+            try
+            {
+                hosting.SetValue(null, true); guest.SetValue(null, false); seat.SetValue(null, "p0");
+                GameplayPresentation.Apply(new ModPackConfig());
+                Worker first = new Worker("worker-one"), second = new Worker("worker-two");
+                owners[first.Id] = owners[second.Id] = "p0";
+                InfectionControl.Infect(first.Health, first, .37f, GameBridge.Now, 0f, GameBridge.HourSeconds, new InfectionSection());
+                var tooltip = new WorkerTooltip(); tooltip.transform.position = new UnityEngine.Vector3(630f, 30f, 0f); tooltip.Show(first);
+                check("UI gameplay worker: native outdoor worker hover presents its infection and treatment beside the original employment",
+                    tooltip.AddedText().Contains("37%") && tooltip.AddedText().Contains("治疗")
+                        && tooltip.NativeJob == "native employment worker-one", tooltip.AddedText());
+                UiRect initialState = tooltip.WorkerStateRect;
+                float initialScale = tooltip.transform.lossyScale.x;
+                float stateWidthPixels = initialState == null ? 0f : initialState.sizeDelta.x * initialScale;
+                check("UI gameplay worker: native canvas scale preserves readable screen-size text and a useful information width",
+                    initialState != null && tooltip.WorkerStateLabel != null
+                        && tooltip.WorkerStateLabel.fontSize * initialScale >= 11.9f
+                        && tooltip.WorkerStateLabel.fontSize * initialScale <= 14.1f
+                        && stateWidthPixels >= 580f && stateWidthPixels <= 616.1f,
+                    "logical width=" + (initialState == null ? 0 : initialState.sizeDelta.x) + " physical=" + stateWidthPixels
+                        + " font=" + (tooltip.WorkerStateLabel == null ? 0 : tooltip.WorkerStateLabel.fontSize * initialScale));
+                check("UI gameplay worker: the passive details surface does not block the native hover or camera input",
+                    tooltip.WorkerStateImage != null && !tooltip.WorkerStateImage.raycastTarget
+                        && tooltip.WorkerStateBlocker != null && !tooltip.WorkerStateBlocker.enabled,
+                    "image blocks=" + (tooltip.WorkerStateImage == null || tooltip.WorkerStateImage.raycastTarget)
+                        + " blocker enabled=" + (tooltip.WorkerStateBlocker != null && tooltip.WorkerStateBlocker.enabled));
+                UnityEngine.Vector3[] nativeCorners = new UnityEngine.Vector3[4], stateCorners = new UnityEngine.Vector3[4];
+                ((UiRect)tooltip.transform).GetWorldCorners(nativeCorners); initialState.GetWorldCorners(stateCorners);
+                check("UI gameplay worker: the compact native tooltip and added details stay inside a 640x480 viewport at its lower-right edge",
+                    Math.Min(nativeCorners[0].x, stateCorners[0].x) >= 7.9f
+                        && Math.Max(nativeCorners[2].x, stateCorners[2].x) <= 632.1f
+                        && Math.Min(nativeCorners[0].y, stateCorners[0].y) >= 7.9f
+                        && Math.Max(nativeCorners[2].y, stateCorners[2].y) <= 472.1f,
+                    "left=" + Math.Min(nativeCorners[0].x, stateCorners[0].x) + " right=" + Math.Max(nativeCorners[2].x, stateCorners[2].x)
+                        + " bottom=" + Math.Min(nativeCorners[0].y, stateCorners[0].y) + " top=" + Math.Max(nativeCorners[2].y, stateCorners[2].y));
+                for (int tick = 0; tick < 3; tick++) { UnityEngine.Time.unscaledTime += .6f; GameplayPresentation.Tick(0f); }
+                check("UI gameplay worker: repeated refresh keeps one owned detail label and the native compact heading geometry",
+                    tooltip.AddedLabels() == 1 && ((UiRect)tooltip.transform).sizeDelta.y == 70
+                        && tooltip.NativeJob == "native employment worker-one", "labels=" + tooltip.AddedLabels());
+                tooltip.Show(second);
+                check("UI gameplay worker: replacing the hovered worker removes the prior person's facts",
+                    tooltip.AddedText().Contains("无咬伤感染记录") && !tooltip.AddedText().Contains("37%") && tooltip.AddedLabels() == 1,
+                    tooltip.AddedText());
+                var outsider = new Worker("worker-foreign"); owners[outsider.Id] = "p1";
+                tooltip.Show(outsider);
+                check("UI gameplay worker: another colony's worker retains native facts without private status",
+                    tooltip.AddedText().Length == 0 && tooltip.NativeJob == "native employment worker-foreign", tooltip.AddedText());
+
+                first.FailInside = true; bool showProtected = true;
+                try { tooltip.Show(first); } catch (Exception) { showProtected = false; }
+                check("UI gameplay worker: an unavailable worker state cannot break the native hover",
+                    showProtected && tooltip.NativeJob == "native employment worker-one" && tooltip.AddedLabels() == 0,
+                    "native hover completed=" + showProtected);
+                first.FailInside = false; tooltip.Show(first); first.FailInside = true;
+                bool positionProtected = true;
+                try { GameplayPresentation.WorkerTooltipPositionPostfix(tooltip); } catch (Exception) { positionProtected = false; }
+                check("UI gameplay worker: a retiring worker cannot throw through the shared native tooltip update",
+                    positionProtected, "position update completed=" + positionProtected);
+                first.FailInside = false; tooltip.Show(first); tooltip.FailUpdate = true;
+                bool cleanupProtected = true;
+                try { GameplayPresentation.ClearRemote(); } catch (Exception) { cleanupProtected = false; }
+                check("UI gameplay worker: native cursor restore failure cannot interrupt world cleanup",
+                    cleanupProtected && tooltip.AddedLabels() == 0 && tooltip.NativeJob == "native employment worker-one",
+                    "world cleanup completed=" + cleanupProtected);
+                tooltip.FailUpdate = false;
+
+                hosting.SetValue(null, false); guest.SetValue(null, true);
+                GameplayPresentation.ClearRemote();
+                int sent = 0; GameplayPresentation.RequestPerson = id => { sent++; return true; };
+                UnityEngine.Time.unscaledTime = 70f;
+                Func<string, string, byte[]> answer = (id, body) => new NetWriter().U8(1).Text("p0").Text(id).Text(body).Build();
+                tooltip.Show(first);
+                bool waiting = tooltip.AddedText().Contains("正在查询");
+                bool received = NetGameplay.ApplyPerson(answer(first.Id, "authority worker infection 61%"));
+                check("UI gameplay worker: guest hover queries authority and refreshes accepted detail without replacing the native subscription",
+                    waiting && received && sent == 1 && tooltip.AddedText().Contains("authority worker infection 61%")
+                        && tooltip.NativeJob == "native employment worker-one", tooltip.AddedText() + "; requests=" + sent);
+                tooltip.Show(second); NetGameplay.ApplyPerson(answer(first.Id, "late old worker"));
+                check("UI gameplay worker: a delayed prior-person reply cannot replace the newly hovered worker",
+                    !tooltip.AddedText().Contains("late old worker") && tooltip.NativeJob == "native employment worker-two", tooltip.AddedText());
+                NetGameplay.ApplyPerson(answer(second.Id, "authority current worker"));
+                check("UI gameplay worker: the current worker receives its own on-demand response",
+                    tooltip.AddedText().Contains("authority current worker"), tooltip.AddedText());
+                string longSupportedDetail = new string('国', 900);
+                bool longDetailAccepted = NetGameplay.ApplyPerson(answer(second.Id, longSupportedDetail));
+                UiRect longDetailRect = tooltip.WorkerStateRect;
+                tooltip.transform.position = new UnityEngine.Vector3(630f, 30f, 0f);
+                GameplayPresentation.WorkerTooltipPositionPostfix(tooltip);
+                ((UiRect)tooltip.transform).GetWorldCorners(nativeCorners); longDetailRect.GetWorldCorners(stateCorners);
+                check("UI gameplay worker: long host-approved person details remain complete without overflowing a small screen",
+                    longDetailAccepted && tooltip.AddedText().Contains(longSupportedDetail)
+                        && Math.Min(nativeCorners[0].x, stateCorners[0].x) >= 7.9f
+                        && Math.Max(nativeCorners[2].x, stateCorners[2].x) <= 632.1f
+                        && Math.Min(nativeCorners[0].y, stateCorners[0].y) >= 7.9f
+                        && Math.Max(nativeCorners[2].y, stateCorners[2].y) <= 472.1f,
+                    "accepted=" + longDetailAccepted + " detail length=" + tooltip.AddedText().Length
+                        + " bottom=" + Math.Min(nativeCorners[0].y, stateCorners[0].y)
+                        + " top=" + Math.Max(nativeCorners[2].y, stateCorners[2].y));
+                string tooLongDetail = new string('界', 3072);
+                bool tooLongAccepted = NetGameplay.ApplyPerson(answer(second.Id, tooLongDetail));
+                UiRect cappedDetailRect = tooltip.WorkerStateRect;
+                Label cappedDetailLabel = tooltip.WorkerStateLabel;
+                check("UI gameplay worker: an oversized approved detail keeps a readable capped panel instead of collapsing to one line",
+                    tooLongAccepted && cappedDetailLabel != null && cappedDetailLabel.text.EndsWith("…", StringComparison.Ordinal)
+                        && cappedDetailRect != null && cappedDetailRect.sizeDelta.y > 48f
+                        && cappedDetailRect.sizeDelta.y <= 1150f,
+                    "accepted=" + tooLongAccepted + " text=" + (cappedDetailLabel == null ? 0 : cappedDetailLabel.text.Length)
+                        + " height=" + (cappedDetailRect == null ? 0 : cappedDetailRect.sizeDelta.y));
+                WorkerScreen.height = 600;
+                tooltip.transform.localScale = new UnityEngine.Vector3(.667f, .667f, 1f);
+                UnityEngine.Time.unscaledTime += 1f; GameplayPresentation.Tick(0f);
+                UiRect resizedState = tooltip.WorkerStateRect;
+                float resizedWidthPixels = resizedState == null ? 0f : resizedState.sizeDelta.x * tooltip.transform.lossyScale.x;
+                float resizedFontPixels = tooltip.WorkerStateLabel == null ? 0f : tooltip.WorkerStateLabel.fontSize * tooltip.transform.lossyScale.x;
+                check("UI gameplay worker: a visible tooltip remeasures its width and readable font when native scale and viewport height change",
+                    resizedState != null && resizedWidthPixels >= 580f && resizedWidthPixels <= 616.1f
+                        && resizedFontPixels >= 11.9f && resizedFontPixels <= 14.1f,
+                    "physical width=" + resizedWidthPixels + " font=" + resizedFontPixels);
+                tooltip.Hide(); int before = sent;
+                NetGameplay.ApplyPerson(answer(second.Id, "reply after Hide"));
+                UnityEngine.Time.unscaledTime += 3; GameplayPresentation.Tick(0f);
+                check("UI gameplay worker: Hide retires owned content and further authority polling",
+                    tooltip.AddedLabels() == 0 && sent == before && tooltip.NativeJob == "native employment worker-two", "requests=" + sent);
+                tooltip.Show(first); first.Inside = true;
+                UnityEngine.Time.unscaledTime += 3; GameplayPresentation.Tick(0f); before = sent;
+                check("UI gameplay worker: entering a building retires the outdoor hover binding",
+                    tooltip.AddedLabels() == 0, tooltip.AddedText());
+                first.Inside = false; tooltip.Show(first); first.Health.SetHp(0); before = sent;
+                UnityEngine.Time.unscaledTime += 3; GameplayPresentation.Tick(0f);
+                check("UI gameplay worker: a dead worker cannot keep private live status or continue polling",
+                    tooltip.AddedLabels() == 0 && sent == before, "labels=" + tooltip.AddedLabels() + "; requests=" + sent);
+                var doomed = new WorkerTooltip(); doomed.Show(second);
+                UnityEngine.Object.Destroy(doomed); UnityEngine.Object.Destroy(doomed.gameObject);
+                UnityEngine.Time.unscaledTime += 3; before = sent; GameplayPresentation.Tick(0f);
+                check("UI gameplay worker: destroying the native tooltip retires the wrapper and its owned content",
+                    sent == before && doomed.AddedLabels() == 0, "requests=" + sent);
+                tooltip.Show(second); GameplayPresentation.RemoveAll(); before = sent;
+                bool stale = NetGameplay.ApplyPerson(answer(second.Id, "reply after unload"));
+                UnityEngine.Time.unscaledTime += 3; GameplayPresentation.Tick(0f);
+                check("UI gameplay worker: unload restores native-only content and rejects late private responses",
+                    !stale && tooltip.AddedLabels() == 0 && tooltip.NativeJob == "native employment worker-two" && sent == before,
+                    "labels=" + tooltip.AddedLabels() + "; requests=" + sent);
+            }
+            finally
+            {
+                GameplayPresentation.RemoveAll(); GameplayPresentation.RequestPerson = oldRequest;
+                UiGo.All.Clear(); UiGo.All.AddRange(oldObjects); UnityEngine.Time.unscaledTime = oldTime;
+                WorkerScreen.width = oldScreenWidth; WorkerScreen.height = oldScreenHeight;
+            }
+        }
+    }
+
     private static void EventDelivery(Action<string, bool, string> check)
     {
         Type presentation = typeof(NetGameplay).Assembly.GetType("IFZ.ModPack.GameplayPresentation");
@@ -469,7 +728,8 @@ internal static class GameplayPresentationRegressionTests
                 if (!field.IsInitOnly && !field.IsLiteral) fields[field] = field.GetValue(null);
         var damaged = new List<StructureDamage>(BaseDamageControl.Damaged);
         FieldInfo enabled = typeof(BaseDamagePatches).GetField("<Applied>k__BackingField", All);
-        FieldInfo cooldown = typeof(BaseDamagePatches).GetField("_repairAt", All);
+        var cooldown = (Dictionary<string, float>)typeof(BaseDamagePatches).GetField("RepairUntilByOwner", All).GetValue(null);
+        var oldCooldown = new Dictionary<string, float>(cooldown);
         try
         {
             Call(presentation, "Apply", new ModPackConfig());
@@ -481,31 +741,45 @@ internal static class GameplayPresentationRegressionTests
             BaseDamageControl.HealthRatio = value => .5f;
             BaseDamageControl.LabelOf = value => "围墙";
             BaseDamageControl.Repair = value => ((RepairCandidate)value).Start();
-            cooldown.SetValue(null, -1f);
+            cooldown.Clear();
             string declined = Call(presentation, "ExecuteRepair", "p0") as string;
             check("UI gameplay repair: a damaged target whose native repair did not start is refused visibly",
                 declined != null && BaseDamagePatches.LastRepairBatch == 0
                     && !(presentation.GetProperty("LastActionResult").GetValue(null) as string ?? "").Contains("没有可发起维修"),
                 declined ?? "a damaged target was reported as absent");
-            target.Throws = true; cooldown.SetValue(null, -1f);
+            target.Throws = true; cooldown.Clear();
             string threw = Call(presentation, "ExecuteRepair", "p0") as string;
             check("UI gameplay repair: native start exceptions cannot be acknowledged as an empty successful scan",
                 threw != null && BaseDamagePatches.LastRepairBatch == 0, threw ?? "native failure became success");
-            targets = new object[0]; cooldown.SetValue(null, -1f);
+            targets = new object[0]; cooldown.Clear();
             string empty = Call(presentation, "ExecuteRepair", "p0") as string;
             check("UI gameplay repair: an actual empty scan remains a visible no-work outcome",
                 empty == null && (presentation.GetProperty("LastActionResult").GetValue(null) as string ?? "").Contains("没有可发起维修"),
                 empty ?? "no targets should not be reported as a failed native start");
-            target.Throws = false; target.Accept = true; targets = new object[] { target }; cooldown.SetValue(null, -1f);
+            target.Throws = false; target.Accept = true; targets = new object[] { target }; cooldown.Clear();
             string started = Call(presentation, "ExecuteRepair", "p0") as string;
             check("UI gameplay repair: a successful native start reports its actual building count",
                 started == null && target.IsRepairing && BaseDamagePatches.LastRepairBatch == 1,
                 started ?? "started=" + BaseDamagePatches.LastRepairBatch);
+            string repeated = Call(presentation, "ExecuteRepair", "p0") as string;
+            check("UI gameplay repair: the same colony cannot bypass its repair cooldown",
+                repeated != null && BaseDamagePatches.LastRepairBatch == 0,
+                repeated ?? "a repeated repair must remain rate limited");
+            target = new RepairCandidate { Accept = true }; targets = new object[] { target };
+            string otherColony = Call(presentation, "ExecuteRepair", "p1") as string;
+            check("UI gameplay repair: one colony's repair cooldown cannot block another colony's damaged building",
+                otherColony == null && target.IsRepairing && BaseDamagePatches.LastRepairBatch == 1,
+                otherColony ?? "started=" + BaseDamagePatches.LastRepairBatch);
+            string otherRepeated = Call(presentation, "ExecuteRepair", "p1") as string;
+            check("UI gameplay repair: each colony retains its own cooldown after an independent repair",
+                otherRepeated != null && BaseDamagePatches.LastRepairBatch == 0,
+                otherRepeated ?? "the second colony must also be rate limited");
         }
         finally
         {
             Call(presentation, "RemoveAll");
             BaseDamageControl.Damaged.Clear(); BaseDamageControl.Damaged.AddRange(damaged);
+            cooldown.Clear(); foreach (var entry in oldCooldown) cooldown.Add(entry.Key, entry.Value);
             foreach (KeyValuePair<FieldInfo, object> field in fields) field.Key.SetValue(null, field.Value);
         }
     }

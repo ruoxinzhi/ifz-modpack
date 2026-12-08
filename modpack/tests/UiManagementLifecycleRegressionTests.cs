@@ -37,6 +37,7 @@ internal static class UiManagementLifecycleRegressionTests
             CheckPendingTradeFeedback(check);
             CheckRosterDraftAndSelection(check);
             CheckTaskLifecycle(check);
+            CheckMessageDisplayDelivery(check);
             CheckNumericModalFocus(check);
             CheckChatMessageNavigation(check);
             CheckTradeDecisionReadiness(check);
@@ -171,6 +172,85 @@ internal static class UiManagementLifecycleRegressionTests
         Call("TickInput"); NetMenus.Close(); popup.Press("关闭"); Call("TickInput");
         check("UI management lifecycle: closing the trade page cancels any delayed modal focus restoration",
             !NetMenus.PanelOpen && !restored.isFocused, "panel=" + NetMenus.PanelOpen + " focused=" + restored.isFocused);
+    }
+
+    private static void CheckMessageDisplayDelivery(Action<string, bool, string> check)
+    {
+        Prepare(0); UnityEngine.Time.unscaledTime = 0;
+        var popup = BindPopup();
+        NetMenus.ReceiveMessage("殖民地报告", "东岸粮仓已经恢复供给。", "notice", "");
+        NetMenus.OpenMessages(); popup.FailNext = true;
+        Click(Captions("查看").Single(label => label.text == "查看"));
+        check("UI management lifecycle: a notice stays unread when its native detail cannot open",
+            Equals(Call("UnreadCount"), 1) && !popup.Open && NetMenus.PanelOpen,
+            "unread=" + Call("UnreadCount") + " popup=" + popup.Open);
+        Click(Captions("查看").Single(label => label.text == "查看"));
+        check("UI management lifecycle: displaying the retried notice clears its unread reminder",
+            popup.Open && popup.Body.Contains("东岸粮仓已经恢复供给。") && Equals(Call("UnreadCount"), 0),
+            "unread=" + Call("UnreadCount") + " popup=" + popup.Open);
+
+        Prepare(0); popup = BindPopup();
+        NetMenus.ReceiveMessage("巡查报告", "西岸巡查已完成。", "notice", "");
+        object entry = ((IList)Get("Messages"))[0];
+        popup.Show("原生故事", new NativeDialogOverhaulRegressionTests.Button[0], "story");
+        Call("OpenMessage", entry);
+        check("UI management lifecycle: queuing a notice behind a native story does not mark unseen content read",
+            Equals(Call("UnreadCount"), 1) && popup.CurrentContainerLabel == "story",
+            "unread=" + Call("UnreadCount"));
+        popup.ResetPopup();
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            popup.FailNext = true; UnityEngine.Time.unscaledTime += 3;
+            DecisionPanel.Tick();
+        }
+        NetMenus.OpenMessages();
+        check("UI management lifecycle: exhausting deferred display retries preserves the notice reminder",
+            Captions("未读 · 巡查报告").Count == 1 && !popup.Open,
+            "original unread reminders=" + Captions("未读 · 巡查报告").Count + " popup=" + popup.Open);
+        Call("OpenMessage", entry);
+        bool recovered = popup.Open && popup.Body.Contains("西岸巡查已完成。");
+        popup.Press("返回");
+        check("UI management lifecycle: a deferred failure can be read successfully from the original message entry",
+            recovered && Captions("巡查报告").Count == 1 && Captions("未读 · 巡查报告").Count == 0,
+            "original unread reminders=" + Captions("未读 · 巡查报告").Count);
+
+        Prepare(0); popup = BindPopup();
+        NetMenus.ReceiveMessage("旧房间报告", "不应进入下一间房的旧消息。", "notice", "");
+        entry = ((IList)Get("Messages"))[0];
+        popup.Show("原生故事", new NativeDialogOverhaulRegressionTests.Button[0], "story");
+        Call("OpenMessage", entry); NetMenus.ResetRoom(); popup.ResetPopup();
+        UnityEngine.Time.unscaledTime += 3; DecisionPanel.Tick();
+        check("UI management lifecycle: leaving the room retires deferred message details from that room",
+            !popup.Open && Equals(Call("UnreadCount"), 0),
+            "popup=" + popup.Open + " body=" + popup.Body);
+
+        Prepare(0); popup = BindPopup();
+        NetMenus.ReceiveMessage("阅读中的报告", "报告详情应保留到玩家主动返回。", "notice", "");
+        entry = ((IList)Get("Messages"))[0]; Call("OpenMessage", entry);
+        for (int i = 0; i < 41; i++) NetMenus.ReceiveMessage("后续事件", "事件 " + i, "notice", "");
+        UnityEngine.Time.unscaledTime += 1; DecisionPanel.Tick();
+        bool reading = popup.Open && popup.Body.Contains("报告详情应保留到玩家主动返回。");
+        bool back = popup.Press("返回");
+        check("UI management lifecycle: history retention cannot close a report the player is still reading",
+            reading && back && NetMenus.PanelOpen,
+            "reading=" + reading + " returned=" + back + " panel=" + NetMenus.PanelOpen);
+
+        Prepare(0); popup = BindPopup();
+        NetMenus.TradeOffers = () => new List<NetTradeConsent.OfferSnapshot> {
+            new NetTradeConsent.OfferSnapshot { Id = "ui-unread-trade", Owner = "p1", Target = "p0",
+                GiveResource = "res_wood", GiveAmount = 20, WantResource = "", WantAmount = 0,
+                ExpiresAt = UnityEngine.Time.unscaledTime + 100 }
+        };
+        NetMenus.OpenMessages(); popup.FailNext = true;
+        Click(Captions("查看").Single(label => label.text == "查看"));
+        check("UI management lifecycle: a pending trade stays unread when its live detail cannot open",
+            Equals(Call("UnreadCount"), 1) && !popup.Open,
+            "unread=" + Call("UnreadCount") + " popup=" + popup.Open);
+        NetMenus.OpenMessages();
+        Click(Captions("查看").Single(label => label.text == "查看"));
+        check("UI management lifecycle: a successfully displayed trade detail clears its existing task reminder",
+            popup.Open && popup.Body.Contains("确认贸易货单") && Equals(Call("UnreadCount"), 0),
+            "unread=" + Call("UnreadCount") + " popup=" + popup.Open);
     }
 
     private static void CheckTradeDecisionReadiness(Action<string, bool, string> check)

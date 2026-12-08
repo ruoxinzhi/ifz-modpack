@@ -83,13 +83,21 @@ namespace IFZ.ModPack
             public int Attempts;
             public float RetryAt;
             public NoticeCompletion Notice;
+            public LiveActionView Live;
         }
         private sealed class NoticeCompletion
         {
-            public Action OnOk, OnDiscard, OnDisplayFailure;
+            public Action OnOk, OnDiscard, OnDisplayFailure, OnDisplayed;
             public Func<bool> IsCurrent;
-            private bool _finished;
+            private bool _finished, _displayed;
             public bool Current { get { return !_finished && (IsCurrent == null || IsCurrent()); } }
+
+            public void Displayed()
+            {
+                if (_displayed || !Current) return;
+                _displayed = true;
+                RunCleanup(OnDisplayed, "displayed");
+            }
 
             public void Acknowledge()
             {
@@ -515,14 +523,14 @@ namespace IFZ.ModPack
 
         /// <summary>Discard releases UI state. An accepted notice also reports terminal rendering failures.</summary>
         internal static bool ShowMessage(string text, string title, string okLabel, Action onOk, Action onDiscard,
-                                         Action onDisplayFailure = null, Func<bool> isCurrent = null)
+                                         Action onDisplayFailure = null, Func<bool> isCurrent = null, Action onDisplayed = null)
         {
             if (!BindPopup()) return false;
             title = CleanLabel(title, "Mod 通知", HeadingWidth);
             List<string> pages = BodyPages(text, title);
             if (pages == null) return false;
             var notice = new NoticeCompletion { OnOk = onOk, OnDiscard = onDiscard,
-                OnDisplayFailure = onDisplayFailure, IsCurrent = isCurrent };
+                OnDisplayFailure = onDisplayFailure, IsCurrent = isCurrent, OnDisplayed = onDisplayed };
             Func<bool> show = delegate { return ShowMessagePage(pages, title, okLabel, notice, 0); };
             return NativeBusy() ? Defer(show, false, 0, notice) : show();
         }
@@ -892,6 +900,7 @@ namespace IFZ.ModPack
                 if (live == null) _liveActions = null;
                 _view = view;
                 _popupShow.Invoke(view.Controller, new object[] { text, buttons, label });
+                if (notice != null) notice.Displayed();
                 return true;
             }
             catch (Exception e)
@@ -902,35 +911,40 @@ namespace IFZ.ModPack
             }
         }
 
-        private static bool Defer(Func<bool> show, bool continuation, int attempts, NoticeCompletion notice)
+        private static bool Defer(Func<bool> show, bool continuation, int attempts, NoticeCompletion notice,
+                                  LiveActionView live = null)
         {
             // A single reserved slot keeps an open page navigable even when notices fill the queue.
             if (Deferred.Count >= (continuation ? 17 : 16)) return false;
-            var item = new DeferredView { Show = show, Attempts = attempts, Notice = notice,
+            var item = new DeferredView { Show = show, Attempts = attempts, Notice = notice, Live = live,
                 RetryAt = attempts == 0 ? 0f : Time.unscaledTime + 2f };
             if (continuation) Deferred.Insert(0, item);
             else Deferred.Add(item);
             return true;
         }
 
-        private static void FollowPage(Func<bool> show, NoticeCompletion notice = null)
+        private static void FollowPage(Func<bool> show, NoticeCompletion notice = null, LiveActionView live = null)
         {
             bool busy = NativeBusy();
-            if ((busy || !show()) && !Defer(show, true, busy ? 0 : 1, notice))
-                ReportDeferredFailure(notice);
+            if ((busy || !show()) && !Defer(show, true, busy ? 0 : 1, notice, live))
+                FailDeferred(notice, live);
         }
 
         private static void TickDeferred()
         {
-            while (Deferred.Count > 0 && Deferred[0].Notice != null && !Deferred[0].Notice.Current)
+            while (Deferred.Count > 0
+                && (Deferred[0].Notice != null && !Deferred[0].Notice.Current
+                    || Deferred[0].Live != null && !ReferenceEquals(_liveActions, Deferred[0].Live)))
             {
                 NoticeCompletion obsolete = Deferred[0].Notice;
                 Deferred.RemoveAt(0);
-                obsolete.Discard();
+                if (obsolete != null) obsolete.Discard();
             }
             if (Deferred.Count == 0) return;
             DeferredView item = Deferred[0];
-            if (Time.unscaledTime < item.RetryAt || NativeBusy()) return;
+            bool ownLive = item.Live != null && _view != null
+                && ReferenceEquals(_view.Live, item.Live) && StillOwned(_view);
+            if (Time.unscaledTime < item.RetryAt || NativeBusy() && !ownLive) return;
             if (item.Show())
             {
                 Deferred.Remove(item);
@@ -939,9 +953,26 @@ namespace IFZ.ModPack
             if (++item.Attempts >= 3)
             {
                 Deferred.Remove(item);
-                ReportDeferredFailure(item.Notice);
+                FailDeferred(item.Notice, item.Live);
             }
             else item.RetryAt = Time.unscaledTime + 2f;
+        }
+
+        private static void FailDeferred(NoticeCompletion notice, LiveActionView live)
+        {
+            if (live == null) { ReportDeferredFailure(notice); return; }
+            if (!ReferenceEquals(_liveActions, live)) return;
+            _liveActions = null;
+            if (_view != null && ReferenceEquals(_view.Live, live)) CloseNative(false);
+            ReportDeferredFailure(null);
+            if (live.Back != null) live.Back();
+        }
+
+        private static bool LiveContinuationPending(LiveActionView live)
+        {
+            foreach (DeferredView item in Deferred)
+                if (ReferenceEquals(item.Live, live)) return true;
+            return false;
         }
 
         private static void ReportDeferredFailure(NoticeCompletion notice)
@@ -1039,14 +1070,13 @@ namespace IFZ.ModPack
                         if (!ReferenceEquals(_liveActions, live)) return;
                         List<KeyValuePair<string, Action>> fresh = CurrentLiveActions(live);
                         if (index >= fresh.Count || fresh[index].Key != key)
-                        { ShowLivePage(live); return; }
+                        { FollowPage(() => ShowLivePage(live), null, live); return; }
                         _liveActions = null;
                         fresh[index].Value();
                     }));
                 }
                 ChoiceContent content = ChoicePages(body, live.Title, labels, true);
                 if (content == null) return false;
-                live.Signature = LiveSignature(body, current);
                 live.RefreshAt = Time.unscaledTime + .5f;
                 int page = Math.Min(live.Page, TotalPages(content.Details.Count, guarded.Count, content.Size) - 1);
                 bool samePlan = live.Content != null && live.Content.Size == content.Size
@@ -1065,17 +1095,20 @@ namespace IFZ.ModPack
                         if (layout != null && !layout.Fits(text)) return false;
                         update.Invoke(_view.Controller, new object[] { text });
                         live.Content = content;
+                        live.Signature = LiveSignature(body, current);
                         return true;
                     }
                     CloseNative(false);
                 }
-                live.Content = content;
-                return ShowActionPage(content, live.Title, guarded, delegate
+                if (!ShowActionPage(content, live.Title, guarded, delegate
                 {
                     if (!ReferenceEquals(_liveActions, live)) return;
                     _liveActions = null;
                     if (live.Back != null) live.Back();
-                }, live.Page, live);
+                }, live.Page, live)) return false;
+                live.Content = content;
+                live.Signature = LiveSignature(body, current);
+                return true;
             }
             catch (Exception e)
             {
@@ -1089,17 +1122,15 @@ namespace IFZ.ModPack
             LiveActionView live = _liveActions;
             if (live == null || Time.unscaledTime < live.RefreshAt) return;
             live.RefreshAt = Time.unscaledTime + .5f;
+            if (LiveContinuationPending(live)) return;
             if (_view == null || !ReferenceEquals(_view.Live, live) || !StillOwned(_view))
             { _liveActions = null; return; }
             try
             {
                 string body = live.Body() ?? "";
                 if (live.Signature == LiveSignature(body, CurrentLiveActions(live))) return;
-                if (!ShowLivePage(live))
-                {
-                    _liveActions = null;
-                    ReportDeferredFailure(null);
-                }
+                if (!ShowLivePage(live) && !Defer(() => ShowLivePage(live), true, 1, null, live))
+                    FailDeferred(null, live);
             }
             catch (Exception e) { ModPackLog.Warn("native live actions update: " + ModPackLog.Detail(e)); }
         }
@@ -1182,7 +1213,7 @@ namespace IFZ.ModPack
             }
             AddNavigation(buttons, page, total, next =>
             {
-                if (live != null) { live.Page = next; FollowPage(() => ShowLivePage(live)); }
+                if (live != null) { live.Page = next; FollowPage(() => ShowLivePage(live), null, live); }
                 else FollowPage(() => ShowActionPage(content, title, actions, onClose, next));
             });
             buttons.Add(Button(live == null ? "关闭" : "返回", onClose, KeyRole.Cancel));

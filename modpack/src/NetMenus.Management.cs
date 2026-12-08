@@ -148,6 +148,26 @@ namespace IFZ.ModPack
             RefreshMessageCaption();
         }
 
+        private static bool MessageCurrent(MessageEntry entry)
+        {
+            if (Messages.Contains(entry)) return true;
+            MessageEntry task;
+            return entry.ActiveTask && ActiveTasks.TryGetValue(entry.Kind + ":" + entry.Target, out task)
+                && ReferenceEquals(task, entry);
+        }
+
+        private static void MarkMessageRead(MessageEntry entry)
+        {
+            if (entry.Read || !MessageCurrent(entry)) return;
+            entry.Read = true; _messageRevision++; RefreshMessageCaption();
+        }
+
+        private static void MarkTaskRead(string kind, string target)
+        {
+            MessageEntry entry;
+            if (ActiveTasks.TryGetValue(kind + ":" + target, out entry)) MarkMessageRead(entry);
+        }
+
         private static void RefreshMessageCaption()
         {
             int unread = UnreadCount();
@@ -156,6 +176,7 @@ namespace IFZ.ModPack
 
         private static void ResetManagement()
         {
+            NativeMessageEntry.ResetSession();
             CancelManagementEdit(); DeactivateManagementInputs();
             Messages.Clear(); ActiveTasks.Clear(); _messageRevision = _messagePage = _managementView = _colonySection = _colonyPage = 0;
             _rosterQuery = _rosterDraft = ""; _rosterFilter = 0; _picker = ""; _pickerPage = _tradeEscort = 0;
@@ -329,12 +350,20 @@ namespace IFZ.ModPack
                 _chatReadingAnchor = -1; _chatReadingOffset = 0;
                 OpenChat(); return;
             }
-            entry.Read = true; _messageRevision++; RefreshMessageCaption();
             if (entry.ActiveTask && entry.Kind == "trade") { Close(); ShowTradeProposal(entry.Target); return; }
             if (entry.ActiveTask && entry.Kind == "alliance")
-            { _managementView = 0; _tab = 1; _rosterQuery = _rosterDraft = ""; _rosterFilter = 0; _diplomacyOwner = entry.Target; RebuildBody(true); Refresh(); return; }
+            {
+                _managementView = 0; _tab = 1; _rosterQuery = _rosterDraft = ""; _rosterFilter = 0;
+                _diplomacyOwner = entry.Target; RebuildBody(true); Refresh();
+                if (PanelOpen && !_builtForConnecting && _diplomacyOwner == entry.Target) MarkMessageRead(entry);
+                return;
+            }
             Close();
-            if (!DecisionPanel.ShowMessage(EscapeRichText(entry.Body), entry.Title, "返回", OpenMessages)) OpenMessages();
+            int generation = _tradeDialogGeneration;
+            Func<bool> current = () => generation == _tradeDialogGeneration;
+            Action back = delegate { if (current()) OpenMessages(); };
+            if (!DecisionPanel.ShowMessage(EscapeRichText(entry.Body), entry.Title, "返回", back, null,
+                back, current, () => MarkMessageRead(entry))) back();
         }
 
         private static void TickMessages(float dt)
