@@ -143,7 +143,8 @@ namespace IFZ.ModPack
         /// <summary>Retire scene-bound views without answering or deleting gameplay decisions.</summary>
         internal static void OnSceneChanging()
         {
-            if (_retiringViews || _view == null && Deferred.Count == 0) return;
+            if (_retiringViews || _view == null && Deferred.Count == 0
+                && !_nativeUnavailable && !_recoveryShowing && _recoveryCanvas == null) return;
             _retiringViews = true;
             try
             {
@@ -151,9 +152,10 @@ namespace IFZ.ModPack
                 DeferredView[] waiting = Deferred.ToArray();
                 Deferred.Clear();
                 CloseNative(false);
+                ClearRecovery();
+                if (_current != null) _refresh = true;
                 if (visible != null)
                 {
-                    if (visible.Decision && _current != null) _refresh = true;
                     if (visible.Notice != null) visible.Notice.Discard();
                 }
                 foreach (DeferredView item in waiting)

@@ -53,6 +53,18 @@ internal static class NativeDialogOverhaulRegressionTests
         }
     }
     private sealed class HeadquarterBuilding { public bool IsHq { get { return true; } } }
+    private sealed class RecoveryCanvas
+    {
+        public bool Open;
+        public Button Retry, Close;
+        public void Setup(string text, Button retry, Button close)
+        { Open = true; Retry = retry; Close = close; }
+        public void Clear() { Open = false; }
+    }
+    private sealed class RecoverySetter
+    {
+        public readonly RecoveryCanvas _hqSelectionCanvas = new RecoveryCanvas();
+    }
 
     public static void Run(Action<string, bool, string> check)
     {
@@ -78,6 +90,7 @@ internal static class NativeDialogOverhaulRegressionTests
             KeyboardRoles(popup, check);
             NoticeLifecycle(popup, check);
             SceneLifecycle(popup, check);
+            RecoverySceneLifecycle(popup, check);
             ReportFallback(popup, check);
             MainMenuNotice(popup, check);
             NoticeOwners(popup, check);
@@ -204,6 +217,80 @@ internal static class NativeDialogOverhaulRegressionTests
             DecisionPanel.Reset();
             ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = oldSwitching;
             UnityEngine.Time.unscaledTime = oldTime;
+        }
+    }
+
+    private static void RecoverySceneLifecycle(Popup popup, Action<string, bool, string> check)
+    {
+        var types = (Dictionary<string, Type>)typeof(ReflectionUtil).GetField("Resolved", Static).GetValue(null);
+        var oldTypes = new Dictionary<string, Type>(types);
+        FieldInfo assemblyCount = typeof(ReflectionUtil).GetField("_assemblyCount", Static);
+        object oldCount = assemblyCount.GetValue(null);
+        var resolved = (Dictionary<Type, object>)typeof(GameBridge).GetField("Resolved", Static).GetValue(null);
+        var times = (Dictionary<Type, float>)typeof(GameBridge).GetField("ResolvedAt", Static).GetValue(null);
+        var oldResolved = new Dictionary<Type, object>(resolved);
+        var oldTimes = new Dictionary<Type, float>(times);
+        FieldInfo selecting = typeof(NetHeadquarters).GetField("_selecting", Static);
+        object oldSelecting = selecting.GetValue(null);
+        bool started = ZenjectExtensions.Installers.GameInitializer.IsGameStarted;
+        bool switching = ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching;
+        try
+        {
+            DecisionPanel.Reset(); popup.ResetPopup();
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = true;
+            ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = false;
+            selecting.SetValue(null, false);
+            assemblyCount.SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
+            types["Controllers.HqSetterController"] = typeof(RecoverySetter);
+            var setter = new RecoverySetter();
+            resolved[typeof(RecoverySetter)] = setter;
+            times[typeof(RecoverySetter)] = UnityEngine.Time.unscaledTime;
+            int answered = 0, cancelled = 0, expired = 0;
+            var decision = new Decision { Id = "scene-recovery", Title = "待恢复的同一决定",
+                OnCancel = () => cancelled++, OnExpire = () => expired++,
+                Options = { new DecisionOption { Label = "同意", Resolve = () => answered++ } } };
+            popup.FailNext = true;
+            DecisionPanel.Push(decision); DecisionPanel.Tick();
+            RecoveryCanvas canvas = setter._hqSelectionCanvas;
+            Action oldRetry = canvas.Retry == null ? null : canvas.Retry.Click;
+            Action oldClose = canvas.Close == null ? null : canvas.Close.Click;
+            check("Native dialog: shared-popup failure really opens the separate HQ recovery canvas",
+                canvas.Open && !popup.Open && oldRetry != null && oldClose != null
+                    && ReferenceEquals(DecisionPanel.Current, decision),
+                "the scene regression must exercise Show's real fallback instead of assigning recovery state");
+
+            ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = true;
+            DecisionPanel.Tick();
+            check("Native dialog: scene retirement clears a fallback-only recovery view without settling its decision",
+                !canvas.Open && ReferenceEquals(DecisionPanel.Current, decision) && DecisionPanel.Pending == 1
+                    && answered == 0 && cancelled == 0 && expired == 0
+                    && !ModPackHud.AvailableActions().Any(action => action.Key == "重试打开决定" || action.Key == "关闭未显示的决定"),
+                "scene-bound recovery controls retire while gameplay ownership remains unchanged");
+            oldClose?.Invoke(); oldRetry?.Invoke(); DecisionPanel.Tick();
+            check("Native dialog: retired recovery buttons cannot cancel or reopen a decision while loading",
+                !canvas.Open && !popup.Open && ReferenceEquals(DecisionPanel.Current, decision)
+                    && answered == 0 && cancelled == 0 && expired == 0,
+                "retired recovery actions have no player intent in the next scene");
+
+            ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = false;
+            DecisionPanel.Tick();
+            bool restored = popup.Open && popup.Body.Contains("待恢复的同一决定")
+                && ReferenceEquals(DecisionPanel.Current, decision) && !canvas.Open;
+            popup.Press("同意");
+            check("Native dialog: a fallback decision resumes after loading and settles only on its new live button",
+                restored && answered == 1 && cancelled == 0 && expired == 0 && DecisionPanel.Pending == 0,
+                "returning to SceneReady recreates the unanswered decision without resolving it during cleanup");
+        }
+        finally
+        {
+            DecisionPanel.Reset(); popup.ResetPopup(); popup.FailNext = false;
+            types.Clear(); foreach (var entry in oldTypes) types.Add(entry.Key, entry.Value);
+            assemblyCount.SetValue(null, oldCount);
+            resolved.Clear(); foreach (var entry in oldResolved) resolved.Add(entry.Key, entry.Value);
+            times.Clear(); foreach (var entry in oldTimes) times.Add(entry.Key, entry.Value);
+            selecting.SetValue(null, oldSelecting);
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = started;
+            ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = switching;
         }
     }
 

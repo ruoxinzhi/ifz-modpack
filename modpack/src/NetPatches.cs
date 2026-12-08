@@ -196,6 +196,7 @@ namespace IFZ.ModPack
             public bool Requested, Started, Initialized;
         }
         private static GuestCityLoad _guestCityLoad;
+        // A detached native load still owns its scene until gameplay can start.
         private static bool _guestScenePending;
         private const float CityTransitionTimeout = 30f, CityStartTimeout = 10f,
             CityLoadTimeout = NetSession.WorldLoadTimeoutSec;
@@ -1717,7 +1718,7 @@ namespace IFZ.ModPack
         {
             if (!GameStarted())
             {
-                if (_coopSaveSessionTracked)
+                if (_coopSaveSessionTracked && !GuestSceneLoading())
                 {
                     // Initial connection and host-city loading also happen outside a
                     // running game. Only an observed live world ending closes a room.
@@ -2767,7 +2768,16 @@ namespace IFZ.ModPack
         private static void ServiceGuestCityLoad()
         {
             GuestCityLoad load = _guestCityLoad;
-            if (load == null) return;
+            if (load == null)
+            {
+                if (_guestScenePending && GameStarted() && !SceneSwitching())
+                {
+                    _guestScenePending = false;
+                    if (_guestRecovery && _session == null && !_reconnectAllowed)
+                        PushStatus("加入已停止，当前城市已暂停。请回主菜单重新加入。", 30f);
+                }
+                return;
+            }
             NetSession s = load.Session;
             if (!ReferenceEquals(_session, s))
             { _guestCityLoad = null; return; }
@@ -2901,7 +2911,7 @@ namespace IFZ.ModPack
             // A transport failure cannot cancel a native async load that already started.
             // Its late SaveHandler.Init still belongs to the paused guest, not a new solo run.
             offeredCity |= _guestScenePending && _guestRecovery;
-            _guestScenePending = false;
+            if (!offeredCity) _guestScenePending = false;
             if (!offeredCity) NetEnding.Reset();
             if (!offeredCity && (_hosting || _session != null || _reconnectAllowed || _guestRecovery || NetServer.Running))
                 Leave("game ended", true);
@@ -2953,16 +2963,23 @@ namespace IFZ.ModPack
             NetFreeze.Guard();
         }
 
+        private static bool GuestSceneLoading()
+        {
+            return !_hosting && (_guestCityLoad != null && _guestCityLoad.Started
+                || _guestScenePending && (!GameStarted() || SceneSwitching()));
+        }
+
         /// <summary>退出房间；玩家主动离开时不自动重连。</summary>
         private static void Leave(string reason, bool byPlayer = false)
         {
             bool dropped = IsDrop(reason);
             bool showRetry = dropped && !byPlayer && !_hosting && !GameStarted() && NetMenus.PanelOpen;
+            bool guestSceneLoading = GuestSceneLoading();
             bool guestCopy = _guestRecovery || !_hosting && (_guestReadySent
                 || _guestCityLoad != null && _guestCityLoad.Started);
-            _guestRecovery = guestCopy && !byPlayer && reason != "mod reloading" && reason != "game ended";
-            _guestScenePending = _guestRecovery && (_guestScenePending
-                || _guestCityLoad != null && _guestCityLoad.Started && !_guestCityLoad.Initialized);
+            _guestRecovery = guestCopy && (!byPlayer || guestSceneLoading)
+                && reason != "mod reloading" && reason != "game ended";
+            _guestScenePending = _guestRecovery && guestSceneLoading;
             CancelPendingSession();
             unchecked { _roomGeneration++; }
             _hostLanAddress = "";

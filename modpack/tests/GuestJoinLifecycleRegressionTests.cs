@@ -39,10 +39,11 @@ internal static class GuestJoinLifecycleRegressionTests
 
     private static void Reset()
     {
-        Call("Leave", "left by player", true); Call("DrainMainThreadWork");
+        Call("Leave", "game ended", true); Call("DrainMainThreadWork");
         ScenesManager.IsSceneSwitching = false; GameInitializer.IsGameStarted = false;
         Loader.OnLoad = null; Loader.ThrowOnLoad = false; Loader.LoadCalls = 0;
         Set("_s", new MultiplayerSection()); Set("_reconnectAllowed", false);
+        Set("_coopSaveSessionTracked", false);
     }
 
     public static void Run(Action<string, bool, string> check)
@@ -65,6 +66,8 @@ internal static class GuestJoinLifecycleRegressionTests
             SwitchingAndCancellation(check);
             RefusedAndMismatchedLoad(check);
             InterruptedLoad(check);
+            TrackedSceneTransition(check);
+            CancelledStartedLoad(check);
             HostLoadingGrace(check);
         }
         finally
@@ -179,6 +182,14 @@ internal static class GuestJoinLifecycleRegressionTests
                 check("Guest city: baseline completion unlocks the headquarters stage p=" + padding,
                     guest.WorldSynchronized && (bool)typeof(NetHeadquarters).GetField("_worldReady", Hidden).GetValue(null),
                     "the normal baseline acknowledgment opens the HQ stage without a second load");
+                if (padding == 0)
+                {
+                    Call("Leave", "left by player", true);
+                    check("Guest city: deliberately leaving a completed join releases the local world",
+                        !NetPatches.SessionActive && !NetPatches.ConnectionPending
+                            && NetPatches.WorldAuthority && !NetFreeze.Frozen,
+                        "unfinished-load quarantine does not change an ordinary completed-room departure");
+                }
             }
         }
     }
@@ -230,6 +241,79 @@ internal static class GuestJoinLifecycleRegressionTests
                     check("Guest city: heartbeats cannot keep an unready guest admitted indefinitely",
                         !host.Active && host.Reason.Contains("world loading"), "reason=" + host.Reason);
                 }
+            }
+        }
+    }
+
+    private static void TrackedSceneTransition(Action<string, bool, string> check)
+    {
+        Reset(); int fingerprint = Map(); GameInitializer.IsGameStarted = true;
+        NetPatches.Tick();
+        bool tracked = (bool)Get("_coopSaveSessionTracked");
+        Loader.OnLoad = delegate { ScenesManager.IsSceneSwitching = true; GameInitializer.IsGameStarted = false; };
+        var link = new ConnectionJourneyRegressionTests.Link();
+        using (var guest = Join(link, fingerprint, Welcome(fingerprint)))
+        {
+            NetPatches.Tick();
+            check("Guest city public tick: unloading a tracked previous world cannot cancel the requested host scene",
+                tracked && guest.Active && ReferenceEquals(Get("_session"), guest) && !NetPatches.WorldAuthority,
+                "tracked=" + tracked + " phase=" + guest.Phase + " authority=" + NetPatches.WorldAuthority);
+            Map(Loader.X - Loader.Padding, Loader.Y + Loader.Padding, Loader.Padding);
+            NetPatches.OnWorldInitializing(); ScenesManager.IsSceneSwitching = false; GameInitializer.IsGameStarted = true;
+            NetPatches.Tick();
+            check("Guest city public tick: the replacement scene still reaches its baseline request",
+                guest.Active && link.Sent.FindAll(m => m.Type == NetMsg.WorldReady).Count == 1,
+                "phase=" + guest.Phase + " ready=" + link.Sent.FindAll(m => m.Type == NetMsg.WorldReady).Count);
+        }
+        Reset(); GameInitializer.IsGameStarted = true; NetPatches.Tick();
+        GameInitializer.IsGameStarted = false; NetPatches.Tick();
+        check("Guest city public tick: an ordinary world ending still retires tracking without a guest load",
+            !(bool)Get("_coopSaveSessionTracked") && Get("_session") == null && !NetPatches.ConnectionPending,
+            "only a native load owned by the join may preserve a transition");
+    }
+
+    private static void CancelledStartedLoad(Action<string, bool, string> check)
+    {
+        foreach (bool initialized in new[] { false, true })
+        {
+            Reset(); Loader.OnLoad = delegate { ScenesManager.IsSceneSwitching = true; };
+            var link = new ConnectionJourneyRegressionTests.Link();
+            using (var guest = Join(link, 0, Welcome(Map())))
+            {
+                if (initialized)
+                {
+                    NetPatches.OnWorldInitializing();
+                    ScenesManager.IsSceneSwitching = false;
+                }
+                string stage = initialized ? " after native init" : " before native init";
+                Call("CancelConnectionOrLeave", "left by player");
+                check("Guest city cancellation: stopping the connection retains authority isolation for its uncancellable native load" + stage,
+                    Get("_session") == null && !guest.Active && !(bool)Get("_reconnectAllowed") && !NetPatches.WorldAuthority,
+                    "cancel ends networking without promoting the pending host scene to solo authority");
+                if (!initialized) NetPatches.OnWorldInitializing();
+                ScenesManager.IsSceneSwitching = false;
+                Call("CancelConnectionOrLeave", "left by player");
+                check("Guest city cancellation: cancelling again during map generation cannot release the unfinished scene" + stage,
+                    !NetPatches.WorldAuthority && Get("_session") == null && !(bool)Get("_reconnectAllowed"),
+                    "a second cancel still cannot stop the native scene load");
+                UnityEngine.Time.unscaledTime += 31f;
+                GameInitializer.IsGameStarted = true;
+                NetPatches.Tick();
+                check("Guest city cancellation: a late scene stays paused and never resurrects the cancelled connection" + stage,
+                    Get("_session") == null && !(bool)Get("_reconnectAllowed") && !NetPatches.WorldAuthority && NetFreeze.Frozen,
+                    "authority=" + NetPatches.WorldAuthority + " frozen=" + NetFreeze.Frozen);
+                check("Guest city cancellation: a scene finishing after the disconnect banner expires explains its pause" + stage,
+                    NetPatches.NoticeLine().Contains("暂停"),
+                    "late completion must publish its current state after the old twelve-second banner expires");
+                int revision = (int)Get("_noticeRevision");
+                NetPatches.Tick();
+                check("Guest city cancellation: the paused completion status is published once" + stage,
+                    (int)Get("_noticeRevision") == revision,
+                    "later frames do not keep extending or reopening the completion notice");
+                Call("Leave", "left by player", true);
+                check("Guest city cancellation: explicitly leaving the finished quarantined scene releases its restriction" + stage,
+                    NetPatches.WorldAuthority && !NetFreeze.Frozen,
+                    "pending load protection must not survive a later deliberate world release");
             }
         }
     }
