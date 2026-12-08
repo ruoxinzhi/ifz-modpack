@@ -620,6 +620,10 @@ namespace IFZ.ModPack
                 string id = GameBridge.Member(person, "Id") as string; if (!string.IsNullOrEmpty(id)) identities.Add(id);
                 if (++visited == 128) { visited = 0; yield return true; }
             }
+            // Native retirement or reset can invalidate this watch while the baseline yields.
+            MembershipWatch current;
+            if (!GameBridge.Alive(group) || !MembershipWatches.TryGetValue(group, out current)
+                || !ReferenceEquals(current, watch)) yield break;
             string[] next = identities.ToArray();
             bool changed = !watch.Ready || watch.Count != snapshot.Count || !SameIdentities(watch.CharacterIds, next);
             watch.Count = snapshot.Count; watch.CharacterIds = next; watch.Ready = true;

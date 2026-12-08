@@ -65,6 +65,7 @@ internal static class PlayerVisionBoundaryRegressionTests
         public bool NativeVisible = true, RefuseRetirement;
         public event Action<int> CharactersNumberChanged;
         public event Action OnCharactersSwaped;
+        public event Action<Group> OnEmpty;
         public bool IsVisible() { return NativeVisible; }
         public void Add(Person person)
         { person.IGroup = this; Characters.Add(person); CharactersNumberChanged?.Invoke(Characters.Count); }
@@ -77,6 +78,8 @@ internal static class PlayerVisionBoundaryRegressionTests
             NetVision.GroupShownPostfix(this);
         }
         public void KillAllCharacters() { if (!RefuseRetirement) Characters.Clear(); }
+        public void Retire(bool destroy)
+        { OnEmpty?.Invoke(this); if (destroy) UnityEngine.Object.Destroy(this); }
     }
     public sealed class Controller
     {
@@ -178,6 +181,8 @@ internal static class PlayerVisionBoundaryRegressionTests
         StructureRevealRouting(check);
         GroupRosterScale(check);
         YieldedMembershipChange(check);
+        YieldedNativeRetirement(check, false);
+        YieldedNativeRetirement(check, true);
     }
 
     private static IEnumerable<NetMessage> BaselineFrames(NetMessage message, bool pauseFirst = false)
@@ -591,6 +596,39 @@ internal static class PlayerVisionBoundaryRegressionTests
                         && !updated.CharacterIds.Contains("before-yield-0"),
                     "paused=" + paused + " changed=" + (updated != null && updated.CharacterIds.Contains("changed-during-yield")));
             }
+        }
+    }
+
+    private static void YieldedNativeRetirement(Action<string, bool, string> check, bool destroy)
+    {
+        using (var fixture = new Fixture())
+        {
+            var controller = new Controller();
+            var group = new Group { Id = "retired-during-yield" };
+            for (int i = 0; i < 200; i++) group.Add(new Person("retiring-member-" + i));
+            controller.Groups.Add(group);
+            group.OnEmpty += retired => controller.Groups.Remove(retired);
+            fixture.Bind(controller);
+            NetGroups.Collect(true);
+            using (IEnumerator<NetMessage> baseline = NetGroups.BaselineStream().GetEnumerator())
+            {
+                bool paused = baseline.MoveNext() && baseline.Current == null;
+                group.Retire(destroy);
+                NetGroups.Collect();
+                while (baseline.MoveNext()) { }
+                NetGroups.Collect();
+                bool indexed = ((IDictionary)Field(typeof(NetGroups), "GroupsById")).Contains(group.Id);
+                bool known = ((IDictionary)Field(typeof(NetGroups), "KnownGroups")).Contains(group.Id);
+                bool watched = ((IDictionary)Field(typeof(NetGroups), "MembershipWatches")).Contains(group);
+                int handle;
+                check("Group sync lifetime: a native retirement during a yielded baseline stays retired "
+                        + (destroy ? "after destruction" : "before deferred destruction"),
+                    paused && controller.Groups.Count == 0 && !indexed && !known && !watched
+                        && !NetHost.TryHandleOf(group, out handle),
+                    "paused=" + paused + " alive=" + GameBridge.Alive(group) + " liveGroups=" + controller.Groups.Count
+                        + " indexed=" + indexed + " known=" + known + " watched=" + watched);
+            }
+            if (!destroy) UnityEngine.Object.Destroy(group);
         }
     }
     private static void PartialMirror(Action<string, bool, string> check)
