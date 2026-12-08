@@ -378,6 +378,8 @@ namespace IFZ.ModPack
 
         private void OnDestroy()
         {
+            NativeTextureLifetime.Tick();
+            NativeTextureLifetime.RemoveAll();
             ModPackLog.Shutdown();
             NetDiscovery.Reset();
             GameplayPersistence.RemoveAll();
@@ -462,6 +464,7 @@ namespace IFZ.ModPack
         private void Update()
         {
             ModPackLog.Pump();
+            NativeTextureLifetime.Tick();
             NetDiscovery.Tick();
             TrackGameplayLifecycle();
             // Sample the frame cost first: every throttled layer below reads the same scale.
@@ -589,6 +592,7 @@ namespace IFZ.ModPack
                 DecisionPanel.Reset();
                 ModPackHud.RemoveAll();
                 PerformanceHooks.RemoveAll();
+                NativeTextureLifetime.RemoveAll();
                 PerformanceEngine.Restore();
                 GameBridge.Reset();
                 ModPackLog.Info("configuration reloaded: mod disabled, all changes reverted");
@@ -707,6 +711,7 @@ namespace IFZ.ModPack
             int contracts = ContractPatches.Apply(_config);
             int perf = PerformanceEngine.Apply(_config.Performance, true);
             int frameHooks = PerformanceHooks.Apply(_config.Performance);
+            int textureLifetime = NativeTextureLifetime.Apply();
             // HUD is NOT built here: the bootstrap fires after the first scene, which is the
             // main menu - the HUD used to pop up over the menu and the loading screen
             // (reported 2026-11-14). MaybeCreateHud builds it on the first game frame.
@@ -730,6 +735,7 @@ namespace IFZ.ModPack
                             + " night=" + disturbance + " chores=" + contracts
                             + " net=" + net
                             + " perf=" + perf + " frameHooks=" + frameHooks
+                            + " textureLifetime=" + textureLifetime
                             + " pathHooks=" + PerformanceHooks.PathHookCount
                             + " solar=" + solar + " hud=" + (ModPackHud.Created ? "on" : "pending")
                             + " update=" + AutoUpdate.Status

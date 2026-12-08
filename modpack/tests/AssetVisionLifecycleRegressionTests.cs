@@ -513,7 +513,7 @@ internal static class FullAuditAssetVisionRegressionTests
         NetPact.LeaveAlliance("p1"); link.Sent.Clear(); TickAssets();
         check("Asset vision host: leaving the alliance withdraws all three asset channels again",
             Withdrawn(link, 30, "asset-host-area") && Withdrawn(link, 31, "asset-host-car") && Withdrawn(link, 32, "asset-host-city"), "sent=" + link.Sent.Count);
-        hostWork.DeleteWork(); Call(typeof(NetAreaWorks), "Capture", areaRecord); TickAssets();
+        hostWork.DeleteWork(); Call(typeof(NetAreaWorks), "Tick"); TickAssets();
         NetMessage terminal = Filter("p1", Call(typeof(NetAreaWorks), "Encode", Member(areaRecord, "State")) as NetMessage);
         check("Asset vision host: a known hidden task still receives its real terminal state after a visibility cleanup tick", terminal != null && FirstKey(terminal) == "asset-host-area", "terminal=" + (terminal != null));
         NetMessage vehicleTerminal = Filter("p1", new NetMessage(31, new NetWriter().U8(3).Text("asset-host-car").Build()));

@@ -856,6 +856,18 @@ namespace IFZ.ModPack
             return result;
         }
 
+        public static List<BuildingOp> CompletedForKeys(HashSet<string> keys)
+        {
+            var result = new List<BuildingOp>();
+            if (keys == null || keys.Count == 0) return result;
+            foreach (string key in keys)
+            {
+                BuildingOp op;
+                if (Completed.TryGetValue(key, out op) && op != null) result.Add(op);
+            }
+            return result;
+        }
+
         public static IEnumerable<BuildingOp> CompletedStream()
         {
             if (!_bound || _buildings == null || _draft == null || _isClaimed == null || _isDone == null) yield break;

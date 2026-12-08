@@ -54,11 +54,13 @@ internal static class PlayerVisionBoundaryRegressionTests
     }
     public sealed class Group : UnityEngine.Component
     {
+        public static int CharacterListReads;
         public string Id { get; set; }
         public string Type { get { return "inf_human"; } }
         public string Fraction { get { return "Player"; } }
         public Vector3 Position { get { return transform.position; } }
-        public List<Person> Characters { get; } = new List<Person>();
+        private readonly List<Person> _characters = new List<Person>();
+        public List<Person> Characters { get { CharacterListReads++; return _characters; } }
         public Pointer Pointer { get; } = new Pointer();
         public bool NativeVisible = true, RefuseRetirement;
         public event Action<int> CharactersNumberChanged;
@@ -173,6 +175,9 @@ internal static class PlayerVisionBoundaryRegressionTests
         Presentation(check); ConnectedPopulation(check); PartialMirror(check);
         BaselineTransport(check); ProtocolTransport(check); SynchronizingSight(check);
         ReplacedConnection(check); LoadingWorldBaseline(check); RepeatedBaselineMovement(check);
+        StructureRevealRouting(check);
+        GroupRosterScale(check);
+        YieldedMembershipChange(check);
     }
 
     private static IEnumerable<NetMessage> BaselineFrames(NetMessage message, bool pauseFirst = false)
@@ -483,7 +488,7 @@ internal static class PlayerVisionBoundaryRegressionTests
             for (int tick = 0; tick < 120; tick++) NetVision.Tick(.1f);
             timer.Stop(); allocated = GC.GetAllocatedBytesForCurrentThread() - allocated;
             check("Player vision boundary: a connected sight poll does not expand stable hidden population identities or models",
-                Person.IdentityReads == 0 && Person.ViewReads == 0,
+                Person.IdentityReads == 0 && Person.ViewReads == 0 && allocated < 2000000,
                 "groups=100 members=20000 ticks=120 Id reads=" + Person.IdentityReads + " View reads=" + Person.ViewReads
                     + " allocatedBytes=" + allocated + " elapsedMs=" + timer.Elapsed.TotalMilliseconds.ToString("F3"));
             controller.Squads.Add(controller.Groups[0]);
@@ -495,6 +500,97 @@ internal static class PlayerVisionBoundaryRegressionTests
             check("Player vision boundary: lightweight connected polling still sends newly visible group identity",
                 revision > 0 && count == 1 && visible == "scale-0" && !sight.HasMore(),
                 "visible=" + visible + " count=" + count + " shared controller entries are deduplicated");
+        }
+    }
+
+    private static void GroupRosterScale(Action<string, bool, string> check)
+    {
+        using (var fixture = new Fixture())
+        {
+            var controller = new Controller();
+            for (int g = 0; g < 100; g++)
+            {
+                var group = new Group { Id = "membership-scale-" + g };
+                group.transform.position = new Vector3(g, 0f, 0f);
+                for (int p = 0; p < 200; p++) group.Add(new Person("membership-" + g + "-" + p));
+                controller.Groups.Add(group);
+            }
+            fixture.Bind(controller); Time.unscaledTime = 100f;
+            MethodInfo describe=typeof(NetGroups).GetMethod("Describe",Hidden,null,new[]{typeof(object)},null);
+            int baselineGroups=0;foreach(Group group in controller.Groups)if(describe.Invoke(null,new object[]{group}) is GroupState)baselineGroups++;
+            check("Group sync scale: fixture builds the native group membership baseline",
+                baselineGroups == 100, "groups=" + baselineGroups);
+            int initial=0;foreach(Group group in controller.Groups)if(describe.Invoke(null,new object[]{group}) is GroupState)initial++;
+            Group.CharacterListReads = Person.IdentityReads = 0;
+            for (int tick = 0; tick < 5; tick++)
+            { Time.unscaledTime += 1f / 30f; foreach(Group group in controller.Groups)describe.Invoke(null,new object[]{group}); }
+            check("Group sync scale: stable 20,000-member membership is not re-enumerated at 30 Hz",
+                initial==100&&Group.CharacterListReads == 0 && Person.IdentityReads == 0,
+                "initialGroups="+initial+" groups=100 members=20000 stablePolls=5 groupLists=" + Group.CharacterListReads
+                    + " personIds=" + Person.IdentityReads);
+
+            Group groupToChange = controller.Groups[0];
+            var replacement = new Person("membership-replacement");
+            groupToChange.Swap(0, replacement);
+            Group.CharacterListReads = Person.IdentityReads = 0;
+            Time.unscaledTime += 1f / 30f;
+            GroupState update=describe.Invoke(null,new object[]{groupToChange}) as GroupState;
+            check("Group sync scale: a native same-count member swap refreshes that group on the next poll",
+                update != null && update.CharacterIds.Contains("membership-replacement")
+                    && Group.CharacterListReads == 1 && Person.IdentityReads == 200,
+                "changed=" + (update != null) + " groupLists=" + Group.CharacterListReads
+                    + " personIds=" + Person.IdentityReads);
+
+            Group.CharacterListReads=Person.IdentityReads=0;
+            List<GroupState> selected=NetGroups.CollectSelected(new HashSet<string>(StringComparer.Ordinal){"membership-scale-7"});
+            check("Group sync scale: a single newly visible group baseline reads only that group's members",
+                selected.Count==1&&selected[0].Id=="membership-scale-7"&&Group.CharacterListReads==1&&Person.IdentityReads==200,
+                "selected="+selected.Count+" groupLists="+Group.CharacterListReads+" personIds="+Person.IdentityReads);
+        }
+    }
+
+    private static void StructureRevealRouting(Action<string, bool, string> check)
+    {
+        using(var fixture=new Fixture(true))
+        {
+            NetCoop.RegisterControlledStructure("revealed-controlled-building","p2",10f,0f,null);
+            Action<NetSession,HashSet<string>> previousGroups=NetVision.SendRevealBaseline;
+            Action<NetSession,HashSet<string>> previousBuildings=NetVision.SendRevealStructuresBaseline;
+            int groupCalls=0,buildingCalls=0;string key=null;
+            NetVision.SendRevealBaseline=(session,ids)=>groupCalls++;
+            NetVision.SendRevealStructuresBaseline=(session,ids)=>{buildingCalls++;key=ids.SingleOrDefault();};
+            try
+            {
+                NetVision.Tick(.1f);
+                check("Player vision: revealing a controlled building does not start a full population/group baseline",
+                    groupCalls==0&&buildingCalls==1&&key=="revealed-controlled-building",
+                    "groupCallbacks="+groupCalls+" buildingCallbacks="+buildingCalls+" key="+key);
+            }
+            finally { NetVision.SendRevealBaseline=previousGroups; NetVision.SendRevealStructuresBaseline=previousBuildings; }
+        }
+    }
+
+    private static void YieldedMembershipChange(Action<string, bool, string> check)
+    {
+        using (var fixture = new Fixture())
+        {
+            var controller = new Controller();
+            var group = new Group { Id = "yielded-membership" };
+            for (int i = 0; i < 200; i++) group.Add(new Person("before-yield-" + i));
+            controller.Groups.Add(group); fixture.Bind(controller);
+            MethodInfo describe = typeof(NetGroups).GetMethod("Describe", Hidden, null, new[] { typeof(object) }, null);
+            describe.Invoke(null, new object[] { group });
+            using (IEnumerator<NetMessage> baseline = NetGroups.BaselineStream().GetEnumerator())
+            {
+                bool paused = baseline.MoveNext() && baseline.Current == null;
+                group.Swap(0, new Person("changed-during-yield"));
+                while (baseline.MoveNext()) { }
+                GroupState updated = describe.Invoke(null, new object[] { group }) as GroupState;
+                check("Group sync lifetime: membership changes during a yielded baseline remain dirty for the next poll",
+                    paused && updated != null && updated.CharacterIds.Contains("changed-during-yield")
+                        && !updated.CharacterIds.Contains("before-yield-0"),
+                    "paused=" + paused + " changed=" + (updated != null && updated.CharacterIds.Contains("changed-during-yield")));
+            }
         }
     }
     private static void PartialMirror(Action<string, bool, string> check)

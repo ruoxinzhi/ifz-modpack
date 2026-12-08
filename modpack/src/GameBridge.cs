@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using UnityEngine;
 
 namespace IFZ.ModPack
@@ -32,9 +33,29 @@ namespace IFZ.ModPack
 
         private static readonly List<object> Seen = new List<object>();
 
-        private static readonly Dictionary<string, PropertyInfo> Props = new Dictionary<string, PropertyInfo>();
-        private static readonly Dictionary<string, FieldInfo> Fields = new Dictionary<string, FieldInfo>();
-        private static readonly Dictionary<string, MethodInfo> Methods = new Dictionary<string, MethodInfo>();
+        private struct MemberCacheKey : IEquatable<MemberCacheKey>
+        {
+            private readonly Type _type;
+            private readonly string _name;
+            public MemberCacheKey(Type type, string name) { _type = type; _name = name; }
+            public bool Equals(MemberCacheKey other)
+            { return ReferenceEquals(_type, other._type) && string.Equals(_name, other._name, StringComparison.Ordinal); }
+            public override bool Equals(object value)
+            { return value is MemberCacheKey && Equals((MemberCacheKey)value); }
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    int typeHash = _type == null ? 0 : RuntimeHelpers.GetHashCode(_type);
+                    int nameHash = _name == null ? 0 : StringComparer.Ordinal.GetHashCode(_name);
+                    return (typeHash * 397) ^ nameHash;
+                }
+            }
+        }
+
+        private static readonly Dictionary<MemberCacheKey, PropertyInfo> Props = new Dictionary<MemberCacheKey, PropertyInfo>();
+        private static readonly Dictionary<MemberCacheKey, FieldInfo> Fields = new Dictionary<MemberCacheKey, FieldInfo>();
+        private static readonly Dictionary<MemberCacheKey, MethodInfo> Methods = new Dictionary<MemberCacheKey, MethodInfo>();
 
         public static void Reset()
         {
@@ -500,7 +521,7 @@ namespace IFZ.ModPack
         public static PropertyInfo Prop(Type type, string name)
         {
             if (type == null) return null;
-            string key = type.FullName + "." + name;
+            var key = new MemberCacheKey(type, name);
             PropertyInfo cached;
             if (Props.TryGetValue(key, out cached)) return cached;
             PropertyInfo found = type.GetProperty(name, BindingFlags.Public | BindingFlags.NonPublic |
@@ -512,7 +533,7 @@ namespace IFZ.ModPack
         public static FieldInfo Field(Type type, string name)
         {
             if (type == null) return null;
-            string key = type.FullName + "." + name;
+            var key = new MemberCacheKey(type, name);
             FieldInfo cached;
             if (Fields.TryGetValue(key, out cached)) return cached;
             FieldInfo found = type.GetField(name, BindingFlags.Public | BindingFlags.NonPublic |
@@ -524,7 +545,7 @@ namespace IFZ.ModPack
         public static MethodInfo Method(Type type, string name)
         {
             if (type == null) return null;
-            string key = type.FullName + "." + name;
+            var key = new MemberCacheKey(type, name);
             MethodInfo cached;
             if (Methods.TryGetValue(key, out cached)) return cached;
             MethodInfo found = type.GetMethod(name, BindingFlags.Public | BindingFlags.NonPublic |

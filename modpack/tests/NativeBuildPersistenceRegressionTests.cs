@@ -9,9 +9,15 @@ using Newtonsoft.Json.Linq;
 public static class NativeBuildPersistenceRegressionTests
 {
     private const BindingFlags Static = BindingFlags.Static | BindingFlags.NonPublic;
+    private sealed class TextureManager
+    {
+        public int Refreshes;
+        public void RequestBuildingsTexture() { Refreshes++; }
+    }
 
     public static void Run(Action<string, bool, string> check)
     {
+        TextureRefreshBatch(check);
         Case(check, "Native build placement: controller initialization and native placement register the tower for native saving", delegate(Fixture f)
         {
             NativeStructure made = f.Start("placed-tower", 12f, 30f);
@@ -566,6 +572,48 @@ public static class NativeBuildPersistenceRegressionTests
             return NetBuild.SiteCount == 0 && NetBuild.KeyedHandle("saved-tower") == 0
                 && !NetCoop.HasPendingJobs;
         });
+    }
+
+    internal static void TextureRefreshBatch(Action<string, bool, string> check)
+    {
+        var resolved=(Dictionary<string,Type>)typeof(ReflectionUtil).GetField("Resolved",Static).GetValue(null);
+        var original=new Dictionary<string,Type>(resolved,StringComparer.Ordinal);
+        FieldInfo assemblyCount=typeof(ReflectionUtil).GetField("_assemblyCount",Static);
+        object oldAssemblyCount=assemblyCount.GetValue(null);
+        MethodInfo install=typeof(NetBuild).GetMethod("InstallBuildingTextureHook",Static);
+        MethodInfo remove=typeof(NetBuild).GetMethod("RemoveBuildingTextureHook",Static);
+        MethodInfo begin=typeof(NetBuild).GetMethod("BeginReplicaBatch",Static);
+        MethodInfo end=typeof(NetBuild).GetMethod("EndReplicaBatch",Static);
+        MethodInfo prefix=typeof(NetBuild).GetMethod("BuildingTextureRefreshPrefix",Static);
+        bool passed=false; string detail="native texture refresh batching is not connected to replica materialization";
+        var manager=new TextureManager();
+        try
+        {
+            if(install==null||remove==null||begin==null||end==null||prefix==null)
+            { check("Native build performance: network replica changes batch the official map-texture rebuild",false,detail); return; }
+            resolved["MapEssentials.OrthographicMapTexturesManager"]=typeof(TextureManager);
+            assemblyCount.SetValue(null,AppDomain.CurrentDomain.GetAssemblies().Length);
+            install.Invoke(null,null);
+            begin.Invoke(null,null); begin.Invoke(null,null);
+            bool first=(bool)prefix.Invoke(null,new object[]{manager});
+            bool second=(bool)prefix.Invoke(null,new object[]{manager});
+            end.Invoke(null,null);
+            bool deferred=manager.Refreshes==0;
+            end.Invoke(null,null);
+            bool coalesced=manager.Refreshes==1;
+            bool nativePath=(bool)prefix.Invoke(null,new object[]{manager});
+            if(nativePath) manager.RequestBuildingsTexture();
+            passed=!first&&!second&&deferred&&coalesced&&nativePath&&manager.Refreshes==2;
+            detail="suppressed="+(!first&&!second)+" nestedDeferred="+deferred+" batchRefreshes="+(manager.Refreshes-1)+" singleNativeRefresh="+nativePath;
+        }
+        catch(Exception error){detail=error.GetBaseException().Message;}
+        finally
+        {
+            try{remove?.Invoke(null,null);}catch(Exception){}
+            resolved.Clear();foreach(var pair in original)resolved[pair.Key]=pair.Value;
+            assemblyCount.SetValue(null,oldAssemblyCount);
+        }
+        check("Native build performance: network replica changes batch the official map-texture rebuild",passed,detail);
     }
 
     private static void InvokeWallPost(Gameplay.Rebuilding.Walls.Wall wall)

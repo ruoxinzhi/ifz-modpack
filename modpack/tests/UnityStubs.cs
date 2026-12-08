@@ -620,6 +620,7 @@ namespace Gameplay.Units
     public class Group : UnityEngine.MonoBehaviour
     {
         private void HandleShowGroupCharacters(System.Collections.Generic.IReadOnlyList<Gameplay.Units.Characters.Character> characters) { }
+        public event System.Action<Group> OnEmpty;
         public string Id { get; set; }
         public string Type { get; set; }
         public UnityEngine.Vector3 StubPos;
@@ -629,6 +630,7 @@ namespace Gameplay.Units
 
         public UnityEngine.Vector3 Position { get { return StubPos; } }
         public bool IsEmpty() { return StubEmpty; }
+        public void Retire() { OnEmpty?.Invoke(this); }
         public Gameplay.Units.Enemy.TargetHandler TargetHandler { get { return StubHandler; } }
     }
 

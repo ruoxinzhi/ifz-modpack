@@ -52,6 +52,29 @@ namespace IFZ.ModPack
             public bool Removed, GatheringDisable;
             public float X,Y,Z,Rotation,StartX,StartY,StartZ,ScaleX,ScaleY,ScaleZ,CurrentX,CurrentY,CurrentZ;
             internal WeakReference Native;
+            internal bool GrowthCaptured;
+            internal GrowthSnapshot GrowthState;
+            internal WorldSnapshot LastPublished;
+        }
+        internal struct GrowthSnapshot
+        {
+            internal bool Present, IgnoreDailyLimit, BeingReplanted;
+            internal long Id;
+            internal int ChoppingDay;
+            internal CompactVector RotationCompact, PositionCompact, StartScaleCompact, CurrentScaleCompact;
+            internal Vector3 StartPosition, StartScale, CurrentScale;
+            internal Quaternion StartRotation;
+        }
+        internal struct CompactVector
+        {
+            internal bool Present;
+            internal float X,Y,Z;
+        }
+        internal struct WorldSnapshot
+        {
+            internal bool Valid, Removed, GatheringDisable;
+            internal string MapId, Draft, PointJson, GrowthJson;
+            internal float X,Y,Z,Rotation,StartX,StartY,StartZ,ScaleX,ScaleY,ScaleZ,CurrentX,CurrentY,CurrentZ;
         }
         private sealed class State
         {
@@ -84,7 +107,6 @@ namespace IFZ.ModPack
         private static readonly List<SaveData> Restoring = new List<SaveData>();
         private static readonly Dictionary<string,WorldData> World = new Dictionary<string,WorldData>(StringComparer.Ordinal);
         private static readonly Dictionary<string,WorldData> PendingWorld = new Dictionary<string,WorldData>(StringComparer.Ordinal);
-        private static readonly Dictionary<string,byte[]> LastWorld = new Dictionary<string,byte[]>(StringComparer.Ordinal);
         private static readonly List<string> WorldOrder = new List<string>();
         private static readonly Queue<string> DirtyWorld = new Queue<string>();
         private static readonly HashSet<string> DirtyWorldKeys = new HashSet<string>(StringComparer.Ordinal);
@@ -158,9 +180,9 @@ namespace IFZ.ModPack
         public static void RemoveAll()
         { Harmony.UnpatchAll(HarmonyId); Reset(); Active = GuestMode = CanSend = null; MySeat = null; Submit = null; Publish = null; Say = null; }
         public static void Reset()
-        { Tasks.Clear(); Owners.Clear(); Pending.Clear(); Retired.Clear(); Gathered.Clear(); Restoring.Clear(); World.Clear();PendingWorld.Clear();LastWorld.Clear();WorldOrder.Clear();DirtyWorld.Clear();DirtyWorldKeys.Clear(); BaselineKeys.Clear();SavedNativeItems.Clear();MapManifest.Clear();_hasMapManifest=false;_receivingBaseline=_visionBaseline=false; _creating = null; _mirror = _generation = _worldCursor = 0; _nextSample = 0f; }
+        { Tasks.Clear(); Owners.Clear(); Pending.Clear(); Retired.Clear(); Gathered.Clear(); Restoring.Clear(); World.Clear();PendingWorld.Clear();WorldOrder.Clear();DirtyWorld.Clear();DirtyWorldKeys.Clear(); BaselineKeys.Clear();SavedNativeItems.Clear();MapManifest.Clear();_hasMapManifest=false;_receivingBaseline=_visionBaseline=false; _creating = null; _mirror = _generation = _worldCursor = 0; _nextSample = 0f; }
         public static void ResetTransport()
-        { Pending.Clear(); PendingWorld.Clear(); LastWorld.Clear(); BaselineKeys.Clear(); _receivingBaseline=_visionBaseline=false; foreach(Record record in Tasks.Values)record.Last=null; _nextSample=0f; }
+        { Pending.Clear(); PendingWorld.Clear(); BaselineKeys.Clear(); _receivingBaseline=_visionBaseline=false; foreach(Record record in Tasks.Values)record.Last=null; foreach(WorldData data in World.Values)data.LastPublished.Valid=false; _nextSample=0f; }
         public static bool HasSaveState { get { return Tasks.Count != 0 || Restoring.Count != 0 || World.Count != 0; } }
         public static void CollectRecoveryAssetOwners(HashSet<string> owners)
         { if(owners==null)return;foreach(Record record in Tasks.Values)if(!string.IsNullOrEmpty(record.State.Owner))owners.Add(record.State.Owner);foreach(SaveData saved in Restoring)if(!string.IsNullOrEmpty(saved.Owner))owners.Add(saved.Owner); }
@@ -564,13 +586,69 @@ namespace IFZ.ModPack
             object rotation=GameBridge.Member(tree,"StartRotation");data.Rotation=rotation is Quaternion?((Quaternion)rotation).eulerAngles.y:Rotation(tree);
             object controller=GameBridge.Resolve("RegatherableObjectsController");IDictionary growth=GameBridge.Member(controller,"_growingTreeInfos") as IDictionary;
             long id=long.Parse(data.MapId,CultureInfo.InvariantCulture);object info=growth==null?null:growth[id];
-            data.GrowthJson=info==null?"":JsonConvert.SerializeObject(info);
+            CaptureGrowth(data,info);
+        }
+        internal static void CaptureGrowth(WorldData data,object info)
+        {
+            if(data==null)return;
+            GrowthSnapshot state=DescribeGrowth(info);
+            if(!data.GrowthCaptured||!SameGrowth(data.GrowthState,state))
+            {data.GrowthJson=info==null?"":JsonConvert.SerializeObject(info);data.GrowthState=state;data.GrowthCaptured=true;}
+        }
+        private static GrowthSnapshot DescribeGrowth(object info)
+        {
+            if(info==null)return new GrowthSnapshot();
+            object rotation=GameBridge.Member(info,"StartRotation");
+            return new GrowthSnapshot{Present=true,Id=Convert.ToInt64(GameBridge.Member(info,"ID")??0L),
+                ChoppingDay=Number(info,"ChoppingDay"),IgnoreDailyLimit=Flag(info,"IgnoreRegrowthDayilyLimit"),
+                BeingReplanted=Flag(info,"IsBeingReplanted"),StartRotation=rotation is Quaternion?(Quaternion)rotation:Quaternion.identity,
+                StartPosition=Vector(GameBridge.Member(info,"StartPosition")),StartScale=Vector(GameBridge.Member(info,"StartLocalScale")),
+                CurrentScale=Vector(GameBridge.Member(info,"CurrentLocalScale")),
+                RotationCompact=Compact(GameBridge.Member(info,"StartRotationCompact")),
+                PositionCompact=Compact(GameBridge.Member(info,"StartPositionCompact")),
+                StartScaleCompact=Compact(GameBridge.Member(info,"StartLocalScaleCompact")),
+                CurrentScaleCompact=Compact(GameBridge.Member(info,"CurrentLocalScaleCompact"))};
+        }
+        private static bool SameGrowth(GrowthSnapshot left,GrowthSnapshot right)
+        {
+            return left.Present==right.Present&&left.Id==right.Id&&left.ChoppingDay==right.ChoppingDay
+                &&left.IgnoreDailyLimit==right.IgnoreDailyLimit&&left.BeingReplanted==right.BeingReplanted
+                &&left.StartRotation.Equals(right.StartRotation)&&left.StartPosition.Equals(right.StartPosition)
+                &&left.StartScale.Equals(right.StartScale)&&left.CurrentScale.Equals(right.CurrentScale)
+                &&SameCompact(left.RotationCompact,right.RotationCompact)&&SameCompact(left.PositionCompact,right.PositionCompact)
+                &&SameCompact(left.StartScaleCompact,right.StartScaleCompact)&&SameCompact(left.CurrentScaleCompact,right.CurrentScaleCompact);
+        }
+        private static bool SameCompact(CompactVector left,CompactVector right)
+        {return left.Present==right.Present&&left.X.Equals(right.X)&&left.Y.Equals(right.Y)&&left.Z.Equals(right.Z);}
+        private static CompactVector Compact(object value)
+        {
+            if(value==null)return new CompactVector();
+            return new CompactVector{Present=true,X=Value(value,"x"),Y=Value(value,"y"),Z=Value(value,"z")};
         }
         private static NetMessage EncodeWorld(WorldData data)
         {
             return new NetMessage(MessageType,new NetWriter().U8(2).Text(data.MapId).Bool(data.Removed).Bool(data.GatheringDisable).Text(data.Draft).Text(data.PointJson).Text(data.GrowthJson)
                 .F32(data.X).F32(data.Y).F32(data.Z).F32(data.Rotation).F32(data.StartX).F32(data.StartY).F32(data.StartZ)
                 .F32(data.ScaleX).F32(data.ScaleY).F32(data.ScaleZ).F32(data.CurrentX).F32(data.CurrentY).F32(data.CurrentZ).Build());
+        }
+        private static WorldSnapshot Snapshot(WorldData data)
+        {
+            return new WorldSnapshot{Valid=true,MapId=data.MapId,Removed=data.Removed,GatheringDisable=data.GatheringDisable,
+                Draft=data.Draft,PointJson=data.PointJson,GrowthJson=data.GrowthJson,
+                X=data.X,Y=data.Y,Z=data.Z,Rotation=data.Rotation,StartX=data.StartX,StartY=data.StartY,StartZ=data.StartZ,
+                ScaleX=data.ScaleX,ScaleY=data.ScaleY,ScaleZ=data.ScaleZ,CurrentX=data.CurrentX,CurrentY=data.CurrentY,CurrentZ=data.CurrentZ};
+        }
+        private static bool SameWorld(WorldData data,WorldSnapshot previous)
+        {
+            return previous.Valid&&string.Equals(data.MapId,previous.MapId,StringComparison.Ordinal)
+                &&data.Removed==previous.Removed&&data.GatheringDisable==previous.GatheringDisable
+                &&string.Equals(data.Draft,previous.Draft,StringComparison.Ordinal)
+                &&string.Equals(data.PointJson,previous.PointJson,StringComparison.Ordinal)
+                &&string.Equals(data.GrowthJson,previous.GrowthJson,StringComparison.Ordinal)
+                &&data.X.Equals(previous.X)&&data.Y.Equals(previous.Y)&&data.Z.Equals(previous.Z)&&data.Rotation.Equals(previous.Rotation)
+                &&data.StartX.Equals(previous.StartX)&&data.StartY.Equals(previous.StartY)&&data.StartZ.Equals(previous.StartZ)
+                &&data.ScaleX.Equals(previous.ScaleX)&&data.ScaleY.Equals(previous.ScaleY)&&data.ScaleZ.Equals(previous.ScaleZ)
+                &&data.CurrentX.Equals(previous.CurrentX)&&data.CurrentY.Equals(previous.CurrentY)&&data.CurrentZ.Equals(previous.CurrentZ);
         }
         private static void ReceiveWorld(NetReader reader)
         {
@@ -711,7 +789,8 @@ namespace IFZ.ModPack
         {
             if (!Enabled() || IsGuest()) yield break; Restore();
             string hostOwner=MySeat==null?NetBases.HostSeat:MySeat();
-            IEnumerable nativeWorks=GameBridge.Member(Controller(),"_areaWorks") as IEnumerable;if(nativeWorks!=null)foreach(object work in nativeWorks)if(ForWork(work)==null)
+            List<object> nativeWorks=SnapshotNativeWorks();
+            foreach(object work in nativeWorks)if(ForWork(work)==null)
             {BindWork(work,hostOwner,false);IEnumerable children=GameBridge.Member(work,"Works") as IEnumerable;if(children!=null)foreach(object child in children)BindWork(child,hostOwner,false);Track(work,hostOwner,null);}
             yield return new NetMessage(MessageType,new byte[]{3});
             IDictionary nativeObjects=MapObjects();
@@ -725,7 +804,8 @@ namespace IFZ.ModPack
             string[] worldKeys=new string[World.Count];World.Keys.CopyTo(worldKeys,0);
             foreach(string worldKey in worldKeys){WorldData data;if(World.TryGetValue(worldKey,out data)){CaptureWorld(data);yield return EncodeWorld(data);}}
             string[] keys = new string[Tasks.Count]; Tasks.Keys.CopyTo(keys, 0);
-            foreach (string key in keys) { Record record; if (Tasks.TryGetValue(key, out record)) { Capture(record); yield return Encode(record.State); } }
+            HashSet<object> liveWorks = new HashSet<object>(nativeWorks, NetEconomy.ReferenceComparer.Instance);
+            foreach (string key in keys) { Record record; if (Tasks.TryGetValue(key, out record)) { Capture(record, liveWorks); yield return Encode(record.State); } }
             yield return new NetMessage(MessageType,new byte[]{4});
         }
         private static IDictionary MapObjects()
@@ -755,23 +835,32 @@ namespace IFZ.ModPack
                 if(DirtyWorld.Count>0){worldKey=DirtyWorld.Dequeue();DirtyWorldKeys.Remove(worldKey);}
                 else{if(_worldCursor>=WorldOrder.Count)_worldCursor=0;worldKey=WorldOrder[_worldCursor++];}
                 if(!sampledWorld.Add(worldKey))continue;worldBudget--;WorldData data=World[worldKey];
-                CaptureWorld(data);NetMessage message=EncodeWorld(data);byte[] previous;
-                if(!LastWorld.TryGetValue(data.MapId,out previous)||!Same(previous,message.Payload))
-                {if(Publish!=null)Publish(message);LastWorld[data.MapId]=message.Payload;}
+                CaptureWorld(data);
+                if(SameWorld(data,data.LastPublished))continue;
+                NetMessage message=EncodeWorld(data);if(Publish!=null)Publish(message);data.LastPublished=Snapshot(data);
             }
             var remove = new List<string>();
+            HashSet<object> liveWorks = new HashSet<object>(SnapshotNativeWorks(), NetEconomy.ReferenceComparer.Instance);
             foreach (Record record in Tasks.Values)
             {
-                Capture(record); NetMessage message = Encode(record.State);
+                Capture(record, liveWorks); NetMessage message = Encode(record.State);
                 if (!Same(record.Last, message.Payload)) { if (Publish != null) Publish(message); record.Last = message.Payload; }
                 if (record.State.Retired) remove.Add(record.State.Key);
             }
             foreach (string key in remove) RemoveRecord(key);
         }
-        private static void Capture(Record record)
+        private static List<object> SnapshotNativeWorks()
+        {
+            var works = new List<object>();
+            IEnumerable native = GameBridge.Member(Controller(), "_areaWorks") as IEnumerable;
+            if (native != null) foreach (object work in native) works.Add(work);
+            return works;
+        }
+
+        private static void Capture(Record record, HashSet<object> liveWorks)
         {
             State state = record.State; object work = record.Work;
-            state.Retired = work == null || Flag(work, "IsDone") || !NativeContains(work);
+            state.Retired = work == null || Flag(work, "IsDone") || !liveWorks.Contains(work);
             if (work == null) return; state.Maximum = Number(work, "MaxWorkers"); state.Initial = Number(work, "InitialMaxWorkers");
             state.Priority = Number(work, "Priority"); state.Tired = Convert.ToInt32(Invoke(work, "GetTiredWorkersCount"));
             state.Completed = Number(work, "CompletedWorks"); state.Progress = Math.Max(0f, Math.Min(1f, Value(work, "Progress")));
@@ -786,8 +875,6 @@ namespace IFZ.ModPack
                 if(item.Plant&&Flag(child,"IsDone"))item.Progress=1f;
             }
         }
-        private static bool NativeContains(object work)
-        { IEnumerable list = GameBridge.Member(Controller(), "_areaWorks") as IEnumerable; if (list != null) foreach (object value in list) if (ReferenceEquals(value, work)) return true; return false; }
         private static NetMessage Encode(State state)
         {
             var writer = new NetWriter().U8(1).Text(state.Key).Text(state.Owner).I32(state.Generation).Bool(state.Retired)
@@ -1040,10 +1127,11 @@ namespace IFZ.ModPack
         }
         public static List<SaveData> Export()
         {
+            HashSet<object> liveWorks = new HashSet<object>(SnapshotNativeWorks(), NetEconomy.ReferenceComparer.Instance);
             var result = new List<SaveData>(); foreach (SaveData saved in Restoring)if(!Tasks.ContainsKey(saved.Key))result.Add(saved);
             foreach (Record record in Tasks.Values)
             {
-                Capture(record); if (record.State.Retired) continue; var save = new SaveData { Key = record.State.Key, Owner = record.State.Owner,
+                Capture(record, liveWorks); if (record.State.Retired) continue; var save = new SaveData { Key = record.State.Key, Owner = record.State.Owner,
                     Generation = record.State.Generation, Type = record.State.Type, Resource = record.State.Resource };
                 save.People=new List<string>(record.State.People);IEnumerable children=GameBridge.Member(record.Work,"Works") as IEnumerable;if(children!=null)foreach(object child in children)save.Items.Add(Copy(DescribeItem(child)));result.Add(save);
             }

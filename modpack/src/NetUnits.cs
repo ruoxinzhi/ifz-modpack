@@ -271,6 +271,36 @@ namespace IFZ.ModPack
             return result;
         }
 
+        public static List<object> CollectGroupMembers(IList<GroupState> groups)
+        {
+            var members = new List<object>();
+            if (groups == null || groups.Count == 0) return members;
+            var seen = new HashSet<object>();
+            for (int i = 0; i < groups.Count; i++)
+            {
+                GroupState state = groups[i];
+                object group = state == null ? null : NetHost.GroupByHandle(state.Handle);
+                IEnumerable people = GameBridge.Member(group, "Characters") as IEnumerable;
+                if (people == null) continue;
+                foreach (object person in people)
+                    if (GameBridge.Alive(person) && seen.Add(person)) members.Add(person);
+            }
+            return members;
+        }
+
+        public static List<UnitState> CollectFull(IList<object> characters)
+        {
+            var result = new List<UnitState>();
+            if (!_bound || characters == null) return result;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < characters.Count; i++)
+            {
+                UnitState state = Describe(characters[i], true);
+                if (state != null && seen.Add(state.Id)) result.Add(state);
+            }
+            return result;
+        }
+
         public static IEnumerable<NetMessage> BaselineStream()
         {
             if (!_bound) yield break;

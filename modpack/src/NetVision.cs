@@ -25,6 +25,11 @@ namespace IFZ.ModPack
             public bool Indexed;
             public float Radius;
         }
+        private struct SightGroup
+        {
+            public string Id, Owner;
+            public float X, Z;
+        }
         private sealed class View
         {
             public string HostId;
@@ -47,6 +52,8 @@ namespace IFZ.ModPack
             public NetSession Session;
             public int Revision;
             public HashSet<string> Groups = new HashSet<string>(StringComparer.Ordinal);
+            public HashSet<string> VisibleScratch = new HashSet<string>(StringComparer.Ordinal);
+            public readonly HashSet<int> MovementScratch = new HashSet<int>();
             public readonly HashSet<string> NewlyVisible = new HashSet<string>(StringComparer.Ordinal);
             public readonly HashSet<string> NewlyVisibleBuildings = new HashSet<string>(StringComparer.Ordinal);
             public readonly HashSet<string> Structures = new HashSet<string>(StringComparer.Ordinal);
@@ -65,6 +72,12 @@ namespace IFZ.ModPack
         private static readonly Dictionary<string, float> MaxSensorRadius = new Dictionary<string, float>(StringComparer.Ordinal);
         private static readonly List<WeakReference> Groups = new List<WeakReference>();
         private static readonly List<WeakReference> Icons = new List<WeakReference>();
+        private static readonly List<SightGroup> SightGroupsScratch = new List<SightGroup>();
+        private static readonly List<UnitSample> SightMovementScratch = new List<UnitSample>();
+        private static readonly HashSet<object> SightReferencesScratch =
+            new HashSet<object>(NetEconomy.ReferenceComparer.Instance);
+        private static readonly HashSet<string> ConnectedOwnersScratch = new HashSet<string>(StringComparer.Ordinal);
+        private static readonly List<string> LeftOwnersScratch = new List<string>();
         private static ConditionalWeakTable<object, IconView> _iconViews = new ConditionalWeakTable<object, IconView>();
         private static readonly Dictionary<string, Peer> Peers = new Dictionary<string, Peer>(StringComparer.Ordinal);
         private static Func<string> _observer;
@@ -78,6 +91,7 @@ namespace IFZ.ModPack
         private static Dictionary<string, StructurePosition> _structureCache = new Dictionary<string, StructurePosition>(StringComparer.Ordinal);
         private static int _structureOwnerRevision = -1, _structureBaseRevision = -1;
         public static Action<NetSession, HashSet<string>> SendRevealBaseline;
+        public static Action<NetSession, HashSet<string>> SendRevealStructuresBaseline;
 
         public static bool Active { get { return Live(); } }
 
@@ -624,8 +638,8 @@ namespace IFZ.ModPack
         internal static NetMessage InitialSightFor(string owner)
         {
             if (!Live() || string.IsNullOrEmpty(owner)) return null;
-            List<UnitSample> movement;
-            NetMessage message = SightFor(owner, CollectSightGroups(out movement), movement, true);
+            CollectSightGroups(SightGroupsScratch,SightMovementScratch,SightReferencesScratch);
+            NetMessage message = SightForSamples(owner,SightGroupsScratch,SightMovementScratch,true);
             TakeNewlyVisible(owner);
             return message;
         }
@@ -633,15 +647,25 @@ namespace IFZ.ModPack
         public static NetMessage SightFor(string owner, List<GroupState> groups,
                                           List<UnitSample> movement, bool force)
         {
+            if(groups==null)return null;
+            var samples=new List<SightGroup>(groups.Count);
+            foreach(GroupState group in groups)
+                if(group!=null)samples.Add(new SightGroup{Id=group.Id,Owner=group.Owner,X=group.X,Z=group.Z});
+            return SightForSamples(owner,samples,movement,force);
+        }
+
+        private static NetMessage SightForSamples(string owner,List<SightGroup> groups,
+                                                   List<UnitSample> movement,bool force)
+        {
             if (!Live() || string.IsNullOrEmpty(owner)) return null;
-            var visible = new HashSet<string>(StringComparer.Ordinal);
-            foreach (GroupState group in groups)
+            Peer peer = For(owner);
+            HashSet<string> visible=peer.VisibleScratch;visible.Clear();
+            foreach (SightGroup group in groups)
                 if (!string.IsNullOrEmpty(group.Id) && (Shared(owner, group.Owner) || CanSee(owner, group.X, group.Z)))
                     visible.Add(group.Id);
-            Peer peer = For(owner);
             if (movement != null)
             {
-                var visibleMovement = new HashSet<int>();
+                HashSet<int> visibleMovement=peer.MovementScratch;visibleMovement.Clear();
                 foreach (UnitSample unit in movement)
                     if (Shared(owner, NetCoop.OwnerOfSquad(unit.Id)) || CanSee(owner, unit.X, unit.Z))
                         visibleMovement.Add(unit.Id);
@@ -654,7 +678,7 @@ namespace IFZ.ModPack
             peer.NewlyVisible.Clear();
             foreach (string id in visible)
                 if (force || !peer.Groups.Contains(id)) peer.NewlyVisible.Add(id);
-            peer.Groups = visible;
+            HashSet<string> previous=peer.Groups;peer.Groups=visible;peer.VisibleScratch=previous;
             var w = new NetWriter().I32(++peer.Revision).U16((ushort)visible.Count);
             foreach (string id in visible) w.Text(id);
             return new NetMessage(NetMsg.SightState, w.Build());
@@ -972,19 +996,16 @@ namespace IFZ.ModPack
             position = new Vector3(); owner = NetCoop.StructureOwner(key); return false;
         }
 
-        private static List<GroupState> CollectSightGroups(out List<UnitSample> movement)
+        private static void CollectSightGroups(List<SightGroup> groups,List<UnitSample> movement,HashSet<object> seen)
         {
-            var groups = new List<GroupState>();
-            movement = new List<UnitSample>();
-            var seen = new HashSet<object>();
+            groups.Clear();movement.Clear();seen.Clear();
             AddSightGroups(GameBridge.Member(GameBridge.Resolve("Gameplay.Units.Enemy.GroupsController"), "Groups") as IEnumerable,
                 groups, movement, seen);
             AddSightGroups(GameBridge.Member(GameBridge.Resolve("Gameplay.Units.SquadsController"), "Squads") as IEnumerable,
                 groups, movement, seen);
-            return groups;
         }
 
-        private static void AddSightGroups(IEnumerable source, List<GroupState> groups,
+        private static void AddSightGroups(IEnumerable source, List<SightGroup> groups,
                                            List<UnitSample> movement, HashSet<object> seen)
         {
             if (source == null) return;
@@ -996,7 +1017,7 @@ namespace IFZ.ModPack
                 if (string.IsNullOrEmpty(id) || !(position is Vector3)) continue;
                 Vector3 p = (Vector3)position;
                 int handle = NetHost.HandleOf(group);
-                groups.Add(new GroupState { Id = id, Handle = handle, Owner = NetCoop.OwnerOfSquad(handle), X = p.x, Z = p.z });
+                groups.Add(new SightGroup { Id = id, Owner = NetCoop.OwnerOfSquad(handle), X = p.x, Z = p.z });
                 movement.Add(new UnitSample { Id = handle, X = p.x, Z = p.z });
             }
         }
@@ -1039,39 +1060,39 @@ namespace IFZ.ModPack
             if (!Hosting() || NetRoom.Count == 0) return;
             // Sight needs group identities and positions, not every character's
             // definition or a second population ownership attribution pass.
-            List<UnitSample> movement;
-            List<GroupState> groups = CollectSightGroups(out movement);
-            var connected = new HashSet<string>(StringComparer.Ordinal);
+            CollectSightGroups(SightGroupsScratch,SightMovementScratch,SightReferencesScratch);
+            HashSet<string> connected=ConnectedOwnersScratch;connected.Clear();
             foreach (NetRoom.Entry entry in NetRoom.Snapshot)
             {
                 connected.Add(entry.Owner);
                 if (entry.Session == null || !entry.Session.Active || !entry.Session.WorldSynchronized) continue;
-                NetMessage sight = SightFor(entry.Owner, groups, movement, false);
+                NetMessage sight = SightForSamples(entry.Owner,SightGroupsScratch,SightMovementScratch,false);
                 if (sight != null) entry.Session.SendTo(sight);
                 NetMessage revoke = TakeMovementRevocations(entry.Owner);
                 if (revoke != null) entry.Session.SendTo(revoke);
-                HashSet<string> added = TakeNewlyVisible(entry.Owner);
-                HashSet<string> addedStructures = DiscoverStructures(entry.Owner);
-                addedStructures.UnionWith(TakeNewlyVisibleBuildings(entry.Owner));
-                if ((added.Count > 0 || addedStructures.Count > 0) && SendRevealBaseline != null)
-                    SendRevealBaseline(entry.Session, added);
+                Peer peer=For(entry.Owner);
+                if(peer.NewlyVisible.Count>0&&SendRevealBaseline!=null)
+                    SendRevealBaseline(entry.Session,peer.NewlyVisible);
+                peer.NewlyVisible.Clear();
+                DiscoverStructures(entry.Owner);
+                if(peer.NewlyVisibleBuildings.Count>0&&SendRevealStructuresBaseline!=null)
+                    SendRevealStructuresBaseline(entry.Session,peer.NewlyVisibleBuildings);
+                peer.NewlyVisibleBuildings.Clear();
             }
-            var left = new List<string>();
+            List<string> left=LeftOwnersScratch;left.Clear();
             foreach (string owner in Peers.Keys) if (!connected.Contains(owner)) left.Add(owner);
             foreach (string owner in left) Peers.Remove(owner);
         }
 
-        private static HashSet<string> DiscoverStructures(string owner)
+        private static void DiscoverStructures(string owner)
         {
-            var added = new HashSet<string>(StringComparer.Ordinal);
             Peer peer = For(owner);
             foreach (KeyValuePair<string, StructurePosition> item in StructurePositions())
             {
                 if (peer.Structures.Contains(item.Key)
                     || !Shared(owner, item.Value.Owner) && !CanSee(owner, item.Value.Position.x, item.Value.Position.z)) continue;
-                peer.NewlyVisibleBuildings.Add(item.Key); added.Add(item.Key);
+                peer.NewlyVisibleBuildings.Add(item.Key);
             }
-            return added;
         }
 
         public static void ResetSession()
@@ -1106,6 +1127,8 @@ namespace IFZ.ModPack
                 }
             }
             Groups.Clear(); Icons.Clear(); Sensors.Clear(); Peers.Clear(); _remote.Clear();
+            SightGroupsScratch.Clear();SightMovementScratch.Clear();SightReferencesScratch.Clear();
+            ConnectedOwnersScratch.Clear();LeftOwnersScratch.Clear();
             SensorCells.Clear(); MaxSensorRadius.Clear();
             _iconViews = new ConditionalWeakTable<object, IconView>();
             _structureCache.Clear(); _structureOwnerRevision = _structureBaseRevision = -1;

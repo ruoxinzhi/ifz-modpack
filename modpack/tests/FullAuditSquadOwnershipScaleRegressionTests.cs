@@ -37,6 +37,8 @@ internal static class FullAuditSquadOwnershipScaleRegressionTests
     }
     public sealed class LegacySquad : Gameplay.Units.Group
     { public Members Characters { get; } = new Members(); }
+    public sealed class ReflectionTarget
+    { public string Name { get { return "stable-reflection-value"; } } }
     private sealed class Fixture : IDisposable
     {
         private readonly UnityEngine.Object[] _scenes;
@@ -102,14 +104,28 @@ internal static class FullAuditSquadOwnershipScaleRegressionTests
     }
     internal static void Run(Action<string, bool, string> check)
     {
+        ReflectionMemberScale(check);
         StableScale(check, 1, 8, 0);
         StableScale(check, 4, 4, 0);
         StableScale(check, 8, 32, 0);
         StableScale(check, 32, 4, 1000);
         OwnershipChanges(check);
         Retirement(check);
+        HandleRetirement(check);
         MissingMembershipEvents(check);
         GuestMirror(check);
+    }
+    private static void ReflectionMemberScale(Action<string, bool, string> check)
+    {
+        var target=new ReflectionTarget();
+        for(int i=0;i<1000;i++)GameBridge.Member(target,"Name");
+        GC.Collect();GC.WaitForPendingFinalizers();GC.Collect();
+        long before=GC.GetAllocatedBytesForCurrentThread();int reads=0;
+        for(int i=0;i<10000;i++)if(Equals(GameBridge.Member(target,"Name"),"stable-reflection-value"))reads++;
+        long allocated=GC.GetAllocatedBytesForCurrentThread()-before;
+        check("Runtime reflection scale: repeated cached member reads avoid allocating lookup keys",
+            reads==10000&&allocated<262144,
+            "reads="+reads+" lookups=10000 allocatedBytes="+allocated);
     }
     private static void StableScale(Action<string, bool, string> check, int squadsPerSeat, int size, int civilians)
     {
@@ -181,6 +197,26 @@ internal static class FullAuditSquadOwnershipScaleRegressionTests
                 squad.Subscribers == 0, "subscribers=" + squad.Subscribers);
             NetHost.Unbind();
             check("Squad ownership lifetime: unbind releases native event subscriptions", squad.Subscribers == 0, "subscribers=" + squad.Subscribers);
+        }
+    }
+    private static void HandleRetirement(Action<string, bool, string> check)
+    {
+        using (var world = new Fixture())
+        {
+            Squad squad = world.NewSquad("p1", 1, 77);
+            NetHost.AttributePlayerSquads();
+            int handle = NetHost.HandleOf(squad);
+            squad.Retire();
+            int lookedUp;
+            FieldInfo subscriptionsField=typeof(NetHost).GetField("RetirementSubscriptions",Hidden);
+            var subscriptions=subscriptionsField==null?null:(IDictionary)subscriptionsField.GetValue(null);
+            check("Squad ownership lifetime: retiring a native group releases both handle maps and its colony assignment",
+                !NetHost.TryHandleOf(squad, out lookedUp) && lookedUp == 0
+                    && NetHost.GroupByHandle(handle) == null && NetCoop.OwnerOfSquad(handle) == null
+                    && !NetCoop.SquadsOf("p1").Contains(handle) && squad.Subscribers == 0
+                    && subscriptions!=null&&!subscriptions.Contains(squad),
+                "handle=" + handle + " remainingOwner=" + NetCoop.OwnerOfSquad(handle)
+                    + " subscribers=" + squad.Subscribers);
         }
     }
     private static void MissingMembershipEvents(Action<string, bool, string> check)

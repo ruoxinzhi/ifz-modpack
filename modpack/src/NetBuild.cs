@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
+using HarmonyLib;
 
 namespace IFZ.ModPack
 {
@@ -29,6 +30,8 @@ namespace IFZ.ModPack
     /// </summary>
     public static class NetBuild
     {
+        private const string TextureRefreshHarmonyId = "ifz.modpack.net-build-texture";
+        private static readonly Harmony TextureRefreshHarmony = new Harmony(TextureRefreshHarmonyId);
         public sealed class Site
         {
             public int Handle;              // 1-based wire handle
@@ -74,6 +77,9 @@ namespace IFZ.ModPack
         private static readonly Dictionary<string, int> Keys = new Dictionary<string, int>();
         private static int _nextHandle = 1;
         private static int _materializationDepth;
+        private static int _replicaBatchDepth;
+        private static object _pendingTextureManager;
+        private static MethodInfo _requestTextureRefresh;
         private static bool _restoreIndexReady;
         private static readonly Dictionary<string, WeakReference> RestoreByKey =
             new Dictionary<string, WeakReference>(StringComparer.Ordinal);
@@ -164,6 +170,7 @@ namespace IFZ.ModPack
                          && _transform != null && _position != null
                          && _progress != null && _isDone != null;
                 if (!_bound) _why = "incomplete native site spine";
+                else InstallBuildingTextureHook();
                 return _bound;
             }
             catch (Exception e)
@@ -176,9 +183,67 @@ namespace IFZ.ModPack
         public static void Unbind()
         {
             _bound = false;
+            RemoveBuildingTextureHook();
             Reset();
             ExecuteCache.Clear();
             _why = "unbound";
+        }
+
+        private static void InstallBuildingTextureHook()
+        {
+            RemoveBuildingTextureHook();
+            Type manager = ReflectionUtil.FindType("MapEssentials.OrthographicMapTexturesManager");
+            MethodInfo request = manager == null ? null : manager.GetMethod("RequestBuildingsTexture",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            if (request == null) return;
+            try
+            {
+                TextureRefreshHarmony.Patch(request,
+                    new HarmonyMethod(typeof(NetBuild).GetMethod("BuildingTextureRefreshPrefix",
+                        BindingFlags.NonPublic | BindingFlags.Static)), null);
+                _requestTextureRefresh = request;
+            }
+            catch (Exception e)
+            {
+                TextureRefreshHarmony.UnpatchAll(TextureRefreshHarmonyId);
+                _requestTextureRefresh = null;
+                ModPackLog.VerboseInfo("native building texture batching unavailable: " + e.Message);
+            }
+        }
+
+        private static void RemoveBuildingTextureHook()
+        {
+            try { TextureRefreshHarmony.UnpatchAll(TextureRefreshHarmonyId); }
+            catch (Exception e) { ModPackLog.VerboseInfo("native building texture unpatch: " + e.Message); }
+            _requestTextureRefresh = null;
+            _pendingTextureManager = null;
+            _replicaBatchDepth = 0;
+        }
+
+        internal static void BeginReplicaBatch() { _replicaBatchDepth++; }
+
+        internal static void EndReplicaBatch()
+        {
+            if (_replicaBatchDepth > 0) _replicaBatchDepth--;
+            if (_replicaBatchDepth == 0 && _materializationDepth == 0) FlushReplicaTextureRefresh();
+        }
+
+        internal static void FlushReplicaTextureRefresh()
+        {
+            if (_replicaBatchDepth > 0 || _materializationDepth > 0) return;
+            object manager = _pendingTextureManager;
+            MethodInfo request = _requestTextureRefresh;
+            _pendingTextureManager = null;
+            if (manager == null || request == null) return;
+            try { request.Invoke(manager, null); }
+            catch (Exception e) { ModPackLog.Warn("native building texture refresh: " + ModPackLog.Detail(e)); }
+        }
+
+        private static bool BuildingTextureRefreshPrefix(object __instance)
+        {
+            if (_materializationDepth == 0 && _replicaBatchDepth == 0) return true;
+            _pendingTextureManager = __instance;
+            return false;
         }
 
         // --------------------------------------------------------------- sites
@@ -855,7 +920,11 @@ namespace IFZ.ModPack
                 ModPackLog.Warn("replica: " + e.Message);
                 return 0;
             }
-            finally { _materializationDepth--; }
+            finally
+            {
+                _materializationDepth--;
+                if (_materializationDepth == 0 && _replicaBatchDepth == 0) FlushReplicaTextureRefresh();
+            }
         }
 
         /// <summary>
@@ -944,7 +1013,13 @@ namespace IFZ.ModPack
             Site site = Find(handle);
             if (site == null) return;
             Sites.Remove(site);
-            TryDestroyStructure(site.Structure);
+            _materializationDepth++;
+            try { TryDestroyStructure(site.Structure); }
+            finally
+            {
+                _materializationDepth--;
+                if (_materializationDepth == 0 && _replicaBatchDepth == 0) FlushReplicaTextureRefresh();
+            }
         }
 
         private static Site Find(int handle)
@@ -1187,6 +1262,9 @@ namespace IFZ.ModPack
             Retired.Clear();
             Keys.Clear();
             _nextHandle = 1;
+            _materializationDepth = 0;
+            _replicaBatchDepth = 0;
+            _pendingTextureManager = null;
             _restoreIndexReady = false;
             RestoreByKey.Clear();
             DuplicateRestoreKeys.Clear();

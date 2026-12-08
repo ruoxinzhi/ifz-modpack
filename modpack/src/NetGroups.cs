@@ -16,6 +16,8 @@ namespace IFZ.ModPack
         public string Owner;      // seat that owns this squad (null = unclaimed / horde)
         public string Name;       // null when a legacy sender supplied no custom name
         public string[] CharacterIds = new string[0];
+        internal long MembershipRevision;
+        internal bool MembershipEventsTracked;
     }
 
     /// <summary>
@@ -67,6 +69,30 @@ namespace IFZ.ModPack
             new Dictionary<string, float>(StringComparer.Ordinal);
         private static readonly Dictionary<string, GroupState> KnownGroups =
             new Dictionary<string, GroupState>(StringComparer.Ordinal);
+        private sealed class MembershipListener
+        {
+            private readonly object _group;
+            public MembershipListener(object group) { _group = group; }
+            public void CountChanged(int count) { InvalidateMembership(_group); }
+            public void Swapped() { InvalidateMembership(_group); }
+        }
+        private sealed class MembershipWatch
+        {
+            public EventInfo CountEvent, SwapEvent;
+            public Delegate CountHandler, SwapHandler;
+            public MembershipListener Listener;
+            public bool Dirty = true, Ready, EventsTracked;
+            public int Count;
+            public long Revision, SeenGeneration, ChangeVersion;
+            public string Id;
+            public string[] CharacterIds = new string[0];
+        }
+        private static readonly Dictionary<object, MembershipWatch> MembershipWatches =
+            new Dictionary<object, MembershipWatch>(NetEconomy.ReferenceComparer.Instance);
+        private static readonly Dictionary<string, object> GroupsById =
+            new Dictionary<string, object>(StringComparer.Ordinal);
+        private static readonly List<object> RetiredMembershipGroups = new List<object>();
+        private static long _membershipGeneration;
         private static int _cursor;
         /// <summary>How many groups the last Collect() put on the wire.</summary>
         public static int LastSent;
@@ -187,6 +213,7 @@ namespace IFZ.ModPack
         public static void Unbind()
         {
             _bound = false;
+            ClearMembershipWatches();
             PendingGroups.Clear();
             Index.Clear();
             LastTarget.Clear();
@@ -205,6 +232,7 @@ namespace IFZ.ModPack
 
         public static void Reset()
         {
+            ClearMembershipWatches();
             PendingGroups.Clear();
             Index.Clear();
             LastTarget.Clear();
@@ -269,6 +297,10 @@ namespace IFZ.ModPack
             if (!string.Equals(now.Owner, prev.Owner, StringComparison.Ordinal)) return true;
             if (!string.Equals(now.Draft, prev.Draft, StringComparison.Ordinal)) return true;
             if (!string.Equals(now.Name, prev.Name, StringComparison.Ordinal)) return true;
+            if (now.MembershipEventsTracked && prev.MembershipEventsTracked)
+                return now.MembershipRevision != prev.MembershipRevision
+                    || Math.Abs(NetFixed.FromMeters(now.X) - NetFixed.FromMeters(prev.X)) > MoveEpsilonCm
+                    || Math.Abs(NetFixed.FromMeters(now.Z) - NetFixed.FromMeters(prev.Z)) > MoveEpsilonCm;
             string[] a = now.CharacterIds ?? new string[0], b = prev.CharacterIds ?? new string[0];
             if (a.Length != b.Length) return true;
             for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return true;
@@ -281,6 +313,37 @@ namespace IFZ.ModPack
             return Collect(false);
         }
 
+        public static List<GroupState> CollectSelected(HashSet<string> ids)
+        {
+            var result = new List<GroupState>();
+            if (!_bound || ids == null || ids.Count == 0) return result;
+            var missing = new HashSet<string>(ids, StringComparer.Ordinal);
+            var selected = new HashSet<object>(GroupReferences.Instance);
+            foreach (string id in ids)
+            {
+                object group;
+                if (!GroupsById.TryGetValue(id, out group) || !GameBridge.Alive(group)) continue;
+                if (selected.Add(group))
+                {
+                    GroupState state = Describe(group, true);
+                    if (state != null && state.Id == id) { result.Add(state); missing.Remove(id); }
+                }
+            }
+            if (missing.Count == 0) return result;
+            foreach (object group in Gather())
+            {
+                string id;
+                try { id = _id.GetValue(group, null) as string; }
+                catch (Exception) { continue; }
+                if (string.IsNullOrEmpty(id) || !missing.Contains(id) || !selected.Add(group)) continue;
+                GroupState state = Describe(group, true);
+                if (state == null || state.Id != id) continue;
+                result.Add(state); missing.Remove(id);
+                if (missing.Count == 0) break;
+            }
+            return result;
+        }
+
         /// <summary>
         /// A private snapshot includes the complete roster without acknowledging any
         /// room broadcast. Normal polls rotate fairly and refresh each group's state
@@ -291,13 +354,15 @@ namespace IFZ.ModPack
             var result = new List<GroupState>();
             if (!_bound) { if (!forceFull) LastSent = 0; return result; }
             List<object> all = Gather();
+            BeginMembershipScan(all);
             if (forceFull)
             {
                 foreach (object group in all)
                 {
-                    GroupState state = Describe(group);
+                    GroupState state = Describe(group, true);
                     if (state != null && !string.IsNullOrEmpty(state.Id)) result.Add(state);
                 }
+                PruneMembershipWatches();
                 return result;
             }
             float now = UnityEngine.Time.unscaledTime;
@@ -330,13 +395,14 @@ namespace IFZ.ModPack
             if (all.Count == 0)
             {
                 _cursor = 0; LastSent = result.Count;
+                PruneMembershipWatches();
                 return result;
             }
             int start = _cursor >= 0 && _cursor < all.Count ? _cursor : 0;
             int examined = 0;
             for (; examined < all.Count && result.Count < cap; examined++)
             {
-                GroupState state = Describe(all[(start + examined) % all.Count]);
+                GroupState state = Describe(all[(start + examined) % all.Count], false);
                 if (state == null || string.IsNullOrEmpty(state.Id)) continue;
                 GroupState prev;
                 LastSentState.TryGetValue(state.Id, out prev);
@@ -352,13 +418,114 @@ namespace IFZ.ModPack
                     Id = state.Id, Draft = state.Draft, X = state.X, Z = state.Z,
                     Members = state.Members, Handle = state.Handle, Owner = state.Owner,
                     Name = state.Name,
-                    CharacterIds = (string[])state.CharacterIds.Clone()
+                    CharacterIds = (string[])state.CharacterIds.Clone(),
+                    MembershipRevision = state.MembershipRevision,
+                    MembershipEventsTracked = state.MembershipEventsTracked
                 };
                 LastSentAt[state.Id] = now;
             }
             _cursor = (start + examined) % all.Count;
             LastSent = result.Count;
+            PruneMembershipWatches();
             return result;
+        }
+
+        private static void BeginMembershipScan(List<object> groups)
+        {
+            if (_membershipGeneration == long.MaxValue) _membershipGeneration = 0;
+            _membershipGeneration++;
+            foreach (object group in groups) Membership(group).SeenGeneration = _membershipGeneration;
+        }
+
+        private static MembershipWatch Membership(object group)
+        {
+            MembershipWatch watch;
+            if (MembershipWatches.TryGetValue(group, out watch)) return watch;
+            watch = new MembershipWatch { Listener = new MembershipListener(group), SeenGeneration = _membershipGeneration };
+            SubscribeMembership(group, watch, "CharactersNumberChanged", "CountChanged", out watch.CountEvent, out watch.CountHandler);
+            SubscribeMembership(group, watch, "OnCharactersSwaped", "Swapped", out watch.SwapEvent, out watch.SwapHandler);
+            watch.EventsTracked = watch.CountEvent != null && watch.SwapEvent != null
+                && watch.CountHandler != null && watch.SwapHandler != null;
+            MembershipWatches.Add(group, watch);
+            return watch;
+        }
+
+        private static void SubscribeMembership(object group, MembershipWatch watch, string eventName,
+                                                string callbackName, out EventInfo eventInfo, out Delegate handler)
+        {
+            eventInfo = null; handler = null;
+            try
+            {
+                eventInfo = group.GetType().GetEvent(eventName,
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                MethodInfo callback = watch.Listener.GetType().GetMethod(callbackName, BindingFlags.Public | BindingFlags.Instance);
+                if (eventInfo == null || callback == null || eventInfo.EventHandlerType == null) return;
+                handler = Delegate.CreateDelegate(eventInfo.EventHandlerType, watch.Listener, callback, false);
+                if (handler == null) return;
+                eventInfo.AddEventHandler(group, handler);
+            }
+            catch (Exception) { eventInfo = null; handler = null; }
+        }
+
+        private static void InvalidateMembership(object group)
+        {
+            MembershipWatch watch;
+            if (group == null || !MembershipWatches.TryGetValue(group, out watch)) return;
+            watch.Dirty = true;
+            unchecked { watch.ChangeVersion++; }
+        }
+
+        private static bool SameIdentities(string[] left, string[] right)
+        {
+            if (left == null || right == null || left.Length != right.Length) return false;
+            for (int i = 0; i < left.Length; i++) if (!string.Equals(left[i], right[i], StringComparison.Ordinal)) return false;
+            return true;
+        }
+
+        private static void ReleaseMembership(object group, MembershipWatch watch)
+        {
+            try { if (watch.CountEvent != null && watch.CountHandler != null) watch.CountEvent.RemoveEventHandler(group, watch.CountHandler); }
+            catch (Exception) { }
+            try { if (watch.SwapEvent != null && watch.SwapHandler != null) watch.SwapEvent.RemoveEventHandler(group, watch.SwapHandler); }
+            catch (Exception) { }
+            MembershipWatches.Remove(group);
+            if (watch.Ready && GroupsById.TryGetValue(watch.Id, out object current) && ReferenceEquals(current, group))
+                GroupsById.Remove(watch.Id);
+            NetHost.ForgetGroup(group);
+        }
+
+        public static void ForgetNativeGroup(object group)
+        {
+            MembershipWatch watch;
+            if (group == null || !MembershipWatches.TryGetValue(group, out watch)) return;
+            try { if (watch.CountEvent != null && watch.CountHandler != null) watch.CountEvent.RemoveEventHandler(group, watch.CountHandler); }
+            catch (Exception) { }
+            try { if (watch.SwapEvent != null && watch.SwapHandler != null) watch.SwapEvent.RemoveEventHandler(group, watch.SwapHandler); }
+            catch (Exception) { }
+            MembershipWatches.Remove(group);
+            if (watch.Ready && GroupsById.TryGetValue(watch.Id, out object current) && ReferenceEquals(current, group))
+                GroupsById.Remove(watch.Id);
+        }
+
+        private static void PruneMembershipWatches()
+        {
+            RetiredMembershipGroups.Clear();
+            foreach (KeyValuePair<object, MembershipWatch> pair in MembershipWatches)
+                if (pair.Value.SeenGeneration != _membershipGeneration) RetiredMembershipGroups.Add(pair.Key);
+            foreach (object group in RetiredMembershipGroups) ReleaseMembership(group, MembershipWatches[group]);
+            RetiredMembershipGroups.Clear();
+        }
+
+        private static void ClearMembershipWatches()
+        {
+            foreach (KeyValuePair<object, MembershipWatch> pair in MembershipWatches)
+            {
+                try { if (pair.Value.CountEvent != null && pair.Value.CountHandler != null) pair.Value.CountEvent.RemoveEventHandler(pair.Key, pair.Value.CountHandler); }
+                catch (Exception) { }
+                try { if (pair.Value.SwapEvent != null && pair.Value.SwapHandler != null) pair.Value.SwapEvent.RemoveEventHandler(pair.Key, pair.Value.SwapHandler); }
+                catch (Exception) { }
+            }
+            MembershipWatches.Clear(); GroupsById.Clear(); RetiredMembershipGroups.Clear(); _membershipGeneration = 0;
         }
 
         private static List<object> Gather()
@@ -406,40 +573,71 @@ namespace IFZ.ModPack
         public static IEnumerable<NetMessage> BaselineStream()
         {
             if (!_bound) yield break;
-            var batch = new List<GroupState>(); int visited = 0;
-            int cap = Math.Min(ushort.MaxValue, Math.Max(1, MaxPerMessage));
-            foreach (object group in Gather())
+            List<object> all = Gather(); BeginMembershipScan(all);
+            try
             {
-                GroupState state = null;
-                foreach (bool step in DescribeSteps(group, value => state = value)) yield return null;
-                if (state != null) batch.Add(state);
-                if (batch.Count == cap) { yield return NetCmd.EncGroups(batch); batch.Clear(); }
-                if (++visited == 128) { visited = 0; yield return null; }
+                var batch = new List<GroupState>(); int visited = 0;
+                int cap = Math.Min(ushort.MaxValue, Math.Max(1, MaxPerMessage));
+                foreach (object group in all)
+                {
+                    GroupState state = null;
+                    foreach (bool step in DescribeSteps(group, value => state = value, true)) yield return null;
+                    if (state != null) batch.Add(state);
+                    if (batch.Count == cap) { yield return NetCmd.EncGroups(batch); batch.Clear(); }
+                    if (++visited == 128) { visited = 0; yield return null; }
+                }
+                if (batch.Count > 0) yield return NetCmd.EncGroups(batch);
             }
-            if (batch.Count > 0) yield return NetCmd.EncGroups(batch);
+            finally { PruneMembershipWatches(); }
         }
 
-        private static IEnumerable<bool> DescribeSteps(object group, Action<GroupState> completed)
+        private static IEnumerable<bool> DescribeSteps(object group, Action<GroupState> completed, bool forceMembershipRefresh)
         {
+            MembershipWatch watch = Membership(group);
+            watch.SeenGeneration = _membershipGeneration;
             GroupState state = DescribeHeader(group); if (state == null) yield break;
+            if (watch.Ready && watch.EventsTracked && !watch.Dirty && !forceMembershipRefresh)
+            {
+                state.Members = watch.Count; state.CharacterIds = watch.CharacterIds;
+                state.MembershipRevision = watch.Revision; state.MembershipEventsTracked = true;
+                KnownGroups[state.Id] = state; completed(state); yield break;
+            }
+            long changeVersion = watch.ChangeVersion;
             IEnumerable people = null;
             try { people = _characters.GetValue(group, null) as IEnumerable; }
             catch (Exception) { }
-            var snapshot = new List<object>(); if (people != null) foreach (object person in people) snapshot.Add(person);
+            var snapshot = new List<object>();
+            ICollection list = people as ICollection;
+            if (list != null)
+            {
+                var copied = new object[list.Count]; list.CopyTo(copied, 0);
+                for (int i = 0; i < copied.Length; i++) snapshot.Add(copied[i]);
+            }
+            else if (people != null) foreach (object person in people) snapshot.Add(person);
             var identities = new List<string>(); int visited = 0;
             foreach (object person in snapshot)
             {
                 string id = GameBridge.Member(person, "Id") as string; if (!string.IsNullOrEmpty(id)) identities.Add(id);
                 if (++visited == 128) { visited = 0; yield return true; }
             }
-            state.CharacterIds = identities.ToArray(); KnownGroups[state.Id] = state; completed(state);
+            string[] next = identities.ToArray();
+            bool changed = !watch.Ready || watch.Count != snapshot.Count || !SameIdentities(watch.CharacterIds, next);
+            watch.Count = snapshot.Count; watch.CharacterIds = next; watch.Ready = true;
+            // Baselines yield between chunks. Events since the snapshot was taken
+            // must survive this commit so the next poll reads the new membership.
+            watch.Dirty = watch.ChangeVersion != changeVersion;
+            if (changed) { if (watch.Revision == long.MaxValue) watch.Revision = 0; watch.Revision++; }
+            watch.Id = state.Id; GroupsById[state.Id] = group;
+            state.Members = watch.Count; state.CharacterIds = watch.CharacterIds;
+            state.MembershipRevision = watch.Revision; state.MembershipEventsTracked = watch.EventsTracked;
+            KnownGroups[state.Id] = state; completed(state);
         }
 
         private static GroupState Describe(object group)
-        {
-            GroupState state = null; foreach (bool step in DescribeSteps(group, value => state = value)) { }
-            return state;
-        }
+        { return Describe(group, false); }
+
+        private static GroupState Describe(object group, bool forceMembershipRefresh)
+        { GroupState state = null; foreach (bool step in DescribeSteps(group, value => state = value, forceMembershipRefresh)) { } return state; }
 
         private static GroupState DescribeHeader(object group)
         {
@@ -452,13 +650,6 @@ namespace IFZ.ModPack
                 string draft = null;
                 try { draft = _type == null ? null : _type.GetValue(group, null) as string; }
                 catch (Exception) { }
-                int members = 0;
-                try
-                {
-                    ICollection list = _characters.GetValue(group, null) as ICollection;
-                    if (list != null) members = list.Count;
-                }
-                catch (Exception) { }
                 int handle = NetHost.HandleOf(group);
                 var state = new GroupState
                 {
@@ -466,7 +657,6 @@ namespace IFZ.ModPack
                     Draft = draft,
                     X = x,
                     Z = z,
-                    Members = members,
                     Handle = handle,
                     Owner = NetCoop.OwnerOfSquad(handle),
                     Name = GameBridge.Member(group, "GroupName") as string
