@@ -72,7 +72,7 @@ internal static class FullAuditAreaWorkRegressionTests
         public void Cancel()
         {object allowed=Call("CancelUiPrefix",this);if(!(allowed is bool)||((bool)allowed))_areaWork.DeleteWork();}
     }
-    private sealed class MapPoint { public long ID; public Dictionary<string,string> Tags = new Dictionary<string,string>(); }
+    private sealed class MapPoint { public long ID; public string Payload; public Dictionary<string,string> Tags = new Dictionary<string,string>(); }
     private sealed class NativeMap{public readonly NativeMapData Data=new NativeMapData();}
     private sealed class NativeMapData{public readonly List<MapPoint> Points=new List<MapPoint>();}
     private sealed class NativeFactory
@@ -99,11 +99,13 @@ internal static class FullAuditAreaWorkRegressionTests
     }
     private sealed class GrowthInfo
     {
-        public long ID; public Vector3 StartPosition,StartLocalScale,CurrentLocalScale; public Quaternion StartRotation;
-        public bool ShouldSerializeStartPosition(){return false;}
-        public bool ShouldSerializeStartLocalScale(){return false;}
-        public bool ShouldSerializeCurrentLocalScale(){return false;}
-        public bool ShouldSerializeStartRotation(){return false;}
+        public static int SerializationChecks;
+        public long ID; public int ChoppingDay; public bool IgnoreRegrowthDayilyLimit,IsBeingReplanted;
+        public Vector3 StartPosition,StartLocalScale,CurrentLocalScale; public Quaternion StartRotation;
+        public bool ShouldSerializeStartPosition(){SerializationChecks++;return false;}
+        public bool ShouldSerializeStartLocalScale(){SerializationChecks++;return false;}
+        public bool ShouldSerializeCurrentLocalScale(){SerializationChecks++;return false;}
+        public bool ShouldSerializeStartRotation(){SerializationChecks++;return false;}
     }
     private sealed class TreeLike : Gatherable
     {
@@ -225,7 +227,7 @@ internal static class FullAuditAreaWorkRegressionTests
     {
         public readonly TreeConfigs _treesConfig=new TreeConfigs();
         public readonly NativeMap _map=new NativeMap();
-        public readonly List<Area> _areaWorks = new List<Area>();
+        public readonly CountingAreaList _areaWorks = new CountingAreaList();
         public readonly List<Resident> Available = new List<Resident>();
         public readonly Types AreaWorkTypesContainer = new Types();
         public int Created;
@@ -251,6 +253,21 @@ internal static class FullAuditAreaWorkRegressionTests
     private sealed class NativeIcon{public bool _isInPool;}
     private sealed class IconPool
     {public readonly List<NativeIcon> Live=new List<NativeIcon>();public void Despawn(NativeIcon icon){icon._isInPool=true;Live.Remove(icon);}}
+    private sealed class CountingAreaList : IEnumerable<Area>, IEnumerable
+    {
+        private readonly List<Area> _items = new List<Area>();
+        public int Enumerations;
+        public int Count { get { return _items.Count; } }
+        public Area this[int index] { get { return _items[index]; } }
+        public void Add(Area item) { _items.Add(item); }
+        public bool Remove(Area item) { return _items.Remove(item); }
+        public bool Contains(Area item) { return _items.Contains(item); }
+        public void Clear() { _items.Clear(); }
+        public IEnumerator<Area> GetEnumerator()
+        { Enumerations++; return _items.GetEnumerator(); }
+        IEnumerator IEnumerable.GetEnumerator()
+        { Enumerations++; return _items.GetEnumerator(); }
+    }
     private sealed class Container
     { public readonly Dictionary<long, Gatherable> GatherableObjects = new Dictionary<long, Gatherable>(); }
     private static AreaController Controller;
@@ -387,6 +404,9 @@ internal static class FullAuditAreaWorkRegressionTests
             WorldGather(check);
             PlantFlow(check);
             WorldScale(check);
+            StableWorldSnapshot(check);
+            TaskSnapshotScale(check);
+            BaselineCreationDuringJoin(check, wood);
             FailureAndPersistence(check);
             LateWorldAndRegrowth(check);
             PanelRefresh(check,wood);
@@ -656,6 +676,135 @@ internal static class FullAuditAreaWorkRegressionTests
         WorldReads=0;Call("Tick");
         check("Native area: one map sampling tick has a fixed native-object and publish budget",
             WorldReads<=32&&Published.Count<=32&&Published.Count>0,"nativeReads="+WorldReads+" published="+Published.Count);
+    }
+    private static void StableWorldSnapshot(Action<string,bool,string> check)
+    {
+        Call("Reset");Guest=false;Objects=new Container();Controller=new AreaController();Regrowth=new NativeRegrowth();Configure();Published.Clear();
+        var point=new MapPoint{ID=28001,Payload=new string('x',24576)};point.Tags["prefab"]="test-tree";
+        var prefab=new TreeLike();prefab.gameObject.name="test-tree";
+        var tree=new NativeFactory().Create(point,new Vector3(9,0,12),prefab) as TreeLike;
+        tree.SetStartValues(Quaternion.Euler(0,15,0),tree.transform.position,new Vector3(2,3,2),true);
+        tree.SetCurrentLocalScale(new Vector3(.5f,.75f,.5f));
+        var growth=new GrowthInfo{ID=28001,ChoppingDay=12,StartPosition=tree.StartPosition,StartRotation=tree.StartRotation,
+            StartLocalScale=tree.StartLocalScale,CurrentLocalScale=tree.CurrentLocalScale};
+        Regrowth._growingTreeInfos[28001]=growth;GrowthInfo.SerializationChecks=0;
+        RefreshFixtureResolveCache();Call("Tick");int firstSamplePublishes=Published.Count;
+        Time.unscaledTime+=.26f;RefreshFixtureResolveCache();Call("Tick");int baselinePublishes=Published.Count;int initialSerializationChecks=GrowthInfo.SerializationChecks;
+        var pollAllocations=new long[4];var pollPublishes=new int[4];
+        for(int i=0;i<4;i++)
+        {Time.unscaledTime+=.26f;RefreshFixtureResolveCache();long before=GC.GetAllocatedBytesForCurrentThread();Call("Tick");pollAllocations[i]=GC.GetAllocatedBytesForCurrentThread()-before;pollPublishes[i]=Published.Count;}
+        long steadyAllocations=pollAllocations.Sum();
+        check("Native area scale: stable map snapshots avoid rebuilding large wire payloads",
+            firstSamplePublishes>0&&baselinePublishes<=firstSamplePublishes+1&&Published.Count==baselinePublishes&&steadyAllocations<130000,
+            "firstSamplePublishes="+firstSamplePublishes+" settledPublishes="+baselinePublishes+" afterStablePolls="+Published.Count+" polls=4 allocatedBytes="+steadyAllocations
+            +" pollBytes="+string.Join(",",pollAllocations)+" pollPublishes="+string.Join(",",pollPublishes));
+        check("Native area scale: unchanged regrowth state is not serialized on every map sample",
+            initialSerializationChecks>0&&GrowthInfo.SerializationChecks==initialSerializationChecks,
+            "initialSerializationChecks="+initialSerializationChecks+" afterStablePolls="+GrowthInfo.SerializationChecks);
+        WeakReference lastPayload=DropPublishedPayload();GC.Collect();GC.WaitForPendingFinalizers();GC.Collect();
+        check("Native area memory: a published large map payload is collectible after synchronous send",
+            !lastPayload.IsAlive,"retainedPayload="+lastPayload.IsAlive);
+        IDictionary world=(IDictionary)Bridge.GetField("World",Static).GetValue(null);
+        object data=world["28001"];FieldInfo growthJson=data.GetType().GetField("GrowthJson",BindingFlags.Instance|BindingFlags.Public);
+        string previousGrowth=growthJson.GetValue(data) as string;
+        growth.CurrentLocalScale=new Vector3(.6f,.8f,.6f);tree.SetCurrentLocalScale(growth.CurrentLocalScale);
+        Call("CaptureGrowth",data,growth);
+        string updatedGrowth=growthJson.GetValue(data) as string;
+        NetMessage updated=Call("EncodeWorld",data) as NetMessage;
+        data.GetType().GetField("CurrentX",BindingFlags.Instance|BindingFlags.Public).SetValue(data,tree.CurrentLocalScale.x);
+        data.GetType().GetField("CurrentY",BindingFlags.Instance|BindingFlags.Public).SetValue(data,tree.CurrentLocalScale.y);
+        data.GetType().GetField("CurrentZ",BindingFlags.Instance|BindingFlags.Public).SetValue(data,tree.CurrentLocalScale.z);
+        updated=Call("EncodeWorld",data) as NetMessage;
+        Vector3[] wireScale=null;
+        if(updated!=null)
+        {
+            var reader=new NetReader(updated.Payload);reader.U8();reader.Text();reader.Bool();reader.Bool();reader.Text();reader.Text();reader.Text();
+            for(int i=0;i<10;i++)reader.F32();
+            wireScale=new[]{new Vector3(reader.F32(),0,0),new Vector3(reader.F32(),0,0),new Vector3(reader.F32(),0,0)};
+        }
+        check("Native area: changed regrowth state is reserialized and its exact scale reaches the wire",
+            updated!=null&&GrowthInfo.SerializationChecks>initialSerializationChecks&&updated.Payload.Length>0
+                &&Math.Abs(wireScale[0].x-.6f)<.001f&&Math.Abs(wireScale[1].x-.8f)<.001f&&Math.Abs(wireScale[2].x-.6f)<.001f,
+            "encoded="+(updated!=null)+" serializationChecks="+GrowthInfo.SerializationChecks+" wireBytes="+(updated==null?0:updated.Payload.Length)
+                +" previousGrowthReused="+string.Equals(previousGrowth,updatedGrowth,StringComparison.Ordinal));
+    }
+    private static void RefreshFixtureResolveCache()
+    {
+        IDictionary types=(IDictionary)typeof(ReflectionUtil).GetField("Resolved",BindingFlags.NonPublic|BindingFlags.Static).GetValue(null);
+        IDictionary resolved=(IDictionary)typeof(GameBridge).GetField("Resolved",BindingFlags.NonPublic|BindingFlags.Static).GetValue(null);
+        IDictionary at=(IDictionary)typeof(GameBridge).GetField("ResolvedAt",BindingFlags.NonPublic|BindingFlags.Static).GetValue(null);
+        types["Gameplay.Units.Workers.WorkSystem.AreaWorkSystem.AreaWorkController"]=typeof(AreaController);
+        types["Controllers.GatherableObjectContainer"]=typeof(Container);
+        types["RegatherableObjectsController"]=typeof(NativeRegrowth);
+        typeof(ReflectionUtil).GetField("_assemblyCount",BindingFlags.NonPublic|BindingFlags.Static)
+            .SetValue(null,AppDomain.CurrentDomain.GetAssemblies().Length);
+        resolved[typeof(AreaController)]=Controller;resolved[typeof(Container)]=Objects;resolved[typeof(NativeRegrowth)]=Regrowth;
+        at[typeof(AreaController)]=at[typeof(Container)]=at[typeof(NativeRegrowth)]=Time.unscaledTime;
+    }
+    private static WeakReference DropPublishedPayload()
+    {
+        byte[] payload=Published[Published.Count-1].Payload;var reference=new WeakReference(payload);
+        Published.Clear();payload=null;return reference;
+    }
+    private static void TaskSnapshotScale(Action<string,bool,string> check)
+    {
+        Call("Reset"); Guest=false; Objects=new Container(); Controller=new AreaController(); Configure();
+        var wood=new TypeData{Name="wood",ResourceID=ResourceID.res_wood}; Controller.AreaWorkTypesContainer.All.Add(wood);
+        for(int i=0;i<24;i++)
+        {
+            Controller.CreateAreaWork(wood,new List<Child>{Object(27000+i,20+i).Work},0,false);
+            Call("Track",Controller._areaWorks[i],"p1",null);
+        }
+        IDictionary tasks=(IDictionary)Bridge.GetField("Tasks",Static).GetValue(null);
+        int tracked=tasks.Count;
+        Controller._areaWorks.Enumerations=0;
+        IEnumerable baseline=Call("Baseline") as IEnumerable;
+        if(baseline!=null)foreach(object message in baseline) { }
+        check("Native area scale: one host sample enumerates the native work list once for all tasks",
+            tracked==24&&Controller._areaWorks.Enumerations<=1,
+            "nativeTasks="+Controller._areaWorks.Count+" trackedTasks="+tracked+" nativeListEnumerations="+Controller._areaWorks.Enumerations);
+    }
+    private static void BaselineCreationDuringJoin(Action<string, bool, string> check, TypeData wood)
+    {
+        float oldTime = Time.unscaledTime;
+        try
+        {
+            Call("Reset"); Guest = false; Published.Clear();
+            Controller = new AreaController(); Objects = new Container(); Configure();
+            Controller.AreaWorkTypesContainer.All.Add(wood);
+            Controller.CreateAreaWork(wood, new List<Child> { Object(28001, 20).Work }, 0, false);
+            var newObject = Object(28002, 25);
+            var initial = new List<NetMessage>();
+            Area created;
+            using (var stream = ((IEnumerable<NetMessage>)Call("Baseline")).GetEnumerator())
+            {
+                bool began = stream.MoveNext() && stream.Current.Payload[0] == 3;
+                if (began) initial.Add(stream.Current);
+                created = Controller.CreateAreaWork(wood, new List<Child> { newObject.Work }, 0, false);
+                while (stream.MoveNext()) initial.Add(stream.Current);
+            }
+            Time.unscaledTime += .3f; RefreshFixtureResolveCache(); Call("Tick");
+            initial.AddRange(Published);
+            created.MaxWorkers = 1; created.Priority = 6; Published.Clear();
+            Time.unscaledTime += .3f; RefreshFixtureResolveCache(); Call("Tick");
+            var update = new List<NetMessage>(Published);
+
+            Call("Reset"); Guest = true;
+            Controller = new AreaController(); Objects = new Container(); Configure();
+            Controller.AreaWorkTypesContainer.All.Add(wood);
+            Object(28001, 20); var mirroredObject = Object(28002, 25);
+            // A paced baseline can cross native update frames before deferred deltas arrive.
+            foreach (NetMessage message in initial) { Call("Receive", message.Payload); Call("ApplyPending"); }
+            Area mirror = mirroredObject.AreaWork;
+            check("Native area join: creating a task during baseline does not retire the guest's live work",
+                Controller._areaWorks.Count == 2 && mirror != null && !mirror.IsDone && mirroredObject.IsInAreaWork,
+                "nativeTasks=" + Controller._areaWorks.Count + " newTask=" + (mirror != null));
+            foreach (NetMessage message in update) { Call("Receive", message.Payload); Call("ApplyPending"); }
+            check("Native area join: the task created during baseline keeps receiving workforce updates",
+                mirror != null && !mirror.IsDone && mirror.MaxWorkers == 1 && mirror.Priority == 6,
+                "newTask=" + (mirror != null) + " updates=" + update.Count);
+        }
+        finally { Time.unscaledTime = oldTime; }
     }
     private static void PlantFlow(Action<string,bool,string> check)
     {

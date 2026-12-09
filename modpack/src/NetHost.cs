@@ -36,6 +36,20 @@ namespace IFZ.ModPack
             new Dictionary<object, int>();
         private static readonly Dictionary<int, object> ByHandle =
             new Dictionary<int, object>();
+        private sealed class GroupRetirementListener
+        {
+            private readonly object _group;
+            public GroupRetirementListener(object group) { _group = group; }
+            public void Retired(object ignored) { ForgetGroup(_group); }
+        }
+        private sealed class GroupRetirementSubscription
+        {
+            public EventInfo Event;
+            public Delegate Handler;
+            public GroupRetirementListener Listener;
+        }
+        private static readonly Dictionary<object, GroupRetirementSubscription> RetirementSubscriptions =
+            new Dictionary<object, GroupRetirementSubscription>(NetEconomy.ReferenceComparer.Instance);
         private sealed class PlayerSquadOwnership
         {
             public bool Dirty = true;
@@ -123,6 +137,7 @@ namespace IFZ.ModPack
             _setTarget = _affSetPair = null;
             _groupIsEmpty = null;
             ClearPlayerSquadOwners();
+            ClearGroupRetirementSubscriptions();
             Handles.Clear();
             ByHandle.Clear();
             _nextHandle = 1;
@@ -138,7 +153,61 @@ namespace IFZ.ModPack
             handle = _nextHandle++;
             Handles[group] = handle;
             ByHandle[handle] = group;
+            WatchGroupRetirement(group);
             return handle;
+        }
+
+        private static void WatchGroupRetirement(object group)
+        {
+            if (group == null || RetirementSubscriptions.ContainsKey(group)) return;
+            try
+            {
+                EventInfo notification = group.GetType().GetEvent("OnEmpty",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                MethodInfo callback = typeof(GroupRetirementListener).GetMethod("Retired", BindingFlags.Public | BindingFlags.Instance);
+                if (notification == null || notification.EventHandlerType == null || callback == null) return;
+                var listener = new GroupRetirementListener(group);
+                Delegate handler = Delegate.CreateDelegate(notification.EventHandlerType, listener, callback, false);
+                if (handler == null) return;
+                notification.AddEventHandler(group, handler);
+                RetirementSubscriptions.Add(group, new GroupRetirementSubscription
+                { Event = notification, Handler = handler, Listener = listener });
+            }
+            catch (Exception e) { ModPackLog.VerboseInfo("group retirement hook skipped: " + e.Message); }
+        }
+
+        private static void ClearGroupRetirementSubscriptions()
+        {
+            foreach (KeyValuePair<object, GroupRetirementSubscription> pair in RetirementSubscriptions)
+                try { pair.Value.Event.RemoveEventHandler(pair.Key, pair.Value.Handler); }
+                catch (Exception) { }
+            RetirementSubscriptions.Clear();
+        }
+
+        public static void ForgetGroup(object group)
+        {
+            if (group == null) return;
+            GroupRetirementSubscription subscription;
+            if (RetirementSubscriptions.TryGetValue(group, out subscription))
+            {
+                RetirementSubscriptions.Remove(group);
+                try { subscription.Event.RemoveEventHandler(group, subscription.Handler); }
+                catch (Exception) { }
+            }
+            PlayerSquadOwnership ownerWatch;
+            if (PlayerSquadOwners.TryGetValue(group, out ownerWatch))
+            {
+                UnsubscribePlayerSquad(ownerWatch);
+                PlayerSquadOwners.Remove(group);
+            }
+            int handle;
+            if (!Handles.TryGetValue(group, out handle)) return;
+            Handles.Remove(group);
+            object current;
+            if (ByHandle.TryGetValue(handle, out current) && ReferenceEquals(current, group)) ByHandle.Remove(handle);
+            NetCoop.ForgetSquad(handle);
+            NetGroups.ForgetNativeGroup(group);
+            NetVision.ForgetGroup(group);
         }
 
         public static object GroupByHandle(int handle)

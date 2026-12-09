@@ -171,29 +171,43 @@ internal static class FullAuditTelemetryPersistenceRegressionTests
             string local = Path.Combine(fixture.Root, "IFZ.Telemetry.jsonl");
             string pending = Path.Combine(fixture.Root, "IFZ.Telemetry.local.pending.jsonl");
             bool appendReached = false, cleanupReached = false, stopped = false;
+            long appendMilliseconds = -1, cleanupMilliseconds = -1;
+            int captureExit = -1;
+            bool exitedBeforeStop = false;
+            string captureOutput = "", captureError = "";
             using (var append = new StorageStall(local))
+            // This positive boundary includes a fresh runtime and telemetry startup.
+            // Absence probes retain the short default observation window.
             using (Process capture = Process.Start(ChildStart(fixture.Root, "capture", server.Endpoint)))
             {
+                var watch = Stopwatch.StartNew();
                 Task<string> output = capture.StandardOutput.ReadToEndAsync();
                 Task<string> error = capture.StandardError.ReadToEndAsync();
                 try
                 {
-                    appendReached = append.WaitForBreak();
+                    appendReached = append.WaitForBreak(15000);
+                    appendMilliseconds = watch.ElapsedMilliseconds;
                     if (appendReached && File.Exists(pending))
                         using (var cleanup = new StorageStall(pending, false))
                         {
                             append.Dispose();
-                            cleanupReached = cleanup.WaitForBreak();
+                            watch.Restart();
+                            cleanupReached = cleanup.WaitForBreak(15000);
+                            cleanupMilliseconds = watch.ElapsedMilliseconds;
+                            exitedBeforeStop = capture.HasExited;
                             if (!capture.HasExited) capture.Kill(true);
                             stopped = capture.WaitForExit(5000);
                         }
                 }
                 finally
                 {
-                    append.Dispose();
+                    if (!stopped) exitedBeforeStop = capture.HasExited;
                     if (!capture.HasExited) capture.Kill(true);
                     capture.WaitForExit();
+                    append.Dispose();
                     Task.WaitAll(output, error);
+                    captureExit = capture.ExitCode;
+                    captureOutput = output.Result; captureError = error.Result;
                 }
             }
             int before = CountLocalEvent(local, "acked-local-restart");
@@ -202,11 +216,15 @@ internal static class FullAuditTelemetryPersistenceRegressionTests
             int second = RunChild(fixture.Root, "recover", server.Endpoint);
             int after = CountLocalEvent(local, "acked-local-restart");
             bool boundary = appendReached && cleanupReached && stopped && retained && before == 1;
+            if (!boundary || first != 0 || second != 0 || after != 1 || server.CountEvent("acked-local-restart") != 1)
+                Console.WriteLine("Telemetry crash child: appendMs=" + appendMilliseconds + " cleanupMs=" + cleanupMilliseconds
+                    + " exitedBeforeStop=" + exitedBeforeStop + " exit=" + captureExit
+                    + " stdout=" + captureOutput + " stderr=" + captureError);
             check("Telemetry crash: an appended event is not duplicated when the process dies before backlog cleanup",
                 boundary && first == 0 && second == 0 && after == 1,
                 "append=" + appendReached + " cleanup=" + cleanupReached + " stopped=" + stopped
                     + " pending=" + retained + " before=" + before + " after=" + after
-                    + " exits=" + first + "," + second);
+                    + " exits=" + first + "," + second + " appendMs=" + appendMilliseconds + " cleanupMs=" + cleanupMilliseconds);
             check("Telemetry crash: recovering the interrupted local cleanup uploads the event only once",
                 boundary && server.CountEvent("acked-local-restart") == 1,
                 "remote=" + server.CountEvent("acked-local-restart"));
@@ -650,7 +668,7 @@ internal static class FullAuditTelemetryPersistenceRegressionTests
             }
         }
 
-        internal bool WaitForBreak() { return Broken.WaitOne(2500); }
+        internal bool WaitForBreak(int timeout = 2500) { return Broken.WaitOne(timeout); }
 
         public void Dispose()
         {

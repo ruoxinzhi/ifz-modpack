@@ -262,6 +262,21 @@ namespace IFZ.ModPack
             return result;
         }
 
+        public static List<CombatState> CollectFull(IList<object> characters)
+        {
+            var result = new List<CombatState>();
+            if (!_bound || characters == null) return result;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < characters.Count; i++)
+            {
+                CombatState state = Describe(characters[i]);
+                if (state == null || !seen.Add(state.Id)) continue;
+                result.Add(DeathTombstoneIds.Contains(state.Id) ? DeathState(state.Id) : state);
+            }
+            _sent += result.Count;
+            return result;
+        }
+
         /// <summary>Private newcomer state, without acknowledging room broadcast wounds.</summary>
         public static IEnumerable<NetMessage> BaselineStream()
         {

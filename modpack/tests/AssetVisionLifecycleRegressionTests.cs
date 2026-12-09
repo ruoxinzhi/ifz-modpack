@@ -488,7 +488,7 @@ internal static class FullAuditAssetVisionRegressionTests
         check("Asset vision host: an unseen ownerless repair cannot disclose native vehicle or repair data", carPacket != null && carOwner == "p2" && carHandle == 0 && Filter("p1", carPacket) == null, "stable owner=" + carOwner + " current group handle=" + carHandle);
         var areaController = new Controller(); var objects = new Objects(); var map = new MapObject(); map.transform.position = new Vector3(20f, 0f, 12f); map.Work = new Child { GatherableObject = map }; objects.GatherableObjects[map.Id] = map;
         Bind("Gameplay.Units.Workers.WorkSystem.AreaWorkSystem.AreaWorkController", typeof(Controller), areaController); Bind("Controllers.GatherableObjectContainer", typeof(Objects), objects); Bind("Gameplay.GameResources.ResourceID", typeof(ResourceID), null);
-        NetAreaWorks.Active = () => true; NetAreaWorks.GuestMode = () => false; NetAreaWorks.MySeat = () => "p2";
+        NetAreaWorks.Active = () => true; NetAreaWorks.GuestMode = () => false; NetAreaWorks.MySeat = () => "p2"; NetAreaWorks.Publish = NetRoom.Broadcast;
         AreaWork hostWork = areaController.CreateAreaWork(areaController.AreaWorkTypesContainer.All[0], new List<Child> { map.Work }, 0, false);
         Call(typeof(NetAreaWorks), "Track", hostWork, "p2", new NetAreaWorks.SaveData { Key = "asset-host-area", Owner = "p2", Generation = 7 });
         object areaRecord = Call(typeof(NetAreaWorks), "ForWork", hostWork); Call(typeof(NetAreaWorks), "Capture", areaRecord);
@@ -513,8 +513,11 @@ internal static class FullAuditAssetVisionRegressionTests
         NetPact.LeaveAlliance("p1"); link.Sent.Clear(); TickAssets();
         check("Asset vision host: leaving the alliance withdraws all three asset channels again",
             Withdrawn(link, 30, "asset-host-area") && Withdrawn(link, 31, "asset-host-car") && Withdrawn(link, 32, "asset-host-city"), "sent=" + link.Sent.Count);
-        hostWork.DeleteWork(); Call(typeof(NetAreaWorks), "Capture", areaRecord); TickAssets();
-        NetMessage terminal = Filter("p1", Call(typeof(NetAreaWorks), "Encode", Member(areaRecord, "State")) as NetMessage);
+        link.Sent.Clear(); hostWork.DeleteWork(); Call(typeof(NetAreaWorks), "Tick"); TickAssets();
+        // The authoritative tick publishes through the real room transport. Filtering
+        // the same terminal a second time would be incorrect: Include removes its
+        // cached entry after the first delivery, so the test must inspect the wire.
+        NetMessage terminal = link.Sent.Find(message => message.Type == 30 && FirstKey(message) == "asset-host-area");
         check("Asset vision host: a known hidden task still receives its real terminal state after a visibility cleanup tick", terminal != null && FirstKey(terminal) == "asset-host-area", "terminal=" + (terminal != null));
         NetMessage vehicleTerminal = Filter("p1", new NetMessage(31, new NetWriter().U8(3).Text("asset-host-car").Build()));
         check("Asset vision host: a known hidden vehicle still receives the real native removal",

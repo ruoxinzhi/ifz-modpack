@@ -1002,7 +1002,7 @@ namespace IFZ.ModPack
 
         private sealed class TitleLobbySearch
         {
-            public int Generation, Next, Completed, Answered;
+            public int Generation, Next, Completed, Answered, Workers;
             public string Query;
             public bool Preserve;
             public NetLobby.Room Anchor;
@@ -1035,10 +1035,17 @@ namespace IFZ.ModPack
                 _lobbySearch = search;
                 // Workers also serve a newer generation after an old request finishes.
                 // Closing and reopening the lobby therefore cannot exceed three HTTP requests.
-                while (_lobbySearchWorkers < 3 && _lobbySearchWorkers < search.Urls.Count)
+                while (search.Workers < 3 && search.Workers < search.Urls.Count)
                 {
-                    _lobbySearchWorkers++;
-                    System.Threading.ThreadPool.QueueUserWorkItem(delegate { SearchTitleLobbyNodes(); });
+                    search.Workers++; _lobbySearchWorkers++;
+                    TitleLobbySearch assigned = search;
+                    // A cancelled search may still be blocked in an HTTP read until its
+                    // timeout. Dedicated background workers keep that stale request from
+                    // starving the next generation on the CLR thread pool.
+                    var worker = new System.Threading.Thread(new System.Threading.ThreadStart(delegate { SearchTitleLobbyNodes(assigned); }));
+                    worker.IsBackground = true;
+                    worker.Name = "ifz-lobby-search";
+                    worker.Start();
                 }
             }
             if (search.Urls.Count == 0) ShowLobbyResults(search.Found, 0, 0, query);
@@ -1047,24 +1054,23 @@ namespace IFZ.ModPack
             RenderRoomPage();
         }
 
-        private static void SearchTitleLobbyNodes()
+        private static void SearchTitleLobbyNodes(TitleLobbySearch assigned)
         {
             while (true)
             {
-                TitleLobbySearch search;
                 string url;
                 lock (LobbySearchGate)
                 {
-                    search = _lobbySearch;
-                    if (search == null || search.Generation != _lobbySearchGeneration || search.Next >= search.Urls.Count)
-                    { _lobbySearchWorkers--; return; }
-                    url = search.Urls[search.Next++];
+                    if (!ReferenceEquals(_lobbySearch, assigned) || assigned.Generation != _lobbySearchGeneration
+                        || assigned.Next >= assigned.Urls.Count)
+                    { assigned.Workers--; _lobbySearchWorkers--; return; }
+                    url = assigned.Urls[assigned.Next++];
                 }
                 List<NetLobby.Room> rooms;
                 bool answered;
                 try
                 {
-                    rooms = NetLobby.Search(url, search.Query);
+                    rooms = NetLobby.Search(url, assigned.Query);
                     answered = string.IsNullOrEmpty(NetLobby.LastError);
                 }
                 catch (Exception error)
@@ -1072,7 +1078,7 @@ namespace IFZ.ModPack
                     rooms = new List<NetLobby.Room>(); answered = false;
                     ModPackLog.Warn("lobby search node: " + ModPackLog.Detail(error));
                 }
-                NetPatches.Post(delegate { ApplyTitleLobbyNode(search, rooms, answered); });
+                NetPatches.Post(delegate { ApplyTitleLobbyNode(assigned, rooms, answered); });
             }
         }
 

@@ -876,32 +876,11 @@ namespace IFZ.ModPack
 
         // Reflection lookups by name are cached per (type, member): combat code runs on every
         // attack tick, so a string-based GetProperty per call would be measurable overhead.
-        private static readonly Dictionary<string, PropertyInfo> Props =
-            new Dictionary<string, PropertyInfo>();
-        private static readonly Dictionary<string, FieldInfo> Fields =
-            new Dictionary<string, FieldInfo>();
-
         private static PropertyInfo Prop(Type type, string name)
-        {
-            string key = type.FullName + "." + name;
-            PropertyInfo cached;
-            if (Props.TryGetValue(key, out cached)) return cached;
-            PropertyInfo found = type.GetProperty(name, BindingFlags.Public | BindingFlags.NonPublic |
-                                                        BindingFlags.Instance);
-            Props[key] = found;
-            return found;
-        }
+        { return GameBridge.Prop(type, name); }
 
         private static FieldInfo Field(Type type, string name)
-        {
-            string key = type.FullName + "." + name;
-            FieldInfo cached;
-            if (Fields.TryGetValue(key, out cached)) return cached;
-            FieldInfo found = type.GetField(name, BindingFlags.Public | BindingFlags.NonPublic |
-                                                  BindingFlags.Instance);
-            Fields[key] = found;
-            return found;
-        }
+        { return GameBridge.Field(type, name); }
 
         private static float ReadFloat(PropertyInfo p, object target, float fallback)
         {

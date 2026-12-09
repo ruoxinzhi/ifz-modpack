@@ -137,6 +137,7 @@ internal static class UiRectificationLobbyRegressionTests
             CheckSharedNickname(check);
             CheckPortAndWriteRecovery(check);
             CheckProgressiveSearch(check);
+            CheckSearchGenerationIsolation(check);
             CheckVisibleRefresh(check);
             CheckStaleJoin(check, false, false);
             CheckStaleJoin(check, true, false);
@@ -247,7 +248,7 @@ internal static class UiRectificationLobbyRegressionTests
             bool firstThree = WaitUntil(() => servers.Take(3).All(server => server.Seen.WaitOne(0)), 2200, false);
             check("UI rectification lobby: lobby node concurrency reaches three and leaves later nodes queued",
                 firstThree && !servers[3].Seen.WaitOne(0) && !servers[4].Seen.WaitOne(0) && load.Peak == 3,
-                "seen=" + servers.Count(server => server.Seen.WaitOne(0)) + " peak=" + load.Peak);
+                "seen=" + servers.Count(server => server.Seen.WaitOne(0)) + " peak=" + load.Peak + SearchState());
             servers[1].Release.Set();
             bool response = servers[1].Responded.WaitOne(2000);
             Thread.Sleep(25);
@@ -255,14 +256,46 @@ internal static class UiRectificationLobbyRegressionTests
             bool progressive = WaitUntil(() => Rooms.Any(room => room.RoomId == "room-0"), 1800);
             check("UI rectification lobby: a fast node becomes joinable on the main thread while a slow node is pending",
                 response && untouchedBeforeDrain && progressive && servers[0].Release.WaitOne(0) == false && Pending,
-                "response=" + response + " beforeDrain=" + untouchedBeforeDrain + " rows=" + Rooms.Count + " pending=" + Pending);
+                "response=" + response + " beforeDrain=" + untouchedBeforeDrain + " rows=" + Rooms.Count + " pending=" + Pending + SearchState());
             foreach (DirectoryServer server in servers) server.Release.Set();
             bool complete = WaitUntil(() => !Pending, 3000);
             check("UI rectification lobby: progressively merged nodes deduplicate identical WorldId and RoomId",
                 complete && Rooms.Count == 4 && Rooms.Count(room => room.RoomId == "room-0") == 1 && load.Peak <= 3,
-                "rooms=" + Rooms.Count + " peak=" + load.Peak);
+                "rooms=" + Rooms.Count + " peak=" + load.Peak + SearchState());
         }
         finally { MenuInject.Hide(); foreach (DirectoryServer server in servers) server.Dispose(); Drain(); }
+    }
+
+    private static void CheckSearchGenerationIsolation(Action<string, bool, string> check)
+    {
+        MenuInject.Hide(); MenuInject.Show(); Click("TitleLobby.Tab.Browse");
+        var oldLoad = new SearchLoad(); var oldServers = new List<DirectoryServer>();
+        var freshLoad = new SearchLoad(); var freshServers = new List<DirectoryServer>();
+        try
+        {
+            for (int i = 0; i < 3; i++) oldServers.Add(new DirectoryServer(oldLoad, () => Json(Room(10 + i))));
+            ConfigureNodes(oldServers.Select(server => server.Url));
+            MenuInject.SearchLobby();
+            bool oldStarted = WaitUntil(() => oldServers.All(server => server.Seen.WaitOne(0)), 2200, false);
+            MenuInject.Hide();
+
+            for (int i = 0; i < 3; i++) freshServers.Add(new DirectoryServer(freshLoad, () => Json(Room(15 + i))));
+            MenuInject.Show(); Click("TitleLobby.Tab.Browse"); ConfigureNodes(freshServers.Select(server => server.Url));
+            MenuInject.SearchLobby();
+            bool freshStarted = WaitUntil(() => freshServers.All(server => server.Seen.WaitOne(0)), 2200, false);
+            check("UI rectification lobby: a cancelled search cannot reserve workers from the next generation",
+                oldStarted && freshStarted && freshLoad.Peak == 3,
+                "oldStarted=" + oldStarted + " freshStarted=" + freshStarted + " workers=" + Get(Menu, "_lobbySearchWorkers") + SearchState());
+        }
+        finally
+        {
+            foreach (DirectoryServer server in oldServers) server.Release.Set();
+            foreach (DirectoryServer server in freshServers) server.Release.Set();
+            MenuInject.Hide();
+            foreach (DirectoryServer server in oldServers) server.Dispose();
+            foreach (DirectoryServer server in freshServers) server.Dispose();
+            Drain();
+        }
     }
 
     private static void CheckVisibleRefresh(Action<string, bool, string> check)
@@ -351,6 +384,18 @@ internal static class UiRectificationLobbyRegressionTests
     private static object Call(string name, params object[] arguments)
     { return Menu.GetMethods(Hidden).Single(method => method.Name == name && method.GetParameters().Length == arguments.Length).Invoke(null, arguments); }
     private static void Drain() { typeof(NetPatches).GetMethod("DrainMainThreadWork", Hidden).Invoke(null, null); }
+    private static string SearchState()
+    {
+        object search = Get(Menu, "_lobbySearch");
+        string state = search == null ? "none" : "next=" + search.GetType().GetField("Next").GetValue(search)
+            + " completed=" + search.GetType().GetField("Completed").GetValue(search)
+            + " urls=" + string.Join(",", (List<string>)search.GetType().GetField("Urls").GetValue(search));
+        ThreadPool.GetAvailableThreads(out int available, out int io);
+        return " workers=" + Get(Menu, "_lobbySearchWorkers") + " pool=" + available + "/" + io
+            + " threads=" + ThreadPool.ThreadCount + " queued=" + ThreadPool.PendingWorkItemCount
+            + " search={" + state + "} error=" + NetLobby.LastError
+            + " log=" + string.Join(" | ", UnityEngine.Debug.Messages.Where(message => message.Contains("lobby request failed:")).TakeLast(3));
+    }
     private static bool WaitUntil(Func<bool> ready, int timeout = 2500, bool drain = true)
     {
         var watch = Stopwatch.StartNew();

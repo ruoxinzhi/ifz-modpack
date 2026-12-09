@@ -1077,6 +1077,16 @@ public static class Program
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
             }
+            if (Array.IndexOf(args, "--performance-hotpaths-only") >= 0)
+            {
+                FullAuditAreaWorkRegressionTests.Run(Check);
+                PlayerVisionBoundaryRegressionTests.Run(Check);
+                FullAuditSquadOwnershipScaleRegressionTests.Run(Check);
+                NativeBuildPersistenceRegressionTests.TextureRefreshBatch(Check);
+                NativeTextureLifetimeRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
             if (Array.IndexOf(args, "--full-audit-vehicle-repair-only") >= 0)
             {
                 FullAuditVehicleRepairRegressionTests.Run(Check);
@@ -8193,6 +8203,7 @@ public static class Program
             FullAuditNativeTaskIntegrationRegressionTests.Run(Check);
             FullAuditConstructionRegressionTests.Run(Check);
             FullAuditAreaWorkRegressionTests.Run(Check);
+            NativeTextureLifetimeRegressionTests.Run(Check);
             FullAuditVehicleRepairRegressionTests.Run(Check);
             FullAuditPopulationScaleRegressionTests.Run(Check);
             FullAuditSquadOwnershipScaleRegressionTests.Run(Check);

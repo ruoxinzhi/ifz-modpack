@@ -860,6 +860,16 @@ namespace IFZ.ModPack
             SquadOwnershipRevision++;
         }
 
+        public static void ForgetSquad(int handle)
+        {
+            if (handle == 0) return;
+            bool changed = SquadOwner.Remove(handle);
+            foreach (Colony colony in Colonies.Values)
+                if (colony.SquadHandles.Remove(handle))
+                { colony.Dirty = true; changed = true; }
+            if (changed) SquadOwnershipRevision++;
+        }
+
         /// <summary>The seat a squad belongs to, or null when this handle is unknown.</summary>
         public static string OwnerOfSquad(int handle)
         {
