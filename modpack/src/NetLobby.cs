@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Net.Http;
 using System.Text;
 using System.Threading;
 using Newtonsoft.Json.Linq;
@@ -25,6 +26,7 @@ namespace IFZ.ModPack
     /// </summary>
     public static class NetLobby
     {
+        private static readonly HttpClient SearchClient = new HttpClient();
         /// <summary>大厅地址。可在 modpack.json 的 Multiplayer.LobbyUrl 覆盖。</summary>
         /// <summary>
         /// 默认大厅：两台同时在线，房主往两台都登记，客人按空位和往返自动分流。
@@ -92,6 +94,20 @@ namespace IFZ.ModPack
                     return Code + " " + name + " " + Players + "人" + ping
                         + (HasSteam ? " Steam" : (HasRelay ? " 中转" : ""));
                 }
+            }
+        }
+
+        internal sealed class SearchResult
+        {
+            internal readonly List<Room> Rooms;
+            internal readonly bool Answered;
+            internal readonly int Ping;
+
+            internal SearchResult(List<Room> rooms, bool answered, int ping)
+            {
+                Rooms = rooms;
+                Answered = answered;
+                Ping = ping;
             }
         }
 
@@ -260,16 +276,36 @@ namespace IFZ.ModPack
         internal static string Request(string url, string method, string body,
                                        int timeoutMs = 4000, bool track = true)
         {
+            return RequestCore(url, method, body, timeoutMs, track, CancellationToken.None);
+        }
+
+        internal static string RequestCancelable(string url, string method, string body,
+                                                 CancellationToken cancellationToken,
+                                                 int timeoutMs = 4000, bool track = true)
+        {
+            return RequestCore(url, method, body, timeoutMs, track, cancellationToken);
+        }
+
+        private static string RequestCore(string url, string method, string body,
+                                          int timeoutMs, bool track, CancellationToken cancellationToken)
+        {
             if (string.IsNullOrEmpty(url))
             {
                 if (track) LastError = "no lobby url";
                 return null;
             }
+            if (cancellationToken.IsCancellationRequested)
+            {
+                if (track) LastError = "cancelled";
+                return null;
+            }
+            if (cancellationToken.CanBeCanceled)
+                return RequestCancelableCore(url, method, body, timeoutMs, track, cancellationToken);
             HttpWebRequest req = null;
+            Stopwatch watch = Stopwatch.StartNew();
             try
             {
                 if (track) LastError = "";
-                Stopwatch watch = Stopwatch.StartNew();
                 req = (HttpWebRequest)WebRequest.Create(url);
                 req.Method = method;
                 req.Timeout = timeoutMs;
@@ -293,10 +329,71 @@ namespace IFZ.ModPack
             }
             catch (Exception e)
             {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    if (track) LastError = "cancelled";
+                    return null;
+                }
                 // 大厅不可达是常态（离线 / 服务器维护），只记一行日志，不打断游戏。
                 if (track) LastError = e.Message;
                 if (track) ModPackLog.Warn("lobby request failed: " + e.Message);
                 return null;
+            }
+        }
+
+        private static string RequestCancelableCore(string url, string method, string body,
+                                                    int timeoutMs, bool track, CancellationToken cancellationToken)
+        {
+            if (track) LastError = "";
+            Stopwatch watch = Stopwatch.StartNew();
+            using (CancellationTokenSource requestTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            {
+                if (timeoutMs >= 0) requestTimeout.CancelAfter(timeoutMs);
+                try
+                {
+                    using (var request = new HttpRequestMessage(new HttpMethod(method), url))
+                    {
+                        request.Headers.UserAgent.ParseAdd("IFZ.ModPack/" + ModPackInfo.Version);
+                        if (!string.IsNullOrEmpty(body))
+                            request.Content = new StringContent(body, Encoding.UTF8, "application/json");
+                        using (HttpResponseMessage response = SearchClient.SendAsync(request,
+                            HttpCompletionOption.ResponseContentRead, requestTimeout.Token).GetAwaiter().GetResult())
+                        {
+                            response.EnsureSuccessStatusCode();
+                            string text = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                            if (cancellationToken.IsCancellationRequested)
+                            {
+                                if (track) LastError = "cancelled";
+                                return null;
+                            }
+                            watch.Stop();
+                            if (track) LastRoundTripMs = (int)watch.ElapsedMilliseconds;
+                            return text;
+                        }
+                    }
+                }
+                catch (OperationCanceledException e)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        if (track) LastError = "cancelled";
+                        return null;
+                    }
+                    if (track) LastError = "request timed out";
+                    if (track) ModPackLog.Warn("lobby request failed: " + ModPackLog.Detail(e));
+                    return null;
+                }
+                catch (Exception e)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        if (track) LastError = "cancelled";
+                        return null;
+                    }
+                    if (track) LastError = e.Message;
+                    if (track) ModPackLog.Warn("lobby request failed: " + e.Message);
+                    return null;
+                }
             }
         }
 
@@ -357,13 +454,31 @@ namespace IFZ.ModPack
         /// <summary>按房间号或名字搜索。服务器不可达返回空列表。</summary>
         public static List<Room> Search(string url, string query)
         {
+            return Search(url, query, CancellationToken.None);
+        }
+
+        internal static List<Room> Search(string url, string query, CancellationToken cancellationToken)
+        {
+            SearchResult result = SearchDetailed(url, query, cancellationToken);
+            LastError = result.Answered ? "" : "lobby request failed";
+            LastRoundTripMs = result.Ping;
+            return result.Rooms;
+        }
+
+        internal static SearchResult SearchDetailed(string url, string query,
+                                                    CancellationToken cancellationToken)
+        {
             string q = string.IsNullOrEmpty(query) ? "" : Uri.EscapeDataString(query.Trim());
-            LastRoundTripMs = -1;
-            List<Room> rooms = ParseRooms(Request(BuildApi(url, "/api/rooms?q=" + q), "GET", null));
+            Stopwatch watch = Stopwatch.StartNew();
+            string json = RequestCore(BuildApi(url, "/api/rooms?q=" + q), "GET", null,
+                4000, false, cancellationToken);
+            watch.Stop();
+            bool answered = json != null && !cancellationToken.IsCancellationRequested;
+            List<Room> rooms = ParseRooms(json);
+            int ping = answered ? (int)watch.ElapsedMilliseconds : -1;
             // 这次问了多久就写进这批房间：同一台的房间延迟一样，玩家按它挑近的。
-            int ping = LastRoundTripMs;
             for (int i = 0; i < rooms.Count; i++) rooms[i].Ping = ping;
-            return rooms;
+            return new SearchResult(rooms, answered, ping);
         }
 
         /// <summary>

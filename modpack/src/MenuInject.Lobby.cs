@@ -207,6 +207,7 @@ namespace IFZ.ModPack
             lock (LobbySearchGate)
             {
                 ++_lobbySearchGeneration;
+                RetireTitleSearchLocked(_lobbySearch);
                 _lobbySearch = null;
             }
             _pendingTitleRoom = null;

@@ -482,9 +482,10 @@ class ReleasePackagingBoundaries(unittest.TestCase):
     def test_failed_zip_creation_preserves_prior_delivery_and_unowned_stage(self):
         fixture = load("package_release_fixture", "modpack/install/selftest_release.py")
         package = fixture.make_package(self.root)
+        version = self.builder.version()
         dist = self.root / "dist"
         dist.mkdir()
-        archive = dist / "IFZ.ModPack-v1.3.6.zip"
+        archive = dist / ("IFZ.ModPack-v" + version + ".zip")
         archive.write_bytes(b"previous verified archive")
         bare = dist / "IFZ.ModPack.dll"
         bare.write_bytes(b"previous verified assembly")
@@ -493,7 +494,7 @@ class ReleasePackagingBoundaries(unittest.TestCase):
         (stage / "keep.txt").write_bytes(b"another process owns this tree")
         docs = self.root / "docs"
         docs.mkdir()
-        (docs / "RELEASE-1.3.6.md").write_text("release fixture", encoding="utf-8")
+        (docs / ("RELEASE-" + version + ".md")).write_text("release fixture", encoding="utf-8")
         with mock.patch.multiple(self.builder, ROOT=self.root, DIST=dist, RELEASE_SRC=package,
                                  BIN=package / "IFZ.ModPack.dll", HARMONY=package / "0Harmony.dll",
                                  CFG=package / "modpack.json"), \
@@ -531,14 +532,15 @@ class ReleasePackagingBoundaries(unittest.TestCase):
     def test_blocked_rollback_keeps_the_previous_archive_for_manual_recovery(self):
         fixture = load("recovery_release_fixture", "modpack/install/selftest_release.py")
         package = fixture.make_package(self.root)
+        version = self.builder.version()
         dist = self.root / "dist"
         dist.mkdir()
-        archive = dist / "IFZ.ModPack-v1.3.6.zip"
+        archive = dist / ("IFZ.ModPack-v" + version + ".zip")
         archive.write_bytes(b"previous verified archive")
         bare = dist / "IFZ.ModPack.dll"
         bare.write_bytes(b"previous verified assembly")
         (self.root / "docs").mkdir()
-        (self.root / "docs/RELEASE-1.3.6.md").write_text("release fixture", encoding="utf-8")
+        (self.root / ("docs/RELEASE-" + version + ".md")).write_text("release fixture", encoding="utf-8")
         real_replace = os.replace
         archive_writes = []
         def block_second_and_restore(source, target):

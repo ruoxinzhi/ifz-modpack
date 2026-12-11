@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
 using UnityEngine;
@@ -390,6 +391,8 @@ namespace IFZ.ModPack
             DisturbanceSection s = _s;
             int applied = 0;
             bool shortfall = false;
+            bool incomingShortfall = false;
+            var moved = new List<AppliedResourceEffect>();
             for (int i = 0; i < effects.Length; i++)
             {
                 NightEffect e = effects[i];
@@ -398,25 +401,62 @@ namespace IFZ.ModPack
                 {
                     bool take = e.Kind == NightEffectKind.TakeFood || e.Kind == NightEffectKind.TakeWood
                                 || e.Kind == NightEffectKind.TakeAmmo || e.Kind == NightEffectKind.TakeFuel;
-                    if (shortfall) continue;   // no free goods after a failed payment
                     bool ok = take ? GameBridge.ConsumeResource(resource, e.Amount)
                                    : GameBridge.AddResource(resource, e.Amount);
                     if (!ok)
                     {
                         if (take) shortfall = true;
+                        else incomingShortfall = true;
                         ModPackLog.Warn("night effect could not move " + resource);
+                        bool refunded = true;
+                        for (int j = moved.Count - 1; j >= 0; j--)
+                        {
+                            AppliedResourceEffect prior = moved[j];
+                            bool restored = prior.Took
+                                ? GameBridge.AddResource(prior.Resource, prior.Amount)
+                                : GameBridge.ConsumeResource(prior.Resource, prior.Amount);
+                            if (!restored)
+                            {
+                                refunded = false;
+                                ModPackLog.Warn("night effect rollback failed | " + prior.Resource
+                                                + " amount=" + prior.Amount + " after=" + resource);
+                            }
+                        }
+                        ModPackLog.Warn("night event transaction rolled back | failed=" + resource
+                                        + " refunded=" + refunded);
+                        ModPackHud.SetStatus(refunded
+                            ? ((shortfall || incomingShortfall)
+                                ? (incomingShortfall ? "库存容量不足，本次交换没做成，已退回先前支付。"
+                                                      : "手里东西不够，本次交换没做成，已退回先前支付。")
+                                         : "资源没能完整结算，已撤销本次交换。")
+                            : "事件结算失败且资源回退未完成，请检查库存与日志。", 25f);
+                        return 0;
                     }
-                    else applied++;
+                    else
+                    {
+                        applied++;
+                        moved.Add(new AppliedResourceEffect { Resource = resource, Amount = e.Amount, Took = take });
+                    }
                 }
-                else if (IsTimed(e.Kind))
+            }
+            for (int i = 0; i < effects.Length; i++)
+            {
+                NightEffect e = effects[i];
+                if (IsTimed(e.Kind))
                 {
                     DisturbanceDeck.MarkTimed(e.Kind, now, s == null ? 12f : s.EffectHours);
                     applied++;
                 }
                 if (EffectSink != null) EffectSink(e.Kind, e.Amount);
             }
-            if (shortfall) ModPackHud.SetStatus("手里东西不够，这次交换没做成", 25f);
             return applied;
+        }
+
+        private struct AppliedResourceEffect
+        {
+            public string Resource;
+            public float Amount;
+            public bool Took;
         }
 
         private static bool IsTimed(NightEffectKind k)

@@ -47,7 +47,7 @@ namespace IFZ.ModPack
 
         private static bool Interactable()
         {
-            if (!Live() || DecisionPanel.InputBlocked) return false;
+            if (!Live() || !NativeMount.SceneReady() || DecisionPanel.InputBlocked) return false;
             object go = GameBridge.Member(_transmission, "gameObject");
             if (Equals(GameBridge.Member(go, "activeInHierarchy"), false)
                 || Equals(GameBridge.Member(_radio, "activeInHierarchy"), false)) return false;

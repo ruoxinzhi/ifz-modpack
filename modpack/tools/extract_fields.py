@@ -111,6 +111,7 @@ def main():
 
     if not result:
         raise SystemExit("no current config declarations matched the managed reference assemblies; index unchanged")
+    OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
     print("config classes:", len(result), "fields:", sum(len(v["fields"]) for v in result.values()))
     for key in sorted(result):

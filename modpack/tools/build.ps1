@@ -31,6 +31,7 @@ $refs += $HARMONY
 $refs += @((Join-Path $MANAGED "UnityEngine.CoreModule.dll"),
            (Join-Path $MANAGED "UnityEngine.PhysicsModule.dll"),
            (Join-Path $MANAGED "UnityEngine.InputLegacyModule.dll"),
+           (Join-Path $MANAGED "System.Net.Http.dll"),
            (Join-Path $MANAGED "Newtonsoft.Json.dll"),
            (Join-Path $MANAGED "Ifz.dll"))
 

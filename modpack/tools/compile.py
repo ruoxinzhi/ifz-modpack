@@ -42,6 +42,7 @@ def main():
                    MANAGED / "UnityEngine.CoreModule.dll",
                    MANAGED / "UnityEngine.PhysicsModule.dll",
                    MANAGED / "UnityEngine.InputLegacyModule.dll",
+                   MANAGED / "System.Net.Http.dll",
                    MANAGED / "Newtonsoft.Json.dll",
                    MANAGED / "Ifz.dll"]
     missing = [str(p) for p in references if not p.exists()]

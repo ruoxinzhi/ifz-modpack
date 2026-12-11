@@ -45,6 +45,7 @@ internal static class UiRectificationLobbyRegressionTests
         public readonly ManualResetEvent Seen = new ManualResetEvent(false);
         public readonly ManualResetEvent Release = new ManualResetEvent(false);
         public readonly ManualResetEvent Responded = new ManualResetEvent(false);
+        public readonly ManualResetEvent ClosedByClient = new ManualResetEvent(false);
         public readonly string Url;
 
         public DirectoryServer(SearchLoad load, Func<string> body, bool held = true)
@@ -87,7 +88,11 @@ internal static class UiRectificationLobbyRegressionTests
                     if (request.Length >= 4 && request.ToString(request.Length - 4, 4) == "\r\n\r\n") break;
                 }
                 _load.Enter(); entered = true; Seen.Set();
-                Release.WaitOne(3500);
+                while (!Release.WaitOne(10))
+                {
+                    if (client.Client.Poll(0, SelectMode.SelectRead) && client.Client.Available == 0)
+                    { Interlocked.Decrement(ref _load.Active); entered = false; ClosedByClient.Set(); return; }
+                }
                 byte[] body = Encoding.UTF8.GetBytes(_body());
                 byte[] header = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
                     + body.Length + "\r\n\r\n");
@@ -95,7 +100,11 @@ internal static class UiRectificationLobbyRegressionTests
                 stream.Write(body, 0, body.Length);
                 Responded.Set();
             }
-            catch (Exception error) when (error is IOException || error is SocketException || error is ObjectDisposedException) { }
+            catch (Exception error) when (error is IOException || error is SocketException || error is ObjectDisposedException)
+            {
+                if (!Release.WaitOne(0) && (error is SocketException || !client.Client.Connected))
+                { if (entered) { Interlocked.Decrement(ref _load.Active); entered = false; } ClosedByClient.Set(); }
+            }
             finally
             {
                 if (entered) Interlocked.Decrement(ref _load.Active);
@@ -269,23 +278,40 @@ internal static class UiRectificationLobbyRegressionTests
     private static void CheckSearchGenerationIsolation(Action<string, bool, string> check)
     {
         MenuInject.Hide(); MenuInject.Show(); Click("TitleLobby.Tab.Browse");
-        var oldLoad = new SearchLoad(); var oldServers = new List<DirectoryServer>();
-        var freshLoad = new SearchLoad(); var freshServers = new List<DirectoryServer>();
+        var combinedLoad = new SearchLoad(); var oldServers = new List<DirectoryServer>();
+        var freshServers = new List<DirectoryServer>();
         try
         {
-            for (int i = 0; i < 3; i++) oldServers.Add(new DirectoryServer(oldLoad, () => Json(Room(10 + i))));
+            for (int i = 0; i < 3; i++) oldServers.Add(new DirectoryServer(combinedLoad, () => Json(Room(10 + i))));
             ConfigureNodes(oldServers.Select(server => server.Url));
             MenuInject.SearchLobby();
             bool oldStarted = WaitUntil(() => oldServers.All(server => server.Seen.WaitOne(0)), 2200, false);
-            MenuInject.Hide();
-
-            for (int i = 0; i < 3; i++) freshServers.Add(new DirectoryServer(freshLoad, () => Json(Room(15 + i))));
-            MenuInject.Show(); Click("TitleLobby.Tab.Browse"); ConfigureNodes(freshServers.Select(server => server.Url));
+            object oldSearch = Get(Menu, "_lobbySearch");
+            for (int i = 0; i < 3; i++) freshServers.Add(new DirectoryServer(combinedLoad, () => Json(Room(15 + i))));
+            ConfigureNodes(freshServers.Select(server => server.Url));
+            InputFor("TitleLobby.SearchInput").text = "replacement generation";
+            var cancellationWatch = Stopwatch.StartNew();
             MenuInject.SearchLobby();
             bool freshStarted = WaitUntil(() => freshServers.All(server => server.Seen.WaitOne(0)), 2200, false);
-            check("UI rectification lobby: a cancelled search cannot reserve workers from the next generation",
-                oldStarted && freshStarted && freshLoad.Peak == 3,
-                "oldStarted=" + oldStarted + " freshStarted=" + freshStarted + " workers=" + Get(Menu, "_lobbySearchWorkers") + SearchState());
+            FieldInfo oldWorkersField = oldSearch.GetType().GetField("Workers",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            bool drained = WaitUntil(() => (int)oldWorkersField.GetValue(oldSearch) == 0
+                && oldServers.All(server => server.ClosedByClient.WaitOne(0))
+                && freshServers.All(server => server.Seen.WaitOne(0))
+                && combinedLoad.Active == 3, 7000, false);
+            freshStarted = freshStarted || freshServers.All(server => server.Seen.WaitOne(0));
+            bool oldConnectionsClosed = oldServers.All(server => server.ClosedByClient.WaitOne(0));
+            bool oldWorkersExited = (int)oldWorkersField.GetValue(oldSearch) == 0;
+            int currentWorkers = (int)Get(Menu, "_lobbySearchWorkers");
+            ModPackLog.Pump();
+            check("UI rectification lobby: replacing a search promptly cancels old work and starts the replacement within the worker cap",
+                oldStarted && oldConnectionsClosed && freshStarted && drained
+                    && cancellationWatch.ElapsedMilliseconds < 2000 && currentWorkers <= 3,
+                "oldStarted=" + oldStarted + " oldConnectionsClosed=" + oldConnectionsClosed
+                    + " freshStarted=" + freshStarted + " remoteHandlerPeak=" + combinedLoad.Peak
+                    + " oldWorkersExited=" + oldWorkersExited + " drained=" + drained
+                    + " elapsedMs=" + cancellationWatch.ElapsedMilliseconds
+                    + " workers=" + currentWorkers + SearchState());
         }
         finally
         {

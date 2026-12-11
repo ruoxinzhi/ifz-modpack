@@ -192,6 +192,20 @@ def main():
     check("installer selftest", p.returncode == 0 and "SELFTEST: PASS" in st,
           tail[-1] if tail else "no SELFTEST line")
 
+    # The tool suite consumes generated field and preset indexes. Rebuild them
+    # before the isolated tool tests and before the delivery manifest; a clean
+    # checkout must not depend on stale generated files from an earlier run.
+    p = run([sys.executable, str(MOD / "tools" / "extract_fields.py")])
+    check("config field index", p.returncode == 0 and "config classes:" in ((p.stdout or "") + (p.stderr or "")),
+          ((p.stdout or "") + (p.stderr or ""))[-1200:])
+    p = run([sys.executable, str(MOD / "tools" / "build_presets.py")])
+    preset_out = (p.stdout or "") + (p.stderr or "")
+    check("preset generator", p.returncode == 0 and "skipped: 0" in preset_out
+          and "22 balanced / 22 aggressive" in preset_out,
+          preset_out.strip().splitlines()[-1] if preset_out.strip() else "")
+    preset_report = ROOT / "index" / "preset-validation.json"
+    preset_tested = file_sha(preset_report) if p.returncode == 0 and preset_report.is_file() else None
+
     p = run([sys.executable, "-m", "unittest", "modpack.tests.test_full_audit_tools",
              "modpack.tests.test_verification_evidence", "modpack.tests.test_field_index", "-v"])
     tools_out = (p.stdout or "") + (p.stderr or "")
@@ -201,19 +215,11 @@ def main():
           tools_out[-1800:] if p.returncode else next(
               (line for line in tools_out.splitlines() if line.startswith("Ran ")), "no tests executed"))
 
-    # Inventory is refreshed before checks that consume its candidate hash.
+    # Inventory is refreshed after generated indexes exist and before checks
+    # that consume their candidate hashes.
     p = run([sys.executable, str(MOD / "tools" / "build_manifest.py")])
     check("delivery manifest matches the freshly compiled candidate", p.returncode == 0,
           "refreshed after compile" if p.returncode == 0 else ((p.stdout or "") + (p.stderr or ""))[-1200:])
-
-    # Preset / biome generator (F-004).
-    p = run([sys.executable, str(MOD / "tools" / "build_presets.py")])
-    po = (p.stdout or "") + (p.stderr or "")
-    check("preset generator", p.returncode == 0 and "skipped: 0" in po
-          and "22 balanced / 22 aggressive" in po,
-          po.strip().splitlines()[-1] if po.strip() else "")
-    preset_report = ROOT / "index" / "preset-validation.json"
-    preset_tested = file_sha(preset_report) if p.returncode == 0 and preset_report.is_file() else None
 
     m = json.loads((MOD / "data" / "manifest.json").read_text(encoding="utf-8"))
     check("biome overlay coverage", m["skipped"] == 0
@@ -2441,10 +2447,19 @@ def main():
           and s80["faction"].index("让步没成：") < s80["faction"].index(
               "st.Loyalty = FactionMath.AfterConcede"),
           "the failure branch returns before the loyalty gain")
-    check("Stage 80 a failed night payment suppresses the give leg",
-          "if (shortfall) continue;" in s80["night"]
-          and "这次交换没做成" in s80["night"],
-          "TakeFood used to fail silently while GiveAmmo still landed")
+    night = s80["night"]
+    failure_start = night.find("if (!ok)")
+    rollback_start = night.find("for (int j = moved.Count - 1; j >= 0; j--)", failure_start)
+    rollback_end = night.find("return 0;", rollback_start)
+    timed_effect = night.find("if (IsTimed(e.Kind))", rollback_end)
+    success_receipt = night.find("EffectSink(e.Kind, e.Amount)", timed_effect)
+    failure_branch = night[failure_start:rollback_end + len("return 0;")]
+    check("Stage 80 a failed night settlement rolls back before timed effects and receipts",
+          failure_start >= 0 and rollback_start > failure_start and rollback_end > rollback_start
+          and timed_effect > rollback_end and success_receipt > timed_effect
+          and "bool restored = prior.Took" in failure_branch
+          and "ModPackHud.SetStatus(" in failure_branch,
+          "a failed resource move reverses completed moves, explains the result, and exits before success effects")
     check("Stage 80 the gift delegates finally have buttons",
           all(verified(name) for name in (
               "Room UI: food and ammunition gifts are available on the host's diplomacy card",

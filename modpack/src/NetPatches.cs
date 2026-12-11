@@ -3539,6 +3539,15 @@ namespace IFZ.ModPack
                     return;
                 }
                 if (!_hostSessions.Remove(s)) return;
+                string owner = NetRoom.OwnerOf(s);
+                // Capture the authenticated reservation before Dispose clears MyOwner.
+                // Welcome can fail before OnActivated binds the session into NetRoom.
+                if (owner == null && s.Role == NetRole.Host && !string.IsNullOrEmpty(s.MyOwner)
+                    && NetRoom.SessionOf(s.MyOwner) == null)
+                {
+                    NetPeer reserved = NetPeerRegistry.Of(s.MyOwner);
+                    if (reserved != null && reserved.Active) owner = s.MyOwner;
+                }
                 s.Dispose();
                 if (ReferenceEquals(_session, s))
                 {
@@ -3548,7 +3557,6 @@ namespace IFZ.ModPack
                             && _hostSessions[i].Phase != NetPhase.Idle)
                         { _session = _hostSessions[i]; break; }
                 }
-                string owner = NetRoom.OwnerOf(s);
                 if (owner != null)
                 {
                     NetRoom.Remove(owner);

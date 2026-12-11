@@ -350,6 +350,7 @@ namespace Gameplay.GameResources
     public class FakeResourcesContainer
     {
         public readonly Dictionary<ResourceID, float> Resources = new Dictionary<ResourceID, float>();
+        public ResourceID? FailNextAdd;
 
         public float GetResourceQuantity(ResourceID id)
         {
@@ -373,6 +374,11 @@ namespace Gameplay.GameResources
 
         public void ForceAddResource(ResourceID id, float quantity, ResourceAddReason reason)
         {
+            if (FailNextAdd == id)
+            {
+                FailNextAdd = null;
+                throw new InvalidOperationException("simulated resource deposit failure");
+            }
             Resources[id] = GetResourceQuantity(id) + quantity;
         }
         public bool AddResource(ResourceID id, float quantity, ResourceAddReason reason)
@@ -924,6 +930,25 @@ public static class Program
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
             }
+            if (Array.IndexOf(args, "--lobby-cancel-only") >= 0)
+            {
+                UiRectificationLobbyRegressionTests.Run(Check);
+                UiNative137RegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--network-137-only") >= 0)
+            {
+                Network137RegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--night-events-settlement-only") >= 0)
+            {
+                NightEventsSettlementRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
             if (Array.IndexOf(args, "--ui-rectification-only") >= 0)
             {
                 UiManagementRectificationRegressionTests.Run(Check);
@@ -936,6 +961,7 @@ public static class Program
                 UiManagementLayoutRegressionTests.Run(Check);
                 UiAuthorityRectificationRegressionTests.Run(Check);
                 UiRectificationLobbyRegressionTests.Run(Check);
+                UiNative137RegressionTests.Run(Check);
                 NativeUiRectificationRegressionTests.Run(Check);
                 NativeGameplayModuleRegressionTests.Run(Check);
                 NativeMessageEntryRegressionTests.Run(Check);
@@ -7444,8 +7470,8 @@ public static class Program
                 new NightEffect(NightEffectKind.TakeFood, 100000f),
                 new NightEffect(NightEffectKind.GiveAmmo, 25f)
             }, 100f);
-            Check("Stage 80 a failed night trade never hands out free goods",
-                  tradeFx.Count == 1 && tradeFx[0].StartsWith("TakeFood"),
+            Check("Stage 80 a failed night trade never hands out free goods or emits a partial receipt",
+                  tradeFx.Count == 0,
                   string.Join(",", tradeFx.ToArray()));
             DisturbancePatches.EffectSink = null;
 
@@ -8160,6 +8186,7 @@ public static class Program
             UiManagementLayoutRegressionTests.Run(Check);
             UiAuthorityRectificationRegressionTests.Run(Check);
             UiRectificationLobbyRegressionTests.Run(Check);
+            UiNative137RegressionTests.Run(Check);
             NativeUiRectificationRegressionTests.Run(Check);
             NativeGameplayModuleRegressionTests.Run(Check);
             NativeMessageEntryRegressionTests.Run(Check);
