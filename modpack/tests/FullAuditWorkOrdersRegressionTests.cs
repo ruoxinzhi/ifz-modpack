@@ -28,6 +28,7 @@ internal static class FullAuditWorkOrdersRegressionTests
         public Work DefenseWork;
         public bool IsClaimedByPlayer { get { return true; } }
         public bool IsDone { get { return true; } }
+        public bool IsDemolishedOrRubble { get; set; }
         public string GetId() { return Id; }
     }
     private sealed class Work
@@ -181,6 +182,38 @@ internal static class FullAuditWorkOrdersRegressionTests
                 peopleIndex[person.Id] = person;
             }
             NetCoop.Enter("p1"); int generation = Generation(a);
+            FieldInfo saveConfig = typeof(GameplayPersistence).GetField("_config", Hidden);
+            object previousSaveConfig = saveConfig.GetValue(null);
+            try
+            {
+                saveConfig.SetValue(null, new ModPackConfig { Enabled = true });
+                GameplayPersistence.NativeSavePrefix();
+                string refusal = NetWorkOrders.Execute(new NetWorkOrders.Intent
+                { Key = a.Id, Slot = "DefenseWork", Generation = generation, Kind = NetWorkOrders.Decrease, Amount = 1 });
+                check("Native labor: direct host workforce changes are refused during an in-flight save",
+                    GameplayPersistence.NativeSaveInProgress && refusal != null && a.DefenseWork.MaxWorkers == 4,
+                    "refusal=" + refusal + " maximum=" + a.DefenseWork.MaxWorkers);
+                var savePanel = new Panel { _work = a.DefenseWork };
+                bool runNative = (bool)Call("UiPrefix", savePanel, typeof(Panel).GetMethod("DecreaseMaxWorkers"), new object[0]);
+                if (runNative) savePanel.DecreaseMaxWorkers();
+                check("Native labor UI: host workforce buttons preserve native work while a save is in flight",
+                    !runNative && savePanel.LocalEdits == 0 && a.DefenseWork.MaxWorkers == 4,
+                    "runNative=" + runNative + " maximum=" + a.DefenseWork.MaxWorkers);
+            }
+            finally
+            {
+                if (GameplayPersistence.NativeSaveInProgress) GameplayPersistence.NativeSavedPostfix(false, null);
+                saveConfig.SetValue(null, previousSaveConfig);
+                a.DefenseWork.MaxWorkers = 4;
+            }
+            a.IsDemolishedOrRubble = true;
+            string rubbleRefusal = NetWorkOrders.Execute(new NetWorkOrders.Intent
+            { Key = a.Id, Slot = "DefenseWork", Generation = generation, Kind = NetWorkOrders.Decrease, Amount = 1 });
+            check("Current game labor: a living rubble building cannot change its workforce",
+                rubbleRefusal != null && a.DefenseWork.MaxWorkers == 4,
+                "refusal=" + rubbleRefusal + " maximum=" + a.DefenseWork.MaxWorkers);
+            a.IsDemolishedOrRubble = false;
+            a.DefenseWork.MaxWorkers = 4;
             NetMessage result = NetCmd.Execute(Order(a, generation, 1, 10), new NetCmd.Env());
             bool mineOnly = a.DefenseWork.Workers.Count == 4;
             foreach (Resident person in a.DefenseWork.Workers) mineOnly &= person.Id != "labor-person-0";

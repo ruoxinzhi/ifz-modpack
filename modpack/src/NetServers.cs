@@ -19,7 +19,7 @@ namespace IFZ.ModPack
     /// 内容一律从严：
     ///   1. 只接受 http / https 绝对地址；
     ///   2. 只留主机名和可选端口，路径、查询串、用户信息一律拒绝；
-    ///   3. 域名必须挂在自家后缀下（<see cref="AllowedDomains"/>）；
+    ///   3. 域名必须挂在自家后缀下（<see cref="AllowedDomains"/>），或精确匹配已登记的面板 IP:端口；
     ///   4. 条数、单条长度、主机名与端口都限死。
     /// 任何一处不对就**丢掉那一条**；整份都不可用时回退磁盘缓存，再回退内置常量。
     /// 下发坏了最多是「列表旧了一点」，绝不能变成「联机不可用」。
@@ -29,6 +29,8 @@ namespace IFZ.ModPack
     /// </summary>
     public static class NetServers
     {
+        private const string ApprovedPanelEndpoint = "http://5.175.222.202:31037";
+
         /// <summary>允许下发的域名后缀。加新后缀＝必须发一次版，这是刻意的代价。</summary>
         public static readonly string[] AllowedDomains =
         {
@@ -278,9 +280,12 @@ namespace IFZ.ModPack
                 if (!int.TryParse(port, out p) || p < 1 || p > 65535) return null;
             }
             host = host.ToLowerInvariant();
-            if (!ValidHost(host)) return null;
-            if (!OwnDomain(host)) return null;
-            return scheme + host + (port.Length > 0 ? ":" + port : "");
+            string normalized = scheme + host + (port.Length > 0 ? ":" + port : "");
+            bool approvedIpEndpoint = string.Equals(normalized, ApprovedPanelEndpoint,
+                StringComparison.Ordinal);
+            if (!ValidHost(host) && !approvedIpEndpoint) return null;
+            if (!OwnDomain(host) && !approvedIpEndpoint) return null;
+            return normalized;
         }
 
         /// <summary>多段域名，每段 1..63 字符，首尾不能是连字符，TLD 至少两个字母。</summary>

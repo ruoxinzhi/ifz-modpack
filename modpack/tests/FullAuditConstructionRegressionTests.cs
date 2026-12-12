@@ -90,6 +90,36 @@ internal static class FullAuditConstructionRegressionTests
             RunEdges(check);
             RunRefundCommit(check);
             RunGuestRosterRetirement(check);
+
+            Call("Reset"); NetWorkOrders.Reset(); Guest = false; NetCoop.Enter("p2");
+            var saveBuilding = new Building { Id = "save-window-city" }; saveBuilding.Start(false);
+            saveBuilding.BuildWork.ProgressValue = .4f; NetCoop.BindStructure(saveBuilding, "p2");
+            candidates = new List<object> { saveBuilding }; Set("Snapshot", (Func<List<object>>)(() => candidates));
+            object saveIntent = Activator.CreateInstance(Bridge.GetNestedType("Intent"));
+            object saveState = Call("Capture", saveBuilding);
+            saveIntent.GetType().GetField("Key").SetValue(saveIntent, saveBuilding.Id);
+            saveIntent.GetType().GetField("Slot").SetValue(saveIntent, "BuildWork");
+            saveIntent.GetType().GetField("Generation").SetValue(saveIntent,
+                saveState.GetType().GetField("Generation").GetValue(saveState));
+            FieldInfo saveConfig = typeof(GameplayPersistence).GetField("_config", Static);
+            object previousSaveConfig = saveConfig.GetValue(null);
+            try
+            {
+                saveConfig.SetValue(null, new ModPackConfig { Enabled = true });
+                GameplayPersistence.NativeSavePrefix();
+                string saveRefusal = Call("Execute", saveIntent) as string;
+                check("Construction authority: native construction cancellation is refused during an in-flight save",
+                    GameplayPersistence.NativeSaveInProgress && saveRefusal != null
+                        && saveBuilding.BuildWork.CancelCalls == 0 && saveBuilding.Refunded == 0,
+                    "saveActive=" + GameplayPersistence.NativeSaveInProgress + " cancelled=" + saveBuilding.BuildWork.CancelCalls
+                        + " refunded=" + saveBuilding.Refunded);
+                GameplayPersistence.NativeSavedPostfix(false, null);
+            }
+            finally
+            {
+                if (GameplayPersistence.NativeSaveInProgress) GameplayPersistence.NativeSavedPostfix(false, null);
+                saveConfig.SetValue(null, previousSaveConfig);
+            }
         }
         finally
         {

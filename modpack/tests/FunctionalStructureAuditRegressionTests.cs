@@ -113,6 +113,7 @@ internal static class FunctionalStructureAuditRegressionTests
         public bool IsRuined { get { return StateMachine.IsRuined; } }
         public bool IsRepairing { get { return StateMachine.IsRepairing; } }
         public bool IsDeconstructing, IsDemolished;
+        public bool IsDemolishedOrRubble { get; set; }
         public Structure(string id) { Id = id; StateMachine = new Machine(this); ProductionWork = new Work(this); }
         public void StartRepairing() { Repairs++; StateMachine.ChangeTo(StateKind.Repairing); }
         public void RefreshInfoPanelIfShowing()
@@ -382,6 +383,34 @@ internal static class FunctionalStructureAuditRegressionTests
                 Equals(lockedUi, true) && Requests.Count == 0 && own.ProductionWork.Changes == 0,
                 "native research UI=" + lockedUi + " requests=" + Requests.Count);
             Set(module, "GuestMode", (Func<bool>)(() => false));
+            NetCoop.Enter("p1");
+            FieldInfo saveConfig = typeof(GameplayPersistence).GetField("_config", Static);
+            object previousSaveConfig = saveConfig.GetValue(null);
+            try
+            {
+                saveConfig.SetValue(null, new ModPackConfig { Enabled = true });
+                GameplayPersistence.NativeSavePrefix();
+                string refusal = NetStructureOrders.Execute(new NetStructureOrders.Intent
+                { Kind = NetStructureOrders.Production, Key = own.Id, Recipe = "ammo" });
+                check("Functional structure: direct production changes are refused during an in-flight save",
+                    GameplayPersistence.NativeSaveInProgress && refusal != null && own.ProductionWork.Changes == 0
+                        && own.ProductionWork.ProductionData.Id == "food",
+                    "refusal=" + refusal + " changes=" + own.ProductionWork.Changes);
+            }
+            finally
+            {
+                if (GameplayPersistence.NativeSaveInProgress) GameplayPersistence.NativeSavedPostfix(false, null);
+                saveConfig.SetValue(null, previousSaveConfig);
+                own.ProductionWork = new Work(own);
+            }
+            own.IsDemolishedOrRubble = true;
+            string rubbleRefusal = NetStructureOrders.Execute(new NetStructureOrders.Intent
+            { Kind = NetStructureOrders.Production, Key = own.Id, Recipe = "ammo" });
+            check("Current game production: a living rubble building cannot change its production",
+                rubbleRefusal != null && own.ProductionWork.Changes == 0 && own.ProductionWork.ProductionData.Id == "food",
+                "refusal=" + rubbleRefusal + " changes=" + own.ProductionWork.Changes);
+            own.IsDemolishedOrRubble = false;
+            own.ProductionWork = new Work(own);
             NetCoop.Enter("p2");
             Call(module, "ProductionPrefix", new ProductionPanel { _productionWork = own.ProductionWork },
                 new Bar { ProductionData = own.ProductionWork.Data.GetProductionData("ammo") }, false);

@@ -812,7 +812,7 @@ namespace IFZ.ModPack
         private static bool IsCancelled(object structure)
         {
             if (ReadFlag(structure, "IsRuined") || ReadFlag(structure, "IsDeconstructing")
-                || ReadFlag(structure, "IsDemolished")) return true;
+                || GameBridge.IsDemolishedOrRubble(structure)) return true;
             object machine = _stateMachine == null ? null : _stateMachine.GetValue(structure);
             object state = GameBridge.Member(machine, "CurrentState");
             object type = GameBridge.Member(state, "StateType");
@@ -1087,8 +1087,7 @@ namespace IFZ.ModPack
             {
                 NetCoop.Enter(owner);
                 if (!NetTreasury.Native || !NetCoop.BindStructure(structure, owner)) return false;
-                if (ReadFlag(structure, "IsRuined") || ReadFlag(structure, "IsDeconstructing")
-                    || ReadFlag(structure, "IsDemolished") || IsCancelled(structure))
+                if (IsCancelled(structure))
                 {
                     NetCoop.ForgetStructure(key, owner);
                     completed = true;

@@ -191,7 +191,7 @@ namespace IFZ.ModPack
         /// <summary>
         /// Prefix on SquadCreatorController.AddCreationRequestAtStructure.
         ///
-        /// Host and single player: returns true, the native method runs untouched.
+        /// A native save blocks training. Otherwise host and single player return true.
         /// Guest: the barracks, the workers and the weapons all live in the host's world,
         /// so the same order travels there and this side queues nothing. The player
         /// pressed the game's own button, which is the whole point - no hotkey to learn.
@@ -202,6 +202,8 @@ namespace IFZ.ModPack
         {
             try
             {
+                if (GameplayPersistence.NativeSaveInProgress)
+                { Say("房主正在存档，暂时不能开始训练。"); return false; }
                 if (GuestMode == null || !GuestMode()) return true;
                 if (CanSend != null && !CanSend())
                 { Say("联机世界尚未就绪，训练没有发出，请等待同步或重连。"); return false; }
@@ -311,6 +313,7 @@ namespace IFZ.ModPack
         public static string RecruitAt(float x, float z, string owner,
                                        int weapon, int gear, int[] skills, int training)
         {
+            if (GameplayPersistence.NativeSaveInProgress) return "房主正在存档，暂时不能开始训练。";
             if (_addRequest == null) return "招兵接口未就绪";
             object structure = FindBarracksNear(x, z);
             if (structure == null) return "这附近没有兵营（要先盖一个带训练模块的建筑）";

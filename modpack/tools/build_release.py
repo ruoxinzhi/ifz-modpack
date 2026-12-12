@@ -30,6 +30,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 MOD = HERE.parent
 ROOT = MOD.parent
+sys.path.insert(0, str(HERE))
+from verification_inputs import candidate_snapshot, read_report, report_summary
+
 DIST = ROOT / "dist"
 BIN = MOD / "bin" / "IFZ.ModPack.dll"
 HARMONY = MOD / "deps" / "harmony" / "lib" / "net472" / "0Harmony.dll"
@@ -164,6 +167,43 @@ def verify_dependencies(dll, packaged):
     return refs
 
 
+def assembly_product_version(dll):
+    """Read the actual compiled ModPackInfo.Version, not the source filename label."""
+    ps = shutil.which("powershell") or shutil.which("pwsh")
+    if not ps:
+        raise SystemExit("[release] PowerShell is required to verify the compiled mod version")
+    path = str(Path(dll).resolve()).replace("'", "''")
+    script = ("$a=[Reflection.Assembly]::ReflectionOnlyLoadFrom('" + path + "'); "
+              "$t=$a.GetType('IFZ.ModPack.ModPackInfo',$false); "
+              "if ($null -eq $t) { exit 2 }; "
+              "$f=$t.GetField('Version'); if ($null -eq $f) { exit 3 }; "
+              "$f.GetRawConstantValue()")
+    result = subprocess.run([ps, "-NoProfile", "-Command", script],
+                            capture_output=True, text=True, errors="replace")
+    value = (result.stdout or "").strip()
+    if result.returncode != 0 or not value:
+        raise SystemExit("[release] cannot read ModPackInfo.Version from compiled DLL: " + str(dll))
+    return value
+
+
+def verify_binary_version(dll, expected):
+    actual = assembly_product_version(dll)
+    if actual != expected:
+        raise SystemExit("[release] DLL version %s does not match source version %s; rebuild the current candidate"
+                         % (actual, expected))
+    return actual
+
+
+def verify_tested_candidate():
+    current = candidate_snapshot(ROOT, include_harness=True)
+    report = read_report(ROOT / "modpack" / "tests" / "regression-report.json")
+    summary = report_summary(report, current)
+    if not summary["freshness"]["matches_candidate"] or summary["all_passed"] is not True:
+        raise SystemExit("[release] current DLL and sources are not bound to a passing regression report: "
+                         + summary["freshness"]["reason"])
+    return current
+
+
 class DeliveryRecoveryRequired(RuntimeError):
     pass
 
@@ -234,6 +274,8 @@ def main():
         raise SystemExit("缺少 Harmony 依赖 %s" % HARMONY)
 
     ver = version()
+    verify_binary_version(BIN, ver)
+    verify_tested_candidate()
     notes = ROOT / "docs" / ("RELEASE-%s.md" % ver)
     if not notes.is_file():
         raise SystemExit("缺少当前版本完整更新说明：%s" % notes)

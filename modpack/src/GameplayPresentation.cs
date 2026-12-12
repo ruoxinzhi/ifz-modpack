@@ -76,13 +76,14 @@ namespace IFZ.ModPack
             int applied = 0;
             if (description != null)
             {
-                Harmony.Patch(description, null, new HarmonyMethod(typeof(GameplayPresentation).GetMethod(nameof(PersonTooltipPostfix))));
                 var retire = new HarmonyMethod(typeof(GameplayPresentation).GetMethod(nameof(PersonTooltipRetiredPostfix)));
-                applied++;
+                if (TryPatch(description, null,
+                    new HarmonyMethod(typeof(GameplayPresentation).GetMethod(nameof(PersonTooltipPostfix))),
+                    "SquadMemberTooltip.GetSoldierDescription")) applied++;
                 MethodInfo hide = tooltip.GetMethod("Hide", BindingFlags.Public | BindingFlags.Instance);
-                if (hide != null) { Harmony.Patch(hide, null, retire); applied++; }
+                if (hide != null && TryPatch(hide, null, retire, "SquadMemberTooltip.Hide")) applied++;
                 MethodInfo text = tooltip.GetMethod("Show", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(string) }, null);
-                if (text != null) { Harmony.Patch(text, retire, null); applied++; }
+                if (text != null && TryPatch(text, retire, null, "SquadMemberTooltip.Show(string)")) applied++;
             }
             Type worker = ReflectionUtil.FindType("UI.Tooltips.WorkerTooltip");
             Type character = ReflectionUtil.FindType("Gameplay.Units.Characters.Character");
@@ -90,15 +91,56 @@ namespace IFZ.ModPack
                 : worker.GetMethod("Show", BindingFlags.Public | BindingFlags.Instance, null, new[] { character }, null);
             if (showWorker != null)
             {
-                Harmony.Patch(showWorker, null, new HarmonyMethod(typeof(GameplayPresentation).GetMethod(nameof(WorkerTooltipPostfix)))); applied++;
+                if (TryPatch(showWorker, null,
+                    new HarmonyMethod(typeof(GameplayPresentation).GetMethod(nameof(WorkerTooltipPostfix))),
+                    "WorkerTooltip.Show")) applied++;
                 MethodInfo hide = worker.GetMethod("Hide", BindingFlags.Public | BindingFlags.Instance);
                 if (hide != null)
-                { Harmony.Patch(hide, null, new HarmonyMethod(typeof(GameplayPresentation).GetMethod(nameof(WorkerTooltipRetiredPostfix)))); applied++; }
+                {
+                    if (TryPatch(hide, null,
+                        new HarmonyMethod(typeof(GameplayPresentation).GetMethod(nameof(WorkerTooltipRetiredPostfix))),
+                        "WorkerTooltip.Hide")) applied++;
+                }
                 MethodInfo update = worker.GetMethod("Update", BindingFlags.Public | BindingFlags.Instance);
                 if (update != null)
-                { Harmony.Patch(update, null, new HarmonyMethod(typeof(GameplayPresentation).GetMethod(nameof(WorkerTooltipPositionPostfix)))); applied++; }
+                {
+                    if (TryPatch(update, null,
+                        new HarmonyMethod(typeof(GameplayPresentation).GetMethod(nameof(WorkerTooltipPositionPostfix))),
+                        "WorkerTooltip.Update")) applied++;
+                }
             }
             return applied;
+        }
+
+        private static bool TryPatch(MethodInfo method, HarmonyMethod prefix, HarmonyMethod postfix, string label)
+        {
+            if (method == null) return false;
+            // GetMethod on a derived tooltip returns inherited virtual methods with the
+            // derived type as ReflectedType. Harmony must receive the implementation from
+            // its declaring type (for example TooltipUI.Update), otherwise it rejects the
+            // target before the rest of the startup UI can be installed.
+            try
+            {
+                MethodInfo target = DeclaredImplementation(method);
+                Harmony.Patch(target, prefix, postfix);
+                return true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("gameplay presentation patch failed " + label + ": " + ModPackLog.Detail(e));
+                return false;
+            }
+        }
+
+        private static MethodInfo DeclaredImplementation(MethodInfo method)
+        {
+            if (method == null || method.DeclaringType == null || method.ReflectedType == method.DeclaringType)
+                return method;
+            Type[] parameters = Array.ConvertAll(method.GetParameters(), p => p.ParameterType);
+            MethodInfo declared = method.DeclaringType.GetMethod(method.Name,
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static
+                    | BindingFlags.DeclaredOnly, null, parameters, null);
+            return declared ?? method.GetBaseDefinition();
         }
 
         public static void RemoveAll()
@@ -804,6 +846,13 @@ namespace IFZ.ModPack
 
         public static string ExecuteSquad(string owner, object target, byte action)
         {
+            if (GameplayPersistence.NativeSaveInProgress)
+            {
+                const string saveRefusal = "房主正在存档，暂时不能改变世界状态。";
+                NetMenus.ActionFailed = true;
+                ModPackHud.SetStatus(saveRefusal, 8f);
+                return saveRefusal;
+            }
             LastActionResult = null;
             string refusal = null;
             if (!NetPatches.WorldAuthority || _config == null || !_config.Enabled) refusal = "操作系统当前不可用。";
@@ -847,6 +896,12 @@ namespace IFZ.ModPack
 
         public static string ExecuteRepair(string owner)
         {
+            if (GameplayPersistence.NativeSaveInProgress)
+            {
+                const string saveRefusal = "房主正在存档，暂时不能改变世界状态。";
+                ModPackHud.SetStatus(saveRefusal, 8f);
+                return saveRefusal;
+            }
             LastActionResult = null;
             string refusal = BaseDamagePatches.RepairFor(owner);
             if (refusal == null) LastActionResult = BaseDamagePatches.LastRepairBatch > 0

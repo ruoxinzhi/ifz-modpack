@@ -175,6 +175,25 @@ internal static class FullAuditVehicleRepairRegressionTests
             check("Vehicle repair: native saved repair creation remains available while the guest scene is loading",
                 Equals(Call("MutationPrefix"), true), "WorkSerializer requires InitRepairWork before baseline readiness");
             Set("CanSend", (Func<bool>)(() => true)); Set("GuestMode", (Func<bool>)(() => false)); NetCoop.Enter("p1");
+            FieldInfo saveConfig = typeof(GameplayPersistence).GetField("_config", Static);
+            object previousSaveConfig = saveConfig.GetValue(null);
+            try
+            {
+                saveConfig.SetValue(null, new ModPackConfig { Enabled = true });
+                GameplayPersistence.NativeSavePrefix();
+                string refusal = Execute(1, vehicle.Id);
+                check("Vehicle repair: direct native repair start is refused during an in-flight save",
+                    GameplayPersistence.NativeSaveInProgress && refusal != null && vehicle.Starts == 0
+                        && vehicle.RepairWork == null && ReferenceEquals(vehicle.Owner, group),
+                    "refusal=" + refusal + " starts=" + vehicle.Starts + " ownerRetained=" + ReferenceEquals(vehicle.Owner, group));
+            }
+            finally
+            {
+                if (GameplayPersistence.NativeSaveInProgress) GameplayPersistence.NativeSavedPostfix(false, null);
+                saveConfig.SetValue(null, previousSaveConfig);
+                vehicle.Owner = group; group.VehicleHandler.Vehicle = vehicle;
+                vehicle.RepairWork = null; vehicle.VehicleState = "Recovered"; vehicle.Starts = vehicle.Assigns = 0;
+            }
             string error = Execute(1, vehicle.Id);
             check("Vehicle repair: host performs the requesting colony's native repair and retains ownership after dismount",
                 error == null && vehicle.Starts == 1 && vehicle.Assigns == 1 && vehicle.Owner == null

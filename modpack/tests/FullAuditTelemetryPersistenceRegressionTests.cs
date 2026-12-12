@@ -31,6 +31,7 @@ internal static class FullAuditTelemetryPersistenceRegressionTests
         AcknowledgedLocalBacklogSurvivesRestart(check);
         PendingFilesMatchIdenticalEventsOneToOne(check);
         AcknowledgedErrorsRemainRateLimited(check);
+        DisabledUploadCannotStartAfterConfigurationReturns(check);
         ExpiredDiagnosticKeysAreReleased(check);
         SuppressedErrorsDoNotStartDiskWork(check);
         WarningHistoryCannotBeResetByOtherNames(check);
@@ -502,6 +503,39 @@ internal static class FullAuditTelemetryPersistenceRegressionTests
                 "firstEnabled=" + enabled + " enabledNow=" + Telemetry.Enabled + " targets=" + endpoints.Count);
             check("Telemetry config: reapply preserves session and captured diagnostic events",
                 Telemetry.SessionId == session && Telemetry.Queued == 1, "queued=" + Telemetry.Queued);
+        }
+    }
+
+    private static void DisabledUploadCannotStartAfterConfigurationReturns(Action<string, bool, string> check)
+    {
+        using (var fixture = new Fixture())
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            try
+            {
+                string endpoint = "http://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint).Port;
+                Telemetry.Boot(new List<string> { endpoint }, null, true);
+                MethodInfo prepare = typeof(Telemetry).GetMethod("PrepareUploadRequest", Private);
+                MethodInfo send = typeof(Telemetry).GetMethod("SendTo", Private);
+                if (prepare == null || send == null)
+                {
+                    check("Telemetry config: a request prepared before disable cannot start afterward",
+                        false, "upload request registration boundary is missing");
+                    return;
+                }
+
+                var request = (HttpWebRequest)prepare.Invoke(null, new object[] { endpoint });
+                Telemetry.Boot(new List<string>(), null, false);
+                bool sent = (bool)send.Invoke(null, new object[] { request, "{}" });
+                Task<TcpClient> accept = listener.AcceptTcpClientAsync();
+                bool arrived = accept.Wait(400);
+                check("Telemetry config: a request prepared before disable cannot start afterward",
+                    request != null && !sent && !arrived && !Telemetry.Enabled,
+                    "prepared=" + (request != null) + " sent=" + sent + " arrived=" + arrived
+                        + " enabled=" + Telemetry.Enabled);
+            }
+            finally { listener.Stop(); }
         }
     }
 

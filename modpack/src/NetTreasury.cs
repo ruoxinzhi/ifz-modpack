@@ -79,6 +79,17 @@ namespace IFZ.ModPack
             public readonly Dictionary<string, float> Ledger = new Dictionary<string, float>();
         }
 
+        [Serializable]
+        public sealed class PurseSnapshot
+        {
+            public bool Native;
+            public Dictionary<string, float> Resources = new Dictionary<string, float>(StringComparer.Ordinal);
+            public Dictionary<string, float> VirtualResources = new Dictionary<string, float>(StringComparer.Ordinal);
+            public Dictionary<string, List<float>> PhysicalExpirations = new Dictionary<string, List<float>>(StringComparer.Ordinal);
+            public Dictionary<string, List<float>> VirtualExpirations = new Dictionary<string, List<float>>(StringComparer.Ordinal);
+            public Dictionary<string, Dictionary<string, float>> PhysicalStats = new Dictionary<string, Dictionary<string, float>>(StringComparer.Ordinal);
+        }
+
         private static readonly Dictionary<string, Seat> Purses =
             new Dictionary<string, Seat>();
         private static string _current = NetCoop.DefaultOwner;
@@ -1028,6 +1039,9 @@ namespace IFZ.ModPack
             {
                 try
                 {
+                    float current = Convert.ToSingle(_getQuantity.Invoke(P.Container,
+                        new[] { Res(resource) }), CultureInfo.InvariantCulture);
+                    if (float.IsNaN(current) || float.IsInfinity(current) || current < amount) return false;
                     object ok = _tryRemove.Invoke(P.Container,
                         new object[] { Res(resource), amount, false });
                     return ok is bool && (bool)ok;
@@ -1210,6 +1224,12 @@ namespace IFZ.ModPack
         // -------------------------------------------------------- persistence
 
         private const string PurseFile = "purse.txt";
+        private static readonly string[] PurseStatNames =
+        {
+            "ResourcesProducedInLast24H", "ResourcesScavengedInLast24H",
+            "ResourcesUsedInLast24H", "ResourcesProducedPreviousDay",
+            "ResourcesScavengedPreviousDay", "ResourcesUsedPreviousDay"
+        };
 
         public static Dictionary<string, Dictionary<string, float>> CapturePurses()
         {
@@ -1229,6 +1249,434 @@ namespace IFZ.ModPack
                 return purses;
             }
             finally { Enter(keep); }
+        }
+
+        public static Dictionary<string, PurseSnapshot> CapturePurseStates()
+        {
+            var states = new Dictionary<string, PurseSnapshot>(StringComparer.Ordinal);
+            string keep = _current;
+            try
+            {
+                foreach (KeyValuePair<string, Seat> entry in Purses)
+                {
+                    if (entry.Value.Borrowed) continue;
+                    Enter(entry.Key);
+                    Seat seat = P;
+                    if (seat.Borrowed) continue;
+                    var state = new PurseSnapshot
+                    {
+                        Native = seat.Native && seat.Virtual != null,
+                        Resources = SnapshotContainer(seat, seat.Container),
+                        VirtualResources = seat.Native && seat.Virtual != null
+                            ? SnapshotContainer(seat, seat.Virtual)
+                            : new Dictionary<string, float>(StringComparer.Ordinal)
+                    };
+                    if (state.Native)
+                    {
+                        state.PhysicalExpirations = CaptureExpirations(seat.Container,
+                            "GetFoodRationsExpirations", "GetMeatRationsExpirations");
+                        state.VirtualExpirations = CaptureExpirations(seat.Virtual,
+                            "GetCorpsesRationsExpirations");
+                        state.PhysicalStats = CaptureStats(seat.Container);
+                    }
+                    states[entry.Key] = state;
+                }
+                return states;
+            }
+            finally { Enter(keep); }
+        }
+
+        public static void RestorePurseStates(Dictionary<string, PurseSnapshot> states)
+        {
+            if (states == null) return;
+            // Reject malformed or incompatible snapshots before any live seat can be
+            // created, cleared or removed by the mutation-failure cleanup below.
+            foreach (KeyValuePair<string, PurseSnapshot> entry in states)
+                ValidatePurseState(entry.Key, entry.Value);
+            states = PreparePurseRestoreTargets(states);
+            string keep = _current;
+            try
+            {
+                foreach (KeyValuePair<string, PurseSnapshot> entry in states)
+                {
+                    Enter(entry.Key);
+                    Seat seat = P;
+                    if (seat.Borrowed) continue;
+                    if (!entry.Value.Native)
+                    {
+                        foreach (KeyValuePair<string, float> resource in entry.Value.Resources)
+                            Set(resource.Key, resource.Value);
+                    }
+                    else if (seat.Native)
+                    {
+                        RestoreContainer(seat.Container, entry.Value.Resources);
+                        RestoreContainer(seat.Virtual, entry.Value.VirtualResources);
+                        RestoreExpirations(seat.Container, entry.Value.PhysicalExpirations,
+                            "res_food_rations", "res_meat");
+                        RestoreExpirations(seat.Virtual, entry.Value.VirtualExpirations,
+                            "virt_corpse");
+                        RestoreStats(seat.Container, entry.Value.PhysicalStats);
+                    }
+                    else
+                    {
+                        if (entry.Value.VirtualResources.Count > 0
+                            || (entry.Value.PhysicalExpirations != null && entry.Value.PhysicalExpirations.Count > 0)
+                            || (entry.Value.VirtualExpirations != null && entry.Value.VirtualExpirations.Count > 0))
+                            throw new InvalidDataException("Native purse state cannot be loaded without native containers");
+                        seat.Ledger.Clear();
+                        foreach (KeyValuePair<string, float> resource in entry.Value.Resources)
+                        {
+                            ValidateSavedResource(resource.Key, resource.Value);
+                            seat.Ledger[CanonicalId(resource.Key)] = resource.Value;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                ClearSidecarSeats();
+                throw;
+            }
+            finally { Enter(keep); }
+        }
+
+        private static void ValidatePurseState(string owner, PurseSnapshot state)
+        {
+            if (string.IsNullOrWhiteSpace(owner) || state == null || state.Resources == null
+                || state.VirtualResources == null || state.PhysicalExpirations == null
+                || state.VirtualExpirations == null || state.PhysicalStats == null)
+                throw new InvalidDataException("Invalid saved purse state");
+            foreach (KeyValuePair<string, float> item in state.Resources) ValidateSavedResource(item.Key, item.Value);
+            foreach (KeyValuePair<string, float> item in state.VirtualResources) ValidateSavedResource(item.Key, item.Value);
+            if (!state.Native)
+            {
+                if (state.VirtualResources.Count != 0 || state.PhysicalExpirations.Count != 0
+                    || state.VirtualExpirations.Count != 0 || state.PhysicalStats.Count != 0)
+                    throw new InvalidDataException("Ledger purse state contains native inventory data");
+                return;
+            }
+            ValidateExpirationGroup(state.PhysicalExpirations, state.Resources, "res_food_rations", "res_meat");
+            ValidateExpirationGroup(state.VirtualExpirations, state.VirtualResources, "virt_corpse");
+            ValidateStats(state.PhysicalStats);
+            if (_resourceIdType == null && !ResolveTypes())
+                throw new InvalidDataException("Native resource types unavailable");
+            ValidateNativeResources(state.Resources);
+            ValidateNativeResources(state.VirtualResources);
+            foreach (Dictionary<string, float> group in state.PhysicalStats.Values)
+                ValidateNativeResources(group);
+        }
+
+        private static void ValidateNativeResources(Dictionary<string, float> resources)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string id in resources.Keys)
+            {
+                string canonical = CanonicalId(id);
+                if (!Enum.IsDefined(_resourceIdType, canonical) || !seen.Add(canonical))
+                    throw new InvalidDataException("Invalid or duplicate native purse resource: " + id);
+            }
+        }
+
+        private static void ValidateExpirationGroup(Dictionary<string, List<float>> expirations,
+            Dictionary<string, float> resources, params string[] ids)
+        {
+            if (expirations.Count != ids.Length)
+                throw new InvalidDataException("Invalid purse expiration resource group");
+            foreach (string id in ids)
+            {
+                List<float> buckets;
+                if (!expirations.TryGetValue(id, out buckets) || buckets == null || buckets.Count == 0)
+                    throw new InvalidDataException("Purse expiration buckets missing: " + id);
+                float total = 0f;
+                foreach (float bucket in buckets)
+                {
+                    if (float.IsNaN(bucket) || float.IsInfinity(bucket) || bucket < 0f)
+                        throw new InvalidDataException("Invalid purse expiration quantity: " + id);
+                    total += bucket;
+                }
+                float balance;
+                resources.TryGetValue(id, out balance);
+                if (Math.Abs(total - balance) > Math.Max(0.01f, balance * 0.0001f))
+                    throw new InvalidDataException("Purse expiration buckets do not match balance: " + id);
+            }
+        }
+
+        private static void ValidateStats(Dictionary<string, Dictionary<string, float>> stats)
+        {
+            if (stats.Count != PurseStatNames.Length)
+                throw new InvalidDataException("Invalid saved purse statistics groups");
+            foreach (string name in PurseStatNames)
+            {
+                Dictionary<string, float> values;
+                if (!stats.TryGetValue(name, out values) || values == null)
+                    throw new InvalidDataException("Saved purse statistics missing: " + name);
+                foreach (KeyValuePair<string, float> item in values) ValidateSavedResource(item.Key, item.Value);
+            }
+        }
+
+        private static Dictionary<string, PurseSnapshot> PreparePurseRestoreTargets(Dictionary<string, PurseSnapshot> states)
+        {
+            var prepared = new Dictionary<string, PurseSnapshot>(StringComparer.Ordinal);
+            object probe = null;
+            try
+            {
+                foreach (KeyValuePair<string, PurseSnapshot> entry in states)
+                {
+                    prepared[entry.Key] = entry.Value;
+                    if (!entry.Value.Native) continue;
+                    Seat seat;
+                    Purses.TryGetValue(entry.Key, out seat);
+                    if (seat != null && seat.Borrowed) continue;
+                    object physical, virtualResources;
+                    if (seat != null)
+                    {
+                        if (!seat.Native)
+                            throw new InvalidDataException("Native purse state cannot be loaded without native containers");
+                        physical = seat.Container; virtualResources = seat.Virtual;
+                    }
+                    else
+                    {
+                        if (probe == null)
+                        {
+                            if (!ResolveTypes()) throw new InvalidDataException("Native purse restore API unavailable");
+                            string why;
+                            probe = NewContainer(_containerType, out why);
+                            if (probe == null)
+                                throw new InvalidDataException("Native purse restore container unavailable: " + why);
+                        }
+                        // Both native stores use the same configuration and constructor.
+                        physical = virtualResources = probe;
+                    }
+                    var state = new PurseSnapshot
+                    {
+                        Native = true,
+                        Resources = entry.Value.Resources,
+                        VirtualResources = entry.Value.VirtualResources,
+                        PhysicalExpirations = AdaptExpirationTarget(physical, entry.Value.PhysicalExpirations),
+                        VirtualExpirations = AdaptExpirationTarget(virtualResources, entry.Value.VirtualExpirations),
+                        PhysicalStats = entry.Value.PhysicalStats
+                    };
+                    ValidateExpirationGroup(state.PhysicalExpirations, state.Resources, "res_food_rations", "res_meat");
+                    ValidateExpirationGroup(state.VirtualExpirations, state.VirtualResources, "virt_corpse");
+                    ValidateStatsTarget(physical);
+                    prepared[entry.Key] = state;
+                }
+                return prepared;
+            }
+            finally { DetachContainer(probe); }
+        }
+
+        private static Dictionary<string, List<float>> AdaptExpirationTarget(object container,
+            Dictionary<string, List<float>> expirations)
+        {
+            if (container == null || _getQuantity == null || _tryRemove == null || (_forceAdd ?? _add) == null)
+                throw new InvalidDataException("Native purse restore API unavailable");
+            MethodInfo load = container.GetType().GetMethod("LoadResourceExpirations",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null,
+                new[] { _resourceIdType, typeof(List<float>) }, null);
+            if (load == null) throw new InvalidDataException("Purse expiration restore API unavailable");
+            var adapted = new Dictionary<string, List<float>>(StringComparer.Ordinal);
+            foreach (KeyValuePair<string, List<float>> entry in expirations)
+            {
+                string name = entry.Key == "res_food_rations" ? "GetFoodRationsExpirations"
+                    : entry.Key == "res_meat" ? "GetMeatRationsExpirations" : "GetCorpsesRationsExpirations";
+                MethodInfo getter = container.GetType().GetMethod(name,
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                var current = getter == null ? null : getter.Invoke(container, null) as IEnumerable<float>;
+                int count = current == null ? 0 : new List<float>(current).Count;
+                if (count == 0) throw new InvalidDataException("Purse expiration target is unavailable: " + entry.Key);
+                var buckets = new List<float>(new float[count]);
+                // Indices are remaining expiration cycles. A new profile may shorten
+                // that limit, but must never extend an existing resource's lifetime.
+                for (int i = 0; i < entry.Value.Count; i++)
+                    buckets[Math.Min(i, count - 1)] += entry.Value[i];
+                adapted[entry.Key] = buckets;
+            }
+            return adapted;
+        }
+
+        private static void ValidateStatsTarget(object container)
+        {
+            if (container.GetType().GetMethod("AddResourceStat",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance) == null)
+                throw new InvalidDataException("Purse statistics restore API unavailable");
+            foreach (string name in PurseStatNames)
+            {
+                PropertyInfo property = container.GetType().GetProperty(name,
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                object values = property == null ? null : property.GetValue(container, null);
+                if (values == null || values.GetType().GetMethod("Clear", Type.EmptyTypes) == null)
+                    throw new InvalidDataException("Purse statistics clear API unavailable: " + name);
+            }
+        }
+
+        private static Dictionary<string, Dictionary<string, float>> CaptureStats(object container)
+        {
+            var result = new Dictionary<string, Dictionary<string, float>>(StringComparer.Ordinal);
+            foreach (string name in PurseStatNames)
+            {
+                PropertyInfo property = container.GetType().GetProperty(name,
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (property == null) throw new InvalidDataException("Purse statistics reader unavailable: " + name);
+                var group = new Dictionary<string, float>(StringComparer.Ordinal);
+                object raw = property.GetValue(container, null);
+                System.Collections.IEnumerable values = raw as System.Collections.IEnumerable;
+                if (values == null) throw new InvalidDataException("Invalid purse statistics: " + name);
+                foreach (object pair in values)
+                {
+                    Type type = pair.GetType();
+                    string id = Convert.ToString(type.GetProperty("Key").GetValue(pair, null), CultureInfo.InvariantCulture);
+                    float amount = Convert.ToSingle(type.GetProperty("Value").GetValue(pair, null), CultureInfo.InvariantCulture);
+                    ValidateSavedResource(id, amount); group[id] = amount;
+                }
+                result[name] = group;
+            }
+            return result;
+        }
+
+        private static void RestoreStats(object container, Dictionary<string, Dictionary<string, float>> stats)
+        {
+            ValidateStats(stats);
+            MethodInfo add = container.GetType().GetMethod("AddResourceStat",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            if (add == null) throw new InvalidDataException("Purse statistics restore API unavailable");
+            foreach (KeyValuePair<string, Dictionary<string, float>> group in stats)
+            {
+                PropertyInfo property = container.GetType().GetProperty(group.Key,
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (property == null) throw new InvalidDataException("Purse statistics target unavailable: " + group.Key);
+                object values = property.GetValue(container, null);
+                MethodInfo clear = values == null ? null : values.GetType().GetMethod("Clear", Type.EmptyTypes);
+                if (clear == null) throw new InvalidDataException("Purse statistics clear API unavailable: " + group.Key);
+                clear.Invoke(values, null);
+                foreach (KeyValuePair<string, float> item in group.Value)
+                    add.Invoke(container, new[] { values, Res(item.Key), (object)item.Value });
+            }
+        }
+
+        private static Dictionary<string, float> SnapshotContainer(Seat seat, object container)
+        {
+            var snapshot = new Dictionary<string, float>(StringComparer.Ordinal);
+            var ids = new HashSet<string>(Ids, StringComparer.Ordinal);
+            Type resourceType = _resourceIdType ?? ReflectionUtil.FindType("Gameplay.GameResources.ResourceID");
+            if (resourceType != null)
+                foreach (string id in Enum.GetNames(resourceType)) ids.Add(id);
+            foreach (string id in seat.Ledger.Keys) ids.Add(id);
+            foreach (string id in ids)
+            {
+                float quantity;
+                if (seat.Native)
+                {
+                    if (container == null || _getQuantity == null)
+                        throw new InvalidDataException("Native purse container is unavailable");
+                    quantity = Convert.ToSingle(_getQuantity.Invoke(container, new[] { Res(id) }),
+                        CultureInfo.InvariantCulture);
+                }
+                else
+                {
+                    seat.Ledger.TryGetValue(id, out quantity);
+                }
+                ValidateSavedResource(id, quantity);
+                snapshot[id] = quantity;
+            }
+            return snapshot;
+        }
+
+        private static Dictionary<string, List<float>> CaptureExpirations(object container, params string[] getters)
+        {
+            var result = new Dictionary<string, List<float>>(StringComparer.Ordinal);
+            for (int i = 0; i < getters.Length; i++)
+            {
+                string resource = getters[i] == "GetFoodRationsExpirations" ? "res_food_rations"
+                    : getters[i] == "GetMeatRationsExpirations" ? "res_meat" : "virt_corpse";
+                MethodInfo getter = container == null ? null : container.GetType().GetMethod(getters[i],
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (getter == null || getter.GetParameters().Length != 0)
+                    throw new InvalidDataException("Purse expiration reader unavailable: " + getters[i]);
+                object raw = getter.Invoke(container, null);
+                var values = raw as IEnumerable<float>;
+                if (values == null) throw new InvalidDataException("Invalid purse expiration data: " + resource);
+                List<float> buckets = new List<float>(values);
+                float sum = 0f;
+                foreach (float bucket in buckets)
+                {
+                    if (float.IsNaN(bucket) || float.IsInfinity(bucket) || bucket < 0f)
+                        throw new InvalidDataException("Invalid purse expiration quantity: " + resource);
+                    sum += bucket;
+                }
+                float balance = Convert.ToSingle(_getQuantity.Invoke(container, new[] { Res(resource) }),
+                    CultureInfo.InvariantCulture);
+                if (Math.Abs(sum - balance) > Math.Max(0.01f, balance * 0.0001f))
+                    throw new InvalidDataException("Purse expiration buckets do not match balance: " + resource);
+                result[resource] = buckets;
+            }
+            return result;
+        }
+
+        private static void RestoreContainer(object container, Dictionary<string, float> resources)
+        {
+            if (container == null || _resourceIdType == null || _getQuantity == null || _tryRemove == null)
+                throw new InvalidDataException("Native purse restore API unavailable");
+            foreach (string id in Enum.GetNames(_resourceIdType))
+            {
+                float current = Convert.ToSingle(_getQuantity.Invoke(container, new[] { Res(id) }),
+                    CultureInfo.InvariantCulture);
+                if (current <= 0f) continue;
+                object removed = _tryRemove.Invoke(container,
+                    new[] { Res(id), (object)current, (object)true });
+                if (removed is bool && !(bool)removed)
+                    throw new InvalidOperationException("Could not clear native purse resource " + id);
+            }
+            MethodInfo deposit = _forceAdd ?? _add;
+            if (deposit == null) throw new InvalidDataException("Native purse deposit API unavailable");
+            foreach (KeyValuePair<string, float> resource in resources)
+            {
+                ValidateSavedResource(resource.Key, resource.Value);
+                string id = CanonicalId(resource.Key);
+                object result = deposit.Invoke(container, new[]
+                {
+                    Res(id), (object)resource.Value,
+                    Enum.ToObject(deposit.GetParameters()[2].ParameterType, 0)
+                });
+                if (result is bool && !(bool)result)
+                    throw new InvalidOperationException("Could not restore native purse resource " + id);
+            }
+        }
+
+        private static void RestoreExpirations(object container,
+            Dictionary<string, List<float>> expirations, params string[] required)
+        {
+            if (expirations == null)
+                throw new InvalidDataException("Native purse expiration data is missing");
+            MethodInfo load = container == null ? null : container.GetType().GetMethod("LoadResourceExpirations",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            if (load == null || load.GetParameters().Length != 2)
+                throw new InvalidDataException("Purse expiration restore API unavailable");
+            foreach (string id in required)
+            {
+                List<float> buckets;
+                if (!expirations.TryGetValue(id, out buckets) || buckets == null)
+                    throw new InvalidDataException("Purse expiration buckets missing: " + id);
+                float sum = 0f;
+                foreach (float bucket in buckets)
+                {
+                    if (float.IsNaN(bucket) || float.IsInfinity(bucket) || bucket < 0f)
+                        throw new InvalidDataException("Invalid purse expiration quantity: " + id);
+                    sum += bucket;
+                }
+                float balance = Convert.ToSingle(_getQuantity.Invoke(container, new[] { Res(id) }),
+                    CultureInfo.InvariantCulture);
+                if (Math.Abs(sum - balance) > Math.Max(0.01f, balance * 0.0001f))
+                    throw new InvalidDataException("Purse expiration buckets do not match balance: " + id);
+                load.Invoke(container, new object[] { Res(id), buckets });
+            }
+        }
+
+        private static void ValidateSavedResource(string id, float quantity)
+        {
+            if (string.IsNullOrWhiteSpace(id) || float.IsNaN(quantity)
+                || float.IsInfinity(quantity) || quantity < 0f)
+                throw new InvalidDataException("Invalid saved purse resource quantity");
         }
 
         public static void RestorePurses(Dictionary<string, Dictionary<string, float>> purses)

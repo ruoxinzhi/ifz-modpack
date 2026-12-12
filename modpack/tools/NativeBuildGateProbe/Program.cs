@@ -121,7 +121,30 @@ internal static class Program
         VehicleNativeContracts.Verify(game);
         AreaNativeContracts.Verify(game);
         PopulationNativeContracts.Verify(game);
+        VerifyPresentationHooks(game, mod);
         return 0;
+    }
+
+    private static void VerifyPresentationHooks(Assembly game, Assembly mod)
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        Type worker = game.GetType("UI.Tooltips.WorkerTooltip", true);
+        Type tooltip = game.GetType("UI.Tooltips.TooltipUI", true);
+        MethodInfo inherited = worker.GetMethod("Update", instance, null, Type.EmptyTypes, null);
+        MethodInfo declared = tooltip.GetMethod("Update", instance | BindingFlags.DeclaredOnly, null, Type.EmptyTypes, null);
+        MethodInfo resolve = mod.GetType("IFZ.ModPack.GameplayPresentation", true)
+            .GetMethod("DeclaredImplementation", BindingFlags.Static | BindingFlags.NonPublic);
+        MethodInfo target = resolve?.Invoke(null, new object[] { inherited }) as MethodInfo;
+        if (inherited == null || declared == null || target == null || target.ReflectedType != target.DeclaringType
+            || target.DeclaringType != tooltip || target.MetadataToken != declared.MetadataToken
+            || PatchProcessor.GetOriginalInstructions(target, out _).Count == 0)
+            throw new InvalidDataException("worker cursor hook must use the declared native TooltipUI.Update implementation");
+        MethodInfo hide = worker.GetMethod("Hide", instance, null, new[] { typeof(bool) }, null);
+        MethodInfo resolvedHide = resolve.Invoke(null, new object[] { hide }) as MethodInfo;
+        if (resolvedHide == null || resolvedHide.DeclaringType != worker || resolvedHide.ReflectedType != worker
+            || resolvedHide.MetadataToken != hide.MetadataToken)
+            throw new InvalidDataException("declared native worker override must not be replaced by TooltipUI.Hide");
+        Console.WriteLine("PASS native presentation startup: inherited cursor hook uses its declaring method and worker override is retained");
     }
 
     private static void VerifyNativeConstruction(Assembly game)

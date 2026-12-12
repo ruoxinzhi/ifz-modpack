@@ -32,6 +32,7 @@ namespace IFZ.ModPack
     {
         private const string DllName = "IFZ.ModPack.dll";
         private const string ScriptName = "apply-update.cmd";
+        private const string TargetName = "target.txt";
         private const string SkipFile = "skipped.txt";
         private const long MaxDownloadBytes = 24L * 1024 * 1024;
         private const long MaxDllBytes = 8L * 1024 * 1024;
@@ -70,6 +71,8 @@ namespace IFZ.ModPack
         private static bool _playerAsked;  // 玩家点过「现在下载」：失败必须告诉他
         private static bool _cleaned;      // 退出收尾只做一次，热重载不能删掉已下载的包
         private static int _busy;          // 后台线程互斥
+        internal static Func<string> ActiveAssemblyLocation = delegate
+        { return typeof(ModPackInfo).Assembly.Location; };
         private static string _remote = "";
         private static string _assetName = "";
         private static string _assetUrl = "";
@@ -79,7 +82,7 @@ namespace IFZ.ModPack
         private sealed class Work
         {
             internal int Generation;
-            internal string Repo, Remote, AssetName, AssetUrl, Directory;
+            internal string Repo, Remote, AssetName, AssetUrl, Directory, InstallTarget;
             internal long Bytes;
         }
 
@@ -495,7 +498,20 @@ namespace IFZ.ModPack
             {
                 if (!_booted || !_enabled || _state == 2 || _state == 3) return;
                 if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0) return;
-                work = CaptureWork(); _state = 2; _playerAsked = true;
+                try
+                {
+                    work = CaptureWork();
+                    work.InstallTarget = InstallTargetRelativePath(EmbeddedResources.GameRoot(),
+                        ActiveAssemblyLocation());
+                }
+                catch (Exception e)
+                {
+                    _error = "无法确定当前安装位置：" + ModPackLog.Detail(e);
+                    _state = 4; _playerAsked = true;
+                    Interlocked.Exchange(ref _busy, 0);
+                    return;
+                }
+                _state = 2; _playerAsked = true;
             }
             Thread t = new Thread(delegate() { DownloadWorker(work); });
             t.IsBackground = true;
@@ -533,7 +549,7 @@ namespace IFZ.ModPack
                     string staged = Path.Combine(dir, "staged");
                     Directory.CreateDirectory(staged);
                     File.Copy(candidate, Path.Combine(staged, DllName), true);
-                    WriteApplyScript(dir);
+                    WriteApplyScript(dir, work.InstallTarget);
                     using (Process installer = LaunchInstaller(dir)) { }
                     _bytes = work.Bytes;
                     _state = 3;
@@ -613,22 +629,27 @@ namespace IFZ.ModPack
         /// 写成纯 ASCII——中文用户名/中文安装目录不会让批处理乱码，游戏文件夹改过名
         /// 也不受影响（数据目录按 *_Data 现找）。
         /// </summary>
-        internal static string ApplyScript()
+        internal static string ApplyScript(string targetRelativePath)
         {
+            targetRelativePath = ValidateTargetRelativePath(targetRelativePath);
             return string.Join("\r\n", new[]
             {
                 "@echo off",
                 "setlocal DisableDelayedExpansion",
-                "rem IFZ.ModPack updater: waits for the game to exit, then swaps the dll.",
-                "rem Every path is relative to this file, so a renamed game folder still works.",
+                "rem IFZ.ModPack updater: waits for the game to exit, then swaps the loaded dll.",
+                "rem The selected loader target is stored beside the staged assembly.",
                 "set \"ROOT=%~dp0..\\..\"",
                 "set \"STAGE=%~dp0staged\\" + DllName + "\"",
+                "set \"TARGETFILE=%~dp0" + TargetName + "\"",
                 "set \"RESULT=%~dp0last-result.txt\"",
                 "set \"DST=\"",
-                "if exist \"%ROOT%\\Infection Free Zone_Data\\Managed\" "
-                    + "set \"DST=%ROOT%\\Infection Free Zone_Data\\Managed\\" + DllName + "\"",
-                "if not defined DST for /d %%D in (\"%ROOT%\\*_Data\") do "
-                    + "if exist \"%%~fD\\Managed\" set \"DST=%%~fD\\Managed\\" + DllName + "\"",
+                "set \"RELDST=\"",
+                "if not exist \"%TARGETFILE%\" goto nodst",
+                "set \"RELDST=%IFZ_UPDATE_TARGET%\"",
+                "if not defined RELDST goto nodst",
+                "set \"DST=%ROOT%\\%RELDST%\"",
+                "for %%F in (\"%DST%\") do set \"DSTDIR=%%~dpF\"",
+                "if not exist \"%DSTDIR%\" goto nodst",
                 "if not exist \"%STAGE%\" goto nostage",
                 "if not defined DST goto nodst",
                 "set /a N=0",
@@ -657,11 +678,44 @@ namespace IFZ.ModPack
             });
         }
 
-        private static void WriteApplyScript(string dir)
+        internal static string InstallTargetRelativePath(string gameRoot, string assemblyPath)
+        {
+            if (string.IsNullOrWhiteSpace(gameRoot) || string.IsNullOrWhiteSpace(assemblyPath))
+                throw new InvalidDataException("The active mod assembly path is unavailable");
+            string root = Path.GetFullPath(gameRoot).TrimEnd(Path.DirectorySeparatorChar,
+                Path.AltDirectorySeparatorChar);
+            string assembly = Path.GetFullPath(assemblyPath);
+            if (!string.Equals(Path.GetFileName(assembly), DllName, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("The active assembly is not " + DllName);
+            string prefix = root + Path.DirectorySeparatorChar;
+            if (!assembly.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("The active assembly is outside the game directory");
+            return ValidateTargetRelativePath(assembly.Substring(prefix.Length));
+        }
+
+        private static string ValidateTargetRelativePath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || Path.IsPathRooted(path)
+                || path.IndexOf('"') >= 0 || path.IndexOf('\r') >= 0 || path.IndexOf('\n') >= 0)
+                throw new InvalidDataException("Invalid updater target path");
+            string normalized = path.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
+            string[] segments = normalized.Split(Path.DirectorySeparatorChar);
+            for (int i = 0; i < segments.Length; i++)
+                if (segments[i].Length == 0 || segments[i] == "." || segments[i] == ".."
+                    || segments[i].IndexOf(':') >= 0)
+                    throw new InvalidDataException("Invalid updater target path");
+            if (!string.Equals(segments[segments.Length - 1], DllName, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Updater target must name " + DllName);
+            return string.Join("\\", segments);
+        }
+
+        private static void WriteApplyScript(string dir, string targetRelativePath)
         {
             string path = Path.Combine(dir, ScriptName);
+            File.WriteAllText(Path.Combine(dir, TargetName),
+                ValidateTargetRelativePath(targetRelativePath), new UTF8Encoding(false));
             // ASCII：批处理按本地代码页读文件，写中文注释只会读出乱码。
-            File.WriteAllText(path, ApplyScript(), new ASCIIEncoding());
+            File.WriteAllText(path, ApplyScript(targetRelativePath), new ASCIIEncoding());
         }
 
         private static Process LaunchInstaller(string dir)
@@ -673,6 +727,10 @@ namespace IFZ.ModPack
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
             psi.WorkingDirectory = dir;
+            string targetFile = Path.Combine(dir, TargetName);
+            if (!File.Exists(targetFile)) throw new FileNotFoundException("更新目标记录不存在", targetFile);
+            psi.EnvironmentVariables["IFZ_UPDATE_TARGET"] =
+                ValidateTargetRelativePath(File.ReadAllText(targetFile, Encoding.UTF8));
             Process installer = Process.Start(psi);
             if (installer == null) throw new IOException("更新安装进程未能启动");
             return installer;

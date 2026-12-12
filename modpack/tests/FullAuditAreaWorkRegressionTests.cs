@@ -583,6 +583,28 @@ internal static class FullAuditAreaWorkRegressionTests
         check("Native area: guest workforce edits submit intent and await host state",Sent.Count==1&&work.Workers.Count==2,"sent="+Sent.Count+" workers="+work.Workers.Count);
         panel._work=foreign;Call("WorkforcePrefix",panel,typeof(NativePanel).GetMethod("Add"),new object[0]);
         check("Native area: native controls refuse workforce edits for a different seat",Sent.Count==1&&foreign.Workers.Count==0,"sent="+Sent.Count);
+
+        Guest=false; panel._work=work;
+        FieldInfo saveConfig=typeof(GameplayPersistence).GetField("_config",Static);object previousConfig=saveConfig.GetValue(null);
+        try
+        {
+            saveConfig.SetValue(null,new ModPackConfig{Enabled=true});GameplayPersistence.NativeSavePrefix();
+            int workersBefore=work.Workers.Count,createdBefore=Controller.Created,tasksBefore=Controller._areaWorks.Count;
+            var panelRoute=new NativeAreaPanel{_areaWork=work};panelRoute.Cancel();
+            Call("WorkforcePrefix",panel,typeof(NativePanel).GetMethod("RemoveAllWorkers"),new object[0]);
+            Gatherable createTarget=Object(27004,31);Area blockedCreate=Controller.CreateAreaWork(wood,new List<Child>{createTarget.Work},0,false);
+            check("Native area: an in-flight save rejects native area creation, cancellation and workforce mutations",
+                GameplayPersistence.NativeSaveInProgress&&blockedCreate==null&&work.Workers.Count==workersBefore
+                    &&!work.IsDone&&Controller.Created==createdBefore&&Controller._areaWorks.Count==tasksBefore
+                    &&!createTarget.IsInAreaWork,
+                "saveActive="+GameplayPersistence.NativeSaveInProgress+" workers="+work.Workers.Count+" tasks="+Controller._areaWorks.Count);
+            GameplayPersistence.NativeSavedPostfix(false,null);
+        }
+        finally
+        {
+            if(GameplayPersistence.NativeSaveInProgress)GameplayPersistence.NativeSavedPostfix(false,null);
+            saveConfig.SetValue(null,previousConfig);
+        }
     }
     private static void CancellationControls(Action<string,bool,string> check,TypeData wood)
     {

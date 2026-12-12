@@ -167,6 +167,17 @@ internal static class FullAuditUiLifecycleRegressionTests
         public void ChangeWindowState() { }
     }
 
+    private class StartupTooltipBase
+    {
+        public virtual void Update() { }
+    }
+
+    private sealed class StartupWorkerTooltip : StartupTooltipBase
+    {
+        public void Show(Gameplay.Units.Characters.Character worker) { }
+        public void Hide(bool canShowLog = true) { }
+    }
+
     private static void GlobalDisableTitle(Action<string, bool, string> check)
     {
         Type[] owners = { typeof(MenuInject), typeof(NativeMount), typeof(NativeSkin) };
@@ -207,6 +218,66 @@ internal static class FullAuditUiLifecycleRegressionTests
             var button = (NativeButton)entry.AddComponent(typeof(NativeButton));
             button.Initialize(entry, "native feedback", original);
             var menu = new TitleMenu(button, (UiRect)surface.transform);
+            Directory.CreateDirectory(Path.Combine(temporary, "Game_Data"));
+            Directory.CreateDirectory(Path.Combine(temporary, ModPackInfo.ConfigFolder));
+            UnityEngine.Application.dataPath = Path.Combine(temporary, "Game_Data");
+            File.WriteAllText(ModPackConfig.ConfigPath, "{\"Enabled\":false}");
+            var startupConfig = new ModPackConfig();
+            startupConfig.Update.Enabled = false;
+            startupConfig.Telemetry.Enabled = false;
+            startupConfig.Multiplayer.Enabled = false;
+            var runner = new ModPackRunner();
+            typeof(ModPackRunner).GetField("_config", Instance).SetValue(runner, startupConfig);
+            // Prime framework assemblies loaded by unrelated startup modules before
+            // installing the aliases; ReflectionUtil invalidates its cache on assembly load.
+            MethodInfo applyAll = typeof(ModPackRunner).GetMethod("ApplyAll", Instance);
+            applyAll.Invoke(runner, null);
+            runner.Reload();
+            foreach (var pair in aliases) types[pair.Key] = pair.Value;
+            assemblyCount.SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
+            typeof(ModPackRunner).GetField("_config", Instance).SetValue(runner, startupConfig);
+            types["UI.Tooltips.WorkerTooltip"] = typeof(StartupWorkerTooltip);
+            Func<MethodBase, Exception> oldFailure = HarmonyLib.Harmony.PatchFailure;
+            Exception startupFailure = null;
+            int startupHookFailures = 0, startupLogStart = UnityEngine.Debug.Messages.Count;
+            try
+            {
+                HarmonyLib.Harmony.PatchFailure = method =>
+                {
+                    // Test-only aliases live in ReflectionUtil's assembly-count cache. A
+                    // Harmony dependency may load lazily while ApplyAll walks the layers,
+                    // so re-prime the fake game's reflected types at each patch boundary.
+                    foreach (var pair in aliases) types[pair.Key] = pair.Value;
+                    types["UI.Tooltips.WorkerTooltip"] = typeof(StartupWorkerTooltip);
+                    assemblyCount.SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
+                    if (method.DeclaringType != typeof(StartupTooltipBase)
+                        && !(method.DeclaringType == typeof(Gameplay.Units.Spawning.SwarmSpawner)
+                            && method.Name == "OnHourChanged")) return null;
+                    startupHookFailures++;
+                    return new InvalidOperationException("native " + method.DeclaringType.Name + " startup failure");
+                };
+                try { applyAll.Invoke(runner, null); }
+                catch (TargetInvocationException e) { startupFailure = e.InnerException ?? e; }
+                if (startupFailure == null) MenuInject.ShowPanelPostfix(menu);
+                check("UI startup: a failed mechanics hook is retired while combat and the title entry continue",
+                    startupFailure == null && startupHookFailures == 3 && !GameplayPatches.Applied
+                        && CombatPatches.Applied && MenuInject.Applied && MenuInject.EntryTaken
+                        && button.Caption == "联机模式" && entry.activeSelf,
+                    "startup exception=" + (startupFailure == null ? "none" : startupFailure.ToString())
+                        + " rejected=" + startupHookFailures + " gameplay=" + GameplayPatches.Applied
+                        + " combat=" + CombatPatches.Applied + " applied=" + MenuInject.Applied
+                        + " entry=" + MenuInject.EntryTaken
+                        + " diagnostics=" + string.Join("; ", UnityEngine.Debug.Messages.Skip(startupLogStart)
+                            .Where(line => line.Contains("menu ") || line.Contains("presentation patch"))));
+            }
+            finally
+            {
+                HarmonyLib.Harmony.PatchFailure = oldFailure;
+                types["UI.Tooltips.WorkerTooltip"] = null;
+                runner.Reload();
+                foreach (var pair in aliases) types[pair.Key] = pair.Value;
+                assemblyCount.SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
+            }
             FieldInfo tab = typeof(MenuInject).GetField("_selectedTitleTab", Hidden);
             tab.SetValue(null, Enum.Parse(tab.FieldType, "Host"));
             typeof(MenuInject).GetField("_root", Hidden).SetValue(null, null);
@@ -216,10 +287,6 @@ internal static class FullAuditUiLifecycleRegressionTests
                 && HarmonyLib.Harmony.CountFor("ifz.modpack.menu") >= 2;
             var root = typeof(MenuInject).GetField("_root", Hidden).GetValue(null) as UiGo;
 
-            Directory.CreateDirectory(Path.Combine(temporary, "Game_Data"));
-            Directory.CreateDirectory(Path.Combine(temporary, ModPackInfo.ConfigFolder));
-            UnityEngine.Application.dataPath = Path.Combine(temporary, "Game_Data");
-            File.WriteAllText(ModPackConfig.ConfigPath, "{\"Enabled\":false}");
             new ModPackRunner().Reload();
             check("Full audit UI lifecycle: global disable restores the native title listener and label",
                 active && ReferenceEquals(button.Listener, original) && button.Caption == "native feedback"

@@ -190,6 +190,8 @@ namespace IFZ.ModPack
         public static bool CreatePrefix(object __instance, object[] __args, ref object __result, out object __state)
         {
             __state = null; if (!Enabled()) return true;
+            if (GameplayPersistence.NativeSaveInProgress)
+            { Notify("房主正在存档，暂时不能改变世界状态。"); __result = null; return false; }
             if (__args == null || __args.Length != 4) throw new InvalidOperationException("区域任务原生接口不匹配");
             IList works = __args[1] as IList;
             if (_mirror == 0 && IsGuest())
@@ -321,7 +323,10 @@ namespace IFZ.ModPack
         }
         public static bool CancelPrefix(object __instance)
         {
-            if (!Enabled() || _mirror > 0 || !IsGuest()) return true;
+            if (!Enabled() || _mirror > 0) return true;
+            if (GameplayPersistence.NativeSaveInProgress)
+            { Notify("房主正在存档，暂时不能改变世界状态。"); return false; }
+            if (!IsGuest()) return true;
             Record record = ForWork(__instance); if (record == null) return true;
             if (MySeat == null || MySeat() != record.State.Owner) { Notify("只能取消自己安排的区域任务。"); return false; }
             if (CanSend == null || !CanSend() || Submit == null) { Notify("世界尚未同步，取消任务没有发出。"); return false; }
@@ -329,7 +334,10 @@ namespace IFZ.ModPack
         }
         public static bool CancelUiPrefix(object __instance)
         {
-            if(!Enabled())return true;Record record=ForWork(GameBridge.Member(__instance,"_areaWork"));
+            if(!Enabled())return true;
+            if (GameplayPersistence.NativeSaveInProgress)
+            { Notify("房主正在存档，暂时不能改变世界状态。"); return false; }
+            Record record=ForWork(GameBridge.Member(__instance,"_areaWork"));
             if(record==null)
             {if(!IsGuest())return true;Notify("这项区域任务尚未同步，请等待房主的任务状态。");return false;}
             if(MySeat!=null&&MySeat()==record.State.Owner)return true;
@@ -409,6 +417,7 @@ namespace IFZ.ModPack
         }
         public static string Execute(Intent intent)
         {
+            if (GameplayPersistence.NativeSaveInProgress) return "房主正在存档，暂时不能改变世界状态。";
             if (!Enabled() || IsGuest()) return "区域任务只能由房主执行";
             if (intent == null || intent.Kind < Create || intent.Kind > Workforce || intent.Key.Length > 128
                 || intent.Type.Length > 128 || intent.Resource.Length > 128) return "无效的区域任务";
@@ -736,6 +745,8 @@ namespace IFZ.ModPack
         {
             if (!Enabled()) return true; object work = GameBridge.Member(panel, "_work"); Record record = ForWork(work);
             if (record == null) return true;
+            if (GameplayPersistence.NativeSaveInProgress)
+            { Notify("房主正在存档，暂时不能改变世界状态。"); return false; }
             if (original.Name == "OnPriorityPressed" && (args == null || args.Length < 2 || !Equals(args[1], true))) return true;
             if (MySeat == null || MySeat() != record.State.Owner) { Notify("只能安排自己区域任务的居民。"); return false; }
             string name = original.Name; byte kind = name == "Add" ? NetWorkOrders.Add : name == "Remove" ? NetWorkOrders.Remove

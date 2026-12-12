@@ -127,6 +127,28 @@ internal static class FullAuditGuestAuthorityRegressionTests
                     && GameBridge.ResourceQuantity("res_food_rations") == 60f
                     && NetCoop.Holdings(fixture.Owner, "res_food_rations") == 10f, "amount=" + amount + " ack=" + invalid);
             }
+
+            FieldInfo saveConfig = typeof(GameplayPersistence).GetField("_config", Hidden);
+            object previousConfig = saveConfig.GetValue(null);
+            try
+            {
+                saveConfig.SetValue(null, new ModPackConfig { Enabled = true });
+                GameplayPersistence.NativeSavePrefix();
+                bool savePending = GameplayPersistence.NativeSaveInProgress;
+                float hostBeforeSaveGift = GameBridge.ResourceQuantity("res_food_rations");
+                float guestBeforeSaveGift = NetCoop.Holdings(fixture.Owner, "res_food_rations");
+                bool rewardDeferred = !NetCoop.GrantReward("p0", "res_food_rations", 5f);
+                string localRefused = (string)Call("RunLocal", NetCmd.EncContribute(5f, 14), "p0");
+                bool? duringSave = fixture.Send(NetCmd.EncGift("res_food_rations", 5f, false, 13));
+                bool unchanged = GameBridge.ResourceQuantity("res_food_rations") == hostBeforeSaveGift
+                    && NetCoop.Holdings(fixture.Owner, "res_food_rations") == guestBeforeSaveGift;
+                GameplayPersistence.NativeSavedPostfix(false, null);
+                check("Guest authority: an in-flight native save rejects resource-changing guest commands",
+                    savePending && rewardDeferred && localRefused != null && duringSave == false && unchanged
+                        && !GameplayPersistence.NativeSaveInProgress,
+                    "savePending=" + savePending + " ack=" + duringSave + " unchanged=" + unchanged);
+            }
+            finally { saveConfig.SetValue(null, previousConfig); }
         }
     }
 

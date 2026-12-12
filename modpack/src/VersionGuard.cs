@@ -42,10 +42,10 @@ namespace IFZ.ModPack
         };
 
         /// <summary>
-        /// Game builds this mod was checked against, member by member (signature diff of
-        /// Ifz.dll + targeted runtime probes). Anything else still runs, with a notice.
+        /// Game builds checked by native API signatures and offline behavior probes.
+        /// This list does not imply Unity gameplay acceptance. Other builds show a notice.
         /// </summary>
-        public static readonly string[] TestedGameVersions = { "0.26.10.21" };
+        public static readonly string[] TestedGameVersions = { "0.26.10.21", "0.26.12.2 14 BETA" };
 
         /// <summary>
         /// Members whose shape the mod depends on beyond "the type exists". A type-level

@@ -88,6 +88,8 @@ namespace IFZ.ModPack
         {
             if (!IsActive()) return true;
             if (__originalMethod.Name == "OnPriorityPressed" && (__args == null || __args.Length < 2 || !Equals(__args[1], true))) return true;
+            if (GameplayPersistence.NativeSaveInProgress)
+            { Notify("房主正在存档，暂时不能改变世界状态。"); return false; }
             object work = GameBridge.Member(__instance, "_work"), structure = Related(work);
             if (structure == null)
             {
@@ -127,6 +129,7 @@ namespace IFZ.ModPack
 
         public static string Execute(Intent intent)
         {
+            if (GameplayPersistence.NativeSaveInProgress) return "房主正在存档，暂时不能改变世界状态。";
             if (IsGuest()) return "劳工安排只能由房主执行";
             if (intent == null || string.IsNullOrEmpty(intent.Key) || intent.Key.Length > 512
                 || !KnownSlot(intent.Slot) || intent.Generation <= 0 || intent.Kind < Add || intent.Kind > Priority
@@ -137,7 +140,7 @@ namespace IFZ.ModPack
             if (structure == null || NetCoop.OwnerOfStructure(structure) != NetCoop.CurrentOwner) return "建筑不存在或不属于你";
             if (Equals(GameBridge.Member(structure, "IsNpcStructure"), true)
                 || !Equals(GameBridge.Member(structure, "IsClaimedByPlayer"), true)
-                || Equals(GameBridge.Member(structure, "IsDemolished"), true)) return "建筑当前不可操作";
+                || GameBridge.IsDemolishedOrRubble(structure)) return "建筑当前不可操作";
             WorkState current = Find(Describe(structure), intent.Slot);
             if (current == null || current.Generation != intent.Generation) return "这项工作已经变化，请重新打开建筑面板";
             object work = GameBridge.Member(structure, intent.Slot);

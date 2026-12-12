@@ -195,6 +195,26 @@ public static class NativeBuildPersistenceRegressionTests
                 && NetBuild.SiteCount == 0 && NetCoop.Jobs.Count == 0
                 && NetCoop.StructureOwner("cancelled-tower") == null;
         });
+        Case(check, "Current game construction: a living rubble site retires its job and claim without completion", delegate(Fixture f)
+        {
+            NativeStructure rubble = f.Start("rubble-tower", 12f, 30f);
+            rubble.Rubble = true;
+            List<int> finished = NetBuild.Tick(1f);
+            NetCoop.RetireNative(NetBuild.DrainRetired());
+            return GameBridge.Alive(rubble) && finished.Count == 0 && NetBuild.SiteCount == 0
+                && NetCoop.Jobs.Count == 0 && NetCoop.StructureOwner(rubble.Id) == null;
+        });
+        Case(check, "Current game construction load: a restored rubble site cannot resume construction", delegate(Fixture f)
+        {
+            f.Start("saved-rubble-tower", 12f, 30f);
+            string paper = NetCoop.CaptureSaveSnapshot();
+            NativeStructure rubble = f.Restored("saved-rubble-tower", 12f, 30f, 0.4f);
+            rubble.Rubble = true;
+            f.Load(paper, rubble);
+            NetCoop.TickJobs(100f, null);
+            return GameBridge.Alive(rubble) && NetBuild.SiteCount == 0 && NetCoop.Jobs.Count == 0
+                && NetCoop.StructureOwner(rubble.Id) == null;
+        });
         Case(check, "Native cancelled work: the game's Empty state retires its job without a success notice", delegate(Fixture f)
         {
             NativeStructure cancelled = f.Start("empty-tower", 12f, 30f);
@@ -949,6 +969,7 @@ public static class NativeBuildPersistenceRegressionTests
         public NativeDraft Draft { get; set; } = new NativeDraft();
         public bool Done;
         public bool Demolished;
+        public bool Rubble;
         public bool FailDraft, FailPlacement;
         public bool FailBuildImmediately;
         public bool FastBuild;
@@ -956,7 +977,7 @@ public static class NativeBuildPersistenceRegressionTests
         public float PlacementRotation, PlacementScaleX;
         public event Action<NativeStructure> OnPlaced;
         public bool IsDone { get { return Done; } }
-        public bool IsDemolished { get { return Demolished; } }
+        public bool IsDemolishedOrRubble { get { return Demolished || Rubble; } }
         public bool IsClaimedByPlayer { get { return true; } }
         public string GetId() { return string.IsNullOrEmpty(Id) ? "instance-ephemeral" : Id; }
         public void SetId(string id) { Id = id; }

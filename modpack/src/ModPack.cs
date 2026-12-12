@@ -592,6 +592,7 @@ namespace IFZ.ModPack
                 DisturbancePatches.RemoveAll();
                 ContractPatches.RemoveAll();
                 AutoUpdate.Disable();
+                Telemetry.Boot(new List<string>(), null, false);
                 DecisionPanel.Reset();
                 ModPackHud.RemoveAll();
                 PerformanceHooks.RemoveAll();
@@ -668,61 +669,64 @@ namespace IFZ.ModPack
             GameBridge.Reset();
             TickFailures.Clear();
             // 先启动更新器：ready 行和遥测都要报告它到底开没开，晚一步就只能读到默认值。
-            AutoUpdate.Boot(_config.Update);
-            int overrides = ConfigOverrideEngine.Apply(_config);
-            int patches = BehaviourPatches.Apply(_config);
-            int gameplay = GameplayPatches.Apply(_config);
-            int combat = CombatPatches.Apply(_config);
-            int noise = NoisePatches.Apply(_config);
-            int infection = InfectionPatches.Apply(_config);
-            int veterancy = VeterancyPatches.Apply(_config);
-            int rationing = RationingPatches.Apply(_config);
-            int events = ColonyEventPatches.Apply(_config);
-            int security = SecurityPatches.Apply(_config);
-            int spec = SpecPatches.Apply(_config);
-            int weather = WeatherPatches.Apply(_config);
-            int logistics = LogisticsPatches.Apply(_config);
-            int expedition = ExpeditionPatches.Apply(_config);
-            int faction = FactionPatches.Apply(_config);
-            int progress = GameplayPersistence.Apply(_config);
-            int build = BuildPatches.Apply(_config);
-            int decoy = DecoyPatches.Apply(_config);
-            int damage = BaseDamagePatches.Apply(_config);
-            int mines = MinefieldPatches.Apply(_config);
-            int morale = MoralePatches.Apply(_config);
-            int npcai = NpcAiPatches.Apply(_config);
-            int loadspeed = LoadSpeedPatches.Apply(_config);
-            int download = DownloadRetryPatches.Apply(_config);
-            int overwatch = OverwatchPatches.Apply(_config);
-            int trade = TradePatches.Apply(_config);
-            int net = NetPatches.Apply(_config);
-            UiGameplayBridge.Apply(_config);
-            int nativePanel = NativePanelInject.Apply();
+            RunStartupLayer("updater", () => AutoUpdate.Boot(_config.Update), AutoUpdate.Disable);
+            int overrides = RunStartupLayer("config overrides", () => ConfigOverrideEngine.Apply(_config),
+                () => ConfigOverrideEngine.Restore());
+            int patches = RunStartupLayer("behavior patches", () => BehaviourPatches.Apply(_config), BehaviourPatches.RemoveAll);
+            int gameplay = RunStartupLayer("gameplay mechanics", () => GameplayPatches.Apply(_config), GameplayPatches.RemoveAll);
+            int combat = RunStartupLayer("combat", () => CombatPatches.Apply(_config), CombatPatches.RemoveAll);
+            int noise = RunStartupLayer("noise", () => NoisePatches.Apply(_config), NoisePatches.RemoveAll);
+            int infection = RunStartupLayer("infection", () => InfectionPatches.Apply(_config), InfectionPatches.RemoveAll);
+            int veterancy = RunStartupLayer("veterancy", () => VeterancyPatches.Apply(_config), VeterancyPatches.RemoveAll);
+            int rationing = RunStartupLayer("rationing", () => RationingPatches.Apply(_config), RationingPatches.RemoveAll);
+            int events = RunStartupLayer("colony events", () => ColonyEventPatches.Apply(_config), ColonyEventPatches.RemoveAll);
+            int security = RunStartupLayer("security", () => SecurityPatches.Apply(_config), SecurityPatches.RemoveAll);
+            int spec = RunStartupLayer("specialisation", () => SpecPatches.Apply(_config), SpecPatches.RemoveAll);
+            int weather = RunStartupLayer("weather", () => WeatherPatches.Apply(_config), WeatherPatches.RemoveAll);
+            int logistics = RunStartupLayer("logistics", () => LogisticsPatches.Apply(_config), LogisticsPatches.RemoveAll);
+            int expedition = RunStartupLayer("expedition", () => ExpeditionPatches.Apply(_config), ExpeditionPatches.RemoveAll);
+            int faction = RunStartupLayer("faction", () => FactionPatches.Apply(_config), FactionPatches.RemoveAll);
+            int progress = RunStartupLayer("gameplay persistence", () => GameplayPersistence.Apply(_config), GameplayPersistence.RemoveAll);
+            int build = RunStartupLayer("construction", () => BuildPatches.Apply(_config), BuildPatches.RemoveAll);
+            int decoy = RunStartupLayer("decoy", () => DecoyPatches.Apply(_config), DecoyPatches.RemoveAll);
+            int damage = RunStartupLayer("base damage", () => BaseDamagePatches.Apply(_config), BaseDamagePatches.RemoveAll);
+            int mines = RunStartupLayer("minefield", () => MinefieldPatches.Apply(_config), MinefieldPatches.RemoveAll);
+            int morale = RunStartupLayer("morale", () => MoralePatches.Apply(_config), MoralePatches.RemoveAll);
+            int npcai = RunStartupLayer("NPC AI", () => NpcAiPatches.Apply(_config), NpcAiPatches.RemoveAll);
+            int loadspeed = RunStartupLayer("load speed", () => LoadSpeedPatches.Apply(_config), LoadSpeedPatches.RemoveAll);
+            int download = RunStartupLayer("download retry", () => DownloadRetryPatches.Apply(_config), DownloadRetryPatches.RemoveAll);
+            int overwatch = RunStartupLayer("overwatch", () => OverwatchPatches.Apply(_config), OverwatchPatches.RemoveAll);
+            int trade = RunStartupLayer("trade", () => TradePatches.Apply(_config), TradePatches.RemoveAll);
+            int net = RunStartupLayer("multiplayer", () => NetPatches.Apply(_config), NetPatches.RemoveAll);
+            RunStartupLayer("gameplay UI bridge", () => UiGameplayBridge.Apply(_config), UiGameplayBridge.RemoveAll);
+            int nativePanel = RunStartupLayer("native status panel", () => NativePanelInject.Apply(), NativePanelInject.RemoveAll);
             // The main-menu entry must stay reachable: choosing 单机 used to write
             // Enabled=false, after which the button vanished and the only way back was
             // editing modpack.json by hand. Whether a session actually starts is decided
             // by Multiplayer.Role once a city loads, not by hiding the entry.
             bool coopOn = true;
-            int menuBtn = MenuInject.Apply(coopOn);
-            if (menuBtn > 0) MenuInject.InjectExisting();
+            int menuBtn = RunStartupLayer("title menu", () => MenuInject.Apply(coopOn), MenuInject.RemoveAll);
+            if (menuBtn > 0)
+                RunStartupLayer("existing title menu", MenuInject.InjectExisting, MenuInject.RemoveAll);
             // Game-update guard: report a version change and any spine a patch renamed,
             // so an update shows up as a clear warning instead of silent failure.
             string updateWarning = VersionGuard.Check(ModPackConfig.ConfigDirectory);
             if (!string.IsNullOrEmpty(updateWarning))
                 // Long enough that the player actually sees it after the city loads.
                 ModPackHud.SetStatus(updateWarning, 25f);
-            int disturbance = DisturbancePatches.Apply(_config);
-            int contracts = ContractPatches.Apply(_config);
-            int perf = PerformanceEngine.Apply(_config.Performance, true);
-            int frameHooks = PerformanceHooks.Apply(_config.Performance);
-            int textureLifetime = NativeTextureLifetime.Apply();
+            int disturbance = RunStartupLayer("disturbances", () => DisturbancePatches.Apply(_config), DisturbancePatches.RemoveAll);
+            int contracts = RunStartupLayer("contracts", () => ContractPatches.Apply(_config), ContractPatches.RemoveAll);
+            int perf = RunStartupLayer("performance settings", () => PerformanceEngine.Apply(_config.Performance, true),
+                () => PerformanceEngine.Restore());
+            int frameHooks = RunStartupLayer("frame hooks", () => PerformanceHooks.Apply(_config.Performance), PerformanceHooks.RemoveAll);
+            int textureLifetime = RunStartupLayer("texture lifetime", () => NativeTextureLifetime.Apply(), NativeTextureLifetime.RemoveAll);
             // HUD is NOT built here: the bootstrap fires after the first scene, which is the
             // main menu - the HUD used to pop up over the menu and the loading screen
             // (reported 2026-11-14). MaybeCreateHud builds it on the first game frame.
             if (_config.Faction != null && _config.Faction.Enabled
                 && (_config.Hud == null || !_config.Hud.Enabled))
                 ModPackLog.Warn("faction layer is on but the HUD is off - demands cannot be shown");
-            int solar = SolarTermPatches.Apply(_config);
+            int solar = RunStartupLayer("solar terms", () => SolarTermPatches.Apply(_config), SolarTermPatches.RemoveAll);
             ModPackLog.Info("ready | overrides=" + overrides + " patches=" + patches
                             + " gameplay=" + gameplay + " combat=" + combat
                             + " noise=" + noise + " infection=" + infection
@@ -795,6 +799,29 @@ namespace IFZ.ModPack
                 if (!string.IsNullOrEmpty(updateWarning)) f["game_update"] = true;
             });
             return overrides;
+        }
+
+        private static int RunStartupLayer(string name, Func<int> apply, Action remove)
+        {
+            try { return apply(); }
+            catch (Exception e)
+            {
+                ModPackLog.Error("startup layer failed: " + name, e);
+                try { remove(); }
+                catch (Exception cleanup) { ModPackLog.Error("startup layer cleanup failed: " + name, cleanup); }
+                return 0;
+            }
+        }
+
+        private static void RunStartupLayer(string name, Action apply, Action remove)
+        {
+            try { apply(); }
+            catch (Exception e)
+            {
+                ModPackLog.Error("startup layer failed: " + name, e);
+                try { remove(); }
+                catch (Exception cleanup) { ModPackLog.Error("startup layer cleanup failed: " + name, cleanup); }
+            }
         }
     }
 

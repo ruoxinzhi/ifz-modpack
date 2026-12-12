@@ -19,6 +19,27 @@ public static class StructureControlRegressionTests
         public string GetId() { return _id; }
     }
 
+    private class CurrentStructure
+    {
+        public int State;
+        public bool IsClaimedByPlayer { get { return true; } }
+        public bool IsDone { get { return State == 0; } }
+        public bool IsRuined { get { return false; } }
+        public bool IsDeconstructing { get { return false; } }
+        public bool IsHq { get { return false; } }
+        public bool IsDemolishedOrRubble { get { return State == 9 || State == 10; } }
+        public Vector3 Position { get { return new Vector3(12f, 0f, 20f); } }
+        private readonly string _id;
+        public CurrentStructure(string id) { _id = id; }
+        public string GetId() { return _id; }
+    }
+
+    private sealed class BothNamesStructure : CurrentStructure
+    {
+        public bool IsDemolished { get { return true; } }
+        public BothNamesStructure(string id) : base(id) { }
+    }
+
     public static void Run(Action<string, bool, string> check)
     {
         NetCoop.Reset();
@@ -62,6 +83,26 @@ public static class StructureControlRegressionTests
                 !Contains(afterPrune, "destroyed-control")
                 && NetCoop.StructureOwner("destroyed-control") == null,
                 "destroyed entry must be removed");
+
+            foreach (int state in new[] { 9, 10 })
+            {
+                string key = "current-structure-" + state;
+                var current = new CurrentStructure(key);
+                bool currentRegistered = NetCoop.TryRegisterCompletedStructure(current, "p0");
+                check("Current game: a completed native building can be controlled before state " + state,
+                    currentRegistered && NetCoop.StructureOwner(key) == "p0", "owner=" + NetCoop.StructureOwner(key));
+                current.State = state;
+                check("Current game: a living building in demolition/rubble state " + state + " loses both control indexes",
+                    GameBridge.Alive(current) && !Contains(key) && NetCoop.StructureOwner(key) == null,
+                    "owner=" + NetCoop.StructureOwner(key));
+            }
+            var bothNames = new BothNamesStructure("current-name-wins");
+            check("Current game: a false current predicate takes precedence over the legacy name",
+                NetCoop.TryRegisterCompletedStructure(bothNames, "p0") && Contains("current-name-wins"),
+                "owner=" + NetCoop.StructureOwner("current-name-wins"));
+            check("Structure state: a missing native object or predicate is not evidence of demolition",
+                !GameBridge.IsDemolishedOrRubble(null) && !GameBridge.IsDemolishedOrRubble(new object()),
+                "missing APIs are rejected by the compatibility gate rather than declaring a base fallen");
         }
         finally
         {

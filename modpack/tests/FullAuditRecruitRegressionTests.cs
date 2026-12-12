@@ -110,12 +110,78 @@ internal static class FullAuditRecruitRegressionTests
             check("Recruit location: an out-of-range request cannot pick a distant barracks",
                 result != null && mine.SquadCreatorModule.Requests.Count == 0
                     && mine.Residents == 4 && mine.Weapons == 8 && mine.Gear == 8 && native.Attempts == 3, result);
+            SaveAdmission(check, native, mine);
         }
         finally
         {
             foreach (var item in state) item.Key.SetValue(null, item.Value);
             Restore(types, oldTypes); Restore(resolved, oldResolved); Restore(times, oldTimes);
             assemblyCount.SetValue(null, oldCount);
+        }
+    }
+
+    private static void SaveAdmission(Action<string, bool, string> check,
+        SquadCreatorController native, Structure mine)
+    {
+        FieldInfo saveConfig = typeof(GameplayPersistence).GetField("_config", Hidden);
+        object previousConfig = saveConfig.GetValue(null);
+        string notice = null;
+        native.Refuse = false;
+        NetRecruit.GuestMode = () => false;
+        NetRecruit.Notify = text => notice = text;
+        var skills = new List<StaticSkillInfo>();
+        object[] args = { skills, ResourceID.eq_pistol, ResourceID.eq_vest, mine, true };
+        try
+        {
+            saveConfig.SetValue(null, new ModPackConfig { Enabled = true });
+            GameplayPersistence.NativeSavePrefix();
+            int attempts = native.Attempts;
+            bool runNative = NetRecruit.AddRequestPrefix(args);
+            if (runNative) native.AddCreationRequestAtStructure(skills, ResourceID.eq_pistol, ResourceID.eq_vest, mine, true);
+            check("Recruit save: the native host button preserves residents equipment and queue while saving",
+                GameplayPersistence.NativeSaveInProgress && !runNative && native.Attempts == attempts
+                    && mine.Residents == 4 && mine.Weapons == 8 && mine.Gear == 8
+                    && mine.SquadCreatorModule.Requests.Count == 0 && !string.IsNullOrEmpty(notice),
+                "native=" + runNative + " attempts=" + native.Attempts + " residents=" + mine.Residents);
+
+            mine.Residents = 4; mine.Weapons = mine.Gear = 8; mine.SquadCreatorModule.Requests.Clear();
+            attempts = native.Attempts;
+            IDictionary types = (IDictionary)typeof(ReflectionUtil).GetField("Resolved", Hidden).GetValue(null);
+            IDictionary resolved = (IDictionary)typeof(GameBridge).GetField("Resolved", Hidden).GetValue(null);
+            IDictionary times = (IDictionary)typeof(GameBridge).GetField("ResolvedAt", Hidden).GetValue(null);
+            types["Gameplay.Units.SquadCreatorController"] = typeof(SquadCreatorController);
+            typeof(ReflectionUtil).GetField("_assemblyCount", Hidden).SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
+            resolved[typeof(SquadCreatorController)] = native;
+            times[typeof(SquadCreatorController)] = Time.unscaledTime;
+            string result = NetRecruit.RecruitAt(20f, 40f, "p1", 2, 3, null, 1);
+            check("Recruit save: a direct host execution refuses before native residents or equipment are consumed",
+                result != null && native.Attempts == attempts && mine.Residents == 4
+                    && mine.Weapons == 8 && mine.Gear == 8 && mine.SquadCreatorModule.Requests.Count == 0,
+                result ?? "the native training request ran during saving");
+
+            GameplayPersistence.NativeSavedPostfix(false, null);
+            mine.Residents = 4; mine.Weapons = mine.Gear = 8; mine.SquadCreatorModule.Requests.Clear();
+            attempts = native.Attempts;
+            runNative = NetRecruit.AddRequestPrefix(args);
+            if (runNative) native.AddCreationRequestAtStructure(skills, ResourceID.eq_pistol, ResourceID.eq_vest, mine, true);
+            check("Recruit save: completing the save restores normal native host recruitment",
+                !GameplayPersistence.NativeSaveInProgress && runNative && native.Attempts == attempts + 1
+                    && mine.Residents == 0 && mine.Weapons == 4 && mine.Gear == 4
+                    && mine.SquadCreatorModule.Requests.Count == 1,
+                "native=" + runNative + " attempts=" + native.Attempts + " residents=" + mine.Residents);
+
+            mine.Residents = 4; mine.Weapons = mine.Gear = 8; mine.SquadCreatorModule.Requests.Clear();
+            attempts = native.Attempts;
+            result = NetRecruit.RecruitAt(20f, 40f, "p1", 2, 3, null, 1);
+            check("Recruit save: completing the save restores direct host execution with the same request",
+                result == null && native.Attempts == attempts + 1 && mine.Residents == 0
+                    && mine.Weapons == 4 && mine.Gear == 4 && mine.SquadCreatorModule.Requests.Count == 1,
+                result ?? "native training queued after saving completed");
+        }
+        finally
+        {
+            GameplayPersistence.NativeSavedPostfix(false, null);
+            saveConfig.SetValue(null, previousConfig);
         }
     }
 

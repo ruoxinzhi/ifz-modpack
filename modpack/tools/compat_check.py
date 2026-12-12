@@ -46,7 +46,7 @@ EXTRA_MEMBERS = [
     ("Gameplay.ObjectOnMap.MapObjectValidator", "GetBoundingBox"),
     ("Controllers.Weather.WeatherController", "get_CurrentTemperature"),
 ]
-# These ownership boundaries are mandatory even on the first baseline. A missing
+# These ownership and persistence boundaries are mandatory even on the first baseline. A missing
 # reflection target must not silently disappear from the discovered member set.
 REQUIRED_NATIVE_MEMBERS = [
     ("Controllers.CharacterLogic.CitizensController", "AddCitizen"),
@@ -86,6 +86,25 @@ REQUIRED_NATIVE_MEMBERS = [
     ("Gameplay.Units.Characters.Character", "DestroyCharacter"),
     ("Gameplay.GameResources.ResourcesContainer", "add_OnResourcesUpdated"),
     ("Gameplay.GameResources.ResourcesContainer", "remove_OnResourcesUpdated"),
+    ("Gameplay.GameResources.MainResourcesContainer", "LoadResourceExpirations"),
+    ("Gameplay.GameResources.MainResourcesContainer", "GetFoodRationsExpirations"),
+    ("Gameplay.GameResources.MainResourcesContainer", "GetMeatRationsExpirations"),
+    ("Gameplay.GameResources.MainResourcesContainer", "GetCorpsesRationsExpirations"),
+    ("Gameplay.GameResources.MainResourcesContainer", "AddResourceStat"),
+    ("Gameplay.GameResources.MainResourcesContainer", "ResourcesProducedInLast24H"),
+    ("Gameplay.GameResources.MainResourcesContainer", "ResourcesScavengedInLast24H"),
+    ("Gameplay.GameResources.MainResourcesContainer", "ResourcesUsedInLast24H"),
+    ("Gameplay.GameResources.MainResourcesContainer", "ResourcesProducedPreviousDay"),
+    ("Gameplay.GameResources.MainResourcesContainer", "ResourcesScavengedPreviousDay"),
+    ("Gameplay.GameResources.MainResourcesContainer", "ResourcesUsedPreviousDay"),
+    ("Controllers.StockroomsController", "RemoveStockroom"),
+    ("Controllers.StockroomsController", "OnStockroomCapacityUpdate"),
+]
+# 0.26.12 expands the demolition flag to include rubble. Production prefers the
+# new property and only falls back when it is absent, not when its shape is wrong.
+REQUIRED_BOOL_PROPERTY_ALTERNATIVES = [
+    ("Gameplay.Buildings.Building", ("IsDemolishedOrRubble", "IsDemolished")),
+    ("Gameplay.Rebuilding.Structure", ("IsDemolishedOrRubble", "IsDemolished")),
 ]
 # Types whose whole instance-field list matters (NetTreasury builds an uninitialised shell
 # of StockroomsController: a new reference field is a new thing that can be null).
@@ -429,8 +448,33 @@ def check_required_members(api, pairs=None):
             for t, m in required if member_of(api, t, m) is None]
 
 
+def check_native_alternatives(api):
+    """Validate the first present alias; return errors and verified baseline keys."""
+    errors, verified = [], set()
+    for type_name, aliases in REQUIRED_BOOL_PROPERTY_ALTERNATIVES:
+        for name in aliases:
+            rec = member_of(api, type_name, name)
+            if rec is not None:
+                break
+        else:
+            errors.append("required native bool property missing: " + type_name + "::"
+                          + " or ".join(aliases))
+            continue
+        getters = api[rec["owner"]]["methods"].get("get_" + name, [])
+        if (rec["kind"] != "property" or rec["type"] != "bool"
+                or not any(g["params"] == [] and g["returns"] == "bool" and not g["static"]
+                           for g in getters)):
+            errors.append("required native bool property invalid: " + type_name + "::" + name
+                          + " (expected readable instance property bool)")
+            continue
+        verified.update(type_name + "::" + alias for alias in aliases)
+    return errors, verified
+
+
 def snapshot(api, lits, tracked_members=()):
     pairs = set(referenced_pairs(api, lits))
+    pairs.update((type_name, name) for type_name, aliases in REQUIRED_BOOL_PROPERTY_ALTERNATIVES
+                 for name in aliases)
     # A source refactor can move type/member literals into different files. Keep
     # reading every baseline target from the assembly instead of treating an
     # undiscovered pair as a removed native API. Actual removals still yield None.
@@ -514,12 +558,16 @@ def fmt(rec):
     return rec["kind"] + " " + rec["type"]
 
 
-def compare(base, now, lits):
+def compare(base, now, lits, verified_alternatives=()):
     problems = []
     for key, old in base.get("members", {}).items():
         new = now["members"].get(key)
         if old is None:
             continue            # was absent in the baseline game: nothing of ours can break
+        # Only the explicitly validated aliases may migrate between supported
+        # game builds. Other targets and malformed baseline records still compare.
+        if key in verified_alternatives and old["kind"] == "property" and old["type"] == "bool":
+            continue
         if json.dumps(old, sort_keys=True) != json.dumps(new, sort_keys=True):
             t, m = key.split("::", 1)
             files = sorted(lits.get(m, set()) | lits.get(t, set()) | lits.get(t.replace("/", "+"), set()))
@@ -594,13 +642,11 @@ def main(argv=None):
     now["game_version"] = version
 
     type_names = all_type_names(managed)
-    errors = check_configs(api, type_names) + check_required_members(api)
+    alternative_errors, verified_alternatives = check_native_alternatives(api)
+    errors = check_configs(api, type_names) + check_required_members(api) + alternative_errors
 
-    if args.update_baseline:
-        BASELINE.write_text(json.dumps(now, indent=1, ensure_ascii=False, sort_keys=True), encoding="utf-8")
-        print("baseline written:", BASELINE.relative_to(ROOT), "(%d members)" % len(now["members"]))
-    elif base is not None:
-        problems = compare(base, now, lits)
+    if not args.update_baseline and base is not None:
+        problems = compare(base, now, lits, verified_alternatives)
         print("baseline: game", base.get("game_version", "?"), "| %d members tracked" % len(base["members"]))
         if not args.game and version != base.get("game_version"):
             print("note: binaries/managed is %s, the baseline is %s - if the game was updated,\n"
@@ -610,7 +656,7 @@ def main(argv=None):
             print("CHANGED  %s\n    was: %s\n    now: %s\n    used in: %s"
                   % (p["member"], p["was"], p["now"], ", ".join(p["files"]) or "?"))
             errors.append("signature changed: " + p["member"])
-    else:
+    elif not args.update_baseline:
         print("no baseline yet - run with --update-baseline once the build is verified")
 
     literals, fallbacks, primaries = find_type_literals()
@@ -630,6 +676,10 @@ def main(argv=None):
     if dead:
         print("info: %d legacy fallback names do not resolve (expected): %s"
               % (len(dead), ", ".join(dead)))
+
+    if args.update_baseline and not errors:
+        BASELINE.write_text(json.dumps(now, indent=1, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        print("baseline written:", BASELINE.relative_to(ROOT), "(%d members)" % len(now["members"]))
 
     for e in errors:
         print("FAIL  " + e)

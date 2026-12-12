@@ -223,6 +223,15 @@ namespace IFZ.ModPack
             return Prop(t, name) != null || Field(t, name) != null;
         }
 
+        /// <summary>Current games include rubble; older supported builds expose only demolition.</summary>
+        public static bool IsDemolishedOrRubble(object structure)
+        {
+            if (structure == null) return false;
+            string member = HasMember(structure, "IsDemolishedOrRubble")
+                ? "IsDemolishedOrRubble" : "IsDemolished";
+            return Equals(Member(structure, member), true);
+        }
+
         public static bool IsPlayer(object character)
         {
             object fraction = Member(character, "Fraction");

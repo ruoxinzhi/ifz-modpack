@@ -22,7 +22,9 @@ internal static class FullAuditAsyncLifecycleRegressionTests
     {
         RetryDoesNotCrossReload(check, false);
         RetryDoesNotCrossReload(check, true);
+        UpdaterLoaderTarget(check);
         UpdaterLiteralPath(check);
+        UpdaterLiteralPath(check, "-bepinex", "Updater lifecycle: BepInEx updates the assembly currently loaded by the adapter", true);
         UpdaterLiteralPath(check, "-\u6d4b\u8bd5\u5b89\u88c5",
             "Updater lifecycle: Unicode install directory names survive the real installer launcher");
         UpdaterLiteralPath(check, "-\u6d4b\u8bd5\u5b89\u88c5 (renamed)&^!",
@@ -37,12 +39,43 @@ internal static class FullAuditAsyncLifecycleRegressionTests
 
     private const BindingFlags Hidden = BindingFlags.NonPublic | BindingFlags.Static;
 
+    private static void UpdaterLoaderTarget(Action<string, bool, string> check)
+    {
+        MethodInfo target = typeof(AutoUpdate).GetMethod("InstallTargetRelativePath", Hidden);
+        MethodInfo scriptBuilder = typeof(AutoUpdate).GetMethod("ApplyScript", Hidden, null,
+            new[] { typeof(string) }, null);
+        if (target == null || scriptBuilder == null)
+        {
+            check("Updater loader target: the active assembly install directory drives the swap script",
+                false, "loader-aware target resolver is missing");
+            return;
+        }
+        string root = Path.Combine(Path.GetTempPath(), "ifz-updater-target-" + Guid.NewGuid().ToString("N"));
+        string managedAssembly = Path.Combine(root, "Infection Free Zone_Data", "Managed", "IFZ.ModPack.dll");
+        string pluginAssembly = Path.Combine(root, "BepInEx", "plugins", "IFZ.ModPack", "IFZ.ModPack.dll");
+        string managed = (string)target.Invoke(null, new object[] { root, managedAssembly });
+        string bepinex = (string)target.Invoke(null, new object[] { root, pluginAssembly });
+        bool escaped = false;
+        try { target.Invoke(null, new object[] { root, Path.Combine(root, "..", "outside", "IFZ.ModPack.dll") }); }
+        catch (TargetInvocationException) { escaped = true; }
+        string script = (string)scriptBuilder.Invoke(null, new object[] { bepinex });
+        bool ascii = true;
+        foreach (char ch in script) if (ch > 127) { ascii = false; break; }
+        check("Updater loader target: Managed and BepInEx assemblies resolve to their own installed path",
+            managed == Path.Combine("Infection Free Zone_Data", "Managed", "IFZ.ModPack.dll")
+                && bepinex == Path.Combine("BepInEx", "plugins", "IFZ.ModPack", "IFZ.ModPack.dll")
+                && escaped && ascii && script.Contains("target.txt"),
+            "managed=" + managed + " bepinex=" + bepinex + " escaped=" + escaped);
+    }
+
     private static void UpdaterStaleWorker(Action<string, bool, string> check, bool reapply, bool download)
     {
         var saved = new Dictionary<FieldInfo, object>();
         foreach (FieldInfo field in typeof(AutoUpdate).GetFields(Hidden))
             if (!field.IsInitOnly && !field.IsLiteral) saved[field] = field.GetValue(null);
         string oldData = UnityEngine.Application.dataPath;
+        FieldInfo assemblyLocation = typeof(AutoUpdate).GetField("ActiveAssemblyLocation", Hidden);
+        object oldAssemblyLocation = assemblyLocation.GetValue(null);
         IWebProxy oldProxy = WebRequest.DefaultWebProxy;
         RemoteCertificateValidationCallback oldValidation = ServicePointManager.ServerCertificateValidationCallback;
         string root = Path.Combine(Path.GetTempPath(), "ifz-update-worker-" + Guid.NewGuid().ToString("N"));
@@ -52,6 +85,10 @@ internal static class FullAuditAsyncLifecycleRegressionTests
             {
                 UnityEngine.Application.dataPath = Path.Combine(root, "Infection Free Zone_Data");
                 Directory.CreateDirectory(UnityEngine.Application.dataPath);
+                Directory.CreateDirectory(Path.Combine(UnityEngine.Application.dataPath, "Managed"));
+                File.WriteAllBytes(Path.Combine(UnityEngine.Application.dataPath, "Managed", "IFZ.ModPack.dll"), new byte[] { 1 });
+                assemblyLocation.SetValue(null, (Func<string>)delegate
+                { return Path.Combine(UnityEngine.Application.dataPath, "Managed", "IFZ.ModPack.dll"); });
                 WebRequest.DefaultWebProxy = new WebProxy(server.Address);
                 ServicePointManager.ServerCertificateValidationCallback = delegate(object sender,
                     X509Certificate cert, X509Chain chain, SslPolicyErrors errors)
@@ -85,6 +122,7 @@ internal static class FullAuditAsyncLifecycleRegressionTests
                 WebRequest.DefaultWebProxy = oldProxy;
                 ServicePointManager.ServerCertificateValidationCallback = oldValidation;
                 UnityEngine.Application.dataPath = oldData;
+                assemblyLocation.SetValue(null, oldAssemblyLocation);
                 foreach (var entry in saved) entry.Key.SetValue(null, entry.Value);
                 if (Directory.Exists(root)) Directory.Delete(root, true);
             }
@@ -193,19 +231,37 @@ internal static class FullAuditAsyncLifecycleRegressionTests
     }
 
     private static void UpdaterLiteralPath(Action<string, bool, string> check, string suffix, string name)
+    { UpdaterLiteralPath(check, suffix, name, false); }
+
+    private static void UpdaterLiteralPath(Action<string, bool, string> check, string suffix,
+                                          string name, bool bepinex)
     {
         string root = Path.Combine(Path.GetTempPath(), "ifz-update-" + Guid.NewGuid().ToString("N") + suffix);
         string update = Path.Combine(root, "IFZ.ModPack", "update");
         string managed = Path.Combine(root, "Infection Free Zone_Data", "Managed");
         string staged = Path.Combine(update, "staged", "IFZ.ModPack.dll");
-        string destination = Path.Combine(managed, "IFZ.ModPack.dll");
+        string plugins = Path.Combine(root, "BepInEx", "plugins", "IFZ.ModPack");
+        string destination = Path.Combine(bepinex ? plugins : managed, "IFZ.ModPack.dll");
+        string otherDestination = Path.Combine(bepinex ? managed : plugins, "IFZ.ModPack.dll");
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(staged)); Directory.CreateDirectory(managed);
+            Directory.CreateDirectory(plugins); Directory.CreateDirectory(Path.GetDirectoryName(otherDestination));
             byte[] content = { 1, 2, 3, 4, 5 };
             File.WriteAllBytes(staged, content); File.WriteAllBytes(destination, new byte[] { 9 });
+            File.WriteAllBytes(otherDestination, new byte[] { 8 });
+            MethodInfo resolver = typeof(AutoUpdate).GetMethod("InstallTargetRelativePath", Hidden);
+            MethodInfo scriptBuilder = typeof(AutoUpdate).GetMethod("ApplyScript", Hidden, null,
+                new[] { typeof(string) }, null);
+            if (resolver == null || scriptBuilder == null)
+            {
+                check(name, false, "loader-aware target API is missing");
+                return;
+            }
+            string relative = (string)resolver.Invoke(null, new object[] { root, destination });
+            File.WriteAllText(Path.Combine(update, "target.txt"), relative, Encoding.ASCII);
             string script = Path.Combine(update, "apply-update.cmd");
-            File.WriteAllText(script, AutoUpdate.ApplyScript(), Encoding.ASCII);
+            File.WriteAllText(script, (string)scriptBuilder.Invoke(null, new object[] { relative }), Encoding.ASCII);
             using (var process = (Process)typeof(AutoUpdate).GetMethod("LaunchInstaller", Hidden).Invoke(null, new object[] { update }))
             {
                 try
@@ -219,9 +275,11 @@ internal static class FullAuditAsyncLifecycleRegressionTests
                         for (int i = 0; i < content.Length; i++) same &= actual[i] == content[i];
                     }
                     string result = Path.Combine(update, "last-result.txt");
-                    check(name, exited && process.ExitCode == 0 && same && !File.Exists(staged),
+                    bool otherUnchanged = File.ReadAllBytes(otherDestination).Length == 1
+                        && File.ReadAllBytes(otherDestination)[0] == 8;
+                    check(name, exited && process.ExitCode == 0 && same && otherUnchanged && !File.Exists(staged),
                         "exited=" + exited + " code=" + (exited ? process.ExitCode.ToString() : "timeout")
-                            + " bytesMatch=" + same + " staged=" + File.Exists(staged)
+                            + " bytesMatch=" + same + " otherUnchanged=" + otherUnchanged + " staged=" + File.Exists(staged)
                             + " result=" + (File.Exists(result) ? File.ReadAllText(result).Split(' ')[0] : "missing"));
                 }
                 finally

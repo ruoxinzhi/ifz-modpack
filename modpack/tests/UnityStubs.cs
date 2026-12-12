@@ -309,6 +309,7 @@ namespace HarmonyLib
         public static readonly HashSet<string> Active = new HashSet<string>();
         public static int PatchCalls;
         public static int UnpatchCalls;
+        public static Func<MethodBase, Exception> PatchFailure;
 
         public Harmony(string id) { Id = id; }
 
@@ -316,6 +317,8 @@ namespace HarmonyLib
             HarmonyMethod transpiler = null, HarmonyMethod finalizer = null)
         {
             PatchCalls++;
+            Exception failure = PatchFailure == null ? null : PatchFailure(original);
+            if (failure != null) throw failure;
             Active.Add(Id + "|" + original.DeclaringType.FullName + "." + original.Name
                        + "|" + (prefix != null) + "|" + (postfix != null));
         }

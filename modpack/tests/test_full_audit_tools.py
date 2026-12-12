@@ -470,6 +470,40 @@ class ReleasePackagingBoundaries(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.builder.verify_dependencies(self.root / "missing.dll", ["IFZ.ModPack.dll"])
 
+    def test_skip_build_rejects_an_unbound_or_uninspectable_stale_dll(self):
+        fixture = load("stale_package_release_fixture", "modpack/install/selftest_release.py")
+        package = fixture.make_package(self.root)
+        version = self.builder.version()
+        (self.root / "docs").mkdir()
+        (self.root / ("docs/RELEASE-" + version + ".md")).write_text("release fixture", encoding="utf-8")
+        dist = self.root / "dist"
+        with mock.patch.multiple(self.builder, ROOT=self.root, DIST=dist, RELEASE_SRC=package,
+                                 BIN=package / "IFZ.ModPack.dll", HARMONY=package / "0Harmony.dll",
+                                 CFG=package / "modpack.json"), \
+                mock.patch.object(self.builder, "assembly_refs", return_value=["mscorlib", "0Harmony"]), \
+                mock.patch.object(self.builder, "verify_tested_candidate", return_value={"candidate": True}, create=True), \
+                mock.patch.object(sys, "argv", ["build_release.py", "--skip-build"]):
+            with self.assertRaises(SystemExit):
+                self.builder.main()
+        self.assertFalse((dist / ("IFZ.ModPack-v" + version + ".zip")).exists())
+
+    def test_skip_build_requires_a_fresh_successful_candidate_report(self):
+        fixture = load("unverified_package_release_fixture", "modpack/install/selftest_release.py")
+        package = fixture.make_package(self.root)
+        version = self.builder.version()
+        (self.root / "docs").mkdir()
+        (self.root / ("docs/RELEASE-" + version + ".md")).write_text("release fixture", encoding="utf-8")
+        dist = self.root / "dist"
+        with mock.patch.multiple(self.builder, ROOT=self.root, DIST=dist, RELEASE_SRC=package,
+                                 BIN=package / "IFZ.ModPack.dll", HARMONY=package / "0Harmony.dll",
+                                 CFG=package / "modpack.json"), \
+                mock.patch.object(self.builder, "assembly_refs", return_value=["mscorlib", "0Harmony"]), \
+                mock.patch.object(self.builder, "verify_binary_version", return_value="1.3.7", create=True), \
+                mock.patch.object(sys, "argv", ["build_release.py", "--skip-build"]):
+            with self.assertRaises(SystemExit):
+                self.builder.main()
+        self.assertFalse((dist / ("IFZ.ModPack-v" + version + ".zip")).exists())
+
     def test_reference_reader_accepts_literal_apostrophes_in_paths(self):
         folder = self.root / "player's [1] files"
         folder.mkdir()
@@ -499,6 +533,8 @@ class ReleasePackagingBoundaries(unittest.TestCase):
                                  BIN=package / "IFZ.ModPack.dll", HARMONY=package / "0Harmony.dll",
                                  CFG=package / "modpack.json"), \
                 mock.patch.object(self.builder, "assembly_refs", return_value=["mscorlib", "0Harmony"]), \
+                mock.patch.object(self.builder, "verify_binary_version", return_value="1.3.7", create=True), \
+                mock.patch.object(self.builder, "verify_tested_candidate", return_value={"candidate": True}, create=True), \
                 mock.patch.object(sys, "argv", ["build_release.py", "--skip-build"]), \
                 mock.patch.object(self.builder.zipfile, "ZipFile", side_effect=OSError("zip storage failed")):
             with self.assertRaises(OSError):
@@ -555,6 +591,8 @@ class ReleasePackagingBoundaries(unittest.TestCase):
                                  BIN=package / "IFZ.ModPack.dll", HARMONY=package / "0Harmony.dll",
                                  CFG=package / "modpack.json"), \
                 mock.patch.object(self.builder, "assembly_refs", return_value=["mscorlib", "0Harmony"]), \
+                mock.patch.object(self.builder, "verify_binary_version", return_value="1.3.7", create=True), \
+                mock.patch.object(self.builder, "verify_tested_candidate", return_value={"candidate": True}, create=True), \
                 mock.patch.object(sys, "argv", ["build_release.py", "--skip-build"]), \
                 mock.patch.object(self.builder.os, "replace", side_effect=block_second_and_restore):
             with self.assertRaises(RuntimeError):

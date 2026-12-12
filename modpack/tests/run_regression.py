@@ -35,6 +35,43 @@ sys.path.insert(0, str(MOD / "tools"))
 from verification_inputs import candidate_snapshot, file_sha, source_fingerprint
 
 
+REQUIRED_FIX_ASSERTIONS = {
+    "multi-host registration, per-host heartbeat and lease recovery": (
+        "联机大厅：房主的实际登记流程为每台大厅保存独立房间号和令牌",
+        "联机大厅：两台真实登记大厅都收到各自租约的心跳",
+        "联机全流程：新房间启动后旧心跳不复活且不触碰下一份旧租约",
+        "联机全流程：远端注销等待最后一条旧心跳结束后再删除所有租约",
+        "联机大厅：404 租约使用原房间描述重新登记并替换 code/token",
+    ),
+    "save guard and private purse persistence": (
+        "Guest authority: an in-flight native save rejects resource-changing guest commands",
+        "Private purse snapshot: physical and virtual balances are captured separately",
+        "Private purse snapshot: resource age buckets survive save and load",
+        "Private purse snapshot: native production statistics survive restoration without invented usage",
+        "Private purse snapshot: historical flat purse saves retain their physical balances",
+    ),
+    "combined global-disable telemetry reload": (
+        "F-013 global disable also retires the already booted telemetry uploader",
+    ),
+    "updater loader target resolution": (
+        "Stage 117 the swap script finds the game relative to itself",
+    ),
+}
+CURRENT_FIX_ASSERTIONS = {key: value for key, value in REQUIRED_FIX_ASSERTIONS.items()
+                         if key != "multi-host registration, per-host heartbeat and lease recovery"}
+
+
+def has_passed_assertion(output, name):
+    prefix = "PASS  " + name
+    return any(line == prefix or line.startswith(prefix + " | ")
+               for line in output.splitlines())
+
+
+def current_fix_assertions(output):
+    return {group: all(has_passed_assertion(output, name) for name in names)
+            for group, names in REQUIRED_FIX_ASSERTIONS.items()}
+
+
 def env():
     e = os.environ.copy()
     e.update({
@@ -118,7 +155,10 @@ def main():
     ok, harness_out = run_harness()
     print(harness_out.rstrip())
     if harness_only:
-        return 0 if ok else 1
+        missing = [group for group, passed in current_fix_assertions(harness_out).items() if not passed]
+        if missing:
+            print("FAIL current fix behavior assertions missing: " + ", ".join(missing))
+        return 0 if ok and not missing else 1
 
     results = []
 
@@ -127,9 +167,11 @@ def main():
         print(("PASS  " if passed else "FAIL  ") + name + ((" | " + detail) if detail else ""))
 
     def verified(name):
-        prefix = "PASS  " + name
-        return any(line == prefix or line.startswith(prefix + " | ")
-                   for line in harness_out.splitlines())
+        return has_passed_assertion(harness_out, name)
+
+    for group, passed in current_fix_assertions(harness_out).items():
+        check("Current fix behavior: " + group, passed,
+              "each named production-behavior assertion ran in the current runtime harness")
 
     check("C# runtime harness (F-002/F-003/F-005/F-008/F-009 + Stage 9/11/12/13/14/15/16)", ok,
           "HARNESS: PASS" if ok else "HARNESS: FAIL")
@@ -2564,8 +2606,10 @@ def main():
     p = run([sys.executable, str(TESTS / "test_compat_check.py")])
     compatibility_tests = (p.stdout or "") + (p.stderr or "")
     check("compatibility gate detects real removals and signature changes after source refactors",
-          p.returncode == 0 and "Ran 3 tests" in compatibility_tests and "OK" in compatibility_tests,
-          compatibility_tests.strip().splitlines()[-1] if compatibility_tests.strip() else "no unittest output")
+          p.returncode == 0 and re.search(r"Ran [1-9][0-9]* tests?", compatibility_tests) is not None
+          and "OK" in compatibility_tests,
+          next((line for line in compatibility_tests.splitlines() if line.startswith("Ran ")),
+               compatibility_tests.strip().splitlines()[-1] if compatibility_tests.strip() else "no unittest output"))
 
     # ---- Stage 83-85: combat sync, wave targets, per-seat batching ------------------
     proto83 = (MOD / "src" / "NetProto.cs").read_text(encoding="utf-8")
@@ -3081,6 +3125,10 @@ def main():
           "a room the lobby cannot describe as relay is one guests cannot reach")
 
     # ---- Stage 100: two lobby hosts, guests split by free seats ----
+    check("Stage 100 the real multi-host registration and heartbeat path is exercised",
+          all(verified(name) for name in REQUIRED_FIX_ASSERTIONS[
+              "multi-host registration, per-host heartbeat and lease recovery"]),
+          "actual LobbyRegister against two local hosts, each lease heartbeat and teardown drain")
     check("Stage 100 the lobby url takes a comma separated list",
           "public static List<string> LobbyUrls()" in menu
           and "parts = raw.Split(new char[] { ',', ';' });" in menu,
@@ -3106,11 +3154,6 @@ def main():
           and "if (!ParseLobbyEndpoint(urls[u], out host, out port, out scheme))" in patches,
           "只在第一台留座位会让第二台闲着；但列表现在由服务端下发，不封顶等于允许"
           "别人让房主一次开出几十条跨境 TCP")
-    check("Stage 100 registration and heartbeat cover every host",
-          "leases.Add(new NetLobby.Lease(urls[i], reg.Code, reg.Token));" in patches
-          and "NetLobby.StartHeartbeat(_lobbyLeases," in patches
-          and "Lease[] snapshot = _hbLeases.ToArray();" in lobby_src,
-          "a room registered on one host vanishes from the other on heartbeat")
     check("Stage 100 search merges duplicate rooms across hosts",
           verified("Multi-room: one room advertised by two lobbies is shown once")
           and verified("Multi-room: stale full room cannot hide a new room at the same address"),
@@ -3452,7 +3495,7 @@ def main():
     upd = (MOD / "src" / "AutoUpdate.cs").read_text(encoding="utf-8")
     cfg_json = json.loads((MOD / "config" / "modpack.json").read_text(encoding="utf-8"))
     check("Stage 116 the updater is booted with the config and never runs on defaults",
-          "AutoUpdate.Boot(_config.Update);" in runner
+          'RunStartupLayer("updater", () => AutoUpdate.Boot(_config.Update), AutoUpdate.Disable)' in runner
           and 'SafeTick("update", AutoUpdate.Tick);' in runner
           and "if (!_booted || !_enabled) return;" in upd
           and cfg_json.get("Update", {}).get("Enabled") is True,
@@ -3622,7 +3665,8 @@ def main():
           and "public static bool ValidHost(string host)" in servers_src
           and "public const int MaxCount = 8" in servers_src
           and "public const int MaxUrlLength = 200" in servers_src
-          and "if (!OwnDomain(host)) return null;" in servers_src,
+          and "if (!OwnDomain(host) && !approvedIpEndpoint)" in servers_src
+          and 'string.Equals(normalized, ApprovedPanelEndpoint' in servers_src,
           "这份列表决定玩家连到哪台机器，等于能改流量去向")
     check("Stage 122 a poisoned cache file is not trusted either",
           servers_src.count("string one = Normalize((string)t);") >= 2

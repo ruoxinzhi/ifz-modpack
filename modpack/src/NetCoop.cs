@@ -134,7 +134,7 @@ namespace IFZ.ModPack
                 || !ReadBool(structure, "IsDone")
                 || ReadBool(structure, "IsRuined")
                 || ReadBool(structure, "IsDeconstructing")
-                || ReadBool(structure, "IsDemolished")
+                || GameBridge.IsDemolishedOrRubble(structure)
                 || ReadBool(structure, "IsHq")) return false;
             string key;
             try { key = NetHeadquarters.Key(structure); }
@@ -156,7 +156,7 @@ namespace IFZ.ModPack
             return structure != null && (!GameBridge.Alive(structure)
                 || ReadBool(structure, "IsRuined")
                 || ReadBool(structure, "IsDeconstructing")
-                || ReadBool(structure, "IsDemolished"));
+                || GameBridge.IsDemolishedOrRubble(structure));
         }
 
         internal static void PruneControlled()
@@ -426,7 +426,7 @@ namespace IFZ.ModPack
 
         private static bool GrantReward(string owner, string resource, float amount, Action committed)
         {
-            if (string.IsNullOrEmpty(owner)) return false;
+            if (string.IsNullOrEmpty(owner) || GameplayPersistence.NativeSaveInProgress) return false;
             string keep = _current;
             try
             {
@@ -506,7 +506,7 @@ namespace IFZ.ModPack
 
         public static void RetryRewards()
         {
-            if (_payingRewards || PendingRewards.Count == 0) return;
+            if (GameplayPersistence.NativeSaveInProgress || _payingRewards || PendingRewards.Count == 0) return;
             _payingRewards = true; int generation = _rewardGeneration;
             try
             {
@@ -1192,7 +1192,8 @@ namespace IFZ.ModPack
                 Objective = NetObjective.Export(),
                 Rewards = ExportRewards(),
                 War = NetWar.Export(),
-                Purses = NetTreasury.CapturePurses()
+                Purses = NetTreasury.CapturePurses(),
+                PurseStates = NetTreasury.CapturePurseStates()
             };
             foreach (KeyValuePair<string, Colony> entry in Colonies)
                 paper.Seats[entry.Key] = PackSeat(entry.Key, entry.Value);
@@ -1266,7 +1267,8 @@ namespace IFZ.ModPack
             try
             {
                 WorldId = paper.WorldId ?? "";
-                if (paper.Purses != null) NetTreasury.RestorePurses(paper.Purses);
+                if (paper.PurseStates != null) NetTreasury.RestorePurseStates(paper.PurseStates);
+                else if (paper.Purses != null) NetTreasury.RestorePurses(paper.Purses);
                 else NetTreasury.Load(directory);
                 if (paper.Seats != null && paper.Seats.Count > 0)
                 {
@@ -1409,6 +1411,7 @@ namespace IFZ.ModPack
             public Dictionary<string, CoopSave> Seats;
             public List<NetPeer> Players;
             public Dictionary<string, Dictionary<string, float>> Purses;
+            public Dictionary<string, NetTreasury.PurseSnapshot> PurseStates;
             public string Owner;
             public Dictionary<string, string> Structures;
             public NetPopulation.SaveData Population;

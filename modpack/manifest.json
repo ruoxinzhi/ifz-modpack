@@ -1,13 +1,13 @@
 {
   "name": "IFZ.ModPack",
   "version": "1.3.7",
-  "built_at": "2026-12-11T20:30:44+08:00",
+  "built_at": "2026-12-12T19:38:55+08:00",
   "target_game": {
     "title": "Infection Free Zone",
     "unity": "6000.0.26f1 (Unity 6)",
     "backend": "Mono",
     "root": "D:\\SteamLibrary\\steamapps\\common\\Infection Free Zone",
-    "verified_build": "0.26.11.21 10 BETA",
+    "verified_build": "0.26.12.2 14 BETA",
     "compat_gate": "python modpack/tools/compat_check.py"
   },
   "verification": {
@@ -23,11 +23,11 @@
     "candidate": {
       "schema": 1,
       "sources": {
-        "sha256": "2a92cf0beab24d23edbde7b355d075c57540f1b505b5369fc8b0505bfbe024f7",
-        "files": 949
+        "sha256": "5a5aadc9808037d25d5bea0bd48af0634ffeac6ea312ff681c6870fa9bed6e3c",
+        "files": 951
       },
-      "plugin_sha256": "3bf87cd236899c512e76d00b005fc800afa3dd75748026ce169e9cb7088341bd",
-      "harness_sha256": "51f9c2cee6d9271af277074f58d3f561ac36722d1ed21b0c4c0c6a1bf197d0d6",
+      "plugin_sha256": "5cd6da02abd75e2a60acfdccf1c2e5844d98407bbc4bb7a99f782278476a9838",
+      "harness_sha256": "c96a597db7ff1b91f823ab0d52cd83cb0dd6a932ad5be87a73938bd256bd034f",
       "preset_report_sha256": "109224df8950022b154f7ab544eff89163b60759fe31fa57a563389425220a81"
     },
     "installer_selftest": {
@@ -45,16 +45,16 @@
       }
     },
     "regression_gate": {
-      "passed": 571,
-      "total": 571,
+      "passed": 575,
+      "total": 575,
       "all_passed": true,
       "freshness": {
         "matches_candidate": true,
         "reason": "matched tested candidate inputs"
       },
       "historical": {
-        "passed": 571,
-        "total": 571,
+        "passed": 575,
+        "total": 575,
         "all_passed": true
       }
     },
@@ -68,7 +68,7 @@
   "artifacts": {
     "plugin_dll": {
       "path": "modpack/bin/IFZ.ModPack.dll",
-      "sha256": "3bf87cd236899c512e76d00b005fc800afa3dd75748026ce169e9cb7088341bd"
+      "sha256": "5cd6da02abd75e2a60acfdccf1c2e5844d98407bbc4bb7a99f782278476a9838"
     },
     "harmony_dll": {
       "path": "modpack/deps/harmony/lib/net472/0Harmony.dll",

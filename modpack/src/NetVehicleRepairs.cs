@@ -296,6 +296,7 @@ namespace IFZ.ModPack
         }
         public static string Execute(Intent intent)
         {
+            if (GameplayPersistence.NativeSaveInProgress) return "房主正在存档，暂时不能改变世界状态。";
             if (!Enabled() || Guest()) return "车辆操作只能由房主执行。";
             if (intent == null || intent.Kind < Start || intent.Kind > ArrangeWorkers || string.IsNullOrEmpty(intent.Key)
                 || intent.Key.Length > 512 || intent.All) return "无效的车辆操作。";

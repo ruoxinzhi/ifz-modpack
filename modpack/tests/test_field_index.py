@@ -75,6 +75,20 @@ class NativeFieldIndex(unittest.TestCase):
             self.extractor.main()
         return json.loads(self.output.read_text(encoding="utf-8"))
 
+    def validate_collection_override(self, presets, entry, field):
+        targets = self.root / "preset-targets"
+        targets.mkdir()
+        (targets / "UpdateFrameProvider.cs").write_text("MaxFrames", encoding="utf-8")
+        (targets / "Movement.cs").write_text("void Repath()", encoding="utf-8")
+        (targets / "SwarmSpawner.cs").write_text(
+            "void OnHourChanged() void SpawnSwarm()", encoding="utf-8")
+        target_lists = {name: [] for name, value in vars(presets).items()
+                        if name.endswith("_TARGETS") and isinstance(value, (list, tuple))}
+        override = ("gameplay", "Gameplay.EconomyConfig", field, "set", 1, "fixture")
+        with mock.patch.multiple(presets, DEC=targets, PATCHES=[], FRAME_SKIPS=[],
+                                 OVERRIDES=[override], **target_lists):
+            return presets.validate({"Gameplay.EconomyConfig": entry})
+
     def test_only_the_actual_owner_fields_enter_the_config_index(self):
         fields = self.generate()["Gameplay.EconomyConfig"]["fields"]
         self.assertEqual([field["name"] for field in fields], ["Outer", "Calculated", "workers", "workerRows"])
@@ -111,9 +125,7 @@ class NativeFieldIndex(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("audit_field_presets", ROOT / "modpack/tools/build_presets.py")
         presets = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(presets)
-        override = ("gameplay", "Gameplay.EconomyConfig", "workerRows[].NestedOnly", "set", 1, "fixture")
-        with mock.patch.object(presets, "OVERRIDES", [override]):
-            errors = presets.validate({"Gameplay.EconomyConfig": entry})
+        errors = self.validate_collection_override(presets, entry, "workerRows[].NestedOnly")
         self.assertFalse(any("workerRows[].NestedOnly" in error for error in errors), errors)
 
     def test_a_plain_nested_struct_cannot_be_validated_as_a_collection(self):
@@ -121,10 +133,8 @@ class NativeFieldIndex(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("audit_noncollection_presets", ROOT / "modpack/tools/build_presets.py")
         presets = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(presets)
-        override = ("gameplay", "Gameplay.EconomyConfig", "workers[].Outer", "set", 1, "fixture")
-        with mock.patch.object(presets, "OVERRIDES", [override]):
-            errors = presets.validate({"Gameplay.EconomyConfig": entry})
-        self.assertTrue(any("workers[].Outer" in error for error in errors), errors)
+        errors = self.validate_collection_override(presets, entry, "workers[].Outer")
+        self.assertEqual(errors, ["missing collection element field: Gameplay.EconomyConfig.workers[].Outer"])
 
 
 if __name__ == "__main__":

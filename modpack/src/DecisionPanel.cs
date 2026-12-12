@@ -302,6 +302,7 @@ namespace IFZ.ModPack
         /// <summary>Called once per game day by the owning layer.</summary>
         public static bool Expire(int day)
         {
+            if (GameplayPersistence.NativeSaveInProgress) return false;
             if (_current == null || _current.ExpiresOnDay < 0 || day <= _current.ExpiresOnDay
                 || _failedExpiryDay == day) return false;
             bool settled = ResolveCurrent(_current.OnExpire, "decision expire failed: ");
@@ -320,7 +321,7 @@ namespace IFZ.ModPack
 
         private static bool ResolveCurrent(Action resolve, string error)
         {
-            if (_current == null || _resolving) return false;
+            if (_current == null || _resolving || GameplayPersistence.NativeSaveInProgress) return false;
             Decision decision = _current;
             _resolving = true;
             try { if (resolve != null) resolve(); }

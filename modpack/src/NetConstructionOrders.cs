@@ -242,6 +242,7 @@ namespace IFZ.ModPack
         }
         public static string Execute(Intent intent)
         {
+            if (GameplayPersistence.NativeSaveInProgress) return "房主正在存档，暂时不能改变世界状态。";
             if (Guest()) return "施工取消只能由房主执行";
             if (intent == null || string.IsNullOrEmpty(intent.Key) || intent.Key.Length > 512 || intent.Generation <= 0
                 || intent.Slot != "BuildWork" && intent.Slot != "ExtraAdaptationWork") return "无效的施工取消命令";

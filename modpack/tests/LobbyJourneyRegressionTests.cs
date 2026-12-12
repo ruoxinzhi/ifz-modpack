@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -29,15 +30,21 @@ internal static class LobbyJourneyRegressionTests
         private readonly Thread _thread;
         private readonly List<TcpClient> _clients = new List<TcpClient>();
         private readonly string _delay;
+        private readonly bool _expireFirstHeartbeat;
+        private readonly string _registrationCode, _registrationToken;
         public readonly ManualResetEvent Seen = new ManualResetEvent(false);
         public readonly ManualResetEvent Release = new ManualResetEvent(false);
+        public readonly ConcurrentQueue<string> Requests = new ConcurrentQueue<string>();
         private readonly ManualResetEvent _stop = new ManualResetEvent(false);
-        public int Deletes;
-        public int Beats;
+        public int Deletes, Beats, Registrations;
         public string Url;
-        public Server(string delay)
+        public int BeatCount { get { return Volatile.Read(ref Beats); } }
+        public Server(string delay, bool expireFirstHeartbeat = false,
+                      string registrationCode = "DEF456", string registrationToken = "fresh-token")
         {
-            _delay = delay; _listener.Start(); Url = "http://127.0.0.1:" + ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _delay = delay; _expireFirstHeartbeat = expireFirstHeartbeat;
+            _registrationCode = registrationCode; _registrationToken = registrationToken;
+            _listener.Start(); Url = "http://127.0.0.1:" + ((IPEndPoint)_listener.LocalEndpoint).Port;
             _thread = new Thread(delegate()
             {
                 while (!_stop.WaitOne(0))
@@ -71,12 +78,18 @@ internal static class LobbyJourneyRegressionTests
                     byte[] interim = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n");
                     stream.Write(interim, 0, interim.Length);
                 }
+                var completeRequest = new StringBuilder(request);
                 foreach (string line in request.Split(new[] { "\r\n" }, StringSplitOptions.None))
                     if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
                     {
                         int remaining = int.Parse(line.Substring(15).Trim());
-                        while (remaining-- > 0) if (stream.ReadByte() < 0) return;
+                        while (remaining-- > 0)
+                        {
+                            int next = stream.ReadByte(); if (next < 0) return;
+                            completeRequest.Append((char)next);
+                        }
                     }
+                Requests.Enqueue(completeRequest.ToString());
                 if (request.StartsWith(_delay, StringComparison.Ordinal))
                 { Seen.Set(); Release.WaitOne(4000); }
                 if (request.StartsWith("CONNECT ", StringComparison.Ordinal))
@@ -85,15 +98,24 @@ internal static class LobbyJourneyRegressionTests
                     stream.Write(accepted, 0, accepted.Length); _stop.WaitOne(4000); return;
                 }
                 if (request.StartsWith("DELETE ", StringComparison.Ordinal)) Interlocked.Increment(ref Deletes);
-                if (request.StartsWith("POST /api/room/", StringComparison.Ordinal)
-                    && request.Contains("/heartbeat ")) Interlocked.Increment(ref Beats);
+                bool heartbeat = request.StartsWith("POST /api/room/", StringComparison.Ordinal)
+                    && request.Contains("/heartbeat ");
+                if (heartbeat) Interlocked.Increment(ref Beats);
+                bool expired = heartbeat && _expireFirstHeartbeat && Volatile.Read(ref Beats) == 1;
+                if (request.StartsWith("POST /api/room ", StringComparison.Ordinal))
+                    Interlocked.Increment(ref Registrations);
+                int status = expired ? 404 : 200;
                 string body = request.StartsWith("GET /api/rooms", StringComparison.Ordinal)
                     ? "{\"ok\":true,\"rooms\":[{\"code\":\"ABC234\",\"name\":\"journey-room\",\"ip\":\"10.0.0.5\",\"port\":7777,\"players\":1}]}"
                     : request.StartsWith("POST /api/room ", StringComparison.Ordinal)
-                    ? "{\"ok\":true,\"code\":\"ABC234\",\"token\":\"journey-token\",\"port\":7777}"
+                    ? "{\"ok\":true,\"code\":\"" + _registrationCode
+                        + "\",\"token\":\"" + _registrationToken
+                        + "\",\"ip\":\"198.51.100.20\",\"port\":7778}"
+                    : expired ? "{\"ok\":false,\"error\":\"no such room\"}"
                     : "{\"ok\":true,\"free\":7}";
                 byte[] bytes = Encoding.UTF8.GetBytes(body);
-                byte[] response = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " + bytes.Length + "\r\n\r\n");
+                byte[] response = Encoding.ASCII.GetBytes("HTTP/1.1 " + status + (expired ? " Not Found" : " OK")
+                    + "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " + bytes.Length + "\r\n\r\n");
                 stream.Write(response, 0, response.Length); stream.Write(bytes, 0, bytes.Length);
             }
             catch (Exception e) when (e is IOException || e is SocketException || e is ObjectDisposedException) { }
@@ -228,48 +250,110 @@ internal static class LobbyJourneyRegressionTests
                 check("联机全流程：取消仍在等待中转握手的连接立即关闭真实socket",
                     pending && WaitUntil(server.ClientClosed), "Dispose must reach the pending transport before Attach");
             }
-            using (var old = new Server("POST /api/room/ABC234/heartbeat "))
-            using (var unused = new Server("never"))
-            using (var fresh = new Server("never"))
-            using (var heartbeatReady = new ManualResetEvent(false))
+            using (var first = new Server("never", false, "ABC234", "first-host-token"))
+            using (var second = new Server("POST /api/room/DEF456/heartbeat ", false,
+                       "DEF456", "second-host-token"))
+            using (var fresh = new Server("never", false, "GHJ567", "fresh-token"))
             {
-                Stopwatch startupWatch = Stopwatch.StartNew();
-                NetLobby.StartHeartbeat(new List<NetLobby.Lease> {
-                    new NetLobby.Lease(old.Url, "ABC234", "old-token"),
-                    new NetLobby.Lease(unused.Url, "ABC234", "old-token") }, () =>
-                    { heartbeatReady.Set(); return 2; });
-                // The production interval precedes all HTTP work. Observe that boundary
-                // separately so scheduler delay cannot be mistaken for a missing request.
-                bool startup = heartbeatReady.WaitOne((NetLobby.HeartbeatSeconds + 15) * 1000);
-                startupWatch.Stop();
+                string cachePath = NetServers.CachePath(NetMenuConfig.ConfigPath(EmbeddedResources.GameRoot()));
+                long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                Set(typeof(NetServers), "_known", new List<string> { first.Url, second.Url });
+                Set(typeof(NetServers), "_knownAt", now); Set(typeof(NetServers), "_lastTry", now);
+                Set(typeof(NetServers), "_path", cachePath);
+                Set(typeof(NetPatches), "_hosting", true);
+                Set(typeof(NetPatches), "_s", new MultiplayerSection
+                    { LobbyEnabled = true, RoomName = "two-host-room", PlayerName = "journey-host", Port = 7777 });
+                Set(typeof(NetPatches), "_roomId", Guid.NewGuid().ToString("N"));
+                Set(typeof(NetPatches), "_relayCode", "");
+                int generation = (int)typeof(NetPatches).GetField("_roomGeneration", Hidden).GetValue(null);
+                Set(typeof(NetPatches), "_roomGeneration", generation + 1);
+                ((List<NetLobby.Lease>)typeof(NetPatches).GetField("_lobbyLeases", Hidden).GetValue(null)).Clear();
+                Set(typeof(NetPatches), "_lobbyReg", null);
+
+                Call("LobbyRegister");
+                bool registered = WaitUntil(() =>
+                    ((List<NetLobby.Lease>)typeof(NetPatches).GetField("_lobbyLeases", Hidden).GetValue(null)).Count == 2);
+                List<NetLobby.Lease> leases = new List<NetLobby.Lease>(
+                    (List<NetLobby.Lease>)typeof(NetPatches).GetField("_lobbyLeases", Hidden).GetValue(null));
+                bool distinctLeases = registered && leases.Count == 2
+                    && leases.Exists(lease => lease.Url == first.Url && lease.Code == "ABC234" && lease.Token == "first-host-token")
+                    && leases.Exists(lease => lease.Url == second.Url && lease.Code == "DEF456" && lease.Token == "second-host-token");
+                string timing = " register1=" + first.Registrations + " register2=" + second.Registrations;
+                check("联机大厅：房主的实际登记流程为每台大厅保存独立房间号和令牌",
+                    distinctLeases && first.Registrations == 1 && second.Registrations == 1, timing);
+
+                Stopwatch watch = Stopwatch.StartNew();
+                bool firstBeat = WaitUntil(() => first.Beats == 1, (NetLobby.HeartbeatSeconds + 15) * 1000);
+                bool secondInFlight = firstBeat && second.Seen.WaitOne(6000);
                 Stopwatch requestWatch = Stopwatch.StartNew();
-                // Request() permits four seconds; allow two more for local server dispatch.
-                bool inFlight = startup && old.Seen.WaitOne(6000);
-                requestWatch.Stop();
-                string timing = " startup=" + startup + " startupMs=" + startupWatch.ElapsedMilliseconds
-                    + " requestMs=" + requestWatch.ElapsedMilliseconds;
-                check("联机全流程：心跳预等待结束后才开始等待HTTP请求", startup,
-                    "intervalSeconds=" + NetLobby.HeartbeatSeconds + timing);
-                string heartbeatStatus = NetLobby.HeartbeatLine;
                 Thread previous = (Thread)typeof(NetLobby).GetField("_hbThread", Hidden).GetValue(null);
-                var activeLeases = (List<NetLobby.Lease>)typeof(NetPatches).GetField("_lobbyLeases", Hidden).GetValue(null);
-                activeLeases.Clear(); activeLeases.Add(new NetLobby.Lease(old.Url, "ABC234", "old-token"));
-                activeLeases.Add(new NetLobby.Lease(unused.Url, "ABC234", "old-token"));
-                Stopwatch watch = Stopwatch.StartNew(); Call("LobbyUnregister"); watch.Stop();
-                bool noEarlyDelete = Volatile.Read(ref old.Deletes) == 0 && Volatile.Read(ref unused.Deletes) == 0;
+                Call("LobbyUnregister");
+                bool noEarlyDelete = first.Deletes == 0 && second.Deletes == 0;
                 NetLobby.StartHeartbeat(new List<NetLobby.Lease> {
-                    new NetLobby.Lease(fresh.Url, "ABC234", "fresh-token") }, () => 3);
-                old.Release.Set();
+                    new NetLobby.Lease(fresh.Url, "GHJ567", "fresh-token") }, () => 3);
+                second.Release.Set();
                 bool ended = previous.Join(2000);
-                bool deleted = WaitUntil(() => Volatile.Read(ref old.Deletes) == 1 && Volatile.Read(ref unused.Deletes) == 1);
+                bool deleted = WaitUntil(() => first.Deletes == 1 && second.Deletes == 1);
+                requestWatch.Stop(); watch.Stop();
+                string firstRequest = string.Join("\n", first.Requests.ToArray());
+                string secondRequest = string.Join("\n", second.Requests.ToArray());
+                bool perHostHeartbeat = firstRequest.Contains("POST /api/room/ABC234/heartbeat")
+                    && firstRequest.Contains("first-host-token")
+                    && secondRequest.Contains("POST /api/room/DEF456/heartbeat")
+                    && secondRequest.Contains("second-host-token");
+                check("联机大厅：两台真实登记大厅都收到各自租约的心跳", distinctLeases
+                    && perHostHeartbeat && first.Beats == 1 && second.Beats == 1,
+                    "firstBeats=" + first.Beats + " secondBeats=" + second.Beats
+                        + " firstToken=" + firstRequest.Contains("first-host-token")
+                        + " secondToken=" + secondRequest.Contains("second-host-token"));
                 check("联机全流程：关房停止心跳不等待正在响应的服务器",
-                    inFlight && watch.ElapsedMilliseconds < 100, "stopMs=" + watch.ElapsedMilliseconds + " inFlight=" + inFlight + timing + " " + heartbeatStatus);
+                    firstBeat && secondInFlight && requestWatch.ElapsedMilliseconds < 100,
+                    "stopMs=" + requestWatch.ElapsedMilliseconds + " firstBeat=" + firstBeat + " secondInFlight=" + secondInFlight);
                 check("联机全流程：新房间启动后旧心跳不复活且不触碰下一份旧租约",
-                    inFlight && ended && Volatile.Read(ref unused.Beats) == 0,
-                    "oldThreadEnded=" + ended + " staleNextLease=" + unused.Beats + timing);
+                    firstBeat && secondInFlight && ended && first.Beats == 1 && second.Beats == 1,
+                    "oldThreadEnded=" + ended + " firstBeats=" + first.Beats + " secondBeats=" + second.Beats);
                 check("联机全流程：远端注销等待最后一条旧心跳结束后再删除所有租约",
-                    inFlight && noEarlyDelete && deleted, "earlyDelete=" + !noEarlyDelete + " allDeleted=" + deleted + timing);
+                    firstBeat && secondInFlight && noEarlyDelete && deleted,
+                    "earlyDelete=" + !noEarlyDelete + " allDeleted=" + deleted);
                 NetLobby.StopHeartbeat();
+            }
+
+            using (var expired = new Server("POST /api/room/ABC234/heartbeat ", true))
+            {
+                var lease = new NetLobby.Lease(expired.Url, "ABC234", "stale-token")
+                {
+                    Name = "recovered-room", Port = 7777, City = "city", Relay = "ABC234",
+                    WorldId = "11111111111111111111111111111111",
+                    RoomId = "22222222222222222222222222222222"
+                };
+                MethodInfo recover = typeof(NetLobby).GetMethod("HeartbeatOrRecover",
+                    BindingFlags.Static | BindingFlags.NonPublic);
+                bool recovered = false;
+                Exception recoveryError = null;
+                NetLobby.Registration renewed = null;
+                Thread recoveryWorker = new Thread(delegate()
+                {
+                    try
+                    {
+                        object[] args = { lease, 2, null };
+                        recovered = recover != null && (bool)recover.Invoke(null, args);
+                        renewed = args[2] as NetLobby.Registration;
+                    }
+                    catch (Exception e) { recoveryError = e; }
+                });
+                recoveryWorker.IsBackground = true;
+                recoveryWorker.Start();
+                bool requestArrived = expired.Seen.WaitOne(2000);
+                expired.Release.Set();
+                recoveryWorker.Join(6000);
+                check("联机大厅：404 租约使用原房间描述重新登记并替换 code/token",
+                    requestArrived && !recoveryWorker.IsAlive && recoveryError == null
+                        && recovered && expired.Beats == 1 && expired.Registrations == 1
+                        && lease.Code == "DEF456" && lease.Token == "fresh-token"
+                        && lease.Ip == "198.51.100.20" && lease.Port == 7778
+                        && renewed != null && renewed.Code == lease.Code,
+                    "recovered=" + recovered + " registrations=" + expired.Registrations
+                        + " code=" + lease.Code + " error=" + recoveryError);
             }
         }
         finally

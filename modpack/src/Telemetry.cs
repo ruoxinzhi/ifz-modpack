@@ -58,6 +58,7 @@ namespace IFZ.ModPack
         private static volatile bool _busy;
         private static bool _shuttingDown;
         private static JArray _inFlight;
+        private static HttpWebRequest _activeUploadRequest;
         private static int _uploadFails;
 
         private static readonly List<JObject> Queue = new List<JObject>();
@@ -113,11 +114,9 @@ namespace IFZ.ModPack
 
         private static void ConfigureUploadLocked(List<string> endpoints, string overrideEndpoint, bool enabled)
         {
-            _enabled = enabled;
-            Endpoints.Clear();
-            _endpoint = "";
+            var configured = new List<string>();
             string forced = (overrideEndpoint ?? "").Trim().TrimEnd('/');
-            if (forced.Length > 0) Endpoints.Add(forced);
+            if (forced.Length > 0) configured.Add(forced);
             else if (endpoints != null)
             {
                 for (int i = 0; i < endpoints.Count; i++)
@@ -127,10 +126,25 @@ namespace IFZ.ModPack
                     if (!e.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
                         && !e.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
                         continue;
-                    if (!Endpoints.Contains(e)) Endpoints.Add(e);
+                    if (!configured.Contains(e)) configured.Add(e);
                 }
             }
-            if (Endpoints.Count > 0) _endpoint = Endpoints[0];
+            bool changed = _enabled != enabled || Endpoints.Count != configured.Count;
+            for (int i = 0; !changed && i < configured.Count; i++)
+                changed = !string.Equals(Endpoints[i], configured[i], StringComparison.Ordinal);
+            if (changed) AbortActiveUploadLocked();
+            _enabled = enabled;
+            Endpoints.Clear(); Endpoints.AddRange(configured);
+            _endpoint = Endpoints.Count == 0 ? "" : Endpoints[0];
+        }
+
+        private static void AbortActiveUploadLocked()
+        {
+            HttpWebRequest request = _activeUploadRequest;
+            _activeUploadRequest = null;
+            if (request == null) return;
+            try { request.Abort(); }
+            catch (Exception) { }
         }
 
         public static void Shutdown()
@@ -140,6 +154,7 @@ namespace IFZ.ModPack
             {
                 if (!_booted || _shuttingDown) return;
                 _shuttingDown = true;
+                AbortActiveUploadLocked();
             }
             Event("boot", "stop", delegate(JObject f)
             {
@@ -883,9 +898,8 @@ namespace IFZ.ModPack
                 lock (Gate) targets = Endpoints.ToArray();
                 for (int i = 0; i < targets.Length; i++)
                 {
-                    lock (Gate)
-                        if (!_enabled || _shuttingDown || !Endpoints.Contains(targets[i])) break;
-                    if (SendTo(targets[i], body))
+                    HttpWebRequest request = PrepareUploadRequest(targets[i]);
+                    if (request != null && SendTo(request, body))
                     {
                         success = true;
                         break;
@@ -931,18 +945,28 @@ namespace IFZ.ModPack
             }
         }
 
-        private static bool SendTo(string endpoint, string body)
+        private static HttpWebRequest PrepareUploadRequest(string endpoint)
+        {
+            lock (Gate)
+            {
+                if (!_enabled || _shuttingDown || !Endpoints.Contains(endpoint)) return null;
+                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(
+                    endpoint + "/api/telemetry");
+                request.Method = "POST";
+                request.ContentType = "application/json; charset=utf-8";
+                request.UserAgent = "IFZ.ModPack/" + ModPackInfo.Version;
+                request.Timeout = 8000;
+                request.ReadWriteTimeout = 8000;
+                _activeUploadRequest = request;
+                return request;
+            }
+        }
+
+        private static bool SendTo(HttpWebRequest req, string body)
         {
             try
             {
                 byte[] data = Encoding.UTF8.GetBytes(body);
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(
-                    endpoint + "/api/telemetry");
-                req.Method = "POST";
-                req.ContentType = "application/json; charset=utf-8";
-                req.UserAgent = "IFZ.ModPack/" + ModPackInfo.Version;
-                req.Timeout = 8000;
-                req.ReadWriteTimeout = 8000;
                 req.ContentLength = data.Length;
                 using (Stream s = req.GetRequestStream()) s.Write(data, 0, data.Length);
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
@@ -960,6 +984,11 @@ namespace IFZ.ModPack
                 // 单台失败不算失败：换下一台。这里绝不能写 ModPackLog——
                 // Warn 会转发成遥测事件，下次又失败就成了自己喂自己。
                 return false;
+            }
+            finally
+            {
+                lock (Gate)
+                    if (ReferenceEquals(_activeUploadRequest, req)) _activeUploadRequest = null;
             }
         }
     }

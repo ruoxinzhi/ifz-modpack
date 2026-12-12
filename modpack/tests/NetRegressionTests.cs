@@ -738,6 +738,11 @@ internal static class NetRegressionTests
             && NetServers.Normalize("http://1.2.3.4:30811") == null
             && NetServers.Normalize("http://nodaroo.fun.evil.test:1") == null,
             "伪装成后缀的域名（noblehost.cc.evil.test）不能通过");
+        check("网络回归：仅接受已登记的新大厅裸 IPv4 地址",
+            NetServers.Normalize("http://5.175.222.202:31037") == "http://5.175.222.202:31037"
+            && NetServers.Normalize("http://5.175.222.202:31038") == null
+            && NetServers.Normalize("http://5.175.222.203:31037") == null,
+            "必须精确匹配新节点 IP 和面板分配端口，不能放开任意 IP");
         check("网络回归：路径、用户信息与查询串一律拒绝",
             NetServers.Normalize("http://host.noblehost.cc:30811/api") == null
             && NetServers.Normalize("http://a:b@host.noblehost.cc:30811") == null
@@ -753,10 +758,12 @@ internal static class NetRegressionTests
         List<string> parsed = NetServers.ParseServers(
             "{\"ok\":true,\"servers\":[\"http://host.noblehost.cc:30811\","
             + "\"http://evil.example:1\",\"http://de3.nodaroo.fun:28068\","
-            + "\"http://host.noblehost.cc:30811\",42,null]}");
-        check("网络回归：下发列表只留合格的、去重、保序",
-            parsed.Count == 2 && parsed[0] == "http://host.noblehost.cc:30811"
-            && parsed[1] == "http://de3.nodaroo.fun:28068",
+            + "\"http://host.noblehost.cc:30811\",\"http://5.175.222.202:31037\","
+            + "\"http://5.175.222.203:31037\",42,null]}");
+        check("网络回归：下发列表保留登记的 IP、去重保序并丢弃其他 IP",
+            parsed.Count == 3 && parsed[0] == "http://host.noblehost.cc:30811"
+            && parsed[1] == "http://de3.nodaroo.fun:28068"
+            && parsed[2] == "http://5.175.222.202:31037",
             "坏一条丢一条，不能因为一条坏就整份不要");
         check("网络回归：坏 JSON 整份放弃",
             NetServers.ParseServers("not json").Count == 0

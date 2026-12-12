@@ -43,7 +43,6 @@ namespace IFZ.ModPack
         private static PropertyInfo _buildingsInstance;
         private static MethodInfo _getBuildingsByPosition;
         private static PropertyInfo _isRuined;
-        private static PropertyInfo _isDemolished;
         /// <summary>Supplies the current in-game day for the fallen marker.</summary>
         public static Func<int> CurrentDay;
 
@@ -115,8 +114,6 @@ namespace IFZ.ModPack
                 if (_structureType != null)
                 {
                     _isRuined = _structureType.GetProperty("IsRuined",
-                        BindingFlags.Public | BindingFlags.Instance);
-                    _isDemolished = _structureType.GetProperty("IsDemolished",
                         BindingFlags.Public | BindingFlags.Instance);
                     _getId = _structureType.GetMethod("GetId",
                         BindingFlags.Public | BindingFlags.Instance);
@@ -547,9 +544,9 @@ namespace IFZ.ModPack
                     try
                     {
                         if (_isRuined != null && (bool)_isRuined.GetValue(b.Structure, null)) dead = true;
-                        if (_isDemolished != null && (bool)_isDemolished.GetValue(b.Structure, null)) dead = true;
                     }
                     catch (Exception) { }
+                    if (GameBridge.IsDemolishedOrRubble(b.Structure)) dead = true;
                 }
                 if (!dead) continue;
                 int day = CurrentDay == null ? 0 : CurrentDay();

@@ -665,7 +665,10 @@ public static class Program
               && AutoUpdate.ReadZipEntry(new byte[64], "IFZ.ModPack.dll") == null
               && AutoUpdate.ReadZipEntry(new byte[0], "IFZ.ModPack.dll") == null, "");
 
-        string script = AutoUpdate.ApplyScript();
+        MethodInfo targetScript = typeof(AutoUpdate).GetMethod("ApplyScript",
+            BindingFlags.Static | BindingFlags.NonPublic, null, new[] { typeof(string) }, null);
+        string script = targetScript == null ? ""
+            : (string)targetScript.Invoke(null, new object[] { "Infection Free Zone_Data\\Managed\\IFZ.ModPack.dll" });
         bool ascii = true;
         foreach (char ch in script) if (ch > 127) { ascii = false; break; }
         check("Stage 117 the swap script is pure ascii",
@@ -673,10 +676,9 @@ public static class Program
         check("Stage 117 the swap script finds the game relative to itself",
               script.Contains("set \"ROOT=%~dp0..\\..\"")
               && script.Contains("%~dp0staged")
-              && script.Contains("Infection Free Zone_Data")
-              && script.Contains("*_Data")
+              && script.Contains("target.txt")
               && script.Contains(":nodst"),
-              "游戏文件夹改过名也得能找到 *_Data\\Managed");
+              "the chosen loader target is recorded beside the staged dll");
         check("Stage 117 the swap script waits for the process to exit instead of a timeout",
               script.Contains("goto retry")
               && script.Contains("GEQ 7200")
@@ -924,6 +926,16 @@ public static class Program
             UnityEngine.Application.dataPath = data;
             UnityEngine.Application.persistentDataPath = root;
             ModPackLog.InitializeOnMainThread();
+            if (Array.IndexOf(args, "--game-compatibility-only") >= 0)
+            {
+                StructureControlRegressionTests.Run(Check);
+                FullAuditBaseLifecycleRegressionTests.Run(Check);
+                NativeBuildPersistenceRegressionTests.Run(Check);
+                FunctionalStructureAuditRegressionTests.Run(Check);
+                FullAuditWorkOrdersRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
             if (Array.IndexOf(args, "--guest-join-lifecycle-only") >= 0)
             {
                 GuestJoinLifecycleRegressionTests.Run(Check);
@@ -965,6 +977,12 @@ public static class Program
                 NativeUiRectificationRegressionTests.Run(Check);
                 NativeGameplayModuleRegressionTests.Run(Check);
                 NativeMessageEntryRegressionTests.Run(Check);
+                GameplayPresentationRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--gameplay-presentation-only") >= 0)
+            {
                 GameplayPresentationRegressionTests.Run(Check);
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
@@ -1588,9 +1606,15 @@ public static class Program
 
             // ---- Enabled=false must really undo everything ----
             current = MakeConfig(false, 1.25f);
+            current.Telemetry.Enabled = false;
+            Telemetry.Boot(new List<string> { "http://127.0.0.1:9" }, null, true);
             File.WriteAllText(Path.Combine(root, "IFZ.ModPack", "modpack.json"),
                 Newtonsoft.Json.JsonConvert.SerializeObject(current, Newtonsoft.Json.Formatting.Indented));
             ModPackBootstrap.Reload();
+            Check("F-013 global disable also retires the already booted telemetry uploader",
+                  !Telemetry.Enabled,
+                  "global teardown must not bypass Telemetry.Enabled=false from the reloaded config");
+            Telemetry.Boot(new List<string>(), null, false);
             Check("F-003 Enabled=false restores config baselines",
                   Math.Abs(s.chanceToDieBySickness - 100f) < 0.001f && s.daysToEndSickness == 10,
                   "value=" + s.chanceToDieBySickness + " days=" + s.daysToEndSickness);

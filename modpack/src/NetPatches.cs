@@ -482,12 +482,12 @@ namespace IFZ.ModPack
             NetMenus.ShowModActions = delegate { if (!ModActionHub.Show()) NetMenus.ActionFailed = true; };
             NetMenus.TideUp = delegate
             {
-                if (_hosting) NetPact.SetTide(NetPact.Tide + _s.TideStep);
+                if (_hosting) { if (NativeSaveBlocked()) Refuse("房主正在存档，暂时不能改变世界状态"); else NetPact.SetTide(NetPact.Tide + _s.TideStep); }
                 else Issue(NetCmd.EncTide(NetPact.Tide + _s.TideStep, NextId()));
             };
             NetMenus.TideDown = delegate
             {
-                if (_hosting) NetPact.SetTide(NetPact.Tide - _s.TideStep);
+                if (_hosting) { if (NativeSaveBlocked()) Refuse("房主正在存档，暂时不能改变世界状态"); else NetPact.SetTide(NetPact.Tide - _s.TideStep); }
                 else Issue(NetCmd.EncTide(NetPact.Tide - _s.TideStep, NextId()));
             };
             // Per-seat relation. The old button flipped one global flag, which cannot say
@@ -503,7 +503,7 @@ namespace IFZ.ModPack
             NetMenus.OfferAlliance = delegate(string owner)
             {
                 if (string.IsNullOrEmpty(owner) || owner == _mySeat) return;
-                if (_hosting)
+                if (_hosting && !NativeSaveBlocked())
                 {
                     string error = NetPact.TryOfferAlliance(_mySeat, owner);
                     if (!string.IsNullOrEmpty(error)) Refuse(error); else BroadcastRoster();
@@ -513,7 +513,7 @@ namespace IFZ.ModPack
             NetMenus.AcceptAlliance = delegate(string owner)
             {
                 if (string.IsNullOrEmpty(owner) || owner == _mySeat) return;
-                if (_hosting)
+                if (_hosting && !NativeSaveBlocked())
                 {
                     string error = NetPact.TryAcceptAlliance(_mySeat, owner);
                     if (!string.IsNullOrEmpty(error)) Refuse(error); else BroadcastRoster();
@@ -522,7 +522,8 @@ namespace IFZ.ModPack
             };
             NetMenus.LeaveAlliance = delegate
             {
-                if (_hosting) { NetPact.LeaveAlliance(_mySeat); BroadcastRoster(); }
+                if (_hosting && !NativeSaveBlocked()) { NetPact.LeaveAlliance(_mySeat); BroadcastRoster(); }
+                else if (_hosting) { Refuse("房主正在存档，暂时不能改变外交状态"); }
                 else Issue(NetCmd.EncAlliance(NetCmd.LeaveAlliance, "", NextId()));
             };
             NetMenus.SetTruceWith = delegate(string who, bool peace)
@@ -680,6 +681,7 @@ namespace IFZ.ModPack
             NetMenus.Kick = delegate(string owner)
             {
                 if (!_hosting) { Refuse("只有房主能踢人"); return; }
+                if (NativeSaveBlocked()) { Refuse("房主正在存档，暂时不能修改房间成员"); return; }
                 NetSession guest = NetRoom.SessionOf(owner);
                 if (guest == null) { Refuse("这个人已经不在房间里了"); return; }
                 string name = NetPeerRegistry.NameOf(owner);
@@ -1335,6 +1337,12 @@ namespace IFZ.ModPack
             }
             _detachedNotice = "";
 
+            if (_hosting && GameplayPersistence.NativeSaveInProgress)
+            {
+                ModPackHud.SetNetLine("房主正在存档，世界暂时停顿…");
+                return;
+            }
+
             if (_hosting)
             {
                 NetPerf.Begin();
@@ -1689,6 +1697,9 @@ namespace IFZ.ModPack
         private static bool Issue(NetMessage cmd)
         { return IssueWithFeedback(cmd, CommandConfirmation(cmd)); }
 
+        private static bool NativeSaveBlocked()
+        { return GameplayPersistence.NativeSaveInProgress; }
+
         internal static bool HasPendingCommand(byte kind)
         {
             foreach (PendingOrder pending in _pendingOrders.Values) if (pending.Kind == kind) return true;
@@ -1835,6 +1846,7 @@ namespace IFZ.ModPack
             if (cmd == null || cmd.Type != NetMsg.Command || cmd.Payload == null || cmd.Payload.Length < 3) return false;
             if (_hosting)
             {
+                if (NativeSaveBlocked()) { Refuse("房主正在存档，暂时不能改变世界状态"); return false; }
                 string error = RunLocal(cmd);
                 if (!string.IsNullOrEmpty(error)) { Refuse(error); return false; }
                 return true;
@@ -2064,7 +2076,12 @@ namespace IFZ.ModPack
                         ModPackLog.Warn("lobby register failed at " + urls[i]);
                         continue;
                     }
-                    leases.Add(new NetLobby.Lease(urls[i], reg.Code, reg.Token));
+                    leases.Add(new NetLobby.Lease(urls[i], reg.Code, reg.Token)
+                    {
+                        Name = name, City = city, Ip = reg.Ip, Port = reg.Port,
+                        SteamId = steam, Relay = relay, WorldId = worldId, RoomId = roomId,
+                        Players = players
+                    });
                     if (first == null) first = reg;
                     ModPackLog.Info("lobby registered at " + urls[i] + " | code=" + reg.Code);
                 }
@@ -2084,7 +2101,22 @@ namespace IFZ.ModPack
                         return;
                     }
                     _lobbyLeases.AddRange(leases); _lobbyReg = first;
-                    NetLobby.StartHeartbeat(_lobbyLeases, delegate { return NetPeerRegistry.ActiveCount; });
+                    NetLobby.StartHeartbeat(_lobbyLeases,
+                        delegate { return NetPeerRegistry.ActiveCount; },
+                        delegate(NetLobby.Lease lease, NetLobby.Registration renewed)
+                        {
+                            NetPatches.Post(delegate
+                            {
+                                if (generation != _roomGeneration || !_hosting || !_lobbyLeases.Contains(lease)) return;
+                                if (_lobbyLeases.Count > 0 && ReferenceEquals(_lobbyLeases[0], lease))
+                                {
+                                    _lobbyReg = renewed;
+                                    SetMenuRoomCode(renewed.Code);
+                                    PushNotice("大厅房间号已恢复：" + renewed.Code, 8f);
+                                }
+                                else PushNotice("一台大厅租约已恢复，原房间列表可继续使用。", 8f);
+                            });
+                        });
                     SetMenuRoomCode(_lobbyReg.Code);
                     PushNotice("房间已登记：朋友搜索房间号 " + _lobbyReg.Code + " 或房间名即可加入。", 12f);
                     Telemetry.Event("lobby", "register.ok", delegate(Newtonsoft.Json.Linq.JObject f)
@@ -3339,6 +3371,13 @@ namespace IFZ.ModPack
                     s.SendTo(NetCmd.EncResult(request, false, "世界正在同步，请完成加载后再操作"));
                     return;
                 }
+                if (GameplayPersistence.NativeSaveInProgress)
+                {
+                    ushort request = m.Payload != null && m.Payload.Length >= 2
+                        ? new NetReader(m.Payload).U16() : (ushort)0;
+                    s.SendTo(NetCmd.EncResult(request, false, "房主正在存档，暂时不能更改资源或世界状态"));
+                    return;
+                }
                 NetMessage result;
                 NetTradeConsent.OfferSnapshot tradeOffer = DecisionOffer(m, owner);
                 NetCoop.Enter(owner);
@@ -3728,6 +3767,7 @@ namespace IFZ.ModPack
         /// </summary>
         private static string RunLocal(NetMessage cmd, string owner = null)
         {
+            if (_hosting && NativeSaveBlocked()) return "房主正在存档，暂时不能改变世界状态";
             string keep = NetCoop.CurrentOwner;
             NetCoop.Enter(owner ?? _mySeat);
             try

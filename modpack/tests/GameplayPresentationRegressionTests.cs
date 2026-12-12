@@ -21,6 +21,7 @@ internal static class GameplayPresentationRegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
+        StartupHookContracts(check);
         SolarVisibility(check);
         FactionFacts(check);
         PersonDetails(check);
@@ -37,6 +38,66 @@ internal static class GameplayPresentationRegressionTests
         OutcomeNotifications(check);
         SessionLifecycle(check);
         HostPersonOwnership(check);
+    }
+
+    private static void StartupHookContracts(Action<string, bool, string> check)
+    {
+        Func<MethodBase, Exception> oldFailure = HarmonyLib.Harmony.PatchFailure;
+        using (new NativeUiRectificationRegressionTests.Scope(typeof(ReflectionUtil)))
+        {
+            var types = (Dictionary<string, Type>)typeof(ReflectionUtil).GetField("Resolved", All).GetValue(null);
+            types["UI.Tooltips.SquadMemberTooltip"] = null;
+            types["UI.Tooltips.WorkerTooltip"] = typeof(WorkerTooltip);
+            types["Gameplay.Units.Characters.Character"] = typeof(Gameplay.Units.Characters.Character);
+            typeof(ReflectionUtil).GetField("_assemblyCount", All).SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
+            var patched = new List<MethodBase>();
+            try
+            {
+                // Harmony rejects a method reflected through a derived type, even when
+                // the inherited implementation has a body on its declaring base type.
+                HarmonyLib.Harmony.PatchFailure = method =>
+                {
+                    if (method.ReflectedType != method.DeclaringType)
+                        return new ArgumentException("Patch the declared method instead");
+                    patched.Add(method);
+                    return null;
+                };
+                Exception escaped = null;
+                int hooks = 0;
+                try { hooks = GameplayPresentation.Apply(new ModPackConfig()); }
+                catch (Exception e) { escaped = e; }
+                check("UI startup: inherited worker cursor hook binds the declaring implementation",
+                    escaped == null && hooks == 3
+                        && patched.Any(method => method.Name == "Update" && method.ReflectedType == typeof(WorkerTooltipBase))
+                        && patched.Any(method => method.Name == "Hide" && method.DeclaringType == typeof(WorkerTooltip)),
+                    "hooks=" + hooks + " exception=" + (escaped == null ? "none" : escaped.Message));
+
+                int logStart = UnityEngine.Debug.Messages.Count;
+                patched.Clear();
+                HarmonyLib.Harmony.PatchFailure = method =>
+                {
+                    if (method.Name == "Show") return new InvalidOperationException("native tooltip hook unavailable");
+                    patched.Add(method);
+                    return null;
+                };
+                escaped = null; hooks = 0;
+                try { hooks = GameplayPresentation.Apply(new ModPackConfig()); }
+                catch (Exception e) { escaped = e; }
+                check("UI startup: one rejected tooltip hook preserves the other installed hooks",
+                    escaped == null && hooks == 2 && HarmonyLib.Harmony.CountFor("ifz.modpack.gameplaypresentation") == 2
+                        && patched.Any(method => method.Name == "Hide") && patched.Any(method => method.Name == "Update"),
+                    "hooks=" + hooks + " exception=" + (escaped == null ? "none" : escaped.Message));
+                check("UI startup: rejected tooltip hook reports its native target and cause",
+                    UnityEngine.Debug.Messages.Skip(logStart).Any(line => line.Contains("WorkerTooltip.Show")
+                        && line.Contains("native tooltip hook unavailable")),
+                    "an optional presentation failure must remain diagnosable");
+            }
+            finally
+            {
+                HarmonyLib.Harmony.PatchFailure = oldFailure;
+                GameplayPresentation.RemoveAll();
+            }
+        }
     }
 
     private static void SolarVisibility(Action<string, bool, string> check)
@@ -410,14 +471,20 @@ internal static class GameplayPresentationRegressionTests
         internal Worker(string id, string fraction = "Player") : base(fraction) { Id = id; }
     }
 
-    private sealed class WorkerTooltip : UnityEngine.Object
+    private class WorkerTooltipBase : UnityEngine.Object
+    {
+        public bool FailUpdate;
+        public virtual void Update()
+        { if (FailUpdate) throw new InvalidOperationException("native cursor surface is retiring"); }
+    }
+
+    private sealed class WorkerTooltip : WorkerTooltipBase
     {
         private object _workersHealth;
         private readonly Label workerName, workerJob;
         public UiGo gameObject { get; }
         public UiTransform transform { get { return gameObject.transform; } }
         public bool Shown { get; private set; }
-        public bool FailUpdate;
         internal string NativeJob { get { return workerJob.text; } }
         internal UiRect WorkerStateRect
         {
@@ -458,9 +525,6 @@ internal static class GameplayPresentationRegressionTests
             _workersHealth = null; Shown = false; gameObject.SetActive(false);
             Call(typeof(GameplayPresentation), "WorkerTooltipRetiredPostfix", this);
         }
-
-        public void Update()
-        { if (FailUpdate) throw new InvalidOperationException("native cursor surface is retiring"); }
 
         internal string AddedText()
         {
@@ -728,6 +792,64 @@ internal static class GameplayPresentationRegressionTests
             string unpaid = Call(presentation, "ExecuteSquad", "p0", new Gameplay.Units.Group { Id = "mine-unpaid" }, (byte)1) as string;
             check("UI gameplay mine: inventory refusal remains visible and does not create a free mine",
                 unpaid != null && unpaid.Contains("弹药") && MinefieldControl.Mines.Count == count, unpaid);
+
+            FieldInfo saveConfig = typeof(GameplayPersistence).GetField("_config", All);
+            object previousSaveConfig = saveConfig.GetValue(null);
+            try
+            {
+                saveConfig.SetValue(null, new ModPackConfig { Enabled = true });
+                GameplayPersistence.NativeSavePrefix();
+                check("UI gameplay save: native save admission keeps the mutation barrier active",
+                    GameplayPersistence.NativeSaveInProgress, "saveActive=" + GameplayPersistence.NativeSaveInProgress);
+                DecisionPanel.Reset();
+                int decisionsApplied = 0;
+                DecisionPanel.Push(new Decision
+                {
+                    Id = "save-window-choice",
+                    Options = new List<DecisionOption> { new DecisionOption { Label = "apply", Resolve = delegate { decisionsApplied++; } } }
+                });
+                DecisionPanel.Tick();
+                bool choiceApplied = DecisionPanel.Choose(0);
+                check("UI gameplay save: direct decision choices remain pending until native save completes",
+                    !choiceApplied && decisionsApplied == 0 && DecisionPanel.Current != null
+                        && DecisionPanel.Current.Id == "save-window-choice",
+                    "choiceApplied=" + choiceApplied + " decisionsApplied=" + decisionsApplied);
+
+                DecisionPanel.Reset();
+                DecisionPanel.Push(new Decision
+                {
+                    Id = "save-window-expiry",
+                    ExpiresOnDay = 1,
+                    OnExpire = delegate { decisionsApplied++; }
+                });
+                DecisionPanel.Tick();
+                bool expired = DecisionPanel.Expire(int.MaxValue);
+                check("UI gameplay save: automatic decision expiry is deferred until native save completes",
+                    !expired && decisionsApplied == 0 && DecisionPanel.Current != null
+                        && DecisionPanel.Current.Id == "save-window-expiry",
+                    "expired=" + expired + " decisionsApplied=" + decisionsApplied);
+
+                stockroom.Container.Resources[Gameplay.GameResources.ResourceID.res_ammo] = 20f;
+                int beforeSaveMines = MinefieldControl.Mines.Count;
+                float beforeSaveAmmo = stockroom.Container.GetResourceQuantity(Gameplay.GameResources.ResourceID.res_ammo);
+                string duringSave = Call(presentation, "ExecuteSquad", "p0",
+                    new Gameplay.Units.Group { Id = "mine-during-save" }, (byte)1) as string;
+                check("UI gameplay action: a direct squad action cannot change native or sidecar state during save",
+                    GameplayPersistence.NativeSaveInProgress && duringSave != null
+                        && MinefieldControl.Mines.Count == beforeSaveMines
+                        && stockroom.Container.GetResourceQuantity(Gameplay.GameResources.ResourceID.res_ammo) == beforeSaveAmmo,
+                    "saveActive=" + GameplayPersistence.NativeSaveInProgress + "; result=" + (duringSave ?? "accepted"));
+                GameplayPersistence.NativeSavedPostfix(false, null);
+                bool expiredAfterSave = DecisionPanel.Expire(int.MaxValue);
+                check("UI gameplay save: deferred expiry settles once after native save completes",
+                    expiredAfterSave && decisionsApplied == 1 && DecisionPanel.Current == null,
+                    "expiredAfterSave=" + expiredAfterSave + " decisionsApplied=" + decisionsApplied);
+            }
+            finally
+            {
+                if (GameplayPersistence.NativeSaveInProgress) GameplayPersistence.NativeSavedPostfix(false, null);
+                saveConfig.SetValue(null, previousSaveConfig);
+            }
         }
         finally
         {
@@ -843,6 +965,28 @@ internal static class GameplayPresentationRegressionTests
             check("UI gameplay repair: each colony retains its own cooldown after an independent repair",
                 otherRepeated != null && BaseDamagePatches.LastRepairBatch == 0,
                 otherRepeated ?? "the second colony must also be rate limited");
+
+            FieldInfo saveConfig = typeof(GameplayPersistence).GetField("_config", All);
+            object previousSaveConfig = saveConfig.GetValue(null);
+            try
+            {
+                saveConfig.SetValue(null, new ModPackConfig { Enabled = true });
+                target = new RepairCandidate { Accept = true };
+                targets = new object[] { target };
+                cooldown.Clear();
+                GameplayPersistence.NativeSavePrefix();
+                string duringSave = Call(presentation, "ExecuteRepair", "p0") as string;
+                check("UI gameplay repair: a direct native repair cannot start during save",
+                    GameplayPersistence.NativeSaveInProgress && duringSave != null
+                        && !target.IsRepairing && BaseDamagePatches.LastRepairBatch == 0,
+                    duringSave ?? "native repair started while the save remained in flight");
+                GameplayPersistence.NativeSavedPostfix(false, null);
+            }
+            finally
+            {
+                if (GameplayPersistence.NativeSaveInProgress) GameplayPersistence.NativeSavedPostfix(false, null);
+                saveConfig.SetValue(null, previousSaveConfig);
+            }
         }
         finally
         {

@@ -317,6 +317,7 @@ internal static class CoopNativeSaveRegressionTests
         Persistence("NativeSavePrefix"); Persistence("NativeSavedPostfix", true, native);
         check("Coop checkpoint: a later successful commit restores normal colony saving",
             Restore(directory, 59f, "checkpoint-recovered-home"), "the failed write does not poison the next checkpoint");
+            PrivatePurseSnapshotRegressionTests.Run(check);
     }
 
     private static void MultiplayerToggle(Action<string, bool, string> check, ModPackConfig config)

@@ -13,6 +13,12 @@ internal static class FullAuditBaseLifecycleRegressionTests
         public bool IsRuined { get { Reads++; return Ruined; } }
         public bool IsDemolished { get { Reads++; return Demolished; } }
     }
+    private sealed class CurrentHeadquarters : UnityEngine.Object
+    {
+        public int State;
+        public bool IsRuined { get { return false; } }
+        public bool IsDemolishedOrRubble { get { return State == 9 || State == 10; } }
+    }
 
     internal static void Run(Action<string, bool, string> check)
     {
@@ -25,7 +31,6 @@ internal static class FullAuditBaseLifecycleRegressionTests
         try
         {
             typeof(NetBasesPatches).GetField("_isRuined", Hidden).SetValue(null, typeof(Headquarters).GetProperty("IsRuined"));
-            typeof(NetBasesPatches).GetField("_isDemolished", Hidden).SetValue(null, typeof(Headquarters).GetProperty("IsDemolished"));
             NetBasesPatches.Active = () => true; NetBasesPatches.CurrentDay = () => 31;
             NetBases.Reset();
             var last = new Headquarters { Ruined = true };
@@ -38,6 +43,30 @@ internal static class FullAuditBaseLifecycleRegressionTests
             check("Base lifecycle: repeated native loss callbacks do not record the same fall twice",
                 NetBasesPatches.HandleHqFallenPrefix() && NetBasesPatches.Watch() == 0 && NetBases.Revision == revision,
                 "revision=" + NetBases.Revision + " expected=" + revision);
+
+            foreach (int state in new[] { 9, 10 })
+            {
+                NetBases.Reset();
+                var current = new CurrentHeadquarters();
+                NetBases.Base currentRecord = NetBases.Register("current-base-" + state, "p0", 0, 0, current);
+                typeof(NetBasesPatches).GetField("_isRuined", Hidden).SetValue(null,
+                    typeof(CurrentHeadquarters).GetProperty("IsRuined"));
+                check("Current game HQ: a standing base survives the native state watcher",
+                    NetBasesPatches.Watch() == 0 && currentRecord.Alive, "state=" + state);
+                current.State = state;
+                check("Current game HQ: living demolition/rubble state " + state + " records a fall once",
+                    GameBridge.Alive(current) && NetBasesPatches.Watch() == 1 && !currentRecord.Alive
+                        && currentRecord.FallenDay == 31 && NetBases.ShouldLose() && NetBasesPatches.Watch() == 0,
+                    "alive=" + currentRecord.Alive);
+            }
+            typeof(NetBasesPatches).GetField("_isRuined", Hidden).SetValue(null, typeof(Headquarters).GetProperty("IsRuined"));
+
+            NetBases.Reset();
+            var legacyDemolition = new Headquarters { Demolished = true };
+            NetBases.Base legacyRecord = NetBases.Register("legacy-demolition-base", "p0", 0, 0, legacyDemolition);
+            check("Base lifecycle: a supported legacy demolition predicate still records a native base fall",
+                NetBasesPatches.Watch() == 1 && !legacyRecord.Alive && legacyRecord.FallenDay == 31,
+                "alive=" + legacyRecord.Alive);
 
             NetBases.Reset();
             var fallen = new Headquarters { Ruined = true }; var standing = new Headquarters();

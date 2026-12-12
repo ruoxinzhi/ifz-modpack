@@ -438,9 +438,92 @@ namespace IFZ.ModPack
             JObject payload = new JObject();
             payload["token"] = token;
             payload["players"] = players < 1 ? 1 : players;
-            string json = Request(BuildApi(url, "/api/room/" + code + "/heartbeat"),
-                                  "POST", payload.ToString());
-            return IsOk(json);
+            int status;
+            string json = RequestWithStatus(BuildApi(url, "/api/room/" + code + "/heartbeat"),
+                "POST", payload.ToString(), out status);
+            return status == 200 && IsOk(json);
+        }
+
+        private static bool Heartbeat(Lease lease, int players, out bool expired)
+        {
+            expired = false;
+            if (lease == null || string.IsNullOrEmpty(lease.Code) || string.IsNullOrEmpty(lease.Token)) return false;
+            JObject payload = new JObject();
+            payload["token"] = lease.Token;
+            payload["players"] = players < 1 ? 1 : players;
+            int status;
+            string json = RequestWithStatus(BuildApi(lease.Url,
+                "/api/room/" + lease.Code + "/heartbeat"), "POST", payload.ToString(), out status);
+            expired = status == 404;
+            return status == 200 && IsOk(json);
+        }
+
+        private static string RequestWithStatus(string url, string method, string body, out int status)
+        {
+            status = 0;
+            if (string.IsNullOrEmpty(url)) return null;
+            HttpWebRequest req = null;
+            try
+            {
+                req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = method;
+                req.Timeout = 4000;
+                req.ReadWriteTimeout = 4000;
+                req.ContentType = "application/json; charset=utf-8";
+                req.UserAgent = "IFZ.ModPack/" + ModPackInfo.Version;
+                if (!string.IsNullOrEmpty(body))
+                {
+                    byte[] bytes = Encoding.UTF8.GetBytes(body);
+                    req.ContentLength = bytes.Length;
+                    using (Stream stream = req.GetRequestStream()) stream.Write(bytes, 0, bytes.Length);
+                }
+                using (HttpWebResponse response = (HttpWebResponse)req.GetResponse())
+                using (StreamReader reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+                {
+                    status = (int)response.StatusCode;
+                    return reader.ReadToEnd();
+                }
+            }
+            catch (WebException error)
+            {
+                HttpWebResponse response = error.Response as HttpWebResponse;
+                if (response != null)
+                {
+                    using (response)
+                    using (StreamReader reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+                    {
+                        status = (int)response.StatusCode;
+                        return reader.ReadToEnd();
+                    }
+                }
+                ModPackLog.VerboseInfo("lobby heartbeat request failed: " + error.Message);
+                return null;
+            }
+            catch (Exception error)
+            {
+                ModPackLog.VerboseInfo("lobby heartbeat request failed: " + error.Message);
+                return null;
+            }
+        }
+
+        internal static bool HeartbeatOrRecover(Lease lease, int players, out Registration renewed)
+        {
+            renewed = null;
+            bool expired;
+            if (Heartbeat(lease, players, out expired)) return true;
+            if (!expired || lease == null || !ValidRoomName(lease.Name)
+                || lease.Port < 1 || lease.Port > 65535) return false;
+            Registration registration = Register(lease.Url, lease.Name, lease.Port, lease.City,
+                players, lease.Ip, lease.SteamId, lease.Relay, lease.WorldId, lease.RoomId);
+            if (registration == null) return false;
+            lease.Code = registration.Code;
+            lease.Token = registration.Token;
+            lease.Ip = registration.Ip;
+            lease.Port = registration.Port;
+            lease.Players = players;
+            renewed = registration;
+            ModPackLog.Info("lobby lease renewed at " + lease.Url + " | code=" + lease.Code);
+            return true;
         }
 
         /// <summary>关房时注销，让列表里不留幽灵房间。</summary>
@@ -523,6 +606,9 @@ namespace IFZ.ModPack
             public string Url = "";
             public string Code = "";
             public string Token = "";
+            public string Name = "", City = "", Ip = "", SteamId = "", Relay = "";
+            public string WorldId = "", RoomId = "";
+            public int Port, Players = 1;
             public Lease() { }
             public Lease(string url, string code, string token)
             {
@@ -560,7 +646,8 @@ namespace IFZ.ModPack
             }
         }
 
-        public static void StartHeartbeat(List<Lease> leases, Func<int> players)
+        public static void StartHeartbeat(List<Lease> leases, Func<int> players,
+                                          Action<Lease, Registration> onRenewed = null)
         {
             StopHeartbeat();
             if (leases == null || leases.Count == 0) return;
@@ -584,7 +671,7 @@ namespace IFZ.ModPack
             _hbStop = stop;
             _hbThread = new Thread(delegate()
             {
-                try { HeartbeatLoop(generation, snapshot, players, stop); }
+                try { HeartbeatLoop(generation, snapshot, players, stop, onRenewed); }
                 finally
                 {
                     lock (HeartbeatGate)
@@ -617,7 +704,8 @@ namespace IFZ.ModPack
             }
         }
 
-        private static void HeartbeatLoop(int generation, Lease[] snapshot, Func<int> playerCount, WaitHandle stop)
+        private static void HeartbeatLoop(int generation, Lease[] snapshot, Func<int> playerCount,
+                                          WaitHandle stop, Action<Lease, Registration> onRenewed)
         {
             // One cancelable interval avoids accumulating scheduler delay across 300 sleeps.
             while (!stop.WaitOne(HeartbeatSeconds * 1000) && Volatile.Read(ref _hbGeneration) == generation)
@@ -626,11 +714,20 @@ namespace IFZ.ModPack
                 int ok = 0;
                 for (int i = 0; i < snapshot.Length && Volatile.Read(ref _hbGeneration) == generation; i++)
                 {
-                    if (Heartbeat(snapshot[i].Url, snapshot[i].Code, snapshot[i].Token, players)) ok++;
+                    Registration renewed;
+                    if (HeartbeatOrRecover(snapshot[i], players, out renewed)) ok++;
+                    if (renewed != null && onRenewed != null
+                        && Volatile.Read(ref _hbGeneration) == generation)
+                        try { onRenewed(snapshot[i], renewed); }
+                        catch (Exception e) { ModPackLog.Warn("lobby renewed callback failed: " + e.Message); }
                 }
                 lock (HeartbeatGate)
                 {
                     if (Volatile.Read(ref _hbGeneration) != generation) return;
+                    List<string> codes = new List<string>();
+                    for (int i = 0; i < snapshot.Length; i++)
+                        if (!codes.Contains(snapshot[i].Code)) codes.Add(snapshot[i].Code);
+                    _hbCodes = string.Join("/", codes.ToArray());
                     _hbLastError = snapshot.Length == 0 || ok == snapshot.Length
                         ? ""
                         : (ok == 0 ? "暂时联系不上大厅（会重试）"
