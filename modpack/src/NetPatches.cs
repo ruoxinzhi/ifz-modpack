@@ -2491,7 +2491,7 @@ namespace IFZ.ModPack
             // generated per-install id on a build without Steam. Without it the host
             // would have only a display name - and every guest defaults to "survivor".
             s.ClientKey = SteamBridge.Identity(AssetDir());
-            s.IdentityDirectory = AssetDir();
+            s.LegacyIdentityDirectory = AssetDir();
             s.OnCityInfo += delegate { OnHostCityOffered(s); };
             // 6 位房间号 = 走服务器中转：没有 Steam、房主也不能开端口时的兜底。
             // 一条隧道只服务一个人，所以对上层来说和直连没有区别。
@@ -2655,7 +2655,7 @@ namespace IFZ.ModPack
             if (r.IndexOf("combat death history exceeded", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "本房间的居民死亡同步记录已满，请房主重新开房后再加入";
             if (r.IndexOf("could not save player identity", StringComparison.OrdinalIgnoreCase) >= 0)
-                return "无法保存本机玩家身份凭据，请检查 Mod 目录的写入权限和磁盘空间后重新加入";
+                return "无法读取或保存本机玩家身份凭据，请检查本机用户数据目录的写入权限和磁盘空间，并查看 Mod 日志后重新加入";
             if (r.IndexOf("identity", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "玩家身份验证失败，本次加入已停止；请双方安装同一份 Mod 后重新加入";
             if (r.IndexOf("room confirmation", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -2801,6 +2801,15 @@ namespace IFZ.ModPack
         private static void ServiceGuestCityLoad()
         {
             GuestCityLoad load = _guestCityLoad;
+            if (!GameStarted() && NativeMount.MainMenuActive()
+                && (load != null && load.Started || _guestScenePending))
+            {
+                // Native loading can fail back to Main without initializing the Game
+                // scene. That scene no longer needs quarantine or a retained session.
+                Leave("host city load failed", true);
+                ShowJoinFailure("房主城市加载已中止。请重新选择房间加入；仍失败时查看联机自检。", 20f);
+                return;
+            }
             if (load == null)
             {
                 if (_guestScenePending && GameStarted() && !SceneSwitching())
@@ -2996,7 +3005,7 @@ namespace IFZ.ModPack
 
         private static bool GuestSceneLoading()
         {
-            return !_hosting && (_guestCityLoad != null && _guestCityLoad.Started
+            return !_hosting && !NativeMount.MainMenuActive() && (_guestCityLoad != null && _guestCityLoad.Started
                 || _guestScenePending && (!GameStarted() || SceneSwitching()));
         }
 

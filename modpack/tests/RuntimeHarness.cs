@@ -604,6 +604,8 @@ public static class Program
         check("Stage 116 a newer release is detected by number, not by string",
               AutoUpdate.IsNewer("1.3.0", "1.4.0")
               && AutoUpdate.IsNewer("1.3.9", "1.10.0")
+                && AutoUpdate.IsNewer("1.3.7", "1.3.7.1")
+                && !AutoUpdate.IsNewer("1.3.7.1", "1.3.7")
               && !AutoUpdate.IsNewer("1.4.0", "1.4.0")
               && !AutoUpdate.IsNewer("1.4.1", "1.4.0"),
               "1.3.9 -> 1.10.0 = " + AutoUpdate.CompareVersions("1.3.9", "1.10.0")

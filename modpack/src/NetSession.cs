@@ -82,6 +82,7 @@ namespace IFZ.ModPack
         /// <summary>Host: (name, legacy hint, proved public key, actual Steam remote) -> owner.</summary>
         public Func<string, string, string, string, string> AuthenticatedSeatFor;
         public string IdentityDirectory = NetIdentity.DefaultDirectory;
+        public string LegacyIdentityDirectory = "";
         /// <summary>Host: validate admission before the seat table can be changed.</summary>
         public Func<string, string, string> AdmissionCheck;
         /// <summary>
@@ -384,6 +385,8 @@ namespace IFZ.ModPack
             { Reject("room changed"); return; }
             try
             {
+                if (!string.IsNullOrEmpty(LegacyIdentityDirectory))
+                    NetIdentity.ImportLegacy(IdentityDirectory, LegacyIdentityDirectory, world);
                 string key = NetIdentity.PublicKey(IdentityDirectory, world);
                 string proof = NetIdentity.SignClaim(IdentityDirectory, world, room, nonce, claim);
                 IdentityCode = Hash(key).Substring(0, 8).ToUpperInvariant();
@@ -392,7 +395,8 @@ namespace IFZ.ModPack
             }
             catch (Exception e)
             {
-                ModPackLog.Warn("net identity credential unavailable: " + e.GetType().Name);
+                ModPackLog.Warn("net identity credential unavailable: " + e.GetType().Name
+                    + " | hresult=" + e.HResult.ToString("X8"));
                 Reject("could not save player identity");
             }
         }

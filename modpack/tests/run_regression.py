@@ -56,6 +56,16 @@ REQUIRED_FIX_ASSERTIONS = {
     "updater loader target resolution": (
         "Stage 117 the swap script finds the game relative to itself",
     ),
+    "room joining credential, admission and failed native load recovery": (
+        "Identity credential: the saved schema contains a complete 2048-bit private key across runtimes",
+        "Identity credential: moving storage preserves an existing installation credential",
+        "Multi-room: production joining stores private credentials under the local user profile",
+        "Multi-room: production joining completes a proved TCP handshake when installation credential storage is blocked",
+        "UI title lobby: a cached full room still queues identity verification for a returning player",
+        "UI title lobby: a full LAN beacon preserves its identity verification action",
+        "Guest city recovery: the native main menu releases the failed join for a new attempt False",
+        "Guest city recovery: the native main menu releases the failed join for a new attempt True",
+    ),
 }
 CURRENT_FIX_ASSERTIONS = {key: value for key, value in REQUIRED_FIX_ASSERTIONS.items()
                          if key != "multi-host registration, per-host heartbeat and lease recovery"}
@@ -2902,7 +2912,7 @@ def main():
           "_lobbyReg.Code" in patches
           and 'if (!_hosting) return "";   // a guest has no room to hand out' in patches
           and "NetLobby.Search" in menu
-           and verified("UI title lobby: complete room names, plain city labels, and full-room affordance")
+           and verified("UI title lobby: complete room names and occupancy preserve proved reconnect access to a full room")
            and verified("UI title lobby: the ninth result remains visible and joinable"),
           "guests search a name or code; the returned address still dials peer to peer")
     check("Stage 94 lobby url is configurable, with documented defaults",
@@ -3029,8 +3039,8 @@ def main():
           "offline and no-rooms used to read the same")
     check("Stage 96 the lobby rows only offer a live target",
            verified("UI title lobby: unavailable directory and empty result are distinct and rows cannot be joined")
-           and verified("UI title lobby: complete room names, plain city labels, and full-room affordance"),
-           "empty, unavailable, and full rooms must not masquerade as joinable targets")
+           and verified("UI title lobby: complete room names and occupancy preserve proved reconnect access to a full room"),
+           "empty and unavailable rows cannot join; the host verifies occupancy and returning identities")
     check("Stage 96 a guest cannot commit a blank or loopback address",
           'public string HostIp = "";' in netcfg_src
           and "127.0.0.1 是这台电脑自己" in netcfg_src,

@@ -236,7 +236,6 @@ namespace IFZ.ModPack
                 if (!live) continue;
                 NetLobby.Room room = _lobbyRooms[index];
                 string target = TitleRoomTarget(room, out string route);
-                bool full = room.Players >= NetPeerRegistry.MaxPeers;
                 bool checking = SameTitleRoom(room, _pendingTitleRoom);
                 SetText(row.Name, LobbyInline(room.Name, "未命名房间"));
                 string meta = LobbyInline(room.Code, "无房间号");
@@ -245,8 +244,8 @@ namespace IFZ.ModPack
                 SetText(row.Players, Math.Max(0, room.Players) + " / " + NetPeerRegistry.MaxPeers);
                 SetText(row.Route, route);
                 SetText(row.Rtt, room.Ping >= 0 ? "大厅 " + room.Ping + " ms" : "");
-                SetText(row.JoinText, checking ? "核对中" : full ? "已满" : target == null ? "不可加入" : "加入");
-                SetLobbyButton(row.Join, !checking && !full && target != null);
+                SetText(row.JoinText, checking ? "核对中" : target == null ? "不可加入" : "加入");
+                SetLobbyButton(row.Join, !checking && target != null);
                 NativeButtonState.SetSelected(row.Join, SameTitleRoom(room, _selectedTitleRoom));
             }
             SetText(_roomPageText, pages > 1 ? (_page + 1) + " / " + pages : "");
@@ -301,7 +300,6 @@ namespace IFZ.ModPack
         private static string JoinSelectedTitleRoom(NetLobby.Room room)
         {
             string target = TitleRoomTarget(room, out _);
-            if (room.Players >= NetPeerRegistry.MaxPeers) return TitleError("该房间已满。");
             if (target == null) return TitleError("该房间没有可用的连接入口。");
             return JoinFromTitle(target, room.Port, room);
         }
@@ -380,8 +378,8 @@ namespace IFZ.ModPack
             SetText(_lanDetails, _lanSelected.Ip + ":" + _lanSelected.Port
                 + "  ·  " + Math.Max(0, _lanSelected.Players) + " / " + NetPeerRegistry.MaxPeers
                 + (city.Length == 0 ? "" : "  ·  " + city));
-            SetLobbyButton(_lanJoin, _lanSelected.Players < NetPeerRegistry.MaxPeers);
-            SetText(_lanJoinText, _lanSelected.Players >= NetPeerRegistry.MaxPeers ? "已满" : "加入");
+            SetLobbyButton(_lanJoin, true);
+            SetText(_lanJoinText, "加入");
         }
 
         public static string UseFoundRoom()
@@ -393,7 +391,6 @@ namespace IFZ.ModPack
                 RenderTitleLan(peers);
                 return TitleError("这间局域网房间已经离线，请重新选择。");
             }
-            if (peer.Players >= NetPeerRegistry.MaxPeers) return TitleError("该房间已满。");
             return JoinFromTitle(peer.Ip, peer.Port, new NetLobby.Room { WorldId = peer.WorldId, RoomId = peer.RoomId });
         }
 

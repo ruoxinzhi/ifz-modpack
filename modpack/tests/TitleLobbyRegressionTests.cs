@@ -67,11 +67,11 @@ internal static class TitleLobbyRegressionTests
             show.Invoke(null, new object[] { found, 1, 2, "" });
             UiGo first = Find("TitleLobby.Room.0");
             var labels = UiGo.All.Where(g => g.transform.parent == first?.transform).Select(g => g.GetComponent(typeof(Label))).OfType<Label>().ToList();
-            check("UI title lobby: complete room names, plain city labels, and full-room affordance",
+            check("UI title lobby: complete room names and occupancy preserve proved reconnect access to a full room",
                 labels.Exists(l => l.text == found[0].Name && !l.richText)
                 && labels.Exists(l => l.text.Contains("长沙") && !l.richText)
-                && !((Button)Find("TitleLobby.Join.0").GetComponent(typeof(Button))).interactable,
-                "full rooms are visible without looking joinable");
+                && ((Button)Find("TitleLobby.Join.0").GetComponent(typeof(Button))).interactable,
+                "only the host can determine whether this key replaces an existing connection");
             check("UI title lobby: runtime layout fits the modal and search controls clear the first row",
                 Into("TitleLobby.Title", "TitleLobby.Panel") && Into("TitleLobby.Feedback", "TitleLobby.Panel")
                 && Into("TitleLobby.Close", "TitleLobby.Panel") && Into("TitleLobby.Tab.Host", "TitleLobby.Panel")
@@ -356,6 +356,28 @@ internal static class TitleLobbyRegressionTests
                 && ((Label)Find("TitleLobby.Feedback").GetComponent(typeof(Label))).text.Contains("已满"),
                 "a terminal refusal must not leave a generic or invisible connection screen");
 
+            MenuInject.Show();
+            Click("TitleLobby.Direct.Join"); call("TryPendingSession", null);
+            session = (NetSession)network.GetField("_session", Hidden).GetValue(null);
+            string blocked = Path.Combine(directory, "blocked-identity"); File.WriteAllText(blocked, "file");
+            session.IdentityDirectory = blocked; session.Diagnostic = true;
+            var identityLink = new ConnectionJourneyRegressionTests.Link();
+            session.JoinOn(identityLink, 42); session.Tick(0.01f);
+            string claim = SteamBridge.MySteamIdText;
+            if (string.IsNullOrEmpty(claim)) claim = session.ClientKey;
+            identityLink.Incoming.Enqueue(new NetMessage(NetMsg.IdentityChallenge, new NetWriter()
+                .Text("title-credential-world").Text("title-credential-room").Text(NetIdentity.Nonce()).Text("").Text(claim).Build()));
+            session.Tick(0.01f);
+            bool rejectedBeforeProof = session.Phase == NetPhase.Dropped
+                && !identityLink.Sent.Any(m => m.Type == NetMsg.IdentityProof);
+            call("DrainMainThreadWork", null);
+            check("UI title lobby: a real credential failure returns its reason without leaving a retry or stale join pending",
+                rejectedBeforeProof && MenuInject.PanelOpen && !NetMenus.PanelOpen && !NetPatches.ConnectionPending
+                    && !(bool)network.GetField("_reconnectAllowed", Hidden).GetValue(null)
+                    && network.GetField("_session", Hidden).GetValue(null) == null
+                    && ((Label)Find("TitleLobby.Feedback").GetComponent(typeof(Label))).text.Contains("凭据"),
+                "credential rejection is terminal and the original join form remains usable");
+
             // Start the next request from the same form and exercise the transport backoff.
             MenuInject.Show();
             Click("TitleLobby.Direct.Join");
@@ -389,6 +411,25 @@ internal static class TitleLobbyRegressionTests
                     && !NetPatches.ConnectionPending && network.GetField("_session", Hidden).GetValue(null) == null
                     && Find("TitleLobby.Direct").activeInHierarchy,
                 "the actual visible cancel control must complete the return journey");
+
+            MenuInject.Show(); Click("TitleLobby.Tab.Browse");
+            title.GetMethod("ShowLobbyResults", Hidden).Invoke(null, new object[] {
+                new List<NetLobby.Room> { new NetLobby.Room { Code = "ABC234", Ip = "192.0.2.15", Port = port,
+                    Name = "full returning room", Players = NetPeerRegistry.MaxPeers, WorldId = "full-world", RoomId = "full-room" } },
+                1, 1, "" });
+            Click("TitleLobby.Join.0");
+            check("UI title lobby: a cached full room still queues identity verification for a returning player",
+                NetPatches.PendingSession == NetMenuConfig.RoleJoin && NetMenus.PanelOpen
+                    && NetMenuConfig.SelectedRoomFor("192.0.2.15", port)?.RoomId == "full-room",
+                "cached occupancy cannot decide which player owns a live seat");
+            call("Leave", new object[] { "full-room entry fixture cleanup", true });
+            MenuInject.Show(); Click("TitleLobby.Tab.Direct");
+            var lan = new NetDiscovery.Peer { Ip = "192.0.2.16", Port = port, Room = "full LAN room",
+                Players = NetPeerRegistry.MaxPeers, WorldId = "lan-full-world", RoomId = "lan-full-room" };
+            title.GetMethod("RenderTitleLan", Hidden).Invoke(null, new object[] { new List<NetDiscovery.Peer> { lan } });
+            check("UI title lobby: a full LAN beacon preserves its identity verification action",
+                ((Button)Find("TitleLobby.Lan.Join").GetComponent(typeof(Button))).interactable,
+                "the host remains the seat authority for LAN and directory joining");
         }
         finally
         {

@@ -25,6 +25,7 @@ internal static class FullAuditIdentityRegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
+        IdentityCredentialRegressionTests.Run(check);
         SteamRequestBudget(check);
         Roster(check);
         if (Identity == null)

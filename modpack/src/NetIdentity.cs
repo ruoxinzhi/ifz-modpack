@@ -17,7 +17,34 @@ namespace IFZ.ModPack
         {
             public int Version = 1;
             public string World;
-            public RSAParameters Parameters;
+            public PrivateParameters Parameters;
+        }
+
+        // RSAParameters marks private fields NonSerialized on Unity Mono/net472.
+        // Own the v1 JSON shape so the same private key survives every runtime.
+        private sealed class PrivateParameters
+        {
+            public byte[] Modulus, Exponent, D, P, Q, DP, DQ, InverseQ;
+
+            public static PrivateParameters From(RSAParameters p)
+            {
+                return new PrivateParameters { Modulus = p.Modulus, Exponent = p.Exponent,
+                    D = p.D, P = p.P, Q = p.Q, DP = p.DP, DQ = p.DQ, InverseQ = p.InverseQ };
+            }
+
+            public RSAParameters Export()
+            {
+                return new RSAParameters { Modulus = Modulus, Exponent = Exponent,
+                    D = D, P = P, Q = Q, DP = DP, DQ = DQ, InverseQ = InverseQ };
+            }
+
+            [JsonIgnore]
+            public bool IsUnusableMonoArtifact
+            {
+                get { return Modulus != null && Modulus.Length == 128 && Exponent != null
+                    && Exponent.Length == 3 && Exponent[0] == 1 && Exponent[1] == 0 && Exponent[2] == 1
+                    && D == null && P == null && Q == null && DP == null && DQ == null && InverseQ == null; }
+            }
         }
 
         public static string DefaultDirectory
@@ -47,37 +74,85 @@ namespace IFZ.ModPack
             string path = CredentialPath(directory, world);
             lock (Gate)
             {
-                if (!File.Exists(path))
+                if (File.Exists(path))
                 {
-                    Directory.CreateDirectory(Path.GetDirectoryName(path));
-                    string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                    try
-                    {
-                        using (RSA fresh = RSA.Create())
-                        {
-                            fresh.KeySize = KeyBits;
-                            string json = JsonConvert.SerializeObject(new Credential { World = world, Parameters = fresh.ExportParameters(true) });
-                            byte[] bytes = Encoding.UTF8.GetBytes(json);
-                            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                            { stream.Write(bytes, 0, bytes.Length); stream.Flush(true); }
-                        }
-                        try { File.Move(temporary, path); }
-                        catch (IOException) { if (!File.Exists(path)) throw; }
-                    }
-                    finally { if (File.Exists(temporary)) File.Delete(temporary); }
+                    byte[] existing;
+                    Credential saved = ReadCredential(path, world, out existing);
+                    if (!saved.Parameters.IsUnusableMonoArtifact) return OpenPrivate(saved);
+                    // The old Mono writer saved only a 1024-bit public key. Protocol 7
+                    // could never admit it; retain the artifact before creating a key.
+                    File.Move(path, path + ".unusable-" + Guid.NewGuid().ToString("N") + ".bak");
                 }
-                if (new FileInfo(path).Length > MaxCredentialBytes) throw new InvalidDataException("identity credential too large");
-                Credential saved = JsonConvert.DeserializeObject<Credential>(File.ReadAllText(path, Encoding.UTF8));
-                if (saved == null || saved.Version != 1 || saved.World != world || saved.Parameters.D == null)
+                using (var fresh = new RSACryptoServiceProvider(KeyBits))
+                {
+                    fresh.PersistKeyInCsp = false;
+                    if (fresh.KeySize != KeyBits) throw new CryptographicException("identity key generation strength mismatch");
+                    var saved = new Credential { World = world, Parameters = PrivateParameters.From(fresh.ExportParameters(true)) };
+                    WriteCredential(path, Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(saved)));
+                }
+                byte[] bytes;
+                return OpenPrivate(ReadCredential(path, world, out bytes));
+            }
+        }
+
+        private static Credential ReadCredential(string path, string world, out byte[] bytes)
+        {
+            if (new FileInfo(path).Length > MaxCredentialBytes) throw new InvalidDataException("identity credential too large");
+            bytes = File.ReadAllBytes(path);
+            if (bytes.Length > MaxCredentialBytes) throw new InvalidDataException("identity credential too large");
+            using (var reader = new StreamReader(new MemoryStream(bytes, false), Encoding.UTF8, true))
+            {
+                Credential saved = JsonConvert.DeserializeObject<Credential>(reader.ReadToEnd());
+                if (saved == null || saved.Version != 1 || saved.World != world || saved.Parameters == null)
                     throw new InvalidDataException("invalid saved identity");
-                RSA rsa = RSA.Create();
-                try
-                {
-                    rsa.ImportParameters(saved.Parameters);
-                    if (rsa.KeySize != KeyBits) throw new InvalidDataException("invalid saved identity strength");
-                    return rsa;
-                }
-                catch { rsa.Dispose(); throw; }
+                return saved;
+            }
+        }
+
+        private static RSA OpenPrivate(Credential saved)
+        {
+            PrivateParameters p = saved.Parameters;
+            if (p.D == null || p.P == null || p.Q == null || p.DP == null || p.DQ == null || p.InverseQ == null
+                || p.Modulus == null || p.Modulus.Length != KeyBits / 8 || p.Exponent == null)
+                throw new InvalidDataException("invalid saved identity");
+            RSA rsa = RSA.Create();
+            try
+            {
+                rsa.ImportParameters(p.Export());
+                if (rsa.KeySize != KeyBits) throw new InvalidDataException("invalid saved identity strength");
+                return rsa;
+            }
+            catch { rsa.Dispose(); throw; }
+        }
+
+        private static void WriteCredential(string path, byte[] bytes)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                { stream.Write(bytes, 0, bytes.Length); stream.Flush(true); }
+                try { File.Move(temporary, path); }
+                catch (IOException) { if (!File.Exists(path)) throw; }
+            }
+            finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        }
+
+        /// <summary>Keep the proved key when upgrading from installation-scoped storage.</summary>
+        public static void ImportLegacy(string directory, string legacyDirectory, string world)
+        {
+            string path = CredentialPath(directory, world);
+            string legacy = CredentialPath(legacyDirectory, world);
+            lock (Gate)
+            {
+                if (File.Exists(path) || string.Equals(Path.GetFullPath(path), Path.GetFullPath(legacy), StringComparison.OrdinalIgnoreCase)
+                    || !File.Exists(legacy)) return;
+                byte[] bytes;
+                Credential saved = ReadCredential(legacy, world, out bytes);
+                if (saved.Parameters.IsUnusableMonoArtifact) return;
+                using (RSA rsa = OpenPrivate(saved))
+                    WriteCredential(path, bytes);
             }
         }
 

@@ -34,6 +34,7 @@ internal static class GuestJoinLifecycleRegressionTests
         session.OnCityInfo += delegate { Call("OnHostCityOffered", session); };
         session.JoinOn(link, fingerprint);
         SignedHandshake.Welcome(session, link.Incoming, welcome); session.Tick(0.01f);
+        if (ScenesManager.IsSceneSwitching) ScenesManager.IsMainSceneActive = false;
         return session;
     }
 
@@ -41,6 +42,7 @@ internal static class GuestJoinLifecycleRegressionTests
     {
         Call("Leave", "game ended", true); Call("DrainMainThreadWork");
         ScenesManager.IsSceneSwitching = false; GameInitializer.IsGameStarted = false;
+        ScenesManager.IsMainSceneActive = true;
         Loader.OnLoad = null; Loader.ThrowOnLoad = false; Loader.LoadCalls = 0;
         Set("_s", new MultiplayerSection()); Set("_reconnectAllowed", false);
         Set("_coopSaveSessionTracked", false);
@@ -53,6 +55,7 @@ internal static class GuestJoinLifecycleRegressionTests
             foreach (FieldInfo field in type.GetFields(Hidden | BindingFlags.Public))
                 if (!field.IsLiteral && !field.IsInitOnly) saved[field] = field.GetValue(null);
         bool started = GameInitializer.IsGameStarted, switching = ScenesManager.IsSceneSwitching;
+        bool main = ScenesManager.IsMainSceneActive;
         int padding = GameInitializer.Padding, expedition = GameInitializer.ExpeditionSize;
         object coordinate = MapEssentials.Map.Coordinate;
         float now = UnityEngine.Time.unscaledTime;
@@ -69,14 +72,42 @@ internal static class GuestJoinLifecycleRegressionTests
             TrackedSceneTransition(check);
             CancelledStartedLoad(check);
             HostLoadingGrace(check);
+            MainMenuRecovery(check);
         }
         finally
         {
             Reset(); NetPatches.RemoveAll();
             foreach (var entry in saved) entry.Key.SetValue(null, entry.Value);
             GameInitializer.IsGameStarted = started; ScenesManager.IsSceneSwitching = switching;
+            ScenesManager.IsMainSceneActive = main;
             GameInitializer.Padding = padding; GameInitializer.ExpeditionSize = expedition;
             MapEssentials.Map.Coordinate = coordinate; UnityEngine.Time.unscaledTime = now;
+        }
+    }
+
+    private static void MainMenuRecovery(Action<string, bool, string> check)
+    {
+        foreach (bool disconnected in new[] { false, true })
+        {
+            Reset(); Loader.OnLoad = delegate { ScenesManager.IsSceneSwitching = true; };
+            var link = new ConnectionJourneyRegressionTests.Link();
+            using (var guest = Join(link, 0, Welcome(Map())))
+            {
+                if (disconnected) Call("Leave", "host city load failed", false);
+                ScenesManager.IsSceneSwitching = false; ScenesManager.IsMainSceneActive = false;
+                Call("TickInner");
+                check("Guest city recovery: an unstarted Game scene retains guest protection " + disconnected,
+                    !NetPatches.WorldAuthority && NetPatches.ConnectionPending,
+                    "GameStarted=false alone does not identify the main menu");
+                ScenesManager.IsMainSceneActive = true;
+                NetPatches.Tick();
+                check("Guest city recovery: the native main menu releases the failed join for a new attempt " + disconnected,
+                    Get("_session") == null && !NetPatches.ConnectionPending && NetPatches.WorldAuthority
+                        && NetPatches.SessionRequestRefusal(NetMenuConfig.RoleJoin) == null
+                        && !link.Sent.Exists(message => message.Type == NetMsg.WorldReady),
+                    "pending=" + NetPatches.ConnectionPending + " recovery=" + Get("_guestRecovery")
+                        + " refusal=" + NetPatches.SessionRequestRefusal(NetMenuConfig.RoleJoin));
+            }
         }
     }
 

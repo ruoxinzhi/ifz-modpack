@@ -1,10 +1,12 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Threading;
 using IFZ.ModPack;
 using Newtonsoft.Json.Linq;
 
@@ -234,6 +236,9 @@ internal static class MultiRoomRegressionTests
         var saved = new Dictionary<FieldInfo, object>();
         foreach (FieldInfo field in typeof(NetPatches).GetFields(Hidden))
             if (!field.IsLiteral && !field.IsInitOnly) saved[field] = field.GetValue(null);
+        var savedDecision = new Dictionary<FieldInfo, object>();
+        foreach (FieldInfo field in typeof(DecisionPanel).GetFields(Hidden))
+            if (!field.IsLiteral && !field.IsInitOnly) savedDecision[field] = field.GetValue(null);
         string oldPath = UnityEngine.Application.dataPath;
         string directory = Path.Combine(Path.GetTempPath(), "ifz-multi-room-" + Guid.NewGuid().ToString("N"));
         try
@@ -325,9 +330,21 @@ internal static class MultiRoomRegressionTests
                     settings.HostIp = "127.0.0.1"; settings.Port = ((IPEndPoint)retryListener.LocalEndpoint).Port;
                     Call("JoinRoom");
                     var retry = (NetSession)Get("_session");
+                    check("Multi-room: production joining stores private credentials under the local user profile",
+                        retry != null && Path.GetFullPath(retry.IdentityDirectory) == Path.GetFullPath(Path.Combine(
+                            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "IFZ.ModPack")),
+                        "install directory must not own new private credentials");
                     check("Multi-room: the production reconnect carries its pinned identity into the new handshake",
                         retry != null && retry.ExpectedWorldId == "pinned-world" && retry.ExpectedRoomId == "pinned-room",
                         "expected=" + retry?.ExpectedRoomId);
+                    string userDirectory = Path.Combine(directory, "user-profile");
+                    File.WriteAllText(Path.Combine(directory, "IFZ.ModPack", "identities"), "installation cannot store credentials");
+                    retry.IdentityDirectory = userDirectory;
+                    string firstKey;
+                    bool joined = CompleteProductionHandshake(retryListener, retry, out firstKey);
+                    check("Multi-room: production joining completes a proved TCP handshake when installation credential storage is blocked",
+                        joined && retry.Active && retry.IdentityCode.Length == 8,
+                        "joined=" + joined + " phase=" + retry.Phase + " reason=" + retry.Reason);
                     Call("Leave", "could not reach peer: room changed", false);
                     check("Multi-room: replacement-room refusal stops automatic reconnect",
                         !(bool)Get("_reconnectAllowed") && (string)Get("_joinRoomId") == "", "retry stopped");
@@ -336,6 +353,15 @@ internal static class MultiRoomRegressionTests
                     check("Multi-room: a bare address join installs native room confirmation",
                         typeof(NetSession).GetField("OnRoomInfo")?.GetValue(manual) is Action,
                         "an address alone must never silently choose another save");
+                    manual.IdentityDirectory = userDirectory;
+                    DecisionPanel.Reset();
+                    DecisionRecoveryRegressionTests.Bind(new DecisionRecoveryRegressionTests.Popup());
+                    string secondKey;
+                    bool rejoined = CompleteProductionHandshake(retryListener, manual, out secondKey);
+                    check("Multi-room: repeated production joining retains its proved key and reaches manual room confirmation",
+                        rejoined && manual.AwaitingRoomApproval && firstKey == secondKey && !string.IsNullOrEmpty(firstKey),
+                        "rejoined=" + rejoined + " sameKey=" + (firstKey == secondKey)
+                            + " phase=" + manual.Phase + " reason=" + manual.Reason);
                     Call("Leave", "left by player", true);
                 }
                 finally { retryListener.Stop(); }
@@ -344,10 +370,37 @@ internal static class MultiRoomRegressionTests
         finally
         {
             Call("Leave", "multi-room cleanup", true); NetCoop.ResetSaveState();
+            DecisionPanel.Reset();
+            foreach (var field in savedDecision) field.Key.SetValue(null, field.Value);
             foreach (var field in saved) field.Key.SetValue(null, field.Value);
             UnityEngine.Application.dataPath = oldPath;
             if (Directory.Exists(directory)) Directory.Delete(directory, true);
         }
+    }
+
+    private static bool CompleteProductionHandshake(TcpListener listener, NetSession guest, out string key)
+    {
+        key = null;
+        Stopwatch clock = Stopwatch.StartNew();
+        while (!listener.Pending() && clock.ElapsedMilliseconds < 3000) Thread.Sleep(1);
+        if (!listener.Pending()) return false;
+        string proved = null;
+        using (var host = new NetSession(NetRole.Host, (string)Call("ModVersion"))
+            { Diagnostic = true, WorldId = "pinned-world", RoomId = "pinned-room", RelayCode = "ABC234" })
+        {
+            host.AuthenticatedSeatFor = delegate(string name, string legacy, string publicKey, string remote)
+            { proved = publicKey; return "p1"; };
+            host.HostOn(NetLink.Accepted(listener.AcceptTcpClient()), 42);
+            while (clock.ElapsedMilliseconds < 3000)
+            {
+                host.Tick(0.01f); guest.Tick(0.01f);
+                if (host.Active && (guest.Active || guest.AwaitingRoomApproval)) { key = proved; return true; }
+                if (host.Phase == NetPhase.Dropped || guest.Phase == NetPhase.Dropped) break;
+                Thread.Sleep(1);
+            }
+            key = proved;
+        }
+        return false;
     }
 
     public sealed class MapCoord { public int Tx { get; set; } public int Ty { get; set; } public int Zoom { get; set; } }
