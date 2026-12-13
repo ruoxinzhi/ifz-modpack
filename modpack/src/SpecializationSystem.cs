@@ -219,7 +219,7 @@ namespace IFZ.ModPack
             object group = GameBridge.Member(character, "IGroup");
             if (group == null) return 0f;
             float now = GameBridge.Now;
-            if (ReferenceEquals(group, _cachedGroup) && now - _cachedAt < 5f) return _cachedBonus;
+            if (ReferenceEquals(group, _cachedGroup) && now >= _cachedAt && now - _cachedAt < 5f) return _cachedBonus;
 
             int mask = 0;
             IEnumerable members = GameBridge.Member(group, "Characters") as IEnumerable;

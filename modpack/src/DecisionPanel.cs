@@ -1048,6 +1048,13 @@ namespace IFZ.ModPack
                                        List<KeyValuePair<string, Action>> actions,
                                        Action onClose)
         {
+            return ShowActions(text, title, actions, onClose, null);
+        }
+
+        internal static bool ShowActions(string text, string title,
+                                         List<KeyValuePair<string, Action>> actions,
+                                         Action onClose, Func<bool> isCurrent)
+        {
             if (actions == null || actions.Count == 0) return false;
             var valid = new List<KeyValuePair<string, Action>>();
             foreach (var action in actions)
@@ -1063,7 +1070,7 @@ namespace IFZ.ModPack
                 valid[i] = new KeyValuePair<string, Action>(label, valid[i].Value);
             }
             ChoiceContent content = ChoicePages(text, title, labels, true);
-            var notice = new NoticeCompletion { OnDiscard = onClose };
+            var notice = new NoticeCompletion { OnDiscard = onClose, IsCurrent = isCurrent };
             return content != null && ShowActionPage(content, title, valid, () => notice.Discard(), 0, null, notice);
         }
 

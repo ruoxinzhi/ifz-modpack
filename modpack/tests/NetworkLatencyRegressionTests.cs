@@ -27,6 +27,7 @@ internal static class NetworkLatencyRegressionTests
         ResidentDelivery(check);
         CombatDelivery(check);
         SteamSendFailure(check);
+        SteamSingleChunkBurstAndCachedBridge(check);
     }
 
     private sealed class Link : INetLink
@@ -364,6 +365,16 @@ internal static class NetworkLatencyRegressionTests
                 for (int i = 0; equal && i < payload.Length; i++) equal &= payload[i] == received.Payload[i];
                 check("Steam发送：正常可靠分片仍完整到达并保持原协议",
                     equal && reliable && attempts == 3 && sender.Connected, "chunks=" + attempts);
+                var chunks = new System.Collections.Generic.List<byte[]>();
+                Steamworks.SteamNetworking.SendPacket = (id, data, count, mode, channel) => { chunks.Add(data); return true; };
+                sender.Send(new NetMessage(NetMsg.Snapshot, payload));
+                Steamworks.SteamNetworking.SendPacket = delegate { return true; };
+                receiver.Consume(chunks[0], chunks[0].Length);
+                receiver.Tick(25f);
+                for (int i = 1; i < chunks.Count; i++) receiver.Consume(chunks[i], chunks[i].Length);
+                check("Steam loading: a fragment just pumped after a hitch survives that frame's elapsed time",
+                    receiver.TryReceive(out received) && received.Type == NetMsg.Snapshot && received.Payload.Length == payload.Length,
+                    "buffered=" + receiver.BufferedBytes);
             }
             using (var sender = new SteamLink(796, false))
             {
@@ -376,6 +387,18 @@ internal static class NetworkLatencyRegressionTests
                     sender.Closed && attempts == 2 && drops == 1 && reason.Contains("send"),
                     "attempts=" + attempts + " drops=" + drops + " reason=" + reason);
             }
+            foreach (bool fallback in new[] { false, true })
+            using (var probe = new NetSession(NetRole.Client, "latency-regression") { Diagnostic = true })
+            {
+                Steamworks.SteamNetworking.SendPacket = delegate { return true; };
+                probe.ExpectedRelayCode = fallback ? "ABC234" : "";
+                probe.JoinOn(new SteamLink(798, false), 42);
+                probe.Tick(.01f); probe.Tick(8.1f);
+                check("Steam join: only an unanswered dial with a known relay can switch early " + fallback,
+                    fallback ? probe.Phase == NetPhase.Dropped && probe.Reason == "handshake stalled"
+                        : probe.Phase == NetPhase.Handshaking, "phase=" + probe.Phase);
+            }
+            Steamworks.SteamNetworking.Closed.Remove(798);
             using (var session = new NetSession(NetRole.Client, "latency-regression") { Diagnostic = true })
             {
                 int attempts = 0, drops = 0; string reason = "";
@@ -394,6 +417,54 @@ internal static class NetworkLatencyRegressionTests
             Steamworks.SteamNetworking.SendPacket = oldSender; Steamworks.SteamAPI.Running = running;
             if (!closedBefore) Steamworks.SteamNetworking.Closed.Remove(798);
             Steamworks.SteamNetworking.Closed.Remove(796); Steamworks.SteamNetworking.Closed.Remove(797);
+            SteamBridge.Rebond();
+        }
+    }
+
+    private class BaseSample
+    {
+        private string _secret = "ok";
+        public int Ping(int x) { return x + 1; }
+        public int Ping(int x, int y) { return x + y; }
+    }
+
+    private sealed class DerivedSample : BaseSample { }
+
+    private static void SteamSingleChunkBurstAndCachedBridge(Action<string, bool, string> check)
+    {
+        FieldInfo f = GameBridge.DeclaredField(typeof(DerivedSample), "_secret");
+        MethodInfo m1 = GameBridge.Method(typeof(DerivedSample), "Ping", 1);
+        MethodInfo m2 = GameBridge.Method(typeof(DerivedSample), "Ping", 2);
+        var sample = new DerivedSample();
+        bool bridgeOk = f != null && Equals(f.GetValue(sample), "ok")
+            && m1 != null && (int)m1.Invoke(sample, new object[] { 3 }) == 4
+            && m2 != null && (int)m2.Invoke(sample, new object[] { 3, 4 }) == 7;
+        check("反射缓存：支持基类私有字段和按参数个数区分的重载方法", bridgeOk,
+            "field=" + (f != null) + " m1=" + (m1 != null) + " m2=" + (m2 != null));
+
+        bool running = Steamworks.SteamAPI.Running;
+        var oldSender = Steamworks.SteamNetworking.SendPacket;
+        try
+        {
+            Steamworks.SteamAPI.Running = true; SteamBridge.Rebond();
+            int sent = 0;
+            Steamworks.SteamNetworking.SendPacket = delegate { sent++; return true; };
+            using (var sender = new SteamLink(799, false))
+            {
+                sender.Tick(0.01f);
+                sent = 0;
+                for (int i = 0; i < 10; i++)
+                    sender.TrySend(NetMessage.Ping((ushort)(i + 1)));
+                sender.Tick(0.01f);
+                check("Steam发包：单帧可连续发出多个小帧，不再被 2 块上限卡住",
+                    sent == 10, "sent=" + sent);
+            }
+        }
+        finally
+        {
+            Steamworks.SteamNetworking.SendPacket = oldSender;
+            Steamworks.SteamAPI.Running = running;
+            Steamworks.SteamNetworking.Closed.Remove(799);
             SteamBridge.Rebond();
         }
     }

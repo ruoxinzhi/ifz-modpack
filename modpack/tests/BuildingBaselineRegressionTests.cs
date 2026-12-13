@@ -108,6 +108,16 @@ internal static class BuildingBaselineRegressionTests
                     "packets=" + packets + " maxPacket=" + maxPacket + " creates=" + creates);
 
                 NetRoom.Add("p7", newcomer); link.Sent.Clear();
+                for (int step = 1; step <= 5; step++)
+                {
+                    objects.Objects[42].BuildWork.Progress = .42f + step * .006f;
+                    typeof(NetPatches).GetMethod("SyncBuildings", Static).Invoke(null, new object[] { .5f });
+                }
+                check("Slow construction accumulates small steps until guests receive progress",
+                    link.Sent.Exists(m => m.Type == NetMsg.Buildings && NetCmd.DecBuildings(m.Payload).Exists(op =>
+                        op.Op == BuildingOp.OpProgress && op.Key == "before-host-42" && op.Progress >= .44f)),
+                    "five 0.6 percentage point steps, updates=" + link.Sent.Count);
+                link.Sent.Clear();
                 for (int i = 0; i < 1000; i++)
                     objects.Objects.Add(new Structure
                     {

@@ -9,7 +9,7 @@ namespace IFZ.ModPack
     /// The guest runs a full copy of the world, so its stockroom holds *its own* numbers -
     /// which drift from what B actually owns the moment the two simulations part ways.
     /// The native panel reads that container, so it would happily show a number nobody
-    /// spends. Since the host already sends B's real purse once a second, the honest fix
+    /// spends. Since the host already sends B's real purse, the honest fix
     /// is to write those numbers into the container the panel reads.
     ///
     /// This is presentation only: nothing here is ever sent back, and the host remains
@@ -75,6 +75,11 @@ namespace IFZ.ModPack
             float local;
             try { local = Read(resource); }
             catch (Exception e) { Fail(e.Message); return false; }
+            if (local < 0f || float.IsNaN(local) || float.IsInfinity(local))
+            {
+                Fail("无法读取本机库存：" + resource);
+                return false;
+            }
 
             float delta = Delta(local, target, threshold);
             if (delta == 0f)
@@ -108,6 +113,7 @@ namespace IFZ.ModPack
         {
             float[] values = { food, ammo, wood, fuel, drugs };
             Seen = true;
+            LastReason = null;
             int written = 0;
             for (int i = 0; i < Purses.Length && i < values.Length; i++)
                 if (Apply(Purses[i], values[i])) written++;
@@ -117,6 +123,7 @@ namespace IFZ.ModPack
         public static int MirrorResources(System.Collections.Generic.Dictionary<string, float> resources)
         {
             Seen = true;
+            LastReason = null;
             int written = 0;
             foreach (var resource in resources)
                 if (Apply(resource.Key, resource.Value, 0.0001f)) written++;
@@ -128,7 +135,7 @@ namespace IFZ.ModPack
         {
             if (!Seen) return "等待房主数据";
             return "已镜像 " + Applied + " 次"
-                   + (Failed > 0 ? " · 失败 " + Failed : "");
+                   + (Failed > 0 ? " · 累计失败 " + Failed : "");
         }
 
         private static void Fail(string reason)

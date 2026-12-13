@@ -14,6 +14,7 @@ namespace IFZ.ModPack
         public float Rotation;
         public float ScaleX = 1f;
         public float Progress;    // 0..1 while building
+        internal float? LastSentProgress;
         public bool Done;
     }
 
@@ -79,6 +80,22 @@ namespace IFZ.ModPack
 
         public static bool Bound { get { return _bound; } }
         public static string Unavailable { get { return _why; } }
+
+        // Some native dependencies are ready later than others. Rotate the retry
+        // budget so one unavailable ID cannot block the rest of a large baseline.
+        internal static List<T> PendingBatch<T>(Dictionary<string, T> pending, int budget, ref int cursor)
+        {
+            int count = pending.Count, take = Math.Min(count, Math.Max(1, budget));
+            var batch = new List<T>(take);
+            if (count == 0) { cursor = 0; return batch; }
+            int start = cursor % count, index = 0;
+            foreach (T value in pending.Values)
+                if (index++ >= start) { batch.Add(value); if (batch.Count == take) break; }
+            if (batch.Count < take)
+                foreach (T value in pending.Values) { batch.Add(value); if (batch.Count == take) break; }
+            cursor = (start + take) % count;
+            return batch;
+        }
 
         public static bool Bind()
         {
@@ -290,6 +307,10 @@ namespace IFZ.ModPack
         /// </summary>
         public static List<BuildingOp> Diff(List<WorldBuilding> before, List<WorldBuilding> after,
                                            out List<BuildingOp> dropped)
+        { return Diff(before, after, out dropped, false); }
+
+        internal static List<BuildingOp> Diff(List<WorldBuilding> before, List<WorldBuilding> after,
+                                              out List<BuildingOp> dropped, bool keepUnsentProgress)
         {
             dropped = null;
             var ops = new List<BuildingOp>();
@@ -322,7 +343,13 @@ namespace IFZ.ModPack
                     continue;
                 }
                 if (prev.Done || next.Done) continue;
-                if (Math.Abs(prev.Progress - next.Progress) < ProgressEpsilon) continue;
+                float lastSent = keepUnsentProgress ? prev.LastSentProgress ?? prev.Progress : prev.Progress;
+                if (Math.Abs(lastSent - next.Progress) < ProgressEpsilon)
+                {
+                    // Keep actual progress available for newly visible buildings.
+                    if (keepUnsentProgress) next.LastSentProgress = lastSent;
+                    continue;
+                }
                 ops.Add(new BuildingOp
                 {
                     Op = BuildingOp.OpProgress,

@@ -23,13 +23,15 @@ namespace IFZ.ModPack
     {
         // 7 requires a fresh per-world identity proof before Welcome or world authority.
         public const int ProtoVersion = 7;
-        public const float HandshakeTimeoutSec = 10f;
+        public const float HandshakeTimeoutSec = 20f;
+        private const float SteamFirstReplySec = 8f;
         private const float IdentityProofTimeoutSec = 60f;
         public const float IdleTimeoutSec = 12f;
+        private const float HostSaveTimeoutSec = 90f;
         public const float BaselineTimeoutSec = 120f;
         public const float WorldLoadTimeoutSec = 600f;
         private const int MaxMessagesPerTick = 32;
-        private const int OutboundBytesPerTick = 64 * 1024, MaxDeferredBytes = 16 * 1024 * 1024;
+        private const int OutboundBytesPerTick = 192 * 1024, MaxDeferredBytes = 16 * 1024 * 1024;
         private const int MaxDeferredMessages = 4096;
         private IEnumerator<NetMessage> _baselineSource;
         private readonly Queue<NetMessage> _deferred = new Queue<NetMessage>();
@@ -46,6 +48,8 @@ namespace IFZ.ModPack
         private string _reason = "";
         private float _phaseClock;                 // unscaled seconds in current phase
         private float _sinceLastRecv;
+        private int _receiveRevision;
+        private bool _hostSaving;
         private int _mapFingerprint;
         private string _modVersion = "";
         private ulong _steamRemoteId;
@@ -56,14 +60,19 @@ namespace IFZ.ModPack
         private bool _cityOffered;
         private bool _loadingCity;
         private bool _worldReadySent;
+        private bool _baselineReceived;
         private bool _peerWorldReady;
+        internal bool AwaitingGuestCity
+        { get { return _role == NetRole.Host && Active && !_peerWorldReady && OnWorldReady != null && !SendingBaseline && !WorldSynchronized; } }
         private float _worldLoadClock;
         private float _baselineClock;
         public bool WorldSynchronized { get; private set; }
+        internal Func<float, bool> ApplyPendingWorld;
         public Action OnBaselineReady;
         private int _offeredTx, _offeredTy, _offeredZoom, _offeredFingerprint;
         private string _myOwner = "";
         private bool _challengeIssued, _proofSent;
+        private bool _receivedReply;
         private string _identityNonce = "", _pendingIdentity = "";
         private string _challengeWorld = "", _challengeRoom = "";
         private sealed class IdentityWork
@@ -243,6 +252,7 @@ namespace IFZ.ModPack
             _phaseClock = 0f;
             _reason = "";
             _peerName = "";
+            _receiveRevision = 0;
             _linkFailure = null;
             link.OnDropped += delegate(string r)
             {
@@ -547,6 +557,8 @@ namespace IFZ.ModPack
             _cityOffered = tx != 0 || ty != 0;
             _offeredTx = tx; _offeredTy = ty; _offeredZoom = zoom;
             _offeredFingerprint = fingerprint;
+            if (OnCityInfo != null && (!_cityOffered || zoom <= 0 || fingerprint == 0))
+            { Reject("host city unavailable"); return; }
             if (OnRoomInfo != null)
             {
                 AwaitingRoomApproval = true; _phaseClock = 0f;
@@ -674,10 +686,12 @@ namespace IFZ.ModPack
 
         private void Send(NetMessage msg, bool scope = true)
         {
+            // A loading guest discards live world data. The ordered baseline supplies it after WorldReady.
+            if (msg == null || AwaitingGuestCity && !AllowedDuringLoad(msg.Type)) return;
             if (scope) msg = PrepareOutbound(msg);
             if (msg == null) return;
             if (_role == NetRole.Client && msg != null && msg.Type == NetMsg.WorldReady)
-            { _loadingCity = false; _worldReadySent = true; WorldSynchronized = false; _baselineClock = 0f; }
+            { _loadingCity = false; _worldReadySent = true; _baselineReceived = WorldSynchronized = false; _baselineClock = 0f; }
             bool control = msg.Type == NetMsg.Bye || msg.Type == NetMsg.Ping || msg.Type == NetMsg.Pong
                 || msg.Type == NetMsg.Chat || msg.Type == NetMsg.ChatReceipt || msg.Type == NetMsg.CmdResult || msg.Type == NetMsg.SaveNotice;
             INetBackpressureLink buffered = _link as INetBackpressureLink;
@@ -709,7 +723,7 @@ namespace IFZ.ModPack
             var clock = Stopwatch.StartNew(); int sent = 0, bytes = 0, steps = 0;
             try
             {
-                while (sent < 16 && steps++ < 32 && _link != null && Active)
+                while (sent < 24 && steps++ < 48 && _link != null && Active)
                 {
                     if (_outgoing == null)
                     {
@@ -739,7 +753,7 @@ namespace IFZ.ModPack
                     bytes += cost; sent++; _outgoing = null;
                     if (_outgoingIsMarker)
                     { _outgoingIsMarker = _sendingBaseline = false; _baselineMarker = null; WorldSynchronized = true; }
-                    if (bytes >= OutboundBytesPerTick || clock.ElapsedMilliseconds >= 2) return;
+                    if (bytes >= OutboundBytesPerTick || clock.ElapsedMilliseconds >= 4) return;
                 }
             }
             catch (Exception e)
@@ -761,6 +775,12 @@ namespace IFZ.ModPack
             if (_phase == NetPhase.Linking && _link.Connected) OnLinkUp();
 
             INetLink link = _link;
+            if (_role == NetRole.Client && link is INetReceiveProgress transport)
+            {
+                int revision = transport.ReceiveRevision;
+                if (revision != _receiveRevision) _sinceLastRecv = 0f;
+                _receiveRevision = revision;
+            }
             NetMessage msg;
             int processed = 0;
             // A bounded queue protects memory, but draining all 1024 queued messages
@@ -769,6 +789,7 @@ namespace IFZ.ModPack
             while (processed < MaxMessagesPerTick && link.TryReceive(out msg))
             {
                 processed++;
+                _receivedReply = true;
                 _sinceLastRecv = 0f;
                 try
                 {
@@ -800,7 +821,8 @@ namespace IFZ.ModPack
                             Fail(new NetReader(msg.Payload).Text(), true);
                             return;
                         default:
-                            if (_phase == NetPhase.Active) Dispatch(msg);
+                            if (_phase == NetPhase.Active || AwaitingRoomApproval && msg.Type == NetMsg.SaveNotice)
+                                Dispatch(msg);
                             break;
                     }
                 }
@@ -840,10 +862,17 @@ namespace IFZ.ModPack
                 Reject("room confirmation timed out");
                 return;
             }
-            if (_phase == NetPhase.Handshaking && !AwaitingRoomApproval && _phaseClock > HandshakeTimeoutSec)
+            if (_phase == NetPhase.Handshaking && !AwaitingRoomApproval)
             {
                 bool localIdentityTimeout = _role == NetRole.Client && _identityWork != null;
-                float timeout = localIdentityTimeout ? IdentityProofTimeoutSec : HandshakeTimeoutSec;
+                // A guest may still be preparing its first credential. Keep the normal
+                // silence deadline and cap the total wait even with regular heartbeats.
+                bool liveProof = _role == NetRole.Host && _challengeIssued && _sinceLastRecv <= HandshakeTimeoutSec;
+                bool tryRelay = !_receivedReply && _role == NetRole.Client && _steamRemoteId != 0
+                    && NetMenuConfig.IsRelayCode(ExpectedRelayCode);
+                float timeout = localIdentityTimeout ? IdentityProofTimeoutSec
+                    : liveProof ? IdentityProofTimeoutSec + HandshakeTimeoutSec
+                    : tryRelay ? SteamFirstReplySec : HandshakeTimeoutSec;
                 if (_phaseClock > timeout)
                 {
                     Fail(localIdentityTimeout ? "identity proof timed out" : "handshake stalled",
@@ -856,23 +885,52 @@ namespace IFZ.ModPack
             { Fail("world loading stalled"); return; }
             // Native map generation can block the guest's Unity update (and heartbeat)
             // for more than twelve seconds. Its one-time loading budget ends at WorldReady.
-            float idleLimit = _role == NetRole.Host && !_peerWorldReady ? WorldLoadTimeoutSec : IdleTimeoutSec;
+            float idleLimit = _role == NetRole.Host && !_peerWorldReady ? WorldLoadTimeoutSec
+                : _hostSaving ? HostSaveTimeoutSec : IdleTimeoutSec;
             if (_phase == NetPhase.Active && _sinceLastRecv > idleLimit)
             {
                 Fail("peer went silent for " + (int)idleLimit + "s");
                 return;
             }
-            if (_phase == NetPhase.Active && _role == NetRole.Client && _worldReadySent
-                && !WorldSynchronized && _baselineClock > BaselineTimeoutSec)
-            { Fail("world synchronization stalled"); return; }
+            if (Active && _role == NetRole.Client && _worldReadySent)
+            {
+                // A marker confirms delivery. Unity may still be binding objects from
+                // that stream. Keep receiving corrections while the city is paused.
+                try
+                {
+                    bool applied = ApplyPendingWorld == null || ApplyPendingWorld(unscaledDt);
+                    if (!ReferenceEquals(_link, link) || !Active) return;
+                    if (_baselineReceived && !WorldSynchronized && applied)
+                    {
+                        WorldSynchronized = true;
+                        OnBaselineReady?.Invoke();
+                    }
+                }
+                catch (Exception e)
+                {
+                    ModPackLog.Warn("guest world application failed: " + e.GetBaseException().Message);
+                    if (ReferenceEquals(_link, link) && Active) Reject("world application failed");
+                    return;
+                }
+                if (!ReferenceEquals(_link, link) || !Active) return;
+                if (!WorldSynchronized && _baselineClock > BaselineTimeoutSec)
+                { Fail("world synchronization stalled"); return; }
+            }
             if (_phase == NetPhase.Active) PumpOutbound();
-            if (_link != null && (_phase == NetPhase.Active || AwaitingRoomApproval)) _link.Tick(unscaledDt);
+            if (_link != null && (_phase == NetPhase.Active || AwaitingRoomApproval
+                || _identityWork != null && _phaseClock >= 1f)) _link.Tick(unscaledDt);
+        }
+
+        private static bool AllowedDuringLoad(byte type)
+        {
+            return type == NetMsg.Ping || type == NetMsg.Pong || type == NetMsg.Bye
+                || type == NetMsg.Chat || type == NetMsg.ChatReceipt || type == NetMsg.Roster
+                || type == NetMsg.Event || type == NetMsg.SaveNotice || type == NetMsg.CmdResult;
         }
 
         private void Dispatch(NetMessage msg)
         {
-            if (_role == NetRole.Client && _loadingCity && msg.Type != NetMsg.Roster
-                && msg.Type != NetMsg.Chat && msg.Type != NetMsg.Event) return;
+            if (_role == NetRole.Client && _loadingCity && !AllowedDuringLoad(msg.Type)) return;
             // World state is one-way. A guest may submit intent, never replace the
             // host's roster, treasury, units or clock with its own copy.
             if (_role == NetRole.Host && msg.Type != NetMsg.Command
@@ -885,9 +943,7 @@ namespace IFZ.ModPack
                     if (_role == NetRole.Client && _worldReadySent && !WorldSynchronized)
                     {
                         if (msg.Payload.Length != 0) throw new InvalidOperationException("invalid baseline marker");
-                        WorldSynchronized = true;
-                        Action ready = OnBaselineReady;
-                        if (ready != null) ready();
+                        _baselineReceived = true;
                     }
                     break;
                 case NetMsg.WorldReady:
@@ -1049,6 +1105,7 @@ namespace IFZ.ModPack
                     break;
                 case NetMsg.SaveNotice:
                     {
+                        _hostSaving = new NetReader(msg.Payload).Bool();
                         Action<NetMessage> h = OnSnapshot;   // view treats it as a pause banner
                         if (h != null) h(msg);
                         break;
@@ -1076,7 +1133,8 @@ namespace IFZ.ModPack
                 DisposeLink(link, true);
             }
             _loadingCity = _cityOffered = false;
-            _worldReadySent = WorldSynchronized = false;
+            _hostSaving = false;
+            _worldReadySent = _baselineReceived = WorldSynchronized = false;
             _peerWorldReady = false; _worldLoadClock = 0f;
             _baselineClock = 0f;
             AwaitingRoomApproval = false;
@@ -1084,6 +1142,7 @@ namespace IFZ.ModPack
             OfferedPadding = 1; OfferedExpeditionSize = 9;
             _myOwner = "";
             _challengeIssued = _proofSent = false;
+            _receivedReply = false;
             _identityNonce = _pendingIdentity = _challengeWorld = _challengeRoom = "";
             IdentityCode = "";
             _steamRemoteId = 0;

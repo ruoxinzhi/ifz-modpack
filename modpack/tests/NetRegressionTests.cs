@@ -349,6 +349,22 @@ internal static class NetRegressionTests
         check("网络回归：城市回调关闭后不重新激活", city.Phase == NetPhase.Idle
             && cityLink.Disposed && cityActivations == 0, "激活次数=" + cityActivations);
 
+        var savingLink = new Link();
+        using (var saving = new NetSession(NetRole.Client, "net-regression") { Diagnostic = true })
+        {
+            saving.JoinOn(savingLink, 42);
+            SignedHandshake.Welcome(saving, savingLink.Incoming, new NetMessage(NetMsg.Welcome, new NetWriter()
+                .I32(42).Text("host").I32(0).I32(0).I32(0).Text("p1").Build()));
+            saving.Tick(.01f);
+            savingLink.Incoming.Enqueue(NetSession.EncSaveNotice(true)); saving.Tick(.01f);
+            saving.Tick(25f);
+            bool survived = saving.Active;
+            savingLink.Incoming.Enqueue(NetSession.EncSaveNotice(false)); saving.Tick(.01f);
+            saving.Tick(NetSession.IdleTimeoutSec + 1f);
+            check("Host save: a guest survives a long announced save and resumes the normal idle limit",
+                survived && saving.Phase == NetPhase.Dropped, "survived=" + survived + " phase=" + saving.Phase);
+        }
+
         TcpListener cleanupListener = new TcpListener(IPAddress.Loopback, 0);
         TcpClient cleanupPeer = null;
         TcpClient cleanupAccepted = null;
@@ -593,6 +609,14 @@ internal static class NetRegressionTests
             Call("PumpSessions", 0.01f);
             check("网络回归：两个待握手连接都进入房间", s1.Active && s2.Active && NetRoom.Count == 2, "两名客人激活");
             check("网络回归：每连接每帧只泵一次", first.Ticks == 1 && second.Ticks == 1, "无重复tick");
+            NetPeer latePeer = NetPeerRegistry.Join("late guest", "late-key");
+            using (var late = Host(new Link(), latePeer.Owner, true))
+            {
+                Call("TrackHostSession", late);
+                FullAuditBaselineFlowRegressionTests.NativeGroupPacing(check, () => late.Tick(0.01f));
+                check("网络回归：传输首份名单时另一位客人完成握手", late.Active && NetRoom.Count == 3, "seats=" + NetRoom.Count);
+                Call("HandlePeerLeft", late, "peer left: closing");
+            }
             first.Sent.Clear();
             second.Sent.Clear();
             NetPact.SetTruce(p1.Owner, p2.Owner, false);
@@ -691,8 +715,10 @@ internal static class NetRegressionTests
             MultiplayerSection afterFallback = Get<MultiplayerSection>("_s");
             check("network regression: failed lobby Steam handshake retries through that room's relay",
                 routeApi && found == fallbackCode && unrelated == "" && afterFallback != null
-                    && afterFallback.HostIp == fallbackCode && Get<bool>("_reconnectAllowed"),
-                "do not repeat a dead Steam route when the selected room advertises a relay");
+                    && afterFallback.HostIp == selectedSteam && Get<bool>("_reconnectAllowed")
+                    && Get<string>("_joinRelayCode") == fallbackCode && Get<bool>("_retryRelayNext"),
+                "switch only the next dial, preserving the selected Steam target");
+            Call("Leave", "left by player", true);
             if (rememberRoute != null) rememberRoute.Invoke(null, new object[] { selectedSteam, null });
             NetSession fallbackSession = Get<NetSession>("_session");
             if (fallbackSession != null) fallbackSession.Dispose();
@@ -724,7 +750,7 @@ internal static class NetRegressionTests
         check("网络回归：正常节点地址原样接受",
             NetServers.Normalize("http://host.noblehost.cc:30811") == "http://host.noblehost.cc:30811"
             && NetServers.Normalize("  https://au3.nodaroo.fun:25927/  ") == "https://au3.nodaroo.fun:25927"
-            && NetServers.Normalize("http://de3.nodaroo.fun") == "http://de3.nodaroo.fun",
+            && NetServers.Normalize("http://sg-sgp05.altare.global") == "http://sg-sgp05.altare.global",
             "尾斜杠与空白要归一化，缺端口也要能用");
         check("网络回归：非 http 协议一律拒绝",
             NetServers.Normalize("ftp://host.noblehost.cc") == null
@@ -761,9 +787,8 @@ internal static class NetRegressionTests
             + "\"http://host.noblehost.cc:30811\",\"http://5.175.222.202:31037\","
             + "\"http://5.175.222.203:31037\",42,null]}");
         check("网络回归：下发列表保留登记的 IP、去重保序并丢弃其他 IP",
-            parsed.Count == 3 && parsed[0] == "http://host.noblehost.cc:30811"
-            && parsed[1] == "http://de3.nodaroo.fun:28068"
-            && parsed[2] == "http://5.175.222.202:31037",
+            parsed.Count == 2 && parsed[0] == "http://host.noblehost.cc:30811"
+            && parsed[1] == "http://5.175.222.202:31037",
             "坏一条丢一条，不能因为一条坏就整份不要");
         check("网络回归：坏 JSON 整份放弃",
             NetServers.ParseServers("not json").Count == 0
@@ -802,7 +827,7 @@ internal static class NetRegressionTests
                 && Path.GetFileName(cachePath) == "lobby-servers.json", cachePath);
             long stamp = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
             File.WriteAllText(cachePath,
-                "{\"urls\":[\"http://cached.nodaroo.fun:1\",\"http://evil.test:1\"],"
+                "{\"urls\":[\"http://cached.nodaroo.fun:1\",\"http://evil.test:1\",\"http://de3.nodaroo.fun:28068\"],"
                 + "\"fetched_at\":" + stamp + "}");
             NetServers.Reset();
             List<string> fromDisk = NetServers.Resolve(cachePath);

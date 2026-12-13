@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 
@@ -48,6 +49,12 @@ namespace IFZ.ModPack
         private static FieldInfo _steamIdValue;
         private static ConstructorInfo _steamIdCtor;
         private static IDisposable _requestCallback;
+        private static object _reliableMode;
+        private static readonly Dictionary<ulong, object> IdCache = new Dictionary<ulong, object>();
+        private static readonly object[] SendArgs = new object[5];
+        private static readonly object[] ProbeArgs = new object[2];
+        private static readonly object[] ReadArgs = new object[5];
+        private static bool _sending, _probing, _reading;
 
         public static bool Available { get { Ensure(); return _bound; } }
         public static string Unavailable { get; private set; }
@@ -129,6 +136,23 @@ namespace IFZ.ModPack
             catch (Exception) { return null; }
         }
 
+        private static object CachedId(ulong value)
+        {
+            if (value == 0) return null;
+            lock (IdCache)
+            {
+                object cached;
+                if (IdCache.TryGetValue(value, out cached)) return cached;
+                object created = MakeId(value);
+                if (created != null)
+                {
+                    if (IdCache.Count >= 256) IdCache.Clear();
+                    IdCache[value] = created;
+                }
+                return created;
+            }
+        }
+
         private static void Ensure()
         {
             if (_tried) return;
@@ -145,6 +169,7 @@ namespace IFZ.ModPack
                     return;
                 }
                 _sendEnumType = ReflectionUtil.FindType("Steamworks.EP2PSend");
+                _reliableMode = _sendEnumType == null ? null : Enum.ToObject(_sendEnumType, 2);
                 _steamIdValue = _steamIdType.GetField("m_SteamID",
                     BindingFlags.Public | BindingFlags.Instance);
                 _steamIdCtor = _steamIdType.GetConstructor(new[] { typeof(ulong) });
@@ -204,11 +229,21 @@ namespace IFZ.ModPack
             }
         }
 
+        // Retry only on an explicit lobby/connection attempt, never in the per-frame packet pump.
+        internal static void RetryUnavailable()
+        {
+            if (!_tried || _bound) return;
+            Rebond();
+            Ensure();
+        }
+
         /// <summary>Force a fresh resolve (after a Steam restart, or in tests).</summary>
         public static void Rebond()
         {
             if (_requestCallback != null) _requestCallback.Dispose();
             _requestCallback = null;
+            _reliableMode = null;
+            lock (IdCache) IdCache.Clear();
             _tried = false;
             _bound = false;
             Unavailable = null;
@@ -228,7 +263,7 @@ namespace IFZ.ModPack
             if (!_bound) return false;
             try
             {
-                object id = MakeId(remote);
+                object id = CachedId(remote);
                 return id != null && (bool)_accept.Invoke(null, new object[] { id });
             }
             catch (Exception) { return false; }
@@ -238,7 +273,7 @@ namespace IFZ.ModPack
         {
             Ensure();
             if (!_bound || _close == null) return;
-            try { _close.Invoke(null, new object[] { MakeId(remote) }); }
+            try { object id = CachedId(remote); if (id != null) _close.Invoke(null, new object[] { id }); }
             catch (Exception) { }
         }
 
@@ -247,16 +282,30 @@ namespace IFZ.ModPack
         {
             Ensure();
             if (!_bound || data == null) return false;
+            bool reused = !_sending;
+            object[] args = reused ? SendArgs : new object[5];
+            if (reused) _sending = true;
             try
             {
-                object id = MakeId(remote);
+                object id = CachedId(remote);
                 if (id == null) return false;
-                object ep2p = _sendEnumType == null
-                    ? null : Enum.ToObject(_sendEnumType, 2);   // k_EP2PSendReliable
-                object[] args = new object[] { id, data, (uint)length, ep2p, Channel };
+                args[0] = id;
+                args[1] = data;
+                args[2] = (uint)length;
+                args[3] = _reliableMode;
+                args[4] = Channel;
                 return (bool)_send.Invoke(null, args);
             }
             catch (Exception) { return false; }
+            finally
+            {
+                if (reused)
+                {
+                    args[0] = null;
+                    args[1] = null;
+                    _sending = false;
+                }
+            }
         }
 
         /// <summary>Read one packet into <paramref name="buffer"/>; returns bytes and sender.</summary>
@@ -266,11 +315,22 @@ namespace IFZ.ModPack
             remote = 0;
             Ensure();
             if (!_bound) return false;
+            bool reusedProbe = !_probing;
+            object[] probe = reusedProbe ? ProbeArgs : new object[2];
+            if (reusedProbe) _probing = true;
+            bool reusedRead = !_reading;
+            object[] args = reusedRead ? ReadArgs : new object[5];
+            if (reusedRead) _reading = true;
             try
             {
-                object[] probe = new object[] { 0u, Channel };
+                probe[0] = 0u;
+                probe[1] = Channel;
                 if (!(bool)_isAvailable.Invoke(null, probe)) return false;
-                object[] args = new object[] { buffer, (uint)buffer.Length, 0u, null, Channel };
+                args[0] = buffer;
+                args[1] = (uint)buffer.Length;
+                args[2] = 0u;
+                args[3] = null;
+                args[4] = Channel;
                 if (!(bool)_read.Invoke(null, args)) return false;
                 size = (int)(uint)args[2];
                 ulong id = IdValue(args[3]);
@@ -279,6 +339,16 @@ namespace IFZ.ModPack
                 return size > 0;
             }
             catch (Exception) { return false; }
+            finally
+            {
+                if (reusedProbe) _probing = false;
+                if (reusedRead)
+                {
+                    args[0] = null;
+                    args[3] = null;
+                    _reading = false;
+                }
+            }
         }
     }
 
@@ -471,7 +541,7 @@ namespace IFZ.ModPack
     /// One Steam connection instance. Chunk header: uint frameId, ushort index, ushort
     /// count, ulong connection epoch, then [byte type][payload] split across chunks.
     /// </summary>
-    public sealed class SteamLink : INetLink, INetBackpressureLink
+    public sealed class SteamLink : INetLink, INetBackpressureLink, INetReceiveProgress
     {
         internal const int ChunkHeader = 16;
         private const int MaxFrame = 8 * 1024 * 1024;
@@ -493,6 +563,7 @@ namespace IFZ.ModPack
             public int Total;
             public byte[][] Chunks;
             public float Clock;
+            public bool Progressed;
         }
 
         private readonly ulong _remote;
@@ -500,6 +571,8 @@ namespace IFZ.ModPack
         private readonly ConcurrentQueue<NetMessage> _inbox = new ConcurrentQueue<NetMessage>();
         private readonly Dictionary<uint, Assembly> _assemblies = new Dictionary<uint, Assembly>();
         private int _assemblyBytes;
+        private int _receiveRevision;
+        int INetReceiveProgress.ReceiveRevision { get { return _receiveRevision; } }
         private int _bufferedBytes;
         private int _queuedMessageBytes;
         private int _queuedMessages;
@@ -513,7 +586,6 @@ namespace IFZ.ModPack
         private float _rttMs = -1f;
         private readonly ConcurrentDictionary<ushort, long> _pings =
             new ConcurrentDictionary<ushort, long>();
-        private float _idle;
 
         public SteamLink(ulong remote, bool hostSide)
             : this(remote, hostSide, hostSide ? 0UL : NewEpoch())
@@ -584,9 +656,11 @@ namespace IFZ.ModPack
         }
         private void FlushOutgoing()
         {
-            for (int budget = 0; budget < 2 && _outgoing.Count > 0 && !_closed; budget++)
+            int sent = 0, bulkSent = 0;
+            while (sent < 16 && _outgoing.Count > 0 && !_closed)
             {
                 Outgoing frame = _outgoing.Peek();
+                if (frame.Chunks > 1 && bulkSent >= 2) break;
                 int offset = frame.Index * SteamBridge.ChunkBytes;
                 int take = Math.Min(SteamBridge.ChunkBytes, frame.Bytes - offset);
                 byte[] packet = new byte[ChunkHeader + take]; uint id = frame.Id;
@@ -599,6 +673,8 @@ namespace IFZ.ModPack
                 else Buffer.BlockCopy(frame.Message.Payload, offset - 1, packet, ChunkHeader, take);
                 if (!SteamBridge.Send(_remote, packet, packet.Length))
                 { MarkClosed("steam reliable send rejected (queued chunk)", true); return; }
+                if (frame.Chunks > 1) bulkSent++;
+                sent++;
                 if (++frame.Index == frame.Chunks) { _outgoing.Dequeue(); _queuedSendBytes -= frame.Bytes; }
             }
         }
@@ -606,12 +682,9 @@ namespace IFZ.ModPack
         public void Send(NetMessage msg)
         {
             if (_closed || _remote == 0 || _connectionEpoch == 0) return;
-            byte[] payload = msg.Payload ?? new byte[0];
+            byte[] payload = msg.Payload ?? Array.Empty<byte>();
             int total = payload.Length + 1;
             if (total > MaxFrame) { ModPackLog.Warn("steam: frame too big " + total); return; }
-            byte[] frame = new byte[total];
-            frame[0] = msg.Type;
-            Buffer.BlockCopy(payload, 0, frame, 1, payload.Length);
 
             uint frameId = _nextFrame++;
             int chunks = (total + SteamBridge.ChunkBytes - 1) / SteamBridge.ChunkBytes;
@@ -630,7 +703,15 @@ namespace IFZ.ModPack
                 packet[6] = (byte)(chunks >> 8);
                 packet[7] = (byte)chunks;
                 for (int j = 0; j < 8; j++) packet[8 + j] = (byte)(_connectionEpoch >> ((7 - j) * 8));
-                Buffer.BlockCopy(frame, offset, packet, ChunkHeader, take);
+                if (offset == 0)
+                {
+                    packet[ChunkHeader] = msg.Type;
+                    if (take > 1) Buffer.BlockCopy(payload, 0, packet, ChunkHeader + 1, take - 1);
+                }
+                else
+                {
+                    Buffer.BlockCopy(payload, offset - 1, packet, ChunkHeader, take);
+                }
                 if (!SteamBridge.Send(_remote, packet, packet.Length))
                 {
                     // Reliable delivery starts only after Steam accepts the packet.
@@ -654,7 +735,6 @@ namespace IFZ.ModPack
             int count = (buffer[6] << 8) | buffer[7];
             if (count <= 0 || count > MaxChunks || index < 0 || index >= count) return;
             if (_connectionEpoch == 0) _connectionEpoch = epoch;
-            _idle = 0f;
 
             Assembly asm;
             if (!_assemblies.TryGetValue(frameId, out asm))
@@ -696,6 +776,8 @@ namespace IFZ.ModPack
             Buffer.BlockCopy(buffer, ChunkHeader, slice, 0, take);
             asm.Chunks[index] = slice;
             asm.Clock = 0f;
+            asm.Progressed = true;
+            unchecked { _receiveRevision++; }
             asm.Total += take;
             _assemblyBytes += take;
             _bufferedBytes += take;
@@ -762,22 +844,23 @@ namespace IFZ.ModPack
             if (_closed) return;
             FlushOutgoing();
             if (_closed) return;
-            _idle += unscaledDt;
+            // NetSession checks silence after draining packets and knows the city-load deadline.
             _pingCountdown -= unscaledDt;
             if (_pingCountdown <= 0f)
             {
                 _pingCountdown = 1f;
                 ushort id = ++_pingId;
-                _pings[id] = DateTime.UtcNow.Ticks;
+                _pings[id] = Stopwatch.GetTimestamp();
                 Send(NetMessage.Ping(id));
             }
-            if (_idle > 30f) MarkClosed("steam peer silent");
             // Drop half-assembled frames: a lost packet must not pin memory forever.
             if (_assemblies.Count > 0)
             {
                 List<uint> dead = null;
                 foreach (KeyValuePair<uint, Assembly> kv in _assemblies)
                 {
+                    // Pump runs before Tick. This frame's elapsed time predates its new fragments.
+                    if (kv.Value.Progressed) { kv.Value.Progressed = false; continue; }
                     kv.Value.Clock += unscaledDt;
                     if (kv.Value.Clock < ReassemblyTimeout) continue;
                     if (dead == null) dead = new List<uint>();
@@ -797,7 +880,7 @@ namespace IFZ.ModPack
         {
             long sent;
             if (!_pings.TryRemove(id, out sent)) return;
-            float ms = (float)(DateTime.UtcNow.Ticks - sent) / TimeSpan.TicksPerMillisecond;
+            float ms = (float)((Stopwatch.GetTimestamp() - sent) * 1000d / Stopwatch.Frequency);
             if (_rttMs < 0f) _rttMs = ms;
             else _rttMs = _rttMs * 0.8f + ms * 0.2f;
         }

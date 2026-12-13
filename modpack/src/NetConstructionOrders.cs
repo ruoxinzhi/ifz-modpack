@@ -608,7 +608,7 @@ namespace IFZ.ModPack
                     if (state.Phase == "ExtraAdapting") { Invoke(work, "SetStartPartialValue", state.StartPartial); Invoke(work, "SetStartHealthDiff", state.StartHealth); }
                     ApplyLedger(work, "Cost", state.Cost); ApplyLedger(work, "TotalCost", state.Total); ApplyLedger(work, "UsedResources", state.Used);
                     Invoke(work, "SetProgress", state.Progress, true);
-                    if (state.City && state.Phase == "Constructing") InvokeOptional(structure, "SetConstructionProgress", state.Progress);
+                    if (state.Phase == "Constructing") RefreshConstructionProgress(structure, state.Progress);
                     if (state.City && state.Phase == "ExtraAdapting") InvokeOptional(structure, "UpdateExtraAdaptationIconProgress", state.Progress);
                     SetGeometry(structure, state); ApplyScavenge(structure, state.Loot);
                 }
@@ -720,6 +720,9 @@ namespace IFZ.ModPack
             Invoke(GameBridge.Member(work, "_workersWorking"), "Clear");
             IDictionary used = GameBridge.Member(work, "UsedResources") as IDictionary; if (used != null) used.Clear();
         }
+        internal static void RefreshConstructionProgress(object structure, float progress)
+        { InvokeOptional(structure, "SetConstructionProgress", progress); }
+
         private static void ChangeState(object structure, string phase)
         {
             object machine = GameBridge.Member(structure, "StateMachine"); MethodInfo method = Method(machine, "ChangeTo", 2);
@@ -751,13 +754,13 @@ namespace IFZ.ModPack
         private static bool Finite(float value) { return !float.IsNaN(value) && !float.IsInfinity(value); }
         private static string Detail(Exception error) { return (error.InnerException ?? error).Message; }
         private static MethodInfo Method(object target, string name, int count)
-        { if (target != null) foreach (MethodInfo method in target.GetType().GetMethods(Instance)) if (method.Name == name && method.GetParameters().Length == count) return method; return null; }
+        { return target == null ? null : GameBridge.Method(target.GetType(), name, count); }
         private static object Invoke(object target, string name, params object[] args)
         { MethodInfo method = Method(target, name, args.Length); if (method == null) throw new MissingMethodException(name); return method.Invoke(target, args); }
         private static object InvokeOptional(object target, string name, params object[] args)
         { MethodInfo method = Method(target, name, args.Length); return method == null ? null : method.Invoke(target, args); }
         private static FieldInfo Field(object target, string name)
-        { for (Type type = target.GetType(); type != null; type = type.BaseType) { FieldInfo field = type.GetField(name, Instance | BindingFlags.DeclaredOnly); if (field != null) return field; } return null; }
+        { return target == null ? null : GameBridge.DeclaredField(target.GetType(), name); }
         private static void Write(object target, string name, object value)
         { FieldInfo field = Field(target, name) ?? Field(target, "<" + name + ">k__BackingField"); if (field == null) throw new MissingFieldException(name); field.SetValue(target, value); }
         private static void WriteOptional(object target, string name, object value)

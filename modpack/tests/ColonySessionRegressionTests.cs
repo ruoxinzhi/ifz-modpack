@@ -40,6 +40,8 @@ internal static class ColonySessionRegressionTests
             .I32(NetSession.ProtoVersion).Text("colony-regression").Text(seat)
             .Text("").Text("").Text(seat + "-client").Build()));
         session.Tick(0.01f);
+        link.Incoming.Enqueue(new NetMessage(NetMsg.WorldReady, new byte[0]));
+        for (int tick = 0; tick < 1000 && session.Active && !session.WorldSynchronized; tick++) session.Tick(.01f);
         return session;
     }
 
@@ -80,7 +82,7 @@ internal static class ColonySessionRegressionTests
             Call("HostBroadcast", 0.11f);
             var one = first.Last(NetMsg.SlowState);
             var two = second.Last(NetMsg.SlowState);
-            check("殖民地回归：两位客人分别收到自己的库存", one != null && two != null
+            check("殖民地回归：两位客人分别收到自己的库存", s1.WorldSynchronized && s2.WorldSynchronized && one != null && two != null
                 && NetCmd.DecSlowState(one.Payload).Food == 111
                 && NetCmd.DecSlowState(two.Payload).Food == 222, "p1=111, p2=222");
             second.Sent.Clear();

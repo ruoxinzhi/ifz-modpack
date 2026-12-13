@@ -169,6 +169,7 @@ namespace IFZ.ModPack
 
         private static void RevealTitleLobby()
         {
+            SteamBridge.RetryUnavailable();
             SetActive(_root, true);
             SetLobbyStatus("");
             _openClock = _fitClock = 0;
@@ -196,6 +197,7 @@ namespace IFZ.ModPack
             }
             SetLobbyStatus("");
             SyncTitleScan(PanelOpen && tab == TitleTab.Direct);
+            if (tab == TitleTab.Browse && _hasTitleSearch) RenderRoomPage();
             if (tab == TitleTab.Browse && !_hasTitleSearch && PanelOpen && NativeMount.Alive(_titleMenu))
                 SearchLobby();
         }
@@ -235,6 +237,7 @@ namespace IFZ.ModPack
                 SetActive(row.Root, live);
                 if (!live) continue;
                 NetLobby.Room room = _lobbyRooms[index];
+                NativeButtonState.SetPointerTarget(row.Join, room);
                 string target = TitleRoomTarget(room, out string route);
                 bool checking = SameTitleRoom(room, _pendingTitleRoom);
                 SetText(row.Name, LobbyInline(room.Name, "未命名房间"));
@@ -243,9 +246,9 @@ namespace IFZ.ModPack
                 SetText(row.Details, meta);
                 SetText(row.Players, Math.Max(0, room.Players) + " / " + NetPeerRegistry.MaxPeers);
                 SetText(row.Route, route);
-                SetText(row.Rtt, room.Ping >= 0 ? "大厅 " + room.Ping + " ms" : "");
+                SetText(row.Rtt, room.NeedsRecheck ? "待核对" : room.Ping >= 0 ? "大厅 " + room.Ping + " ms" : "");
                 SetText(row.JoinText, checking ? "核对中" : target == null ? "不可加入" : "加入");
-                SetLobbyButton(row.Join, !checking && target != null);
+                SetLobbyButton(row.Join, _pendingTitleRoom == null && target != null);
                 NativeButtonState.SetSelected(row.Join, SameTitleRoom(room, _selectedTitleRoom));
             }
             SetText(_roomPageText, pages > 1 ? (_page + 1) + " / " + pages : "");
@@ -257,6 +260,7 @@ namespace IFZ.ModPack
 
         private static void MoveRoomPage(int direction)
         {
+            _pendingTitleRoom = null;
             SetLobbyStatus("");
             _page += direction;
             RenderRoomPage();
@@ -279,13 +283,16 @@ namespace IFZ.ModPack
         private static string PickLobbyRoom(int row)
         {
             int index = _page * RoomsPerPage + row;
-            if (_selectedTitleTab != TitleTab.Browse || row < 0
+            if (!PanelOpen || TitleNativePopup() || _selectedTitleTab != TitleTab.Browse || row < 0
                 || row >= RoomsPerPage || index >= _lobbyRooms.Count) return null;
             if (_pendingTitleRoom != null) return null;
             NetLobby.Room room = _lobbyRooms[index];
+            var pressed = NativeButtonState.TakePointerTarget(_roomRows[row].Join) as NetLobby.Room;
+            if (pressed != null && !SameTitleRoom(pressed, room))
+                return TitleError("房间列表已更新，请重新选择要加入的房间。");
             _selectedTitleRoom = room;
             float observed = room.ObservedAt >= 0f ? room.ObservedAt : _lastTitleSearchAt;
-            if (UnityEngine.Time.unscaledTime - observed >= TitleSearchFreshSeconds)
+            if (room.NeedsRecheck || UnityEngine.Time.unscaledTime - observed >= TitleSearchFreshSeconds)
             {
                 _pendingTitleRoom = new NetLobby.Room { WorldId = room.WorldId, RoomId = room.RoomId, Code = room.Code,
                     Ip = room.Ip, Port = room.Port, SteamId = room.SteamId, Relay = room.Relay };
@@ -321,7 +328,8 @@ namespace IFZ.ModPack
             if (matched == null && !finished) return;
             _pendingTitleRoom = null;
             if (matched == null)
-                TitleError(search.Answered == 0 ? "暂时无法核对房间，请重试加入。" : "房间已离线或身份已变化，请重新选择。");
+                TitleError(search.Answered == 0 || _lobbyRooms.Exists(r => r.NeedsRecheck && SameTitleRoom(r, _selectedTitleRoom))
+                    ? "暂时无法核对房间，请重试加入。" : "房间已离线或身份已变化，请重新选择。");
             else JoinSelectedTitleRoom(matched);
             RenderRoomPage();
         }
@@ -373,6 +381,7 @@ namespace IFZ.ModPack
             SetLobbyButton(_nextLan, _lanIndex + 1 < peers.Count);
             SetText(_lanCount, peers.Count > 1 ? (_lanIndex + 1) + " / " + peers.Count : "");
             if (_lanSelected == null) return;
+            NativeButtonState.SetPointerTarget(_lanJoin, _lanSelected);
             SetText(_lanName, LobbyInline(_lanSelected.Room, "未命名房间"));
             string city = LobbyInline(_lanSelected.City, "");
             SetText(_lanDetails, _lanSelected.Ip + ":" + _lanSelected.Port
@@ -384,6 +393,9 @@ namespace IFZ.ModPack
 
         public static string UseFoundRoom()
         {
+            var pressed = NativeButtonState.TakePointerTarget(_lanJoin) as NetDiscovery.Peer;
+            if (pressed != null && !SameLanRoom(pressed, _lanSelected))
+                return TitleError("局域网房间已变化，请重新选择。");
             List<NetDiscovery.Peer> peers = NetDiscovery.Peers();
             NetDiscovery.Peer peer = peers.Find(p => SameLanRoom(p, _lanSelected));
             if (peer == null)

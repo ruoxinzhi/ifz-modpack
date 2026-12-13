@@ -124,6 +124,7 @@ namespace IFZ.ModPack
 
         private static readonly Dictionary<string, object> Index = new Dictionary<string, object>();
         private static readonly Dictionary<string, GroupState> PendingGroups = new Dictionary<string, GroupState>();
+        private static int _pendingCursor;
         private static readonly Dictionary<string, float[]> LastTarget = new Dictionary<string, float[]>();
         private static readonly Dictionary<string, Dictionary<string, object>> GroupCharacters =
             new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
@@ -214,7 +215,7 @@ namespace IFZ.ModPack
         {
             _bound = false;
             ClearMembershipWatches();
-            PendingGroups.Clear();
+            PendingGroups.Clear(); _pendingCursor = 0;
             Index.Clear();
             LastTarget.Clear();
             ByHandleMap.Clear();
@@ -233,7 +234,7 @@ namespace IFZ.ModPack
         public static void Reset()
         {
             ClearMembershipWatches();
-            PendingGroups.Clear();
+            PendingGroups.Clear(); _pendingCursor = 0;
             Index.Clear();
             LastTarget.Clear();
             ByHandleMap.Clear();
@@ -736,7 +737,7 @@ namespace IFZ.ModPack
         public static void ApplyPending()
         {
             if (PendingGroups.Count == 0) return;
-            Apply(new List<GroupState>(PendingGroups.Values));
+            Apply(NetSync.PendingBatch(PendingGroups, MaxPerMessage, ref _pendingCursor));
         }
 
         private static bool ReconcileNpcMembers(GroupState state, object group)
@@ -1173,12 +1174,8 @@ namespace IFZ.ModPack
         {
             try
             {
-                foreach (MethodInfo m in t.GetMethods(BindingFlags.Public | BindingFlags.Instance))
-                {
-                    if (m.Name != name || m.GetParameters().Length != args.Length) continue;
-                    m.Invoke(target, args);
-                    return;
-                }
+                MethodInfo m = GameBridge.Method(t, name, args == null ? 0 : args.Length);
+                if (m != null) m.Invoke(target, args);
             }
             catch (Exception) { }
         }

@@ -378,7 +378,7 @@ namespace IFZ.ModPack
         private static int Number(object target, string name) { return Convert.ToInt32(GameBridge.Member(target, name) ?? 0); }
         private static int Count(object work) { ICollection list = GameBridge.Member(work, "Workers") as ICollection; return list == null ? 0 : list.Count; }
         private static MethodInfo Method(object target, string name, int count)
-        { if (target != null) foreach (MethodInfo method in target.GetType().GetMethods(Instance)) if (method.Name == name && method.GetParameters().Length == count) return method; return null; }
+        { return target == null ? null : GameBridge.Method(target.GetType(), name, count); }
         private static object Invoke(object target, string name, params object[] args)
         { MethodInfo method = Method(target, name, args.Length); if (method == null) throw new MissingMethodException(name); return method.Invoke(target, args); }
         private static void InvokeSignal(object controller, string name, object work, int amount, bool flag)
@@ -389,9 +389,9 @@ namespace IFZ.ModPack
         }
         private static FieldInfo Field(object target, string name)
         {
-            for (Type type = target.GetType(); type != null; type = type.BaseType)
-            { FieldInfo field = type.GetField(name, Instance | BindingFlags.DeclaredOnly); if (field != null) return field; }
-            throw new MissingFieldException(name);
+            FieldInfo field = target == null ? null : GameBridge.DeclaredField(target.GetType(), name);
+            if (field == null) throw new MissingFieldException(name);
+            return field;
         }
     }
 }

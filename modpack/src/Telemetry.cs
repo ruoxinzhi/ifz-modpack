@@ -129,6 +129,11 @@ namespace IFZ.ModPack
                     if (!configured.Contains(e)) configured.Add(e);
                 }
             }
+#if IFZ_OFFLINE_HARNESS
+            // Bootstrap reloads reconfigure upload even after the harness boots offline.
+            configured.RemoveAll(e => !Uri.TryCreate(e, UriKind.Absolute, out Uri uri) || !uri.IsLoopback);
+            if (configured.Count == 0) enabled = false;
+#endif
             bool changed = _enabled != enabled || Endpoints.Count != configured.Count;
             for (int i = 0; !changed && i < configured.Count; i++)
                 changed = !string.Equals(Endpoints[i], configured[i], StringComparison.Ordinal);

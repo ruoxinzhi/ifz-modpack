@@ -182,6 +182,12 @@ namespace IFZ.ModPack
         {
             if (string.IsNullOrEmpty(key)) return null;
             PruneControlled();
+            return IndexedStructureOwner(key);
+        }
+
+        internal static string IndexedStructureOwner(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return null;
             ControlledStructure c;
             if (Controlled.TryGetValue(key, out c)) return c.Owner;
             string owner;

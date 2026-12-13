@@ -64,6 +64,7 @@ internal static class GuestJoinLifecycleRegressionTests
             NetPatches.Apply(new ModPackConfig { Enabled = true });
             RoomAddressSnapshot(check);
             OriginAndReadiness(check);
+            BuildingReadiness(check);
             ProgressDoesNotBlock(check);
             RetainedWorld(check);
             SwitchingAndCancellation(check);
@@ -73,6 +74,25 @@ internal static class GuestJoinLifecycleRegressionTests
             CancelledStartedLoad(check);
             HostLoadingGrace(check);
             MainMenuRecovery(check);
+            Reset();
+            Set("_s", new MultiplayerSection { PlayerName = new string('A', 30) });
+            string generated = (string)Call("PlayerLabelForRoom");
+            check("Room address: a long nickname still produces a registerable default room name",
+                NetLobby.ValidRoomName(generated) && generated.StartsWith("A"), "length=" + generated.Length);
+            Set("_s", new MultiplayerSection { RoomName = "Riverside", PlayerName = "Alice" });
+            check("Room address: LAN and public discovery share the host's chosen name",
+                (string)Call("PlayerLabelForRoom") == "Riverside", "explicit room name takes precedence");
+            using (var guest = Join(new ConnectionJourneyRegressionTests.Link(), 0, Welcome(Map(), 0, 0)))
+            {
+                Call("DrainMainThreadWork");
+                check("Guest city: no usable terrain offer at the title screen cannot leave the join active",
+                    !guest.Active && !NetPatches.ConnectionPending && Loader.LoadCalls == 0,
+                    "phase=" + guest.Phase + " pending=" + NetPatches.ConnectionPending);
+            }
+            Reset(); Set("_applied", false);
+            NetPatches.RequestSession("join"); NetPatches.Tick();
+            check("Guest city: a failed network binding cannot strand a queued title join",
+                !NetPatches.ConnectionPending && Get("_session") == null, "pending=" + NetPatches.PendingSession);
         }
         finally
         {
@@ -121,12 +141,27 @@ internal static class GuestJoinLifecycleRegressionTests
         {
             bound.SetValue(null, false); tried.SetValue(null, true);
             Set("_hosting", true); Set("_relayCode", ""); Set("_lobbyReg", null);
-            Set("_s", new MultiplayerSection { HostIp = "", Port = 7777 });
-            FieldInfo address = typeof(NetPatches).GetField("_hostLanAddress", Hidden);
-            if (address != null) address.SetValue(null, "192.0.2.10");
+            Set("_s", new MultiplayerSection { HostIp = "192.0.2.91", Port = 7777 });
+            Set("_hostLanAddress", "");
+            check("Room address: a previous join target is never shared as the host address",
+                NetMenus.RoomCode() == "", NetMenus.RoomCode());
+            Set("_relayCode", "ABC234");
+            check("Room address: a generated relay code needs a connected seat before sharing",
+                NetMenus.RoomCode() == "", NetMenus.RoomCode());
+            Set("_relayCode", "");
+            Set("_hostLanAddress", "192.0.2.10");
+            Set("_hostPort", 7777);
+            Set("_s", new MultiplayerSection { Port = 8888 });
             check("Room address: native room rendering uses the completed room address without another DNS lookup",
                 NetMenus.RoomCode != null && NetMenus.RoomCode() == "192.0.2.10:7777",
-                "drawing the room address must consume its snapshot rather than resolve this machine again");
+                "the invitation follows the listening port even after editing the settings");
+            Set("_hosting", false);
+            check("Room address: a guest cannot share an invitation for the host",
+                NetMenus.RoomCode() == "", NetMenus.RoomCode());
+            Set("_hosting", true); Set("_hostLanAddress", "127.0.0.1");
+            check("Room address: a loopback address is never an invitation",
+                NetMenus.RoomCode() == "", NetMenus.RoomCode());
+            Set("_hostLanAddress", "192.0.2.10");
             Call("Leave", "left by player", true);
             Set("_hosting", true);
             check("Room address: a later room cannot display the previous opening's local address",
@@ -225,6 +260,32 @@ internal static class GuestJoinLifecycleRegressionTests
         }
     }
 
+    private static void BuildingReadiness(Action<string, bool, string> check)
+    {
+        Reset(); int fingerprint = Map(); GameInitializer.IsGameStarted = true;
+        var link = new ConnectionJourneyRegressionTests.Link();
+        using (var guest = Join(link, fingerprint, Welcome(fingerprint, 0, 0)))
+            check("Guest city: a missing host origin cannot authorize a same-sized solo scene",
+                !guest.Active && Loader.LoadCalls == 0, "phase=" + guest.Phase);
+
+        Reset(); Loader.OnLoad = delegate { ScenesManager.IsSceneSwitching = true; };
+        link = new ConnectionJourneyRegressionTests.Link();
+        using (var guest = Join(link, 0, Welcome(Map())))
+        {
+            NetPatches.OnWorldInitializing(); ScenesManager.IsSceneSwitching = false; GameInitializer.IsGameStarted = true;
+            Call("TickInner");
+            link.Incoming.Enqueue(NetCmd.EncBuildings(new List<BuildingOp> {
+                new BuildingOp { Key = "missing-house", DraftId = "fixture-unavailable", Op = BuildingOp.OpCreate } }));
+            link.Incoming.Enqueue(new NetMessage(NetMsg.BaselineReady, new byte[0])); guest.Tick(.01f);
+            check("Guest building sync: a missing replica holds the ready marker and player controls",
+                guest.Active && !guest.WorldSynchronized && !NetPatches.GuestCommandsReady, "phase=" + guest.Phase);
+            link.Incoming.Enqueue(NetCmd.EncBuildings(new List<BuildingOp> {
+                new BuildingOp { Key = "missing-house", Op = BuildingOp.OpRemove } })); guest.Tick(.01f);
+            check("Guest building sync: a later demolition resolves a pending create without a second marker",
+                guest.WorldSynchronized && NetPatches.GuestCommandsReady, "phase=" + guest.Phase);
+        }
+    }
+
     private static void InterruptedLoad(Action<string, bool, string> check)
     {
         Reset(); Loader.OnLoad = delegate { ScenesManager.IsSceneSwitching = true; };
@@ -232,11 +293,18 @@ internal static class GuestJoinLifecycleRegressionTests
         using (var guest = Join(link, 0, Welcome(Map())))
         {
             guest.Tick(13f);
-                Call("TickInner");
+            Call("TickInner");
             check("Guest city: a drop during native loading never briefly grants solo authority",
                 guest.Phase == NetPhase.Dropped && !NetPatches.WorldAuthority,
                 "the cleanup callback has not run yet");
-            Call("DrainMainThreadWork"); Set("_reconnectAt", float.PositiveInfinity);
+            Call("DrainMainThreadWork");
+            Set("_reconnectAt", UnityEngine.Time.unscaledTime);
+            Call("ServiceReconnect");
+            check("Guest city: recovering an interrupted native load waits for its scene before redialing",
+                Get("_session") == null && (int)Get("_reconnectTries") == 0 && (bool)Get("_reconnectAllowed")
+                    && NetPatches.ConnectionStageLine().Contains("加载") && NetMenus.StatusLine().Contains("加载"),
+                "attempts=" + Get("_reconnectTries") + " stage=" + NetPatches.ConnectionStageLine());
+            Set("_reconnectAt", float.PositiveInfinity);
             NetPatches.OnWorldInitializing();
             ScenesManager.IsSceneSwitching = false; GameInitializer.IsGameStarted = true;
             Call("TickInner");
@@ -260,6 +328,13 @@ internal static class GuestJoinLifecycleRegressionTests
                     .Text("load-grace").Text("guest").Text("").Text("").Text("loading-guest").Build()));
                 host.Tick(.01f);
                 if (ready) { link.Incoming.Enqueue(new NetMessage(NetMsg.WorldReady, new byte[0])); host.Tick(.01f); }
+                link.Sent.Clear();
+                for (int i = 0; i < 1200; i++) host.SendTo(new NetMessage(NetMsg.Delta, new byte[4]));
+                host.SendChat("still here");
+                int updates = link.Sent.FindAll(m => m.Type == NetMsg.Delta).Count;
+                check("Guest city: live world updates start at WorldReady while chat remains available " + ready,
+                    updates == (ready ? 1200 : 0) && link.Sent.Exists(m => m.Type == NetMsg.Chat),
+                    "updates=" + updates);
                 host.Tick(13f);
                 check(ready ? "Guest city: normal idle timeout still applies after the guest declares its world ready"
                     : "Guest city: the host tolerates a native loading hitch before WorldReady",

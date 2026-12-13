@@ -58,13 +58,22 @@ namespace IFZ.ModPack
             new Dictionary<Key, MemberInfo>();
 
         private static readonly HashSet<Key> Reported = new HashSet<Key>();
-        private static int _assemblyCount = -1;
+        private static int _assemblyGeneration;
+        private static int _cachedGeneration = -1;
+
+        static RefCache()
+        {
+            AppDomain.CurrentDomain.AssemblyLoad += delegate
+            {
+                System.Threading.Interlocked.Increment(ref _assemblyGeneration);
+            };
+        }
 
         private static void ExpireIfNeeded()
         {
-            int now = AppDomain.CurrentDomain.GetAssemblies().Length;
-            if (now == _assemblyCount) return;
-            _assemblyCount = now;
+            int now = System.Threading.Volatile.Read(ref _assemblyGeneration);
+            if (now == _cachedGeneration) return;
+            _cachedGeneration = now;
             Members.Clear();
             Reported.Clear();
         }
@@ -73,7 +82,7 @@ namespace IFZ.ModPack
         {
             Members.Clear();
             Reported.Clear();
-            _assemblyCount = AppDomain.CurrentDomain.GetAssemblies().Length;
+            _cachedGeneration = System.Threading.Volatile.Read(ref _assemblyGeneration);
         }
 
         private static void Report(string kind, Key key, bool required)

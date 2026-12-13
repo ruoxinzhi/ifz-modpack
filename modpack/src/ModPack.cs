@@ -632,11 +632,13 @@ namespace IFZ.ModPack
             if (overrides == 0 || ConfigOverrideEngine.MissingTargets > 0)
             {
                 // Configs (or map generator assets loaded from MapGeneratorConfigs) may appear
-                // later, e.g. after the main menu. Retry once; Apply is baseline-idempotent.
+                // later, e.g. after the main menu. Retry only config/quality overrides so an
+                // already-opened lobby UI, pending host request or active run is never torn down.
                 yield return new WaitForSeconds(20f);
                 if (_config != null && _config.Enabled)
                 {
-                    int retried = ApplyAll();
+                    int retried = ConfigOverrideEngine.Apply(_config);
+                    if (overrides == 0) PerformanceEngine.Apply(_config.Performance, false);
                     ModPackLog.Info("delayed retry applied " + retried + " overrides; unresolved rules "
                                     + ConfigOverrideEngine.MissingTargets);
                 }

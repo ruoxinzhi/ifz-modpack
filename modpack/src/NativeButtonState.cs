@@ -11,6 +11,8 @@ namespace IFZ.ModPack
     {
         private object _host, _button, _image, _label, _normalImage, _normalText, _trigger;
         private bool _hovered, _pressed, _focused, _selected, _primary;
+        private object _pointerTarget, _pressedTarget;
+        private int _releasedFrame = -1;
         private float _submitUntil;
         private IList _keyboardEvents;
         private readonly List<object> _keyboardEntries = new List<object>();
@@ -52,6 +54,22 @@ namespace IFZ.ModPack
             if (state == null) return;
             state._selected = selected;
             state.Refresh();
+        }
+
+        // A recycled lobby row can change owners while the mouse is held down.
+        internal static void SetPointerTarget(object button, object target)
+        {
+            NativeButtonState state = Resolve(button);
+            if (state != null) state._pointerTarget = target;
+        }
+
+        internal static object TakePointerTarget(object button)
+        {
+            NativeButtonState state = Resolve(button);
+            if (state == null) return null;
+            object target = state._releasedFrame == Time.frameCount ? state._pressedTarget : null;
+            state._pressedTarget = null;
+            return target;
         }
 
         private static NativeButtonState Resolve(object buttonOrGo)
@@ -136,8 +154,13 @@ namespace IFZ.ModPack
 
         private void PointerEnter(object unused) { if (!CanHighlight()) return; _hovered = true; Refresh(); }
         private void PointerExit(object unused) { _hovered = _pressed = false; Refresh(); }
-        private void PointerDown(object unused) { if (!CanHighlight()) return; _pressed = true; Refresh(); }
-        private void PointerUp(object unused) { _pressed = false; Refresh(); }
+        private void PointerDown(object unused)
+        {
+            _pressedTarget = null; _releasedFrame = -1;
+            if (!CanHighlight()) return;
+            _pressedTarget = _pointerTarget; _pressed = true; Refresh();
+        }
+        private void PointerUp(object unused) { _releasedFrame = Time.frameCount; _pressed = false; Refresh(); }
         private void Focus(object unused) { if (!CanHighlight()) return; _focused = true; Refresh(); }
         private void Unfocus(object unused) { _focused = false; _submitUntil = 0f; Refresh(); }
         private void Submit(object unused) { if (!CanHighlight()) return; _submitUntil = Time.unscaledTime + .1f; Refresh(); }

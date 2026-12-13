@@ -209,6 +209,10 @@ internal static class FullAuditSteamReconnectRegressionTests
             check("Steam reconnect: delayed cleanup of the first session cannot delete the recovered mapping",
                 recovered != null && recovered.Active && Host.Links.ContainsKey(Guest.Id) && Host.NativeCloses == hostCloses,
                 "links=" + Host.Links.Count + " nativeCloses=" + (Host.NativeCloses - hostCloses));
+            At(Host, () => { recovered.Tick(45f); recovered.Tick(0.01f); });
+            At(Guest, () => { SteamP2P.Pump(); reconnect.Tick(45f); reconnect.Tick(0.01f); });
+            check("Steam loading: a long native load and queued heartbeats survive on both peers",
+                recovered.Active && reconnect.Active, "host=" + recovered.Reason + " guest=" + reconnect.Reason);
             const ulong unfinishedRemote = 76561198000002999UL;
             At(Host, () =>
             {
@@ -326,6 +330,23 @@ internal static class FullAuditSteamReconnectRegressionTests
                         && seatsAllocated == 0,
                     "challenged=" + challengedBeforeTimeout + " phase=" + host.Phase
                         + " reason=" + remoteTimeout + " seats=" + seatsAllocated);
+            }
+
+            var liveLink = new ConnectionJourneyRegressionTests.Link();
+            using (var host = new NetSession(NetRole.Host, "live-proof")
+            { Diagnostic = true, WorldId = "slow-world", RoomId = "slow-room" })
+            {
+                host.HostOn(liveLink, 42);
+                liveLink.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
+                    .I32(NetSession.ProtoVersion).Text("live-proof").Text("new guest")
+                    .Text("").Text("").Text("slow-guest").Build()));
+                host.Tick(0.01f);
+                for (ushort i = 1; i <= 3; i++) { liveLink.Incoming.Enqueue(NetMessage.Ping(i)); host.Tick(10f); }
+                bool stillWaiting = host.Phase == NetPhase.Handshaking;
+                for (ushort i = 4; i <= 9; i++) { liveLink.Incoming.Enqueue(NetMessage.Ping(i)); host.Tick(10f); }
+                check("Identity recovery: a responsive guest can finish first-time setup but cannot extend it indefinitely",
+                    stillWaiting && host.Phase == NetPhase.Dropped && string.IsNullOrEmpty(host.MyOwner),
+                    "waitingAt30s=" + stillWaiting + " final=" + host.Phase);
             }
 
             object identityGate = typeof(NetIdentity).GetField("Gate", BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);

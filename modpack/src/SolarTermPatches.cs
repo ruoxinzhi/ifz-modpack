@@ -148,12 +148,15 @@ namespace IFZ.ModPack
 
             if (applied > 0)
             {
-                Type weather = ReflectionUtil.FindType("Controllers.Weather.WeatherController");
-                MethodInfo update = weather == null ? null : ReflectionUtil.FindMethod(weather, "Update");
-                if (update != null)
+                if (!WeatherPatches.Applied)
                 {
-                    Harmony.Patch(update, new HarmonyMethod(typeof(WeatherPatches).GetMethod("CapturePrefix")), null);
-                    applied++;
+                    Type weather = ReflectionUtil.FindType("Controllers.Weather.WeatherController");
+                    MethodInfo update = weather == null ? null : ReflectionUtil.FindMethod(weather, "Update");
+                    if (update != null)
+                    {
+                        Harmony.Patch(update, new HarmonyMethod(typeof(WeatherPatches).GetMethod("CapturePrefix")), null);
+                        applied++;
+                    }
                 }
                 EnvironmentModel.Refresh(true);
                 _applied = true;

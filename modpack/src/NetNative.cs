@@ -58,6 +58,8 @@ namespace IFZ.ModPack
 
         private static bool _bound;
         private static string _why = "not bound";
+        private static readonly Dictionary<ushort, NetAdopt.NativeMutation> PendingAdoptions =
+            new Dictionary<ushort, NetAdopt.NativeMutation>();
 
         /// <summary>True while this machine is the guest of a live session.</summary>
         public static Func<bool> ShouldRoute;
@@ -69,10 +71,12 @@ namespace IFZ.ModPack
 
         /// <summary>Send an adoption order (draftId, x, z).</summary>
         public static Action<string, float, float> OrderAdopt;
+        public static Func<string, float, float, ushort> OrderAdoptRequest;
 
         /// <summary>Send a partial claim (draftId, buildingId, horizontal, share, extra).</summary>
         public static Action<string, string, bool, float, bool> OrderPartial;
         public static Action<string, string, bool, float, bool, float, float> OrderPartialGeometry;
+        public static Func<string, string, bool, float, bool, float, float, ushort> OrderPartialRequest;
 
         /// <summary>Turn the placed object into a replica and remember it. Returns a handle.</summary>
         public static Func<object, string, string, float, float, int> RegisterLocal;
@@ -307,7 +311,11 @@ namespace IFZ.ModPack
             {
                 try
                 {
-                    harmony.Patch(_startFullAdapt, null, new HarmonyLib.HarmonyMethod(adapted));
+                    MethodInfo adaptPrefix = typeof(NetNative).GetMethod("AdaptPrefix",
+                        BindingFlags.NonPublic | BindingFlags.Static);
+                    harmony.Patch(_startFullAdapt,
+                        adaptPrefix == null ? null : new HarmonyLib.HarmonyMethod(adaptPrefix),
+                        new HarmonyLib.HarmonyMethod(adapted));
                     ok++;
                 }
                 catch (Exception e) { ModPackLog.Warn("native hook adapt: " + e.Message); }
@@ -336,6 +344,7 @@ namespace IFZ.ModPack
 
         public static void Unbind()
         {
+            Reset();
             Uninstall();
             PlacementHooks.Clear();
             _wallBuild = null;
@@ -344,18 +353,63 @@ namespace IFZ.ModPack
             OrderBuildGeometry = null;
             OrderBuildRequest = null;
             OrderAdopt = null;
+            OrderAdoptRequest = null;
             OrderPartial = null;
             OrderPartialGeometry = null;
+            OrderPartialRequest = null;
             RegisterLocal = null;
-            Routed = Skipped = Failed = 0;
             _bound = false;
             _why = "unbound";
         }
 
         public static void Reset()
         {
+            if (PendingAdoptions.Count != 0)
+                foreach (ushort request in new List<ushort>(PendingAdoptions.Keys))
+                    OnAdoptResult(request, false);
             Routed = Skipped = Failed = 0;
             _why = _bound ? "" : _why;
+        }
+
+        public static void OnAdoptResult(ushort request, bool accepted)
+        {
+            if (request == 0) return;
+            NetAdopt.NativeMutation before;
+            if (!PendingAdoptions.TryGetValue(request, out before)) return;
+            PendingAdoptions.Remove(request);
+            if (accepted || before == null) return;
+            try { before.Restore(); }
+            catch (Exception e) { ModPackLog.Warn("guest adoption rollback failed: " + e.Message); }
+        }
+
+        private static NetAdopt.NativeMutation TryCaptureMutation(object building)
+        {
+            if (building == null) return null;
+            try { return new NetAdopt.NativeMutation(building, NetPatches.CurrentSeat ?? "p1"); }
+            catch (Exception) { return null; }
+        }
+
+        private static void IsolateLocalAdaptWorks(object building)
+        {
+            if (building == null) return;
+            try
+            {
+                NetBuild.IsolateFromHost(GameBridge.Member(building, "BuildWork"));
+                NetBuild.IsolateFromHost(GameBridge.Member(building, "ExtraAdaptationWork"));
+            }
+            catch (Exception) { }
+        }
+
+        private static void TrackOrRollbackAdoption(ushort request, NetAdopt.NativeMutation before)
+        {
+            if (before == null) return;
+            if (request != 0)
+            {
+                PendingAdoptions[request] = before;
+                return;
+            }
+            try { before.Restore(); }
+            catch (Exception e) { ModPackLog.Warn("guest adoption immediate rollback failed: " + e.Message); }
         }
 
         // -------------------------------------------------------------- hooks
@@ -373,6 +427,8 @@ namespace IFZ.ModPack
             public string BuildingId, DraftId;
             public bool Horizontal, Extra;
             public float Length, Rotation;
+            public object Building;
+            public NetAdopt.NativeMutation Before;
         }
 
         // Native Reset deselects the cursor and clears Building before the postfix.
@@ -413,10 +469,18 @@ namespace IFZ.ModPack
         }
 
         /// <summary>Harmony postfix on AdaptController.StartFullAdapt.</summary>
-        private static void AdaptedPost(object __instance, object[] __args)
+        private static void AdaptPrefix(object[] __args, out NetAdopt.NativeMutation __state)
         {
-            if (__args == null || __args.Length < 2) return;
-            OnAdapted(__args[0], __args[1]);
+            __state = null;
+            if (__args == null || __args.Length < 1 || __args[0] == null || NetBuild.Materializing) return;
+            if (ShouldRoute == null || !ShouldRoute()) return;
+            __state = TryCaptureMutation(__args[0]);
+        }
+
+        private static void AdaptedPost(object __instance, object[] __args, NetAdopt.NativeMutation __state)
+        {
+            if (__args == null || __args.Length < 2 || NetBuild.Materializing) return;
+            OnAdapted(__args[0], __args[1], __state);
         }
 
         /// <summary>
@@ -441,6 +505,11 @@ namespace IFZ.ModPack
         /// <summary>An adaptation was started on this machine (same story as a placement).</summary>
         public static void OnAdapted(object building, object draft)
         {
+            OnAdapted(building, draft, null);
+        }
+
+        private static void OnAdapted(object building, object draft, NetAdopt.NativeMutation before)
+        {
             if (building == null)
             {
                 Skipped++;
@@ -451,7 +520,8 @@ namespace IFZ.ModPack
                 Skipped++;
                 return;
             }
-            Route(building, draft);
+            IsolateLocalAdaptWorks(building);
+            Route(building, draft, before);
         }
 
         /// <summary>
@@ -482,7 +552,9 @@ namespace IFZ.ModPack
                 return new PartialOrder { BuildingId = buildingId, DraftId = draftId,
                     Horizontal = cursor.GetType().Name.IndexOf("Horizontal", StringComparison.OrdinalIgnoreCase) >= 0,
                     Extra = _extraAdapt != null && (bool)_extraAdapt.GetValue(cursor, null),
-                    Length = length, Rotation = rotation };
+                    Length = length, Rotation = rotation,
+                    Building = building,
+                    Before = NetBuild.Materializing ? null : TryCaptureMutation(building) };
             }
             catch (Exception e) { Fail(e.Message); return null; }
         }
@@ -497,10 +569,21 @@ namespace IFZ.ModPack
             }
             try
             {
+                IsolateLocalAdaptWorks(order.Building);
                 float value = _adaptValue == null ? 1f
                     : Convert.ToSingle(_adaptValue.GetValue(cursor, null));
-                if (OrderPartial == null && OrderPartialGeometry == null) { Fail("没有局部改造通道"); return; }
-                if (OrderPartialGeometry != null)
+                if (OrderPartialRequest == null && OrderPartial == null && OrderPartialGeometry == null)
+                {
+                    TrackOrRollbackAdoption(0, order.Before);
+                    Fail("没有局部改造通道");
+                    return;
+                }
+                if (OrderPartialRequest != null)
+                {
+                    ushort req = OrderPartialRequest(order.DraftId, order.BuildingId, order.Horizontal, value, order.Extra, order.Length, order.Rotation);
+                    TrackOrRollbackAdoption(req, order.Before);
+                }
+                else if (OrderPartialGeometry != null)
                     OrderPartialGeometry(order.DraftId, order.BuildingId, order.Horizontal, value, order.Extra, order.Length, order.Rotation);
                 else OrderPartial(order.DraftId, order.BuildingId, order.Horizontal, value, order.Extra);
                 Routed++;
@@ -508,45 +591,59 @@ namespace IFZ.ModPack
                                 + (order.Horizontal ? " horizontal" : " vertical")
                                 + (order.Extra ? " extra" : ""));
             }
-            catch (Exception e) { Fail(e.Message); }
+            catch (Exception e) { TrackOrRollbackAdoption(0, order.Before); Fail(e.Message); }
         }
 
         private static void Route(object structure, object draft)
+        {
+            Route(structure, draft, null);
+        }
+
+        private static void Route(object structure, object draft, NetAdopt.NativeMutation before)
         {
             try
             {
                 if (draft == null && _structureDraft != null)
                     draft = _structureDraft.GetValue(structure, null);
-                if (draft == null) { Fail("结构没有蓝图"); return; }
+                if (draft == null) { Fail("结构没有蓝图", before); return; }
 
                 string id = _draftId.GetValue(draft, null) as string;
-                if (string.IsNullOrEmpty(id)) { Fail("蓝图没有编号"); return; }
+                if (string.IsNullOrEmpty(id)) { Fail("蓝图没有编号", before); return; }
 
                 object kindValue = _draftKind.GetValue(draft, null);
                 string kind = NetKinds.Of(kindValue == null ? "" : kindValue.ToString());
 
                 float x, z;
-                if (!PositionOf(structure, out x, out z)) { Fail("没有位置"); return; }
+                if (!PositionOf(structure, out x, out z)) { Fail("没有位置", before); return; }
 
                 if (NetKinds.IsAdopt(kind))
                 {
-                    if (OrderAdopt == null) { Fail("没有接管通道"); return; }
-                    OrderAdopt(id, x, z);
+                    if (OrderAdoptRequest == null && OrderAdopt == null)
+                    {
+                        Fail("没有接管通道", before);
+                        return;
+                    }
+                    if (OrderAdoptRequest != null)
+                    {
+                        ushort req = OrderAdoptRequest(id, x, z);
+                        TrackOrRollbackAdoption(req, before);
+                    }
+                    else OrderAdopt(id, x, z);
                     Routed++;
                     return;
                 }
 
                 if (!NetKinds.Placeable(kind))
                 {
-                    Fail("这类建筑客机不能下单：" + (kind ?? "未知"));
+                    Fail("这类建筑客机不能下单：" + (kind ?? "未知"), before);
                     return;
                 }
 
                 if (OrderBuildRequest == null && OrderBuildGeometry == null && OrderBuild == null)
-                { Fail("没有下单通道"); return; }
+                { Fail("没有下单通道", before); return; }
                 float rotation, scaleX;
                 if (!NetSync.ReadPlacement(structure, out rotation, out scaleX))
-                { Fail("建筑朝向或长度无效"); return; }
+                { Fail("建筑朝向或长度无效", before); return; }
                 // the local structure becomes the drawing of the host's building; the
                 // host's confirmation is adopted onto this same object (no duplicate).
                 int localHandle = RegisterLocal == null ? 0 : RegisterLocal(structure, id, kind, x, z);
@@ -557,11 +654,12 @@ namespace IFZ.ModPack
                 ModPackLog.Info("native order: " + id + " at "
                                 + x.ToString("0") + "," + z.ToString("0"));
             }
-            catch (Exception e) { Fail(e.Message); }
+            catch (Exception e) { Fail(e.Message, before); }
         }
 
-        private static void Fail(string reason)
+        private static void Fail(string reason, NetAdopt.NativeMutation before = null)
         {
+            TrackOrRollbackAdoption(0, before);
             Failed++;
             _why = reason;
             ModPackLog.Warn("native order refused: " + reason);

@@ -825,9 +825,7 @@ namespace IFZ.ModPack
         }
         private static MethodInfo Method(object target, string name, int count)
         {
-            if (target != null) foreach (MethodInfo method in target.GetType().GetMethods(Instance))
-                if (method.Name == name && method.GetParameters().Length == count) return method;
-            return null;
+            return target == null ? null : GameBridge.Method(target.GetType(), name, count);
         }
         private static object Invoke(object target, string name, params object[] args)
         { MethodInfo method = Method(target, name, args.Length); if (method == null) throw new MissingMethodException(name); return method.Invoke(target, args); }
@@ -835,9 +833,7 @@ namespace IFZ.ModPack
         { MethodInfo method = Method(target, name, args.Length); return method == null ? null : method.Invoke(target, args); }
         private static FieldInfo Field(object target, string name)
         {
-            for (Type type = target.GetType(); type != null; type = type.BaseType)
-            { FieldInfo field = type.GetField(name, Instance | BindingFlags.DeclaredOnly); if (field != null) return field; }
-            return null;
+            return target == null ? null : GameBridge.DeclaredField(target.GetType(), name);
         }
         private static void Write(object target, string name, object value)
         {

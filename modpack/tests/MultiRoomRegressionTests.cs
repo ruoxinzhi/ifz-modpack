@@ -33,7 +33,7 @@ internal static class MultiRoomRegressionTests
                 if (!field.IsLiteral && !field.IsInitOnly) saved[field] = field.GetValue(null);
         try
         {
-            foreach (string mode in new[] { "approve", "cancel", "stale", "unavailable" })
+            foreach (string mode in new[] { "approve", "cancel", "stale", "timeout", "unavailable" })
             {
                 Set("_hosting", false); Set("_reconnectAllowed", false);
                 Set("_s", new MultiplayerSection());
@@ -50,24 +50,35 @@ internal static class MultiRoomRegressionTests
                         .I32(42).Text("host").I32(10).I32(20).I32(16).Text("p1").I32(1).I32(9)
                         .Text("manual-world").Text("manual-room").Build()));
                     guest.Tick(0.01f);
-                    bool waiting = guest.AwaitingRoomApproval && popup.Title == "确认房间" && loads == 0;
+                    bool waiting = guest.AwaitingRoomApproval && popup.Open && popup.Title == "确认房间" && loads == 0;
                     if (mode == "unavailable")
                         check("Multi-room: unavailable native confirmation stops joining with a visible explanation",
                             loads == 0 && Get("_session") == null && NetPatches.NoticeLine().Contains("无法显示房间确认"),
                             "notice=" + NetPatches.NoticeLine());
                     else
                     {
+                        bool retired;
                         if (mode == "approve") popup.Click(0);
                         else if (mode == "cancel") popup.Click(popup.Buttons.Length - 1);
                         else
                         {
                             Action stale = popup.Buttons[0].Click;
-                            Call("Leave", "left by player", true); stale();
+                            if (mode == "timeout") guest.Tick(121f);
+                            else Call("Leave", "left by player", true);
+                            // Update observes the dropped offer before the next network tick posts its explanation.
+                            DecisionPanel.Tick();
+                            retired = !popup.Open;
+                            if (mode == "timeout") Call("DrainMainThreadWork");
+                            bool notice = popup.Open;
+                            stale();
+                            check("Multi-room: native confirmation " + mode + " retires before the next notice",
+                                retired && popup.Open == notice && (!notice || popup.Title != "确认房间"),
+                                "retired=" + retired + " next=" + (popup.Open ? popup.Title : "none"));
                         }
                         check("Multi-room: native confirmation " + mode + " affects only its live offer",
-                            waiting && (mode == "approve" ? guest.Active && loads == 1
+                            waiting && (!popup.Open || popup.Title != "确认房间") && (mode == "approve" ? guest.Active && loads == 1
                                 : !guest.Active && loads == 0 && Get("_session") == null),
-                            "waiting=" + waiting + " loads=" + loads + " phase=" + guest.Phase);
+                            "waiting=" + waiting + " open=" + popup.Open + " loads=" + loads + " phase=" + guest.Phase);
                     }
                     Call("Leave", "left by player", true);
                 }
@@ -89,6 +100,7 @@ internal static class MultiRoomRegressionTests
                     .I32(42).Text("host").I32(10).I32(20).I32(16).Text("p1").I32(1).I32(9)
                     .Text("manual-world").Text("manual-room").Build()));
                 guest.Tick(0.01f);
+                if (mode == "approve") link.Incoming.Enqueue(NetSession.EncSaveNotice(true));
                 link.Incoming.Enqueue(NetMessage.Ping(123)); guest.Tick(11f);
                 check("Multi-room: manual " + mode + " waits for consent without the ten-second network timeout",
                     offers == 1 && loads == 0 && guest.Phase == NetPhase.Handshaking,
@@ -107,6 +119,12 @@ internal static class MultiRoomRegressionTests
                     check("Multi-room: manual " + mode + " only loads on a live confirmed offer",
                         mode == "approve" ? guest.Active && loads == 1 : guest.Phase == NetPhase.Idle && loads == 0,
                         "loads=" + loads + " phase=" + guest.Phase);
+                    if (mode == "approve")
+                    {
+                        guest.Tick(25f);
+                        check("Multi-room: host save announced during confirmation survives approval",
+                            guest.Active, "phase=" + guest.Phase + " reason=" + guest.Reason);
+                    }
                 }
             }
         }
@@ -342,7 +360,10 @@ internal static class MultiRoomRegressionTests
                     File.WriteAllText(Path.Combine(directory, "IFZ.ModPack", "identities"), "installation cannot store credentials");
                     retry.IdentityDirectory = userDirectory;
                     string firstKey;
-                    bool joined = CompleteProductionHandshake(retryListener, retry, out firstKey);
+                    bool joined;
+                    Commands.MenuConsoleCommandsHandler.OnLoad = GameplayPersistence.NativeInitPostfix;
+                    try { joined = CompleteProductionHandshake(retryListener, retry, out firstKey); }
+                    finally { Commands.MenuConsoleCommandsHandler.OnLoad = oldLoad; }
                     check("Multi-room: production joining completes a proved TCP handshake when installation credential storage is blocked",
                         joined && retry.Active && retry.IdentityCode.Length == 8,
                         "joined=" + joined + " phase=" + retry.Phase + " reason=" + retry.Reason);
@@ -391,6 +412,7 @@ internal static class MultiRoomRegressionTests
         {
             host.AuthenticatedSeatFor = delegate(string name, string legacy, string publicKey, string remote)
             { proved = publicKey; return "p1"; };
+            host.SetCity(10, 20, 16);
             host.HostOn(NetLink.Accepted(listener.AcceptTcpClient()), 42);
             while (clock.ElapsedMilliseconds < 3000)
             {

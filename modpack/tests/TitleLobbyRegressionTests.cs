@@ -69,6 +69,8 @@ internal static class TitleLobbyRegressionTests
             show.Invoke(null, new object[] { found, 1, 2, "" });
             UiGo first = Find("TitleLobby.Room.0");
             var labels = UiGo.All.Where(g => g.transform.parent == first?.transform).Select(g => g.GetComponent(typeof(Label))).OfType<Label>().ToList();
+            check("UI title lobby: the row identifies the directory round trip in milliseconds",
+                labels.Exists(l => l.text == "大厅 " + found[0].Ping + " ms"), "directory ms=" + found[0].Ping);
             check("UI title lobby: complete room names and occupancy preserve proved reconnect access to a full room",
                 labels.Exists(l => l.text == found[0].Name && !l.richText)
                 && labels.Exists(l => l.text.Contains("长沙") && !l.richText)
@@ -102,7 +104,7 @@ internal static class TitleLobbyRegressionTests
             show.Invoke(null, new object[] { new List<NetLobby.Room>(), 1, 2, "灰堡" });
             string empty = ((Label)Find("TitleLobby.SearchStatus").GetComponent(typeof(Label))).text;
             check("UI title lobby: unavailable directory and empty result are distinct and rows cannot be joined",
-                offline.Contains("连不上") && empty.Contains("没有") && !Find("TitleLobby.Room.0").activeSelf,
+                offline.Contains("连不上") && !offline.Contains("更新") && empty.Contains("没有") && !Find("TitleLobby.Room.0").activeSelf,
                 "offline=" + offline + " empty=" + empty);
             CheckSearchFeedback(type, show, check);
 
@@ -335,6 +337,8 @@ internal static class TitleLobbyRegressionTests
 
             listener.Start();
             int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            // The simulated runner is absent. Keep the direct-join fixture on the local listener.
+            Set(network, "_applied", false);
             Set(network, "_s", new MultiplayerSection { HostIp = "127.0.0.1", Port = port });
             Click("TitleLobby.Tab.Direct");
             ((Input)Find("TitleLobby.DirectInput").GetComponent(typeof(Input))).text = "192.0.2.12:" + port;
@@ -393,9 +397,11 @@ internal static class TitleLobbyRegressionTests
                 NetPatches.ConnectionPending && NetMenus.PanelOpen && !MenuInject.PanelOpen,
                 "the transport gap must not look like the player has returned to single-player");
             Set(network, "_reconnectTries", int.MaxValue);
+            Set(network, "_retryRelayNext", true);
             call("ServiceReconnect", null);
             check("UI title lobby: exhausted retries return with a usable next step",
                 !NetPatches.ConnectionPending && !NetMenus.PanelOpen && MenuInject.PanelOpen
+                && !(bool)network.GetField("_retryRelayNext", Hidden).GetValue(null)
                 && Find("TitleLobby.Direct").activeInHierarchy
                 && ((Label)Find("TitleLobby.Feedback").GetComponent(typeof(Label))).text.Contains("重试"),
                 "a failed retry must restore the form and describe how to continue");
@@ -416,12 +422,42 @@ internal static class TitleLobbyRegressionTests
                     && Find("TitleLobby.Direct").activeInHierarchy,
                 "the actual visible cancel control must complete the return journey");
 
-            MenuInject.Show(); Click("TitleLobby.Tab.Browse");
+            bool running = Steamworks.SteamAPI.Running;
+            try
+            {
+                Steamworks.SteamAPI.Running = false; SteamBridge.Rebond();
+                bool unavailable = !SteamBridge.Available;
+                Steamworks.SteamAPI.Running = true;
+                MenuInject.Show();
+                check("UI title lobby: reopening the lobby after Steam starts restores the Steam route",
+                    unavailable && SteamBridge.Available, SteamBridge.Unavailable);
+            }
+            finally { Steamworks.SteamAPI.Running = running; SteamBridge.Rebond(); }
+            Click("TitleLobby.Tab.Browse");
+            var firstRoom = new NetLobby.Room { Ip = "192.0.2.14", Port = port, WorldId = "world", RoomId = "first" };
+            var replacement = new NetLobby.Room { Ip = "192.0.2.15", Port = port, WorldId = "world", RoomId = "second" };
+            var state = Find("TitleLobby.Join.0").GetComponent(typeof(NativeButtonState));
+            const BindingFlags instance = BindingFlags.NonPublic | BindingFlags.Instance;
+            title.GetMethod("ShowLobbyResults", Hidden).Invoke(null, new object[] { new List<NetLobby.Room> { firstRoom }, 1, 1, "" });
+            typeof(NativeButtonState).GetMethod("PointerDown", instance).Invoke(state, new object[] { null });
+            title.GetMethod("ShowLobbyResults", Hidden).Invoke(null, new object[] { new List<NetLobby.Room> { replacement }, 1, 1, "" });
+            typeof(NativeButtonState).GetMethod("PointerUp", instance).Invoke(state, new object[] { null });
+            Click("TitleLobby.Join.0");
+            check("UI title lobby: a refreshed row between press and release cannot join the replacement room",
+                NetPatches.PendingSession == null && MenuInject.PanelOpen, "pending=" + NetPatches.PendingSession);
+            if (NetPatches.PendingSession != null) { call("Leave", new object[] { "replaced row cleanup", true }); MenuInject.Show(); }
+            var settings = new MultiplayerSection { HostIp = "192.0.2.14", Port = 1, PlayerName = "old", RoomName = "saved" };
+            Set(network, "_s", settings); Set(network, "_applied", true);
+            ((Input)Find("TitleLobby.PlayerName").GetComponent(typeof(Input))).text = "  joining  ";
             title.GetMethod("ShowLobbyResults", Hidden).Invoke(null, new object[] {
                 new List<NetLobby.Room> { new NetLobby.Room { Code = "ABC234", Ip = "192.0.2.15", Port = port,
                     Name = "full returning room", Players = NetPeerRegistry.MaxPeers, WorldId = "full-world", RoomId = "full-room" } },
                 1, 1, "" });
             Click("TitleLobby.Join.0");
+            check("UI title lobby: a running module adopts the new target and player without rebuilding the mod",
+                settings.HostIp == "192.0.2.15" && settings.Port == port && settings.PlayerName == "joining"
+                    && settings.RoomName == "saved" && ReferenceEquals(network.GetField("_s", Hidden).GetValue(null), settings),
+                "target=" + settings.HostIp + ":" + settings.Port + " player=" + settings.PlayerName);
             check("UI title lobby: a cached full room still queues identity verification for a returning player",
                 NetPatches.PendingSession == NetMenuConfig.RoleJoin && NetMenus.PanelOpen
                     && NetMenuConfig.SelectedRoomFor("192.0.2.15", port)?.RoomId == "full-room",

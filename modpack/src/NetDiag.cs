@@ -161,9 +161,8 @@ namespace IFZ.ModPack
             });
 
             items.Add(GuestOnly(hosting, "库房镜像",
-                NetMirror.Seen && NetMirror.Failed == 0,
-                NetMirror.Line() + (NetMirror.Failed > 0 ? "（" + Safe(NetMirror.LastReason) + "）" : ""),
-                "房主数据还没到"));
+                NetMirror.Seen && NetMirror.LastReason == null, NetMirror.Line(),
+                NetMirror.Seen ? Safe(NetMirror.LastReason) : "房主数据还没到"));
 
             // Two hooks: the native create-squad button (guest orders travel to the host)
             // and the finished-squad ownership. One of them missing means a player can

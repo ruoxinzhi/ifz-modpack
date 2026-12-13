@@ -1190,13 +1190,20 @@ namespace IFZ.ModPack
             try
             {
                 object controller = GameBridge.Resolve("Controllers.BuildingsController");
-                IEnumerable list = controller == null ? null
-                    : _buildings.GetValue(controller, null) as IEnumerable;
+                if (controller == null || _getId == null) return null;
+                var indexed = GameBridge.Member(controller, "BuildingsToId") as IDictionary;
+                long osmId;
+                if (indexed != null && long.TryParse(key, out osmId))
+                {
+                    object building = indexed[osmId];
+                    return GameBridge.Alive(building) && (_getId.Invoke(building, null) as string) == key
+                        ? building : null;
+                }
+                IEnumerable list = _buildings.GetValue(controller, null) as IEnumerable;
                 if (list == null) return null;
                 foreach (object item in list)
                 {
-                    if (item == null) continue;
-                    if (_getId == null) continue;
+                    if (!GameBridge.Alive(item)) continue;
                     string id = _getId.Invoke(item, null) as string;
                     if (id == key) return item;
                 }

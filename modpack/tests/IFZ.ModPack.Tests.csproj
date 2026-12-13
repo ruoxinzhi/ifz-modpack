@@ -6,6 +6,7 @@
     <Nullable>disable</Nullable>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <AssemblyName>IFZ.ModPack.Tests</AssemblyName>
+    <DefineConstants>$(DefineConstants);IFZ_OFFLINE_HARNESS</DefineConstants>
     <NoWarn>CS0436;CS0618;CS0649</NoWarn>
     <Deterministic>true</Deterministic>
   </PropertyGroup>

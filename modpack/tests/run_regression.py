@@ -2806,14 +2806,13 @@ def main():
           "the coop panel kept the default font size, and a busy port looked like a "
           "room that simply never appeared")
 
-    check("Stage 93 the room code is a dialable address, not a Steam id or own seat",
-          "private static string LanAddress()" in patches_src
-          and 'if (!_hosting) return "";   // a guest has no room to hand out' in patches_src
-          and "return ip + \":\" + (_s == null ? 7777 : _s.Port);" in patches_src
-          and "NetPeerRegistry.NameOf(_session.MyOwner)" not in patches_src
-          and "SteamBridge.MySteamIdText" not in patches_src,
-          "a guest copied their own seat and a host copied a Steam id or 127.0.0.1; "
-          "none of those could be dialed by a friend")
+    check("Stage 93 only the host can share the current room's LAN address and listening port",
+          verified("Room address: native room rendering uses the completed room address without another DNS lookup")
+          and verified("Room address: a guest cannot share an invitation for the host")
+          and verified("Room address: a loopback address is never an invitation")
+          and verified("Room address: a previous join target is never shared as the host address")
+          and verified("Room address: a later room cannot display the previous opening's local address"),
+          "LAN invitations must use the active listener, never a guest identity, a saved target or loopback")
     check("Stage 93 misleading room/status text is gone from the pause menu",
           room_geometry["host tab 1"] and room_geometry["host tab 4"]
           and verified("Room audit: a declaration confirmation never makes peace after the other player starts a war")
@@ -2886,12 +2885,12 @@ def main():
     lobby_srv = (MOD / "tools" / "lobby_server.py").read_text(encoding="utf-8")
     netcfg_src = (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
     check("Stage 94 lobby client fails open with a bounded request",
-          "HttpWebRequest" in lobby_src
-          and "req.Timeout = timeoutMs" in lobby_src
-          and "req.ReadWriteTimeout = timeoutMs" in lobby_src
+          verified("Lobby HTTP: search, seat lookup and lease lifecycle reuse one connection")
+          and verified("Lobby route: consecutive timeouts demote a node until it answers again")
+          and "requestTimeout.CancelAfter(timeoutMs)" in lobby_src
+          and "HttpCompletionOption.ResponseContentRead, requestTimeout.Token" in lobby_src
           and "int timeoutMs = 4000" in lobby_src
-          and "GET\", null, 2000)" in lobby_src
-          and lobby_src.count("catch (Exception") >= 5
+          and '"GET", null, cancellation, 2000)' in lobby_src
           and 'ModPackLog.Warn("lobby request failed' in lobby_src,
           "a dead lobby costs a few seconds per click, never a freeze; the seat probe "
           "gets a shorter budget because it only affects ranking")
@@ -2929,7 +2928,8 @@ def main():
           and "public static bool DialableIp" in lobby_src
           and verified("Room address: native room rendering uses the completed room address without another DNS lookup")
           and verified("联机全流程：register遇到慢服务器时不阻塞玩家界面")
-          and "city, players, ip, steam, relay, worldId, roomId);" in patches,
+          and verified("Lobby host: registration sends the captured address and current room description")
+          and verified("Lobby host: working relay is published on the same lease without waiting a heartbeat interval"),
           "the tunnel arrives from loopback; without a declared address every room would point at 127.0.0.1")
     lobby_cfg = json.loads((MOD / "config" / "modpack.json").read_text(encoding="utf-8"))
     check("Stage 94 the shipped config exposes the lobby switches",
@@ -2974,7 +2974,7 @@ def main():
           "public owner identities are mirrored while recovery credentials remain on the host")
     check("Stage 95 the wire change is versioned so both ends agree",
           "public const string Version = " in modpack_src
-          and 'req.UserAgent = "IFZ.ModPack/" + ModPackInfo.Version;' in lobby_src
+          and verified("Lobby HTTP: every request advertises the current mod version")
           and "if (proto != ProtoVersion)" in session_src
           and "if (modVer != _modVersion)" in session_src
           and verified("Functional protocol: equal mod versions with incompatible wire formats explain the protocol difference"),
@@ -3134,7 +3134,7 @@ def main():
           and "def _clean_relay" in server_src,
           "a room the lobby cannot describe as relay is one guests cannot reach")
 
-    # ---- Stage 100: two lobby hosts, guests split by free seats ----
+    # ---- Stage 100: multi-host room discovery and relay selection ----
     check("Stage 100 the real multi-host registration and heartbeat path is exercised",
           all(verified(name) for name in REQUIRED_FIX_ASSERTIONS[
               "multi-host registration, per-host heartbeat and lease recovery"]),
@@ -3143,23 +3143,23 @@ def main():
           "public static List<string> LobbyUrls()" in menu
           and "parts = raw.Split(new char[] { ',', ';' });" in menu,
           "one url per build meant the second server could never be used")
-    check("Stage 100 the guest asks every host how many seats are free",
-          "public static int RelaySeats(string url, string room)" in lobby_src
+    check("Stage 100 live seat hints and the manual probe agree on availability",
+          verified("Lobby route: manual code dials immediately on the first positive seat response")
+          and 'row["relay_free"] = _relay_free_locked(' in server_src
           and '"/api/relay?room="' in lobby_src
           and 'if path == "/api/relay":' in server_src,
-          "picking a host blindly sends everyone to whichever url came first")
-    check("Stage 100 the ranking is free seats first, then round trip",
-          "free[j] > free[j - 1]" in patches
-          and "(free[j] == free[j - 1] && rtt[j] < rtt[j - 1])" in patches,
-          "a fast host with no seats is worse than a slower one with seats")
+          "manual codes and legacy directories need bounded fallback probes")
+    check("Stage 100 among available relays prefer the fastest response",
+          verified("Lobby route: the lowest latency available seat wins without a second lookup"),
+          "an advertised free seat avoids repeat HTTP probes while a full node remains a fallback")
     check("Stage 100 the guest tries every host before giving up",
-          "List<string> targets = RankRelayHosts(code, urls, cancelled);" in patches
-          and "for (int t = 0; t < targets.Count; t++)" in patches
+          verified("Lobby route: a lost seat retries the other advertised relay")
+          and verified("Lobby route: a refused first seat uses the next live reply before a stalled node")
           and "relayError +=" in patches,
           "one dead host must not take the whole relay path down")
     check("Stage 100 the host opens seats on every lobby host, up to a cap",
           "List<string> urls = MenuInject.LobbyUrls();" in patches
-          and "for (int u = 0; u < urls.Count && u < RelayMaxLobbies; u++)" in patches
+          and "for (int u = 0; u < urls.Count && relayHosts < RelayMaxLobbies; u++)" in patches
           and "private const int RelayMaxLobbies = 3;" in patches
           and "if (!ParseLobbyEndpoint(urls[u], out host, out port, out scheme))" in patches,
           "只在第一台留座位会让第二台闲着；但列表现在由服务端下发，不封顶等于允许"
@@ -3298,10 +3298,8 @@ def main():
               "Asset vision construction: the same structure workforce can return after a temporary withdrawal")),
           "ordered structure state, withdrawal, native counter refresh and same-generation reveal")
     check("Stage 104 the lobby row shows the round trip",
-          "public int Ping = -1;" in lobby_src
-          and "LastRoundTripMs = (int)watch.ElapsedMilliseconds;" in lobby_src
-          and "rooms[i].Ping = ping;" in lobby_src
-          and "Ping > 200" in lobby_src,
+          verified("Lobby HTTP: the room carries this search's elapsed time")
+          and verified("UI title lobby: the row identifies the directory round trip in milliseconds"),
           "players picked a room blind and met the latency after connecting")
 
     check("Stage 101 the self-check lists only what is broken",
@@ -3689,10 +3687,8 @@ def main():
           and "now - _lastTry >= RetryAfterSeconds" in servers_src,
           "主菜单的点按不能被一次跨境请求拖住，失败也不能每秒重试")
     check("Stage 122 a background refresh keeps the panel's error state",
-          "internal static string Request(string url, string method, string body," in lobby_src
-          and "bool track = true)" in lobby_src
-          and "if (track) LastError = e.Message;" in lobby_src
-          and "GET\", null, FetchTimeoutMs, false)" in servers_src,
+          verified("Lobby HTTP: a failed directory refresh preserves search feedback and timing")
+          and verified("联机全流程：后台大厅请求不会覆盖调用线程保存的错误状态"),
           "后台刷新写 LastError 会让玩家看到根本不存在的大厅报错")
     check("Stage 122 the shipped default no longer pins the list",
           "public static List<string> CustomLobbyUrls()" in menu
@@ -3706,7 +3702,7 @@ def main():
           "内置地址抄成两份，一定会有一份忘了改")
     check("Stage 122 relay tunnels are bounded per host",
           "private const int RelayMaxLobbies = 3;" in patches
-          and "for (int u = 0; u < urls.Count && u < RelayMaxLobbies; u++)" in patches,
+          and "for (int u = 0; u < urls.Count && relayHosts < RelayMaxLobbies; u++)" in patches,
           "列表由服务端下发，不设上限就等于允许别人让房主开几十条跨境 TCP")
 
     # 服务端函数级真跑：导入没有副作用，不起端口、不碰网络。

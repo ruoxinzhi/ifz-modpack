@@ -69,7 +69,13 @@ internal static class Network137RegressionTests
                 .Text("").Text("").Text("network-137-unseated-player")
                 .Text(session.WorldId).Text(session.RoomId).Text("").Build()));
             session.Tick(0.01f);
-            Call("DrainMainThreadWork");
+            // A second accept can precede the posted cleanup when the main-thread queue is busy.
+            using (var nextConnection = new NetSession(NetRole.Host, Version))
+            {
+                nextConnection.HostOn(new ConnectionJourneyRegressionTests.Link(), 42);
+                Call("TrackHostSession", nextConnection);
+                Call("DrainMainThreadWork");
+            }
 
             NetPeer admitted = NetPeerRegistry.ByName("late player");
             int activeAfterFailedActivation = NetPeerRegistry.ActiveCount;

@@ -46,16 +46,20 @@ namespace IFZ.ModPack
             public void InvalidateMembers(int count) { MembersDirty = true; }
             public void InvalidateMembers() { MembersDirty = true; }
         }
-        private sealed class IconView { public object Structure; public bool Hidden; }
+        private sealed class IconView { public object Structure; public string Key; public bool Hidden; }
         private sealed class Peer
         {
             public NetSession Session;
             public int Revision;
             public HashSet<string> Groups = new HashSet<string>(StringComparer.Ordinal);
+            public readonly HashSet<string> SentGroups = new HashSet<string>(StringComparer.Ordinal);
             public HashSet<string> VisibleScratch = new HashSet<string>(StringComparer.Ordinal);
             public readonly HashSet<int> MovementScratch = new HashSet<int>();
             public readonly HashSet<string> NewlyVisible = new HashSet<string>(StringComparer.Ordinal);
             public readonly HashSet<string> NewlyVisibleBuildings = new HashSet<string>(StringComparer.Ordinal);
+            public readonly HashSet<string> RosterKeys = new HashSet<string>(StringComparer.Ordinal);
+            public HashSet<string> VisibleBuildings = new HashSet<string>(StringComparer.Ordinal);
+            public HashSet<string> BuildingScratch = new HashSet<string>(StringComparer.Ordinal);
             public readonly HashSet<string> Structures = new HashSet<string>(StringComparer.Ordinal);
             public readonly HashSet<int> Movement = new HashSet<int>();
             public readonly HashSet<int> PendingGoneMovement = new HashSet<int>();
@@ -84,11 +88,14 @@ namespace IFZ.ModPack
         private static Func<bool> _active, _hosting;
         private static Type _groupType, _characterType, _finderObserver;
         private static MethodInfo _finderAdd, _fogAdd;
-        private static HashSet<string> _remote = new HashSet<string>(StringComparer.Ordinal);
+        private static HashSet<string> _remote;
         private static int _remoteRevision;
         private static bool _live, _rendering, _resetting;
         private static float _clock;
         private static Dictionary<string, StructurePosition> _structureCache = new Dictionary<string, StructurePosition>(StringComparer.Ordinal);
+        private static IReadOnlyList<WorldBuilding> _placeables;
+        private static readonly HashSet<string> RemoteStructures = new HashSet<string>(StringComparer.Ordinal);
+        private static readonly HashSet<string> HiddenStructures = new HashSet<string>(StringComparer.Ordinal);
         private static int _structureOwnerRevision = -1, _structureBaseRevision = -1;
         public static Action<NetSession, HashSet<string>> SendRevealBaseline;
         public static Action<NetSession, HashSet<string>> SendRevealStructuresBaseline;
@@ -331,7 +338,7 @@ namespace IFZ.ModPack
             if (!GameBridge.Alive(group)) return false;
             string owner = NetCoop.OwnerOfGroup(group), observer = _observer();
             if (Shared(observer, owner)) return true;
-            if (!Hosting() && _remoteRevision > 0)
+            if (!Hosting() && _remote != null)
             {
                 View view;
                 string id = _views.TryGetValue(group, out view) ? view.HostId : null;
@@ -600,17 +607,51 @@ namespace IFZ.ModPack
         {
             if (!Live()) return;
             object structure = GameBridge.Member(__instance, "_structure");
-            string owner = NetCoop.OwnerOfStructure(structure);
-            bool known = false;
-            foreach (WeakReference reference in Icons) if (ReferenceEquals(reference.Target, __instance)) { known = true; break; }
-            if (!known) Icons.Add(new WeakReference(__instance));
             IconView state;
             if (!_iconViews.TryGetValue(__instance, out state))
-            { state = new IconView(); _iconViews.Add(__instance, state); }
-            if (!string.IsNullOrEmpty(owner) && !Shared(_observer(), owner) && !StructureInSight(_observer(), structure))
-            { state.Hidden = true; state.Structure = structure; SetPart(__instance, false); }
-            else
-            { state.Hidden = false; state.Structure = structure; }
+            {
+                state = new IconView(); _iconViews.Add(__instance, state);
+                Icons.Add(new WeakReference(__instance));
+            }
+            state.Structure = structure;
+            state.Key = GameBridge.Alive(structure) ? NetHeadquarters.Key(structure) : null;
+            state.Hidden = HideIcon(state);
+            if (state.Hidden) SetPart(__instance, false);
+        }
+
+        private static bool HideIcon(IconView state)
+        {
+            if (string.IsNullOrEmpty(state.Key)) return false;
+            if (!Hosting())
+            {
+                if (HiddenStructures.Contains(state.Key)) return true;
+                if (RemoteStructures.Contains(state.Key)) return false;
+            }
+            string owner = NetBases.Find(state.Key)?.Owner ?? NetCoop.IndexedStructureOwner(state.Key);
+            return !string.IsNullOrEmpty(owner) && !Shared(_observer(), owner)
+                && !StructureInSight(_observer(), state.Structure);
+        }
+
+        private static void RefreshIconVisibility()
+        {
+            for (int i = Icons.Count - 1; i >= 0; i--)
+            {
+                object icon = Icons[i].Target;
+                if (!GameBridge.Alive(icon)) { Icons.RemoveAt(i); continue; }
+                IconView state;
+                if (!_iconViews.TryGetValue(icon, out state) || !GameBridge.Alive(state.Structure)) continue;
+                bool hide = HideIcon(state);
+                if (state.Hidden == hide) continue;
+                state.Hidden = hide;
+                if (!hide) { Invoke(icon, "RefreshState"); continue; }
+                SetPart(icon, false);
+                try
+                {
+                    NetAssetVision.ClosePanels(GameBridge.Member(state.Structure, "InfoPanelController")
+                        ?? GameBridge.Resolve("Controllers.InfoPanelController"), state.Structure, null);
+                }
+                catch (Exception e) { ModPackLog.Warn("structure panel withdrawal: " + e.GetBaseException().Message); }
+            }
         }
 
         private static Peer For(string owner)
@@ -761,9 +802,9 @@ namespace IFZ.ModPack
                 case NetMsg.Buildings:
                     return FilterBuildings(owner, message);
                 case NetMsg.StructureState:
-                    HashSet<string> structures = VisibleStructureKeys(owner);
                     Peer state = For(owner);
-                    return NetStructureOrders.FilterFor(message, structures.Contains, key => state.Structures.Add(key));
+                    return NetStructureOrders.FilterFor(message, key => CanSeeStructure(owner, key),
+                        key => state.Structures.Add(key));
                 case NetMsg.AreaWorkState:
                 case NetMsg.VehicleState:
                 case NetMsg.ConstructionState:
@@ -777,15 +818,23 @@ namespace IFZ.ModPack
         {
             NetCmd.RoomState source = NetCmd.DecRoster(message.Payload);
             var visible = new NetCmd.RoomState();
+            Peer peer = For(owner);
+            peer.RosterKeys.Clear();
             foreach (NetPeer seat in source.Seats) visible.Seats.Add(seat);
             visible.Pacts.AddRange(source.Pacts);
             foreach (NetBases.SaveData home in source.Bases)
                 if (home.Owner == owner || Shared(owner, home.Owner) || CanSee(owner, home.X, home.Z))
+                {
                     visible.Bases.Add(home);
+                    peer.RosterKeys.Add(home.Key);
+                }
             visible.HasBases = source.HasBases;
             foreach (KeyValuePair<string, string> structure in source.Structures)
                 if (Shared(owner, structure.Value) || CanSeeStructure(owner, structure.Key))
+                {
                     visible.Structures[structure.Key] = structure.Value;
+                    if (StructurePositions().ContainsKey(structure.Key)) peer.RosterKeys.Add(structure.Key);
+                }
             visible.HasStructures = source.HasStructures;
             // Relation evaluation uses transitive alliance components and allies' wars.
             // Keep the public graph intact while scoping only asset locations and private invitations.
@@ -797,6 +846,23 @@ namespace IFZ.ModPack
             }
             visible.HasAlliances = source.HasAlliances;
             return NetCmd.EncRoster(visible);
+        }
+
+        internal static void ReceiveStructureRoster(NetCmd.RoomState room)
+        {
+            if (!Live() || Hosting()) return;
+            var current = new HashSet<string>(room.Structures.Keys, StringComparer.Ordinal);
+            foreach (NetBases.SaveData home in room.Bases) current.Add(home.Key);
+            foreach (string key in RemoteStructures)
+            {
+                if (current.Contains(key)) continue;
+                HiddenStructures.Add(key);
+                NetPatches.CancelBuildingRetry(key);
+                NetStructureOrders.HideForVision(key);
+            }
+            HiddenStructures.ExceptWith(current);
+            RemoteStructures.Clear(); RemoteStructures.UnionWith(current);
+            RefreshIconVisibility();
         }
 
         private static bool ScopedWorldMessage(byte type)
@@ -864,10 +930,21 @@ namespace IFZ.ModPack
         private static NetMessage FilterGroups(string owner, NetMessage message)
         {
             Peer peer = For(owner);
-            List<GroupState> visible = NetCmd.DecGroups(message.Payload).FindAll(g => VisibleGroupFor(owner, g));
-            foreach (GroupState group in visible)
+            var visible = new List<GroupState>();
+            foreach (GroupState group in NetCmd.DecGroups(message.Payload))
+            {
+                bool retired = group.Members == 0 && peer.SentGroups.Remove(group.Id);
+                if (!VisibleGroupFor(owner, group))
+                {
+                    // A retirement needs the identity, never the last hidden position.
+                    if (retired) visible.Add(new GroupState { Id = group.Id, Owner = group.Owner });
+                    continue;
+                }
+                visible.Add(group);
+                if (group.Members > 0) peer.SentGroups.Add(group.Id);
                 if (group.CharacterIds != null) foreach (string id in group.CharacterIds)
                     if (!string.IsNullOrEmpty(id)) peer.Characters.Add(id);
+            }
             return NetCmd.EncGroups(visible);
         }
 
@@ -934,35 +1011,35 @@ namespace IFZ.ModPack
             {
                 if (op.Op == BuildingOp.OpRemove)
                 {
-                    Vector3 known;
-                    if (peer.Buildings.TryGetValue(op.Key, out known))
-                    { kept.Add(op); peer.Buildings.Remove(op.Key); }
+                    if (peer.Buildings.Remove(op.Key)) kept.Add(op);
+                    peer.VisibleBuildings.Remove(op.Key);
+                    peer.Structures.Remove(op.Key);
                     continue;
                 }
                 Vector3 position;
                 bool knownBefore = peer.Buildings.TryGetValue(op.Key, out position);
+                StructurePosition indexed;
+                bool located = StructurePositions().TryGetValue(op.Key, out indexed);
+                string seat = located ? indexed.Owner : NetCoop.IndexedStructureOwner(op.Key);
                 if (op.Op == BuildingOp.OpCreate)
                     position = new Vector3(op.X, 0f, op.Z);
-                else if (op.Op == BuildingOp.OpAdopted && !knownBefore && !TryStructurePosition(op.Key, out position))
+                else if (op.Op == BuildingOp.OpAdopted)
                 {
-                    if (Shared(owner, NetCoop.StructureOwner(op.Key))) kept.Add(op);
-                    continue;
+                    if (located) position = indexed.Position;
+                    else if (!knownBefore && !Shared(owner, seat)) continue;
                 }
-                if (!Shared(owner, NetCoop.StructureOwner(op.Key)) && !CanSee(owner, position.x, position.z)) continue;
+                else if (!knownBefore || !peer.VisibleBuildings.Contains(op.Key)) continue;
+                if (!Shared(owner, seat) && !CanSee(owner, position.x, position.z)) continue;
                 if (op.Op == BuildingOp.OpCreate || op.Op == BuildingOp.OpAdopted)
                 {
-                    if (knownBefore) continue;
+                    if (op.Op == BuildingOp.OpCreate && knownBefore && peer.VisibleBuildings.Contains(op.Key)
+                        && !peer.NewlyVisibleBuildings.Contains(op.Key)) continue;
                     peer.Buildings[op.Key] = position;
+                    peer.VisibleBuildings.Add(op.Key);
                 }
                 kept.Add(op);
             }
             return NetCmd.EncBuildings(kept);
-        }
-
-        private static bool TryStructurePosition(string key, out Vector3 position)
-        {
-            string ignored;
-            return TryStructurePosition(key, out position, out ignored);
         }
 
         private struct StructurePosition
@@ -973,7 +1050,9 @@ namespace IFZ.ModPack
 
         private static Dictionary<string, StructurePosition> StructurePositions()
         {
-            if (_structureOwnerRevision == NetCoop.OwnershipRevision && _structureBaseRevision == NetBases.Revision)
+            IReadOnlyList<WorldBuilding> snapshot = NetPatches.CurrentBuildings;
+            if (_structureOwnerRevision == NetCoop.OwnershipRevision && _structureBaseRevision == NetBases.Revision
+                && ReferenceEquals(_placeables, snapshot))
                 return _structureCache;
             var positions = new Dictionary<string, StructurePosition>(StringComparer.Ordinal);
             foreach (NetBases.Base item in NetBases.All)
@@ -982,6 +1061,12 @@ namespace IFZ.ModPack
             foreach (NetCoop.ControlledStructureView item in NetCoop.ControlledStructures)
                 if (!string.IsNullOrEmpty(item.Key))
                     positions[item.Key] = new StructurePosition { Position = new Vector3(item.X, 0f, item.Z), Owner = item.Owner };
+            if (snapshot != null)
+                foreach (WorldBuilding item in snapshot)
+                    if (item != null && !string.IsNullOrEmpty(item.Key) && !positions.ContainsKey(item.Key))
+                        positions[item.Key] = new StructurePosition { Position = new Vector3(item.X, 0f, item.Z),
+                            Owner = NetCoop.IndexedStructureOwner(item.Key) };
+            _placeables = snapshot;
             _structureCache = positions;
             _structureOwnerRevision = NetCoop.OwnershipRevision;
             _structureBaseRevision = NetBases.Revision;
@@ -993,7 +1078,7 @@ namespace IFZ.ModPack
             StructurePosition found;
             if (StructurePositions().TryGetValue(key ?? "", out found))
             { position = found.Position; owner = found.Owner; return true; }
-            position = new Vector3(); owner = NetCoop.StructureOwner(key); return false;
+            position = new Vector3(); owner = null; return false;
         }
 
         private static void CollectSightGroups(List<SightGroup> groups,List<UnitSample> movement,HashSet<object> seen)
@@ -1046,17 +1131,7 @@ namespace IFZ.ModPack
                 if (!GameBridge.Alive(group)) { Groups.RemoveAt(i); continue; }
                 PresentGroup(group);
             }
-            for (int i = Icons.Count - 1; i >= 0; i--)
-            {
-                object icon = Icons[i].Target;
-                if (!GameBridge.Alive(icon)) { Icons.RemoveAt(i); continue; }
-                IconView state;
-                if (!_iconViews.TryGetValue(icon, out state) || !state.Hidden) continue;
-                object structure = GameBridge.Member(icon, "_structure");
-                string owner = NetCoop.OwnerOfStructure(structure);
-                if (string.IsNullOrEmpty(owner) || Shared(_observer(), owner) || StructureInSight(_observer(), structure))
-                    Invoke(icon, "RefreshState");
-            }
+            RefreshIconVisibility();
             if (!Hosting() || NetRoom.Count == 0) return;
             // Sight needs group identities and positions, not every character's
             // definition or a second population ownership attribution pass.
@@ -1087,12 +1162,33 @@ namespace IFZ.ModPack
         private static void DiscoverStructures(string owner)
         {
             Peer peer = For(owner);
+            HashSet<string> visible = peer.BuildingScratch;
+            visible.Clear();
+            int owned = 0;
+            bool changed = false;
             foreach (KeyValuePair<string, StructurePosition> item in StructurePositions())
             {
-                if (peer.Structures.Contains(item.Key)
-                    || !Shared(owner, item.Value.Owner) && !CanSee(owner, item.Value.Position.x, item.Value.Position.z)) continue;
-                peer.NewlyVisibleBuildings.Add(item.Key);
+                if (!Shared(owner, item.Value.Owner) && !CanSee(owner, item.Value.Position.x, item.Value.Position.z)) continue;
+                visible.Add(item.Key);
+                if (!string.IsNullOrEmpty(item.Value.Owner))
+                {
+                    owned++;
+                    if (!peer.RosterKeys.Contains(item.Key)) changed = true;
+                }
+                if (!peer.VisibleBuildings.Contains(item.Key)) peer.NewlyVisibleBuildings.Add(item.Key);
             }
+            peer.Structures.IntersectWith(visible);
+            peer.BuildingScratch = peer.VisibleBuildings;
+            peer.VisibleBuildings = visible;
+            if (changed || owned != peer.RosterKeys.Count)
+                peer.Session.SendTo(NetCmd.EncRoster(NetPeerRegistry.Snapshot(), NetPact.ExportPairs()));
+        }
+
+        internal static void RetainGuestScene()
+        {
+            // Revisions belong to the connection. The next roster and sight message
+            // must still be able to retract objects displayed in this paused city.
+            _remoteRevision = 0;
         }
 
         public static void ResetSession()
@@ -1126,12 +1222,13 @@ namespace IFZ.ModPack
                     Invoke(icon, "RefreshState");
                 }
             }
-            Groups.Clear(); Icons.Clear(); Sensors.Clear(); Peers.Clear(); _remote.Clear();
+            Groups.Clear(); Icons.Clear(); Sensors.Clear(); Peers.Clear(); _remote = null;
             SightGroupsScratch.Clear();SightMovementScratch.Clear();SightReferencesScratch.Clear();
             ConnectedOwnersScratch.Clear();LeftOwnersScratch.Clear();
             SensorCells.Clear(); MaxSensorRadius.Clear();
             _iconViews = new ConditionalWeakTable<object, IconView>();
-            _structureCache.Clear(); _structureOwnerRevision = _structureBaseRevision = -1;
+            _structureCache.Clear(); _placeables = null; _structureOwnerRevision = _structureBaseRevision = -1;
+            RemoteStructures.Clear(); HiddenStructures.Clear();
             _views = new ConditionalWeakTable<object, View>(); _sensors = new ConditionalWeakTable<object, Sensor>();
             _remoteRevision = 0; _clock = 0f; _live = false;
             }

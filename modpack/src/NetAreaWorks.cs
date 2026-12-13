@@ -5,6 +5,7 @@ using System.Globalization;
 using System.Reflection;
 using HarmonyLib;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using UnityEngine;
 
 namespace IFZ.ModPack
@@ -18,6 +19,45 @@ namespace IFZ.ModPack
         private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
         private const string HarmonyId = "ifz.modpack.area-work";
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
+        private static readonly JsonSerializerSettings SafeNativeJsonSettings = CreateSafeNativeJsonSettings();
+
+        private sealed class UnityVector3JsonConverter : JsonConverter
+        {
+            public override bool CanConvert(Type objectType) { return objectType == typeof(Vector3); }
+
+            public override void WriteJson(JsonWriter writer, object value, JsonSerializer serializer)
+            {
+                Vector3 vector = (Vector3)value;
+                writer.WriteStartObject();
+                writer.WritePropertyName("x"); writer.WriteValue(vector.x);
+                writer.WritePropertyName("y"); writer.WriteValue(vector.y);
+                writer.WritePropertyName("z"); writer.WriteValue(vector.z);
+                writer.WriteEndObject();
+            }
+
+            public override object ReadJson(JsonReader reader, Type objectType, object existingValue,
+                JsonSerializer serializer)
+            {
+                JObject value = JObject.Load(reader);
+                JToken x = value["x"], y = value["y"], z = value["z"];
+                if (x == null || y == null || z == null)
+                    throw new JsonSerializationException("area vector must contain x, y and z");
+                return new Vector3((float)x, (float)y, (float)z);
+            }
+        }
+
+        private static JsonSerializerSettings CreateSafeNativeJsonSettings()
+        {
+            var settings = new JsonSerializerSettings
+            {
+                MaxDepth = 64,
+                TypeNameHandling = TypeNameHandling.None,
+                ReferenceLoopHandling = ReferenceLoopHandling.Ignore
+            };
+            settings.Converters.Add(new UnityVector3JsonConverter());
+            return settings;
+        }
+
         public static Func<bool> Active, GuestMode, CanSend;
         public static Func<string> MySeat;
         public static Action<Intent> Submit;
@@ -313,7 +353,7 @@ namespace IFZ.ModPack
             if(string.IsNullOrEmpty(draftName))
             {ModPackLog.Warn("native new tree has no stable prefab identity: "+id);return;}
             if(!World.ContainsKey(id)&&World.Count>=65536)throw new InvalidOperationException("地图变化记录已满");
-            var data=new WorldData{MapId=id,Draft=draftName,PointJson=JsonConvert.SerializeObject(__args[0]),Native=new WeakReference(__result)};
+            var data=new WorldData{MapId=id,Draft=draftName,PointJson=JsonConvert.SerializeObject(__args[0], SafeNativeJsonSettings),Native=new WeakReference(__result)};
             RegisterWorld(data);NetCoop.MarkDirty();_nextSample=0f;
         }
         private static void RegisterWorld(WorldData data)
@@ -365,7 +405,7 @@ namespace IFZ.ModPack
                 Vector3 at=(Vector3)Invoke(work,"GetPosition");Item saved;
                 if(SavedNativeItems.TryGetValue(PositionKey(at.x,at.z),out saved))
                 {Item rebound=Copy(saved);rebound.Native=new WeakReference(work);return rebound;}
-                object data=GameBridge.Member(work,"_data");if(data!=null)return new Item{MapId="-2",X=at.x,Y=at.y,Z=at.z,Gathered=true,Progress=Value(work,"Progress"),NativeData=JsonConvert.SerializeObject(data),Native=new WeakReference(work)};
+                object data=GameBridge.Member(work,"_data");if(data!=null)return new Item{MapId="-2",X=at.x,Y=at.y,Z=at.z,Gathered=true,Progress=Value(work,"Progress"),NativeData=JsonConvert.SerializeObject(data, SafeNativeJsonSettings),Native=new WeakReference(work)};
                 throw new InvalidOperationException("区域任务物件已经消失");
             }
             Vector3 position = Position(map);
@@ -375,7 +415,7 @@ namespace IFZ.ModPack
                 item.TreeType = Text(work, "_treeType"); object draft = GameBridge.Member(work, "_treeDraft");
                 item.Draft = Text(draft, "PrefabName"); item.Rotation = Rotation(map);
             }
-            else {item.MapId = Convert.ToString(GameBridge.Member(map, "Id"), CultureInfo.InvariantCulture);object data=GameBridge.Member(work,"_data");if(data!=null)item.NativeData=JsonConvert.SerializeObject(data);}
+            else {item.MapId = Convert.ToString(GameBridge.Member(map, "Id"), CultureInfo.InvariantCulture);object data=GameBridge.Member(work,"_data");if(data!=null)item.NativeData=JsonConvert.SerializeObject(data, SafeNativeJsonSettings);}
             ValidateItem(item); return item;
         }
         private static string ItemKey(Item item)
@@ -509,7 +549,7 @@ namespace IFZ.ModPack
                     {
                         object factory=GameBridge.Resolve("Gameplay.Units.Workers.WorkSystem.Works.GatherResourcesWork+Factory");MethodInfo createWork=Method(factory,"Create",1);
                         if(createWork==null||string.IsNullOrEmpty(item.NativeData))throw new InvalidOperationException("原生搬运任务数据尚未就绪");
-                        object data=JsonConvert.DeserializeObject(item.NativeData,createWork.GetParameters()[0].ParameterType);child=createWork.Invoke(factory,new[]{data});
+                        object data=JsonConvert.DeserializeObject(item.NativeData,createWork.GetParameters()[0].ParameterType,SafeNativeJsonSettings);child=createWork.Invoke(factory,new[]{data});
                         SetField(child,"_position",new Vector3(item.X,item.Y,item.Z));
                     }
                     else if (item.Plant)
@@ -602,7 +642,7 @@ namespace IFZ.ModPack
             if(data==null)return;
             GrowthSnapshot state=DescribeGrowth(info);
             if(!data.GrowthCaptured||!SameGrowth(data.GrowthState,state))
-            {data.GrowthJson=info==null?"":JsonConvert.SerializeObject(info);data.GrowthState=state;data.GrowthCaptured=true;}
+            {data.GrowthJson=info==null?"":JsonConvert.SerializeObject(info, SafeNativeJsonSettings);data.GrowthState=state;data.GrowthCaptured=true;}
         }
         private static GrowthSnapshot DescribeGrowth(object info)
         {
@@ -692,7 +732,7 @@ namespace IFZ.ModPack
                     {
                         object draft=AnyTreeDraft(data.Draft),controller=GameBridge.Resolve("RegatherableObjectsController");
                         MethodInfo create=Method(controller,"CreateRegatherable",5);if(draft==null||create==null)continue;
-                        object point=JsonConvert.DeserializeObject(data.PointJson,create.GetParameters()[0].ParameterType);
+                        object point=JsonConvert.DeserializeObject(data.PointJson,create.GetParameters()[0].ParameterType,SafeNativeJsonSettings);
                         if(!string.Equals(Convert.ToString(GameBridge.Member(point,"ID"),CultureInfo.InvariantCulture),data.MapId,StringComparison.Ordinal))throw new InvalidOperationException("地图点编号与状态不匹配");
                         object prefabObject=GameBridge.Member(draft,"Prefab");MethodInfo get=prefabObject==null?null:prefabObject.GetType().GetMethod("GetComponent",Instance,null,new[]{typeof(Type)},null);
                         object prefab=get==null?null:get.Invoke(prefabObject,new object[]{create.GetParameters()[1].ParameterType});if(prefab==null)continue;
@@ -706,7 +746,7 @@ namespace IFZ.ModPack
                     {
                         object controller=GameBridge.Resolve("RegatherableObjectsController");IDictionary infos=GameBridge.Member(controller,"_growingTreeInfos") as IDictionary;
                         Type[] args=infos==null?null:infos.GetType().GetGenericArguments();
-                        if(args==null||args.Length!=2)continue;object info=JsonConvert.DeserializeObject(data.GrowthJson,args[1]);
+                        if(args==null||args.Length!=2)continue;object info=JsonConvert.DeserializeObject(data.GrowthJson,args[1],SafeNativeJsonSettings);
                         if(!string.Equals(Convert.ToString(GameBridge.Member(info,"ID"),CultureInfo.InvariantCulture),data.MapId,StringComparison.Ordinal))throw new InvalidOperationException("树木生长编号不匹配");
                         SetMember(info,"StartRotation",Quaternion.Euler(0f,data.Rotation,0f));SetMember(info,"StartPosition",new Vector3(data.StartX,data.StartY,data.StartZ));
                         SetMember(info,"StartLocalScale",new Vector3(data.ScaleX,data.ScaleY,data.ScaleZ));SetMember(info,"CurrentLocalScale",new Vector3(data.CurrentX,data.CurrentY,data.CurrentZ));
@@ -834,7 +874,7 @@ namespace IFZ.ModPack
                 string key=id.ToString(CultureInfo.InvariantCulture);WorldData existing;if(World.TryGetValue(key,out existing)){if(!existing.Removed)existing.Native=new WeakReference(tree);continue;}
                 IDictionary tags=GameBridge.Member(point,"Tags") as IDictionary;string draft=tags==null?null:tags["prefab"] as string;if(string.IsNullOrEmpty(draft))draft=Text(GameBridge.Member(tree,"TreeDraft"),"PrefabName");
                 if(string.IsNullOrEmpty(draft))continue;if(World.Count>=65536)throw new InvalidOperationException("地图变化记录已满");
-                RegisterWorld(new WorldData{MapId=key,Draft=draft,PointJson=JsonConvert.SerializeObject(point),Native=new WeakReference(tree)});
+                RegisterWorld(new WorldData{MapId=key,Draft=draft,PointJson=JsonConvert.SerializeObject(point, SafeNativeJsonSettings),Native=new WeakReference(tree)});
             }
         }
         public static void Tick()
@@ -1241,10 +1281,10 @@ namespace IFZ.ModPack
         private static Vector3 Position(object target){object position=GameBridge.Member(target,"Position")??GameBridge.Member(GameBridge.Member(target,"transform"),"position");return position is Vector3?(Vector3)position:Vector3.zero;}
         private static Vector3 Vector(object value){return value is Vector3?(Vector3)value:Vector3.zero;}
         private static float Rotation(object target){object vector=GameBridge.Member(GameBridge.Member(target,"transform"),"localEulerAngles");return vector is Vector3?((Vector3)vector).y:0f;}
-        private static FieldInfo Field(object target,string name){if(target!=null)for(Type type=target.GetType();type!=null;type=type.BaseType){FieldInfo field=type.GetField(name,Instance|BindingFlags.DeclaredOnly);if(field!=null)return field;}return null;}
+        private static FieldInfo Field(object target,string name){return target==null?null:GameBridge.DeclaredField(target.GetType(),name);}
         private static void SetField(object target,string name,object value){FieldInfo field=Field(target,name);if(field==null)throw new MissingFieldException(name);field.SetValue(target,value);}
-        private static void SetMember(object target,string name,object value){PropertyInfo property=target.GetType().GetProperty(name,Instance);if(property!=null&&property.CanWrite)property.SetValue(target,value,null);else SetField(target,name,value);}
-        private static MethodInfo Method(object target,string name,int count){if(target!=null)foreach(MethodInfo method in target.GetType().GetMethods(Instance))if(method.Name==name&&method.GetParameters().Length==count)return method;return null;}
+        private static void SetMember(object target,string name,object value){PropertyInfo property=target==null?null:GameBridge.Prop(target.GetType(),name);if(property!=null&&property.CanWrite)property.SetValue(target,value,null);else SetField(target,name,value);}
+        private static MethodInfo Method(object target,string name,int count){return target==null?null:GameBridge.Method(target.GetType(),name,count);}
         private static object Invoke(object target,string name,params object[] args){MethodInfo method=Method(target,name,args.Length);if(method==null)throw new MissingMethodException(name);return method.Invoke(target,args);}
         private static string Detail(Exception error){return (error.InnerException??error).Message;}
     }

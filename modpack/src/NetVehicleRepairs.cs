@@ -21,7 +21,7 @@ namespace IFZ.ModPack
         private static readonly Dictionary<string, string> Owners = new Dictionary<string, string>(StringComparer.Ordinal);
         private static readonly Dictionary<string, Job> Jobs = new Dictionary<string, Job>(StringComparer.Ordinal);
         private static readonly Dictionary<string, State> Pending = new Dictionary<string, State>(StringComparer.Ordinal);
-        private static readonly Dictionary<string, string> Last = new Dictionary<string, string>(StringComparer.Ordinal);
+        private static readonly Dictionary<string, byte[]> Last = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         private static readonly HashSet<string> Known = new HashSet<string>(StringComparer.Ordinal);
         private static readonly HashSet<string> Seen = new HashSet<string>(StringComparer.Ordinal);
         private static readonly Dictionary<string, Motion> Motions = new Dictionary<string, Motion>(StringComparer.Ordinal);
@@ -780,11 +780,17 @@ namespace IFZ.ModPack
             for (int i = 0; i < Math.Min(16, vehicles.Count); i++)
             {
                 if (_cursor >= vehicles.Count) _cursor = 0; object vehicle = vehicles[_cursor++]; if (!GameBridge.Alive(vehicle)) continue;
-                State state = Describe(vehicle); NetMessage message = Pack(state); string digest;
-                using (var sha = System.Security.Cryptography.SHA256.Create()) digest = Convert.ToBase64String(sha.ComputeHash(message.Payload));
-                string previous; if (Last.TryGetValue(state.Key, out previous) && previous == digest) continue; Last[state.Key] = digest;
+                State state = Describe(vehicle); NetMessage message = Pack(state);
+                byte[] previous; if (Last.TryGetValue(state.Key, out previous) && SameBytes(previous, message.Payload)) continue;
+                Last[state.Key] = message.Payload;
                 if (Publish != null) Publish(message);
             }
+        }
+        private static bool SameBytes(byte[] left, byte[] right)
+        {
+            if (left == null || right == null || left.Length != right.Length) return false;
+            for (int i = 0; i < left.Length; i++) if (left[i] != right[i]) return false;
+            return true;
         }
         private static Vector3 Position(object target) { object value = GameBridge.Member(target, "Position"); return value is Vector3 ? (Vector3)value : Vector3.zero; }
         private static void Move(object vehicle, Vector3 position)
@@ -795,13 +801,13 @@ namespace IFZ.ModPack
             object group = GameBridge.Member(vehicle, "Owner"); if (group != null) InvokeOptional(GameBridge.Member(group, "Movement"), "UpdateGroupPosition", position);
         }
         private static MethodInfo Method(object target, string name, int count)
-        { if (target != null) foreach (MethodInfo method in target.GetType().GetMethods(Instance)) if (method.Name == name && method.GetParameters().Length == count) return method; return null; }
+        { return target == null ? null : GameBridge.Method(target.GetType(), name, count); }
         private static object Invoke(object target, string name, params object[] args)
         { MethodInfo method = Method(target, name, args.Length); if (method == null) throw new MissingMethodException(name); return method.Invoke(target, args); }
         private static object InvokeOptional(object target, string name, params object[] args)
         { MethodInfo method = Method(target, name, args.Length); return method == null ? null : method.Invoke(target, args); }
         private static PropertyInfo Property(object target, string name)
-        { PropertyInfo property = target.GetType().GetProperty(name, Instance); if (property == null) throw new MissingMemberException(name); return property; }
+        { PropertyInfo property = target == null ? null : GameBridge.Prop(target.GetType(), name); if (property == null) throw new MissingMemberException(name); return property; }
         private static bool Set(object target, string name, object value, bool required)
         {
             if (target != null) for (Type type = target.GetType(); type != null; type = type.BaseType)

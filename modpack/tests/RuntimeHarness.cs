@@ -5336,6 +5336,16 @@ public static class Program
                       "reason=" + NetMirror.LastReason);
                 failAdd46 = false;
 
+                stock46.Remove("res_wood");
+                NetMirror.MirrorResources(new Dictionary<string, float> { { "res_wood", 20f }, { "res_fuel", 10f } });
+                bool readError46 = NetMirror.Failed == 2 && NetMirror.LastReason != null
+                    && NetMirror.LastReason.Contains("res_wood") && !stock46.ContainsKey("res_wood");
+                stock46["res_wood"] = 15f;
+                NetMirror.MirrorResources(new Dictionary<string, float> { { "res_wood", 20f }, { "res_fuel", 10f } });
+                Check("Stage 46 unreadable stock reports the affected item and recovers on the next complete update",
+                      readError46 && NetMirror.Failed == 2 && NetMirror.LastReason == null && stock46["res_wood"] == 20f,
+                      NetMirror.Line());
+
                 Check("Stage 46 the mirror reports itself in one line",
                       NetMirror.Line().Contains("已镜像"), NetMirror.Line());
             }

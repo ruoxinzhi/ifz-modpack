@@ -36,8 +36,7 @@ namespace IFZ.ModPack
         {
             "nodaroo.fun", "noblehost.cc", "tryaltare.ai",
             // 2026-12-04：Altare 重置后新机器只给 altare.global 域名，
-            // tryaltare.ai 的子域解析不出来了。旧客户端会直接丢掉这条，
-            // 不会影响它们连 noble / de3，所以这里可以安全地放宽。
+            // tryaltare.ai 的子域解析不出来了。旧客户端会直接丢掉这条。
             "altare.global",
         };
 
@@ -151,6 +150,7 @@ namespace IFZ.ModPack
             try
             {
                 List<string> candidates = Candidates();
+                NetLobby.PreferResponsive(candidates);
                 for (int i = 0; i < candidates.Count; i++)
                 {
                     List<string> got = Fetch(candidates[i]);
@@ -211,6 +211,7 @@ namespace IFZ.ModPack
             try
             {
                 JObject o = JObject.Parse(json);
+                if (o["ok"] != null && !o.Value<bool>("ok")) return list;
                 JArray arr = o["servers"] as JArray;
                 if (arr == null) return list;
                 for (int i = 0; i < arr.Count && list.Count < MaxCount; i++)
@@ -280,6 +281,8 @@ namespace IFZ.ModPack
                 if (!int.TryParse(port, out p) || p < 1 || p > 65535) return null;
             }
             host = host.ToLowerInvariant();
+            // Retired provider address can still appear in older disk caches and directories.
+            if (host == "de3.nodaroo.fun") return null;
             string normalized = scheme + host + (port.Length > 0 ? ":" + port : "");
             bool approvedIpEndpoint = string.Equals(normalized, ApprovedPanelEndpoint,
                 StringComparison.Ordinal);
@@ -328,6 +331,12 @@ namespace IFZ.ModPack
                 if (host.EndsWith("." + d, StringComparison.Ordinal)) return true;
             }
             return false;
+        }
+
+        public static bool IsApprovedEndpoint(string url)
+        {
+            string normalized = Normalize(url);
+            return string.Equals(normalized, ApprovedPanelEndpoint, StringComparison.Ordinal);
         }
 
         /// <summary>从 http://host:port 里取 host，取不到返回空串。</summary>

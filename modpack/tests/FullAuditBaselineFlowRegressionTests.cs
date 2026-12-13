@@ -56,7 +56,7 @@ internal static class FullAuditBaselineFlowRegressionTests
     }
     private sealed class NativeGroup : Gameplay.Units.Group
     { public List<NativePerson> Characters { get; } = new List<NativePerson>(); }
-    private static void NativeGroupPacing(Action<string, bool, string> check)
+    internal static void NativeGroupPacing(Action<string, bool, string> check, Action duringSnapshot = null)
     {
         var saved = Save(typeof(NetGroups)); UnityEngine.Object[] oldScenes;
         bool hadScenes = UnityEngine.Resources.All.TryGetValue(typeof(Zenject.SceneContext), out oldScenes);
@@ -82,10 +82,15 @@ internal static class FullAuditBaselineFlowRegressionTests
                 {
                     largest = Math.Max(largest, NativePerson.Reads-last); last = NativePerson.Reads;
                     if (iterator.Current != null) groups.AddRange(NetCmd.DecGroups(iterator.Current.Payload));
-                    if (NativePerson.Reads == 128) squad.Characters.RemoveAt(0);
+                    if (NativePerson.Reads == 128)
+                    {
+                        squad.Characters.RemoveAt(0);
+                        duringSnapshot?.Invoke();
+                    }
                 }
             }
-            check("Native group pacing: a large native group yields between identity slices and preserves every member",
+            check(duringSnapshot == null ? "Native group pacing: a large native group yields between identity slices and preserves every member"
+                    : "Native group pacing: another guest joining mid-snapshot preserves all identities",
                 largest <= 128 && groups.Count == 1 && groups[0].Members == 2001 && groups[0].CharacterIds.Length == 2001
                     && groups[0].CharacterIds[0] == "group-person-0" && groups[0].CharacterIds[2000] == "group-person-2000",
                 "largest=" + largest + " groups=" + groups.Count + " identities=" + (groups.Count == 0 ? 0 : groups[0].CharacterIds.Length));
@@ -380,6 +385,30 @@ internal static class FullAuditBaselineFlowRegressionTests
         var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
         try
         {
+            using (var sender = new TcpClient())
+            using (var guest = new NetSession(NetRole.Client, "receiving") { Diagnostic = true })
+            {
+                sender.Connect(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
+                using (var link = NetLink.Accepted(listener.AcceptTcpClient()))
+                {
+                    guest.JoinOn(link, 42);
+                    typeof(NetSession).GetField("_phase", Hidden).SetValue(guest, NetPhase.Active);
+                    bool delivered = false;
+                    guest.OnSnapshot = message => delivered = message.Payload.Length == 2 && message.Payload[1] == 17;
+                    var stream = sender.GetStream();
+                    stream.Write(new byte[] { 0, 0, 0, 3, NetMsg.Snapshot }, 0, NetLink.HeaderBytes);
+                    bool started = SpinWait.SpinUntil(() => link.QueuedMessageCount > 0, 2000);
+                    guest.Tick(13f);
+                    if (guest.Active)
+                    {
+                        stream.Write(new byte[] { 12, 17 }, 0, 2);
+                        SpinWait.SpinUntil(() => link.HasPendingMessages, 2000);
+                        guest.Tick(0.01f); guest.Tick(13f);
+                    }
+                    check("Real TCP baseline: a partial frame survives a hitch and subsequent silence still expires",
+                        started && delivered && !guest.Active && guest.Reason.Contains("silent"), "delivered=" + delivered);
+                }
+            }
             using (var peer = new TcpClient())
             {
                 peer.Connect(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
@@ -393,6 +422,8 @@ internal static class FullAuditBaselineFlowRegressionTests
                     var progress = new Progress();
                     using (NetSession session = Host(link))
                     {
+                        link.Send(new NetMessage(NetMsg.Welcome, new byte[0]));
+                        // The held writer must admit a full first frame after the handshake.
                         session.BeginBaseline(Frames(progress, 3, 2 * 1024 * 1024));
                         for (int frame = 0; frame < 20; frame++) session.Tick(0f);
                         session.SendChat("control during TCP backpressure");
@@ -415,6 +446,12 @@ internal static class FullAuditBaselineFlowRegressionTests
                             if (message.Type == NetMsg.Units) { ordered &= message.Payload.Length == 2 * 1024 * 1024 && message.Payload[0] == units++; lastUnit = i; }
                             if (message.Type == NetMsg.BaselineReady) { markers++; markerAt = i; }
                         }
+                        int chatAt = received.FindIndex(m => m.Type == NetMsg.Chat);
+                        check("Real TCP baseline: queued chat passes unsent world data but never the welcome",
+                            received.FindIndex(m => m.Type == NetMsg.Welcome) >= 0
+                                && received.FindIndex(m => m.Type == NetMsg.Welcome) < chatAt
+                                && chatAt < received.FindIndex(m => m.Type == NetMsg.Units),
+                            "order=" + string.Join(",", received.ConvertAll(m => m.Type.ToString())));
                         check("Real TCP baseline: releasing the writer delivers every full frame once and ready only after the final frame",
                             link.Connected && receiver.Connected && units == 3 && ordered && markers == 1 && markerAt > lastUnit
                                 && received.Exists(m => m.Type == NetMsg.Chat),
@@ -480,10 +517,24 @@ internal static class FullAuditBaselineFlowRegressionTests
             }
             using (var receiver = new SteamLink(4321, true, SteamLink.PacketEpoch(firstBulk, firstBulk.Length)))
             {
+                // The first Tick follows Pump in the same frame. Measure expiry from that arrival.
+                receiver.Consume(firstBulk, firstBulk.Length); receiver.Tick(0f);
                 receiver.Consume(firstBulk, firstBulk.Length); receiver.Tick(8f);
+                bool waiting = receiver.BufferedBytes > 0;
                 receiver.Consume(firstBulk, firstBulk.Length); receiver.Tick(8f);
                 check("Steam reassembly expiry: duplicate packets cannot pin an assembly with no new progress",
-                    receiver.Connected && receiver.BufferedBytes == 0, "bufferedBytes=" + receiver.BufferedBytes);
+                    waiting && receiver.Connected && receiver.BufferedBytes == 0, "bufferedBytes=" + receiver.BufferedBytes);
+            }
+            using (var receiver = new SteamLink(4321, true, SteamLink.PacketEpoch(firstBulk, firstBulk.Length)))
+            using (var guest = new NetSession(NetRole.Client, "receiving") { Diagnostic = true })
+            {
+                guest.JoinOn(receiver, 42);
+                typeof(NetSession).GetField("_phase", Hidden).SetValue(guest, NetPhase.Active);
+                receiver.Consume(firstBulk, firstBulk.Length); guest.Tick(25f);
+                bool transferring = guest.Active;
+                receiver.Consume(firstBulk, firstBulk.Length); guest.Tick(13f);
+                check("Steam baseline: a new fragment keeps the guest connected but duplicates do not",
+                    transferring && !guest.Active && guest.Reason.Contains("silent"), "transferring=" + transferring);
             }
             packets.Clear();
             using (var sender = new SteamLink(1234, false))

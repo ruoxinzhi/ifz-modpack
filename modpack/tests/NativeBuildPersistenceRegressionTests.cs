@@ -354,6 +354,49 @@ public static class NativeBuildPersistenceRegressionTests
                 && NetBuild.KeyedHandle("host-second") == secondHandle
                 && NetPredict.PendingCount == 0 && GameBridge.Alive(first) && GameBridge.Alive(second);
         });
+        Case(check, "Native reconnect: outstanding previews are removed while confirmed replicas survive transport reset", delegate(Fixture f)
+        {
+            NativeStructure pending = f.Restored("preview", 12f, 30f, 0f), kept = f.Restored("confirmed", 22f, 30f, 0f);
+            NetPredict.Remember("bld_tower", 12f, 30f, f.Replica(pending, 12f, 30f));
+            NetBuild.MapKey("confirmed", f.Replica(kept, 22f, 30f));
+            NetPredict.Reset();
+            return !GameBridge.Alive(pending) && GameBridge.Alive(kept) && NetBuild.SiteCount == 1;
+        });
+        Case(check, "Native reconnect: pending adaptations roll back on disconnect and confirmed ones stay", delegate(Fixture f)
+        {
+            NativeStructure pending = f.Restored("pending-adapt", 12f, 30f, 0f);
+            NativeStructure kept = f.Restored("confirmed-adapt", 22f, 30f, 0f);
+            NativeDraft original = pending.Draft, confirmed = new NativeDraft();
+            MethodInfo track = typeof(NetNative).GetMethod("TrackOrRollbackAdoption", Static);
+            track.Invoke(null, new object[] { (ushort)701, new NetAdopt.NativeMutation(pending, "p1") });
+            track.Invoke(null, new object[] { (ushort)702, new NetAdopt.NativeMutation(kept, "p1") });
+            pending.SetDraft(new NativeDraft()); kept.SetDraft(confirmed);
+            NetNative.OnAdoptResult(702, true);
+            typeof(NetPatches).GetMethod("ResetRoomTransient", Static).Invoke(null, new object[] { false });
+            return ReferenceEquals(pending.Draft, original) && ReferenceEquals(kept.Draft, confirmed);
+        });
+        Case(check, "Native construction: replicated work updates the in-world appearance without completing the site", delegate(Fixture f)
+        {
+            NativeStructure site = f.Restored("in-progress", 12f, 30f, 0f);
+            int handle = f.Replica(site, 12f, 30f);
+            return NetBuild.SetReplicaProgress(handle, .45f) && site.BuildWork.Progress == .45f
+                && site.VisibleProgress == .45f && !site.IsDone && site.BuildImmediatelyCalls == 0;
+        });
+        Case(check, "Native reconnect: only replicas missing from a complete baseline are retired", delegate(Fixture f)
+        {
+            NativeStructure old = f.Restored("old", 12f, 30f, 0f), active = f.Restored("active", 22f, 30f, 0f);
+            NativeStructure city = f.Restored("city", 32f, 30f, 0f);
+            NetBuild.MapKey("old", f.Replica(old, 12f, 30f));
+            int kept = f.Replica(active, 22f, 30f);
+            NetBuild.MapKey("active", kept);
+            NetBuild.BeginReplicaBaseline();
+            NetBuild.MapKey("active", kept);
+            if (!GameBridge.Alive(old)) return false;
+            NetBuild.CompleteReplicaBaseline();
+            return !GameBridge.Alive(old) && GameBridge.Alive(active) && GameBridge.Alive(city)
+                && NetBuild.KeyedHandle("old") == 0 && NetBuild.KeyedHandle("active") == kept
+                && NetBuild.FinishReplica(kept) && NetBuild.FinishReplica(kept) && active.BuildImmediatelyCalls == 1;
+        });
         Case(check, "Native preview command refusal: rejection removes only that exact preview immediately", delegate(Fixture f)
         {
             NativeStructure first = f.Restored("first-preview", 12f, 30f, 0f);
@@ -715,6 +758,7 @@ public static class NativeBuildPersistenceRegressionTests
             Set(typeof(NetBuild), "_position", typeof(UnityEngine.Transform).GetProperty("position"));
             Set(typeof(NetBuild), "_changeTo", typeof(NativeMachine).GetMethod("ChangeTo"));
             Set(typeof(NetBuild), "_progress", typeof(NativeWork).GetProperty("Progress"));
+            Set(typeof(NetBuild), "_setProgress", typeof(NativeWork).GetMethod("SetProgress"));
             Set(typeof(NetBuild), "_isDone", typeof(NativeWork).GetProperty("IsDone"));
             Set(typeof(NetBuild), "_maxWorkers", typeof(NativeWork).GetProperty("MaxWorkers"));
             Set(typeof(NetBuild), "_removeAllWorkers", typeof(NativeWork).GetMethod("RemoveAllWorkers"));
@@ -981,6 +1025,8 @@ public static class NativeBuildPersistenceRegressionTests
         public bool IsClaimedByPlayer { get { return true; } }
         public string GetId() { return string.IsNullOrEmpty(Id) ? "instance-ephemeral" : Id; }
         public void SetId(string id) { Id = id; }
+        public float VisibleProgress;
+        protected void SetConstructionProgress(float progress) { VisibleProgress = progress; }
         public void BuildImmediately()
         {
             BuildImmediatelyCalls++;

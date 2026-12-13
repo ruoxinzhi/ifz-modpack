@@ -262,6 +262,20 @@ internal static class FullAuditEntityLifecycleRegressionTests
                     && NetGroups.ByHostId(failedRetirement.Id) == null,
                 "pending=" + retainedForRetry + " deaths=" + retiring.Deaths);
 
+            int previousBudget = NetUnits.MaxPerTick;
+            try
+            {
+                bool ready = false;
+                NetUnits.MaxPerTick = 2;
+                NetUnits.Spawn = state => ready && state.Id == "late-ready" ? new Person { Id = state.Id } : null;
+                NetUnits.Apply(new List<UnitState> { new UnitState { Id = "waiting-one", Info = "{}" },
+                    new UnitState { Id = "waiting-two", Info = "{}" }, new UnitState { Id = "late-ready", Info = "{}" } });
+                ready = true; NetUnits.ApplyPending(); NetUnits.ApplyPending();
+                check("Pending residents make progress behind temporarily unavailable definitions",
+                    NetUnits.Find("late-ready") != null, "two retries with a two-person budget");
+            }
+            finally { NetUnits.MaxPerTick = previousBudget; }
+
             var destroyed = new Person { Id = "audit-destroyed-resident" };
             ((IDictionary)typeof(NetUnits).GetField("Index", Hidden).GetValue(null))[destroyed.Id] = destroyed;
             UnityEngine.Object.Destroy(destroyed);

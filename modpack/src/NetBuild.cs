@@ -75,6 +75,7 @@ namespace IFZ.ModPack
         private static MethodInfo _setProgress;        // WorkBase.SetProgress(float, bool)
         private static MethodInfo _buildNow;           // Structure.BuildImmediately
         private static readonly Dictionary<string, int> Keys = new Dictionary<string, int>();
+        private static readonly HashSet<string> PreviousReplicas = new HashSet<string>(StringComparer.Ordinal);
         private static int _nextHandle = 1;
         private static int _materializationDepth;
         private static int _replicaBatchDepth;
@@ -963,16 +964,22 @@ namespace IFZ.ModPack
             }
         }
 
-        public static void SetReplicaProgress(int handle, float progress)
+        public static bool SetReplicaProgress(int handle, float progress)
         {
             Site site = Find(handle);
-            if (site == null || site.Work == null) return;
+            if (site == null || !site.Replica || !GameBridge.Alive(site.Structure)) return false;
+            if (ReadFlag(site.Structure, "IsDone")) return true;
             try
             {
-                MethodInfo set = _setProgress;
-                if (set != null) set.Invoke(site.Work, new object[] { Clamp01(progress), true });
+                site.Work = _buildWork.GetValue(site.Structure, null);
+                if (site.Work == null || _setProgress == null) return false;
+                progress = Clamp01(progress);
+                _setProgress.Invoke(site.Work, new object[] { progress, true });
+                // Silent work updates skip the native construction visual callback.
+                NetConstructionOrders.RefreshConstructionProgress(site.Structure, progress);
+                return true;
             }
-            catch (Exception) { }
+            catch (Exception e) { ModPackLog.Warn("replica progress: " + e.Message); return false; }
         }
 
         public static bool ApplyReplicaGeometry(int handle, float rotation, float scaleX)
@@ -992,26 +999,54 @@ namespace IFZ.ModPack
             }
         }
 
-        public static void FinishReplica(int handle)
+        public static bool FinishReplica(int handle)
         {
             Site site = Find(handle);
-            if (site == null) return;
+            if (site == null || !site.Replica || !GameBridge.Alive(site.Structure)) return false;
+            if (ReadFlag(site.Structure, "IsDone")) return true;
             try
             {
                 MethodInfo build = _buildNow;
                 if (build == null)
                     build = _structureType.GetMethod("BuildImmediately",
                         BindingFlags.Public | BindingFlags.Instance);
-                if (build != null) build.Invoke(site.Structure, null);
+                if (build == null) return false;
+                build.Invoke(site.Structure, null);
                 if (site.Work != null) site.LastProgress = ProgressOf(site.Work);
+                return ReadFlag(site.Structure, "IsDone");
             }
-            catch (Exception e) { ModPackLog.Warn("replica finish: " + e.Message); }
+            catch (Exception e) { ModPackLog.Warn("replica finish: " + e.Message); return false; }
+        }
+
+        internal static void BeginReplicaBaseline()
+        {
+            PreviousReplicas.Clear();
+            if (Keys.Count == 0) return;
+            var replicas = new HashSet<int>();
+            foreach (Site site in Sites) if (site.Replica) replicas.Add(site.Handle);
+            foreach (var pair in Keys)
+                if (replicas.Contains(pair.Value)) PreviousReplicas.Add(pair.Key);
+        }
+
+        internal static void CompleteReplicaBaseline()
+        {
+            // The baseline is a visibility projection. Retire only local drawings,
+            // never the original city buildings or a host-owned construction site.
+            foreach (string key in PreviousReplicas)
+            {
+                int handle;
+                if (!Keys.TryGetValue(key, out handle)) continue;
+                NetStructureOrders.HideForVision(key);
+                DropReplica(handle);
+                Keys.Remove(key);
+            }
+            PreviousReplicas.Clear();
         }
 
         public static void DropReplica(int handle)
         {
             Site site = Find(handle);
-            if (site == null) return;
+            if (site == null || !site.Replica) return;
             Sites.Remove(site);
             _materializationDepth++;
             try { TryDestroyStructure(site.Structure); }
@@ -1200,6 +1235,11 @@ namespace IFZ.ModPack
             Site site = Find(handle);
             if (site != null && site.Replica && GameBridge.Alive(site.Structure))
             {
+                if (KeyedHandle(key) == handle && StableKey(site.Structure) == key)
+                {
+                    PreviousReplicas.Remove(key);
+                    return;
+                }
                 MethodInfo set = site.Structure.GetType().GetMethod("SetId",
                     BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(string) }, null);
                 if (set == null) throw new InvalidOperationException("镜像建筑缺少原生编号接口");
@@ -1209,12 +1249,25 @@ namespace IFZ.ModPack
                 RemoveHandleKeys(handle);
             }
             Keys[key] = handle;
+            PreviousReplicas.Remove(key);
         }
 
         public static int KeyedHandle(string key)
         {
             int handle;
             return key != null && Keys.TryGetValue(key, out handle) ? handle : 0;
+        }
+
+        internal static int LiveReplica(string key)
+        {
+            int handle = KeyedHandle(key);
+            if (handle == 0) return 0;
+            Site site = Find(handle);
+            if (site != null && !site.Replica) throw new InvalidOperationException("expected a guest replica");
+            if (site != null && GameBridge.Alive(site.Structure)) return handle;
+            if (site != null) Sites.Remove(site);
+            Keys.Remove(key);
+            return 0;
         }
 
         public static void Unkey(string key)
@@ -1260,6 +1313,7 @@ namespace IFZ.ModPack
             Sites.Clear();
             Retired.Clear();
             Keys.Clear();
+            PreviousReplicas.Clear();
             _nextHandle = 1;
             _materializationDepth = 0;
             _replicaBatchDepth = 0;

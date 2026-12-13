@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
@@ -33,6 +34,12 @@ namespace IFZ.ModPack
         bool TrySend(NetMessage message);
     }
 
+    // A large world frame can be making progress before TryReceive has a complete message.
+    internal interface INetReceiveProgress
+    {
+        int ReceiveRevision { get; }
+    }
+
     /// <summary>
     /// One TCP connection = one multiplayer link. Frames are
     /// [int32 big-endian length][byte type][payload] where length counts the
@@ -41,7 +48,7 @@ namespace IFZ.ModPack
     /// roles (host/client) use the same class - the only
     /// difference is who called Listen() and who called Connect().
     /// </summary>
-    public sealed class NetLink : INetLink, INetBackpressureLink
+    public sealed class NetLink : INetLink, INetBackpressureLink, INetReceiveProgress
     {
         public const int HeaderBytes = 5;               // int32 length + byte type
         public const int MaxFrameBytes = 8 * 1024 * 1024; // full snapshot headroom
@@ -60,7 +67,9 @@ namespace IFZ.ModPack
         private Thread _reader, _writer;
         private bool _writerStarted, _writeSignalDisposed;
         private readonly object _outboxGate = new object();
-        private readonly ConcurrentQueue<byte[]> _outbox = new ConcurrentQueue<byte[]>();
+        private readonly Queue<byte[]> _outbox = new Queue<byte[]>();
+        private readonly Queue<byte[]> _interactive = new Queue<byte[]>();
+        private const int MaxInteractiveBurst = 8;
         private readonly AutoResetEvent _outboxReady = new AutoResetEvent(false);
         private int _queuedOutboundFrames, _queuedOutboundBytes;
         private readonly ConcurrentQueue<NetMessage> _inbox = new ConcurrentQueue<NetMessage>();
@@ -71,7 +80,9 @@ namespace IFZ.ModPack
         private volatile bool _connected;
         private volatile bool _closing;
         private Timer _closeTimer;
-        private string _lastError = "";
+        private volatile string _lastError = "";
+        private volatile int _receiveRevision;
+        int INetReceiveProgress.ReceiveRevision { get { return _receiveRevision; } }
         private int _queuedMessages;
 
         // ---- heartbeat / latency ----
@@ -92,7 +103,22 @@ namespace IFZ.ModPack
         /// <summary>A reserved relay is not a guest until its first frame arrives.</summary>
         public bool HasPendingMessages { get { return !_inbox.IsEmpty; } }
 
-        public event Action<string> OnDropped;            // reason, raised once
+        private Action<string> _onDropped;
+        public event Action<string> OnDropped
+        {
+            add
+            {
+                // A dial or relay reader can fail before the Unity thread adopts the link.
+                string failure;
+                lock (_outboxGate)
+                {
+                    failure = _lastError;
+                    if (string.IsNullOrEmpty(failure)) { _onDropped += value; return; }
+                }
+                if (value != null) value(failure);
+            }
+            remove { lock (_outboxGate) _onDropped -= value; }
+        }
 
         // ------------------------------------------------------------ listen
 
@@ -305,7 +331,8 @@ namespace IFZ.ModPack
                 _closed = true;
                 _connected = false;
                 SignalWriterLocked();
-                h = OnDropped;
+                h = _onDropped;
+                _onDropped = null;
             }
             CloseTransport();
             if (discardInbox) ClearInbox();
@@ -415,8 +442,10 @@ namespace IFZ.ModPack
                         reserved = false;
                         return false;
                     }
-                    _outbox.Enqueue(frame);
-                    SignalWriterLocked();
+                    bool wake = _interactive.Count == 0 && _outbox.Count == 0;
+                    if (Interactive(msg.Type)) _interactive.Enqueue(frame);
+                    else _outbox.Enqueue(frame);
+                    if (wake) SignalWriterLocked();
                     reserved = false;
                 }
                 return true;
@@ -460,16 +489,45 @@ namespace IFZ.ModPack
             Interlocked.Add(ref _queuedOutboundBytes, -bytes);
         }
 
+        // Keep handshake traffic and player input ordered with other interactive
+        // messages. World frames and BaselineReady stay in the same FIFO as Bye.
+        private static bool Interactive(byte type)
+        {
+            return type == NetMsg.Hello || type == NetMsg.Welcome || type == NetMsg.IdentityChallenge
+                || type == NetMsg.IdentityProof || type == NetMsg.WorldReady || type == NetMsg.Command
+                || type == NetMsg.Ping || type == NetMsg.Pong || type == NetMsg.Chat
+                || type == NetMsg.ChatReceipt || type == NetMsg.CmdResult || type == NetMsg.SaveNotice;
+        }
+
+        private byte[] TakeFrameLocked(ref int burst)
+        {
+            if (_interactive.Count != 0 && (_outbox.Count == 0 || burst < MaxInteractiveBurst
+                || _outbox.Peek()[4] == NetMsg.Bye))
+            {
+                burst = _outbox.Count == 0 ? 0 : burst + 1;
+                return _interactive.Dequeue();
+            }
+            burst = 0;
+            return _outbox.Count == 0 ? null : _outbox.Dequeue();
+        }
+
         private void WriteLoop()
         {
+            int burst = 0;
             try
             {
                 while (!_closed)
                 {
                     byte[] frame;
-                    if (!_outbox.TryDequeue(out frame))
+                    bool closing;
+                    lock (_outboxGate)
                     {
-                        if (_closing)
+                        closing = _closing;
+                        frame = TakeFrameLocked(ref burst);
+                    }
+                    if (frame == null)
+                    {
+                        if (closing)
                         {
                             // FIN the sending side after Bye. Keep reading until the
                             // peer closes, so its in-flight heartbeat cannot cause an
@@ -491,24 +549,19 @@ namespace IFZ.ModPack
                         Fail("send: " + e.Message);
                         return;
                     }
-                    finally
-                    {
-                        Interlocked.Decrement(ref _queuedOutboundFrames);
-                        Interlocked.Add(ref _queuedOutboundBytes, -frame.Length);
-                    }
+                    finally { ReleaseOutbound(frame.Length); }
                 }
             }
             catch (ObjectDisposedException) { }
             catch (Exception e) { Fail("writer: " + e.Message); }
             finally
             {
-                byte[] pending;
-                while (_outbox.TryDequeue(out pending))
+                lock (_outboxGate)
                 {
-                    Interlocked.Decrement(ref _queuedOutboundFrames);
-                    Interlocked.Add(ref _queuedOutboundBytes, -pending.Length);
+                    while (_outbox.Count > 0) ReleaseOutbound(_outbox.Dequeue().Length);
+                    while (_interactive.Count > 0) ReleaseOutbound(_interactive.Dequeue().Length);
+                    DisposeWriterSignalLocked();
                 }
-                lock (_outboxGate) DisposeWriterSignalLocked();
             }
         }
 
@@ -580,6 +633,7 @@ namespace IFZ.ModPack
             {
                 int n = _stream.Read(buffer, offset, count - offset);
                 if (n <= 0) throw new IOException("peer closed the stream");
+                unchecked { _receiveRevision++; }
                 offset += n;
             }
         }
@@ -607,7 +661,7 @@ namespace IFZ.ModPack
             {
                 _pingCountdown = _pingInterval;
                 ushort id = ++_pingId;
-                _pings[id] = DateTime.UtcNow.Ticks;
+                _pings[id] = Stopwatch.GetTimestamp();
                 Send(NetMessage.Ping(id));
             }
         }
@@ -617,7 +671,7 @@ namespace IFZ.ModPack
         {
             long sent;
             if (!_pings.TryRemove(id, out sent)) return;
-            float ms = (float)(DateTime.UtcNow.Ticks - sent) / TimeSpan.TicksPerMillisecond;
+            float ms = (float)((Stopwatch.GetTimestamp() - sent) * 1000d / Stopwatch.Frequency);
             if (_rttMs < 0f) _rttMs = ms;
             else _rttMs = _rttMs * 0.8f + ms * 0.2f;
         }

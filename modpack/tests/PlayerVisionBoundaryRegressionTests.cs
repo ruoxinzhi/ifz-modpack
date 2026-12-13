@@ -29,6 +29,28 @@ internal static class PlayerVisionBoundaryRegressionTests
         public void EnableRenderer()
         { if (NetVision.RendererPrefix(this)) gameObject.SetActive(true); }
     }
+    private sealed class MapBuilding
+    {
+        public string GetId() { return "scouted-workshop"; }
+        public readonly MapPanels InfoPanelController = new MapPanels();
+    }
+    private sealed class MapPanels
+    {
+        public MapPanel CurrentDisplayedPanel;
+        public void ClearCurrentPanel(bool second) { if (!second) CurrentDisplayedPanel = null; }
+    }
+    private sealed class MapPanel
+    {
+        public MapBuilding Structure;
+        public bool Closed;
+        public void ClosePanel() { Closed = true; }
+    }
+    private sealed class MapIcon
+    {
+        public readonly MapBuilding _structure = new MapBuilding();
+        public readonly Display gameObject = new Display();
+        public void RefreshState() { gameObject.SetActive(true); NetVision.IconPostfix(this); }
+    }
     public sealed class Person : UnityEngine.Object
     {
         public static int IdentityReads, ViewReads;
@@ -135,7 +157,7 @@ internal static class PlayerVisionBoundaryRegressionTests
                 NetRoom.Add("p1", Session);
             }
         }
-        internal void AddSensor(string owner, float x)
+        internal Eye AddSensor(string owner, float x)
         {
             Type type = typeof(NetVision).GetNestedType("Sensor", BindingFlags.NonPublic);
             object sensor = Activator.CreateInstance(type), eye = new Eye(), source = new object();
@@ -143,6 +165,7 @@ internal static class PlayerVisionBoundaryRegressionTests
             type.GetField("Eye").SetValue(sensor, new WeakReference(eye));
             type.GetField("Source").SetValue(sensor, new WeakReference(source));
             typeof(NetVision).GetMethod("IndexSensor", Hidden).Invoke(null, new object[] { sensor, owner, new Vector3(x, 0, 0), 50f });
+            return (Eye)eye;
         }
         internal void Bind(Controller controller)
         {
@@ -178,7 +201,8 @@ internal static class PlayerVisionBoundaryRegressionTests
         Presentation(check); ConnectedPopulation(check); PartialMirror(check);
         BaselineTransport(check); ProtocolTransport(check); SynchronizingSight(check);
         ReplacedConnection(check); LoadingWorldBaseline(check); RepeatedBaselineMovement(check);
-        StructureRevealRouting(check);
+        StructureRevealRouting(check); StructureVisibilityChanges(check); VisibilityWithdrawal(check);
+        ReconnectVisibility(check);
         GroupRosterScale(check);
         YieldedMembershipChange(check);
         YieldedNativeRetirement(check, false);
@@ -551,6 +575,105 @@ internal static class PlayerVisionBoundaryRegressionTests
             check("Group sync scale: a single newly visible group baseline reads only that group's members",
                 selected.Count==1&&selected[0].Id=="membership-scale-7"&&Group.CharacterListReads==1&&Person.IdentityReads==200,
                 "selected="+selected.Count+" groupLists="+Group.CharacterListReads+" personIds="+Person.IdentityReads);
+        }
+    }
+
+    private static void StructureVisibilityChanges(Action<string, bool, string> check)
+    {
+        using (var fixture = new Fixture(true))
+        {
+            const string key = "scouted-workshop";
+            NetCoop.RegisterControlledStructure(key, "p2", 250f, 0f, null);
+            var eye = fixture.AddSensor("p1", 250f); eye.DetectionEnabled = false;
+            var previous = NetVision.SendRevealStructuresBaseline;
+            int reveals = 0;
+            NetVision.SendRevealStructuresBaseline = (session, keys) => {
+                if (!keys.Contains(key)) return;
+                reveals++; NetVision.NoteStructure("p1", key);
+                session.SendTo(NetCmd.EncBuildings(new List<BuildingOp> {
+                    new BuildingOp { Op = BuildingOp.OpAdopted, Key = key, DraftId = "workshop", Partial = .5f } }));
+            };
+            try
+            {
+                fixture.Session.SendTo(NetCmd.EncRoster(NetPeerRegistry.Snapshot(), NetPact.ExportPairs()));
+                NetVision.Tick(.1f); fixture.Link.Sent.Clear();
+                eye.DetectionEnabled = true; NetVision.Tick(.1f); NetVision.Tick(.1f);
+                fixture.Session.SendTo(NetCmd.EncBuildings(new List<BuildingOp> {
+                    new BuildingOp { Op = BuildingOp.OpAdopted, Key = key, DraftId = "workshop", Partial = 1f } }));
+                eye.DetectionEnabled = false; NetVision.Tick(.1f);
+                eye.DetectionEnabled = true; NetVision.Tick(.1f);
+                var owners = fixture.Link.Sent.Where(m => m.Type == NetMsg.Roster)
+                    .Select(m => NetCmd.DecRoster(m.Payload).Structures.ContainsKey(key)).ToList();
+                var copies = fixture.Link.Sent.Where(m => m.Type == NetMsg.Buildings)
+                    .SelectMany(m => NetCmd.DecBuildings(m.Payload)).ToList();
+                check("Scouting refreshes ownership on entry, loss and return without steady-state repeats",
+                    owners.SequenceEqual(new[] { true, false, true }) && reveals == 2,
+                    "rosters=" + string.Join(",", owners) + " reveals=" + reveals);
+                check("Scouting delivers the next adaptation of an already known building",
+                    copies.Any(b => b.Key == key && b.Partial == 1f), "updates=" + copies.Count);
+            }
+            finally { NetVision.SendRevealStructuresBaseline = previous; }
+        }
+    }
+
+    private static void VisibilityWithdrawal(Action<string, bool, string> check)
+    {
+        using (var fixture = new Fixture())
+        {
+            NetVision.FilterFor("p1", NetCmd.EncGroups(new List<GroupState> {
+                new GroupState { Id = "known", Members = 3, X = 15f } }));
+            var gone = NetVision.FilterFor("p1", NetCmd.EncGroups(new List<GroupState> {
+                new GroupState { Id = "known", X = 500f }, new GroupState { Id = "unknown", X = 500f } }));
+            var retired = NetCmd.DecGroups(gone.Payload);
+            check("Scouting retires a previously reported group outside sight without its hidden coordinates",
+                retired.Count == 1 && retired[0].Id == "known" && retired[0].Members == 0 && retired[0].X != 500f,
+                "retired=" + retired.Count);
+            Set(typeof(NetVision), "_hosting", (Func<bool>)(() => false));
+            var icon = new MapIcon();
+            var panel = new MapPanel { Structure = icon._structure };
+            icon._structure.InfoPanelController.CurrentDisplayedPanel = panel;
+            var shown = new NetCmd.RoomState(); shown.Structures[icon._structure.GetId()] = "p2";
+            NetVision.ReceiveStructureRoster(shown); icon.RefreshState();
+            NetVision.ReceiveStructureRoster(new NetCmd.RoomState()); icon.RefreshState();
+            bool hidden = !icon.gameObject.activeSelf && panel.Closed;
+            NetVision.ReceiveStructureRoster(shown);
+            check("Scouting withdraws the native icon and its open panel, restoring only the icon on return",
+                hidden && icon.gameObject.activeSelf && icon._structure.InfoPanelController.CurrentDisplayedPanel == null,
+                "hidden=" + hidden + " panelClosed=" + panel.Closed);
+        }
+    }
+
+    private static void ReconnectVisibility(Action<string, bool, string> check)
+    {
+        using (var fixture = new Fixture())
+        {
+            Set(typeof(NetVision), "_hosting", (Func<bool>)(() => false));
+            var icon = new MapIcon();
+            var panel = new MapPanel { Structure = icon._structure };
+            icon._structure.InfoPanelController.CurrentDisplayedPanel = panel;
+            var shown = new NetCmd.RoomState(); shown.Structures[icon._structure.GetId()] = "p2";
+            NetVision.ReceiveStructureRoster(shown); icon.RefreshState();
+            var group = new Group { Id = "local-group" };
+            NetVision.Receive(new NetMessage(NetMsg.SightState, new NetWriter().I32(8).U16(1).Text("host-group").Build()));
+            NetVision.NoteGroup("host-group", group);
+            object oldRecovery = Field(typeof(NetPatches), "_guestRecovery");
+            try
+            {
+                Set(typeof(NetPatches), "_guestRecovery", true);
+                typeof(NetPatches).GetMethod("ResetRoomTransient", Hidden).Invoke(null, new object[] { false });
+                bool retained = NetVision.Visible(group) && icon.gameObject.activeSelf;
+                NetVision.ReceiveStructureRoster(new NetCmd.RoomState());
+                NetVision.Receive(new NetMessage(NetMsg.SightState, new NetWriter().I32(1).U16(0).Build()));
+                check("Scouting reconnect: first new roster and sight retract stale native displays in the retained city",
+                    retained && !group.Pointer.Shown && panel.Closed && !icon.gameObject.activeSelf,
+                    "retained=" + retained + " pointer=" + group.Pointer.Shown + " closed=" + panel.Closed);
+                Set(typeof(NetPatches), "_guestRecovery", false);
+                typeof(NetPatches).GetMethod("ResetRoomTransient", Hidden).Invoke(null, new object[] { true });
+                icon.RefreshState();
+                check("Scouting reconnect: leaving the city releases previously hidden icons and pointers",
+                    icon.gameObject.activeSelf && group.Pointer.Shown, "pointer=" + group.Pointer.Shown);
+            }
+            finally { Set(typeof(NetPatches), "_guestRecovery", oldRecovery); }
         }
     }
 

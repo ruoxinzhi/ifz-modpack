@@ -53,7 +53,15 @@ namespace IFZ.ModPack
         private static readonly Dictionary<string, float> LastSentAt = new Dictionary<string, float>();
         private static readonly Dictionary<string, object> LastSentCharacters = new Dictionary<string, object>();
         private static readonly Dictionary<string, UnitState> Pending = new Dictionary<string, UnitState>();
+        private static int _pendingCursor;
         private static readonly Dictionary<string, bool> Roles = new Dictionary<string, bool>();
+        private static readonly Newtonsoft.Json.JsonSerializerSettings SafeCharacterJsonSettings =
+            new Newtonsoft.Json.JsonSerializerSettings
+            {
+                MaxDepth = 64,
+                TypeNameHandling = Newtonsoft.Json.TypeNameHandling.None,
+                ReferenceLoopHandling = Newtonsoft.Json.ReferenceLoopHandling.Ignore
+            };
         private static readonly List<object> RosterCache = new List<object>();
         private static readonly List<object> CombatRosterCache = new List<object>();
         private static readonly List<object> GatherCache = new List<object>();
@@ -172,7 +180,7 @@ namespace IFZ.ModPack
             _bound = false;
             ClearCombatGroups();
             Index.Clear();
-            Definitions.Clear(); Pending.Clear();
+            Definitions.Clear(); Pending.Clear(); _pendingCursor = 0;
             LastSentState.Clear(); LastSentAt.Clear();
             LastSentCharacters.Clear();
             Roles.Clear();
@@ -354,7 +362,7 @@ namespace IFZ.ModPack
                     || ShouldRefreshDefinition(now, last, DefinitionRefreshSeconds, false))
                 {
                     object data = GameBridge.Member(character, "CharacterInfo");
-                    if (data != null) info = Newtonsoft.Json.JsonConvert.SerializeObject(data);
+                    if (data != null) info = Newtonsoft.Json.JsonConvert.SerializeObject(data, SafeCharacterJsonSettings);
                 }
                 return new UnitState { Id = id, X = x, Z = z, Owner = NetPopulation.OwnerOf(character),
                     Info = info, Soldier = Convert.ToBoolean(GameBridge.Member(character, "IsSoldier") ?? false) };
@@ -410,11 +418,12 @@ namespace IFZ.ModPack
                     if (!string.IsNullOrEmpty(state.Info)) Pending[state.Id] = state;
                     if (!Pending.TryGetValue(state.Id, out definition)) definition = state;
                     definition.X = state.X; definition.Z = state.Z;
+                    definition.Owner = state.Owner; definition.Soldier = state.Soldier;
                     character = Spawn == null || string.IsNullOrEmpty(definition.Info) ? null : Spawn(definition);
                     if (!GameBridge.Alive(character)) { _missing++; continue; }
                     Index[state.Id] = character;
-                    Pending.Remove(state.Id);
                 }
+                Pending.Remove(state.Id);
                 if (!string.IsNullOrEmpty(state.Owner)) NetPopulation.Bind(character, state.Owner);
                 bool previousRole;
                 if (!Roles.TryGetValue(state.Id, out previousRole))
@@ -439,10 +448,7 @@ namespace IFZ.ModPack
         public static void ApplyPending()
         {
             if (Pending.Count == 0) return;
-            var batch = new List<UnitState>();
-            foreach (UnitState state in Pending.Values)
-            { batch.Add(state); if (batch.Count >= MaxPerTick) break; }
-            Apply(batch);
+            Apply(NetSync.PendingBatch(Pending, MaxPerTick, ref _pendingCursor));
         }
 
         private static bool WritePosition(object character, float x, float z)

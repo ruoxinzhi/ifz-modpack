@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Threading.Tasks;
 using UnityEngine;
 
 namespace IFZ.ModPack
@@ -83,8 +84,18 @@ namespace IFZ.ModPack
         private static bool _syncSeeded;
         private static List<WorldBuilding> _baseSnapshot;   // world as it was when we started hosting
         private static List<WorldBuilding> _lastSnapshot;   // last diffed state
+        internal static IReadOnlyList<WorldBuilding> CurrentBuildings { get { return _lastSnapshot; } }
         // Building ops the per-message cap pushed out; owed to the peers next tick.
         private static readonly List<BuildingOp> _carriedOps = new List<BuildingOp>();
+        private sealed class PendingBuilding
+        {
+            public BuildingOp Update;
+            public int Retries;
+        }
+        private static readonly Dictionary<string, PendingBuilding> _pendingBuildings =
+            new Dictionary<string, PendingBuilding>(StringComparer.Ordinal);
+        private static int _buildingCursor;
+        private static float _buildingRetryClock;
         private static float _slowClock;
         private static readonly Dictionary<string, NetCmd.SlowState> _lastSlowByOwner =
             new Dictionary<string, NetCmd.SlowState>();
@@ -108,6 +119,7 @@ namespace IFZ.ModPack
         // 服务端本来就保留断线席位（NetPeerRegistry），缺的只是客户端这一半。
         private const int MaxReconnectTries = 3;
         private static bool _reconnectAllowed;
+        private static bool _retryRelayNext;
         private static string _reconnectReason = "";
         // ---- 断线宽限 ----
         // 客人掉线时不能立刻拆他的基地：他九十秒内可能自己接回来，那时座位、
@@ -131,6 +143,7 @@ namespace IFZ.ModPack
         private static GuestCityLoad _guestCityLoad;
         // A detached native load still owns its scene until gameplay can start.
         private static bool _guestScenePending;
+        private static float _guestSceneDeadline;
         private const float CityTransitionTimeout = 30f, CityStartTimeout = 10f,
             CityLoadTimeout = NetSession.WorldLoadTimeoutSec;
         private static float _detachedUntil;
@@ -189,7 +202,7 @@ namespace IFZ.ModPack
             if (_guestRecovery) return "原联机世界已暂停。请先离开联机或回主菜单，再选择房间。";
             if (_hosting || NetServer.Running)
                 return "你已经在主持房间。请先离开联机，再切换房间；新游戏或另一存档才有独立进度。";
-            if (_session != null || _reconnectAllowed)
+            if (_pendingSession == NetMenuConfig.RoleJoin || _session != null || _reconnectAllowed)
                 return "你已经在连接或加入房间。请先离开联机或取消重连，再选择其他房间。";
             return null;
         }
@@ -207,6 +220,19 @@ namespace IFZ.ModPack
         }
 
         // ----------------------------------------------------------- apply
+
+        internal static bool TryApplyMenuSettings(Dictionary<string, object> changes)
+        {
+            if (!_applied || _s == null || !_s.Enabled || !(bool)changes["Enabled"]) return false;
+            // _s is the runner's live Multiplayer section. Only update keys committed by this form.
+            _s.Port = (int)changes["Port"];
+            object value;
+            if (changes.TryGetValue("HostIp", out value)) _s.HostIp = (string)value;
+            if (changes.TryGetValue("PlayerName", out value)) _s.PlayerName = (string)value;
+            if (changes.TryGetValue("RoomName", out value)) _s.RoomName = (string)value;
+            if (changes.TryGetValue("LobbyEnabled", out value)) _s.LobbyEnabled = (bool)value;
+            return true;
+        }
 
         public static int Apply(ModPackConfig cfg)
         {
@@ -265,6 +291,11 @@ namespace IFZ.ModPack
             {
                 Issue(NetCmd.EncAdopt(draftId, nx, nz, NextId()));
             };
+            NetNative.OrderAdoptRequest = delegate(string draftId, float nx, float nz)
+            {
+                ushort request = NextId();
+                return Issue(NetCmd.EncAdopt(draftId, nx, nz, request)) ? request : (ushort)0;
+            };
             NetNative.OrderPartial = delegate(string draftId, string buildingId,
                                               bool horizontal, float share, bool extra)
             {
@@ -274,6 +305,13 @@ namespace IFZ.ModPack
             NetNative.OrderPartialGeometry = delegate(string draftId, string buildingId,
                 bool horizontal, float share, bool extra, float length, float rotation)
             { Issue(NetCmd.EncPartialAdapt(draftId, buildingId, horizontal, share, extra, NextId(), length, rotation)); };
+            NetNative.OrderPartialRequest = delegate(string draftId, string buildingId,
+                bool horizontal, float share, bool extra, float length, float rotation)
+            {
+                ushort request = NextId();
+                return Issue(NetCmd.EncPartialAdapt(draftId, buildingId, horizontal, share, extra, request, length, rotation))
+                    ? request : (ushort)0;
+            };
             NetNative.RegisterLocal = delegate(object structure, string draftId,
                                               string kind, float nx, float nz)
             {
@@ -448,7 +486,7 @@ namespace IFZ.ModPack
                 if (ConnectionPending)
                 {
                     if (_reconnectAllowed && _session == null)
-                        return "正在等待重连房主，可以取消连接。";
+                        return _guestScenePending ? LoadingBeforeReconnect : "正在等待重连房主，可以取消连接。";
                     return _session != null && _session.Active ? "正在加载城市和同步世界，请稍等…"
                         : "正在连接房主，可以取消加入。";
                 }
@@ -615,15 +653,14 @@ namespace IFZ.ModPack
                     return _lobbyReg.Code;
                 // No lobby lease: the relay code works even when the guest has no Steam,
                 // which a Steam id does not.
-                if (!string.IsNullOrEmpty(_relayCode)) return _relayCode;
+                if (RelayReady()) return _relayCode;
                 // A Steam id is still a zero-config address. ip:port only works when the
                 // host is reachable, which most home connections are not.
                 string steamId = SteamP2P.MyId;
                 if (!string.IsNullOrEmpty(steamId)) return steamId;
                 string ip = _hostLanAddress;
-                if (string.IsNullOrEmpty(ip)) ip = _s == null ? "" : _s.HostIp;
                 if (string.IsNullOrEmpty(ip) || ip == "127.0.0.1") return "";
-                return ip + ":" + (_s == null ? 7777 : _s.Port);
+                return ip + ":" + (_hostPort > 0 ? _hostPort : _s == null ? 7777 : _s.Port);
             };
             NetMenus.CopyRoomCode = delegate
             {
@@ -635,7 +672,7 @@ namespace IFZ.ModPack
                     return;
                 }
                 if (CopyToClipboard(text))
-                    PushNotice(CopiedInviteHint(text, _lobbyReg != null && text == _lobbyReg.Code), 10f);
+                    PushNotice(CopiedInviteHint(text, IsDirectoryInvite(text)), 10f);
                 else Refuse("未能写入剪贴板。请手动分享邀请：" + text, 10f);
             };
             NetMenus.ScoreLine = delegate { return _hosting ? NetWar.ScoreLine() : _remoteWarLine ?? "战功：等待房主同步"; };
@@ -914,7 +951,7 @@ namespace IFZ.ModPack
             };
             int pvpHooks = NetPvp.Apply();
             int viewHooks = NetPlayerView.Apply(delegate { return _mySeat; }, delegate { return SessionActive; });
-            NetVision.Apply(delegate { return _mySeat; }, delegate { return SessionActive; }, delegate { return _hosting; });
+            NetVision.Apply(delegate { return _mySeat; }, delegate { return SessionActive || _guestReadySent || _guestRecovery; }, delegate { return _hosting; });
             NetVision.SendRevealBaseline = SendRevealedGroups;
             NetVision.SendRevealStructuresBaseline = SendRevealedStructures;
 
@@ -1045,8 +1082,6 @@ namespace IFZ.ModPack
             NetMenus.MilestoneLine = null;
             NetMenus.RoomCode = null;
             NetMenus.CopyRoomCode = null;
-            NetMenus.RoomCode = null;
-            NetMenus.CopyRoomCode = null;
             NetMenus.ScoreLine = null;
             NetMenus.GiftFood = null;
             NetMenus.GiftAmmo = null;
@@ -1083,6 +1118,7 @@ namespace IFZ.ModPack
             NetInputGuard.Restricted = null;
             NetInputGuard.CanSend = null;
             NetPredict.Reset();
+            ResetBuildingRetries();
             _lastSnapshot = null;
             _baseSnapshot = null;
             _syncSeeded = false;
@@ -1205,7 +1241,17 @@ namespace IFZ.ModPack
             MenuInject.TickPlace();
             NetMenus.Tick(Time.unscaledDeltaTime);
             NetSelfTest.Tick(Time.unscaledDeltaTime);
-            if (!_applied || _s == null) return;
+            if (!_applied || _s == null)
+            {
+                if (_pendingSession != null)
+                {
+                    CancelPendingSession();
+                    NetMenuConfig.ClearLobbySelection();
+                    ModPackHud.SetNetLine("");
+                    ShowJoinFailure("联机模块未能启动，请检查游戏与 Mod 版本后重试。");
+                }
+                return;
+            }
             try { TickInner(); }
             catch (Exception e) { ModPackLog.Warn("net tick: " + e.Message); }
         }
@@ -1228,9 +1274,7 @@ namespace IFZ.ModPack
         {
             if (!CanAcceptHostSession())
             { session.RefuseAdmission("room connection limit"); return false; }
-            for (int i = _hostSessions.Count - 1; i >= 0; i--)
-                if (_hostSessions[i].Phase == NetPhase.Idle || _hostSessions[i].Phase == NetPhase.Dropped)
-                    _hostSessions.RemoveAt(i);
+            // Dropped connections still own their seat until the posted HandlePeerLeft runs.
             _hostSessions.Add(session);
             if (_session == null) _session = session;
             return true;
@@ -1264,6 +1308,17 @@ namespace IFZ.ModPack
         private static void ServiceReconnect()
         {
             if (!_reconnectAllowed || _hosting) return;
+            if (_guestScenePending)
+            {
+                // The native loader cannot be cancelled. Reuse its verified scene once it finishes.
+                if (Time.unscaledTime >= _guestSceneDeadline)
+                {
+                    _reconnectAllowed = false;
+                    _retryRelayNext = false;
+                    PushStatus("城市加载超时，已停止重连。请回主菜单重新加入。", 30f);
+                }
+                return;
+            }
             if (_session != null)
             {
                 if (!_session.Active || !_session.WorldSynchronized) return;
@@ -1281,6 +1336,7 @@ namespace IFZ.ModPack
             if (_reconnectTries >= MaxReconnectTries)
             {
                 _reconnectAllowed = false;
+                _retryRelayNext = false;
                 ModPackHud.SetNetLine("");
                 ModPackLog.Warn("reconnect gave up after " + _reconnectTries + " tries");
                 if (!TryReturnToTitleLobby("重试后仍连不上房主。请确认房间仍开放，或用房主发来的中转码重试。"))
@@ -1443,9 +1499,6 @@ namespace IFZ.ModPack
                     }
                 }
                 NetPerf.End("围攻");
-                NetPerf.Begin();
-                NetRegions.Tick(GameBridge.Day * 24 + GameBridge.Hour);
-                NetPerf.End("辖区");
                 if (NetBases.All.Count > 0 && NetBases.AliveCount == 0)
                     ModPackLog.Warn("all bases lost");
                 NetHeadquarters.Tick();
@@ -1461,6 +1514,7 @@ namespace IFZ.ModPack
                     NetUnits.Unbind(); NetUnits.Bind();
                     NetGroups.Reset(); NetGroups.Bind(); NetHorde.Bind();
                     NetHorde.BeginBaseline();
+                    NetBuild.BeginReplicaBaseline();
                     _session.SendTo(new NetMessage(NetMsg.WorldReady, new byte[0]));
                     _guestReadySent = true;
                     ModPackLog.Info("guest world ready | requesting authoritative baseline | clock=" + NetClock.Bound);
@@ -1538,7 +1592,7 @@ namespace IFZ.ModPack
             _rebindClock = 0f;
             if (!GameStarted()) return;
             if (NetTreasury.Native && NetCatalogue.Count > 0
-                && NetBuild.Bound && NetLabor.Bound && NetClock.Bound) return;
+                && NetBuild.Bound && NetAdopt.Bound && NetLabor.Bound && NetClock.Bound) return;
 
             ModPackLog.Info("rebinding world spines: purse="
                             + (NetTreasury.Native ? "native" : NetTreasury.Unavailable)
@@ -1547,6 +1601,7 @@ namespace IFZ.ModPack
             if (!NetTreasury.Native) NetTreasury.Bind();
             if (NetCatalogue.Count == 0) NetCatalogue.Load();
             if (!NetBuild.Bound) NetBuild.Bind();
+            if (!NetAdopt.Bound) NetAdopt.Bind();
             if (!NetLabor.Bound) NetLabor.Bind();
             if (!NetClock.Bound) NetClock.Bind();
             ModPackLog.Info("rebound | purse="
@@ -1721,16 +1776,22 @@ namespace IFZ.ModPack
             return true;
         }
 
+        private const string LoadingBeforeReconnect = "连接已中断，城市加载完成后自动重连。";
+
         internal static string ConnectionStageLine()
         {
             if (_hosting) return "房间已开放，等待其他玩家加入。";
             if (_guestRecovery && !_reconnectAllowed) return "连接已中断，当前世界已暂停。请回主菜单重新加入。";
+            if (_guestScenePending && _reconnectAllowed) return LoadingBeforeReconnect;
             if (_session == null) return _reconnectAllowed ? "正在等待重连房主。" : "正在建立与房主的连接。";
+            if (_session.Phase == NetPhase.Idle) return "正在查找并连接房主的中转线路。";
             if (_session.AwaitingRoomApproval) return "已找到房间，等待你确认房间信息。";
             if (_session.Phase == NetPhase.Linking) return "正在建立连接。";
             if (_session.Phase == NetPhase.Handshaking) return "连接已建立，正在核对身份与版本。";
             if (_session.Phase == NetPhase.Dropped) return "连接已断开。";
             if (_session.CityOffered && !_guestReadySent) return "身份已确认，正在加载房主的城市。";
+            if (!_session.WorldSynchronized && _pendingBuildings.Count > 0)
+                return "正在还原建筑，还剩 " + _pendingBuildings.Count + " 处。";
             if (!_session.WorldSynchronized) return "城市已加载，正在接收房主的初始世界状态。";
             if (NetHeadquarters.Pending) return "世界已同步，正在等待房主确认你的总部。";
             return NetBases.Of(_mySeat) == null ? "世界已同步，请选择并确认自己的总部。" : "总部已确认，已进入房间。";
@@ -1836,6 +1897,7 @@ namespace IFZ.ModPack
                 PendingOrder pending = _pendingOrders[id];
                 _pendingOrders.Remove(id);
                 if (pending.Kind == NetCmd.FactionDecision) NetGameplay.CommandResult(false);
+                NetNative.OnAdoptResult(id, false);
                 NetHeadquarters.OnResult(id, false, "尚未收到房主确认，请核对同步后的总部状态。");
             }
             if (visible) PushNotice("尚未收到房主的操作结果，请核对同步后的状态；不要重复提交扣费操作。", 12f);
@@ -1934,8 +1996,6 @@ namespace IFZ.ModPack
         private static int _hostCityTx, _hostCityTy, _hostCityZoom;
         private static string _hostLanAddress = "";
         // 中继座位：每台大厅各预留一组隧道，一条隧道只服务一个客人。
-        // 两台各 4 个座位 = 8 条，配合 MaxPeers=8（含房主）刚好够 7 个客人，
-        // 多出来的一条是冗余：某台掉线时客人有地方可去。
         private sealed class RelaySeat
         {
             public string Url = "";
@@ -1944,6 +2004,7 @@ namespace IFZ.ModPack
             public float RetryAt;
         }
         private static readonly List<RelaySeat> _relaySeats = new List<RelaySeat>();
+        private static readonly Dictionary<string, int> _relayFailStreak = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         /// <summary>每台服务器预留几个客人座位，和服务端的 IFZ_RELAY_SEATS 对齐。</summary>
         private const int RelaySeatsPerServer = 7;
         /// <summary>
@@ -1952,6 +2013,14 @@ namespace IFZ.ModPack
         /// </summary>
         private const int RelayMaxLobbies = 3;
         private static string _relayCode = "";
+
+        private static bool RelayReady()
+        {
+            if (string.IsNullOrEmpty(_relayCode)) return false;
+            foreach (RelaySeat seat in _relaySeats)
+                if (!seat.Bound && seat.Link != null && seat.Link.Connected && !seat.Link.HasPendingMessages) return true;
+            return false;
+        }
 
         private static void HostRoom()
         {
@@ -1980,8 +2049,13 @@ namespace IFZ.ModPack
             }
             // Commit game state only after the fallible listener acquisition succeeds.
             ResetRoomTransient();
+            GameBridge.ClearResolveCache();
+            NetUnits.Unbind(); NetUnits.Bind();
+            NetGroups.Reset(); NetGroups.Bind();
+            NetCombat.Bind();
             NetMenuConfig.ClearLobbySelection();
             _joinWorldId = _joinRoomId = _joinRelayCode = "";
+            SteamBridge.RetryUnavailable();
             string myName = string.IsNullOrEmpty(_s.PlayerName) ? "房主" : _s.PlayerName;
             NetPeer hostSeat = NetPeerRegistry.StartHost(myName, SteamBridge.Identity(AssetDir()));
             _mySeat = hostSeat == null ? "p0" : hostSeat.Owner;
@@ -2022,22 +2096,8 @@ namespace IFZ.ModPack
             // 把房间登记到联机大厅：朋友不用问 IP，搜房间名或房间号就能找到。
             LobbyRegister();
 
-            bool steamReady = SteamP2P.Available;
-            bool relayReady = !string.IsNullOrEmpty(_relayCode);
-            if (_lobbyReg == null)
-                PushNotice(relayReady
-                    ? "房间开好了：把中转码 " + _relayCode
-                      + " 发给朋友（最多 8 人，不用你开端口）"
-                    : (steamReady
-                        ? "房间开好了：把 Steam 号 " + SteamP2P.MyId
-                          + " 发给朋友（Steam 直连，不用你开端口）"
-                        : "房间开好了：端口 " + _s.Port
-                          + " · 把 IP 和端口发给朋友（大厅暂时没连上）"), 15f);
-            else
-                PushNotice("房间开好了：房间号 " + _lobbyReg.Code
-                    + (steamReady ? " · 朋友搜这个号就行（Steam 直连，不用你开端口）"
-                        : relayReady ? " · 朋友搜这个号就行（最多 8 人，可走服务器中转）"
-                            : " · 让朋友在联机大厅搜这个号或房间名"), 15f);
+            PushNotice("房间已开放，正在准备联机邀请。" + (SteamP2P.Available
+                ? "也可用 Steam ID 加入：" + SteamP2P.MyId : "局域网端口：" + _hostPort), 12f);
         }
 
         /// <summary>
@@ -2053,92 +2113,90 @@ namespace IFZ.ModPack
             ForgetLobbyLeases(previousLeases, previousHeartbeat);
             if (_s == null || !_hosting) return;
             bool publish = _s.LobbyEnabled;
-            string name = _s.RoomName;
-            if (string.IsNullOrEmpty(name)) name = PlayerLabelForRoom();
-            if (string.IsNullOrEmpty(name)) name = "IFZ 房间";
+            string name = PlayerLabelForRoom();
             List<string> urls = publish ? MenuInject.LobbyUrls() : new List<string>();
+            NetLobby.PreferResponsive(urls);
             int generation = _roomGeneration, port = _s.Port, players = NetPeerRegistry.ActiveCount;
-            string city = CityName(), steam = SteamP2P.MyId, relay = _relayCode;
+            string city = CityName(), steam = SteamP2P.MyId, relay = RelayReady() ? _relayCode : "";
             string worldId = NetCoop.WorldId, roomId = _roomId;
             System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
                 string ip = LanAddress();
-                var leases = new List<NetLobby.Lease>();
-                NetLobby.Registration first = null;
-                for (int i = 0; i < urls.Count; i++)
-                {
-                    if (System.Threading.Volatile.Read(ref _roomGeneration) != generation) break;
-                    NetLobby.Registration reg = NetLobby.Register(urls[i], name, port,
-                        city, players, ip, steam, relay, worldId, roomId);
-                    if (reg == null)
-                    {
-                        // 一台挂掉不拦着开房：另一台还在列表里，局域网和手动 IP 也还能用。
-                        ModPackLog.Warn("lobby register failed at " + urls[i]);
-                        continue;
-                    }
-                    leases.Add(new NetLobby.Lease(urls[i], reg.Code, reg.Token)
-                    {
-                        Name = name, City = city, Ip = reg.Ip, Port = reg.Port,
-                        SteamId = steam, Relay = relay, WorldId = worldId, RoomId = roomId,
-                        Players = players
-                    });
-                    if (first == null) first = reg;
-                    ModPackLog.Info("lobby registered at " + urls[i] + " | code=" + reg.Code);
-                }
                 NetPatches.Post(delegate
                 {
-                    if (generation != _roomGeneration || !_hosting)
+                    if (generation == _roomGeneration && _hosting) _hostLanAddress = ip;
+                });
+                int remaining = urls.Count;
+                for (int i = 0; i < urls.Count; i++)
+                {
+                    int idx = i;
+                    System.Threading.ThreadPool.QueueUserWorkItem(delegate
                     {
-                        ForgetLobbyLeases(leases);
-                        return;
-                    }
-                    _hostLanAddress = ip;
-                    if (!publish) return;
-                    if (leases.Count == 0)
-                    {
-                        ModPackLog.Warn("no lobby accepted the room; LAN and manual IP still work");
-                        PushNotice("房间已开，但大厅暂时连不上。朋友仍可用中转码、Steam 号或局域网地址加入。", 12f);
-                        return;
-                    }
-                    _lobbyLeases.AddRange(leases); _lobbyReg = first;
-                    NetLobby.StartHeartbeat(_lobbyLeases,
-                        delegate { return NetPeerRegistry.ActiveCount; },
-                        delegate(NetLobby.Lease lease, NetLobby.Registration renewed)
+                        if (System.Threading.Volatile.Read(ref _roomGeneration) != generation) return;
+                        var lease = new NetLobby.Lease
                         {
-                            NetPatches.Post(delegate
+                            Url = urls[idx], Name = name, City = city, Ip = ip, Port = port, Players = players,
+                            SteamId = steam, Relay = relay, WorldId = worldId, RoomId = roomId
+                        };
+                        NetLobby.Registration reg;
+                        if (!NetLobby.HeartbeatOrRecover(lease, players, out reg))
+                            ModPackLog.Warn("lobby register failed at " + lease.Url);
+                        NetPatches.Post(delegate
+                        {
+                            if (generation != _roomGeneration || !_hosting)
                             {
-                                if (generation != _roomGeneration || !_hosting || !_lobbyLeases.Contains(lease)) return;
-                                if (_lobbyLeases.Count > 0 && ReferenceEquals(_lobbyLeases[0], lease))
-                                {
-                                    _lobbyReg = renewed;
-                                    SetMenuRoomCode(renewed.Code);
-                                    PushNotice("大厅房间号已恢复：" + renewed.Code, 8f);
-                                }
-                                else PushNotice("一台大厅租约已恢复，原房间列表可继续使用。", 8f);
+                                if (lease.Registered) ForgetLobbyLeases(new List<NetLobby.Lease> { lease });
+                                return;
+                            }
+                            int position = _lobbyLeases.FindIndex(item => urls.IndexOf(item.Url) > idx);
+                            if (position < 0) position = _lobbyLeases.Count;
+                            _lobbyLeases.Insert(position, lease);
+                            // A slow directory must not delay publishing a newly ready relay on a live one.
+                            if (_lobbyLeases.Count == 1)
+                                NetLobby.StartHeartbeat(_lobbyLeases, delegate { return NetPeerRegistry.ActiveCount; },
+                                    onAvailable: (live, checkedCount) => NetPatches.Post(delegate
+                                    {
+                                        if (generation != _roomGeneration || !_hosting || !_lobbyLeases.Contains(lease)) return;
+                                        if (checkedCount != _lobbyLeases.Count) return;
+                                        if (_lobbyReg != null && live.Exists(r => r.Code == _lobbyReg.Code)) return;
+                                        SetLobbyInvite(live.Count == 0 ? null : live[0]);
+                                    }));
+                            else NetLobby.AddHeartbeatLease(lease, position);
+                            NetLobby.UpdatePlayers(NetPeerRegistry.ActiveCount);
+                            NetLobby.UpdateRelay(RelayReady() ? _relayCode : "");
+                            if (_lobbyReg == null && reg != null) SetLobbyInvite(reg);
+                            if (--remaining != 0) return;
+                            if (_lobbyReg == null)
+                                PushNotice("房间已开，大厅暂时连不上。将自动重试登记。", 12f);
+                            else Telemetry.Event("lobby", "register.ok", delegate(Newtonsoft.Json.Linq.JObject f)
+                            {
+                                f["lobbies"] = _lobbyLeases.FindAll(l => l.Registered).Count;
+                                f["code_len"] = _lobbyReg.Code.Length;
                             });
                         });
-                    SetMenuRoomCode(_lobbyReg.Code);
-                    PushNotice("房间已登记：朋友搜索房间号 " + _lobbyReg.Code + " 或房间名即可加入。", 12f);
-                    Telemetry.Event("lobby", "register.ok", delegate(Newtonsoft.Json.Linq.JObject f)
-                    {
-                        f["lobbies"] = _lobbyLeases.Count;
-                        f["code_len"] = _lobbyReg.Code.Length;
                     });
-                });
+                }
             });
         }
 
+        private static void SetLobbyInvite(NetLobby.Registration reg)
+        {
+            _lobbyReg = reg;
+            SetMenuRoomCode(reg == null ? "" : reg.Code);
+            if (reg != null) PushNotice("房间已登记，朋友搜索房间号 " + reg.Code + " 或房间名即可加入。", 12f);
+        }
+
         /// <summary>
-        /// 开房时按配置里的每一台大厅各预留一组座位隧道（每台 4 个）。
-        /// 两台一起跑就是 8 条，配合 MaxPeers=8 能带 7 个客人；
+        /// 开房时按配置里的每一台大厅各预留一组座位隧道。
         /// 没有 Steam、房主也不能开端口时，这是唯一的联机路径。失败只写日志。
         /// </summary>
         private static void OpenRelay()
         {
             if (string.IsNullOrEmpty(_relayCode)) _relayCode = NewRelayCode();
             List<string> urls = MenuInject.LobbyUrls();
-            int opened = 0;
-            for (int u = 0; u < urls.Count && u < RelayMaxLobbies; u++)
+            NetLobby.PreferResponsive(urls);
+            int opened = 0, relayHosts = 0;
+            for (int u = 0; u < urls.Count && relayHosts < RelayMaxLobbies; u++)
             {
                 string host;
                 int port;
@@ -2148,6 +2206,7 @@ namespace IFZ.ModPack
                     ModPackLog.Warn("relay: cannot parse lobby url " + urls[u]);
                     continue;
                 }
+                relayHosts++;
                 for (int i = 0; i < RelaySeatsPerServer; i++)
                 {
                     RelaySeat seat = new RelaySeat();
@@ -2196,45 +2255,82 @@ namespace IFZ.ModPack
             return !string.IsNullOrEmpty(host) && port > 0 && port <= 65535;
         }
 
-        /// <summary>
-        /// 给中转目标排序：空位多的优先，同空位按往返快的优先。
-        /// 空位查询本身就是一次小 HTTP 请求，它的耗时天然就是这台大厅的往返时间，
-        /// 不用额外 ping。查不到的（-1）排到最后但仍然会试一次，这样即使某台
-        /// 服务端版本老、没有 /api/relay，中转也不会整条失效。
-        /// </summary>
-        private static List<string> RankRelayHosts(string code, List<string> urls, Func<bool> cancelled)
+        private sealed class RelayCandidate
         {
-            int n = urls.Count;
-            string[] target = new string[n];
-            int[] free = new int[n];
-            long[] rtt = new long[n];
-            for (int i = 0; i < n; i++)
+            internal string Url;
+            internal int Index, Free = -1, Ping = int.MaxValue;
+            internal bool Cooling;
+            internal Task<NetLobby.RelayHint> Probe;
+            internal int Tier { get { return Free > 0 ? 0 : Cooling ? 3 : Free < 0 ? 1 : 2; } }
+
+            internal static int Compare(RelayCandidate a, RelayCandidate b)
             {
-                if (cancelled()) return new List<string>();
-                target[i] = urls[i];
-                long t0 = DateTime.UtcNow.Ticks;
-                free[i] = NetLobby.RelaySeats(urls[i], code);
-                rtt[i] = (DateTime.UtcNow.Ticks - t0) / TimeSpan.TicksPerMillisecond;
+                int order = a.Tier.CompareTo(b.Tier);
+                if (order == 0) order = a.Ping.CompareTo(b.Ping);
+                if (order == 0) order = b.Free.CompareTo(a.Free);
+                return order != 0 ? order : a.Index.CompareTo(b.Index);
             }
-            // 插入排序：n 就是服务器台数（个位数），没必要上通用排序。
-            for (int i = 1; i < n; i++)
+        }
+
+        private static IEnumerable<string> RankRelayHosts(string code, List<string> urls, NetLobby.Room selected, Func<bool> cancelled)
+        {
+            var candidates = new List<RelayCandidate>(urls.Count);
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            foreach (string url in urls)
             {
-                for (int j = i; j > 0; j--)
+                var node = new RelayCandidate { Url = url, Index = candidates.Count, Cooling = NetLobby.Deprioritized(url) };
+                NetLobby.RelayHint hint;
+                if (!node.Cooling && selected != null && selected.Relay == code && selected.RelayHints != null
+                    && selected.RelayHints.TryGetValue(url, out hint)
+                    && now - hint.At < 10L * System.Diagnostics.Stopwatch.Frequency)
                 {
-                    bool better = free[j] > free[j - 1]
-                                  || (free[j] == free[j - 1] && rtt[j] < rtt[j - 1]);
-                    if (!better) break;
-                    string st = target[j]; target[j] = target[j - 1]; target[j - 1] = st;
-                    int sf = free[j]; free[j] = free[j - 1]; free[j - 1] = sf;
-                    long sr = rtt[j]; rtt[j] = rtt[j - 1]; rtt[j - 1] = sr;
+                    node.Ping = hint.Ping;
+                    node.Free = hint.Free;
                 }
+                candidates.Add(node);
             }
-            string line = "";
-            for (int i = 0; i < n; i++)
-                line += (i == 0 ? "" : " | ") + target[i]
-                        + " free=" + free[i] + " " + rtt[i] + "ms";
-            ModPackLog.Info("relay ranking " + code + ": " + line);
-            return new List<string>(target);
+
+            // Only the join worker ranks nodes. Keep outstanding lookups alive across a
+            // failed CONNECT, and cancel them when the caller accepts a tunnel or leaves.
+            System.Diagnostics.Stopwatch elapsed = null;
+            using (var stop = new System.Threading.CancellationTokenSource())
+            {
+                try
+                {
+                    while (candidates.Count > 0 && !cancelled())
+                    {
+                        bool needsRanking = candidates.Count > 1;
+                        if (elapsed == null && needsRanking && !candidates.Exists(n => n.Free > 0))
+                        {
+                            elapsed = System.Diagnostics.Stopwatch.StartNew();
+                            foreach (RelayCandidate node in candidates)
+                                node.Probe = NetLobby.RelaySeatsAsync(node.Url, code, stop.Token);
+                        }
+                        var pending = new List<Task>();
+                        foreach (RelayCandidate node in candidates)
+                        {
+                            if (node.Probe == null) continue;
+                            if (!node.Probe.IsCompleted) { pending.Add(node.Probe); continue; }
+                            NetLobby.RelayHint result = node.Probe.GetAwaiter().GetResult();
+                            node.Probe = null;
+                            node.Free = result.Free;
+                            node.Ping = result.Ping;
+                            node.Cooling = NetLobby.Deprioritized(node.Url);
+                        }
+                        candidates.Sort(RelayCandidate.Compare);
+                        if (needsRanking && candidates[0].Free <= 0 && pending.Count > 0 && elapsed.ElapsedMilliseconds < 2300)
+                        {
+                            Task[] replies = pending.ToArray();
+                            while (!cancelled() && elapsed.ElapsedMilliseconds < 2300 && Task.WaitAny(replies, 50) < 0) { }
+                            continue;
+                        }
+                        string next = candidates[0].Url;
+                        candidates.RemoveAt(0);
+                        yield return next;
+                    }
+                }
+                finally { stop.Cancel(); }
+            }
         }
 
         /// <summary>
@@ -2264,16 +2360,27 @@ namespace IFZ.ModPack
                 {
                     if (seat.Bound || !string.IsNullOrEmpty(link.LastError))
                     {
-                        ModPackLog.Warn("relay seat " + i + " (" + seat.Url + "): "
-                                        + link.LastError);
+                        int streak = 0;
+                        if (!seat.Bound && !string.IsNullOrEmpty(seat.Url))
+                        {
+                            _relayFailStreak.TryGetValue(seat.Url, out streak);
+                            streak++;
+                            _relayFailStreak[seat.Url] = streak;
+                        }
+                        if (streak <= 1 || streak % 7 == 0)
+                            ModPackLog.Warn("relay seat " + i + " (" + seat.Url + "): "
+                                            + link.LastError);
                         if (seat.Bound) link.CloseAfterFlush();
                         else link.Dispose();
                         seat.Link = null;
                         seat.Bound = false;
-                        seat.RetryAt = Time.unscaledTime + 3f;
+                        int step = Math.Min(4, Math.Max(0, streak / RelaySeatsPerServer));
+                        float delay = 3f * (1 << step);
+                        seat.RetryAt = Time.unscaledTime + Math.Min(45f, delay);
                     }
                     continue;
                 }
+                if (!string.IsNullOrEmpty(seat.Url)) _relayFailStreak.Remove(seat.Url);
                 if (!link.HasPendingMessages) continue;
                 if (!CanAcceptHostSession()) continue;
                 NetSession s = new NetSession(NetRole.Host, ModVersion());
@@ -2284,6 +2391,7 @@ namespace IFZ.ModPack
                 seat.Bound = true;
                 ModPackLog.Info("relay: seat " + i + " bound to a session via " + seat.Url);
             }
+            if (_lobbyLeases.Count > 0) NetLobby.UpdateRelay(RelayReady() ? _relayCode : "");
         }
 
         /// <summary>关掉房主预留的座位隧道，中转码作废。</summary>
@@ -2303,6 +2411,7 @@ namespace IFZ.ModPack
                 }
             }
             _relaySeats.Clear();
+            _relayFailStreak.Clear();
             _relayCode = "";
         }
 
@@ -2329,6 +2438,7 @@ namespace IFZ.ModPack
                 if (heartbeat != null) heartbeat.Join();
                 foreach (NetLobby.Lease lease in leases)
                 {
+                    if (!lease.Registered) continue;
                     bool removed = NetLobby.Unregister(lease.Url, lease.Code, lease.Token);
                     ModPackLog.Info("lobby unregister " + (removed ? "ok" : "failed") + " | " + lease.Url);
                 }
@@ -2470,6 +2580,7 @@ namespace IFZ.ModPack
             { PushNotice("你已经在房间或连接中，请先离开联机。", 10f); return; }
             if (!_reconnectAllowed)
             {
+                _retryRelayNext = false;
                 ResetRoomTransient();
                 NetLobby.Room selected = NetMenuConfig.SelectedRoomFor(_s.HostIp, _s.Port);
                 _joinWorldId = selected == null ? "" : selected.WorldId;
@@ -2490,11 +2601,17 @@ namespace IFZ.ModPack
             // What this machine presents as its seat identity: the Steam id, or a
             // generated per-install id on a build without Steam. Without it the host
             // would have only a display name - and every guest defaults to "survivor".
+            if (NetMenuConfig.IsSteamId(_s.HostIp)) SteamBridge.RetryUnavailable();
             s.ClientKey = SteamBridge.Identity(AssetDir());
             s.LegacyIdentityDirectory = AssetDir();
             s.OnCityInfo += delegate { OnHostCityOffered(s); };
-            // 6 位房间号 = 走服务器中转：没有 Steam、房主也不能开端口时的兜底。
-            // 一条隧道只服务一个人，所以对上层来说和直连没有区别。
+            // Switching transports is scoped to this retry. A failed relay can return to Steam.
+            if (_reconnectAllowed && _retryRelayNext && NetMenuConfig.IsRelayCode(_joinRelayCode))
+            {
+                _retryRelayNext = false;
+                JoinRelay(s, fingerprint, _joinRelayCode);
+                return;
+            }
             if (NetMenuConfig.IsRelayCode(_s.HostIp))
             {
                 string code = _s.HostIp.Trim().ToUpperInvariant();
@@ -2542,19 +2659,19 @@ namespace IFZ.ModPack
         private static void JoinRelay(NetSession session, int fingerprint, string code)
         {
             List<string> urls = MenuInject.LobbyUrls();
+            NetLobby.Room selected = _reconnectAllowed ? null : NetMenuConfig.SelectedRoomFor(_s.HostIp, _s.Port);
             int generation = _roomGeneration;
             _session = session; _hosting = false;
             ModPackHud.SetNetLine("正在连接房主的中转房间…");
             System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
                 Func<bool> cancelled = delegate { return System.Threading.Volatile.Read(ref _roomGeneration) != generation; };
-                List<string> targets = RankRelayHosts(code, urls, cancelled);
-                bool tried = false; string relayError = "";
-                for (int t = 0; t < targets.Count; t++)
+                bool tried = false, noSeats = false, noHost = false; string relayError = "";
+                foreach (string target in RankRelayHosts(code, urls, selected, cancelled))
                 {
-                    if (System.Threading.Volatile.Read(ref _roomGeneration) != generation) return;
+                    if (cancelled()) return;
                     string host, scheme; int port;
-                    if (!ParseLobbyEndpoint(targets[t], out host, out port, out scheme)) continue;
+                    if (!ParseLobbyEndpoint(target, out host, out port, out scheme)) continue;
                     tried = true;
                     string error;
                     NetLink link = NetLink.TunnelSync(host, port,
@@ -2572,17 +2689,26 @@ namespace IFZ.ModPack
                         });
                         return;
                     }
+                    noSeats |= error != null && error.Contains("404 no host waiting");
+                    noHost |= error != null && error.Contains("404 room has no host");
                     relayError += (relayError.Length == 0 ? "" : "；") + host + ": " + (error ?? "连不上");
                 }
                 NetPatches.Post(delegate
                 {
                     if (generation != _roomGeneration || !ReferenceEquals(_session, session)) return;
                     _session = null; session.Dispose(); NetLinkStat.Fail++;
-                    string feedback = tried ? "连不上中转。请确认房间仍开放，稍后重试。"
-                        : "没有可用的中转地址，请刷新房间列表后重试。";
-                    if (_reconnectAllowed) PushNotice(feedback, 15f);
+                    string feedback = !tried ? "没有可用的中转地址，请刷新房间列表后重试。"
+                        : noSeats ? "当前中转通道没有空位，稍后再试或使用 Steam 直连。"
+                        : noHost ? "未找到房主的中转通道。请核对中转码，或刷新大厅后搜索房间号。"
+                        : "连不上中转。请确认房间仍开放，稍后重试。";
+                    if (_reconnectAllowed)
+                    {
+                        _reconnectAt = Time.unscaledTime + 2f * (_reconnectTries + 1);
+                        _reconnectReason = feedback;
+                        PushNotice(feedback, 15f);
+                    }
                     else ShowJoinFailure(feedback);
-                    ModPackHud.SetNetLine("加入失败，请重试或换一条连接路线");
+                    ModPackHud.SetNetLine(_reconnectAllowed ? "中转未接通，正在等待重连。" : feedback);
                     ModPackLog.Warn("relay join failed: " + relayError);
                 });
             });
@@ -2605,7 +2731,7 @@ namespace IFZ.ModPack
             bool shown = !DecisionPanel.Active && DecisionPanel.ShowActions(text, "确认房间",
                 new List<KeyValuePair<string, Action>> {
                     new KeyValuePair<string, Action>("确认加入", delegate { if (current()) session.AcceptRoomOffer(); })
-                }, cancel);
+                }, cancel, current);
             if (!shown && current())
             {
                 Leave("room confirmation unavailable", true);
@@ -2658,6 +2784,7 @@ namespace IFZ.ModPack
                 return "无法读取或保存本机玩家身份凭据，请检查本机用户数据目录的写入权限和磁盘空间，并查看 Mod 日志后重新加入";
             if (r.IndexOf("identity proof timed out", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "本机身份凭据处理超时，本次加入已停止；请稍后重试，若持续发生请检查本机用户数据目录并查看 Mod 日志";
+            if (r.IndexOf("host identity cannot join", StringComparison.OrdinalIgnoreCase) >= 0) return "不能使用房主的身份加入房间";
             if (r.IndexOf("identity", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "玩家身份验证失败，本次加入已停止；请双方安装同一份 Mod 后重新加入";
             if (r.IndexOf("room confirmation", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -2667,11 +2794,15 @@ namespace IFZ.ModPack
             if (r.IndexOf("banned", StringComparison.OrdinalIgnoreCase) >= 0) return "你已被房主封禁，暂时不能加入这个房间";
             if (r.IndexOf("removed by host", StringComparison.OrdinalIgnoreCase) >= 0) return "你已被房主移出房间";
             if (r.IndexOf("colony restored", StringComparison.OrdinalIgnoreCase) >= 0) return "房主已交还你的旧殖民地，请重新加入房间";
+            if (r.IndexOf("host city unavailable", StringComparison.OrdinalIgnoreCase) >= 0) return "房主的城市信息不完整，请等房主进图后重新开房";
+            if (r.Equals("peer left: closing", StringComparison.OrdinalIgnoreCase) || r.Equals("closing", StringComparison.OrdinalIgnoreCase)) return "房主已关闭房间";
             if (r.IndexOf("room full", StringComparison.OrdinalIgnoreCase) >= 0) return "房间已满（最多 8 人），等空位后再加入";
             if (r.IndexOf("wrong password", StringComparison.OrdinalIgnoreCase) >= 0) return "房间密码不正确";
             if (r.IndexOf("host city load failed", StringComparison.OrdinalIgnoreCase) >= 0) return "没有成功加载房主的城市，请重新加入";
             if (r.IndexOf("world loading stalled", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "城市加载超时，请回主菜单后重新加入房间";
+            if (r.IndexOf("world application failed", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "本机未能还原房主的建筑状态，请检查双方的游戏和 Mod 文件是否一致";
             if (r.IndexOf("world synchronization backlog", StringComparison.OrdinalIgnoreCase) >= 0) return "连接积压过多，世界同步已停止；请稍后重新加入房间";
             if (r.IndexOf("world synchronization could not be generated", StringComparison.OrdinalIgnoreCase) >= 0) return "房主生成世界状态失败，请让房主检查日志后重新加入";
             if (r.IndexOf("world synchronization", StringComparison.OrdinalIgnoreCase) >= 0) return "世界状态同步超时，正在重新连接原房间";
@@ -2699,6 +2830,8 @@ namespace IFZ.ModPack
                 return "两边城市不一样";
             if (r.IndexOf("left by player", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "你主动退出了";
+            if (r.IndexOf("peer left: game ended", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "房主已结束本局游戏";
             if (r.IndexOf("game ended", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "已退出本局游戏";
             return r;
@@ -2718,9 +2851,7 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
-        /// First non-loopback IPv4 of this machine. The host's room code must be an
-        /// address a friend can actually dial: 127.0.0.1 loops back on THEIR machine,
-        /// and a Steam id is not a route at all in this build.
+        /// First usable local IPv4 for LAN invitations when no other route is ready.
         /// </summary>
         private static string LanAddress()
         {
@@ -2733,7 +2864,7 @@ namespace IFZ.ModPack
                     if (addrs[i].AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
                         continue;
                     string s = addrs[i].ToString();
-                    if (s == "127.0.0.1" || s.StartsWith("169.254.", StringComparison.Ordinal))
+                    if (System.Net.IPAddress.IsLoopback(addrs[i]) || s.StartsWith("169.254.", StringComparison.Ordinal))
                         continue;
                     return s;
                 }
@@ -2744,12 +2875,13 @@ namespace IFZ.ModPack
 
         private static string PlayerLabelForRoom()
         {
-            try
-            {
-                string n = _s == null ? "" : (_s.PlayerName ?? "");
-                return string.IsNullOrEmpty(n) ? "IFZ 房间" : n + " 的房间";
-            }
-            catch (Exception) { return "IFZ 房间"; }
+            if (_s != null && NetLobby.ValidRoomName(_s.RoomName)) return _s.RoomName.Trim();
+            if (_s == null || string.IsNullOrWhiteSpace(_s.PlayerName)) return "IFZ 房间";
+            const string suffix = " 的房间";
+            string name = NetPeerRegistry.NormalizeName(_s.PlayerName);
+            int length = Math.Min(name.Length, NetLobby.MaxNameLength - suffix.Length);
+            if (char.IsHighSurrogate(name[length - 1])) length--;
+            return name.Substring(0, length).TrimEnd() + suffix;
         }
 
         private static string CityName()
@@ -2971,9 +3103,14 @@ namespace IFZ.ModPack
             NetTradeProtocol.Reset();
             NetHorde.ResetRoomTransient(_guestRecovery, _hosting);
             NetCombat.Reset();
-            NetVision.ResetSession();
+            if (_guestRecovery && !_hosting && !_guestScenePending && _guestCityLoad == null)
+                NetVision.RetainGuestScene();
+            else NetVision.ResetSession();
             NetGameplay.Disconnect();
+            NetMirror.Reset();
+            NetNative.Reset();
             _pendingOrders.Clear();
+            ResetBuildingRetries();
             if (clearInteraction)
             {
                 _tradeCursor = "";
@@ -2988,6 +3125,7 @@ namespace IFZ.ModPack
             _delta.Clear();
             _lastSnapshot = _baseSnapshot = null; _syncSeeded = false; _carriedOps.Clear();
             _syncClock = _combatClock = _slowClock = _sinceDelta = 0f;
+            _unitClock = _groupClock = _deltaClock = _hordeClock = 0f;
             _warClock = _eventClock = -1f;
             _lastSlowByOwner.Clear(); _lastSlowFullByOwner.Clear();
             _rosterBaseRevision = _rosterOwnershipRevision = -1;
@@ -3022,9 +3160,12 @@ namespace IFZ.ModPack
             _guestRecovery = guestCopy && (!byPlayer || guestSceneLoading)
                 && reason != "mod reloading" && reason != "game ended";
             _guestScenePending = _guestRecovery && guestSceneLoading;
+            if (_guestScenePending && _guestCityLoad != null)
+                _guestSceneDeadline = _guestCityLoad.QueuedAt + CityLoadTimeout;
             CancelPendingSession();
             unchecked { _roomGeneration++; }
             _hostLanAddress = "";
+            _hostPort = 0;
             _guestCityLoad = null;
             _notice = ""; _noticeUntil = 0f;
             _nativeSavesInProgress = 0;
@@ -3035,6 +3176,7 @@ namespace IFZ.ModPack
             _roomId = "";
             if (byPlayer || !dropped)
             {
+                _retryRelayNext = false;
                 _joinWorldId = _joinRoomId = _joinRelayCode = "";
                 NetMenuConfig.ClearLobbySelection();
             }
@@ -3097,7 +3239,8 @@ namespace IFZ.ModPack
                 if (!retrying) _reconnectTries = 0;
                 _reconnectAt = Time.unscaledTime + 2f * (_reconnectTries + 1);
                 _reconnectReason = PlainReason(reason);
-                ModPackHud.SetNetLine("断线了（" + _reconnectReason + "），正在自动重连…");
+                ModPackHud.SetNetLine(_guestScenePending ? LoadingBeforeReconnect
+                    : "断线了（" + _reconnectReason + "），正在自动重连…");
                 ModPackLog.Info("reconnect armed | tries=" + _reconnectTries);
                 if (showRetry) NetMenus.Open();
             }
@@ -3121,7 +3264,7 @@ namespace IFZ.ModPack
                 string retainedRoom = _guestRecovery ? _joinRoomId : "";
                 s.CanReuseWorld = delegate
                 {
-                    return ReferenceEquals(_session, s) && _guestRecovery && _guestCityLoad == null && !_guestScenePending
+                    return ReferenceEquals(_session, s) && _guestRecovery && _guestCityLoad == null && !(_guestScenePending && (!GameStarted() || SceneSwitching()))
                         && !string.IsNullOrEmpty(retainedWorld) && !string.IsNullOrEmpty(retainedRoom)
                         && retainedWorld == s.WorldId && retainedRoom == s.RoomId
                         && GameStarted() && !SceneSwitching() && MapFingerprint() == s.OfferedFingerprint;
@@ -3183,13 +3326,12 @@ namespace IFZ.ModPack
                         if (ReferenceEquals(_session, previous)) _session = s;
                     }
                     NetRoom.Add(owner, s);
+                    if (_nativeSavesInProgress > 0) s.SendSaveNotice(true);
                     ModPackLog.Info("seated " + owner + " as " + s.PeerName);
-                    // The room can be opened from the menu before scene services exist.
-                    // Bind authoritative world readers after the game world is live.
-                    GameBridge.ClearResolveCache();
-                    NetUnits.Unbind(); NetUnits.Bind();
-                    NetGroups.Reset(); NetGroups.Bind();
-                    NetCombat.Bind(); NetHorde.Bind();
+                    // A second join must not clear another guest's in-flight roster or group baseline.
+                    if (!NetUnits.Bound) NetUnits.Bind();
+                    if (!NetGroups.Bound) NetGroups.Bind();
+                    if (!NetCombat.Bound) NetCombat.Bind();
                     RegisterHostBase();
                     // The scene is not ready yet. Its WorldReady request owns the full
                     // baseline, avoiding stale early packets and a duplicate transfer.
@@ -3199,7 +3341,7 @@ namespace IFZ.ModPack
                     {
                         NetRoom.Broadcast(NetCmd.EncWave(wave));
                     };
-                    NetHorde.Install(true);
+                    if (!NetHorde.HostHook) NetHorde.Install(true);
                 }
                 else
                 {
@@ -3236,9 +3378,11 @@ namespace IFZ.ModPack
                 SendInitialState(s);
                 ModPackLog.Info("guest world baseline resent | seat=" + s.MyOwner);
             };
+            s.ApplyPendingWorld = dt => !_hosting && ReferenceEquals(_session, s) && RetryBuildings(dt);
             s.OnBaselineReady += delegate
             {
                 if (_hosting || !ReferenceEquals(_session, s)) return;
+                NetBuild.CompleteReplicaBaseline();
                 NetHorde.CompleteBaseline();
                 _guestRecovery = false;
                 if (NetClock.Bound) { NetFreeze.Thaw(); NetClock.Apply(); }
@@ -3282,7 +3426,10 @@ namespace IFZ.ModPack
                 _delta.ApplyDelta(m);
                 _sinceDelta = 0f;      // restart the interpolation window
             };
-            s.OnBuildings += ApplyBuildings;
+            s.OnBuildings += delegate(NetMessage message)
+            {
+                if (!_hosting && ReferenceEquals(_session, s)) ApplyBuildings(message);
+            };
             s.OnStructureState += delegate(NetMessage message)
             {
                 if (!_hosting && ReferenceEquals(_session, s)) NetStructureOrders.Receive(message);
@@ -3337,6 +3484,7 @@ namespace IFZ.ModPack
                     NetBases.Import(room.Bases);
                     NetHeadquarters.RosterReceived();
                 }
+                if (room.HasStructures && room.HasBases) NetVision.ReceiveStructureRoster(room);
                 ModPackLog.Info("roster: " + NetPeerRegistry.Line()
                                 + " | pacts=" + NetPact.PairCount);
             };
@@ -3431,6 +3579,7 @@ namespace IFZ.ModPack
                 _pendingOrders.Remove(request);
                 if (pending.Kind == NetCmd.FactionDecision) NetGameplay.CommandResult(ok);
                 NetPredict.OnResult(request, ok, buildingKey);
+                NetNative.OnAdoptResult(request, ok);
                 NetHeadquarters.OnResult(request, ok, detail);
                 ModPackLog.Info("order " + (ok ? "accepted" : "refused") + ": " + detail);
                 if (!ok)
@@ -3576,15 +3725,29 @@ namespace IFZ.ModPack
                     if (ReferenceEquals(_session, s))
                     {
                         string relayFallback = IsDrop(reason) && s.SteamRemoteId != 0
-                            ? (string.IsNullOrEmpty(s.RoomId)
-                                ? NetMenuConfig.RelayFallbackFor(s.SteamRemoteId.ToString()) : _joinRelayCode) : "";
+                            ? (!string.IsNullOrEmpty(s.RoomId) ? _joinRelayCode
+                                : !string.IsNullOrEmpty(s.ExpectedRelayCode) ? s.ExpectedRelayCode
+                                : NetMenuConfig.RelayFallbackFor(s.SteamRemoteId.ToString())) : "";
                         Leave(reason);
-                        if (!string.IsNullOrEmpty(relayFallback) && _s != null)
+                        if (_reconnectAllowed && NetMenuConfig.IsRelayCode(relayFallback))
                         {
-                            _s.HostIp = relayFallback;
+                            _joinRelayCode = relayFallback;
+                            _retryRelayNext = true;
+                            _reconnectAt = Time.unscaledTime;
+                            if (!_guestScenePending) ModPackHud.SetNetLine("Steam 连接中断，正在切换到房主的中转线路。");
                             ModPackLog.Info("reconnect route switched from Steam to room relay");
                         }
-                        if (!_reconnectAllowed && !GameStarted()) ShowJoinFailure(PlainReason(reason));
+                        if (!_reconnectAllowed)
+                        {
+                            string plain = PlainReason(reason);
+                            if (!GameStarted()) ShowJoinFailure(plain);
+                            else if (_guestRecovery)
+                            {
+                                PushNotice(plain + "，原联机世界已暂停，请回主菜单。", 15f);
+                                if (!DecisionPanel.Active)
+                                    DecisionPanel.ShowMessage(plain + "。\n原联机世界已暂停，请返回主菜单后再重新加入。", "联机已断开", "知道了", null);
+                            }
+                        }
                     }
                     return;
                 }
@@ -3718,14 +3881,19 @@ namespace IFZ.ModPack
                 SendTradeFeedback(offer.Target, NetPeerRegistry.NameOf(offer.Owner) + " 已撤回贸易提案。");
         }
 
-        /// <summary>Put text on the OS clipboard through Unity, without a compile-time
-        /// dependency on UnityEngine.GUIUtility.</summary>
+        internal static bool IsDirectoryInvite(string value)
+        { return _lobbyReg != null && value == _lobbyReg.Code; }
+
+        internal static string InviteKind(string value, bool directory)
+        {
+            return directory ? "房间号" : NetMenuConfig.IsRelayCode(value) ? "中转码"
+                : NetMenuConfig.IsSteamId(value) ? "Steam ID" : "地址";
+        }
+
         internal static string CopiedInviteHint(string value, bool isDirectoryCode)
         {
-            if (isDirectoryCode) return "房间号已复制。请在「查找房间」搜索：" + value;
-            string kind = NetMenuConfig.IsRelayCode(value) ? "中转码"
-                : NetMenuConfig.IsSteamId(value) ? "Steam ID" : "地址";
-            return kind + "已复制。请在「直接加入」输入：" + value;
+            return InviteKind(value, isDirectoryCode) + "已复制。请在"
+                + (isDirectoryCode ? "「查找房间」搜索：" : "「直接加入」输入：") + value;
         }
 
         private static bool CopyToClipboard(string text)
@@ -3804,6 +3972,7 @@ namespace IFZ.ModPack
         {
             if (!_hosting) return;
             NetPlayerView.Invalidate();
+            NetLobby.UpdatePlayers(NetPeerRegistry.ActiveCount);
             if (NetRoom.Count == 0) return;
             NetRoom.Broadcast(NetCmd.EncRoster(NetPeerRegistry.Snapshot(), NetPact.ExportPairs()));
             _rosterBaseRevision = NetBases.Revision;
@@ -3838,77 +4007,25 @@ namespace IFZ.ModPack
 
         private static bool _fingerprintWarned;
 
-        /// <summary>
-        /// Identity of the loaded city. Map.Coordinate and Map.Bound are STATIC members of
-        /// MapEssentials.Map (Map.cs:211/225), so this needs no container lookup. The old
-        /// lookup used the type name "Gameplay.Map", which resolves to nothing in 0.26.10 -
-        /// every value came back 0 and a queued session could never open, with no error to
-        /// show for it.
-        /// </summary>
+        /// <summary>Map bounds alone cannot identify a city or supply a loadable guest offer.</summary>
         private static int MapFingerprint()
         {
             try
             {
-                Type mapType = ReflectionUtil.FindType("MapEssentials.Map")
-                               ?? ReflectionUtil.FindType("Gameplay.Map");
-                if (mapType == null)
+                int x, y, z;
+                if (!ReadCityCoordinate(out x, out y, out z) || z <= 0 || x == 0 && y == 0)
                 {
-                    WarnFingerprint("MapEssentials.Map missing");
+                    WarnFingerprint("city coordinate unavailable");
                     return 0;
                 }
-
-                PropertyInfo coord = mapType.GetProperty("Coordinate",
-                    BindingFlags.Public | BindingFlags.Static);
-                if (coord != null)
-                {
-                    object c = coord.GetValue(null, null);
-                    if (c != null)
-                    {
-                        Type ct = c.GetType();
-                        PropertyInfo tx = ct.GetProperty("Tx", BindingFlags.Public | BindingFlags.Instance);
-                        PropertyInfo ty = ct.GetProperty("Ty", BindingFlags.Public | BindingFlags.Instance);
-                        PropertyInfo zoom = ct.GetProperty("Zoom", BindingFlags.Public | BindingFlags.Instance);
-                        if (tx != null && ty != null)
-                        {
-                            int x = (int)tx.GetValue(c, null);
-                            int y = (int)ty.GetValue(c, null);
-                            int z = zoom == null ? 0 : (int)zoom.GetValue(c, null);
-                            Type initializer = ReflectionUtil.FindType("ZenjectExtensions.Installers.GameInitializer");
-                            PropertyInfo padding = initializer == null ? null : initializer.GetProperty("Padding");
-                            PropertyInfo expedition = initializer == null ? null : initializer.GetProperty("ExpeditionSize");
-                            if (padding == null || expedition == null) return 0;
-                            int p = Convert.ToInt32(padding.GetValue(null, null));
-                            int e = Convert.ToInt32(expedition.GetValue(null, null));
-                            int fp = unchecked(((x * 73856093 ^ y * 19349663 ^ z * 83492791) * 31 + p) * 31 + e);
-                            return fp == 0 ? 1 : fp;
-                        }
-                    }
-                }
-
-                // Rect.width/height, not a Size property: Bound is a UnityEngine.Rect.
-                PropertyInfo bound = mapType.GetProperty("Bound",
-                    BindingFlags.Public | BindingFlags.Static);
-                object b = bound == null ? null : bound.GetValue(null, null);
-                if (b == null)
-                {
-                    WarnFingerprint("Map has neither Coordinate nor Bound");
-                    return 0;
-                }
-                PropertyInfo w = b.GetType().GetProperty("width", BindingFlags.Public | BindingFlags.Instance);
-                PropertyInfo h = b.GetType().GetProperty("height", BindingFlags.Public | BindingFlags.Instance);
-                if (w == null || h == null)
-                {
-                    WarnFingerprint("Map.Bound is not a Rect");
-                    return 0;
-                }
-                float bw = Convert.ToSingle(w.GetValue(b, null));
-                float bh = Convert.ToSingle(h.GetValue(b, null));
-                if (bw <= 0f || bh <= 0f)
-                {
-                    WarnFingerprint("city not generated yet");
-                    return 0;
-                }
-                return unchecked((int)(bw * 7f + bh * 13f)) ^ (int)bw;
+                Type initializer = ReflectionUtil.FindType("ZenjectExtensions.Installers.GameInitializer");
+                PropertyInfo padding = initializer == null ? null : initializer.GetProperty("Padding");
+                PropertyInfo expedition = initializer == null ? null : initializer.GetProperty("ExpeditionSize");
+                if (padding == null || expedition == null) return 0;
+                int p = Convert.ToInt32(padding.GetValue(null, null));
+                int e = Convert.ToInt32(expedition.GetValue(null, null));
+                int fp = unchecked(((x * 73856093 ^ y * 19349663 ^ z * 83492791) * 31 + p) * 31 + e);
+                return fp == 0 ? 1 : fp;
             }
             catch (Exception e)
             {
@@ -3946,10 +4063,12 @@ namespace IFZ.ModPack
             // a baseline and returns only squads that actually changed, so a standing
             // guard costs nothing and a new destination leaves in the next frame instead
             // of waiting out a slow polling window.
+            // A long frame only has one current world to send. Preserve the
+            // fractional interval without replaying missed polls on later frames.
             _groupClock += dt;
             if (_groupClock >= 1f / 30f)
             {
-                _groupClock -= 1f / 30f;
+                _groupClock %= 1f / 30f;
                 List<GroupState> squads = NetGroups.Collect();
                 if (squads.Count > 0) NetRoom.Broadcast(NetCmd.EncGroups(squads));
             }
@@ -3957,7 +4076,7 @@ namespace IFZ.ModPack
             _unitClock += dt;
             if (_unitClock >= NetDelta.SendInterval)
             {
-                _unitClock -= NetDelta.SendInterval;
+                _unitClock %= NetDelta.SendInterval;
                 List<UnitState> people = NetUnits.Collect();
                 if (people.Count > 0) NetRoom.Broadcast(NetCmd.EncUnits(people));
             }
@@ -3967,14 +4086,14 @@ namespace IFZ.ModPack
             _combatClock += dt;
             if (_combatClock >= 0.05f)
             {
-                _combatClock -= 0.05f;
+                _combatClock %= 0.05f;
                 List<CombatState> wounds = NetCombat.Collect();
                 if (wounds.Count > 0) NetRoom.Broadcast(NetCmd.EncCombat(wounds));
             }
             _deltaClock += dt;
             if (_deltaClock >= NetDelta.SendInterval)
             {
-                _deltaClock -= NetDelta.SendInterval;
+                _deltaClock %= NetDelta.SendInterval;
                 // 每包之前按当前帧耗时定强度：画面吃紧就少发远处的、一包装少一点。
                 _delta.TuneForFrame(FrameBudget.SmoothedFrameMs);
                 NetRoom.Broadcast(_delta.BuildDelta());
@@ -3985,21 +4104,49 @@ namespace IFZ.ModPack
             _slowClock += dt;
             if (_slowClock >= 0.1f)
             {
-                _slowClock -= 0.1f;
+                _slowClock %= 0.1f;
                 List<NetRoom.Entry> peers = NetRoom.Snapshot;
-                for (int i = 0; i < peers.Count; i++) SendSlowState(peers[i].Session, false);
+                if (peers.Count > 0)
+                {
+                    SharedSlowFields shared = CaptureSharedSlowFields();
+                    for (int i = 0; i < peers.Count; i++) SendSlowStateWithShared(peers[i].Session, false, shared);
+                }
             }
+        }
+
+        private sealed class SharedSlowFields
+        {
+            public string TradeLine, WarLine;
+            public int Day, Hour;
+            public float Speed;
+        }
+
+        private static SharedSlowFields CaptureSharedSlowFields()
+        {
+            return new SharedSlowFields
+            {
+                TradeLine = LocalTradeStatus(),
+                WarLine = NetWar.ScoreLine(),
+                Day = NetClock.LocalDay(),
+                Hour = NetClock.LocalHour(),
+                Speed = NetClock.LocalSpeed()
+            };
         }
 
         private static void SendSlowState(NetSession session, bool force)
         {
+            SendSlowStateWithShared(session, force, null);
+        }
+
+        private static void SendSlowStateWithShared(NetSession session, bool force, SharedSlowFields shared)
+        {
             string owner = NetRoom.OwnerOf(session);
-            if (string.IsNullOrEmpty(owner) || session == null || !session.Active) return;
+            if (string.IsNullOrEmpty(owner) || session == null || !session.Active || session.AwaitingGuestCity) return;
             NetGameplay.Send(session, owner, force);
             string keep = NetCoop.CurrentOwner;
             NetCmd.SlowState state;
             NetCoop.Enter(owner);
-            try { state = BuildSlowState(); }
+            try { state = BuildSlowStateWithShared(shared ?? CaptureSharedSlowFields()); }
             finally { NetCoop.Enter(keep); }
             NetCmd.SlowState previous;
             _lastSlowByOwner.TryGetValue(owner, out previous);
@@ -4013,6 +4160,11 @@ namespace IFZ.ModPack
         }
 
         private static NetCmd.SlowState BuildSlowState()
+        {
+            return BuildSlowStateWithShared(CaptureSharedSlowFields());
+        }
+
+        private static NetCmd.SlowState BuildSlowStateWithShared(SharedSlowFields shared)
         {
             float hx = 0f, hz = 0f;
             NetBases.Base home = NetBases.Of(NetCoop.CurrentOwner);
@@ -4036,12 +4188,12 @@ namespace IFZ.ModPack
                 Fuel = (int)NetTreasury.Get("res_fuel"),
                 Drugs = (int)NetTreasury.Get("res_drugs"),
                 Resources = NetTreasury.SnapshotResources(),
-                TradeLine = LocalTradeStatus(),
-                WarLine = NetWar.ScoreLine(),
+                TradeLine = shared.TradeLine,
+                WarLine = shared.WarLine,
                 SiegeLine = NetWar.SiegeLine(NetCoop.CurrentOwner),
-                Day = NetClock.LocalDay(),
-                Hour = NetClock.LocalHour(),
-                Speed = NetClock.LocalSpeed(),
+                Day = shared.Day,
+                Hour = shared.Hour,
+                Speed = shared.Speed,
                 ObjId = NetObjective.Current == null ? 0 : NetObjective.Current.Id,
                 ObjResource = NetObjective.Current == null ? "" : NetObjective.Current.Resource,
                 ObjGoal = NetObjective.Current == null ? 0f : NetObjective.Current.Goal,
@@ -4057,8 +4209,7 @@ namespace IFZ.ModPack
             x = z = 0f;
             try
             {
-                PropertyInfo pos = hq.GetType().GetProperty("Position",
-                    BindingFlags.Public | BindingFlags.Instance);
+                PropertyInfo pos = GameBridge.Prop(hq.GetType(), "Position");
                 object v = pos == null ? null : pos.GetValue(hq, null);
                 if (v == null) return;
                 UnityEngine.Vector3 p = (UnityEngine.Vector3)v;
@@ -4246,7 +4397,7 @@ namespace IFZ.ModPack
                 return;
             }
             List<BuildingOp> dropped;
-            List<BuildingOp> ops = NetSync.Diff(_lastSnapshot, now, out dropped);
+            List<BuildingOp> ops = NetSync.Diff(_lastSnapshot, now, out dropped, true);
             _lastSnapshot = now;
 
             // Anything the cap pushed out is still owed to the peers. Send it first next
@@ -4284,18 +4435,22 @@ namespace IFZ.ModPack
                     merged.Add(next);
                     continue;
                 }
-                BuildingOp previous = merged[at];
-                if (previous.Op == BuildingOp.OpCreate
-                    && (next.Op == BuildingOp.OpProgress || next.Op == BuildingOp.OpComplete))
-                {
-                    if (next.Op == BuildingOp.OpComplete)
-                    { previous.Done = true; previous.Progress = 1f; }
-                    else if (!previous.Done) previous.Progress = next.Progress;
-                }
-                else if (!(previous.Op == BuildingOp.OpComplete && next.Op == BuildingOp.OpProgress))
-                    merged[at] = next;
+                merged[at] = MergeBuildingUpdate(merged[at], next);
             }
             return merged;
+        }
+
+        private static BuildingOp MergeBuildingUpdate(BuildingOp previous, BuildingOp next)
+        {
+            if (previous.Op == BuildingOp.OpCreate
+                && (next.Op == BuildingOp.OpProgress || next.Op == BuildingOp.OpComplete))
+            {
+                if (next.Op == BuildingOp.OpComplete)
+                { previous.Done = true; previous.Progress = 1f; }
+                else if (!previous.Done) previous.Progress = next.Progress;
+                return previous;
+            }
+            return previous.Op == BuildingOp.OpComplete && next.Op == BuildingOp.OpProgress ? previous : next;
         }
 
         /// <summary>
@@ -4345,50 +4500,79 @@ namespace IFZ.ModPack
         /// <summary>Client side: materialise the host's structures in our own world.</summary>
         private static void ApplyBuildings(NetMessage msg)
         {
-            List<BuildingOp> ops;
-            try { ops = NetCmd.DecBuildings(msg.Payload); }
-            catch (Exception e) { ModPackLog.Warn("world sync decode: " + e.Message); return; }
-            for (int i = 0; i < ops.Count; i++)
+            foreach (BuildingOp op in NetCmd.DecBuildings(msg.Payload))
             {
-                BuildingOp op = ops[i];
-                int handle = NetBuild.KeyedHandle(op.Key);
-                switch (op.Op)
+                if (op.Op == BuildingOp.OpRemove)
                 {
-                    case BuildingOp.OpCreate:
-                        NetStructureOrders.StructureCreated(op.Key);
-                        if (handle == 0 && !_hosting) NetPredict.Adopt(op);
-                        handle = NetBuild.KeyedHandle(op.Key);
-                        if (handle == 0) handle = NetBuild.SpawnReplica(op.DraftId, op.X, op.Z, op.Rotation, op.ScaleX);
-                        if (handle == 0) continue;
-                        NetBuild.MapKey(op.Key, handle);
-                        if (!NetBuild.ApplyReplicaGeometry(handle, op.Rotation, op.ScaleX))
-                        {
-                            ModPackLog.Warn("world sync: building geometry could not be applied: " + op.Key);
-                            continue;
-                        }
-                        if (op.Done) NetBuild.FinishReplica(handle);
-                        else if (op.Progress > 0.01f) NetBuild.SetReplicaProgress(handle, op.Progress);
-                        break;
-                    case BuildingOp.OpProgress:
-                        if (handle != 0) NetBuild.SetReplicaProgress(handle, op.Progress);
-                        break;
-                    case BuildingOp.OpComplete:
-                        if (handle != 0) NetBuild.FinishReplica(handle);
-                        break;
-                    case BuildingOp.OpAdopted:
-                        NetStructureOrders.StructureCreated(op.Key);
-                        NetAdopt.ApplyAdopted(op.Key, op.DraftId, op.Partial, op.Horizontal, op.Length, op.Rotation);
-                        break;
-                    case BuildingOp.OpRemove:
-                        NetStructureOrders.StructureRemoved(op.Key);
-                        if (handle != 0)
-                        {
-                            NetBuild.DropReplica(handle);
-                            NetBuild.Unkey(op.Key);
-                        }
-                        break;
+                    CancelBuildingRetry(op.Key);
+                    NetStructureOrders.StructureRemoved(op.Key);
+                    int handle = NetBuild.KeyedHandle(op.Key);
+                    if (handle != 0) NetBuild.DropReplica(handle);
+                    NetBuild.Unkey(op.Key);
+                    continue;
                 }
+                if (op.Op == BuildingOp.OpCreate || op.Op == BuildingOp.OpAdopted)
+                    NetStructureOrders.StructureCreated(op.Key);
+                PendingBuilding pending;
+                if (_pendingBuildings.TryGetValue(op.Key, out pending))
+                {
+                    pending.Update = MergeBuildingUpdate(pending.Update, op);
+                    continue;
+                }
+                if (!TryApplyBuilding(op) && !_hosting && _session != null && _session.Active)
+                    _pendingBuildings.Add(op.Key, new PendingBuilding { Update = op });
             }
+        }
+
+        private static bool TryApplyBuilding(BuildingOp op)
+        {
+            if (op.Op == BuildingOp.OpAdopted)
+                return NetAdopt.ApplyAdopted(op.Key, op.DraftId, op.Partial, op.Horizontal, op.Length, op.Rotation);
+            int handle = NetBuild.LiveReplica(op.Key);
+            switch (op.Op)
+            {
+                case BuildingOp.OpCreate:
+                    if (handle == 0 && !_hosting && NetPredict.Adopt(op)) handle = NetBuild.LiveReplica(op.Key);
+                    if (handle == 0) handle = NetBuild.SpawnReplica(op.DraftId, op.X, op.Z, op.Rotation, op.ScaleX);
+                    if (handle == 0) return false;
+                    NetBuild.MapKey(op.Key, handle);
+                    if (!NetBuild.ApplyReplicaGeometry(handle, op.Rotation, op.ScaleX)) return false;
+                    return op.Done ? NetBuild.FinishReplica(handle)
+                        : op.Progress == 0f || NetBuild.SetReplicaProgress(handle, op.Progress);
+                case BuildingOp.OpProgress:
+                    return handle != 0 && NetBuild.SetReplicaProgress(handle, op.Progress);
+                case BuildingOp.OpComplete:
+                    return handle != 0 && NetBuild.FinishReplica(handle);
+                default:
+                    throw new InvalidOperationException("unknown building operation");
+            }
+        }
+
+        internal static void CancelBuildingRetry(string key)
+        { _pendingBuildings.Remove(key); }
+
+        private static bool RetryBuildings(float dt)
+        {
+            if (_pendingBuildings.Count == 0) return true;
+            _buildingRetryClock += dt;
+            if (_buildingRetryClock < .25f) return false;
+            _buildingRetryClock = 0f;
+            foreach (PendingBuilding pending in NetSync.PendingBatch(_pendingBuildings, 12, ref _buildingCursor))
+            {
+                BuildingOp op = pending.Update;
+                if (TryApplyBuilding(op)) _pendingBuildings.Remove(op.Key);
+                else if (++pending.Retries >= 40)
+                    throw new InvalidOperationException("building could not be restored: " + op.Key
+                        + (op.Op == BuildingOp.OpAdopted ? " " + NetAdopt.LastApplyError : ""));
+            }
+            return _pendingBuildings.Count == 0;
+        }
+
+        private static void ResetBuildingRetries()
+        {
+            _pendingBuildings.Clear();
+            _buildingCursor = 0;
+            _buildingRetryClock = 0f;
         }
 
         // ---------------------------------------------------------- view

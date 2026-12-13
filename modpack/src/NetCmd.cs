@@ -770,6 +770,8 @@ namespace IFZ.ModPack
                 BuildingOp op = new BuildingOp();
                 op.Op = r.U8();
                 op.Key = r.Text();
+                if (op.Op > BuildingOp.OpAdopted || string.IsNullOrEmpty(op.Key))
+                    throw new InvalidOperationException("invalid building operation");
                 if (op.Op == BuildingOp.OpCreate)
                 {
                     op.DraftId = r.Text();
@@ -790,6 +792,7 @@ namespace IFZ.ModPack
                         || op.Partial > 1f || !NetBasesPatches.ValidGeometry(op.Length, op.Rotation))
                         throw new InvalidOperationException("invalid building geometry");
                 }
+                if (op.Progress > 1f) throw new InvalidOperationException("invalid building progress");
                 ops.Add(op);
             }
             if (r.HasMore())
@@ -811,6 +814,7 @@ namespace IFZ.ModPack
                         throw new InvalidOperationException("invalid building placement geometry");
                     create.Rotation = rotation; create.ScaleX = scaleX;
                 }
+                if (r.HasMore()) throw new InvalidOperationException("unexpected building data");
             }
             return ops;
         }

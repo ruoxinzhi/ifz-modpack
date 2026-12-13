@@ -546,7 +546,9 @@ namespace IFZ.ModPack
                             + " panel=" + w.ToString("0") + "x" + h.ToString("0");
                 // 锚点是面板自身的 pivot，正常落点是 ±半高。整块面板之外才算跑丢，
                 // 压在边缘上属于原版排版自己的事，不报。
-                if (w > 20f && h > 10f && (Math.Abs(x) > w || Math.Abs(y) > h))
+                // LayoutGroup 容器自身的 RectTransform 往往是 Unity 默认的 100x100，
+                // 子项由排版组件往下排列到 y=-172/-1690 属正常表现，不能当成跑丢。
+                if (!HasLayoutGroup(panelT) && w > 20f && h > 10f && (Math.Abs(x) > w || Math.Abs(y) > h))
                     ModPackLog.Warn("pause inject: button lands outside the panel | " + spot);
                 else
                     ModPackLog.Info("pause inject: placement " + spot);
@@ -969,10 +971,10 @@ namespace IFZ.ModPack
                     object canvas = Add(_root, _canvasType);
                     SetEnum(canvas, "renderMode", "ScreenSpaceOverlay");
                     Set(canvas, "sortingOrder", 2500);
-                    _roomGroup = Add(_root, ReflectionUtil.FindType("UnityEngine.CanvasGroup"));
                     EnsureScaler();
                     EnsureRaycaster();
                 }
+                _roomGroup = Add(_root, ReflectionUtil.FindType("UnityEngine.CanvasGroup"));
                 RefreshPopupOcclusion();
 
                 RectStretch(_root);
@@ -1417,7 +1419,7 @@ namespace IFZ.ModPack
             _contributeButton = Button(panel, "捐赠最多 10 份", -289, -174, 186, 40, CommandAction(NetCmd.Contribute, ContributeObjective));
             if (hosting)
             {
-                _roomCodeLabel = Text(panel, "", 20, 235, 111, 294, 38, "Left");
+                _roomCodeLabel = Text(panel, "", 16, 235, 111, 294, 46, "Left");
                 _copyButton = Button(panel, "复制邀请", 235, 61, 294, 40, CopyRoomCode);
             }
             else
@@ -1459,7 +1461,9 @@ namespace IFZ.ModPack
             if (_roomCodeLabel != null)
             {
                 string code = CallText(RoomCode, "");
-                SetText(_roomCodeLabel, code.Length == 0 ? "邀请准备中" : UiText.Clip(EscapeRichText(code), 14));
+                string kind = NetPatches.InviteKind(code, NetPatches.IsDirectoryInvite(code));
+                SetText(_roomCodeLabel, code.Length == 0 ? "邀请准备中"
+                    : kind + (code.Length > NetLobby.CodeLength ? "\n" : "  ") + EscapeRichText(code));
                 SetControlEnabled(_copyButton, code.Length > 0 && CopyRoomCode != null);
             }
             SetText(_objectiveLabel, NativeTypography.Cap(_objectiveLabel, CallText(ObjectiveLine, "暂无全房任务"), 416, 52, 15));
@@ -2037,7 +2041,7 @@ namespace IFZ.ModPack
 
         private static void RefreshPopupOcclusion()
         {
-            if (_mountedInNative || _roomGroup == null) return;
+            if (_roomGroup == null) return;
             bool blocked = DecisionPanel.InputBlocked;
             if (blocked == _roomInputSuppressed) return;
             _roomInputSuppressed = blocked;

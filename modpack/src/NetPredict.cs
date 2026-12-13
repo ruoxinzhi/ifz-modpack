@@ -50,6 +50,7 @@ namespace IFZ.ModPack
 
         public static void Reset()
         {
+            foreach (Pending pending in Waiting) NetBuild.DropReplica(pending.Handle);
             Waiting.Clear();
             Placed = AdoptedCount = Expired = Ignored = 0;
             _why = "off";

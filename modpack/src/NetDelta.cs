@@ -118,8 +118,6 @@ namespace IFZ.ModPack
                 if (!changed) continue;
                 // Far-away units are still sent, just less often: the recipient keeps a
                 // consistent world without paying full rate for a wave it cannot see.
-                Func<UnitSample, bool> important = Important;
-                bool mustSend = important == null || FarEveryTicks <= 1 || important(u);
                 int every;
                 Func<UnitSample, int> tier = Tier;
                 if (tier != null)
@@ -127,7 +125,11 @@ namespace IFZ.ModPack
                     int t = tier(u);
                     every = t <= 0 ? 1 : (t == 1 ? MidEveryTicks : FarEveryTicks);
                 }
-                else every = mustSend ? 1 : FarEveryTicks;
+                else
+                {
+                    Func<UnitSample, bool> important = Important;
+                    every = important == null || FarEveryTicks <= 1 || important(u) ? 1 : FarEveryTicks;
+                }
                 if (every <= 0) every = 1;
                 if ((_tick % every) != 0) continue;
                 moved.Add(u);

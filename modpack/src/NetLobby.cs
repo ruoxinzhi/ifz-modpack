@@ -1,39 +1,40 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
-
-#if NET8_0_OR_GREATER
-#pragma warning disable SYSLIB0014   // HttpWebRequest: intentional, net472 runtime target
-#endif
 
 namespace IFZ.ModPack
 {
     /// <summary>
     /// 联机大厅（目录服务）客户端。
     ///
-    /// 服务器只保存「房间名 / 房间号 -> 房主公网地址:端口」的映射，让客人在主菜单
-    /// 就能搜到朋友开的房。**游戏数据不经过服务器**：客人拿到地址后仍走原有的
-    /// TCP 直连房主，所以 347ms 的大厅延迟只影响查房间，不影响战斗手感。
+    /// 搜索和房间租约共用 HTTP 连接。Steam、直连和中转隧道另行建立游戏连接。
     ///
     /// 所有网络操作 fail-open：服务器不可达、返回垃圾、超时，都只得到空结果，
     /// 绝不影响原有的局域网发现与手动 IP 兜底。
     /// </summary>
     public static class NetLobby
     {
-        private static readonly HttpClient SearchClient = new HttpClient();
+        private static readonly HttpClient LobbyClient;
+
+        static NetLobby()
+        {
+            LobbyClient = new HttpClient(new HttpClientHandler { UseCookies = false });
+            LobbyClient.DefaultRequestHeaders.ExpectContinue = false;
+            LobbyClient.DefaultRequestHeaders.UserAgent.ParseAdd("IFZ.ModPack/" + ModPackInfo.Version);
+        }
         /// <summary>大厅地址。可在 modpack.json 的 Multiplayer.LobbyUrl 覆盖。</summary>
         /// <summary>
         /// 默认大厅：两台同时在线，房主往两台都登记，客人按空位和往返自动分流。
         /// 一台挂了不影响另一台。配置里的 LobbyUrl 可以用逗号写自己的组合，覆盖这里。
         /// </summary>
         public const string DefaultUrl =
-            "http://host.noblehost.cc:30811,http://de3.nodaroo.fun:28068";
+            "http://host.noblehost.cc:30811,http://5.175.222.202:31037";
         /// <summary>房主保活间隔（秒）。服务端 TTL 默认 90 秒，留 3 倍余量。</summary>
         public const int HeartbeatSeconds = 30;
         /// <summary>房间号字符表，去掉 O/0/I/1 等易混字符，与服务端一致。</summary>
@@ -61,9 +62,31 @@ namespace IFZ.ModPack
             public string SteamId = "";
             /// <summary>
             /// 房主的中转码。没有 Steam、也不能开端口时的兜底：数据经大厅服务器转发，
-            /// 一台 4 个座位，两台一起跑能到 8 人。代价是多绕一程，所以排在 Steam 之后、IP 之前。
+            /// 优先使用 Steam，其次是中转，最后是 IP 直连。
             /// </summary>
             public string Relay = "";
+            internal int RelayFree = -1;
+            internal Dictionary<string, RelayHint> RelayHints;
+            internal HashSet<string> Directories;
+            internal bool NeedsRecheck;
+
+            internal void MergeSources(Room other)
+            {
+                if (other.Directories != null)
+                {
+                    if (Directories == null) Directories = new HashSet<string>();
+                    Directories.UnionWith(other.Directories);
+                }
+                if (other.RelayHints == null || other.Relay != Relay || other.RoomId != RoomId
+                    || other.WorldId != WorldId || ReferenceEquals(RelayHints, other.RelayHints)) return;
+                if (RelayHints == null) RelayHints = new Dictionary<string, RelayHint>();
+                foreach (var pair in other.RelayHints)
+                {
+                    RelayHint old;
+                    if (!RelayHints.TryGetValue(pair.Key, out old) || old.At < pair.Value.At)
+                        RelayHints[pair.Key] = pair.Value;
+                }
+            }
 
             internal float ObservedAt = -1f;
             public string Address { get { return Ip + ":" + Port; } }
@@ -95,6 +118,13 @@ namespace IFZ.ModPack
                         + (HasSteam ? " Steam" : (HasRelay ? " 中转" : ""));
                 }
             }
+        }
+
+        internal sealed class RelayHint
+        {
+            internal readonly int Free, Ping;
+            internal readonly long At = Stopwatch.GetTimestamp();
+            internal RelayHint(int free, int ping) { Free = free; Ping = ping; }
         }
 
         internal sealed class SearchResult
@@ -192,14 +222,18 @@ namespace IFZ.ModPack
 
         /// <summary>解析房间列表。坏数据整条跳过，绝不抛到 UI 线程。</summary>
         public static List<Room> ParseRooms(string json)
+        { return ParseRooms(json, out _); }
+
+        private static List<Room> ParseRooms(string json, out bool answered)
         {
+            answered = false;
             var list = new List<Room>();
             if (string.IsNullOrEmpty(json)) return list;
             try
             {
                 JObject root = JObject.Parse(json);
                 JArray arr = root["rooms"] as JArray;
-                if (arr == null) return list;
+                if (arr == null || root["ok"] != null && !root.Value<bool>("ok")) return list;
                 for (int i = 0; i < arr.Count; i++)
                 {
                     JObject o = arr[i] as JObject;
@@ -214,6 +248,7 @@ namespace IFZ.ModPack
                         r.City = o.Value<string>("city") ?? "";
                         r.SteamId = o.Value<string>("steam") ?? "";
                         r.Relay = o.Value<string>("relay") ?? "";
+                        r.RelayFree = ParseFree(o["relay_free"]);
                         r.WorldId = o.Value<string>("world_id") ?? "";
                         r.RoomId = o.Value<string>("room_id") ?? "";
                         r.Players = o.Value<int>("players");
@@ -223,6 +258,7 @@ namespace IFZ.ModPack
                     }
                     catch (Exception) { }
                 }
+                answered = arr.Count == 0 || list.Count > 0;
             }
             catch (Exception) { return new List<Room>(); }
             return list;
@@ -249,6 +285,60 @@ namespace IFZ.ModPack
 
         // ---------------------------------------------------------- HTTP 调用（短超时 / fail-open）
 
+        private sealed class NodeTimeouts
+        {
+            internal long Last;
+            internal int Count;
+        }
+
+        private static readonly Dictionary<string, NodeTimeouts> Timeouts =
+            new Dictionary<string, NodeTimeouts>(StringComparer.OrdinalIgnoreCase);
+
+        // One missed request is common on a long route. A second within 90s lowers
+        // priority for 60s. A response immediately restores the node's position.
+        private static void RecordResponse(string origin, bool timedOut)
+        {
+            lock (Timeouts)
+            {
+                if (!timedOut) { Timeouts.Remove(origin); return; }
+                long now = Stopwatch.GetTimestamp();
+                NodeTimeouts state;
+                if (!Timeouts.TryGetValue(origin, out state))
+                {
+                    if (Timeouts.Count >= 64) Timeouts.Clear();
+                    Timeouts[origin] = state = new NodeTimeouts();
+                }
+                state.Count = now - state.Last < 90L * Stopwatch.Frequency ? state.Count + 1 : 1;
+                state.Last = now;
+            }
+        }
+
+        internal static bool Deprioritized(string url)
+        {
+            Uri endpoint;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out endpoint)) return false;
+            string origin = endpoint.GetLeftPart(UriPartial.Authority);
+            lock (Timeouts)
+            {
+                NodeTimeouts state;
+                return Timeouts.TryGetValue(origin, out state) && state.Count >= 2
+                    && Stopwatch.GetTimestamp() - state.Last < 60L * Stopwatch.Frequency;
+            }
+        }
+
+        internal static void PreferResponsive(List<string> urls)
+        {
+            // Preserve the configured order within each tier, including custom nodes.
+            int next = 0;
+            for (int i = 0; i < urls.Count; i++)
+            {
+                string url = urls[i];
+                if (Deprioritized(url)) continue;
+                if (i != next) { urls.RemoveAt(i); urls.Insert(next, url); }
+                next++;
+            }
+        }
+
         /// <summary>
         /// Why the last request failed, or empty on success. The UI needs this to tell
         /// "the lobby is unreachable" from "the lobby answered and has no such room" -
@@ -266,9 +356,7 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
-        /// timeoutMs 是这条请求最多等多久。默认 4 秒：跨境到新加坡实测在 1.1~2.1 秒之间
-        /// 波动，原来卡 2 秒会让晚高峰的注册和搜索偶发失败——玩家看到的是「大厅连不上」，
-        /// 而不是「有点慢」。只有空位查询会传更短的值，因为它只是排序参考。
+        /// timeoutMs 默认 4 秒。查座、更新节点列表和降权节点的搜索可用更短的时限。
         ///
         /// track=false 是给后台线程用的：LastError / LastRoundTripMs 是面板显示的状态，
         /// 一个后台的节点列表刷新不该把「刚才搜索失败」的提示抹掉。
@@ -276,123 +364,81 @@ namespace IFZ.ModPack
         internal static string Request(string url, string method, string body,
                                        int timeoutMs = 4000, bool track = true)
         {
-            return RequestCore(url, method, body, timeoutMs, track, CancellationToken.None);
+            return RequestCore(url, method, body, timeoutMs, track, CancellationToken.None, out _);
         }
 
         internal static string RequestCancelable(string url, string method, string body,
                                                  CancellationToken cancellationToken,
                                                  int timeoutMs = 4000, bool track = true)
         {
-            return RequestCore(url, method, body, timeoutMs, track, cancellationToken);
+            return RequestCore(url, method, body, timeoutMs, track, cancellationToken, out _);
+        }
+
+        private sealed class LobbyReply
+        {
+            public int Status, Ping = -1;
+            public string Body, Error = "";
         }
 
         private static string RequestCore(string url, string method, string body,
-                                          int timeoutMs, bool track, CancellationToken cancellationToken)
+                                          int timeoutMs, bool track, CancellationToken cancellationToken, out int status)
         {
-            if (string.IsNullOrEmpty(url))
+            LobbyReply reply = RequestAsync(url, method, body, cancellationToken, timeoutMs).GetAwaiter().GetResult();
+            status = reply.Status;
+            // The status fields belong to the caller's thread, never an HTTP continuation.
+            if (track)
             {
-                if (track) LastError = "no lobby url";
-                return null;
+                LastError = reply.Error;
+                LastRoundTripMs = reply.Ping;
+                if (reply.Status == 0 && reply.Error != "cancelled")
+                    ModPackLog.Warn("lobby request failed: " + reply.Error);
             }
-            if (cancellationToken.IsCancellationRequested)
-            {
-                if (track) LastError = "cancelled";
-                return null;
-            }
-            if (cancellationToken.CanBeCanceled)
-                return RequestCancelableCore(url, method, body, timeoutMs, track, cancellationToken);
-            HttpWebRequest req = null;
-            Stopwatch watch = Stopwatch.StartNew();
-            try
-            {
-                if (track) LastError = "";
-                req = (HttpWebRequest)WebRequest.Create(url);
-                req.Method = method;
-                req.Timeout = timeoutMs;
-                req.ReadWriteTimeout = timeoutMs;
-                req.ContentType = "application/json; charset=utf-8";
-                req.UserAgent = "IFZ.ModPack/" + ModPackInfo.Version;
-                if (!string.IsNullOrEmpty(body))
-                {
-                    byte[] data = Encoding.UTF8.GetBytes(body);
-                    req.ContentLength = data.Length;
-                    using (Stream s = req.GetRequestStream()) s.Write(data, 0, data.Length);
-                }
-                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                {
-                    string text = sr.ReadToEnd();
-                    watch.Stop();
-                    if (track) LastRoundTripMs = (int)watch.ElapsedMilliseconds;
-                    return text;
-                }
-            }
-            catch (Exception e)
-            {
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    if (track) LastError = "cancelled";
-                    return null;
-                }
-                // 大厅不可达是常态（离线 / 服务器维护），只记一行日志，不打断游戏。
-                if (track) LastError = e.Message;
-                if (track) ModPackLog.Warn("lobby request failed: " + e.Message);
-                return null;
-            }
+            return reply.Body;
         }
 
-        private static string RequestCancelableCore(string url, string method, string body,
-                                                    int timeoutMs, bool track, CancellationToken cancellationToken)
+        private static async Task<LobbyReply> RequestAsync(string url, string method, string body,
+                                                         CancellationToken cancellationToken, int timeoutMs)
         {
-            if (track) LastError = "";
+            Uri endpoint;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out endpoint)
+                || (endpoint.Scheme != Uri.UriSchemeHttp && endpoint.Scheme != Uri.UriSchemeHttps))
+                return new LobbyReply { Error = "no lobby url" };
+            if (cancellationToken.IsCancellationRequested)
+                return new LobbyReply { Error = "cancelled" };
+            string origin = endpoint.GetLeftPart(UriPartial.Authority);
             Stopwatch watch = Stopwatch.StartNew();
             using (CancellationTokenSource requestTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
                 if (timeoutMs >= 0) requestTimeout.CancelAfter(timeoutMs);
                 try
                 {
-                    using (var request = new HttpRequestMessage(new HttpMethod(method), url))
+                    using (var request = new HttpRequestMessage(new HttpMethod(method), endpoint))
                     {
-                        request.Headers.UserAgent.ParseAdd("IFZ.ModPack/" + ModPackInfo.Version);
                         if (!string.IsNullOrEmpty(body))
                             request.Content = new StringContent(body, Encoding.UTF8, "application/json");
-                        using (HttpResponseMessage response = SearchClient.SendAsync(request,
-                            HttpCompletionOption.ResponseContentRead, requestTimeout.Token).GetAwaiter().GetResult())
+                        using (HttpResponseMessage response = await LobbyClient.SendAsync(request,
+                            HttpCompletionOption.ResponseContentRead, requestTimeout.Token).ConfigureAwait(false))
                         {
-                            response.EnsureSuccessStatusCode();
-                            string text = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-                            if (cancellationToken.IsCancellationRequested)
-                            {
-                                if (track) LastError = "cancelled";
-                                return null;
-                            }
-                            watch.Stop();
-                            if (track) LastRoundTripMs = (int)watch.ElapsedMilliseconds;
-                            return text;
+                            cancellationToken.ThrowIfCancellationRequested();
+                            RecordResponse(origin, false);
+                            int status = (int)response.StatusCode;
+                            if (!response.IsSuccessStatusCode)
+                                return new LobbyReply { Status = status, Error = "HTTP " + status };
+                            string text = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            return new LobbyReply { Status = status, Body = text, Ping = (int)watch.ElapsedMilliseconds };
                         }
                     }
-                }
-                catch (OperationCanceledException e)
-                {
-                    if (cancellationToken.IsCancellationRequested)
-                    {
-                        if (track) LastError = "cancelled";
-                        return null;
-                    }
-                    if (track) LastError = "request timed out";
-                    if (track) ModPackLog.Warn("lobby request failed: " + ModPackLog.Detail(e));
-                    return null;
                 }
                 catch (Exception e)
                 {
                     if (cancellationToken.IsCancellationRequested)
-                    {
-                        if (track) LastError = "cancelled";
-                        return null;
-                    }
-                    if (track) LastError = e.Message;
-                    if (track) ModPackLog.Warn("lobby request failed: " + e.Message);
-                    return null;
+                        return new LobbyReply { Error = "cancelled" };
+                    var socket = e.GetBaseException() as System.Net.Sockets.SocketException;
+                    bool timedOut = requestTimeout.IsCancellationRequested || e is OperationCanceledException
+                        || e.GetBaseException() is TimeoutException
+                        || socket != null && socket.SocketErrorCode == System.Net.Sockets.SocketError.TimedOut;
+                    if (timedOut) RecordResponse(origin, true);
+                    return new LobbyReply { Error = timedOut ? "request timed out" : e.Message };
                 }
             }
         }
@@ -451,6 +497,7 @@ namespace IFZ.ModPack
             JObject payload = new JObject();
             payload["token"] = lease.Token;
             payload["players"] = players < 1 ? 1 : players;
+            payload["relay"] = lease.Relay;
             int status;
             string json = RequestWithStatus(BuildApi(lease.Url,
                 "/api/room/" + lease.Code + "/heartbeat"), "POST", payload.ToString(), out status);
@@ -460,58 +507,21 @@ namespace IFZ.ModPack
 
         private static string RequestWithStatus(string url, string method, string body, out int status)
         {
-            status = 0;
-            if (string.IsNullOrEmpty(url)) return null;
-            HttpWebRequest req = null;
-            try
-            {
-                req = (HttpWebRequest)WebRequest.Create(url);
-                req.Method = method;
-                req.Timeout = 4000;
-                req.ReadWriteTimeout = 4000;
-                req.ContentType = "application/json; charset=utf-8";
-                req.UserAgent = "IFZ.ModPack/" + ModPackInfo.Version;
-                if (!string.IsNullOrEmpty(body))
-                {
-                    byte[] bytes = Encoding.UTF8.GetBytes(body);
-                    req.ContentLength = bytes.Length;
-                    using (Stream stream = req.GetRequestStream()) stream.Write(bytes, 0, bytes.Length);
-                }
-                using (HttpWebResponse response = (HttpWebResponse)req.GetResponse())
-                using (StreamReader reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
-                {
-                    status = (int)response.StatusCode;
-                    return reader.ReadToEnd();
-                }
-            }
-            catch (WebException error)
-            {
-                HttpWebResponse response = error.Response as HttpWebResponse;
-                if (response != null)
-                {
-                    using (response)
-                    using (StreamReader reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
-                    {
-                        status = (int)response.StatusCode;
-                        return reader.ReadToEnd();
-                    }
-                }
-                ModPackLog.VerboseInfo("lobby heartbeat request failed: " + error.Message);
-                return null;
-            }
-            catch (Exception error)
-            {
-                ModPackLog.VerboseInfo("lobby heartbeat request failed: " + error.Message);
-                return null;
-            }
+            return RequestCore(url, method, body, 4000, false, CancellationToken.None, out status);
         }
 
         internal static bool HeartbeatOrRecover(Lease lease, int players, out Registration renewed)
         {
             renewed = null;
-            bool expired;
-            if (Heartbeat(lease, players, out expired)) return true;
-            if (!expired || lease == null || !ValidRoomName(lease.Name)
+            if (lease == null) return false;
+            if (lease.Registered)
+            {
+                bool expired;
+                if (Heartbeat(lease, players, out expired)) return true;
+                if (!expired) return false;
+                lease.Code = lease.Token = "";
+            }
+            if (!ValidRoomName(lease.Name)
                 || lease.Port < 1 || lease.Port > 65535) return false;
             Registration registration = Register(lease.Url, lease.Name, lease.Port, lease.City,
                 players, lease.Ip, lease.SteamId, lease.Relay, lease.WorldId, lease.RoomId);
@@ -549,47 +559,68 @@ namespace IFZ.ModPack
         }
 
         internal static SearchResult SearchDetailed(string url, string query,
-                                                    CancellationToken cancellationToken)
+                                                    CancellationToken cancellationToken, int timeoutMs = 4000)
         {
             string q = string.IsNullOrEmpty(query) ? "" : Uri.EscapeDataString(query.Trim());
             Stopwatch watch = Stopwatch.StartNew();
-            string json = RequestCore(BuildApi(url, "/api/rooms?q=" + q), "GET", null,
-                4000, false, cancellationToken);
+            string json = RequestCancelable(BuildApi(url, "/api/rooms?q=" + q), "GET", null,
+                cancellationToken, timeoutMs, false);
             watch.Stop();
-            bool answered = json != null && !cancellationToken.IsCancellationRequested;
-            List<Room> rooms = ParseRooms(json);
+            List<Room> rooms = ParseRooms(json, out bool answered);
+            if (cancellationToken.IsCancellationRequested) return new SearchResult(new List<Room>(), false, -1);
             int ping = answered ? (int)watch.ElapsedMilliseconds : -1;
             // 这次问了多久就写进这批房间：同一台的房间延迟一样，玩家按它挑近的。
-            for (int i = 0; i < rooms.Count; i++) rooms[i].Ping = ping;
+            foreach (Room room in rooms)
+            {
+                room.Ping = ping;
+                room.Directories = new HashSet<string> { url };
+                if (answered && room.RelayFree >= 0 && ValidCode(room.Relay))
+                    room.RelayHints = new Dictionary<string, RelayHint> { [url] = new RelayHint(room.RelayFree, ping) };
+            }
             return new SearchResult(rooms, answered, ping);
         }
 
+        private static int ParseFree(JToken value)
+        {
+            int seats;
+            return value != null && value.Type == JTokenType.Integer && int.TryParse(value.ToString(), out seats)
+                && seats >= 0 ? seats : -1;
+        }
+
         /// <summary>
-        /// 这个中转码在某台大厅上还剩几个空座位。返回 -1 表示这台问不到
-        /// （离线、版本太老、房间还没起来），调用方应当把它当成「别选它」。
-        /// 客人选台靠这个数：两台都问，谁空位多就去谁那儿，满了自动换台。
+        /// 手填码、旧大厅或空位提示过期时实时查询。-1 表示未知，仍可作为备选。
         /// </summary>
         public static int RelaySeats(string url, string room)
         {
-            if (string.IsNullOrEmpty(url) || string.IsNullOrEmpty(room)) return -1;
-            string path = "/api/relay?room=" + Uri.EscapeDataString(room.Trim().ToUpperInvariant());
-            // 只用来排序：宁可这台上报「问不到」也不要让加入流程等四秒。
-            // 问不到会排到最后，但仍然会被试一次。
-            string json = Request(BuildApi(url, path), "GET", null, 2000);
-            if (string.IsNullOrEmpty(json)) return -1;
+            return RelaySeatsAsync(url, room, CancellationToken.None).GetAwaiter().GetResult().Free;
+        }
+
+        internal static async Task<RelayHint> RelaySeatsAsync(string url, string room, CancellationToken cancellation)
+        {
             try
             {
-                JObject o = JObject.Parse(json);
-                if (o["ok"] == null || !(bool)o["ok"]) return -1;
-                return o["free"] == null ? -1 : (int)o["free"];
+                if (!string.IsNullOrEmpty(url) && !string.IsNullOrEmpty(room))
+                {
+                    string path = "/api/relay?room=" + Uri.EscapeDataString(room.Trim().ToUpperInvariant());
+                    LobbyReply reply = await RequestAsync(BuildApi(url, path), "GET", null, cancellation, 2000).ConfigureAwait(false);
+                    if (!string.IsNullOrEmpty(reply.Body))
+                    {
+                        JObject o = JObject.Parse(reply.Body);
+                        if (o.Value<bool>("ok")) return new RelayHint(ParseFree(o["free"]), reply.Ping);
+                    }
+                }
             }
-            catch (Exception) { return -1; }
+            catch (Exception) { }
+            return new RelayHint(-1, int.MaxValue);
         }
 
         // ---------------------------------------------------------- 后台心跳
 
         private static Thread _hbThread;
         private static ManualResetEvent _hbStop;
+        private static AutoResetEvent _routeChanged;
+        private static volatile string _publishedRelay = "";
+        private static int _publishedPlayers;
         private static volatile bool _hbRunning;
         private static int _hbGeneration;
         private static readonly object HeartbeatGate = new object();
@@ -606,9 +637,11 @@ namespace IFZ.ModPack
             public string Url = "";
             public string Code = "";
             public string Token = "";
-            public string Name = "", City = "", Ip = "", SteamId = "", Relay = "";
+            public string Name = "", City = "", Ip = "", SteamId = "";
+            public volatile string Relay = "";
             public string WorldId = "", RoomId = "";
             public int Port, Players = 1;
+            internal bool Registered { get { return !string.IsNullOrEmpty(Code) && !string.IsNullOrEmpty(Token); } }
             public Lease() { }
             public Lease(string url, string code, string token)
             {
@@ -624,9 +657,7 @@ namespace IFZ.ModPack
             get
             {
                 if (!_hbRunning || _hbLeases.Count == 0) return "大厅：未注册";
-                string where = _hbLeases.Count > 1
-                    ? _hbLeases.Count + " 台 · " + _hbCodes
-                    : "房间号 " + _hbCodes;
+                string where = string.IsNullOrEmpty(_hbCodes) ? "等待重新登记" : "房间号 " + _hbCodes;
                 return "大厅：" + where
                     + (string.IsNullOrEmpty(_hbLastError) ? " · 保活正常" : " · " + _hbLastError);
             }
@@ -647,7 +678,8 @@ namespace IFZ.ModPack
         }
 
         public static void StartHeartbeat(List<Lease> leases, Func<int> players,
-                                          Action<Lease, Registration> onRenewed = null)
+                                          Action<Lease, Registration> onRenewed = null,
+                                          Action<List<Registration>, int> onAvailable = null)
         {
             StopHeartbeat();
             if (leases == null || leases.Count == 0) return;
@@ -657,26 +689,31 @@ namespace IFZ.ModPack
             {
                 Lease l = leases[i];
                 if (l == null || string.IsNullOrEmpty(l.Url)
-                    || string.IsNullOrEmpty(l.Code) || string.IsNullOrEmpty(l.Token)) continue;
+                    || !l.Registered && (!ValidRoomName(l.Name) || l.Port < 1 || l.Port > 65535)) continue;
                 _hbLeases.Add(l);
-                if (!codes.Contains(l.Code)) codes.Add(l.Code);
+                if (l.Registered && !codes.Contains(l.Code)) codes.Add(l.Code);
             }
             if (_hbLeases.Count == 0) return;
             _hbCodes = string.Join("/", codes.ToArray());
-            _hbLastError = "";
+            _hbLastError = codes.Count == 0 ? "尚未登记成功（会重试）" : "";
             _hbRunning = true;
             int generation = Volatile.Read(ref _hbGeneration);
-            Lease[] snapshot = _hbLeases.ToArray();
             var stop = new ManualResetEvent(false);
+            var routes = new AutoResetEvent(false);
+            _publishedRelay = _hbLeases[0].Relay;
+            _publishedPlayers = _hbLeases[0].Players;
+            _routeChanged = routes;
             _hbStop = stop;
             _hbThread = new Thread(delegate()
             {
-                try { HeartbeatLoop(generation, snapshot, players, stop, onRenewed); }
+                try { HeartbeatLoop(generation, players, new WaitHandle[] { stop, routes }, onRenewed, onAvailable); }
                 finally
                 {
                     lock (HeartbeatGate)
                     {
                         if (ReferenceEquals(_hbStop, stop)) _hbStop = null;
+                        if (ReferenceEquals(_routeChanged, routes)) _routeChanged = null;
+                        routes.Dispose();
                         stop.Dispose();
                     }
                 }
@@ -685,6 +722,45 @@ namespace IFZ.ModPack
             _hbThread.Start();
             ModPackLog.Info("lobby heartbeat started | " + _hbLeases.Count
                             + " lease(s) codes=" + _hbCodes);
+        }
+
+        internal static void AddHeartbeatLease(Lease lease, int position)
+        {
+            lock (HeartbeatGate)
+            {
+                if (!_hbRunning || _routeChanged == null) return;
+                _hbLeases.Insert(position, lease);
+                if (lease.Registered)
+                {
+                    _hbCodes = _hbCodes.Length == 0 ? lease.Code : _hbCodes + "/" + lease.Code;
+                    _hbLastError = "";
+                }
+                if (lease.Relay == _publishedRelay && lease.Players == _publishedPlayers) return;
+                lease.Relay = _publishedRelay;
+                _routeChanged.Set();
+            }
+        }
+
+        internal static void UpdatePlayers(int count)
+        {
+            lock (HeartbeatGate)
+            {
+                if (!_hbRunning || _routeChanged == null || _publishedPlayers == count) return;
+                _publishedPlayers = count;
+                _routeChanged.Set();
+            }
+        }
+
+        internal static void UpdateRelay(string code)
+        {
+            if (!_hbRunning || _publishedRelay == code) return;
+            lock (HeartbeatGate)
+            {
+                if (!_hbRunning || _routeChanged == null) return;
+                _publishedRelay = code;
+                foreach (Lease lease in _hbLeases) lease.Relay = code;
+                _routeChanged.Set();
+            }
         }
 
         public static Thread StopHeartbeat()
@@ -704,35 +780,57 @@ namespace IFZ.ModPack
             }
         }
 
-        private static void HeartbeatLoop(int generation, Lease[] snapshot, Func<int> playerCount,
-                                          WaitHandle stop, Action<Lease, Registration> onRenewed)
+        private static void HeartbeatLoop(int generation, Func<int> playerCount,
+                                          WaitHandle[] wake, Action<Lease, Registration> onRenewed,
+                                          Action<List<Registration>, int> onAvailable)
         {
-            // One cancelable interval avoids accumulating scheduler delay across 300 sleeps.
-            while (!stop.WaitOne(HeartbeatSeconds * 1000) && Volatile.Read(ref _hbGeneration) == generation)
+            while (WaitHandle.WaitAny(wake, HeartbeatSeconds * 1000) != 0 && Volatile.Read(ref _hbGeneration) == generation)
             {
+                Lease[] snapshot;
+                lock (HeartbeatGate)
+                {
+                    if (generation != _hbGeneration) return;
+                    snapshot = _hbLeases.ToArray();
+                }
                 int players = playerCount == null ? 1 : playerCount();
-                int ok = 0;
+                // Wait for all lease writes before unregistering, but do not serialize
+                // working directories behind a slow one. Keep callbacks in directory order.
+                var renewed = new Registration[snapshot.Length];
+                var liveLeases = new bool[snapshot.Length];
+                Parallel.For(0, snapshot.Length, new ParallelOptions { MaxDegreeOfParallelism = 3 }, i =>
+                {
+                    if (Volatile.Read(ref _hbGeneration) == generation)
+                        liveLeases[i] = HeartbeatOrRecover(snapshot[i], players, out renewed[i]);
+                });
+                var available = new List<Registration>();
                 for (int i = 0; i < snapshot.Length && Volatile.Read(ref _hbGeneration) == generation; i++)
                 {
-                    Registration renewed;
-                    if (HeartbeatOrRecover(snapshot[i], players, out renewed)) ok++;
-                    if (renewed != null && onRenewed != null
+                    if (!liveLeases[i]) continue;
+                    Lease lease = snapshot[i];
+                    available.Add(renewed[i] ?? new Registration { Code = lease.Code, Token = lease.Token,
+                        Ip = lease.Ip, Port = lease.Port, SteamId = lease.SteamId, Relay = lease.Relay });
+                    if (renewed[i] != null && onRenewed != null
                         && Volatile.Read(ref _hbGeneration) == generation)
-                        try { onRenewed(snapshot[i], renewed); }
+                        try { onRenewed(snapshot[i], renewed[i]); }
                         catch (Exception e) { ModPackLog.Warn("lobby renewed callback failed: " + e.Message); }
                 }
                 lock (HeartbeatGate)
                 {
                     if (Volatile.Read(ref _hbGeneration) != generation) return;
+                    if (_hbLeases.Count != snapshot.Length) { _routeChanged.Set(); continue; }
                     List<string> codes = new List<string>();
-                    for (int i = 0; i < snapshot.Length; i++)
-                        if (!codes.Contains(snapshot[i].Code)) codes.Add(snapshot[i].Code);
+                    foreach (Registration live in available)
+                        if (!codes.Contains(live.Code)) codes.Add(live.Code);
                     _hbCodes = string.Join("/", codes.ToArray());
+                    int ok = available.Count;
                     _hbLastError = snapshot.Length == 0 || ok == snapshot.Length
                         ? ""
                         : (ok == 0 ? "暂时联系不上大厅（会重试）"
                                    : (snapshot.Length - ok) + "/" + snapshot.Length + " 台掉线（会重试）");
                 }
+                if (onAvailable != null && Volatile.Read(ref _hbGeneration) == generation)
+                    try { onAvailable(available, snapshot.Length); }
+                    catch (Exception e) { ModPackLog.Warn("lobby availability callback failed: " + e.Message); }
             }
         }
     }

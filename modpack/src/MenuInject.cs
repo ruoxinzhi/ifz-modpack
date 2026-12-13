@@ -14,9 +14,8 @@ namespace IFZ.ModPack
     ///
     /// Everything is reflection-based - no static uGUI/TMP/Unity object references - so the
     /// offline host still compiles. Every step degrades silently: if a type or field is
-    /// missing the vanilla menu is untouched. On apply we mutate only the four documented
-    /// keys of Multiplayer, write atomically, and call ModPackBootstrap.Reload() so the
-    /// change is live without a restart.
+    /// missing the vanilla menu is untouched. Commit Multiplayer settings atomically
+    /// before changing the live connection settings.
     /// </summary>
     public static partial class MenuInject
     {
@@ -977,6 +976,7 @@ namespace IFZ.ModPack
                         string one = parts[i].Trim().TrimEnd('/');
                         if (one.Length == 0) continue;
                         if (NetServers.OwnDomain(one)) continue;   // 出厂值，交给远端列表
+                        if (NetServers.IsApprovedEndpoint(one)) continue;
                         if (!list.Contains(one)) list.Add(one);
                     }
                 }
@@ -1002,7 +1002,9 @@ namespace IFZ.ModPack
 
         private sealed class TitleLobbySearch
         {
-            public int Generation, Next, Completed, Answered, Workers;
+            public int Generation, Next, Completed, Workers;
+            public readonly HashSet<string> Responded = new HashSet<string>();
+            public int Answered { get { return Responded.Count; } }
             public bool Retired, Disposed;
             public readonly System.Threading.CancellationTokenSource Cancellation = new System.Threading.CancellationTokenSource();
             public string Query;
@@ -1057,6 +1059,7 @@ namespace IFZ.ModPack
         {
             var search = new TitleLobbySearch { Query = query, Urls = LobbyUrls(), Preserve = preserve,
                 Anchor = preserve && _page * RoomsPerPage < _lobbyRooms.Count ? _lobbyRooms[_page * RoomsPerPage] : null };
+            NetLobby.PreferResponsive(search.Urls);
             if (!preserve) { _lobbyRooms.Clear(); _page = 0; _selectedTitleRoom = null; }
             _titleSearchQuery = query;
             _lastTitleRefreshAttemptAt = UnityEngine.Time.unscaledTime;
@@ -1096,7 +1099,9 @@ namespace IFZ.ModPack
                     bool answered;
                     try
                     {
-                        NetLobby.SearchResult result = NetLobby.SearchDetailed(url, assigned.Query, cancellation);
+                        bool fallback = assigned.Urls.Count > 1 && url != assigned.Urls[0] && NetLobby.Deprioritized(url);
+                        NetLobby.SearchResult result = NetLobby.SearchDetailed(url, assigned.Query, cancellation,
+                            fallback ? 1500 : 4000);
                         rooms = result.Rooms;
                         answered = result.Answered;
                     }
@@ -1107,7 +1112,7 @@ namespace IFZ.ModPack
                             ModPackLog.Warn("lobby search node: " + ModPackLog.Detail(error));
                     }
                     if (cancellation.IsCancellationRequested) return;
-                    NetPatches.Post(delegate { ApplyTitleLobbyNode(assigned, rooms, answered); });
+                    NetPatches.Post(delegate { ApplyTitleLobbyNode(assigned, url, rooms, answered); });
                 }
             }
             finally
@@ -1125,11 +1130,11 @@ namespace IFZ.ModPack
             }
         }
 
-        private static void ApplyTitleLobbyNode(TitleLobbySearch search, List<NetLobby.Room> rooms, bool answered)
+        private static void ApplyTitleLobbyNode(TitleLobbySearch search, string url, List<NetLobby.Room> rooms, bool answered)
         {
             if (_lobbySearchGeneration != search.Generation || !ReferenceEquals(_lobbySearch, search)) return;
             search.Completed++;
-            if (answered) search.Answered++;
+            if (answered) search.Responded.Add(url);
             for (int i = 0; i < rooms.Count; i++)
             {
                 rooms[i].ObservedAt = UnityEngine.Time.unscaledTime;
@@ -1151,7 +1156,15 @@ namespace IFZ.ModPack
                     NetLobby.Room old = _lobbyRooms[i];
                     NetLobby.Room fresh = search.Found.Find(room => SameTitleRoom(room, old));
                     if (fresh != null) MergeRoom(visible, fresh);
-                    else if (search.Preserve && search.Answered < search.Urls.Count) MergeRoom(visible, old);
+                    // An unrelated outage must not keep a closed room in the list.
+                    else if (search.Preserve && search.Answered < search.Urls.Count
+                        && old.Directories != null && old.Directories.Overlaps(search.Urls)
+                        && !old.Directories.Overlaps(search.Responded)
+                        && UnityEngine.Time.unscaledTime - old.ObservedAt < 3 * TitleSearchFreshSeconds)
+                    {
+                        old.NeedsRecheck = true;
+                        MergeRoom(visible, old);
+                    }
                 }
                 for (int i = 0; i < search.Found.Count; i++) MergeRoom(visible, search.Found[i]);
                 if (search.Anchor != null)
@@ -1189,7 +1202,8 @@ namespace IFZ.ModPack
                 return;
             }
             int age = Math.Max(0, (int)(UnityEngine.Time.unscaledTime - _lastTitleSearchAt));
-            SetText(_searchStatus, _titleSearchSummary + (_hasTitleSearch ? "  ·  " + (age == 0 ? "刚刚更新" : age + " 秒前更新") : ""));
+            SetText(_searchStatus, _titleSearchSummary + (_hasTitleSearch && _lastTitleSearchAt >= 0f
+                ? "  ·  " + (age == 0 ? "刚刚更新" : age + " 秒前更新") : ""));
         }
 
         private static void ShowLobbyResults(List<NetLobby.Room> found, int answered, int searched, string query)
@@ -1197,7 +1211,7 @@ namespace IFZ.ModPack
             _searchPending = false;
             if (_statusSearchGeneration != 0 && _statusSearchGeneration == _lobbySearchGeneration)
                 SetLobbyStatus("");
-            if (answered > 0) _lastTitleSearchAt = UnityEngine.Time.unscaledTime;
+            _lastTitleSearchAt = answered > 0 ? UnityEngine.Time.unscaledTime : -TitleSearchFreshSeconds;
             _hasTitleSearch = true;
             _titleSearchQuery = query;
             for (int i = 0; i < found.Count; i++)
@@ -1234,7 +1248,11 @@ namespace IFZ.ModPack
                 if ((!oldHasRelay && newHasRelay) || (oldHasRelay == newHasRelay
                     && ((!string.IsNullOrEmpty(r.RoomId) && string.IsNullOrEmpty(o.RoomId))
                         || r.Age < o.Age || r.Age == o.Age && r.Ping >= 0 && (o.Ping < 0 || r.Ping < o.Ping))))
+                {
+                    r.MergeSources(o);
                     into[i] = r;
+                }
+                else o.MergeSources(r);
                 return;
             }
             into.Add(r);
@@ -1439,10 +1457,9 @@ namespace IFZ.ModPack
                 string bak = path + ".bak";
                 if (File.Exists(bak)) File.Delete(bak);
                 File.Replace(tmp, path, bak);
-                Type boot = ReflectionUtil.FindType("IFZ.ModPack.ModPackBootstrap");
-                MethodInfo reload = boot == null ? null
-                    : boot.GetMethod("Reload", BindingFlags.Public | BindingFlags.Static);
-                if (reload != null) reload.Invoke(null, null);
+                // Changing the destination must not reinstall all gameplay and UI patches on a click.
+                if ((bool?)root["Enabled"] == false || !NetPatches.TryApplyMenuSettings(mut))
+                    ModPackBootstrap.Reload();
                 ModPackLog.Info("net menu config applied: role=" + d.Role
                                 + " port=" + d.Port + " enabled=" + (d.Role != NetMenuConfig.RoleOff));
                 return null;

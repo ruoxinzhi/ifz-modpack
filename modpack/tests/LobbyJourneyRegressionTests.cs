@@ -37,7 +37,11 @@ internal static class LobbyJourneyRegressionTests
         public readonly ConcurrentQueue<string> Requests = new ConcurrentQueue<string>();
         private readonly ManualResetEvent _stop = new ManualResetEvent(false);
         public int Deletes, Beats, Registrations;
+        public int Seats = -1, SearchDelay, Connects;
+        public bool KeepOpen, RefuseTunnel;
+        public int Connections { get { lock (_clients) return _clients.Count; } }
         public string Url;
+        public volatile string SearchBody;
         public int BeatCount { get { return Volatile.Read(ref Beats); } }
         public Server(string delay, bool expireFirstHeartbeat = false,
                       string registrationCode = "DEF456", string registrationToken = "fresh-token")
@@ -53,7 +57,8 @@ internal static class LobbyJourneyRegressionTests
                     {
                         TcpClient client = _listener.AcceptTcpClient();
                         lock (_clients) _clients.Add(client);
-                        ThreadPool.QueueUserWorkItem(delegate { Handle(client); });
+                        // A paused reply must not occupy the client's thread pool.
+                        new Thread(() => Handle(client)) { IsBackground = true }.Start();
                     }
                     catch (SocketException) { return; }
                     catch (ObjectDisposedException) { return; }
@@ -66,10 +71,17 @@ internal static class LobbyJourneyRegressionTests
             try
             {
                 NetworkStream stream = client.GetStream(); stream.ReadTimeout = 4000;
+                do { Serve(stream); } while (KeepOpen && !_stop.WaitOne(0));
+            }
+            catch (Exception e) when (e is IOException || e is SocketException || e is ObjectDisposedException) { }
+            finally { client.Close(); }
+        }
+        private void Serve(NetworkStream stream)
+        {
                 var header = new StringBuilder();
                 while (header.Length < 16384)
                 {
-                    int next = stream.ReadByte(); if (next < 0) return; header.Append((char)next);
+                    int next = stream.ReadByte(); if (next < 0) throw new EndOfStreamException(); header.Append((char)next);
                     if (header.Length >= 4 && header.ToString(header.Length - 4, 4) == "\r\n\r\n") break;
                 }
                 string request = header.ToString();
@@ -94,6 +106,12 @@ internal static class LobbyJourneyRegressionTests
                 { Seen.Set(); Release.WaitOne(4000); }
                 if (request.StartsWith("CONNECT ", StringComparison.Ordinal))
                 {
+                    Interlocked.Increment(ref Connects);
+                    if (RefuseTunnel)
+                    {
+                        byte[] refusal = Encoding.ASCII.GetBytes("HTTP/1.1 404 no host waiting\r\nContent-Length: 0\r\n\r\n");
+                        stream.Write(refusal, 0, refusal.Length); return;
+                    }
                     byte[] accepted = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
                     stream.Write(accepted, 0, accepted.Length); _stop.WaitOne(4000); return;
                 }
@@ -104,22 +122,24 @@ internal static class LobbyJourneyRegressionTests
                 bool expired = heartbeat && _expireFirstHeartbeat && Volatile.Read(ref Beats) == 1;
                 if (request.StartsWith("POST /api/room ", StringComparison.Ordinal))
                     Interlocked.Increment(ref Registrations);
-                int status = expired ? 404 : 200;
+                bool directory = request.StartsWith("GET /api/servers ", StringComparison.Ordinal);
+                string status = directory ? "503 Service Unavailable" : expired ? "404 Not Found" : "200 OK";
+                if (SearchDelay > 0 && request.StartsWith("GET /api/rooms")) Thread.Sleep(SearchDelay);
+                string seats = Seats < 0 ? "" : ",\"relay\":\"ABC234\",\"relay_free\":" + Seats
+                    + ",\"world_id\":\"world-a\",\"room_id\":\"opening-a\"";
                 string body = request.StartsWith("GET /api/rooms", StringComparison.Ordinal)
-                    ? "{\"ok\":true,\"rooms\":[{\"code\":\"ABC234\",\"name\":\"journey-room\",\"ip\":\"10.0.0.5\",\"port\":7777,\"players\":1}]}"
+                    ? SearchBody ?? "{\"ok\":true,\"rooms\":[{\"code\":\"ABC234\",\"name\":\"journey-room\",\"ip\":\"10.0.0.5\",\"port\":7777,\"players\":1" + seats + "}]}"
                     : request.StartsWith("POST /api/room ", StringComparison.Ordinal)
                     ? "{\"ok\":true,\"code\":\"" + _registrationCode
                         + "\",\"token\":\"" + _registrationToken
                         + "\",\"ip\":\"198.51.100.20\",\"port\":7778}"
                     : expired ? "{\"ok\":false,\"error\":\"no such room\"}"
-                    : "{\"ok\":true,\"free\":7}";
+                    : "{\"ok\":true,\"free\":" + (Seats < 0 ? 7 : Seats) + "}";
                 byte[] bytes = Encoding.UTF8.GetBytes(body);
-                byte[] response = Encoding.ASCII.GetBytes("HTTP/1.1 " + status + (expired ? " Not Found" : " OK")
-                    + "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " + bytes.Length + "\r\n\r\n");
+                byte[] response = Encoding.ASCII.GetBytes("HTTP/1.1 " + status
+                    + "\r\nContent-Type: application/json\r\nConnection: " + (KeepOpen ? "keep-alive" : "close")
+                    + "\r\nContent-Length: " + bytes.Length + "\r\n\r\n");
                 stream.Write(response, 0, response.Length); stream.Write(bytes, 0, bytes.Length);
-            }
-            catch (Exception e) when (e is IOException || e is SocketException || e is ObjectDisposedException) { }
-            finally { client.Close(); }
         }
         public void Dispose()
         {
@@ -135,6 +155,136 @@ internal static class LobbyJourneyRegressionTests
                     catch (ObjectDisposedException) { return true; }
                     catch (SocketException) { return true; }
             return false;
+        }
+    }
+
+    private static void Latency(Action<string, bool, string> check)
+    {
+        using (var server = new Server("never") { KeepOpen = true })
+        using (var cancel = new CancellationTokenSource())
+        {
+            List<NetLobby.Room> hits = NetLobby.Search(server.Url, "", cancel.Token);
+            check("Lobby HTTP: the room carries this search's elapsed time",
+                hits.Count == 1 && hits[0].Ping >= 0 && hits[0].Ping == NetLobby.LastRoundTripMs,
+                "search ms=" + NetLobby.LastRoundTripMs);
+            int seats = NetLobby.RelaySeats(server.Url, "ABC234");
+            var reg = NetLobby.Register(server.Url, "journey", 7777, "", 1, "", "", "");
+            bool renewed = reg != null && NetLobby.Heartbeat(server.Url, reg.Code, reg.Token, 2);
+            bool removed = reg != null && NetLobby.Unregister(server.Url, reg.Code, reg.Token);
+            check("Lobby HTTP: search, seat lookup and lease lifecycle reuse one connection",
+                hits.Count == 1 && seats == 7 && renewed && removed && server.Connections == 1 && server.Requests.Count == 5,
+                "connections=" + server.Connections + " requests=" + server.Requests.Count);
+            bool versioned = server.Requests.Count == 5;
+            foreach (string request in server.Requests)
+                versioned &= request.IndexOf("\r\nUser-Agent: IFZ.ModPack/" + ModPackInfo.Version + "\r\n",
+                    StringComparison.OrdinalIgnoreCase) >= 0;
+            check("Lobby HTTP: every request advertises the current mod version", versioned, ModPackInfo.Version);
+            NetLobby.LastError = "search feedback"; NetLobby.LastRoundTripMs = 127;
+            check("Lobby HTTP: a failed directory refresh preserves search feedback and timing",
+                NetServers.Fetch(server.Url).Count == 0 && server.Requests.Count == 6
+                && NetLobby.LastError == "search feedback" && NetLobby.LastRoundTripMs == 127,
+                "HTTP 503 must not overwrite the previous search");
+        }
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        Set(typeof(NetServers), "_knownAt", now); Set(typeof(NetServers), "_lastTry", now);
+        Set(typeof(NetServers), "_path", NetServers.CachePath(NetMenuConfig.ConfigPath(EmbeddedResources.GameRoot())));
+        Set(typeof(NetPatches), "_s", new MultiplayerSection { HostIp = "ABC234", Port = 7777 });
+        using (var directory = new Server("never"))
+        using (var broken = new Server("never") { SearchBody = "<html>Service unavailable</html>" })
+        {
+            var rows = (List<NetLobby.Room>)typeof(MenuInject).GetField("_lobbyRooms", Hidden).GetValue(null);
+            Set(typeof(NetServers), "_known", new List<string> { directory.Url, broken.Url });
+            Func<bool> refresh = () => { MenuInject.SearchLobby(); return WaitUntil(() =>
+                !(bool)typeof(MenuInject).GetField("_searchPending", Hidden).GetValue(null)); };
+            bool found = refresh() && rows.Count == 1;
+            string summary = (string)typeof(MenuInject).GetField("_titleSearchSummary", Hidden).GetValue(null);
+            check("Lobby search: a 200 error page is a failed directory, not an empty result",
+                found && summary.Contains("部分大厅"), summary);
+            directory.SearchBody = "{\"ok\":false,\"rooms\":[]}";
+            bool kept = refresh() && rows.Count == 1;
+            check("Lobby search: a failed refresh preserves the last known room for rechecking", kept, "rows=" + rows.Count);
+            directory.SearchBody = "{\"ok\":true,\"rooms\":[]}";
+            check("Lobby search: a confirmed closure disappears despite an unrelated outage",
+                refresh() && rows.Count == 0, "rows=" + rows.Count);
+            MenuInject.Hide();
+        }
+        using (var only = new Server("GET /api/relay"))
+        {
+            Set(typeof(NetServers), "_known", new List<string> { only.Url });
+            Call("JoinRoom");
+            check("Lobby route: a single directory needs only CONNECT, no seat preflight",
+                WaitUntil(() => Volatile.Read(ref only.Connects) == 1, 1000) && only.Requests.Count == 1,
+                "connects=" + only.Connects + " requests=" + only.Requests.Count);
+            Call("Leave", "single route cleanup", true); Call("DrainMainThreadWork");
+        }
+        foreach (bool stale in new[] { false, true })
+        using (var slow = new Server("never") { Seats = 7, SearchDelay = 150 })
+        using (var fast = new Server("never") { Seats = 1, SearchDelay = 25, RefuseTunnel = stale })
+        using (var full = new Server("never") { Seats = 0 })
+        {
+            Set(typeof(NetServers), "_known", new List<string> { slow.Url, full.Url, fast.Url });
+            var rows = new List<NetLobby.Room>();
+            foreach (Server node in new[] { fast, full, slow })
+                foreach (NetLobby.Room room in NetLobby.Search(node.Url, ""))
+                    typeof(MenuInject).GetMethod("MergeRoom", Hidden).Invoke(null, new object[] { rows, room });
+            NetMenuConfig.RememberRoom("ABC234", 7777, rows[0]);
+            Call("JoinRoom");
+            bool joined = WaitUntil(() => ((NetSession)typeof(NetPatches).GetField("_session", Hidden).GetValue(null))?.Phase == NetPhase.Linking);
+            int lookups = 0;
+            foreach (Server node in new[] { slow, fast, full })
+                foreach (string request in node.Requests) if (request.StartsWith("GET /api/relay")) lookups++;
+            check(stale ? "Lobby route: a lost seat retries the other advertised relay"
+                        : "Lobby route: the lowest latency available seat wins without a second lookup",
+                joined && rows.Count == 1 && full.Connects == 0 && fast.Connects == 1 && slow.Connects == (stale ? 1 : 0) && lookups == 0,
+                "joined=" + joined + " fast=" + fast.Connects + " slow=" + slow.Connects + " full=" + full.Connects + " lookups=" + lookups);
+            Call("Leave", "route cleanup", true);
+        }
+        using (var slow = new Server("GET /api/relay"))
+        using (var fast = new Server("GET /api/relay"))
+        {
+            Set(typeof(NetServers), "_known", new List<string> { slow.Url, fast.Url });
+            Call("JoinRoom");
+            bool arrived = slow.Seen.WaitOne(2000) && fast.Seen.WaitOne(2000);
+            var timer = Stopwatch.StartNew(); fast.Release.Set();
+            bool connected = WaitUntil(() => Volatile.Read(ref fast.Connects) == 1, 1000);
+            timer.Stop(); slow.Release.Set();
+            check("Lobby route: manual code dials immediately on the first positive seat response",
+                arrived && connected && timer.ElapsedMilliseconds < 300 && slow.Connects == 0, "ms=" + timer.ElapsedMilliseconds);
+            Call("Leave", "manual cleanup", true); Call("DrainMainThreadWork");
+        }
+        using (var stalled = new Server("GET /api/relay"))
+        using (var first = new Server("GET /api/relay") { RefuseTunnel = true })
+        using (var backup = new Server("GET /api/relay"))
+        {
+            Set(typeof(NetServers), "_known", new List<string> { stalled.Url, first.Url, backup.Url });
+            Call("JoinRoom");
+            bool arrived = stalled.Seen.WaitOne(2000) && first.Seen.WaitOne(2000) && backup.Seen.WaitOne(2000);
+            first.Release.Set();
+            bool refused = WaitUntil(() => Volatile.Read(ref first.Connects) == 1, 1000);
+            backup.Release.Set();
+            bool joined = WaitUntil(() => ((NetSession)typeof(NetPatches).GetField("_session", Hidden).GetValue(null))?.Phase == NetPhase.Linking, 1200);
+            check("Lobby route: a refused first seat uses the next live reply before a stalled node",
+                arrived && refused && joined && backup.Connects == 1 && stalled.Connects == 0
+                && backup.Requests.Count == 2 && WaitUntil(stalled.ClientClosed, 500),
+                "first=" + first.Connects + " backup=" + backup.Connects + " stalled=" + stalled.Connects);
+            Call("Leave", "manual fallback cleanup", true); Call("DrainMainThreadWork");
+        }
+        using (var sick = new Server("GET /api/rooms"))
+        using (var working = new Server("never"))
+        {
+            Set(typeof(NetServers), "_known", new List<string> { sick.Url, working.Url });
+            for (int i = 0; i < 2; i++) NetLobby.Request(sick.Url + "/api/rooms", "GET", null, 150, false);
+            MenuInject.SearchLobby();
+            object search = typeof(MenuInject).GetField("_lobbySearch", Hidden).GetValue(null);
+            var ordered = (List<string>)search.GetType().GetField("Urls").GetValue(search);
+            bool deferred = ordered.Count == 2 && ordered[0] == working.Url && ordered[1] == sick.Url;
+            sick.Release.Set(); WaitUntil(() => !(bool)typeof(MenuInject).GetField("_searchPending", Hidden).GetValue(null));
+            MenuInject.SearchLobby();
+            search = typeof(MenuInject).GetField("_lobbySearch", Hidden).GetValue(null);
+            ordered = (List<string>)search.GetType().GetField("Urls").GetValue(search);
+            check("Lobby route: consecutive timeouts demote a node until it answers again",
+                deferred && ordered[0] == sick.Url, "demoted=" + deferred + " recovered=" + (ordered[0] == sick.Url));
+            MenuInject.Hide(); Call("DrainMainThreadWork");
         }
     }
 
@@ -156,13 +306,25 @@ internal static class LobbyJourneyRegressionTests
             UnityEngine.Application.persistentDataPath = directory;
             Set(typeof(NetPatches), "_hosting", false); Set(typeof(NetPatches), "_session", null);
             Set(typeof(NetPatches), "_reconnectAllowed", false);
+            Latency(check);
+            using (var socket = new TcpClient(AddressFamily.InterNetwork))
+            using (var client = new NetSession(NetRole.Client, "early-eof") { Diagnostic = true })
+            {
+                socket.Client.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+                var link = NetLink.Connect("127.0.0.1", ((IPEndPoint)socket.Client.LocalEndPoint).Port);
+                bool refused = WaitUntil(() => !string.IsNullOrEmpty(link.LastError));
+                client.JoinOn(link, 42); client.Tick(0.01f);
+                check("TCP join: a refusal before the session attaches is reported immediately",
+                    refused && client.Phase == NetPhase.Dropped && client.Reason == link.LastError,
+                    "refused=" + refused + " phase=" + client.Phase);
+            }
             foreach (string mode in new[] { "search", "join", "register", "unregister", "cancel-search", "cancel-join", "cancel-register", "cancel-tunnel", "steam-fallback" })
             {
                 string operation = mode.Replace("cancel-", ""); bool cancel = mode.StartsWith("cancel-");
                 if (mode == "steam-fallback") operation = "join";
                 bool tunnel = mode == "cancel-tunnel";
                 if (tunnel) operation = "join";
-                using (var server = new Server(tunnel ? "CONNECT " : operation == "search" ? "GET /api/rooms" : operation == "join" ? "GET /api/relay" : operation == "register" ? "POST /api/room " : "DELETE "))
+                using (var server = new Server(operation == "search" ? "GET /api/rooms" : operation == "join" ? "CONNECT " : operation == "register" ? "POST /api/room " : "DELETE "))
                 using (var timer = new Timer(delegate { server.Release.Set(); }, null, tunnel ? Timeout.Infinite : 700, Timeout.Infinite))
                 {
                     long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -187,6 +349,9 @@ internal static class LobbyJourneyRegressionTests
                     }
                     bool returnedBeforeResponse = !server.Release.WaitOne(0);
                     bool arrived = server.Seen.WaitOne(2000);
+                    if (mode == "join")
+                        check("Relay join: waiting for a route does not claim the city has loaded",
+                            NetPatches.ConnectionStageLine().Contains("中转"), NetPatches.ConnectionStageLine());
                     if (cancel)
                     {
                         if (operation == "search") MenuInject.Hide();
@@ -250,6 +415,56 @@ internal static class LobbyJourneyRegressionTests
                 check("联机全流程：取消仍在等待中转握手的连接立即关闭真实socket",
                     pending && WaitUntil(server.ClientClosed), "Dispose must reach the pending transport before Attach");
             }
+            using (var fast = new Server("never", false, "ABC234", "fast-token"))
+            using (var slow = new Server("POST /api/room ", false, "DEF456", "slow-token"))
+            {
+                Set(typeof(NetServers), "_known", new List<string> { slow.Url, fast.Url });
+                long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                Set(typeof(NetServers), "_knownAt", now); Set(typeof(NetServers), "_lastTry", now);
+                Set(typeof(NetServers), "_path", NetServers.CachePath(NetMenuConfig.ConfigPath(EmbeddedResources.GameRoot())));
+                Set(typeof(NetPatches), "_s", new MultiplayerSection { LobbyEnabled = true, RoomName = "host", Port = 7777 });
+                Set(typeof(NetPatches), "_hosting", true);
+                Call("LobbyRegister");
+                bool early = slow.Seen.WaitOne(3000) && WaitUntil(() =>
+                    ((NetLobby.Registration)typeof(NetPatches).GetField("_lobbyReg", Hidden).GetValue(null))?.Code == "ABC234", 2500)
+                    && slow.Registrations == 0;
+                NetLobby.UpdateRelay("ABC456");
+                bool routed = WaitUntil(() => Array.Exists(fast.Requests.ToArray(), r => r.Contains("/ABC234/heartbeat ")
+                    && r.Contains("ABC456")), 1500) && slow.Registrations == 0;
+                slow.Release.Set();
+                check("Lobby host: first working invite is visible while a second directory is stalled", early, "early=" + early);
+                check("Lobby host: the first invite gets the relay before the stalled directory responds", routed, "routed=" + routed);
+                string registration = Array.Find(fast.Requests.ToArray(), r => r.StartsWith("POST /api/room "));
+                var posted = registration == null ? new Newtonsoft.Json.Linq.JObject()
+                    : Newtonsoft.Json.Linq.JObject.Parse(registration.Substring(registration.IndexOf("\r\n\r\n") + 4));
+                string lan = (string)typeof(NetPatches).GetField("_hostLanAddress", Hidden).GetValue(null);
+                check("Lobby host: registration sends the captured address and current room description",
+                    (string)posted["name"] == "host" && (int)posted["port"] == 7777 && posted["relay"] == null
+                    && (string)posted["room_id"] == (string)typeof(NetPatches).GetField("_roomId", Hidden).GetValue(null)
+                    && (string)posted["ip"] == (NetLobby.DialableIp(lan) ? lan : null), "POST body");
+                Call("Leave", "left by player", true);
+                check("Lobby host: closing during partial registration removes both leases",
+                    WaitUntil(() => fast.Deletes == 1 && slow.Deletes == 1), "fast=" + fast.Deletes + " slow=" + slow.Deletes);
+                var failed = new NetLobby.Lease { Url = fast.Url, Name = "host", Port = 7777 };
+                NetLobby.Registration retry;
+                int previousBeats = fast.BeatCount;
+                check("Lobby host: a failed initial registration can recover on the heartbeat loop",
+                    NetLobby.HeartbeatOrRecover(failed, 2, out retry) && failed.Code == "ABC234" && fast.BeatCount == previousBeats,
+                    "registrations=" + fast.Registrations);
+                int players = 2;
+                NetLobby.StartHeartbeat(new List<NetLobby.Lease> { failed }, () => Volatile.Read(ref players));
+                NetLobby.UpdateRelay("DEF456");
+                check("Lobby host: working relay is published on the same lease without waiting a heartbeat interval",
+                    WaitUntil(() => Array.Exists(fast.Requests.ToArray(), r => r.Contains("/ABC234/heartbeat ") && r.Contains("DEF456"))),
+                    "beats=" + fast.Beats);
+                Volatile.Write(ref players, 1);
+                NetLobby.UpdatePlayers(1);
+                check("Lobby host: the last guest leaving updates the public count immediately",
+                    WaitUntil(() => Array.Exists(fast.Requests.ToArray(), r => r.Contains("/ABC234/heartbeat ") && r.Contains("DEF456")
+                        && (int)Newtonsoft.Json.Linq.JObject.Parse(r.Substring(r.IndexOf("\r\n\r\n") + 4))["players"] == 1)),
+                    "beats=" + fast.Beats);
+                NetLobby.StopHeartbeat()?.Join(1000);
+            }
             using (var first = new Server("never", false, "ABC234", "first-host-token"))
             using (var second = new Server("POST /api/room/DEF456/heartbeat ", false,
                        "DEF456", "second-host-token"))
@@ -257,7 +472,7 @@ internal static class LobbyJourneyRegressionTests
             {
                 string cachePath = NetServers.CachePath(NetMenuConfig.ConfigPath(EmbeddedResources.GameRoot()));
                 long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                Set(typeof(NetServers), "_known", new List<string> { first.Url, second.Url });
+                Set(typeof(NetServers), "_known", new List<string> { second.Url, first.Url });
                 Set(typeof(NetServers), "_knownAt", now); Set(typeof(NetServers), "_lastTry", now);
                 Set(typeof(NetServers), "_path", cachePath);
                 Set(typeof(NetPatches), "_hosting", true);
@@ -282,19 +497,20 @@ internal static class LobbyJourneyRegressionTests
                 check("联机大厅：房主的实际登记流程为每台大厅保存独立房间号和令牌",
                     distinctLeases && first.Registrations == 1 && second.Registrations == 1, timing);
 
-                Stopwatch watch = Stopwatch.StartNew();
-                bool firstBeat = WaitUntil(() => first.Beats == 1, (NetLobby.HeartbeatSeconds + 15) * 1000);
-                bool secondInFlight = firstBeat && second.Seen.WaitOne(6000);
-                Stopwatch requestWatch = Stopwatch.StartNew();
+                bool secondInFlight = second.Seen.WaitOne((NetLobby.HeartbeatSeconds + 15) * 1000);
+                bool firstBeat = WaitUntil(() => first.Beats == 1, 1500);
+                check("Lobby host: a blocked first directory does not delay another directory's heartbeat",
+                    secondInFlight && firstBeat && second.Beats == 0, "live=" + first.Beats + " held=" + second.Beats);
                 Thread previous = (Thread)typeof(NetLobby).GetField("_hbThread", Hidden).GetValue(null);
+                Stopwatch requestWatch = Stopwatch.StartNew();
                 Call("LobbyUnregister");
+                requestWatch.Stop();
                 bool noEarlyDelete = first.Deletes == 0 && second.Deletes == 0;
                 NetLobby.StartHeartbeat(new List<NetLobby.Lease> {
                     new NetLobby.Lease(fresh.Url, "GHJ567", "fresh-token") }, () => 3);
                 second.Release.Set();
                 bool ended = previous.Join(2000);
                 bool deleted = WaitUntil(() => first.Deletes == 1 && second.Deletes == 1);
-                requestWatch.Stop(); watch.Stop();
                 string firstRequest = string.Join("\n", first.Requests.ToArray());
                 string secondRequest = string.Join("\n", second.Requests.ToArray());
                 bool perHostHeartbeat = firstRequest.Contains("POST /api/room/ABC234/heartbeat")

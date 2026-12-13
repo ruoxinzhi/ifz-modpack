@@ -577,7 +577,7 @@ DISTURBANCE = {
 # must ship true as well - a generated config that says false would hide the menu entry
 # on a fresh install and the feature would be unreachable. vanilla-plus is the opt-out
 # profile and keeps it off.
-LOBBY_URL = "http://host.noblehost.cc:30811,http://de3.nodaroo.fun:28068"
+LOBBY_URL = "http://host.noblehost.cc:30811,http://5.175.222.202:31037"
 MULTIPLAYER = {
     "complete": dict(Enabled=True, Port=7777, HostIp="127.0.0.1",
                      PlayerName="", RoomName="", LobbyEnabled=True, LobbyUrl=LOBBY_URL,

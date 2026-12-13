@@ -67,7 +67,7 @@ namespace IFZ.ModPack
         }
     }
 
-    /// <summary>Compact binary encoder. Strings are UTF-8 with a 7-bit varint length.</summary>
+    /// <summary>Compact binary encoder. UTF-8 strings start with an Int32 byte count.</summary>
     public sealed class NetWriter
     {
         private readonly MemoryStream _ms = new MemoryStream(64);

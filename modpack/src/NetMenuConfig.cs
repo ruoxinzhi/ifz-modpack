@@ -9,8 +9,8 @@ namespace IFZ.ModPack
     /// in the rule layer - it produces/reads a tiny dictionary the UI shell serializes, so
     /// every rule (IP validation, role semantics, what may be written) is asserted offline.
     ///
-    /// The GUI writes the same IFZ.ModPack/modpack.json the wizard writes, then calls
-    /// ModPack.Reload() so the change takes effect without restarting the game.
+    /// The GUI writes the same IFZ.ModPack/modpack.json the wizard writes, then applies
+    /// those changes to the live multiplayer module or reloads when switching modes.
     /// </summary>
     public static class NetMenuConfig
     {
@@ -26,6 +26,7 @@ namespace IFZ.ModPack
             _selectedTarget = (target ?? "").Trim(); _selectedPort = port;
             if (room == null) return;
             _selectedRoom = new NetLobby.Room { WorldId = room.WorldId, RoomId = room.RoomId, Relay = room.Relay };
+            _selectedRoom.MergeSources(room);
             if (IsSteamId(target)) RememberLobbyRoute(target, room.Relay);
         }
 
@@ -114,7 +115,7 @@ namespace IFZ.ModPack
 
         /// <summary>
         /// 6 位、与大厅房间号同一套字符表。地址栏填它 = 走服务器中转：
-        /// 没有 Steam、房主也不能开端口时的兜底：每台大厅 4 个座位，两台一起最多 8 人。
+        /// 没有 Steam、房主也不能开端口时的兜底。每个房间最多 7 位客机。
         /// </summary>
         public static bool IsRelayCode(string text)
         {

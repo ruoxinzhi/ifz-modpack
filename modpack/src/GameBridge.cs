@@ -56,6 +56,28 @@ namespace IFZ.ModPack
         private static readonly Dictionary<MemberCacheKey, PropertyInfo> Props = new Dictionary<MemberCacheKey, PropertyInfo>();
         private static readonly Dictionary<MemberCacheKey, FieldInfo> Fields = new Dictionary<MemberCacheKey, FieldInfo>();
         private static readonly Dictionary<MemberCacheKey, MethodInfo> Methods = new Dictionary<MemberCacheKey, MethodInfo>();
+        private struct MethodParamKey : IEquatable<MethodParamKey>
+        {
+            private readonly Type _type;
+            private readonly string _name;
+            private readonly int _paramCount;
+            public MethodParamKey(Type type, string name, int paramCount) { _type = type; _name = name; _paramCount = paramCount; }
+            public bool Equals(MethodParamKey other)
+            { return ReferenceEquals(_type, other._type) && _paramCount == other._paramCount && string.Equals(_name, other._name, StringComparison.Ordinal); }
+            public override bool Equals(object value)
+            { return value is MethodParamKey && Equals((MethodParamKey)value); }
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    int h = _type == null ? 0 : RuntimeHelpers.GetHashCode(_type);
+                    h = (h * 397) ^ (_name == null ? 0 : StringComparer.Ordinal.GetHashCode(_name));
+                    return (h * 397) ^ _paramCount;
+                }
+            }
+        }
+        private static readonly Dictionary<MethodParamKey, MethodInfo> MethodsByArity = new Dictionary<MethodParamKey, MethodInfo>();
+        private static readonly Dictionary<MemberCacheKey, FieldInfo> DeclaredFields = new Dictionary<MemberCacheKey, FieldInfo>();
 
         public static void Reset()
         {
@@ -560,6 +582,41 @@ namespace IFZ.ModPack
             MethodInfo found = type.GetMethod(name, BindingFlags.Public | BindingFlags.NonPublic |
                                                     BindingFlags.Instance);
             Methods[key] = found;
+            return found;
+        }
+
+        public static MethodInfo Method(Type type, string name, int paramCount)
+        {
+            if (type == null || string.IsNullOrEmpty(name)) return null;
+            var key = new MethodParamKey(type, name, paramCount);
+            MethodInfo cached;
+            if (MethodsByArity.TryGetValue(key, out cached)) return cached;
+            MethodInfo found = null;
+            foreach (MethodInfo method in type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+            {
+                if (method.Name == name && method.GetParameters().Length == paramCount)
+                {
+                    found = method;
+                    break;
+                }
+            }
+            MethodsByArity[key] = found;
+            return found;
+        }
+
+        public static FieldInfo DeclaredField(Type type, string name)
+        {
+            if (type == null || string.IsNullOrEmpty(name)) return null;
+            var key = new MemberCacheKey(type, name);
+            FieldInfo cached;
+            if (DeclaredFields.TryGetValue(key, out cached)) return cached;
+            FieldInfo found = null;
+            for (Type current = type; current != null; current = current.BaseType)
+            {
+                found = current.GetField(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+                if (found != null) break;
+            }
+            DeclaredFields[key] = found;
             return found;
         }
 

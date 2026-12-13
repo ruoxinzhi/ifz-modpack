@@ -502,7 +502,21 @@ namespace IFZ.ModPack
     {
         private static readonly Dictionary<string, Type> Resolved =
             new Dictionary<string, Type>();
-        private static int _assemblyCount = -1;
+        private static int _assemblyCount;
+
+        static ReflectionUtil()
+        {
+            _assemblyCount = AppDomain.CurrentDomain.GetAssemblies().Length;
+            AppDomain.CurrentDomain.AssemblyLoad += delegate
+            {
+                int count = AppDomain.CurrentDomain.GetAssemblies().Length;
+                lock (Resolved)
+                {
+                    Resolved.Clear();
+                    _assemblyCount = count;
+                }
+            };
+        }
 
         /// <summary>
         /// Resolve a type by full name. Names that were written with the decompiler's
@@ -513,13 +527,11 @@ namespace IFZ.ModPack
         public static Type FindType(string fullName)
         {
             if (string.IsNullOrEmpty(fullName)) return null;
-            if (_assemblyCount != AppDomain.CurrentDomain.GetAssemblies().Length)
+            lock (Resolved)
             {
-                Resolved.Clear();
-                _assemblyCount = AppDomain.CurrentDomain.GetAssemblies().Length;
+                Type cached;
+                if (Resolved.TryGetValue(fullName, out cached)) return cached;
             }
-            Type cached;
-            if (Resolved.TryGetValue(fullName, out cached)) return cached;
             Type found = Exact(fullName);
             if (found == null && fullName.StartsWith("Ifz.", StringComparison.Ordinal))
             {
@@ -528,7 +540,10 @@ namespace IFZ.ModPack
                 if (found != null)
                     ModPackLog.Info("type resolved without the Ifz prefix: " + stripped);
             }
-            Resolved[fullName] = found;
+            lock (Resolved)
+            {
+                Resolved[fullName] = found;
+            }
             return found;
         }
 
