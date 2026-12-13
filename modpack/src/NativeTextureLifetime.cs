@@ -32,7 +32,7 @@ namespace IFZ.ModPack
         {
             public object Handler;
             public Array Textures;
-            public bool Dispose;
+            public bool Dispose,SatelliteLoad;
         }
         private sealed class Binding
         {
@@ -60,6 +60,7 @@ namespace IFZ.ModPack
             if(handler==null)return 0;
             MethodInfo blur=Find(handler,"BlurTextures",2);
             MethodInfo set=Find(handler,"SetTerrainBlur",2);
+            MethodInfo load=Find(handler,"LoadSatelliteImagesAsync",2);
             MethodInfo dispose=Find(handler,"Dispose",0);
             int count=0;
             try
@@ -68,6 +69,8 @@ namespace IFZ.ModPack
                 {Harmony.Patch(blur,null,new HarmonyMethod(typeof(NativeTextureLifetime).GetMethod("BlurPostfix",BindingFlags.NonPublic|BindingFlags.Static)));count++;}
                 if(set!=null)
                 {Harmony.Patch(set,null,new HarmonyMethod(typeof(NativeTextureLifetime).GetMethod("SetTerrainBlurPostfix",BindingFlags.NonPublic|BindingFlags.Static)));count++;}
+                if(load!=null)
+                {Harmony.Patch(load,null,new HarmonyMethod(typeof(NativeTextureLifetime).GetMethod("SatelliteLoadPostfix",BindingFlags.NonPublic|BindingFlags.Static)));count++;}
                 if(dispose!=null)
                 {Harmony.Patch(dispose,null,new HarmonyMethod(typeof(NativeTextureLifetime).GetMethod("DisposePostfix",BindingFlags.NonPublic|BindingFlags.Static)));count++;}
                 _mainThread=Thread.CurrentThread.ManagedThreadId;
@@ -109,6 +112,15 @@ namespace IFZ.ModPack
                 CancellationToken.None,TaskContinuationOptions.ExecuteSynchronously,TaskScheduler.Default);
         }
 
+        private static void SatelliteLoadPostfix(object __instance,object __result)
+        {
+            Task task=__result as Task;
+            if(__instance==null||task==null)return;
+            task.ContinueWith(delegate(Task completed)
+            { Completed.Enqueue(new Completion{Handler=__instance,SatelliteLoad=true}); },
+                CancellationToken.None,TaskContinuationOptions.ExecuteSynchronously,TaskScheduler.Default);
+        }
+
         private static void DisposePostfix(object __instance)
         {
             if(__instance==null)return;
@@ -142,6 +154,9 @@ namespace IFZ.ModPack
                 Ownership owner=Owners.GetValue(item.Handler,NewOwnership);
                 if(!owner.Listed){owner.Listed=true;Handlers.Add(owner);}
                 if(item.Dispose)owner.Disposed=true;
+                if(item.SatelliteLoad&&!owner.Disposed&&!NativeDisposed(item.Handler)
+                    &&!SatelliteImagesReady(item.Handler)&&!WorkPending(item.Handler))
+                    RestoreNativeSurface(item.Handler);
                 if(item.Textures!=null)
                     foreach(object texture in item.Textures)
                         if(texture!=null)owner.Textures.Add(texture);
@@ -174,6 +189,27 @@ namespace IFZ.ModPack
                 if(owner.Textures.Count==0){owner.Listed=false;Handlers.RemoveAt(i);}
             }
             if(Handlers.Count==0&&!_collecting&&_cleanupHooks)RemoveHooks();
+        }
+
+        private static bool SatelliteImagesReady(object handler)
+        {
+            object loaded=GameBridge.Member(handler,"_areSatellitesLoaded");
+            if(!(loaded is bool)||(bool)loaded==false)return false;
+            ICollection textures=GameBridge.Member(handler,"_satelliteTextures") as ICollection;
+            return textures!=null&&textures.Count>0;
+        }
+
+        private static void RestoreNativeSurface(object handler)
+        {
+            try
+            {
+                MethodInfo fallback=Find(handler.GetType(),"OnImagesUnloaded",0);
+                if(fallback==null)throw new MissingMethodException(handler.GetType().FullName,"OnImagesUnloaded");
+                fallback.Invoke(handler,null);
+                ModPackLog.Warn("satellite imagery incomplete; terrain rendering restored without the image overlay");
+            }
+            catch(Exception error)
+            {ModPackLog.Warn("satellite imagery fallback unavailable: "+error.GetType().Name);}
         }
 
         private static bool WorkPending(object handler)

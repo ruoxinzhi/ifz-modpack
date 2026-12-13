@@ -28,8 +28,14 @@ internal static class NativeTextureLifetimeRegressionTests
     {
         public List<Texture> _satelliteTextures=new List<Texture>();
         public Task _loadingImagesTask=Task.CompletedTask,_blurringTask=Task.CompletedTask;
+        public bool _areSatellitesLoaded;
+        public int FallbackCalls;
+        public static float SatelliteIntensity=1f;
+        public static bool RoadsEnabled;
         public Task<Texture[]> BlurTextures(object settings,CancellationToken token) { return Task.FromResult(new Texture[0]); }
         public Task SetTerrainBlur(object settings,CancellationToken token) { return Task.CompletedTask; }
+        public Task LoadSatelliteImagesAsync(object settings,CancellationToken token) { return Task.CompletedTask; }
+        private void OnImagesUnloaded() { FallbackCalls++; SatelliteIntensity=0f; RoadsEnabled=true; }
         public void Dispose() { }
     }
     private static Type Owner { get { return typeof(NetPatches).Assembly.GetType("IFZ.ModPack.NativeTextureLifetime"); } }
@@ -76,6 +82,7 @@ internal static class NativeTextureLifetimeRegressionTests
             DisabledInFlight(check);
             ConcurrentConsumers(check);
             FailedConsumer(check);
+            FailedSatelliteImagesRestoreTerrain(check);
             SharedTexture(check);
             CollectedHandler(check);
             StableTracking(check);
@@ -208,6 +215,35 @@ internal static class NativeTextureLifetimeRegressionTests
         check("Native texture lifetime: retiring one handler or terrain retains a texture used by another native consumer",
             consumerAlive && secondTerrainAlive && !GameBridge.Alive(shared),
             "pendingConsumerAlive=" + consumerAlive + " secondTerrainAlive=" + secondTerrainAlive + " afterReleaseAlive=" + GameBridge.Alive(shared));
+    }
+
+    private static void FailedSatelliteImagesRestoreTerrain(Action<string,bool,string> check)
+    {
+        Call("Apply");
+        var handler = new Handler();
+        Terrain.activeTerrains = new[] { new Terrain() };
+        Handler.SatelliteIntensity = 1f; Handler.RoadsEnabled = false;
+        Call("SatelliteLoadPostfix", handler, Task.CompletedTask);
+        Call("Tick");
+        bool fallback = handler.FallbackCalls == 1 && Handler.SatelliteIntensity == 0f
+            && Handler.RoadsEnabled && GameBridge.Alive(Terrain.activeTerrains[0]);
+
+        var pending = new TaskCompletionSource<bool>(); handler._loadingImagesTask = pending.Task;
+        Handler.SatelliteIntensity = 1f; Handler.RoadsEnabled = false;
+        Call("SatelliteLoadPostfix", handler, Task.CompletedTask);
+        Call("Tick");
+        bool pendingLoadPreserved = handler.FallbackCalls == 1 && Handler.SatelliteIntensity == 1f
+            && !Handler.RoadsEnabled;
+        pending.SetResult(true); handler._loadingImagesTask = Task.CompletedTask;
+        handler._areSatellitesLoaded = true; handler._satelliteTextures.Add(new Texture());
+        Call("SatelliteLoadPostfix", handler, Task.CompletedTask); Call("Tick");
+        bool successfulLoadPreserved = handler.FallbackCalls == 1 && Handler.SatelliteIntensity == 1f
+            && !Handler.RoadsEnabled;
+        check("Native texture lifetime: failed satellite imagery restores terrain rendering without hiding an active retry",
+            fallback && pendingLoadPreserved && successfulLoadPreserved,
+            "fallback=" + fallback + " pendingPreserved=" + pendingLoadPreserved
+                + " successfulPreserved=" + successfulLoadPreserved + " calls=" + handler.FallbackCalls);
+        Call("DisposePostfix", handler); handler._satelliteTextures = null; Call("Tick");
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

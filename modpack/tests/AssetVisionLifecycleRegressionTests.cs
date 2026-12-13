@@ -430,7 +430,7 @@ internal static class FullAuditAssetVisionRegressionTests
     }
     private static void WarmVehicleJson(Type snapshotType, object source)
     {
-        string json = Newtonsoft.Json.JsonConvert.SerializeObject(New(snapshotType, source));
+        string json = NetVehicleRepairs.SerializeNativeVehicle(New(snapshotType, source));
         Newtonsoft.Json.JsonConvert.DeserializeObject(json, snapshotType); Newtonsoft.Json.Linq.JObject.Parse(json); Newtonsoft.Json.Linq.JArray.Parse("[]");
     }
 

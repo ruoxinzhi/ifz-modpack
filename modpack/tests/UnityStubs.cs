@@ -187,6 +187,15 @@ namespace UnityEngine
     public struct Vector3
     {
         public float x, y, z;
+        public float magnitude { get { return (float)Math.Sqrt(x * x + y * y + z * z); } }
+        public Vector3 normalized
+        {
+            get
+            {
+                float length = magnitude;
+                return length > 1e-5f ? new Vector3(x / length, y / length, z / length) : new Vector3();
+            }
+        }
         public Vector3(float x, float y, float z) { this.x = x; this.y = y; this.z = z; }
         public static Vector3 zero { get { return new Vector3(0f, 0f, 0f); } }
         public static float Distance(Vector3 a, Vector3 b)

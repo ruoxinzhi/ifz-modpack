@@ -26,6 +26,7 @@ namespace IFZ.ModPack
         private static readonly HashSet<string> Seen = new HashSet<string>(StringComparer.Ordinal);
         private static readonly Dictionary<string, Motion> Motions = new Dictionary<string, Motion>(StringComparer.Ordinal);
         private static readonly List<WeakReference> Panels = new List<WeakReference>();
+        private static readonly JsonSerializerSettings NativeVehicleJsonSettings = CreateNativeVehicleJsonSettings();
         private static bool _receivingBaseline, _visionBaseline;
         private static int _generation, _mirror, _executing, _cursor, _bindingVisuals;
         private static float _nextTick;
@@ -35,6 +36,41 @@ namespace IFZ.ModPack
         public static Action<NetMessage> Publish;
         public static Action<string> Say;
         public static Func<List<object>> Snapshot;
+
+        private sealed class UnityVector3JsonConverter : JsonConverter
+        {
+            public override bool CanConvert(Type objectType) { return objectType == typeof(Vector3); }
+
+            public override void WriteJson(JsonWriter writer, object value, JsonSerializer serializer)
+            {
+                Vector3 vector = (Vector3)value;
+                writer.WriteStartObject();
+                writer.WritePropertyName("x"); writer.WriteValue(vector.x);
+                writer.WritePropertyName("y"); writer.WriteValue(vector.y);
+                writer.WritePropertyName("z"); writer.WriteValue(vector.z);
+                writer.WriteEndObject();
+            }
+
+            public override object ReadJson(JsonReader reader, Type objectType, object existingValue,
+                JsonSerializer serializer)
+            {
+                JObject value = JObject.Load(reader);
+                JToken x = value["x"], y = value["y"], z = value["z"];
+                if (x == null || y == null || z == null)
+                    throw new JsonSerializationException("vehicle vector must contain x, y and z");
+                return new Vector3((float)x, (float)y, (float)z);
+            }
+        }
+
+        private static JsonSerializerSettings CreateNativeVehicleJsonSettings()
+        {
+            var settings = new JsonSerializerSettings { MaxDepth = 64, TypeNameHandling = TypeNameHandling.None };
+            settings.Converters.Add(new UnityVector3JsonConverter());
+            return settings;
+        }
+
+        internal static string SerializeNativeVehicle(object native)
+        { return JsonConvert.SerializeObject(native, NativeVehicleJsonSettings); }
 
         public sealed class Intent
         {
@@ -452,7 +488,7 @@ namespace IFZ.ModPack
             ConstructorInfo ctor = serialized == null ? null : serialized.GetConstructor(new[] { vehicle.GetType() });
             if (string.IsNullOrEmpty(key) || ctor == null) throw new InvalidOperationException("原生车辆存储接口尚未就绪。");
             object group = GameBridge.Member(vehicle, "Owner"); int handle = 0; if (group != null) handle = NetHost.HandleOf(group);
-            var state = new State { Key = key, Owner = OwnerOf(vehicle) ?? "", OwnerHandle = handle, VehicleJson = JsonConvert.SerializeObject(ctor.Invoke(new[] { vehicle })) };
+            var state = new State { Key = key, Owner = OwnerOf(vehicle) ?? "", OwnerHandle = handle, VehicleJson = SerializeNativeVehicle(ctor.Invoke(new[] { vehicle })) };
             if (System.Text.Encoding.UTF8.GetByteCount(state.VehicleJson) > 64000) throw new InvalidOperationException("单辆车原生状态超过传输上限。");
             object work = GameBridge.Member(vehicle, "RepairWork"); if (work == null || Flag(work, "IsDone")) { Jobs.Remove(key); return state; }
             var w = new WorkState { Generation = Generation(vehicle, work), Maximum = (int)Number(work, "MaxWorkers"), Initial = (int)Number(work, "InitialMaxWorkers"),
@@ -623,7 +659,7 @@ namespace IFZ.ModPack
         {
             object vehicle = Find(state.Key); object controller = GameBridge.Resolve("Controllers.VehiclesController");
             Type serializedType = ReflectionUtil.FindType("VehicleSerialized"); if (serializedType == null || controller == null) return false;
-            object native = JsonConvert.DeserializeObject(state.VehicleJson, serializedType, new JsonSerializerSettings { MaxDepth = 64, TypeNameHandling = TypeNameHandling.None });
+            object native = JsonConvert.DeserializeObject(state.VehicleJson, serializedType, NativeVehicleJsonSettings);
             object owner = state.OwnerHandle == 0 ? null : NetGroups.ByHandle(state.OwnerHandle);
             if (state.OwnerHandle != 0 && owner == null) return false;
             _mirror++;

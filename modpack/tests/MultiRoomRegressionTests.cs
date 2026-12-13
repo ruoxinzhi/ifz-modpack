@@ -131,6 +131,7 @@ internal static class MultiRoomRegressionTests
                 foreach (NetMessage message in hostLink.Sent) guestLink.Incoming.Enqueue(message);
                 hostLink.Sent.Clear();
                 guest.Tick(0.01f);
+                SignedHandshake.PumpIdentityProof(guest, guestLink);
                 foreach (NetMessage message in guestLink.Sent) hostLink.Incoming.Enqueue(message);
                 guestLink.Sent.Clear(); host.Tick(0.01f);
                 foreach (NetMessage message in hostLink.Sent) guestLink.Incoming.Enqueue(message);

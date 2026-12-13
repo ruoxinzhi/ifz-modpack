@@ -6,6 +6,12 @@ using Newtonsoft.Json;
 
 namespace IFZ.ModPack
 {
+    internal sealed class NetIdentityProof
+    {
+        public string PublicKey;
+        public string Signature;
+    }
+
     /// <summary>Local per-world signing credentials. Only the public key crosses the wire.</summary>
     public static class NetIdentity
     {
@@ -216,10 +222,29 @@ namespace IFZ.ModPack
         public static string SignClaim(string directory, string world, string room, string nonce, string claim)
         {
             using (RSA rsa = Load(directory, world))
+                return SignClaim(rsa, world, room, nonce, claim);
+        }
+
+        internal static NetIdentityProof CreateProof(string directory, string legacyDirectory,
+            string world, string room, string nonce, string claim)
+        {
+            if (!string.IsNullOrEmpty(legacyDirectory))
+                ImportLegacy(directory, legacyDirectory, world);
+            using (RSA rsa = Load(directory, world))
             {
-                byte[] data = Context(world, room, nonce, EncodePublic(rsa), claim);
-                return Convert.ToBase64String(rsa.SignData(data, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
+                string key = EncodePublic(rsa);
+                return new NetIdentityProof
+                {
+                    PublicKey = key,
+                    Signature = SignClaim(rsa, world, room, nonce, claim)
+                };
             }
+        }
+
+        private static string SignClaim(RSA rsa, string world, string room, string nonce, string claim)
+        {
+            byte[] data = Context(world, room, nonce, EncodePublic(rsa), claim);
+            return Convert.ToBase64String(rsa.SignData(data, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
         }
 
         public static bool Verify(string key, string world, string room, string nonce, string proof)

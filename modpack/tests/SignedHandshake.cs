@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using IFZ.ModPack;
@@ -77,8 +78,34 @@ internal static class SignedHandshake
         string claim = string.IsNullOrEmpty(steam) ? guest.ClientKey : steam;
         incoming.Enqueue(new NetMessage(NetMsg.IdentityChallenge, new NetWriter().Text(world).Text(room)
             .Text(NetIdentity.Nonce()).Text(relay).Text(claim).Build()));
+        Stopwatch watch = Stopwatch.StartNew();
+        while (watch.ElapsedMilliseconds < 10000 && !ProofWasPrepared(guest)
+            && guest.Phase != NetPhase.Dropped)
+        {
+            guest.Tick(0.01f);
+            System.Threading.Thread.Sleep(1);
+        }
         incoming.Enqueue(new NetMessage(NetMsg.Welcome, new NetWriter().I32(map).Text(name).I32(tx).I32(ty).I32(zoom)
             .Text(owner).I32(padding).I32(expedition).Text(world).Text(room).Text(relay).Build()));
+    }
+
+    internal static bool PumpIdentityProof(NetSession guest, ConnectionJourneyRegressionTests.Link link,
+        int timeoutMilliseconds = 10000)
+    {
+        Stopwatch watch = Stopwatch.StartNew();
+        while (watch.ElapsedMilliseconds < timeoutMilliseconds && guest.Phase != NetPhase.Dropped
+            && !link.Sent.Exists(message => message.Type == NetMsg.IdentityProof))
+        {
+            guest.Tick(0.01f);
+            System.Threading.Thread.Sleep(1);
+        }
+        return link.Sent.Exists(message => message.Type == NetMsg.IdentityProof);
+    }
+
+    private static bool ProofWasPrepared(NetSession guest)
+    {
+        FieldInfo field = typeof(NetSession).GetField("_proofSent", BindingFlags.Instance | BindingFlags.NonPublic);
+        return field != null && (bool)field.GetValue(guest);
     }
 
     internal static NetMessage Proof(NetMessage challenge, string fixtureIdentity)

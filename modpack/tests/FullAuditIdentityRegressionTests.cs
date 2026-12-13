@@ -32,7 +32,7 @@ internal static class FullAuditIdentityRegressionTests
         { check("Full audit identity: a world credential can prove possession without sending its private key", false, "identity proof boundary unavailable"); return; }
         string directory = Path.Combine(Path.GetTempPath(), "ifz-identity-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
-        try { Proof(directory, check); Registry(directory, check); Session(directory, check); GuestBoundaries(directory, check); TcpAdmission(directory, check); MigrationSources(directory, check); FieldBudgets(directory, check); }
+        try { Proof(directory, check); Registry(directory, check); Session(directory, check); AsyncIdentityPump(directory, check); GuestBoundaries(directory, check); TcpAdmission(directory, check); MigrationSources(directory, check); FieldBudgets(directory, check); }
         finally { Directory.Delete(directory, true); }
     }
 
@@ -196,8 +196,19 @@ internal static class FullAuditIdentityRegressionTests
                     seated == 0 && !host.Active && !hostLink.Sent.Exists(m => m.Type == NetMsg.Welcome), "seats=" + seated);
                 foreach (var message in hostLink.Sent) guestLink.Incoming.Enqueue(message); hostLink.Sent.Clear(); guest.Tick(0.01f);
                 var proof = guestLink.Sent.Find(m => m.Type == 27);
+                if (mode != "cancel")
+                {
+                    bool produced = SignedHandshake.PumpIdentityProof(guest, guestLink);
+                    proof = guestLink.Sent.Find(m => m.Type == 27);
+                    if (!produced)
+                    {
+                        check("Full audit identity: " + mode + " credential proof completes within the bounded task interval",
+                            false, "asynchronous proof was not produced");
+                        continue;
+                    }
+                }
                 if (mode == "cancel") { host.Dispose(); }
-                else if (mode == "timeout") { host.Tick(NetSession.HandshakeTimeoutSec + 1); hostLink.Incoming.Enqueue(proof); }
+                else if (mode == "timeout") { host.Tick(61f); hostLink.Incoming.Enqueue(proof); }
                 else if (mode == "duplicate-hello")
                 {
                     hostLink.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter().I32(NetSession.ProtoVersion)
@@ -248,6 +259,92 @@ internal static class FullAuditIdentityRegressionTests
                         && !link.Sent.Exists(m => m.Type == NetMsg.IdentityProof), "phase=" + guest.Phase + " loads=" + loaded);
             }
         }
+    }
+
+    private static void AsyncIdentityPump(string directory, Action<string, bool, string> check)
+    {
+        FieldInfo gateField = Identity.GetField("Gate", BindingFlags.NonPublic | BindingFlags.Static);
+        object gate = gateField == null ? null : gateField.GetValue(null);
+        if (gate == null)
+        {
+            check("Full audit identity: a slow credential store cannot block the handshake pump", false,
+                "identity storage lock unavailable");
+            return;
+        }
+
+        var releaseStore = new ManualResetEvent(false);
+        var storeHeld = new ManualResetEvent(false);
+        var tickStarted = new ManualResetEvent(false);
+        var tickReturned = new ManualResetEvent(false);
+        var storeThread = new Thread(delegate()
+        {
+            lock (gate)
+            {
+                storeHeld.Set();
+                releaseStore.WaitOne();
+            }
+        }) { IsBackground = true };
+        var link = new ConnectionJourneyRegressionTests.Link();
+        string identityDirectory = Path.Combine(directory, "async-identity");
+        using (var guest = new NetSession(NetRole.Client, "async-identity")
+        {
+            Diagnostic = true,
+            ClientKey = "async-claim",
+            IdentityDirectory = identityDirectory
+        })
+        {
+            guest.JoinOn(link, 42);
+            guest.Tick(0.01f);
+            string claim = string.IsNullOrEmpty(SteamBridge.MySteamIdText)
+                ? "async-claim" : SteamBridge.MySteamIdText;
+            link.Incoming.Enqueue(new NetMessage(NetMsg.IdentityChallenge, new NetWriter()
+                .Text("async-world").Text("async-room").Text(NetIdentity.Nonce()).Text("").Text(claim).Build()));
+
+            storeThread.Start();
+            bool lockAcquired = storeHeld.WaitOne(2000);
+            Exception tickError = null;
+            var pumpThread = new Thread(delegate()
+            {
+                tickStarted.Set();
+                try { guest.Tick(0.01f); }
+                catch (Exception error) { tickError = error; }
+                finally { tickReturned.Set(); }
+            }) { IsBackground = true };
+            pumpThread.Start();
+            tickStarted.WaitOne(2000);
+            bool pumpStayedResponsive = lockAcquired && tickReturned.WaitOne(250);
+            bool pendingProofStayedWithinItsOwnBudget = false;
+            if (pumpStayedResponsive)
+            {
+                guest.Tick(NetSession.HandshakeTimeoutSec + 1f);
+                pendingProofStayedWithinItsOwnBudget = guest.Phase == NetPhase.Handshaking;
+            }
+            releaseStore.Set();
+            pumpThread.Join(5000);
+            storeThread.Join(5000);
+
+            var watch = Stopwatch.StartNew();
+            while (!link.Sent.Exists(message => message.Type == NetMsg.IdentityProof)
+                && guest.Phase != NetPhase.Dropped && watch.ElapsedMilliseconds < 10000)
+            {
+                guest.Tick(0.01f);
+                Thread.Sleep(1);
+            }
+            bool proofSent = link.Sent.Exists(message => message.Type == NetMsg.IdentityProof);
+            check("Full audit identity: a slow credential store cannot block the handshake pump",
+                pumpStayedResponsive && tickError == null,
+                "lockAcquired=" + lockAcquired + " pumpReturnedBeforeRelease=" + pumpStayedResponsive
+                    + " error=" + (tickError == null ? "none" : tickError.GetType().Name));
+            check("Full audit identity: an in-flight credential proof has a bounded budget separate from network setup",
+                pendingProofStayedWithinItsOwnBudget && guest.Phase == NetPhase.Handshaking,
+                "pendingWithinBudget=" + pendingProofStayedWithinItsOwnBudget + " phase=" + guest.Phase);
+            check("Full audit identity: the asynchronous credential result returns through the session pump",
+                proofSent && guest.Phase == NetPhase.Handshaking,
+                "proofSent=" + proofSent + " phase=" + guest.Phase);
+        }
+        releaseStore.Set();
+        storeThread.Join(2000);
+        releaseStore.Dispose(); storeHeld.Dispose(); tickStarted.Dispose(); tickReturned.Dispose();
     }
 
     private static void TcpAdmission(string directory, Action<string, bool, string> check)

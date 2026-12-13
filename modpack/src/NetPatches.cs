@@ -2656,6 +2656,8 @@ namespace IFZ.ModPack
                 return "本房间的居民死亡同步记录已满，请房主重新开房后再加入";
             if (r.IndexOf("could not save player identity", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "无法读取或保存本机玩家身份凭据，请检查本机用户数据目录的写入权限和磁盘空间，并查看 Mod 日志后重新加入";
+            if (r.IndexOf("identity proof timed out", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "本机身份凭据处理超时，本次加入已停止；请稍后重试，若持续发生请检查本机用户数据目录并查看 Mod 日志";
             if (r.IndexOf("identity", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "玩家身份验证失败，本次加入已停止；请双方安装同一份 Mod 后重新加入";
             if (r.IndexOf("room confirmation", StringComparison.OrdinalIgnoreCase) >= 0)

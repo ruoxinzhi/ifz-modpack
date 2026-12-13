@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace IFZ.ModPack
 {
@@ -22,6 +24,7 @@ namespace IFZ.ModPack
         // 7 requires a fresh per-world identity proof before Welcome or world authority.
         public const int ProtoVersion = 7;
         public const float HandshakeTimeoutSec = 10f;
+        private const float IdentityProofTimeoutSec = 60f;
         public const float IdleTimeoutSec = 12f;
         public const float BaselineTimeoutSec = 120f;
         public const float WorldLoadTimeoutSec = 600f;
@@ -63,6 +66,14 @@ namespace IFZ.ModPack
         private bool _challengeIssued, _proofSent;
         private string _identityNonce = "", _pendingIdentity = "";
         private string _challengeWorld = "", _challengeRoom = "";
+        private sealed class IdentityWork
+        {
+            public INetLink Link;
+            public string World, Room, Nonce, Claim, Relay;
+            public CancellationTokenSource Cancellation;
+            public Task<NetIdentityProof> Task;
+        }
+        private IdentityWork _identityWork;
         public string IdentityCode { get; private set; } = "";
 
         public NetPhase Phase { get { return _phase; } }
@@ -242,6 +253,7 @@ namespace IFZ.ModPack
         private void Fail(string reason, bool peerLeft = false, bool flush = false, bool refused = false)
         {
             if (_phase == NetPhase.Dropped) return;
+            CancelIdentityWork();
             CancelOutbound();
             bool wasActive = _phase == NetPhase.Active;
             string phaseName = _phase.ToString();
@@ -366,13 +378,14 @@ namespace IFZ.ModPack
             _pendingIdentity = identity ?? "";
             _challengeWorld = WorldId; _challengeRoom = RoomId;
             _identityNonce = NetIdentity.Nonce(); _challengeIssued = true;
+            _phaseClock = 0f;
             Send(Msg(NetMsg.IdentityChallenge, new NetWriter().Text(WorldId ?? "").Text(RoomId ?? "")
                 .Text(_identityNonce).Text(RelayCode ?? "").Text(_pendingIdentity).Build()));
         }
 
         private void HandleIdentityChallenge(NetReader r)
         {
-            if (_proofSent) { Reject("duplicate identity challenge"); return; }
+            if (_proofSent || _identityWork != null) { Reject("duplicate identity challenge"); return; }
             string world = r.Text(), room = r.Text(), nonce = r.Text(), relay = r.Text();
             string claim = r.Text();
             if (r.HasMore() || string.IsNullOrEmpty(world) || world.Length > 256 || room.Length > 256
@@ -383,15 +396,63 @@ namespace IFZ.ModPack
                 || (!string.IsNullOrEmpty(ExpectedRoomId) && ExpectedRoomId != room)
                 || (!string.IsNullOrEmpty(ExpectedRelayCode) && ExpectedRelayCode != relay))
             { Reject("room changed"); return; }
+            var work = new IdentityWork
+            {
+                Link = _link,
+                World = world,
+                Room = room,
+                Nonce = nonce,
+                Claim = claim,
+                Relay = relay,
+                Cancellation = new CancellationTokenSource()
+            };
+            CancellationToken token = work.Cancellation.Token;
+            string identityDirectory = IdentityDirectory;
+            string legacyDirectory = LegacyIdentityDirectory;
+            work.Task = Task.Run(delegate
+            {
+                token.ThrowIfCancellationRequested();
+                NetIdentityProof result = NetIdentity.CreateProof(identityDirectory, legacyDirectory,
+                    world, room, nonce, claim);
+                token.ThrowIfCancellationRequested();
+                return result;
+            }, token);
+            work.Task.ContinueWith(delegate(Task<NetIdentityProof> completed)
+            {
+                if (completed.IsFaulted)
+                {
+                    Exception observed = completed.Exception;
+                }
+                work.Cancellation.Dispose();
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            _identityWork = work;
+            _phaseClock = 0f;
+        }
+
+        private void ServiceIdentityWork()
+        {
+            IdentityWork work = _identityWork;
+            if (work == null || !work.Task.IsCompleted) return;
+            _identityWork = null;
+            if (!ReferenceEquals(_link, work.Link) || _phase != NetPhase.Handshaking) return;
             try
             {
-                if (!string.IsNullOrEmpty(LegacyIdentityDirectory))
-                    NetIdentity.ImportLegacy(IdentityDirectory, LegacyIdentityDirectory, world);
-                string key = NetIdentity.PublicKey(IdentityDirectory, world);
-                string proof = NetIdentity.SignClaim(IdentityDirectory, world, room, nonce, claim);
-                IdentityCode = Hash(key).Substring(0, 8).ToUpperInvariant();
-                _challengeWorld = world; _challengeRoom = room; _proofSent = true;
-                Send(Msg(NetMsg.IdentityProof, new NetWriter().Text(key).Text(proof).Build()));
+                NetIdentityProof result = work.Task.GetAwaiter().GetResult();
+                if (result == null || string.IsNullOrEmpty(result.PublicKey) || string.IsNullOrEmpty(result.Signature))
+                    throw new InvalidDataException("identity proof unavailable");
+                if (work.Claim != _pendingIdentity
+                    || (!string.IsNullOrEmpty(ExpectedWorldId) && ExpectedWorldId != work.World)
+                    || (!string.IsNullOrEmpty(ExpectedRoomId) && ExpectedRoomId != work.Room)
+                    || (!string.IsNullOrEmpty(ExpectedRelayCode) && ExpectedRelayCode != work.Relay))
+                { Reject("room changed"); return; }
+                IdentityCode = Hash(result.PublicKey).Substring(0, 8).ToUpperInvariant();
+                _challengeWorld = work.World; _challengeRoom = work.Room; _proofSent = true;
+                _phaseClock = 0f;
+                Send(Msg(NetMsg.IdentityProof, new NetWriter().Text(result.PublicKey).Text(result.Signature).Build()));
+            }
+            catch (OperationCanceledException)
+            {
+                Reject("identity proof cancelled");
             }
             catch (Exception e)
             {
@@ -399,6 +460,15 @@ namespace IFZ.ModPack
                     + " | hresult=" + e.HResult.ToString("X8"));
                 Reject("could not save player identity");
             }
+        }
+
+        private void CancelIdentityWork()
+        {
+            IdentityWork work = _identityWork;
+            _identityWork = null;
+            if (work == null) return;
+            try { work.Cancellation.Cancel(); }
+            catch (ObjectDisposedException) { }
         }
 
         private void HandleIdentityProof(NetReader r)
@@ -746,6 +816,9 @@ namespace IFZ.ModPack
                     || _phase == NetPhase.Dropped) return;
             }
 
+            ServiceIdentityWork();
+            if (!ReferenceEquals(_link, link) || _phase == NetPhase.Idle || _phase == NetPhase.Dropped) return;
+
             // Reader EOF can arrive while older frames remain queued. Drain the bounded
             // backlog over later ticks so a graceful Bye is not misclassified as a drop.
             string failure = _linkFailure;
@@ -769,8 +842,14 @@ namespace IFZ.ModPack
             }
             if (_phase == NetPhase.Handshaking && !AwaitingRoomApproval && _phaseClock > HandshakeTimeoutSec)
             {
-                Fail("handshake stalled");
-                return;
+                bool localIdentityTimeout = _role == NetRole.Client && _identityWork != null;
+                float timeout = localIdentityTimeout ? IdentityProofTimeoutSec : HandshakeTimeoutSec;
+                if (_phaseClock > timeout)
+                {
+                    Fail(localIdentityTimeout ? "identity proof timed out" : "handshake stalled",
+                        refused: localIdentityTimeout);
+                    return;
+                }
             }
             if (_phase == NetPhase.Active && _role == NetRole.Host && !_peerWorldReady
                 && _worldLoadClock > WorldLoadTimeoutSec)
@@ -986,6 +1065,7 @@ namespace IFZ.ModPack
 
         public void Disconnect(string reason)
         {
+            CancelIdentityWork();
             CancelOutbound();
             INetLink link = _link;
             if (link != null)

@@ -5,6 +5,8 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Threading;
+using System.Diagnostics;
 using IFZ.ModPack;
 using static UiArtAuditRegressionTests;
 
@@ -367,7 +369,9 @@ internal static class TitleLobbyRegressionTests
             if (string.IsNullOrEmpty(claim)) claim = session.ClientKey;
             identityLink.Incoming.Enqueue(new NetMessage(NetMsg.IdentityChallenge, new NetWriter()
                 .Text("title-credential-world").Text("title-credential-room").Text(NetIdentity.Nonce()).Text("").Text(claim).Build()));
-            session.Tick(0.01f);
+            Stopwatch failureWait = Stopwatch.StartNew();
+            while (session.Phase != NetPhase.Dropped && failureWait.ElapsedMilliseconds < 10000)
+            { session.Tick(0.01f); Thread.Sleep(1); }
             bool rejectedBeforeProof = session.Phase == NetPhase.Dropped
                 && !identityLink.Sent.Any(m => m.Type == NetMsg.IdentityProof);
             call("DrainMainThreadWork", null);

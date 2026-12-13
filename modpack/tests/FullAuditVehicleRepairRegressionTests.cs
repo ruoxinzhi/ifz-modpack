@@ -3,7 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using IFZ.ModPack;
-using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using UnityEngine;
 
 internal static class FullAuditVehicleRepairRegressionTests
@@ -31,16 +31,16 @@ internal static class FullAuditVehicleRepairRegressionTests
         public string Id; public NativeMapObject MapObject; public bool IsDiscovered, IsWaiting; public float Hp; public int VehicleType;
         public List<object> ResourcesInTrunk;
         public NativeVehicleSnapshot() { }
-        public NativeVehicleSnapshot(Vehicle vehicle) { Id = vehicle.Id; MapObject = new NativeMapObject { Position = vehicle.Position, Rotation = vehicle.transform.eulerAngles }; IsDiscovered = vehicle.IsDiscovered; IsWaiting = vehicle.IsWaiting; Hp = vehicle.Health.Hp; ResourcesInTrunk = vehicle.Trunk.ConvertToResourceQuantityList(); }
+        public NativeVehicleSnapshot(Vehicle vehicle) { Id = vehicle.Id; MapObject = new NativeMapObject { Position = vehicle.Position, Rotation = vehicle.transform.eulerAngles, Scale = vehicle.transform.localScale }; IsDiscovered = vehicle.IsDiscovered; IsWaiting = vehicle.IsWaiting; Hp = vehicle.Health.Hp; ResourcesInTrunk = vehicle.Trunk.ConvertToResourceQuantityList(); }
     }
-    private sealed class NativeMapObject { public Vector3 Position, Rotation; }
+    private sealed class NativeMapObject { public Vector3 Position, Rotation, Scale; }
     private sealed class NativeController
     {
         public readonly List<object> Vehicles; public readonly NativeFactory _vehicleFactory; public int Loads, PriorityChanges;
         public NativeController(List<object> vehicles) { Vehicles = vehicles; _vehicleFactory = new NativeFactory(); }
         public void AddVehicle(Vehicle vehicle) { Vehicles.Add(vehicle); }
         public void SetInfoToLoadedVehicle(Vehicle vehicle, NativeVehicleSnapshot snapshot)
-        { Loads++; vehicle.Health.SetHp(snapshot.Hp); vehicle.transform.position = snapshot.MapObject.Position; vehicle.Trunk.LoadResources(snapshot.ResourcesInTrunk); }
+        { Loads++; vehicle.Health.SetHp(snapshot.Hp); vehicle.transform.position = snapshot.MapObject.Position; vehicle.transform.localScale = snapshot.MapObject.Scale; vehicle.Trunk.LoadResources(snapshot.ResourcesInTrunk); }
         private void OnPriorityChange(PrioritySignal signal) { PriorityChanges++; signal.WorkBase.Priority = signal.NewPriority; }
     }
     private sealed class NativeFactory
@@ -238,24 +238,51 @@ internal static class FullAuditVehicleRepairRegressionTests
             check("Vehicle repair: rejected sidecar ownership import leaves the prior valid owners intact", Equals(Call("OwnerOf", vehicle), "p1"), "owner=" + Call("OwnerOf", vehicle));
             if (ownerMap != null) Call("ImportOwners", ownerMap);
             Set("GuestMode", (Func<bool>)(() => false));
-            JsonConvert.SerializeObject(new NativeVehicleSnapshot(vehicle));
+            vehicle.transform.position = new Vector3(12f, 2f, 30f);
+            vehicle.transform.eulerAngles = new Vector3(0f, 90f, 0f);
+            vehicle.transform.localScale = new Vector3(2f, 3f, 4f);
             assemblyCount.SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
             types["VehicleSerialized"] = typeof(NativeVehicleSnapshot); types["Controllers.VehiclesController"] = typeof(NativeController); types["Gameplay.GameResources.ResourceID"] = typeof(ResourceID);
             instances[typeof(NativeController)] = controller; timestamps[typeof(NativeController)] = Time.unscaledTime;
-            IList messages = new List<NetMessage>(); var stream = Call("BaselineStream") as IEnumerable;
-            if (stream != null) foreach (object message in stream) if (message != null) messages.Add(message);
+            IList messages = new List<NetMessage>(); bool baselineEncoded = true; string baselineError = "none";
+            try
+            {
+                var stream = Call("BaselineStream") as IEnumerable;
+                if (stream != null) foreach (object message in stream) if (message != null) messages.Add(message);
+            }
+            catch (Exception serializationError) { baselineEncoded = false; baselineError = serializationError.GetType().Name; }
+            NetMessage hostState = messages.Count > 1 ? messages[1] as NetMessage : null;
+            bool finiteVectors = false;
+            try
+            {
+                var reader = new NetReader(hostState.Payload); reader.U8(); reader.Text(); reader.Text(); reader.I32();
+                JObject native = JObject.Parse(reader.Text());
+                JToken position = native["MapObject"]["Position"], rotation = native["MapObject"]["Rotation"], scale = native["MapObject"]["Scale"];
+                finiteVectors = (float)position["x"] == 12f && (float)position["y"] == 2f && (float)position["z"] == 30f
+                    && (float)rotation["y"] == 90f && (float)scale["x"] == 2f && (float)scale["y"] == 3f && (float)scale["z"] == 4f
+                    && position["normalized"] == null && position["magnitude"] == null
+                    && (string)native["Id"] == vehicle.Id && (float)native["Hp"] == vehicle.Health.Hp;
+            }
+            catch (Exception) { }
+            check("Vehicle repair: the world baseline encodes native position, rotation and scale without traversing computed vector properties",
+                baselineEncoded && finiteVectors,
+                "encoded=" + baselineEncoded + " vectors=" + finiteVectors + " error=" + baselineError);
             check("Vehicle repair: baseline carries start and end markers around each native vehicle",
-                messages.Count == vehicles.Count + 2 && ((NetMessage)messages[0]).Payload[0] == 0
+                baselineEncoded && messages.Count == vehicles.Count + 2 && ((NetMessage)messages[0]).Payload[0] == 0
                     && ((NetMessage)messages[messages.Count-1]).Payload[0] == 2, "messages=" + messages.Count);
-            var hostState = messages.Count > 1 ? messages[1] as NetMessage : null;
             var guestVehicle = new Vehicle { Id = vehicle.Id, Health = new Health { Hp = 9f } };
             vehicles.Clear(); vehicles.Add(guestVehicle); Set("GuestMode", (Func<bool>)(() => true));
             assemblyCount.SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
             types["VehicleSerialized"] = typeof(NativeVehicleSnapshot); types["Controllers.VehiclesController"] = typeof(NativeController); types["Gameplay.GameResources.ResourceID"] = typeof(ResourceID);
             if (hostState != null) Call("Receive", hostState);
             check("Vehicle repair: guest rebuilds native repair progress and owner from the host baseline",
-                guestVehicle.RepairWork != null && guestVehicle.Health.Hp == vehicle.Health.Hp && Equals(Call("OwnerOf", guestVehicle), "p1"),
-                "work=" + (guestVehicle.RepairWork != null) + " hp=" + guestVehicle.Health.Hp);
+                guestVehicle.RepairWork != null && guestVehicle.Health.Hp == vehicle.Health.Hp
+                    && guestVehicle.transform.position.x == 12f && guestVehicle.transform.position.z == 30f
+                    && guestVehicle.transform.localScale.x == 2f && guestVehicle.transform.localScale.z == 4f
+                    && Equals(Call("OwnerOf", guestVehicle), "p1"),
+                "work=" + (guestVehicle.RepairWork != null) + " hp=" + guestVehicle.Health.Hp
+                    + " position=" + guestVehicle.transform.position.x + "," + guestVehicle.transform.position.z
+                    + " scale=" + guestVehicle.transform.localScale.x + "," + guestVehicle.transform.localScale.z);
             int loads = controller.Loads; bool rejected = false;
             if (hostState != null) try { byte[] bad = new byte[hostState.Payload.Length-1]; Array.Copy(hostState.Payload, bad, bad.Length); Call("Receive", new NetMessage(hostState.Type, bad)); } catch (TargetInvocationException) { rejected = true; }
             check("Vehicle repair: truncated state is rejected before any native vehicle mutation", rejected && controller.Loads == loads, "rejected=" + rejected + " loads=" + controller.Loads);

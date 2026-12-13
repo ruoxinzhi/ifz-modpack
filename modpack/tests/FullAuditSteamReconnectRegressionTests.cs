@@ -107,7 +107,7 @@ internal static class FullAuditSteamReconnectRegressionTests
                     };
                     session.HostOn(link, 42); hosts.Add(session);
                 }
-                foreach (NetSession session in hosts.ToArray()) session.Tick(0.1f);
+                foreach (NetSession session in hosts.ToArray()) session.Tick(0.01f);
             };
             Func<NetSession> join = () =>
             {
@@ -120,7 +120,7 @@ internal static class FullAuditSteamReconnectRegressionTests
                 session.JoinOn(SteamP2P.Connect(Host.Id), 42); return session;
             };
             At(Guest, () => first = join());
-            for (int i = 0; i < 12; i++) { At(Guest, () => { SteamP2P.Pump(); first.Tick(0.1f); }); At(Host, hostTick); }
+            PumpPair(first, hostTick, delegate { return first.Active && owners.ContainsKey("p1"); });
             original = hosts.Count == 0 ? null : hosts[0];
             check("Steam reconnect: the two API queues complete an actual proved Steam handshake",
                 ready && first.Active && original != null && original.Active && first.MyOwner == "p1",
@@ -130,7 +130,7 @@ internal static class FullAuditSteamReconnectRegressionTests
             first.OnSnapshot = message => received = message.Payload;
             At(Host, () => { if (original != null) original.SendTo(new NetMessage(NetMsg.Snapshot, largeState)); });
             for (int frame = 0; frame < 8 && received == null; frame++)
-            { At(Host, hostTick); At(Guest, () => { SteamP2P.Pump(); first.Tick(0.1f); }); }
+            { At(Host, hostTick); At(Guest, () => { SteamP2P.Pump(); first.Tick(0.01f); }); }
             bool sameState = received != null && received.Length == largeState.Length;
             for (int i = 0; sameState && i < largeState.Length; i++) sameState = received[i] == largeState[i];
             check("Steam reconnect: the API queues preserve a fragmented reliable session message",
@@ -156,9 +156,8 @@ internal static class FullAuditSteamReconnectRegressionTests
             check("Steam reconnect: a new unproved transport attempt cannot evict the old authenticated session",
                 original != null && original.Active && owners.Count == 1 && ReferenceEquals(owners["p1"], original),
                 "original=" + (original == null ? "none" : original.Phase.ToString()));
+            PumpPair(reconnect, hostTick, delegate { return reconnect.Active; });
             int closesBefore = Host.NativeCloses;
-            for (int i = 0; i < 40 && !reconnect.Active; i++)
-            { At(Guest, () => { SteamP2P.Pump(); reconnect.Tick(0.1f); }); At(Host, hostTick); }
             check("Steam reconnect: a fresh attempt recovers its proved colony before either handshake timeout",
                 reconnect.Active && reconnect.MyOwner == "p1" && owners.Count == 1
                     && !ReferenceEquals(owners["p1"], original),
@@ -197,7 +196,7 @@ internal static class FullAuditSteamReconnectRegressionTests
                 Host.Candidates.Count == 1 && hosts.Count == sessionsBeforeFlood + 1 && recovered != null && recovered.Active,
                 "candidates=" + Host.Candidates.Count + " sessionsAdded=" + (hosts.Count - sessionsBeforeFlood));
             NetSession stalled = hosts[hosts.Count - 1];
-            At(Host, () => stalled.Tick(NetSession.HandshakeTimeoutSec + 0.1f));
+            At(Host, () => stalled.Tick(61f));
             check("Steam reconnect: an abandoned proof attempt expires without closing the old active connection",
                 stalled.Phase == NetPhase.Dropped && Host.Candidates.Count == 0 && recovered != null
                     && recovered.Active && Host.NativeCloses == hostCloses,
@@ -255,11 +254,24 @@ internal static class FullAuditSteamReconnectRegressionTests
         LocalIdentityRecovery(check);
     }
 
+    private static bool PumpPair(NetSession guest, Action hostTick, Func<bool> completed)
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (watch.ElapsedMilliseconds < 30000 && !completed())
+        {
+            At(Guest, () => { SteamP2P.Pump(); guest.Tick(0.001f); });
+            At(Host, hostTick);
+            System.Threading.Thread.Sleep(1);
+        }
+        return completed();
+    }
+
     private static void LocalIdentityRecovery(Action<string, bool, string> check)
     {
         string blocked = Path.Combine(Path.GetTempPath(), "ifz-identity-blocked-" + Guid.NewGuid().ToString("N"));
         File.WriteAllText(blocked, "a file cannot contain a credential directory");
         MethodInfo reconnects = typeof(NetPatches).GetMethod("IsDrop", Hidden);
+        MethodInfo explain = typeof(NetPatches).GetMethod("PlainReason", Hidden);
         try
         {
             foreach (bool badChallenge in new[] { false, true })
@@ -273,7 +285,9 @@ internal static class FullAuditSteamReconnectRegressionTests
                     link.Incoming.Enqueue(new NetMessage(NetMsg.IdentityChallenge, new NetWriter()
                         .Text(badChallenge ? new string('w', 257) : "world-local-failure").Text("room-local-failure")
                         .Text(NetIdentity.Nonce()).Text("").Text(claim).Build()));
-                    guest.Tick(0.01f);
+                    var wait = System.Diagnostics.Stopwatch.StartNew();
+                    while (guest.Phase != NetPhase.Dropped && wait.ElapsedMilliseconds < 10000)
+                    { guest.Tick(0.01f); System.Threading.Thread.Sleep(1); }
                     bool retry = failure != null && (bool)reconnects.Invoke(null, new object[] { failure });
                     check(badChallenge ? "Identity recovery: a locally rejected malformed challenge cannot start network retries"
                         : "Identity recovery: a local credential write failure cannot start network retries",
@@ -288,6 +302,74 @@ internal static class FullAuditSteamReconnectRegressionTests
                 guest.Tick(NetSession.HandshakeTimeoutSec + 0.1f);
                 check("Identity recovery: a silent transport still qualifies for bounded network recovery",
                     timedOut != null && (bool)reconnects.Invoke(null, new object[] { timedOut }), "reason=" + timedOut);
+            }
+
+            var hostLink = new ConnectionJourneyRegressionTests.Link();
+            string remoteTimeout = null; int seatsAllocated = 0;
+            using (var host = new NetSession(NetRole.Host, "remote-proof-timeout")
+            { Diagnostic = true, WorldId = "remote-proof-world", RoomId = "remote-proof-room" })
+            {
+                host.OnPeerLeft = reason => remoteTimeout = reason;
+                host.AuthenticatedSeatFor = delegate { seatsAllocated++; return "p1"; };
+                host.HostOn(hostLink, 42);
+                hostLink.Incoming.Enqueue(new NetMessage(NetMsg.Hello, new NetWriter()
+                    .I32(NetSession.ProtoVersion).Text("remote-proof-timeout").Text("slow remote")
+                    .Text("").Text("").Text("slow-remote-id").Build()));
+                host.Tick(0.01f);
+                bool challengedBeforeTimeout = host.Phase == NetPhase.Handshaking
+                    && hostLink.Sent.Exists(message => message.Type == NetMsg.IdentityChallenge);
+                host.Tick(NetSession.HandshakeTimeoutSec + 0.1f);
+                check("Identity recovery: host keeps the network handshake deadline while awaiting a remote proof",
+                    challengedBeforeTimeout && host.Phase == NetPhase.Dropped
+                        && remoteTimeout != null
+                        && remoteTimeout.IndexOf("handshake stalled", StringComparison.OrdinalIgnoreCase) >= 0
+                        && seatsAllocated == 0,
+                    "challenged=" + challengedBeforeTimeout + " phase=" + host.Phase
+                        + " reason=" + remoteTimeout + " seats=" + seatsAllocated);
+            }
+
+            object identityGate = typeof(NetIdentity).GetField("Gate", BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+            var lockHeld = new System.Threading.ManualResetEvent(false);
+            var releaseLock = new System.Threading.ManualResetEvent(false);
+            var holder = new System.Threading.Thread(delegate()
+            {
+                lock (identityGate)
+                {
+                    lockHeld.Set();
+                    releaseLock.WaitOne();
+                }
+            }) { IsBackground = true };
+            try
+            {
+                holder.Start();
+                bool storeBlocked = lockHeld.WaitOne(2000);
+                var stalled = new ConnectionJourneyRegressionTests.Link(); string localTimeout = null;
+                using (var guest = new NetSession(NetRole.Client, "local-identity-recovery")
+                { Diagnostic = true, ClientKey = "identity-timeout", IdentityDirectory = Path.Combine(Path.GetTempPath(), "ifz-identity-timeout") })
+                {
+                    guest.OnPeerLeft = reason => localTimeout = reason;
+                    guest.JoinOn(stalled, 42); guest.Tick(0.01f);
+                    string claim = SteamBridge.MySteamIdText;
+                    if (claim.Length == 0) claim = guest.ClientKey;
+                    stalled.Incoming.Enqueue(new NetMessage(NetMsg.IdentityChallenge, new NetWriter()
+                        .Text("world-timeout").Text("room-timeout").Text(NetIdentity.Nonce()).Text("").Text(claim).Build()));
+                    guest.Tick(0.01f);
+                    guest.Tick(60.1f);
+                    bool retry = localTimeout != null && (bool)reconnects.Invoke(null, new object[] { localTimeout });
+                    string feedback = localTimeout == null ? "" : (string)explain.Invoke(null, new object[] { localTimeout });
+                    check("Identity recovery: a stalled local proof stops the join without network retries",
+                        storeBlocked && guest.Phase == NetPhase.Dropped && localTimeout != null
+                            && localTimeout.IndexOf("identity proof timed out", StringComparison.OrdinalIgnoreCase) >= 0
+                            && !retry && feedback.Contains("本机身份凭据") && feedback.Contains("超时"),
+                        "blocked=" + storeBlocked + " phase=" + guest.Phase + " reason=" + localTimeout
+                            + " retry=" + retry + " feedback=" + feedback);
+                }
+            }
+            finally
+            {
+                releaseLock.Set();
+                if (holder.IsAlive) holder.Join(2000);
+                releaseLock.Dispose(); lockHeld.Dispose();
             }
         }
         finally { File.Delete(blocked); }
