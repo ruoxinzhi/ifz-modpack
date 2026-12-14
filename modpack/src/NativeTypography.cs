@@ -81,7 +81,7 @@ namespace IFZ.ModPack
                 NativeSkin.Set(label, "fontSize", Math.Max(size.Original, font * Math.Max(1f, height - 2f) / lineHeight));
         }
 
-        private static MethodInfo Measurement(object label)
+        internal static MethodInfo Measurement(object label)
         {
             Type type = label.GetType(); MethodInfo measure;
             if (!Measurements.TryGetValue(type, out measure))

@@ -215,10 +215,24 @@ def failure_regressions(results):
     data = build_mock()
     pristine = manifest_hashes(data)
     rc, _ = run()
-    rc_force, _ = run("--force")
     p = installer.paths(MOCK)
+    icon = p["mod_dir"] / "assets" / "solar-term.png"
+    backup = p["backup"] / "assets" / icon.name
+    icon.parent.mkdir(parents=True, exist_ok=True)
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    icon.write_bytes(b"customized icon")
+    backup.write_bytes(b"pre-install icon")
+    previous = installer.read_json(p["manifest"])
+    previous["actions"].append({"kind": "copy", "dst": str(icon), "backup": str(backup), "existed": True})
+    installer.write_json(p["manifest"], previous)
+    rc_force, _ = run("--force")
+    results.append(check("upgrade keeps the legacy HUD file and its original backup intact",
+                         rc_force == 0 and icon.is_file() and icon.read_bytes() == b"customized icon"
+                         and backup.is_file() and backup.read_bytes() == b"pre-install icon"))
     json_actions = [action for action in installer.read_json(p["manifest"])["actions"] if action["kind"] == "json"]
     rc_uninstall, _ = run("--uninstall")
+    results.append(check("explicit uninstall honors the legacy HUD backup after upgrade",
+                         rc_uninstall == 0 and icon.is_file() and icon.read_bytes() == b"pre-install icon"))
     results.append(check("force reinstall keeps both JSON actions and original bytes",
                          rc == rc_force == rc_uninstall == 0 and len(json_actions) == 2
                          and manifest_hashes(data) == pristine))
@@ -279,6 +293,9 @@ def run_selftests():
     results.append(check("bootstrap registered",
                          any(e.get("assemblyName") == "IFZ.ModPack" for e in rio["root"])))
     results.append(check("config written", (MOCK / "IFZ.ModPack" / "modpack.json").exists()))
+    results.append(check("native HUD requires no installed graphics or icon setting",
+                         not (MOCK / "IFZ.ModPack" / "assets").exists()
+                         and "IconPng" not in installer.read_json(MOCK / "IFZ.ModPack" / "modpack.json")["Hud"]))
     sample = next((data / "StreamingAssets" / "Biomes").glob("*.json"))
     original = BIOMES_SRC / sample.name
     a = json.loads(original.read_text(encoding="utf-8-sig"))

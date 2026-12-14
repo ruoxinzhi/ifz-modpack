@@ -18,6 +18,10 @@ namespace IFZ.ModPack
         private static float _requestWindow;
         private static int _requestsInWindow;
         private static WeakReference _personTooltip, _tooltipPerson;
+        private static readonly Vector3[] PersonCorners = new Vector3[4];
+        private static readonly object[] PersonCornerArgs = { PersonCorners };
+        private static Vector3 _nativePersonScale, _appliedPersonScale;
+        private static float _personFit = 1f;
         private static float _tooltipRefreshedAt = -1f;
         private static bool _refreshingTooltip;
         public static Action<string, string> NotificationSink;
@@ -60,8 +64,8 @@ namespace IFZ.ModPack
             internal readonly Vector3[] NativeCorners = new Vector3[4], DetailCorners = new Vector3[4];
         }
         private static readonly List<WorkerTooltipView> WorkerTooltips = new List<WorkerTooltipView>();
-        private static readonly Dictionary<Type, MethodInfo> WorkerCornerMethods = new Dictionary<Type, MethodInfo>();
-        private static readonly Dictionary<string, PropertyInfo> WorkerScreenProperties = new Dictionary<string, PropertyInfo>(StringComparer.Ordinal);
+        private static readonly Dictionary<Type, MethodInfo> TooltipCornerMethods = new Dictionary<Type, MethodInfo>();
+        private static readonly Dictionary<string, PropertyInfo> TooltipScreenProperties = new Dictionary<string, PropertyInfo>(StringComparer.Ordinal);
         private static ColonyView _remote;
         private static string _remoteOwner;
 
@@ -101,14 +105,13 @@ namespace IFZ.ModPack
                         new HarmonyMethod(typeof(GameplayPresentation).GetMethod(nameof(WorkerTooltipRetiredPostfix))),
                         "WorkerTooltip.Hide")) applied++;
                 }
-                MethodInfo update = worker.GetMethod("Update", BindingFlags.Public | BindingFlags.Instance);
-                if (update != null)
-                {
-                    if (TryPatch(update, null,
-                        new HarmonyMethod(typeof(GameplayPresentation).GetMethod(nameof(WorkerTooltipPositionPostfix))),
-                        "WorkerTooltip.Update")) applied++;
-                }
             }
+            // Both native tooltips inherit the same cursor update from TooltipUI.
+            Type cursor = showWorker != null ? worker : description != null ? tooltip : null;
+            MethodInfo update = cursor?.GetMethod("Update", BindingFlags.Public | BindingFlags.Instance);
+            if (update != null && TryPatch(update, null,
+                new HarmonyMethod(typeof(GameplayPresentation).GetMethod(nameof(WorkerTooltipPositionPostfix))),
+                "TooltipUI.Update")) applied++;
             return applied;
         }
 
@@ -432,6 +435,12 @@ namespace IFZ.ModPack
         }
 
         public static string SquadSummary(object target)
+        { return DescribeSquad(target, false); }
+
+        internal static string SquadPreview(object target)
+        { return DescribeSquad(target, true); }
+
+        private static string DescribeSquad(object target, bool compact)
         {
             if (!GameBridge.Alive(target)) return "小队已失效。";
             string owner = NetPatches.SessionActive ? NetCoop.OwnerOfGroup(target) : GameplayColonies.LocalOwner;
@@ -450,6 +459,15 @@ namespace IFZ.ModPack
             if (!NetHost.TryHandleOf(target, out handle)) handle = NetGroups.HandleOf(target);
             bool thisDecoy = NetPatches.WorldAuthority ? ReferenceEquals(DecoyControl.Squad, target)
                 : view.DecoyActive && handle != 0 && handle == view.DecoyHandle;
+            if (compact)
+            {
+                string decoy = !view.DecoyAvailable ? "未启用" : thisDecoy ? "执行中，再按取消"
+                    : view.DecoyActive ? "其他小队执行中" : view.DecoyCooldown > 0f ? "冷却 " + view.DecoyCooldown.ToString("0.0") + " 小时"
+                    : view.DecoyCost.ToString("0.##") + " 弹药/小时";
+                string mines = !view.MineAvailable ? "未启用" : view.MinesRemaining == 0 ? "已达上限"
+                    : view.MineCost.ToString("0.##") + " 弹药，余 " + view.MinesRemaining + " 枚";
+                return "诱饵：" + decoy + "\n布雷：" + mines;
+            }
             string decoyStatus = !view.DecoyAvailable ? "未启用" : thisDecoy ? "本队正在执行，" + Remaining(view.DecoyUntil)
                 : view.DecoyActive ? "已有其他小队正在执行" : view.DecoyCooldown > 0f ? "冷却还剩 " + view.DecoyCooldown.ToString("0.0") + " 游戏小时" : "本队尚未执行";
             return TargetName(target) + "\n诱饵：" + decoyStatus + "。每游戏小时 " + view.DecoyCost.ToString("0.##")
@@ -559,8 +577,8 @@ namespace IFZ.ModPack
                 if (__instance != null && (_personTooltip == null || !ReferenceEquals(_personTooltip.Target, __instance)
                     || _tooltipPerson == null || !ReferenceEquals(_tooltipPerson.Target, soldier)))
                 {
+                    ClearPersonTooltip();
                     _personTooltip = new WeakReference(__instance); _tooltipPerson = new WeakReference(soldier);
-                    _tooltipRefreshedAt = -1f;
                 }
             }
             catch (Exception e) { ModPackLog.VerboseInfo("person tooltip: " + e.Message); }
@@ -573,6 +591,13 @@ namespace IFZ.ModPack
 
         private static void ClearPersonTooltip()
         {
+            if (_personFit != 1f)
+            {
+                object rect = GameBridge.Member(GameBridge.Member(_personTooltip?.Target, "gameObject"), "transform");
+                if (GameBridge.Alive(rect) && _appliedPersonScale.Equals(GameBridge.Member(rect, "localScale")))
+                    NativeSkin.Set(rect, "localScale", _nativePersonScale);
+                _personFit = 1f;
+            }
             _personTooltip = _tooltipPerson = null;
             _tooltipRefreshedAt = -1f;
         }
@@ -652,13 +677,6 @@ namespace IFZ.ModPack
             }
         }
 
-        private static object WorkerComponent(object go, string typeName)
-        {
-            Type type = ReflectionUtil.FindType(typeName);
-            MethodInfo get = go == null ? null : go.GetType().GetMethod("GetComponent", new[] { typeof(Type) });
-            return type == null || get == null ? null : get.Invoke(go, new object[] { type });
-        }
-
         private static void RenderWorkerTooltip(WorkerTooltipView view)
         {
             string body = PersonSummary(view.Person.Target);
@@ -671,17 +689,20 @@ namespace IFZ.ModPack
                 view.Flow = NativeGameplayUi.Floating(GameBridge.Member(native, "transform"), GameBridge.Member(tooltip, "workerJob"),
                     "IFZ.ModPack.WorkerState", 520f, 40f);
                 if (view.Flow == null) throw new InvalidOperationException("worker detail surface is unavailable");
-                object image = WorkerComponent(view.Flow.Root, "UnityEngine.UI.Image");
-                if (!NativeSkin.SkinPanelImage(image)) NativeSkin.Set(image, "color", new Color(.1f, .11f, .12f, .98f));
+                object image = NativeSkin.ComponentOf(view.Flow.Root, "UnityEngine.UI.Image");
+                // The tooltip root is the bright outer frame. Its text sits on the Background child.
+                object background = GameBridge.Member(NativeSkin.ChildImage(native, "Background"), "gameObject");
+                if (!NativeSkin.SkinLocalPanel(image, background) && !NativeSkin.SkinPanelImage(image))
+                    NativeSkin.Set(image, "color", new Color(.1f, .11f, .12f, .98f));
                 NativeSkin.Set(image, "raycastTarget", false);
-                object blocker = WorkerComponent(view.Flow.Root, "CameraMovementBlockerUI");
+                object blocker = NativeSkin.ComponentOf(view.Flow.Root, "CameraMovementBlockerUI");
                 if (blocker != null) NativeSkin.Set(blocker, "enabled", false);
                 view.Label = view.Flow.Label("", 14, 40f);
                 NativeSkin.SetEnum(view.Label, "overflowMode", "Overflow");
                 object rect = GameBridge.Member(view.Flow.Root, "transform");
                 NativeSkin.Set(rect, "anchorMin", new Vector2(0f, 0f)); NativeSkin.Set(rect, "anchorMax", new Vector2(0f, 0f));
                 NativeSkin.Set(rect, "pivot", new Vector2(0f, 1f)); NativeSkin.Set(rect, "anchoredPosition", new Vector2(0f, -4f));
-                object layout = WorkerComponent(view.Flow.Root, "UnityEngine.UI.VerticalLayoutGroup");
+                object layout = NativeSkin.ComponentOf(view.Flow.Root, "UnityEngine.UI.VerticalLayoutGroup");
                 Type padding = ReflectionUtil.FindType("UnityEngine.RectOffset");
                 if (padding != null) NativeSkin.Set(layout, "padding", Activator.CreateInstance(padding, new object[] { 8, 8, 6, 6 }));
             }
@@ -690,7 +711,8 @@ namespace IFZ.ModPack
             float screen = ScreenDimension("width"), screenHeight = ScreenDimension("height");
             float width = Math.Min(616f, screen > 24f ? screen - 24f : 616f * scale) / scale;
             float maxWidth = Math.Max(width, Math.Min(616f, screen > 24f ? screen - 16f : 616f * scale) / scale);
-            float availableHeight = screenHeight > 24f ? Math.Max(32f, (screenHeight - 16f) / scale - 86f) : 394f;
+            float nativeHeight = NativeTypography.Number(GameBridge.Member(GameBridge.Member(GameBridge.Member(native, "transform"), "rect"), "height"));
+            float availableHeight = screenHeight > 24f ? Math.Max(32f, (screenHeight - 16f) / scale - nativeHeight - 16f) : 394f;
             if (view.Body != body || Math.Abs(width - view.Width) > .1f
                 || Math.Abs(scale - view.Scale) > .001f || Math.Abs(screen - view.ScreenWidth) > .1f
                 || Math.Abs(availableHeight - view.AvailableHeight) > .1f)
@@ -713,38 +735,20 @@ namespace IFZ.ModPack
                     localFont = 12f / scale;
                     NativeSkin.Set(view.Label, "fontSize", localFont);
                 }
-                float height = 24f;
-                if (fits)
-                {
-                    float low = 24f, high = availableHeight;
-                    for (int attempt = 0; attempt < 16 && high - low > 1f; attempt++)
-                    {
-                        float mid = (low + high) * .5f;
-                        if (NativeTypography.Fits(view.Label, body, fittedWidth - 16f, mid, localFont)) high = mid;
-                        else low = mid;
-                    }
-                    height = Math.Max(24f, high);
-                }
                 string visibleBody = fits ? body : NativeTypography.Cap(view.Label, body, fittedWidth - 16f, availableHeight, 12);
-                if (!fits)
+                float low = 24f, high = availableHeight;
+                for (int attempt = 0; attempt < 16 && high - low > 1f; attempt++)
                 {
-                    // A capped body can still span many lines. Size the owned
-                    // surface to the text we actually render instead of leaving
-                    // the one-line minimum height behind.
-                    float low = 24f, high = availableHeight;
-                    for (int attempt = 0; attempt < 16 && high - low > 1f; attempt++)
-                    {
-                        float mid = (low + high) * .5f;
-                        if (NativeTypography.Fits(view.Label, visibleBody, fittedWidth - 16f, mid, localFont)) high = mid;
-                        else low = mid;
-                    }
-                    height = Math.Max(24f, high);
+                    float mid = (low + high) * .5f;
+                    if (NativeTypography.Fits(view.Label, visibleBody, fittedWidth - 16f, mid, localFont)) high = mid;
+                    else low = mid;
                 }
-                view.Body = body; view.Width = fittedWidth; view.Height = height + 12f;
+                float height = Math.Max(24f, high);
+                view.Body = body; view.Width = width; view.Height = height + 12f;
                 view.Scale = scale; view.ScreenWidth = screen; view.AvailableHeight = availableHeight;
                 NativeSkin.Set(view.Label, "text", visibleBody);
                 NativeSkin.Set(GameBridge.Member(view.Flow.Root, "transform"), "sizeDelta", new Vector2(fittedWidth, view.Height));
-                object element = WorkerComponent(GameBridge.Member(view.Label, "gameObject"), "UnityEngine.UI.LayoutElement");
+                object element = NativeSkin.ComponentOf(GameBridge.Member(view.Label, "gameObject"), "UnityEngine.UI.LayoutElement");
                 NativeSkin.Set(element, "minHeight", height); NativeSkin.Set(element, "preferredHeight", height);
                 NativeGameplayUi.Rebuild(null, view.Flow.Root);
             }
@@ -756,10 +760,10 @@ namespace IFZ.ModPack
             Type screen = ReflectionUtil.FindType("UnityEngine.Screen");
             if (screen == null) return 0f;
             PropertyInfo property;
-            if (!WorkerScreenProperties.TryGetValue(name, out property))
+            if (!TooltipScreenProperties.TryGetValue(name, out property))
             {
                 property = screen.GetProperty(name, BindingFlags.Public | BindingFlags.Static);
-                WorkerScreenProperties[name] = property;
+                TooltipScreenProperties[name] = property;
             }
             return NativeTypography.Number(property == null ? null : property.GetValue(null, null));
         }
@@ -768,36 +772,82 @@ namespace IFZ.ModPack
         {
             try
             {
+                // TooltipUI.Show calls Update after its layout pass but before setting Shown.
+                if (_personTooltip != null && ReferenceEquals(_personTooltip.Target, __instance))
+                {
+                    PositionPersonTooltip(__instance);
+                    return;
+                }
                 WorkerTooltipView view = null;
                 foreach (WorkerTooltipView current in WorkerTooltips)
                     if (ReferenceEquals(current.Tooltip.Target, __instance)) { view = current; break; }
                 if (view == null || view.Flow == null || !GameBridge.Alive(__instance)) return;
                 object rect = GameBridge.Member(GameBridge.Member(__instance, "gameObject"), "transform");
                 object detail = GameBridge.Member(view.Flow.Root, "transform");
-                MethodInfo nativeCorners = WorkerCornerMethod(rect == null ? null : rect.GetType());
-                MethodInfo detailCorners = WorkerCornerMethod(detail == null ? null : detail.GetType());
+                MethodInfo nativeCorners = TooltipCornerMethod(rect == null ? null : rect.GetType());
+                MethodInfo detailCorners = TooltipCornerMethod(detail == null ? null : detail.GetType());
                 if (nativeCorners == null || detailCorners == null) return;
                 nativeCorners.Invoke(rect, new object[] { view.NativeCorners }); detailCorners.Invoke(detail, new object[] { view.DetailCorners });
                 float width = ScreenDimension("width"), height = ScreenDimension("height");
                 if (width <= 24f || height <= 24f) return;
                 float left = Math.Min(view.NativeCorners[0].x, view.DetailCorners[0].x), bottom = Math.Min(view.NativeCorners[0].y, view.DetailCorners[0].y);
                 float right = Math.Max(view.NativeCorners[2].x, view.DetailCorners[2].x), top = Math.Max(view.NativeCorners[2].y, view.DetailCorners[2].y);
-                Vector3 position = (Vector3)GameBridge.Member(rect, "position");
-                float x = right > width - 8f ? width - 8f - right : left < 8f ? 8f - left : 0f;
-                float y = bottom < 8f ? 8f - bottom : top > height - 8f ? height - 8f - top : 0f;
-                if (x != 0f || y != 0f) NativeSkin.Set(rect, "position", new Vector3(position.x + x, position.y + y, position.z));
+                ClampTooltip(rect, width, height, left, bottom, right, top);
             }
-            catch (Exception e) { ModPackLog.VerboseInfo("worker tooltip position: " + e.Message); }
+            catch (Exception e) { ModPackLog.VerboseInfo("native tooltip position: " + e.Message); }
         }
 
-        private static MethodInfo WorkerCornerMethod(Type type)
+        private static void PositionPersonTooltip(object tooltip)
+        {
+            object rect = GameBridge.Member(GameBridge.Member(tooltip, "gameObject"), "transform");
+            MethodInfo corners = TooltipCornerMethod(rect?.GetType());
+            if (corners == null || !GameBridge.Alive(rect)) return;
+            float width = ScreenDimension("width"), height = ScreenDimension("height");
+            if (width <= 24f || height <= 24f) return;
+            corners.Invoke(rect, PersonCornerArgs);
+            float w = PersonCorners[2].x - PersonCorners[0].x, h = PersonCorners[2].y - PersonCorners[0].y;
+            if (w <= 0f || h <= 0f) return;
+            if (_personFit != 1f || w > width - 16f || h > height - 16f)
+            {
+                // Reconstruct the unscaled bounds after content, canvas or resolution changes.
+                Vector3 current = (Vector3)GameBridge.Member(rect, "localScale");
+                if (_personFit == 1f || !_appliedPersonScale.Equals(current))
+                {
+                    _nativePersonScale = current;
+                    _personFit = 1f;
+                }
+                float fit = Math.Min(1f, _personFit * Math.Min((width - 16f) / w, (height - 16f) / h));
+                if (Math.Abs(fit - _personFit) > .00001f || (fit == 1f && _personFit != 1f))
+                {
+                    var scale = new Vector3(_nativePersonScale.x * fit, _nativePersonScale.y * fit, _nativePersonScale.z);
+                    if (NativeSkin.Set(rect, "localScale", scale))
+                    {
+                        _personFit = fit;
+                        _appliedPersonScale = scale;
+                        corners.Invoke(rect, PersonCornerArgs);
+                    }
+                }
+            }
+            ClampTooltip(rect, width, height, PersonCorners[0].x, PersonCorners[0].y, PersonCorners[2].x, PersonCorners[2].y);
+        }
+
+        private static void ClampTooltip(object rect, float width, float height, float left, float bottom, float right, float top)
+        {
+            float x = right > width - 8f ? width - 8f - right : left < 8f ? 8f - left : 0f;
+            float y = bottom < 8f ? 8f - bottom : top > height - 8f ? height - 8f - top : 0f;
+            if (x == 0f && y == 0f) return;
+            Vector3 position = (Vector3)GameBridge.Member(rect, "position");
+            NativeSkin.Set(rect, "position", new Vector3(position.x + x, position.y + y, position.z));
+        }
+
+        private static MethodInfo TooltipCornerMethod(Type type)
         {
             if (type == null) return null;
             MethodInfo method;
-            if (!WorkerCornerMethods.TryGetValue(type, out method))
+            if (!TooltipCornerMethods.TryGetValue(type, out method))
             {
                 method = type.GetMethod("GetWorldCorners", new[] { typeof(Vector3[]) });
-                WorkerCornerMethods[type] = method;
+                TooltipCornerMethods[type] = method;
             }
             return method;
         }

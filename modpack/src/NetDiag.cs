@@ -5,7 +5,7 @@ using System.Text;
 namespace IFZ.ModPack
 {
     /// <summary>
-    /// In-game self-check, opened from the pause menu (Esc → 联机 → 自检).
+    /// In-game self-check, opened from the room overview.
     ///
     /// Every layer of this mod hangs off a piece of the game found by reflection: the
     /// purse, the catalogue, the sites, the worker bridge, the structure sync, the
@@ -283,11 +283,11 @@ namespace IFZ.ModPack
         {
             int problems = Problems(hosting);
             if (problems == 0) return "";
-            return "自检 " + problems + " 项异常（Esc → 联机 → 自检）";
+            return "自检 " + problems + " 项异常（Esc → 殖民地与联机 → 概览 → 联机自检）";
         }
 
         /// <summary>
-        /// The page shown from Esc → 联机 → 自检.
+        /// The page shown from the room overview.
         ///
         /// It lists only what is broken. A healthy room used to print twenty rows of
         /// internals - "建筑目录 ✓ 工地 ✓ 施工队 ✓" - which reads as a checklist the

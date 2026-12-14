@@ -30,6 +30,7 @@ internal static class GameplayPresentationRegressionTests
         GuestSnapshots(check);
         GuestPendingPersonQuery(check);
         GuestTooltipLifecycle(check);
+        PersonTooltipBounds(check);
         WorkerTooltipLifecycle(check);
         SquadFacts(check);
         ActionOutcomes(check);
@@ -356,9 +357,10 @@ internal static class GameplayPresentationRegressionTests
         }
     }
 
-    private sealed class PersonTooltip
+    private sealed class PersonTooltip : WorkerTooltipBase
     {
         private object _soldier;
+        public UiGo gameObject { get; set; }
         public bool Shown { get; set; }
         internal string Description;
 
@@ -366,6 +368,7 @@ internal static class GameplayPresentationRegressionTests
         {
             _soldier = person;
             UpdateDescription();
+            if (gameObject != null) GameplayPresentation.WorkerTooltipPositionPostfix(this);
             Shown = true;
         }
 
@@ -486,6 +489,7 @@ internal static class GameplayPresentationRegressionTests
         public UiTransform transform { get { return gameObject.transform; } }
         public bool Shown { get; private set; }
         internal string NativeJob { get { return workerJob.text; } }
+        internal readonly Tint Background = new Tint { r = .059f, g = .082f, b = .082f };
         internal UiRect WorkerStateRect
         {
             get { return UiGo.All.Where(go => go.name == "IFZ.ModPack.WorkerState" && go.activeInHierarchy).Select(go => go.transform as UiRect).FirstOrDefault(); }
@@ -503,6 +507,9 @@ internal static class GameplayPresentationRegressionTests
             ((UiRect)transform).sizeDelta = new UnityEngine.Vector2(310, 70);
             ((UiRect)transform).pivot = new UnityEngine.Vector2(0f, 1f);
             transform.localScale = new UnityEngine.Vector3(.385f, .385f, 1f);
+            ((Image)gameObject.AddComponent(typeof(Image))).color = new Tint { g = .65f, b = 1f };
+            var background = new UiGo("Background", new[] { typeof(UiRect) }); background.transform.parent = transform;
+            ((Image)background.AddComponent(typeof(Image))).color = Background;
             var name = new UiGo("WorkerNameText", new[] { typeof(UiRect) }); name.transform.parent = transform;
             workerName = (Label)name.AddComponent(typeof(Label)); workerName.fontSize = 16;
             ((UiRect)name.transform).sizeDelta = new UnityEngine.Vector2(209, 24);
@@ -547,6 +554,71 @@ internal static class GameplayPresentationRegressionTests
         public static int height { get; set; } = 480;
     }
 
+    private static void PersonTooltipBounds(Action<string, bool, string> check)
+    {
+        UiGo[] oldObjects = UiGo.All.ToArray();
+        using (new NativeUiRectificationRegressionTests.Scope(typeof(ReflectionUtil)))
+        {
+            var types = (Dictionary<string, Type>)typeof(ReflectionUtil).GetField("Resolved", All).GetValue(null);
+            types["UnityEngine.Screen"] = typeof(WorkerScreen);
+            typeof(ReflectionUtil).GetField("_assemblyCount", All).SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
+            try
+            {
+                GameplayPresentation.Apply(new ModPackConfig());
+                var person = new Gameplay.Units.Characters.Character("Player") { Id = "tooltip-edges" };
+                var tooltip = new PersonTooltip { gameObject = new UiGo("SquadMemberTooltip", new[] { typeof(UiRect) }) };
+                var rect = (UiRect)tooltip.gameObject.transform;
+                var scale = new UnityEngine.Vector3(1.25f, 1.25f, 1f);
+                rect.localScale = scale;
+                rect.pivot = new UnityEngine.Vector2(1, 1);
+                rect.sizeDelta = new UnityEngine.Vector2(300, 310);
+                var corners = new UnityEngine.Vector3[4];
+                Func<bool> inside = () => {
+                    rect.GetWorldCorners(corners);
+                    return corners.All(c => c.x >= 7.99f && c.x <= WorkerScreen.width - 7.99f
+                        && c.y >= 7.99f && c.y <= WorkerScreen.height - 7.99f && c.z == 5f);
+                };
+                rect.position = new UnityEngine.Vector3(1, 2, 5);
+                tooltip.Show(person);
+                bool firstFrame = inside();
+                rect.position = new UnityEngine.Vector3(640, 480, 5);
+                GameplayPresentation.WorkerTooltipPositionPostfix(tooltip);
+                check("UI gameplay tooltip: squad and treatment details fit both screen corners from the first native Show",
+                    firstFrame && inside() && rect.localScale.Equals(scale), "the native right-top pivot follows the cursor before Shown is set");
+
+                rect.sizeDelta = new UnityEngine.Vector2(300, 800);
+                GameplayPresentation.WorkerTooltipPositionPostfix(tooltip);
+                UnityEngine.Vector3 fitted = rect.localScale;
+                rect.position = new UnityEngine.Vector3(4, 8, 5);
+                GameplayPresentation.WorkerTooltipPositionPostfix(tooltip);
+                check("UI gameplay tooltip: long details fit without accumulating scale on cursor updates",
+                    inside() && Math.Abs(fitted.y * 800 - (WorkerScreen.height - 16)) < .01f && fitted.x == fitted.y
+                        && fitted.z == 1f && fitted.Equals(rect.localScale), "fit only while the native content exceeds the viewport");
+
+                rect.sizeDelta = new UnityEngine.Vector2(300, 240);
+                GameplayPresentation.WorkerTooltipPositionPostfix(tooltip);
+                bool shortened = inside() && rect.localScale.Equals(scale);
+                rect.sizeDelta = new UnityEngine.Vector2(300, 800);
+                GameplayPresentation.WorkerTooltipPositionPostfix(tooltip);
+                tooltip.ShowText("native bed tooltip");
+                rect.position = new UnityEngine.Vector3(5, 5, 5);
+                GameplayPresentation.WorkerTooltipPositionPostfix(tooltip);
+                check("UI gameplay tooltip: shorter content and native bed text restore the original scale and cursor ownership",
+                    shortened && rect.localScale.Equals(scale) && rect.position.x == 5 && rect.position.y == 5,
+                    "a reused native tooltip must not inherit the previous soldier fit");
+                tooltip.Show(person);
+                GameplayPresentation.RemoveAll();
+                check("UI gameplay tooltip: unloading preserves the game's original person tooltip scale",
+                    rect.localScale.Equals(scale), "restores the native scale even when the last displayed entry was oversized");
+            }
+            finally
+            {
+                GameplayPresentation.RemoveAll();
+                UiGo.All.Clear(); UiGo.All.AddRange(oldObjects);
+            }
+        }
+    }
+
     private static void WorkerTooltipLifecycle(Action<string, bool, string> check)
     {
         UiGo[] oldObjects = UiGo.All.ToArray();
@@ -581,6 +653,8 @@ internal static class GameplayPresentationRegressionTests
                     tooltip.AddedText().Contains("37%") && tooltip.AddedText().Contains("治疗")
                         && tooltip.NativeJob == "native employment worker-one", tooltip.AddedText());
                 UiRect initialState = tooltip.WorkerStateRect;
+                check("UI gameplay worker: detail text uses the tooltip's inner background and leaves its bright frame intact",
+                    ReferenceEquals(tooltip.WorkerStateImage?.color, tooltip.Background), "WorkerTooltip/Background has a tint and no sprite");
                 float initialScale = tooltip.transform.lossyScale.x;
                 float stateWidthPixels = initialState == null ? 0f : initialState.sizeDelta.x * initialScale;
                 check("UI gameplay worker: native canvas scale preserves readable screen-size text and a useful information width",

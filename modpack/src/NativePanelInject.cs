@@ -1,6 +1,6 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
-using System.Runtime.CompilerServices;
 using System.Text;
 using HarmonyLib;
 
@@ -13,27 +13,25 @@ namespace IFZ.ModPack
     {
         private const string HarmonyId = "ifz.modpack.nativepanel";
 
-        internal const string Sentinel = "\n\n<b>模组状态</b>\n";
+        private const string Heading = "<b>模组状态</b>\n";
 
         /// <summary>Tooltip 正文的估算宽度与字号（按 UiText 同一个 em 模型）。</summary>
         internal const float TooltipWidth = 430f;
         internal const int TooltipFontSize = 14;
-        internal const int MaxTooltipLines = 6;
+        internal const int MaxTooltipLines = 3;
 
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
-        private static readonly object ClockMarker = new object();
-        private static ConditionalWeakTable<object, object> _clockTriggers = new ConditionalWeakTable<object, object>();
+        private static readonly Dictionary<int, object> ClockTriggers = new Dictionary<int, object>();
+        private static object _clock;
+        private static Array _triggerArray;
         private static FieldInfo _fTriggers;
-        private static FieldInfo _fUiElementId;
+        private static FieldInfo _fTooltipId;
         private static bool _bound;
 
-        private sealed class TooltipMutation
+        public static bool Injected
         {
-            internal FieldInfo Field;
-            internal string Original;
+            get { return _bound && ModPackHud.ShowStatus && ClockTriggers.Count > 0 && GameBridge.Alive(_clock); }
         }
-
-        public static bool Injected { get { return _bound; } }
 
         public static int Apply()
         {
@@ -63,11 +61,14 @@ namespace IFZ.ModPack
                     ModPackLog.VerboseInfo("native panel skipped: tooltip trigger array missing");
                     return 0;
                 }
-                _fUiElementId = triggerType.GetField("_uiElementID", native);
-                MethodInfo show = triggerType.GetMethod("ShowWithDelay", native, null, Type.EmptyTypes, null);
-                if (show == null || _fUiElementId == null || _fUiElementId.FieldType != typeof(string))
+                _fTooltipId = triggerType.GetField("tooltipId", native);
+                Type manager = ReflectionUtil.FindType("UI.Tooltips.TooltipManager");
+                Type anchor = ReflectionUtil.FindType("UI.Tooltips.EToolTipCursorAnchor");
+                MethodInfo show = manager == null || anchor == null ? null : manager.GetMethod("Show", native,
+                    null, new[] { typeof(string), typeof(string), anchor, typeof(int) }, null);
+                if (show == null || _fTooltipId == null || _fTooltipId.FieldType != typeof(string))
                 {
-                    ModPackLog.VerboseInfo("native panel skipped: TooltipTriggerUI presentation surface changed");
+                    ModPackLog.VerboseInfo("native panel skipped: TooltipManager presentation surface changed");
                     return 0;
                 }
 
@@ -76,9 +77,12 @@ namespace IFZ.ModPack
                 var track = new HarmonyMethod(self.GetMethod(nameof(RefreshPostfix), BindingFlags.Public | BindingFlags.Static));
                 Harmony.Patch(setDayTooltip, null, track);
                 Harmony.Patch(updateClock, null, track);
-                Harmony.Patch(show, new HarmonyMethod(self.GetMethod(nameof(TooltipShowPrefix), patches)), null, null,
-                    new HarmonyMethod(self.GetMethod(nameof(TooltipShowFinalizer), patches)));
+                MethodInfo destroy = clockType.GetMethod("OnDestroy", native, null, Type.EmptyTypes, null);
+                if (destroy != null) Harmony.Patch(destroy, new HarmonyMethod(self.GetMethod(nameof(ClockDestroyed), patches)), null);
+                Harmony.Patch(show, new HarmonyMethod(self.GetMethod(nameof(TooltipShowPrefix), patches)), null);
                 _bound = true;
+                // Reload can occur after Init while paused, when UpdateClockText won't run again.
+                RefreshPostfix(NativeMount.FindLive(clockType.FullName));
                 ModPackLog.Info("native panel armed | mod status appended to the clock tooltip");
                 return 1;
             }
@@ -95,9 +99,21 @@ namespace IFZ.ModPack
             try { Harmony.UnpatchAll(HarmonyId); }
             catch (Exception) { }
             _fTriggers = null;
-            _fUiElementId = null;
+            _fTooltipId = null;
             _bound = false;
-            _clockTriggers = new ConditionalWeakTable<object, object>();
+            ForgetClock();
+        }
+
+        private static void ClockDestroyed(object __instance)
+        {
+            if (ReferenceEquals(_clock, __instance)) ForgetClock();
+        }
+
+        internal static void ForgetClock()
+        {
+            _clock = null;
+            _triggerArray = null;
+            ClockTriggers.Clear();
         }
 
         public static void SetLine(string line)
@@ -111,55 +127,44 @@ namespace IFZ.ModPack
             try
             {
                 Array triggers = _fTriggers.GetValue(__instance) as Array;
+                if (ReferenceEquals(_clock, __instance) && ReferenceEquals(_triggerArray, triggers)) return;
+                ForgetClock();
                 if (triggers == null) return;
                 foreach (object trigger in triggers)
                 {
-                    if (trigger != null) _clockTriggers.GetValue(trigger, _ => ClockMarker);
+                    if (!GameBridge.Alive(trigger)) continue;
+                    object owner = GameBridge.Member(trigger, "gameObject");
+                    if (!GameBridge.Alive(owner)) continue;
+                    object id = GameBridge.Method(owner.GetType(), "GetInstanceID", 0)?.Invoke(owner, null);
+                    if (id is int && (int)id != 0) ClockTriggers[(int)id] = trigger;
                 }
+                _clock = __instance;
+                _triggerArray = triggers;
             }
             catch (Exception e)
             {
+                ForgetClock();
                 ModPackLog.VerboseInfo("clock tooltip ownership failed: " + e.Message);
             }
         }
 
-        private static void TooltipShowPrefix(object __instance, out TooltipMutation __state)
+        // TooltipManager.Show(type, text, anchor, invokerId) receives the trigger's text by value.
+        // Modify this invocation only. The game and other extensions can reassign the trigger at any time.
+        private static void TooltipShowPrefix(string __0, ref string __1, int __3)
         {
-            __state = null;
-            if (!_bound || __instance == null || !_clockTriggers.TryGetValue(__instance, out _)) return;
+            if (!_bound || !ModPackHud.ClockEnabled || !ClockTriggers.TryGetValue(__3, out object trigger)) return;
             try
             {
+                if (!GameBridge.Alive(_clock) || !GameBridge.Alive(trigger) || !ModPackRunner.GameStarted()
+                    || !string.Equals(__0, (string)_fTooltipId.GetValue(trigger), StringComparison.Ordinal)) return;
                 string addon = BuildAddon();
                 if (addon.Length == 0) return;
-                FieldInfo field = _fUiElementId;
-                string original = field.GetValue(__instance) as string;
-                string native = Strip(original);
-                var mutation = new TooltipMutation { Field = field, Original = original };
-                field.SetValue(__instance, native.Length == 0 ? "<b>模组状态</b>\n" + addon : native + Sentinel + addon);
-                __state = mutation;
+                __1 = (string.IsNullOrEmpty(__1) ? "" : __1 + "\n\n") + Heading + addon;
             }
             catch (Exception e)
             {
                 ModPackLog.VerboseInfo("clock tooltip append failed: " + e.Message);
             }
-        }
-
-        private static Exception TooltipShowFinalizer(object __instance, TooltipMutation __state, Exception __exception)
-        {
-            // TooltipManager.Show copies the native text before returning. Hide is keyed by invoker, not by text.
-            if (__state != null)
-            {
-                try { __state.Field.SetValue(__instance, __state.Original); }
-                catch (Exception e) { ModPackLog.VerboseInfo("clock tooltip restore failed: " + e.Message); }
-            }
-            return __exception;
-        }
-
-        internal static string Strip(string text)
-        {
-            if (string.IsNullOrEmpty(text)) return "";
-            int at = text.IndexOf(Sentinel, StringComparison.Ordinal);
-            return at < 0 ? text : text.Substring(0, at);
         }
 
         internal static string BuildAddon()

@@ -221,9 +221,11 @@ namespace IFZ.ModPack
 
         // ----------------------------------------------------------- apply
 
+        internal static bool MenuReady { get { return _applied && _s != null && _s.Enabled; } }
+
         internal static bool TryApplyMenuSettings(Dictionary<string, object> changes)
         {
-            if (!_applied || _s == null || !_s.Enabled || !(bool)changes["Enabled"]) return false;
+            if (!MenuReady || !(bool)changes["Enabled"]) return false;
             // _s is the runner's live Multiplayer section. Only update keys committed by this form.
             _s.Port = (int)changes["Port"];
             object value;
@@ -989,7 +991,6 @@ namespace IFZ.ModPack
             // The game owns native popup dismissal; discard only our modal-state flags.
             _diagOpen = false;
             _endingOpen = false;
-            NativePanelInject.RemoveAll();
             // Drop borrowed font/sprite references on teardown. A saved UnityEngine.Object
             // is a C# non-null but engine-destroyed "fake null" after a scene change;
             // reusing it would skin new controls with dead assets.
@@ -1188,7 +1189,7 @@ namespace IFZ.ModPack
         /// <summary>
         /// One-shot hint for the decoy verb. It used to say "Alt+D", then pointed at a
         /// self-drawn HUD button that no longer exists. It now names the official
-        /// Esc → 联机 → Mod 操作 path so the hint matches what the player can click.
+        /// Esc → 殖民地与联机 → Mod 操作 path so the hint matches what the player can click.
         /// </summary>
         private static void DecoyHintTick()
         {
@@ -1201,7 +1202,7 @@ namespace IFZ.ModPack
                     if (GameBridge.Day < 2) return;      // give them time to train a squad
                     _decoyHinted = true;
                     _decoyHintAt = now + 45f;
-                    ModPackHud.SetDecoyLine("想引开尸潮？选一支小队，Esc → 联机 → Mod 操作 → 布诱饵");
+                    ModPackHud.SetDecoyLine("选中小队后，Esc → 殖民地与联机 → Mod 操作 → 布诱饵");
                     return;
                 }
                 if (DecoyControl.Active) { _decoyHintAt = -1f; return; }

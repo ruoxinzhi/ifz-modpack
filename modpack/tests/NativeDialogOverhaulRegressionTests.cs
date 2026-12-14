@@ -18,9 +18,26 @@ internal static class NativeDialogOverhaulRegressionTests
         public void SetAction(Action action) { Click = action; }
     }
 
+    private sealed class PauseKeyboard
+    {
+        private readonly Popup _decisionPopupController;
+        public bool Cancel;
+        public PauseKeyboard(Popup popup) { _decisionPopupController = popup; }
+        private bool IsCancelAction() { return Cancel; }
+    }
+
     public sealed class Popup
     {
-        public sealed class Window { public readonly List<Button> _buttons = new List<Button>(); }
+        public sealed class DecisionButton
+        {
+            public readonly UiArtAuditRegressionTests.Button button = new UiArtAuditRegressionTests.Button();
+            public DecisionButton(Button settings, Action reset)
+            {
+                button.onClick.AddListener(reset);
+                button.onClick.AddListener(settings.Click);
+            }
+        }
+        public sealed class Window { public readonly List<DecisionButton> _buttons = new List<DecisionButton>(); }
         public readonly Window decisionPopupWindow = new Window();
         public bool Open, FailNext;
         public string Body, CurrentContainerLabel;
@@ -36,7 +53,7 @@ internal static class NativeDialogOverhaulRegressionTests
             Body = text;
             Buttons = buttons;
             decisionPopupWindow._buttons.Clear();
-            decisionPopupWindow._buttons.AddRange(buttons);
+            foreach (Button settings in buttons) decisionPopupWindow._buttons.Add(new DecisionButton(settings, ResetPopup));
             CurrentContainerLabel = label;
             Open = true;
         }
@@ -318,7 +335,7 @@ internal static class NativeDialogOverhaulRegressionTests
             ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = false;
             typeof(UiArtAuditRegressionTests).GetMethod("Bind", Static).Invoke(null, new object[] { typeof(NetMenus) });
             typeof(NetMenus).GetField("_bound", Static).SetValue(null, true);
-            typeof(NetMenus).GetField("_canvasType", Static).SetValue(null, typeof(UiArtAuditRegressionTests.Canvas));
+            UiArtAuditRegressionTests.RememberPauseMenu();
             NetMenus.SessionActive = () => false; NetMenus.Hosting = () => false; NetMenus.ConnectionPending = () => false;
             NetMenus.Open();
             int executed = 0;
@@ -464,16 +481,38 @@ internal static class NativeDialogOverhaulRegressionTests
             "a shortcut must never select the dangerous action");
         DecisionPanel.Reset();
 
+        var keyboard = new PauseKeyboard(popup);
         int commands = 0, cancelled = 0;
-        DecisionPanel.ShowActions("Confirm a command", "Confirmation",
-            new List<KeyValuePair<string, Action>> { new KeyValuePair<string, Action>("Execute", () => commands++) },
-            () => cancelled++);
+        var choices = new List<KeyValuePair<string, Action>> { new KeyValuePair<string, Action>("Execute", () => commands++) };
+        DecisionPanel.ShowActions("Confirm a command", "Confirmation", choices, () => cancelled++);
         Button cancel = popup.Buttons.SingleOrDefault(button => button.InputType == Input.Cancel);
-        if (cancel != null) popup.Press(cancel.Text);
+        DecisionPanel.PauseKeyboardPostfix(keyboard);
+        DecisionPanel.PauseKeyboardPostfix(new PauseKeyboard(new Popup()) { Cancel = true });
+        check("Native dialog: a pause confirmation ignores idle input and another controller's cancel",
+            popup.Open && cancelled == 0 && commands == 0, "only the active controller's cancel input belongs to this view");
+        keyboard.Cancel = true;
+        DecisionPanel.PauseKeyboardPostfix(keyboard);
+        DecisionPanel.PauseKeyboardPostfix(keyboard);
         check("Native dialog: native Escape cancels an action confirmation and restores its owner once",
             cancel != null && cancelled == 1 && commands == 0 && !popup.Open,
             "having an on-close callback must not disable the safe native cancel shortcut");
+        DecisionPanel.ShowLiveActions(() => "Detail", "Trade", () => choices,
+            () => DecisionPanel.ShowActions("Parent", "Offers", choices, () => cancelled++));
+        DecisionPanel.PauseKeyboardPostfix(keyboard);
+        check("Native dialog: cancelling a live detail returns to its parent without closing both",
+            popup.Open && popup.CurrentContainerLabel == "Offers" && cancelled == 1 && commands == 0,
+            "the parent owns the next input after its native child closes");
+        DecisionPanel.PauseKeyboardPostfix(keyboard);
+        check("Native dialog: the newly opened parent can still be cancelled",
+            !popup.Open && cancelled == 2 && commands == 0, "the previous callback cannot clear a new view's bindings");
+        DecisionPanel.ShowActions("Mod confirmation", "Confirmation", choices, () => cancelled++);
+        popup.ResetPopup();
+        popup.Show("Original game", new[] { new Button { Text = "Proceed" }, new Button { Text = "Back" } }, "Confirmation");
+        DecisionPanel.PauseKeyboardPostfix(keyboard);
+        check("Native dialog: pause cancel leaves a same-title vanilla replacement untouched",
+            popup.Open && cancelled == 2 && commands == 0, "only the original native button instances prove ownership");
         DecisionPanel.Reset();
+        popup.ResetPopup();
     }
 
     private static void NoticeLifecycle(Popup popup, Action<string, bool, string> check)

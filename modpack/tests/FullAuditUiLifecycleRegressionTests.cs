@@ -131,7 +131,6 @@ internal static class FullAuditUiLifecycleRegressionTests
 
     private sealed class EngineApi
     {
-        public static T Instantiate<T>(T original) { return original; }
         public static object[] FindObjectsOfType(Type type) { return new object[0]; }
     }
     private sealed class TitleKeyboard
@@ -176,6 +175,12 @@ internal static class FullAuditUiLifecycleRegressionTests
     {
         public void Show(Gameplay.Units.Characters.Character worker) { }
         public void Hide(bool canShowLog = true) { }
+    }
+
+    private static UiGo TitleEntry(UiGo surface)
+    {
+        MenuInject.TickPlace(); MenuInject.TickPlace();
+        return surface.transform.Find("IFZ.ModPack.MultiplayerButton")?.gameObject;
     }
 
     private static void GlobalDisableTitle(Action<string, bool, string> check)
@@ -236,20 +241,25 @@ internal static class FullAuditUiLifecycleRegressionTests
             foreach (var pair in aliases) types[pair.Key] = pair.Value;
             assemblyCount.SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
             typeof(ModPackRunner).GetField("_config", Instance).SetValue(runner, startupConfig);
-            types["UI.Tooltips.WorkerTooltip"] = typeof(StartupWorkerTooltip);
+            // ReflectionUtil clears its cache for each lazy assembly load, including
+            // ones between two Harmony hooks. Keep our simulated Unity types available.
+            AssemblyLoadEventHandler restoreAliases = delegate
+            {
+                lock (types)
+                {
+                    foreach (var pair in aliases) types[pair.Key] = pair.Value;
+                    types["UI.Tooltips.WorkerTooltip"] = typeof(StartupWorkerTooltip);
+                }
+            };
             Func<MethodBase, Exception> oldFailure = HarmonyLib.Harmony.PatchFailure;
             Exception startupFailure = null;
             int startupHookFailures = 0, startupLogStart = UnityEngine.Debug.Messages.Count;
             try
             {
+                AppDomain.CurrentDomain.AssemblyLoad += restoreAliases;
+                restoreAliases(null, null);
                 HarmonyLib.Harmony.PatchFailure = method =>
                 {
-                    // Test-only aliases live in ReflectionUtil's assembly-count cache. A
-                    // Harmony dependency may load lazily while ApplyAll walks the layers,
-                    // so re-prime the fake game's reflected types at each patch boundary.
-                    foreach (var pair in aliases) types[pair.Key] = pair.Value;
-                    types["UI.Tooltips.WorkerTooltip"] = typeof(StartupWorkerTooltip);
-                    assemblyCount.SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
                     if (method.DeclaringType != typeof(StartupTooltipBase)
                         && !(method.DeclaringType == typeof(Gameplay.Units.Spawning.SwarmSpawner)
                             && method.Name == "OnHourChanged")) return null;
@@ -259,19 +269,22 @@ internal static class FullAuditUiLifecycleRegressionTests
                 try { applyAll.Invoke(runner, null); }
                 catch (TargetInvocationException e) { startupFailure = e.InnerException ?? e; }
                 if (startupFailure == null) MenuInject.ShowPanelPostfix(menu);
+                var startupEntry = TitleEntry(surface);
                 check("UI startup: a failed mechanics hook is retired while combat and the title entry continue",
                     startupFailure == null && startupHookFailures == 3 && !GameplayPatches.Applied
-                        && CombatPatches.Applied && MenuInject.Applied && MenuInject.EntryTaken
-                        && button.Caption == "联机模式" && entry.activeSelf,
+                        && CombatPatches.Applied && MenuInject.Applied && startupEntry?.activeSelf == true
+                        && startupEntry.GetComponentsInChildren(typeof(Label), false).OfType<Label>().Single().text == "联机模式"
+                        && button.Caption == "native feedback" && ReferenceEquals(button.Listener, original) && entry.activeSelf,
                     "startup exception=" + (startupFailure == null ? "none" : startupFailure.ToString())
                         + " rejected=" + startupHookFailures + " gameplay=" + GameplayPatches.Applied
                         + " combat=" + CombatPatches.Applied + " applied=" + MenuInject.Applied
-                        + " entry=" + MenuInject.EntryTaken
+                        + " entry=" + startupEntry?.name
                         + " diagnostics=" + string.Join("; ", UnityEngine.Debug.Messages.Skip(startupLogStart)
                             .Where(line => line.Contains("menu ") || line.Contains("presentation patch"))));
             }
             finally
             {
+                AppDomain.CurrentDomain.AssemblyLoad -= restoreAliases;
                 HarmonyLib.Harmony.PatchFailure = oldFailure;
                 types["UI.Tooltips.WorkerTooltip"] = null;
                 runner.Reload();
@@ -283,26 +296,42 @@ internal static class FullAuditUiLifecycleRegressionTests
             typeof(MenuInject).GetField("_root", Hidden).SetValue(null, null);
             int hooks = MenuInject.Apply(true);
             MenuInject.ShowPanelPostfix(menu); MenuInject.Show();
-            bool active = hooks > 0 && MenuInject.EntryTaken && MenuInject.PanelOpen
+            var owned = TitleEntry(surface);
+            bool active = hooks > 0 && owned?.activeSelf == true && MenuInject.PanelOpen
                 && HarmonyLib.Harmony.CountFor("ifz.modpack.menu") >= 2;
             var root = typeof(MenuInject).GetField("_root", Hidden).GetValue(null) as UiGo;
+            check("Full audit UI lifecycle: title lobby shares native sorting and input routing",
+                root != null && ReferenceEquals(root.transform.parent, surface.transform)
+                    && root.GetComponent(typeof(Canvas)) == null && root.GetComponent(typeof(Raycaster)) == null,
+                "a nested high-order overlay would cover the native decision popup");
+
+            var search = (Input)typeof(MenuInject).GetField("_searchField", Hidden).GetValue(null);
+            search.text = "试验房间";
+            int priorHooks = HarmonyLib.Harmony.CountFor("ifz.modpack.menu");
+            MenuInject.Apply(true); MenuInject.InjectExisting();
+            check("Full audit UI lifecycle: enabling network from the live lobby keeps its query and native input hooks",
+                MenuInject.PanelOpen && ReferenceEquals(owned, TitleEntry(surface))
+                    && (typeof(MenuInject).GetField("_searchField", Hidden).GetValue(null) as Input)?.text == "试验房间"
+                    && priorHooks == HarmonyLib.Harmony.CountFor("ifz.modpack.menu"),
+                "a settings reload during a join must leave the original search available on cancellation");
 
             new ModPackRunner().Reload();
             check("Full audit UI lifecycle: global disable restores the native title listener and label",
                 active && ReferenceEquals(button.Listener, original) && button.Caption == "native feedback"
-                    && !entry.activeSelf && !MenuInject.EntryTaken && !MenuInject.Applied,
-                "precondition=" + active + " caption=" + button.Caption + " entryTaken=" + MenuInject.EntryTaken);
+                    && entry.activeSelf && !owned.activeSelf && owned.transform.parent == null && !MenuInject.Applied,
+                "precondition=" + active + " caption=" + button.Caption + " entryActive=" + owned?.activeSelf);
             check("Full audit UI lifecycle: global disable removes title keyboard hooks and hides its hit surface",
                 HarmonyLib.Harmony.CountFor("ifz.modpack.menu") == 0 && !MenuInject.PanelOpen
-                    && root != null && !root.activeInHierarchy,
-                "hooks=" + HarmonyLib.Harmony.CountFor("ifz.modpack.menu") + " panelOpen=" + MenuInject.PanelOpen);
+                    && !ReferenceEquals(root, null) && !root.activeSelf,
+                "hooks=" + HarmonyLib.Harmony.CountFor("ifz.modpack.menu") + " panelOpen=" + MenuInject.PanelOpen
+                    + " rootActiveSelf=" + (ReferenceEquals(root, null) ? "missing" : root.activeSelf.ToString()));
             check("Full audit UI lifecycle: unloading title UI preserves native button geometry",
                 rect.sizeDelta.x == 300 && rect.sizeDelta.y == 60
                     && rect.anchoredPosition.x == 20 && rect.anchoredPosition.y == -100,
                 "native prefab position and dimensions must remain owned by the game");
 
             MenuInject.Apply(true); MenuInject.ShowPanelPostfix(menu); MenuInject.Show();
-            bool restarted = MenuInject.EntryTaken && MenuInject.PanelOpen;
+            bool restarted = TitleEntry(surface)?.activeSelf == true && MenuInject.PanelOpen;
             MenuInject.RemoveAll();
             button.Listener?.Invoke(null);
             check("Full audit UI lifecycle: title UI can reapply and return the original action once",

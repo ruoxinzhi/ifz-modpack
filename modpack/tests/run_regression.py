@@ -192,6 +192,10 @@ def main():
     ui = run([str(SDK), str(HARNESS_DLL), "--ui-art-only"])
     ui_out = (ui.stdout or "") + (ui.stderr or "")
     print(ui_out.rstrip())
+
+    def ui_verified(name):
+        return has_passed_assertion(ui_out, name)
+
     check("Native UI presentation and interaction regression",
           ui.returncode == 0 and "HARNESS: PASS (0 failures)" in ui_out,
           "%d executed assertions" % sum(line.startswith("PASS  ") for line in ui_out.splitlines()))
@@ -577,13 +581,16 @@ def main():
           and "ScreenSpaceOverlay" not in hud
           and "UnityEngine.UI.Text" not in hud
           and "Activator.CreateInstance" not in hud
-          and "LoadSpriteFromPng" in hud,
+          and "LoadSpriteFromPng" not in hud and "TryReplaceSprite" not in hud,
           "no self-built canvas: the game's popup / hover panel / notices carry the text")
-    check("Stage 18 HUD art ships as a plain PNG and the installer carries it",
-          (MOD / "assets" / "solar-term.png").exists()
-          and "HUD art:" in install and 'art_src = MOD / "assets"' in install
-          and '"IconPng"' in builder and "solar-term.png" in builder,
-          "runtime Sprite.Create(Texture2D.LoadImage(...)) - no atlas rebuild")
+    builds = [(MOD / "tools" / name).read_text(encoding="utf-8") for name in ("compile.py", "build.ps1")]
+    check("Stage 18 the native clock needs no packaged HUD graphics",
+          'art_src = MOD / "assets"' not in install and '"IconPng"' not in builder
+          and "solar-term.png" not in builder and "IconPng" not in runner
+          and all(build.count("/resource:") == 1 and ",IFZ.ModPack.Resources.config.modpack.json" in build
+                  for build in builds)
+          and "EnsureAssets(" not in (MOD / "src" / "EmbeddedResources.cs").read_text(encoding="utf-8"),
+          "new installations and first launch leave the user's graphics untouched")
 
     expedition = (MOD / "src" / "ExpeditionSystem.cs").read_text(encoding="utf-8")
     check("Stage 19 expedition layer hooks the real world-map loop",
@@ -632,13 +639,11 @@ def main():
           and "<b>" in decision and "<color=#E8C47A>" in decision
           and "<color=#8FA3B0>" in decision,
           "native popup answers decisions; failed windows expose working native-menu recovery")
-    check("Stage 20 popup motion belongs to the official window, not a custom canvas",
-          "HudMotion" in hud and "EaseOutExpo" in hud
-          and "EnterSeconds = 0.24f" in hud and "ExitSeconds = 0.18f" in hud
-          and "CreateDecisionPanel" not in hud
-          and "public static void Tick(float dt)" in hud
-          and 'SafeTick("hud"' in runner,
-          "the game's own popup owns its entrance; motion math is kept only as a contract")
+    check("Stage 20 native windows control their own motion across a settings upgrade",
+          verified("Stage 20 old UI preferences keep visibility while leaving native controls in charge")
+          and "HudMotion" not in hud and "CreateDecisionPanel" not in hud
+          and "ShowRecovery(" in decision,
+          "old position and animation fields cannot override native presentation or its recovery window")
     check("Stage 20 config schema + presets expose the layer",
           "FactionSection" in runner and "FactionPatches.Apply" in runner
           and "FactionPatches.RemoveAll" in runner
@@ -1412,7 +1417,7 @@ def main():
     check("Stage 62 no player-visible dead hotkey hints remain",
           "Alt+M" not in netview and "Alt+J" not in netdiag
           and "Alt+O" not in netcfg and "Alt+I" not in netcfg,
-          "every Alt binding was removed; hints must point at Esc → 联机")
+          "every Alt binding was removed; hints must point at Esc → 殖民地与联机")
     # Multiplayer scale: the shipped net is 1v1 (NetLink.Listen accepts one socket and
     # stops). A room needs a seat table with stable owner ids, a multi-accept server, and
     # a documented cap - "unlimited" is not achievable with per-player colonies.
@@ -1804,11 +1809,11 @@ def main():
           and "_buttonBorderV = BorderVertical(_buttonSprite)" in skin_src
           and "sliced ? \"Sliced\" : \"Simple\"" in skin_src,
           "no border -> never slice; a thin control whose height cannot fit the border also stays Simple")
-    check("Stage 70 a missing sprite keeps the flat-colour fallback",
-          skin_src.count("if (image == null || !Alive(_buttonSprite))") == 1
-          and skin_src.count("if (image == null || !Alive(_panelSprite))") == 1
-          and skin_src.count("if (image == null || !Alive(_inputSprite))") == 1,
-          "an Image with no sprite and skipped fallback would be invisible")
+    check("Stage 70 plain menu tints and dialogue states survive without a sprite",
+          ui_verified("Native skin: a flat menu image retains the initialized tint across repeated opens")
+          and ui_verified("Native skin: dialog buttons use the complete native tint states without copying commands")
+          and ui_verified("Native skin: local answer buttons accept flat tints and exclude command icons"),
+          "the native menu and decision buttons use different colors and interaction states")
     check("Stage 70 destroyed (fake-null) assets are detected and re-captured",
           "private static bool Alive(object o)" in skin_src
           and "public static bool Ensure(object nativeMenu)" in skin_src
@@ -1820,10 +1825,10 @@ def main():
           "return h >= borderV + 8f;" in skin_src
           and "SlicingSafe(image, _buttonBorderV)" in skin_src,
           "vertical border + 8px of middle is required before slicing a control")
-    check("Stage 70 both self-drawn panels borrow the native font",
+    check("Stage 70 both menu extensions borrow the native font",
           verified("UI art: MenuInject labels use a live native font after a scene change")
           and verified("UI art: NetMenus labels use a live native font after a scene change"),
-          "CJK text uses the game's own TMP asset before any OS-font rebuild")
+          "CJK text uses the game's own TMP asset")
     check("Stage 70 buttons, cards and inputs are skinned in both panels",
           "NativeSkin.SkinButtonImage(image)" in pausemenu
           and "NativeSkin.SkinButtonImage(" in title_ui
@@ -1831,94 +1836,60 @@ def main():
           and "NativeSkin.SkinPanelImage(" in title_ui
           and "NativeSkin.SkinInputImage(" in menu
           and "NativeSkin.SkinInputImage(image)" in pausemenu,
-          "every self-drawn control takes the native sprite first, colour second")
-
-    # ---- Stage 70: native UI material skin ---------------------------------------
-    skin_src = (MOD / "src" / "NativeSkin.cs").read_text(encoding="utf-8")
-    check("Stage 70 the skin layer is reflection-only",
-          "public static class NativeSkin" in skin_src
-          and "UnityEngine.UI.Image" not in skin_src.replace('"UnityEngine.UI.Image"', '')
-          and "object _font;" in skin_src
-          and "Component.GetComponent(Type) via reflection" in skin_src,
-          "no uGUI/TMP/Color/Sprite type in a signature: the offline host compiles too")
-    check("Stage 70 material is captured from a live native menu",
-          "NativeSkin.Capture(menu)" in pausemenu
-          and "NativeSkin.Capture(menu)" in menu
-          and "FindMember(menuButton, \"buttonText\")" in skin_src
-          and "FindMember(graphic, \"sprite\")" in skin_src,
-          "sprite/font/tints come off settingsBtn, not an external prefab that cannot load")
+          "both UI routes apply the live game skin")
+    check("Stage 70 input styling preserves independent editing and callbacks",
+          ui_verified("Native skin: native input graphics, font and caret never import the source draft or listeners")
+          and all("NativeSkin.StyleInput(input)" in source for source in (menu, pausemenu)),
+          "native field visuals must not take ownership of edits")
+    check("Stage 70 native UI assets fit their actual rectangles",
+          ui_verified("Native skin: the load window background takes priority over the menu column")
+          and verified("UI art: main-menu input skins use the final control height before nine-slicing")
+          and verified("UI art: large native panel skins slice using the final panel geometry")
+          and verified("UI art: small native button skins evaluate slicing against their final height"),
+          "sliced windows and compact controls use their final dimensions")
     # ---- Stage 71: native UI tree mounting ----------------------------------------
     mount_src = (MOD / "src" / "NativeMount.cs").read_text(encoding="utf-8")
     check("Stage 71 panels grow the game's own UI tree",
-          "public static class NativeMount" in mount_src
-          and 'mt.GetField("panelsParent"' in mount_src
-          and "setParent.Invoke(rootTransform, new object[] { parent, false })" in mount_src
-          and verified("Room UI: the panel mounts on the native pause canvas and fits its logical viewport")
-          and "NativeMount.Mount(GetTransform(_root), _setParent)" in menu,
+          ui_verified("Room UI: the panel mounts on the native pause canvas and fits its logical viewport")
+          and all("NativeMount.Mount(GetTransform(_root), _setParent," in src for src in (menu, pausemenu)),
           "a child of panelsParent inherits native canvas order, scaler and raycaster")
     check("Stage 71 mounting leaves the native child-panel state machine alone",
-          not any("_isChildPanelOpen" in l.strip().lstrip("/") and not l.strip().startswith("///")
-                  for l in mount_src.split("\n"))
-          and not any("ShowChildPanel" in l and not l.strip().startswith("///")
-                      for l in mount_src.split("\n")),
+          not any("_isChildPanelOpen" in line or "ShowChildPanel" in line
+                  for line in mount_src.splitlines() if not line.lstrip().startswith("//")),
           "touching the game's flag would make its settings window fight our panel")
     check("Stage 71 the native menu remembers its live instance",
           "NativeMount.Remember(__instance)" in pausemenu
           and "NativeMount.Remember(__instance)" in menu
-          and "object menu = Alive(_lastMenu) ? _lastMenu : null;" in mount_src,
+          and "GameBridge.Alive(o)" in mount_src
+          and ui_verified("UI art: a rebuilt main menu inherits native scaling and pointer routing"),
           "every menu wake refreshes the reference; a destroyed one is not reused")
     check("Stage 71 native mount keeps our panel above the menu column",
           'rootTransform.GetType().GetMethod("SetAsLastSibling")' in mount_src
           and "last.Invoke(rootTransform, null)" in mount_src,
           "otherwise the native button list can cover the co-op controls")
-    check("Stage 71 a private canvas remains the fallback",
-          "_mountedInNative = NativeMount.Mount(GetTransform(_root), _setParent" in pausemenu
-          and "if (!_mountedInNative)" in pausemenu and "if (!native)" in menu
-          and 'Set(canvas, "sortingOrder", 2500);' in pausemenu,
-          "a scene without a resolvable menu still gets a working panel")
-    check("Stage 71 a scene-changed root is rebuilt, not 'reused'",
-          "if (_root != null && !NativeMount.Alive(_root)) _root = null;" in pausemenu
-          and "if (_root != null && !NativeMount.Alive(_root)) _root = null;" in menu
-          and "public static bool Alive(object o)" in mount_src,
-          "Unity fake-null: a destroyed object is C# non-null, so an Open would show nothing")
-    check("Stage 71 mount state is reset on teardown",
-          "NativeMount.Reset();" in patches_src,
-          "a reload must forget the old menu reference")
-
-    # ---- Stage 71: native UI tree mounting ----------------------------------------
-    mount_src = (MOD / "src" / "NativeMount.cs").read_text(encoding="utf-8")
-    check("Stage 71 panels grow the game's own UI tree",
-          "public static class NativeMount" in mount_src
-          and 'mt.GetField("panelsParent"' in mount_src
-          and "setParent.Invoke(rootTransform, new object[] { parent, false })" in mount_src
-          and verified("Room UI: the panel mounts on the native pause canvas and fits its logical viewport")
-          and "NativeMount.Mount(GetTransform(_root), _setParent)" in menu,
-          "a child of panelsParent inherits native canvas order, scaler and raycaster")
-    check("Stage 71 mounting leaves the native child-panel state machine alone",
-          not any("_isChildPanelOpen" in l.strip().lstrip("/") and not l.strip().startswith("///")
-                  for l in mount_src.split("\n"))
-          and not any("ShowChildPanel" in l and not l.strip().startswith("///")
-                      for l in mount_src.split("\n")),
-          "touching the game's flag would make its settings window fight our panel")
-    check("Stage 71 the native menu remembers its live instance",
-          "NativeMount.Remember(__instance)" in pausemenu
-          and "NativeMount.Remember(__instance)" in menu
-          and "object menu = Alive(_lastMenu) ? _lastMenu : null;" in mount_src,
-          "every menu wake refreshes the reference; a destroyed one is not reused")
-    check("Stage 71 native mount keeps our panel above the menu column",
-          'rootTransform.GetType().GetMethod("SetAsLastSibling")' in mount_src
-          and "last.Invoke(rootTransform, null)" in mount_src,
-          "otherwise the native button list can cover the co-op controls")
-    check("Stage 71 a private canvas remains the fallback",
-          "_mountedInNative = NativeMount.Mount(GetTransform(_root), _setParent" in pausemenu
-          and "if (!_mountedInNative)" in pausemenu and "if (!native)" in menu
-          and 'Set(canvas, "sortingOrder", 2500);' in pausemenu,
-          "a scene without a resolvable menu still gets a working panel")
-    check("Stage 71 a scene-changed root is rebuilt, not 'reused'",
-          "if (_root != null && !NativeMount.Alive(_root)) _root = null;" in pausemenu
-          and "if (_root != null && !NativeMount.Alive(_root)) _root = null;" in menu
-          and "public static bool Alive(object o)" in mount_src,
-          "Unity fake-null: a destroyed object is C# non-null, so an Open would show nothing")
+    check("Stage 71 no mod window floats above the game's own popup layer",
+          not any(token in src for src in (title_ui, pausemenu)
+                  for token in ('"UnityEngine.Canvas"', '"UnityEngine.UI.CanvasScaler"',
+                                '"UnityEngine.UI.GraphicRaycaster"', '"ScreenSpaceOverlay"'))
+          and ui_verified("Room popup: a missing native owner leaves no floating room")
+          and ui_verified("UI art: a missing title owner leaves no floating lobby"))
+    check("Stage 71 restoring a missing owner restores room interaction",
+          ui_verified("Room popup: a recovered native owner mounts the room without a private canvas"))
+    check("Stage 71 the title window can share the button column's native parent",
+          ui_verified("UI art: title lobby uses the native menu panel parent when panelsParent is absent"))
+    check("Stage 71 the connection retains an exit while the menu is missing",
+          ui_verified("Room popup: a missing connection menu still offers a native exit"))
+    check("Stage 71 an expired recovery action cannot cancel another connection",
+          ui_verified("Room popup: retry restores connection progress and retires the old exit action"))
+    check("Stage 71 native story windows take precedence over room actions",
+          ui_verified("Room popup: an unrelated native story receives the same precedence")
+          and ui_verified("Room UI: the native story blocks a click on the review entry underneath"))
+    check("Stage 71 Esc returns to the native pause menu",
+          ui_verified("Room UI: Esc first closes the room page and leaves the native pause menu in control"))
+    check("Stage 71 native HQ selection has an unobstructed map",
+          ui_verified("Room UI: entering native HQ selection can clear both modal and pause layers"))
+    check("Stage 71 native scaling respects ultrawide logical height",
+          ui_verified("UI art: a 32-by-9 screen keeps the entire co-op panel inside the viewport"))
     check("Stage 71 mount state is reset on teardown",
           "NativeMount.Reset();" in patches_src,
           "a reload must forget the old menu reference")
@@ -1929,17 +1900,18 @@ def main():
           "public static int Apply(bool enabled)" in menu
           and "if (!enabled) { ModPackLog.Info(\"menu inject skipped: multiplayer disabled\"); return 0; }" in menu
           and "MenuInject.Apply(coopOn)" in runner_src72,
-          "off means no patch at all: the game hides bugReportBtn itself")
+          "off means no patch at all")
     check("Stage 72 the coop entry stays reachable after choosing 单机",
           "bool coopOn = true;" in runner_src72
           and "coopOn = _config != null && _config.Multiplayer != null" not in runner_src72,
           "hiding the entry after 单机 left modpack.json as the only way back")
-    check("Stage 72 disabling restores the native button, not just unpatching",
-           verified("UI title lobby: native click ownership is stable and restoration restores label, listener, and visibility"),
-          "the borrowed button keeps its prefab text and goes back to hidden")
-    check("Stage 72 the original text is captured before our overwrite",
-           verified("UI title lobby: native click ownership is stable and restoration restores label, listener, and visibility"),
-          "restoring needs the exact string the prefab shipped")
+    check("Stage 72 disabling removes only the owned entry",
+          verified("UI title lobby: a retired entry cannot reopen the lobby")
+          and verified("Native entry MenuInject: original settings action remains independent after unload"),
+          "callbacks from retired entries cannot reopen the lobby")
+    check("Stage 72 settings and feedback retain their original bindings and labels",
+          verified("UI title lobby: an owned entry binds once and leaves the native button intact")
+          and "bugReportBtn" not in menu, "the game owns its original buttons throughout")
     check("Stage 72 Apply() keeps the old implicit-on entry point",
           "public static int Apply()" in menu and "return Apply(true);" in menu,
           "existing callers and tests that patch unconditionally still work")
@@ -2053,7 +2025,7 @@ def main():
           "the update warning was overwritten within 30 frames, before the HUD existed")
     check("Stage 74 the decoy verb is announced once, as a button",
           "DecoyHintTick();" in patches_src
-          and "Esc → 联机 → Mod 操作 → 布诱饵" in patches_src
+          and "Esc → 殖民地与联机 → Mod 操作 → 布诱饵" in patches_src
           and "Alt+D：" not in patches_src,
           "the feature worked but nothing ever told the player the verb existed")
     check("Stage 74 the reserved strike verb answers explicitly",
@@ -2080,7 +2052,7 @@ def main():
           and "LoadCity(s.OfferedTx, s.OfferedTy, s.OfferedZoom)" in patches_src,
           "a joining player must load the authoritative city instead of entering the old map")
     check("Stage 74 the menu click handler binds once per button instance",
-           verified("UI title lobby: native click ownership is stable and restoration restores label, listener, and visibility"),
+           verified("UI title lobby: an owned entry binds once and leaves the native button intact"),
           "AddClickListener appended one more handler on every menu open")
     check("Stage 74 the ambush hook is only installed when it can fire",
           "if (section.HitLocations && getDamage != null)" in combat_src,
@@ -2158,12 +2130,9 @@ def main():
           or "VersionGuard.Check(" in (MOD / "src" / "ModPack.cs").read_text(encoding="utf-8"),
           "called from ApplyAll, surfaced through the HUD status line")
     check("Stage 55 the config panel can actually be clicked",
-          "                EnsureRaycaster()" in menu
-          and "                EnsureScaler()" in menu
-          and "UnityEngine.UI.GraphicRaycaster" in menu
-          and "UnityEngine.UI.CanvasScaler" in menu
-          and "Add(_root, t)" in menu,
-          "no raycaster = every button dead; no scaler = wrong size on every screen")
+          ui_verified("UI art: a rebuilt main menu inherits native scaling and pointer routing")
+          and ui_verified("UI title lobby: clickables have a target graphic and centered non-raycast captions"),
+          "the native menu owns input routing and each control has its own hit area")
     check("Stage 55 both panels close with Esc",
           "TickInput()" in menu and "KeyCode.Escape" in menu
           and "MenuInject.TickInput();" in patches_src
@@ -2217,7 +2186,7 @@ def main():
     check("Stage 58 status goes into the game's own clock tooltip",
           "ClockUI" in npi and "tooltipTriggerUI" in npi
           and '"SetDayTooltip"' in npi and '"UpdateClockText"' in npi
-          and verified("HUD visual: a failed native clock show restores original text without swallowing the exception"),
+          and verified("HUD visual: native clock shows preserve the original trigger through failure and refresh"),
           "the clock already owns tooltip triggers; appending to them needs no new control")
     check("Stage 58 injection never breaks single player",
           "if (_bound) return 1;" in npi
@@ -2289,36 +2258,29 @@ def main():
           and "private static object AsTransform(" in menu62
           and "private static object AsTransform(" in pause62,
           "menuPanel is a RectTransform; GameObject.transform on it threw InvalidCast")
-    check("Stage 62 both menus clone the component's GameObject",
-          "GoOf(template)" in menu62 and "GoOf(template)" in pause62,
-          "Instantiate<GameObject> takes a GameObject, not a MenuButton component")
-    # Every native button reports anchoredPosition (0,0), which proves a layout component
-    # places them. Manual world/local coordinates can never match that - hand the clone
-    # back to the game's own list and force a layout rebuild.
-    check("Stage 62 the main-menu entry reuses the game's hidden button",
-          "_bugReportBtn" in menu62 and "bugReportBtn" in menu62
-          and "ShowPanelPostfix" in menu62 and "OnCoopClick" in menu62
-          and "_showPanel" in menu62,
-          "ShowPanel() hides bugReportBtn - re-show it as 联机模式, no clone, no coordinates")
-    # Text restore used to call GetProperty("text") every frame. Cache the PropertyInfo
-    # and run 2x/second instead - language changes are rare.
-    check("Stage 62 the language guard is throttled and cached",
-          "_coopTextProp" in menu62 and "_coopLabelClock" in menu62
-          and "_coopLabelClock >= 0.5f" in menu62
-          and "GetText(_coopBtnLabel)" not in menu62,
-          "no per-frame metadata lookup to keep the button text correct")
+    def both_entries(assertion):
+        return all(verified("Native entry " + owner + assertion) for owner in ("MenuInject", "NetMenus"))
 
-    check("Stage 62 the clone stays in the native button list",
-          "RebuildLayout" in menu62 and "SetSiblingLast(_pendingClone" in menu62
-          and "handed to native layout" in menu62
-          and "handed to native layout" in pause62,
-          "the seven native buttons are laid out for us, not hand-placed")
-    check("Stage 62 cloned menu text gets a TMP font asset, never a raw Font",
-          "MakeTmpFont" in menu62 and "MakeTmpFont" in pause62
-          and "_fontAsset" in menu62 and "_fontAsset" in pause62
-          and 'SetChecked(txt, "font"' in menu62
-          and 'SetChecked(txt, "font"' in pause62,
-          "TMP.font wants TMP_FontAsset; assigning UnityEngine.Font silently does nothing")
+    check("Stage 62 both menus use the live template dimensions and artwork",
+          both_entries(": native list dimensions and assets follow the settings button"),
+          "the fixture uses a nonstandard size to detect hard-coded geometry")
+    check("Stage 62 the main-menu entry leaves built-in buttons alone",
+          "bugReportBtn" not in menu62 and "ShowPanelPostfix" in menu62
+          and verified("UI title lobby: the owned entry opens and closes through button and Escape"),
+          "opening the lobby must preserve feedback and settings")
+    check("Stage 62 language changes require no polling or label replacement",
+          "_coopTextProp" not in menu62 and "_coopLabelClock" not in menu62
+          and both_entries(": original settings action remains independent after unload"),
+          "only the original menu owns its localization and settings events")
+    check("Stage 62 native placement and fallback preserve the correct coordinate space",
+          both_entries(" layout: deferred placement stays in its owning list")
+          and both_entries(" manual: manual placement preserves native anchor and pivot semantics"),
+          "native list placement and manually positioned templates both work")
+    check("Stage 62 both menus use the native TMP default if no template is available",
+          all("NativeMenuEntry.DefaultFont()" in source and "MakeTmpFont" not in source
+              and 'SetChecked(txt, "font"' in source for source in (menu62, pause62))
+          and '"defaultFontAsset"' in pause62,
+          "TMP font assets remain valid when switching scenes")
     check("Stage 62 a reflection write is read back and reported",
           "SetChecked" in menu62 and "SetChecked" in pause62
           and "did not take" in menu62 and "did not take" in pause62,
@@ -2333,7 +2295,8 @@ def main():
     check("Stage 62 placement waits for layout instead of computing at Awake",
           "TickPlace" in menu62 and "TickPlace" in pause62
           and "MenuInject.TickPlace()" in patches_src
-          and "_pendingClone" in menu62 and "_pendingClone" in pause62,
+          and both_entries(": zero-size native layout stays pending and invisible")
+          and both_entries(": late native geometry completes the original pending entry"),
           "the button was created and then placed at world (0,-18)")
 
     harness_src = (TESTS / "RuntimeHarness.cs").read_text(encoding="utf-8")
@@ -2346,15 +2309,12 @@ def main():
     menu_cfg = (MOD / "src" / "NetMenuConfig.cs").read_text(encoding="utf-8")
     check("Stage 51 the real main menu is hooked, not a parallel menu",
           "UI.EscMenu.MenuCanvas" in menu and "settingsBtn" in menu
-          and "Instantiate" in menu and "AwakePostfix" in menu,
-          "a native MenuButton is cloned into the real menu panel")
-    # A component is not a GameObject: Instantiate<GameObject>(settingsBtn) throws
-    # "cannot be converted to type UnityEngine.GameObject" and the entry silently
-    # disappears from the menu. Both menus must clone the component's GameObject.
-    check("Stage 51 the clone uses the component's GameObject, not the component",
-          "GoOf(template)" in menu and "MakeGenericMethod(_goType)" in menu
-          and "GoOf(template)" in pausemenu,
-          "settingsBtn is a MenuButton; Instantiate needs its .gameObject")
+          and "NativeMenuEntry.Size(" in menu and "AwakePostfix" in menu,
+          "the entry joins the real menu layout")
+    check("Stage 51 both independent entries use the native menu state adapter",
+          all("GoOf(template)" in source and "NativeButtonState.AttachMenu(" in source
+              and "MakeGenericMethod(_goType)" not in source for source in (menu, pausemenu)),
+          "MenuButton carries native settings and localization callbacks")
     # menuPanel is a RectTransform (a Transform subclass), not a GameObject. Asking it
     # for GameObject.transform threw InvalidCastException inside SetParent and the whole
     # injection died - twice, on both menus.
@@ -2368,8 +2328,7 @@ def main():
           and menu.count("catch (Exception") >= 8,
           "no duplicate buttons; a missing UI type never breaks the vanilla menu")
     check("Stage 51 duplicate-button guard is actually called in AddButton",
-          verified("Native entry MenuInject: repeated native clone injection keeps exactly one wired entry in the actual list")
-          and verified("Native entry NetMenus: repeated native clone injection keeps exactly one wired entry in the actual list"),
+          both_entries(": repeated template injection keeps exactly one wired entry in the actual list"),
           "repeated production injection must create exactly one working entry in the actual native list")
     check("Stage 51 the panel writes only the four documented keys",
           "mp[kv.Key] = JToken.FromObject(kv.Value)" in menu
@@ -3372,7 +3331,7 @@ def main():
           'if (!IsLow(level)) return "";' in morale_src
           and "SetMoraleLine" in hud_src and "public static void SetMoraleLine" in hud_src
           and "Compose(display, priority, _maxLines)" in hud_src
-          and "_maxLines = MaxLines(h, _fontSize);" in hud_src
+          and verified("Stage 115 an 18pt HUD drops two rows instead of clipping the last ones")
           and "int[] priority = { 6, 1, 3, 5, 4, 2 };" in hud_src,
           "status text stays data-only; a healthy colony keeps the official panel clean")
     check("Stage 108 the native mood panel is extended only after it fills itself",
@@ -3810,7 +3769,7 @@ def main():
           "a notice kept in a hover tooltip is invisible in the main menu and during scene swaps")
     check("Stage 123 no hint points at a button that no longer exists",
           "点左下角" not in patches123
-          and "Esc → 联机 → Mod 操作 → 布诱饵" in patches123,
+          and "Esc → 殖民地与联机 → Mod 操作 → 布诱饵" in patches123 and '"殖民地与联机"' in menus123,
           "the old hint sent players to a self-drawn button that was removed")
 
     # Stage 124: 暂停菜单里的联机入口。玩家反馈「进游戏后按 Esc 没有联机选项」，
@@ -3819,26 +3778,23 @@ def main():
     check("Stage 124 a lone host is not stuck on the words 'connecting'",
           verified("HUD visual: unmeasured latency is distinct from the host or guest connecting"),
           "RttMs is -1 without a peer; the host has nothing in the middle of connecting")
-    check("Stage 124 the pause menu has one entry, placed by the prefab",
-          "if (MenuInject.EntryTaken)" in menus123
-          and "pause menu entry delegated to the native button" in menus123
-          # 早退必须在克隆之前：只写在函数末尾等于先克隆再让路。
-          and menus123.find("if (MenuInject.EntryTaken)")
-          < menus123.find("_template.GetValue(menu)"),
-          "two injections put two same-purpose rows in one list; only the native one knows its own slot")
+    check("Stage 124 title and pause menus own their entries independently",
+          "EntryTaken" not in inject124 and "MenuInject.EntryTaken" not in menus123
+          and both_entries(" layout: unloading retires the placed owned entry immediately"),
+          "a surviving title menu must never suppress the in-game entry")
     check("Stage 124 that entry opens this run, not the lobby launcher",
-          "if (ModPackRunner.GameStarted()) { NetMenus.Open(); return; }" in inject124
-          and 'return ModPackRunner.GameStarted() ? "联机" : "联机模式";' in inject124,
+          both_entries(": active template entry opens the correct production page")
+          and both_entries(" layout: active fallback click opens the correct production page"),
           "in a run the player wants the room panel; asking them to fill a room name and start is a dead end")
     check("Stage 124 placement is measured instead of assumed",
           "LogPlacement(_pendingClone, panelT)" in menus123
           and "button lands outside the panel" in menus123,
           "an entry that is added but lands off the panel reads as 'there is no option at all'")
-    check("Stage 124 the entry converges every frame, not once at startup",
-          "if (_hasButton) DropClone();" in menus123
-          and "private static void DropClone()" in menus123
-          and "_delegated = false;" in menus123,
-          "NetPatches.Apply runs before MenuInject.Apply, so a one-shot check is always too early")
+    check("Stage 124 a scene change retires stale entries and permits reinjection",
+          both_entries(": scene destruction clears pending placement before reflection")
+          and both_entries(" layout: same-frame reload creates one replacement and can unload before placement")
+          and both_entries(" layout: a retired callback cannot reopen the panel"),
+          "a destroyed or retired menu must never react to input")
 
     report = finish_report(results, harness_out, ui_out, source_before, plugin_tested, harness_tested, preset_tested)
     binding_check = report["checks"][-1]

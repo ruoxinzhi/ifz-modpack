@@ -24,24 +24,6 @@ internal static class LiveSessionRegressionTests
         UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = new UnityEngine.Object[] { scene };
         GameBridge.ClearResolveCache();
 
-        object listParent = new object();
-        var templateTransform = new MenuTransform { parent = listParent };
-        MethodInfo chooseParent = typeof(NetMenus).GetMethod("ButtonParent", PrivateStatic);
-        check("实机回归：Esc入口与原生设置按钮共用真正的按钮列表",
-            chooseParent != null && ReferenceEquals(
-                chooseParent.Invoke(null, new object[] { templateTransform, new object() }), listParent),
-            "不能计算出listT却把按钮放回外层menuPanel");
-        int opens = 0, oldClicks = 0;
-        var nativeButton = new NativeMenuButton { Handler = delegate { oldClicks++; } };
-        var oldLive = NetMenus.SessionActive;
-        NetMenus.SessionActive = delegate { opens++; return false; };
-        MethodInfo bindNative = typeof(NetMenus).GetMethod("BindNativeMenuClick", PrivateStatic);
-        bool clickBound = bindNative != null && (bool)bindNative.Invoke(null, new object[] { nativeButton });
-        nativeButton.Click();
-        NetMenus.SessionActive = oldLive;
-        check("实机回归：Esc入口使用MenuButton原生指针回调",
-            clickBound && opens > 0 && oldClicks == 0,
-            "只接Unity Button.onClick不会接通MenuButton的自定义点击链");
         check("实机回归：公共桥接能解析游戏场景中的服务",
             ReferenceEquals(GameBridge.ResolveType(typeof(SceneService)), service),
             "GameInstaller 的服务不在 ProjectContext 中");
@@ -235,13 +217,6 @@ internal static class LiveSessionRegressionTests
         public void Tick(float dt) { }
         public void OnPong(ushort id) { }
         public void Dispose() { }
-    }
-    private sealed class MenuTransform { public object parent { get; set; } }
-    private sealed class NativeMenuButton
-    {
-        public Action<object> Handler;
-        public void AddClickListener(Action<object> action) { Handler = action; }
-        public void Click() { Handler(null); }
     }
 }
 

@@ -107,7 +107,7 @@ internal static class FullAuditHistoricalUiScaleRegressionTests
         NetMenus.ResetRoom();
         NativeMount.Reset();
         typeof(UiArtAuditRegressionTests).GetMethod("Bind", Hidden).Invoke(null, new object[] { typeof(NetMenus) });
-        Set("_bound", true); Set("_canvasType", typeof(Canvas)); Set("_menuType", typeof(NativeMenu));
+        Set("_bound", true); Set("_menuType", typeof(NativeMenu));
         var native = new UiGo("Historical UI native parent", new[] { typeof(UiRect) });
         ((UiRect)native.transform).sizeDelta = new Vector2(1280, 900);
         NativeMount.Remember(new NativeMenu((UiRect)native.transform));

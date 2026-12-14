@@ -16,23 +16,24 @@ internal static class TitleLobbyRegressionTests
 
     private sealed class NativeMenu
     {
+        private readonly UiRect panelsParent = NativeSurface();
         public int NewCalls, LoadCalls;
         public void ShowCitySearch() { NewCalls++; }
         private void LoadGame() { LoadCalls++; }
     }
 
-    private sealed class BorrowedNativeMenu
+    private sealed class NativeTitleList
     {
-        public NativeButton bugReportBtn;
+        public NativeButton settingsBtn;
+        public UiRect menuPanel;
+        private readonly UiRect panelsParent;
+        public NativeTitleList(UiRect panel) { menuPanel = panelsParent = panel; }
     }
 
     private sealed class NativeButton : Part
     {
         public Label buttonText;
-        public Action<object> _onClickListener;
-        public bool Clicked, Highlighted;
-        public void Press() { Clicked = Highlighted = true; _onClickListener?.Invoke(null); }
-        public void ForceUnhighlight() { Clicked = Highlighted = false; }
+        public Action<object> Listener;
     }
 
     private sealed class NativeLoadWindow : Part { }
@@ -42,7 +43,7 @@ internal static class TitleLobbyRegressionTests
     {
         Type type = typeof(MenuInject);
         MethodInfo bind = typeof(UiArtAuditRegressionTests).GetMethod("Bind", Hidden);
-        var saved = type.GetFields(Hidden).Where(f => !f.IsInitOnly && !f.IsLiteral)
+        var saved = new[] { type, typeof(NativeMount) }.SelectMany(t => t.GetFields(Hidden)).Where(f => !f.IsInitOnly && !f.IsLiteral)
             .ToDictionary(f => f, f => f.GetValue(null));
         var rooms = (List<NetLobby.Room>)type.GetField("_lobbyRooms", Hidden).GetValue(null);
         var oldRooms = new List<NetLobby.Room>(rooms);
@@ -50,7 +51,8 @@ internal static class TitleLobbyRegressionTests
         {
             bind.Invoke(null, new object[] { type });
             type.GetField("_root", Hidden).SetValue(null, null);
-            type.GetField("_canvasType", Hidden).SetValue(null, typeof(Canvas));
+            Set(type, "_titleMenu", null);
+            NativeMount.Remember(new NativeTitleList(NativeSurface()));
             MenuInject.Show();
             CheckInputTypography(type, check);
 
@@ -182,52 +184,63 @@ internal static class TitleLobbyRegressionTests
 
     private static void CheckNativeEntryOwnership(Type type, Action<string, bool, string> check)
     {
-        Action<object> original = delegate { };
-        var go = new UiGo("Native title button");
-        var native = new NativeButton { gameObject = go, buttonText = new Label { text = "原始报告按钮" }, _onClickListener = original };
-        var menu = new BorrowedNativeMenu { bugReportBtn = native };
-        Set(type, "_bugReportBtn", typeof(BorrowedNativeMenu).GetField("bugReportBtn"));
+        int settingsClicks = 0;
+        Action<object> original = unused => settingsClicks++;
+        var list = new UiGo("Native title list", new[] { typeof(UiRect) });
+        ((UiRect)list.transform).sizeDelta = new UnityEngine.Vector2(1280, 900);
+        var go = new UiGo("Native title button", new[] { typeof(UiRect) });
+        go.transform.parent = list.transform;
+        ((UiRect)go.transform).sizeDelta = new UnityEngine.Vector2(300, 60);
+        var native = (NativeButton)go.AddComponent(typeof(NativeButton));
+        native.buttonText = new Label { text = "设置" }; native.Listener = original;
+        var menu = new NativeTitleList((UiRect)list.transform) { settingsBtn = native };
+        Set(type, "_menuButtonType", typeof(NativeButton));
+        Set(type, "_sourceButton", typeof(NativeTitleList).GetField("settingsBtn"));
+        Set(type, "_exitButton", null);
+        Set(type, "_menuPanel", typeof(NativeTitleList).GetField("menuPanel"));
         Set(type, "_buttonText", typeof(NativeButton).GetField("buttonText"));
-        Set(type, "_onClickAction", typeof(NativeButton).GetField("_onClickListener"));
         var fallbackList = new UiGo("early title fallback list", new[] { typeof(UiRect) });
         type.GetMethod("AddFallback", Hidden).Invoke(null, new object[] { fallbackList.transform });
         var earlyEntry = type.GetField("_pendingClone", Hidden).GetValue(null) as UiTransform;
         MenuInject.ShowPanelPostfix(menu);
-        check("UI title lobby: taking the real native entry retires an earlier fallback",
+        check("UI title lobby: a new title menu retires an earlier fallback",
             earlyEntry != null && !earlyEntry.gameObject.activeSelf && earlyEntry.parent == null
-                && type.GetField("_pendingClone", Hidden).GetValue(null) == null,
-            "Awake fallback and later ShowPanel takeover must not leave two multiplayer entries");
-        Action<object> taken = native._onClickListener;
+                && type.GetField("_pendingClone", Hidden).GetValue(null) is UiTransform pending && pending.parent == list.transform,
+            "the new native list must own the only multiplayer entry");
+        MenuInject.TickPlace(); MenuInject.TickPlace();
         MenuInject.ShowPanelPostfix(menu);
-        bool ownsExactlyOne = taken != original && ReferenceEquals(taken, native._onClickListener)
-            && taken.GetInvocationList().Length == 1 && go.activeSelf;
+        var entry = list.transform.Children.Single(t => t.name == "IFZ.ModPack.MultiplayerButton").gameObject;
+        var button = (Button)entry.GetComponent(typeof(Button));
+        var handler = (Delegate)typeof(ClickEvent).GetField("_handler", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(button.onClick);
+        bool ownsExactlyOne = handler.GetInvocationList().Length == 1 && entry.activeSelf;
         bool oldStarted = ZenjectExtensions.Installers.GameInitializer.IsGameStarted;
         ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
         try
         {
-            native.Press(); Click("TitleLobby.Close");
-            bool closed = !native.Clicked && !native.Highlighted && !MenuInject.PanelOpen;
-            native.Press();
+            button.onClick.Invoke();
+            bool opened = MenuInject.PanelOpen;
+            Click("TitleLobby.Close");
+            bool closed = opened && !MenuInject.PanelOpen;
+            button.onClick.Invoke();
+            bool reopened = MenuInject.PanelOpen;
             Set(type, "_openClock", .3f);
             Set(type, "_titleCancelInput", typeof(NativeKeyboard).GetMethod("IsCancelAction"));
             type.GetMethod("TitleKeyboardPrefix", Hidden).Invoke(null, new object[] { new NativeKeyboard() });
-            check("UI title lobby: closing by button or Escape releases the borrowed native highlight",
-                closed && !native.Clicked && !native.Highlighted && !MenuInject.PanelOpen,
-                "the borrowed native entry must return to its normal hover state");
-            native._onClickListener = original; native.Clicked = native.Highlighted = true;
-            check("UI title lobby: another listener taking the native entry releases multiplayer delegation",
-                !MenuInject.EntryTaken, "a live GameObject alone does not prove ownership of its click action");
-            MenuInject.Hide();
-            check("UI title lobby: closing does not change an entry now owned by another listener",
-                native.Clicked && native.Highlighted, "only the mod's own borrowed entry may be released");
-            native._onClickListener = taken;
+            check("UI title lobby: the owned entry opens and closes through button and Escape",
+                closed && reopened && !MenuInject.PanelOpen && settingsClicks == 0,
+                "the native settings action must stay untouched throughout both cycles");
+            type.GetMethod("DropOwnedEntry", Hidden).Invoke(null, null);
+            button.onClick.Invoke();
+            check("UI title lobby: a retired entry cannot reopen the lobby",
+                !entry.activeSelf && entry.transform.parent == null && !MenuInject.PanelOpen,
+                "callbacks must be invalidated before Unity destroys the old object");
         }
         finally { ZenjectExtensions.Installers.GameInitializer.IsGameStarted = oldStarted; }
-        type.GetMethod("RestoreNativeButton", Hidden).Invoke(null, null);
-        check("UI title lobby: native click ownership is stable and restoration restores label, listener, and visibility",
-            ownsExactlyOne && ReferenceEquals(original, native._onClickListener)
-            && native.buttonText.text == "原始报告按钮" && !go.activeSelf,
-            "reopening must not add another click route or retain the mod's delegate after unpatching");
+        native.Listener(null);
+        check("UI title lobby: an owned entry binds once and leaves the native button intact",
+            ownsExactlyOne && ReferenceEquals(original, native.Listener) && settingsClicks == 1
+            && native.buttonText.text == "设置" && go.activeSelf,
+            "reopening must not add another click route or alter native state");
     }
 
     private static void CheckSearchFeedback(Type type, MethodInfo show, Action<string, bool, string> check)
@@ -329,7 +342,7 @@ internal static class TitleLobbyRegressionTests
             Set(title, "_titleMenu", nativeTitle);
             NativeMount.Remember(nativeTitle);
             bind.Invoke(null, new object[] { room });
-            Set(room, "_bound", true); Set(room, "_canvasType", typeof(Canvas)); Set(room, "_root", null);
+            Set(room, "_bound", true); Set(room, "_root", null);
             NetMenus.Hosting = () => NetPatches.Hosting;
             NetMenus.SessionActive = () => NetPatches.SessionActive;
             NetMenus.ConnectionPending = () => NetPatches.ConnectionPending;
@@ -340,6 +353,7 @@ internal static class TitleLobbyRegressionTests
             // The simulated runner is absent. Keep the direct-join fixture on the local listener.
             Set(network, "_applied", false);
             Set(network, "_s", new MultiplayerSection { HostIp = "127.0.0.1", Port = port });
+            MenuInject.Show();
             Click("TitleLobby.Tab.Direct");
             ((Input)Find("TitleLobby.DirectInput").GetComponent(typeof(Input))).text = "192.0.2.12:" + port;
             Click("TitleLobby.Direct.Join");

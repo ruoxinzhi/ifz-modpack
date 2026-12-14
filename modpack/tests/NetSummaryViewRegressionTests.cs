@@ -38,6 +38,7 @@ internal static class NetSummaryViewRegressionTests
         public readonly NativeButton quitBtn = new NativeButton("Quit");
         public readonly NativeButton continueBtn = new NativeButton("Continue migration");
         internal readonly UiGo Root = new UiGo("GameSummaryPanel", new[] { typeof(UiRect) });
+        public UiGo gameObject { get { return Root; } }
         internal readonly UiGo Footer = new UiGo("Footer", new[] { typeof(UiRect) });
         internal bool ClearedZone;
         internal int FeedbackOpened, NextPanels, Exits, Quits, Migrations;
@@ -97,6 +98,12 @@ internal static class NetSummaryViewRegressionTests
 
     private static int Entries()
     { return ((ICollection)typeof(NetSummaryView).GetField("Entries", Hidden).GetValue(null)).Count; }
+
+    private static NetMessage Report(int revision, byte result)
+    {
+        return new NetMessage(NetMsg.ReportState, new NetWriter().U8(1).I32(revision).U8(result)
+            .I32(12).I32(3).I32(70).Text("").Text("host results").Build());
+    }
 
     private static bool OriginalGeometry(NativePanel panel)
     {
@@ -226,6 +233,33 @@ internal static class NetSummaryViewRegressionTests
             check("Summary lifecycle: a new run releases the current report binding",
                 NetEnding.Running && Entries() == 0 && !leaving.okBtn.gameObject.activeSelf,
                 "running=" + NetEnding.Running + " entries=" + Entries());
+
+            reports = 0;
+            var delayed = new NativePanel(); delayed.ShowPanel(); delayed.okBtn.onClick.Invoke();
+            NetEnding.ApplyReport(Report(2, 0)); NetEnding.ApplyReport(Report(1, 2));
+            bool untouched = Entries() == 0 && !delayed.okBtn.gameObject.activeSelf && OriginalGeometry(delayed);
+            NetEnding.ApplyReport(Report(3, 2)); NetEnding.ApplyReport(Report(4, 2));
+            Event delayedReport = delayed.okBtn.onClick;
+            delayedReport.Invoke();
+            check("Summary lifecycle: only an accepted final report activates an already visible statistics page",
+                untouched && Entries() == 1 && reports == 1 && delayed.NextPanels == 1 && FitsFooter(delayed, 4),
+                "running and stale snapshots preserve the native footer until the final state arrives");
+            delayed.ExitToMainMenu(); delayedReport.Invoke();
+            check("Summary lifecycle: a pending click after leaving the report cannot open the previous room",
+                reports == 1 && Entries() == 0 && OriginalGeometry(delayed), "a released native listener has no owner");
+            foreach (string retirement in new[] { "migration", "new room", "hidden" })
+            {
+                NetEnding.Reset();
+                var waiting = new NativePanel(); waiting.ShowZoneClearedPanel(); waiting.okBtn.onClick.Invoke();
+                if (retirement == "migration") waiting.continueBtn.onClick.Invoke();
+                else if (retirement == "new room") NetEnding.ResetTransport();
+                else waiting.Root.SetActive(false);
+                NetEnding.ApplyReport(Report(1, 2));
+                check("Summary lifecycle: late reports ignore a retired statistics page after " + retirement,
+                    Entries() == 0 && !waiting.okBtn.gameObject.activeSelf && OriginalGeometry(waiting),
+                    "native controls must not be rebound after the player has moved on");
+            }
+            NetEnding.Reset();
 
             NetEnding.Current.Result = 2; reports = 0;
             foreach (string close in new[] { "ExitToMainMenu", "HandleGameQuit", "HandleContinueClicked" })

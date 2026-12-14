@@ -111,6 +111,7 @@ namespace IFZ.ModPack
             NetMessage report = Report();
             _publishedRevision = _revision;
             NetRoom.Broadcast(report);
+            NetSummaryView.ReportReady();
         }
 
         /// <summary>One line for the room page and the HUD: what the room has done so far.</summary>
@@ -196,6 +197,7 @@ namespace IFZ.ModPack
             if (revision <= 0 || r.HasMore()) throw new InvalidDataException("invalid report state");
             if (revision <= _remoteRevision) return;
             _state = state; _remoteRanking = ranking; _remoteRevision = revision; _remote = true;
+            NetSummaryView.ReportReady();
         }
 
         private static void Validate(State state, string ranking)
@@ -231,6 +233,7 @@ namespace IFZ.ModPack
             if (msg == null || msg.Type != NetMsg.Ending) return;
             _state = Decode(msg.Payload);
             _remote = true;
+            NetSummaryView.ReportReady();
         }
 
         // ---------------------------------------------------------- persistence

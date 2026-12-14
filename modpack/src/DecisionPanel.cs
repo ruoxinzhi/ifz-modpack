@@ -60,7 +60,7 @@ namespace IFZ.ModPack
             public bool Decision;
             public MethodInfo Busy;
             public System.Collections.IList Buttons;
-            public object FirstButton;
+            public object FirstButton, CancelButton;
             public NoticeCompletion Notice;
             public LiveActionView Live;
         }
@@ -200,6 +200,28 @@ namespace IFZ.ModPack
                 && !ReferenceEquals(view.Buttons[0], view.FirstButton)) return false;
             string label = GameBridge.Member(view.Controller, "CurrentContainerLabel") as string;
             return label == null || label == view.Label;
+        }
+
+        // EscMenuKeyboardController skips popup input. Dispatch only our explicit cancel button
+        // after the native update, so one Escape cannot also close the restored parent.
+        public static void PauseKeyboardPostfix(object __instance)
+        {
+            NativeView view = _view;
+            if (view?.CancelButton == null || __instance == null) return;
+            try
+            {
+                if (!Equals(GameBridge.Method(__instance.GetType(), "IsCancelAction", 0)?.Invoke(__instance, null), true)
+                    || !ReferenceEquals(view.Controller, GameBridge.Member(__instance, "_decisionPopupController"))
+                    || !PresentationReady || !StillOwned(view) || !view.Buttons.Contains(view.CancelButton)
+                    || !Equals(view.Busy?.Invoke(view.Controller, null), true)) return;
+                // TryCancel clears keyboard bindings after dispatch, including a popup opened by Back.
+                object button = GameBridge.Member(view.CancelButton, "button");
+                if (!NativeMount.Alive(button) || Equals(GameBridge.Member(button, "isActiveAndEnabled"), false)
+                    || Equals(GameBridge.Member(button, "interactable"), false)) return;
+                object click = GameBridge.Member(button, "onClick");
+                if (click != null) GameBridge.Method(click.GetType(), "Invoke", 0)?.Invoke(click, null);
+            }
+            catch (Exception e) { ModPackLog.Warn("pause popup cancel: " + ModPackLog.Detail(e)); }
         }
 
         private static void CloseNative(bool decisionOnly)
@@ -382,7 +404,7 @@ namespace IFZ.ModPack
             Action close = delegate { if (_current == failed) DismissUnavailable(); };
             ModPackHud.SetAction2(RetryAction, "重试打开决定", retry);
             ModPackHud.SetAction2(CloseAction, "关闭未显示的决定", close);
-            const string message = "决定窗口未能打开。可在 Esc 的 Mod 操作中重试或关闭这条提示。";
+            const string message = "决定窗口未能打开。可从 Esc → 殖民地与联机 → Mod 操作重试或关闭提示。";
             ModPackHud.SetStatus(message, 20f);
             NetPatches.PushNotice(message, 8f);
             if (!NetHeadquarters.Selecting)
@@ -944,6 +966,9 @@ namespace IFZ.ModPack
                 view.Buttons = GameBridge.Member(GameBridge.Member(view.Controller, "decisionPopupWindow"), "_buttons")
                     as System.Collections.IList;
                 if (view.Buttons != null && view.Buttons.Count > 0) view.FirstButton = view.Buttons[0];
+                if (view.Buttons != null && view.Buttons.Count == actions.Count)
+                    for (int i = 0; i < actions.Count; i++)
+                        if (actions[i].Role == KeyRole.Cancel) view.CancelButton = view.Buttons[i];
                 if (notice != null) notice.Displayed();
                 return true;
             }

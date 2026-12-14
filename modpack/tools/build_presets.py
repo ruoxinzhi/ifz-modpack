@@ -1025,14 +1025,6 @@ def make_config(profile):
             "Enabled": profile != "vanilla-plus",
             "ShowSolarTerm": True,
             "ShowModStatus": True,
-            "ScreenX": 12.0,
-            "ScreenY": 12.0,
-            "Width": 430.0,
-            "Height": 56.0,
-            "FontName": "Microsoft YaHei",
-            "FontSize": 15,
-            # Copied by install.py into <game>/IFZ.ModPack/assets; loaded as a runtime Sprite.
-            "IconPng": "" if profile == "vanilla-plus" else "solar-term.png",
         },
         # 自动更新。只在主菜单问一次 GitHub Releases；下载与替换都在后台，
         # 玩家退出游戏时才换 DLL。关掉它就是完全不联网查版本。

@@ -245,6 +245,26 @@ internal static class UiArtAuditRegressionTests
         public int Resumes;
         public void SwitchToGameplay() { Resumes++; }
     }
+    private sealed class TitleColumn { public UiRect menuPanel; }
+
+    internal static UiRect NativeSurface(float width = 1280, float height = 900)
+    {
+        var native = new UiGo("Native panels parent", new[] { typeof(UiRect) });
+        native.AddComponent(typeof(Canvas));
+        native.AddComponent(typeof(Scaler));
+        native.AddComponent(typeof(Raycaster));
+        var surface = (UiRect)native.transform;
+        surface.sizeDelta = new Vector2(width, height);
+        return surface;
+    }
+
+    internal static UiRect RememberPauseMenu(float width = 1280, float height = 900)
+    {
+        UiRect surface = NativeSurface(width, height);
+        Set(typeof(NetMenus), "_menuType", typeof(PausedMenu));
+        NativeMount.Remember(new PausedMenu(surface));
+        return surface;
+    }
 
     public static void Run(Action<string, bool, string> check)
     {
@@ -303,13 +323,10 @@ internal static class UiArtAuditRegressionTests
             NetMenus.SessionActive = () => true;
             NetMenus.ConnectionPending = () => false;
             Set(typeof(NetMenus), "_bound", true);
-            Set(typeof(NetMenus), "_canvasType", typeof(Canvas));
             Set(typeof(NetMenus), "_root", null);
             Set(typeof(NetMenus), "_tab", 0);
             UiGo.All.Clear();
-            var native = new UiGo("native panels", new[] { typeof(UiRect) });
-            var pausedMenu = new PausedMenu((UiRect)native.transform);
-            pausedMenu.Surface.sizeDelta = new Vector2(720, 640);
+            var pausedMenu = new PausedMenu(NativeSurface(720, 640));
             Set(typeof(NetMenus), "_menuType", typeof(PausedMenu));
             NativeMount.Remember(pausedMenu);
             NetMenus.Open();
@@ -420,6 +437,23 @@ internal static class UiArtAuditRegressionTests
             check("Room UI: Esc first closes the room page and leaves the native pause menu in control",
                 escapeConsumed && !NetMenus.PanelOpen && NetMenus.NativeEscapePrefix() && pausedMenu.Resumes == 0,
                 "one cancel action cannot close both layers");
+            // EscMenuKeyboardController calls HideChildPanel while the native settings window is open.
+            var settings = new UiGo("SettingsWindow", new[] { typeof(UiRect) });
+            settings.transform.parent = pausedMenu.Surface;
+            NetMenus.Open();
+            bool otherMenuAllowed = NetMenus.NativeChildEscapePrefix(new PausedMenu(NativeSurface()));
+            check("Room UI: a different pause menu cannot dismiss the current room over settings",
+                otherMenuAllowed && NetMenus.PanelOpen && settings.activeInHierarchy,
+                "only the menu hosting the room may consume its child-panel Escape");
+            bool firstHideAllowed = NetMenus.NativeChildEscapePrefix(pausedMenu);
+            check("Room UI: the first Escape above native settings dismisses only the room",
+                !firstHideAllowed && !NetMenus.PanelOpen && settings.activeInHierarchy && pausedMenu.Resumes == 0,
+                "HideChildPanel must be suppressed until the overlay closes");
+            bool secondHideAllowed = NetMenus.NativeChildEscapePrefix(pausedMenu);
+            check("Room UI: the second Escape passes through to native settings",
+                secondHideAllowed && !NetMenus.PanelOpen && pausedMenu.Resumes == 0,
+                "the game can now close its own child without resuming the world");
+            settings.SetActive(false);
             NetMenus.Open(); NetMenus.ReturnToWorld();
             check("Room UI: entering native HQ selection can clear both modal and pause layers",
                 !NetMenus.PanelOpen && pausedMenu.Resumes == 1,
@@ -463,8 +497,7 @@ internal static class UiArtAuditRegressionTests
         NetMenus.Hosting = () => true; NetMenus.MySeat = () => "ui-rebuild-host";
         NetMenus.SessionActive = () => true; NetMenus.ConnectionPending = () => false;
         Set(typeof(NetMenus), "_root", null); Set(typeof(NetMenus), "_tab", 0);
-        var surface = new UiGo("native rebuild parent", new[] { typeof(UiRect) });
-        var menu = new PausedMenu((UiRect)surface.transform);
+        var menu = new PausedMenu(NativeSurface());
         Set(typeof(NetMenus), "_menuType", typeof(PausedMenu)); NativeMount.Remember(menu);
         int claims = 0;
         NetMenus.ClaimBase = () => { claims++; NetMenus.ReturnToWorld(); };
@@ -503,8 +536,9 @@ internal static class UiArtAuditRegressionTests
         PropertyInfo running = typeof(NetSelfTest).GetProperty("Running");
         object previousRunning = running.GetValue(null);
         float previousTime = UnityEngine.Time.unscaledTime;
-        object oldNotice = typeof(NetPatches).GetField("_detachedNotice", Static).GetValue(null);
-        object oldUntil = typeof(NetPatches).GetField("_detachedUntil", Static).GetValue(null);
+        object oldNotice = typeof(NetPatches).GetField("_notice", Static).GetValue(null);
+        object oldUntil = typeof(NetPatches).GetField("_noticeUntil", Static).GetValue(null);
+        object oldRevision = typeof(NetPatches).GetField("_noticeRevision", Static).GetValue(null);
         object oldGeneration = typeof(NetPatches).GetField("_roomGeneration", Static).GetValue(null);
         var popup = new NativeDialogOverhaulRegressionTests.Popup();
         try
@@ -520,6 +554,7 @@ internal static class UiArtAuditRegressionTests
             running.GetSetMethod(true).Invoke(null, new object[] { false });
             NetMenus.Hosting = () => true; NetMenus.SessionActive = () => true; NetMenus.ConnectionPending = () => false;
             Set(typeof(NetMenus), "_root", null); Set(typeof(NetMenus), "_tab", 3);
+            RememberPauseMenu();
             NetMenus.Open();
             Label entry = ActiveRoomLabels().FirstOrDefault(label => label.text == "查看最近自检结果");
             var button = entry?.gameObject.transform.parent.gameObject.GetComponent(typeof(Button)) as Button;
@@ -537,12 +572,21 @@ internal static class UiArtAuditRegressionTests
             popup.FailNext = false;
             popup.Show("Original story", new NativeDialogOverhaulRegressionTests.Button[0], "story");
             if (button != null && button.interactable) button.onClick.Invoke();
+            check("Room UI: the native story blocks a click on the review entry underneath",
+                button != null && button.interactable && NetMenus.PanelOpen && popup.Open && popup.Body == "Original story"
+                    && BoardPanel.LastFallback == report.Summary,
+                "a covered review control must not queue a second report");
+            // A background simulation can finish while a story owns the popup.
+            NetPatches.ShowSelfTestResult();
+            bool queued = popup.Open && popup.Body == "Original story" && BoardPanel.LastFallback == "";
+            int attempts = popup.Attempts;
             popup.ResetPopup();
             for (int i = 0; i < 3; i++)
             { UnityEngine.Time.unscaledTime += 3f; popup.FailNext = true; DecisionPanel.Tick(); }
             check("Room UI: deferred self-test rendering failure retains the full outcome for review",
-                BoardPanel.LastFallback == report.Summary && NetPatches.NoticeLine().Contains("未通过"),
-                "the result remains accessible after the native retry budget is exhausted");
+                queued && popup.Attempts - attempts == 3 && BoardPanel.LastFallback == report.Summary
+                    && NetPatches.NoticeLine().Contains("未通过") && ReferenceEquals(NetSelfTest.LastResult, report),
+                "queued=" + queued + " attempts=" + (popup.Attempts - attempts) + " notice=" + NetPatches.NoticeLine());
             popup.FailNext = false; NetMenus.Open();
             entry = ActiveRoomLabels().FirstOrDefault(label => label.text == "查看最近自检结果");
             button = entry?.gameObject.transform.parent.gameObject.GetComponent(typeof(Button)) as Button;
@@ -583,12 +627,13 @@ internal static class UiArtAuditRegressionTests
         }
         finally
         {
-            DecisionPanel.Reset(); NetMenus.Close();
+            DecisionPanel.Reset(); NetMenus.Close(); NativeMount.Reset();
             last.GetSetMethod(true).Invoke(null, new[] { previous });
             running.GetSetMethod(true).Invoke(null, new[] { previousRunning });
             UnityEngine.Time.unscaledTime = previousTime;
-            Set(typeof(NetPatches), "_detachedNotice", oldNotice);
-            Set(typeof(NetPatches), "_detachedUntil", oldUntil);
+            Set(typeof(NetPatches), "_notice", oldNotice);
+            Set(typeof(NetPatches), "_noticeUntil", oldUntil);
+            Set(typeof(NetPatches), "_noticeRevision", oldRevision);
             Set(typeof(NetPatches), "_roomGeneration", oldGeneration);
         }
     }
@@ -1037,20 +1082,26 @@ internal static class UiArtAuditRegressionTests
                     && field.textComponent.overflowMode == Overflow.Overflow, "viewport mask and editable overflow must work together");
             var large = new Sprite { border = new Border { y = 90, w = 90 } };
             Set(typeof(NativeSkin), "_panelSprite", large); Set(typeof(NativeSkin), "_panelBorderV", 180f);
-            Set(typeof(NetMenus), "_bound", true); Set(typeof(NetMenus), "_canvasType", typeof(Canvas)); Set(typeof(NetMenus), "_root", null);
-            Set(typeof(NetMenus), "_scalerTried", false); Set(typeof(NetMenus), "_raycasterTried", false);
-            Set(typeof(NativeMount), "_lastMenu", null);
+            Set(typeof(NetMenus), "_bound", true); Set(typeof(NetMenus), "_root", null);
             NetMenus.SessionActive = () => false; NetMenus.Hosting = () => false; NetMenus.ConnectionPending = () => false;
-            UiGo.All.Clear(); NetMenus.Open();
+            UiGo.All.Clear();
+            // The game's 2x UI scale leaves 1920x540 logical units on a 3840x1080 display.
+            var pauseSurface = RememberPauseMenu(1920, 540);
+            pauseSurface.localScale = new Vector3(2, 2, 1);
+            NetMenus.Open();
             var panel = UiGo.All.First(g => g.name == "Panel");
             check("UI art: large native panel skins slice using the final panel geometry",
-                ((Image)panel.GetComponent(typeof(Image))).type == ImageKind.Sliced, "180-pixel borders fit the 780-pixel panel");
+                ((Image)panel.GetComponent(typeof(Image))).type == ImageKind.Sliced, "180-pixel borders fit the panel");
             check("UI art: the co-op modal blocks clicks on the menu behind it",
                 UiGo.All.Any(g => g.name == "Dim" && g.GetComponent(typeof(Image)) is Image image && image.raycastTarget), "the modal needs a full-parent input blocker");
-            var scale = (Scaler)((UiGo)typeof(NetMenus).GetField("_root", Static).GetValue(null)).GetComponent(typeof(Scaler));
-            float wideScale = scale.screenMatchMode == MatchMode.Expand ? 1f : (float)Math.Pow(2, 1f - scale.matchWidthOrHeight);
+            var corners = new Vector3[4];
+            ((UiRect)panel.transform).GetWorldCorners(corners);
             check("UI art: a 32-by-9 screen keeps the entire co-op panel inside the viewport",
-                780f * wideScale <= 1080f, "3840x1080 panel height=" + 780f * wideScale);
+                panel.activeInHierarchy && ReferenceEquals(panel.transform.parent.parent, pauseSurface)
+                    && corners.All(corner => corner.x >= 0 && corner.x <= 3840 && corner.y >= 0 && corner.y <= 1080)
+                    && corners[1].y - corners[0].y > 950 && Math.Abs(corners[0].x + corners[2].x - 3840) < .1f
+                    && Math.Abs(corners[0].y + corners[2].y - 1080) < .1f,
+                "3840x1080 bounds=" + corners[0].x + "," + corners[0].y + " to " + corners[2].x + "," + corners[2].y);
             string guide = string.Join("\n", UiGo.All.Select(g => (g.GetComponent(typeof(Label)) as Label)?.text ?? ""));
             check("UI art: singleplayer opens colony status without disabled multiplayer controls",
                 guide.Contains("单人游戏") && guide.Contains("食品") && guide.Contains("供暖") && !guide.Contains("然后正常进一局"),
@@ -1062,20 +1113,51 @@ internal static class UiArtAuditRegressionTests
             var rebuilt = (Input)typeof(NetMenus).GetField("_chatInput", Static).GetValue(null);
             check("UI art: an automatic panel rebuild retains the current chat draft",
                 rebuilt.text == "draft during roster rebuild", "Open must remember input before replacing the old root");
-            var destroyedRoot = new UiGo("old main menu");
-            UnityEngine.Object.Destroy(destroyedRoot);
-            Set(typeof(MenuInject), "_root", destroyedRoot);
-            Set(typeof(MenuInject), "_canvasType", typeof(Canvas));
-            Set(typeof(MenuInject), "_scalerTried", true); Set(typeof(MenuInject), "_raycasterTried", true);
+            NetMenus.ResetRoom(); NativeMount.Reset(); UiGo.All.Clear();
+            var rootField = typeof(MenuInject).GetField("_root", Static);
+            Set(typeof(MenuInject), "_root", null);
+            Set(typeof(MenuInject), "_titleMenu", null);
+            var tab = typeof(MenuInject).GetField("_selectedTitleTab", Static);
+            tab.SetValue(null, Enum.Parse(tab.FieldType, "Host"));
+            DecisionPanel.Reset(); var unavailable = BindPopup();
             MenuInject.Show();
-            var nextRoot = typeof(MenuInject).GetField("_root", Static).GetValue(null) as UiGo;
-            check("UI art: a rebuilt main menu installs its own scaling and pointer routing",
-                nextRoot != null && nextRoot.GetComponent(typeof(Scaler)) != null && nextRoot.GetComponent(typeof(Raycaster)) != null,
-                "old-scene attempt flags cannot disable a fresh canvas");
+            check("UI art: a missing title owner leaves no floating lobby",
+                !MenuInject.PanelOpen && rootField.GetValue(null) == null && !UiGo.All.Any(go => go.activeInHierarchy)
+                    && unavailable.Open && unavailable.Buttons.Any(button => button.Text == "返回"),
+                "there must be no invisible input blocker or standalone lobby while waiting for the title menu");
+            DecisionPanel.Reset();
+            UiRect surface = NativeSurface();
+            var column = new UiGo("Native title column", new[] { typeof(UiRect) });
+            column.transform.parent = surface;
+            Set(typeof(MenuInject), "_titleMenu", new TitleColumn { menuPanel = (UiRect)column.transform });
+            MenuInject.Show();
+            var oldRoot = rootField.GetValue(null) as UiGo;
+            check("UI art: title lobby uses the native menu panel parent when panelsParent is absent",
+                MenuInject.PanelOpen && ReferenceEquals(oldRoot?.transform.parent, surface)
+                    && ReferenceEquals(surface.Children.LastOrDefault(), oldRoot?.transform),
+                "the lobby must be a sibling of the native button column and inherit its canvas");
+            MenuInject.Hide();
+            UnityEngine.Object.Destroy(oldRoot);
+            UiRect nextSurface = NativeSurface(1920, 540);
+            nextSurface.localScale = new Vector3(2, 2, 1);
+            Set(typeof(MenuInject), "_titleMenu", new PausedMenu(nextSurface));
+            MenuInject.Show();
+            var nextRoot = rootField.GetValue(null) as UiGo;
+            var lobby = nextRoot?.transform.Find("TitleLobby.Panel") as UiRect;
+            lobby?.GetWorldCorners(corners);
+            check("UI art: a rebuilt main menu inherits native scaling and pointer routing",
+                MenuInject.PanelOpen && !ReferenceEquals(oldRoot, nextRoot) && ReferenceEquals(nextRoot?.transform.parent, nextSurface)
+                    && nextRoot.GetComponent(typeof(Canvas)) == null && nextRoot.GetComponent(typeof(Scaler)) == null
+                    && nextRoot.GetComponent(typeof(Raycaster)) == null && lobby != null
+                    && corners.All(corner => corner.x >= 0 && corner.x <= 3840 && corner.y >= 0 && corner.y <= 1080)
+                    && corners[1].y - corners[0].y > 950
+                    && nextRoot.transform.Find("TitleLobby.Dimmer")?.GetComponent(typeof(Image)) is Image blocker && blocker.raycastTarget,
+                "a reloaded title lobby must fit the new parent without adding a duplicate sorting or pointer layer");
             MenuInject.Hide();
         }
         finally
         {
+            NativeMount.Reset();
             resolved.Clear(); foreach (var item in saved) resolved[item.Key] = item.Value;
             Set(typeof(ReflectionUtil), "_assemblyCount", AppDomain.CurrentDomain.GetAssemblies().Length);
         }

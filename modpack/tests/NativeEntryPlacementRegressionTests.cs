@@ -20,7 +20,7 @@ internal static class NativeEntryPlacementRegressionTests
         public void Press() { _listener?.Invoke(null); Button?.onClick.Invoke(); }
     }
     private sealed class NativeLayout : Part { }
-    private sealed class NativeMenu { public NativeButton settingsBtn, exitBtn; public UiRect menuPanel; }
+    private sealed class NativeMenu : UnityEngine.Object { public NativeButton settingsBtn, exitBtn; public UiRect menuPanel; }
     private static object Call(Type type, string name, params object[] args)
     { return type.GetMethod(name, Hidden).Invoke(null, args); }
     private static void Set(Type type, string name, object value)
@@ -51,10 +51,10 @@ internal static class NativeEntryPlacementRegressionTests
             {
                 foreach (bool layout in new[] { false, true })
                     CheckPlacement(owner, layout, check);
-                CheckCloneFailure(owner, check);
-                CheckNativeClone(owner, check);
+                CheckNativeEntry(owner, check);
                 CheckLateLayout(owner, check);
             }
+            CheckPauseLifetime(types, check);
         }
         finally
         {
@@ -78,7 +78,7 @@ internal static class NativeEntryPlacementRegressionTests
         foreach (Type owner in new[] { typeof(MenuInject), typeof(NetMenus) })
         {
             Call(typeof(UiArtAuditRegressionTests), "Bind", owner);
-            Set(owner, "_root", null); Set(owner, "_canvasType", typeof(Canvas));
+            Set(owner, "_root", null);
         }
         Set(typeof(MenuInject), "_titleMenu", null);
         Set(typeof(MenuInject), "_draft", new NetMenuConfig.Draft());
@@ -90,16 +90,14 @@ internal static class NativeEntryPlacementRegressionTests
         Call(typeof(UiArtAuditRegressionTests), "Bind", type);
         Set(type, "_menuButtonType", typeof(NativeButton));
         Set(type, "_buttonText", typeof(NativeButton).GetField("buttonText"));
-        Set(type, "_buttonProp", typeof(NativeButton).GetProperty("Button"));
         Set(type, type == typeof(MenuInject) ? "_sourceButton" : "_template", typeof(NativeMenu).GetField("settingsBtn"));
         Set(type, "_exitButton", typeof(NativeMenu).GetField("exitBtn"));
         Set(type, "_menuPanel", typeof(NativeMenu).GetField("menuPanel"));
-        Set(type, "_instantiate", null);
         Set(type, "_hasButton", false);
-        Set(type, "_takenGo", null);
         Set(type, "_pendingClone", null);
         Set(type, "_placedClone", null);
         var panel = new UiGo("Native menu panel", new[] { typeof(UiRect) });
+        panel.transform.parent = NativeSurface();
         list = new UiGo("MenuButtonsList", new[] { typeof(UiRect) });
         list.transform.parent = panel.transform;
         if (layout) list.AddComponent(typeof(NativeLayout));
@@ -112,9 +110,40 @@ internal static class NativeEntryPlacementRegressionTests
         return new NativeMenu { settingsBtn = button, exitBtn = button, menuPanel = (UiRect)panel.transform };
     }
 
+    private static void CheckPauseLifetime(Dictionary<string, Type> types, Action<string, bool, string> check)
+    {
+        var menu = Setup(typeof(NetMenus), true, out UiGo list);
+        types["UI.EscMenuCanvas"] = typeof(NativeMenu);
+        types["UnityEngine.Object"] = typeof(UnityEngine.Object);
+        Set(typeof(NetMenus), "_menuType", typeof(NativeMenu));
+        UnityEngine.Object.Registry[typeof(NativeMenu)] = new UnityEngine.Object[] { menu };
+        int scans = UnityEngine.Object.FindObjectsOfTypeCalls;
+        try
+        {
+            NetMenus.Tick(3.1f); NetMenus.Tick(.1f); NetMenus.Tick(.1f);
+            var entry = list.transform.Children.SingleOrDefault(child => child.name.StartsWith("IFZ.ModPack."));
+            var button = entry?.gameObject.GetComponent(typeof(Button)) as Button;
+            CheckActiveClick(typeof(NetMenus), "Native entry: a late pause menu still opens solo management",
+                () => button?.onClick.Invoke(), check);
+            NetMenus.RemoveAll();
+            int after = UnityEngine.Object.FindObjectsOfTypeCalls;
+            NetMenus.Tick(3.1f); NetMenus.InjectExisting(); NetMenus.AwakePostfix(menu);
+            check("Native entry: a disabled mod cannot restore its pause entry by polling or a stale hook",
+                !NetMenus.Installed && !list.transform.Children.Any(child => child.name.StartsWith("IFZ.ModPack."))
+                    && after == UnityEngine.Object.FindObjectsOfTypeCalls,
+                "the same live native menu remains discoverable after unload");
+        }
+        finally
+        {
+            UnityEngine.Object.Registry.Remove(typeof(NativeMenu));
+            UnityEngine.Object.FindObjectsOfTypeCalls = scans;
+        }
+    }
+
     private static void CheckPlacement(Type owner, bool layout, Action<string, bool, string> check)
     {
-        Setup(owner, layout, out UiGo list);
+        NativeMenu menu = Setup(owner, layout, out UiGo list);
+        NativeMount.Remember(menu);
         string prefix = "Native entry " + owner.Name + (layout ? " layout" : " manual");
         bool added = (bool)Call(owner, "AddFallback", list.transform);
         var pending = owner.GetField("_pendingClone", Hidden).GetValue(null) as UiTransform;
@@ -160,19 +189,6 @@ internal static class NativeEntryPlacementRegressionTests
             "retired entries cannot block reinjection or survive pending cleanup");
     }
 
-    private static void CheckCloneFailure(Type owner, Action<string, bool, string> check)
-    {
-        NativeMenu menu = Setup(owner, false, out UiGo list);
-        Set(typeof(MenuInject), "_takenGo", null);
-        Call(owner, "AddButton", menu);
-        Call(owner, "AddButton", menu);
-        check("Native entry " + owner.Name + ": a null native clone falls back exactly once in the real list",
-            list.transform.Children.Count(child => child.name.StartsWith("IFZ.ModPack.")) == 1
-            && list.transform.Children.Last().gameObject.GetComponent(typeof(Button)) is Button,
-            "Instantiate failure must not return before the fallback route");
-        Call(owner, "RemoveAll");
-    }
-
     private static void CheckLateLayout(Type owner, Action<string, bool, string> check)
     {
         NativeMenu menu = Setup(owner, false, out UiGo list);
@@ -199,38 +215,40 @@ internal static class NativeEntryPlacementRegressionTests
         Call(owner, "RemoveAll");
     }
 
-    private static T NativeClone<T>(T source)
-    {
-        var original = (UiGo)(object)source;
-        var go = new UiGo("Native clone", new[] { typeof(UiRect) });
-        var rect = (UiRect)go.transform; var nativeRect = (UiRect)original.transform;
-        rect.anchorMin = nativeRect.anchorMin; rect.anchorMax = nativeRect.anchorMax;
-        rect.pivot = nativeRect.pivot; rect.sizeDelta = nativeRect.sizeDelta; rect.anchoredPosition = nativeRect.anchoredPosition;
-        var button = (NativeButton)go.AddComponent(typeof(NativeButton));
-        button.buttonText = new Label { text = "设置" };
-        button.Button = (Button)go.AddComponent(typeof(Button));
-        return (T)(object)go;
-    }
-
-    private static void CheckNativeClone(Type owner, Action<string, bool, string> check)
+    private static void CheckNativeEntry(Type owner, Action<string, bool, string> check)
     {
         NativeMenu menu = Setup(owner, true, out UiGo list);
-        Set(typeof(MenuInject), "_takenGo", null);
-        Set(owner, "_instantiate", typeof(NativeEntryPlacementRegressionTests).GetMethod("NativeClone", Hidden));
+        NativeMount.Remember(menu);
+        var template = menu.settingsBtn;
+        var rect = (UiRect)template.gameObject.transform;
+        rect.sizeDelta = new Vector2(320, 58);
+        var sprite = new Sprite();
+        var font = new object();
+        template.buttonText = new Label { text = "设置", font = font, fontSize = 22 };
+        template.Button = (Button)template.gameObject.AddComponent(typeof(Button));
+        template.Button.targetGraphic = new Image { sprite = sprite };
+        int settingsOpened = 0;
+        template.AddClickListener(unused => settingsOpened++);
         Call(owner, "AddButton", menu); Call(owner, "AddButton", menu);
         var entries = list.transform.Children.Where(child => child.name.StartsWith("IFZ.ModPack.")).ToList();
-        check("Native entry " + owner.Name + ": repeated native clone injection keeps exactly one wired entry in the actual list",
-            entries.Count == 1 && entries[0].gameObject.GetComponent(typeof(NativeButton)) is NativeButton native
-                && native.Button != null, "the nested native list is also the successful-clone deduplication target");
+        var entry = entries.Count == 1 ? entries[0] as UiRect : null;
+        var button = entry?.gameObject.GetComponent(typeof(Button)) as Button;
+        check("Native entry " + owner.Name + ": repeated template injection keeps exactly one wired entry in the actual list",
+            button != null && entry.gameObject.GetComponent(typeof(NativeButton)) == null
+            && template.NativeBindings == 1, "no extra MenuButton or duplicate listener may enter the native menu handler");
         Call(owner, "TickPlace"); Call(owner, "TickPlace");
-        var cloned = entries.Count == 1 ? entries[0].gameObject.GetComponent(typeof(NativeButton)) as NativeButton : null;
-        if (owner == typeof(NetMenus))
-            check("Native entry NetMenus: native clone binds the game's preferred MenuButton click route",
-                cloned != null && cloned.NativeBindings == 1,
-                "the production AddClickListener branch must be exercised rather than its uGUI fallback");
-        CheckActiveClick(owner, "Native entry " + owner.Name + ": active native clone click opens the correct production page",
-            () => cloned?.Press(), check);
+        var label = entry?.gameObject.GetComponentsInChildren(typeof(Label), true).OfType<Label>().SingleOrDefault();
+        check("Native entry " + owner.Name + ": native list dimensions and assets follow the settings button",
+            entry != null && entry.sizeDelta.x == 320 && entry.sizeDelta.y == 58 && label?.fontSize == 22
+                && ReferenceEquals(label.font, font) && ReferenceEquals((button?.targetGraphic as Image)?.sprite, sprite),
+            "use the live template, not the default 300x60 fallback");
+        CheckActiveClick(owner, "Native entry " + owner.Name + ": active template entry opens the correct production page",
+            () => button?.onClick.Invoke(), check);
         Call(owner, "RemoveAll");
+        template.Press();
+        check("Native entry " + owner.Name + ": original settings action remains independent after unload",
+            settingsOpened == 1 && template.buttonText.text == "设置" && !MenuInject.PanelOpen && !NetMenus.PanelOpen,
+            "opening the mod entry must never trigger settings or change its click route");
     }
 
     private static void CheckActiveClick(Type owner, string name, Action click, Action<string, bool, string> check)

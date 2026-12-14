@@ -463,7 +463,7 @@ internal static class GuestFlowRegressionTests
         try
         {
             var label = new Label(); var trade = new Label(); var war = new Label();
-            typeof(MenuInject).GetField("_takenGo", Hidden).SetValue(null, new object());
+            typeof(NetMenus).GetField("_bound", Hidden).SetValue(null, true);
             typeof(NetMenus).GetField("_root", Hidden).SetValue(null, new Panel());
             typeof(NetMenus).GetField("_chatHistoryLabel", Hidden).SetValue(null, label);
             typeof(NetMenus).GetField("_tradeGiveInput", Hidden).SetValue(null, new Label { text = "20" });

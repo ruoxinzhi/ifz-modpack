@@ -56,9 +56,11 @@ internal static class UiNative137RegressionTests
                 var native = new UiArtAuditRegressionTests.UiGo("Transmission", new[] { typeof(UiArtAuditRegressionTests.UiRect) });
                 var radio = new UiArtAuditRegressionTests.UiGo("Radio", new[] { typeof(UiArtAuditRegressionTests.UiRect) });
                 radio.transform.parent = native.transform;
+                var messages = new UiArtAuditRegressionTests.UiGo("Messages", new[] { typeof(UiArtAuditRegressionTests.UiRect) });
+                messages.transform.parent = native.transform;
                 var flowType = typeof(NativeMessageEntry).Assembly.GetType("IFZ.ModPack.NativeGameplayUi+Flow");
                 object flow = Activator.CreateInstance(flowType, true);
-                SetFlow(flow, native);
+                SetFlow(flow, messages);
                 Set("_transmission", new Transmission
                 {
                     gameObject = native,
@@ -74,13 +76,14 @@ internal static class UiNative137RegressionTests
                 string notice = (string)Get("_noticeTitle");
                 float noticeUntil = (float)Get("_noticeUntil");
 
+                bool ready = (bool)Call("Interactable");
                 ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = true;
                 bool interactable = (bool)Call("Interactable");
                 Call("Open", false);
                 check("UI native lifecycle: scene transition cannot consume a notice through a stale radio click",
-                    !interactable && opens == 0 && (string)Get("_noticeTitle") == notice
+                    ready && !interactable && opens == 0 && (string)Get("_noticeTitle") == notice
                         && (float)Get("_noticeUntil") == noticeUntil,
-                    "switching=" + ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching
+                    "ready=" + ready + " switching=" + ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching
                         + " interactable=" + interactable + " opens=" + opens
                         + " notice=" + Get("_noticeTitle"));
             }

@@ -19,8 +19,11 @@ internal static class UiRectificationLobbyRegressionTests
 
     private sealed class NativeMenu
     {
+        private readonly UiRect panelsParent = NativeSurface();
         public int NewCalls;
         public void ShowCitySearch() { NewCalls++; }
+        public Part _loadWindow;
+        private void LoadGame() { Call("RetireTitleLobby"); }
     }
 
     private sealed class SearchLoad
@@ -127,19 +130,24 @@ internal static class UiRectificationLobbyRegressionTests
             .Where(field => !field.IsLiteral && !field.IsInitOnly).ToDictionary(field => field, field => field.GetValue(null));
         var rooms = Rooms;
         var savedRooms = new List<NetLobby.Room>(rooms);
+        object savedRunner = UnityEngine.Object.Found;
         string oldData = UnityEngine.Application.dataPath, oldPersistent = UnityEngine.Application.persistentDataPath;
         float oldTime = UnityEngine.Time.unscaledTime, oldDelta = UnityEngine.Time.unscaledDeltaTime;
         string directory = Path.Combine(Path.GetTempPath(), "ifz-ui-lobby-rectification-" + Guid.NewGuid().ToString("N"));
         try
         {
+            // This fixture owns its synthetic UI tree. A runner left by an earlier
+            // harness stage would hot-reload config writes and tear that tree down.
+            UnityEngine.Object.Found = null;
             Directory.CreateDirectory(Path.Combine(directory, "IFZ.ModPack"));
             UnityEngine.Application.dataPath = Path.Combine(directory, "Game_Data");
             UnityEngine.Application.persistentDataPath = directory;
             File.WriteAllText(ConfigPath, "{\"Multiplayer\":{\"PlayerName\":\"原昵称\"}}");
             typeof(UiArtAuditRegressionTests).GetMethod("Bind", Hidden).Invoke(null, new object[] { Menu });
             typeof(UiArtAuditRegressionTests).GetMethod("Bind", Hidden).Invoke(null, new object[] { typeof(NetMenus) });
-            Set(Menu, "_root", null); Set(Menu, "_canvasType", typeof(Canvas));
+            Set(Menu, "_root", null);
             Set(Menu, "_titleMenu", null);
+            NativeMount.Remember(new NativeMenu());
             Set(Menu, "_draft", new NetMenuConfig.Draft());
             ClearSession();
             MenuInject.Show();
@@ -151,6 +159,7 @@ internal static class UiRectificationLobbyRegressionTests
             CheckStaleJoin(check, false, false);
             CheckStaleJoin(check, true, false);
             CheckStaleJoin(check, false, true);
+            CheckRetiredLobbyRecovery(check);
         }
         catch (Exception error) { check("UI rectification lobby: behavioral fixtures execute", false, error.ToString()); }
         finally
@@ -161,6 +170,7 @@ internal static class UiRectificationLobbyRegressionTests
             foreach (var field in saved) field.Key.SetValue(null, field.Value);
             rooms.Clear(); rooms.AddRange(savedRooms);
             UnityEngine.Application.dataPath = oldData; UnityEngine.Application.persistentDataPath = oldPersistent;
+            UnityEngine.Object.Found = savedRunner;
             UnityEngine.Time.unscaledTime = oldTime; UnityEngine.Time.unscaledDeltaTime = oldDelta;
             UiGo.All.Clear();
             if (Directory.Exists(directory)) Directory.Delete(directory, true);
@@ -238,6 +248,24 @@ internal static class UiRectificationLobbyRegressionTests
                 denied != null && denied.Length <= 65 && denied.Contains("权限") && denied.Contains("重试"), "feedback=" + denied);
         }
         finally { File.SetAttributes(temp, FileAttributes.Normal); File.Delete(temp); }
+    }
+
+    private static void CheckRetiredLobbyRecovery(Action<string, bool, string> check)
+    {
+        ClearSession();
+        MenuInject.Show(); Click("TitleLobby.Tab.Host");
+        var window = new UiGo("Unavailable load window");
+        window.SetActive(false);
+        Set(Menu, "_titleMenu", new NativeMenu { _loadWindow = new Part { gameObject = window } });
+        Set(Menu, "_titleSaveHooksReady", true);
+        InputFor("TitleLobby.Host.Port").text = "8125";
+        InputFor("TitleLobby.Host.Name").text = "读档重试";
+        string message = (string)Call("StartHostFromTitle", true);
+        check("UI rectification lobby: native load refusal restores the retired form with the submitted room",
+            MenuInject.PanelOpen && Find("TitleLobby.Host").activeInHierarchy && NetPatches.PendingSession == null
+                && message != null && message.Contains("存档") && LabelFor("TitleLobby.Feedback").text == message
+                && InputFor("TitleLobby.Host.Port").text == "8125" && InputFor("TitleLobby.Host.Name").text == "读档重试",
+            "feedback=" + message);
     }
 
     private static void CheckProgressiveSearch(Action<string, bool, string> check)

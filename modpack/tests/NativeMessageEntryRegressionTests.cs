@@ -16,6 +16,7 @@ internal static class NativeMessageEntryRegressionTests
         public UiTransform transform { get { return gameObject.transform; } }
         public Label dialogueCloudText;
         public Raycaster graphicRaycaster;
+        public bool _isDialogueCloudShowing;
         public Animation TransmissionPanelAnimator = new Animation();
     }
     private sealed class Animation { public bool PanelState; }
@@ -89,8 +90,10 @@ internal static class NativeMessageEntryRegressionTests
                     cache[typeof(Transmission)] = transmission; cacheAt[typeof(Transmission)] = Time.unscaledTime;
                 }
                 Register(); Call("Apply");
-                int unread = 3, messages = 0, chat = 0;
+                int unread = 3, messages = 0, chat = 0, colonies = 0;
+                bool inRoom = true;
                 Set("Unread", (Func<int>)(() => unread)); Set("OpenMessages", (Action)(() => messages++)); Set("OpenChat", (Action)(() => chat++));
+                Set("InRoom", (Func<bool>)(() => inRoom)); Set("OpenColony", (Action)(() => colonies++));
                 Register(); Call("Tick");
                 var root = UiGo.All.FirstOrDefault(go => go.activeInHierarchy && go.name == "IFZ.ModPack.Messages");
                 var rect = root?.transform as UiRect;
@@ -100,7 +103,7 @@ internal static class NativeMessageEntryRegressionTests
                     "no independent overlay canvas or keyboard shortcut is created");
                 check("Native message entry: the new toolbar sits beside the native radio without overlap",
                     rect != null && rect.anchoredPosition.x + rect.sizeDelta.x * (1 - rect.pivot.x) <= -353
-                        && rect.anchoredPosition.y >= 10 && rect.sizeDelta.y <= 68,
+                        && rect.anchoredPosition.y >= 10 && rect.sizeDelta.y == 32,
                     "radio spans x[-345,-185] and y[10,70] in its own logical canvas");
                 ButtonNamed("消息 3")?.onClick.Invoke(); ButtonNamed("聊天")?.onClick.Invoke();
                 check("Native message entry: only explicit clicks open messages or chat", messages == 1 && chat == 1, "callbacks are command-only");
@@ -119,20 +122,33 @@ internal static class NativeMessageEntryRegressionTests
                 Register(); Time.unscaledTime += 1; Call("Tick");
                 Button roomMessage = ButtonNamed("消息 1");
                 Button roomSummary = ButtonNamed("Old room：Old cargo.");
+                Button roomChat = ButtonNamed("聊天");
                 NetMenus.ResetRoom();
+                inRoom = false;
+                roomChat?.onClick.Invoke();
                 Register(); Time.unscaledTime += 1; Call("Tick");
                 check("Native message entry: a room reset clears its transient HUD notice while gameplay stays loaded",
-                    NetMenus.MessageCount() == 0 && ButtonNamed("消息 0") != null && ButtonNamed("查看消息") != null
+                    NetMenus.MessageCount() == 0 && ButtonNamed("消息 0") != null && rect.sizeDelta.y == 32
+                        && roomSummary != null && !roomSummary.gameObject.activeInHierarchy
                         && !UiGo.All.Where(go => go.activeInHierarchy).Select(go => go.GetComponent(typeof(Label)) as Label)
                             .Any(label => label?.text.Contains("Old cargo.") == true),
                     "resetting room history must also retire the old room's visible one-line notification");
+                ButtonNamed("殖民地")?.onClick.Invoke();
+                check("Native message entry: leaving a room switches to colony management without dispatching a stale chat click",
+                    chat == 1 && colonies == 1 && ReferenceEquals(roomChat, ButtonNamed("殖民地")),
+                    "single player has no room chat and keeps the same native button");
                 int afterReset = messages;
-                ButtonNamed("查看消息")?.onClick.Invoke();
+                roomSummary?.onClick.Invoke();
+                Call("ShowNotice", "新消息", "本局通知");
+                Register(); Time.unscaledTime += 1; Call("Tick");
+                ButtonNamed("新消息：本局通知")?.onClick.Invoke();
                 check("Native message entry: a room reset retains the same native controls and their current click callbacks",
-                    ReferenceEquals(roomMessage, ButtonNamed("消息 0")) && ReferenceEquals(roomSummary, ButtonNamed("查看消息"))
+                    ReferenceEquals(roomMessage, ButtonNamed("消息 0")) && ReferenceEquals(roomSummary, ButtonNamed("新消息：本局通知"))
+                        && rect.sizeDelta.y == 68
                         && ReferenceEquals(root, UiGo.All.FirstOrDefault(go => go.activeInHierarchy && go.name == "IFZ.ModPack.Messages"))
                         && messages == afterReset + 1 && ReferenceEquals(FocusSystem.current.currentSelectedGameObject, textInput),
                     "session cleanup removes transient text without rebuilding the scene entry or stealing focus");
+                inRoom = true;
                 Set("Unread", (Func<int>)(() => unread));
                 Register(); Time.unscaledTime += 1; Call("Tick");
                 native.SetActive(false);
@@ -162,6 +178,11 @@ internal static class NativeMessageEntryRegressionTests
                 check("Native message entry: an active native transmission owns input over the added HUD",
                     messages == before && !root.activeSelf, "a pending dialogue cannot be interrupted by an old callback");
                 transmission.TransmissionPanelAnimator.PanelState = false;
+                transmission._isDialogueCloudShowing = true;
+                Register(); Time.unscaledTime += 1; Call("Tick");
+                check("Native message entry: the radio dialogue cloud retains its space while playing",
+                    !root.activeSelf, "the dialogue cloud can be visible after closing the full transmission panel");
+                transmission._isDialogueCloudShowing = false;
                 anchor.anchoredPosition = new Vector2(-205, 12);
                 Register(); Time.unscaledTime += 1; Call("Tick");
                 check("Native message entry: native radio relocation updates the same logical HUD anchor",
@@ -175,6 +196,12 @@ internal static class NativeMessageEntryRegressionTests
                     root.activeSelf && Math.Abs(rect.rect.width - 220) < .01f && Math.Abs(rect.anchorMin.x - .7f) < .001f
                         && rect.anchorMin.x == rect.anchorMax.x && Math.Abs(toolbarRight - (radioLeft - 8)) < .01f,
                     "the resolved anchor point and radio edge determine the sibling placement");
+                anchor.anchorMin = anchor.anchorMax = anchor.pivot = new Vector2(0, 0);
+                anchor.anchoredPosition = new Vector2(10, 12);
+                Register(); Time.unscaledTime += 1; Call("Tick");
+                check("Native message entry: a left-aligned radio places the toolbar on the available side",
+                    root.activeSelf && rect.pivot.x == 0 && rect.anchoredPosition.x == 178 && ReferenceEquals(roomChat, ButtonNamed("聊天")),
+                    "neither the chat command nor the message entry disappears on realignment");
                 ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
                 Register(); Time.unscaledTime += 1; Call("Tick");
                 check("Native message entry: leaving gameplay retires the scene entry", !root.activeSelf, "old scene callbacks cannot reopen the UI");

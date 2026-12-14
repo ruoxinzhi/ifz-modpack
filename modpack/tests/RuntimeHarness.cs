@@ -1480,7 +1480,7 @@ public static class Program
                 typeof(DecisionPanel).GetField("_settingsAction", staticPrivate).SetValue(null, null);
             }
 
-            // ---- EmbeddedResources: self-contained delivery (config + HUD art) ----
+            // ---- EmbeddedResources: initialize config only, preserve local player files ----
             {
                 string erRoot = Path.Combine(root, "er-" + Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(erRoot);
@@ -1496,16 +1496,21 @@ public static class Program
                 string erPng = Path.Combine(erRoot, "IFZ.ModPack", "assets", "icon.png");
                 Check("EmbeddedResources releases config from embedded resource",
                       File.Exists(erCfg) && File.ReadAllText(erCfg).Contains("Build"), "");
-                Check("EmbeddedResources releases HUD art from embedded resource",
-                      File.Exists(erPng) && File.ReadAllBytes(erPng).Length == 4, "");
+                Check("EmbeddedResources never extracts obsolete HUD art",
+                      !Directory.Exists(Path.GetDirectoryName(erPng)), "");
+                Directory.CreateDirectory(Path.GetDirectoryName(erPng));
+                File.WriteAllText(erPng, "PLAYER_ICON");
                 File.WriteAllText(erCfg, "USER_EDITED");
                 EmbeddedResources.ExtractAll(erSrc, erRoot);
                 Check("EmbeddedResources never overwrites an existing config",
                       File.ReadAllText(erCfg) == "USER_EDITED", File.ReadAllText(erCfg));
+                Check("EmbeddedResources leaves existing player artwork intact",
+                      File.Exists(erPng) && File.ReadAllText(erPng) == "PLAYER_ICON", "");
                 var erEmpty = new EmbeddedResources.MapSource(new Dictionary<string, byte[]>());
-                EmbeddedResources.ExtractAll(erEmpty, erRoot);
+                string emptyRoot = Path.Combine(erRoot, "no-resources");
+                EmbeddedResources.ExtractAll(erEmpty, emptyRoot);
                 Check("EmbeddedResources ignores missing resources (no throw, no file)",
-                      !File.Exists(Path.Combine(erRoot, "IFZ.ModPack", "assets", "absent.png")), "");
+                      !File.Exists(Path.Combine(emptyRoot, "IFZ.ModPack", "modpack.json")), "");
             }
 
             // ---- config upgrade semantics (why upgrades need no manual step) ----
@@ -2849,6 +2854,7 @@ public static class Program
                   "summer=" + reachedSummer + " winter=" + reachedWinter
                   + " now=" + SolarTermPatches.Current.Name);
 
+            ModPackHud.Apply(new HudSection());
             ModPackHud.SetSolarTerm("节气 立春");
             ModPackHud.SetStatus(ModPackHud.StatusLine(true, true, 0.62f, 2));
             Check("Stage 18 HUD text composes the term and live mod state",
@@ -2857,9 +2863,19 @@ public static class Program
                   && !ModPackHud.Text.Contains("安全度") && !ModPackHud.Text.Contains("帧预算")
                   && ModPackHud.Text.Contains("\n"),
                   "text=" + ModPackHud.Text.Replace("\n", " / "));
-            Check("Stage 18 a missing PNG degrades quietly instead of throwing",
-                  ModPackHud.LoadSpriteFromPng("no-such-file.png") == null
-                  && !ModPackHud.Created, "");
+            Check("Stage 18 the native clock consumes both term and daily status from the cache",
+                  NativePanelInject.BuildAddon().Contains("节气 立春")
+                  && NativePanelInject.BuildAddon().Contains("今日 |"), "");
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = true;
+            ModPackRunner.TrackHudLifecycle();
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
+            ModPackRunner.TrackHudLifecycle();
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = true;
+            ModPackRunner.TrackHudLifecycle();
+            Check("Stage 18 entering another city in the same term restores the calendar sample",
+                  NativePanelInject.BuildAddon().Contains("立春"), NativePanelInject.BuildAddon());
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
+            ModPackRunner.TrackHudLifecycle();
 
             SolarTermPatches.RemoveAll();
             ModPackHud.RemoveAll();
@@ -3025,17 +3041,13 @@ public static class Program
                   && Math.Abs(FactionMath.DemandCost(Faction.Soldiers, fac) - 25f) < 0.001f,
                   "demand resources");
 
-            Check("Stage 20 the popup eases out, slides 26px and scales 0.96->1 without bounce",
-                  Math.Abs(HudMotion.EaseOutExpo(0f)) < 0.001f
-                  && Math.Abs(HudMotion.EaseOutExpo(1f) - 1f) < 0.001f
-                  && HudMotion.EaseOutExpo(0.5f) > 0.9f
-                  && Math.Abs(HudMotion.Slide(0f) + 26f) < 0.001f
-                  && Math.Abs(HudMotion.Slide(1f)) < 0.001f
-                  && Math.Abs(HudMotion.Scale(0f) - 0.96f) < 0.001f
-                  && Math.Abs(HudMotion.Scale(1f) - 1f) < 0.001f
-                  && HudMotion.ExitSeconds < HudMotion.EnterSeconds
-                  && new HudSection().DecisionAnimations,
-                  "enter=" + HudMotion.EnterSeconds + "s exit=" + HudMotion.ExitSeconds + "s");
+            var legacyHud = Newtonsoft.Json.JsonConvert.DeserializeObject<HudSection>(
+                "{\"ShowModStatus\":false,\"ScreenX\":5,\"FontName\":\"old\",\"DecisionAnimations\":false,\"IconPng\":\"legacy.png\"}");
+            string savedHud = Newtonsoft.Json.JsonConvert.SerializeObject(legacyHud);
+            Check("Stage 20 old UI preferences keep visibility while leaving native controls in charge",
+                  legacyHud.Enabled && !legacyHud.ShowModStatus && legacyHud.ShowSolarTerm
+                  && !savedHud.Contains("ScreenX") && !savedHud.Contains("FontName")
+                  && !savedHud.Contains("DecisionAnimations") && !savedHud.Contains("IconPng"), savedHud);
 
             FactionControl.Reset();
             DecisionPanel.Reset();
@@ -3484,38 +3496,31 @@ public static class Program
                   ModPackHud.Text.Contains("诱饵"), "");
             ModPackHud.SetDecoyLine("");
 
-            // ---------------- Stage 23: deferred HUD + load-failure safety ----------------
-            // 2026-11-14 real-game report: the HUD (and the solar-term line) appeared over the
-            // main menu / loading screen because the bootstrap fires after the FIRST scene.
-            // The HUD must wait for the game's own IsGameStarted switch.
-            ModPackConfig hudCfg = new ModPackConfig
-            {
-                Enabled = true,
-                Hud = new HudSection { Enabled = true },
-                LoadSpeed = new LoadSpeedSection { Enabled = true },
-            };
+            // ---------------- Stage 23: loading, entering and leaving a city ----------------
             ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
-            ModPackHud.SetSolarTerm("节气 立春");   // cached while no canvas exists
-            ModPackRunner.MaybeCreateHud(hudCfg);
+            ModPackHud.SetSolarTerm("节气 立春");
+            ModPackRunner.TrackHudLifecycle();
             Check("Stage 23 the HUD stays off while the game has not started",
-                  !ModPackHud.Created && ModPackHud.Text.Contains("节气 立春"),
-                  "created=" + ModPackHud.Created + " text=" + ModPackHud.Text);
+                  !NativePanelInject.Injected && ModPackHud.Text.Contains("节气 立春"), ModPackHud.Text);
             Check("Stage 23 GameStarted mirrors the game's own switch",
                   !ModPackRunner.GameStarted(), "");
             ZenjectExtensions.Installers.GameInitializer.IsGameStarted = true;
-            ModPackRunner.MaybeCreateHud(hudCfg);
+            ModPackRunner.TrackHudLifecycle();
             Check("Stage 23 starting the game applies HUD while preserving cached text",
                   ModPackRunner.GameStarted() && ModPackHud.Text.Contains("节气 立春"),
-                  "text=" + ModPackHud.Text);   // host has no uGUI: cached content survives until a canvas can be built
-            // ---- leaving a run back to the main menu must tear the HUD down ----
-            // (2026-11-15 report: the DontDestroyOnLoad root kept floating over the menu)
+                  "text=" + ModPackHud.Text);
+            ModPackHud.SetAction("布诱饵", delegate { });
+            ModPackHud.SetAction2("维修", delegate { });
+            ModPackHud.Apply(new HudSection { Enabled = false });
+            ModPackRunner.TrackHudLifecycle();
+            Check("Stage 23 disabling HUD preserves actions and hides cached summaries",
+                  ModPackHud.AvailableActions().Count == 2 && ModPackHud.Text.Length == 0
+                  && NativePanelInject.BuildAddon().Length == 0, ModPackHud.Text);
             ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
-            ModPackHud.SetSolarTerm("节气 残留");   // simulate driver text left behind
-            ModPackRunner.MaybeCreateHud(hudCfg);
-            Check("Stage 23 returning to the main menu clears cached HUD text",
-                  !ModPackHud.Created && ModPackHud.Text.Length == 0,
-                  "created=" + ModPackHud.Created + " text=" + ModPackHud.Text);
-            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
+            ModPackRunner.TrackHudLifecycle();
+            ModPackHud.Apply(new HudSection());
+            Check("Stage 23 returning to the main menu clears cached HUD text and action callbacks",
+                  ModPackHud.AvailableActions().Count == 0 && ModPackHud.Text.Length == 0, ModPackHud.Text);
 
             // ---------------- Stage 24: the parallel loader mirrors vanilla failures ----------
             // 2026-11-15, root-causing the 2026-11-14 stall: the old rewrite THREW when a tile
@@ -8181,12 +8186,8 @@ public static class Program
             MoraleBubble.Remove();
             MoraleBubble.Anchor = null;
 
-            // Stage 123: the official-UI audit. The tooltip must never accumulate old
-            // blocks, and a long status must be capped before it reaches native text.
-            string tip123 = "第 7 天 · 晴" + NativePanelInject.Sentinel + "旧状态";
-            Check("Stage 123 the previous mod block is stripped before refresh",
-                  NativePanelInject.Strip(tip123) == "第 7 天 · 晴"
-                  && NativePanelInject.Strip("第 8 天 · 阴") == "第 8 天 · 阴", "");
+            // Stage 123: verify repeat hovers on the same native trigger and cap oversized status text.
+            HudVisualRegressionTests.ClockTooltip(Check);
 
             ModPackHud.RemoveAll();
             string long123 = new string('长', 300);

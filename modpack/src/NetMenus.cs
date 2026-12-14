@@ -7,17 +7,48 @@ using HarmonyLib;
 
 namespace IFZ.ModPack
 {
+    // MenuPanelsHandler registers every MenuButton in Awake, including inactive ones.
+    // Reuse the source geometry and layout without inheriting its action or registration.
+    internal static class NativeMenuEntry
+    {
+        internal static void Size(object go, object templateTransform, out float width, out float height)
+        {
+            object bounds = NativeSkin.FindMember(templateTransform, "rect");
+            object source = NativeSkin.ComponentOf(templateTransform, "UnityEngine.UI.LayoutElement");
+            width = Dimension(bounds, source, "width", "preferredWidth", 300f);
+            height = Dimension(bounds, source, "height", "preferredHeight", 60f);
+            Type type = ReflectionUtil.FindType("UnityEngine.UI.LayoutElement");
+            if (type == null) return;
+            object layout = go.GetType().GetMethod("AddComponent", new[] { typeof(Type) })?.Invoke(go, new object[] { type });
+            NativeSkin.Set(layout, "preferredWidth", width);
+            NativeSkin.Set(layout, "preferredHeight", height);
+            if (source == null) return;
+            foreach (string key in new[] { "minWidth", "minHeight", "flexibleWidth", "flexibleHeight", "layoutPriority" })
+                NativeSkin.Set(layout, key, NativeSkin.FindMember(source, key));
+        }
+
+        private static float Dimension(object bounds, object source, string axis, string preferred, float fallback)
+        {
+            float value = NativeTypography.Number(NativeSkin.FindMember(source, preferred));
+            if (value <= 0f) value = NativeTypography.Number(NativeSkin.FindMember(bounds, axis));
+            return value > 0f ? value : fallback;
+        }
+
+        internal static object DefaultFont()
+        {
+            try
+            {
+                Type settings = ReflectionUtil.FindType("TMPro.TMP_Settings");
+                object asset = settings?.GetProperty("defaultFontAsset", BindingFlags.Public | BindingFlags.Static)?.GetValue(null, null);
+                return NativeMount.Alive(asset) ? asset : null;
+            }
+            catch (Exception) { return null; }
+        }
+    }
+
     /// <summary>
-    /// The multiplayer commands live in the game's own pause menu, not on hotkeys.
-    ///
-    /// Why: a key is invisible. You have to remember it, it collides with the game's own
-    /// bindings, and after a week nobody remembers what Alt+Q did. The pause menu is where
-    /// players already look for "do something to the session" - save, settings, quit - so
-    /// one "联机" button there replaces nine keys.
-    ///
-    /// Implementation mirrors MenuInject: clone the game's own MenuButton out of
-    /// EscMenuCanvas, rename it, and bind through MenuButton.Button.onClick. Everything is
-    /// reflection; if any type is missing the vanilla pause menu is untouched.
+    /// Colony management and multiplayer share one entry under the native pause menu.
+    /// The menu supplies the layout, canvas and artwork. The mod owns its callbacks.
     /// </summary>
     public static partial class NetMenus
     {
@@ -78,11 +109,11 @@ namespace IFZ.ModPack
         public static Action<string, int> SendChat;
 
         private static Type _menuType, _menuButtonType, _goType, _transformType, _rectType;
-        private static Type _canvasType, _imageType, _textType, _buttonType, _inputType;
+        private static Type _imageType, _textType, _buttonType, _inputType;
         private static FieldInfo _template, _menuPanel, _buttonText;
         private static FieldInfo _exitButton;   // the last row of the pause-menu column
-        private static MethodInfo _addComponent, _setParent, _instantiate;
-        private static PropertyInfo _goTransform, _buttonProp, _anchorMin, _anchorMax,
+        private static MethodInfo _addComponent, _setParent;
+        private static PropertyInfo _goTransform, _anchorMin, _anchorMax,
                                     _pivot, _sizeDelta, _anchoredPos;
 
         private static bool _bound;
@@ -154,13 +185,6 @@ namespace IFZ.ModPack
             internal string Body;
             internal int Message, Offset;
         }
-        private sealed class ChatEditState
-        {
-            internal object Input;
-            internal int Caret, Anchor, Focus;
-            internal float Expires;
-        }
-        private static ChatEditState _chatEdit;
         private const int ChatFontSize = 15;
         private const float ChatWidth = 744f, ChatHeight = 272f;
         private static object _chatPageLabel, _chatOlderButton, _chatNewerButton;
@@ -171,15 +195,11 @@ namespace IFZ.ModPack
         private static object _roomGroup;
         private static bool _roomInputSuppressed;
         private static object _pauseMount;
-        private static bool _nativeEscapeHook, _titleEscapeHook;
+        private static bool _nativeEscapeHook, _nativeChildEscapeHook, _titleEscapeHook;
         private static object _pendingClone, _pendingPanel;
-        // The clone outlives placement; keeping it separately is what stops the 3s
-        // re-inject loop that ticked 'pause menu button added' forever in the live log.
-        private static object _placedClone;
+        private static object _placedClone, _entryMenu;
         private static object _pendingAnchor;
         private static int _pendingFrames;
-        // 入口交给原生按钮了，本模块不克隆。原生那边丢了接管就自己退回来。
-        private static bool _delegated;
 
         public static bool Installed { get { return _hasButton; } }
 
@@ -221,6 +241,18 @@ namespace IFZ.ModPack
                         .GetMethod("NativeEscapePrefix", BindingFlags.Public | BindingFlags.Static)), null);
                     _nativeEscapeHook = true;
                 }
+                MethodInfo hideChild = _menuType.GetMethod("HideChildPanel", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (hideChild != null)
+                {
+                    Harmony.Patch(hideChild, new HarmonyMethod(typeof(NetMenus)
+                        .GetMethod("NativeChildEscapePrefix", BindingFlags.Public | BindingFlags.Static)), null);
+                    _nativeChildEscapeHook = true;
+                }
+                Type pauseKeyboard = ReflectionUtil.FindType("GameInput.EscMenuKeyboardController");
+                MethodInfo keyboardUpdate = pauseKeyboard?.GetMethod("KeyboardUpdate", Type.EmptyTypes);
+                if (keyboardUpdate != null)
+                    Harmony.Patch(keyboardUpdate, null, new HarmonyMethod(typeof(DecisionPanel)
+                        .GetMethod(nameof(DecisionPanel.PauseKeyboardPostfix), BindingFlags.Public | BindingFlags.Static)));
                 Type titleMenu = ReflectionUtil.FindType("UI.EscMenu.MenuCanvas");
                 MethodInfo titleEscape = titleMenu == null ? null : titleMenu.GetMethod("ChangeWindowState");
                 if (titleEscape != null)
@@ -230,11 +262,12 @@ namespace IFZ.ModPack
                     _titleEscapeHook = true;
                 }
                 InjectExisting();
-                ModPackLog.Info("pause menu hook armed（联机入口在 Esc 菜单里）");
+                ModPackLog.Info("pause menu hook armed（殖民地与联机入口在 Esc 菜单里）");
                 return 1;
             }
             catch (Exception e)
             {
+                RemoveAll();
                 ModPackLog.Warn("pause menu patch failed: " + e.Message);
                 return 0;
             }
@@ -242,33 +275,27 @@ namespace IFZ.ModPack
 
         public static void RemoveAll()
         {
+            _bound = false;
             try { Harmony.UnpatchAll(HarmonyId); }
             catch (Exception) { }
             ResetRoom();
-            if (_placedClone != null) RetireEntry(_placedClone);
-            if (_pendingClone != null && !ReferenceEquals(_pendingClone, _placedClone))
-                RetireEntry(_pendingClone);
-            _hasButton = false;
-            _placedClone = null;
-            _pendingClone = null;
-            _pendingPanel = null;
-            _pendingAnchor = null;
-            _pendingFrames = 0;
-            _nativeEscapeHook = _titleEscapeHook = false;
+            DropClone();
+            _fontAsset = null;
+            _nativeEscapeHook = _nativeChildEscapeHook = _titleEscapeHook = false;
             _chatRefreshWarned = false;
             _injectClock = _openClock = _refreshClock = 0f;
-            _scalerTried = _raycasterTried = false;
             _builtForLive = false;
-            _delegated = false;
         }
 
         internal static void ResetRoom()
         {
+            _openRevision++;
             ResetManagement();
             _tradeDialogGeneration++;
             ClearChatDraft();
             Retire(_root);
             _root = _panel = _body = _tabs = _noticeLabel = _statusLabel = _roleLabel = null;
+            _mountedMenu = null;
             _mountedInNative = false;
             _roomGroup = null;
             _roomInputSuppressed = false;
@@ -276,6 +303,7 @@ namespace IFZ.ModPack
             _tab = 0;
             _tabSig = "";
             Array.Clear(_tabLabels, 0, _tabLabels.Length);
+            Array.Clear(_tabButtons, 0, _tabButtons.Length);
             _diplomacyOwner = null;
             _tradeDetailsPage = 0;
             _scorePage = 0;
@@ -292,15 +320,29 @@ namespace IFZ.ModPack
         public static bool NativeEscapePrefix()
         {
             if (_pauseMount == null || !PanelOpen) return true;
-            Close();
+            DismissTopPage();
+            return false;
+        }
+
+        public static bool NativeChildEscapePrefix(object __instance)
+        {
+            if (!ReferenceEquals(_pauseMount, __instance) || !PanelOpen) return true;
+            DismissTopPage();
             return false;
         }
 
         public static bool TitleEscapePrefix()
         {
             if (!_mountedInNative || _pauseMount != null || !PanelOpen) return true;
-            Close();
+            DismissTopPage();
             return false;
+        }
+
+        private static void DismissTopPage()
+        {
+            if (DecisionPanel.InputBlocked) return;
+            if (_managementView == 3 && !_builtForConnecting) BackFromManagement();
+            else Close();
         }
 
         internal static void ReturnToWorld()
@@ -338,7 +380,6 @@ namespace IFZ.ModPack
                     BindingFlags.NonPublic | BindingFlags.Instance);
                 if (_template == null || _menuPanel == null || _buttonText == null) return false;
 
-                _canvasType = ReflectionUtil.FindType("UnityEngine.Canvas");
                 _imageType = ReflectionUtil.FindType("UnityEngine.UI.Image");
                 _textType = ReflectionUtil.FindType("TMPro.TextMeshProUGUI");
                 _inputType = ReflectionUtil.FindType("TMPro.TMP_InputField");
@@ -349,16 +390,6 @@ namespace IFZ.ModPack
                     BindingFlags.Public | BindingFlags.Instance);
                 _setParent = _transformType == null ? null : _transformType.GetMethod("SetParent",
                     new[] { _transformType, typeof(bool) });
-                _instantiate = null;
-                foreach (MethodInfo m in typeof(UnityEngine.Object).GetMethods(
-                             BindingFlags.Public | BindingFlags.Static))
-                    if (m.Name == "Instantiate" && m.IsGenericMethodDefinition
-                        && m.GetGenericArguments().Length == 1 && m.GetParameters().Length == 1)
-                    { _instantiate = m; break; }
-                Type btnT = _buttonType;
-                if (btnT != null)
-                    _buttonProp = _menuButtonType.GetProperty("Button",
-                        BindingFlags.Public | BindingFlags.Instance);
                 if (_rectType != null)
                 {
                     _anchorMin = _rectType.GetProperty("anchorMin");
@@ -379,6 +410,7 @@ namespace IFZ.ModPack
 
         public static void AwakePostfix(object __instance)
         {
+            if (!_bound) return;
             // Capture before the _hasButton guard: a new scene rebuilds the native menu,
             // so every Awake is a chance to refresh material destroyed by the old scene.
             try { NativeSkin.Ensure(__instance); }
@@ -395,7 +427,7 @@ namespace IFZ.ModPack
         /// <summary>For a menu that was already alive when the mod loaded.</summary>
         public static void InjectExisting()
         {
-            if (_hasButton) return;
+            if (!_bound || _hasButton) return;
             try
             {
                 object menu = FindLiveMenu();
@@ -407,57 +439,20 @@ namespace IFZ.ModPack
         /// <summary>Called from the mod's tick so a late scene still gets the button.</summary>
         public static void Tick(float dt)
         {
+            // The runner also ticks this path after a global disable. Solo play binds it separately.
+            if (!_bound) return;
             TickPlace();
-            // 原生入口和我方克隆打开的是同一个面板。原生那个位置由 prefab 决定、一定
-            // 正确，所以只要它还活着就不留克隆——否则同一个菜单里会并排两行「联机」，
-            // 而玩家数出两行的时候，通常是因为其中一行位置错了。
-            //
-            // 这里每帧收敛而不是只在注入时判断：NetPatches.Apply() 比 MenuInject.Apply()
-            // 先跑，启动那一刻原生还没接管，只看一次的话永远走不到这个分支。
-            if (MenuInject.EntryTaken)
-            {
-                if (_hasButton) DropClone();
-                if (!_delegated) ModPackLog.Info("pause menu entry delegated to the native button");
-                _delegated = true;
-                TickInput();
-                TickRefresh(dt);
-                return;
-            }
-            _delegated = false;
             TickInput();
             TickRefresh(dt);
-            // A scene change destroys the cloned button together with the old pause menu,
-            // but this flag used to survive: the new menu then got no button and the flag
-            // blocked every re-inject. Detect the dead clone and re-arm.
-            //
-            // TickPlace used to clear _pendingClone once it had placed the button, so this
-            // check looked at null and re-injected every three seconds forever.
             object live = _placedClone != null ? _placedClone : _pendingClone;
-            if (_hasButton && !NativeMount.Alive(live))
-            {
-                _hasButton = false;
-                _pendingClone = null;
-                _placedClone = null;
-                _pendingPanel = null;
-                _pendingFrames = 0;
-                _injectClock = 0f;
-            }
-            if (_hasButton)
-            {
-                return;
-            }
+            if (_hasButton && !NativeMount.Alive(live)) DropClone();
+            if (_hasButton) return;
             _injectClock += dt;
             if (_injectClock < 3f) return;
             _injectClock = 0f;
             InjectExisting();
         }
 
-        /// <summary>
-        /// 拆掉我方克隆的按钮，把入口让给原生那一份。
-        ///
-        /// 和「场景销毁导致所有权丢失」不是一回事：这里是我们主动放弃，所以两处引用
-        /// 都要看——已落地的和还在等排版的。
-        /// </summary>
         private static void DropClone()
         {
             try
@@ -467,6 +462,7 @@ namespace IFZ.ModPack
             }
             catch (Exception) { }
             _hasButton = false;
+            _entryMenu = null;
             _placedClone = null;
             _pendingClone = null;
             _pendingPanel = null;
@@ -476,7 +472,7 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
-        /// Place the clone once the pause menu has a real rect. Awake runs before layout,
+        /// Place the entry once the pause menu has a real rect. Awake runs before layout,
         /// so a coordinate computed there lands at the canvas origin.
         /// </summary>
         private static void TickPlace()
@@ -560,150 +556,50 @@ namespace IFZ.ModPack
         }
 
         private static object FindLiveMenu()
-        {
-            Type t = _menuType;
-            if (t == null) return null;
-            try
-            {
-                MethodInfo find = typeof(UnityEngine.Object).GetMethod("FindObjectOfType",
-                    BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(Type) }, null);
-                if (find != null) return find.Invoke(null, new object[] { t });
-            }
-            catch (Exception) { }
-            return null;
-        }
+        { return NativeMount.FindLive("UI.EscMenuCanvas"); }
 
         private static void AddButton(object menu)
         {
-            if (menu == null || _hasButton) return;
-            // 原生「发送反馈」按钮已经被接管成入口，位置由 prefab 决定、点击由同一套
-            // 回调分发。再克隆一个同功能的按钮只会在同一个列表里多出一行同名的项，
-            // 而克隆体的位置是我们自己算的——「挂上了却看不见」就是这么来的。
-            if (MenuInject.EntryTaken)
+            if (!NativeMount.Alive(menu)) return;
+            if (_hasButton && ReferenceEquals(menu, _entryMenu) && NativeMount.Alive(_placedClone ?? _pendingClone)) return;
+            if (_hasButton) DropClone();
+            object template = _template.GetValue(menu);
+            object panel = _menuPanel.GetValue(menu);
+            if (!NativeMount.Alive(panel)) return;
+            object templateT = NativeMount.Alive(template) ? AsTransform(GoOf(template)) : null;
+            object exit = AsTransform(GoOf(_exitButton?.GetValue(menu)));
+            object list = GetParent(templateT) ?? GetParent(exit) ?? AsTransform(panel);
+            NativeMount.Remember(menu);
+            NativeSkin.Capture(menu);
+            if (templateT == null) _hasButton = AddFallback(list);
+            else
             {
-                _delegated = true;
-                ModPackLog.Info("pause menu entry delegated to the native button");
-                return;
+                if (!ReferenceEquals(GetParent(exit), list)) exit = LowestButton(list) ?? templateT;
+                _hasButton = CreateEntry(list, templateT, exit, _buttonText.GetValue(template));
             }
-            string step = "template";
-            object clone = null;
-            try
-            {
-                object template = _template.GetValue(menu);
-                object panel = _menuPanel.GetValue(menu);
-                if (template == null) { ModPackLog.Warn("pause inject: settingsBtn is null"); return; }
-                if (panel == null) { ModPackLog.Warn("pause inject: menuPanel is null"); return; }
-                BorrowFont(_buttonText.GetValue(template));
-                // Capture the whole native look (font, button/panel sprites, tints) while
-                // the live menu is here. Our own panels then borrow these instead of
-                // drawing flat rectangles that never match the game.
-                NativeSkin.Capture(menu);
-                // settingsBtn is a MenuButton component; Instantiate needs its GameObject.
-                step = "gameObject";
-                object templateGo = GoOf(template);
-                if (templateGo == null) { ModPackLog.Warn("pause inject: no gameObject"); return; }
-                object panelT = AsTransform(panel);
-                if (panelT == null) { ModPackLog.Warn("pause inject: no panel transform"); return; }
-
-                step = "instantiate";
-                clone = Clone(templateGo);
-                if (clone == null) throw new InvalidOperationException("Instantiate returned null");
-                SetActive(clone, false);
-                object cloneT = GetTransform(clone);
-                if (cloneT == null) throw new InvalidOperationException("clone has no transform");
-                step = "parent";
-                // menuPanel is the whole left column (full screen height); settingsBtn's
-                // parent is the actual button list, which is what we want to sit under.
-                object templateT = AsTransform(templateGo);
-                object listT = ButtonParent(templateT, panelT);
-                // Leave the clone in the game's own list: the native layout component
-                // places the seven buttons, so manual coordinates can never match.
-                object hostT = listT;
-                if (_setParent != null) _setParent.Invoke(cloneT, new object[] { hostT, false });
-                SetName(clone, "IFZ.ModPack.CoopButton");
-
-                step = "component";
-                object menuBtn = FindComponent(cloneT, _menuButtonType);
-                if (menuBtn == null) throw new InvalidOperationException("clone has no MenuButton");
-                object label = _buttonText.GetValue(menuBtn);
-                step = "text";
-                SetText(label, "联机");
-
-                step = "click";
-                object unityBtn = _buttonProp == null ? null : _buttonProp.GetValue(menuBtn, null);
-                if (!BindNativeMenuClick(menuBtn)
-                    && !BindClick(unityBtn, delegate { Open(); }))
-                {
-                    throw new InvalidOperationException("pause button click binding unavailable");
-                }
-                // Defer until the list is ready; layout groups own their children, while
-                // hand-placed menus use a native anchor in the same parent space.
-                step = "layout";
-                _pendingClone = cloneT;
-                _pendingPanel = hostT;
-                _pendingAnchor = AsTransform(GoOf(_exitButton == null
-                    ? template : (_exitButton.GetValue(menu) ?? template)));
-                _pendingFrames = 0;
-                _hasButton = true;
-                ModPackLog.Info("pause menu button added: 联机");
-            }
-            catch (Exception e)
-            {
-                ModPackLog.Warn("pause button add failed at [" + step + "]: "
-                                + ModPackLog.Detail(e));
-                if (clone != null) RetireEntry(AsTransform(clone));
-                _pendingClone = _pendingPanel = _pendingAnchor = null;
-                try
-                {
-                    object anyTemplate = _template.GetValue(menu);
-                    object anyListT = null;
-                    if (anyTemplate != null)
-                        anyListT = GetParent(AsTransform(GoOf(anyTemplate)));
-                    if (anyListT == null) anyListT = AsTransform(_menuPanel.GetValue(menu));
-                    if (anyListT != null && AddFallback(anyListT)) _hasButton = true;
-                }
-                catch (Exception) { }
-            }
+            if (_hasButton) _entryMenu = menu;
         }
 
-        private static object ButtonParent(object templateTransform, object fallback)
-        {
-            return GetParent(templateTransform) ?? fallback;
-        }
-
-        private static bool BindNativeMenuClick(object menuButton)
-        {
-            if (menuButton == null) return false;
-            try
-            {
-                MethodInfo add = menuButton.GetType().GetMethod("AddClickListener");
-                if (add == null || add.GetParameters().Length != 1) return false;
-                MethodInfo handler = typeof(NetMenus).GetMethod("OnNativeCoopClick",
-                    BindingFlags.Public | BindingFlags.Static);
-                Delegate action = Delegate.CreateDelegate(add.GetParameters()[0].ParameterType, handler);
-                add.Invoke(menuButton, new object[] { action });
-                return true;
-            }
-            catch (Exception e)
-            {
-                ModPackLog.Warn("pause native click binding failed: " + ModPackLog.Detail(e));
-                return false;
-            }
-        }
-
-        public static void OnNativeCoopClick(object unused) { Open(); }
-
-        /// <summary>Plain button for when the game's own MenuButton cannot be cloned.</summary>
         private static bool AddFallback(object panelT)
+        {
+            object anchor = LowestButton(panelT);
+            object button = FindComponent(anchor, _menuButtonType);
+            return button != null && CreateEntry(panelT, anchor, anchor, _buttonText.GetValue(button));
+        }
+
+        private static bool CreateEntry(object panelT, object templateT, object anchor, object sourceText)
         {
             object go = null;
             try
             {
                 if (panelT == null || _setParent == null || _buttonType == null) return false;
+                BorrowFont(sourceText);
                 go = NewGo("IFZ.ModPack.CoopButton", panelT);
                 SetActive(go, false);
                 object t = GetTransform(go);
-                if (t == null) throw new InvalidOperationException("fallback transform unavailable");
+                if (t == null) throw new InvalidOperationException("entry transform unavailable");
+                NativeMenuEntry.Size(go, templateT, out float width, out float height);
+                Rect(go, 0, 0, width, height);
                 object img = null;
                 if (_imageType != null)
                 {
@@ -712,36 +608,37 @@ namespace IFZ.ModPack
                         SetColor(img, "color", 0.12f, 0.12f, 0.12f, 0.85f);
                     Set(img, "raycastTarget", true);
                 }
-                Rect(go, 0, 0, 300, 60);
-                object label = Text(go, "联机", 18, 0, 0, 280, 56, "Center");
+                int size = (int)Math.Min((width - 20f) / 7f, Math.Min(height * .6f, NativeTypography.FontSize(sourceText, 18f)));
+                object label = Text(go, "殖民地与联机", size, 0, 0, width - 20f, height - 4f, "Center");
                 object btn = Add(go, _buttonType);
-                if (btn == null) throw new InvalidOperationException("fallback button unavailable");
+                if (btn == null || img == null || label == null) throw new InvalidOperationException("entry button unavailable");
                 Set(btn, "targetGraphic", img);
                 if (!BindClick(btn, delegate
                 {
-                    if (NativeMount.Alive(go) && getMember(go, "activeInHierarchy") is bool active && active) Open();
-                })) throw new InvalidOperationException("fallback click binding unavailable");
-                NativeButtonState.Attach(btn, img, label);
+                    if (!ReferenceEquals(_placedClone, t) || !NativeMount.Alive(go)
+                        || !Equals(getMember(go, "activeInHierarchy"), true) || DecisionPanel.InputBlocked) return;
+                    if (NativeMount.Alive(_entryMenu)) NativeMount.Remember(_entryMenu);
+                    Open();
+                })) throw new InvalidOperationException("entry click binding unavailable");
+                NativeButtonState.AttachMenu(btn, img, label);
                 _pendingClone = t;
                 _pendingPanel = panelT;
-                _pendingAnchor = LowestButton(panelT);
+                _pendingAnchor = anchor;
                 _pendingFrames = 0;
-                MethodInfo last = t.GetType().GetMethod("SetAsLastSibling");
-                if (last != null) last.Invoke(t, null);
-                ModPackLog.Info("pause menu button added: 联机 (fallback)");
+                SetSiblingLast(t);
+                ModPackLog.Info("pause menu button added: 殖民地与联机");
                 return true;
             }
             catch (Exception e)
             {
                 if (go != null) RetireEntry(AsTransform(go));
-                ModPackLog.Warn("pause fallback failed: " + ModPackLog.Detail(e));
+                ModPackLog.Warn("pause entry failed: " + ModPackLog.Detail(e));
                 return false;
             }
         }
 
         /// <summary>
-        /// Put the clone directly under the button list, in world space. rect is relative to
-        /// the list's own pivot, so xMin/yMin are the real edges regardless of anchoring.
+        /// In a menu without a layout group, follow the final native button's anchors.
         /// </summary>
         private static bool PlaceUnderList(object cloneT, object panelT)
         {
@@ -797,7 +694,7 @@ namespace IFZ.ModPack
             Destroy(go);
         }
 
-        /// <summary>The bottom-most native MenuButton, ignoring our own clone.</summary>
+        /// <summary>The bottom-most native MenuButton in this column.</summary>
         private static object LowestButton(object columnT)
         {
             try
@@ -829,52 +726,6 @@ namespace IFZ.ModPack
                 return m == null ? null : m.Invoke(target, new object[] { arg });
             }
             catch (Exception) { return null; }
-        }
-
-        private static void SetPosition(object transform, float x, float y, float z)
-        {
-            try
-            {
-                PropertyInfo p = transform.GetType().GetProperty("position",
-                    BindingFlags.Public | BindingFlags.Instance);
-                Type v3 = ReflectionUtil.FindType("UnityEngine.Vector3");
-                if (p == null || v3 == null) return;
-                p.SetValue(transform, Activator.CreateInstance(v3, new object[] { x, y, z }), null);
-            }
-            catch (Exception e)
-            {
-                ModPackLog.Warn("pause inject: setPosition failed: " + ModPackLog.Detail(e));
-            }
-        }
-
-        private static void MoveUnder(object cloneT, object template)
-        {
-            try
-            {
-                SetSiblingLast(cloneT);
-                object parent = GetParent(cloneT);
-                if (parent != null && HasLayoutGroup(parent)) return;
-                object templateT = GetTransform(template);
-                if (templateT == null) return;
-                float h = HeightOf(templateT);
-                object pos = _anchoredPos == null ? null : _anchoredPos.GetValue(templateT, null);
-                if (pos == null || _anchoredPos == null) return;
-                _anchoredPos.SetValue(cloneT, Vec2(Comp(pos, "x"), Comp(pos, "y") - h - 8f), null);
-            }
-            catch (Exception) { }
-        }
-
-        private static float HeightOf(object rectT)
-        {
-            try
-            {
-                if (_sizeDelta == null) return 52f;
-                object v = _sizeDelta.GetValue(rectT, null);
-                if (v == null) return 52f;
-                float y = Comp(v, "y");
-                return y > 1f ? y : 52f;
-            }
-            catch (Exception) { return 52f; }
         }
 
         private static bool HasLayoutGroup(object parent)
@@ -915,44 +766,66 @@ namespace IFZ.ModPack
             catch (Exception) { return false; }
         }
 
+        private static object _mountedMenu;
+        private static int _navigationView;
+        private static int _openRevision;
+
+        private static void MenuUnavailable(bool connecting)
+        {
+            int revision = _openRevision;
+            if (connecting && Leave != null)
+            {
+                // A connecting player must still be able to leave even if the title
+                // menu was rebuilt. Never let an old popup cancel a later connection.
+                Func<bool> current = () => revision == _openRevision && ConnectionPending != null && ConnectionPending();
+                var actions = new List<KeyValuePair<string, Action>>
+                {
+                    new KeyValuePair<string, Action>("重试打开", () => { if (current()) Open(); }),
+                    new KeyValuePair<string, Action>("退出连接", () => { if (current()) Run(Leave); })
+                };
+                if (DecisionPanel.ShowActions("正在连接房间，游戏菜单暂时无法显示进度。", "连接房间", actions, null, current)) return;
+            }
+            const string reason = "游戏菜单尚未就绪，请稍后重新打开殖民地与联机。";
+            if (!DecisionPanel.ShowMessage(reason, "殖民地与联机", "返回", null)) NetPatches.PushNotice(reason, 6f);
+        }
+
         public static void Open()
         {
             if (!DecisionPanel.PresentationReady) return;
+            _openRevision++;
             bool live = IsSessionLive();
             bool connecting = ConnectionPending != null && ConnectionPending();
-            if (!live || connecting)
-            {
-                _tab = 0;
-            }
+            if (!live || connecting) _tab = 0;
+            if (!live && !connecting && _managementView == 0) _managementView = 1;
             // A scene change destroys the root while its C# reference stays non-null.
             // Without this check Open() would "reuse" a dead object and show nothing.
             if (_root != null && !NativeMount.Alive(_root)) _root = null;
             if (_root != null)
             {
-                // The panel's contents depend on whether a session is running; a panel
-                // built for one state must not be reused for the other.
-                if (_builtForLive == live && _builtForConnecting == connecting)
+                // A retained title progress view must never become a hidden gameplay page.
+                object owner = NativeMount.CurrentMenu;
+                if (_builtForLive == live && _builtForConnecting == connecting && ReferenceEquals(owner, _mountedMenu))
                 {
                     SetActive(_root, true);
                     RefreshPopupOcclusion();
                     _openClock = 0f;
                     SetSiblingLast(GetTransform(_root));
-                    if (live && !connecting && _tabSig != TabSignature())
-                        RebuildBody(_tabs == null || _builtTabsForHost != IsHost());
+                    if (!connecting && _tabSig != TabSignature()) RebuildBody(NeedsNavigation());
                     FitPanel();
                     Refresh();
                     return;
                 }
                 RememberChatDraft();
+                RememberManagementDraft();
                 Retire(_root);
                 _root = null;
                 _statusLabel = null;
                 _chatHistoryLabel = _chatInput = null;
             }
-            if (!_bound || _canvasType == null || _textType == null) return;
+            if (!_bound || _textType == null) return;
             ClearBodyBindings();
             _body = _tabs = _noticeLabel = null;
-            _scalerTried = _raycasterTried = false;
+            _messagesButton = _messagesButtonLabel = _connectionStageLabel = _colonyButton = null;
             _builtForLive = live;
             _builtForConnecting = connecting;
             try
@@ -961,31 +834,29 @@ namespace IFZ.ModPack
                 _roomGroup = null;
                 _roomInputSuppressed = false;
                 _panelTextScale = 1f;
-                // Prefer growing the game's own UI tree: parent under the live menu's
-                // panelsParent, so native canvas order/scaler/raycaster apply. Only fall
-                // back to a private overlay canvas when no native menu is available.
                 _mountedInNative = NativeMount.Mount(GetTransform(_root), _setParent, out object mountedMenu);
+                _mountedMenu = mountedMenu;
                 _pauseMount = mountedMenu != null && _menuType != null && _menuType.IsInstanceOfType(mountedMenu) ? mountedMenu : null;
                 if (!_mountedInNative)
                 {
-                    object canvas = Add(_root, _canvasType);
-                    SetEnum(canvas, "renderMode", "ScreenSpaceOverlay");
-                    Set(canvas, "sortingOrder", 2500);
-                    EnsureScaler();
-                    EnsureRaycaster();
+                    Retire(_root);
+                    _root = _panel = null;
+                    MenuUnavailable(connecting);
+                    return;
                 }
+                if (NativeMount.Alive(NativeSkin.FindMember(mountedMenu, "settingsBtn"))) NativeSkin.Ensure(mountedMenu);
                 _roomGroup = Add(_root, ReflectionUtil.FindType("UnityEngine.CanvasGroup"));
                 RefreshPopupOcclusion();
 
                 RectStretch(_root);
                 object dim = NewGo("Dim", _root);
+                RectStretch(dim);
                 if (_imageType != null)
                 {
                     object shade = Add(dim, _imageType);
-                    SetColor(shade, "color", 0.01f, 0.02f, 0.03f, 0.70f);
+                    if (!NativeSkin.SkinBackdrop(shade)) SetColor(shade, "color", 0f, 0f, 0f, .77f);
                     Set(shade, "raycastTarget", true);
                 }
-                RectStretch(dim);
                 object panel = NewGo("Panel", _root);
                 _panel = panel;
                 Rect(panel, 0f, 0f, PanelWidth, PanelHeight);
@@ -999,12 +870,13 @@ namespace IFZ.ModPack
                     }
                 }
 
-                Text(panel, "殖民地与联机", 26, -245, 321, 274, 46, "Left");
+                Heading(panel, connecting ? "连接房间" : live ? "殖民地与联机" : "殖民地管理", 24, -245, 321, 274, 46);
                 _roleLabel = Text(panel, "", 14, 275, 321, 214, 32, "Right");
                 _statusLabel = Text(panel, "", 15, 0, 272, 764, 44, "Left");
                 Rule(panel, 0f, 246f, 764f);
                 Rule(panel, 0f, -280f, 764f);
                 _noticeLabel = Text(panel, "", 13, -62, -300, 638, 28, "Left");
+                NativeSkin.SkinAccent(_noticeLabel);
                 FitPanel();
 
                 if (connecting)
@@ -1013,29 +885,17 @@ namespace IFZ.ModPack
                     Refresh(); _tabSig = TabSignature(); _openClock = 0f;
                     return;
                 }
-                // Single player sees a short explanation, not eight dead buttons.
-                if (!live)
-                {
-                    BuildFooter(panel);
-                    if (_managementView == 0) _managementView = 1;
-                    RebuildBody(true);
-                    Refresh();
-                    _tabSig = TabSignature();
-                    _openClock = 0f;
-                    return;
-                }
-
                 BuildFooter(panel);
                 RebuildBody(true);
                 Refresh();
-                _tabSig = TabSignature();
                 _openClock = 0f;
             }
             catch (Exception e)
             {
                 ModPackLog.Warn("coop panel build failed: " + ModPackLog.Detail(e));
-                Close(); Destroy(_root); _root = null;
-                NetPatches.PushNotice("联机面板暂时无法打开，请重试。", 6f);
+                Retire(_root); _root = _panel = _roomGroup = _mountedMenu = _pauseMount = null;
+                _mountedInNative = false;
+                MenuUnavailable(connecting);
             }
         }
 
@@ -1044,8 +904,9 @@ namespace IFZ.ModPack
 
         private static void BuildConnecting(object panel)
         {
-            Text(panel, "正在进入房主的城市", 22, 0, 120, 764, 42, "Left");
-            _connectionStageLabel = Text(panel, CallText(ConnectionStage, "正在连接房主"), 17, 0, 62, 764, 54, "Left");
+            Heading(panel, "连接进度", 22, 0, 120, 764, 42);
+            Rule(panel, 0, 94, 764);
+            _connectionStageLabel = Text(panel, "", 17, 0, 62, 764, 54, "Left");
             Text(panel, "世界同步完成后即可确认自己的总部。断线重连时，客机世界会暂停，直到恢复连接。",
                 15, 0, 2, 764, 60, "Left");
             Button(panel, "退出连接", -292, -336, 180, 44, delegate { ConfirmLeave(); });
@@ -1061,16 +922,18 @@ namespace IFZ.ModPack
         private static readonly int[] GuestTabs = { 0, 1, 2, 4 };
         private static bool _builtTabsForHost;
 
+        private static bool NeedsNavigation()
+        { return _tabs == null || _navigationView != _managementView || _builtTabsForHost != IsHost(); }
+
         private static void BuildTabs(object panel)
         {
             Array.Clear(_tabLabels, 0, _tabLabels.Length);
             Array.Clear(_tabButtons, 0, _tabButtons.Length);
-            if (_managementView > 0) { BuildManagementNavigation(panel); return; }
+            _navigationView = _managementView;
             _builtTabsForHost = IsHost();
+            if (_managementView > 0) { BuildManagementNavigation(panel); return; }
             int[] ids = _builtTabsForHost ? HostTabs : GuestTabs;
             if (Array.IndexOf(ids, _tab) < 0) _tab = 0;
-            Array.Clear(_tabLabels, 0, _tabLabels.Length);
-            Array.Clear(_tabButtons, 0, _tabButtons.Length);
             float step = 772f / ids.Length;
             for (int i = 0; i < ids.Length; i++)
             {
@@ -1085,6 +948,8 @@ namespace IFZ.ModPack
 
         private static void RefreshTabs()
         {
+            NativeButtonState.SetSelected(_colonyButton, _managementView == 1);
+            NativeButtonState.SetSelected(_messagesButton, _managementView == 2);
             for (int i = 0; i < _tabLabels.Length; i++)
             {
                 object label = _tabLabels[i];
@@ -1097,7 +962,7 @@ namespace IFZ.ModPack
         private static void BuildFooter(object panel)
         {
             Button(panel, "Mod 操作", -306, -336, 152, 44, WithClosedPanel(ShowModActions));
-            Button(panel, "殖民地", -152, -336, 132, 44, OpenColony);
+            _colonyButton = Button(panel, "殖民地", -152, -336, 132, 44, OpenColony);
             object unread;
             _messagesButton = Control(panel, "消息", 8, -336, 172, 44, 15, OpenMessages, false, out unread);
             _messagesButtonLabel = unread;
@@ -1116,7 +981,6 @@ namespace IFZ.ModPack
         private static void ClearBodyBindings()
         {
             ClearManagementBindings();
-            CancelChatEdit();
             _chatHistoryLabel = _chatInput = _chatSendLabel = _sendChatButton = null;
             _chatPageLabel = _chatOlderButton = _chatNewerButton = null;
             _identityLabel = _territoryLabel = _copyButton = _roomCodeLabel = null;
@@ -1131,7 +995,6 @@ namespace IFZ.ModPack
         {
             RememberChatDraft();
             RememberManagementDraft();
-            ChatEditState edit = CaptureChatEdit();
             ManagementEdit managementEdit = CaptureManagementEdit();
             ClearBodyBindings();
             if (navigation)
@@ -1146,7 +1009,6 @@ namespace IFZ.ModPack
             _body = NewGo("Room content", _panel);
             RectStretch(_body);
             BuildBody(_body);
-            RestoreChatEdit(edit);
             RestoreManagementEdit(managementEdit);
             _tabSig = TabSignature();
         }
@@ -1169,11 +1031,12 @@ namespace IFZ.ModPack
 
         private static void BuildChat(object panel)
         {
-            Text(panel, "房间聊天", 18, -247, 166, 270, 32, "Left");
+            Heading(panel, "房间聊天", 18, -247, 166, 270, 32);
             _chatPageLabel = Text(panel, "", 13, 220, 166, 108, 32, "Center");
             _chatOlderButton = SmallButton(panel, "较早", 118, 166, 88, 34, delegate { StepChatPage(1); });
             _chatNewerButton = SmallButton(panel, "较新", 326, 166, 96, 34, delegate { StepChatPage(-1); });
             Rule(panel, 0, 143, 764);
+            Section(panel, 0, -4, 764, 284);
             _chatHistoryLabel = Text(panel, "暂无消息", ChatFontSize, 0, -4, ChatWidth, ChatHeight, "TopLeft");
             _chatInput = ChatInputBox(panel, "输入消息", -66f, -178f, 632f);
             SetInput(_chatInput, _chatDraft);
@@ -1183,7 +1046,12 @@ namespace IFZ.ModPack
                 MethodInfo add = submit.GetType().GetMethod("AddListener");
                 if (add != null)
                 {
-                    Action<string> handler = delegate { SendChatDraft(); };
+                    object origin = _chatInput;
+                    Action<string> handler = delegate
+                    {
+                        if (ReferenceEquals(origin, _chatInput) && Equals(getMember(GoOf(origin), "activeInHierarchy"), true))
+                            SendChatDraft();
+                    };
                     add.Invoke(submit, new object[] { Delegate.CreateDelegate(add.GetParameters()[0].ParameterType, handler.Target, handler.Method) });
                 }
             }
@@ -1218,10 +1086,7 @@ namespace IFZ.ModPack
             if (text != null)
             {
                 SetChecked(text, "fontSize", 14f, "chat input size");
-                object font = NativeSkin.Font ?? (NativeMount.Alive(_fontAsset) ? _fontAsset : MakeTmpFont());
-                if (font != null) SetChecked(text, "font", font, "chat input font");
-                NativeSkin.SkinTextColor(text);
-                NativeSkin.SkinLabel(text);
+                ApplyFont(text);
                 Set(text, "richText", false);
                 Set(text, "enableWordWrapping", false);
                 Align(text, "Left");
@@ -1236,18 +1101,17 @@ namespace IFZ.ModPack
             if (ph != null)
             {
                 SetChecked(ph, "fontSize", 14f, "chat placeholder size");
-                object font = NativeSkin.Font ?? (NativeMount.Alive(_fontAsset) ? _fontAsset : MakeTmpFont());
-                if (font != null) SetChecked(ph, "font", font, "chat placeholder font");
+                ApplyFont(ph);
                 SetText(ph, placeholder);
                 Align(ph, "Left");
                 Set(ph, "raycastTarget", false);
-                SetColor(ph, "color", 0.69f, 0.71f, 0.68f, 1f);
-                NativeSkin.SkinLabel(ph);
+                Set(ph, "alpha", .75f);
                 Rect(phGo, 0f, 0f, w - 18f, 38f);
                 NativeTypography.Register(ph, 14f, _panelTextScale);
                 Set(input, "placeholder", ph);
             }
             SetInput(input, "");
+            NativeSkin.StyleInput(input);
             return input;
         }
 
@@ -1280,50 +1144,6 @@ namespace IFZ.ModPack
             if (NativeMount.Alive(_chatInput)) _chatDraft = ReadInput(_chatInput);
         }
 
-        private static ChatEditState CaptureChatEdit()
-        {
-            if (_tab != 4 || !PanelOpen || DecisionPanel.InputBlocked || !NativeMount.Alive(_chatInput)) return null;
-            if (_chatEdit != null && ReferenceEquals(_chatEdit.Input, _chatInput)
-                && UnityEngine.Time.unscaledTime < _chatEdit.Expires) return _chatEdit;
-            if (!Equals(getMember(_chatInput, "isFocused"), true)) return null;
-            return new ChatEditState { Caret = Convert.ToInt32(getMember(_chatInput, "caretPosition")),
-                Anchor = Convert.ToInt32(getMember(_chatInput, "selectionAnchorPosition")),
-                Focus = Convert.ToInt32(getMember(_chatInput, "selectionFocusPosition")),
-                Expires = UnityEngine.Time.unscaledTime + .5f };
-        }
-
-        private static void RestoreChatEdit(ChatEditState edit)
-        {
-            if (edit == null || _tab != 4 || !NativeMount.Alive(_chatInput)) return;
-            edit.Input = _chatInput;
-            _chatEdit = edit;
-            _chatInput.GetType().GetMethod("ActivateInputField", Type.EmptyTypes)?.Invoke(_chatInput, null);
-            TickChatEdit();
-        }
-
-        private static void TickChatEdit()
-        {
-            ChatEditState edit = _chatEdit;
-            if (edit == null) return;
-            if (_tab != 4 || !PanelOpen || DecisionPanel.InputBlocked || !ReferenceEquals(edit.Input, _chatInput)
-                || !NativeMount.Alive(edit.Input) || UnityEngine.Time.unscaledTime >= edit.Expires)
-            { CancelChatEdit(); return; }
-            // TMP activates in LateUpdate and moves the caret; restore only after that activation.
-            if (!Equals(getMember(edit.Input, "isFocused"), true)) return;
-            int length = ReadInput(edit.Input).Length;
-            Set(edit.Input, "caretPosition", Math.Max(0, Math.Min(length, edit.Caret)));
-            Set(edit.Input, "selectionAnchorPosition", Math.Max(0, Math.Min(length, edit.Anchor)));
-            Set(edit.Input, "selectionFocusPosition", Math.Max(0, Math.Min(length, edit.Focus)));
-            _chatEdit = null;
-        }
-
-        private static void CancelChatEdit()
-        {
-            ChatEditState edit = _chatEdit;
-            _chatEdit = null;
-            if (edit != null) DeactivateChatInput(edit.Input);
-        }
-
         private static void DeactivateChatInput(object input)
         {
             if (!NativeMount.Alive(input)) return;
@@ -1334,7 +1154,7 @@ namespace IFZ.ModPack
 
         public static void ClearChatDraft()
         {
-            CancelChatEdit();
+            if (_managementEdit != null && _managementEdit.Slot == ChatInputSlot) CancelManagementEdit();
             _chatDraft = "";
             _chatPendingId = 0;
             _chatSubmitted = _chatSendStatus = "";
@@ -1402,8 +1222,8 @@ namespace IFZ.ModPack
         {
             bool hosting = IsHost();
             bool hasHq = HasLocalHeadquarters();
-            Text(panel, "你的殖民地", 18, -174, 166, 416, 32, "Left");
-            Text(panel, hosting ? "邀请好友" : "本局信息", 18, 235, 166, 294, 32, "Left");
+            Heading(panel, "你的殖民地", 18, -174, 166, 416, 32);
+            Heading(panel, hosting ? "邀请好友" : "本局信息", 18, 235, 166, 294, 32);
             Rule(panel, -174, 143, 416);
             Rule(panel, 235, 143, 294);
             _identityLabel = Text(panel, "", 16, -174, 110, 416, 48, "Left");
@@ -1413,7 +1233,7 @@ namespace IFZ.ModPack
             else
                 Text(panel, "本局存档由你保存。", 14, -174, 3, 416, 40, "Left");
 
-            Text(panel, "全房任务", 17, -174, -61, 416, 32, "Left");
+            Heading(panel, "全房任务", 17, -174, -61, 416, 32);
             Rule(panel, -174, -82, 416);
             _objectiveLabel = Text(panel, "", 15, -174, -118, 416, 52, "Left");
             _contributeButton = Button(panel, "捐赠最多 10 份", -289, -174, 186, 40, CommandAction(NetCmd.Contribute, ContributeObjective));
@@ -1544,7 +1364,7 @@ namespace IFZ.ModPack
             int tab = _tab;
             int page = Math.Max(0, Math.Min(ListPages[tab], pages - 1));
             ListPages[tab] = page;
-            Text(panel, title, 18, -172, 166, 420, 32, "Left");
+            Heading(panel, title, 18, -172, 166, 420, 32);
             Rule(panel, 0, 143, 764);
             if (pages > 1)
             {
@@ -1741,7 +1561,7 @@ namespace IFZ.ModPack
             }
             List<string> keys = NetAdmin.Keys();
             int start = BuildListPager(panel, "房主管理", keys.Count);
-            Text(panel, "封禁名单", 15, -235, 117, 294, 30, "Left");
+            Heading(panel, "封禁名单", 15, -235, 117, 294, 30);
             float y = 79f;
             for (int i = start; i < keys.Count && i < start + ListPageSize; i++)
             {
@@ -1752,7 +1572,7 @@ namespace IFZ.ModPack
                 y -= 42f;
             }
             if (keys.Count == 0) Text(panel, "暂无已封禁玩家。", 14, -216, 76, 332, 36, "Left");
-            Text(panel, "房间控制", 15, 227, 117, 310, 30, "Left");
+            Heading(panel, "房间控制", 15, 227, 117, 310, 30);
             Button(panel, "模拟客机自检", 227, 73, 310, 40, WithClosedPanel(RunSelfTest));
             Text(panel, "尸潮压力 · " + NetPact.Tide.ToString("0.##") + "×",
                 14, 227, 18, 310, 30, "Left");
@@ -1772,7 +1592,7 @@ namespace IFZ.ModPack
         private static void BuildPlayerDetails(object panel, NetPeer selected, string mine)
         {
             string target = selected.Owner, fullName = EscapeRichText(selected.Name);
-            Text(panel, fullName, 16, 151, 108, 454, 68, "TopLeft");
+            NativeSkin.SkinAccent(Text(panel, fullName, 16, 151, 108, 454, 68, "TopLeft"));
             Text(panel, (target == mine ? "你" : target == "p0" ? "房主" : "玩家")
                 + " · " + (selected.Active ? "在线" : "离线"), 14, 151, 52, 454, 36, "Left");
             Text(panel, NetRegions.Line(target), 14, 151, -4, 454, 68, "TopLeft");
@@ -1846,8 +1666,11 @@ namespace IFZ.ModPack
 
         private static void Refresh()
         {
-            SetText(_roleLabel, _builtForConnecting ? "连接房间" : !_builtForLive ? "单人游戏" : IsHost() ? "房主" : "客机");
-            RefreshLine(_statusLabel, StatusLine, 15, 44f, 764f, "未连接");
+            bool solo = !_builtForLive && !_builtForConnecting;
+            SetText(_roleLabel, solo ? "单人游戏" : IsHost() ? "房主" : "客机");
+            if (solo) SetText(_statusLabel, "第 " + GameBridge.Day + " 天"
+                + (EnvironmentModel.Valid ? " · 气温 " + EnvironmentModel.Temperature.ToString("0.0") + " °C" : ""));
+            else RefreshLine(_statusLabel, StatusLine, 15, 44f, 764f, _builtForConnecting ? "正在连接房主" : "");
             RefreshFeedback();
             RefreshManagement();
             if (!_builtForLive || _builtForConnecting) return;
@@ -2006,35 +1829,27 @@ namespace IFZ.ModPack
         public static void Close()
         {
             RememberManagementDraft();
+            RememberChatDraft();
             CancelManagementEdit();
             DeactivateManagementInputs();
-            RememberChatDraft();
-            CancelChatEdit();
             if (_root == null) return;
             SetActive(_root, false);
         }
 
         private static void TickInput()
         {
+            if (!PanelOpen) return;
+            bool blocked = DecisionPanel.InputBlocked;
+            if (blocked) TickManagementEdit();
             RefreshPopupOcclusion();
-            TickChatEdit();
-            TickManagementEdit();
-            if (DecisionPanel.InputBlocked)
-            {
-                if (PanelOpen && Equals(getMember(_chatInput, "isFocused"), true))
-                {
-                    RememberChatDraft();
-                    DeactivateChatInput(_chatInput);
-                }
-                return;
-            }
-            if (!PanelOpen
-                || (_mountedInNative && (_pauseMount != null ? _nativeEscapeHook : _titleEscapeHook))) return;
+            if (blocked) return;
+            if (_managementEdit != null) TickManagementEdit();
+            if (_mountedInNative && (_pauseMount != null ? _nativeEscapeHook || _nativeChildEscapeHook : _titleEscapeHook)) return;
             _openClock += UnityEngine.Time.unscaledDeltaTime;
             if (_openClock < 0.2f) return;
             try
             {
-                if (UnityEngine.Input.GetKeyDown(UnityEngine.KeyCode.Escape)) Close();
+                if (UnityEngine.Input.GetKeyDown(UnityEngine.KeyCode.Escape)) DismissTopPage();
             }
             catch (Exception) { }
         }
@@ -2050,33 +1865,6 @@ namespace IFZ.ModPack
             Set(_roomGroup, "blocksRaycasts", !blocked);
         }
 
-        private static bool _scalerTried, _raycasterTried;
-
-        private static void EnsureScaler()
-        {
-            if (_scalerTried) return;
-            _scalerTried = true;
-            try
-            {
-                Type t = ReflectionUtil.FindType("UnityEngine.UI.CanvasScaler");
-                object s = Add(_root, t);
-                if (s == null) return;
-                SetEnum(s, "uiScaleMode", "ScaleWithScreenSize");
-                SetEnum(s, "screenMatchMode", "Expand");
-                Set(s, "referenceResolution", Vec2(1920f, 1080f));
-                Set(s, "matchWidthOrHeight", 0.5f);
-            }
-            catch (Exception) { }
-        }
-
-        private static void EnsureRaycaster()
-        {
-            if (_raycasterTried) return;
-            _raycasterTried = true;
-            try { Add(_root, ReflectionUtil.FindType("UnityEngine.UI.GraphicRaycaster")); }
-            catch (Exception) { }
-        }
-
         private static void RectStretch(object go)
         {
             object transform = GetTransform(go);
@@ -2088,32 +1876,6 @@ namespace IFZ.ModPack
         }
 
         // -------------------------------------------------------------- primitives
-
-        private static object Clone(object go)
-        {
-            try
-            {
-                if (_instantiate != null && go != null)
-                {
-                    object clone = _instantiate.IsGenericMethodDefinition
-                        ? _instantiate.MakeGenericMethod(_goType).Invoke(null, new object[] { go })
-                        : _instantiate.Invoke(null, new object[] { go });
-                    if (clone != null) return clone;
-                }
-            }
-            catch (Exception e)
-            {
-                ModPackLog.Warn("pause inject: Instantiate failed: " + ModPackLog.Detail(e));
-            }
-            try
-            {
-                Type objType = ReflectionUtil.FindType("UnityEngine.Object");
-                MethodInfo plain = objType == null ? null : objType.GetMethod("Instantiate",
-                    BindingFlags.Public | BindingFlags.Static, null, new[] { objType }, null);
-                return plain == null || go == null ? null : plain.Invoke(null, new object[] { go });
-            }
-            catch (Exception) { return null; }
-        }
 
         /// <summary>The GameObject behind a component (property in Unity, field in stubs).</summary>
         private static object GoOf(object component)
@@ -2155,6 +1917,7 @@ namespace IFZ.ModPack
 
         private static object GetParent(object transform)
         {
+            if (transform == null) return null;
             try
             {
                 PropertyInfo p = transform.GetType().GetProperty("parent");
@@ -2244,16 +2007,8 @@ namespace IFZ.ModPack
             // TMP fontSize is a float. MenuInject already cast here; this panel did not,
             // so every label kept the default size and the log said "did not take".
             SetChecked(txt, "fontSize", (float)size, "label size");
-            // TMP needs a TMP_FontAsset; a raw UnityEngine.Font silently does nothing and
-            // every Chinese glyph comes out as a box. Prefer the game's own font asset,
-            // borrowed off a native MenuButton at bind time, over an OS-font rebuild.
-            object font = NativeSkin.Font ?? (NativeMount.Alive(_fontAsset) ? _fontAsset : MakeTmpFont());
-            if (font == null)
-                ModPackLog.Warn("ui: no TMP font asset - CJK will render as boxes");
-            else
-                SetChecked(txt, "font", font, "label font");
-            NativeSkin.SkinTextColor(txt);
-            NativeSkin.SkinLabel(txt);
+            ApplyFont(txt);
+            Set(txt, "richText", false);
             SetEnum(txt, "overflowMode", "Ellipsis");
             Set(txt, "raycastTarget", false);
             if (align != null) Align(txt, align);
@@ -2311,23 +2066,14 @@ namespace IFZ.ModPack
             catch (Exception) { }
         }
 
-        private static object MakeTmpFont()
+        private static void ApplyFont(object txt)
         {
-            try
+            if (!NativeSkin.SkinLabel(txt))
             {
-                Type assetType = ReflectionUtil.FindType("TMPro.TMP_FontAsset");
-                Type fontType = ReflectionUtil.FindType("UnityEngine.Font");
-                if (assetType == null || fontType == null) return null;
-                MethodInfo create = assetType.GetMethod("CreateFontAsset",
-                    BindingFlags.Public | BindingFlags.Static, null, new[] { fontType }, null);
-                if (create == null) return null;
-                object osFont = Font();
-                if (osFont == null) return null;
-                object asset = create.Invoke(null, new object[] { osFont });
-                if (asset != null) _fontAsset = asset;
-                return asset;
+                object font = NativeMount.Alive(_fontAsset) ? _fontAsset : NativeMenuEntry.DefaultFont();
+                if (font != null) SetChecked(txt, "font", font, "label font");
             }
-            catch (Exception) { return null; }
+            NativeSkin.SkinTextColor(txt);
         }
 
         private static object getMember(object target, string member)
@@ -2363,17 +2109,19 @@ namespace IFZ.ModPack
             return ok;
         }
 
-        private static object Font()
+        private static void Heading(object parent, string content, int size, float x, float y, float width, float height)
         {
-            try
-            {
-                Type fontType = ReflectionUtil.FindType("UnityEngine.Font");
-                MethodInfo create = fontType == null ? null : fontType.GetMethod(
-                    "CreateDynamicFontFromOSFont", BindingFlags.Public | BindingFlags.Static,
-                    null, new Type[] { typeof(string), typeof(int) }, null);
-                return create == null ? null : create.Invoke(null, new object[] { "Microsoft YaHei", 18 });
-            }
-            catch (Exception) { return null; }
+            NativeSkin.SkinAccent(Text(parent, content, size, x, y, width, height, "Left"));
+        }
+
+        private static void Section(object parent, float x, float y, float width, float height, bool selected = false)
+        {
+            if (_imageType == null) return;
+            object go = NewGo("Section", parent);
+            Rect(go, x, y, width, height);
+            object image = Add(go, _imageType);
+            if (!NativeSkin.SkinSection(image, selected)) SetColor(image, "color", .14f, .16f, .17f, 1f);
+            Set(image, "raycastTarget", false);
         }
 
         private static void Rule(object parent, float x, float y, float width)
@@ -2382,7 +2130,7 @@ namespace IFZ.ModPack
             object go = NewGo("Divider", parent);
             Rect(go, x, y, width, 1f);
             object image = Add(go, _imageType);
-            SetColor(image, "color", 0.58f, 0.58f, 0.53f, 0.28f);
+            if (!NativeSkin.SkinDivider(image)) SetColor(image, "color", .31f, .34f, .34f, .7f);
             Set(image, "raycastTarget", false);
         }
 
@@ -2408,7 +2156,9 @@ namespace IFZ.ModPack
             {
                 _panelTextScale = scale;
                 NativeTypography.Apply(_root, _textType, scale, _buttonType);
-                if (NativeMount.Alive(_body) && _builtForLive && !_builtForConnecting) RebuildBody(false);
+                // Only these pages shorten text at build time. Keep live inputs on the other pages.
+                if (NativeMount.Alive(_body) && (_managementView == 2 || (_managementView == 0 && _tab == 1)))
+                    RebuildBody(false);
                 Refresh();
             }
         }
@@ -2454,7 +2204,8 @@ namespace IFZ.ModPack
                 Set(btn, "targetGraphic", image);
                 bool wired = onClick != null && BindClick(btn, delegate
                 {
-                    if (!NativeMount.Alive(go) || getMember(go, "activeInHierarchy") is bool active && !active) return;
+                    if (DecisionPanel.InputBlocked || !NativeMount.Alive(go)
+                        || getMember(go, "activeInHierarchy") is bool active && !active) return;
                     int revision = _feedbackRevision;
                     if (!Run(onClick) && revision == _feedbackRevision) ShowRoomFeedback("操作未提交，请重试。");
                 });
@@ -2513,6 +2264,8 @@ namespace IFZ.ModPack
                 { SignaturePart(s, choice.Key); SignaturePart(s, choice.Label); s.Append('|').Append(choice.Enabled); }
             }
             if (_managementView == 4)
+            {
+                s.Append('|').Append(_recoveryGeneration);
                 foreach (string owner in NetPeerRegistry.UnlinkedColonies())
                 {
                     SignaturePart(s, owner); SignaturePart(s, NetPeerRegistry.NameOf(owner));
@@ -2520,6 +2273,7 @@ namespace IFZ.ModPack
                     s.Append('|').Append(home != null);
                     if (home != null) s.Append('|').Append(home.X).Append('|').Append(home.Z);
                 }
+            }
             if (_managementView > 0) return s.ToString();
             string mine = MySeat == null ? null : MySeat();
             SignaturePart(s, mine);
@@ -2563,7 +2317,7 @@ namespace IFZ.ModPack
         private static void RebuildPanel()
         {
             if (!PanelOpen || (!_builtForLive && _managementView == 0) || _builtForConnecting) return;
-            RebuildBody(_tabs == null || _builtTabsForHost != IsHost());
+            RebuildBody(NeedsNavigation());
             Refresh();
         }
 

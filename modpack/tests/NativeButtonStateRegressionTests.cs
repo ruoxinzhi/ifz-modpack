@@ -18,6 +18,8 @@ internal static class NativeButtonStateRegressionTests
     internal sealed class Transform
     {
         public Go gameObject; public Transform parent; public Rect rect = new Rect();
+        public Transform background;
+        public Transform Find(string path) { return path == "BackgroundMenuPanel" ? background : null; }
         public object GetComponent(Type type) { return gameObject.GetComponent(type); }
     }
     internal sealed class Go : UnityEngine.Object
@@ -46,7 +48,7 @@ internal static class NativeButtonStateRegressionTests
     }
     internal sealed class ClickEvent { public int Calls; public void Invoke() { Calls++; } }
     internal enum Transition { None, ColorTint }
-    internal struct Colors { public Tint pressedColor; }
+    internal struct Colors { public Tint normalColor, highlightedColor, pressedColor, disabledColor; public float colorMultiplier; }
     internal sealed class Button : Part
     {
         public object targetGraphic; public bool interactable = true;
@@ -78,7 +80,12 @@ internal static class NativeButtonStateRegressionTests
         public Tint activeColor = NormalText, deactiveColor = DisabledText;
         public Tint highlightColor = HighlightBackground, highlightTextColor = White;
     }
-    internal sealed class Menu { public MenuButton settingsBtn; }
+    internal sealed class Menu { public MenuButton settingsBtn; public object _decisionPopupController, _bugReportWindow, _loadWindow; }
+    internal sealed class EditField
+    {
+        public Image targetGraphic; public Label textComponent = new Label(), placeholder = new Label();
+        public string text; public int characterLimit, caretWidth; public object onValueChanged = new object();
+    }
     private static readonly Tint White = new Tint(1, 1, 1, 1);
     private static readonly Tint NormalText = new Tint(.70f, .70f, .70f, 1);
     private static readonly Tint DisabledText = new Tint(.29f, .29f, .29f, 1);
@@ -103,6 +110,7 @@ internal static class NativeButtonStateRegressionTests
             types["UnityEngine.EventSystems.EventTrigger"] = typeof(UnityTrigger);
             typeof(ReflectionUtil).GetField("_assemblyCount", Hidden).SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
             Capture(check);
+            NativePalette(check);
             States(check);
         }
         finally
@@ -112,6 +120,68 @@ internal static class NativeButtonStateRegressionTests
             typeof(ReflectionUtil).GetField("_assemblyCount", Hidden).SetValue(null, count);
             UnityEngine.Time.unscaledTime = oldTime;
         }
+    }
+
+    private static void NativePalette(Action<string, bool, string> check)
+    {
+        Menu menu = Source(out Sprite panel, out object material);
+        ((Image)menu.settingsBtn.Button.targetGraphic).sprite = null;
+        var native = new Button { targetGraphic = new Image(), colors = new Colors {
+            normalColor = new Tint(.184f, .235f, .243f, 1f), highlightedColor = HighlightBackground,
+            pressedColor = NormalText, disabledColor = DisabledText, colorMultiplier = 1f } };
+        var template = new { button = native, label = new Label { font = new object(), fontSharedMaterial = material } };
+        menu._decisionPopupController = new { decisionPopupWindow = new { buttonPrefab = template } };
+        var field = new EditField { targetGraphic = new Image { sprite = new Sprite(), color = HighlightBackground },
+            text = "Native draft", characterLimit = 90, caretWidth = 3,
+            textComponent = new Label { font = new object(), fontSharedMaterial = new object(), color = NormalText } };
+        menu._bugReportWindow = new { titleInputField = field };
+        var load = new Go(); var background = new Go();
+        load.transform.background = background.transform;
+        var window = (Image)background.AddComponent(typeof(Image)); window.sprite = new Sprite();
+        menu._loadWindow = load;
+        NativeSkin.Capture(menu);
+        var panelImage = (Image)new Go().AddComponent(typeof(Image));
+        check("Native skin: the load window background takes priority over the menu column",
+            NativeSkin.SkinPanelImage(panelImage) && ReferenceEquals(panelImage.sprite, window.sprite)
+            && panelImage.type == ImageKind.Sliced, "the load window supplies the nine-sliced border");
+        var go = new Go(); var image = (Image)go.AddComponent(typeof(Image));
+        var label = (Label)go.AddComponent(typeof(Label)); var button = (Button)go.AddComponent(typeof(Button));
+        button.targetGraphic = image;
+        bool styled = NativeSkin.SkinButtonImage(image);
+        NativeButtonState.AttachMenu(button, image, label);
+        menu.settingsBtn._initColor = White;
+        NativeSkin.Ensure(menu);
+        NativeSkin.SkinButtonImage(image);
+        check("Native skin: a flat menu image retains the initialized tint across repeated opens",
+            styled && !NativeSkin.HasButtonSprite && Same(image.color, NormalBackground) && image.raycastTarget,
+            "no sprite is the standard native settings button, not a reason to sample again");
+        image.sprite = panel;
+        NativeButtonState.Attach(button, image, label);
+        var trigger = (Trigger)go.GetComponent(typeof(Trigger));
+        bool normal = Same(image.color, native.colors.normalColor) && image.sprite == null && ReferenceEquals(label.font, template.label.font);
+        trigger.OnPointerEnterAction(new Pointer()); bool hover = Same(image.color, native.colors.highlightedColor);
+        trigger.OnPointerDownAction(new Pointer()); bool pressed = Same(image.color, native.colors.pressedColor);
+        NativeButtonState.SetEnabled(button, false);
+        check("Native skin: dialog buttons use the complete native tint states without copying commands",
+            normal && hover && pressed && Same(image.color, native.colors.disabledColor) && native.interactable && native.onClick.Calls == 0,
+            "a white prefab image relies on the native ColorBlock");
+        NativeButtonState.SetEnabled(button, true);
+        var local = new Button { targetGraphic = new Image(), colors = new Colors { normalColor = NormalText, colorMultiplier = 1f } };
+        NativeButtonState.BindLocal(button, image, label, local);
+        bool flat = Same(image.color, NormalText);
+        ((Image)local.targetGraphic).sprite = new Sprite { border = new Border { x = 0, y = 0, z = 0, w = 0 } };
+        NativeButtonState.BindLocal(button, image, label, local);
+        check("Native skin: local answer buttons accept flat tints and exclude command icons",
+            flat && image.sprite == null && Same(image.color, native.colors.normalColor), "icons cannot stretch over a label");
+        var edit = new EditField { text = "Room name", characterLimit = 18, targetGraphic = image };
+        object listeners = edit.onValueChanged;
+        NativeSkin.SkinInputImage(image); NativeSkin.StyleInput(edit);
+        check("Native skin: native input graphics, font and caret never import the source draft or listeners",
+            ReferenceEquals(image.sprite, field.targetGraphic.sprite) && !ReferenceEquals(image.sprite, panel)
+            && Same(image.color, HighlightBackground) && ReferenceEquals(edit.textComponent.font, field.textComponent.font)
+            && ReferenceEquals(edit.textComponent.fontSharedMaterial, field.textComponent.fontSharedMaterial)
+            && edit.caretWidth == 3 && edit.characterLimit == 18 && edit.text == "Room name" && field.text == "Native draft"
+            && ReferenceEquals(listeners, edit.onValueChanged), "both fields keep their own limits and callbacks");
     }
 
     private static Menu Source(out Sprite panel, out object material)

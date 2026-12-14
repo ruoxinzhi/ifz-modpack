@@ -1111,14 +1111,7 @@
   "Hud": {
     "Enabled": true,
     "ShowSolarTerm": true,
-    "ShowModStatus": true,
-    "ScreenX": 12.0,
-    "ScreenY": 12.0,
-    "Width": 430.0,
-    "Height": 56.0,
-    "FontName": "Microsoft YaHei",
-    "FontSize": 15,
-    "IconPng": "solar-term.png"
+    "ShowModStatus": true
   },
   "Update": {
     "Enabled": true,

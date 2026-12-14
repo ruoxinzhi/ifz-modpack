@@ -27,6 +27,7 @@ namespace IFZ.ModPack
             public readonly List<Geometry> Rectangles = new List<Geometry>();
         }
         private static readonly List<Entry> Entries = new List<Entry>();
+        private static WeakReference _waitingPanel;
 
         public static int Install()
         {
@@ -47,16 +48,33 @@ namespace IFZ.ModPack
 
         public static void ResetPrefix(object __instance)
         {
+            if (_waitingPanel != null && ReferenceEquals(_waitingPanel.Target, __instance)) _waitingPanel = null;
             for (int i = Entries.Count - 1; i >= 0; i--)
                 if (!GameBridge.Alive(Entries[i].Panel) || ReferenceEquals(Entries[i].Panel, __instance))
                 { Restore(Entries[i]); Entries.RemoveAt(i); }
         }
 
+        internal static void ReportReady()
+        {
+            if (_waitingPanel == null || NetEnding.Running) return;
+            object panel = _waitingPanel.Target;
+            _waitingPanel = null;
+            if (!GameBridge.Alive(panel) || Equals(GameBridge.Member(GameBridge.Member(panel, "gameObject"), "activeInHierarchy"), false)) return;
+            try { SummaryPostfix(panel); }
+            catch (Exception e) { ModPackLog.Warn("late native settlement report: " + ModPackLog.Detail(e)); }
+        }
+
         public static void SummaryPostfix(object __instance)
         {
-            if (NetEnding.Running || NetMenus.SessionActive == null || !NetMenus.SessionActive()
-                || NetMenus.ShowEnding == null)
+            if (NetMenus.SessionActive == null || !NetMenus.SessionActive() || NetMenus.ShowEnding == null)
             { ResetPrefix(__instance); return; }
+            // A guest can reach the native statistics page before the host's final report.
+            if (NetEnding.Running)
+            {
+                ResetPrefix(__instance);
+                _waitingPanel = new WeakReference(__instance);
+                return;
+            }
             foreach (Entry existing in Entries)
                 if (ReferenceEquals(existing.Panel, __instance)) { Show(existing.Button); return; }
             // The native next-page action is hidden on the statistics page. Feedback,
@@ -77,6 +95,7 @@ namespace IFZ.ModPack
                 MethodInfo add = replacement.GetType().GetMethod("AddListener");
                 Action report = delegate
                 {
+                    if (!Entries.Contains(entry)) return;
                     Action open = NetMenus.ShowEnding;
                     if (NetEnding.Running || open == null || NetMenus.SessionActive == null || !NetMenus.SessionActive())
                     { ResetPrefix(entry.Panel); return; }
@@ -210,6 +229,7 @@ namespace IFZ.ModPack
 
         public static void ResetBindings()
         {
+            _waitingPanel = null;
             foreach (Entry entry in Entries) Restore(entry);
             Entries.Clear();
         }

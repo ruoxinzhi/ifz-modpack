@@ -20,7 +20,7 @@ internal static class UiRecoveryRectificationRegressionTests
             NetMenus.ResetRoom(); NativeMount.Reset();
             typeof(UiArtAuditRegressionTests).GetMethod("Bind", Flags).Invoke(null, new object[] { typeof(NetMenus) });
             typeof(NetMenus).GetField("_bound", Flags).SetValue(null, true);
-            typeof(NetMenus).GetField("_canvasType", Flags).SetValue(null, typeof(Canvas));
+            RememberPauseMenu();
             NetPeerRegistry.RestoreHistory(null, Enumerable.Range(0, 5000).Select(i => "p" + i).ToArray());
             NetPeerRegistry.StartHost("Host", "ui-recovery-host");
             NetMenus.SessionActive = () => true; NetMenus.Hosting = () => true;

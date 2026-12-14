@@ -10,6 +10,7 @@ namespace IFZ.ModPack
     public sealed class NativeButtonState : MonoBehaviour
     {
         private object _host, _button, _image, _label, _normalImage, _normalText, _trigger;
+        private NativeSkin.ButtonLook _look;
         private bool _hovered, _pressed, _focused, _selected, _primary;
         private object _pointerTarget, _pressedTarget;
         private int _releasedFrame = -1;
@@ -21,12 +22,28 @@ namespace IFZ.ModPack
         public static NativeButtonState Attach(object button, object image, object label,
                                                 bool selected = false, bool primary = false)
         {
+            return Bind(button, image, label, selected, primary, NativeSkin.ContentButton(null));
+        }
+
+        internal static NativeButtonState AttachMenu(object button, object image, object label)
+        {
+            return Bind(button, image, label, false, false, null);
+        }
+
+        internal static NativeButtonState BindLocal(object button, object image, object label, object sourceButton)
+        {
+            return Bind(button, image, label, false, false, NativeSkin.ContentButton(sourceButton));
+        }
+
+        private static NativeButtonState Bind(object button, object image, object label,
+                                               bool selected, bool primary, NativeSkin.ButtonLook look)
+        {
             object host = NativeSkin.FindMember(button, "gameObject");
             if (!NativeMount.Alive(host)) return null;
             var state = Component(host, typeof(NativeButtonState)) as NativeButtonState;
             if (state == null) state = Add(host, typeof(NativeButtonState)) as NativeButtonState;
             if (state == null) return null;
-            state.Initialize(host, button, image, label, selected, primary);
+            state.Initialize(host, button, image, label, selected, primary, look);
             return state;
         }
 
@@ -38,20 +55,17 @@ namespace IFZ.ModPack
                 NativeSkin.Set(buttonOrGo, "interactable", enabled);
                 return;
             }
-            bool changed = !Equals(NativeSkin.FindMember(state._button, "interactable"), enabled);
+            if (Equals(NativeSkin.FindMember(state._button, "interactable"), enabled)) return;
             NativeSkin.Set(state._button, "interactable", enabled);
-            if (changed)
-            {
-                state._hovered = state._pressed = state._focused = false;
-                state._submitUntil = 0f;
-            }
+            state._hovered = state._pressed = state._focused = false;
+            state._submitUntil = 0f;
             state.Refresh();
         }
 
         public static void SetSelected(object buttonOrGo, bool selected)
         {
             NativeButtonState state = Resolve(buttonOrGo);
-            if (state == null) return;
+            if (state == null || state._selected == selected) return;
             state._selected = selected;
             state.Refresh();
         }
@@ -78,15 +92,22 @@ namespace IFZ.ModPack
             return NativeMount.Alive(host) ? Component(host, typeof(NativeButtonState)) as NativeButtonState : null;
         }
 
-        private void Initialize(object host, object button, object image, object label, bool selected, bool primary)
+        private void Initialize(object host, object button, object image, object label, bool selected, bool primary,
+                                NativeSkin.ButtonLook look)
         {
             bool first = _button == null;
+            bool rebound = first || !ReferenceEquals(_image, image) || !ReferenceEquals(_label, label) || !ReferenceEquals(_look, look);
             _host = host; _button = button; _image = image; _label = label;
             _selected = selected; _primary = primary;
-            if (first)
+            if (rebound)
             {
+                _look = look;
+                _look?.Bind(image, label);
                 _normalImage = NativeSkin.FindMember(image, "color");
                 _normalText = NativeSkin.FindMember(label, "color");
+            }
+            if (first)
+            {
                 Type triggerType = ReflectionUtil.FindType("UITools.EventTriggerComponent");
                 _trigger = triggerType == null ? null : Component(host, triggerType) ?? Add(host, triggerType);
                 Listen("OnPointerEnterAction", nameof(PointerEnter));
@@ -95,7 +116,10 @@ namespace IFZ.ModPack
                 Listen("OnPointerUpAction", nameof(PointerUp));
                 ListenToKeyboard();
                 // This component writes absolute native colors, not multiplicative ColorBlock tints.
-                if (_trigger != null) NativeSkin.SetEnum(button, "transition", "None");
+                if (_listeners.Count == 4) NativeSkin.SetEnum(button, "transition", "None");
+                Type audio = ReflectionUtil.FindType("Audio.StaticAudioButtonPlayer");
+                if (audio != null && Component(host, audio) == null &&
+                    ReferenceEquals(button, NativeSkin.ComponentOf(host, "UnityEngine.UI.Button"))) Add(host, audio);
             }
             Refresh();
         }
@@ -143,7 +167,7 @@ namespace IFZ.ModPack
             if (!NativeMount.Alive(_host) || _button == null) return;
             bool enabled = !Equals(NativeSkin.FindMember(_button, "interactable"), false);
             NativeSkin.ApplyButtonState(_image, _label, _normalImage, _normalText,
-                enabled, _hovered || _focused, _pressed || _submitUntil > 0f, _selected, _primary);
+                enabled, _hovered || _focused, _pressed || _submitUntil > 0f, _selected, _primary, _look);
         }
 
         private bool CanHighlight()
@@ -181,6 +205,8 @@ namespace IFZ.ModPack
             if (_keyboardEvents != null)
                 foreach (object entry in _keyboardEntries) _keyboardEvents.Remove(entry);
             _keyboardEntries.Clear(); _keyboardEvents = null;
+            _look = null;
+            _pressedTarget = _pointerTarget = null;
             _host = _button = _image = _label = _normalImage = _normalText = _trigger = null;
         }
 

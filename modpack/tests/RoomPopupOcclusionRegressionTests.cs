@@ -45,16 +45,24 @@ internal static class RoomPopupOcclusionRegressionTests
             Set(typeof(DecisionPanel), "_popupShow", popup.GetType().GetMethod("Show"));
             Set(typeof(DecisionPanel), "_settingsText", typeof(NativeDialogOverhaulRegressionTests.Button).GetMethod("SetText"));
             Set(typeof(DecisionPanel), "_settingsAction", typeof(NativeDialogOverhaulRegressionTests.Button).GetMethod("SetAction"));
-            Set(typeof(NetMenus), "_bound", true); Set(typeof(NetMenus), "_canvasType", typeof(Canvas));
+            Set(typeof(NetMenus), "_bound", true);
             Set(typeof(NetMenus), "_root", null); Set(typeof(NetMenus), "_tab", 4); Set(typeof(NetMenus), "_chatDraft", "");
             NetMenus.SessionActive = () => true; NetMenus.Hosting = () => true; NetMenus.ConnectionPending = () => false;
             NetMenus.MySeat = () => "p0"; NetMenus.ChatHistory = () => new string[0]; NetMenus.StatusLine = () => "房间正常";
             UiGo.All.Clear(); NetMenus.Open();
+            check("Room popup: a missing native owner leaves no floating room",
+                Get("_root") == null && !NetMenus.PanelOpen && !UiGo.All.Any(go => go.activeInHierarchy)
+                    && popup.Open && popup.Press("返回"),
+                "a missing native menu must leave the game's visible layers and input alone");
+            DecisionPanel.Reset();
+            UiRect surface = RememberPauseMenu();
+            NetMenus.Open();
             var root = Get("_root") as UiGo;
-            var canvas = root?.GetComponent(typeof(Canvas)) as Canvas;
-            check("Room popup: production fallback creates the private canvas that can cover the native popup",
-                canvas != null && canvas.sortingOrder > 12 && !Equals(Get("_mountedInNative"), true) && NetMenus.PanelOpen,
-                "installed native DecisionPopupCanvas uses sortingOrder 12; room fallback uses 2500");
+            check("Room popup: a recovered native owner mounts the room without a private canvas",
+                NetMenus.PanelOpen && Equals(Get("_mountedInNative"), true) && ReferenceEquals(root?.transform.parent, surface)
+                    && root.GetComponent(typeof(Canvas)) == null && root.GetComponent(typeof(Scaler)) == null
+                    && root.GetComponent(typeof(Raycaster)) == null,
+                "the room inherits sorting and hit testing from the native menu as soon as it is available");
             var input = Get("_chatInput") as Input;
             if (root == null || input == null) throw new InvalidOperationException("production room/chat build failed");
             input.text = "通知关闭后继续编辑"; input.isFocused = true;
@@ -85,6 +93,30 @@ internal static class RoomPopupOcclusionRegressionTests
             popup.ResetPopup(); TickInput();
             check("Room popup: external dismissal also restores room interaction",
                 NetMenus.PanelOpen && Visible(group), "the native window need not close through a mod callback");
+
+            NetMenus.ResetRoom(); NativeMount.Reset();
+            bool connecting = true;
+            int left = 0;
+            NetMenus.SessionActive = NetMenus.Hosting = () => false;
+            NetMenus.ConnectionPending = () => connecting;
+            NetMenus.Leave = () => { left++; connecting = false; };
+            NetMenus.Open();
+            bool offered = popup.Open && popup.Find("重试打开") != null && !NetMenus.PanelOpen;
+            bool exited = popup.Press("退出连接");
+            check("Room popup: a missing connection menu still offers a native exit",
+                offered && exited && !connecting && left == 1 && !NetMenus.PanelOpen,
+                "the player can leave a pending connection before the menu returns");
+            connecting = true;
+            NetMenus.Open();
+            var stale = popup.Find("退出连接");
+            UiRect restored = RememberPauseMenu();
+            bool retried = popup.Press("重试打开");
+            stale?.Click();
+            check("Room popup: retry restores connection progress and retires the old exit action",
+                retried && stale != null && left == 1 && connecting && NetMenus.PanelOpen
+                    && ReferenceEquals((Get("_root") as UiGo)?.transform.parent, restored)
+                    && UiGo.All.Any(go => go.activeInHierarchy && go.GetComponent(typeof(Label)) is Label label && label.text == "退出连接"),
+                "a stale exit must not close the restored connection");
         }
         finally
         {

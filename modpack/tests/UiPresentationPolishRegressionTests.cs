@@ -52,7 +52,7 @@ internal static class UiPresentationPolishRegressionTests
             NetMenus.Hosting = () => true; NetMenus.SessionActive = () => true; NetMenus.ConnectionPending = () => false;
             NetMenus.MySeat = () => host.Owner; NetMenus.RoomCode = () => "ABC234";
             NetMenus.StatusLine = () => "房间正常运行";
-            Set("_bound", true); Set("_canvasType", typeof(Canvas)); Set("_root", null); Set("_tab", 0);
+            Set("_bound", true); Set("_root", null); Set("_tab", 0);
             var native = new UiGo("compact native parent", new[] { typeof(UiRect) });
             ((UiRect)native.transform).sizeDelta = new Vector2(720, 640);
             NativeMount.Remember(new NativeMenu((UiRect)native.transform));

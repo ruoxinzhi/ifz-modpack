@@ -27,6 +27,7 @@ namespace IFZ.ModPack
             NetMenus.ShowModActions = () => { if (!ModActionHub.Show()) NetMenus.ActionFailed = true; };
             NativeGameplayModule.Apply();
             NativeGameplayModule.SquadSummary = GameplayPresentation.SquadSummary;
+            NativeGameplayModule.SquadPreview = GameplayPresentation.SquadPreview;
             NativeGameplayModule.SubmitSquad = (target, action) => NetPatches.SubmitGameplayAction(target, action == "mine" ? (byte)1 : (byte)0);
             NativeGameplayModule.OpenColony = NetMenus.OpenColony;
             NativeGameplayModule.Repair = NetMenus.RepairColony;
@@ -38,6 +39,8 @@ namespace IFZ.ModPack
             NativeMessageEntry.Unread = NetMenus.UnreadCount;
             NativeMessageEntry.OpenMessages = NetMenus.OpenMessages;
             NativeMessageEntry.OpenChat = NetMenus.OpenChat;
+            NativeMessageEntry.OpenColony = NetMenus.OpenColony;
+            NativeMessageEntry.InRoom = () => NetPatches.SessionActive;
             NativeMessageEntry.Apply();
         }
 

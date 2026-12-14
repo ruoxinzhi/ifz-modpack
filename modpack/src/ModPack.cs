@@ -35,8 +35,15 @@ namespace IFZ.ModPack
         /// <summary>Can be called from the game's debug console to re-read modpack.json at runtime.</summary>
         public static void Reload()
         {
+            ReloadActive();
+        }
+
+        internal static bool ReloadActive()
+        {
             ModPackRunner runner = UnityEngine.Object.FindObjectOfType<ModPackRunner>();
-            if (runner != null) runner.Reload();
+            if (runner == null) return false;
+            runner.Reload();
+            return true;
         }
     }
 
@@ -232,23 +239,16 @@ namespace IFZ.ModPack
         public bool AffectNativeFarmAlerts = false;
     }
 
-    /// <summary>Runtime uGUI overlay. Created by reflection; no packed prefab required.</summary>
+    /// <summary>Visibility of summaries in the game's clock tooltip and action menu.</summary>
     [Serializable]
     public class HudSection
     {
         public bool Enabled = true;
         public bool ShowSolarTerm = true;
         public bool ShowModStatus = true;
-        public float ScreenX = 12f;
-        public float ScreenY = 12f;
-        public float Width = 430f;
+        // Old profiles may limit the action summary. They do not resize any native control.
         public float Height = 56f;
-        public string FontName = "Microsoft YaHei";
         public int FontSize = 15;
-        /// <summary>Slide/scale/fade on the decision prompt. False = fade-only snappy fallback.</summary>
-        public bool DecisionAnimations = true;
-        /// <summary>Optional PNG copied by the installer into IFZ.ModPack/assets. Empty = no icon.</summary>
-        public string IconPng = "";
     }
 
     /// <summary>
@@ -326,7 +326,7 @@ namespace IFZ.ModPack
         {
             try
             {
-                // Self-contained delivery: drop config + HUD art next to the game if absent.
+                // Only initialize a missing config. Existing player files take precedence.
                 EmbeddedResources.ExtractAll(new EmbeddedResources.AssemblySource(), EmbeddedResources.GameRoot());
                 if (!Directory.Exists(ConfigDirectory)) Directory.CreateDirectory(ConfigDirectory);
                 if (!File.Exists(ConfigPath))
@@ -380,6 +380,7 @@ namespace IFZ.ModPack
         {
             NativeTextureLifetime.Tick();
             NativeTextureLifetime.RemoveAll();
+            RemoveHud();
             ModPackLog.Shutdown();
             NetDiscovery.Reset();
             UiGameplayBridge.RemoveAll();
@@ -408,54 +409,42 @@ namespace IFZ.ModPack
             catch (Exception) { return true; }
         }
 
-        private static ModPackConfig _hudAttemptConfig;
-        private static bool _hudBuildFailed;
-        /// <summary>上一帧是否在游戏中。只有从游戏退出时才清状态文字，启动期不清。</summary>
+        private static string _pendingVersionWarning;
         private static bool _wasInGame;
         private static void TrackGameplayLifecycle()
         {
             GameplayPersistence.Tick();
         }
 
-        /// <summary>
-        /// Deferred HUD creation: build the canvas only once the game reports it has started,
-        /// so the main menu and the loading screen stay clean. SetSolarTerm/SetStatus cache
-        /// their text while the canvas is absent; Apply renders it on creation.
-        /// </summary>
-        public static void MaybeCreateHud(ModPackConfig cfg)
+        internal static void TrackHudLifecycle()
         {
-            if (cfg == null || !cfg.Enabled || cfg.Hud == null || !cfg.Hud.Enabled)
-            {
-                ModPackHud.RemoveAll();
-                _hudAttemptConfig = null;
-                _hudBuildFailed = false;
-                return;
-            }
-            if (!ReferenceEquals(_hudAttemptConfig, cfg))
-            {
-                _hudAttemptConfig = cfg;
-                _hudBuildFailed = false;
-                ModPackHud.RemoveView();
-            }
             if (!GameStarted())
             {
-                // 只有「从游戏里退出来」才清缓存；启动期还没进过游戏时不清，
-                // 否则加载屏写进去的节气/状态会在真正开局时丢失。
-                if (_wasInGame) ModPackHud.RemoveAll();
+                // Preserve messages collected during loading, but never carry actions into another city.
+                if (!_wasInGame) return;
                 _wasInGame = false;
-                _hudBuildFailed = false;
+                NativePanelInject.ForgetClock();
+                ModPackHud.RemoveAll();
                 return;
             }
+            // The calendar normally publishes only on a term change. Two cities may share a term.
+            if (!_wasInGame && SolarTermPatches.Applied) ModPackHud.SetSolarTerm(SolarTermPatches.Display());
             _wasInGame = true;
-            if (ModPackHud.Created || _hudBuildFailed) return;
-            // 同一配置失败后等待重新载入或下一局，避免逐帧创建并遗留半成品。
-            _hudBuildFailed = true;
-            try
+            if (_pendingVersionWarning != null && ModPackHud.ShowStatus && !ModPackHud.StatusHeld)
             {
-                ModPackHud.Apply(cfg.Hud);
-                _hudBuildFailed = !ModPackHud.Created;
+                string updateWarning = _pendingVersionWarning;
+                _pendingVersionWarning = null;
+                ModPackHud.SetStatus(updateWarning, 25f);
             }
-            catch (Exception e) { ModPackLog.Error("deferred HUD build failed; reload config to retry", e); }
+        }
+
+        private static void RemoveHud()
+        {
+            _wasInGame = false;
+            _pendingVersionWarning = null;
+            NativePanelInject.RemoveAll();
+            ModPackHud.RemoveAll();
+            ModPackHud.Apply(null);
         }
 
         /// <summary>
@@ -498,16 +487,11 @@ namespace IFZ.ModPack
             SafeTick("telemetry", Telemetry.Tick);
             SafeTick("notice", TelemetryNotice.Tick);
             SafeTick("update", AutoUpdate.Tick);
-            SafeTick("hud", delegate
-            {
-                MaybeCreateHud(_config);
-                ModPackHud.Tick(Time.unscaledDeltaTime);
-            });
+            if (_config != null && _config.Enabled) SafeTick("hud", TrackHudLifecycle);
             SafeTick("solarterm", delegate
             {
                 SolarTermPatches.Tick();
-                if (Time.frameCount % 30 == 0 && _config != null
-                    && _config.Hud != null && _config.Hud.ShowModStatus
+                if (Time.frameCount % 30 == 0 && _wasInGame && ModPackHud.ShowStatus
                     && !ModPackHud.StatusHeld)
                     ModPackHud.SetStatus(ModPackHud.StatusLine(
                         WeatherPatches.Applied, LogisticsPatches.Applied,
@@ -594,7 +578,7 @@ namespace IFZ.ModPack
                 AutoUpdate.Disable();
                 Telemetry.Boot(new List<string>(), null, false);
                 DecisionPanel.Reset();
-                ModPackHud.RemoveAll();
+                RemoveHud();
                 PerformanceHooks.RemoveAll();
                 NativeTextureLifetime.RemoveAll();
                 PerformanceEngine.Restore();
@@ -701,7 +685,12 @@ namespace IFZ.ModPack
             int trade = RunStartupLayer("trade", () => TradePatches.Apply(_config), TradePatches.RemoveAll);
             int net = RunStartupLayer("multiplayer", () => NetPatches.Apply(_config), NetPatches.RemoveAll);
             RunStartupLayer("gameplay UI bridge", () => UiGameplayBridge.Apply(_config), UiGameplayBridge.RemoveAll);
-            int nativePanel = RunStartupLayer("native status panel", () => NativePanelInject.Apply(), NativePanelInject.RemoveAll);
+            ModPackHud.Apply(_config.Hud);
+            string hudState = "off";
+            if (ModPackHud.ClockEnabled)
+                hudState = RunStartupLayer("native status panel", NativePanelInject.Apply, NativePanelInject.RemoveAll) > 0
+                    ? "on" : "unavailable";
+            else NativePanelInject.RemoveAll();
             // The main-menu entry must stay reachable: choosing 单机 used to write
             // Enabled=false, after which the button vanished and the only way back was
             // editing modpack.json by hand. Whether a session actually starts is decided
@@ -713,21 +702,13 @@ namespace IFZ.ModPack
             // Game-update guard: report a version change and any spine a patch renamed,
             // so an update shows up as a clear warning instead of silent failure.
             string updateWarning = VersionGuard.Check(ModPackConfig.ConfigDirectory);
-            if (!string.IsNullOrEmpty(updateWarning))
-                // Long enough that the player actually sees it after the city loads.
-                ModPackHud.SetStatus(updateWarning, 25f);
+            if (!string.IsNullOrEmpty(updateWarning)) _pendingVersionWarning = updateWarning;
             int disturbance = RunStartupLayer("disturbances", () => DisturbancePatches.Apply(_config), DisturbancePatches.RemoveAll);
             int contracts = RunStartupLayer("contracts", () => ContractPatches.Apply(_config), ContractPatches.RemoveAll);
             int perf = RunStartupLayer("performance settings", () => PerformanceEngine.Apply(_config.Performance, true),
                 () => PerformanceEngine.Restore());
             int frameHooks = RunStartupLayer("frame hooks", () => PerformanceHooks.Apply(_config.Performance), PerformanceHooks.RemoveAll);
             int textureLifetime = RunStartupLayer("texture lifetime", () => NativeTextureLifetime.Apply(), NativeTextureLifetime.RemoveAll);
-            // HUD is NOT built here: the bootstrap fires after the first scene, which is the
-            // main menu - the HUD used to pop up over the menu and the loading screen
-            // (reported 2026-11-14). MaybeCreateHud builds it on the first game frame.
-            if (_config.Faction != null && _config.Faction.Enabled
-                && (_config.Hud == null || !_config.Hud.Enabled))
-                ModPackLog.Warn("faction layer is on but the HUD is off - demands cannot be shown");
             int solar = RunStartupLayer("solar terms", () => SolarTermPatches.Apply(_config), SolarTermPatches.RemoveAll);
             ModPackLog.Info("ready | overrides=" + overrides + " patches=" + patches
                             + " gameplay=" + gameplay + " combat=" + combat
@@ -746,7 +727,7 @@ namespace IFZ.ModPack
                             + " perf=" + perf + " frameHooks=" + frameHooks
                             + " textureLifetime=" + textureLifetime
                             + " pathHooks=" + PerformanceHooks.PathHookCount
-                            + " solar=" + solar + " hud=" + (ModPackHud.Created ? "on" : "pending")
+                            + " solar=" + solar + " hud=" + hudState
                             + " update=" + AutoUpdate.Status
                             + " budget=" + (_config.Performance != null && _config.Performance.AdaptiveFrameBudget
                                             ? "adaptive" : "fixed")
@@ -796,7 +777,7 @@ namespace IFZ.ModPack
                 f["solar"] = solar;
                 f["menu"] = menuBtn;
                 f["update"] = AutoUpdate.Status;
-                f["hud"] = ModPackHud.Created ? "on" : "pending";
+                f["hud"] = hudState;
                 if (failures.Length > 0) f["tick_failures"] = failures;
                 if (!string.IsNullOrEmpty(updateWarning)) f["game_update"] = true;
             });

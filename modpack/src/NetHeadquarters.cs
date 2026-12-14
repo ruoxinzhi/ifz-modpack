@@ -285,7 +285,7 @@ namespace IFZ.ModPack
                 _retryAt = Time.unscaledTime + 1f;
                 ModPackLog.Warn("guest HQ selection: " + Detail(e));
                 if (_selectAttempts == 10)
-                    ShowFailure("总部选择界面未能打开。点击重试会重新打开原生总部选择；也可关闭提示后从 Esc 的 Mod 操作重试。", FailureStage.Selection);
+                    ShowFailure("总部选择界面未能打开。点击重试可重新选择总部，也可关闭提示后从 Esc → 殖民地与联机 → Mod 操作重试。", FailureStage.Selection);
                 return false;
             }
         }

@@ -37,7 +37,7 @@ namespace IFZ.ModPack
         private static readonly List<MessageEntry> Messages = new List<MessageEntry>();
         private static readonly Dictionary<string, MessageEntry> ActiveTasks = new Dictionary<string, MessageEntry>(StringComparer.Ordinal);
         private static int _messageRevision, _messagePage, _managementView, _colonySection, _colonyPage;
-        private static object _messagesButton, _messagesButtonLabel, _managementText, _managementCounter;
+        private static object _messagesButton, _messagesButtonLabel, _colonyButton, _managementText, _managementCounter;
         private static object _managementPrevious, _managementNext, _connectionStageLabel;
         private static InlinePages _colonyLayout = new InlinePages();
         private static string _rosterQuery = "", _rosterDraft = "";
@@ -62,24 +62,37 @@ namespace IFZ.ModPack
         private static object _recoveryInput;
         private static int _recoveryPage, _recoveryGeneration;
 
+        private const int ChatInputSlot = 4;
         private static object ManagementInput(int slot)
-        { return slot == 0 ? _rosterInput : slot == 1 ? _tradeGiveInput : slot == 2 ? _tradeWantInput : _recoveryInput; }
+        {
+            switch (slot)
+            {
+                case 0: return _rosterInput;
+                case 1: return _tradeGiveInput;
+                case 2: return _tradeWantInput;
+                case 3: return _recoveryInput;
+                case ChatInputSlot: return _chatInput;
+                default: return null;
+            }
+        }
 
         private static ManagementEdit CaptureManagementEdit()
         {
             if (!PanelOpen) return null;
-            if (_managementEdit != null && _managementEdit.View == _managementView && _managementEdit.Tab == _tab)
-                return _managementEdit;
-            for (int slot = 0; slot < 4; slot++)
+            for (int slot = 0; slot <= ChatInputSlot; slot++)
             {
                 object input = ManagementInput(slot);
                 if (!NativeMount.Alive(input) || !Equals(getMember(input, "isFocused"), true)) continue;
+                // TMP initially selects the whole draft on a deferred activation.
+                if (_managementEdit != null && _managementEdit.Activating && ReferenceEquals(_managementEdit.Input, input))
+                    return _managementEdit;
                 return new ManagementEdit { Input = input, Slot = slot, View = _managementView, Tab = _tab,
                     Caret = Convert.ToInt32(getMember(input, "caretPosition")),
                     Anchor = Convert.ToInt32(getMember(input, "selectionAnchorPosition")),
                     Focus = Convert.ToInt32(getMember(input, "selectionFocusPosition")) };
             }
-            return null;
+            return _managementEdit != null && _managementEdit.View == _managementView && _managementEdit.Tab == _tab
+                ? _managementEdit : null;
         }
 
         private static void RestoreManagementEdit(ManagementEdit edit)
@@ -93,9 +106,13 @@ namespace IFZ.ModPack
         {
             if (DecisionPanel.InputBlocked)
             {
+                if (_managementEdit != null && !_managementEdit.Activating) return;
                 if (_managementEdit == null) _managementEdit = CaptureManagementEdit();
-                RememberManagementDraft(); DeactivateManagementInputs();
-                if (_managementEdit != null) _managementEdit.Activating = false;
+                if (_managementEdit == null) return;
+                if (_managementEdit.Slot == ChatInputSlot) RememberChatDraft();
+                else RememberManagementDraft();
+                DeactivateChatInput(_managementEdit.Input);
+                _managementEdit.Activating = false;
                 return;
             }
             ManagementEdit edit = _managementEdit;
@@ -105,6 +122,8 @@ namespace IFZ.ModPack
             { CancelManagementEdit(); return; }
             if (!edit.Activating)
             {
+                // A click immediately after dismissing a popup wins over its saved selection.
+                if (!ReferenceEquals(CaptureManagementEdit(), edit)) { _managementEdit = null; return; }
                 edit.Activating = true; edit.Expires = UnityEngine.Time.unscaledTime + .5f;
                 edit.Input.GetType().GetMethod("ActivateInputField", Type.EmptyTypes)?.Invoke(edit.Input, null);
             }
@@ -183,7 +202,7 @@ namespace IFZ.ModPack
             _pickerGeneration++;
             _recoverySelected = null; _recoveryQuery = _recoveryDraft = ""; _recoveryPage = 0; _recoveryGeneration++;
             _tradeGive = "res_food_rations"; _tradeWant = ""; _tradeGiveText = "20"; _tradeWantText = "0";
-            _messagesButton = _messagesButtonLabel = _connectionStageLabel = null;
+            _messagesButton = _messagesButtonLabel = _colonyButton = _connectionStageLabel = null;
             _colonyLayout = new InlinePages(); ClearManagementBindings();
         }
 
@@ -200,7 +219,7 @@ namespace IFZ.ModPack
 
         private static void DeactivateManagementInputs()
         {
-            DeactivateChatInput(_rosterInput); DeactivateChatInput(_tradeGiveInput); DeactivateChatInput(_tradeWantInput); DeactivateChatInput(_recoveryInput);
+            for (int slot = 0; slot <= ChatInputSlot; slot++) DeactivateChatInput(ManagementInput(slot));
         }
 
         private static void RememberManagementDraft()
@@ -225,17 +244,15 @@ namespace IFZ.ModPack
             if (DecisionPanel.InputBlocked) return;
             if (!IsSessionLive()) { OpenMessages(); return; }
             if (!EnsureGameplayMenu()) return;
-            _managementView = 0; Open(); _tab = 4;
-            if (!PanelOpen || _builtForConnecting) return;
-            RebuildBody(true); Refresh();
+            _managementView = 0; _tab = 4; Open();
         }
 
         private static void OpenManagement(int view)
         {
             if (DecisionPanel.InputBlocked) return;
             if (!EnsureGameplayMenu()) return;
-            RememberManagementDraft(); _managementView = view;
-            Open(); if (PanelOpen && !_builtForConnecting) { RebuildBody(true); Refresh(); }
+            _managementView = view;
+            Open();
         }
 
         private static bool EnsureGameplayMenu()
@@ -244,6 +261,7 @@ namespace IFZ.ModPack
             object menu = NativeMount.CurrentMenu;
             if (!NativeMount.Alive(menu) || !_menuType.IsInstanceOfType(menu)) menu = FindLiveMenu();
             if (!NativeMount.Alive(menu)) return true;
+            NativeMount.Remember(menu);
             object visibility = GameBridge.Member(menu, "panelToShow");
             if (visibility == null || IsActive(visibility)) return true;
             try
@@ -284,7 +302,7 @@ namespace IFZ.ModPack
                 }
             }
             else
-                Text(panel, _managementView == 2 ? "消息与待办" : _managementView == 4 ? "交还离线殖民地" : "选择" + PickerTitle(), 19, -165, 218, 434, 36, "Left");
+                Heading(panel, _managementView == 2 ? "消息与待办" : _managementView == 4 ? "交还离线殖民地" : "选择" + PickerTitle(), 19, -165, 218, 434, 36);
         }
 
         private static void BuildManagementBody(object panel)
@@ -292,6 +310,7 @@ namespace IFZ.ModPack
             if (_managementView == 3) { BuildPicker(panel); return; }
             if (_managementView == 2) { BuildMessages(panel); return; }
             if (_managementView == 4) { BuildRecovery(panel); return; }
+            Section(panel, 0, -7, 764, 370);
             _managementText = Text(panel, "正在读取殖民地状态…", 15, 0, -7, 744, 350, "TopLeft");
             _managementPrevious = SmallButton(panel, "上一页", -323, -226, 118, 36, () => { _colonyPage = Math.Max(0, _colonyPage - 1); RefreshManagement(); });
             _managementCounter = Text(panel, "", 13, -207, -226, 94, 32, "Center");
@@ -303,7 +322,7 @@ namespace IFZ.ModPack
         private static void BuildMessages(object panel)
         {
             SynchronizeTasks(false);
-            SmallButton(panel, "房间聊天", 256, 166, 248, 36, IsSessionLive() ? (Action)OpenChat : null);
+            if (IsSessionLive()) SmallButton(panel, "房间聊天", 256, 166, 248, 36, OpenChat);
             Text(panel, "未读 " + UnreadCount() + " · 最近 " + Messages.Count + " 条", 14, -191, 166, 382, 32, "Left");
             Rule(panel, 0, 143, 764);
             var entries = new List<MessageEntry>(ActiveTasks.Values);
@@ -315,8 +334,10 @@ namespace IFZ.ModPack
             {
                 MessageEntry entry = entries[i];
                 float y = 100 - (i - start) * 60;
+                if (!entry.Read) Section(panel, 0, y, 780, 58, true);
                 string caption = (entry.Read ? "" : "未读 · ") + entry.Title;
-                Text(panel, caption, 14, -118, y + 15, 526, 26, "Left");
+                object title = Text(panel, caption, 14, -118, y + 15, 526, 26, "Left");
+                if (!entry.Read) NativeSkin.SkinAccent(title);
                 object preview = Text(panel, "", 13, -118, y - 15, 526, 26, "Left");
                 SetText(preview, NativeTypography.Cap(preview, EscapeRichText(entry.Body), 526, 26, 13));
                 SmallButton(panel, "查看", 291, y, 182, 40, delegate { OpenMessage(entry); });
@@ -325,7 +346,8 @@ namespace IFZ.ModPack
             SmallButton(panel, "上一页", -322, -252, 120, 34, _messagePage > 0 ? (Action)(() => { _messagePage--; RebuildPanel(); }) : null);
             Text(panel, (_messagePage + 1) + " / " + pages, 13, -203, -252, 104, 32, "Center");
             SmallButton(panel, "下一页", -82, -252, 120, 34, _messagePage + 1 < pages ? (Action)(() => { _messagePage++; RebuildPanel(); }) : null);
-            SmallButton(panel, "全部标为已读", 268, -252, 224, 34, delegate { MarkMessagesRead(null); _messageRevision++; RebuildPanel(); });
+            SmallButton(panel, "全部标为已读", 268, -252, 224, 34,
+                UnreadCount() == 0 ? null : (Action)delegate { MarkMessagesRead(null); RebuildPanel(); });
         }
 
         private static List<MessageEntry> PendingMessages()
@@ -469,8 +491,8 @@ namespace IFZ.ModPack
 
         private static void BuildTradeForm(object panel)
         {
-            Text(panel, "车队货单", 18, -169, 166, 426, 32, "Left");
-            Text(panel, "在途车队", 18, 225, 166, 314, 32, "Left");
+            Heading(panel, "车队货单", 18, -169, 166, 426, 32);
+            Heading(panel, "在途车队", 18, 225, 166, 314, 32);
             Rule(panel, -169, 143, 426); Rule(panel, 225, 143, 314);
             Button(panel, "选择收件人", -291, 111, 182, 36, () => OpenPicker("recipient"));
             _tradeValues[0] = Text(panel, "", 14, -73, 111, 226, 38, "Left");
@@ -485,6 +507,7 @@ namespace IFZ.ModPack
             _tradeOffersLabel = Text(panel, "", 13, -169, -207, 426, 22, "Left");
             Button(panel, "待确认贸易", -169, -244, 426, 32, WithClosedPanel(ShowTradeOffers));
             _tradeStatusLabel = Text(panel, "", 14, 225, 106, 314, 66, "TopLeft");
+            Section(panel, 225, -54, 330, 244);
             _tradeDetailsLabel = Text(panel, "", 14, 225, -54, 314, 228, "TopLeft");
             _tradePreviousButton = SmallButton(panel, "货单上一页", 128, -224, 120, 36, () => { _tradeDetailsPage = Math.Max(0, _tradeDetailsPage - 1); RefreshTradeForm(); });
             _tradePageLabel = Text(panel, "", 13, 225, -224, 62, 32, "Center");
@@ -599,11 +622,13 @@ namespace IFZ.ModPack
         {
             string picker = _picker; int generation = ++_pickerGeneration;
             List<ManagementChoice> choices = CurrentPickerChoices(picker);
+            string selected = picker == "recipient" ? TradeTarget?.Invoke() : picker == "give" ? _tradeGive
+                : picker == "want" ? _tradeWant : _tradeEscort.ToString(CultureInfo.InvariantCulture);
             int pages = Math.Max(1, (choices.Count + 7) / 8); _pickerPage = Math.Max(0, Math.Min(_pickerPage, pages - 1));
             for (int i = _pickerPage * 8; i < choices.Count && i < (_pickerPage + 1) * 8; i++)
             {
                 ManagementChoice choice = choices[i];
-                Button(panel, choice.Label, 0, 144 - (i % 8) * 48, 744, 40, choice.Enabled ? (Action)delegate
+                Control(panel, choice.Label, 0, 144 - (i % 8) * 48, 744, 40, 15, choice.Enabled ? (Action)delegate
                 {
                     if (!PanelOpen || _managementView != 3 || _picker != picker || generation != _pickerGeneration) return;
                     bool valid = false;
@@ -616,7 +641,7 @@ namespace IFZ.ModPack
                     else if (picker == "want") { _tradeWant = choice.Key; if (_tradeWant.Length == 0) _tradeWantText = "0"; else if (_tradeWantText == "0") _tradeWantText = "10"; }
                     else if (picker == "escort") int.TryParse(choice.Key, NumberStyles.None, CultureInfo.InvariantCulture, out _tradeEscort);
                     _managementView = 0; _tab = 2; RebuildBody(true); Refresh();
-                } : null);
+                } : null, choice.Key == selected);
             }
             if (choices.Count == 0) Text(panel, "当前没有可选对象。", 16, 0, 60, 744, 48, "Left");
             SmallButton(panel, "上一页", -300, -252, 150, 34, _pickerPage > 0 ? (Action)(() => { _pickerPage--; RebuildBody(true); }) : null);

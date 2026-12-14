@@ -1,18 +1,10 @@
 using System;
-using System.IO;
 using System.Collections.Generic;
-using UnityEngine;
 
 namespace IFZ.ModPack
 {
     /// <summary>
-    /// 曾经的常驻 uGUI HUD。2026-11-29 起按「全部用官方界面，不能自建」的约束重写：
-    /// 这里不再创建任何 Canvas / Panel / Text / Image / Button，也不再加载 PNG。
-    /// 保留下来的只有状态文字的生成与缓存——纯数据，供游戏官方控件读取：
-    ///   · 决策 / 房间 / 配置 / 自检  -> DecisionPopup（游戏自己的弹窗）
-    ///   · 士气与状态                -> 原版士气面板和时钟 Tooltip
-    ///   · 一次性提示                -> DecisionPanel.ShowMessage（原生通知）
-    /// SetAction / SetAction2 改为把动作登记到列表，由官方弹窗的动作菜单呈现。
+    /// 为原生时钟提示和动作菜单保留摘要和可执行操作。显示开关只过滤文字。
     /// </summary>
     public static class ModPackHud
     {
@@ -24,12 +16,12 @@ namespace IFZ.ModPack
         private static string _moraleLine = "";
         private static string _netLine = "";
         private static int _maxLines = 5;
-        private static int _fontSize = 15;
-        private static bool _showSolarTerm = true;
+        private static HudSection _display = new HudSection();
 
-        /// <summary>自建画布已经撤掉，永远没有 mod 自己的界面浮在游戏上面。</summary>
-        public static bool Created { get { return false; } }
         public static string Text { get { return Combine(); } }
+        internal static bool ShowStatus { get { return _display != null && _display.Enabled && _display.ShowModStatus; } }
+        private static bool ShowSolarTerm { get { return _display != null && _display.Enabled && _display.ShowSolarTerm; } }
+        internal static bool ClockEnabled { get { return ShowStatus || ShowSolarTerm; } }
 
         public static void SetSolarTerm(string line) { _line1 = line ?? ""; }
         public static void SetStatus(string line) { _line2 = line ?? ""; _holdUntil = 0f; }
@@ -54,13 +46,17 @@ namespace IFZ.ModPack
         {
             // 面板能放几行由字号决定，不能写死。文字本身仍按优先级裁剪，
             // 因为官方悬浮面板的正文长度同样有限，最不重要的行先让路。
-            string[] display = { _showSolarTerm ? _line1 : "", _line2, _damageLine, _moraleLine, _line3, _netLine };
+            string term = ShowSolarTerm ? _line1 : "";
+            if (!ShowStatus) return term;
+            string[] display = { term, _line2, _damageLine, _moraleLine, _line3, _netLine };
             int[] priority = { 6, 1, 3, 5, 4, 2 };
             return Compose(display, priority, _maxLines);
         }
 
         internal static string[] ClockRows()
         {
+            string term = ShowSolarTerm ? _line1 : "";
+            if (!ShowStatus) return new[] { term };
             int split = _netLine.IndexOf('\n');
             string net = split < 0 ? _netLine : _netLine.Substring(0, split);
             string networkNotice = split < 0 ? "" : _netLine.Substring(split + 1);
@@ -68,7 +64,7 @@ namespace IFZ.ModPack
                 : StatusHeld ? _line2 : !string.IsNullOrEmpty(networkNotice) ? networkNotice : "";
             string summary = !string.IsNullOrEmpty(net) ? net : _line2;
             if (summary == alert) summary = "";
-            return new[] { summary, alert, _showSolarTerm ? _line1 : "" };
+            return new[] { summary, alert, term };
         }
 
         internal static int MaxLines(float height, int fontSize)
@@ -183,46 +179,20 @@ namespace IFZ.ModPack
         }
 
         // -------------------------------------------------------------- 生命周期
-        /// <summary>只记录排版参数；不再创建画布。保留方法签名供装配层调用。</summary>
+        /// <summary>显示偏好只过滤输出。游戏动作和模拟采样由各自的系统维护，直到离场。</summary>
         public static void Apply(HudSection section)
         {
-            RemoveView();
-            _fontSize = section == null ? 15 : section.FontSize;
-            _showSolarTerm = section == null || section.ShowSolarTerm;
-            float h = section == null ? 96f : section.Height;
-            if (h < 96f) h = 96f;
-            _maxLines = MaxLines(h, _fontSize);
+            _display = section;
+            _maxLines = section == null ? 5 : MaxLines(Math.Max(96f, section.Height), section.FontSize);
         }
-
-        public static void Tick(float dt) { }
 
         public static void RemoveAll()
         {
-            RemoveView();
+            _actions.Clear();
+            _actions2.Clear();
             _line1 = _line2 = _line3 = _netLine = "";
             _damageLine = _moraleLine = "";
             _holdUntil = 0f;
-        }
-
-        internal static void RemoveView()
-        {
-            _actions.Clear();
-            _actions2.Clear();
-        }
-
-        // ------------------------------------------- 兼容签名（不再加载 PNG）
-        // 保留这两个入口，避免老调用方和离线断言编译失败；它们现在明确返回
-        // 「没有图片」，因为官方控件不需要 mod 自己往屏幕上贴美术。
-        public static object LoadSpriteFromPng(string path) { return null; }
-        public static bool TryReplaceSprite(object target, string member, string pngPath) { return false; }
-
-        public static string AssetPath(string fileName)
-        {
-            try
-            {
-                return Path.Combine(Application.dataPath, "..", "IFZ.ModPack", "assets", fileName);
-            }
-            catch (Exception) { return fileName; }
         }
 
         internal const float DecisionMinHeight = 170f;
@@ -249,29 +219,4 @@ namespace IFZ.ModPack
         }
     }
 
-    /// <summary>弹窗动效的数学。保留纯计算，官方控件自带表现，这里只作兼容契约。</summary>
-    public static class HudMotion
-    {
-        public const float EnterSeconds = 0.24f;
-        public const float ExitSeconds = 0.18f;
-        public const float SlidePixels = 26f;
-        public const float ScaleFrom = 0.96f;
-
-        public static float Clamp01(float v)
-        {
-            if (v < 0f) return 0f;
-            return v > 1f ? 1f : v;
-        }
-
-        public static float EaseOutExpo(float t)
-        {
-            t = Clamp01(t);
-            if (t >= 1f) return 1f;
-            return 1f - (float)Math.Pow(2, -10 * t);
-        }
-
-        public static float Slide(float t) { return -SlidePixels * (1f - EaseOutExpo(t)); }
-        public static float Scale(float t) { return ScaleFrom + (1f - ScaleFrom) * EaseOutExpo(t); }
-        public static float Alpha(float t) { return Clamp01(t); }
-    }
 }

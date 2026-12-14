@@ -18,7 +18,7 @@ namespace IFZ.ModPack
         private static TitleTab _selectedTitleTab;
         private static object _root, _titlePanel, _titleGroup, _ipField, _portField, _roomField, _roomCodeText, _playerNameField;
         private static object _status, _searchStatus, _searchField, _searchButton, _roomPageText, _previousRooms, _nextRooms;
-        private static object[] _sections, _tabIndicators;
+        private static object[] _sections;
         private static object[] _titleTabButtons;
         private static float _titleTextScale = 1f;
         private static TitleRoomRow[] _roomRows;
@@ -35,16 +35,19 @@ namespace IFZ.ModPack
 
         private sealed class TitleRoomRow
         {
-            public object Root, Name, Details, Players, Route, Rtt, Join, JoinText;
+            public object Root, Background, Name, Details, Players, Route, Rtt, Join, JoinText;
         }
 
         private static void BuildTitleLobby()
         {
+            _showHostPort = false;
             _titleGroup = Add(_root, ReflectionUtil.FindType("UnityEngine.CanvasGroup"));
             _titleInputSuppressed = false;
             object dim = NewRectGo("TitleLobby.Dimmer", _root);
-            LobbyFill(dim, 13, 15, 17, .77f, true);
             RectStretch(dim);
+            object blocker = Add(dim, _imageType);
+            if (!NativeSkin.SkinBackdrop(blocker)) LobbyColor(blocker, 0, 0, 0, .77f);
+            Set(blocker, "raycastTarget", true);
 
             _titlePanel = LobbyRect("TitleLobby.Panel", _root, 0f, 0f, LobbyWidth, LobbyHeight);
             object bg = Add(_titlePanel, _imageType);
@@ -59,7 +62,6 @@ namespace IFZ.ModPack
                 delegate { StartMode(NetMenuConfig.RoleOff); });
             LobbyButton("TitleLobby.Close", _titlePanel, "×", 392, 277, 44, 42, Hide, size: 23);
             _sections = new object[3];
-            _tabIndicators = new object[3];
             _titleTabButtons = new object[3];
             string[] names = { "Browse", "Direct", "Host" };
             string[] tabLabels = { "查找房间", "直接加入", "创建房间" };
@@ -69,8 +71,6 @@ namespace IFZ.ModPack
                 float x = (i - 1) * 278f;
                 _titleTabButtons[i] = LobbyButton("TitleLobby.Tab." + names[i], _titlePanel, tabLabels[i], x, 215, 272, 46,
                     delegate { SelectTitleTab(tab); }, size: 18);
-                _tabIndicators[i] = LobbyRect("TitleLobby.Indicator." + names[i], _titlePanel, x, 188, 260, 3);
-                LobbyFill(_tabIndicators[i], 220, 182, 106);
                 _sections[i] = LobbyRect("TitleLobby." + names[i], _titlePanel, 0f, -45f, ContentWidth, 440f);
             }
 
@@ -82,7 +82,7 @@ namespace IFZ.ModPack
             Set(_status, "enableWordWrapping", true);
             _lobbyRooms.Clear();
             _page = _lanIndex = 0;
-            _searchPending = _hasTitleSearch = _showHostPort = false;
+            _searchPending = _hasTitleSearch = false;
         }
 
         private static void BuildTitleBrowse(object parent)
@@ -98,7 +98,7 @@ namespace IFZ.ModPack
                 int index = i;
                 var row = new TitleRoomRow();
                 row.Root = LobbyRect("TitleLobby.Room." + i, parent, 0, 97 - i * 67, ContentWidth, 59);
-                LobbyFill(row.Root, 36, 40, 43);
+                row.Background = Add(row.Root, _imageType);
                 row.Name = LobbyText("TitleLobby.RoomName", row.Root, "", 18, -177, 13, 438, 24);
                 row.Details = LobbyText("TitleLobby.RoomDetails", row.Root, "", 15, -177, -13, 438, 23, quiet: true);
                 row.Players = LobbyText("TitleLobby.Occupancy", row.Root, "", 17, 95, 0, 84, 32, "Center");
@@ -127,7 +127,7 @@ namespace IFZ.ModPack
             LobbyText("TitleLobby.Lan.Label", parent, "局域网房间", 23, -247, 50, 334, 34);
             _lanState = LobbyText("TitleLobby.Lan.Status", parent, "", 17, 0, 8, ContentWidth, 33, quiet: true);
             _lanPanel = LobbyRect("TitleLobby.Lan.Room", parent, 0, -56, ContentWidth, 68);
-            LobbyFill(_lanPanel, 36, 40, 43);
+            LobbySection(Add(_lanPanel, _imageType), false);
             _lanName = LobbyText("TitleLobby.Lan.Name", _lanPanel, "", 20, -101, 13, 592, 28);
             _lanDetails = LobbyText("TitleLobby.Lan.Details", _lanPanel, "", 15, -101, -13, 592, 23, quiet: true);
             _lanJoin = LobbyButton("TitleLobby.Lan.Join", _lanPanel, "加入", 333, 0, 122, 40,
@@ -152,7 +152,7 @@ namespace IFZ.ModPack
             _portLabel = LobbyText("TitleLobby.Host.PortLabel", _portRow, "监听端口", 17, -353, 0, 122, 30);
             _portField = LobbyInput("TitleLobby.Host.Port", _portRow, "7777", -214, 0, 145, 5);
             _portError = LobbyText("TitleLobby.Host.PortError", _portRow, "", 15, -154, -30, 520, 20);
-            LobbyColor(_portError, 234, 164, 130);
+            if (!NativeSkin.SkinAccent(_portError)) LobbyColor(_portError, 234, 164, 130);
             _roomCodeText = LobbyText("TitleLobby.Host.Code", parent, "", 16, 253, 52, 320, 35, "Right", true);
 
             LobbyText("TitleLobby.Host.StartLabel", parent, "从哪里开始", 23, -229, -7, 370, 35);
@@ -170,6 +170,7 @@ namespace IFZ.ModPack
         private static void RevealTitleLobby()
         {
             SteamBridge.RetryUnavailable();
+            SetSiblingLast(GetTransform(_root));
             SetActive(_root, true);
             SetLobbyStatus("");
             _openClock = _fitClock = 0;
@@ -192,7 +193,6 @@ namespace IFZ.ModPack
             {
                 bool selected = (int)tab == i;
                 SetActive(_sections[i], selected);
-                SetActive(_tabIndicators[i], selected);
                 NativeButtonState.SetSelected(_titleTabButtons[i], selected);
             }
             SetLobbyStatus("");
@@ -249,7 +249,9 @@ namespace IFZ.ModPack
                 SetText(row.Rtt, room.NeedsRecheck ? "待核对" : room.Ping >= 0 ? "大厅 " + room.Ping + " ms" : "");
                 SetText(row.JoinText, checking ? "核对中" : target == null ? "不可加入" : "加入");
                 SetLobbyButton(row.Join, _pendingTitleRoom == null && target != null);
-                NativeButtonState.SetSelected(row.Join, SameTitleRoom(room, _selectedTitleRoom));
+                bool selected = SameTitleRoom(room, _selectedTitleRoom);
+                LobbySection(row.Background, selected);
+                NativeButtonState.SetSelected(row.Join, selected);
             }
             SetText(_roomPageText, pages > 1 ? (_page + 1) + " / " + pages : "");
             SetActive(GoOf(_previousRooms), pages > 1);
@@ -426,17 +428,15 @@ namespace IFZ.ModPack
             SetName(GoOf(label), name);
             Set(label, "richText", false);
             Set(label, "enableWordWrapping", false);
-            if (quiet) LobbyColor(label, 176, 184, 179);
-            else if (!NativeSkin.SkinTextColor(label)) LobbyColor(label, 226, 230, 225);
+            if (!NativeSkin.SkinTextColor(label)) LobbyColor(label, 226, 230, 225);
+            if (quiet) Set(label, "alpha", .8f);
             return label;
         }
 
-        private static object LobbyFill(object go, int r, int g, int b, float a = 1f, bool raycast = false)
+        private static void LobbySection(object image, bool selected)
         {
-            object image = Add(go, _imageType);
-            LobbyColor(image, r, g, b, a);
-            Set(image, "raycastTarget", raycast);
-            return image;
+            if (!NativeSkin.SkinSection(image, selected)) LobbyColor(image, 36, 40, 43);
+            Set(image, "raycastTarget", false);
         }
 
         private static void LobbyColor(object target, int r, int g, int b, float a = 1f)
@@ -446,13 +446,21 @@ namespace IFZ.ModPack
 
         private static void LobbyDivider(object parent, float y)
         {
-            LobbyFill(LobbyRect("TitleLobby.Divider", parent, 0, y, ContentWidth, 1), 79, 86, 86, .7f);
+            object line = Add(LobbyRect("TitleLobby.Divider", parent, 0, y, ContentWidth, 1), _imageType);
+            if (!NativeSkin.SkinDivider(line)) LobbyColor(line, 79, 86, 86, .7f);
+            Set(line, "raycastTarget", false);
         }
 
         private static object LobbyButton(string name, object parent, string value, float x, float y, float w, float h,
             Action onClick, bool primary = false, int size = 16)
         {
             return LobbyButton(name, parent, value, x, y, w, h, onClick, out _, primary, size);
+        }
+
+        private static bool AcceptTitleInput(object owner, object control)
+        {
+            return ReferenceEquals(owner, _root) && PanelOpen && !_titleInputSuppressed && !TitleNativePopup()
+                && ActiveGo(GoOf(control)) && !Equals(Get(control, "interactable"), false);
         }
 
         private static object LobbyButton(string name, object parent, string value, float x, float y, float w, float h,
@@ -467,10 +475,11 @@ namespace IFZ.ModPack
                 Set(img, "raycastTarget", true);
             }
             label = LobbyText(name + ".Label", go, value, size, 0, 0, w - 12, h - 6, "Center");
-            if (primary) LobbyColor(label, 244, 216, 155);
             object button = Add(go, _buttonType);
             Set(button, "targetGraphic", img);
-            BindClick(button, onClick);
+            object owner = _root;
+            if (!BindClick(button, delegate { if (AcceptTitleInput(owner, button)) onClick(); }))
+                throw new InvalidOperationException("cannot bind " + name);
             NativeTypography.RegisterControl(button, h, _titleTextScale);
             NativeButtonState.Attach(button, img, label, false, primary);
             return button;
@@ -496,7 +505,8 @@ namespace IFZ.ModPack
                 MethodInfo add = evt?.GetType().GetMethod("AddListener");
                 if (add != null)
                 {
-                    Action<string> handler = delegate { submit(); };
+                    object owner = _root;
+                    Action<string> handler = delegate { if (AcceptTitleInput(owner, input)) submit(); };
                     add.Invoke(evt, new object[] { Delegate.CreateDelegate(add.GetParameters()[0].ParameterType, handler.Target, handler.Method) });
                 }
             }
@@ -763,6 +773,10 @@ namespace IFZ.ModPack
             if (refusal != null) return refusal;
             string error = WriteConfig(host);
             if (error != null) { _draft = host; if (_root != null) RevealTitleLobby(); return TitleError(error); }
+            if (!NativeMount.Alive(menu) || _titleMenu != null && !ReferenceEquals(menu, _titleMenu)
+                || fromSave && (!_titleSaveHooksReady || !NativeMount.Alive(loadWindow) || !ReferenceEquals(Get(menu, "_loadWindow"), loadWindow)))
+                return TitleError("主菜单已更新，请重新打开联机大厅后重试。");
+            _draft = host;
             try
             {
                 Hide();
@@ -771,7 +785,7 @@ namespace IFZ.ModPack
                 {
                     if (!ActiveGo(GoOf(loadWindow)))
                     {
-                        RevealTitleLobby();
+                        Show();
                         return TitleError("游戏尚未允许读取存档，请稍后重试。");
                     }
                     _titleLoadWindow = loadWindow;
@@ -781,13 +795,12 @@ namespace IFZ.ModPack
                     NetPatches.RequestSession(NetMenuConfig.RoleHost);
                     _titleHostNewGame = true;
                 }
-                _draft = host;
                 return null;
             }
             catch (Exception e)
             {
                 ModPackLog.Warn("title host transition: " + ModPackLog.Detail(e));
-                RevealTitleLobby();
+                Show();
                 return TitleError("未能打开游戏的" + (fromSave ? "存档列表" : "城市选择") + "。请重试。");
             }
         }

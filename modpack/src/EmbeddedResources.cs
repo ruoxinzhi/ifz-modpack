@@ -7,10 +7,7 @@ using UnityEngine;
 namespace IFZ.ModPack
 {
     /// <summary>
-    /// Self-contained delivery. The config file and HUD art are embedded into this assembly
-    /// and written to disk on first run, so installing the mod is just "drop IFZ.ModPack.dll
-    /// (+0Harmony.dll) into BepInEx/plugins". Existing files are never overwritten - user
-    /// edits always win.
+    /// Install the embedded default configuration on first run. Player edits always win.
     ///
     /// Biome overlays are deliberately NOT embedded: the game reads StreamingAssets/Biomes
     /// before our Init runs, and biome files are loader-independent install.py payloads
@@ -19,20 +16,16 @@ namespace IFZ.ModPack
     /// </summary>
     public static class EmbeddedResources
     {
-        private const string RES_PREFIX = "IFZ.ModPack.Resources.";
-        private const string CFG = RES_PREFIX + "config.modpack.json";
-        private const string ASSET_PREFIX = RES_PREFIX + "assets.";
+        private const string CFG = "IFZ.ModPack.Resources.config.modpack.json";
 
         /// <summary>Abstraction over a resource bag so tests can run without a real embedded assembly.</summary>
         public interface IResourceSource
         {
-            string[] Names { get; }
             Stream Open(string name);
         }
 
         public sealed class AssemblySource : IResourceSource
         {
-            public string[] Names => Assembly.GetExecutingAssembly().GetManifestResourceNames();
             public Stream Open(string name) => Assembly.GetExecutingAssembly().GetManifestResourceStream(name);
         }
 
@@ -41,10 +34,6 @@ namespace IFZ.ModPack
         {
             private readonly Dictionary<string, byte[]> _map;
             public MapSource(Dictionary<string, byte[]> map) { _map = map; }
-            public string[] Names
-            {
-                get { var a = new string[_map.Count]; _map.Keys.CopyTo(a, 0); return a; }
-            }
             public Stream Open(string name) => _map.TryGetValue(name, out var b) ? new MemoryStream(b) : null;
         }
 
@@ -57,8 +46,6 @@ namespace IFZ.ModPack
         {
             try { EnsureConfig(src, gameRoot); }
             catch (Exception e) { ModPackLog.Error("extract config failed", e); }
-            try { EnsureAssets(src, gameRoot); }
-            catch (Exception e) { ModPackLog.Error("extract HUD art failed", e); }
         }
 
         public static void EnsureConfig(IResourceSource src, string gameRoot)
@@ -75,25 +62,6 @@ namespace IFZ.ModPack
             Directory.CreateDirectory(dir);
             File.WriteAllBytes(path, data);
             ModPackLog.Info("extracted default config -> " + path);
-        }
-
-        public static void EnsureAssets(IResourceSource src, string gameRoot)
-        {
-            string dir = Path.Combine(gameRoot, ModPackInfo.ConfigFolder, "assets");
-            foreach (string name in src.Names)
-            {
-                if (!name.StartsWith(ASSET_PREFIX)) continue;
-                string fileName = name.Substring(ASSET_PREFIX.Length);
-                Directory.CreateDirectory(dir);
-                string dst = Path.Combine(dir, fileName);
-                if (File.Exists(dst)) continue;                 // never overwrite an edited asset
-                using (Stream s = src.Open(name))
-                using (FileStream f = File.Create(dst))
-                {
-                    if (s != null) s.CopyTo(f);
-                }
-                ModPackLog.Info("extracted HUD art -> " + dst);
-            }
         }
 
         private static byte[] ReadAll(Stream s)

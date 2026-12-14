@@ -131,6 +131,7 @@ internal static class NativeGameplayModuleRegressionTests
 
     private static void Lifecycle(Action<string, bool, string> check)
     {
+        NativeSkin.Reset();
         Call("Apply");
         var first = new Target { GroupName = "东部巡逻队" };
         var second = new Target { GroupName = "西部巡逻队" };
@@ -140,12 +141,17 @@ internal static class NativeGameplayModuleRegressionTests
         Set("CanControl", (Func<object, bool>)(target => allowed));
         Set("CanSubmit", (Func<bool>)(() => ready));
         Set("SquadSummary", (Func<object, string>)(target => ((Target)target).GroupName + "：布雷需6发弹药，布防10秒"));
+        Set("SquadPreview", (Func<object, string>)(target => "诱饵：未启用\n布雷：余2枚"));
         Set("SubmitSquad", (Action<object, string>)((target, action) => submitted.Add(((Target)target).GroupName + "/" + action)));
         Call("SquadPreparedPostfix", main, first); Call("SquadPreparedPostfix", secondary, second);
         Button mainMine = FindButton(main.gameObject, "布雷"), secondaryDecoy = FindButton(secondary.gameObject, "诱饵");
         check("Native gameplay module: main and secondary panels bind separate squad controls",
             mainMine != null && secondaryDecoy != null && main.Rebuilds > 0 && secondary.Rebuilds > 0,
             "both native panel instances keep their own target and layout");
+        check("Native gameplay module: controls stay legible before any native skin is captured",
+            mainMine?.targetGraphic is Image image && image.raycastTarget && image.color is Color tint
+                && tint.r < .3f && tint.g < .3f && tint.b < .3f && tint.a == 1f,
+            "a button with a light caption needs an opaque dark background");
         mainMine?.onClick.Invoke(); secondaryDecoy?.onClick.Invoke();
         check("Native gameplay module: each native command submits the panel's exact target",
             submitted.SequenceEqual(new[] { "东部巡逻队/mine", "西部巡逻队/decoy" }), string.Join(",", submitted));
@@ -169,10 +175,30 @@ internal static class NativeGameplayModuleRegressionTests
         check("Native gameplay module: permission changes and baseline readiness reject stale clicks", submitted.Count == 2,
             "permission and readiness are read again even before the next display tick");
         Time.unscaledTime += 1; Call("Tick");
+        var module = UiGo.All.Single(go => go.activeInHierarchy && Descendant(go, main.gameObject)
+            && go.name == "IFZ.ModPack.Gameplay");
+        var summary = module.transform.Children.Single(child => child.gameObject.name == "Label").gameObject;
+        var pendingText = ((Label)summary.GetComponent(typeof(Label))).text;
+        var lines = (Element)summary.GetComponent(typeof(Element));
+        var surface = (Element)module.GetComponent(typeof(Element));
+        var row = (Element)module.transform.Children.Single(child => child.gameObject.name == "Actions").gameObject.GetComponent(typeof(Element));
         check("Native gameplay module: waiting controls visibly disable while retaining object status",
-            nextMine != null && !nextMine.interactable && UiGo.All.Select(go => go.GetComponent(typeof(Label)) as Label)
-                .Any(label => label?.text.Contains("西部巡逻队") == true), "pending state is visible beside the target");
+            nextMine != null && !nextMine.interactable && pendingText.Contains("西部巡逻队")
+                && pendingText.Contains("诱饵：未启用") && pendingText.Contains("布雷：余2枚")
+                && pendingText.Contains("等待同步或当前操作结束"),
+            "mineEnabled=" + (nextMine == null ? "missing" : nextMine.interactable.ToString()) + "; status=" + pendingText);
+        check("Native gameplay module: waiting status and actions fit the same native panel",
+            lines.minHeight >= 20f * pendingText.Split('\n').Length && lines.preferredHeight >= lines.minHeight
+                && surface.minHeight >= lines.preferredHeight + row.minHeight + 14f && surface.preferredHeight >= surface.minHeight,
+            "summary=" + lines.minHeight + ", panel=" + surface.minHeight);
+        int rebuilds = main.Rebuilds;
+        Time.unscaledTime += 1; Call("Tick");
+        check("Native gameplay module: unchanged waiting status leaves layout intact", main.Rebuilds == rebuilds,
+            "repeated status refreshes should not force the surrounding native panel to rebuild");
         ready = true; Time.unscaledTime += 1; Call("Tick"); nextMine?.onClick.Invoke();
+        check("Native gameplay module: ready status gives the panel its compact height back",
+            lines.preferredHeight == 40f && lines.minHeight == 40f && surface.minHeight == 84f && surface.preferredHeight == 84f,
+            "summary=" + lines.minHeight + ", panel=" + surface.minHeight);
         check("Native gameplay module: a recovered baseline restores the existing native command", submitted.LastOrDefault() == "西部巡逻队/mine" && submitted.Count == 3,
             "ready recovery enables one current command");
         Call("PanelClosedPostfix", main); main.ClosePanel();
@@ -186,17 +212,17 @@ internal static class NativeGameplayModuleRegressionTests
         var buildingGo = new UiGo("Structure panel", new[] { typeof(UiRect) }); buildingGo.AddComponent(typeof(Layout));
         var building = new StructurePanel { gameObject = buildingGo, header = CreateHeader(buildingGo), Structure = first };
         Call("StructurePreparedPostfix", building, first);
-        FindButton(buildingGo, "殖民地")?.onClick.Invoke(); FindButton(buildingGo, "维修")?.onClick.Invoke();
-        check("Native gameplay module: the structure maintenance entry opens colony state and repair", opened == 1 && repaired == 1,
-            "the original structure remains bound while dispatch uses the shared authority path");
-        Button repairButton = FindButton(buildingGo, "维修");
+        Button repairButton = FindButton(buildingGo, "全城维修");
+        FindButton(buildingGo, "殖民地")?.onClick.Invoke(); repairButton?.onClick.Invoke();
+        check("Native gameplay module: structure maintenance identifies the colony-wide repair command", opened == 1 && repaired == 1,
+            "the action applies to every eligible building in the colony");
         buildingGo.transform.parent = canvas.transform;
         canvas.SetActive(false); Time.unscaledTime += 1; Call("Tick");
         building.Structure = second;
         canvas.SetActive(true); Time.unscaledTime += 1; Call("Tick");
         repairButton?.onClick.Invoke();
         check("Native gameplay module: a target replaced while hidden retires the previous structure binding",
-            repaired == 1 && FindButton(buildingGo, "维修") == null,
+            repaired == 1 && FindButton(buildingGo, "全城维修") == null,
             "temporary hiding must not extend the old target's authority");
         Call("StructurePreparedPostfix", building, second);
         var popupField = typeof(DecisionPanel).GetField("_popup", Hidden);

@@ -25,7 +25,7 @@ internal static class UiManagementLayoutRegressionTests
             NetMenus.ResetRoom(); NativeMount.Reset();
             typeof(UiArtAuditRegressionTests).GetMethod("Bind", Flags).Invoke(null, new object[] { typeof(NetMenus) });
             typeof(NetMenus).GetField("_bound", Flags).SetValue(null, true);
-            typeof(NetMenus).GetField("_canvasType", Flags).SetValue(null, typeof(Canvas));
+            typeof(NetMenus).GetField("_menuType", Flags).SetValue(null, typeof(Menu));
             NetMenus.SessionActive = () => true; NetMenus.Hosting = () => true; NetMenus.ConnectionPending = () => false;
             NetMenus.MySeat = () => "p0"; NetMenus.CommandsReady = () => true; NetMenus.CommandPending = null;
             NetMenus.TradeOffers = () => new List<NetTradeConsent.OfferSnapshot>();

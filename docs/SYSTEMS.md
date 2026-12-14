@@ -198,25 +198,24 @@
 
 **农事曲线**不是正弦波：冬季休眠（生长 0.20）、春季两个播种窗口、立夏/小满峰值（1.25）、大暑热浪回落（0.80）、处暑第二季收成（1.20）、霜降起霜冻敏感。低温叠加霜冻会进一步减产（`FrostTemperatureC=2℃`）。**温室免疫**（按 `GreenhouseAppearance` 识别），所以造温室有真实收益。只缩放 `res_grain` / `res_vegetables`，弹药、罐头、工坊完全不受影响。
 
-节气切换会写日志 `solar term changed | day=.. | 节气 .. 生长 ..% 收成 ..% 霜冻 ..`，并刷新 HUD。日历回退（读旧档）会无条件重锚，不会停摆。
+节气切换会写日志 `solar term changed | day=.. | 节气 .. 生长 ..% 收成 ..% 霜冻 ..`，并更新时钟提示使用的摘要。可在「殖民地」的「风险与事件」页查看节气、生长、收成和霜冻。日历回退时重新读取游戏日历。
 
-## 12. UI 与素材：能改到什么程度（Stage 18 结论）
+## 12. 游戏原生界面与素材
 
-游戏 UI 是 **uGUI（`UnityEngine.UI`）+ TextMeshPro + UnityUIExtensions**，不是 IMGUI。游戏没有 `AssetBundle.LoadFromFile`，UI 预制体和图集都打包在 `resources.assets` 里 —— 所以**外部 prefab 塞不进去**，但这不等于不能改 UI。
+本分支将状态、操作和通知接到游戏里的 uGUI 与 TextMeshPro 控件。`NativeSkin` 运行时读取原生字体、材质、按钮、分隔线和窗口背景。不同场景使用各自的菜单对象，具体挂载点见 [原生 UI 参考](UI-REFERENCE.md)。
 
-| 能力 | 结论 | 做法 |
-|---|---|---|
-| **新增 UI 元素** | ✅ 可行，已实装 | `ModPackHud.cs` 全反射创建 `Canvas` → `CanvasScaler` / `GraphicRaycaster` → `Image` 面板 → `Text`，`ScreenSpaceOverlay` + `sortingOrder=1000`，`DontDestroyOnLoad`。不引用任何 uGUI 类型编译，因此离线宿主也能编译测试 |
-| **新增美术素材** | ✅ 可行，已实装 | `Texture2D.LoadImage(任意 PNG)` → `Sprite.Create` → 赋给 `Image.sprite`。`modpack/assets/solar-term.png` 是随包发的一张 430×56 底板，安装器复制到 `<game>/IFZ.ModPack/assets/`。**不用重打图集、不用替换游戏文件** |
-| **中文字形** | ✅ 可行 | `Font.CreateDynamicFontFromOSFont("Microsoft YaHei", 15)`，不依赖游戏字体资产 |
-| **替换现有 UI 素材** | ✅ 可行（提供能力，默认不启用） | `ModPackHud.TryReplaceSprite(target, member, png)`：拿到游戏 ScriptableObject / `Image` 实例后反射写 `sprite` 字段。例如 `SeasonDaytimeSpritesData.SeasonsDaytimeData[season].daySprite`（季节时钟图标）即可换成自定义图 |
-| **改现有 UI 文本** | ✅ 可行 | 两条路：`StreamingAssets/Languages/*.csv` 加行（官方本地化），或 `LEManager.Get(key)` 的 postfix；也可用 Harmony patch `ClockUI` / `ProductionBar` 等方法 |
-| **新增剧情/任务 UI** | ✅ 可行 | 事件系统 JSON 数据驱动（见下节调研），文本走 CSV |
-| **新增过场动画 / 配音 / 3D 模型** | ❌ 不可行 | FMOD bank、模型、NavMesh 绑定都在打包资源里，没有热替换路径 |
+| 原生入口 | 模组内容 |
+|---|---|
+| 时钟日期提示 | `NativePanelInject` 在打开时追加状态、优先告警和节气，保留原生日期。`ModPackHud` 缓存文案与可执行动作 |
+| `Esc` →「殖民地与联机」 | 单人默认进入殖民地管理，查看食品、供暖、派系、风险与事件、历史记录。联机时增加房间页和玩家互动 |
+| 无线电旁 | 消息计数、近期通知，单人可直达殖民地，联机可直达聊天 |
+| 原生小队和建筑详情 | 小队可查看战术状态、启用或撤销诱饵、布雷。建筑可打开殖民地管理，「全城维修」按所属殖民地批量发起原生维修 |
+| 队员和工人提示 | 按启用的系统展示感染、老兵等级、压力与专精。联机时仅展示本人可查看的人物数据 |
+| `DecisionPopup` | 派系诉求、事件、命令确认、联机自检、战报以及「Mod 操作」。长正文和多组选项可翻页 |
 
-**当前 HUD 内容**（左上）：第一行 `节气 <名> 生长 x% 收成 x% 霜冻 有/无`，第二行 `mod | 天气 开 物资 开 安全度 x.xx 帧预算 xN`。配置段 `Hud` 可关、可调位置/字体/图标。
+**显示设置**　`Hud.Enabled` 控制时钟和「Mod 操作」中的摘要。`Hud.ShowModStatus` 决定是否显示常规状态与告警，`Hud.ShowSolarTerm` 还决定是否在「风险与事件」页显示节气。关闭摘要仍可使用业务操作。原生控件决定位置、字体和动效，旧配置中的位置、字体名和动画字段不改变原生控件。
 
-**边界**：反射创建 UI 依赖游戏进程里存在 `UnityEngine.UI` 程序集（已确认存在）；离线合成宿主找不到这些类型时会 WARN 一次并静默跳过，所以回归测试只验证文本逻辑，不验证像素。真机渲染效果需要进游戏看。
+**资源与安装**　DLL 内嵌默认配置。`EmbeddedResources` 仅在文件缺失时释放 `modpack.json`，保留已有设置。构建、安装和首次启动均不再部署节气 PNG，旧安装的图片不参与渲染。游戏自带界面素材不随包分发。原生控件的最终排版、焦点和遮挡仍需在游戏内核对。
 
 ## 13. 远征层：越深越险，越险越肥 `Expedition`（Stage 19）
 
@@ -255,12 +254,12 @@
 | 士兵 | `IsSoldier`（玩家小队成员） | 补一批弹药 | `res_ammo` |
 | 老住户 | 非士兵、年龄 ≥ `OldTimerAge` | 优先供暖 | `res_fuel` |
 
-每 `DaysBetweenDemands` 天，忠诚最低的派系提出诉求。玩家在**不暂停游戏**的决策面板里**按住 Alt 再按 1/2/3** 选（原版 1~9 已绑定 `GetGroup1~9` 选小队，不能直接占用）：
+每 `DaysBetweenDemands` 天，忠诚最低的派系提出诉求。游戏的决策弹窗显示所需资源、当前忠诚度、各项处理结果和期限。点击原生按钮作答。
 
-- **让步**：扣真实资源，忠诚 +`ConcedeGain`（资源不够只兑现一半，会 WARN）。
-- **拒绝**：不付，忠诚 −`RefuseLoss`。
-- **压制**：不付，忠诚 −`SuppressLoss`，但 `SuppressComplianceDays` 天内不罢工。
-- 不选：到期（`DemandExpiryDays`）默认按拒绝处理。
+- **让步**扣除所需资源，忠诚增加 `ConcedeGain`。库存不足按拒绝处理。
+- **拒绝**保留物资，忠诚减少 `RefuseLoss`。
+- **压下**保留物资，忠诚减少 `SuppressLoss`，在 `SuppressComplianceDays` 天内维持服从。
+- **按默认处理**立即按拒绝结算。未答复的诉求在期限结束后按拒绝处理。
 
 **忠诚的后果**（全部真实）：
 - 低于 `StrikeThreshold`：该派系工作效率 ×`StrikeEfficiency`（`Character.WorkerEfficiencyModifier` postfix）。
@@ -268,11 +267,11 @@
 - 高于 `HighLoyaltyThreshold`：工作效率 +`HighLoyaltyBonus`。
 - 每天按 `RecoveryPerDay` 缓慢回升；读档/新局 `GameplayTime` 回退时重锚，不会冻结。
 
-**决策面板**：`ModPackHud` 在原 HUD 之外新建一个底部居中的 uGUI 面板（`CreateDecisionPanel`），`DecisionPanel` 负责队列、文本与数字键输入。**不弹窗、不暂停、不阻塞移动**；面板只在有诉求时出现。视觉是「调度单」：深板岩底 + 左侧 3px 琥珀规则线，不发光、不毛玻璃；标题加粗、选项数字琥珀、脚注灰（三层 hierarchy）。入场 240ms ease-out-expo（上滑 26px、缩放 0.96→1、淡入），出场 180ms（入场的 75%），只动 transform/opacity、无回弹；`Hud.DecisionAnimations=false` 时只淡入、不位移。选项文案用「口粮/弹药/燃料」，**不暴露 `res_*` 内部 ID**。
+**决策与回查**　`DecisionPanel` 排队等待游戏原生弹窗空闲。正文翻页不会提交选择。弹窗未能打开时，可从 `Esc` →「殖民地与联机」→「Mod 操作」重试。进入「殖民地」的「派系」页可查看忠诚度、效率、强制服从时长和待答复期限。
 
-**配置要点**（`Faction` 段）：`InitialLoyalty=0.60`、`DaysBetweenDemands=8`、`StrikeThreshold=0.30`、`StrikeEfficiency=0.70`、`SoldierRefusalChance=0.35`、`OldTimerAge=45`。`vanilla-plus` 默认关；`hardcore` 更紧（6 天一次、初始 0.55、罢工效率 0.60）。`Hud.DecisionAnimations=true` 控制动效。
+**配置要点**　`Faction` 段包含 `InitialLoyalty=0.60`、`DaysBetweenDemands=8`、`StrikeThreshold=0.30`、`StrikeEfficiency=0.70`、`SoldierRefusalChance=0.35`、`OldTimerAge=45`。`vanilla-plus` 默认关，`hardcore` 更紧（6 天一次、初始 0.55、罢工效率 0.60）。
 
-**边界**：忠诚度不跨存档（读档后按 `InitialLoyalty` 重算，和现有各层的做法一致）；HUD 关闭时决策面板不可见，`ApplyAll` 会 WARN。
+**存档**　`GameplayPersistence` 按殖民地保存和恢复忠诚度、服从时限及未决诉求。联机时由房主处理答复。
 
 ## 15. 建造自由：全图都能盖 `Build`（Stage 21）
 
@@ -305,17 +304,17 @@
 
 **问题**：`Swarm.Add(Group)` 和 `Swarm.StartAttackingHq()` 都硬编码 `SetTarget(HqController.MainHeadquarter, temporary: false)`——尸潮只会冲总部，防守是纯静态的。
 
-**做法**：选中一个小队按 **Alt+D**，它成为诱饵。诱饵持续期间，半径内的尸潮改追小队而不是总部。
+选中自己的小队，在原生详情面板点「诱饵」。诱饵持续期间，半径内的尸潮改追小队。再次点击执行中小队的「诱饵」即可撤销。
 
 - **两个钩子**：`Swarm.Add` postfix（新成员改道）+ `Swarm.StartAttackingHq` prefix（周期重定向时整群改道，返回 `false` 跳过原方法）。`StopAttackingHq` 不动——它只清 HQ 目标，诱饵目标不受影响。
 - **真实代价**：每小时烧 `AmmoPerHour` 弹药（首小时开局预付）；小队真的会被攻击，全灭即诱饵失效；结束后 `CooldownHours` 冷却。
-- **终止条件**：到期、弹药耗尽、小队溃散、手动取消（Alt+D）。
+- **终止条件**包括到期、弹药耗尽、小队溃散和手动取消。
 - **半径**：`RadiusMeters=260`（hardcore 220）。半径外走原版行为——`StartPrefix` 返回 `true`。
 - **防回退**：`GameplayTime` 回退时重锚结算游标（F-008 规范）；诱饵状态不跨存档。
-- **HUD**：`ModPackHud` 新增第三行「诱饵 · 剩余 Xh · 已引走 N」（`SetDecoyLine`）。
+- **状态**可在小队「详情」查看，包含持续时间、冷却、成本和范围。进入「殖民地」的「风险与事件」页可查看该殖民地的诱饵状态。
 - **失败安全**：所有钩子 try-catch，异常回退原版行为，绝不卡死重定向。
 
-**风险**：尸潮会真的打诱饵小队——这是设计而不是缺陷；诱饵失败会损失人。快键 Alt+D 未与 Rewired 的 `GetGroup1..5` 冲突（它们在 Alpha1..5）。
+**风险**　尸潮会攻击诱饵小队，队员可能伤亡。
 
 ## 17. 加载提速 `LoadSpeed`（Stage 22）
 
@@ -351,7 +350,9 @@
 
 `Build` / `LoadSpeed` 段没有运行期状态，关闭即 `UnpatchAll`。`Decoy` 段关闭时同时清空 `DecoyControl`（当前诱饵、冷却、引走计数）。
 
-## 回归
+## 早期回归记录（Stage 13 至 22）
+
+以下数字和素材降级检查属于历史版本。当前分支的验证结果以对应版本的回归报告为准。
 
 `python modpack/tests/run_regression.py` → **PASS 66/66**；C# 宿主含 Stage 13 **32 条**、Stage 14 **18 条**、Stage 15 **18 条**、Stage 16 **3 条**、Stage 17 **9 条**、Stage 18 **11 条**、Stage 19 **7 条**、Stage 20 **13 条**、Stage 21 **13 条**、Stage 22 **20 条**断言（冷热斜坡、暴雨/顺风对尸潮、供暖抵消工作惩罚、湿冷提高感染、天气状态名、供暖需求与腐败曲线、真实扣燃料、空油箱导致的冷惩罚、热浪腐败、暴雪哑火、两层钩子数与卸载清理；读档时间回退、"关物资不等于满供暖"；自适应帧预算升降档、priority 分档、单位分频写入与复原、重扫回退、A\* 去抖与回退、两 Harmony id 卸载；24 节气映射与农事曲线、霜冻减产、真实日历反射、两个生产 postfix、农田/温室/工坊区分、农作物与弹药区分、日历回退、HUD 文本与素材降级）。
 

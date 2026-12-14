@@ -7,16 +7,17 @@ namespace IFZ.ModPack
     /// <summary>Persistent message access beside the game's radio controls.</summary>
     public static class NativeMessageEntry
     {
-        private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
         private static NativeGameplayUi.Flow _flow;
-        private static object _transmission, _radio, _messages, _chat, _summary;
-        private static bool _applied;
+        private static object _transmission, _radio, _messages, _chat, _summary, _noticeRow;
+        private static bool _applied, _showingChat;
         private static float _refreshAt, _noticeUntil;
         private static string _noticeTitle, _noticeBody;
         private static int _failures;
 
         public static Func<int> Unread;
         public static Action OpenMessages, OpenChat;
+        internal static Action OpenColony;
+        internal static Func<bool> InRoom;
 
         public static int Apply()
         {
@@ -41,8 +42,11 @@ namespace IFZ.ModPack
 
         private static bool Live()
         {
-            return _applied && ModPackRunner.GameStarted() && NativeMount.Alive(_transmission)
-                && NativeMount.Alive(_radio) && _flow != null && !_flow.Retired && NativeMount.Alive(_flow.Root);
+            if (!_applied || !ModPackRunner.GameStarted() || !NativeMount.Alive(_transmission)
+                || !NativeMount.Alive(_radio) || _flow == null || _flow.Retired || !NativeMount.Alive(_flow.Root)
+                || !ReferenceEquals(_radio, GameBridge.Member(_transmission, "radioButton"))) return false;
+            object parent = GameBridge.Member(GameBridge.Member(_radio, "transform"), "parent");
+            return NativeMount.Alive(parent) && ReferenceEquals(parent, GameBridge.Member(GameBridge.Member(_flow.Root, "transform"), "parent"));
         }
 
         private static bool Interactable()
@@ -52,17 +56,24 @@ namespace IFZ.ModPack
             if (Equals(GameBridge.Member(go, "activeInHierarchy"), false)
                 || Equals(GameBridge.Member(_radio, "activeInHierarchy"), false)) return false;
             if (Equals(GameBridge.Member(GameBridge.Member(_transmission, "graphicRaycaster"), "enabled"), false)) return false;
+            if (Equals(GameBridge.Member(_transmission, "_isDialogueCloudShowing"), true)) return false;
             object animation = GameBridge.Member(_transmission, "TransmissionPanelAnimator")
                 ?? GameBridge.Member(_transmission, "transmissionPanelAnimator");
             return !Equals(GameBridge.Member(animation, "PanelState"), true);
         }
 
-        private static void Open(bool chat)
+        private static void Open(bool secondary)
         {
             if (!Interactable()) return;
-            Action action = chat ? OpenChat : OpenMessages;
+            Action action = OpenMessages;
+            if (secondary)
+            {
+                object pressed = NativeButtonState.TakePointerTarget(_chat);
+                if (_showingChat != (InRoom == null || InRoom()) || pressed != null && !Equals(pressed, _showingChat)) return;
+                action = _showingChat ? OpenChat : OpenColony;
+            }
             if (action == null) return;
-            _noticeUntil = 0f;
+            if (!secondary) _noticeUntil = 0f;
             action();
             _refreshAt = 0f;
         }
@@ -73,16 +84,18 @@ namespace IFZ.ModPack
             object radio = GameBridge.Member(transmission, "radioButton");
             object parent = GameBridge.Member(GameBridge.Member(radio, "transform"), "parent");
             if (!NativeMount.Alive(transmission) || !NativeMount.Alive(radio) || !NativeMount.Alive(parent)) return false;
-            Retire();
             _transmission = transmission; _radio = radio;
             _flow = NativeGameplayUi.Floating(parent, GameBridge.Member(transmission, "dialogueCloudText"),
                 "IFZ.ModPack.Messages", 220f, 68f);
             if (_flow == null) return false;
+            _flow.ButtonSource = GameBridge.Member(transmission, "pushToTalkButton")
+                ?? NativeSkin.ComponentOf(radio, "UnityEngine.UI.Button");
+            // Grow upwards from the bottom radio so incoming text never moves the command row.
+            _noticeRow = _flow.Row(32f);
+            _summary = _flow.Button(_noticeRow, "", () => Open(false));
             object row = _flow.Row(32f);
             _messages = _flow.Button(row, "消息 0", () => Open(false));
             _chat = _flow.Button(row, "聊天", () => Open(true));
-            row = _flow.Row(32f);
-            _summary = _flow.Button(row, "查看消息", () => Open(false));
             return true;
         }
 
@@ -96,21 +109,25 @@ namespace IFZ.ModPack
             {
                 if (!Live())
                 {
+                    Retire();
                     if (_failures >= 3) { _refreshAt = Time.unscaledTime + 5f; _failures = 0; return; }
                     if (!Bind()) { _failures++; _refreshAt = Time.unscaledTime + 1f; return; }
                     _failures = 0;
                 }
-                bool enabled = Interactable();
-                bool placed = Place();
-                SetActive(_flow.Root, enabled && placed);
-                if (!enabled || !placed) return;
+                bool notice = Time.unscaledTime < _noticeUntil && !string.IsNullOrEmpty(_noticeTitle);
+                bool visible = Interactable() && Place(notice ? 68f : 32f);
+                SetActive(_flow.Root, visible);
+                if (!visible) return;
                 int count = Math.Max(0, Unread == null ? 0 : Unread());
                 _flow.Caption(_messages, "消息 " + (count > 9999 ? "9999+" : count.ToString()));
-                bool notice = Time.unscaledTime < _noticeUntil && !string.IsNullOrEmpty(_noticeTitle);
-                _flow.Caption(_summary, notice ? _noticeTitle + (string.IsNullOrEmpty(_noticeBody) ? "" : "：" + _noticeBody) : "查看消息");
+                _showingChat = InRoom == null || InRoom();
+                NativeButtonState.SetPointerTarget(_chat, _showingChat);
+                _flow.Caption(_chat, _showingChat ? "聊天" : "殖民地");
+                _flow.Caption(_summary, notice ? _noticeTitle + (string.IsNullOrEmpty(_noticeBody) ? "" : "：" + _noticeBody) : "");
+                SetActive(_noticeRow, notice);
                 NativeButtonState.SetEnabled(_messages, OpenMessages != null);
-                NativeButtonState.SetEnabled(_chat, OpenChat != null);
-                NativeButtonState.SetEnabled(_summary, OpenMessages != null);
+                NativeButtonState.SetEnabled(_chat, (_showingChat ? OpenChat : OpenColony) != null);
+                NativeButtonState.SetEnabled(_summary, notice && OpenMessages != null);
                 NativeButtonState.SetSelected(_messages, count > 0 || notice);
                 NativeButtonState.SetSelected(_summary, notice);
             }
@@ -121,7 +138,7 @@ namespace IFZ.ModPack
             }
         }
 
-        private static bool Place()
+        private static bool Place(float height)
         {
             object radio = GameBridge.Member(_radio, "transform"), root = GameBridge.Member(_flow.Root, "transform");
             object parent = GameBridge.Member(radio, "parent");
@@ -138,13 +155,27 @@ namespace IFZ.ModPack
                 + (NativeTypography.Number(GameBridge.Member(max, "y")) - NativeTypography.Number(GameBridge.Member(min, "y"))) * pivotY;
             float x = NativeTypography.Number(GameBridge.Member(position, "x")) - width * pivotX - 8f;
             float y = NativeTypography.Number(GameBridge.Member(position, "y"));
-            float parentWidth = NativeTypography.Number(GameBridge.Member(GameBridge.Member(parent, "rect"), "width"));
+            object bounds = GameBridge.Member(parent, "rect");
+            float parentWidth = NativeTypography.Number(GameBridge.Member(bounds, "width"));
+            float parentHeight = NativeTypography.Number(GameBridge.Member(bounds, "height"));
+            if (parentHeight > 0f)
+            {
+                if (parentHeight < height) return false;
+                y = Math.Max(height * pivotY, Math.Min(parentHeight - height * (1f - pivotY), parentHeight * anchorY + y))
+                    - parentHeight * anchorY;
+            }
             float available = parentWidth * anchorX + x - 12f;
-            if (parentWidth > 0f && available < 180f) return false;
+            bool right = parentWidth > 0f && available < 180f;
+            if (right)
+            {
+                x += width + 16f;
+                available = parentWidth * (1f - anchorX) - x - 12f;
+                if (available < 180f) return false;
+            }
             float ownWidth = parentWidth > 0f ? Math.Min(220f, available) : 220f;
             NativeSkin.Set(root, "anchorMin", Vec2(anchorX, anchorY)); NativeSkin.Set(root, "anchorMax", Vec2(anchorX, anchorY));
-            NativeSkin.Set(root, "pivot", Vec2(1f, pivotY));
-            NativeSkin.Set(root, "sizeDelta", Vec2(ownWidth, 68f));
+            NativeSkin.Set(root, "pivot", Vec2(right ? 0f : 1f, pivotY));
+            NativeSkin.Set(root, "sizeDelta", Vec2(ownWidth, height));
             NativeSkin.Set(root, "anchoredPosition", Vec2(x, y));
             return true;
         }
@@ -157,21 +188,22 @@ namespace IFZ.ModPack
 
         private static void SetActive(object go, bool active)
         {
+            if (Equals(GameBridge.Member(go, "activeSelf"), active)) return;
             if (!active) NativeGameplayUi.ReleaseFocus(go);
             MethodInfo set = go == null ? null : go.GetType().GetMethod("SetActive", new[] { typeof(bool) });
-            if (set != null && !Equals(GameBridge.Member(go, "activeSelf"), active)) set.Invoke(go, new object[] { active });
+            if (set != null) set.Invoke(go, new object[] { active });
         }
 
         private static void Retire()
         {
             if (_flow != null) _flow.Dispose();
-            _flow = null; _transmission = _radio = _messages = _chat = _summary = null;
+            _flow = null; _transmission = _radio = _messages = _chat = _summary = _noticeRow = null;
         }
 
         public static void RemoveAll()
         {
             _applied = false; Retire();
-            Unread = null; OpenMessages = OpenChat = null;
+            Unread = null; OpenMessages = OpenChat = OpenColony = null; InRoom = null;
             _noticeTitle = _noticeBody = null; _noticeUntil = _refreshAt = 0f; _failures = 0;
         }
     }

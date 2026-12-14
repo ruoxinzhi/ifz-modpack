@@ -188,7 +188,7 @@
 
 ### 7.1 两个会误导判断的现有选择
 
-[ModPackHud](../modpack/src/ModPackHud.cs) 中 LoadSpriteFromPng 返回 null、TryReplaceSprite 返回 false，是当前兼容入口主动停用图片加载的实现。它不代表 Unity 或游戏禁止加载新图片。
+[ModPackHud](../modpack/src/ModPackHud.cs) 维护时钟提示与操作菜单所需的文字和动作。原生 UI 分支已经移除旧的 PNG 加载和替换接口，界面在运行时从游戏控件读取字体、材质与图片。Unity 仍支持其他图片加载方式。
 
 部分 UI 采用反射，是当前依赖组织、测试运行环境和绑定策略的选择。[compile.py](../modpack/tools/compile.py) 目前没有直接列出全部 UI / TMP 依赖。未来模块可以按需增加类型引用并分离测试接口；反射不是 UI 能力的硬上限，增加引用也不会自动完成业务适配。
 

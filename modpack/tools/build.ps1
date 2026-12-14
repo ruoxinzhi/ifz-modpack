@@ -50,14 +50,9 @@ $argList = @($CSC, "/noconfig", "/nostdlib+", "/target:library",
              "/nowarn:1701,1702,0436,0618", "/out:$OUT")
 foreach ($r in $refs) { $argList += "/r:$r" }
 
-# 内嵌资源:配置 + HUD 图标,逻辑名与 compile.py 一致(IFZ.ModPack.Resources.<相对路径用点连接>)
-$resources = @(Join-Path $MOD "config\modpack.json")
-$resources += Get-ChildItem "$MOD\assets\*.png" -ErrorAction SilentlyContinue | Sort-Object Name |
-              ForEach-Object { $_.FullName }
-foreach ($res in $resources) {
-    $rel = $res.Substring($MOD.Length + 1).Replace("\", ".")
-    $argList += "/resource:$res,IFZ.ModPack.Resources.$rel"
-}
+# 首次启动使用的默认配置，逻辑名与 compile.py 一致。
+$config = Join-Path $MOD "config\modpack.json"
+$argList += "/resource:$config,IFZ.ModPack.Resources.config.modpack.json"
 $argList += $sources
 
 Write-Host "编译 $($sources.Count) 个源文件 -> $OUT"

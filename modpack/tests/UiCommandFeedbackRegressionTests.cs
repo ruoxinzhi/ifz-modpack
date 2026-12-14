@@ -26,7 +26,7 @@ internal static class UiCommandFeedbackRegressionTests
             NetMenus.ResetRoom(); NativeMount.Reset();
             typeof(UiArtAuditRegressionTests).GetMethod("Bind", Flags).Invoke(null, new object[] { typeof(NetMenus) });
             typeof(NetMenus).GetField("_bound", Flags).SetValue(null, true);
-            typeof(NetMenus).GetField("_canvasType", Flags).SetValue(null, typeof(Canvas));
+            RememberPauseMenu();
             NetPeerRegistry.ApplyRoster(new List<NetPeer> { new NetPeer { Owner="p0",Name="Host",Active=true }, new NetPeer { Owner="p1",Name="Guest",Active=true } });
             NetMenus.SessionActive = () => true; NetMenus.Hosting = () => true;
             NetMenus.ConnectionPending = () => false; NetMenus.MySeat = () => "p0";

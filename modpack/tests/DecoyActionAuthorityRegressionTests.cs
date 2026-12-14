@@ -50,7 +50,7 @@ internal static class DecoyActionAuthorityRegressionTests
         var client = new NetSession(NetRole.Client, ModPackInfo.Version);
         try
         {
-            foreach (IList list in uiLists.Keys) list.Clear();
+            foreach (IList list in uiLists.Keys) if (!list.IsFixedSize) list.Clear();
             GameplayPresentation.NotificationSink = (title, body) => { };
             Field(typeof(DecisionPanel), "_view").SetValue(null, null);
             Field(typeof(DecisionPanel), "_recoveryCanvas").SetValue(null, null);
@@ -158,7 +158,12 @@ internal static class DecoyActionAuthorityRegressionTests
             stockroomsField.SetValue(null, oldStockrooms); containerField.SetValue(null, oldContainer);
             foreach (var field in uiState) field.Key.SetValue(null, field.Value);
             foreach (var entry in uiLists)
-            { entry.Key.Clear(); foreach (object value in entry.Value) entry.Key.Add(value); }
+            {
+                if (entry.Key.IsFixedSize)
+                    for (int i = 0; i < entry.Value.Length; i++) entry.Key[i] = entry.Value[i];
+                else
+                { entry.Key.Clear(); foreach (object value in entry.Value) entry.Key.Add(value); }
+            }
             foreach (var entry in uiDictionaries)
             { entry.Key.Clear(); foreach (var value in entry.Value) entry.Key[value.Key] = value.Value; }
             if (hadController) resolved[squadsType] = oldController; else resolved.Remove(squadsType);

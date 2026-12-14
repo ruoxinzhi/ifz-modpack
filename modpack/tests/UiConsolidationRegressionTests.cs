@@ -83,7 +83,7 @@ internal static class UiConsolidationRegressionTests
             NetMenus.ShowModActions = () => { if (!ModActionHub.Show()) NetMenus.ActionFailed = true; };
             NetMenus.Kick = _ => { }; NetMenus.Ban = _ => { };
             NetMenus.OfferAlliance = _ => { }; NetMenus.SetTruceWith = (_, __) => { };
-            Set("_bound", true); Set("_canvasType", typeof(Canvas)); Set("_root", null); Set("_tab", 0);
+            Set("_bound", true); Set("_root", null); Set("_tab", 0);
             var surface = new UiGo("consolidated native parent", new[] { typeof(UiRect) });
             ((UiRect)surface.transform).sizeDelta = new Vector2(1280, 900);
             Set("_menuType", typeof(Menu)); NativeMount.Remember(new Menu((UiRect)surface.transform));

@@ -103,7 +103,7 @@ internal static class UiRoomEventRegressionTests
     {
         NetMenus.ResetRoom(); NativeMount.Reset(); UiGo.All.Clear();
         typeof(UiArtAuditRegressionTests).GetMethod("Bind", Flags).Invoke(null, new object[] { typeof(NetMenus) });
-        Set(typeof(NetMenus), "_bound", true); Set(typeof(NetMenus), "_canvasType", typeof(Canvas));
+        Set(typeof(NetMenus), "_bound", true);
         Set(typeof(NetMenus), "_root", null); Set(typeof(NetMenus), "_tab", 0);
         var surface = new UiGo("Native room events", new[] { typeof(UiRect) });
         ((UiRect)surface.transform).sizeDelta = new UnityEngine.Vector2(1280, 900);

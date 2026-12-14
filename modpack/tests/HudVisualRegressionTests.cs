@@ -13,10 +13,18 @@ internal static class HudVisualRegressionTests
 
     private sealed class TriggerFixture
     {
-        private string _uiElementID;
-        public TriggerFixture(string id) { _uiElementID = id; }
-        public string Id { get { return _uiElementID; } }
-        private void SetId(string id) { _uiElementID = id; }
+        private readonly string tooltipId = "clock";
+        public string Type { get { return tooltipId; } }
+        public string Id;
+        public readonly OwnerFixture gameObject;
+        public TriggerFixture(int owner, string id) { gameObject = new OwnerFixture(owner); Id = id; }
+    }
+
+    private sealed class OwnerFixture
+    {
+        private readonly int _id;
+        public OwnerFixture(int id) { _id = id; }
+        public int GetInstanceID() { return _id; }
     }
 
     private sealed class MoodCanvasFixture
@@ -100,41 +108,71 @@ internal static class HudVisualRegressionTests
             "a live room is waiting for a peer or its first latency measurement");
     }
 
-    private static void ClockTooltip(Action<string, bool, string> check)
+    internal static void ClockTooltip(Action<string, bool, string> check)
     {
         Type type = typeof(NativePanelInject);
-        var date = new TriggerFixture("日期与日出");
-        var weather = new TriggerFixture("温度与天气");
-        var other = new TriggerFixture("不是时钟");
+        var date = new TriggerFixture(1, "日期与日出");
+        var weather = new TriggerFixture(2, "温度与天气");
+        var other = new TriggerFixture(3, "不是时钟");
         var clock = new ClockFixture { tooltipTriggerUI = new[] { date, weather } };
         var fields = new Dictionary<FieldInfo, object>();
+        bool started = ZenjectExtensions.Installers.GameInitializer.IsGameStarted;
         try
         {
             ModPackHud.RemoveAll();
+            Set(typeof(ModPackHud), "_display", new HudSection(), fields);
             Set(type, "_bound", true, fields);
             Set(type, "_fTriggers", typeof(ClockFixture).GetField("tooltipTriggerUI", Members), fields);
-            Set(type, "_fUiElementId", typeof(TriggerFixture).GetField("_uiElementID", Members), fields);
-            Set(type, "_mSetId", typeof(TriggerFixture).GetMethod("SetId", Members), fields);
+            Set(type, "_fTooltipId", typeof(TriggerFixture).GetField("tooltipId", Members), fields);
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
             NativePanelInject.SetLine("等待房主");
             NativePanelInject.RefreshPostfix(clock);
+            check("HUD visual: a clock created during loading shows only the native date",
+                ShowTooltip(date) == date.Id, "the clock initializes before gameplay starts");
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = true;
             NativePanelInject.SetLine("已连接 · 延迟 42 ms");
             string observed = ShowTooltip(weather);
             check("HUD visual: a paused clock hover reads the latest status without touching another trigger",
                 observed.StartsWith("温度与天气", StringComparison.Ordinal) && observed.Contains("延迟 42 ms")
-                    && !observed.Contains("等待房主") && ShowTooltip(other) == "不是时钟",
+                    && !observed.Contains("等待房主") && ShowTooltip(other) == "不是时钟"
+                    && ShowTooltip(weather, "other") == weather.Id,
                 "the owning native trigger adds current text at presentation, independently of the scaled game clock");
             check("HUD visual: native tooltip identity survives each show",
-                date.Id == "日期与日出" && weather.Id == "温度与天气" && other.Id == "不是时钟",
+                ShowTooltip(weather) == observed && date.Id == "日期与日出" && weather.Id == "温度与天气" && other.Id == "不是时钟",
                 "no appended text remains in native trigger storage");
-            MethodInfo prefix = type.GetMethod("TooltipShowPrefix", Members);
-            MethodInfo finalizer = type.GetMethod("TooltipShowFinalizer", Members);
+            const string nextDay = "第 8 天\n日出 06:30\n日落 18:30\n\n<b>模组状态</b>\n其他扩展的天气预报";
             var error = new InvalidOperationException("native tooltip unavailable");
-            object[] show = { date, null };
-            prefix?.Invoke(null, show);
-            object restored = finalizer?.Invoke(null, new object[] { date, show[1], error });
-            check("HUD visual: a failed native clock show restores original text without swallowing the exception",
-                ReferenceEquals(restored, error) && date.Id == "日期与日出",
-                "the mod's scoped mutation does not escape when a native render fails");
+            bool preserved = false;
+            try
+            {
+                ShowTooltip(date, null, delegate(string text)
+                {
+                    preserved = date.Id == "日期与日出" && text.Contains("延迟 42 ms");
+                    date.Id = nextDay;
+                    throw error;
+                });
+            }
+            catch (InvalidOperationException e) { preserved &= ReferenceEquals(e, error); }
+            string tomorrow = ShowTooltip(date);
+            check("HUD visual: native clock shows preserve the original trigger through failure and refresh",
+                preserved && date.Id == nextDay && tomorrow.StartsWith(nextDay, StringComparison.Ordinal)
+                && tomorrow.Contains("延迟 42 ms") && ShowTooltip(date) == tomorrow, tomorrow);
+            ModPackHud.SetSolarTerm("立春");
+            ModPackHud.SetAction("操作", delegate { });
+            ModPackHud.Apply(new HudSection { ShowModStatus = false });
+            NativePanelInject.SetLine("网络重连");
+            ModPackHud.SetStatus("本局警告", 10f);
+            check("HUD visual: solar-only display preserves native text and keeps the notice fallback active",
+                ShowTooltip(date).StartsWith(nextDay, StringComparison.Ordinal) && NativePanelInject.BuildAddon() == "立春"
+                    && ModPackHud.Combine() == "立春" && !NativePanelInject.Injected, ShowTooltip(date));
+            ModPackHud.Apply(new HudSection { Enabled = false });
+            check("HUD visual: disabled clock never changes native text or clears registered actions",
+                ShowTooltip(date) == nextDay && ModPackHud.AvailableActions().Count == 1, ShowTooltip(date));
+            ModPackHud.Apply(new HudSection());
+            check("HUD visual: re-enabling the clock reads the latest retained samples and actions",
+                ShowTooltip(date).Contains("网络重连") && ShowTooltip(date).Contains("本局警告")
+                    && ModPackHud.AvailableActions().Count == 1 && NativePanelInject.Injected, ShowTooltip(date));
+            NativePanelInject.SetLine("已连接 · 延迟 42 ms");
             ModPackHud.SetStatus(new string('紧', 90) + "\n" + new string('急', 90), 25f);
             ModPackHud.SetSolarTerm(new string('节', 120));
             ModPackHud.SetDamageLine("建筑待修 2 处");
@@ -144,26 +182,26 @@ internal static class HudVisualRegressionTests
             check("HUD visual: clock tooltip keeps its network and repair rows with oversized status text",
                 addon.Contains("延迟 42 ms") && addon.Contains("建筑待修 2 处") && withinBudget,
                 "each status has its own width budget before optional information is discarded");
+            NativePanelInject.ForgetClock();
+            check("HUD visual: leaving the city releases the old clock triggers",
+                !NativePanelInject.Injected && ShowTooltip(date) == nextDay, ShowTooltip(date));
         }
         finally
         {
-            NativePanelInject.RemoveAll();
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = started;
+            NativePanelInject.ForgetClock();
             Restore(fields);
             ModPackHud.RemoveAll();
         }
     }
 
-    private static string ShowTooltip(TriggerFixture trigger)
+    private static string ShowTooltip(TriggerFixture trigger, string type = null, Action<string> render = null)
     {
-        Type type = typeof(NativePanelInject);
-        MethodInfo prefix = type.GetMethod("TooltipShowPrefix", Members);
-        MethodInfo finalizer = type.GetMethod("TooltipShowFinalizer", Members);
-        if (prefix == null || finalizer == null) return trigger.Id;
-        object[] args = { trigger, null };
+        MethodInfo prefix = typeof(NativePanelInject).GetMethod("TooltipShowPrefix", Members);
+        object[] args = { type ?? trigger.Type, trigger.Id, trigger.gameObject.GetInstanceID() };
         prefix.Invoke(null, args);
-        string visible = trigger.Id;
-        finalizer.Invoke(null, new object[] { trigger, args[1], null });
-        return visible;
+        render?.Invoke((string)args[1]);
+        return (string)args[1];
     }
 
     private static void MoodGuidance(Action<string, bool, string> check)

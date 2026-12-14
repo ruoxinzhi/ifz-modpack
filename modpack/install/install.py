@@ -165,7 +165,7 @@ def install_inputs(args, p):
         raise SystemExit("missing profile: " + str(cfg))
     read_json(cfg)
     if args.bepinex:
-        return [], []
+        return []
     for key in ("scripting", "init"):
         validate_boot_json(p[key], p[key].read_bytes())
     overlay = MOD / "data" / ("Biomes-aggressive" if args.profile == "performance-first" else "Biomes")
@@ -174,11 +174,7 @@ def install_inputs(args, p):
     files = sorted(overlay.glob("*.json"))
     for src in files:
         read_json(src)
-    art_src = MOD / "assets"
-    art_files = sorted(art_src.glob("*.png"))
-    for src in art_files:
-        src.read_bytes()
-    return files, art_files
+    return files
 
 
 @contextmanager
@@ -235,10 +231,11 @@ def install(args):
     manifest_path = p["plugins_manifest"] if args.bepinex else p["manifest"]
     if manifest_path.exists() and not args.force and not args.dry_run:
         raise SystemExit("already installed. Use --force or --uninstall.\nmanifest: " + str(manifest_path))
-    inputs = install_inputs(args, p)
+    biomes = install_inputs(args, p)
     adapter = build_bepinex_adapter(p) if args.bepinex else None
     rollback = (prepare_uninstall(args) if args.force
                 and not args.dry_run and manifest_path.exists() else None)
+    retained = []
     targets = [manifest_path]
     for dll in DLLS:
         targets.extend([(p["plugins"] if args.bepinex else p["managed"]) / dll.name,
@@ -251,10 +248,19 @@ def install(args):
         targets.extend([p["scripting"], p["init"], p["backup"] / p["scripting"].name,
                         p["backup"] / p["init"].name, p["mod_dir"] / "modpack.json",
                         p["backup"] / "modpack.json"])
-        for src in inputs[0]:
+        for src in biomes:
             targets.extend([p["biomes"] / src.name, p["backup"] / "Biomes" / src.name])
-        for src in inputs[1]:
-            targets.extend([p["mod_dir"] / "assets" / src.name, p["backup"] / "assets" / src.name])
+        if rollback is not None:
+            # --force normally uninstalls first. Leave legacy artwork untouched during
+            # upgrades and carry its original receipt forward for an explicit uninstall.
+            retired_icon = (p["mod_dir"] / "assets" / "solar-term.png").absolute()
+            restore = []
+            for action, original in rollback[2]:
+                if action.get("kind") == "copy" and Path(action["dst"]).absolute() == retired_icon:
+                    retained.append(action)
+                else:
+                    restore.append((action, original))
+            rollback = manifest_path, rollback[1], restore
     if rollback is not None:
         targets.extend(Path(a["dst"]) for a, _ in rollback[2])
     with installation_transaction(targets, args.dry_run):
@@ -263,7 +269,7 @@ def install(args):
         if args.bepinex:
             install_bepinex(args, p, adapter)
         else:
-            install_user_assemblies(args, p, inputs)
+            install_user_assemblies(args, p, biomes, retained)
 
 
 def record_boot_json(path, backup_root, dry, actions, already_present):
@@ -278,8 +284,7 @@ def record_boot_json(path, backup_root, dry, actions, already_present):
                     "existed": True, "original_b64": base64.b64encode(original).decode("ascii")})
 
 
-def install_user_assemblies(args, p, inputs):
-    actions = []
+def install_user_assemblies(args, p, biomes, actions):
     dry = args.dry_run
     if not dry:
         p["mod_dir"].mkdir(parents=True, exist_ok=True)
@@ -346,8 +351,7 @@ def install_user_assemblies(args, p, inputs):
         print("KEEP existing config " + str(cfg_dst))
 
     # 5. StreamingAssets biome overlay
-    files, art_files = inputs
-    for src in files:
+    for src in biomes:
         dst = p["biomes"] / src.name
         existed = dst.exists()
         bak = backup(dst, p["backup"], "Biomes/" + src.name, dry, actions) if existed else None
@@ -355,22 +359,7 @@ def install_user_assemblies(args, p, inputs):
             shutil.copy2(src, dst)
         actions.append({"kind": "copy", "dst": str(dst), "backup": bak, "existed": existed})
     overlay_name = "Biomes-aggressive" if args.profile == "performance-first" else "Biomes"
-    print(("DRY  " if dry else "OK   ") + "biome overlay: " + str(len(files)) + " files from " + overlay_name)
-
-    # 6. HUD art. These are plain PNGs turned into Sprites at runtime by ModPackHud -
-    # no game asset is replaced, so rollback is just a file delete.
-    if art_files:
-        art_dir = p["mod_dir"] / "assets"
-        if not dry:
-            art_dir.mkdir(parents=True, exist_ok=True)
-        for src in art_files:
-            dst = art_dir / src.name
-            existed = dst.exists()
-            bak = backup(dst, p["backup"], "assets/" + src.name, dry, actions) if existed else None
-            if not dry:
-                shutil.copy2(src, dst)
-            actions.append({"kind": "copy", "dst": str(dst), "backup": bak, "existed": existed})
-        print(("DRY  " if dry else "OK   ") + "HUD art: " + str(len(art_files)) + " png -> IFZ.ModPack/assets")
+    print(("DRY  " if dry else "OK   ") + "biome overlay: " + str(len(biomes)) + " files from " + overlay_name)
 
     if dry:
         print("\nDRY RUN COMPLETE - nothing was written.")
@@ -466,7 +455,6 @@ def install_bepinex(args, p, adapter):
         print(("DRY  " if dry else "OK   ") + "config (" + args.profile + ") -> " + str(config))
     else:
         print("KEEP existing config " + str(config))
-    print("SKIP art (embedded, auto-released on first run)")
 
     # Biome overlays are NOT handled here: they are loader-independent install.py payloads
     # and the game reads StreamingAssets/Biomes before our Init runs (timing-sensitive).

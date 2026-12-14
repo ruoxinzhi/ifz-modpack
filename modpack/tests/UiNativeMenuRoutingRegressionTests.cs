@@ -39,7 +39,6 @@ internal static class UiNativeMenuRoutingRegressionTests
             NetMenus.ResetRoom(); NativeMount.Reset();
             typeof(UiArtAuditRegressionTests).GetMethod("Bind", Flags).Invoke(null, new object[] { typeof(NetMenus) });
             typeof(NetMenus).GetField("_bound", Flags).SetValue(null, true);
-            typeof(NetMenus).GetField("_canvasType", Flags).SetValue(null, typeof(Canvas));
             typeof(NetMenus).GetField("_menuType", Flags).SetValue(null, typeof(Menu));
             NetMenus.SessionActive = () => false; NetMenus.Hosting = () => false; NetMenus.ConnectionPending = () => false;
             var native = new Menu(); NativeMount.Remember(native); NetMenus.OpenColony();

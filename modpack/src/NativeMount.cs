@@ -14,19 +14,14 @@ namespace IFZ.ModPack
     /// private ShowChildPanel: our panel manages its own visibility, so the native settings
     /// window and our co-op window cannot fight over the same flag.
     ///
-    /// Reflection-only (offline host has no uGUI types). Returns false when no live menu or
-    /// no panelsParent exists; callers keep their self-owned canvas in that case.
+    /// A missing or retiring menu leaves the game in control of focus and ordering.
     /// </summary>
     public static class NativeMount
     {
-        private static readonly string[] MenuTypes =
-        {
-            "UI.EscMenuCanvas",          // in-game pause menu
-            "UI.EscMenu.MenuCanvas"      // main menu
-        };
+        private const string PauseMenu = "UI.EscMenuCanvas";
+        private const string TitleMenu = "UI.EscMenu.MenuCanvas";
 
         private static object _lastMenu;    // most recent live menu we saw
-        private static FieldInfo _lastParent;
         private static string _lastType = "";
 
         /// <summary>True when the last attempted mount found a native parent.</summary>
@@ -51,14 +46,13 @@ namespace IFZ.ModPack
 
         public static string Diagnostics()
         {
-            return "mount=" + (Mounted ? "native" : "own-canvas")
+            return "mount=" + (Mounted ? "native" : "waiting")
                    + " menu=" + (_lastType.Length == 0 ? "none" : _lastType);
         }
 
         public static void Reset()
         {
             _lastMenu = null;
-            _lastParent = null;
             _lastType = "";
             Mounted = false;
         }
@@ -69,9 +63,9 @@ namespace IFZ.ModPack
         /// </summary>
         public static void Remember(object menu)
         {
-            if (menu == null) return;
+            if (!Alive(menu) || ReferenceEquals(menu, _lastMenu)) return;
             _lastMenu = menu;
-            _lastParent = null;
+            Mounted = false;
             _lastType = menu.GetType().FullName ?? "";
         }
 
@@ -87,55 +81,49 @@ namespace IFZ.ModPack
                     "FindObjectsOfType", BindingFlags.Public | BindingFlags.Static,
                     null, new[] { typeof(Type) }, null);
                 Array found = find == null ? null : find.Invoke(null, new object[] { t }) as Array;
-                if (found == null || found.Length == 0) return null;
-                return found.GetValue(0);
+                if (found != null)
+                    foreach (object menu in found) if (Alive(menu)) return menu;
+                return null;
             }
             catch (Exception) { return null; }
         }
 
         /// <summary>
-        /// Locate a live native menu (remembered one first, then a scene scan) and cache a
-        /// Reflector for its panelsParent field. Works for both pause and main menus.
+        /// During a scene switch the outgoing menu can still compare alive. Never parent
+        /// progress or management windows to a menu from the opposite scene.
         /// </summary>
         public static bool Resolve()
         {
-            object menu = Alive(_lastMenu) ? _lastMenu : null;
-            string typeName = "";
-            if (menu != null) typeName = _lastType;
-            else
-            {
-                for (int i = 0; i < MenuTypes.Length; i++)
-                {
-                    menu = FindLive(MenuTypes[i]);
-                    if (menu != null) { typeName = MenuTypes[i]; break; }
-                }
-            }
-            if (menu == null) return false;
+            if (NetPatches.SceneSwitching()) return false;
+            string expected = ModPackRunner.GameStarted() ? PauseMenu : TitleMenu;
+            if (Alive(_lastMenu) && (_lastType == expected || _lastType != TitleMenu && _lastType != PauseMenu))
+                return true;
+            Reset();
+            Remember(FindLive(expected));
+            return _lastMenu != null;
+        }
 
-            Type mt = menu.GetType();
-            FieldInfo parentField = mt.GetField("panelsParent",
-                BindingFlags.NonPublic | BindingFlags.Instance);
-            // panelsParent is declared on the menu class itself in both builds. Walk up
-            // the hierarchy once in case a future game version moves it to a base class.
-            Type walk = mt.BaseType;
-            while (parentField == null && walk != null)
+        private static object ParentOf(object menu)
+        {
+            for (Type type = menu.GetType(); type != null; type = type.BaseType)
             {
-                parentField = walk.GetField("panelsParent",
-                    BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
-                walk = walk.BaseType;
+                FieldInfo field = GameBridge.Field(type, "panelsParent");
+                if (field == null) continue;
+                object parent = field.GetValue(menu);
+                if (Alive(parent)) return parent;
+                break;
             }
-            if (parentField == null) return false;
-
-            _lastMenu = menu;
-            _lastType = typeName;
-            _lastParent = parentField;
-            return true;
+            // The menu column is a sibling of the game's other windows. Keep its
+            // canvas even if the serialized panelsParent reference is missing.
+            object column = GameBridge.Member(menu, "menuPanel");
+            if (!Alive(column)) return null;
+            return GameBridge.Member(GameBridge.Member(column, "transform") ?? column, "parent");
         }
 
         /// <summary>
         /// Parent our root under the native panelsParent. worldPositionStays=false keeps the
         /// root's local rect, so our existing Rect()/anchoredPosition coordinates still apply.
-        /// Returns false when no native parent is available (caller keeps its own canvas).
+        /// Returns false when there is no live native parent.
         /// </summary>
         public static bool Mount(object rootTransform, MethodInfo setParent)
         {
@@ -150,8 +138,8 @@ namespace IFZ.ModPack
             if (!Resolve()) return false;
             try
             {
-                object parent = _lastParent.GetValue(_lastMenu);
-                if (parent == null || !Alive(parent)) return false;
+                object parent = ParentOf(_lastMenu);
+                if (!Alive(parent)) return false;
                 // worldPositionStays=false: keep our local rect, so every existing Rect()
                 // coordinate keeps meaning. The native canvas supplies scaling/raycasting.
                 setParent.Invoke(rootTransform, new object[] { parent, false });
@@ -174,17 +162,7 @@ namespace IFZ.ModPack
         /// Exposed so panels can detect a root destroyed by a scene change.</summary>
         public static bool Alive(object o)
         {
-            if (o == null) return false;
-            try
-            {
-                Type objType = ReflectionUtil.FindType("UnityEngine.Object");
-                if (objType == null || !objType.IsInstanceOfType(o)) return true;
-                MethodInfo op = objType.GetMethod("op_Implicit",
-                    BindingFlags.Public | BindingFlags.Static, null, new[] { objType }, null);
-                if (op == null || op.ReturnType != typeof(bool)) return true;
-                return (bool)op.Invoke(null, new object[] { o });
-            }
-            catch (Exception) { return false; }
+            return GameBridge.Alive(o);
         }
     }
 }

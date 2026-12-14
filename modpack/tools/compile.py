@@ -57,14 +57,9 @@ def main():
            "/langversion:7.3", "/optimize+", "/debug-", "/deterministic+",
            "/nowarn:1701,1702,0436,0618", "/out:" + str(OUT)]
     cmd += ["/r:" + str(p) for p in references]
-    # self-contained delivery: embed config + HUD art as managed resources so a plain
-    # "drop the DLL into BepInEx/plugins" install needs no separate file copies.
-    resources = [MOD / "config" / "modpack.json"]
-    resources += sorted((MOD / "assets").glob("*.png"))
-    for res in resources:
-        rel = res.relative_to(MOD).as_posix()      # e.g. config/modpack.json, assets/x.png
-        logical = "IFZ.ModPack.Resources." + rel.replace("/", ".")
-        cmd.append("/resource:" + str(res) + "," + logical)
+    # First-run configuration for installations without a separate profile.
+    config = MOD / "config" / "modpack.json"
+    cmd.append("/resource:" + str(config) + ",IFZ.ModPack.Resources.config.modpack.json")
     cmd += [str(p) for p in sources]
 
     print("compiling", len(sources), "sources ->", OUT.name)

@@ -22,6 +22,7 @@ namespace IFZ.ModPack
             internal NativeGameplayUi.Flow Flow;
             internal object Summary, First, Second;
             internal string LastSummary;
+            internal float SummaryWidth, SummaryHeight;
         }
         private static ConditionalWeakTable<object, Module> _modules = new ConditionalWeakTable<object, Module>();
         private static readonly List<WeakReference> Panels = new List<WeakReference>();
@@ -29,6 +30,7 @@ namespace IFZ.ModPack
         private static bool _installed;
 
         public static Func<object, string> SquadSummary;
+        internal static Func<object, string> SquadPreview;
         public static Action<object, string> SubmitSquad;
         public static Action OpenColony, Repair;
         public static Func<object, bool> CanControl;
@@ -98,14 +100,16 @@ namespace IFZ.ModPack
             if (module.Flow != null || module.Retired || module.BuildAttempts >= 3) return;
             module.BuildAttempts++;
             object header = GameBridge.Member(panel, "header");
-            module.Flow = NativeGameplayUi.Mount(header, "IFZ.ModPack.Gameplay", module.Squad ? 98f : 58f);
+            module.Flow = NativeGameplayUi.Mount(header, "IFZ.ModPack.Gameplay", module.Squad ? 84f : 64f, panel);
             if (module.Flow == null) return;
+            module.LastSummary = null;
             try
             {
                 if (module.Squad)
                 {
-                    module.Summary = module.Flow.Label("", 14, 60f);
-                    object row = module.Flow.Row(32f);
+                    module.SummaryHeight = 40f;
+                    module.Summary = module.Flow.Label("", 14, module.SummaryHeight);
+                    object row = module.Flow.Row(30f);
                     module.First = module.Flow.Button(row, "诱饵", () => Submit(panel, module, "decoy"));
                     module.Second = module.Flow.Button(row, "布雷", () => Submit(panel, module, "mine"));
                     module.Flow.Button(row, "详情", delegate
@@ -117,14 +121,14 @@ namespace IFZ.ModPack
                 else
                 {
                     module.Summary = module.Flow.Label("殖民地状态与维护", 14, 20f);
-                    object row = module.Flow.Row(32f);
+                    object row = module.Flow.Row(30f);
                     module.First = module.Flow.Button(row, "殖民地", delegate
                     {
                         if (Current(panel, module) && OpenColony != null) OpenColony();
                     });
-                    module.Second = module.Flow.Button(row, "维修", () => Submit(panel, module, "repair"));
+                    module.Second = module.Flow.Button(row, "全城维修", () => Submit(panel, module, "repair"));
                 }
-                Refresh(panel, module);
+                Refresh(panel, module, true);
                 NativeGameplayUi.Rebuild(panel, module.Flow.Root);
             }
             catch (Exception e)
@@ -186,22 +190,52 @@ namespace IFZ.ModPack
             return facts;
         }
 
-        private static void Refresh(object panel, Module module)
+        private static void Refresh(object panel, Module module, bool building = false)
         {
             if (!Current(panel, module) || module.Flow == null) return;
             bool allowed = Allowed(module), ready = Ready();
             if (module.Squad)
             {
-                string summary = Summary(module);
-                if (summary != module.LastSummary)
-                { NativeSkin.Set(module.Summary, "text", summary); module.LastSummary = summary; }
+                // Keep both actions visible. The full text is available in Details.
+                string summary;
+                object rect = GameBridge.Member(GameBridge.Member(module.Flow.Root, "transform"), "rect");
+                float width = NativeTypography.Number(GameBridge.Member(rect, "width")) - 20f;
+                if (!allowed) summary = "只读：当前对象不归你控制。";
+                else if (!ready)
+                {
+                    string name = GameBridge.Member(module.Target, "GroupName") as string;
+                    string preview = SquadPreview == null ? null : SquadPreview(module.Target);
+                    summary = string.IsNullOrEmpty(name) ? "当前小队" : name.Replace('\r', ' ').Replace('\n', ' ');
+                    if (!string.IsNullOrEmpty(preview)) summary += "\n" + preview;
+                    summary += "\n等待同步或当前操作结束。";
+                }
+                else summary = SquadPreview == null ? Summary(module) : SquadPreview(module.Target);
+                if (summary != module.LastSummary || Math.Abs(width - module.SummaryWidth) > .5f)
+                {
+                    module.LastSummary = summary;
+                    module.SummaryWidth = width;
+                    if (allowed && !ready && width > 0f)
+                    {
+                        int end = summary.IndexOf('\n');
+                        summary = NativeGameplayUi.FitLine(module.Summary, summary.Substring(0, end), width, 20f) + summary.Substring(end);
+                    }
+                    NativeSkin.Set(module.Summary, "text", summary);
+                    float height = NativeGameplayUi.SummaryHeight(module.Summary, summary, width);
+                    if (height != module.SummaryHeight)
+                    {
+                        module.SummaryHeight = height;
+                        module.Flow.ResizeSummary(module.Summary, height);
+                        if (!building) NativeGameplayUi.Rebuild(panel, module.Flow.Root);
+                    }
+                }
                 NativeButtonState.SetEnabled(module.First, allowed && ready && SubmitSquad != null);
                 NativeButtonState.SetEnabled(module.Second, allowed && ready && SubmitSquad != null);
             }
             else
             {
                 string summary = !allowed ? "只读：当前对象不归你控制。" : !ready ? "等待同步或当前操作结束。" : "殖民地状态与维护";
-                NativeSkin.Set(module.Summary, "text", summary);
+                if (summary != module.LastSummary)
+                { NativeSkin.Set(module.Summary, "text", summary); module.LastSummary = summary; }
                 NativeButtonState.SetEnabled(module.First, OpenColony != null && !DecisionPanel.InputBlocked);
                 NativeButtonState.SetEnabled(module.Second, allowed && ready && Repair != null);
             }
@@ -215,7 +249,8 @@ namespace IFZ.ModPack
             _modules.Remove(__instance);
             if (module.Flow != null) module.Flow.Dispose();
             module.Flow = null; module.Target = module.Summary = module.First = module.Second = null;
-            Panels.RemoveAll(reference => !NativeMount.Alive(reference.Target) || ReferenceEquals(reference.Target, __instance));
+            // Tick walks this list backwards. Other destroyed panels still need their own cleanup.
+            Panels.RemoveAll(reference => ReferenceEquals(reference.Target, __instance));
         }
 
         public static void Tick()
@@ -252,7 +287,7 @@ namespace IFZ.ModPack
             _installed = false;
             ClearModules();
             Harmony.UnpatchAll(HarmonyId);
-            SquadSummary = null; SubmitSquad = null; OpenColony = Repair = null;
+            SquadSummary = SquadPreview = null; SubmitSquad = null; OpenColony = Repair = null;
             CanControl = null; CanSubmit = null;
         }
     }
@@ -261,11 +296,10 @@ namespace IFZ.ModPack
     internal static class NativeGameplayUi
     {
         private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-        private static readonly Dictionary<Type, MethodInfo> Measurements = new Dictionary<Type, MethodInfo>();
 
         internal sealed class Flow : IDisposable
         {
-            internal object Root, Source;
+            internal object Root, Source, ButtonSource, ButtonText;
             internal bool Retired;
             private readonly List<Action> _unbind = new List<Action>();
             private readonly Dictionary<object, object> _captions = new Dictionary<object, object>();
@@ -274,12 +308,18 @@ namespace IFZ.ModPack
                 object go = New("Label", parent ?? Root);
                 object label = Add(go, "TMPro.TextMeshProUGUI");
                 if (label == null) throw new InvalidOperationException("native TMP label is unavailable");
-                NativeSkin.SkinLabel(label); NativeSkin.SkinTextColor(label);
-                foreach (string member in new[] { "font", "fontSharedMaterial", "color" })
+                object source = parent != null && NativeMount.Alive(ButtonText) ? ButtonText : Source;
+                object font = GameBridge.Member(source, "font");
+                if (NativeMount.Alive(font) && NativeSkin.Set(label, "font", font))
                 {
-                    object value = GameBridge.Member(Source, member);
-                    if (value != null) NativeSkin.Set(label, member, value);
+                    object material = GameBridge.Member(source, "fontSharedMaterial");
+                    if (NativeMount.Alive(material)) NativeSkin.Set(label, "fontSharedMaterial", material);
                 }
+                else NativeSkin.SkinLabel(label);
+                // DialogueCloudAnimator fades the native subtitle to zero alpha between transmissions.
+                object color = GameBridge.Member(source, "color"), alpha = GameBridge.Member(color, "a");
+                if (color != null && (alpha == null || NativeTypography.Number(alpha) >= .99f)) NativeSkin.Set(label, "color", color);
+                else NativeSkin.SkinTextColor(label);
                 NativeSkin.Set(label, "text", text); NativeSkin.Set(label, "fontSize", (float)size);
                 NativeSkin.Set(label, "richText", false); NativeSkin.Set(label, "raycastTarget", false);
                 NativeSkin.Set(label, "enableWordWrapping", true);
@@ -298,15 +338,25 @@ namespace IFZ.ModPack
                 return go;
             }
 
+            internal void ResizeSummary(object label, float height)
+            {
+                // The action row, spacing and vertical insets stay fixed in the native layout.
+                float total = height + 30f + 4f + 10f;
+                SetHeight(NativeSkin.ComponentOf(GameBridge.Member(label, "gameObject"), "UnityEngine.UI.LayoutElement"), height);
+                SetHeight(NativeSkin.ComponentOf(Root, "UnityEngine.UI.LayoutElement"), total);
+                object rect = Transform(Root), delta = GameBridge.Member(rect, "sizeDelta");
+                if (NativeSkin.Set(delta, "y", total)) NativeSkin.Set(rect, "sizeDelta", delta);
+            }
+
             internal object Button(object row, string caption, Action run)
             {
                 object go = New("Button", row);
                 object image = Add(go, "UnityEngine.UI.Image");
-                NativeSkin.SkinButtonImage(image);
-                NativeSkin.Set(image, "raycastTarget", true);
+                if (!NativeSkin.SkinButtonImage(image))
+                    NativeSkin.Set(image, "color", new Color(.184f, .235f, .243f, 1f));
                 object button = Add(go, "UnityEngine.UI.Button");
                 NativeSkin.Set(button, "targetGraphic", image);
-                Element(go, 32f);
+                Element(go, 30f);
                 object label = Label(caption, 14, 28f, go);
                 object labelRect = Transform(GameBridge.Member(label, "gameObject"));
                 NativeSkin.Set(labelRect, "anchorMin", Vec2(0f, 0f));
@@ -333,7 +383,7 @@ namespace IFZ.ModPack
                 add.Invoke(click, new object[] { listener });
                 MethodInfo remove = click.GetType().GetMethod("RemoveListener");
                 if (remove != null) _unbind.Add(() => remove.Invoke(click, new object[] { listener }));
-                NativeButtonState.Attach(button, image, label);
+                NativeButtonState.BindLocal(button, image, label, ButtonSource);
                 _captions[button] = label;
                 return button;
             }
@@ -341,7 +391,7 @@ namespace IFZ.ModPack
             internal void Caption(object button, string text)
             {
                 object label;
-                if (!_captions.TryGetValue(button, out label)) return;
+                if (!_captions.TryGetValue(button, out label) || Equals(GameBridge.Member(label, "text"), text)) return;
                 NativeSkin.Set(label, "text", text);
             }
 
@@ -355,27 +405,38 @@ namespace IFZ.ModPack
                 _captions.Clear();
                 try { ReleaseFocus(Root); }
                 finally { Retire(Root); }
-                Root = Source = null;
+                Root = Source = ButtonSource = ButtonText = null;
             }
         }
 
-        internal static Flow Mount(object header, string name, float height)
+        internal static Flow Mount(object header, string name, float height, object panel = null)
         {
             object anchor = Transform(GameBridge.Member(header, "gameObject")) ?? GameBridge.Member(header, "transform");
             object parent = GameBridge.Member(anchor, "parent");
             for (int depth = 0; depth < 5 && NativeMount.Alive(parent); depth++)
             {
-                object layout = Component(parent, "UnityEngine.UI.VerticalLayoutGroup");
+                object layout = NativeSkin.ComponentOf(parent, "UnityEngine.UI.VerticalLayoutGroup");
                 if (layout != null && !Equals(GameBridge.Member(layout, "enabled"), false))
                 {
-                    var flow = new Flow { Source = HeaderLabel(header) };
+                    // Each panel owns its own native controls, including inactive templates. Borrow only visuals.
+                    object creation = GameBridge.Member(panel, "createSquadPanel");
+                    object setup = GameBridge.Member(panel, "setupHqPanel");
+                    object address = GameBridge.Member(GameBridge.Member(panel, "footer"), "addressLabel");
+                    var flow = new Flow
+                    {
+                        Source = GameBridge.Member(panel, "seatsCountLabel") ?? GameBridge.Member(address, "textLabel") ?? HeaderLabel(header),
+                        ButtonSource = GameBridge.Member(creation, "newSquadButton") ?? GameBridge.Member(setup, "setupHqButton")
+                            ?? GameBridge.Member(header, "helpBtn"),
+                        ButtonText = GameBridge.Member(creation, "_buttonText")
+                    };
                     try
                     {
                         flow.Root = New(name, parent);
-                        Surface(flow.Root);
+                        Surface(flow.Root, GameBridge.Member(header, "gameObject"));
                         Element(flow.Root, height);
                         object rect = Transform(flow.Root);
-                        NativeSkin.Set(rect, "sizeDelta", Vec2(0f, height));
+                        float width = NativeTypography.Number(GameBridge.Member(GameBridge.Member(parent, "rect"), "width"));
+                        NativeSkin.Set(rect, "sizeDelta", Vec2(width, height));
                         MethodInfo getIndex = anchor.GetType().GetMethod("GetSiblingIndex", Type.EmptyTypes);
                         MethodInfo setIndex = rect.GetType().GetMethod("SetSiblingIndex", new[] { typeof(int) });
                         if (getIndex != null && setIndex != null)
@@ -401,6 +462,7 @@ namespace IFZ.ModPack
             try
             {
                 flow.Root = New(name, parent);
+                NativeSkin.Set(Add(flow.Root, "UnityEngine.UI.LayoutElement"), "ignoreLayout", true);
                 Surface(flow.Root);
                 NativeSkin.Set(Transform(flow.Root), "sizeDelta", Vec2(width, height));
                 return flow;
@@ -413,10 +475,11 @@ namespace IFZ.ModPack
             }
         }
 
-        private static void Surface(object root)
+        private static void Surface(object root, object header = null)
         {
             object hit = Add(root, "UnityEngine.UI.Image");
-            NativeSkin.Set(hit, "color", new Color(0f, 0f, 0f, 0f));
+            if (header == null || !NativeSkin.SkinLocalPanel(hit, header) && !NativeSkin.SkinPanelImage(hit))
+                NativeSkin.Set(hit, "color", new Color(0f, 0f, 0f, 0f));
             NativeSkin.Set(hit, "raycastTarget", true);
             object blocker = Add(root, "CameraMovementBlockerUI");
             if (blocker != null)
@@ -425,18 +488,24 @@ namespace IFZ.ModPack
                     FieldInfo field = blocker.GetType().GetField(name, Instance);
                     if (field != null && field.FieldType == typeof(bool)) field.SetValue(blocker, true);
                 }
-            ConfigureLayout(Add(root, "UnityEngine.UI.VerticalLayoutGroup"), 4f);
+            object layout = Add(root, "UnityEngine.UI.VerticalLayoutGroup");
+            ConfigureLayout(layout, 4f);
+            if (header != null)
+            {
+                Type padding = ReflectionUtil.FindType("UnityEngine.RectOffset");
+                if (padding != null) NativeSkin.Set(layout, "padding", Activator.CreateInstance(padding, new object[] { 10, 10, 5, 5 }));
+            }
         }
 
         internal static Flow Identity(object header, string text, Func<bool> current)
         {
-            Flow flow = Mount(header, "IFZ.ModPack.Identity", 58f);
+            Flow flow = Mount(header, "IFZ.ModPack.Identity", 64f);
             if (flow == null) return null;
             try
             {
                 int newline = text.IndexOf('\n');
                 flow.Label(newline < 0 ? text : text.Substring(newline + 1), 12, 20f);
-                object row = flow.Row(32f);
+                object row = flow.Row(30f);
                 flow.Button(row, "玩家身份", delegate
                 {
                     if (current != null && !current()) return;
@@ -487,13 +556,6 @@ namespace IFZ.ModPack
             return component == null || add == null ? null : add.Invoke(go, new object[] { component });
         }
 
-        private static object Component(object transform, string name)
-        {
-            Type type = ReflectionUtil.FindType(name);
-            MethodInfo get = transform == null ? null : transform.GetType().GetMethod("GetComponent", new[] { typeof(Type) });
-            return type == null || get == null ? null : get.Invoke(transform, new object[] { type });
-        }
-
         private static void ConfigureLayout(object layout, float spacing)
         {
             NativeSkin.Set(layout, "spacing", spacing);
@@ -504,9 +566,15 @@ namespace IFZ.ModPack
         private static void Element(object go, float height)
         {
             object element = Add(go, "UnityEngine.UI.LayoutElement");
-            NativeSkin.Set(element, "minHeight", height); NativeSkin.Set(element, "preferredHeight", height);
+            SetHeight(element, height);
             NativeSkin.Set(element, "flexibleHeight", 0f); NativeSkin.Set(element, "minWidth", 0f);
             NativeSkin.Set(element, "flexibleWidth", 1f);
+        }
+
+        private static void SetHeight(object element, float height)
+        {
+            NativeSkin.Set(element, "minHeight", height);
+            NativeSkin.Set(element, "preferredHeight", height);
         }
 
         private static object Vec2(float x, float y)
@@ -555,12 +623,26 @@ namespace IFZ.ModPack
             if (destroy != null && obj.IsInstanceOfType(go)) destroy.Invoke(null, new[] { go });
         }
 
+        internal static float SummaryHeight(object label, string text, float width)
+        {
+            int lines = 1;
+            foreach (char c in text) if (c == '\n') lines++;
+            float height = Math.Max(40f, lines * 20f);
+            MethodInfo measure = NativeTypography.Measurement(label);
+            if (measure != null && width > 0f)
+                try
+                {
+                    object extent = measure.Invoke(label, new object[] { text, width, float.PositiveInfinity });
+                    height = Math.Max(height, (float)Math.Ceiling(NativeTypography.Number(GameBridge.Member(extent, "y"))) + 2f);
+                }
+                catch (TargetInvocationException) { }
+            return height;
+        }
+
         internal static string FitLine(object label, string text, float width, float height)
         {
             if (width <= 0f || height <= 0f || string.IsNullOrEmpty(text)) return text ?? "";
-            Type type = label.GetType(); MethodInfo measure;
-            if (!Measurements.TryGetValue(type, out measure))
-            { measure = type.GetMethod("GetPreferredValues", new[] { typeof(string), typeof(float), typeof(float) }); Measurements[type] = measure; }
+            MethodInfo measure = NativeTypography.Measurement(label);
             float font = NativeTypography.FontSize(label, 14);
             Func<string, bool> fits = value =>
             {
