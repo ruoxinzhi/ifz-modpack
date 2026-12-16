@@ -1,8 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
-using System.Text;
 using System.Threading;
 
 namespace IFZ.ModPack
@@ -25,6 +25,7 @@ namespace IFZ.ModPack
         public const int DiscoveryPort = 47777;
         /// <summary>A room disappears from the list after this many seconds without a beacon.</summary>
         public const float PeerTtlSeconds = 4.5f;
+        private const int RouteRefreshSeconds = 5;
 
         public sealed class Peer
         {
@@ -89,7 +90,7 @@ namespace IFZ.ModPack
             private readonly Dictionary<string, Peer> _peers = new Dictionary<string, Peer>();
             private readonly Dictionary<string, float> _seen = new Dictionary<string, float>();
 
-            public int Count { get { lock (Gate) { return _peers.Count; } } }
+            public int Count { get { lock (Gate) return VisibleRooms().Count; } }
 
             public void Add(Peer peer, float now)
             {
@@ -114,15 +115,31 @@ namespace IFZ.ModPack
                 }
             }
 
+            // Track expiry per route but keep the same row when both a virtual and
+            // physical adapter keep receiving beacons from one opening.
+            private List<Peer> VisibleRooms()
+            {
+                var list = new List<Peer>();
+                var rooms = new HashSet<(string Room, string World, int Port)>();
+                foreach (Peer peer in _peers.Values)
+                {
+                    if (!string.IsNullOrEmpty(peer.RoomId) && !rooms.Add((peer.RoomId, peer.WorldId, peer.Port))) continue;
+                    list.Add(peer);
+                }
+                return list;
+            }
+
             public List<Peer> List()
             {
-                lock (Gate)
+                List<Peer> list;
+                lock (Gate) list = VisibleRooms();
+                list.Sort(delegate(Peer a, Peer b)
                 {
-                    var list = new List<Peer>(_peers.Values);
-                    list.Sort(delegate(Peer a, Peer b)
-                    { return string.Compare(a.Room, b.Room, StringComparison.Ordinal); });
-                    return list;
-                }
+                    int order = string.CompareOrdinal(a.Room, b.Room);
+                    if (order == 0) order = string.CompareOrdinal(a.Ip, b.Ip);
+                    return order != 0 ? order : a.Port.CompareTo(b.Port);
+                });
+                return list;
             }
 
             public void Clear() { lock (Gate) { _peers.Clear(); _seen.Clear(); } }
@@ -142,6 +159,79 @@ namespace IFZ.ModPack
         private static int _beaconOwnerThread;
         private static float _nextBeaconSnapshot;
 
+        internal sealed class LanRoute
+        {
+            internal readonly string Name, Ip;
+            internal readonly IPAddress Address, Broadcast;
+
+            internal LanRoute(string name, IPAddress address, IPAddress mask)
+            {
+                Name = name ?? "";
+                Address = address;
+                Ip = address.ToString();
+                Broadcast = IPAddress.Broadcast;
+                if (mask == null || mask.AddressFamily != AddressFamily.InterNetwork) return;
+                byte[] bytes = address.GetAddressBytes(), bits = mask.GetAddressBytes();
+                uint hosts = ~((uint)bits[0] << 24 | (uint)bits[1] << 16 | (uint)bits[2] << 8 | bits[3]);
+                // Point-to-point links and adapters without a subnet have no directed broadcast.
+                if (hosts < 3 || hosts == uint.MaxValue || (hosts & (hosts + 1)) != 0) return;
+                for (int i = 0; i < bytes.Length; i++) bytes[i] = (byte)(bytes[i] | ~bits[i]);
+                Broadcast = new IPAddress(bytes);
+            }
+        }
+
+        internal static LanRoute[] HostRoutes
+        {
+            get { lock (WorkerGate) return _beaconWorker?.Routes; }
+        }
+
+        private static bool UsableAddress(IPAddress ip)
+        {
+            if (ip == null || ip.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(ip)) return false;
+            byte[] bytes = ip.GetAddressBytes();
+            return bytes[0] > 0 && bytes[0] < 224 && !(bytes[0] == 169 && bytes[1] == 254);
+        }
+
+        // Called only by network workers. Some Mono/virtual adapters expose an address
+        // but throw when queried for a mask. It is still a valid TCP invitation.
+        internal static LanRoute[] ReadRoutes()
+        {
+            var routes = new List<LanRoute>();
+            var seen = new HashSet<IPAddress>();
+            try
+            {
+                foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    try
+                    {
+                        if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback
+                            || (nic.OperationalStatus != OperationalStatus.Up && nic.OperationalStatus != OperationalStatus.Unknown)) continue;
+                        string name = nic.Name;
+                        foreach (UnicastIPAddressInformation entry in nic.GetIPProperties().UnicastAddresses)
+                        {
+                            IPAddress address = entry.Address;
+                            if (!UsableAddress(address) || !seen.Add(address)) continue;
+                            IPAddress mask = null;
+                            try { mask = entry.IPv4Mask; } catch (Exception) { }
+                            routes.Add(new LanRoute(name, address, mask));
+                        }
+                    }
+                    catch (Exception) { } // An adapter can disappear mid-enumeration.
+                }
+            }
+            catch (Exception) { }
+            if (routes.Count == 0)
+            {
+                try
+                {
+                    foreach (IPAddress address in Dns.GetHostAddresses(Dns.GetHostName()))
+                        if (UsableAddress(address) && seen.Add(address)) routes.Add(new LanRoute("", address, null));
+                }
+                catch (Exception) { }
+            }
+            return routes.ToArray();
+        }
+
         private sealed class DiscoveryWorker
         {
             private readonly object Gate = new object();
@@ -149,6 +239,7 @@ namespace IFZ.ModPack
             public readonly ManualResetEvent Wake = new ManualResetEvent(false);
             public volatile bool Stopped;
             public volatile byte[] Payload;
+            public volatile LanRoute[] Routes;
             public Thread Thread;
 
             public bool Attach(UdpClient socket)
@@ -264,23 +355,89 @@ namespace IFZ.ModPack
             if (worker != null) worker.Stop();
         }
 
+        private sealed class BeaconSender : IDisposable
+        {
+            private readonly UdpClient _udp;
+            private readonly IPEndPoint _subnet;
+            private static readonly IPEndPoint Limited = new IPEndPoint(IPAddress.Broadcast, DiscoveryPort);
+            internal readonly LanRoute Route;
+            internal bool Failed;
+
+            internal BeaconSender(LanRoute route)
+            {
+                Route = route;
+                _udp = new UdpClient(new IPEndPoint(route.Address, 0));
+                try
+                {
+                    _udp.EnableBroadcast = true;
+                    _udp.Client.SendTimeout = 100;
+                    _udp.Ttl = 1;
+                    if (!route.Broadcast.Equals(IPAddress.Broadcast))
+                        _subnet = new IPEndPoint(route.Broadcast, DiscoveryPort);
+                }
+                catch { _udp.Close(); throw; }
+            }
+
+            internal void Send(byte[] payload)
+            {
+                bool sent = TrySend(payload, Limited);
+                if (_subnet != null) sent |= TrySend(payload, _subnet);
+                Failed = !sent;
+            }
+
+            private bool TrySend(byte[] payload, IPEndPoint target)
+            {
+                try { return _udp.Send(payload, payload.Length, target) == payload.Length; }
+                catch (SocketException) { return false; }
+            }
+
+            public void Dispose() { _udp.Close(); }
+        }
+
+        private static void RefreshSenders(List<BeaconSender> senders, LanRoute[] routes)
+        {
+            if (routes.Length == 0) routes = new[] { new LanRoute("", IPAddress.Any, null) };
+            for (int i = senders.Count - 1; i >= 0; i--)
+            {
+                BeaconSender sender = senders[i];
+                if (!sender.Failed && Array.Exists(routes, r => r.Ip == sender.Route.Ip
+                    && r.Broadcast.Equals(sender.Route.Broadcast))) continue;
+                sender.Dispose();
+                senders.RemoveAt(i);
+            }
+            foreach (LanRoute route in routes)
+            {
+                if (senders.Exists(sender => sender.Route.Ip == route.Ip)) continue;
+                try { senders.Add(new BeaconSender(route)); }
+                catch (SocketException) { } // Retry this adapter at the next refresh.
+            }
+        }
+
         private static void BeaconLoop(DiscoveryWorker worker)
         {
-            UdpClient udp = null;
+            var senders = new List<BeaconSender>();
             try
             {
-                udp = new UdpClient();
-                if (!worker.Attach(udp)) return;
-                udp.EnableBroadcast = true;
-                IPEndPoint target = new IPEndPoint(IPAddress.Broadcast, DiscoveryPort);
+                int refresh = 0;
                 while (!worker.Stopped)
                 {
-                    try
+                    if (refresh-- <= 0)
                     {
-                        byte[] payload = worker.Payload;
-                        if (payload != null) udp.Send(payload, payload.Length, target);
+                        LanRoute[] routes = ReadRoutes();
+                        if (worker.Stopped) break;
+                        worker.Routes = routes;
+                        RefreshSenders(senders, routes);
+                        refresh = RouteRefreshSeconds - 1;
                     }
-                    catch (Exception) { }
+                    byte[] payload = worker.Payload;
+                    if (payload != null)
+                    {
+                        foreach (BeaconSender sender in senders)
+                        {
+                            if (worker.Stopped) break;
+                            sender.Send(payload);
+                        }
+                    }
                     if (worker.Wake.WaitOne(1000)) break;
                 }
             }
@@ -288,7 +445,11 @@ namespace IFZ.ModPack
             {
                 if (!worker.Stopped) ModPackLog.Warn("beacon failed: " + e.Message);
             }
-            finally { worker.Finished(); }
+            finally
+            {
+                foreach (BeaconSender sender in senders) sender.Dispose();
+                worker.Finished();
+            }
         }
 
         /// <summary>Guest: listen for beacons and keep the room book fresh.</summary>
@@ -342,7 +503,7 @@ namespace IFZ.ModPack
                     {
                         byte[] data = scanner.Receive(ref from);
                         Peer peer;
-                        if (worker.Stopped || !DecodeBeacon(data, out peer)) continue;
+                        if (worker.Stopped || !UsableAddress(from.Address) || !DecodeBeacon(data, out peer)) continue;
                         peer.Ip = from.Address.ToString();
                         Book.Add(peer, UnityLikeTime());
                     }

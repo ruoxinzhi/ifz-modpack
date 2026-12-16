@@ -54,8 +54,11 @@ namespace IFZ.ModPack
             // Empty, not 127.0.0.1: a guest who left the address blank used to pass the
             // format check and then dial their own machine, which looks like "联机坏了".
             public string HostIp = "";
+            // Set only by explicit manual input. Never inferred from a listing or the shipped default.
+            internal bool LocalPortMapping;
             public int Port = 7777;
             public string PlayerName = "";
+            public bool LobbyEnabled = true;
             /// <summary>房间名：开房时注册到大厅，别人按它搜索。留空用默认名。</summary>
             public string RoomName = "";
         }
@@ -69,27 +72,21 @@ namespace IFZ.ModPack
             public ValidationError(DraftField field, string message) { Field = field; Message = message; }
         }
 
-        // Password and Steam id were collected here but had no consumer: JoinRoom always
-        // dials HostIp:Port over TCP, and no code ever calls NetSession.SetPassword. A
-        // player who typed a Steam id had the IP requirement waived and then connected to
-        // 127.0.0.1, and a player who typed a password believed the room was protected
-        // when it was not. Both fields were removed rather than left as placebo inputs.
-
-        /// <summary>Validate four IPv4 octets, each 0..255. No DNS, no ranges.</summary>
-        public static bool ValidIp(string text)
+        /// <summary>Require dotted decimal so a TCP client cannot parse an octet as octal.</summary>
+        private static bool TryIp(string text, out System.Net.IPAddress ip)
         {
-            if (string.IsNullOrEmpty(text)) return false;
-            string[] parts = text.Trim().Split('.');
-            if (parts.Length != 4) return false;
-            for (int i = 0; i < 4; i++)
-            {
-                string p = parts[i];
-                if (p.Length == 0 || p.Length > 3) return false;
-                int v;
-                if (!int.TryParse(p, out v)) return false;
-                if (v < 0 || v > 255) return false;
-            }
-            return true;
+            string value = (text ?? "").Trim();
+            return System.Net.IPAddress.TryParse(value, out ip)
+                && ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && ip.ToString() == value;
+        }
+
+        public static bool ValidIp(string text) { return TryIp(text, out _); }
+
+        internal static bool RemoteIp(string text)
+        {
+            if (!TryIp(text, out var ip)) return false;
+            int first = ip.GetAddressBytes()[0];
+            return first > 0 && first != 127 && first < 224;
         }
 
         /// <summary>房间名校验复用协议层，保持 UI 与服务器同一套规则。</summary>
@@ -158,13 +155,14 @@ namespace IFZ.ModPack
             if (d.Role != RoleHost && d.Role != RoleJoin && d.Role != RoleOff)
                 return new ValidationError(DraftField.Role, "没选模式");
             // The join box takes an IPv4, a Steam id, or a 6-character relay code.
-            if (d.Role == RoleJoin && !ValidIp(d.HostIp) && !IsSteamId(d.HostIp)
-                && !IsRelayCode(d.HostIp))
-                return new ValidationError(DraftField.HostIp, "请输入 6 位中转码、Steam ID 或有效的 IPv4 地址。");
-            // Loopback is a valid address but never the host: dialing it connects the
-            // guest to their own machine. Say so instead of letting them guess.
-            if (d.Role == RoleJoin && d.HostIp.Trim() == "127.0.0.1")
-                return new ValidationError(DraftField.HostIp, "127.0.0.1 是这台电脑自己，要填房主给你的 IP");
+            if (d.Role == RoleJoin && !IsSteamId(d.HostIp) && !IsRelayCode(d.HostIp) && !RemoteIp(d.HostIp))
+            {
+                string ip = (d.HostIp ?? "").Trim();
+                if (ip != "127.0.0.1")
+                    return new ValidationError(DraftField.HostIp, "请输入 6 位中转码、Steam ID 或有效的 IPv4 地址。");
+                if (!d.LocalPortMapping)
+                    return new ValidationError(DraftField.HostIp, "127.0.0.1 是这台电脑自己。请填房主 IP，使用本机映射时须带端口。");
+            }
             if (!ValidPort(d.Port)) return new ValidationError(DraftField.Port, "端口不对（1 到 65535）");
             // Empty room name is allowed (a default is generated). A non-empty one must
             // obey the same rule the lobby server enforces, or registration would fail.
@@ -194,7 +192,7 @@ namespace IFZ.ModPack
             if (d.Role == RoleHost)
             {
                 m["RoomName"] = (d.RoomName ?? "").Trim();
-                m["LobbyEnabled"] = true;
+                m["LobbyEnabled"] = d.LobbyEnabled;
             }
             return m;
         }

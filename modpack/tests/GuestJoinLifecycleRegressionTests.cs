@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Net;
 using System.Reflection;
 using IFZ.ModPack;
 using ZenjectExtensions.Installers;
@@ -167,6 +168,46 @@ internal static class GuestJoinLifecycleRegressionTests
             check("Room address: a later room cannot display the previous opening's local address",
                 NetMenus.RoomCode != null && NetMenus.RoomCode() == "",
                 "leaving retires the address before another room can render");
+
+            var wifi = new NetDiscovery.LanRoute("WLAN", IPAddress.Parse("192.168.1.6"), IPAddress.Parse("255.255.255.0"));
+            var vpn = new NetDiscovery.LanRoute("Virtual LAN", IPAddress.Parse("26.11.22.33"), IPAddress.Parse("255.0.0.0"));
+            var point = new NetDiscovery.LanRoute("Tunnel", IPAddress.Parse("100.64.10.20"), IPAddress.Parse("255.255.255.255"));
+            check("Virtual LAN: subnet broadcasts follow each adapter mask and point links keep their IP",
+                wifi.Broadcast.ToString() == "192.168.1.255" && vpn.Broadcast.ToString() == "26.255.255.255"
+                && point.Broadcast.Equals(IPAddress.Broadcast) && point.Ip == "100.64.10.20", "three simulated routes");
+            FieldInfo workerField = typeof(NetDiscovery).GetField("_beaconWorker", Hidden);
+            object worker = Activator.CreateInstance(workerField.FieldType, true);
+            FieldInfo routes = worker.GetType().GetField("Routes");
+            workerField.SetValue(null, worker);
+            try
+            {
+                Set("_hostPort", 8123); Set("_s", new MultiplayerSection { LobbyEnabled = false });
+                routes.SetValue(worker, new[] { wifi, vpn });
+                bool first = NetMenus.RoomCode() == "192.168.1.6:8123" && NetPatches.CanSwitchInvite();
+                NetPatches.SwitchInvite();
+                routes.SetValue(worker, new[] { vpn, wifi });
+                check("Virtual LAN: selected interface follows its IP and the live listener port after reordering",
+                    first && NetMenus.RoomCode() == "26.11.22.33:8123" && NetPatches.InviteKind(NetMenus.RoomCode(), false) == vpn.Name,
+                    "virtual adapter selection");
+                routes.SetValue(worker, new[] { wifi });
+                bool disconnected = NetMenus.RoomCode() == "" && NetPatches.CanSwitchInvite();
+                NetPatches.SwitchInvite();
+                check("Virtual LAN: retiring a selected IP does not silently share another network",
+                    disconnected && NetMenus.RoomCode() == "192.168.1.6:8123", "explicit reselection required");
+                Set("_selectedInviteIp", "");
+                Set("_s", new MultiplayerSection()); Set("_lobbyReg", new NetLobby.Registration { Code = "ABC234" });
+                bool directory = NetMenus.RoomCode() == "ABC234" && NetPatches.IsDirectoryInvite(NetMenus.RoomCode());
+                Set("_hosting", false);
+                check("Virtual LAN: public rooms default to their searchable code and guests have no invitation",
+                    directory && NetMenus.RoomCode() == "", "a LAN address is also available");
+                Set("_hosting", true);
+                NetPatches.SwitchInvite();
+                bool direct = NetMenus.RoomCode() == "192.168.1.6:8123";
+                NetPatches.SwitchInvite();
+                check("Virtual LAN: a public host can switch back and forth between the directory and IP",
+                    direct && NetMenus.RoomCode() == "ABC234", "IP is also available on public rooms");
+            }
+            finally { Set("_lobbyReg", null); worker.GetType().GetMethod("Finished").Invoke(worker, null); workerField.SetValue(null, null); }
         }
         finally
         {

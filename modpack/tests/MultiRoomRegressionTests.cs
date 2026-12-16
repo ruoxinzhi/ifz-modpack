@@ -237,6 +237,15 @@ internal static class MultiRoomRegressionTests
         book.Add(new NetDiscovery.Peer { Ip = "10.0.0.8", Port = 7777, Room = "A" }, 0f);
         book.Add(new NetDiscovery.Peer { Ip = "10.0.0.8", Port = 7778, Room = "B" }, 0f);
         check("Multi-room: LAN rooms on distinct ports of one host do not overwrite each other", book.Count == 2, "visible=" + book.Count);
+        var wifi = new NetDiscovery.Peer { Ip = "192.168.1.8", Port = 8111, RoomId = "opening", WorldId = "world" };
+        var vpn = new NetDiscovery.Peer { Ip = "26.5.4.3", Port = 8111, RoomId = wifi.RoomId, WorldId = wifi.WorldId };
+        book.Clear(); book.Add(wifi, 0f); book.Add(vpn, 1f);
+        string first = book.List()[0].Ip;
+        book.Add(vpn, 3f); book.Add(wifi, 3f); book.Add(vpn, 4f);
+        bool stable = book.Count == 1 && book.List()[0].Ip == first;
+        book.Prune(3.5f + NetDiscovery.PeerTtlSeconds);
+        check("Virtual LAN: one opening stays stable across adapters and survives losing one route",
+            stable && book.Count == 1 && book.List()[0].Ip == vpn.Ip, "stale route expired independently");
         NetDiscovery.Peer beacon;
         check("Multi-room: LAN discovery carries the selected world and opening",
             NetDiscovery.DecodeBeacon(NetDiscovery.EncodeBeacon("A", 7777, "city", 1, "world-A", "room-A"), out beacon)
@@ -298,6 +307,19 @@ internal static class MultiRoomRegressionTests
                 finally { MapEssentials.Map.Coordinate = map; }
             }
             finally { listener.Stop(); }
+            object coordinate = MapEssentials.Map.Coordinate;
+            try
+            {
+                MapEssentials.Map.Coordinate = new MapCoord { Tx = 10, Ty = 20, Zoom = 16 };
+                ((MultiplayerSection)Get("_s")).Port = 0;
+                Call("HostRoom");
+                check("Virtual LAN: opening a room uses the TCP listener without a directory or relay",
+                    NetPatches.Hosting && NetServer.Running && NetServer.Port > 0 && (int)Get("_hostPort") == NetServer.Port
+                    && (string)Get("_relayCode") == "" && ((IList)Get("_relaySeats")).Count == 0
+                    && ((IList)Get("_lobbyLeases")).Count == 0 && Get("_lobbyReg") == null,
+                    "hosting=" + NetPatches.Hosting + " relay seats=" + ((IList)Get("_relaySeats")).Count);
+            }
+            finally { Call("Leave", "left by player", true); MapEssentials.Map.Coordinate = coordinate; }
             var activeLink = new ConnectionJourneyRegressionTests.Link();
             using (var active = new NetSession(NetRole.Host, "rooms") { Diagnostic = true })
             {

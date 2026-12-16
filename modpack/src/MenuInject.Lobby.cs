@@ -24,6 +24,7 @@ namespace IFZ.ModPack
         private static TitleRoomRow[] _roomRows;
         private static object _lanPanel, _lanState, _lanName, _lanDetails, _lanCount, _lanJoin, _lanJoinText, _previousLan, _nextLan;
         private static object _portRow, _portLabel, _portError, _hostAdvancedText, _titleErrorFocus;
+        private static object _publicHost, _lanHost, _hostNetworkStatus;
         private static object _titlePopup;
         private static MethodInfo _titlePopupBusy, _titleCancelInput;
         private static NetDiscovery.Peer _lanSelected;
@@ -124,7 +125,7 @@ namespace IFZ.ModPack
             LobbyButton("TitleLobby.Direct.Join", parent, "加入房间", 336, 151, 156, 40,
                 delegate { StartMode(NetMenuConfig.RoleJoin); }, true);
             LobbyDivider(parent, 93);
-            LobbyText("TitleLobby.Lan.Label", parent, "局域网房间", 23, -247, 50, 334, 34);
+            LobbyText("TitleLobby.Lan.Label", parent, "局域网 / 第三方组网", 23, -222, 50, 384, 34);
             _lanState = LobbyText("TitleLobby.Lan.Status", parent, "", 17, 0, 8, ContentWidth, 33, quiet: true);
             _lanPanel = LobbyRect("TitleLobby.Lan.Room", parent, 0, -56, ContentWidth, 68);
             LobbySection(Add(_lanPanel, _imageType), false);
@@ -135,6 +136,8 @@ namespace IFZ.ModPack
             _lanCount = LobbyText("TitleLobby.Lan.Page", parent, "", 15, 263, -122, 72, 36, "Center");
             _previousLan = LobbyButton("TitleLobby.Lan.Previous", parent, "上一间", 169, -122, 98, 37, delegate { MoveLan(-1); });
             _nextLan = LobbyButton("TitleLobby.Lan.Next", parent, "下一间", 364, -122, 98, 37, delegate { MoveLan(1); });
+            LobbyText("TitleLobby.Direct.Mapping", parent, "本机 TCP 端口映射地址格式：127.0.0.1:映射端口", 15,
+                0, -183, ContentWidth, 28, quiet: true);
             SetActive(_lanPanel, false);
             SetActive(GoOf(_previousLan), false);
             SetActive(GoOf(_nextLan), false);
@@ -155,16 +158,28 @@ namespace IFZ.ModPack
             if (!NativeSkin.SkinAccent(_portError)) LobbyColor(_portError, 234, 164, 130);
             _roomCodeText = LobbyText("TitleLobby.Host.Code", parent, "", 16, 253, 52, 320, 35, "Right", true);
 
-            LobbyText("TitleLobby.Host.StartLabel", parent, "从哪里开始", 23, -229, -7, 370, 35);
-            LobbyButton("TitleLobby.Host.New", parent, "新游戏", -212, -66, 404, 58,
+            _publicHost = LobbyButton("TitleLobby.Host.Public", parent, "公开大厅", -312, -13, 204, 42,
+                delegate { SelectHostNetwork(true); });
+            _lanHost = LobbyButton("TitleLobby.Host.Lan", parent, "局域网 / 第三方组网", -90, -13, 224, 42,
+                delegate { SelectHostNetwork(false); });
+            _hostNetworkStatus = LobbyText("TitleLobby.Host.NetworkStatus", parent, "", 15, 226, -13, 376, 36, "Right", true);
+            LobbyButton("TitleLobby.Host.New", parent, "新游戏", -212, -94, 404, 58,
                 delegate { StartHostFromTitle(false); }, true, 21);
-            LobbyButton("TitleLobby.Host.Load", parent, "读取存档", 212, -66, 404, 58,
+            LobbyButton("TitleLobby.Host.Load", parent, "读取存档", 212, -94, 404, 58,
                 delegate { StartHostFromTitle(true); }, size: 21);
-            LobbyText("TitleLobby.Host.NewNote", parent, "选择城市，建立独立进度。", 16, -212, -113, 380, 32, "Center", true);
-            LobbyText("TitleLobby.Host.LoadNote", parent, "用已有存档继续这座殖民地。", 16, 212, -113, 380, 32, "Center", true);
+            LobbyText("TitleLobby.Host.NewNote", parent, "选择城市，建立独立进度。", 16, -212, -145, 380, 32, "Center", true);
+            LobbyText("TitleLobby.Host.LoadNote", parent, "用已有存档继续这座殖民地。", 16, 212, -145, 380, 32, "Center", true);
             LobbyText("TitleLobby.Host.RoomSize", parent, "进图后开放房间  ·  最多 " + NetPeerRegistry.MaxPeers + " 人",
-                16, 0, -180, ContentWidth, 32, quiet: true);
+                16, 0, -189, ContentWidth, 32, quiet: true);
             RefreshHostPort();
+        }
+
+        private static void SelectHostNetwork(bool publish)
+        {
+            _draft.LobbyEnabled = publish;
+            NativeButtonState.SetSelected(_publicHost, publish);
+            NativeButtonState.SetSelected(_lanHost, !publish);
+            SetText(_hostNetworkStatus, publish ? "公开房间号，可通过大厅中转" : "不登记大厅，使用局域网或组网 IP 直连");
         }
 
         private static void RevealTitleLobby()
@@ -276,7 +291,7 @@ namespace IFZ.ModPack
             { route = "Steam"; return room.SteamId; }
             if (room.HasRelay && NetMenuConfig.IsRelayCode(room.Relay))
             { route = "服务器中转"; return room.Relay; }
-            if (NetMenuConfig.ValidIp(room.Ip) && NetMenuConfig.ValidPort(room.Port))
+            if (NetMenuConfig.RemoteIp(room.Ip) && NetMenuConfig.ValidPort(room.Port))
             { route = "IP 直连"; return room.Ip; }
             route = "暂无连接入口";
             return null;
@@ -375,7 +390,7 @@ namespace IFZ.ModPack
             int remembered = peers.FindIndex(peer => SameLanRoom(peer, _lanSelected));
             _lanIndex = Math.Max(0, Math.Min(remembered >= 0 ? remembered : _lanIndex, peers.Count - 1));
             _lanSelected = peers.Count == 0 ? null : peers[_lanIndex];
-            SetText(_lanState, peers.Count == 0 ? "尚未发现同网络的房间。" : "已发现 " + peers.Count + " 间房间");
+            SetText(_lanState, peers.Count == 0 ? "尚未发现房间。已组网可直接输入房主的虚拟 IP 和端口。" : "已发现 " + peers.Count + " 间房间");
             SetActive(_lanPanel, _lanSelected != null);
             SetActive(GoOf(_previousLan), peers.Count > 1);
             SetActive(GoOf(_nextLan), peers.Count > 1);
@@ -618,6 +633,7 @@ namespace IFZ.ModPack
             return new NetMenuConfig.Draft
             {
                 Role = role, HostIp = _draft.HostIp, Port = _draft.Port, RoomName = _draft.RoomName,
+                LobbyEnabled = _draft.LobbyEnabled,
                 PlayerName = GetInput(_playerNameField, _draft.PlayerName).Trim()
             };
         }
@@ -663,19 +679,32 @@ namespace IFZ.ModPack
 
         private static string DirectTarget() { return GetInput(_ipField, _draft.HostIp).Trim(); }
 
-        private static string DirectDraftAddress()
+        private static string DirectDraftAddress(int joinPort)
         {
-            return _draft.Port != DefaultTitlePort && NetMenuConfig.ValidIp(_draft.HostIp)
-                ? _draft.HostIp + ":" + _draft.Port : _draft.HostIp;
+            if (_draft.HostIp == "127.0.0.1") return "";
+            return joinPort != DefaultTitlePort && NetMenuConfig.ValidIp(_draft.HostIp)
+                ? _draft.HostIp + ":" + joinPort : _draft.HostIp;
         }
 
-        private static void SplitTitleAddress(ref string target, ref int port)
+        private static bool SplitTitleAddress(ref string target, ref int port)
         {
-            string value = target.Trim();
+            string value = target.Trim().Replace('：', ':');
             int delimiter = value.LastIndexOf(':');
-            if (delimiter <= 0 || !NetMenuConfig.ValidIp(value.Substring(0, delimiter))) { target = value; return; }
-            target = value.Substring(0, delimiter);
-            if (!int.TryParse(value.Substring(delimiter + 1), out port)) port = -1;
+            if (delimiter <= 0) { target = value; return false; }
+            string host = value.Substring(0, delimiter).Trim();
+            if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase)) host = "127.0.0.1";
+            if (!NetMenuConfig.ValidIp(host)) { target = value; return false; }
+            target = host;
+            if (!int.TryParse(value.Substring(delimiter + 1).Trim(), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out port)) port = -1;
+            return true;
+        }
+
+        private static void ReadDirectAddress(NetMenuConfig.Draft draft, string target, int port)
+        {
+            draft.HostIp = target;
+            draft.Port = port;
+            draft.LocalPortMapping = SplitTitleAddress(ref draft.HostIp, ref draft.Port) && draft.HostIp == "127.0.0.1";
         }
 
         private static string JoinFromTitle(string target, int port, NetLobby.Room room)
@@ -683,9 +712,8 @@ namespace IFZ.ModPack
             string busy = NetPatches.SessionRequestRefusal(NetMenuConfig.RoleJoin);
             if (busy != null) return TitleError(busy);
             var join = TitleDraft(NetMenuConfig.RoleJoin);
-            join.HostIp = target;
-            join.Port = port;
-            if (room == null) SplitTitleAddress(ref join.HostIp, ref join.Port);
+            if (room == null) ReadDirectAddress(join, target, port);
+            else { join.HostIp = target; join.Port = port; }
             string refusal = ValidateTitleDraft(join);
             if (refusal != null) return refusal;
             string error = WriteConfig(join);
