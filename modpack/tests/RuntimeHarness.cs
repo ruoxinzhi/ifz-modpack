@@ -978,6 +978,7 @@ public static class Program
                 UiNative137RegressionTests.Run(Check);
                 NativeUiRectificationRegressionTests.Run(Check);
                 NativeGameplayModuleRegressionTests.Run(Check);
+                DecoyActionAuthorityRegressionTests.Run(Check);
                 GameplayPlacementRegressionTests.Run(Check);
                 NativeWeatherPanelRegressionTests.Run(Check);
                 NativeMessageEntryRegressionTests.Run(Check);
@@ -8222,6 +8223,7 @@ public static class Program
             UiNative137RegressionTests.Run(Check);
             NativeUiRectificationRegressionTests.Run(Check);
             NativeGameplayModuleRegressionTests.Run(Check);
+            DecoyActionAuthorityRegressionTests.Run(Check);
             GameplayPlacementRegressionTests.Run(Check);
             NativeWeatherPanelRegressionTests.Run(Check);
             NativeMessageEntryRegressionTests.Run(Check);

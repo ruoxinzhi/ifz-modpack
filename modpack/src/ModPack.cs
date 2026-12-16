@@ -49,7 +49,7 @@ namespace IFZ.ModPack
 
     public static class ModPackInfo
     {
-        public const string Version = "1.3.8";
+        public const string Version = "1.3.9";
         public const string ConfigFolder = "IFZ.ModPack";
         public const string ConfigFile = "modpack.json";
     }
@@ -493,7 +493,8 @@ namespace IFZ.ModPack
                 SolarTermPatches.Tick();
                 if (Time.frameCount % 30 == 0 && _wasInGame && ModPackHud.ShowStatus
                     && !ModPackHud.StatusHeld)
-                    ModPackHud.SetStatus(ModPackHud.StatusLine(SecurityControl.Security));
+                    ModPackHud.SetStatus(ModPackHud.StatusLine(SecurityControl.Security,
+                        SecurityPatches.StatusAvailable));
             });
         }
 

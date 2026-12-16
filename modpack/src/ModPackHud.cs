@@ -103,9 +103,14 @@ namespace IFZ.ModPack
 
         public static string StatusLine(float security)
         {
+            return StatusLine(security, true);
+        }
+
+        internal static string StatusLine(float security, bool securityAvailable)
+        {
             if (ContractBoard.Armed && ContractBoard.Active != null)
                 return ContractBoard.StatusLine();
-            return SecurityPatches.StatusAvailable
+            return securityAvailable && !float.IsNaN(security) && !float.IsInfinity(security)
                 ? "安防 " + security.ToString("P0", System.Globalization.CultureInfo.InvariantCulture)
                 : "";
         }

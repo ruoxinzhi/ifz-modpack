@@ -682,14 +682,15 @@ def main():
           "Swarm.Add postfix + StartAttackingHq prefix, aimed through TargetHandler.SetTarget")
     gameplay22 = (MOD / "src" / "GameplayPresentation.cs").read_text(encoding="utf-8")
     check("Stage 22 the decoy costs something real and can fail",
-          "GameplayPresentation.ExecuteSquad(owner, squad, 0)" in decoy
+          "DecoyPatches.TryStartAt(target, owner, position" in gameplay22
           and 'GameplayColonies.Consume(owner, "res_ammo", amount)' in gameplay22
           and "CooldownHours" in decoy and "StopReason" in decoy
           and verified("Stage 22 one hour of decoy burns one hour of ammunition")
           and verified("Stage 22 an empty stockroom stops the decoy and starts a cooldown")
           and verified("Stage 22 a GameplayTime rewind re-anchors instead of freezing")
-          and verified("Stage 22 remote-owner isolation keeps guest ammo scoped"),
-          "the selected-squad UI routes through the authoritative owner-scoped resource debit; "
+          and verified("Decoy placement: coordinates outside RawBound are rejected before target creation or payment")
+          and verified("Decoy placement: a selected squad can bait at any map coordinate"),
+          "the native map placement routes through the host owner-scoped resource debit; "
           "executed checks cover cost, refusal, expiry, clock rewind, and remote-owner isolation")
 
     loadspeed = (MOD / "src" / "LoadSpeed.cs").read_text(encoding="utf-8")
@@ -2690,10 +2691,12 @@ def main():
           and "GetKeyDown(KeyCode.D" not in decoy89
           and "public static class DecoyInput" not in decoy89
           and "TryStartAt(object squad, string owner, Vector3 position" in decoy89
-          and "NativeGameplayPlacement.Begin(module.Target, action)" in
+          and "NativeGameplayPlacement.Begin(module.Target, action," in
               (MOD / "src" / "NativeGameplayModule.cs").read_text(encoding="utf-8")
+          and "SubmitGameplayPlacement" in patch89
+          and "case GameplayPlacement:" in (MOD / "src" / "NetCmd.cs").read_text(encoding="utf-8")
           and verified("Decoy placement: a selected squad can bait at any map coordinate"),
-          "the native squad panel arms placement and the map click starts the ground bait")
+          "the native squad panel, map cursor and authoritative placement command form one flow")
 
     check("Stage 89 trade choices and quantities are directly editable",
           verified("UI management: trade exposes independent outbound and return numeric inputs")
@@ -3285,7 +3288,7 @@ def main():
     check("Stage 107 repair and mine placement are owned by native object panels",
           "public static void SetAction2" not in hud_src
           and "PresentPlacement" not in mine_src
-          and "NativeGameplayPlacement.Begin(module.Target, action)" in
+          and "NativeGameplayPlacement.Begin(module.Target, action," in
               (MOD / "src" / "NativeGameplayModule.cs").read_text(encoding="utf-8")
           and "ExecuteSquadPlacement" in
               (MOD / "src" / "GameplayPresentation.cs").read_text(encoding="utf-8"),
@@ -3320,12 +3323,11 @@ def main():
           "MinefieldPatches.Apply(_config)" in runner
           and 'SafeTick("minefield"' in runner
           and "MinefieldPatches.RemoveAll()" in runner
-          and verified("地雷入口：维修层关闭时选中原生小队仍可布雷")
-          and verified("地雷入口：暂停期间仍刷新选中小队的布雷入口")
-          and verified("地雷入口：暂停中取消选择立即移除布雷入口")
-          and verified("地雷操作：停用后旧原生弹窗按钮不能布雷或扣弹药")
-          and verified("地雷操作：切为客机后旧原生弹窗按钮不能修改影子世界"),
-          "mine actions are independent of repair, refresh while paused, and recheck authority when clicked")
+          and verified("Gameplay placement: default, squad and weapon cursors install placement and cancel hooks")
+          and verified("Gameplay placement protocol: the placement action, owned squad and 3D map coordinate round-trip")
+          and verified("Gameplay placement authority: a guest cannot place against another seat's squad")
+          and verified("UI gameplay mine: the explicit target creates one mine and pays the existing six-ammo cost once"),
+          "native map placement feeds the host-authoritative mine action and obeys lifecycle, ownership and cost")
 
     # ---- Stage 108: 士气可见化（HUD + 原生面板） ----
     morale_src = (MOD / "src" / "MoraleView.cs").read_text(encoding="utf-8")

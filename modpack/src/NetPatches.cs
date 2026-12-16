@@ -3587,7 +3587,7 @@ namespace IFZ.ModPack
                 NetMessage result;
                 NetTradeConsent.OfferSnapshot tradeOffer = DecisionOffer(m, owner);
                 NetCoop.Enter(owner);
-                try { result = NetCmd.Execute(m, BuildEnv(_hosting)); }
+                try { result = NetCmd.Execute(m, BuildEnv()); }
                 finally { NetCoop.Exit(); }
                 NotifyTradeDecision(tradeOffer, m, result);
                 byte kind = NetCmd.KindOf(m.Payload);

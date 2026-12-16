@@ -1122,8 +1122,6 @@ namespace IFZ.ModPack
                                 NetFixed.ToMeters(r.I32()), NetFixed.ToMeters(r.I32()));
                             if (action > 1 || handle <= 0 || r.HasMore())
                                 return EncResult(id, false, "无效的地图放置命令。");
-                            if (!env.HostAuthority)
-                                return EncResult(id, false, "只有房主能执行地图放置命令。");
                             if (!GameplayPlacementMap.Contains(position))
                                 return EncResult(id, false, "放置位置超出地图范围。");
                             string wrong = NotMine(handle);

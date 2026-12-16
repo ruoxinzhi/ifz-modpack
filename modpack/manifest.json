@@ -1,7 +1,7 @@
 {
   "name": "IFZ.ModPack",
-  "version": "1.3.8",
-  "built_at": "2026-12-17T06:30:51+08:00",
+  "version": "1.3.9",
+  "built_at": "2026-12-17T06:52:55+08:00",
   "target_game": {
     "title": "Infection Free Zone",
     "unity": "6000.0.26f1 (Unity 6)",
@@ -11,11 +11,11 @@
     "compat_gate": "python modpack/tools/compat_check.py"
   },
   "verification": {
-    "compiled": false,
+    "compiled": true,
     "plugin_present": true,
     "compiler": "localized .NET 8.0.427 SDK Roslyn, net472, C# 7.3",
-    "preset_rules_validated": null,
-    "preset_validation_errors": null,
+    "preset_rules_validated": 64,
+    "preset_validation_errors": [],
     "historical_preset_validation": {
       "rules": 64,
       "errors": []
@@ -23,20 +23,20 @@
     "candidate": {
       "schema": 1,
       "sources": {
-        "sha256": "78a3222f2488c9029324b824ac9686992bd1f114883d1b67b7c7ea9bf2fa4ffc",
-        "files": 956
+        "sha256": "a893152bd524233b13596fc61e100d12930c8f4193acccf54fa2c24ab27b852e",
+        "files": 957
       },
-      "plugin_sha256": "2f3c43f4f54f728ac134901735959926d697d18f120807ecd51a94c8d7e78d1b",
-      "harness_sha256": "c2872c0738c7959e3aa7b40149c0f5d320590dd0d1ef6ce4ef11eb2166ccf7e4",
+      "plugin_sha256": "dd82026024963001c606dc9da9b30cf50cfc3cbda34edbba93f488a74dc5a5c3",
+      "harness_sha256": "babd96f54be5a4baa3d7b57b83745d62965791a6423c3c477da8d834065d81b0",
       "preset_report_sha256": "109224df8950022b154f7ab544eff89163b60759fe31fa57a563389425220a81"
     },
     "installer_selftest": {
-      "passed": null,
-      "total": null,
-      "all_passed": false,
+      "passed": 50,
+      "total": 50,
+      "all_passed": true,
       "freshness": {
-        "matches_candidate": false,
-        "reason": "report belongs to different candidate inputs"
+        "matches_candidate": true,
+        "reason": "matched tested candidate inputs"
       },
       "historical": {
         "passed": 50,
@@ -45,21 +45,21 @@
       }
     },
     "regression_gate": {
-      "passed": null,
-      "total": null,
-      "all_passed": false,
+      "passed": 574,
+      "total": 574,
+      "all_passed": true,
       "freshness": {
-        "matches_candidate": false,
-        "reason": "report belongs to different candidate inputs"
+        "matches_candidate": true,
+        "reason": "matched tested candidate inputs"
       },
       "historical": {
-        "passed": 576,
-        "total": 576,
+        "passed": 574,
+        "total": 574,
         "all_passed": true
       }
     },
     "csharp_runtime_harness": {
-      "passed": false,
+      "passed": true,
       "report": "modpack/tests/regression-report.json",
       "environment": "stubbed Unity/Harmony .NET 8 host compiled from src/*.cs"
     },
@@ -68,7 +68,7 @@
   "artifacts": {
     "plugin_dll": {
       "path": "modpack/bin/IFZ.ModPack.dll",
-      "sha256": "2f3c43f4f54f728ac134901735959926d697d18f120807ecd51a94c8d7e78d1b"
+      "sha256": "dd82026024963001c606dc9da9b30cf50cfc3cbda34edbba93f488a74dc5a5c3"
     },
     "harmony_dll": {
       "path": "modpack/deps/harmony/lib/net472/0Harmony.dll",

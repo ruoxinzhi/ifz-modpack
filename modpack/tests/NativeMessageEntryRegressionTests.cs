@@ -48,6 +48,9 @@ internal static class NativeMessageEntryRegressionTests
         if (_entry == null) return;
         var menuFields = typeof(NetMenus).GetFields(Hidden).Where(field => !field.IsLiteral && !field.IsInitOnly)
             .ToDictionary(field => field, field => field.GetValue(null));
+        var entryFields = typeof(NativeMessageEntry).GetFields(Hidden)
+            .Where(field => !field.IsLiteral && !field.IsInitOnly)
+            .ToDictionary(field => field, field => field.GetValue(null));
         var menuLists = typeof(NetMenus).GetFields(Hidden).Where(field => field.IsInitOnly).Select(field => field.GetValue(null))
             .OfType<IList>().ToDictionary(list => list, list => list.Cast<object>().ToArray());
         var menuMaps = typeof(NetMenus).GetFields(Hidden).Where(field => field.IsInitOnly).Select(field => field.GetValue(null))
@@ -59,6 +62,9 @@ internal static class NativeMessageEntryRegressionTests
             try
             {
                 NetMenus.ResetRoom();
+                typeof(NativeMessageEntry).GetField("OpenMessagesInGame", Hidden).SetValue(null, null);
+                typeof(NativeMessageEntry).GetField("OpenChatInGame", Hidden).SetValue(null, null);
+                typeof(NativeMessageEntry).GetField("OpenColony", Hidden).SetValue(null, null);
                 ZenjectExtensions.Installers.GameInitializer.IsGameStarted = true;
                 Type runner = typeof(ModPackRunner);
                 object gameField = runner.GetField("_gameStartedField", Hidden).GetValue(null);
@@ -218,6 +224,7 @@ internal static class NativeMessageEntryRegressionTests
                     if (pair.Key.IsFixedSize) for (int i = 0; i < pair.Value.Length; i++) pair.Key[i] = pair.Value[i];
                     else { pair.Key.Clear(); foreach (object value in pair.Value) pair.Key.Add(value); }
                 foreach (var pair in menuMaps) { pair.Key.Clear(); foreach (DictionaryEntry value in pair.Value) pair.Key.Add(value.Key, value.Value); }
+                foreach (var pair in entryFields) pair.Key.SetValue(null, pair.Value);
             }
         }
     }

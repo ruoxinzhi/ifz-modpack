@@ -142,7 +142,7 @@ internal static class GameplayPlacementRegressionTests
             NetCoop.NoteSquadOwner(squadHandle, "p0");
             var env = new NetCmd.Env
             {
-                HostAuthority = true,
+                HostAuthority = false,
                 ResolveGroup = candidate => candidate == squadHandle ? squad : null,
                 GameplayPlacement = (kind, target, point) =>
                 {
