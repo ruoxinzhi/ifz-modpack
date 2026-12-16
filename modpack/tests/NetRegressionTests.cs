@@ -193,7 +193,7 @@ internal static class NetRegressionTests
         previousProtocol.Tick(0.01f);
         check("network regression: a peer predating proved colony identity is rejected before seating",
             previousProtocol.Phase == NetPhase.Dropped && previousProtocolSeats == 0,
-            "Saved colony identity proof requires protocol 7 even within mod version 1.3.6");
+            "Saved colony identity proof requires the previous protocol even within mod version 1.3.6");
         previousProtocol.Dispose();
 
         Link missingIdentityLink = new Link();

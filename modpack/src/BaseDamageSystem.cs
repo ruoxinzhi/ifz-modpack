@@ -142,7 +142,6 @@ namespace IFZ.ModPack
     {
         private const float ScanSeconds = 2f;
         private const float RepairCooldown = 1.5f;
-        private const string RepairActionKey = "repair";
 
         private static PropertyInfo _healthProp;
         private static MethodInfo _ratioMethod;
@@ -154,7 +153,6 @@ namespace IFZ.ModPack
         private static float _nextScan;
         private static readonly Dictionary<string, float> RepairUntilByOwner =
             new Dictionary<string, float>(StringComparer.Ordinal);
-        private static bool _actionOwned;
         [ThreadStatic] private static string _repairOwner;
 
         public static bool Applied { get; private set; }
@@ -167,8 +165,6 @@ namespace IFZ.ModPack
             RepairUntilByOwner.Clear();
             _repairOwner = null;
             LastRepairBatch = 0;
-            ModPackHud.HideAction2(RepairActionKey);
-            _actionOwned = false;
             ModPackHud.SetDamageLine("");
         }
 
@@ -249,25 +245,6 @@ namespace IFZ.ModPack
             int count = BaseDamageControl.Scan();
             ModPackHud.SetDamageLine(BaseDamageControl.Summary());
 
-            bool cooling = RepairCooling(GameplayColonies.LocalOwner, now);
-            if (count > 0 && BaseDamageControl.Repair != null && !cooling)
-            {
-                ModPackHud.SetAction2(RepairActionKey, "一键维修", ClickRepair);
-                _actionOwned = true;
-            }
-            else
-            {
-                if (_actionOwned)
-                {
-                    ModPackHud.HideAction2(RepairActionKey);
-                    _actionOwned = false;
-                }
-            }
-        }
-
-        private static void ClickRepair()
-        {
-            GameplayPresentation.ExecuteRepair(GameplayColonies.LocalOwner);
         }
 
         private static bool RepairCooling(string owner, float now)

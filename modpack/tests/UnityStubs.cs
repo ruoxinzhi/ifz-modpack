@@ -536,11 +536,58 @@ namespace Utilities.ValueTypes
 
 namespace MapEssentials
 {
+    public sealed class TerrainMapper
+    {
+        public float TerrainHeight;
+        public bool ThrowOnSample;
+        public float GetTerrainHeight(UnityEngine.Vector3 position)
+        {
+            if (ThrowOnSample) throw new InvalidOperationException("terrain unavailable");
+            return TerrainHeight;
+        }
+    }
+
     public static class Map
     {
         public static object Coordinate { get; set; }
         public static UnityEngine.Rect RawBound;
         public static UnityEngine.Rect Bound;
+        public static TerrainMapper Mapper { get; set; }
+    }
+}
+
+namespace Settings
+{
+    public enum TemperatureUnits { Celsius, Fahrenheit }
+
+    public sealed class GameSettings
+    {
+        public static GameSettings Instance { get; } = new GameSettings();
+        public TemperatureUnits Temperature { get; set; }
+    }
+}
+
+namespace GameInput
+{
+    public class DefaultGameCursor
+    {
+        public virtual void OnReleasedPrimary(float holdTime) { }
+        public virtual void OnReleasedSecondary(float holdTime) { }
+    }
+}
+
+namespace Gameplay.Units.Cursors
+{
+    public sealed class SquadCursor : GameInput.DefaultGameCursor
+    {
+        public override void OnReleasedPrimary(float holdTime) { }
+        public override void OnReleasedSecondary(float holdTime) { }
+    }
+
+    public sealed class SquadWeaponCursor : GameInput.DefaultGameCursor
+    {
+        public override void OnReleasedPrimary(float holdTime) { }
+        public override void OnReleasedSecondary(float holdTime) { }
     }
 }
 
@@ -607,6 +654,35 @@ public class ProductionData
 }
 
 // Stage 22 stand-ins: the decoy layer reflects into these shapes at runtime.
+namespace Gameplay.Units.Enemy
+{
+    public enum TargetType { None, Human }
+    public enum CharacterDefenceType { None, Human }
+}
+
+namespace Gameplay.Core
+{
+    public class OpponentsContainer
+    {
+        public readonly HashSet<object> TargetedBy = new HashSet<object>();
+    }
+}
+
+namespace Gameplay.Units.Interfaces
+{
+    public interface IGroup { }
+    public interface ITargetable
+    {
+        Gameplay.Core.OpponentsContainer OpponentsContainer { get; }
+        int OpponentNumber { get; }
+        Gameplay.Units.Enemy.TargetType TargetType { get; }
+        Gameplay.Units.Enemy.CharacterDefenceType DefenceType { get; }
+        bool IsWorker { get; }
+        UnityEngine.Vector3 Position { get; }
+        bool CanBeTargeted(IGroup group);
+    }
+}
+
 namespace Gameplay.Units.Enemy
 {
     public class TargetHandler

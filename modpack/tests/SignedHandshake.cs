@@ -5,7 +5,7 @@ using System.IO;
 using System.Reflection;
 using IFZ.ModPack;
 
-/// <summary>Exercises protocol 7 through real signed frames, without a diagnostic bypass.</summary>
+/// <summary>Exercises the current protocol through real signed frames, without a diagnostic bypass.</summary>
 internal static class SignedHandshake
 {
     private static readonly string Root = Path.Combine(Path.GetTempPath(), "ifz-signed-fixtures-" + Guid.NewGuid().ToString("N"));

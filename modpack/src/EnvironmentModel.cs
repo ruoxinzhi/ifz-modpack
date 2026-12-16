@@ -198,7 +198,7 @@ namespace IFZ.ModPack
             // Calendar and physical samples remain available to independent consumers.
             // Weather modifiers still require _section in their own accessors.
             WeatherSection s = _section ?? SamplingDefaults;
-            float now = GameBridge.Now;
+            float now = Time.unscaledTime;
             float interval = s.SampleSeconds > 0.5f ? s.SampleSeconds : 0.5f;
             if (!force && _lastRefresh >= 0f && now >= _lastRefresh && now - _lastRefresh < interval) return;
             _lastRefresh = now;

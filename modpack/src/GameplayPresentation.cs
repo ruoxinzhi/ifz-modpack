@@ -284,12 +284,7 @@ namespace IFZ.ModPack
                 : "\n原生食物消耗尚未读取，按法律与当前修正结算。";
             LogisticsState.Ledger supply = LogisticsState.For(owner);
             LogisticsSection s = cfg.Logistics ?? new LogisticsSection();
-            float demand = LogisticsPatches.Applied && cfg.Weather != null && cfg.Weather.Enabled && EnvironmentModel.Valid
-                ? LogisticsMath.HeatingDemand(EnvironmentModel.Temperature, s) : 0f;
-            view.Sections[1] = "气温：" + (EnvironmentModel.Valid ? EnvironmentModel.Temperature.ToString("0.0") + " C" : "尚未取得")
-                + "；供暖系统" + (LogisticsPatches.Applied ? "已启用" : "未启用") + "。\n当前每游戏小时供暖需求：燃料 "
-                + LogisticsMath.FuelNeed(demand, 1f, s).ToString("0.##") + "；不足部分可用木材，全部用木材需 "
-                + LogisticsMath.WoodNeed(demand, 1f, s).ToString("0.##") + "。先消耗燃料，再消耗木材。\n"
+            view.Sections[1] = "供暖系统" + (LogisticsPatches.Applied ? "已启用" : "未启用") + "。\n"
                 + (supply == null ? "尚未完成供暖结算。" : "最近供暖覆盖 " + Percent(supply.Coverage)
                     + "；累计燃料 " + supply.Fuel.ToString("0.##") + "、木材 " + supply.Wood.ToString("0.##")
                     + "，不足 " + supply.ShortChecks + "/" + supply.Checks + " 次。")
@@ -312,9 +307,7 @@ namespace IFZ.ModPack
             politics.Append("\n忠诚低于 ").Append(Percent(view.Rules.StrikeThreshold)).Append(" 且未被强制服从时效率为 ")
                 .Append(Percent(view.Rules.StrikeEfficiency)).Append("；士兵拒射按身份稳定判定。");
             view.Sections[2] = politics.ToString();
-            view.Sections[3] = "天气工作效率系数 " + Percent(cfg.Weather != null && cfg.Weather.Enabled
-                ? EnvironmentModel.EfficiencyFactor(supply == null ? 0f : supply.Coverage) : 1f)
-                + "；寒潮工作效率系数 " + Percent(ColonyEventDirector.ColdEfficiencyFactor(GameBridge.Now)) + "。"
+            view.Sections[3] = "寒潮工作效率系数 " + Percent(ColonyEventDirector.ColdEfficiencyFactor(GameBridge.Now)) + "。"
                 + "\n" + (DecoyControl.Active && DecoyControl.Owner == owner ? DecoyControl.StatusLine() : "本殖民地没有运作中的诱饵。")
                 + "\n地雷全局剩余额度 " + (MinefieldControl.MaxMines - MinefieldControl.Mines.Count) + " 枚。";
             view.History.AddRange(EventsFor(owner));
@@ -440,6 +433,21 @@ namespace IFZ.ModPack
         internal static string SquadPreview(object target)
         { return DescribeSquad(target, true); }
 
+        internal static bool DecoyActiveFor(object target)
+        {
+            if (!GameBridge.Alive(target)) return false;
+            string owner = NetPatches.SessionActive ? NetCoop.OwnerOfGroup(target) : GameplayColonies.LocalOwner;
+            if (owner != GameplayColonies.LocalOwner) return false;
+            if (NetPatches.WorldAuthority)
+                return DecoyControl.Active && ReferenceEquals(DecoyControl.Squad, target)
+                    && DecoyControl.Owner == owner;
+            ColonyView view = _remote;
+            if (view == null || _remoteOwner != owner || !view.DecoyActive) return false;
+            int handle;
+            if (!NetHost.TryHandleOf(target, out handle)) handle = NetGroups.HandleOf(target);
+            return handle != 0 && handle == view.DecoyHandle;
+        }
+
         private static string DescribeSquad(object target, bool compact)
         {
             if (!GameBridge.Alive(target)) return "小队已失效。";
@@ -457,7 +465,7 @@ namespace IFZ.ModPack
             }
             int handle;
             if (!NetHost.TryHandleOf(target, out handle)) handle = NetGroups.HandleOf(target);
-            bool thisDecoy = NetPatches.WorldAuthority ? ReferenceEquals(DecoyControl.Squad, target)
+            bool thisDecoy = NetPatches.WorldAuthority ? DecoyActiveFor(target)
                 : view.DecoyActive && handle != 0 && handle == view.DecoyHandle;
             if (compact)
             {
@@ -474,7 +482,7 @@ namespace IFZ.ModPack
                 + " 弹药，最多 " + view.DecoyDuration.ToString("0.#") + " 游戏小时，作用半径 " + view.DecoyRadius.ToString("0.#")
                 + " 米；开始时预付至多一小时，最后不足一小时按比例结算。\n布雷：" + (view.MineAvailable ? "可用" : "未启用")
                 + "；每枚 " + view.MineCost.ToString("0.##") + " 弹药，布防需 " + view.MineArm.ToString("0.#")
-                + " 游戏秒，放在本队当前位置。全局还可布置 " + view.MinesRemaining + " 枚。";
+                + " 游戏秒，地图选点放置。全局还可布置 " + view.MinesRemaining + " 枚。";
         }
 
         public static string PersonSummary(object person)
@@ -940,6 +948,61 @@ namespace IFZ.ModPack
                 }
             }
             else refusal = "未知的小队操作。";
+            FinishAction(owner, action == 1 ? "布雷结果" : "诱饵结果", refusal);
+            return refusal;
+        }
+
+        public static string ExecuteSquadPlacement(string owner, object target, byte action, Vector3 position)
+        {
+            if (GameplayPersistence.NativeSaveInProgress)
+            {
+                const string saveRefusal = "房主正在存档，暂时不能改变世界状态。";
+                NetMenus.ActionFailed = true;
+                ModPackHud.SetStatus(saveRefusal, 8f);
+                return saveRefusal;
+            }
+            LastActionResult = null;
+            string refusal = null;
+            if (!NetPatches.WorldAuthority || _config == null || !_config.Enabled)
+                refusal = "操作系统当前不可用。";
+            else if (!GameBridge.Alive(target) || EmptySquad(target))
+                refusal = "小队已失效或已无成员。";
+            else if (NetPatches.SessionActive && NetCoop.OwnerOfGroup(target) != owner)
+                refusal = "只能操作自己当前拥有的小队。";
+            else if (!GameplayPlacementMap.Contains(position))
+                refusal = "放置位置超出地图范围。";
+            else if (action == 1)
+            {
+                if (!MinefieldPatches.Applied) refusal = "布雷未启用。";
+                else
+                {
+                    refusal = MinefieldControl.TryPlace(position, GameBridge.Now,
+                        amount => GameplayColonies.Consume(owner, "res_ammo", amount));
+                    if (refusal == null)
+                        LastActionResult = TargetName(target) + "已在地图坐标（"
+                            + position.x.ToString("0.0") + ", " + position.z.ToString("0.0")
+                            + "）布置地雷；消耗 " + MinefieldControl.CostAmmo.ToString("0.##")
+                            + " 弹药，" + MinefieldControl.ArmSeconds.ToString("0.#")
+                            + " 游戏秒后布防。";
+                }
+            }
+            else if (action == 0)
+            {
+                DecoySection settings = DecoyPatches.Settings;
+                if (!DecoyPatches.CanUse(settings)) refusal = "诱饵当前不可用。";
+                else if (DecoyControl.Active) refusal = "已有一个诱饵在运作，请先取消当前诱饵。";
+                else
+                {
+                    refusal = DecoyPatches.TryStartAt(target, owner, position, settings, GameBridge.Now,
+                        GameplayColonies.Resource(owner, "res_ammo"),
+                        amount => GameplayColonies.Consume(owner, "res_ammo", amount));
+                    if (refusal == null)
+                        LastActionResult = "已在地图坐标（" + position.x.ToString("0.0") + ", "
+                            + position.z.ToString("0.0") + "）放置诱饵，最多持续 "
+                            + DecoyControl.HoursLeft.ToString("0.#") + " 游戏小时。";
+                }
+            }
+            else refusal = "未知的地图放置操作。";
             FinishAction(owner, action == 1 ? "布雷结果" : "诱饵结果", refusal);
             return refusal;
         }

@@ -282,7 +282,7 @@ internal static class NativeDialogOverhaulRegressionTests
             check("Native dialog: scene retirement clears a fallback-only recovery view without settling its decision",
                 !canvas.Open && ReferenceEquals(DecisionPanel.Current, decision) && DecisionPanel.Pending == 1
                     && answered == 0 && cancelled == 0 && expired == 0
-                    && !ModPackHud.AvailableActions().Any(action => action.Key == "重试打开决定" || action.Key == "关闭未显示的决定"),
+                    && !RecoveryTaskRegistry.Snapshot().Any(action => action.Key == "decision-retry" || action.Key == "decision-close"),
                 "scene-bound recovery controls retire while gameplay ownership remains unchanged");
             oldClose?.Invoke(); oldRetry?.Invoke(); DecisionPanel.Tick();
             check("Native dialog: retired recovery buttons cannot cancel or reopen a decision while loading",
@@ -783,11 +783,10 @@ internal static class NativeDialogOverhaulRegressionTests
             check("Native dialog: automatic save warning delivery keeps its three-attempt bound",
                 popup.Attempts - attempts == 3 && pending.GetValue(null) != null,
                 "automatic retries stay bounded while the unread explanation remains available");
-            popup.FailNext = false; ModActionHub.Show();
-            bool reviewed = popup.Press("查看未保存警告");
-            check("Native dialog: an unread save warning is recoverable from Mod actions after automatic retries end",
-                reviewed && popup.Open && popup.Body.Contains("未完整保存"),
-                "the recovery action displays the full warning after native UI becomes available");
+            popup.FailNext = false; GameplayPersistence.ShowUnsavedWarning();
+            check("Native dialog: the retained save warning opens after automatic retries end",
+                popup.Open && popup.Body.Contains("未完整保存"),
+                "the stored warning remains actionable after the automatic retry limit");
             popup.Press("知道了"); DecisionPanel.Reset();
 
             popup.Show("Original story", new Button[0], "story");
@@ -931,12 +930,12 @@ internal static class NativeDialogOverhaulRegressionTests
             UnityEngine.Time.unscaledTime += 1.1f; tick();
             check("Native dialog: a healthy local HQ cannot dismiss an unresolved remote mirror failure",
                 reported && popup.Open && popup.Body.Contains("基地还没同步完整")
-                    && ModPackHud.AvailableActions().Any(action => action.Key == "重新打开总部选择"),
+                    && RecoveryTaskRegistry.Snapshot().Any(action => action.Key == "headquarters-retry"),
                 "a different successful stage cannot retire the exhausted mirror's recovery path");
             remote.Structure = new HeadquarterBuilding();
             NetHeadquarters.RosterReceived(); tick();
             check("Native dialog: the remote mirror warning closes only when the mirror really recovers",
-                !popup.Open && !ModPackHud.AvailableActions().Any(action => action.Key == "重新打开总部选择"),
+                !popup.Open && !RecoveryTaskRegistry.Snapshot().Any(action => action.Key == "headquarters-retry"),
                 "production Tick observes both native mirrors ready before retiring that error");
         }
         finally

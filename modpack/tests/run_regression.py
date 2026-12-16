@@ -1909,9 +1909,10 @@ def main():
           verified("UI title lobby: a retired entry cannot reopen the lobby")
           and verified("Native entry MenuInject: original settings action remains independent after unload"),
           "callbacks from retired entries cannot reopen the lobby")
-    check("Stage 72 settings and feedback retain their original bindings and labels",
+    check("Stage 72 settings stay independent and the borrowed row returns to the game on unload",
           verified("UI title lobby: an owned entry binds once and leaves the native button intact")
-          and "bugReportBtn" not in menu, "the game owns its original buttons throughout")
+          and verified("Title entry: unload returns the localized hidden row and retires the old click"),
+          "a retired listener must not open multiplayer or forward the click to feedback")
     check("Stage 72 Apply() keeps the old implicit-on entry point",
           "public static int Apply()" in menu and "return Apply(true);" in menu,
           "existing callers and tests that patch unconditionally still work")
@@ -2025,7 +2026,7 @@ def main():
           "the update warning was overwritten within 30 frames, before the HUD existed")
     check("Stage 74 the decoy verb is announced once, as a button",
           "DecoyHintTick();" in patches_src
-          and "Esc → 殖民地与联机 → Mod 操作 → 布诱饵" in patches_src
+          and "在小队面板点击诱饵并在地图上放置" in patches_src
           and "Alt+D：" not in patches_src,
           "the feature worked but nothing ever told the player the verb existed")
     check("Stage 74 the reserved strike verb answers explicitly",
@@ -2264,14 +2265,14 @@ def main():
     check("Stage 62 both menus use the live template dimensions and artwork",
           both_entries(": native list dimensions and assets follow the settings button"),
           "the fixture uses a nonstandard size to detect hard-coded geometry")
-    check("Stage 62 the main-menu entry leaves built-in buttons alone",
-          "bugReportBtn" not in menu62 and "ShowPanelPostfix" in menu62
+    check("Stage 62 returning from the map picker restores the in-place multiplayer entry",
+          verified("Title entry: returning from city selection reuses the original hidden menu row exactly once")
           and verified("UI title lobby: the owned entry opens and closes through button and Escape"),
-          "opening the lobby must preserve feedback and settings")
-    check("Stage 62 language changes require no polling or label replacement",
-          "_coopTextProp" not in menu62 and "_coopLabelClock" not in menu62
+          "the native new game action stays independent and returning adds no extra row")
+    check("Stage 62 language changes keep the multiplayer row available",
+          verified("Title entry: the native row opens only multiplayer after localization and releases its highlight")
           and both_entries(": original settings action remains independent after unload"),
-          "only the original menu owns its localization and settings events")
+          "localization must not expose the hidden feedback action")
     check("Stage 62 native placement and fallback preserve the correct coordinate space",
           both_entries(" layout: deferred placement stays in its owning list")
           and both_entries(" manual: manual placement preserves native anchor and pivot semantics"),
@@ -2675,8 +2676,7 @@ def main():
           "8 seats used to walk the same site list 8 times a frame")
 
     # Stage 89: comprehension fixes. Answers come from the game's own popup buttons, trade
-    # selectors step both ways, the board carries one alphabet, and the decoy verb is a
-    # button on the HUD instead of a key the game never mentioned.
+    # selectors step both ways, and decoys are placed from the squad panel.
     decision89 = (MOD / "src" / "DecisionPanel.cs").read_text(encoding="utf-8")
     menus89 = (MOD / "src" / "NetMenus.cs").read_text(encoding="utf-8")
     patch89 = (MOD / "src" / "NetPatches.cs").read_text(encoding="utf-8")
@@ -2688,14 +2688,12 @@ def main():
           and "public static bool ExpireNow()" in decision89
           and "GetKeyDown(KeyCode.Alpha" not in decision89
           and "GetKeyDown(KeyCode.D" not in decoy89
-          and "public static void Poll(DecoySection s)" in decoy89
-          and 'ModPackHud.SetAction(stopping ? "撤销诱饵" : "布诱饵"' in decoy89
-          and "GameplayPresentation.ExecuteSquad(owner, squad, 0)" in decoy89
-          and "public static void SetAction(string label, Action onClick)" in hud89
-          and "AvailableActions()" in hud89
-          and "BindClick" not in hud89
-          and verified("诱饵旧入口：房主启动只扣一次弹药且产生一条统一历史和通知"),
-          "verbs are registered for the official popup menu, not drawn as uGUI buttons")
+          and "public static class DecoyInput" not in decoy89
+          and "TryStartAt(object squad, string owner, Vector3 position" in decoy89
+          and "NativeGameplayPlacement.Begin(module.Target, action)" in
+              (MOD / "src" / "NativeGameplayModule.cs").read_text(encoding="utf-8")
+          and verified("Decoy placement: a selected squad can bait at any map coordinate"),
+          "the native squad panel arms placement and the map click starts the ground bait")
 
     check("Stage 89 trade choices and quantities are directly editable",
           verified("UI management: trade exposes independent outbound and return numeric inputs")
@@ -3267,8 +3265,9 @@ def main():
           and "－ 号项本角色不用" not in diag,
           "twenty ✓ rows read as chores the player is responsible for")
     check("Stage 101 the HUD says only what the player can act on",
-          '"天气有人盯着"' not in hud and '"夜里安稳"' in hud,
-          "the status line announced that systems exist instead of what to watch tonight")
+          '"天气有人盯着"' not in hud and '"局面变得更紧"' not in hud
+          and '"画面略紧"' not in hud,
+          "player-facing status should identify an actionable fact")
     check("Stage 101 the room task speaks plainly",
           "全房任务：凑 " in obj_src,
           "联合订单 told the player nothing about what to do")
@@ -3282,18 +3281,20 @@ def main():
     hud_src = (MOD / "src" / "ModPackHud.cs").read_text(encoding="utf-8")
     damage_src = (MOD / "src" / "BaseDamageSystem.cs").read_text(encoding="utf-8")
     mine_src = (MOD / "src" / "MinefieldSystem.cs").read_text(encoding="utf-8")
-    check("Stage 107 repair and decoy keep separate verb slots",
-          "public static void SetAction2" in hud_src
-          and "public static void HideAction2" in hud_src
-          and "_actions2" in hud_src
-          and "AvailableActions()" in hud_src,
-          "two independent registrations so the later tick cannot overwrite the earlier verb")
+    check("Stage 107 repair and mine placement are owned by native object panels",
+          "public static void SetAction2" not in hud_src
+          and "PresentPlacement" not in mine_src
+          and "NativeGameplayPlacement.Begin(module.Target, action)" in
+              (MOD / "src" / "NativeGameplayModule.cs").read_text(encoding="utf-8")
+          and "ExecuteSquadPlacement" in
+              (MOD / "src" / "GameplayPresentation.cs").read_text(encoding="utf-8"),
+          "mine and decoy selection must start map placement instead of registering hidden actions")
     check("Stage 107 damage is read natively and repair goes through StartRepairing",
           'GetProperty("Health"' in damage_src
           and 'GetMethod("GetHealthAmount01"' in damage_src
           and 'GetMethod("StartRepairing"' in damage_src
-          and 'SetAction2(RepairActionKey, "一键维修"' in damage_src
-          and 'const string RepairActionKey = "repair"' in damage_src
+          and 'SetAction2(RepairActionKey, "一键维修"' not in damage_src
+          and "全城维修" in (MOD / "src" / "NativeGameplayModule.cs").read_text(encoding="utf-8")
           and "BaseDamagePatches.Apply(_config)" in runner
           and 'SafeTick("basedamage"' in runner
           and "BaseDamagePatches.RemoveAll()" in runner,
@@ -3732,17 +3733,19 @@ def main():
     # Stage 123: the official-UI audit. Every cached line must have a real consumer,
     # every action must be reachable, and no mod code may invent a TMP control.
     npi123 = (MOD / "src" / "NativePanelInject.cs").read_text(encoding="utf-8")
-    hub123 = (MOD / "src" / "ModActionHub.cs").read_text(encoding="utf-8")
-    decision123 = (MOD / "src" / "DecisionPanel.cs").read_text(encoding="utf-8")
     patches123 = (MOD / "src" / "NetPatches.cs").read_text(encoding="utf-8")
     menus123 = (MOD / "src" / "NetMenus.cs").read_text(encoding="utf-8")
-    hud123 = (MOD / "src" / "ModPackHud.cs").read_text(encoding="utf-8")
-    check("Stage 123 no orphaned cache field remains after the HUD was retired",
-          "private static string _decision" not in hud123
-          and "public static string DecisionText" not in hud123
-          and "public static void SetDecision" not in hud123
-          and "public static bool HasAction" not in hud123,
-          "getters with no production consumer are dead data, not an API")
+    management123 = (MOD / "src" / "NetMenus.Management.cs").read_text(encoding="utf-8")
+    gameplay_module123 = (MOD / "src" / "NativeGameplayModule.cs").read_text(encoding="utf-8")
+    cmd123 = (MOD / "src" / "NetCmd.cs").read_text(encoding="utf-8")
+    registry123 = (MOD / "src" / "RecoveryTaskRegistry.cs").read_text(encoding="utf-8")
+    check("Stage 123 action popups and their dead callback registry are removed",
+          not (MOD / "src" / "ModActionHub.cs").exists()
+          and "AvailableActions()" not in menus123
+          and "SetRecoveryAction" not in (MOD / "src" / "ModPackHud.cs").read_text(encoding="utf-8")
+          and "RecoveryTaskRegistry" in management123
+          and "Register(" in registry123,
+          "native object controls own gameplay actions; recovery has its own message-task registry")
     check("Stage 123 no self-drawn text control survives in the clock path",
           "AddComponent" not in npi123
           and "TextMeshProUGUI" not in npi123
@@ -3757,19 +3760,18 @@ def main():
           "an uncapped 37em line overflowed an 18.6em box; the official tooltip must not "
           "grow across refreshes either")
     check("Stage 123 the action registry has a real official consumer",
-          "ModPackHud.AvailableActions()" in hub123
-          and "DecisionPanel.ShowActions(" in hub123
-          and "public static bool ShowActions(" in decision123
-          and "NetMenus.ShowModActions" in patches123
-          and "WithClosedPanel(ShowModActions)" in menus123
-          and '"Mod 操作"' in menus123,
-          "诱饵 / 地雷 / 一键维修 were registered but never read, so none of them had an entry")
+          "RecoveryTaskRegistry.Snapshot()" in management123
+          and "OpenMessages()" in management123
+          and "NativeGameplayPlacement.Begin" in gameplay_module123
+          and "GameplayPlacement" in cmd123,
+          "recovery tasks are rendered in the native message page and gameplay actions use object panels")
     check("Stage 123 important notices have a native fallback",
           verified("Native dialog: installed clock hooks cannot hide an important main-menu notice"),
           "a notice kept in a hover tooltip is invisible in the main menu and during scene swaps")
     check("Stage 123 no hint points at a button that no longer exists",
           "点左下角" not in patches123
-          and "Esc → 殖民地与联机 → Mod 操作 → 布诱饵" in patches123 and '"殖民地与联机"' in menus123,
+          and "在小队面板点击诱饵并在地图上放置" in patches123
+          and '"Mod 操作"' not in menus123,
           "the old hint sent players to a self-drawn button that was removed")
 
     # Stage 124: 暂停菜单里的联机入口。玩家反馈「进游戏后按 Esc 没有联机选项」，

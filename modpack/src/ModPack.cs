@@ -493,9 +493,7 @@ namespace IFZ.ModPack
                 SolarTermPatches.Tick();
                 if (Time.frameCount % 30 == 0 && _wasInGame && ModPackHud.ShowStatus
                     && !ModPackHud.StatusHeld)
-                    ModPackHud.SetStatus(ModPackHud.StatusLine(
-                        WeatherPatches.Applied, LogisticsPatches.Applied,
-                        SecurityControl.Security, FrameBudget.Scale));
+                    ModPackHud.SetStatus(ModPackHud.StatusLine(SecurityControl.Security));
             });
         }
 

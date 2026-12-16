@@ -158,7 +158,7 @@ internal static class HudVisualRegressionTests
                 preserved && date.Id == nextDay && tomorrow.StartsWith(nextDay, StringComparison.Ordinal)
                 && tomorrow.Contains("延迟 42 ms") && ShowTooltip(date) == tomorrow, tomorrow);
             ModPackHud.SetSolarTerm("立春");
-            ModPackHud.SetAction("操作", delegate { });
+            RecoveryTaskRegistry.Register("hud-visual-test", "重试操作", "重新尝试当前失败的操作。", delegate { });
             ModPackHud.Apply(new HudSection { ShowModStatus = false });
             NativePanelInject.SetLine("网络重连");
             ModPackHud.SetStatus("本局警告", 10f);
@@ -167,11 +167,12 @@ internal static class HudVisualRegressionTests
                     && ModPackHud.Combine() == "立春" && !NativePanelInject.Injected, ShowTooltip(date));
             ModPackHud.Apply(new HudSection { Enabled = false });
             check("HUD visual: disabled clock never changes native text or clears registered actions",
-                ShowTooltip(date) == nextDay && ModPackHud.AvailableActions().Count == 1, ShowTooltip(date));
+                ShowTooltip(date) == nextDay && RecoveryTaskRegistry.Snapshot().Count == 1, ShowTooltip(date));
             ModPackHud.Apply(new HudSection());
             check("HUD visual: re-enabling the clock reads the latest retained samples and actions",
                 ShowTooltip(date).Contains("网络重连") && ShowTooltip(date).Contains("本局警告")
-                    && ModPackHud.AvailableActions().Count == 1 && NativePanelInject.Injected, ShowTooltip(date));
+                    && RecoveryTaskRegistry.Snapshot().Count == 1 && NativePanelInject.Injected, ShowTooltip(date));
+            RecoveryTaskRegistry.Remove("hud-visual-test");
             NativePanelInject.SetLine("已连接 · 延迟 42 ms");
             ModPackHud.SetStatus(new string('紧', 90) + "\n" + new string('急', 90), 25f);
             ModPackHud.SetSolarTerm(new string('节', 120));

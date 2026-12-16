@@ -203,7 +203,7 @@ namespace IFZ.ModPack
                 delegate { Interlocked.CompareExchange(ref _pendingSaveError, null, notice); }, release, null,
                 delegate { return ReferenceEquals(Volatile.Read(ref _pendingSaveError), notice); })) return;
             release();
-            NetPatches.PushNotice("模组进度未完整保存。请从 Esc → 殖民地与联机 → Mod 操作查看未保存警告。", 8f);
+            NetPatches.PushNotice("模组进度未完整保存。请打开消息页查看未保存警告。", 8f);
         }
         internal static bool NativeSaveInProgress
         {

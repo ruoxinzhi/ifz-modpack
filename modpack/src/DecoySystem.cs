@@ -3,10 +3,25 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
+using Gameplay.Core;
+using Gameplay.Units.Enemy;
+using Gameplay.Units.Interfaces;
 using UnityEngine;
 
 namespace IFZ.ModPack
 {
+    internal sealed class DecoyGroundTarget : MonoBehaviour, ITargetable
+    {
+        private readonly OpponentsContainer _opponents = new OpponentsContainer();
+        public OpponentsContainer OpponentsContainer { get { return _opponents; } }
+        public Vector3 Position { get { return transform.position; } }
+        public int OpponentNumber { get { return _opponents.TargetedBy.Count; } }
+        public TargetType TargetType { get { return TargetType.Human; } }
+        public CharacterDefenceType DefenceType { get { return CharacterDefenceType.Human; } }
+        public bool IsWorker { get { return false; } }
+        public bool CanBeTargeted(IGroup group) { return true; }
+    }
+
     /// <summary>
     /// Decoy layer: redirect a swarm instead of only out-building it.
     ///
@@ -14,11 +29,8 @@ namespace IFZ.ModPack
     /// Swarm.StartAttackingHq() both call group.TargetHandler.SetTarget(HqController.MainHeadquarter).
     /// There is no way to make a horde walk somewhere else - defence is purely static.
     ///
-    /// This layer adds one player verb: pick a squad in the native Mod actions menu to make it a
-    /// decoy. While it lasts, swarms inside the decoy radius chase the squad instead of the HQ.
-    /// The cost is real (ammunition per hour, and the squad is genuinely attackable - if it
-    /// dies the decoy dies with it), so this is a tactical trade, not a buff: pull the horde
-    /// onto an NPC hideout, buy the walls one more night, or lose a squad trying.
+    /// A map-placed target draws nearby swarms away from the HQ. The selected squad pays its
+    /// ammunition upkeep; ending the bait releases every native target assignment.
     ///
     /// Hooks (all verified in the decompiled corpus):
     ///   - Gameplay.Units.Swarms.Swarm.Add(Gameplay.Units.Group)  -> postfix re-targets the new member
@@ -58,6 +70,9 @@ namespace IFZ.ModPack
     public static class DecoyControl
     {
         private static object _squad;
+        private static object _groundTarget;
+        private static Vector3 _position;
+        private static string _owner;
         private static float _hoursLeft;
         private static float _paidHoursLeft;
         private static float _hourSeconds;
@@ -69,7 +84,10 @@ namespace IFZ.ModPack
         private static string _stopReason = "";
 
         public static object Squad { get { return _squad; } }
-        internal static string Owner { get { return NetCoop.OwnerOfGroup(_squad) ?? GameplayColonies.HostOwner; } }
+        internal static object GroundTarget { get { return _groundTarget; } }
+        public static Vector3 Position { get { return _position; } }
+        internal static string Owner
+        { get { return _owner ?? NetCoop.OwnerOfGroup(_squad) ?? GameplayColonies.HostOwner; } }
         public static bool Active { get { return _squad != null; } }
         public static float HoursLeft { get { return _hoursLeft; } }
         public static int Redirects { get { return _redirects; } }
@@ -98,9 +116,19 @@ namespace IFZ.ModPack
         public static string TryStart(object squad, DecoySection s, float now, float ammoStock,
             Func<float, bool> consumeAmmo = null)
         {
+            object position = GameBridge.Member(squad, "Position");
+            return TryStartAt(squad, position is Vector3 ? (Vector3)position : Vector3.zero,
+                NetCoop.OwnerOfGroup(squad) ?? GameplayColonies.LocalOwner,
+                s, now, ammoStock, consumeAmmo);
+        }
+
+        internal static string TryStartAt(object squad, Vector3 position, string owner, DecoySection s,
+            float now, float ammoStock, Func<float, bool> consumeAmmo = null)
+        {
             if (s == null || !s.Enabled) return "诱饵未启用";
             if (squad == null) return "未选择小队";
             if (Active) return "已有一个诱饵在运作";
+            if (!Finite(position.x) || !Finite(position.y) || !Finite(position.z)) return "诱饵位置无效";
             SampleClock(now);
             if (_cooldownRemaining > 0f) return "诱饵冷却中";
             if (s.DurationHours <= 0f || float.IsNaN(s.DurationHours)
@@ -117,6 +145,8 @@ namespace IFZ.ModPack
                 && !consumeAmmo(s.AmmoPerHour * firstHours)) return "弹药不足";
 
             _squad = squad;
+            _position = position;
+            _owner = owner;
             _hoursLeft = hours;
             _paidHoursLeft = firstHours;
             _hourSeconds = GameBridge.HourSeconds;
@@ -127,13 +157,27 @@ namespace IFZ.ModPack
             return null;
         }
 
+        internal static void AttachGroundTarget(object target)
+        { _groundTarget = target; }
+
         /// <summary>Advance paid segments, check squad death and charge only future time.</summary>
         public static string Tick(DecoySection s, float now, bool squadAlive,
             Func<float, bool> consumeAmmo)
         {
+            return Tick(s, now, squadAlive, true, consumeAmmo);
+        }
+
+        internal static string Tick(DecoySection s, float now, Func<float, bool> consumeAmmo)
+        {
+            return Tick(s, now, true, false, consumeAmmo);
+        }
+
+        private static string Tick(DecoySection s, float now, bool squadAlive, bool trackSquad,
+            Func<float, bool> consumeAmmo)
+        {
             float elapsed = SampleClock(now);
             if (s == null || !Active) return null;
-            if (!squadAlive) { Stop("小队已溃散", now, s); return _stopReason; }
+            if (trackSquad && !squadAlive) { Stop("小队已溃散", now, s); return _stopReason; }
 
             while (Active && elapsed > 0f)
             {
@@ -171,6 +215,9 @@ namespace IFZ.ModPack
             _stopReason = reason;
             _cooldownRemaining = Mathf.Max(0f, s != null ? s.CooldownHours : 0f) * GameBridge.HourSeconds;
             _squad = null;
+            _groundTarget = null;
+            _owner = null;
+            _position = Vector3.zero;
             _hoursLeft = _paidHoursLeft = 0f;
         }
 
@@ -179,7 +226,7 @@ namespace IFZ.ModPack
         {
             if (s == null || !Active || _squad == null) return null;
             if (!DecoyMath.WithinRadius(from, squadPos, s.RadiusMeters)) return null;
-            return _squad;
+            return _groundTarget ?? _squad;
         }
 
         public static void OnRedirected()
@@ -197,6 +244,9 @@ namespace IFZ.ModPack
         {
             DecoyPatches.ReleaseTargets();
             _squad = null;
+            _groundTarget = null;
+            _owner = null;
+            _position = Vector3.zero;
             _hoursLeft = _paidHoursLeft = 0f;
             _hourSeconds = _ammoPerHour = 0f;
             _lastSample = 0f;
@@ -205,120 +255,9 @@ namespace IFZ.ModPack
             _redirects = 0;
             _stopReason = "";
         }
-    }
 
-    /// <summary>
-    /// The decoy verb is a button on the HUD, not a hotkey: the player selects a squad,
-    /// and the button appears next to the HUD with the same name as the feature.
-    /// </summary>
-
-    public static class DecoyInput
-    {
-        private static PropertyInfo _selectedSquads;
-
-        public static void Init(Type squadsController)
-        {
-            _selectedSquads = squadsController == null
-                ? null
-                : squadsController.GetProperty("SelectedSquads",
-                    BindingFlags.Public | BindingFlags.Instance);
-        }
-
-        private static DecoySection _section;
-        private static Action _startAction, _stopAction;
-        private static object _actionSquad;
-        private static bool _actionStops;
-        private static int _generation;
-
-        public static void ResetSession()
-        {
-            _section = null;
-            _startAction = _stopAction = null;
-            _actionSquad = null;
-            _actionStops = false;
-            unchecked { _generation++; }
-            ModPackHud.HideAction();
-        }
-
-        /// <summary>
-        /// Keeps the clickable verb in sync with what the player can do right now:
-        /// a squad is selected -> 布诱饵, a decoy is running -> 撤销诱饵, otherwise no button.
-        /// </summary>
-        public static void Poll(DecoySection s)
-        {
-            if (!DecoyPatches.CanUse(s)) { ResetSession(); return; }
-            _section = s;
-            try
-            {
-                bool stopping = DecoyControl.Active;
-                object squad = stopping ? DecoyControl.Squad : FirstSelectedSquad();
-                if (squad == null || NetPatches.SessionActive && NetCoop.OwnerOfGroup(squad) != GameplayColonies.LocalOwner)
-                {
-                    if (_actionSquad != null) unchecked { _generation++; }
-                    _actionSquad = null; _startAction = _stopAction = null;
-                    ModPackHud.HideAction();
-                    return;
-                }
-                if (!ReferenceEquals(_actionSquad, squad) || _actionStops != stopping
-                    || (stopping ? _stopAction : _startAction) == null)
-                {
-                    unchecked { _generation++; }
-                    _actionSquad = squad; _actionStops = stopping;
-                    int generation = _generation;
-                    Action action = delegate
-                    {
-                        if (generation != _generation || !DecoyPatches.CanUse(s)) return;
-                        if (stopping)
-                        {
-                            if (DecoyControl.Active && ReferenceEquals(DecoyControl.Squad, squad)) Execute(squad);
-                            return;
-                        }
-                        if (DecoyControl.Active) return;
-                        object selected = FirstSelectedSquad();
-                        if (selected != null && !ReferenceEquals(selected, squad)) return;
-                        Execute(selected);
-                    };
-                    _startAction = stopping ? null : action;
-                    _stopAction = stopping ? action : null;
-                }
-                ModPackHud.SetAction(stopping ? "撤销诱饵" : "布诱饵", stopping ? _stopAction : _startAction);
-            }
-            catch (Exception)
-            {
-                ModPackHud.HideAction();
-            }
-        }
-
-        /// <summary>Click handler: toggle the decoy on the selected squad.</summary>
-        public static string Use()
-        {
-            return _section == null ? null : ToggleNow(_section);
-        }
-
-        public static string ToggleNow(DecoySection s)
-        {
-            if (!DecoyPatches.CanUse(s)) return "操作已失效，请重新打开 Mod 操作。";
-            return Execute(DecoyControl.Active ? DecoyControl.Squad : FirstSelectedSquad());
-        }
-
-        private static string Execute(object squad)
-        {
-            string owner = NetPatches.SessionActive ? NetPatches.CurrentSeat : GameplayColonies.LocalOwner;
-            string refusal = GameplayPresentation.ExecuteSquad(owner, squad, 0);
-            return refusal ?? GameplayPresentation.LastActionResult;
-        }
-
-        private static object FirstSelectedSquad()
-        {
-            if (_selectedSquads == null) return null;
-            object controller = GameBridge.Resolve("Gameplay.Units.SquadsController");
-            if (controller == null) return null;
-            object list = _selectedSquads.GetValue(controller, null);
-            IEnumerable enumerable = list as IEnumerable;
-            if (enumerable == null) return null;
-            foreach (object squad in enumerable) return squad;
-            return null;
-        }
+        private static bool Finite(float value)
+        { return !float.IsNaN(value) && !float.IsInfinity(value); }
     }
 
     public static class DecoyPatches
@@ -335,7 +274,12 @@ namespace IFZ.ModPack
         private static PropertyInfo _targetHandlerProp;
         private static PropertyInfo _handlerTargetProp;
         private static FieldInfo _absoluteTargetField;
+        private static object _groundTarget;
+        internal static Func<Vector3, object> GroundTargetFactory;
+        internal static Action<object> GroundTargetDestroyer;
+        internal static Action<object, Vector3> GroundTargetMover;
         private static readonly Dictionary<object, object> AssignedTargets = new Dictionary<object, object>();
+        private static readonly Dictionary<object, float> GroundMoveAt = new Dictionary<object, float>();
 
         public static bool Applied { get { return _applied; } }
         internal static DecoySection Settings { get { return _s; } }
@@ -349,7 +293,6 @@ namespace IFZ.ModPack
         public static void ResetSession()
         {
             DecoyControl.Reset();
-            DecoyInput.ResetSession();
             ModPackHud.SetDecoyLine("");
         }
 
@@ -368,7 +311,6 @@ namespace IFZ.ModPack
             Type swarm = ReflectionUtil.FindType("Gameplay.Units.Swarms.Swarm");
             Type group = ReflectionUtil.FindType("Gameplay.Units.Group");
             Type handler = ReflectionUtil.FindType("Gameplay.Units.Enemy.TargetHandler");
-            Type squads = ReflectionUtil.FindType("Gameplay.Units.SquadsController");
             if (swarm == null || group == null || handler == null)
             {
                 ModPackLog.Warn("decoy layer skipped: Swarm/Group/TargetHandler not found");
@@ -387,8 +329,6 @@ namespace IFZ.ModPack
                 ModPackLog.Warn("decoy layer skipped: target assignment cannot be safely restored");
                 return 0;
             }
-            DecoyInput.Init(squads);
-
             int applied = 0;
 
             // 1. a horde member joins: vanilla aims it at the HQ, we may re-aim at the decoy.
@@ -411,6 +351,17 @@ namespace IFZ.ModPack
                 applied++;
             }
 
+            Type attackTarget = ReflectionUtil.FindType("Gameplay.Units.AI.Tasks.AttackBehavior.AttackTarget");
+            MethodInfo attackUpdate = attackTarget == null ? null : attackTarget.GetMethod("OnUpdate",
+                BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            if (attackUpdate != null)
+            {
+                MethodInfo prefix = typeof(DecoyPatches).GetMethod("GroundTargetAttackPrefix",
+                    BindingFlags.Public | BindingFlags.Static).MakeGenericMethod(attackUpdate.ReturnType);
+                Harmony.Patch(attackUpdate, new HarmonyMethod(prefix), null, null, null);
+                applied++;
+            }
+
             _applied = applied > 0;
             ModPackLog.Info("decoy layer armed | hooks=" + applied
                             + " radius=" + section.RadiusMeters + "m"
@@ -428,11 +379,14 @@ namespace IFZ.ModPack
             _s = null;
             _groupsField = null;
             _setTarget = null;
-            _isEmpty = null;
             _groupPosition = null;
             _targetHandlerProp = null;
             _handlerTargetProp = null;
             _absoluteTargetField = null;
+            _groundTarget = null;
+            GroundTargetFactory = null;
+            GroundTargetDestroyer = null;
+            GroundTargetMover = null;
         }
 
         /// <summary>Per-frame: input, hourly burn, expiry, HUD line.</summary>
@@ -441,10 +395,6 @@ namespace IFZ.ModPack
             if (_s == null || !_s.Enabled) return;
             try
             {
-                DecoyInput.Poll(_s);
-                string toggle = null;
-                if (toggle != null) ModPackLog.Info(toggle);
-
                 DecoyControl.Tick(_s, GameBridge.Now, SquadAlive(),
                     delegate (float amount) { return GameplayColonies.Consume(DecoyControl.Owner, "res_ammo", amount); });
 
@@ -464,9 +414,9 @@ namespace IFZ.ModPack
             if (DecoyControl.Squad == group) return;   // never point the horde at its own bait
             try
             {
-                Vector3 squadPos = PositionOfSquad();
-                if (DecoyControl.TargetFor(PositionOfGroup(group), squadPos, _s) == null) return;
-                if (SetTarget(group, DecoyControl.Squad)) DecoyControl.OnRedirected();
+                object target = DecoyControl.TargetFor(PositionOfGroup(group), DecoyControl.Position, _s);
+                if (target == null) return;
+                if (SetTarget(group, target)) DecoyControl.OnRedirected();
             }
             catch (Exception e)
             {
@@ -482,8 +432,7 @@ namespace IFZ.ModPack
             try
             {
                 Vector3 swarmPos = PositionOfSwarm(__instance);
-                Vector3 squadPos = PositionOfSquad();
-                object target = DecoyControl.TargetFor(swarmPos, squadPos, _s);
+                object target = DecoyControl.TargetFor(swarmPos, DecoyControl.Position, _s);
                 if (target == null) return true;   // outside the radius: vanilla behaviour
 
                 IEnumerable groups = _groupsField == null
@@ -506,6 +455,101 @@ namespace IFZ.ModPack
             }
         }
 
+        internal static string TryStartAt(object squad, string owner, Vector3 position,
+            DecoySection settings, float now, float ammo,
+            Func<float, bool> consumeAmmo)
+        {
+            if (!CanUse(settings)) return "诱饵当前不可用。";
+            if (!GameplayPlacementMap.Contains(position)) return "诱饵位置超出地图范围。";
+            if (DecoyControl.Active) return "已有一个诱饵在运作。";
+            object target = CreateGroundTarget(position);
+            if (target == null) return "无法在地图上创建诱饵目标。";
+            string refusal = DecoyControl.TryStartAt(squad, position, owner, settings, now, ammo, consumeAmmo);
+            if (refusal != null)
+            {
+                DestroyGroundTarget(target);
+                return refusal;
+            }
+            _groundTarget = target;
+            DecoyControl.AttachGroundTarget(target);
+            return null;
+        }
+
+        private static object CreateGroundTarget(Vector3 position)
+        {
+            if (GroundTargetFactory != null) return GroundTargetFactory(position);
+            GameObject go = null;
+            try
+            {
+                go = new GameObject("IFZ.ModPack.Decoy");
+                MethodInfo addComponent = go.GetType().GetMethod("AddComponent", new[] { typeof(Type) });
+                if (addComponent == null) return null;
+                object target = addComponent.Invoke(go, new object[] { typeof(DecoyGroundTarget) });
+                if (target == null) throw new InvalidOperationException("decoy target component is unavailable");
+                object transform = GameBridge.Member(go, "transform");
+                PropertyInfo worldPosition = transform == null ? null : transform.GetType().GetProperty("position");
+                if (worldPosition == null) throw new MissingMemberException("GameObject.transform.position");
+                worldPosition.SetValue(transform, position, null);
+                return target;
+            }
+            catch (Exception e)
+            {
+                if (go != null) UnityEngine.Object.Destroy(go);
+                ModPackLog.Warn("decoy ground target create: " + ModPackLog.Detail(e));
+                return null;
+            }
+        }
+
+        private static void DestroyGroundTarget(object target)
+        {
+            if (target == null) return;
+            try
+            {
+                if (GroundTargetDestroyer != null) { GroundTargetDestroyer(target); return; }
+                object go = GameBridge.Member(target, "gameObject");
+                if (go is UnityEngine.Object) UnityEngine.Object.Destroy((UnityEngine.Object)go);
+            }
+            catch (Exception e) { ModPackLog.VerboseInfo("decoy target cleanup: " + ModPackLog.Detail(e)); }
+        }
+
+        public static bool GroundTargetAttackPrefix<T>(object __instance, ref T __result)
+        {
+            object result;
+            if (!RedirectGroundAttack(__instance, out result)) return true;
+            if (!(result is T)) return true;
+            __result = (T)result;
+            return false;
+        }
+
+        internal static bool RedirectGroundAttack(object action, out object result)
+        {
+            result = null;
+            if (!NetPatches.WorldAuthority || _groundTarget == null || !DecoyControl.Active) return false;
+            object groupBehaviour = GameBridge.Member(action, "GroupBehaviour");
+            object group = GameBridge.Member(groupBehaviour, "Value");
+            object handler = GameBridge.Member(group, "TargetHandler");
+            if (!ReferenceEquals(GameBridge.Member(handler, "Target"), _groundTarget)) return false;
+            try
+            {
+                float lastMove;
+                if (!GroundMoveAt.TryGetValue(handler, out lastMove)
+                    || Time.unscaledTime - lastMove >= 1f)
+                {
+                    if (!MoveGroupToGroundTarget(group)) return false;
+                    GroundMoveAt[handler] = Time.unscaledTime;
+                }
+                Type status = ReflectionUtil.FindType("BehaviorDesigner.Runtime.Tasks.TaskStatus");
+                if (status == null || !status.IsEnum) return false;
+                result = Enum.Parse(status, "Running");
+                return true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.VerboseInfo("decoy ground target movement: " + ModPackLog.Detail(e));
+                return false;
+            }
+        }
+
         // ---- helpers ----------------------------------------------------------
 
         private static bool SetTarget(object group, object target)
@@ -513,16 +557,49 @@ namespace IFZ.ModPack
             if (_setTarget == null || _targetHandlerProp == null || group == null) return false;
             object handler = _targetHandlerProp.GetValue(group, null);
             if (handler == null) return false;
-            object result = _setTarget.Invoke(handler, new object[] { target, false, true });
+            bool changed = !ReferenceEquals(_handlerTargetProp.GetValue(handler, null), target);
+            float lastMove;
+            bool moveGround = ReferenceEquals(target, _groundTarget)
+                && (changed || !GroundMoveAt.TryGetValue(handler, out lastMove)
+                    || Time.unscaledTime - lastMove >= 1f);
+            if (moveGround)
+            {
+                if (!MoveGroupToGroundTarget(group)) return false;
+                GroundMoveAt[handler] = Time.unscaledTime;
+            }
+            if (!changed) return true;
+            _setTarget.Invoke(handler, new object[] { target, false, true });
             AssignedTargets[handler] = target;
             return true;
         }
 
+        private static bool MoveGroupToGroundTarget(object group)
+        {
+            try
+            {
+                if (GroundTargetMover != null)
+                {
+                    GroundTargetMover(group, DecoyControl.Position);
+                    return true;
+                }
+                MethodInfo move = group.GetType().GetMethod("MoveTo",
+                    BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(Vector3) }, null);
+                if (move == null) return false;
+                move.Invoke(group, new object[] { DecoyControl.Position });
+                return true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.VerboseInfo("decoy ground order: " + ModPackLog.Detail(e));
+                return false;
+            }
+        }
+
         internal static void ReleaseTargets()
         {
-            if (AssignedTargets.Count == 0) return;
             var assignments = new List<KeyValuePair<object, object>>(AssignedTargets);
             AssignedTargets.Clear();
+            GroundMoveAt.Clear();
             foreach (KeyValuePair<object, object> assignment in assignments)
             {
                 try
@@ -539,6 +616,9 @@ namespace IFZ.ModPack
                 }
                 catch (Exception e) { ModPackLog.VerboseInfo("decoy target release: " + e.Message); }
             }
+            object target = _groundTarget;
+            _groundTarget = null;
+            DestroyGroundTarget(target);
         }
 
         private static bool SquadAlive()
@@ -559,14 +639,6 @@ namespace IFZ.ModPack
             }
             if (alive) alive = GameBridge.Alive(squad);
             return alive;
-        }
-
-        private static Vector3 PositionOfSquad()
-        {
-            object squad = DecoyControl.Squad;
-            if (squad == null || _groupPosition == null) return Vector3.zero;
-            object pos = _groupPosition.GetValue(squad, null);
-            return pos is Vector3 ? (Vector3)pos : Vector3.zero;
         }
 
         private static Vector3 PositionOfGroup(object group)

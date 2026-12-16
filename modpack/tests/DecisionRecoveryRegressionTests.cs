@@ -77,10 +77,10 @@ internal static class DecisionRecoveryRegressionTests
                 DecisionPanel.Current != null && DecisionPanel.Pending == 1
                 && !DecisionPanel.Active && resolved == 0 && expired == 0,
                 "失败不能当成玩家已作决定或挡住恢复入口");
-            Action retry = FindAction("重试打开决定");
-            Action close = FindAction("关闭未显示的决定");
+            Action retry = FindAction("decision-retry");
+            Action close = FindAction("decision-close");
             check("决策恢复：失败后的重试与关闭是可执行操作",
-                retry != null && close != null, "两个入口都应注册到官方 Mod 操作菜单");
+                retry != null && close != null, "两项恢复操作均已注册为待办");
             popup.Fail = false;
             if (retry != null) retry();
             popup.Click(0);
@@ -95,7 +95,7 @@ internal static class DecisionRecoveryRegressionTests
             DecisionPanel.Push(new Decision { Id = "recovery-next", Title = "Next",
                 Options = new List<DecisionOption> { new DecisionOption { Label = "Next" } } });
             DecisionPanel.Tick();
-            close = FindAction("关闭未显示的决定");
+            close = FindAction("decision-close");
             popup.Fail = false;
             if (close != null) close();
             check("决策恢复：关闭失败提示释放后续队列且不触发默认后果",
@@ -110,7 +110,7 @@ internal static class DecisionRecoveryRegressionTests
             FactionControl.OnDay(1, factionSettings);
             FactionControl.OnDay(2, factionSettings);
             DecisionPanel.Tick();
-            close = FindAction("关闭未显示的决定");
+            close = FindAction("decision-close");
             bool offered = FactionControl.HasDemand && close != null;
             if (close != null) close();
             check("决策恢复：关闭未显示的派系诉求释放挂起状态且没有代价",
@@ -136,18 +136,6 @@ internal static class DecisionRecoveryRegressionTests
                 popup.Open && popup.Title == "Second", "原生按钮在业务回调前已经 ResetPopup");
 
             popup.Click(0);
-            FieldInfo warning = Field(typeof(GameplayPersistence), "_pendingSaveError");
-            object savedWarning = warning.GetValue(null);
-            try
-            {
-                warning.SetValue(null, null);
-                ModPackHud.RemoveAll();
-                bool emptyShown = ModActionHub.Show();
-                check("原生操作菜单：没有可用动作时仍显示原因",
-                    !emptyShown && !popup.Open && NetPatches.NoticeLine().Contains("没有可执行"),
-                    "空状态通过当前页面提示，不占用决定弹窗");
-            }
-            finally { warning.SetValue(null, savedWarning); }
 
             GuestDecisionDriver(popup, check);
 
@@ -224,10 +212,10 @@ internal static class DecisionRecoveryRegressionTests
         Field(typeof(DecisionPanel), "_settingsAction").SetValue(null, typeof(Button).GetMethod("SetAction"));
         Field(typeof(DecisionPanel), "_bindFailures").SetValue(null, 0);
     }
-    private static Action FindAction(string label)
+    private static Action FindAction(string key)
     {
-        foreach (KeyValuePair<string, Action> item in ModPackHud.AvailableActions())
-            if (item.Key == label) return item.Value;
+        foreach (RecoveryTaskRegistry.Entry item in RecoveryTaskRegistry.Snapshot())
+            if (item.Key == key) return item.Handler;
         return null;
     }
 }

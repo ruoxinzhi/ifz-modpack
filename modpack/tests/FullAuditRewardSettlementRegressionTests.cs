@@ -92,8 +92,8 @@ internal static class FullAuditRewardSettlementRegressionTests
             for (int i = 0; i < 20; i++) f.Retry();
             int failedCalls = f.First.DepositCalls;
             Action retry = null;
-            foreach (var action in ModPackHud.AvailableActions())
-                if (action.Key == "重试补给发放") retry = action.Value;
+            foreach (var action in RecoveryTaskRegistry.Snapshot())
+                if (action.Label == "重试补给发放") retry = action.Handler;
             bool bounded = failedCalls == 5 && retry != null;
             f.First.FailDeposits = false; if (retry != null) retry(); f.Retry(); f.Retry();
             return bounded && f.First.GetResourceQuantity(ResourceID.res_wood) == 30f
@@ -104,8 +104,8 @@ internal static class FullAuditRewardSettlementRegressionTests
             f.First.FailDeposits = true; f.CompleteObjective();
             NetCoop.ResetSaveState(); f.First.FailDeposits = false; f.InstallPurses(); f.Retry();
             bool actionRemoved = true;
-            foreach (var action in ModPackHud.AvailableActions())
-                if (action.Key == "重试补给发放") actionRemoved = false;
+            foreach (var action in RecoveryTaskRegistry.Snapshot())
+                if (action.Label == "重试补给发放") actionRemoved = false;
             return actionRemoved && f.First.GetResourceQuantity(ResourceID.res_wood) == 0f
                 && NetObjective.Completed == 0;
         });
@@ -115,8 +115,8 @@ internal static class FullAuditRewardSettlementRegressionTests
             for (int i = 0; i < 10; i++) f.Retry();
             string snapshot = NetCoop.CaptureSaveSnapshot(); f.Restore(snapshot); f.Retry();
             bool stopped = f.Balance("p1", "res_wood") == 0f;
-            Action retry = null; foreach (var action in ModPackHud.AvailableActions())
-                if (action.Key == "重试补给发放") retry = action.Value;
+            Action retry = null; foreach (var action in RecoveryTaskRegistry.Snapshot())
+                if (action.Label == "重试补给发放") retry = action.Handler;
             if (retry != null) retry(); f.Retry();
             return stopped && retry != null && f.Balance("p1", "res_wood") == 30f
                 && f.Balance("p2", "res_wood") == 30f;
@@ -141,8 +141,8 @@ internal static class FullAuditRewardSettlementRegressionTests
         Case(check, "Reward action boundary: a retained button from the previous world cannot retry the next world's debts", f =>
         {
             f.First.FailDeposits = true; f.CompleteObjective(); for (int i = 0; i < 10; i++) f.Retry();
-            Action old = null; foreach (var action in ModPackHud.AvailableActions())
-                if (action.Key == "重试补给发放") old = action.Value;
+            Action old = null; foreach (var action in RecoveryTaskRegistry.Snapshot())
+                if (action.Label == "重试补给发放") old = action.Handler;
             NetCoop.ResetSaveState(); NetCoop.Arm();
             NetPeerRegistry.Join("host"); NetPeerRegistry.Join("first"); NetPeerRegistry.Join("second"); NetPeerRegistry.Leave("p0");
             f.InstallPurses(); f.CompleteObjective(); int calls = f.First.DepositCalls;

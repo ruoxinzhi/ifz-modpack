@@ -245,8 +245,8 @@ namespace IFZ.ModPack
             if (!_applied || _s == null) return;
             try
             {
-                if (GameBridge.Paused) return;
                 EnvironmentModel.Refresh(false);
+                if (GameBridge.Paused) return;
                 float now = GameBridge.Now;
                 if (_lastLog < 0f) { _lastLog = now; return; }
                 float interval = _s.LogIntervalSeconds > 30f ? _s.LogIntervalSeconds : 30f;

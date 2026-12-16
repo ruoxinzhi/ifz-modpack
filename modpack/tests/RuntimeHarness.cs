@@ -978,6 +978,8 @@ public static class Program
                 UiNative137RegressionTests.Run(Check);
                 NativeUiRectificationRegressionTests.Run(Check);
                 NativeGameplayModuleRegressionTests.Run(Check);
+                GameplayPlacementRegressionTests.Run(Check);
+                NativeWeatherPanelRegressionTests.Run(Check);
                 NativeMessageEntryRegressionTests.Run(Check);
                 GameplayPresentationRegressionTests.Run(Check);
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
@@ -1334,12 +1336,6 @@ public static class Program
             {
                 NativeDialogOverhaulRegressionTests.Run(Check);
                 NativePopupLayoutRegressionTests.Run(Check);
-                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
-                return _failures == 0 ? 0 : 1;
-            }
-            if (Array.IndexOf(args, "--decoy-action-only") >= 0)
-            {
-                DecoyActionAuthorityRegressionTests.Run(Check);
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
             }
@@ -2856,16 +2852,18 @@ public static class Program
 
             ModPackHud.Apply(new HudSection());
             ModPackHud.SetSolarTerm("节气 立春");
-            ModPackHud.SetStatus(ModPackHud.StatusLine(true, true, 0.62f, 2));
+            string status18 = ModPackHud.StatusLine(0.62f);
+            ModPackHud.SetStatus(status18);
             Check("Stage 18 HUD text composes the term and live mod state",
-                  ModPackHud.Text.Contains("节气 立春") && ModPackHud.Text.Contains("今日 |")
-                  && ModPackHud.Text.Contains("夜里有点动静") && ModPackHud.Text.Contains("画面略紧")
+                  ModPackHud.Text.Contains("节气 立春")
+                  && ModPackHud.Text.Contains(status18) && !ModPackHud.Text.Contains("今日")
+                  && !ModPackHud.Text.Contains("局面变得更紧") && !ModPackHud.Text.Contains("画面略紧")
                   && !ModPackHud.Text.Contains("安全度") && !ModPackHud.Text.Contains("帧预算")
-                  && ModPackHud.Text.Contains("\n"),
+                  && (!string.IsNullOrEmpty(status18) || ModPackHud.Text == "节气 立春"),
                   "text=" + ModPackHud.Text.Replace("\n", " / "));
             Check("Stage 18 the native clock consumes both term and daily status from the cache",
                   NativePanelInject.BuildAddon().Contains("节气 立春")
-                  && NativePanelInject.BuildAddon().Contains("今日 |"), "");
+                  && (string.IsNullOrEmpty(status18) || NativePanelInject.BuildAddon().Contains(status18)), "");
             ZenjectExtensions.Installers.GameInitializer.IsGameStarted = true;
             ModPackRunner.TrackHudLifecycle();
             ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
@@ -3509,18 +3507,18 @@ public static class Program
             Check("Stage 23 starting the game applies HUD while preserving cached text",
                   ModPackRunner.GameStarted() && ModPackHud.Text.Contains("节气 立春"),
                   "text=" + ModPackHud.Text);
-            ModPackHud.SetAction("布诱饵", delegate { });
-            ModPackHud.SetAction2("维修", delegate { });
+            RecoveryTaskRegistry.Clear();
+            RecoveryTaskRegistry.Register("stage23-recovery", "重试", "重新尝试当前恢复操作。", delegate { });
             ModPackHud.Apply(new HudSection { Enabled = false });
             ModPackRunner.TrackHudLifecycle();
             Check("Stage 23 disabling HUD preserves actions and hides cached summaries",
-                  ModPackHud.AvailableActions().Count == 2 && ModPackHud.Text.Length == 0
+                  RecoveryTaskRegistry.Snapshot().Count == 1 && ModPackHud.Text.Length == 0
                   && NativePanelInject.BuildAddon().Length == 0, ModPackHud.Text);
             ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
             ModPackRunner.TrackHudLifecycle();
             ModPackHud.Apply(new HudSection());
             Check("Stage 23 returning to the main menu clears cached HUD text and action callbacks",
-                  ModPackHud.AvailableActions().Count == 0 && ModPackHud.Text.Length == 0, ModPackHud.Text);
+                  RecoveryTaskRegistry.Snapshot().Count == 0 && ModPackHud.Text.Length == 0, ModPackHud.Text);
 
             // ---------------- Stage 24: the parallel loader mirrors vanilla failures ----------
             // 2026-11-15, root-causing the 2026-11-14 stall: the old rewrite THREW when a tile
@@ -4134,11 +4132,11 @@ public static class Program
 
             string choreStatus = ContractBoard.StatusLine();
             ContractBoard.Disarm();
-            string idleStatus = ModPackHud.StatusLine(true, true, 0.5f, 1);
+            string idleStatus = ModPackHud.StatusLine(0.5f);
             Check("Stage 30 player-facing lines hide internal vocabulary",
                   !choreStatus.Contains("res_") && !idleStatus.Contains("res_")
                   && !idleStatus.Contains("mod |") && !idleStatus.Contains("帧预算")
-                  && !idleStatus.Contains("安全度") && idleStatus.Contains("今日"),
+                  && !idleStatus.Contains("安全度") && !idleStatus.Contains("今日"),
                   "chore=" + choreStatus + " | idle=" + idleStatus);
 
             DecisionPanel.Reset();
@@ -4212,9 +4210,9 @@ public static class Program
 
             // F-005: armed layer without an active chore still shows the daily reading.
             ContractBoard.Arm(cs31, 5);
-            string idle31 = ModPackHud.StatusLine(true, true, 0.5f, 1);
-            Check("Stage 31 F-005 the daily reading renders without an active chore",
-                  idle31.Contains("今日 |"), "idle=" + idle31);
+            string idle31 = ModPackHud.StatusLine(0.5f);
+            Check("Stage 31 a security reading renders without an active chore",
+                  idle31.Contains("安防 ") && !idle31.Contains("今日"), "idle=" + idle31);
             ContractBoard.Disarm();
 
             // Real TCP handshake over localhost.
@@ -8200,13 +8198,11 @@ public static class Program
                   "in=" + long123.Length + " out=" + capped123.Length);
 
             ModPackHud.RemoveAll();
-            ModPackHud.SetAction("布诱饵", delegate { });
-            ModPackHud.SetAction2("布地雷（剩 3）", delegate { });
-            string hub123 = ModActionHub.ComposeText(ModPackHud.AvailableActions());
-            Check("Stage 123 registered actions reach the official action hub",
-                  ModPackHud.AvailableActions().Count == 2
-                  && hub123.Contains("选一个操作：")
-                  && ModActionHub.ComposeText(null).Contains(ModActionHub.EmptyHint), "");
+            RecoveryTaskRegistry.Clear();
+            RecoveryTaskRegistry.Register("stage123", "重试总部", "重新尝试绑定总部。", delegate { });
+            Check("Stage 123 recovery tasks remain independent of removed HUD action slots",
+                  RecoveryTaskRegistry.Snapshot().Count == 1
+                  && RecoveryTaskRegistry.Snapshot()[0].Key == "stage123", "");
             ModPackHud.RemoveAll();
 
             OverlayTests(Check);
@@ -8226,6 +8222,8 @@ public static class Program
             UiNative137RegressionTests.Run(Check);
             NativeUiRectificationRegressionTests.Run(Check);
             NativeGameplayModuleRegressionTests.Run(Check);
+            GameplayPlacementRegressionTests.Run(Check);
+            NativeWeatherPanelRegressionTests.Run(Check);
             NativeMessageEntryRegressionTests.Run(Check);
             GameplayPresentationRegressionTests.Run(Check);
             NativePlayerMapRegressionTests.Run(Check);
@@ -8246,7 +8244,6 @@ public static class Program
             PopulationRegressionTests.Run(Check);
             SessionLifecycleRegressionTests.Run(Check);
             InfectedRegressionTests.Run(Check);
-            DefenceActionRegressionTests.Run(Check);
             FunctionalSettlementRegressionTests.Run(Check);
             FunctionalRoomAuditRegressionTests.Run(Check);
             FullAuditAsyncLifecycleRegressionTests.Run(Check);

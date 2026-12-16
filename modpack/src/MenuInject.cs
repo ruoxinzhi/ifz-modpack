@@ -9,8 +9,8 @@ using Newtonsoft.Json.Linq;
 namespace IFZ.ModPack
 {
     /// <summary>
-    /// Adds a title entry to the native MenuCanvas list. Only visual assets and geometry
-    /// come from settingsBtn. Native clicks, localization and menu state stay with the game.
+    /// Uses the title menu's hidden row for multiplayer. Builds a separate entry only
+    /// when the game has no available slot.
     /// </summary>
     public static partial class MenuInject
     {
@@ -19,6 +19,7 @@ namespace IFZ.ModPack
         private static bool _applied;
         private static float _menuAwakeAt;
         private static object _titleMenu;
+        private static TitleEntry _titleEntry;
 
         private static Type _menuType, _menuButtonType, _goType;
         private static Type _imageType, _textType, _inputType, _buttonType, _transformType;
@@ -160,6 +161,7 @@ namespace IFZ.ModPack
             try { Harmony.UnpatchAll(HarmonyId); }
             catch (Exception) { }
             RetireTitleLobby();
+            ReleaseTitleEntry();
             DropOwnedEntry();
             _fontAsset = null;
             _titleMenu = null;
@@ -252,6 +254,7 @@ namespace IFZ.ModPack
                 if (!ReferenceEquals(_titleMenu, __instance))
                 {
                     RetireTitleLobby();
+                    ReleaseTitleEntry();
                     DropOwnedEntry();
                     _titleMenu = __instance;
                     _menuAwakeAt = UnityEngine.Time.unscaledTime;
@@ -261,11 +264,133 @@ namespace IFZ.ModPack
                 NativeMount.Remember(__instance);
                 NativeSkin.Ensure(__instance);
                 CancelTitleNewGame();
-                AddButton(__instance);
+                if (UseHiddenTitleEntry(__instance)) DropOwnedEntry();
+                else AddButton(__instance);
             }
             catch (Exception e)
             {
                 ModPackLog.Warn("menu entry failed: " + ModPackLog.Detail(e));
+            }
+        }
+
+        // MenuCanvas.ShowPanel hides this row on every return from city selection.
+        // Appending another row to the bottom of MenuButtonsList can put it off screen.
+        private static bool UseHiddenTitleEntry(object menu)
+        {
+            try
+            {
+                object button = GameBridge.Member(menu, "bugReportBtn");
+                if (_titleEntry != null)
+                {
+                    if (ReferenceEquals(_titleEntry.Button, button))
+                    {
+                        if (!_titleEntry.OwnsClick()) return false;
+                        _titleEntry.Reveal();
+                        return true;
+                    }
+                    ReleaseTitleEntry();
+                }
+                if (!NativeMount.Alive(button) || ReferenceEquals(button, _sourceButton.GetValue(menu))
+                    || ReferenceEquals(button, _exitButton?.GetValue(menu))
+                    || ReferenceEquals(button, GameBridge.Member(menu, "newGameBtn"))) return false;
+                object go = GoOf(button);
+                if (!NativeMount.Alive(go) || !Equals(Get(go, "activeSelf"), false)) return false;
+                object label = _buttonText.GetValue(button);
+                FieldInfo click = GameBridge.Field(button.GetType(), "_onClickListener");
+                if (!NativeMount.Alive(label) || !(click?.GetValue(button) is Delegate original)) return false;
+                _titleEntry = new TitleEntry(button, go, label, click, original);
+                _titleEntry.Bind();
+                ModPackLog.Info("menu button taken over: 联机模式 (hidden bugReportBtn)");
+                return true;
+            }
+            catch (Exception e)
+            {
+                ReleaseTitleEntry();
+                ModPackLog.Warn("native title entry unavailable: " + ModPackLog.Detail(e));
+                return false;
+            }
+        }
+
+        private static void ReleaseTitleEntry()
+        {
+            var entry = _titleEntry;
+            _titleEntry = null;
+            if (entry == null) return;
+            try { entry.Restore(); }
+            catch (Exception e) { ModPackLog.Warn("menu button restore failed: " + ModPackLog.Detail(e)); }
+        }
+
+        private sealed class TitleEntry
+        {
+            internal readonly object Button;
+            private readonly object _go, _label;
+            private readonly FieldInfo _click;
+            private readonly Delegate _original, _handler;
+            private string _caption;
+            private EventInfo _language;
+            private Delegate _refresh;
+
+            internal TitleEntry(object button, object go, object label, FieldInfo click, Delegate original)
+            {
+                Button = button;
+                _go = go;
+                _label = label;
+                _click = click;
+                _original = original;
+                _handler = Delegate.CreateDelegate(click.FieldType, this,
+                    typeof(TitleEntry).GetMethod(nameof(Press), BindingFlags.Instance | BindingFlags.NonPublic));
+                _caption = Get(label, "text") as string;
+            }
+
+            internal bool OwnsClick()
+            {
+                return NativeMount.Alive(Button) && ReferenceEquals(_click.GetValue(Button), _handler);
+            }
+
+            internal void Bind()
+            {
+                // AddClickListener would register OnButtonClicked a second time.
+                _click.SetValue(Button, _handler);
+                Reveal();
+                BorrowFont(_label);
+                _language = ReflectionUtil.FindType("Language.LEManager")?.GetEvent("OnLanguageChanged");
+                if (_language == null) return;
+                _refresh = Delegate.CreateDelegate(_language.EventHandlerType, this, nameof(Translate));
+                _language.AddEventHandler(null, _refresh);
+            }
+
+            internal void Reveal()
+            {
+                SetActive(_go, true);
+                // Activating the prefab can run StaticTranslateText.Awake synchronously.
+                Translate();
+                if (!Equals(Get(_go, "activeSelf"), true) || !Equals(Get(_label, "text"), "联机模式"))
+                    throw new InvalidOperationException("title row did not activate");
+            }
+
+            private void Translate()
+            {
+                if (!OwnsClick() || !NativeMount.Alive(_label)) return;
+                string caption = Get(_label, "text") as string;
+                if (caption == "联机模式") return;
+                _caption = caption;
+                SetText(_label, "联机模式");
+            }
+
+            private void Press(object pointer)
+            {
+                if (!ReferenceEquals(_titleEntry, this) || !OwnsClick() || !ActiveGo(_go)) return;
+                GameBridge.Method(Button.GetType(), "ForceUnhighlight", 0)?.Invoke(Button, null);
+                if (!TitleNativePopup() && !PanelOpen) OnMultiplayerClicked(pointer);
+            }
+
+            internal void Restore()
+            {
+                if (_refresh != null) _language.RemoveEventHandler(null, _refresh);
+                if (!OwnsClick()) return;
+                _click.SetValue(Button, _original);
+                SetActive(_go, false);
+                if (NativeMount.Alive(_label)) SetText(_label, _caption ?? "");
             }
         }
 

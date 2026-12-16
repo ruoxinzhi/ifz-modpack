@@ -31,7 +31,6 @@ namespace IFZ.ModPack
 
         public static Func<object, string> SquadSummary;
         internal static Func<object, string> SquadPreview;
-        public static Action<object, string> SubmitSquad;
         public static Action OpenColony, Repair;
         public static Func<object, bool> CanControl;
         public static Func<bool> CanSubmit;
@@ -49,6 +48,7 @@ namespace IFZ.ModPack
                 count += Patch(structure, "PreparePanel", "StructurePreparedPostfix");
                 count += Patch(squad, "ClosePanel", "PanelClosedPostfix");
                 count += Patch(structure, "ClosePanel", "PanelClosedPostfix");
+                NativeGameplayPlacement.Apply();
                 _installed = count > 0;
                 return count;
             }
@@ -110,8 +110,8 @@ namespace IFZ.ModPack
                     module.SummaryHeight = 40f;
                     module.Summary = module.Flow.Label("", 14, module.SummaryHeight);
                     object row = module.Flow.Row(30f);
-                    module.First = module.Flow.Button(row, "诱饵", () => Submit(panel, module, "decoy"));
-                    module.Second = module.Flow.Button(row, "布雷", () => Submit(panel, module, "mine"));
+                    module.First = module.Flow.Button(row, "诱饵", () => BeginPlacement(panel, module, 0));
+                    module.Second = module.Flow.Button(row, "布雷", () => BeginPlacement(panel, module, 1));
                     module.Flow.Button(row, "详情", delegate
                     {
                         if (!Current(panel, module)) return;
@@ -166,9 +166,7 @@ namespace IFZ.ModPack
             }
             try
             {
-                if (module.Squad)
-                { if (SubmitSquad != null) SubmitSquad(module.Target, action); }
-                else if (Repair != null) Repair();
+                if (!module.Squad && Repair != null) Repair();
                 if (Current(panel, module)) Refresh(panel, module);
             }
             catch (Exception e)
@@ -176,6 +174,32 @@ namespace IFZ.ModPack
                 ModPackLog.Warn("native gameplay module action: " + ModPackLog.Detail(e));
                 DecisionPanel.ShowMessage("操作未能完成，请核对当前结果后重试。", "操作结果", "知道了", null);
             }
+        }
+
+        private static void BeginPlacement(object panel, Module module, byte action)
+        {
+            if (!Current(panel, module)) return;
+            if (!Allowed(module) || !Ready())
+            {
+                Refresh(panel, module);
+                return;
+            }
+            if (NativeGameplayPlacement.Active && ReferenceEquals(NativeGameplayPlacement.Target, module.Target)
+                && NativeGameplayPlacement.Action == action)
+            {
+                NativeGameplayPlacement.Cancel("已取消地图选点。");
+                return;
+            }
+            if (action == 0 && NativeGameplayPlacement.HasActiveDecoyFor != null
+                && NativeGameplayPlacement.HasActiveDecoyFor(module.Target))
+            {
+                if (NativeGameplayPlacement.CancelDecoy != null)
+                    NativeGameplayPlacement.CancelDecoy(module.Target);
+                return;
+            }
+            if (!NativeGameplayPlacement.Begin(module.Target, action,
+                () => Current(panel, module), () => Refresh(panel, module)))
+                Refresh(panel, module);
         }
 
         private static string Summary(Module module)
@@ -210,6 +234,8 @@ namespace IFZ.ModPack
                     summary += "\n等待同步或当前操作结束。";
                 }
                 else summary = SquadPreview == null ? Summary(module) : SquadPreview(module.Target);
+                string prompt = NativeGameplayPlacement.PromptFor(module.Target);
+                if (!string.IsNullOrEmpty(prompt)) summary += "\n" + prompt;
                 if (summary != module.LastSummary || Math.Abs(width - module.SummaryWidth) > .5f)
                 {
                     module.LastSummary = summary;
@@ -228,8 +254,21 @@ namespace IFZ.ModPack
                         if (!building) NativeGameplayUi.Rebuild(panel, module.Flow.Root);
                     }
                 }
-                NativeButtonState.SetEnabled(module.First, allowed && ready && SubmitSquad != null);
-                NativeButtonState.SetEnabled(module.Second, allowed && ready && SubmitSquad != null);
+                bool inputReady = NativeGameplayPlacement.InputAvailable && NativeGameplayPlacement.Submit != null;
+                NativeButtonState.SetEnabled(module.First, allowed && ready && inputReady);
+                NativeButtonState.SetEnabled(module.Second, allowed && ready && inputReady);
+                bool placingDecoy = NativeGameplayPlacement.Active
+                    && ReferenceEquals(NativeGameplayPlacement.Target, module.Target)
+                    && NativeGameplayPlacement.Action == 0;
+                bool placingMine = NativeGameplayPlacement.Active
+                    && ReferenceEquals(NativeGameplayPlacement.Target, module.Target)
+                    && NativeGameplayPlacement.Action == 1;
+                bool activeDecoy = NativeGameplayPlacement.HasActiveDecoyFor != null
+                    && NativeGameplayPlacement.HasActiveDecoyFor(module.Target);
+                module.Flow.Caption(module.First, placingDecoy ? "取消选点" : activeDecoy ? "取消诱饵" : "诱饵");
+                module.Flow.Caption(module.Second, placingMine ? "取消选点" : "布雷");
+                NativeButtonState.SetSelected(module.First, placingDecoy || activeDecoy);
+                NativeButtonState.SetSelected(module.Second, placingMine);
             }
             else
             {
@@ -245,6 +284,8 @@ namespace IFZ.ModPack
         {
             Module module;
             if (__instance == null || !_modules.TryGetValue(__instance, out module)) return;
+            if (module.Squad && ReferenceEquals(NativeGameplayPlacement.Target, module.Target))
+                NativeGameplayPlacement.Cancel();
             module.Retired = true;
             _modules.Remove(__instance);
             if (module.Flow != null) module.Flow.Dispose();
@@ -255,6 +296,7 @@ namespace IFZ.ModPack
 
         public static void Tick()
         {
+            NativeGameplayPlacement.Tick();
             if (!_installed || Time.unscaledTime < _refreshAt) return;
             _refreshAt = Time.unscaledTime + .5f;
             for (int i = Panels.Count - 1; i >= 0; i--)
@@ -287,7 +329,8 @@ namespace IFZ.ModPack
             _installed = false;
             ClearModules();
             Harmony.UnpatchAll(HarmonyId);
-            SquadSummary = SquadPreview = null; SubmitSquad = null; OpenColony = Repair = null;
+            NativeGameplayPlacement.RemoveAll();
+            SquadSummary = SquadPreview = null; OpenColony = Repair = null;
             CanControl = null; CanSubmit = null;
         }
     }

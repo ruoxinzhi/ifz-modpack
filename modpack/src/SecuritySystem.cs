@@ -189,6 +189,7 @@ namespace IFZ.ModPack
         private static bool _seeded;
 
         public static bool Applied { get { return _applied; } }
+        internal static bool StatusAvailable { get { return _applied && _s != null && _seeded; } }
 
         public static void ResetSession()
         {

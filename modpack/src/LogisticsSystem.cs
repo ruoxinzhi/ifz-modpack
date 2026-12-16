@@ -130,6 +130,15 @@ namespace IFZ.ModPack
         internal static float CoverageFor(string owner)
         { Ledger state = For(owner); return state == null ? 0f : state.Coverage; }
 
+        internal static bool TryHeatingFor(string owner, out float coverage, out int checks, out int shortChecks)
+        {
+            Ledger state = For(owner);
+            coverage = state == null ? 0f : state.Coverage;
+            checks = state == null ? 0 : state.Checks;
+            shortChecks = state == null ? 0 : state.ShortChecks;
+            return checks > 0;
+        }
+
         internal static void ApplyRemote(string owner, float coverage, float fuel, float wood, float spoiled, int checks, int shortChecks)
         { Colonies[owner] = new Ledger { Coverage = coverage, Fuel = fuel, Wood = wood, Spoiled = spoiled, Checks = checks, ShortChecks = shortChecks }; }
 

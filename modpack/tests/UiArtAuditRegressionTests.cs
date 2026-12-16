@@ -45,6 +45,15 @@ internal static class UiArtAuditRegressionTests
         public UiTransform GetChild(int index) { return Children[index]; }
         public UiTransform Find(string value) { return Children.FirstOrDefault(child => child.name == value); }
         public object GetComponent(Type type) { return gameObject.GetComponent(type); }
+        public object GetComponentInParent(Type type)
+        {
+            for (UiTransform node = this; node != null; node = node.parent)
+            {
+                object component = node.GetComponent(type);
+                if (component != null) return component;
+            }
+            return null;
+        }
         public Vector3 position
         {
             get

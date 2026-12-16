@@ -151,19 +151,27 @@ internal static class FullAuditUiLifecycleRegressionTests
             Button = (Button)host.AddComponent(typeof(Button)); _onClickListener = listener;
         }
         public void AddClickListener(Action<object> listener) { _onClickListener = listener; }
-        public void ForceUnhighlight() { }
+        public bool Clicked { get; private set; }
+        public void Press() { if (gameObject.activeInHierarchy) { Clicked = true; _onClickListener?.Invoke(null); } }
+        public void ForceUnhighlight() { Clicked = false; }
         public Action<object> Listener { get { return _onClickListener; } }
-        public string Caption { get { return buttonText.text; } }
+        public string Caption { get { return buttonText.text; } set { buttonText.text = value; } }
     }
     private sealed class TitleMenu
     {
-        private NativeButton settingsBtn, bugReportBtn, exitBtn;
+        private NativeButton settingsBtn, bugReportBtn, exitBtn, newGameBtn;
         private UiRect menuPanel, panelsParent;
-        public TitleMenu(NativeButton button, UiRect surface)
-        { settingsBtn = bugReportBtn = exitBtn = button; menuPanel = panelsParent = surface; }
-        public void ShowPanel() { }
+        public TitleMenu(NativeButton button, UiRect surface, NativeButton slot = null, NativeButton newGame = null)
+        { settingsBtn = exitBtn = button; bugReportBtn = slot ?? button; newGameBtn = newGame; menuPanel = panelsParent = surface; }
+        public void ShowPanel() { bugReportBtn.gameObject.SetActive(false); }
         public void OnChildPanelClose() { }
         public void ChangeWindowState() { }
+    }
+
+    private static class LanguageManager
+    {
+        public static event Action OnLanguageChanged;
+        public static void Change() { OnLanguageChanged?.Invoke(); }
     }
 
     private class StartupTooltipBase
@@ -209,6 +217,7 @@ internal static class FullAuditUiLifecycleRegressionTests
                 { "TMPro.TMP_InputField", typeof(Input) }, { "UnityEngine.CanvasGroup", typeof(Group) },
                 { "UnityEngine.UI.RectMask2D", typeof(Mask) }, { "UnityEngine.UI.GraphicRaycaster", typeof(Raycaster) },
                 { "UI.EscMenu.MenuCanvas", typeof(TitleMenu) }, { "UI.EscMenu.MenuButton", typeof(NativeButton) },
+                { "Language.LEManager", typeof(LanguageManager) },
                 { "GameInput.MainMenuKeyboardController", typeof(TitleKeyboard) } };
             foreach (var pair in aliases) types[pair.Key] = pair.Value;
             assemblyCount.SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
@@ -344,6 +353,48 @@ internal static class FullAuditUiLifecycleRegressionTests
             check("Full audit UI lifecycle: title cleanup preserves a listener replaced by another owner",
                 ReferenceEquals(button.Listener, replacement),
                 "the saved native listener may only replace our own still-current delegate");
+
+            var list = new UiGo("MenuButtonsList", new[] { typeof(UiRect) });
+            list.transform.parent = surface.transform;
+            int mapOpens = 0, reports = 0;
+            var newGame = new UiGo("NewGameBtn", new[] { typeof(UiRect) });
+            newGame.transform.parent = list.transform;
+            var solo = (NativeButton)newGame.AddComponent(typeof(NativeButton));
+            solo.Initialize(newGame, "新游戏", unused => mapOpens++);
+            var slot = new UiGo("BugReportBtn", new[] { typeof(UiRect) });
+            slot.transform.parent = list.transform;
+            var native = (NativeButton)slot.AddComponent(typeof(NativeButton));
+            Action<object> report = unused => reports++;
+            native.Initialize(slot, "反馈", report);
+            entry.transform.parent = list.transform;
+            var title = new TitleMenu(button, (UiRect)surface.transform, native, solo);
+            MenuInject.Apply(true);
+            title.ShowPanel(); MenuInject.ShowPanelPostfix(title);
+            var borrowedClick = native.Listener;
+            solo.Press();
+            bool soloOnly = mapOpens == 1 && !MenuInject.PanelOpen;
+            title.ShowPanel(); MenuInject.ShowPanelPostfix(title);
+            MenuInject.ShowPanelPostfix(title);
+            MenuInject.TickPlace(); MenuInject.TickPlace();
+            check("Title entry: returning from city selection reuses the original hidden menu row exactly once",
+                soloOnly && slot.activeInHierarchy && native.Caption == "联机模式" && list.transform.childCount == 3
+                    && list.transform.GetChild(1) == slot.transform && ReferenceEquals(native.Listener, borrowedClick)
+                    && ReferenceEquals(button.Listener, replacement) && solo.Caption == "新游戏",
+                "caption=" + native.Caption + " active=" + slot.activeSelf + " rows=" + list.transform.childCount);
+            native.Caption = "Report a bug";
+            LanguageManager.Change();
+            native.Press();
+            bool opened = MenuInject.PanelOpen;
+            MenuInject.Hide();
+            check("Title entry: the native row opens only multiplayer after localization and releases its highlight",
+                opened && !MenuInject.PanelOpen && !native.Clicked && native.Caption == "联机模式" && reports == 0 && mapOpens == 1,
+                "opened=" + opened + " caption=" + native.Caption + " reports=" + reports);
+            MenuInject.RemoveAll();
+            bool restored = !slot.activeSelf && ReferenceEquals(native.Listener, report) && native.Caption == "Report a bug";
+            slot.SetActive(true);
+            borrowedClick?.Invoke(null);
+            check("Title entry: unload returns the localized hidden row and retires the old click",
+                restored && !MenuInject.PanelOpen && reports == 0, "restored=" + restored + " reports=" + reports);
         }
         finally
         {

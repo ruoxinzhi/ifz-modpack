@@ -21,7 +21,7 @@ internal static class RoomPopupOcclusionRegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
-        Type[] owners = { typeof(NetMenus), typeof(NativeMount), typeof(DecisionPanel) };
+        Type[] owners = { typeof(NetMenus), typeof(NativeMount), typeof(NativeMessageEntry), typeof(DecisionPanel) };
         var fields = owners.SelectMany(type => type.GetFields(Hidden)).Where(field => !field.IsLiteral && !field.IsInitOnly)
             .ToDictionary(field => field, field => field.GetValue(null));
         var arrays = owners.SelectMany(type => type.GetFields(Hidden)).Where(field => field.IsInitOnly)
@@ -47,6 +47,7 @@ internal static class RoomPopupOcclusionRegressionTests
             Set(typeof(DecisionPanel), "_settingsAction", typeof(NativeDialogOverhaulRegressionTests.Button).GetMethod("SetAction"));
             Set(typeof(NetMenus), "_bound", true);
             Set(typeof(NetMenus), "_root", null); Set(typeof(NetMenus), "_tab", 4); Set(typeof(NetMenus), "_chatDraft", "");
+            Set(typeof(NativeMessageEntry), "_applied", false);
             NetMenus.SessionActive = () => true; NetMenus.Hosting = () => true; NetMenus.ConnectionPending = () => false;
             NetMenus.MySeat = () => "p0"; NetMenus.ChatHistory = () => new string[0]; NetMenus.StatusLine = () => "房间正常";
             UiGo.All.Clear(); NetMenus.Open();

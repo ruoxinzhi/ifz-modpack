@@ -4,7 +4,7 @@ using System.Collections.Generic;
 namespace IFZ.ModPack
 {
     /// <summary>
-    /// 为原生时钟提示和动作菜单保留摘要和可执行操作。显示开关只过滤文字。
+    /// 为原生时钟提示保留状态摘要。显示开关只过滤文字。
     /// </summary>
     public static class ModPackHud
     {
@@ -101,81 +101,13 @@ namespace IFZ.ModPack
             return string.Join("\n", lines.ToArray());
         }
 
-        public static string StatusLine(bool weather, bool logistics, float security, int budgetScale)
+        public static string StatusLine(float security)
         {
             if (ContractBoard.Armed && ContractBoard.Active != null)
                 return ContractBoard.StatusLine();
-            string night = security > 0.66f ? "夜里安稳"
-                          : (security > 0.33f ? "夜里有点动静" : "今夜难熬");
-            string screen = budgetScale > 1 ? " · 画面略紧" : "";
-            return "今日 | " + night + screen;
-        }
-
-        // ------------------------------------------------------------ 动作登记
-        // 诱饵 / 维修 / 地雷原来挂在自建 HUD 的按钮上。现在把动作登记成
-        // 「文字 + 回调」，由官方弹窗里的动作菜单统一呈现，不再造 uGUI Button。
-        private sealed class ActionEntry
-        {
-            public string Key;
-            public string Label;
-            public Action Handler;
-        }
-        private static readonly List<ActionEntry> _actions = new List<ActionEntry>();
-        private static readonly List<ActionEntry> _actions2 = new List<ActionEntry>();
-
-        /// <summary>官方弹窗动作菜单读取的可见动作。返回副本，调用方改不到内部状态。</summary>
-        public static List<KeyValuePair<string, Action>> AvailableActions()
-        {
-            var result = new List<KeyValuePair<string, Action>>();
-            for (int i = 0; i < _actions.Count; i++)
-                result.Add(new KeyValuePair<string, Action>(_actions[i].Label, _actions[i].Handler));
-            for (int i = 0; i < _actions2.Count; i++)
-                result.Add(new KeyValuePair<string, Action>(_actions2[i].Label, _actions2[i].Handler));
-            return result;
-        }
-
-        public static void SetAction(string label, Action onClick)
-        {
-            if (string.IsNullOrEmpty(label) || onClick == null) { HideAction(); return; }
-            SetSlot(_actions, label, label, onClick);
-        }
-
-        public static void HideAction() { _actions.Clear(); }
-
-        public static void SetAction2(string label, Action onClick)
-        {
-            if (string.IsNullOrEmpty(label) || onClick == null) { HideAction2(); return; }
-            SetSlot(_actions2, label, label, onClick);
-        }
-
-        public static void HideAction2() { _actions2.Clear(); }
-
-        public static void SetAction2(string key, string label, Action onClick)
-        {
-            if (string.IsNullOrEmpty(key)) return;
-            if (string.IsNullOrEmpty(label) || onClick == null) { HideAction2(key); return; }
-            SetSlot(_actions2, key, label, onClick);
-        }
-
-        public static void HideAction2(string key)
-        {
-            if (string.IsNullOrEmpty(key)) return;
-            for (int i = _actions2.Count - 1; i >= 0; i--)
-                if (_actions2[i].Key == key) _actions2.RemoveAt(i);
-        }
-
-        private static void SetSlot(List<ActionEntry> slot, string key, string label, Action onClick)
-        {
-            for (int i = 0; i < slot.Count; i++)
-            {
-                if (slot[i].Key == key)
-                {
-                    slot[i].Label = label;
-                    slot[i].Handler = onClick;
-                    return;
-                }
-            }
-            slot.Add(new ActionEntry { Key = key, Label = label, Handler = onClick });
+            return SecurityPatches.StatusAvailable
+                ? "安防 " + security.ToString("P0", System.Globalization.CultureInfo.InvariantCulture)
+                : "";
         }
 
         // -------------------------------------------------------------- 生命周期
@@ -188,8 +120,7 @@ namespace IFZ.ModPack
 
         public static void RemoveAll()
         {
-            _actions.Clear();
-            _actions2.Clear();
+            RecoveryTaskRegistry.Clear();
             _line1 = _line2 = _line3 = _netLine = "";
             _damageLine = _moraleLine = "";
             _holdUntil = 0f;

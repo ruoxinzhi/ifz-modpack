@@ -21,8 +21,8 @@ namespace IFZ.ModPack
     /// </summary>
     public sealed class NetSession : IDisposable
     {
-        // 7 requires a fresh per-world identity proof before Welcome or world authority.
-        public const int ProtoVersion = 7;
+        // 8 adds authoritative map-placement commands for decoys and mines.
+        public const int ProtoVersion = 8;
         public const float HandshakeTimeoutSec = 20f;
         private const float SteamFirstReplySec = 8f;
         private const float IdentityProofTimeoutSec = 60f;

@@ -32,6 +32,7 @@ namespace IFZ.ModPack
         private sealed class MessageEntry
         {
             internal string Title, Body, Kind, Target;
+            internal Action Handler;
             internal bool Read, ActiveTask;
         }
         private static readonly List<MessageEntry> Messages = new List<MessageEntry>();
@@ -61,6 +62,7 @@ namespace IFZ.ModPack
         private static string _recoveryQuery = "", _recoveryDraft = "";
         private static object _recoveryInput;
         private static int _recoveryPage, _recoveryGeneration;
+        private static bool _gameplayCanvasRequested;
 
         private const int ChatInputSlot = 4;
         private static object ManagementInput(int slot)
@@ -198,6 +200,7 @@ namespace IFZ.ModPack
             NativeMessageEntry.ResetSession();
             CancelManagementEdit(); DeactivateManagementInputs();
             Messages.Clear(); ActiveTasks.Clear(); _messageRevision = _messagePage = _managementView = _colonySection = _colonyPage = 0;
+            _gameplayCanvasRequested = false;
             _rosterQuery = _rosterDraft = ""; _rosterFilter = 0; _picker = ""; _pickerPage = _tradeEscort = 0;
             _pickerGeneration++;
             _recoverySelected = null; _recoveryQuery = _recoveryDraft = ""; _recoveryPage = 0; _recoveryGeneration++;
@@ -231,7 +234,17 @@ namespace IFZ.ModPack
         }
 
         public static void OpenColony() { OpenManagement(1); }
-        public static void OpenMessages() { OpenManagement(2); }
+        private static void OpenColonyOnCurrentCanvas()
+        { if (_gameplayCanvasRequested) OpenColonyInGame(); else OpenColony(); }
+        public static void OpenMessages()
+        {
+            if (DecisionPanel.InputBlocked) return;
+            _gameplayCanvasRequested = false;
+            _managementView = 2;
+            Open();
+        }
+        private static void OpenMessagesOnCurrentCanvas()
+        { if (_gameplayCanvasRequested) OpenMessagesInGame(); else OpenMessages(); }
         internal static void OpenRecovery(Action<string> select)
         {
             if (!IsHost() || select == null) return;
@@ -243,13 +256,15 @@ namespace IFZ.ModPack
         {
             if (DecisionPanel.InputBlocked) return;
             if (!IsSessionLive()) { OpenMessages(); return; }
-            if (!EnsureGameplayMenu()) return;
+            _gameplayCanvasRequested = false;
             _managementView = 0; _tab = 4; Open();
         }
-
+        private static void OpenChatOnCurrentCanvas()
+        { if (_gameplayCanvasRequested) OpenChatInGame(); else OpenChat(); }
         private static void OpenManagement(int view)
         {
             if (DecisionPanel.InputBlocked) return;
+            _gameplayCanvasRequested = false;
             if (!EnsureGameplayMenu()) return;
             _managementView = view;
             Open();
@@ -322,7 +337,7 @@ namespace IFZ.ModPack
         private static void BuildMessages(object panel)
         {
             SynchronizeTasks(false);
-            if (IsSessionLive()) SmallButton(panel, "房间聊天", 256, 166, 248, 36, OpenChat);
+            if (IsSessionLive()) SmallButton(panel, "房间聊天", 256, 166, 248, 36, OpenChatOnCurrentCanvas);
             Text(panel, "未读 " + UnreadCount() + " · 最近 " + Messages.Count + " 条", 14, -191, 166, 382, 32, "Left");
             Rule(panel, 0, 143, 764);
             var entries = new List<MessageEntry>(ActiveTasks.Values);
@@ -340,7 +355,10 @@ namespace IFZ.ModPack
                 if (!entry.Read) NativeSkin.SkinAccent(title);
                 object preview = Text(panel, "", 13, -118, y - 15, 526, 26, "Left");
                 SetText(preview, NativeTypography.Cap(preview, EscapeRichText(entry.Body), 526, 26, 13));
-                SmallButton(panel, "查看", 291, y, 182, 40, delegate { OpenMessage(entry); });
+                SmallButton(panel, entry.Kind == "recovery" && entry.ActiveTask
+                    && entry.Handler != null && RecoveryTaskRegistry.Contains(entry.Target, entry.Handler) ? "执行" : "查看",
+                    291, y, 182, 40,
+                    delegate { OpenMessage(entry); });
             }
             if (entries.Count == 0) Text(panel, "暂无消息或待办。", 16, 0, 40, 744, 48, "Left");
             SmallButton(panel, "上一页", -322, -252, 120, 34, _messagePage > 0 ? (Action)(() => { _messagePage--; RebuildPanel(); }) : null);
@@ -352,7 +370,27 @@ namespace IFZ.ModPack
 
         private static List<MessageEntry> PendingMessages()
         {
-            var entries = new List<MessageEntry>(); string mine = MySeat == null ? null : MySeat();
+            var entries = new List<MessageEntry>();
+            foreach (RecoveryTaskRegistry.Entry recovery in RecoveryTaskRegistry.Snapshot())
+                entries.Add(new MessageEntry
+                {
+                    Title = recovery.Label,
+                    Body = recovery.Description,
+                    Kind = "recovery",
+                    Target = recovery.Key,
+                    Handler = recovery.Handler
+                });
+            if (GameplayPersistence.HasUnsavedWarning)
+                entries.Add(new MessageEntry
+                {
+                    Title = "未保存警告",
+                    Body = "玩法进度未完整写入存档。查看失败原因后重新保存。",
+                    Kind = "recovery",
+                    Target = "unsaved-warning",
+                    Handler = GameplayPersistence.ShowUnsavedWarning
+                });
+
+            string mine = MySeat == null ? null : MySeat();
             if (string.IsNullOrEmpty(mine)) return entries;
             foreach (NetPeer peer in NetPeerRegistry.Peers)
                 if (peer != null && peer.Owner != mine && NetPact.HasAllianceOffer(peer.Owner, mine))
@@ -366,11 +404,16 @@ namespace IFZ.ModPack
 
         private static void OpenMessage(MessageEntry entry)
         {
+            if (entry.Kind == "recovery")
+            {
+                ExecuteRecovery(entry);
+                return;
+            }
             if (entry.Kind == "chat")
             {
                 _chatPage = 0; _chatReadingSnapshot = null;
                 _chatReadingAnchor = -1; _chatReadingOffset = 0;
-                OpenChat(); return;
+                OpenChatOnCurrentCanvas(); return;
             }
             if (entry.ActiveTask && entry.Kind == "trade") { Close(); ShowTradeProposal(entry.Target); return; }
             if (entry.ActiveTask && entry.Kind == "alliance")
@@ -386,6 +429,21 @@ namespace IFZ.ModPack
             Action back = delegate { if (current()) OpenMessages(); };
             if (!DecisionPanel.ShowMessage(EscapeRichText(entry.Body), entry.Title, "返回", back, null,
                 back, current, () => MarkMessageRead(entry))) back();
+        }
+
+        private static void ExecuteRecovery(MessageEntry entry)
+        {
+            if (entry == null || !entry.ActiveTask || !MessageCurrent(entry) || entry.Handler == null
+                || !RecoveryTaskRegistry.Contains(entry.Target, entry.Handler)) return;
+            Action handler = entry.Handler;
+            Close();
+            try { handler(); }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("recovery task action: " + ModPackLog.Detail(e));
+                NetPatches.PushNotice("恢复操作未能完成，请稍后重试。", 8f);
+            }
+            SynchronizeTasks(false);
         }
 
         private static void TickMessages(float dt)
@@ -408,14 +466,25 @@ namespace IFZ.ModPack
                     _messageRevision++;
                     if (notify) NativeMessageEntry.ShowNotice(task.Title, task.Body);
                 }
+                else
+                {
+                    MessageEntry existing = ActiveTasks[key];
+                    if (existing.Title != task.Title || existing.Body != task.Body)
+                    { existing.Title = task.Title; existing.Body = task.Body; _messageRevision++; }
+                    existing.Handler = task.Handler;
+                }
             }
             foreach (string key in new List<string>(ActiveTasks.Keys))
                 if (!current.Contains(key))
                 {
                     MessageEntry task = ActiveTasks[key]; ActiveTasks.Remove(key);
                     task.ActiveTask = false; task.Read = true;
-                    task.Title = task.Kind == "trade" ? "贸易已处理或失效" : "同盟邀请已处理或失效";
-                    task.Body += "\n该请求已处理、撤回或过期。";
+                    if (task.Kind == "trade")
+                    { task.Title = "贸易已处理或失效"; task.Body += "\n该请求已处理、撤回或过期。"; }
+                    else if (task.Kind == "alliance")
+                    { task.Title = "同盟邀请已处理或失效"; task.Body += "\n该请求已处理、撤回或过期。"; }
+                    else
+                    { task.Title = "恢复任务已处理"; task.Body += "\n当前无需继续重试。"; task.Handler = null; }
                     _messageRevision++;
                 }
             RefreshMessageCaption();

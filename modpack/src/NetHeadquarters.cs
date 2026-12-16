@@ -285,7 +285,7 @@ namespace IFZ.ModPack
                 _retryAt = Time.unscaledTime + 1f;
                 ModPackLog.Warn("guest HQ selection: " + Detail(e));
                 if (_selectAttempts == 10)
-                    ShowFailure("总部选择界面未能打开。点击重试可重新选择总部，也可关闭提示后从 Esc → 殖民地与联机 → Mod 操作重试。", FailureStage.Selection);
+                ShowFailure("总部选择界面未能打开。点击重试可重新选择总部；失败记录会保留在消息页。", FailureStage.Selection);
                 return false;
             }
         }
@@ -446,7 +446,8 @@ namespace IFZ.ModPack
             Action retry = delegate { if (current()) RetrySetup(); };
             Action close = delegate { if (current()) CloseFailure(); };
             bool choosing = IsGuest() || _selectionRequested || _awaitingSelectionRetry;
-            ModPackHud.SetAction2(RetryAction, choosing ? "重新打开总部选择" : "重试绑定总部", retry);
+            RecoveryTaskRegistry.Register(RetryAction, choosing ? "重新打开总部选择" : "重试绑定总部",
+                choosing ? "重新同步当前房间状态并打开总部选择。" : "重试把当前已确认的总部绑定到本机。", retry);
             ModPackHud.SetStatus(message, 20f);
             NetPatches.PushNotice(message, 8f);
             if (DecisionPanel.ShowMessage(message, "总部未就绪", choosing ? "重新选择" : "重试绑定",
@@ -512,7 +513,7 @@ namespace IFZ.ModPack
                 catch (Exception e) { ModPackLog.VerboseInfo("guest HQ recovery close: " + Detail(e)); }
             }
             _failureCanvas = null;
-            ModPackHud.HideAction2(RetryAction);
+            RecoveryTaskRegistry.Remove(RetryAction);
         }
 
         private static bool SetHome(object hq, object structure)

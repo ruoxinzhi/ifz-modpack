@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using UnityEngine;
 
 namespace IFZ.ModPack
 {
@@ -53,12 +54,40 @@ namespace IFZ.ModPack
         public const byte SquadRename = 32;
         public const byte InspectPerson = 33;
         public const byte GameplayAction = 34;
+        public const byte GameplayPlacement = 35;
 
         public static NetMessage EncInspectPerson(string personId, ushort command)
         { return new NetMessage(NetMsg.Command, new NetWriter().U16(command).U8(InspectPerson).Text(personId).Build()); }
 
         public static NetMessage EncGameplayAction(byte action, int handle, ushort command)
         { return new NetMessage(NetMsg.Command, new NetWriter().U16(command).U8(GameplayAction).U8(action).I32(handle).Build()); }
+
+        public static NetMessage EncGameplayPlacement(byte action, int handle, Vector3 position, ushort command)
+        {
+            return new NetMessage(NetMsg.Command, new NetWriter().U16(command).U8(GameplayPlacement)
+                .U8(action).I32(handle).I32(NetFixed.FromMeters(position.x))
+                .I32(NetFixed.FromMeters(position.y)).I32(NetFixed.FromMeters(position.z)).Build());
+        }
+
+        public static bool DecGameplayPlacement(byte[] payload, out byte action, out int handle, out Vector3 position)
+        {
+            action = 0;
+            handle = 0;
+            position = Vector3.zero;
+            if (payload == null || payload.Length != 20) return false;
+            try
+            {
+                NetReader reader = new NetReader(payload);
+                reader.U16();
+                if (reader.U8() != GameplayPlacement) return false;
+                action = reader.U8();
+                handle = reader.I32();
+                position = new Vector3(NetFixed.ToMeters(reader.I32()),
+                    NetFixed.ToMeters(reader.I32()), NetFixed.ToMeters(reader.I32()));
+                return action <= 1 && handle > 0 && !reader.HasMore();
+            }
+            catch (Exception) { return false; }
+        }
 
         public static NetMessage EncSquadRename(int handle, string name, ushort command)
         { return new NetMessage(NetMsg.Command, new NetWriter().U16(command).U8(SquadRename).I32(handle).Text(name).Build()); }
@@ -151,6 +180,7 @@ namespace IFZ.ModPack
                 case SquadRename: return "squad rename";
                 case InspectPerson: return "inspect person";
                 case GameplayAction: return "colony gameplay operation";
+                case GameplayPlacement: return "colony map placement";
                 case Contribute: return "contribute";
                 case OfferAlliance: return "offer alliance";
                 case AcceptAlliance: return "accept alliance";
@@ -978,6 +1008,7 @@ namespace IFZ.ModPack
         {
             public Func<string, bool> CanInspectPerson;
             public Func<byte, object, string> GameplayAction;
+            public Func<byte, object, Vector3, string> GameplayPlacement;
             /// <summary>Granted only by the local host entry point, never by a command payload.</summary>
             public bool HostAuthority;
             /// <summary>Group handle -> live group instance (null if gone).</summary>
@@ -1083,6 +1114,26 @@ namespace IFZ.ModPack
                             if (env.GameplayAction == null) return EncResult(id, false, "玩法操作通道尚未就绪。");
                             string refusal = env.GameplayAction(action, target);
                             return EncResult(id, refusal == null, refusal ?? GameplayPresentation.LastActionResult ?? "操作已完成。");
+                        }
+                    case GameplayPlacement:
+                        {
+                            byte action = r.U8(); int handle = r.I32();
+                            Vector3 position = new Vector3(NetFixed.ToMeters(r.I32()),
+                                NetFixed.ToMeters(r.I32()), NetFixed.ToMeters(r.I32()));
+                            if (action > 1 || handle <= 0 || r.HasMore())
+                                return EncResult(id, false, "无效的地图放置命令。");
+                            if (!env.HostAuthority)
+                                return EncResult(id, false, "只有房主能执行地图放置命令。");
+                            if (!GameplayPlacementMap.Contains(position))
+                                return EncResult(id, false, "放置位置超出地图范围。");
+                            string wrong = NotMine(handle);
+                            if (wrong != null) return EncResult(id, false, wrong);
+                            object target = GroupOrThrow(env, handle);
+                            if (env.GameplayPlacement == null)
+                                return EncResult(id, false, "地图放置通道尚未就绪。");
+                            string refusal = env.GameplayPlacement(action, target, position);
+                            return EncResult(id, refusal == null,
+                                refusal ?? GameplayPresentation.LastActionResult ?? "放置已完成。");
                         }
                     case AreaWorkIntent:
                         {

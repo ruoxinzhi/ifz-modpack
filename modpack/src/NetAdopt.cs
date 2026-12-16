@@ -277,12 +277,13 @@ namespace IFZ.ModPack
         }
 
         private static string RecoveryAction(Claim claim) { return "adoption_recovery_" + claim.Handle; }
-        private static void HideRecovery(Claim claim) { ModPackHud.HideAction2(RecoveryAction(claim)); }
+        private static void HideRecovery(Claim claim) { RecoveryTaskRegistry.Remove(RecoveryAction(claim)); }
         private static void ShowRecovery(Claim claim)
         {
             const string message = "这栋建筑的改造恢复暂未完成，进度已经保留，可点击重试恢复。";
             ModPackHud.SetStatus(message, 20f);
-            ModPackHud.SetAction2(RecoveryAction(claim), "重试建筑恢复", delegate
+            RecoveryTaskRegistry.Register(RecoveryAction(claim), "重试建筑恢复",
+                "重试恢复已保留的建筑原生状态；恢复成功后会移除这条任务。", delegate
             {
                 if (!Claims.Contains(claim)) return;
                 claim.RecoveryAttempts = 0; claim.RetryAt = 0f; claim.ReportedFailure = false;

@@ -261,14 +261,16 @@ internal static class FullAuditAdoptionLifecycleRegressionTests
                 int attempts = f.Building.StateMachine.RestoreCalls;
                 for (int i = 0; i < 20; i++) { UnityEngine.Time.unscaledTime += 2f; NetAdopt.Tick(0f); }
                 Action retry = null;
-                foreach (var action in ModPackHud.AvailableActions()) if (action.Key == "重试建筑恢复") retry = action.Value;
+                foreach (var action in RecoveryTaskRegistry.Snapshot())
+                    if (action.Label == "重试建筑恢复") retry = action.Handler;
                 bool held = attempts == 11 && f.Building.StateMachine.RestoreCalls == attempts
                     && retry != null && NetAdopt.ExportClaims().Count == 1;
                 f.Building.StateMachine.RestoreFailures = 0;
                 if (retry != null) retry();
                 NetAdopt.Tick(0f);
                 bool removed = true;
-                foreach (var action in ModPackHud.AvailableActions()) if (action.Key == "重试建筑恢复") removed = false;
+                foreach (var action in RecoveryTaskRegistry.Snapshot())
+                    if (action.Label == "重试建筑恢复") removed = false;
                 return held && removed && NetAdopt.ClaimCount == 0 && NetCoop.OwnerOfStructure(f.Building) == null;
             }
             finally { UnityEngine.Time.unscaledTime = previous; }

@@ -27,6 +27,16 @@ namespace IFZ.ModPack
         /// <summary>True when the last attempted mount found a native parent.</summary>
         public static bool Mounted { get; private set; }
         internal static object CurrentMenu { get { return Resolve() ? _lastMenu : null; } }
+        internal static bool PauseMenuVisible
+        {
+            get
+            {
+                object menu = CurrentMenu;
+                object visible = GameBridge.Member(menu, "panelToShow");
+                return menu != null && visible != null
+                    && !Equals(GameBridge.Member(visible, "activeInHierarchy"), false);
+            }
+        }
 
         internal static bool MainMenuActive()
         {
@@ -154,6 +164,28 @@ namespace IFZ.ModPack
             catch (Exception e)
             {
                 ModPackLog.Warn("native mount failed: " + e.Message);
+                return false;
+            }
+        }
+
+        internal static bool MountUnder(object rootTransform, MethodInfo setParent, object parent, object owner,
+                                        out object mountedOwner)
+        {
+            mountedOwner = null;
+            Mounted = false;
+            if (!Alive(rootTransform) || setParent == null || !Alive(parent)) return false;
+            try
+            {
+                setParent.Invoke(rootTransform, new object[] { parent, false });
+                MethodInfo last = rootTransform.GetType().GetMethod("SetAsLastSibling");
+                if (last != null) last.Invoke(rootTransform, null);
+                mountedOwner = owner ?? parent;
+                Mounted = true;
+                return true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("native child mount failed: " + e.Message);
                 return false;
             }
         }

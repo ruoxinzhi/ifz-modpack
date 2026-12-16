@@ -13,6 +13,7 @@ namespace IFZ.ModPack
             NetEvents.OnItem -= ReceiveRoomEvent;
             NetEvents.OnItem += ReceiveRoomEvent;
             GameplayPresentation.Apply(config);
+            NativeWeatherPanel.Apply();
             _ownsMenu = config.Multiplayer == null || !config.Multiplayer.Enabled;
             if (_ownsMenu) NetMenus.Apply();
             NetMenus.SessionActive = () => NetPatches.SessionActive;
@@ -24,22 +25,29 @@ namespace IFZ.ModPack
             NetMenus.CommandPending = NetPatches.HasPendingCommand;
             NetMenus.RepairColony = () => NetPatches.SubmitGameplayAction(null, 2);
             NetMenus.ConnectionStage = NetPatches.ConnectionStageLine;
-            NetMenus.ShowModActions = () => { if (!ModActionHub.Show()) NetMenus.ActionFailed = true; };
             NativeGameplayModule.Apply();
             NativeGameplayModule.SquadSummary = GameplayPresentation.SquadSummary;
             NativeGameplayModule.SquadPreview = GameplayPresentation.SquadPreview;
-            NativeGameplayModule.SubmitSquad = (target, action) => NetPatches.SubmitGameplayAction(target, action == "mine" ? (byte)1 : (byte)0);
             NativeGameplayModule.OpenColony = NetMenus.OpenColony;
             NativeGameplayModule.Repair = NetMenus.RepairColony;
             NativeGameplayModule.CanSubmit = () => (NetPatches.WorldAuthority || NetPatches.GuestCommandsReady)
-                && !NetPatches.HasPendingCommand(NetCmd.GameplayAction);
+                && !NetPatches.HasPendingCommand(NetCmd.GameplayAction)
+                && !NetPatches.HasPendingCommand(NetCmd.GameplayPlacement);
             NativeGameplayModule.CanControl = CanControl;
+            NativeGameplayPlacement.CanControl = CanControl;
+            NativeGameplayPlacement.IsWorldCursor = IsWorldCursor;
+            NativeGameplayPlacement.HasActiveDecoyFor = GameplayPresentation.DecoyActiveFor;
+            NativeGameplayPlacement.CanSubmit = NativeGameplayModule.CanSubmit;
+            NativeGameplayPlacement.Submit = NetPatches.SubmitGameplayPlacement;
+            NativeGameplayPlacement.CancelDecoy = target => NetPatches.SubmitGameplayAction(target, 0);
             GameplayPresentation.RequestPerson = NetPatches.RequestPersonDetails;
             GameplayPresentation.NotificationSink = Notice;
             NativeMessageEntry.Unread = NetMenus.UnreadCount;
             NativeMessageEntry.OpenMessages = NetMenus.OpenMessages;
             NativeMessageEntry.OpenChat = NetMenus.OpenChat;
-            NativeMessageEntry.OpenColony = NetMenus.OpenColony;
+            NativeMessageEntry.OpenMessagesInGame = NetMenus.OpenMessagesInGame;
+            NativeMessageEntry.OpenChatInGame = NetMenus.OpenChatInGame;
+            NativeMessageEntry.OpenColony = NetMenus.OpenColonyInGame;
             NativeMessageEntry.InRoom = () => NetPatches.SessionActive;
             NativeMessageEntry.Apply();
         }
@@ -51,6 +59,17 @@ namespace IFZ.ModPack
                 return GameBridge.IsPlayer(target) || Equals(GameBridge.Member(target, "IsClaimedByPlayer"), true);
             string owner = NetCoop.OwnerOfGroup(target) ?? NetCoop.OwnerOfStructure(target);
             return owner != null && owner == NetPatches.CurrentSeat;
+        }
+
+        private static bool IsWorldCursor(object cursor)
+        {
+            if (cursor == null) return false;
+            Type gameCursor = ReflectionUtil.FindType("GameInput.DefaultGameCursor");
+            Type squadCursor = ReflectionUtil.FindType("Gameplay.Units.Cursors.SquadCursor");
+            Type weaponCursor = ReflectionUtil.FindType("Gameplay.Units.Cursors.SquadWeaponCursor");
+            return gameCursor != null && gameCursor.IsInstanceOfType(cursor)
+                || squadCursor != null && squadCursor.IsInstanceOfType(cursor)
+                || weaponCursor != null && weaponCursor.IsInstanceOfType(cursor);
         }
 
         internal static void Notice(string title, string body)
@@ -68,6 +87,7 @@ namespace IFZ.ModPack
         internal static void Tick()
         {
             if (!_enabled) return;
+            EnvironmentModel.Refresh(false);
             GameplayPresentation.Tick(Time.unscaledDeltaTime);
             NativeGameplayModule.Tick();
             NativeMessageEntry.Tick();
@@ -77,7 +97,8 @@ namespace IFZ.ModPack
         {
             _enabled = false;
             NetEvents.OnItem -= ReceiveRoomEvent;
-            NativeGameplayModule.RemoveAll(); NativeMessageEntry.RemoveAll(); GameplayPresentation.RemoveAll();
+            NativeGameplayModule.RemoveAll(); NativeMessageEntry.RemoveAll();
+            NativeWeatherPanel.RemoveAll(); GameplayPresentation.RemoveAll();
             if (_ownsMenu) NetMenus.RemoveAll();
             _ownsMenu = false;
             GameplayPresentation.NotificationSink = null; GameplayPresentation.RequestPerson = null;

@@ -547,18 +547,19 @@ namespace IFZ.ModPack
             foreach (RewardPayment payment in PendingRewards) if (payment.Attempts >= RewardAttempts) { stopped = true; break; }
             if (!stopped)
             {
-                if (_rewardActionShown) ModPackHud.HideAction2(RewardAction);
+                if (_rewardActionShown) RecoveryTaskRegistry.Remove(RewardAction);
                 _rewardActionShown = false; return;
             }
             if (_rewardActionShown) return;
             _rewardActionShown = true;
             int generation = _rewardGeneration;
             ModPackHud.SetStatus("补给暂未到账，记录已保留，可点击重试补给发放。", 20f);
-            ModPackHud.SetAction2(RewardAction, "重试补给发放", delegate
+            RecoveryTaskRegistry.Register(RewardAction, "重试补给发放",
+                "重试向仍未到账的玩家发放已记录的补给。", delegate
             {
                 if (generation != _rewardGeneration) return;
                 foreach (RewardPayment payment in PendingRewards) { payment.Attempts = 0; payment.RetryAt = 0f; }
-                _rewardActionShown = false; ModPackHud.HideAction2(RewardAction); MarkDirty(); RetryRewards();
+                _rewardActionShown = false; RecoveryTaskRegistry.Remove(RewardAction); MarkDirty(); RetryRewards();
             });
         }
 
@@ -602,7 +603,7 @@ namespace IFZ.ModPack
         {
             RewardBatches.Clear(); PendingRewards.Clear(); _rewardCursor = 0; _rewardGeneration++;
             _rewardActionShown = false;
-            ModPackHud.HideAction2(RewardAction);
+            RecoveryTaskRegistry.Remove(RewardAction);
         }
 
         /// <summary>

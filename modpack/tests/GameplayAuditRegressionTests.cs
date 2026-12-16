@@ -22,7 +22,6 @@ public static class GameplayAuditRegressionTests
         BackgroundUnitySafetyRegressionTests.Run(check);
         PatchStateReloadRegressionTests.Run(check);
         DecisionRecoveryRegressionTests.Run(check);
-        DecoyActionAuthorityRegressionTests.Run(check);
         NetworkLatencyRegressionTests.Run(check);
         MultiRoomRegressionTests.Run(check);
         GuestFlowRegressionTests.Run(check);
@@ -213,17 +212,6 @@ public static class GameplayAuditRegressionTests
             whilePaused == 0 && afterResume == 1 && detonations == 1,
             "paused=" + whilePaused + " resumed=" + afterResume + " detonations=" + detonations);
         MinefieldControl.Reset();
-
-        ModPackHud.RemoveAll();
-        ModPackHud.SetAction2("repair", "一键维修", delegate { });
-        ModPackHud.SetAction2("minefield", "布地雷", delegate { });
-        MethodInfo hideRepair = typeof(ModPackHud).GetMethod("HideAction2", new[] { typeof(string) });
-        if (hideRepair != null) hideRepair.Invoke(null, new object[] { "repair" });
-        List<KeyValuePair<string, Action>> remainingActions = ModPackHud.AvailableActions();
-        check("Audit 8 hiding repair leaves the independent mine action available",
-            hideRepair != null && remainingActions.Count == 1 && remainingActions[0].Key == "布地雷",
-            "hideByLabel=" + (hideRepair != null) + " actions=" + remainingActions.Count);
-        ModPackHud.RemoveAll();
 
         BaseDamageControl.Reset();
         var worldStructures = new List<object> { new object(), new object(), new object(), new object() };

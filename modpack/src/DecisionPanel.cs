@@ -402,9 +402,11 @@ namespace IFZ.ModPack
             Decision failed = _current;
             Action retry = delegate { if (_current == failed) RetryCurrent(); };
             Action close = delegate { if (_current == failed) DismissUnavailable(); };
-            ModPackHud.SetAction2(RetryAction, "重试打开决定", retry);
-            ModPackHud.SetAction2(CloseAction, "关闭未显示的决定", close);
-            const string message = "决定窗口未能打开。可从 Esc → 殖民地与联机 → Mod 操作重试或关闭提示。";
+            RecoveryTaskRegistry.Register(RetryAction, "重试打开决定",
+                "重新尝试打开当前决定窗口；成功后可按原生按钮作答。", retry);
+            RecoveryTaskRegistry.Register(CloseAction, "关闭未显示的决定",
+                "关闭这条未显示的决定，并按决定的取消规则结算。", close);
+            const string message = "决定窗口未能打开。可在游戏内消息页重试或关闭提示。";
             ModPackHud.SetStatus(message, 20f);
             NetPatches.PushNotice(message, 8f);
             if (!NetHeadquarters.Selecting)
@@ -446,8 +448,8 @@ namespace IFZ.ModPack
             _recoveryCanvas = null;
             _nativeUnavailable = _recoveryShowing = false;
             _nativeRetryAt = 0f; _nativeTries = 0;
-            ModPackHud.HideAction2(RetryAction);
-            ModPackHud.HideAction2(CloseAction);
+            RecoveryTaskRegistry.Remove(RetryAction);
+            RecoveryTaskRegistry.Remove(CloseAction);
         }
 
         /// <summary>Use the separate native HQ window when the shared popup is unavailable.</summary>

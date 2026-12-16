@@ -66,8 +66,6 @@ namespace IFZ.ModPack
         public static Func<string> IdentityCode;
         public static Action ShowDiag;
         public static Action RunSelfTest;
-        /// <summary>Esc 菜单里的「Mod 操作」入口，交给官方弹窗呈现动作按钮。</summary>
-        public static Action ShowModActions;
         public static Action TideUp;
         public static Action TideDown;
         /// <summary>Set the chosen player's relation to peace (true) or war (false).</summary>
@@ -195,7 +193,8 @@ namespace IFZ.ModPack
         private static object _roomGroup;
         private static bool _roomInputSuppressed;
         private static object _pauseMount;
-        private static bool _nativeEscapeHook, _nativeChildEscapeHook, _titleEscapeHook;
+        private static bool _nativeEscapeHook, _nativeChildEscapeHook, _nativeGameplayEscapeHook, _titleEscapeHook;
+        private static int _gameplayEscapeConsumedFrame = -1;
         private static object _pendingClone, _pendingPanel;
         private static object _placedClone, _entryMenu;
         private static object _pendingAnchor;
@@ -248,6 +247,14 @@ namespace IFZ.ModPack
                         .GetMethod("NativeChildEscapePrefix", BindingFlags.Public | BindingFlags.Static)), null);
                     _nativeChildEscapeHook = true;
                 }
+                Type switcherType = ReflectionUtil.FindType("Controllers.EscMenuSwitcher");
+                MethodInfo switchToEsc = switcherType?.GetMethod("SwitchToEscMenu", BindingFlags.Public | BindingFlags.Instance);
+                if (switchToEsc != null)
+                {
+                    Harmony.Patch(switchToEsc, new HarmonyMethod(typeof(NetMenus)
+                        .GetMethod("GameplayEscapePrefix", BindingFlags.Public | BindingFlags.Static)), null);
+                    _nativeGameplayEscapeHook = true;
+                }
                 Type pauseKeyboard = ReflectionUtil.FindType("GameInput.EscMenuKeyboardController");
                 MethodInfo keyboardUpdate = pauseKeyboard?.GetMethod("KeyboardUpdate", Type.EmptyTypes);
                 if (keyboardUpdate != null)
@@ -281,7 +288,8 @@ namespace IFZ.ModPack
             ResetRoom();
             DropClone();
             _fontAsset = null;
-            _nativeEscapeHook = _nativeChildEscapeHook = _titleEscapeHook = false;
+            _nativeEscapeHook = _nativeChildEscapeHook = _nativeGameplayEscapeHook = _titleEscapeHook = false;
+            _gameplayEscapeConsumedFrame = -1;
             _chatRefreshWarned = false;
             _injectClock = _openClock = _refreshClock = 0f;
             _builtForLive = false;
@@ -329,6 +337,33 @@ namespace IFZ.ModPack
             if (!ReferenceEquals(_pauseMount, __instance) || !PanelOpen) return true;
             DismissTopPage();
             return false;
+        }
+
+        public static bool GameplayEscapePrefix()
+        {
+            if (_gameplayEscapeConsumedFrame == UnityEngine.Time.frameCount) return false;
+            if (NativeGameplayPlacement.Active)
+            {
+                NativeGameplayPlacement.Cancel("已取消放置。");
+                ConsumeGameplayEscape();
+                return false;
+            }
+            if (NativeGameplayPlacement.EscapeConsumedThisFrame)
+            {
+                ConsumeGameplayEscape();
+                return false;
+            }
+            if (!PanelOpen || !_mountedInNative || _pauseMount != null || !ManagementMountRequestedInGame()) return true;
+            ConsumeGameplayEscape();
+            if (_managementView == 0 && _tab == 4) BackFromManagement();
+            else Close();
+            return false;
+        }
+
+        private static void ConsumeGameplayEscape()
+        {
+            _gameplayEscapeConsumedFrame = UnityEngine.Time.frameCount;
+            _gameplayCanvasRequested = false;
         }
 
         public static bool TitleEscapePrefix()
@@ -795,6 +830,13 @@ namespace IFZ.ModPack
             _openRevision++;
             bool live = IsSessionLive();
             bool connecting = ConnectionPending != null && ConnectionPending();
+            bool gameView = ManagementMountInGame();
+            object gameParent = gameView ? NativeMessageEntry.ManagementMountParent : null;
+            if (gameView && !NativeMount.Alive(gameParent))
+            {
+                NetPatches.PushNotice("游戏消息界面尚未就绪，请稍后重试。", 8f);
+                return;
+            }
             if (!live || connecting) _tab = 0;
             if (!live && !connecting && _managementView == 0) _managementView = 1;
             // A scene change destroys the root while its C# reference stays non-null.
@@ -803,7 +845,7 @@ namespace IFZ.ModPack
             if (_root != null)
             {
                 // A retained title progress view must never become a hidden gameplay page.
-                object owner = NativeMount.CurrentMenu;
+                object owner = CurrentMountOwner();
                 if (_builtForLive == live && _builtForConnecting == connecting && ReferenceEquals(owner, _mountedMenu))
                 {
                     SetActive(_root, true);
@@ -834,7 +876,12 @@ namespace IFZ.ModPack
                 _roomGroup = null;
                 _roomInputSuppressed = false;
                 _panelTextScale = 1f;
-                _mountedInNative = NativeMount.Mount(GetTransform(_root), _setParent, out object mountedMenu);
+                object mountedMenu;
+                if (gameView)
+                    _mountedInNative = NativeMount.MountUnder(GetTransform(_root), _setParent,
+                        gameParent, NativeMessageEntry.ManagementMountOwner, out mountedMenu);
+                else
+                    _mountedInNative = NativeMount.Mount(GetTransform(_root), _setParent, out mountedMenu);
                 _mountedMenu = mountedMenu;
                 _pauseMount = mountedMenu != null && _menuType != null && _menuType.IsInstanceOfType(mountedMenu) ? mountedMenu : null;
                 if (!_mountedInNative)
@@ -849,13 +896,16 @@ namespace IFZ.ModPack
                 RefreshPopupOcclusion();
 
                 RectStretch(_root);
-                object dim = NewGo("Dim", _root);
-                RectStretch(dim);
-                if (_imageType != null)
+                if (!gameView)
                 {
-                    object shade = Add(dim, _imageType);
-                    if (!NativeSkin.SkinBackdrop(shade)) SetColor(shade, "color", 0f, 0f, 0f, .77f);
-                    Set(shade, "raycastTarget", true);
+                    object dim = NewGo("Dim", _root);
+                    RectStretch(dim);
+                    if (_imageType != null)
+                    {
+                        object shade = Add(dim, _imageType);
+                        if (!NativeSkin.SkinBackdrop(shade)) SetColor(shade, "color", 0f, 0f, 0f, .77f);
+                        Set(shade, "raycastTarget", true);
+                    }
                 }
                 object panel = NewGo("Panel", _root);
                 _panel = panel;
@@ -897,6 +947,58 @@ namespace IFZ.ModPack
                 _mountedInNative = false;
                 MenuUnavailable(connecting);
             }
+        }
+
+        private static bool ManagementMountRequestedInGame()
+        { return _gameplayCanvasRequested; }
+
+        private static bool ManagementMountInGame()
+        { return ManagementMountRequestedInGame(); }
+
+        internal static void OpenMessagesInGame()
+        {
+            if (DecisionPanel.InputBlocked) return;
+            if (!NativeMessageEntry.ManagementMountReady)
+            {
+                NetPatches.PushNotice("游戏消息界面尚未就绪，请稍后重试。", 8f);
+                return;
+            }
+            _gameplayCanvasRequested = true;
+            _managementView = 2;
+            Open();
+        }
+
+        internal static void OpenColonyInGame()
+        {
+            if (DecisionPanel.InputBlocked) return;
+            if (!NativeMessageEntry.ManagementMountReady)
+            {
+                NetPatches.PushNotice("游戏信息界面尚未就绪，请稍后重试。", 8f);
+                return;
+            }
+            _gameplayCanvasRequested = true;
+            _managementView = 1;
+            Open();
+        }
+
+        internal static void OpenChatInGame()
+        {
+            if (DecisionPanel.InputBlocked) return;
+            if (!IsSessionLive()) { OpenMessagesInGame(); return; }
+            if (!NativeMessageEntry.ManagementMountReady)
+            {
+                NetPatches.PushNotice("游戏聊天界面尚未就绪，请稍后重试。", 8f);
+                return;
+            }
+            _gameplayCanvasRequested = true;
+            _managementView = 0; _tab = 4; Open();
+        }
+
+        private static object CurrentMountOwner()
+        {
+            return ManagementMountInGame() && NativeMessageEntry.ManagementMountParent != null
+                ? NativeMessageEntry.ManagementMountOwner
+                : NativeMount.CurrentMenu;
         }
 
         private static int _tab;
@@ -961,10 +1063,9 @@ namespace IFZ.ModPack
 
         private static void BuildFooter(object panel)
         {
-            Button(panel, "Mod 操作", -306, -336, 152, 44, WithClosedPanel(ShowModActions));
-            _colonyButton = Button(panel, "殖民地", -152, -336, 132, 44, OpenColony);
+            _colonyButton = Button(panel, "殖民地", -228, -336, 156, 44, OpenColonyOnCurrentCanvas);
             object unread;
-            _messagesButton = Control(panel, "消息", 8, -336, 172, 44, 15, OpenMessages, false, out unread);
+            _messagesButton = Control(panel, "消息", -34, -336, 172, 44, 15, OpenMessagesOnCurrentCanvas, false, out unread);
             _messagesButtonLabel = unread;
             Button(panel, "返回", 318, -336, 128, 44, BackFromManagement);
         }
@@ -1668,8 +1769,7 @@ namespace IFZ.ModPack
         {
             bool solo = !_builtForLive && !_builtForConnecting;
             SetText(_roleLabel, solo ? "单人游戏" : IsHost() ? "房主" : "客机");
-            if (solo) SetText(_statusLabel, "第 " + GameBridge.Day + " 天"
-                + (EnvironmentModel.Valid ? " · 气温 " + EnvironmentModel.Temperature.ToString("0.0") + " °C" : ""));
+            if (solo) SetText(_statusLabel, "第 " + GameBridge.Day + " 天");
             else RefreshLine(_statusLabel, StatusLine, 15, 44f, 764f, _builtForConnecting ? "正在连接房主" : "");
             RefreshFeedback();
             RefreshManagement();
@@ -1832,6 +1932,7 @@ namespace IFZ.ModPack
             RememberChatDraft();
             CancelManagementEdit();
             DeactivateManagementInputs();
+            _gameplayCanvasRequested = false;
             if (_root == null) return;
             SetActive(_root, false);
         }
@@ -1844,12 +1945,19 @@ namespace IFZ.ModPack
             RefreshPopupOcclusion();
             if (blocked) return;
             if (_managementEdit != null) TickManagementEdit();
-            if (_mountedInNative && (_pauseMount != null ? _nativeEscapeHook || _nativeChildEscapeHook : _titleEscapeHook)) return;
+            bool nativeOwnsEscape = _pauseMount != null
+                ? _nativeEscapeHook || _nativeChildEscapeHook
+                : _menuType != null && _menuType.IsInstanceOfType(_mountedMenu) && _titleEscapeHook;
+            if (_mountedInNative && nativeOwnsEscape) return;
             _openClock += UnityEngine.Time.unscaledDeltaTime;
             if (_openClock < 0.2f) return;
             try
             {
-                if (UnityEngine.Input.GetKeyDown(UnityEngine.KeyCode.Escape)) DismissTopPage();
+                if (UnityEngine.Input.GetKeyDown(UnityEngine.KeyCode.Escape))
+                {
+                    if (ManagementMountRequestedInGame()) ConsumeGameplayEscape();
+                    DismissTopPage();
+                }
             }
             catch (Exception) { }
         }

@@ -519,7 +519,6 @@ namespace IFZ.ModPack
                                 + result.Summary);
                 ShowSelfTestResult();
             };
-            NetMenus.ShowModActions = delegate { if (!ModActionHub.Show()) NetMenus.ActionFailed = true; };
             NetMenus.TideUp = delegate
             {
                 if (_hosting) { if (NativeSaveBlocked()) Refuse("房主正在存档，暂时不能改变世界状态"); else NetPact.SetTide(NetPact.Tide + _s.TideStep); }
@@ -1189,7 +1188,7 @@ namespace IFZ.ModPack
         /// <summary>
         /// One-shot hint for the decoy verb. It used to say "Alt+D", then pointed at a
         /// self-drawn HUD button that no longer exists. It now names the official
-        /// Esc → 殖民地与联机 → Mod 操作 path so the hint matches what the player can click.
+        /// Keep the native squad panel as the first path so the hint matches the current player flow.
         /// </summary>
         private static void DecoyHintTick()
         {
@@ -1202,7 +1201,7 @@ namespace IFZ.ModPack
                     if (GameBridge.Day < 2) return;      // give them time to train a squad
                     _decoyHinted = true;
                     _decoyHintAt = now + 45f;
-                    ModPackHud.SetDecoyLine("选中小队后，Esc → 殖民地与联机 → Mod 操作 → 布诱饵");
+                    ModPackHud.SetDecoyLine("选中小队后，在小队面板点击诱饵并在地图上放置");
                     return;
                 }
                 if (DecoyControl.Active) { _decoyHintAt = -1f; return; }
@@ -1767,7 +1766,8 @@ namespace IFZ.ModPack
             return kind == NetCmd.Trade || kind == NetCmd.TradeDecision || kind == NetCmd.Contribute
                 || kind == NetCmd.Gift || kind == NetCmd.TruceSeat || kind == NetCmd.OfferAlliance
                 || kind == NetCmd.AcceptAlliance || kind == NetCmd.LeaveAlliance || kind == NetCmd.RecallConvoy
-                || kind == NetCmd.GameplayAction || kind == NetCmd.FactionDecision || kind == NetCmd.InspectPerson;
+                || kind == NetCmd.GameplayAction || kind == NetCmd.GameplayPlacement
+                || kind == NetCmd.FactionDecision || kind == NetCmd.InspectPerson;
         }
 
         private static bool SameCommand(byte[] left, byte[] right)
@@ -1851,6 +1851,28 @@ namespace IFZ.ModPack
             IssueWithFeedback(NetCmd.EncGameplayAction(action, handle, NextId()), "殖民地操作已处理。", false);
         }
 
+        internal static void SubmitGameplayPlacement(object group, byte action, Vector3 position)
+        {
+            if (action > 1 || !GameplayPlacementMap.Contains(position))
+            { Refuse("放置位置无效或超出地图范围。"); return; }
+            if (WorldAuthority)
+            {
+                Vector3 ground;
+                if (!GameplayPlacementMap.TrySampleGroundForPlacement(position, out ground))
+                { Refuse("无法读取地图地形高度，放置未执行。", 8f); return; }
+                string owner = SessionActive ? _mySeat : GameplayColonies.LocalOwner;
+                string refusal = GameplayPresentation.ExecuteSquadPlacement(owner, group, action, ground);
+                NetMenus.ActionFailed = refusal != null;
+                return;
+            }
+            if (HasPendingCommand(NetCmd.GameplayPlacement))
+            { Refuse("地图放置命令正在等待房主确认。"); return; }
+            int handle = _hosting ? NetHost.HandleOf(group) : NetGroups.HandleOf(group);
+            if (handle <= 0) { Refuse("小队身份尚未同步，请稍后重试。"); return; }
+            IssueWithFeedback(NetCmd.EncGameplayPlacement(action, handle, position, NextId()),
+                "地图放置命令已提交。", false);
+        }
+
         private static string CommandConfirmation(NetMessage cmd)
         {
             if (cmd == null || cmd.Payload == null || cmd.Payload.Length < 3) return null;
@@ -1876,6 +1898,7 @@ namespace IFZ.ModPack
                 case NetCmd.ClaimBase: return "总部已确认，正在同步你的基地。";
                 case NetCmd.FactionDecision: return "派系答复已处理。";
                 case NetCmd.GameplayAction: return "殖民地操作已处理。";
+                case NetCmd.GameplayPlacement: return "地图放置命令已提交。";
                 case NetCmd.Gift: return NetRegions.Friendly(r.Text()) + "已送出。";
                 default: return null;
             }
@@ -3541,7 +3564,7 @@ namespace IFZ.ModPack
                 NetMessage result;
                 NetTradeConsent.OfferSnapshot tradeOffer = DecisionOffer(m, owner);
                 NetCoop.Enter(owner);
-                try { result = NetCmd.Execute(m, BuildEnv()); }
+                try { result = NetCmd.Execute(m, BuildEnv(_hosting)); }
                 finally { NetCoop.Exit(); }
                 NotifyTradeDecision(tradeOffer, m, result);
                 byte kind = NetCmd.KindOf(m.Payload);
@@ -3564,7 +3587,8 @@ namespace IFZ.ModPack
                         if (person != null) s.SendTo(person);
                     }
                 }
-                if (kind == NetCmd.GameplayAction) NetGameplay.Send(s, owner, true);
+                if (kind == NetCmd.GameplayAction || kind == NetCmd.GameplayPlacement)
+                    NetGameplay.Send(s, owner, true);
                 if (kind == NetCmd.FactionDecision) NetGameplay.Send(s, owner, true);
             };
             s.OnCmdResult += delegate(NetMessage m)
@@ -4276,6 +4300,15 @@ namespace IFZ.ModPack
                 {
                     return action == 2 ? GameplayPresentation.ExecuteRepair(NetCoop.CurrentOwner)
                         : GameplayPresentation.ExecuteSquad(NetCoop.CurrentOwner, target, action);
+                },
+                GameplayPlacement = delegate(byte action, object target, Vector3 position)
+                {
+                    if (!WorldAuthority) return "只有房主能执行地图放置命令。";
+                    Vector3 ground;
+                    if (!GameplayPlacementMap.TrySampleGroundForPlacement(position, out ground))
+                        return "无法读取地图地形高度，放置未执行。";
+                    return GameplayPresentation.ExecuteSquadPlacement(NetCoop.CurrentOwner, target, action,
+                        ground);
                 },
                 ResolveGroup = delegate(int handle) { return NetHost.GroupByHandle(handle); },
                 GroundMove = NetWorld.MoveGround,

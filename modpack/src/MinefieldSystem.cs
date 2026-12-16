@@ -164,7 +164,6 @@ namespace IFZ.ModPack
         private static FieldInfo _fDelay, _fDuration, _fRadius, _fDamage;
         private static bool _warnedVfx;
         private static float _nextTick;
-        private static bool _actionOwned;
 
         public static bool Applied { get; private set; }
         public static bool VfxBound { get; private set; }
@@ -177,8 +176,6 @@ namespace IFZ.ModPack
             _explosionsController = null;
             _applierInstance = null;
             VfxBound = false;
-            ModPackHud.HideAction2("minefield");
-            _actionOwned = false;
         }
 
         public static int Apply(ModPackConfig cfg)
@@ -297,7 +294,6 @@ namespace IFZ.ModPack
         public static void Tick()
         {
             if (!Applied) return;
-            PresentPlacement();
             if (GameBridge.Paused) return;
             float now = GameBridge.Now;
             if (now < _nextTick) return;
@@ -305,68 +301,10 @@ namespace IFZ.ModPack
             int blown = MinefieldControl.Tick(now, GameBridge.Paused);
             if (blown > 0)
             {
-                PresentPlacement();
                 ModPackHud.SetStatus("地雷响了 · 累计炸倒 " + MinefieldControl.Kills, 4f);
                 ModPackLog.Info("mine detonated x" + blown + " | total=" + MinefieldControl.Detonations
                                 + " kills=" + MinefieldControl.Kills);
             }
-        }
-
-        /// <summary>按当前小队选择更新官方操作菜单中的独立布雷入口。</summary>
-        public static void PresentPlacement()
-        {
-            if (!Applied) return;
-            if (MinefieldControl.Mines.Count >= MinefieldControl.MaxMines)
-            {
-                if (_actionOwned) { ModPackHud.HideAction2("minefield"); _actionOwned = false; }
-                return;
-            }
-            if (SelectedSquadPosition() == null)
-            {
-                if (_actionOwned) { ModPackHud.HideAction2("minefield"); _actionOwned = false; }
-                return;
-            }
-            ModPackHud.SetAction2("minefield", "布地雷（剩 " + (MinefieldControl.MaxMines - MinefieldControl.Mines.Count) + "）", ClickPlace);
-            _actionOwned = true;
-        }
-
-        private static void ClickPlace()
-        {
-            if (!Applied || !NetPatches.WorldAuthority) return;
-            GameplayPresentation.ExecuteSquad(GameplayColonies.LocalOwner, SelectedSquad(), 1);
-            PresentPlacement();
-        }
-
-        private static object SelectedSquad()
-        {
-            object controller = GameBridge.Resolve("Gameplay.Units.SquadsController");
-            IEnumerable selected = GameBridge.Member(controller, "SelectedSquads") as IEnumerable;
-            if (selected != null) foreach (object squad in selected) if (squad != null) return squad;
-            return null;
-        }
-
-        private static Vector3? SelectedSquadPosition()
-        {
-            try
-            {
-                object controller = GameBridge.Resolve("Gameplay.Units.SquadsController");
-                if (controller == null) return null;
-                PropertyInfo selected = controller.GetType().GetProperty("SelectedSquads",
-                    BindingFlags.Public | BindingFlags.Instance);
-                IEnumerable list = selected == null ? null : selected.GetValue(controller, null) as IEnumerable;
-                if (list == null) return null;
-                foreach (object squad in list)
-                {
-                    if (squad == null) continue;
-                    PropertyInfo p = squad.GetType().GetProperty("Position",
-                        BindingFlags.Public | BindingFlags.Instance);
-                    if (p != null) return (Vector3)p.GetValue(squad, null);
-                    UnityEngine.Component c = squad as UnityEngine.Component;
-                    if (c != null) return c.transform.position;
-                }
-            }
-            catch (Exception) { }
-            return null;
         }
 
         private static List<object> GroupsNear(Vector3 center, float radius)
@@ -474,8 +412,6 @@ namespace IFZ.ModPack
         {
             Applied = false;
             VfxBound = false;
-            ModPackHud.HideAction2("minefield");
-            _actionOwned = false;
             _warnedVfx = false;
             _nextTick = 0f;
             _groupsProp = null;

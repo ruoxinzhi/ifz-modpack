@@ -16,8 +16,40 @@ namespace IFZ.ModPack
 
         public static Func<int> Unread;
         public static Action OpenMessages, OpenChat;
+        internal static Action OpenMessagesInGame, OpenChatInGame;
         internal static Action OpenColony;
         internal static Func<bool> InRoom;
+
+        internal static object ManagementMountOwner
+        { get { return NativeMount.Alive(_transmission) ? _transmission : null; } }
+
+        internal static bool ManagementMountReady
+        { get { return _applied && ManagementMountParent != null; } }
+
+        internal static object ManagementMountParent
+        {
+            get
+            {
+                if (!NativeMount.Alive(_radio) || !NativeMount.Alive(_flow == null ? null : _flow.Root)) return null;
+                try
+                {
+                    Type canvasType = ReflectionUtil.FindType("UnityEngine.Canvas");
+                    object radioTransform = GameBridge.Member(_radio, "transform");
+                    MethodInfo getParent = canvasType == null || radioTransform == null ? null : radioTransform.GetType().GetMethod(
+                        "GetComponentInParent", new[] { typeof(Type) });
+                    object canvas = getParent == null ? null : getParent.Invoke(radioTransform, new object[] { canvasType });
+                    object root = GameBridge.Member(canvas, "rootCanvas") ?? canvas;
+                    object transform = GameBridge.Member(root, "transform")
+                        ?? GameBridge.Member(GameBridge.Member(root, "gameObject"), "transform");
+                    return NativeMount.Alive(transform) ? transform : null;
+                }
+                catch (Exception e)
+                {
+                    ModPackLog.VerboseInfo("native message canvas: " + ModPackLog.Detail(e));
+                    return null;
+                }
+            }
+        }
 
         public static int Apply()
         {
@@ -65,12 +97,12 @@ namespace IFZ.ModPack
         private static void Open(bool secondary)
         {
             if (!Interactable()) return;
-            Action action = OpenMessages;
+            Action action = OpenMessagesInGame ?? OpenMessages;
             if (secondary)
             {
                 object pressed = NativeButtonState.TakePointerTarget(_chat);
                 if (_showingChat != (InRoom == null || InRoom()) || pressed != null && !Equals(pressed, _showingChat)) return;
-                action = _showingChat ? OpenChat : OpenColony;
+                action = _showingChat ? (OpenChatInGame ?? OpenChat) : OpenColony;
             }
             if (action == null) return;
             if (!secondary) _noticeUntil = 0f;
@@ -203,7 +235,7 @@ namespace IFZ.ModPack
         public static void RemoveAll()
         {
             _applied = false; Retire();
-            Unread = null; OpenMessages = OpenChat = OpenColony = null; InRoom = null;
+            Unread = null; OpenMessages = OpenChat = OpenMessagesInGame = OpenChatInGame = OpenColony = null; InRoom = null;
             _noticeTitle = _noticeBody = null; _noticeUntil = _refreshAt = 0f; _failures = 0;
         }
     }

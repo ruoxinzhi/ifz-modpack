@@ -80,7 +80,6 @@ internal static class UiConsolidationRegressionTests
             NetMenus.StatusLine = () => "已连接";
             string tradeTarget = null;
             NetMenus.SelectTradeTarget = owner => tradeTarget = owner;
-            NetMenus.ShowModActions = () => { if (!ModActionHub.Show()) NetMenus.ActionFailed = true; };
             NetMenus.Kick = _ => { }; NetMenus.Ban = _ => { };
             NetMenus.OfferAlliance = _ => { }; NetMenus.SetTruceWith = (_, __) => { };
             Set("_bound", true); Set("_root", null); Set("_tab", 0);
@@ -157,10 +156,10 @@ internal static class UiConsolidationRegressionTests
             try
             {
                 pending.SetValue(null, null);
-                Click("Mod 操作");
+                NetMenus.OpenMessages();
                 check("UI consolidation: empty Mod actions keep the current page and show an inline reason",
-                    NetMenus.PanelOpen && !popup.Open && Labels().Any(l => l.text.Contains("没有可执行")),
-                    "an empty registry must not create a decision window");
+                    NetMenus.PanelOpen && !popup.Open && !Labels().Any(l => l.text == "Mod 操作"),
+                    "recovery actions are reached from the native message page");
             }
             finally { pending.SetValue(null, savedWarning); }
             MeasuredTrade(check);
