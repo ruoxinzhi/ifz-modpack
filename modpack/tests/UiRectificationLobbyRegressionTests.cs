@@ -203,6 +203,7 @@ internal static class UiRectificationLobbyRegressionTests
         port.text = "8123";
         InputFor("TitleLobby.Host.Name").text = "保留的房间草稿";
         Set(Menu, "_draft", new NetMenuConfig.Draft { Role = NetMenuConfig.RoleHost });
+        Click("TitleLobby.Host.Lan");
         string locked;
         using (var held = new FileStream(ConfigPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
             locked = MenuInject.ApplyAndClose();
@@ -222,6 +223,31 @@ internal static class UiRectificationLobbyRegressionTests
             retry == null && (int)stored["Multiplayer"]["Port"] == 8123
                 && (string)stored["Multiplayer"]["RoomName"] == "保留的房间草稿", "retry=" + retry);
         MenuInject.Show(); Set(Menu, "_titleMenu", null);
+        Click("TitleLobby.Host.Public");
+        bool published = ((NetMenuConfig.Draft)Call("TitleDraft", NetMenuConfig.RoleHost)).LobbyEnabled;
+        Call("LoadDraft");
+        check("Virtual LAN: the host mode survives save and reload and the public option still works",
+            published && (bool?)stored["Multiplayer"]["LobbyEnabled"] == false
+                && !((NetMenuConfig.Draft)Call("TitleDraft", NetMenuConfig.RoleHost)).LobbyEnabled,
+            "host mode must not reset to public on save");
+        var join = (NetMenuConfig.Draft)Call("TitleDraft", NetMenuConfig.RoleJoin);
+        Call("ReadDirectAddress", join, "127.0.0.1:17777", 7777);
+        string mappingError = MenuInject.WriteConfig(join);
+        port.text = "";
+        Call("LoadDraft");
+        check("Virtual LAN: a local forward never becomes the next listener or a prefilled dial",
+            mappingError == null && (int)JObject.Parse(File.ReadAllText(ConfigPath))["Multiplayer"]["Port"] == 17777
+                && port.text == "8123" && InputFor("TitleLobby.DirectInput").text == "", "listener=" + port.text);
+        Call("ReadDirectAddress", join, "26.1.2.3:8124", 7777);
+        string joinError = MenuInject.WriteConfig(join);
+        var host = (NetMenuConfig.Draft)Call("TitleDraft", NetMenuConfig.RoleHost);
+        Call("ReadTitleHostFields", host);
+        string hostError = MenuInject.WriteConfig(host);
+        Call("LoadDraft");
+        check("Virtual LAN: returning to host preserves the remote endpoint separately",
+            joinError == null && hostError == null && port.text == "8123"
+                && InputFor("TitleLobby.DirectInput").text == "26.1.2.3:8124", "listener=" + port.text);
+        Click("TitleLobby.Host.Public");
         string good = File.ReadAllText(ConfigPath);
         File.WriteAllText(ConfigPath, "{not-json");
         string malformed = MenuInject.WriteConfig(new NetMenuConfig.Draft());

@@ -19,7 +19,7 @@ namespace IFZ.ModPack
         public string PlayerName = "";
         /// <summary>房间名，注册到联机大厅供别人搜索；留空则用默认名。</summary>
         public string RoomName = "";
-        /// <summary>是否把房间登记到联机大厅。关掉仍可用局域网发现 / 手动 IP。</summary>
+        /// <summary>公开房间使用大厅、中转和 Steam 邀请。关闭时只使用局域网发现和 TCP 直连。</summary>
         public bool LobbyEnabled = true;
         /// <summary>大厅地址；逗号分隔多台，默认见 NetLobby.DefaultUrl（新加坡 + NobleHost）。</summary>
         public string LobbyUrl = NetLobby.DefaultUrl;
@@ -249,7 +249,7 @@ namespace IFZ.ModPack
             }
             _s = section;
             _applied = NetHost.Bind() | NetWorld.Bind();
-            SteamP2P.AcceptIncoming = delegate { return _hosting && CanAcceptHostSession(); };
+            SteamP2P.AcceptIncoming = delegate { return _hosting && _s.LobbyEnabled && CanAcceptHostSession(); };
             NetTreasury.Bind();
             NetCatalogue.Load();
             NetBuild.Bind();
@@ -642,30 +642,15 @@ namespace IFZ.ModPack
             // 里程碑挂在「你是谁」那一行：任务行和它挤在一起会溢出 540px 的容器
             // （实测两段合计 689px），而名字那一行有富余。
             NetMenus.MilestoneLine = delegate { return NetMilestone.Line(GameBridge.Day); };
-            // The room code is ip:port - the only string the join fields can dial.
-            // The old code shared a Steam id (never used to route a TCP connection) or
-            // 127.0.0.1 (loops back on the guest), so "send to a friend" could not work.
-            NetMenus.RoomCode = delegate
+            NetMenus.RoomCode = CurrentInvite;
+            NetMenus.CopyRoomCode = delegate(string displayed)
             {
-                if (!_hosting) return "";   // a guest has no room to hand out
-                // 大厅房间号优先：朋友在联机页搜这个号就能找到，不用抄 IP。
-                if (_lobbyReg != null && !string.IsNullOrEmpty(_lobbyReg.Code))
-                    return _lobbyReg.Code;
-                // No lobby lease: the relay code works even when the guest has no Steam,
-                // which a Steam id does not.
-                if (RelayReady()) return _relayCode;
-                // A Steam id is still a zero-config address. ip:port only works when the
-                // host is reachable, which most home connections are not.
-                string steamId = SteamP2P.MyId;
-                if (!string.IsNullOrEmpty(steamId)) return steamId;
-                string ip = _hostLanAddress;
-                if (string.IsNullOrEmpty(ip) || ip == "127.0.0.1") return "";
-                return ip + ":" + (_hostPort > 0 ? _hostPort : _s == null ? 7777 : _s.Port);
-            };
-            NetMenus.CopyRoomCode = delegate
-            {
-                Func<string> code = NetMenus.RoomCode;
-                string text = code == null ? "" : code();
+                string text = CurrentInvite();
+                if (displayed != text)
+                {
+                    Refuse("邀请已变化，请确认新地址后再复制。");
+                    return;
+                }
                 if (string.IsNullOrEmpty(text))
                 {
                     Refuse(_hosting ? "邀请尚未就绪，请稍后再复制。" : "请向房主获取邀请。");
@@ -1995,6 +1980,7 @@ namespace IFZ.ModPack
         private static int _hostFingerprint;
         private static int _hostCityTx, _hostCityTy, _hostCityZoom;
         private static string _hostLanAddress = "";
+        private static string _selectedInviteIp = "";
         // 中继座位：每台大厅各预留一组隧道，一条隧道只服务一个客人。
         private sealed class RelaySeat
         {
@@ -2064,7 +2050,7 @@ namespace IFZ.ModPack
             if (!NetEnding.Running) NetEnding.Reset();
             NetCoop.EnsureWorldId();
             _roomId = Guid.NewGuid().ToString("N");
-            _hostPort = _s.Port;
+            _hostPort = NetServer.Port;
             _hostFingerprint = fingerprint;
             _hostCityZoom = 0;
             int tx, ty, zoom;
@@ -2077,19 +2063,25 @@ namespace IFZ.ModPack
             _hosting = true;
             unchecked { _roomGeneration++; }
             _nativeSavesInProgress = 0;
-            NetDiscovery.StartBeacon(PlayerLabelForRoom(), _s.Port,
+            NetDiscovery.StartBeacon(PlayerLabelForRoom(), _hostPort,
                 delegate { return CityName(); },
                 delegate { return NetPeerRegistry.ActiveCount; }, NetCoop.WorldId, _roomId);
-            ModPackLog.Info("hosting on port " + _s.Port
+            ModPackLog.Info("hosting on port " + _hostPort
                             + " | seats=" + NetPeerRegistry.MaxPeers);
             Telemetry.Event("net", "host.listening", delegate(Newtonsoft.Json.Linq.JObject f)
             {
-                f["port"] = _s.Port;
+                f["port"] = _hostPort;
                 f["seats"] = NetPeerRegistry.MaxPeers;
-                f["steam"] = SteamP2P.Available;
+                f["steam"] = _s.LobbyEnabled && SteamP2P.Available;
                 f["lobby_on"] = _s.LobbyEnabled;
             });
             NetLinkStat.Reset();
+
+            if (!_s.LobbyEnabled)
+            {
+                PushNotice("局域网房间已开放，TCP 端口 " + _hostPort + "。可在房间内切换并复制组网地址。", 12f);
+                return;
+            }
 
             // 先生成中转码并按台预留座位隧道，再登记大厅：大厅要把它一起公布。
             OpenRelay();
@@ -2111,17 +2103,17 @@ namespace IFZ.ModPack
             _lobbyReg = null;
             _lobbyLeases.Clear();
             ForgetLobbyLeases(previousLeases, previousHeartbeat);
-            if (_s == null || !_hosting) return;
-            bool publish = _s.LobbyEnabled;
+            if (_s == null || !_hosting || !_s.LobbyEnabled) return;
             string name = PlayerLabelForRoom();
-            List<string> urls = publish ? MenuInject.LobbyUrls() : new List<string>();
+            List<string> urls = MenuInject.LobbyUrls();
             NetLobby.PreferResponsive(urls);
-            int generation = _roomGeneration, port = _s.Port, players = NetPeerRegistry.ActiveCount;
+            int generation = _roomGeneration, port = _hostPort > 0 ? _hostPort : _s.Port, players = NetPeerRegistry.ActiveCount;
             string city = CityName(), steam = SteamP2P.MyId, relay = RelayReady() ? _relayCode : "";
             string worldId = NetCoop.WorldId, roomId = _roomId;
             System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
-                string ip = LanAddress();
+                var routes = NetDiscovery.HostRoutes ?? NetDiscovery.ReadRoutes();
+                string ip = routes.Length > 0 ? routes[0].Ip : "";
                 NetPatches.Post(delegate
                 {
                     if (generation == _roomGeneration && _hosting) _hostLanAddress = ip;
@@ -2560,7 +2552,7 @@ namespace IFZ.ModPack
         /// </summary>
         private static void ServiceSteamAccepts()
         {
-            if (!_hosting || !SteamP2P.Available) return;
+            if (!_hosting || !_s.LobbyEnabled || !SteamP2P.Available) return;
             int guard = 0;
             SteamLink link;
             while (guard++ < 4 && CanAcceptHostSession() && (link = SteamP2P.TakePending()) != null)
@@ -2850,27 +2842,58 @@ namespace IFZ.ModPack
             catch (Exception) { return null; }
         }
 
-        /// <summary>
-        /// First usable local IPv4 for LAN invitations when no other route is ready.
-        /// </summary>
-        private static string LanAddress()
+        private static string PublicInvite()
         {
-            try
+            if (!_hosting || _s == null || !_s.LobbyEnabled) return "";
+            if (!string.IsNullOrEmpty(_lobbyReg?.Code)) return _lobbyReg.Code;
+            if (RelayReady()) return _relayCode;
+            return SteamP2P.MyId ?? "";
+        }
+
+        private static string CurrentInvite()
+        {
+            if (!_hosting) return "";
+            var routes = NetDiscovery.HostRoutes;
+            if (_selectedInviteIp.Length != 0)
             {
-                System.Net.IPAddress[] addrs = System.Net.Dns.GetHostAddresses(
-                    System.Net.Dns.GetHostName());
-                for (int i = 0; i < addrs.Length; i++)
-                {
-                    if (addrs[i].AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
-                        continue;
-                    string s = addrs[i].ToString();
-                    if (System.Net.IPAddress.IsLoopback(addrs[i]) || s.StartsWith("169.254.", StringComparison.Ordinal))
-                        continue;
-                    return s;
-                }
+                // A disappearing VPN must not silently put a different address on the clipboard.
+                if (routes == null || !Array.Exists(routes, route => route.Ip == _selectedInviteIp)) return "";
+                return _selectedInviteIp + ":" + _hostPort;
             }
-            catch (Exception) { }
-            return "";
+            string code = PublicInvite();
+            if (code.Length > 0) return code;
+            string ip = routes == null ? _hostLanAddress : routes.Length == 0 ? "" : routes[0].Ip;
+            return NetLobby.DialableIp(ip) ? ip + ":" + _hostPort : "";
+        }
+
+        internal static bool CanSwitchInvite()
+        {
+            if (!_hosting) return false;
+            var routes = NetDiscovery.HostRoutes;
+            if (routes == null) return false;
+            if (routes.Length == 0) return _selectedInviteIp.Length > 0 && PublicInvite().Length > 0;
+            return routes.Length > 1 || PublicInvite().Length > 0
+                || _selectedInviteIp.Length > 0 && routes[0].Ip != _selectedInviteIp;
+        }
+
+        internal static void SwitchInvite()
+        {
+            var routes = NetDiscovery.HostRoutes;
+            if (!_hosting || routes == null) return;
+            bool hasPublic = PublicInvite().Length > 0;
+            int index = _selectedInviteIp.Length == 0 ? (hasPublic ? -1 : 0)
+                : Array.FindIndex(routes, route => route.Ip == _selectedInviteIp);
+            _selectedInviteIp = index + 1 < routes.Length ? routes[index + 1].Ip
+                : hasPublic || routes.Length == 0 ? "" : routes[0].Ip;
+        }
+
+        internal static string PendingInviteLabel()
+        {
+            if (_selectedInviteIp.Length > 0) return "所选网卡已断开";
+            var routes = NetDiscovery.HostRoutes;
+            if (routes != null && routes.Length == 0 && _s != null && !_s.LobbyEnabled)
+                return "暂未找到本机 IPv4\nTCP 端口 " + _hostPort;
+            return "邀请准备中";
         }
 
         private static string PlayerLabelForRoom()
@@ -3164,7 +3187,7 @@ namespace IFZ.ModPack
                 _guestSceneDeadline = _guestCityLoad.QueuedAt + CityLoadTimeout;
             CancelPendingSession();
             unchecked { _roomGeneration++; }
-            _hostLanAddress = "";
+            _selectedInviteIp = _hostLanAddress = "";
             _hostPort = 0;
             _guestCityLoad = null;
             _notice = ""; _noticeUntil = 0f;
@@ -3886,13 +3909,20 @@ namespace IFZ.ModPack
 
         internal static string InviteKind(string value, bool directory)
         {
-            return directory ? "房间号" : NetMenuConfig.IsRelayCode(value) ? "中转码"
-                : NetMenuConfig.IsSteamId(value) ? "Steam ID" : "地址";
+            if (directory) return "房间号";
+            if (NetMenuConfig.IsRelayCode(value)) return "中转码";
+            if (NetMenuConfig.IsSteamId(value)) return "Steam ID";
+            var routes = NetDiscovery.HostRoutes;
+            if (routes != null && !string.IsNullOrEmpty(value))
+                foreach (var route in routes)
+                    if (route.Name.Length > 0 && value.StartsWith(route.Ip + ":", StringComparison.Ordinal))
+                        return UiText.ClipMiddle(route.Name.Replace('<', '＜').Replace('>', '＞'), 14f);
+            return "直连地址";
         }
 
         internal static string CopiedInviteHint(string value, bool isDirectoryCode)
         {
-            return InviteKind(value, isDirectoryCode) + "已复制。请在"
+            return (value.Contains(":") ? "直连地址" : InviteKind(value, isDirectoryCode)) + "已复制。请在"
                 + (isDirectoryCode ? "「查找房间」搜索：" : "「直接加入」输入：") + value;
         }
 

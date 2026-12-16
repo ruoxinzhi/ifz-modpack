@@ -2907,13 +2907,13 @@ def main():
           and verified("联机全流程：登记期间关房会注销迟到租约且不恢复旧房间")
           and verified("联机全流程：unregister遇到慢服务器时不阻塞玩家界面"),
           "a room shown in the lobby must disappear when its host leaves")
-    check("Stage 94 the shared code is a searchable room number, not a raw IP",
-          "_lobbyReg.Code" in patches
-          and 'if (!_hosting) return "";   // a guest has no room to hand out' in patches
+    check("Stage 94 public invitations default to the searchable room number",
+          verified("Virtual LAN: public rooms default to their searchable code and guests have no invitation")
+          and verified("Virtual LAN: a public host can switch back and forth between the directory and IP")
           and "NetLobby.Search" in menu
-           and verified("UI title lobby: complete room names and occupancy preserve proved reconnect access to a full room")
-           and verified("UI title lobby: the ninth result remains visible and joinable"),
-          "guests search a name or code; the returned address still dials peer to peer")
+          and verified("UI title lobby: complete room names and occupancy preserve proved reconnect access to a full room")
+          and verified("UI title lobby: the ninth result remains visible and joinable"),
+          "only a host can share the public code or select a local adapter")
     check("Stage 94 lobby url is configurable, with documented defaults",
           "public const string DefaultUrl =" in lobby_src
           and "http://host.noblehost.cc:30811" in lobby_src
@@ -3041,10 +3041,11 @@ def main():
            verified("UI title lobby: unavailable directory and empty result are distinct and rows cannot be joined")
            and verified("UI title lobby: complete room names and occupancy preserve proved reconnect access to a full room"),
            "empty and unavailable rows cannot join; the host verifies occupancy and returning identities")
-    check("Stage 96 a guest cannot commit a blank or loopback address",
+    check("Stage 96 loopback requires a manually specified local forwarding port",
           'public string HostIp = "";' in netcfg_src
-          and "127.0.0.1 是这台电脑自己" in netcfg_src,
-          "blank passed the format check and dialed the guest's own machine")
+          and verified("Stage 51 loopback is refused as a host address")
+          and verified("Virtual LAN: local forwarding requires an explicit manual port and cannot come from a room row"),
+          "neither the default host field nor a directory entry can select a local forward")
     check("Stage 96 the panel restores the saved choice",
           "private static void LoadDraft()" in menu
           and "LoadDraft();" in menu

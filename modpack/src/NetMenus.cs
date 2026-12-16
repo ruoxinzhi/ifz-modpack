@@ -61,9 +61,9 @@ namespace IFZ.ModPack
         public static Action ContributeObjective;
         public static Func<string> ObjectiveLine;
         public static Func<string> ScoreLine;
-        /// <summary>This room's join code (Steam id or ip:port), for copy/paste invites.</summary>
+        /// <summary>Public invitation or the selected local TCP endpoint.</summary>
         public static Func<string> RoomCode;
-        public static Action CopyRoomCode;
+        public static Action<string> CopyRoomCode;
         /// <summary>Host moderation, addressed by seat id.</summary>
         public static Action<string> Kick;
         public static Action<string> Ban;
@@ -129,7 +129,7 @@ namespace IFZ.ModPack
                 return _pages;
             }
         }
-        private static object _body, _tabs, _noticeLabel, _identityLabel, _territoryLabel, _copyButton;
+        private static object _body, _tabs, _noticeLabel, _identityLabel, _territoryLabel, _copyButton, _switchInviteButton;
         private static object _sendChatButton;
         private static readonly object[] _tradeValues = new object[5];
         private static readonly object[] _tabLabels = new object[5];
@@ -1119,7 +1119,8 @@ namespace IFZ.ModPack
             CancelChatEdit();
             _chatHistoryLabel = _chatInput = _chatSendLabel = _sendChatButton = null;
             _chatPageLabel = _chatOlderButton = _chatNewerButton = null;
-            _identityLabel = _territoryLabel = _copyButton = _roomCodeLabel = null;
+            _identityLabel = _territoryLabel = _copyButton = _switchInviteButton = _roomCodeLabel = null;
+            _displayedInvite = "";
             _tradeStatusLabel = _warStatusLabel = _eventsLabel = _objectiveLabel = null;
             _tradeDetailsLabel = _tradePageLabel = _tradePreviousButton = _tradeNextButton = null;
             _scorePageLabel = _scorePreviousButton = _scoreNextButton = null;
@@ -1420,7 +1421,17 @@ namespace IFZ.ModPack
             if (hosting)
             {
                 _roomCodeLabel = Text(panel, "", 16, 235, 111, 294, 46, "Left");
-                _copyButton = Button(panel, "复制邀请", 235, 61, 294, 40, CopyRoomCode);
+                _copyButton = Button(panel, "复制邀请", 159, 61, 142, 40, delegate
+                {
+                    string pressed = NativeButtonState.TakePointerTarget(_copyButton) as string;
+                    CopyRoomCode?.Invoke(pressed ?? _displayedInvite);
+                    RefreshRoom();
+                });
+                _switchInviteButton = Button(panel, "切换地址", 311, 61, 142, 40, delegate
+                {
+                    NetPatches.SwitchInvite();
+                    RefreshRoom();
+                });
             }
             else
             {
@@ -1461,10 +1472,13 @@ namespace IFZ.ModPack
             if (_roomCodeLabel != null)
             {
                 string code = CallText(RoomCode, "");
+                _displayedInvite = code;
+                NativeButtonState.SetPointerTarget(_copyButton, code);
                 string kind = NetPatches.InviteKind(code, NetPatches.IsDirectoryInvite(code));
-                SetText(_roomCodeLabel, code.Length == 0 ? "邀请准备中"
+                SetText(_roomCodeLabel, code.Length == 0 ? NetPatches.PendingInviteLabel()
                     : kind + (code.Length > NetLobby.CodeLength ? "\n" : "  ") + EscapeRichText(code));
                 SetControlEnabled(_copyButton, code.Length > 0 && CopyRoomCode != null);
+                SetControlEnabled(_switchInviteButton, NetPatches.CanSwitchInvite());
             }
             SetText(_objectiveLabel, NativeTypography.Cap(_objectiveLabel, CallText(ObjectiveLine, "暂无全房任务"), 416, 52, 15));
             SetControlEnabled(_contributeButton, ContributeObjective != null && NetObjective.Current != null
@@ -2468,6 +2482,7 @@ namespace IFZ.ModPack
 
         private static float _refreshClock;
         private static object _roomCodeLabel;
+        private static string _displayedInvite = "";
 
         /// <summary>
         /// An open panel is a live view of the room, not a snapshot. Without this the room

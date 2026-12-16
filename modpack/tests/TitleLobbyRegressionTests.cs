@@ -117,8 +117,17 @@ internal static class TitleLobbyRegressionTests
             check("UI title lobby: manual address stays available without a LAN beacon and parses an explicit port",
                 Find("TitleLobby.DirectInput").activeSelf && !Find("TitleLobby.Lan.Room").activeSelf
                 && ValidAddress(type, "192.168.1.80:8123", "192.168.1.80", 8123)
+                && ValidAddress(type, " 26.4.5.6 ： 8111 ", "26.4.5.6", 8111)
                 && ValidAddress(type, "ABC234", "ABC234", 7777),
                 "a firewall that blocks broadcast does not block play");
+            var mapping = new NetMenuConfig.Draft { Role = NetMenuConfig.RoleJoin };
+            var parse = type.GetMethod("ReadDirectAddress", Hidden);
+            parse.Invoke(null, new object[] { mapping, "localhost:17777", 7777 });
+            bool mapped = NetMenuConfig.Refusal(mapping) == null && mapping.Port == 17777 && mapping.HostIp == "127.0.0.1";
+            parse.Invoke(null, new object[] { mapping, "127.0.0.1", 7777 });
+            check("Virtual LAN: local forwarding requires an explicit manual port and cannot come from a room row",
+                mapped && NetMenuConfig.Refusal(mapping) != null && !NetMenuConfig.RemoteIp("127.0.0.1")
+                && !NetMenuConfig.RemoteIp("127.0.0.2") && !NetMenuConfig.RemoteIp("0.0.0.0"), "manual address validation");
             Click("TitleLobby.Tab.Host");
             check("UI title lobby: create room keeps two distinct native transitions",
                 Find("TitleLobby.Host").activeSelf && !Find("TitleLobby.Direct").activeSelf

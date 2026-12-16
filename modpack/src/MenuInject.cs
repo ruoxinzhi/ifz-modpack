@@ -755,6 +755,7 @@ namespace IFZ.ModPack
         /// </summary>
         private static void LoadDraft()
         {
+            int hostPort = DefaultTitlePort, joinPort = DefaultTitlePort;
             try
             {
                 string path = NetMenuConfig.ConfigPath(EmbeddedResources.GameRoot());
@@ -772,12 +773,22 @@ namespace IFZ.ModPack
                 string ip = (string)mp["HostIp"];
                 if (!string.IsNullOrEmpty(ip)) _draft.HostIp = ip;
                 if (mp["Port"] != null) _draft.Port = (int)mp["Port"];
+                // Port belongs to the current role. A guest's forward may still be listening when they host.
+                hostPort = (role == NetMenuConfig.RoleHost || string.IsNullOrEmpty(role))
+                    ? _draft.Port : (int?)mp["LastHostPort"] ?? DefaultTitlePort;
+                joinPort = role == NetMenuConfig.RoleJoin ? _draft.Port : (int?)mp["LastJoinPort"] ?? DefaultTitlePort;
+                _draft.LobbyEnabled = (bool?)mp["LobbyEnabled"] ?? true;
                 string player = (string)mp["PlayerName"];
                 if (!string.IsNullOrEmpty(player)) _draft.PlayerName = player;
                 string room = (string)mp["RoomName"];
                 if (!string.IsNullOrEmpty(room)) _draft.RoomName = room;
             }
             catch (Exception e) { ModPackLog.Warn("net menu draft load: " + e.Message); }
+            finally
+            {
+                SetInputText(_portField, hostPort.ToString());
+                SetInputText(_ipField, DirectDraftAddress(joinPort));
+            }
         }
 
         public static void Show()
@@ -809,8 +820,7 @@ namespace IFZ.ModPack
                 EnsureRaycaster();
                 BuildTitleLobby();
                 LoadDraft();
-                SetInputText(_ipField, DirectDraftAddress());
-                SetInputText(_portField, _draft.Port.ToString());
+                SelectHostNetwork(_draft.LobbyEnabled);
                 SetInputText(_roomField, _draft.RoomName);
                 SetInputText(_playerNameField, _draft.PlayerName);
                 RevealTitleLobby();
@@ -1420,11 +1430,7 @@ namespace IFZ.ModPack
                 var draft = TitleDraft(_draft.Role);
                 if (draft.Role == NetMenuConfig.RoleHost) ReadTitleHostFields(draft);
                 if (draft.Role == NetMenuConfig.RoleJoin)
-                {
-                    draft.HostIp = DirectTarget();
-                    draft.Port = DefaultTitlePort;
-                    SplitTitleAddress(ref draft.HostIp, ref draft.Port);
-                }
+                    ReadDirectAddress(draft, DirectTarget(), DefaultTitlePort);
                 string refusal = ValidateTitleDraft(draft);
                 if (refusal != null) return refusal;
                 string error = WriteConfig(draft);
@@ -1450,6 +1456,12 @@ namespace IFZ.ModPack
                 JObject mp = root["Multiplayer"] as JObject;
                 if (mp == null) { mp = new JObject(); root["Multiplayer"] = mp; }
                 Dictionary<string, object> mut = NetMenuConfig.Mutations(d);
+                string previousRole = (string)mp["Role"] ?? NetMenuConfig.RoleHost;
+                if (previousRole != d.Role && mp["Port"] != null)
+                {
+                    if (previousRole == NetMenuConfig.RoleHost) mp["LastHostPort"] = mp["Port"];
+                    if (previousRole == NetMenuConfig.RoleJoin) mp["LastJoinPort"] = mp["Port"];
+                }
                 foreach (KeyValuePair<string, object> kv in mut)
                     mp[kv.Key] = JToken.FromObject(kv.Value);
                 string tmp = path + ".tmp";
