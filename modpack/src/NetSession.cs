@@ -21,8 +21,9 @@ namespace IFZ.ModPack
     /// </summary>
     public sealed class NetSession : IDisposable
     {
-        // 8 adds authoritative map-placement commands for decoys and mines.
-        public const int ProtoVersion = 8;
+        // 9 adds transport capability negotiation without changing game-frame semantics.
+        public const int ProtoVersion = 9;
+        public const string TransportCapabilities = "tcp,webrtc-p2p,webrtc-relay";
         public const float HandshakeTimeoutSec = 20f;
         private const float SteamFirstReplySec = 8f;
         private const float IdentityProofTimeoutSec = 60f;
@@ -52,6 +53,8 @@ namespace IFZ.ModPack
         private bool _hostSaving;
         private int _mapFingerprint;
         private string _modVersion = "";
+        public string PeerTransportCapabilities { get; private set; } = "";
+        public string SelectedTransport { get; private set; } = "tcp";
         private ulong _steamRemoteId;
         // Host: Map.Coordinate grid origin (not the center), preserved on the wire.
         private int _cityTx, _cityTy, _cityZoom;
@@ -254,6 +257,9 @@ namespace IFZ.ModPack
             _peerName = "";
             _receiveRevision = 0;
             _linkFailure = null;
+            INetTransportInfo transport = link as INetTransportInfo;
+            SelectedTransport = transport == null || string.IsNullOrEmpty(transport.TransportKind)
+                ? "tcp" : transport.TransportKind;
             link.OnDropped += delegate(string r)
             {
                 if (ReferenceEquals(_link, link)) _linkFailure = r;
@@ -319,6 +325,7 @@ namespace IFZ.ModPack
                     .Text(ClientKey ?? "")
                     .Text(ExpectedWorldId ?? "").Text(ExpectedRoomId ?? "")
                     .Text(ExpectedRelayCode ?? "")
+                    .Text(TransportCapabilities)
                     .Build()));
             }
         }
@@ -330,6 +337,26 @@ namespace IFZ.ModPack
         {
             try { return NetPeerRegistry.NormalizeName(PlayerLabelSource()); }
             catch (Exception) { return "survivor"; }
+        }
+
+        private static bool SupportedTransport(string value)
+        {
+            return value == "tcp" || value == "webrtc-p2p" || value == "webrtc-relay";
+        }
+
+        private static bool ValidTransportCapabilities(string value)
+        {
+            if (string.IsNullOrEmpty(value) || value.Length > 128) return false;
+            string[] parts = value.Split(',');
+            if (parts.Length == 0) return false;
+            bool hasTcp = false;
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string part = parts[i].Trim();
+                if (!SupportedTransport(part)) return false;
+                if (part == "tcp") hasTcp = true;
+            }
+            return hasTcp;
         }
 
         private void HandleHello(NetReader r)
@@ -354,7 +381,11 @@ namespace IFZ.ModPack
             string expectedWorld = r.HasMore() ? r.Text() : "";
             string expectedRoom = r.HasMore() ? r.Text() : "";
             string expectedRelay = r.HasMore() ? r.Text() : "";
+            string transports = r.HasMore() ? r.Text() : "tcp";
             if (r.HasMore()) throw new InvalidOperationException("unexpected Hello tail");
+            if (!ValidTransportCapabilities(transports))
+            { Reject("invalid transport capabilities"); return; }
+            PeerTransportCapabilities = transports;
             if ((!string.IsNullOrEmpty(expectedWorld) && expectedWorld != WorldId)
                 || (!string.IsNullOrEmpty(expectedRoom) && expectedRoom != RoomId)
                 || (!string.IsNullOrEmpty(expectedRelay) && expectedRelay != RelayCode))
@@ -522,6 +553,7 @@ namespace IFZ.ModPack
                 .I32(_cityPadding).I32(_cityExpeditionSize)
                 .Text(WorldId ?? "").Text(RoomId ?? "")
                 .Text(RelayCode ?? "")
+                .Text(SelectedTransport)
                 .Build()));
             Activate();
         }
@@ -546,7 +578,11 @@ namespace IFZ.ModPack
             string world = r.HasMore() ? r.Text() : "";
             string room = r.HasMore() ? r.Text() : "";
             string relay = r.HasMore() ? r.Text() : "";
+            string selectedTransport = r.HasMore() ? r.Text() : "tcp";
             if (r.HasMore()) throw new InvalidOperationException("unexpected Welcome tail");
+            if (!SupportedTransport(selectedTransport))
+            { Reject("invalid selected transport"); return; }
+            SelectedTransport = selectedTransport;
             if (!_proofSent || _challengeWorld != world || _challengeRoom != room
                 || (!string.IsNullOrEmpty(ExpectedWorldId) && ExpectedWorldId != world)
                 || (!string.IsNullOrEmpty(ExpectedRoomId) && ExpectedRoomId != room)

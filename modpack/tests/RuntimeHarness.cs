@@ -983,6 +983,7 @@ public static class Program
                 NativeWeatherPanelRegressionTests.Run(Check);
                 NativeMessageEntryRegressionTests.Run(Check);
                 GameplayPresentationRegressionTests.Run(Check);
+                CloudflareLobbyRegressionTests.Run(Check);
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
             }
@@ -8228,6 +8229,7 @@ public static class Program
             NativeWeatherPanelRegressionTests.Run(Check);
             NativeMessageEntryRegressionTests.Run(Check);
             GameplayPresentationRegressionTests.Run(Check);
+            CloudflareLobbyRegressionTests.Run(Check);
             NativePlayerMapRegressionTests.Run(Check);
             UiConsolidationRegressionTests.Run(Check);
             PlayerVisionRegressionTests.Run(Check);

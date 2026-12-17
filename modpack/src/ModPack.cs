@@ -50,6 +50,7 @@ namespace IFZ.ModPack
     public static class ModPackInfo
     {
         public const string Version = "1.3.9";
+        public const string GameBuild = "0.26.12.2 14 BETA";
         public const string ConfigFolder = "IFZ.ModPack";
         public const string ConfigFile = "modpack.json";
     }

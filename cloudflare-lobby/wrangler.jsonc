@@ -1,0 +1,37 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ifz-cloudflare-lobby",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-15",
+  "observability": {
+    "enabled": true
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "DIRECTORY",
+        "class_name": "LobbyDirectory"
+      },
+      {
+        "name": "ROOMS",
+        "class_name": "RoomDurableObject"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "LobbyDirectory",
+        "RoomDurableObject"
+      ]
+    }
+  ],
+  "vars": {
+    "MOD_VERSION": "1.3.9",
+    "PROTOCOL_VERSION": "9",
+    "GAME_BUILD": "0.26.12.2 14 BETA",
+    "ROOM_TTL_SECONDS": "90",
+    "HEARTBEAT_SECONDS": "30"
+  }
+}
