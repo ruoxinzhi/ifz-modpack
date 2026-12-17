@@ -957,6 +957,12 @@ public static class Program
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
             }
+            if (Array.IndexOf(args, "--area-mirror-only") >= 0)
+            {
+                NetAreaMirrorRecoveryRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
             if (Array.IndexOf(args, "--night-events-settlement-only") >= 0)
             {
                 NightEventsSettlementRegressionTests.Run(Check);
@@ -8235,6 +8241,7 @@ public static class Program
             SquadNameSyncRegressionTests.Run(Check);
             NetSummaryViewRegressionTests.Run(Check);
             FullAuditAssetVisionRegressionTests.Run(Check);
+            NetAreaMirrorRecoveryRegressionTests.Run(Check);
             NetRegressionTests.Run(Check);
             MultiplayerFeaturesRegressionTests.Run(Check);
             StructureControlRegressionTests.Run(Check);

@@ -393,8 +393,67 @@ internal static class FullAuditVehicleRepairRegressionTests
                 check("Vehicle repair: native vehicle acquisition marks changed stable ownership for sidecar persistence", Equals(Call("OwnerOf", acquired), "p1") && Equals(dirty.GetValue(null), true), "dirty=" + dirty.GetValue(null));
             }
             finally { dirty.SetValue(null, previousDirty); }
+
+            Call("Reset"); Set("GuestMode", (Func<bool>)(() => true)); prepare();
+            var ready = new Vehicle { Id = "pending-ready-17" };
+            vehicles.Clear(); vehicles.Add(ready);
+            IDictionary pending = (IDictionary)Bridge.GetField("Pending", Static).GetValue(null);
+            for (int i = 0; i < 16; i++) pending.Add("pending-blocked-" + i, PendingVehicleState("pending-blocked-" + i, 999999));
+            pending.Add(ready.Id, PendingVehicleState(ready.Id, 0));
+            int loadsBefore = controller.Loads;
+            for (int i = 0; i < 2; i++) { prepare(); Time.unscaledTime += .1f; Call("Tick"); }
+            check("Vehicle repair: unavailable early pending vehicles cannot starve a later ready vehicle",
+                !pending.Contains(ready.Id) && controller.Loads > loadsBefore,
+                "pending=" + pending.Count + " loads=" + (controller.Loads - loadsBefore));
+
+            Call("Reset"); Set("GuestMode", (Func<bool>)(() => true)); prepare();
+            var failing = new Vehicle { Id = "pending-throws", ThrowStart = true };
+            ready = new Vehicle { Id = "pending-ready-after-error" };
+            vehicles.Clear(); vehicles.Add(failing); vehicles.Add(ready);
+            pending = (IDictionary)Bridge.GetField("Pending", Static).GetValue(null);
+            pending.Add(failing.Id, PendingVehicleState(failing.Id, 0, true));
+            pending.Add(ready.Id, PendingVehicleState(ready.Id, 0));
+            loadsBefore = controller.Loads; bool tickThrew = false;
+            try { prepare(); Call("Tick"); }
+            catch (TargetInvocationException) { tickThrew = true; }
+            check("Vehicle repair: one failing pending vehicle cannot abort a later ready vehicle",
+                !tickThrew && pending.Contains(failing.Id) && !pending.Contains(ready.Id) && controller.Loads > loadsBefore,
+                "threw=" + tickThrew + " pending=" + pending.Count + " loads=" + (controller.Loads - loadsBefore));
+
+            Call("Reset"); Set("GuestMode", (Func<bool>)(() => true)); prepare();
+            failing = new Vehicle { Id = "receive-throws", ThrowStart = true };
+            vehicles.Clear(); vehicles.Add(failing);
+            object incoming = Call("Pack", PendingVehicleState(failing.Id, 0, true));
+            bool receiveThrew = false;
+            try { prepare(); Call("Receive", incoming); }
+            catch (TargetInvocationException) { receiveThrew = true; }
+            pending = (IDictionary)Bridge.GetField("Pending", Static).GetValue(null);
+            check("Vehicle repair: a native failure while receiving state remains pending without throwing",
+                !receiveThrew && pending.Contains(failing.Id),
+                "threw=" + receiveThrew + " pending=" + pending.Count);
         }
         finally { people.Clear(); foreach (var pair in oldPeople) people[pair.Key] = pair.Value; bound.SetValue(null, oldBound); }
+    }
+    private static object PendingVehicleState(string key, int ownerHandle, bool failingWork = false)
+    {
+        Type state = Bridge.GetNestedType("State", BindingFlags.NonPublic);
+        object value = Activator.CreateInstance(state, true);
+        state.GetField("Key").SetValue(value, key);
+        state.GetField("Owner").SetValue(value, "p1");
+        state.GetField("OwnerHandle").SetValue(value, ownerHandle);
+        state.GetField("VehicleJson").SetValue(value,
+            "{\"Id\":\"" + key + "\",\"MapObject\":{\"Position\":{\"x\":2,\"y\":0,\"z\":3},"
+            + "\"Rotation\":{\"x\":0,\"y\":0,\"z\":0},\"Scale\":{\"x\":1,\"y\":1,\"z\":1}},"
+            + "\"Hp\":50,\"IsDiscovered\":false,\"IsWaiting\":false}");
+        if (failingWork)
+        {
+            Type work = Bridge.GetNestedType("WorkState", BindingFlags.NonPublic);
+            object pending = Activator.CreateInstance(work, true);
+            work.GetField("Generation").SetValue(pending, 1);
+            work.GetField("Resources").SetValue(pending, "[]");
+            state.GetField("Work").SetValue(value, pending);
+        }
+        return value;
     }
     private static void Capture(object intent) { Captured.Add(intent); }
     private static Dictionary<object, object> Copy(IDictionary source) { var result = new Dictionary<object, object>(); foreach (DictionaryEntry entry in source) result[entry.Key] = entry.Value; return result; }

@@ -147,6 +147,11 @@ namespace IFZ.ModPack
         private static readonly List<SaveData> Restoring = new List<SaveData>();
         private static readonly Dictionary<string,WorldData> World = new Dictionary<string,WorldData>(StringComparer.Ordinal);
         private static readonly Dictionary<string,WorldData> PendingWorld = new Dictionary<string,WorldData>(StringComparer.Ordinal);
+        private const int MirrorFailureLimit=3;
+        private static readonly Dictionary<string,int> PendingWorldFailures=new Dictionary<string,int>(StringComparer.Ordinal);
+        private static readonly Dictionary<string,float> PendingWorldRetryAt=new Dictionary<string,float>(StringComparer.Ordinal);
+        private static readonly Dictionary<string,int> PendingTaskFailures=new Dictionary<string,int>(StringComparer.Ordinal);
+        private static readonly Dictionary<string,float> PendingTaskRetryAt=new Dictionary<string,float>(StringComparer.Ordinal);
         private static readonly List<string> WorldOrder = new List<string>();
         private static readonly Queue<string> DirtyWorld = new Queue<string>();
         private static readonly HashSet<string> DirtyWorldKeys = new HashSet<string>(StringComparer.Ordinal);
@@ -220,9 +225,9 @@ namespace IFZ.ModPack
         public static void RemoveAll()
         { Harmony.UnpatchAll(HarmonyId); Reset(); Active = GuestMode = CanSend = null; MySeat = null; Submit = null; Publish = null; Say = null; }
         public static void Reset()
-        { Tasks.Clear(); Owners.Clear(); Pending.Clear(); Retired.Clear(); Gathered.Clear(); Restoring.Clear(); World.Clear();PendingWorld.Clear();WorldOrder.Clear();DirtyWorld.Clear();DirtyWorldKeys.Clear(); BaselineKeys.Clear();SavedNativeItems.Clear();MapManifest.Clear();_hasMapManifest=false;_receivingBaseline=_visionBaseline=false; _creating = null; _mirror = _generation = _worldCursor = 0; _nextSample = 0f; }
+        { Tasks.Clear(); Owners.Clear(); Pending.Clear(); Retired.Clear(); Gathered.Clear(); Restoring.Clear(); World.Clear();PendingWorld.Clear();PendingWorldFailures.Clear();PendingWorldRetryAt.Clear();PendingTaskFailures.Clear();PendingTaskRetryAt.Clear();WorldOrder.Clear();DirtyWorld.Clear();DirtyWorldKeys.Clear(); BaselineKeys.Clear();SavedNativeItems.Clear();MapManifest.Clear();_hasMapManifest=false;_receivingBaseline=_visionBaseline=false; _creating = null; _mirror = _generation = _worldCursor = 0; _nextSample = 0f; }
         public static void ResetTransport()
-        { Pending.Clear(); PendingWorld.Clear(); BaselineKeys.Clear(); _receivingBaseline=_visionBaseline=false; foreach(Record record in Tasks.Values)record.Last=null; foreach(WorldData data in World.Values)data.LastPublished.Valid=false; _nextSample=0f; }
+        { Pending.Clear(); PendingWorld.Clear();PendingWorldFailures.Clear();PendingWorldRetryAt.Clear();PendingTaskFailures.Clear();PendingTaskRetryAt.Clear(); BaselineKeys.Clear(); _receivingBaseline=_visionBaseline=false; foreach(Record record in Tasks.Values)record.Last=null; foreach(WorldData data in World.Values)data.LastPublished.Valid=false; _nextSample=0f; }
         public static bool HasSaveState { get { return Tasks.Count != 0 || Restoring.Count != 0 || World.Count != 0; } }
         public static void CollectRecoveryAssetOwners(HashSet<string> owners)
         { if(owners==null)return;foreach(Record record in Tasks.Values)if(!string.IsNullOrEmpty(record.State.Owner))owners.Add(record.State.Owner);foreach(SaveData saved in Restoring)if(!string.IsNullOrEmpty(saved.Owner))owners.Add(saved.Owner); }
@@ -581,10 +586,99 @@ namespace IFZ.ModPack
         }
         private static object FindMapObject(string id)
         {
-            object container = GameBridge.Resolve("Controllers.GatherableObjectContainer");
-            IDictionary objects = GameBridge.Member(container, "GatherableObjects") as IDictionary;
-            if (objects == null) objects = GameBridge.Member(container, "_gatherableObjects") as IDictionary;
-            long key; return objects != null && long.TryParse(id, NumberStyles.Integer, CultureInfo.InvariantCulture, out key) ? objects[key] : null;
+            long key;if(!long.TryParse(id,NumberStyles.Integer,CultureInfo.InvariantCulture,out key))return null;
+            object objects=MapObjectIndex();
+            MethodInfo tryGet=objects==null?null:objects.GetType().GetMethod("TryGetValue");
+            if(tryGet==null)return null;
+            object[] args={key,null};
+            return Equals(tryGet.Invoke(objects,args),true)?args[1]:null;
+        }
+        private static void ForgetStaleMapRegistration(string id, object point)
+        {
+            long key;if(!long.TryParse(id,NumberStyles.Integer,CultureInfo.InvariantCulture,out key)||point==null)throw new InvalidOperationException("地图物件身份无效");
+            object container=GameBridge.Resolve("Controllers.GatherableObjectContainer"),stale=FindMapObject(id);
+            MethodInfo detach=null;
+            if(stale!=null&&container!=null)
+                foreach(MethodInfo candidate in container.GetType().GetMethods(Instance))
+                    if(candidate.Name=="RemoveGatherable"&&candidate.GetParameters().Length==1
+                        &&candidate.GetParameters()[0].ParameterType.IsInstanceOfType(stale))
+                    {detach=candidate;break;}
+            if(detach!=null)detach.Invoke(container,new[]{stale});
+            else
+            {
+                object objects=MapObjectIndex();
+                MethodInfo removeObject=objects==null?null:objects.GetType().GetMethod("Remove",new[]{typeof(long)});
+                if(removeObject!=null)removeObject.Invoke(objects,new object[]{key});
+            }
+
+            object map=GameBridge.Resolve("MapEssentials.Map"),data=GameBridge.Member(map,"Data");
+            if(data==null)return;
+            MethodInfo tryGet=null;
+            foreach(MethodInfo candidate in data.GetType().GetMethods(BindingFlags.Public|BindingFlags.Instance))
+                if(candidate.Name=="TryGet"&&candidate.IsGenericMethodDefinition&&candidate.GetGenericArguments().Length==1
+                    &&candidate.GetParameters().Length==2&&candidate.GetParameters()[0].ParameterType==typeof(long)
+                    &&candidate.GetParameters()[1].ParameterType==candidate.GetGenericArguments()[0].MakeByRefType())
+                {tryGet=candidate;break;}
+            bool hadMapPoint=false;
+            if(tryGet!=null)
+            {
+                object[] found={key,null};
+                hadMapPoint=Equals(tryGet.MakeGenericMethod(point.GetType()).Invoke(data,found),true);
+            }
+            MethodInfo remove=null;
+            foreach(MethodInfo candidate in data.GetType().GetMethods(BindingFlags.Public|BindingFlags.Instance))
+                if(candidate.Name=="Remove"&&candidate.IsGenericMethodDefinition&&candidate.GetGenericArguments().Length==1
+                    &&candidate.GetParameters().Length==1&&candidate.GetParameters()[0].ParameterType==candidate.GetGenericArguments()[0])
+                {remove=candidate;break;}
+            if(remove==null)return;
+            remove.MakeGenericMethod(point.GetType()).Invoke(data,new[]{point});
+            if(hadMapPoint)RemoveStaleTilePoint(data,key);
+        }
+        private static void RemoveStaleTilePoint(object data,long key)
+        {
+            object builders=GameBridge.Member(data,"ObjectsInTiles");
+            IEnumerable values=builders==null?null:GameBridge.Member(builders,"Values") as IEnumerable;
+            if(values==null)return;
+            foreach(object builder in values)
+            {
+                IList points=GameBridge.Member(builder,"_points") as IList;
+                if(points==null)continue;
+                for(int i=points.Count-1;i>=0;i--)
+                {
+                    object id=GameBridge.Member(points[i],"ID");
+                    long parsed;if(id!=null&&long.TryParse(Convert.ToString(id,CultureInfo.InvariantCulture),out parsed)&&parsed==key)points.RemoveAt(i);
+                }
+            }
+        }
+        private static object MapObjectIndex()
+        {
+            object container=GameBridge.Resolve("Controllers.GatherableObjectContainer");
+            return GameBridge.Member(container,"GatherableObjects")??GameBridge.Member(container,"_gatherableObjects");
+        }
+        private static bool MirrorDeferred(Dictionary<string,float> retryAt,string key)
+        {
+            float at;return retryAt.TryGetValue(key,out at)&&Time.unscaledTime<at;
+        }
+        private static void DeferMirror(Dictionary<string,float> retryAt,string key,float seconds)
+        {
+            retryAt[key]=Time.unscaledTime+seconds;
+        }
+        private static void ClearMirrorFailure(Dictionary<string,int> failures,Dictionary<string,float> retryAt,string key)
+        {
+            failures.Remove(key);retryAt.Remove(key);
+        }
+        private static void MirrorFailed(Dictionary<string,int> failures,Dictionary<string,float> retryAt,
+            string key,string label,Exception error,Action<string> forget)
+        {
+            int count;failures.TryGetValue(key,out count);count++;
+            if(count>=MirrorFailureLimit)
+            {
+                failures.Remove(key);retryAt.Remove(key);forget(key);
+                ModPackLog.Warn(label+" dropped after "+MirrorFailureLimit+" failures | map="+key+" | "+Detail(error));
+                return;
+            }
+            failures[key]=count;retryAt[key]=Time.unscaledTime+(count==1?.5f:2f);
+            ModPackLog.Warn(label+": "+Detail(error));
         }
         private static object WorkType(object controller, string name, string resource)
         {
@@ -707,6 +801,7 @@ namespace IFZ.ModPack
             ValidateWorld(data);if(reader.HasMore())throw new InvalidOperationException("地图物件状态含额外数据");
             if(!PendingWorld.ContainsKey(data.MapId)&&PendingWorld.Count>=65536)throw new InvalidOperationException("地图变化等待队列已满");
             PendingWorld[data.MapId]=data;
+            PendingWorldFailures.Remove(data.MapId);PendingWorldRetryAt.Remove(data.MapId);
             if(_hasMapManifest){if(data.Removed)MapManifest.Remove(data.MapId);else MapManifest.Add(data.MapId);}
         }
         private static void ValidateWorld(WorldData data)
@@ -724,18 +819,20 @@ namespace IFZ.ModPack
             foreach(string key in keys)
             {
                 if(budget--==0)break;WorldData data=PendingWorld[key];
+                if(MirrorDeferred(PendingWorldRetryAt,key))continue;
                 try
                 {
-                    if(data.Removed){ApplyGather(new Item{MapId=data.MapId,Gathered=true});PendingWorld.Remove(key);continue;}
+                    if(data.Removed){ApplyGather(new Item{MapId=data.MapId,Gathered=true});PendingWorld.Remove(key);ClearMirrorFailure(PendingWorldFailures,PendingWorldRetryAt,key);continue;}
                     object tree=FindMapObject(data.MapId);
                     if(!GameBridge.Alive(tree)||Flag(tree,"IsDestroyed"))
                     {
                         object draft=AnyTreeDraft(data.Draft),controller=GameBridge.Resolve("RegatherableObjectsController");
-                        MethodInfo create=Method(controller,"CreateRegatherable",5);if(draft==null||create==null)continue;
+                        MethodInfo create=Method(controller,"CreateRegatherable",5);if(draft==null||create==null){DeferMirror(PendingWorldRetryAt,key,1f);continue;}
                         object point=JsonConvert.DeserializeObject(data.PointJson,create.GetParameters()[0].ParameterType,SafeNativeJsonSettings);
                         if(!string.Equals(Convert.ToString(GameBridge.Member(point,"ID"),CultureInfo.InvariantCulture),data.MapId,StringComparison.Ordinal))throw new InvalidOperationException("地图点编号与状态不匹配");
+                        ForgetStaleMapRegistration(data.MapId,point);
                         object prefabObject=GameBridge.Member(draft,"Prefab");MethodInfo get=prefabObject==null?null:prefabObject.GetType().GetMethod("GetComponent",Instance,null,new[]{typeof(Type)},null);
-                        object prefab=get==null?null:get.Invoke(prefabObject,new object[]{create.GetParameters()[1].ParameterType});if(prefab==null)continue;
+                        object prefab=get==null?null:get.Invoke(prefabObject,new object[]{create.GetParameters()[1].ParameterType});if(prefab==null){DeferMirror(PendingWorldRetryAt,key,1f);continue;}
                         _mirror++;try{create.Invoke(controller,new[]{point,prefab,(object)new Vector3(data.X,data.Y,data.Z),Quaternion.Euler(0f,data.Rotation,0f),new Vector3(data.ScaleX,data.ScaleY,data.ScaleZ)});}finally{_mirror--;}
                         tree=FindMapObject(data.MapId);if(!GameBridge.Alive(tree))throw new InvalidOperationException("原生新树创建后未登记");
                     }
@@ -746,7 +843,7 @@ namespace IFZ.ModPack
                     {
                         object controller=GameBridge.Resolve("RegatherableObjectsController");IDictionary infos=GameBridge.Member(controller,"_growingTreeInfos") as IDictionary;
                         Type[] args=infos==null?null:infos.GetType().GetGenericArguments();
-                        if(args==null||args.Length!=2)continue;object info=JsonConvert.DeserializeObject(data.GrowthJson,args[1],SafeNativeJsonSettings);
+                        if(args==null||args.Length!=2){DeferMirror(PendingWorldRetryAt,key,1f);continue;}object info=JsonConvert.DeserializeObject(data.GrowthJson,args[1],SafeNativeJsonSettings);
                         if(!string.Equals(Convert.ToString(GameBridge.Member(info,"ID"),CultureInfo.InvariantCulture),data.MapId,StringComparison.Ordinal))throw new InvalidOperationException("树木生长编号不匹配");
                         SetMember(info,"StartRotation",Quaternion.Euler(0f,data.Rotation,0f));SetMember(info,"StartPosition",new Vector3(data.StartX,data.StartY,data.StartZ));
                         SetMember(info,"StartLocalScale",new Vector3(data.ScaleX,data.ScaleY,data.ScaleZ));SetMember(info,"CurrentLocalScale",new Vector3(data.CurrentX,data.CurrentY,data.CurrentZ));
@@ -754,7 +851,9 @@ namespace IFZ.ModPack
                     }
                     else {IDictionary infos=GameBridge.Member(GameBridge.Resolve("RegatherableObjectsController"),"_growingTreeInfos") as IDictionary;if(infos!=null)infos.Remove(long.Parse(data.MapId,CultureInfo.InvariantCulture));}
                     PendingWorld.Remove(key);
-                }catch(Exception error){ModPackLog.Warn("area map mirror: "+Detail(error));}
+                    ClearMirrorFailure(PendingWorldFailures,PendingWorldRetryAt,key);
+                }catch(Exception error){MirrorFailed(PendingWorldFailures,PendingWorldRetryAt,key,"area map mirror",error,
+                    delegate(string failed){data=PendingWorld.ContainsKey(failed)?PendingWorld[failed]:null;PendingWorld.Remove(failed);});}
             }
         }
         public static List<WorldData> ExportWorld()
@@ -1041,6 +1140,7 @@ namespace IFZ.ModPack
             State waiting; if (Pending.TryGetValue(state.Key, out waiting) && waiting.Generation > state.Generation) return;
             Record current; if (Tasks.TryGetValue(state.Key, out current) && current.State.Generation > state.Generation) return;
             if (!Pending.ContainsKey(state.Key) && Pending.Count >= MaxTasks) throw new InvalidOperationException("区域任务等待队列已满"); Pending[state.Key] = state;
+            PendingTaskFailures.Remove(state.Key);PendingTaskRetryAt.Remove(state.Key);
         }
         private static State ReadState(NetReader reader)
         {
@@ -1063,6 +1163,7 @@ namespace IFZ.ModPack
             foreach (string key in keys)
             {
                 if (budget-- == 0) break; State state = Pending[key];
+                if(MirrorDeferred(PendingTaskRetryAt,key))continue;
                 try
                 {
                     Record record; Tasks.TryGetValue(key, out record);
@@ -1070,14 +1171,14 @@ namespace IFZ.ModPack
                     {
                         foreach (Item item in state.Items) ApplyGather(item);
                         if (record != null) { _mirror++; try { Invoke(record.Work, "DeleteWork"); } finally { _mirror--; } RemoveRecord(key); }
-                        if (Retired.Count >= MaxTasks) Retired.Clear(); Retired[key] = state.Generation; Pending.Remove(key); continue;
+                        if (Retired.Count >= MaxTasks) Retired.Clear(); Retired[key] = state.Generation; Pending.Remove(key);ClearMirrorFailure(PendingTaskFailures,PendingTaskRetryAt,key); continue;
                     }
                     if (record == null)
                     {
-                        object controller = Controller(); if (controller == null) continue;
-                        object type = WorkType(controller, state.Type, state.Resource); if (type == null) continue;
+                        object controller = Controller(); if (controller == null){DeferMirror(PendingTaskRetryAt,key,1f);continue;}
+                        object type = WorkType(controller, state.Type, state.Resource); if (type == null){DeferMirror(PendingTaskRetryAt,key,1f);continue;}
                         var remaining = new List<Item>(); foreach (Item item in state.Items) { ApplyGather(item); if (item.Progress<1f) remaining.Add(item); }
-                        if (remaining.Count == 0) { Pending.Remove(key); continue; }
+                        if (remaining.Count == 0) { Pending.Remove(key);ClearMirrorFailure(PendingTaskFailures,PendingTaskRetryAt,key); continue; }
                         object native = FindNative(state.Type, remaining);
                         if (native == null)
                         {
@@ -1085,13 +1186,16 @@ namespace IFZ.ModPack
                             Context previous = _creating; _creating = new Context { Owner = state.Owner, Previous = previous, Mirror = true }; _mirror++;
                             try { native = Invoke(controller, "CreateAreaWork", type, works, 0, false); } finally { _mirror--; _creating = previous; }
                         }
-                        if (native == null) continue; record = new Record { Work = native, State = state }; Tasks[key] = record;
+                        if (native == null){DeferMirror(PendingTaskRetryAt,key,.5f);continue;} record = new Record { Work = native, State = state }; Tasks[key] = record;
                     }
                     else {foreach(Item item in state.Items)foreach(Item previous in record.State.Items)if(ItemKey(item)==ItemKey(previous)){item.Native=previous.Native;break;}record.State = state;}
                     Owners[record.Work] = state.Owner; bool complete = MirrorWork(record);
-                    foreach (Item item in state.Items) ApplyGather(item); if (complete) Pending.Remove(key);
+                    foreach (Item item in state.Items) ApplyGather(item);
+                    if (complete){Pending.Remove(key);ClearMirrorFailure(PendingTaskFailures,PendingTaskRetryAt,key);}
+                    else DeferMirror(PendingTaskRetryAt,key,.25f);
                 }
-                catch (Exception error) { ModPackLog.Warn("area task mirror: " + Detail(error)); }
+                catch (Exception error) { MirrorFailed(PendingTaskFailures,PendingTaskRetryAt,key,"area task mirror",error,
+                    delegate(string failed){Pending.Remove(failed);}); }
             }
         }
         private static bool MirrorWork(Record record)

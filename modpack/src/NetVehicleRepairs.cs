@@ -17,10 +17,13 @@ namespace IFZ.ModPack
         private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
         private const string HarmonyId = "ifz.modpack.vehicle-repairs";
         private const int MaximumVehicles = 16384, MaximumWorkers = 16384;
+        private const int PendingFailureLimit = 3;
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
         private static readonly Dictionary<string, string> Owners = new Dictionary<string, string>(StringComparer.Ordinal);
         private static readonly Dictionary<string, Job> Jobs = new Dictionary<string, Job>(StringComparer.Ordinal);
         private static readonly Dictionary<string, State> Pending = new Dictionary<string, State>(StringComparer.Ordinal);
+        private static readonly Dictionary<string, int> PendingFailures = new Dictionary<string, int>(StringComparer.Ordinal);
+        private static readonly Dictionary<string, float> PendingRetryAt = new Dictionary<string, float>(StringComparer.Ordinal);
         private static readonly Dictionary<string, byte[]> Last = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         private static readonly HashSet<string> Known = new HashSet<string>(StringComparer.Ordinal);
         private static readonly HashSet<string> Seen = new HashSet<string>(StringComparer.Ordinal);
@@ -28,7 +31,7 @@ namespace IFZ.ModPack
         private static readonly List<WeakReference> Panels = new List<WeakReference>();
         private static readonly JsonSerializerSettings NativeVehicleJsonSettings = CreateNativeVehicleJsonSettings();
         private static bool _receivingBaseline, _visionBaseline;
-        private static int _generation, _mirror, _executing, _cursor, _bindingVisuals;
+        private static int _generation, _mirror, _executing, _cursor, _pendingCursor, _bindingVisuals;
         private static float _nextTick;
         public static Func<bool> Active, GuestMode, CanSend;
         public static Func<string> MySeat;
@@ -145,9 +148,9 @@ namespace IFZ.ModPack
         public static void RemoveAll()
         { Harmony.UnpatchAll(HarmonyId); Reset(); Active = GuestMode = CanSend = null; MySeat = null; Submit = null; Publish = null; Say = null; Snapshot = null; }
         public static void Reset()
-        { Owners.Clear(); Jobs.Clear(); Pending.Clear(); Last.Clear(); Known.Clear(); Seen.Clear(); Motions.Clear(); Panels.Clear(); _receivingBaseline = _visionBaseline = false; _generation = _mirror = _executing = _cursor = _bindingVisuals = 0; _nextTick = 0f; }
+        { Owners.Clear(); Jobs.Clear(); Pending.Clear(); PendingFailures.Clear(); PendingRetryAt.Clear(); Last.Clear(); Known.Clear(); Seen.Clear(); Motions.Clear(); Panels.Clear(); _receivingBaseline = _visionBaseline = false; _generation = _mirror = _executing = _cursor = _pendingCursor = _bindingVisuals = 0; _nextTick = 0f; }
         public static void ResetTransport()
-        { Pending.Clear(); Last.Clear(); Known.Clear(); Seen.Clear(); Motions.Clear(); Panels.Clear(); _receivingBaseline = _visionBaseline = false; _mirror = _executing = _cursor = _bindingVisuals = 0; _nextTick = 0f; }
+        { Pending.Clear(); PendingFailures.Clear(); PendingRetryAt.Clear(); Last.Clear(); Known.Clear(); Seen.Clear(); Motions.Clear(); Panels.Clear(); _receivingBaseline = _visionBaseline = false; _mirror = _executing = _cursor = _pendingCursor = _bindingVisuals = 0; _nextTick = 0f; }
         public static bool HasSaveState { get { return Owners.Count > 0; } }
         public static void CollectRecoveryAssetOwners(HashSet<string> into)
         { if (into != null) foreach (string owner in Owners.Values) if (!string.IsNullOrEmpty(owner)) into.Add(owner); }
@@ -582,7 +585,7 @@ namespace IFZ.ModPack
         internal static void BeginVisionBaseline() { if (Enabled() && Guest()) BeginBaseline(true); }
         internal static void EndVisionBaseline() { if (Enabled() && Guest() && _visionBaseline) FinishBaseline(); }
         private static void BeginBaseline(bool vision)
-        { Seen.Clear(); Pending.Clear(); Motions.Clear(); _receivingBaseline = true; _visionBaseline = vision; }
+        { Seen.Clear(); Pending.Clear(); PendingFailures.Clear(); PendingRetryAt.Clear(); Motions.Clear(); _pendingCursor = 0; _receivingBaseline = true; _visionBaseline = vision; }
         private static void FinishBaseline()
         {
             if (!_receivingBaseline) return;
@@ -615,7 +618,8 @@ namespace IFZ.ModPack
             State state = Read(reader); if (reader.HasMore()) throw new InvalidOperationException("车辆状态包含额外数据");
             if (Pending.Count >= MaximumVehicles && !Pending.ContainsKey(state.Key)) throw new InvalidOperationException("车辆等待队列已满");
             if (_receivingBaseline) Seen.Add(state.Key); Pending[state.Key] = state;
-            if (Apply(state)) Pending.Remove(state.Key);
+            PendingFailures.Remove(state.Key);PendingRetryAt.Remove(state.Key);
+            ApplyPendingState(state.Key);
         }
         private static State Read(NetReader reader)
         {
@@ -728,7 +732,7 @@ namespace IFZ.ModPack
         private static void DestroyReplica(object vehicle)
         { string key = Key(vehicle); DestroyingPrefix(vehicle); Invoke(vehicle, "DestroyVehicle"); ForgetReplica(key); }
         private static void ForgetReplica(string key)
-        { if (key == null) return; Owners.Remove(key); Pending.Remove(key); Jobs.Remove(key); Motions.Remove(key); Last.Remove(key); Known.Remove(key); }
+        { if (key == null) return; Owners.Remove(key); Pending.Remove(key); PendingFailures.Remove(key); PendingRetryAt.Remove(key); Jobs.Remove(key); Motions.Remove(key); Last.Remove(key); Known.Remove(key); }
         private static void MirrorOwner(object vehicle, object desired, bool waiting)
         {
             object current = GameBridge.Member(vehicle, "Owner");
@@ -768,7 +772,16 @@ namespace IFZ.ModPack
                     Move(vehicle, new Vector3(m.From.x + (m.To.x - m.From.x) * f, m.From.y + (m.To.y - m.From.y) * f, m.From.z + (m.To.z - m.From.z) * f));
                 }
                 foreach (string key in retired) Motions.Remove(key);
-                int budget = 16; foreach (string key in new List<string>(Pending.Keys)) { if (budget-- == 0) break; if (Apply(Pending[key])) Pending.Remove(key); }
+                var pending = new List<string>(Pending.Keys);
+                if (_pendingCursor >= pending.Count) _pendingCursor = 0;
+                int budget = Math.Min(16, pending.Count);
+                while (budget-- > 0)
+                {
+                    string key = pending[_pendingCursor++];
+                    if (_pendingCursor == pending.Count) _pendingCursor = 0;
+                    float retryAt;if(PendingRetryAt.TryGetValue(key,out retryAt)&&Time.unscaledTime<retryAt)continue;
+                    ApplyPendingState(key);
+                }
                 return;
             }
             if (Time.unscaledTime < _nextTick) return; _nextTick = Time.unscaledTime + .25f;
@@ -784,6 +797,30 @@ namespace IFZ.ModPack
                 byte[] previous; if (Last.TryGetValue(state.Key, out previous) && SameBytes(previous, message.Payload)) continue;
                 Last[state.Key] = message.Payload;
                 if (Publish != null) Publish(message);
+            }
+        }
+        private static bool ApplyPendingState(string key)
+        {
+            State state;if(!Pending.TryGetValue(key,out state))return false;
+            try
+            {
+                if(Apply(state)){Pending.Remove(key);PendingFailures.Remove(key);PendingRetryAt.Remove(key);return true;}
+                return false;
+            }
+            catch(Exception error)
+            {
+                int count;PendingFailures.TryGetValue(key,out count);count++;
+                if(count>=PendingFailureLimit)
+                {
+                    Pending.Remove(key);PendingFailures.Remove(key);PendingRetryAt.Remove(key);
+                    ModPackLog.Warn("vehicle repair mirror dropped after "+PendingFailureLimit+" failures | key="+key+" | "+Detail(error));
+                }
+                else
+                {
+                    PendingFailures[key]=count;PendingRetryAt[key]=Time.unscaledTime+(count==1?.5f:2f);
+                    ModPackLog.Warn("vehicle repair mirror retained for retry: "+key+" ("+Detail(error)+")");
+                }
+                return false;
             }
         }
         private static bool SameBytes(byte[] left, byte[] right)
