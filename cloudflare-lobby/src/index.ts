@@ -435,7 +435,16 @@ async function handleSearch(request: Request, env: Env, url: URL): Promise<Respo
   endpoint.searchParams.set("game", gameBuild);
   const response = await getDirectoryStub(env).fetch(endpoint);
   if (!response.ok) return failure(503, "directory_unavailable");
-  return response;
+    const page = await response.json() as { ok?: boolean; rooms?: RoomRecord[] };
+    const origin = publicOrigin(url);
+    return json({
+      ...page,
+      rooms: (page.rooms ?? []).map((room) => ({
+        ...room,
+        signalUrl: `${origin}/v1/rooms/${room.code}/signal`,
+        transport: "webrtc",
+      })),
+    });
 }
 
 async function handleRoomRequest(

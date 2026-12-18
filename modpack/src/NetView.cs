@@ -31,6 +31,38 @@ namespace IFZ.ModPack
             return body;
         }
 
+        public static string HudLine(bool active, string peer, float rttMs, bool truce,
+                                     bool hosting, string bases, string transport, string candidate)
+        {
+            if (!active) return "";
+            string name = UiText.Clip(SingleLine(peer), 10f);
+            string route = RouteLabel(transport, candidate);
+            string link = HasRtt(rttMs)
+                ? route + " · " + Rtt(rttMs)
+                : hosting && name.Length == 0 ? "等待客人" : route + " · 延迟待测";
+            string body = "联机[" + (hosting ? "房主" : "客机") + "] · " + link + " · " + (truce ? "和平" : "交战");
+            if (name.Length > 0) body += " · " + name;
+            if (!string.IsNullOrWhiteSpace(bases)) body += " · 基地 " + SingleLine(bases);
+            if (_chatHold > 0f && _chat.Length > 0) body += " · 房里说：" + _chat;
+            return body;
+        }
+
+        public static string RouteLabel(string transport, string candidate)
+        {
+            string kind = SingleLine(transport).ToLowerInvariant();
+            string path = SingleLine(candidate).ToLowerInvariant();
+            if (kind == "webrtc-relay") return "Cloudflare 中转";
+            if (kind == "webrtc-p2p")
+            {
+                if (path == "srflx" || path == "prflx") return "P2P 打洞";
+                return "P2P 直连";
+            }
+            if (path == "steam") return "Steam P2P";
+            if (path == "relay") return "服务器中转";
+            if (kind == "tcp") return "TCP 直连";
+            return "联机";
+        }
+
         private static bool HasRtt(float rttMs) { return !float.IsNaN(rttMs) && !float.IsInfinity(rttMs) && rttMs >= 0f; }
         private static string Rtt(float rttMs) { return rttMs.ToString("0", CultureInfo.InvariantCulture) + " ms"; }
         private static string SingleLine(string value)

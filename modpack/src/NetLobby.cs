@@ -24,9 +24,19 @@ namespace IFZ.ModPack
 
         static NetLobby()
         {
+            EnableTls12();
             LobbyClient = new HttpClient(new HttpClientHandler { UseCookies = false });
             LobbyClient.DefaultRequestHeaders.ExpectContinue = false;
             LobbyClient.DefaultRequestHeaders.UserAgent.ParseAdd("IFZ.ModPack/" + ModPackInfo.Version);
+        }
+
+        internal static void EnableTls12()
+        {
+            try
+            {
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            }
+            catch (Exception) { }
         }
         /// <summary>大厅地址。可在 modpack.json 的 Multiplayer.LobbyUrl 覆盖。</summary>
         /// <summary>
@@ -35,6 +45,12 @@ namespace IFZ.ModPack
         /// </summary>
         public const string DefaultUrl =
             "http://host.noblehost.cc:30811,http://5.175.222.202:31037";
+        /// <summary>
+        /// Built-in Cloudflare HTTPS origins (formal custom domain plus workers.dev fallback).
+        /// Release packaging refuses an empty value: a protocol-9 build without an
+        /// independent control plane would falsely depend on self-hosted lobbies.
+        /// </summary>
+        public const string CloudflareDefaultUrl = "";
         /// <summary>房主保活间隔（秒）。服务端 TTL 默认 90 秒，留 3 倍余量。</summary>
         public const int HeartbeatSeconds = 30;
         /// <summary>房间号字符表，去掉 O/0/I/1 等易混字符，与服务端一致。</summary>
@@ -172,6 +188,22 @@ namespace IFZ.ModPack
             }
         }
 
+        public sealed class JoinTicket
+        {
+            public string Code = "", JoinToken = "", PeerId = "";
+            public string SignalUrl = "";
+            public long ExpiresAt;
+        }
+
+        public sealed class JoinResult
+        {
+            public JoinTicket Ticket;
+            public string ErrorCode = "";
+            public string Message = "";
+            public int Status;
+            public bool Ok { get { return Ticket != null; } }
+        }
+
         // ---------------------------------------------------------- 纯函数（离线断言）
 
         /// <summary>房间名：去空格后 1..24 字，无控制字符。</summary>
@@ -203,6 +235,23 @@ namespace IFZ.ModPack
             return path == "" || path == "/v1" || path.StartsWith("/v1/", StringComparison.Ordinal);
         }
 
+        public static List<string> CloudflareUrls()
+        {
+            return ParseCloudflareUrls(CloudflareDefaultUrl);
+        }
+
+        internal static List<string> ParseCloudflareUrls(string raw)
+        {
+            var result = new List<string>();
+            string[] parts = (raw ?? "").Split(',');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string value = parts[i].Trim().TrimEnd('/');
+                if (IsCloudflareUrl(value) && !result.Contains(value)) result.Add(value);
+            }
+            return result;
+        }
+
         public static string BuildCloudflareApi(string baseUrl, string path)
         {
             if (string.IsNullOrEmpty(baseUrl)) return "";
@@ -210,6 +259,17 @@ namespace IFZ.ModPack
             if (b.EndsWith("/v1", StringComparison.OrdinalIgnoreCase))
                 return b + (path.StartsWith("/", StringComparison.Ordinal) ? path : "/" + path);
             return b + "/v1" + (path.StartsWith("/", StringComparison.Ordinal) ? path : "/" + path);
+        }
+
+        private static string CloudflareApiFromSignal(string signalUrl)
+        {
+            Uri signal;
+            if (!Uri.TryCreate(signalUrl, UriKind.Absolute, out signal)
+                || signal.Scheme != "wss") return "";
+            const string marker = "/v1/rooms/";
+            int at = signal.AbsolutePath.IndexOf(marker, StringComparison.Ordinal);
+            if (at < 0) return "";
+            return "https://" + signal.Authority + signal.AbsolutePath.Substring(0, at);
         }
 
         /// <summary>拼 API URL。baseUrl 是否带尾斜杠都行。</summary>
@@ -508,7 +568,10 @@ namespace IFZ.ModPack
                             RecordResponse(origin, false);
                             int status = (int)response.StatusCode;
                             if (!response.IsSuccessStatusCode)
-                                return new LobbyReply { Status = status, Error = "HTTP " + status };
+                            {
+                                string failureBody = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                                return new LobbyReply { Status = status, Error = "HTTP " + status, Body = failureBody };
+                            }
                             string text = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
                             return new LobbyReply { Status = status, Body = text, Ping = (int)watch.ElapsedMilliseconds };
                         }
@@ -727,6 +790,102 @@ namespace IFZ.ModPack
             int seats;
             return value != null && value.Type == JTokenType.Integer && int.TryParse(value.ToString(), out seats)
                 && seats >= 0 ? seats : -1;
+        }
+
+        /// <summary>
+        /// Reserve one Cloudflare room seat and obtain the single-room signalling ticket.
+        /// The ticket is never appended to a URL or written to logs.
+        /// </summary>
+        public static JoinResult Join(Room room, CancellationToken cancellationToken = default(CancellationToken))
+        {
+            var result = new JoinResult();
+            if (room == null || !room.IsCloudflare || !ValidCode(room.Code))
+            {
+                result.ErrorCode = "invalid_room";
+                result.Message = "房间信息无效，请刷新列表后重试。";
+                return result;
+            }
+            string api = CloudflareApiFromSignal(room.SignalUrl);
+            if (string.IsNullOrEmpty(api))
+            {
+                result.ErrorCode = "invalid_signal_url";
+                result.Message = "房间的信令地址无效，请刷新列表后重试。";
+                return result;
+            }
+            JObject body = new JObject();
+            body["modVersion"] = ModPackInfo.Version;
+            body["protocol"] = NetSession.ProtoVersion.ToString(
+                System.Globalization.CultureInfo.InvariantCulture);
+            body["gameBuild"] = ModPackInfo.GameBuild;
+            LobbyReply reply = RequestAsync(BuildCloudflareApi(api, "/rooms/" + room.Code + "/join"),
+                "POST", body.ToString(), cancellationToken, 4000).GetAwaiter().GetResult();
+            result.Status = reply.Status;
+            if (reply.Status != 201 || string.IsNullOrEmpty(reply.Body))
+            {
+                string code = "";
+                try
+                {
+                    JObject error = JObject.Parse(reply.Body ?? "");
+                    code = error.Value<string>("error") ?? "";
+                }
+                catch (Exception) { }
+                result.ErrorCode = code.Length > 0 ? code : reply.Error ?? "join_failed";
+                result.Message = JoinErrorMessage(result.ErrorCode, reply.Status);
+                return result;
+            }
+            try
+            {
+                JObject value = JObject.Parse(reply.Body);
+                string token = value.Value<string>("joinToken") ?? "";
+                string peer = value.Value<string>("peerId") ?? "";
+                long expires = value.Value<long?>("expiresAt") ?? 0;
+                if (!value.Value<bool?>("ok").GetValueOrDefault()
+                    || token.Length < 40 || token.Length > 128
+                    || peer.Length < 4 || peer.Length > 32 || expires <= 0)
+                {
+                    result.ErrorCode = "invalid_join_response";
+                    result.Message = "房间加入凭据无效，请刷新列表后重试。";
+                    return result;
+                }
+                result.Ticket = new JoinTicket
+                {
+                    Code = room.Code, JoinToken = token, PeerId = peer,
+                    SignalUrl = room.SignalUrl, ExpiresAt = expires
+                };
+                return result;
+            }
+            catch (Exception)
+            {
+                result.ErrorCode = "invalid_join_response";
+                result.Message = "房间加入凭据无效，请刷新列表后重试。";
+                return result;
+            }
+        }
+
+        public static string JoinErrorMessage(string code, int status)
+        {
+            switch (code ?? "")
+            {
+                case "room_not_found":
+                case "room_expired":
+                    return "房间已过期或已关闭，请刷新列表后重试。";
+                case "client_incompatible":
+                case "room_incompatible":
+                    return "房主与你的模组或游戏版本不一致，无法加入。";
+                case "room_full":
+                    return "房间已经满员，请选择其他房间。";
+                case "host_not_ready":
+                case "host_offline":
+                    return "房主当前不在线或尚未准备好，请稍后重试。";
+                case "invalid_join_request":
+                    return "加入请求被大厅拒绝，请刷新列表后重试。";
+                case "rate_limited":
+                    return "加入请求过于频繁，请稍候片刻再试。";
+            }
+            if (status == 401 || status == 403) return "加入凭据已失效，请重新加入房间。";
+            if (status == 409) return "房间状态已经变化，请刷新列表后重试。";
+            if (status >= 500) return "Cloudflare 大厅暂时不可用，请稍后重试或使用手动连接。";
+            return "Cloudflare 大厅不可达，请检查网络或使用手动连接。";
         }
 
         /// <summary>

@@ -55,6 +55,7 @@ namespace IFZ.ModPack
         private string _modVersion = "";
         public string PeerTransportCapabilities { get; private set; } = "";
         public string SelectedTransport { get; private set; } = "tcp";
+        public string SelectedCandidateType { get; private set; } = "direct";
         private ulong _steamRemoteId;
         // Host: Map.Coordinate grid origin (not the center), preserved on the wire.
         private int _cityTx, _cityTy, _cityZoom;
@@ -260,6 +261,8 @@ namespace IFZ.ModPack
             INetTransportInfo transport = link as INetTransportInfo;
             SelectedTransport = transport == null || string.IsNullOrEmpty(transport.TransportKind)
                 ? "tcp" : transport.TransportKind;
+            SelectedCandidateType = transport == null || string.IsNullOrEmpty(transport.CandidateType)
+                ? "direct" : transport.CandidateType;
             link.OnDropped += delegate(string r)
             {
                 if (ReferenceEquals(_link, link)) _linkFailure = r;

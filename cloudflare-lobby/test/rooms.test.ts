@@ -1,10 +1,17 @@
 import { exports } from "cloudflare:workers";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 const entry = exports.default as ExportedHandler;
 const gameBuild = "0.26.12.2 14 BETA";
 const modVersion = "1.3.9";
 const protocol = "9";
+const openSockets: WebSocket[] = [];
+
+afterEach(() => {
+  for (const socket of openSockets.splice(0)) {
+    try { socket.close(1000, "test complete"); } catch { /* already closed */ }
+  }
+});
 
 function request(path: string, init: RequestInit = {}): Request {
   return new Request(`https://lobby.test${path}`, {
@@ -42,6 +49,8 @@ async function createRoom(name: string, version = modVersion): Promise<{
     },
   });
   expect(hostSocket.status).toBe(101);
+  const socket = (hostSocket as Response & { webSocket?: WebSocket }).webSocket;
+  if (socket) openSockets.push(socket);
   return result;
 }
 
@@ -78,6 +87,23 @@ describe("Cloudflare room directory and room leases", () => {
 
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ ok: true, rooms: [] });
+  });
+
+  it("search returns the exact public WSS signal route for each compatible room", async () => {
+    const room = await createRoom("Signal Route");
+    const response = await call(
+      `/v1/rooms?q=Signal&version=${modVersion}&protocol=${protocol}&game=${encodeURIComponent(gameBuild)}`,
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: true,
+      rooms: [{
+        code: room.code,
+        transport: "webrtc",
+        signalUrl: `wss://lobby.test/v1/rooms/${room.code}/signal`,
+      }],
+    });
   });
 
   it("requires the room owner's bearer token to renew a lease", async () => {
@@ -139,7 +165,7 @@ describe("Cloudflare room directory and room leases", () => {
         upgrade: "websocket",
       },
     });
-    expect(connected.status).toBe(101);
+    if (connected.status !== 101) expect.fail(await connected.text());
 
     const replay = await call(`/v1/rooms/${first.code}/signal`, {
       headers: {

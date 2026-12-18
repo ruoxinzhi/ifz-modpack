@@ -1,7 +1,7 @@
 {
   "name": "IFZ.ModPack",
   "version": "1.3.9",
-  "built_at": "2026-12-17T06:52:55+08:00",
+  "built_at": "2026-12-19T00:22:02+08:00",
   "target_game": {
     "title": "Infection Free Zone",
     "unity": "6000.0.26f1 (Unity 6)",
@@ -23,11 +23,11 @@
     "candidate": {
       "schema": 1,
       "sources": {
-        "sha256": "a893152bd524233b13596fc61e100d12930c8f4193acccf54fa2c24ab27b852e",
-        "files": 957
+        "sha256": "25edc71696407c5480d849ed567cd75aebbdf8dc182af15693b1cd926a0c6994",
+        "files": 984
       },
-      "plugin_sha256": "dd82026024963001c606dc9da9b30cf50cfc3cbda34edbba93f488a74dc5a5c3",
-      "harness_sha256": "babd96f54be5a4baa3d7b57b83745d62965791a6423c3c477da8d834065d81b0",
+      "plugin_sha256": "430a224ed3b5c362d6ea5e216cf05ae112167f7a228823898e09c3980c736061",
+      "harness_sha256": "5e6a440c51dbd82dbf3eaceb2848d40bb0fbdb83f68ea6b9f336ec5522fda5cf",
       "preset_report_sha256": "109224df8950022b154f7ab544eff89163b60759fe31fa57a563389425220a81"
     },
     "installer_selftest": {
@@ -45,16 +45,16 @@
       }
     },
     "regression_gate": {
-      "passed": 574,
-      "total": 574,
+      "passed": 578,
+      "total": 578,
       "all_passed": true,
       "freshness": {
         "matches_candidate": true,
         "reason": "matched tested candidate inputs"
       },
       "historical": {
-        "passed": 574,
-        "total": 574,
+        "passed": 578,
+        "total": 578,
         "all_passed": true
       }
     },
@@ -68,13 +68,32 @@
   "artifacts": {
     "plugin_dll": {
       "path": "modpack/bin/IFZ.ModPack.dll",
-      "sha256": "dd82026024963001c606dc9da9b30cf50cfc3cbda34edbba93f488a74dc5a5c3"
+      "sha256": "430a224ed3b5c362d6ea5e216cf05ae112167f7a228823898e09c3980c736061"
     },
     "harmony_dll": {
       "path": "modpack/deps/harmony/lib/net472/0Harmony.dll",
       "sha256": "8ac54fdf0fab257148d68bc744d67609b74554ee72a4f3452e32030eaad009c6"
     },
-    "source_files": 136,
+    "webrtc_native": {
+      "datachannel.dll": {
+        "path": "modpack/native/win-x64/datachannel.dll",
+        "sha256": "2c80edaf1900e09d62a8cc71c5495f91c2a2b4606565a49b4c0c248ddf5bf2bc"
+      },
+      "msvcp140.dll": {
+        "path": "modpack/native/win-x64/msvcp140.dll",
+        "sha256": "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9"
+      },
+      "vcruntime140.dll": {
+        "path": "modpack/native/win-x64/vcruntime140.dll",
+        "sha256": "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066"
+      },
+      "vcruntime140_1.dll": {
+        "path": "modpack/native/win-x64/vcruntime140_1.dll",
+        "sha256": "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f"
+      }
+    },
+    "third_party_licenses": "modpack/licenses/",
+    "source_files": 140,
     "config_profiles": 3,
     "biome_overlay_balanced": 22,
     "biome_overlay_aggressive": 22

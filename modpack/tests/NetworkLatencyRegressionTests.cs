@@ -28,6 +28,20 @@ internal static class NetworkLatencyRegressionTests
         CombatDelivery(check);
         SteamSendFailure(check);
         SteamSingleChunkBurstAndCachedBridge(check);
+        TransportDisplay(check);
+    }
+
+    private static void TransportDisplay(Action<string, bool, string> check)
+    {
+        string direct = NetView.RouteLabel("webrtc-p2p", "host");
+        string punch = NetView.RouteLabel("webrtc-p2p", "srflx");
+        string turn = NetView.RouteLabel("webrtc-relay", "relay");
+        string lan = NetView.RouteLabel("tcp", "direct");
+        string line = NetView.HudLine(true, "朋友", 38f, true, false, "", "webrtc-p2p", "host");
+        check("Network path display: native HUD names the selected route and measured RTT",
+            direct == "P2P 直连" && punch == "P2P 打洞" && turn == "Cloudflare 中转"
+                && lan == "TCP 直连" && line.Contains("P2P 直连 · 38 ms"),
+            line);
     }
 
     private sealed class Link : INetLink

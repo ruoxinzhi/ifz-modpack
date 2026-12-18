@@ -33,7 +33,22 @@ adds `/v1` for the versioned API when the configured URL is an HTTPS origin.
 Use a custom domain and a separate `workers.dev` fallback in the release
 configuration; this repository intentionally does not invent either hostname.
 
-The game transport is still selected by the existing `INetLink` boundary.
-A deployed lobby alone does not claim that Unity Mono can create a native
-WebRTC peer connection; that requires the separately validated Unity-native
-WebRTC implementation and its platform binaries.
+The protocol-9 client uses `CloudflareSignalingClient` for authenticated WSS
+signaling and the pinned libdatachannel 0.25.0 Windows x64 runtime for native
+DataChannels. The release packager refuses to build until
+`NetLobby.CloudflareDefaultUrl` contains both the formal custom origin and its
+`workers.dev` fallback. It also refuses a lobby-only package without the
+WebRTC runtime and its app-local VC++ libraries.
+
+Run the client-facing checks with:
+
+```powershell
+python modpack/tests/run_regression.py
+python modpack/install/selftest.py
+python modpack/install/selftest_release.py
+```
+
+The native loopback regression exchanges SDP and ICE locally, opens a reliable
+DataChannel, and carries a fragmented game snapshot end to end. Production
+deployment still requires a real Cloudflare account and the two TURN secrets;
+those external acceptance steps are not replaced by local tests.

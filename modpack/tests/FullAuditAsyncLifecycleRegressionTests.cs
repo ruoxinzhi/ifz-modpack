@@ -240,15 +240,21 @@ internal static class FullAuditAsyncLifecycleRegressionTests
         string update = Path.Combine(root, "IFZ.ModPack", "update");
         string managed = Path.Combine(root, "Infection Free Zone_Data", "Managed");
         string staged = Path.Combine(update, "staged", "IFZ.ModPack.dll");
+        string nativeStage = Path.Combine(update, "staged", "native", "win-x64");
+        string nativeDestination = Path.Combine(root, "IFZ.ModPack", "native", "win-x64");
         string plugins = Path.Combine(root, "BepInEx", "plugins", "IFZ.ModPack");
         string destination = Path.Combine(bepinex ? plugins : managed, "IFZ.ModPack.dll");
         string otherDestination = Path.Combine(bepinex ? managed : plugins, "IFZ.ModPack.dll");
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(staged)); Directory.CreateDirectory(managed);
+            Directory.CreateDirectory(nativeStage);
             Directory.CreateDirectory(plugins); Directory.CreateDirectory(Path.GetDirectoryName(otherDestination));
             byte[] content = { 1, 2, 3, 4, 5 };
             File.WriteAllBytes(staged, content); File.WriteAllBytes(destination, new byte[] { 9 });
+            string[] nativeNames = { "datachannel.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll" };
+            for (int i = 0; i < nativeNames.Length; i++)
+                File.WriteAllBytes(Path.Combine(nativeStage, nativeNames[i]), new byte[] { (byte)(20 + i) });
             File.WriteAllBytes(otherDestination, new byte[] { 8 });
             MethodInfo resolver = typeof(AutoUpdate).GetMethod("InstallTargetRelativePath", Hidden);
             MethodInfo scriptBuilder = typeof(AutoUpdate).GetMethod("ApplyScript", Hidden, null,
@@ -277,9 +283,18 @@ internal static class FullAuditAsyncLifecycleRegressionTests
                     string result = Path.Combine(update, "last-result.txt");
                     bool otherUnchanged = File.ReadAllBytes(otherDestination).Length == 1
                         && File.ReadAllBytes(otherDestination)[0] == 8;
-                    check(name, exited && process.ExitCode == 0 && same && otherUnchanged && !File.Exists(staged),
+                    bool natives = true;
+                    for (int i = 0; i < nativeNames.Length; i++)
+                    {
+                        string file = Path.Combine(nativeDestination, nativeNames[i]);
+                        natives &= File.Exists(file) && File.ReadAllBytes(file).Length == 1
+                            && File.ReadAllBytes(file)[0] == (byte)(20 + i);
+                    }
+                    check(name, exited && process.ExitCode == 0 && same && otherUnchanged
+                            && natives && !File.Exists(staged),
                         "exited=" + exited + " code=" + (exited ? process.ExitCode.ToString() : "timeout")
-                            + " bytesMatch=" + same + " otherUnchanged=" + otherUnchanged + " staged=" + File.Exists(staged)
+                            + " bytesMatch=" + same + " natives=" + natives + " otherUnchanged=" + otherUnchanged
+                            + " staged=" + File.Exists(staged)
                             + " result=" + (File.Exists(result) ? File.ReadAllText(result).Split(' ')[0] : "missing"));
                 }
                 finally

@@ -1,4 +1,5 @@
 using System;
+using System.Reflection;
 using IFZ.ModPack;
 
 internal static class CloudflareLobbyRegressionTests
@@ -43,5 +44,28 @@ internal static class CloudflareLobbyRegressionTests
                 && NetSession.TransportCapabilities.Contains("webrtc-p2p")
                 && NetSession.TransportCapabilities.Contains("webrtc-relay"),
             "protocol=" + NetSession.ProtoVersion + " caps=" + NetSession.TransportCapabilities);
+
+        var defaults = NetLobby.ParseCloudflareUrls(
+            "https://lobby.ifz.example,https://ifz-lobby.example.workers.dev,http://not-cloudflare");
+        check("Cloudflare lobby: built-in bootstrap accepts only HTTPS control-plane origins",
+            defaults.Count == 2 && defaults[0] == "https://lobby.ifz.example"
+                && defaults[1].EndsWith(".workers.dev", StringComparison.Ordinal),
+            string.Join(",", defaults.ToArray()));
+
+        NetMenuConfig.RememberRoom("ABC234", 7777, parsed[0]);
+        NetLobby.Room remembered = NetMenuConfig.SelectedRoomFor("ABC234", 7777);
+        check("Cloudflare lobby: title-room selection retains its private signal route for join",
+            remembered != null && remembered.IsCloudflare
+                && remembered.Code == "ABC234"
+                && remembered.SignalUrl == parsed[0].SignalUrl,
+            remembered == null ? "selection lost" : remembered.SignalUrl);
+
+        MethodInfo target = typeof(MenuInject).GetMethod("TitleRoomTarget",
+            BindingFlags.Static | BindingFlags.NonPublic);
+        object[] targetArgs = { parsed[0], null };
+        string selected = target == null ? null : target.Invoke(null, targetArgs) as string;
+        check("Cloudflare lobby: native title row exposes a Cloudflare P2P join action",
+            selected == "ABC234" && (string)targetArgs[1] == "Cloudflare P2P",
+            selected + "/" + targetArgs[1]);
     }
 }

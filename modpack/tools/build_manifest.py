@@ -78,6 +78,8 @@ def main():
                                 and check.get("passed") is True for check in current_checks))
     dll = MOD / "bin" / "IFZ.ModPack.dll"
     harmony = MOD / "deps" / "harmony" / "lib" / "net472" / "0Harmony.dll"
+    native_dir = MOD / "native" / "win-x64"
+    native_names = ("datachannel.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
 
     manifest = {
         "name": "IFZ.ModPack",
@@ -113,6 +115,12 @@ def main():
             "plugin_dll": {"path": "modpack/bin/IFZ.ModPack.dll", "sha256": current["plugin_sha256"]},
             "harmony_dll": {"path": "modpack/deps/harmony/lib/net472/0Harmony.dll",
                             "sha256": sha(harmony) if harmony.exists() else None},
+            "webrtc_native": {
+                name: {"path": "modpack/native/win-x64/" + name,
+                       "sha256": sha(native_dir / name) if (native_dir / name).is_file() else None}
+                for name in native_names
+            },
+            "third_party_licenses": "modpack/licenses/",
             "source_files": count("src/*.cs"),
             "config_profiles": count("config/profiles/*.json"),
             "biome_overlay_balanced": count("data/Biomes/*.json"),

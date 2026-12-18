@@ -761,6 +761,9 @@ namespace IFZ.ModPack
             List<string> mine = CustomLobbyUrls();
             for (int i = 0; i < mine.Count; i++)
                 if (!list.Contains(mine[i])) list.Add(mine[i]);
+            List<string> cloudflare = NetLobby.CloudflareUrls();
+            for (int i = 0; i < cloudflare.Count; i++)
+                if (!list.Contains(cloudflare[i])) list.Add(cloudflare[i]);
 
             string configPath = NetMenuConfig.ConfigPath(EmbeddedResources.GameRoot());
             List<string> shared = NetServers.Resolve(NetServers.CachePath(configPath));

@@ -27,6 +27,8 @@ RELEASE = MOD / "install" / "release"
 PRISTINE = MOD / "install" / "_pristine"
 HARMONY_SRC = MOD / "deps" / "harmony" / "lib" / "net472" / "0Harmony.dll"
 CFG = MOD / "config" / "modpack.json"
+NATIVE = MOD / "native" / "win-x64"
+NATIVE_NAMES = ("datachannel.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
 DATA_NAME = "Infection Free Zone_Data"
 
 results = []
@@ -68,6 +70,8 @@ def make_package(root, with_harmony=True):
     if with_harmony:
         shutil.copy2(HARMONY_SRC, pkg / "0Harmony.dll")
     shutil.copy2(CFG, pkg / "modpack.json")
+    shutil.copytree(NATIVE, pkg / "native" / "win-x64")
+    shutil.copytree(MOD / "licenses", pkg / "licenses")
     (pkg / "README.txt").write_text("stub", encoding="utf-8")
     return pkg
 
@@ -152,9 +156,17 @@ def main():
               (managed / "0Harmony.dll").exists()
               and sha(managed / "0Harmony.dll") == sha(HARMONY_SRC),
               "1.3.2 就是漏了这个：玩家机器上没有 0Harmony，DLL 直接不加载")
+        native = game / "IFZ.ModPack" / "native" / "win-x64"
+        check("WebRTC native runtime and app-local VC libraries land outside Managed",
+              all((native / name).is_file() and sha(native / name) == sha(NATIVE / name)
+                  for name in NATIVE_NAMES))
+        check("third-party WebRTC and Microsoft notices are installed beside the runtime",
+              (game / "IFZ.ModPack" / "licenses" / "libdatachannel" / "LICENSE").is_file()
+              and (game / "IFZ.ModPack" / "licenses" / "microsoft-vc-runtime" / "NOTICE.txt").is_file())
         n = names(data)
         check("both assemblies registered in ScriptingAssemblies",
-              "IFZ.ModPack.dll" in n and "0Harmony.dll" in n)
+              "IFZ.ModPack.dll" in n and "0Harmony.dll" in n
+              and not any(name in n for name in NATIVE_NAMES))
         sa = json.loads((data / "ScriptingAssemblies.json").read_text(encoding="utf-8-sig"))
         check("assembly names/types stay aligned", len(sa["names"]) == len(sa["types"]))
         check("bootstrap hook registered", entry_count(data) == 1)
@@ -178,6 +190,8 @@ def main():
         check("both dlls removed",
               not (managed / "IFZ.ModPack.dll").exists()
               and not (managed / "0Harmony.dll").exists())
+        check("WebRTC native files removed on uninstall",
+              not any((native / name).exists() for name in NATIVE_NAMES))
         check("boot manifests restored byte-for-byte",
               {k: sha(data / k) for k in before_jsons} == before_jsons)
         check("player config survives uninstall",
