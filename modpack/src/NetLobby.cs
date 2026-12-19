@@ -51,7 +51,8 @@ namespace IFZ.ModPack
         /// Release packaging refuses an empty value: a protocol-9 build without an
         /// independent control plane would falsely depend on self-hosted lobbies.
         /// </summary>
-        public const string CloudflareDefaultUrl = "";
+        public const string CloudflareDefaultUrl =
+            "https://ifz-lobby.xyz.ci,https://ifz-cloudflare-lobby.studentageqqai.workers.dev";
         /// <summary>房主保活间隔（秒）。服务端 TTL 默认 90 秒，留 3 倍余量。</summary>
         public const int HeartbeatSeconds = 30;
         /// <summary>房间号字符表，去掉 O/0/I/1 等易混字符，与服务端一致。</summary>
