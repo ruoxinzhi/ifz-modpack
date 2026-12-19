@@ -255,6 +255,8 @@ namespace IFZ.ModPack
                     }
                 }
                 bool inputReady = NativeGameplayPlacement.InputAvailable && NativeGameplayPlacement.Submit != null;
+                if (allowed && ready && !inputReady && !string.IsNullOrEmpty(NativeGameplayPlacement.HookProblem))
+                    summary += "\n" + NativeGameplayPlacement.HookProblem;
                 NativeButtonState.SetEnabled(module.First, allowed && ready && inputReady);
                 NativeButtonState.SetEnabled(module.Second, allowed && ready && inputReady);
                 bool placingDecoy = NativeGameplayPlacement.Active

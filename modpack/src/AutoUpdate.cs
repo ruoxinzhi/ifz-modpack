@@ -384,7 +384,7 @@ namespace IFZ.ModPack
                 }
                 JArray assets = release["assets"] as JArray;
                 string assetName, assetUrl;
-                if (!PickAsset(assets, out assetName, out assetUrl))
+                if (!PickAsset(assets, out assetName, out assetUrl, remote))
                 {
                     ModPackLog.Warn("update: v" + remote + " 没有可下载的附件");
                     return;
@@ -425,6 +425,12 @@ namespace IFZ.ModPack
         /// </summary>
         internal static bool PickAsset(JArray assets, out string selectedName, out string selectedUrl)
         {
+            return PickAsset(assets, out selectedName, out selectedUrl, "");
+        }
+
+        internal static bool PickAsset(JArray assets, out string selectedName, out string selectedUrl,
+                                       string targetVersion)
+        {
             selectedName = selectedUrl = "";
             if (assets == null) return false;
             for (int i = 0; i < assets.Count; i++)
@@ -436,10 +442,28 @@ namespace IFZ.ModPack
                 if (url.Length == 0) continue;
                 if (!name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
                     || name.IndexOf("IFZ.ModPack", StringComparison.OrdinalIgnoreCase) < 0
+                    || !AssetMatchesVersion(name, targetVersion)
                     || !IsTrustedDownload(url)) continue;
                 selectedName = name;
                 selectedUrl = url;
                 return true;
+            }
+            return false;
+        }
+
+        private static bool AssetMatchesVersion(string name, string version)
+        {
+            string expected = NormalizeVersion(version);
+            if (expected.Length == 0) return true;
+            int at = name.IndexOf(expected, StringComparison.OrdinalIgnoreCase);
+            while (at >= 0)
+            {
+                int afterIndex = at + expected.Length;
+                char before = at > 0 ? name[at - 1] : '\0';
+                char after = afterIndex < name.Length ? name[afterIndex] : '\0';
+                if (!char.IsDigit(before) && before != '.' && !char.IsDigit(after) && after != '.')
+                    return true;
+                at = name.IndexOf(expected, at + 1, StringComparison.OrdinalIgnoreCase);
             }
             return false;
         }
@@ -565,6 +589,8 @@ namespace IFZ.ModPack
                 }
                 if (!LooksLikeMod(candidate))
                     throw new InvalidOperationException("下载到的文件不是 IFZ.ModPack 程序集");
+                if (!AssemblyVersionMatches(candidate, work.Remote))
+                    throw new InvalidOperationException("下载到的程序集版本与目标版本不一致：" + work.Remote);
                 lock (Gate)
                 {
                     if (!Current(work)) return;
@@ -1006,6 +1032,21 @@ namespace IFZ.ModPack
                 if (!fi.Exists || fi.Length < 16 * 1024 || fi.Length > MaxDllBytes) return false;
                 AssemblyName an = AssemblyName.GetAssemblyName(path);
                 return an != null && string.Equals(an.Name, "IFZ.ModPack", StringComparison.Ordinal);
+            }
+            catch (Exception) { return false; }
+        }
+
+        private static bool AssemblyVersionMatches(string path, string version)
+        {
+            if (string.IsNullOrEmpty(version)) return true;
+            Version expected;
+            if (!Version.TryParse(NormalizeVersion(version), out expected)) return false;
+            Version normalized = new Version(expected.Major, Math.Max(expected.Minor, 0),
+                                             Math.Max(expected.Build, 0), Math.Max(expected.Revision, 0));
+            try
+            {
+                AssemblyName an = AssemblyName.GetAssemblyName(path);
+                return an != null && an.Version != null && an.Version == normalized;
             }
             catch (Exception) { return false; }
         }

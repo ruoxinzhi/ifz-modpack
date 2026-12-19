@@ -12,6 +12,8 @@ namespace IFZ.ModPack
         private static object _target;
         private static byte _action;
         private static int _primaryHooks, _secondaryHooks;
+        private static int _hookFailures;
+        private static string _hookProblem;
         private static int _escapeConsumedFrame = -1;
         private static bool _installed;
         private static Func<bool> _contextCurrent;
@@ -30,6 +32,7 @@ namespace IFZ.ModPack
         internal static object Target { get { return _target; } }
         internal static byte Action { get { return _action; } }
         internal static bool InputAvailable { get { return _installed && _primaryHooks > 0 && _secondaryHooks > 0; } }
+        internal static string HookProblem { get { return _hookProblem; } }
         internal static bool EscapeConsumedThisFrame { get { return _escapeConsumedFrame == Time.frameCount; } }
 
         internal static string PromptFor(object target)
@@ -42,44 +45,84 @@ namespace IFZ.ModPack
         internal static int Apply()
         {
             RemoveHooks();
-            Type defaultCursor = ReflectionUtil.FindType("GameInput.DefaultGameCursor");
-            Type squadCursor = ReflectionUtil.FindType("Gameplay.Units.Cursors.SquadCursor");
-            Type weaponCursor = ReflectionUtil.FindType("Gameplay.Units.Cursors.SquadWeaponCursor");
-            // Each of these overrides GameCursor's virtual click methods.
-            _primaryHooks = Patch(defaultCursor, "OnReleasedPrimary", "PrimaryPrefix")
-                + Patch(squadCursor, "OnReleasedPrimary", "PrimaryPrefix")
-                + Patch(weaponCursor, "OnReleasedPrimary", "PrimaryPrefix");
-            _secondaryHooks = Patch(defaultCursor, "OnReleasedSecondary", "SecondaryPrefix")
-                + Patch(squadCursor, "OnReleasedSecondary", "SecondaryPrefix")
-                + Patch(weaponCursor, "OnReleasedSecondary", "SecondaryPrefix");
+            Type cursorBase = ReflectionUtil.FindType("GameInput.GameCursor");
+            if (cursorBase == null)
+                cursorBase = ReflectionUtil.FindType("GameInput.DefaultGameCursor");
+            if (cursorBase == null)
+            {
+                FailHooks("地图放置输入未就绪：找不到原生地图光标。", "gameplay placement input: GameCursor and DefaultGameCursor types missing");
+                return 0;
+            }
+
+            // Placement accepts any native GameCursor. Patch the base implementation and every
+            // concrete override loaded in this process; UI hit testing remains the only exclusion.
+            PatchDeclared(cursorBase, "OnReleasedPrimary", "PrimaryPrefix");
+            PatchDeclared(cursorBase, "OnReleasedSecondary", "SecondaryPrefix");
+            foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                Type[] types;
+                try { types = assembly.GetTypes(); }
+                catch (ReflectionTypeLoadException e) { types = e.Types; }
+                catch (Exception) { continue; }
+                if (types == null) continue;
+                foreach (Type type in types)
+                {
+                    if (type == null || type.IsAbstract || type.ContainsGenericParameters
+                        || !cursorBase.IsAssignableFrom(type)) continue;
+                    PatchDeclared(type, "OnReleasedPrimary", "PrimaryPrefix");
+                    PatchDeclared(type, "OnReleasedSecondary", "SecondaryPrefix");
+                }
+            }
+
             _installed = _primaryHooks > 0 && _secondaryHooks > 0;
             if (!_installed)
-                ModPackLog.Warn("gameplay placement input hooks incomplete | primary=" + _primaryHooks + " secondary=" + _secondaryHooks);
+                FailHooks("地图放置输入未就绪：无法绑定原生地图点击，请确认模组与游戏版本匹配。",
+                    "gameplay placement input hooks incomplete | primary=" + _primaryHooks
+                    + " secondary=" + _secondaryHooks + " failures=" + _hookFailures);
+            else if (_hookFailures > 0)
+            {
+                _hookProblem = "地图放置输入部分未就绪，部分原生光标下可能无法选点。";
+                ModPackLog.Warn("some gameplay placement input hooks failed | failures=" + _hookFailures);
+                ModPackHud.SetStatus(_hookProblem, 12f);
+            }
             return _primaryHooks + _secondaryHooks;
         }
 
-        private static int Patch(Type type, string methodName, string prefixName)
+        private static void PatchDeclared(Type type, string methodName, string prefixName)
         {
             MethodInfo method = type == null ? null : type.GetMethod(methodName,
-                BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(float) }, null);
-            if (method == null) return 0;
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly,
+                null, new[] { typeof(float) }, null);
+            if (method == null) return;
             try
             {
                 Harmony.Patch(method, new HarmonyMethod(typeof(NativeGameplayPlacement).GetMethod(
                     prefixName, BindingFlags.Public | BindingFlags.Static)), null, null, null);
-                return 1;
+                if (methodName == "OnReleasedPrimary") _primaryHooks++;
+                else if (methodName == "OnReleasedSecondary") _secondaryHooks++;
             }
             catch (Exception e)
             {
+                _hookFailures++;
                 ModPackLog.Warn("gameplay placement input hook " + methodName + ": " + ModPackLog.Detail(e));
-                return 0;
             }
+        }
+
+        private static void FailHooks(string playerMessage, string logMessage)
+        {
+            _hookProblem = playerMessage;
+            ModPackLog.Warn(logMessage);
+            ModPackHud.SetStatus(playerMessage, 15f);
         }
 
         internal static bool Begin(object target, byte action, Func<bool> contextCurrent = null, Action changed = null)
         {
             if (!_installed || target == null || action > 1 || CanControl == null || !CanControl(target))
+            {
+                if (!_installed)
+                    ModPackHud.SetStatus(_hookProblem ?? "地图放置输入未就绪，请确认模组与游戏版本匹配。", 8f);
                 return false;
+            }
             if (CanSubmit == null || !CanSubmit() || Submit == null)
             {
                 ModPackHud.SetStatus("联机同步完成后才能放置。", 6f);
@@ -104,6 +147,11 @@ namespace IFZ.ModPack
         internal static bool TryPlace(Vector3 position)
         {
             if (!Active) return false;
+            if (DecisionPanel.InputBlocked)
+            {
+                Cancel("弹窗已打开，放置已取消。");
+                return false;
+            }
             object target = _target;
             byte action = _action;
             if (CanControl == null || !CanControl(target))
@@ -154,6 +202,11 @@ namespace IFZ.ModPack
         internal static void Tick()
         {
             if (!Active) return;
+            if (DecisionPanel.InputBlocked)
+            {
+                Cancel("弹窗已打开，放置已取消。");
+                return;
+            }
             if (Input.GetKeyDown(KeyCode.Escape))
             {
                 _escapeConsumedFrame = Time.frameCount;
@@ -167,21 +220,23 @@ namespace IFZ.ModPack
         public static bool PrimaryPrefix(object __instance, float holdTime)
         {
             if (!Active) return true;
-            if (IsWorldCursor != null && !IsWorldCursor(__instance)) return true;
-            if (holdTime <= 0.16f)
+            if (DecisionPanel.InputBlocked)
             {
-                try
-                {
-                    Func<bool> overUi = PointerOverUi ?? ResolvePointerOverUi;
-                    if (overUi()) return false;
-                    Func<Vector3> mouse = WorldMousePosition ?? ResolveWorldMousePosition;
-                    TryPlace(mouse());
-                }
-                catch (Exception e)
-                {
-                    ModPackLog.VerboseInfo("gameplay placement cursor position: " + ModPackLog.Detail(e));
-                    ModPackHud.SetStatus("无法读取地图位置，请移动鼠标后重试。", 6f);
-                }
+                Cancel("弹窗已打开，放置已取消。");
+                return false;
+            }
+            if (IsWorldCursor != null && !IsWorldCursor(__instance)) return true;
+            try
+            {
+                Func<bool> overUi = PointerOverUi ?? ResolvePointerOverUi;
+                if (overUi()) return true;
+                Func<Vector3> mouse = WorldMousePosition ?? ResolveWorldMousePosition;
+                TryPlace(mouse());
+            }
+            catch (Exception e)
+            {
+                ModPackLog.VerboseInfo("gameplay placement cursor position: " + ModPackLog.Detail(e));
+                ModPackHud.SetStatus("无法读取地图位置，请移动鼠标后重试。", 6f);
             }
             return false;
         }
@@ -189,6 +244,11 @@ namespace IFZ.ModPack
         public static bool SecondaryPrefix(object __instance, float holdTime)
         {
             if (!Active) return true;
+            if (DecisionPanel.InputBlocked)
+            {
+                Cancel("弹窗已打开，放置已取消。");
+                return false;
+            }
             if (IsWorldCursor != null && !IsWorldCursor(__instance)) return true;
             Cancel("已取消放置。");
             return false;
@@ -240,6 +300,8 @@ namespace IFZ.ModPack
             try { Harmony.UnpatchAll(HarmonyId); }
             catch (Exception e) { ModPackLog.VerboseInfo("gameplay placement hooks: " + e.Message); }
             _primaryHooks = _secondaryHooks = 0;
+            _hookFailures = 0;
+            _hookProblem = null;
             _installed = false;
         }
 

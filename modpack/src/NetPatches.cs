@@ -2965,7 +2965,7 @@ namespace IFZ.ModPack
                             FailCloudflareJoin(session, generation, "Cloudflare WebRTC 未能启动。");
                             return;
                         }
-                        ModPackHud.SetNetLine("正在建立 WebRTC P2P，失败时自动尝试 Cloudflare 中转…");
+                        ModPackHud.SetNetLine("正在建立 WebRTC P2P 直连；仅房间提供中转时自动尝试，否则可能加入失败…");
                     }
                     catch (Exception e)
                     {

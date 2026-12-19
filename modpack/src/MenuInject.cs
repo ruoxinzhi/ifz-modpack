@@ -755,8 +755,14 @@ namespace IFZ.ModPack
         /// 远端列表：加一台服务器＝改服务端的一份 JSON，不用发版，也不用管玩家的配置。
         /// 远端取不到就回退本地缓存，再回退内置常量，永远有得用、永远不阻塞主线程。
         /// </summary>
+        // Regression seam: tests that need to prove a whole lobby journey must pin
+        // the complete directory list. Production never writes this field.
+        private static List<string> _lobbyUrlOverride = null;
+
         public static List<string> LobbyUrls()
         {
+            if (_lobbyUrlOverride != null)
+                return new List<string>(_lobbyUrlOverride);
             List<string> list = new List<string>();
             List<string> mine = CustomLobbyUrls();
             for (int i = 0; i < mine.Count; i++)
@@ -883,6 +889,10 @@ namespace IFZ.ModPack
             var search = new TitleLobbySearch { Query = query, Urls = LobbyUrls(), Preserve = preserve,
                 Anchor = preserve && _page * RoomsPerPage < _lobbyRooms.Count ? _lobbyRooms[_page * RoomsPerPage] : null };
             NetLobby.PreferResponsive(search.Urls);
+            // Repeated recent timeouts skip this search burst, but a successful response
+            // clears the mark and the 60s window restores the node without operator action.
+            List<string> responsive = search.Urls.FindAll(url => !NetLobby.Deprioritized(url));
+            if (responsive.Count > 0) search.Urls = responsive;
             if (!preserve) { _lobbyRooms.Clear(); _page = 0; _selectedTitleRoom = null; }
             _titleSearchQuery = query;
             _lastTitleRefreshAttemptAt = UnityEngine.Time.unscaledTime;

@@ -25,6 +25,7 @@ $LicenseNames = @(
 )
 $Here        = Split-Path -Parent $MyInvocation.MyCommand.Path
 $DllSrc      = Join-Path $Here $DllName
+$packaged_version = "1.3.9.2"
 $HarmonySrc  = Join-Path $Here $HarmonyName
 $CfgSrc      = Join-Path $Here "modpack.json"
 $NativeSrc   = Join-Path $Here "native\win-x64"
@@ -34,6 +35,16 @@ function Say($t) { Write-Host $t }
 
 function Sha256($path) {
     return (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLower()
+}
+
+function Mod-Version($path, $fallback) {
+    try {
+        $name = [Reflection.AssemblyName]::GetAssemblyName($path)
+        if ($null -eq $name -or $null -eq $name.Version) { return "" }
+        return $name.Version.ToString()
+    } catch {
+        return $fallback
+    }
 }
 
 function Read-JsonFile($path) {
@@ -588,8 +599,10 @@ if (-not $DryRun) {
 # 6) 记账：卸载靠它判断 Harmony 该删还是该还原
 if (-not $DryRun) {
     if ($script:failures -gt 0) { throw "安装校验失败，正在还原安装前状态。" }
+    $installedVersion = Mod-Version $DllSrc $packaged_version
+    if (-not $installedVersion) { throw "无法从 IFZ.ModPack.dll 读取安装版本；拒绝写入 install-record.json。" }
     $mf = [PSCustomObject]@{
-        version   = "1.3.3"
+        version   = $installedVersion
         installed = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
         game      = $game
         harmony   = [PSCustomObject]@{

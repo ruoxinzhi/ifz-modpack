@@ -18,9 +18,12 @@ Objects. They do not contact a deployed Cloudflare account.
 
 ## Deployment
 
-Set the two TURN values as Wrangler secrets after creating the Cloudflare
-Realtime TURN key. Never put either value in `wrangler.jsonc`, `.dev.vars`,
-the game DLL, telemetry, or logs.
+`TURN_KEY_ID` and `TURN_KEY_API_TOKEN` are Wrangler secrets. Create a Cloudflare
+Realtime TURN key and set both values with `wrangler secret put`; never put
+either value in `wrangler.jsonc`, `.dev.vars`, the game DLL, telemetry, or logs.
+If either secret is absent, the Worker does not issue TURN ICE servers and the
+client can only use direct P2P/STUN. Do not promise relay fallback in that
+state: players behind symmetric NAT or strict UDP firewalls may not connect.
 
 ```powershell
 npx wrangler secret put TURN_KEY_ID
@@ -35,7 +38,8 @@ configuration; this repository intentionally does not invent either hostname.
 
 The protocol-9 client uses `CloudflareSignalingClient` for authenticated WSS
 signaling and the pinned libdatachannel 0.25.0 Windows x64 runtime for native
-DataChannels. The release packager refuses to build until
+DataChannels. TURN credentials are issued only when both secrets are present.
+The release packager refuses to build until
 `NetLobby.CloudflareDefaultUrl` contains both the formal custom origin and its
 `workers.dev` fallback. It also refuses a lobby-only package without the
 WebRTC runtime and its app-local VC++ libraries.

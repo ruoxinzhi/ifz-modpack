@@ -15,6 +15,12 @@ internal static class LobbyJourneyRegressionTests
 {
     private const BindingFlags Hidden = BindingFlags.NonPublic | BindingFlags.Static;
     private static void Set(Type type, string name, object value) { type.GetField(name, Hidden).SetValue(null, value); }
+    private static void SetLobbyUrls(IEnumerable<string> urls)
+    {
+        var list = new List<string>(urls);
+        Set(typeof(NetServers), "_known", new List<string>(list));
+        Set(typeof(MenuInject), "_lobbyUrlOverride", new List<string>(list));
+    }
     private static object Call(string name, params object[] args)
     { return typeof(NetPatches).GetMethod(name, Hidden).Invoke(null, args); }
     private static bool WaitUntil(Func<bool> ready, int timeoutMs = 4000)
@@ -193,7 +199,7 @@ internal static class LobbyJourneyRegressionTests
         using (var broken = new Server("never") { SearchBody = "<html>Service unavailable</html>" })
         {
             var rows = (List<NetLobby.Room>)typeof(MenuInject).GetField("_lobbyRooms", Hidden).GetValue(null);
-            Set(typeof(NetServers), "_known", new List<string> { directory.Url, broken.Url });
+            SetLobbyUrls(new[] { directory.Url, broken.Url });
             Func<bool> refresh = () => { MenuInject.SearchLobby(); return WaitUntil(() =>
                 !(bool)typeof(MenuInject).GetField("_searchPending", Hidden).GetValue(null)); };
             bool found = refresh() && rows.Count == 1;
@@ -210,7 +216,7 @@ internal static class LobbyJourneyRegressionTests
         }
         using (var only = new Server("GET /api/relay"))
         {
-            Set(typeof(NetServers), "_known", new List<string> { only.Url });
+            SetLobbyUrls(new[] { only.Url });
             Call("JoinRoom");
             check("Lobby route: a single directory needs only CONNECT, no seat preflight",
                 WaitUntil(() => Volatile.Read(ref only.Connects) == 1, 1000) && only.Requests.Count == 1,
@@ -222,7 +228,7 @@ internal static class LobbyJourneyRegressionTests
         using (var fast = new Server("never") { Seats = 1, SearchDelay = 25, RefuseTunnel = stale })
         using (var full = new Server("never") { Seats = 0 })
         {
-            Set(typeof(NetServers), "_known", new List<string> { slow.Url, full.Url, fast.Url });
+            SetLobbyUrls(new[] { slow.Url, full.Url, fast.Url });
             var rows = new List<NetLobby.Room>();
             foreach (Server node in new[] { fast, full, slow })
                 foreach (NetLobby.Room room in NetLobby.Search(node.Url, ""))
@@ -242,7 +248,7 @@ internal static class LobbyJourneyRegressionTests
         using (var slow = new Server("GET /api/relay"))
         using (var fast = new Server("GET /api/relay"))
         {
-            Set(typeof(NetServers), "_known", new List<string> { slow.Url, fast.Url });
+            SetLobbyUrls(new[] { slow.Url, fast.Url });
             Call("JoinRoom");
             bool arrived = slow.Seen.WaitOne(2000) && fast.Seen.WaitOne(2000);
             var timer = Stopwatch.StartNew(); fast.Release.Set();
@@ -256,7 +262,7 @@ internal static class LobbyJourneyRegressionTests
         using (var first = new Server("GET /api/relay") { RefuseTunnel = true })
         using (var backup = new Server("GET /api/relay"))
         {
-            Set(typeof(NetServers), "_known", new List<string> { stalled.Url, first.Url, backup.Url });
+            SetLobbyUrls(new[] { stalled.Url, first.Url, backup.Url });
             Call("JoinRoom");
             bool arrived = stalled.Seen.WaitOne(2000) && first.Seen.WaitOne(2000) && backup.Seen.WaitOne(2000);
             first.Release.Set();
@@ -272,18 +278,20 @@ internal static class LobbyJourneyRegressionTests
         using (var sick = new Server("GET /api/rooms"))
         using (var working = new Server("never"))
         {
-            Set(typeof(NetServers), "_known", new List<string> { sick.Url, working.Url });
+            SetLobbyUrls(new[] { sick.Url, working.Url });
             for (int i = 0; i < 2; i++) NetLobby.Request(sick.Url + "/api/rooms", "GET", null, 150, false);
             MenuInject.SearchLobby();
             object search = typeof(MenuInject).GetField("_lobbySearch", Hidden).GetValue(null);
             var ordered = (List<string>)search.GetType().GetField("Urls").GetValue(search);
-            bool deferred = ordered.Count == 2 && ordered[0] == working.Url && ordered[1] == sick.Url;
+            bool skipped = ordered.Count == 1 && ordered[0] == working.Url;
             sick.Release.Set(); WaitUntil(() => !(bool)typeof(MenuInject).GetField("_searchPending", Hidden).GetValue(null));
+            NetLobby.Request(sick.Url + "/api/rooms", "GET", null, 400, true);
             MenuInject.SearchLobby();
             search = typeof(MenuInject).GetField("_lobbySearch", Hidden).GetValue(null);
             ordered = (List<string>)search.GetType().GetField("Urls").GetValue(search);
+            bool recovered = ordered.Count == 2 && ordered.Contains(sick.Url) && ordered.Contains(working.Url);
             check("Lobby route: consecutive timeouts demote a node until it answers again",
-                deferred && ordered[0] == sick.Url, "demoted=" + deferred + " recovered=" + (ordered[0] == sick.Url));
+                skipped && recovered, "skipped=" + skipped + " recovered=" + recovered);
             MenuInject.Hide(); Call("DrainMainThreadWork");
         }
     }
@@ -297,6 +305,9 @@ internal static class LobbyJourneyRegressionTests
         foreach (Type type in new[] { typeof(NetPatches), typeof(NetServers) })
             foreach (FieldInfo field in type.GetFields(Hidden))
                 if (!field.IsInitOnly && !field.IsLiteral) saved[field] = field.GetValue(null);
+        FieldInfo lobbyUrlOverride = typeof(MenuInject).GetField("_lobbyUrlOverride", Hidden);
+        saved[lobbyUrlOverride] = lobbyUrlOverride.GetValue(null);
+        Set(typeof(MenuInject), "_lobbyUrlOverride", null);
         var rooms = (List<NetLobby.Room>)typeof(MenuInject).GetField("_lobbyRooms", Hidden).GetValue(null);
         var oldRooms = new List<NetLobby.Room>(rooms);
         string oldError = NetLobby.LastError; int oldRtt = NetLobby.LastRoundTripMs;
@@ -328,7 +339,7 @@ internal static class LobbyJourneyRegressionTests
                 using (var timer = new Timer(delegate { server.Release.Set(); }, null, tunnel ? Timeout.Infinite : 700, Timeout.Infinite))
                 {
                     long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                    Set(typeof(NetServers), "_known", new List<string> { server.Url });
+                    SetLobbyUrls(new[] { server.Url });
                     Set(typeof(NetServers), "_knownAt", now); Set(typeof(NetServers), "_lastTry", now);
                     Set(typeof(NetServers), "_path", NetServers.CachePath(NetMenuConfig.ConfigPath(EmbeddedResources.GameRoot())));
                     Set(typeof(NetPatches), "_s", new MultiplayerSection { HostIp = "ABC234", RoomName = "journey-room" });
@@ -418,7 +429,7 @@ internal static class LobbyJourneyRegressionTests
             using (var fast = new Server("never", false, "ABC234", "fast-token"))
             using (var slow = new Server("POST /api/room ", false, "DEF456", "slow-token"))
             {
-                Set(typeof(NetServers), "_known", new List<string> { slow.Url, fast.Url });
+                SetLobbyUrls(new[] { slow.Url, fast.Url });
                 long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                 Set(typeof(NetServers), "_knownAt", now); Set(typeof(NetServers), "_lastTry", now);
                 Set(typeof(NetServers), "_path", NetServers.CachePath(NetMenuConfig.ConfigPath(EmbeddedResources.GameRoot())));
@@ -472,7 +483,7 @@ internal static class LobbyJourneyRegressionTests
             {
                 string cachePath = NetServers.CachePath(NetMenuConfig.ConfigPath(EmbeddedResources.GameRoot()));
                 long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                Set(typeof(NetServers), "_known", new List<string> { second.Url, first.Url });
+                SetLobbyUrls(new[] { second.Url, first.Url });
                 Set(typeof(NetServers), "_knownAt", now); Set(typeof(NetServers), "_lastTry", now);
                 Set(typeof(NetServers), "_path", cachePath);
                 Set(typeof(NetPatches), "_hosting", true);

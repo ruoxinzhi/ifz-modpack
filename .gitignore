@@ -16,6 +16,7 @@ decompiled-stale-*/
 modpack/tools/ui-preview.html
 modpack/tools/ui-game-preview.html
 modpack/bin/
+modpack/build/
 modpack/tests/bin/
 modpack/tests/obj/
 modpack/tools/**/bin/

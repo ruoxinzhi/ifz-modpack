@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const entry = exports.default as ExportedHandler;
 const gameBuild = "0.26.12.2 14 BETA";
-const modVersion = "1.3.9.1";
+const modVersion = "1.3.9.2";
 const protocol = "9";
 const worldId = "world-audit";
 const roomId = "room-audit";

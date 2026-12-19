@@ -61,15 +61,13 @@ namespace IFZ.ModPack
             return owner != null && owner == NetPatches.CurrentSeat;
         }
 
-        private static bool IsWorldCursor(object cursor)
+        private static bool IsWorldCursor(object instance)
         {
-            if (cursor == null) return false;
-            Type gameCursor = ReflectionUtil.FindType("GameInput.DefaultGameCursor");
-            Type squadCursor = ReflectionUtil.FindType("Gameplay.Units.Cursors.SquadCursor");
-            Type weaponCursor = ReflectionUtil.FindType("Gameplay.Units.Cursors.SquadWeaponCursor");
-            return gameCursor != null && gameCursor.IsInstanceOfType(cursor)
-                || squadCursor != null && squadCursor.IsInstanceOfType(cursor)
-                || weaponCursor != null && weaponCursor.IsInstanceOfType(cursor);
+            if (instance == null) return false;
+            Type gameCursor = ReflectionUtil.FindType("GameInput.GameCursor");
+            if (gameCursor != null && gameCursor.IsInstanceOfType(instance)) return true;
+            Type defaultCursor = ReflectionUtil.FindType("GameInput.DefaultGameCursor");
+            return defaultCursor != null && defaultCursor.IsInstanceOfType(instance);
         }
 
         internal static void Notice(string title, string body)
