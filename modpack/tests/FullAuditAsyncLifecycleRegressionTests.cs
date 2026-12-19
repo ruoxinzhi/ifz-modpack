@@ -25,6 +25,7 @@ internal static class FullAuditAsyncLifecycleRegressionTests
         UpdaterLoaderTarget(check);
         UpdaterLiteralPath(check);
         UpdaterLiteralPath(check, "-bepinex", "Updater lifecycle: BepInEx updates the assembly currently loaded by the adapter", true);
+        UpdaterRollbackOnNativeFailure(check);
         UpdaterLiteralPath(check, "-\u6d4b\u8bd5\u5b89\u88c5",
             "Updater lifecycle: Unicode install directory names survive the real installer launcher");
         UpdaterLiteralPath(check, "-\u6d4b\u8bd5\u5b89\u88c5 (renamed)&^!",
@@ -233,6 +234,68 @@ internal static class FullAuditAsyncLifecycleRegressionTests
     private static void UpdaterLiteralPath(Action<string, bool, string> check, string suffix, string name)
     { UpdaterLiteralPath(check, suffix, name, false); }
 
+    private static void UpdaterRollbackOnNativeFailure(Action<string, bool, string> check)
+    {
+        const string name = "Updater lifecycle: a native copy failure rolls back managed and native files";
+        string root = Path.Combine(Path.GetTempPath(), "ifz-update-rollback-" + Guid.NewGuid().ToString("N"));
+        string update = Path.Combine(root, "IFZ.ModPack", "update");
+        string managed = Path.Combine(root, "Infection Free Zone_Data", "Managed");
+        string staged = Path.Combine(update, "staged", "IFZ.ModPack.dll");
+        string nativeStage = Path.Combine(update, "staged", "native", "win-x64");
+        string destination = Path.Combine(managed, "IFZ.ModPack.dll");
+        string nativeDestination = Path.Combine(root, "IFZ.ModPack", "native", "win-x64");
+        Process process = null;
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(staged));
+            Directory.CreateDirectory(managed);
+            Directory.CreateDirectory(nativeStage);
+            byte[] oldManaged = { 9, 9, 9, 9 };
+            byte[] newManaged = { 1, 1, 1, 1 };
+            File.WriteAllBytes(destination, oldManaged);
+            File.WriteAllBytes(staged, newManaged);
+            File.WriteAllBytes(Path.Combine(nativeStage, "msvcp140.dll"), new byte[] { 2 });
+            File.WriteAllBytes(Path.Combine(nativeStage, "vcruntime140.dll"), new byte[] { 3 });
+            File.WriteAllBytes(Path.Combine(nativeStage, "vcruntime140_1.dll"), new byte[] { 4 });
+            // A directory at the final staged filename passes the existence check but
+            // makes the native copy fail after earlier files have already been written.
+            Directory.CreateDirectory(Path.Combine(nativeStage, "datachannel.dll"));
+            MethodInfo resolver = typeof(AutoUpdate).GetMethod("InstallTargetRelativePath", Hidden);
+            MethodInfo scriptBuilder = typeof(AutoUpdate).GetMethod("ApplyScript", Hidden, null,
+                new[] { typeof(string) }, null);
+            MethodInfo launch = typeof(AutoUpdate).GetMethod("LaunchInstaller", Hidden);
+            if (resolver == null || scriptBuilder == null || launch == null)
+            {
+                check(name, false, "updater rollback API missing");
+                return;
+            }
+            string relative = (string)resolver.Invoke(null, new object[] { root, destination });
+            File.WriteAllText(Path.Combine(update, "target.txt"), relative, Encoding.ASCII);
+            File.WriteAllText(Path.Combine(update, "apply-update.cmd"),
+                (string)scriptBuilder.Invoke(null, new object[] { relative }), Encoding.ASCII);
+            process = (Process)launch.Invoke(null, new object[] { update });
+            bool exited = process.WaitForExit(10000);
+            if (!exited) StopInstaller(process);
+            byte[] actual = File.ReadAllBytes(destination);
+            bool managedRestored = actual.Length == oldManaged.Length;
+            for (int i = 0; managedRestored && i < actual.Length; i++) managedRestored &= actual[i] == oldManaged[i];
+            bool nativesClean = !Directory.Exists(nativeDestination)
+                || Directory.GetFiles(nativeDestination, "*", SearchOption.TopDirectoryOnly).Length == 0;
+            string result = File.Exists(Path.Combine(update, "last-result.txt"))
+                ? File.ReadAllText(Path.Combine(update, "last-result.txt")) : "";
+            check(name, exited && process.ExitCode == 4 && managedRestored
+                    && nativesClean && result.StartsWith("rollback-ok", StringComparison.Ordinal),
+                "exit=" + (exited ? process.ExitCode.ToString() : "timeout")
+                    + " managed=" + managedRestored + " nativesClean=" + nativesClean
+                    + " result=" + result.Trim());
+        }
+        finally
+        {
+            if (process != null) StopInstaller(process);
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
     private static void UpdaterLiteralPath(Action<string, bool, string> check, string suffix,
                                           string name, bool bepinex)
     {
@@ -240,15 +303,21 @@ internal static class FullAuditAsyncLifecycleRegressionTests
         string update = Path.Combine(root, "IFZ.ModPack", "update");
         string managed = Path.Combine(root, "Infection Free Zone_Data", "Managed");
         string staged = Path.Combine(update, "staged", "IFZ.ModPack.dll");
+        string nativeStage = Path.Combine(update, "staged", "native", "win-x64");
+        string nativeDestination = Path.Combine(root, "IFZ.ModPack", "native", "win-x64");
         string plugins = Path.Combine(root, "BepInEx", "plugins", "IFZ.ModPack");
         string destination = Path.Combine(bepinex ? plugins : managed, "IFZ.ModPack.dll");
         string otherDestination = Path.Combine(bepinex ? managed : plugins, "IFZ.ModPack.dll");
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(staged)); Directory.CreateDirectory(managed);
+            Directory.CreateDirectory(nativeStage);
             Directory.CreateDirectory(plugins); Directory.CreateDirectory(Path.GetDirectoryName(otherDestination));
             byte[] content = { 1, 2, 3, 4, 5 };
             File.WriteAllBytes(staged, content); File.WriteAllBytes(destination, new byte[] { 9 });
+            string[] nativeNames = { "datachannel.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll" };
+            for (int i = 0; i < nativeNames.Length; i++)
+                File.WriteAllBytes(Path.Combine(nativeStage, nativeNames[i]), new byte[] { (byte)(20 + i) });
             File.WriteAllBytes(otherDestination, new byte[] { 8 });
             MethodInfo resolver = typeof(AutoUpdate).GetMethod("InstallTargetRelativePath", Hidden);
             MethodInfo scriptBuilder = typeof(AutoUpdate).GetMethod("ApplyScript", Hidden, null,
@@ -277,9 +346,18 @@ internal static class FullAuditAsyncLifecycleRegressionTests
                     string result = Path.Combine(update, "last-result.txt");
                     bool otherUnchanged = File.ReadAllBytes(otherDestination).Length == 1
                         && File.ReadAllBytes(otherDestination)[0] == 8;
-                    check(name, exited && process.ExitCode == 0 && same && otherUnchanged && !File.Exists(staged),
+                    bool natives = true;
+                    for (int i = 0; i < nativeNames.Length; i++)
+                    {
+                        string file = Path.Combine(nativeDestination, nativeNames[i]);
+                        natives &= File.Exists(file) && File.ReadAllBytes(file).Length == 1
+                            && File.ReadAllBytes(file)[0] == (byte)(20 + i);
+                    }
+                    check(name, exited && process.ExitCode == 0 && same && otherUnchanged
+                            && natives && !File.Exists(staged),
                         "exited=" + exited + " code=" + (exited ? process.ExitCode.ToString() : "timeout")
-                            + " bytesMatch=" + same + " otherUnchanged=" + otherUnchanged + " staged=" + File.Exists(staged)
+                            + " bytesMatch=" + same + " natives=" + natives + " otherUnchanged=" + otherUnchanged
+                            + " staged=" + File.Exists(staged)
                             + " result=" + (File.Exists(result) ? File.ReadAllText(result).Split(' ')[0] : "missing"));
                 }
                 finally

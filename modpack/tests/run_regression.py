@@ -200,6 +200,16 @@ def main():
           ui.returncode == 0 and "HARNESS: PASS (0 failures)" in ui_out,
           "%d executed assertions" % sum(line.startswith("PASS  ") for line in ui_out.splitlines()))
 
+    p = run(["cmd.exe", "/d", "/c", "npm test -- --run"],
+            cwd=ROOT / "cloudflare-lobby")
+    worker_out = (p.stdout or "") + (p.stderr or "")
+    worker_tail = [line.strip() for line in worker_out.splitlines()
+                   if "Tests" in line and "passed" in line]
+    worker_count = re.search(r"Tests\s+(\d+) passed", worker_out)
+    check("Cloudflare Worker control-plane runtime",
+          p.returncode == 0 and worker_count is not None and int(worker_count.group(1)) >= 11,
+          worker_tail[-1] if worker_tail else worker_out[-1000:])
+
     p = run([sys.executable, "-B", str(TESTS / "test_lobby_room_identity.py")])
     check("multi-room lobby identity HTTP / restart / validation", p.returncode == 0,
           ((p.stdout or "") + (p.stderr or ""))[-1400:] if p.returncode else "3 / 3")
@@ -3509,6 +3519,15 @@ def main():
     check("Stage 117 a staged dll from a failed swap is thrown away at boot",
           "CleanupPreviousRun();" in upd and "丢掉上次没装上的暂存包" in upd,
           "留着一个几周前的包，下次退出时会偷偷换上一个旧的")
+    check("Stage 126 protocol 9 updater requires a complete zip and pinned WebRTC runtimes",
+          "协议 9 更新必须使用完整发布 zip" in upd
+          and "native/win-x64/" in upd
+          and "Sha256Hex(native[i])" in upd
+          and upd.count("new KeyValuePair<string, string>(") >= 4
+          and "copy /Y \\\"%STAGENATIVE%\\\\datachannel.dll\\\"" in upd
+          and "IFZ_UPDATE_GATE" in upd and ":rollback" in upd
+          and "rollback-incomplete" in upd,
+          "managed-only updates would leave old players without the native transport")
 
     # ---- Stage 119: 启动期提示的时机与队列归属 ----
     # 2026-11-28 实测那一局的三个时间戳：bootstrap 16:32:52、更新提示 16:33:36、
@@ -3587,9 +3606,15 @@ def main():
               ztail[-1] if ztail else "no RELEASE SELFTEST line")
         with zipfile.ZipFile(zip_path) as zf:
             names = zf.namelist()
-        check("Stage 121 the zip carries both assemblies",
-              set(names) == {"0Harmony.dll", "IFZ.ModPack.dll", "install.cmd", "uninstall.cmd",
-                             "install.ps1", "modpack.json", "README.txt", "CHANGELOG.md"},
+        required_zip = {
+            "0Harmony.dll", "IFZ.ModPack.dll", "install.cmd", "uninstall.cmd",
+            "install.ps1", "modpack.json", "README.txt", "CHANGELOG.md",
+            "native/win-x64/datachannel.dll", "native/win-x64/msvcp140.dll",
+            "native/win-x64/vcruntime140.dll", "native/win-x64/vcruntime140_1.dll",
+            "licenses/libdatachannel/LICENSE", "licenses/microsoft-vc-runtime/NOTICE.txt",
+        }
+        check("Stage 121 the zip carries assemblies, WebRTC runtime and licenses",
+              required_zip.issubset(set(names)),
               "entries=%d" % len(names))
 
     def release_verified(name):
@@ -3602,6 +3627,10 @@ def main():
           and release_verified("both assemblies registered in ScriptingAssemblies")
           and release_verified("assembly names/types stay aligned"),
           "executed clean-tree copy, SHA256, registration and alignment assertions")
+    check("Stage 126 the release installer ships and removes WebRTC native files",
+          release_verified("WebRTC native runtime and app-local VC libraries land outside Managed")
+          and release_verified("WebRTC native files removed on uninstall"),
+          "native runtime is installed outside Managed and cleaned by its recorded ownership")
     check("Stage 121 uninstall removes only a harmony it installed",
           release_verified("both dlls removed")
           and release_verified("foreign harmony restored on uninstall"),
@@ -3612,6 +3641,12 @@ def main():
     check("Stage 121 packaging refuses a build with an unbacked reference",
           "verify_dependencies(" in build_src and '"0Harmony.dll"' in build_src
           and "打包缺依赖" in build_src)
+    check("Stage 126 packaging refuses an unconfigured Cloudflare control plane",
+          "verify_cloudflare_defaults()" in build_src
+          and "CloudflareDefaultUrl" in build_src
+          and ".workers.dev" in build_src
+          and "verify_cloudflare_defaults()" in build_src.split("def main():", 1)[-1],
+          "protocol 9 release needs both the formal custom domain and workers.dev fallback")
 
     # Stage 122: 大厅节点列表下发。加一台服务器不该要求发版，而「配置里有就用配置」
     # 加上「安装器保留已有配置」这两条叠起来，会让改默认值对老玩家完全无效。

@@ -761,6 +761,9 @@ namespace IFZ.ModPack
             List<string> mine = CustomLobbyUrls();
             for (int i = 0; i < mine.Count; i++)
                 if (!list.Contains(mine[i])) list.Add(mine[i]);
+            List<string> cloudflare = NetLobby.CloudflareUrls();
+            for (int i = 0; i < cloudflare.Count; i++)
+                if (!list.Contains(cloudflare[i])) list.Add(cloudflare[i]);
 
             string configPath = NetMenuConfig.ConfigPath(EmbeddedResources.GameRoot());
             List<string> shared = NetServers.Resolve(NetServers.CachePath(configPath));
@@ -1063,6 +1066,18 @@ namespace IFZ.ModPack
                 if (!same && !identified && string.IsNullOrEmpty(o.Relay) && string.IsNullOrEmpty(r.Relay))
                     same = !string.IsNullOrEmpty(o.Code) && o.Code == r.Code && o.Ip == r.Ip && o.Port == r.Port;
                 if (!same) continue;
+                if (r.IsCloudflare != o.IsCloudflare)
+                {
+                    NetLobby.Room cloudflare = r.IsCloudflare ? r : o;
+                    NetLobby.Room legacy = r.IsCloudflare ? o : r;
+                    if (string.IsNullOrEmpty(cloudflare.Relay)) cloudflare.Relay = legacy.Relay;
+                    if (string.IsNullOrEmpty(cloudflare.SteamId)) cloudflare.SteamId = legacy.SteamId;
+                    if (cloudflare.Port == 0) cloudflare.Port = legacy.Port;
+                    if (string.IsNullOrEmpty(cloudflare.Ip)) cloudflare.Ip = legacy.Ip;
+                    cloudflare.MergeSources(legacy);
+                    into[i] = cloudflare;
+                    return;
+                }
                 bool oldHasRelay = !string.IsNullOrEmpty(o.Relay);
                 bool newHasRelay = !string.IsNullOrEmpty(r.Relay);
                 if ((!oldHasRelay && newHasRelay) || (oldHasRelay == newHasRelay

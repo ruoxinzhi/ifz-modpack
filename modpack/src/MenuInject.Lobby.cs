@@ -287,6 +287,9 @@ namespace IFZ.ModPack
 
         private static string TitleRoomTarget(NetLobby.Room room, out string route)
         {
+            if (room.IsCloudflare && NetLobby.ValidCode(room.Code)
+                && CloudflareSignalingClient.IsValidSignalEndpoint(room.SignalUrl))
+            { route = "Cloudflare P2P"; return room.Code; }
             if (room.HasSteam && SteamBridge.Available && NetMenuConfig.IsSteamId(room.SteamId))
             { route = "Steam"; return room.SteamId; }
             if (room.HasRelay && NetMenuConfig.IsRelayCode(room.Relay))
@@ -312,7 +315,8 @@ namespace IFZ.ModPack
             if (room.NeedsRecheck || UnityEngine.Time.unscaledTime - observed >= TitleSearchFreshSeconds)
             {
                 _pendingTitleRoom = new NetLobby.Room { WorldId = room.WorldId, RoomId = room.RoomId, Code = room.Code,
-                    Ip = room.Ip, Port = room.Port, SteamId = room.SteamId, Relay = room.Relay };
+                    Ip = room.Ip, Port = room.Port, SteamId = room.SteamId, Relay = room.Relay,
+                    SignalUrl = room.SignalUrl, Transport = room.Transport };
                 if (!_searchPending) BeginTitleSearch(_titleSearchQuery, true);
                 _pendingTitleRoomGeneration = _lobbySearchGeneration;
                 RenderRoomPage();
@@ -325,7 +329,14 @@ namespace IFZ.ModPack
         {
             string target = TitleRoomTarget(room, out _);
             if (target == null) return TitleError("该房间没有可用的连接入口。");
-            return JoinFromTitle(target, room.Port, room);
+            return JoinFromTitle(target, TitleJoinPort(room), room);
+        }
+
+        private static int TitleJoinPort(NetLobby.Room room)
+        {
+            // Cloudflare rooms are addressed by room code and have no TCP port.
+            // A non-zero placeholder keeps the shared draft validator/config path intact.
+            return room != null && room.IsCloudflare ? DefaultTitlePort : room == null ? 0 : room.Port;
         }
 
         private static bool SameTitleRoom(NetLobby.Room first, NetLobby.Room second)
@@ -335,7 +346,8 @@ namespace IFZ.ModPack
                 || !string.IsNullOrEmpty(first.WorldId) || !string.IsNullOrEmpty(second.WorldId))
                 return first.RoomId == second.RoomId && first.WorldId == second.WorldId;
             return first.Code == second.Code && first.Ip == second.Ip && first.Port == second.Port
-                && first.SteamId == second.SteamId && first.Relay == second.Relay;
+                && first.SteamId == second.SteamId && first.Relay == second.Relay
+                && first.SignalUrl == second.SignalUrl && first.Transport == second.Transport;
         }
 
         private static void ContinueTitleRoomJoin(TitleLobbySearch search, bool finished)

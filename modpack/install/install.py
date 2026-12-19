@@ -60,6 +60,15 @@ DLLS = [
     MOD / "bin" / "IFZ.ModPack.dll",
     MOD / "deps" / "harmony" / "lib" / "net472" / "0Harmony.dll",
 ]
+NATIVE_SOURCE = MOD / "native" / "win-x64"
+NATIVE_FILES = [
+    NATIVE_SOURCE / "datachannel.dll",
+    NATIVE_SOURCE / "msvcp140.dll",
+    NATIVE_SOURCE / "vcruntime140.dll",
+    NATIVE_SOURCE / "vcruntime140_1.dll",
+]
+LICENSE_SOURCE = MOD / "licenses"
+LICENSE_FILES = sorted(path for path in LICENSE_SOURCE.rglob("*") if path.is_file())
 INIT_ENTRY = {
     "assemblyName": "IFZ.ModPack",
     "nameSpace": "IFZ.ModPack",
@@ -82,6 +91,8 @@ def paths(game):
         "game": game,
         "data": data,
         "managed": data / "Managed",
+        "native": game / "IFZ.ModPack" / "native" / "win-x64",
+        "licenses": game / "IFZ.ModPack" / "licenses",
         "scripting": data / "ScriptingAssemblies.json",
         "init": data / "RuntimeInitializeOnLoads.json",
         "biomes": data / "StreamingAssets" / "Biomes",
@@ -160,6 +171,14 @@ def install_inputs(args, p):
         if not dll.is_file():
             raise SystemExit("missing build output: " + str(dll))
         dll.read_bytes()
+    for native in NATIVE_FILES:
+        if not native.is_file():
+            raise SystemExit("missing native build output: " + str(native))
+        native.read_bytes()
+    for notice in LICENSE_FILES:
+        if not notice.is_file():
+            raise SystemExit("missing third-party notice: " + str(notice))
+        notice.read_bytes()
     cfg = PROFILE_FILES[args.profile]
     if not cfg.is_file():
         raise SystemExit("missing profile: " + str(cfg))
@@ -240,6 +259,11 @@ def install(args):
     for dll in DLLS:
         targets.extend([(p["plugins"] if args.bepinex else p["managed"]) / dll.name,
                         p["backup"] / ("plugins" if args.bepinex else "Managed") / dll.name])
+    for native in NATIVE_FILES:
+        targets.extend([p["native"] / native.name,
+                        p["backup"] / "native" / "win-x64" / native.name])
+    for notice in LICENSE_FILES:
+        targets.append(p["licenses"] / notice.relative_to(LICENSE_SOURCE))
     if args.bepinex:
         targets.extend([p["plugins"] / ADAPTER_NAME,
                         p["backup"] / "plugins" / ADAPTER_NAME,
@@ -282,6 +306,29 @@ def record_boot_json(path, backup_root, dry, actions, already_present):
         backup(path, backup_root, path.name, dry, actions)
     actions.append({"kind": "json", "dst": str(path), "backup": str(bak),
                     "existed": True, "original_b64": base64.b64encode(original).decode("ascii")})
+
+
+def install_native_files(p, dry, actions):
+    """Keep WebRTC binaries isolated; native DLLs must never enter ScriptingAssemblies."""
+    if not dry:
+        p["native"].mkdir(parents=True, exist_ok=True)
+    for src in NATIVE_FILES:
+        dst = p["native"] / src.name
+        existed = dst.exists()
+        bak = backup(dst, p["backup"], "native/win-x64/" + src.name, dry, actions) if existed else None
+        if not dry:
+            shutil.copy2(src, dst)
+        actions.append({"kind": "copy", "dst": str(dst), "backup": bak, "existed": existed})
+        print(("DRY  " if dry else "OK   ") + "native -> " + str(dst))
+
+
+def install_license_files(p, dry):
+    for src in LICENSE_FILES:
+        dst = p["licenses"] / src.relative_to(LICENSE_SOURCE)
+        if not dry:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    print(("DRY  " if dry else "OK   ") + "third-party licenses -> " + str(p["licenses"]))
 
 
 def install_user_assemblies(args, p, biomes, actions):
@@ -360,6 +407,8 @@ def install_user_assemblies(args, p, biomes, actions):
         actions.append({"kind": "copy", "dst": str(dst), "backup": bak, "existed": existed})
     overlay_name = "Biomes-aggressive" if args.profile == "performance-first" else "Biomes"
     print(("DRY  " if dry else "OK   ") + "biome overlay: " + str(len(biomes)) + " files from " + overlay_name)
+    install_native_files(p, dry, actions)
+    install_license_files(p, dry)
 
     if dry:
         print("\nDRY RUN COMPLETE - nothing was written.")
@@ -461,6 +510,8 @@ def install_bepinex(args, p, adapter):
     # Use the user-assembly installer for the performance-first biome optimization, or copy
     # data/Biomes-aggressive manually. The complete profile does not need a biome overlay.
     print("SKIP biome overlay (use user-assembly install for performance-first biomes)")
+    install_native_files(p, dry, actions)
+    install_license_files(p, dry)
 
     if dry:
         print("\nDRY RUN COMPLETE - nothing was written.")
@@ -490,6 +541,9 @@ def verify_bepinex(args):
         "bepinex_framework": framework,
         "installed": p["plugins_manifest"].exists(),
         "dlls": {d.name: (p["plugins"] / d.name).exists() for d in DLLS},
+        "native": {n.name: (p["native"] / n.name).is_file() for n in NATIVE_FILES},
+        "licenses": {str(n.relative_to(LICENSE_SOURCE)): (p["licenses"] /
+            n.relative_to(LICENSE_SOURCE)).is_file() for n in LICENSE_FILES},
         "bootstrap": (p["plugins"] / ADAPTER_NAME).is_file(),
         "config": (p["mod_dir"] / "modpack.json").exists(),
     }
@@ -497,6 +551,8 @@ def verify_bepinex(args):
         report["profile"] = read_json(p["plugins_manifest"]).get("profile")
     print(json.dumps(report, indent=2, ensure_ascii=False))
     ok = (framework and report["installed"] and all(report["dlls"].values())
+          and all(report["native"].values())
+          and all(report["licenses"].values())
           and report["bootstrap"] and report["config"])
     print("VERIFY:", "PASS" if ok else "INCOMPLETE")
     return 0 if ok else 2
@@ -603,6 +659,9 @@ def verify(args):
         "game_root": str(p["game"]),
         "installed": p["manifest"].exists(),
         "dlls": {d.name: (p["managed"] / d.name).exists() for d in DLLS},
+        "native": {n.name: (p["native"] / n.name).is_file() for n in NATIVE_FILES},
+        "licenses": {str(n.relative_to(LICENSE_SOURCE)): (p["licenses"] /
+            n.relative_to(LICENSE_SOURCE)).is_file() for n in LICENSE_FILES},
         "scripting_entries": [d.name in sa["names"] for d in DLLS],
         "scripting_types_aligned": len(sa["names"]) == len(sa["types"]),
         "bootstrap_entry": any(e.get("assemblyName") == "IFZ.ModPack" for e in rio["root"]),
@@ -613,7 +672,9 @@ def verify(args):
         report["profile"] = read_json(p["manifest"]).get("profile")
         report["managed_changes"] = len(read_json(p["manifest"]).get("actions", []))
     print(json.dumps(report, indent=2, ensure_ascii=False))
-    ok = (all(report["dlls"].values()) and all(report["scripting_entries"])
+    ok = (all(report["dlls"].values()) and all(report["native"].values())
+          and all(report["licenses"].values())
+          and all(report["scripting_entries"])
           and report["bootstrap_entry"] and report["config"] and report["scripting_types_aligned"])
     print("VERIFY:", "PASS" if ok else "INCOMPLETE")
     return 0 if ok else 2

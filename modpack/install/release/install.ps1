@@ -17,10 +17,18 @@ $ErrorActionPreference = "Stop"
 $ModName     = "IFZ.ModPack"
 $DllName     = "IFZ.ModPack.dll"
 $HarmonyName = "0Harmony.dll"
+$NativeNames = @("datachannel.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
+$LicenseNames = @(
+    "libdatachannel\LICENSE", "libdatachannel\README.md", "libdatachannel\libjuice.txt",
+    "libdatachannel\libsrtp.txt", "libdatachannel\OpenSSL.txt", "libdatachannel\usrsctp.txt",
+    "microsoft-vc-runtime\NOTICE.txt"
+)
 $Here        = Split-Path -Parent $MyInvocation.MyCommand.Path
 $DllSrc      = Join-Path $Here $DllName
 $HarmonySrc  = Join-Path $Here $HarmonyName
 $CfgSrc      = Join-Path $Here "modpack.json"
+$NativeSrc   = Join-Path $Here "native\win-x64"
+$LicenseSrc  = Join-Path $Here "licenses"
 
 function Say($t) { Write-Host $t }
 
@@ -202,6 +210,8 @@ $saPath       = Join-Path $data "ScriptingAssemblies.json"
 $initPath     = Join-Path $data "RuntimeInitializeOnLoads.json"
 $modDir       = Join-Path $game "IFZ.ModPack"
 $backupDir    = Join-Path $modDir "backup"
+$nativeDst    = Join-Path $modDir "native\win-x64"
+$licenseDst   = Join-Path $modDir "licenses"
 $dllDst       = Join-Path $managed $DllName
 $harmonyDst   = Join-Path $managed $HarmonyName
 $manifestPath = Join-Path $modDir "install-record.json"
@@ -223,23 +233,49 @@ if ($Uninstall) {
         -not (Test-Path -LiteralPath (Join-Path $backupDir "IFZ.ModPack.dll.orig"))) {
         throw "无法卸载：缺少原模组备份，未更改任何文件。"
     }
+    if ($existingManifest -and $existingManifest.native) {
+        foreach ($record in @($existingManifest.native)) {
+            if ($record.name -notin $NativeNames) { throw "无法卸载：安装记录包含未知 native 文件名，未更改任何文件。" }
+            $savedNative = Join-Path $backupDir ("native\win-x64\" + $record.name + ".orig")
+            if ($record.replaced -eq $true -and -not (Test-Path -LiteralPath $savedNative)) {
+                throw "无法卸载：缺少 native 原文件备份，未更改任何文件。"
+            }
+        }
+    }
     if ($DryRun) { Say "  [预演] 卸载并还原启动清单；未更改任何文件。"; exit 0 }
 } else {
-    foreach ($source in @($DllSrc, $HarmonySrc, $CfgSrc)) {
+    $requiredSources = @($DllSrc, $HarmonySrc, $CfgSrc)
+    foreach ($name in $NativeNames) { $requiredSources += (Join-Path $NativeSrc $name) }
+    foreach ($name in $LicenseNames) { $requiredSources += (Join-Path $LicenseSrc $name) }
+    foreach ($source in $requiredSources) {
         if (-not [IO.File]::Exists($source)) { throw "安装包不完整：缺少 $source" }
         $null = [IO.File]::ReadAllBytes($source)
     }
     if ((Read-JsonFile $CfgSrc) -isnot [PSCustomObject]) { throw "默认配置必须是 JSON 对象。" }
+    if ($existingManifest -and $existingManifest.native) {
+        foreach ($record in @($existingManifest.native)) {
+            $savedUpgrade = Join-Path $backupDir ("native\win-x64\" + $record.name + ".orig")
+            if ($record.replaced -eq $true -and -not (Test-Path -LiteralPath $savedUpgrade)) {
+                throw "无法升级 native：缺少玩家原文件备份，未更改任何文件。"
+            }
+        }
+    }
     foreach ($j in @($saPath, $initPath)) {
         if (Test-Path -LiteralPath "$j.ifz-backup") { $null = Read-Boot "$j.ifz-backup" }
     }
 }
 $transaction = $null
 if (-not $DryRun) {
-    $transaction = Take-Snapshot @($dllDst, $harmonyDst, $saPath, $initPath,
+    $snapshotTargets = @($dllDst, $harmonyDst, $saPath, $initPath,
         "$saPath.ifz-backup", "$initPath.ifz-backup",
         (Join-Path $backupDir "0Harmony.dll.orig"), (Join-Path $backupDir "IFZ.ModPack.dll.orig"),
         (Join-Path $modDir "modpack.json"), $manifestPath, $reportPath)
+    foreach ($name in $NativeNames) {
+        $snapshotTargets += (Join-Path $nativeDst $name)
+        $snapshotTargets += (Join-Path $backupDir ("native\win-x64\" + $name + ".orig"))
+    }
+    foreach ($name in $LicenseNames) { $snapshotTargets += (Join-Path $licenseDst $name) }
+    $transaction = Take-Snapshot $snapshotTargets
 }
 try {
 
@@ -286,6 +322,26 @@ if ($Uninstall) {
         }
     }
     Say ("  Harmony：" + $harmonyNote)
+
+    $nativeNote = "未动"
+    if ($mf -and $mf.native) {
+        $changed = 0
+        foreach ($record in @($mf.native)) {
+            if ($record.name -notin $NativeNames) { continue }
+            $dst = Join-Path $nativeDst $record.name
+            $saved = Join-Path $backupDir ("native\win-x64\" + $record.name + ".orig")
+            if ($record.replaced -eq $true -and (Test-Path -LiteralPath $saved)) {
+                Copy-Item -LiteralPath $saved -Destination $dst -Force
+                Remove-Item -LiteralPath $saved -Force
+                $changed++
+            } elseif ($record.installed -eq $true -and (Test-Path -LiteralPath $dst)) {
+                Remove-Item -LiteralPath $dst -Force
+                $changed++
+            }
+        }
+        $nativeNote = "已处理 $changed 个 WebRTC 运行库文件"
+    }
+    Say ("   WebRTC native：" + $nativeNote)
 
     # 有备份就整份还原；没有备份（旧安装器装的）就主动把条目摘掉。
     # 否则：DLL 删了、启动钩子还在，Unity 会去找一个不存在的程序集。
@@ -389,7 +445,78 @@ if ($prevManifest -and $prevManifest.harmony) {
     if ($prevManifest.harmony.replaced -eq $true -and -not $harmonyInstalled) { $harmonyReplaced = $true }
 }
 
-# 3) ScriptingAssemblies.json —— 两个程序集都要登记，漏一个 Unity 就不认
+# 3) WebRTC native 运行库：隔离在 IFZ.ModPack/native，不登记进 Unity 程序集清单
+$nativeRecords = @()
+if ($DryRun) {
+    Say ("  [预演] 安装 WebRTC native 与第三方许可证：" + ($NativeNames -join ", "))
+} else {
+    [void][IO.Directory]::CreateDirectory($nativeDst)
+    foreach ($name in $NativeNames) {
+        $src = Join-Path $NativeSrc $name
+        $dst = Join-Path $nativeDst $name
+        $saved = Join-Path $backupDir ("native\win-x64\" + $name + ".orig")
+        $srcHash = Sha256 $src
+        $installed = $false; $replaced = $false; $kept = $false
+        $old = $null
+        if ($prevManifest -and $prevManifest.native) {
+            $old = @($prevManifest.native | Where-Object { $_.name -eq $name }) | Select-Object -First 1
+        }
+        $existed = Test-Path -LiteralPath $dst
+        $currentHash = if ($existed) { Sha256 $dst } else { "" }
+        if (-not $existed) {
+            Copy-Item -LiteralPath $src -Destination $dst -Force
+            if ($old -and $old.replaced -eq $true -and (Test-Path -LiteralPath $saved)) {
+                $replaced = $true
+            } else { $installed = $true }
+        } elseif ($currentHash -eq $srcHash) {
+            if ($old -and $old.installed -eq $true) { $installed = $true }
+            elseif ($old -and $old.replaced -eq $true -and (Test-Path -LiteralPath $saved)) { $replaced = $true }
+            else { $kept = $true }
+        } else {
+            $ownedByInstaller = $old -and $old.installed -eq $true
+            $replacesForeign = $old -and $old.replaced -eq $true
+            if ($ownedByInstaller) {
+                # Previous package installed this file. A newer package may replace
+                # it without pretending the old version was a player-owned original.
+                if (Test-Path -LiteralPath $saved) { Remove-Item -LiteralPath $saved -Force }
+                Copy-Item -LiteralPath $src -Destination $dst -Force
+                $installed = $true
+            } else {
+                if (-not $replacesForeign -and -not (Test-Path -LiteralPath $saved)) {
+                    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $saved))
+                    Copy-Item -LiteralPath $dst -Destination $saved -Force
+                }
+                if ($replacesForeign -and -not (Test-Path -LiteralPath $saved)) {
+                    throw "无法升级 native：缺少玩家原文件备份 $saved"
+                }
+                Copy-Item -LiteralPath $src -Destination $dst -Force
+                $replaced = $true
+            }
+        }
+        if ($old -and $old.replaced -eq $true -and (Test-Path -LiteralPath $saved)) {
+            $replaced = $true; $installed = $false; $kept = $false
+        } elseif ($old -and $old.installed -eq $true) {
+            $installed = $true; $replaced = $false; $kept = $false
+        }
+        $nativeRecords += [PSCustomObject]@{
+            name=$name; installed=$installed; replaced=$replaced; kept=$kept; sha256=$srcHash
+        }
+        Report-Line ((Test-Path -LiteralPath $dst) -and ((Sha256 $dst) -eq $srcHash)) (
+            "WebRTC native $name -> IFZ.ModPack\native\win-x64")
+    }
+    $noticeCount = 0
+    foreach ($name in $LicenseNames) {
+        $src = Join-Path $LicenseSrc $name
+        $dst = Join-Path $licenseDst $name
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $dst))
+        Copy-Item -LiteralPath $src -Destination $dst -Force
+        if ((Test-Path -LiteralPath $dst) -and ((Sha256 $dst) -eq (Sha256 $src))) { $noticeCount++ }
+    }
+    Report-Line ($noticeCount -eq $LicenseNames.Count) (
+        "第三方许可证已安装（" + $noticeCount + "/" + $LicenseNames.Count + "）")
+}
+
+# 4) ScriptingAssemblies.json —— 两个程序集都要登记，漏一个 Unity 就不认
 if (Test-Path -LiteralPath $saPath) {
     $sa = Read-JsonFile $saPath
     $sa.names = @($sa.names)
@@ -471,6 +598,7 @@ if (-not $DryRun) {
             kept      = $harmonyKept
             sha256    = (Sha256 $HarmonySrc)
         }
+        native    = @($nativeRecords)
         dll_sha256 = (Sha256 $DllSrc)
         modpack = [PSCustomObject]@{ installed=$modInstalled; replaced=$modReplaced }
     }

@@ -1,0 +1,26 @@
+Microsoft Visual C++ 2015-2022 Redistributable (x64)
+Version: 14.44.35211.0
+
+The following app-local runtime components are redistributed with IFZ.ModPack:
+
+  msvcp140.dll
+  vcruntime140.dll
+  vcruntime140_1.dll
+
+They were extracted without modification from the official Microsoft
+VC_redist.x64.exe package published at:
+
+  https://aka.ms/vs/17/release/vc_redist.x64.exe
+
+The downloaded package carried a valid Microsoft Corporation Authenticode
+signature. The extracted DLLs also carry valid Microsoft Corporation
+Authenticode signatures.
+
+Distribution and use of these Microsoft runtime components are governed by
+the Microsoft Visual Studio license terms accepted when using the official
+Visual C++ Redistributable package:
+
+  https://visualstudio.microsoft.com/license-terms/
+
+These files are installed only under IFZ.ModPack\native\win-x64 and are not
+used to replace Microsoft runtime files already present on the machine.

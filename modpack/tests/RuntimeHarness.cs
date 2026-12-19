@@ -667,6 +667,15 @@ public static class Program
               && AutoUpdate.ReadZipEntry(new byte[64], "IFZ.ModPack.dll") == null
               && AutoUpdate.ReadZipEntry(new byte[0], "IFZ.ModPack.dll") == null, "");
 
+        Newtonsoft.Json.Linq.JArray updateAssets = Newtonsoft.Json.Linq.JArray.Parse("["
+            + "{\"name\":\"IFZ.ModPack.dll\",\"browser_download_url\":\"https://github.com/ifz/update.dll\"},"
+            + "{\"name\":\"IFZ.ModPack-v9.zip\",\"browser_download_url\":\"https://github.com/ifz/update.zip\"}]");
+        string pickedName, pickedUrl;
+        check("Stage 126 protocol 9 always selects the complete zip update",
+            AutoUpdate.PickAsset(updateAssets, out pickedName, out pickedUrl)
+                && pickedName == "IFZ.ModPack-v9.zip" && pickedUrl.EndsWith("update.zip"),
+            pickedName + " " + pickedUrl);
+
         MethodInfo targetScript = typeof(AutoUpdate).GetMethod("ApplyScript",
             BindingFlags.Static | BindingFlags.NonPublic, null, new[] { typeof(string) }, null);
         string script = targetScript == null ? ""
@@ -678,6 +687,10 @@ public static class Program
         check("Stage 117 the swap script finds the game relative to itself",
               script.Contains("set \"ROOT=%~dp0..\\..\"")
               && script.Contains("%~dp0staged")
+              && script.Contains("%~dp0staged\\native\\win-x64")
+              && script.Contains("datachannel.dll")
+              && script.Contains("msvcp140.dll")
+              && script.Contains("vcruntime140_1.dll")
               && script.Contains("target.txt")
               && script.Contains(":nodst"),
               "the chosen loader target is recorded beside the staged dll");
@@ -688,6 +701,17 @@ public static class Program
               && script.Contains("ping -n 4 127.0.0.1")
               && !script.Contains("timeout /t"),
               "timeout 在没有控制台窗口时直接报错，重试循环会变成空转");
+        int managedSwap = script.IndexOf("copy /Y \"%STAGE%\" \"%DST%\"",
+            StringComparison.Ordinal);
+        int nativeSwap = script.IndexOf("copy /Y \"%STAGENATIVE%\\vcruntime140.dll\"",
+            StringComparison.Ordinal);
+        int lockGate = script.IndexOf("IFZ_UPDATE_GATE", StringComparison.Ordinal);
+        check("Stage 126 complete-zip update proves the game exited before transactional replacement",
+            lockGate >= 0 && nativeSwap > lockGate && managedSwap > nativeSwap
+                && script.Contains(":rollback") && script.Contains("rollback-incomplete")
+                && script.Contains("%STAGENATIVE%\\msvcp140.dll")
+                && script.Contains("%STAGENATIVE%\\vcruntime140_1.dll"),
+            "gate=" + lockGate + " native=" + nativeSwap + " managed=" + managedSwap);
     }
 
     /// <summary>
@@ -989,6 +1013,10 @@ public static class Program
                 NativeWeatherPanelRegressionTests.Run(Check);
                 NativeMessageEntryRegressionTests.Run(Check);
                 GameplayPresentationRegressionTests.Run(Check);
+                CloudflareLobbyRegressionTests.Run(Check);
+                CloudflareSignalingRegressionTests.Run(Check);
+                WebRtcDataChannelRegressionTests.Run(Check);
+                LibDataChannelNativeRegressionTests.Run(Check);
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
             }
@@ -8234,6 +8262,10 @@ public static class Program
             NativeWeatherPanelRegressionTests.Run(Check);
             NativeMessageEntryRegressionTests.Run(Check);
             GameplayPresentationRegressionTests.Run(Check);
+            CloudflareLobbyRegressionTests.Run(Check);
+            CloudflareSignalingRegressionTests.Run(Check);
+            WebRtcDataChannelRegressionTests.Run(Check);
+            LibDataChannelNativeRegressionTests.Run(Check);
             NativePlayerMapRegressionTests.Run(Check);
             UiConsolidationRegressionTests.Run(Check);
             PlayerVisionRegressionTests.Run(Check);

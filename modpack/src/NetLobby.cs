@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -24,9 +25,19 @@ namespace IFZ.ModPack
 
         static NetLobby()
         {
+            EnableTls12();
             LobbyClient = new HttpClient(new HttpClientHandler { UseCookies = false });
             LobbyClient.DefaultRequestHeaders.ExpectContinue = false;
             LobbyClient.DefaultRequestHeaders.UserAgent.ParseAdd("IFZ.ModPack/" + ModPackInfo.Version);
+        }
+
+        internal static void EnableTls12()
+        {
+            try
+            {
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            }
+            catch (Exception) { }
         }
         /// <summary>大厅地址。可在 modpack.json 的 Multiplayer.LobbyUrl 覆盖。</summary>
         /// <summary>
@@ -35,6 +46,13 @@ namespace IFZ.ModPack
         /// </summary>
         public const string DefaultUrl =
             "http://host.noblehost.cc:30811,http://5.175.222.202:31037";
+        /// <summary>
+        /// Built-in Cloudflare HTTPS origins (formal custom domain plus workers.dev fallback).
+        /// Release packaging refuses an empty value: a protocol-9 build without an
+        /// independent control plane would falsely depend on self-hosted lobbies.
+        /// </summary>
+        public const string CloudflareDefaultUrl =
+            "https://ifz-lobby.xyz.ci,https://ifz-cloudflare-lobby.studentageqqai.workers.dev";
         /// <summary>房主保活间隔（秒）。服务端 TTL 默认 90 秒，留 3 倍余量。</summary>
         public const int HeartbeatSeconds = 30;
         /// <summary>房间号字符表，去掉 O/0/I/1 等易混字符，与服务端一致。</summary>
@@ -52,6 +70,10 @@ namespace IFZ.ModPack
             public string City = "";
             public int Players;
             public int Age;
+            public int MaxPlayers = 8;
+            public string ModVersion = "", Protocol = "", GameBuild = "";
+            public string SignalUrl = "", Transport = "";
+            public string JoinToken = "";
             /// <summary>那次搜索到这台的往返毫秒；-1 = 没量到（局域网信标/旧服务端）。</summary>
             public int Ping = -1;
             /// <summary>
@@ -92,6 +114,11 @@ namespace IFZ.ModPack
             public string Address { get { return Ip + ":" + Port; } }
             public bool HasSteam { get { return !string.IsNullOrEmpty(SteamId); } }
             public bool HasRelay { get { return !string.IsNullOrEmpty(Relay); } }
+            public bool IsCloudflare
+            {
+                get { return !string.IsNullOrEmpty(SignalUrl)
+                    || string.Equals(Transport, "webrtc", StringComparison.OrdinalIgnoreCase); }
+            }
             /// <summary>Best dial string: Steam id, then the relay code, then ip:port.</summary>
             public string DialTarget
             {
@@ -145,12 +172,40 @@ namespace IFZ.ModPack
         {
             public string Code = "";
             public string Token = "";
+            public string HostToken = "";
             public string Ip = "";
             public int Port;
+            public string SignalUrl = "", Transport = "";
+            public long ExpiresAt;
+            public int HeartbeatSeconds;
             /// <summary>Steam id the room was registered with, when it had one.</summary>
             public string SteamId = "";
             /// <summary>Relay code the room was registered with, when it had one.</summary>
             public string Relay = "";
+            public bool IsCloudflare
+            {
+                get { return !string.IsNullOrEmpty(HostToken)
+                    || !string.IsNullOrEmpty(SignalUrl)
+                    || string.Equals(Transport, "webrtc", StringComparison.OrdinalIgnoreCase); }
+            }
+        }
+
+        public sealed class JoinTicket
+        {
+            public string Code = "", JoinToken = "", PeerId = "";
+            public string SignalUrl = "";
+            public string ReservationNonce = "";
+            public string WorldId = "", RoomId = "";
+            public long ExpiresAt;
+        }
+
+        public sealed class JoinResult
+        {
+            public JoinTicket Ticket;
+            public string ErrorCode = "";
+            public string Message = "";
+            public int Status;
+            public bool Ok { get { return Ticket != null; } }
         }
 
         // ---------------------------------------------------------- 纯函数（离线断言）
@@ -173,6 +228,145 @@ namespace IFZ.ModPack
             for (int i = 0; i < code.Length; i++)
                 if (CodeChars.IndexOf(code[i]) < 0) return false;
             return true;
+        }
+
+        public static bool IsCloudflareUrl(string url)
+        {
+            Uri endpoint;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out endpoint)
+                || endpoint.Scheme != Uri.UriSchemeHttps) return false;
+            string path = endpoint.AbsolutePath.TrimEnd('/');
+            if (path != "" && path != "/v1" && !path.StartsWith("/v1/", StringComparison.Ordinal))
+                return false;
+            string normalized = url.Trim().TrimEnd('/');
+            string[] configured = (CloudflareDefaultUrl ?? "").Split(',');
+            for (int i = 0; i < configured.Length; i++)
+                if (string.Equals(configured[i].Trim().TrimEnd('/'), normalized,
+                    StringComparison.OrdinalIgnoreCase)) return true;
+            return endpoint.Host.EndsWith(".workers.dev", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(endpoint.Host, "workers.dev", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsHttpsControlPlane(string url)
+        {
+            Uri endpoint;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out endpoint)
+                || endpoint.Scheme != Uri.UriSchemeHttps) return false;
+            string path = endpoint.AbsolutePath.TrimEnd('/');
+            return path == "" || path == "/v1" || path.StartsWith("/v1/", StringComparison.Ordinal);
+        }
+
+        public static List<string> CloudflareUrls()
+        {
+            return ParseCloudflareUrls(CloudflareDefaultUrl);
+        }
+
+        internal static List<string> ParseCloudflareUrls(string raw)
+        {
+            var result = new List<string>();
+            string[] parts = (raw ?? "").Split(',');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string value = parts[i].Trim().TrimEnd('/');
+                if (IsHttpsControlPlane(value) && !result.Contains(value)) result.Add(value);
+            }
+            return result;
+        }
+
+        public static string BuildCloudflareApi(string baseUrl, string path)
+        {
+            if (string.IsNullOrEmpty(baseUrl)) return "";
+            string b = baseUrl.Trim().TrimEnd('/');
+            if (b.EndsWith("/v1", StringComparison.OrdinalIgnoreCase))
+                return b + (path.StartsWith("/", StringComparison.Ordinal) ? path : "/" + path);
+            return b + "/v1" + (path.StartsWith("/", StringComparison.Ordinal) ? path : "/" + path);
+        }
+
+        private static string CloudflareApiFromSignal(string signalUrl)
+        {
+            Uri signal;
+            if (!Uri.TryCreate(signalUrl, UriKind.Absolute, out signal)
+                || signal.Scheme != "wss") return "";
+            const string marker = "/v1/rooms/";
+            int at = signal.AbsolutePath.IndexOf(marker, StringComparison.Ordinal);
+            if (at < 0) return "";
+            return "https://" + signal.Authority + signal.AbsolutePath.Substring(0, at);
+        }
+
+        private static bool SignalUrlMatchesRoom(string signalUrl, string code, string api)
+        {
+            Uri signal;
+            Uri expected;
+            return ValidCode(code)
+                && CloudflareSignalingClient.IsValidSignalEndpoint(signalUrl)
+                && Uri.TryCreate(signalUrl, UriKind.Absolute, out signal)
+                && Uri.TryCreate(api, UriKind.Absolute, out expected)
+                && string.Equals(signal.Authority, expected.Authority,
+                    StringComparison.OrdinalIgnoreCase)
+                && string.Equals(signal.AbsolutePath,
+                    "/v1/rooms/" + code + "/signal", StringComparison.Ordinal);
+        }
+
+        internal static string NewReservationNonce()
+        {
+            byte[] bytes = new byte[32];
+            using (RandomNumberGenerator random = RandomNumberGenerator.Create()) random.GetBytes(bytes);
+            return Convert.ToBase64String(bytes).TrimEnd('=')
+                .Replace('+', '-').Replace('/', '_');
+        }
+
+        private sealed class ReservationRelease
+        {
+            public string Endpoint, Body;
+            public int Attempt = 1;
+            public bool Retry;
+        }
+
+        private static void QueueReservationRelease(string api, string code,
+                                                    string reservation, bool retry)
+        {
+            if (string.IsNullOrEmpty(api) || !ValidCode(code)
+                || string.IsNullOrEmpty(reservation)) return;
+            JObject payload = new JObject();
+            payload["reservation"] = reservation;
+            var state = new ReservationRelease
+            {
+                Endpoint = BuildCloudflareApi(api, "/rooms/" + code + "/release"),
+                Body = payload.ToString(),
+                Retry = retry,
+            };
+            SendReservationRelease(state);
+        }
+
+        private static void SendReservationRelease(ReservationRelease state)
+        {
+            RequestAsync(state.Endpoint, "POST", state.Body, CancellationToken.None, 3000)
+                .ContinueWith(delegate(Task<LobbyReply> task)
+            {
+                bool released = false;
+                try { released = task.Result.Status == 204; }
+                catch (Exception) { }
+                int attempts = state.Retry ? 3 : 1;
+                if (released || state.Attempt >= attempts) return;
+                state.Attempt++;
+                int delay = state.Attempt == 2 ? 2000 : 10000;
+                Task.Delay(delay).ContinueWith(delegate
+                {
+                    SendReservationRelease(state);
+                });
+            });
+        }
+
+        internal static void ReleaseReservation(JoinTicket ticket)
+        {
+            if (ticket == null) return;
+            string api = CloudflareApiFromSignal(ticket.SignalUrl);
+            if (!string.IsNullOrEmpty(ticket.ReservationNonce) && api.Length > 0)
+            {
+                QueueReservationRelease(api, ticket.Code, ticket.ReservationNonce, false);
+                return;
+            }
+            CloudflareSignalingClient.ReleaseReservation(ticket.SignalUrl, ticket.JoinToken);
         }
 
         /// <summary>拼 API URL。baseUrl 是否带尾斜杠都行。</summary>
@@ -243,17 +437,42 @@ namespace IFZ.ModPack
                         Room r = new Room();
                         r.Code = o.Value<string>("code") ?? "";
                         r.Name = o.Value<string>("name") ?? "";
-                        r.Ip = o.Value<string>("ip") ?? "";
-                        r.Port = o.Value<int>("port");
-                        r.City = o.Value<string>("city") ?? "";
-                        r.SteamId = o.Value<string>("steam") ?? "";
-                        r.Relay = o.Value<string>("relay") ?? "";
-                        r.RelayFree = ParseFree(o["relay_free"]);
-                        r.WorldId = o.Value<string>("world_id") ?? "";
-                        r.RoomId = o.Value<string>("room_id") ?? "";
                         r.Players = o.Value<int>("players");
-                        r.Age = o.Value<int>("age");
-                        if (!ValidCode(r.Code) || r.Port < 1 || r.Port > 65535) continue;
+                        r.MaxPlayers = o.Value<int?>("maxPlayers") ?? 8;
+                        r.ModVersion = o.Value<string>("modVersion") ?? "";
+                        r.Protocol = o.Value<string>("protocol") ?? "";
+                        r.GameBuild = o.Value<string>("gameBuild") ?? "";
+                        r.SignalUrl = o.Value<string>("signalUrl") ?? "";
+                        r.Transport = o.Value<string>("transport") ?? "";
+                        r.WorldId = o.Value<string>("worldId") ?? "";
+                        r.RoomId = o.Value<string>("roomId") ?? "";
+                        r.Age = o.Value<int?>("age") ?? 0;
+                        bool cloudflare = !string.IsNullOrEmpty(r.SignalUrl)
+                            || !string.IsNullOrEmpty(r.Transport)
+                            || !string.IsNullOrEmpty(r.ModVersion)
+                            || !string.IsNullOrEmpty(r.Protocol);
+                        if (cloudflare)
+                        {
+                            if (!ValidCode(r.Code) || r.Players < 1 || r.Players > r.MaxPlayers
+                                || r.MaxPlayers < 1 || r.MaxPlayers > 8
+                                || !Uri.TryCreate(r.SignalUrl, UriKind.Absolute, out Uri signal)
+                                || signal.Scheme != "wss"
+                                || !string.Equals(signal.AbsolutePath,
+                                    "/v1/rooms/" + r.Code + "/signal", StringComparison.Ordinal))
+                                continue;
+                        }
+                        else
+                        {
+                            r.Ip = o.Value<string>("ip") ?? "";
+                            r.Port = o.Value<int>("port");
+                            r.City = o.Value<string>("city") ?? "";
+                            r.SteamId = o.Value<string>("steam") ?? "";
+                            r.Relay = o.Value<string>("relay") ?? "";
+                            r.RelayFree = ParseFree(o["relay_free"]);
+                            r.WorldId = o.Value<string>("world_id") ?? "";
+                            r.RoomId = o.Value<string>("room_id") ?? "";
+                            if (!ValidCode(r.Code) || r.Port < 1 || r.Port > 65535) continue;
+                        }
                         list.Add(r);
                     }
                     catch (Exception) { }
@@ -275,8 +494,26 @@ namespace IFZ.ModPack
                 Registration r = new Registration();
                 r.Code = o.Value<string>("code") ?? "";
                 r.Token = o.Value<string>("token") ?? "";
+                r.HostToken = o.Value<string>("hostToken") ?? "";
                 r.Ip = o.Value<string>("ip") ?? "";
-                r.Port = o.Value<int>("port");
+                r.Port = o.Value<int?>("port") ?? 0;
+                r.SignalUrl = o.Value<string>("signalUrl") ?? "";
+                r.Transport = o.Value<string>("transport") ?? "";
+                r.ExpiresAt = o.Value<long?>("expiresAt") ?? 0L;
+                r.HeartbeatSeconds = o.Value<int?>("heartbeatSeconds") ?? 0;
+                if (r.IsCloudflare)
+                {
+                    if (!ValidCode(r.Code) || r.HostToken.Length < 40
+                        || r.HostToken.Length > 128
+                        || !Uri.TryCreate(r.SignalUrl, UriKind.Absolute, out Uri signal)
+                        || signal.Scheme != "wss"
+                        || !string.Equals(signal.AbsolutePath,
+                            "/v1/rooms/" + r.Code + "/signal", StringComparison.Ordinal)
+                        || r.ExpiresAt <= 0
+                        || r.HeartbeatSeconds < 1 || r.HeartbeatSeconds > 60) return null;
+                    r.Token = r.HostToken;
+                    return r;
+                }
                 if (!ValidCode(r.Code) || string.IsNullOrEmpty(r.Token) || r.Port < 1) return null;
                 return r;
             }
@@ -383,7 +620,15 @@ namespace IFZ.ModPack
         private static string RequestCore(string url, string method, string body,
                                           int timeoutMs, bool track, CancellationToken cancellationToken, out int status)
         {
-            LobbyReply reply = RequestAsync(url, method, body, cancellationToken, timeoutMs).GetAwaiter().GetResult();
+            return RequestCore(url, method, body, timeoutMs, track, cancellationToken, null, out status);
+        }
+
+        private static string RequestCore(string url, string method, string body,
+                                          int timeoutMs, bool track, CancellationToken cancellationToken,
+                                          string authorization, out int status)
+        {
+            LobbyReply reply = RequestAsync(url, method, body, cancellationToken, timeoutMs,
+                authorization).GetAwaiter().GetResult();
             status = reply.Status;
             // The status fields belong to the caller's thread, never an HTTP continuation.
             if (track)
@@ -397,7 +642,8 @@ namespace IFZ.ModPack
         }
 
         private static async Task<LobbyReply> RequestAsync(string url, string method, string body,
-                                                         CancellationToken cancellationToken, int timeoutMs)
+                                                         CancellationToken cancellationToken, int timeoutMs,
+                                                         string authorization = null)
         {
             Uri endpoint;
             if (!Uri.TryCreate(url, UriKind.Absolute, out endpoint)
@@ -416,6 +662,8 @@ namespace IFZ.ModPack
                     {
                         if (!string.IsNullOrEmpty(body))
                             request.Content = new StringContent(body, Encoding.UTF8, "application/json");
+                        if (!string.IsNullOrEmpty(authorization))
+                            request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + authorization);
                         using (HttpResponseMessage response = await LobbyClient.SendAsync(request,
                             HttpCompletionOption.ResponseContentRead, requestTimeout.Token).ConfigureAwait(false))
                         {
@@ -423,7 +671,10 @@ namespace IFZ.ModPack
                             RecordResponse(origin, false);
                             int status = (int)response.StatusCode;
                             if (!response.IsSuccessStatusCode)
-                                return new LobbyReply { Status = status, Error = "HTTP " + status };
+                            {
+                                string failureBody = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                                return new LobbyReply { Status = status, Error = "HTTP " + status, Body = failureBody };
+                            }
                             string text = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
                             return new LobbyReply { Status = status, Body = text, Ping = (int)watch.ElapsedMilliseconds };
                         }
@@ -458,7 +709,20 @@ namespace IFZ.ModPack
                                             int players, string ip, string steamId, string relayCode,
                                             string worldId = "", string roomId = "")
         {
-            if (!ValidRoomName(name) || port < 1 || port > 65535) return null;
+            if (!ValidRoomName(name)) return null;
+            if (IsCloudflareUrl(url))
+            {
+                JObject cloudflare = CloudflareRegistrationPayload(name, worldId, roomId);
+                Registration result = ParseRegistration(Request(BuildCloudflareApi(url, "/rooms"),
+                    "POST", cloudflare.ToString()));
+                if (result != null)
+                {
+                    result.Ip = ip ?? "";
+                    result.Port = port;
+                }
+                return result;
+            }
+            if (port < 1 || port > 65535) return null;
             JObject payload = new JObject();
             payload["name"] = name.Trim();
             payload["port"] = port;
@@ -477,6 +741,19 @@ namespace IFZ.ModPack
             return ParseRegistration(json);
         }
 
+        internal static JObject CloudflareRegistrationPayload(string name, string worldId, string roomId)
+        {
+            JObject payload = new JObject();
+            payload["name"] = (name ?? "").Trim();
+            payload["modVersion"] = ModPackInfo.Version;
+            payload["protocol"] = NetSession.ProtoVersion.ToString(
+                System.Globalization.CultureInfo.InvariantCulture);
+            payload["gameBuild"] = ModPackInfo.GameBuild;
+            payload["worldId"] = worldId ?? "";
+            payload["roomId"] = roomId ?? "";
+            return payload;
+        }
+
         /// <summary>保活，顺带更新人数与城市。返回 false 不注销房间（网络抖动不该赶走房主）。</summary>
         public static bool Heartbeat(string url, string code, string token, int players)
         {
@@ -493,14 +770,28 @@ namespace IFZ.ModPack
         private static bool Heartbeat(Lease lease, int players, out bool expired)
         {
             expired = false;
-            if (lease == null || string.IsNullOrEmpty(lease.Code) || string.IsNullOrEmpty(lease.Token)) return false;
+            if (lease == null || string.IsNullOrEmpty(lease.Code)
+                || string.IsNullOrEmpty(lease.Token) && string.IsNullOrEmpty(lease.HostToken)) return false;
             JObject payload = new JObject();
             payload["token"] = lease.Token;
             payload["players"] = players < 1 ? 1 : players;
             payload["relay"] = lease.Relay;
             int status;
-            string json = RequestWithStatus(BuildApi(lease.Url,
-                "/api/room/" + lease.Code + "/heartbeat"), "POST", payload.ToString(), out status);
+            string json;
+            if (lease.IsCloudflare)
+            {
+                payload.Remove("token");
+                payload.Remove("relay");
+                json = RequestAuthorizedWithStatus(BuildCloudflareApi(lease.Url,
+                    "/rooms/" + lease.Code + "/heartbeat"), "POST", payload.ToString(),
+                    string.IsNullOrEmpty(lease.HostToken) ? lease.Token : lease.HostToken,
+                    out status);
+            }
+            else
+            {
+                json = RequestWithStatus(BuildApi(lease.Url,
+                    "/api/room/" + lease.Code + "/heartbeat"), "POST", payload.ToString(), out status);
+            }
             expired = status == 404;
             return status == 200 && IsOk(json);
         }
@@ -508,6 +799,13 @@ namespace IFZ.ModPack
         private static string RequestWithStatus(string url, string method, string body, out int status)
         {
             return RequestCore(url, method, body, 4000, false, CancellationToken.None, out status);
+        }
+
+        private static string RequestAuthorizedWithStatus(string url, string method, string body,
+                                                         string authorization, out int status)
+        {
+            return RequestCore(url, method, body, 4000, false, CancellationToken.None,
+                authorization, out status);
         }
 
         internal static bool HeartbeatOrRecover(Lease lease, int players, out Registration renewed)
@@ -528,6 +826,10 @@ namespace IFZ.ModPack
             if (registration == null) return false;
             lease.Code = registration.Code;
             lease.Token = registration.Token;
+            lease.HostToken = registration.HostToken;
+            lease.SignalUrl = registration.SignalUrl;
+            lease.Transport = registration.Transport;
+            lease.HeartbeatSeconds = registration.HeartbeatSeconds;
             lease.Ip = registration.Ip;
             lease.Port = registration.Port;
             lease.Players = players;
@@ -540,6 +842,13 @@ namespace IFZ.ModPack
         public static bool Unregister(string url, string code, string token)
         {
             if (string.IsNullOrEmpty(code) || string.IsNullOrEmpty(token)) return false;
+            if (IsCloudflareUrl(url))
+            {
+                int status;
+                RequestAuthorizedWithStatus(BuildCloudflareApi(url, "/rooms/" + code),
+                    "DELETE", null, token, out status);
+                return status == 204;
+            }
             string path = "/api/room/" + code + "?token=" + Uri.EscapeDataString(token);
             return IsOk(Request(BuildApi(url, path), "DELETE", null));
         }
@@ -563,7 +872,14 @@ namespace IFZ.ModPack
         {
             string q = string.IsNullOrEmpty(query) ? "" : Uri.EscapeDataString(query.Trim());
             Stopwatch watch = Stopwatch.StartNew();
-            string json = RequestCancelable(BuildApi(url, "/api/rooms?q=" + q), "GET", null,
+            string endpoint = IsCloudflareUrl(url)
+                ? BuildCloudflareApi(url, "/rooms?q=" + q
+                    + "&version=" + Uri.EscapeDataString(ModPackInfo.Version)
+                    + "&protocol=" + Uri.EscapeDataString(NetSession.ProtoVersion.ToString(
+                        System.Globalization.CultureInfo.InvariantCulture))
+                    + "&game=" + Uri.EscapeDataString(ModPackInfo.GameBuild))
+                : BuildApi(url, "/api/rooms?q=" + q);
+            string json = RequestCancelable(endpoint, "GET", null,
                 cancellationToken, timeoutMs, false);
             watch.Stop();
             List<Room> rooms = ParseRooms(json, out bool answered);
@@ -585,6 +901,128 @@ namespace IFZ.ModPack
             int seats;
             return value != null && value.Type == JTokenType.Integer && int.TryParse(value.ToString(), out seats)
                 && seats >= 0 ? seats : -1;
+        }
+
+        /// <summary>
+        /// Reserve one Cloudflare room seat and obtain the single-room signalling ticket.
+        /// The ticket is never appended to a URL or written to logs.
+        /// </summary>
+        public static JoinResult Join(Room room, CancellationToken cancellationToken = default(CancellationToken))
+        {
+            var result = new JoinResult();
+            if (room == null || !room.IsCloudflare || !ValidCode(room.Code))
+            {
+                result.ErrorCode = "invalid_room";
+                result.Message = "房间信息无效，请刷新列表后重试。";
+                return result;
+            }
+            string api = CloudflareApiFromSignal(room.SignalUrl);
+            if (string.IsNullOrEmpty(api))
+            {
+                result.ErrorCode = "invalid_signal_url";
+                result.Message = "房间的信令地址无效，请刷新列表后重试。";
+                return result;
+            }
+            JObject body = new JObject();
+            body["modVersion"] = ModPackInfo.Version;
+            body["protocol"] = NetSession.ProtoVersion.ToString(
+                System.Globalization.CultureInfo.InvariantCulture);
+            body["gameBuild"] = ModPackInfo.GameBuild;
+            string reservation = NewReservationNonce();
+            body["reservation"] = reservation;
+            LobbyReply reply = RequestAsync(BuildCloudflareApi(api, "/rooms/" + room.Code + "/join"),
+                "POST", body.ToString(), cancellationToken, 4000).GetAwaiter().GetResult();
+            result.Status = reply.Status;
+            if (reply.Status != 201 || string.IsNullOrEmpty(reply.Body))
+            {
+                if (reply.Status == 0 || reply.Status >= 500 || reply.Status == 201)
+                    QueueReservationRelease(api, room.Code, reservation, true);
+                string code = "";
+                try
+                {
+                    JObject error = JObject.Parse(reply.Body ?? "");
+                    code = error.Value<string>("error") ?? "";
+                }
+                catch (Exception) { }
+                result.ErrorCode = code.Length > 0 ? code : reply.Error ?? "join_failed";
+                result.Message = JoinErrorMessage(result.ErrorCode, reply.Status);
+                return result;
+            }
+            try
+            {
+                JObject value = JObject.Parse(reply.Body);
+                string token = value.Value<string>("joinToken") ?? "";
+                string peer = value.Value<string>("peerId") ?? "";
+                string worldId = value.Value<string>("worldId") ?? "";
+                string roomId = value.Value<string>("roomId") ?? "";
+                string responseSignal = value.Value<string>("signalUrl") ?? "";
+                string transport = value.Value<string>("transport") ?? "";
+                long expires = value.Value<long?>("expiresAt") ?? 0;
+                if (!value.Value<bool?>("ok").GetValueOrDefault()
+                    || token.Length < 40 || token.Length > 128
+                    || peer.Length < 4 || peer.Length > 32 || expires <= 0
+                    || transport != "webrtc"
+                    || !SignalUrlMatchesRoom(responseSignal, room.Code, api))
+                {
+                    QueueReservationRelease(api, room.Code, reservation, true);
+                    result.ErrorCode = "invalid_join_response";
+                    result.Message = "房间加入凭据无效，请刷新列表后重试。";
+                    return result;
+                }
+                if (!string.IsNullOrEmpty(room.WorldId) && worldId != room.WorldId
+                    || !string.IsNullOrEmpty(room.RoomId) && roomId != room.RoomId)
+                {
+                    result.ErrorCode = "room_changed";
+                    result.Message = "房间已更换存档或重新开放，请刷新列表后重新加入。";
+                    // The Worker has already reserved a seat for this ticket. Return it
+                    // to avoid leaving a 180-second ghost reservation after the mismatch.
+                    QueueReservationRelease(api, room.Code, reservation, false);
+                    return result;
+                }
+                result.Ticket = new JoinTicket
+                {
+                    Code = room.Code, JoinToken = token, PeerId = peer,
+                    SignalUrl = responseSignal, ReservationNonce = reservation,
+                    WorldId = worldId, RoomId = roomId,
+                    ExpiresAt = expires
+                };
+                return result;
+            }
+            catch (Exception)
+            {
+                QueueReservationRelease(api, room.Code, reservation, true);
+                result.ErrorCode = "invalid_join_response";
+                result.Message = "房间加入凭据无效，请刷新列表后重试。";
+                return result;
+            }
+        }
+
+        public static string JoinErrorMessage(string code, int status)
+        {
+            switch (code ?? "")
+            {
+                case "room_not_found":
+                case "room_expired":
+                    return "房间已过期或已关闭，请刷新列表后重试。";
+                case "client_incompatible":
+                case "room_incompatible":
+                    return "房主与你的模组或游戏版本不一致，无法加入。";
+                case "room_full":
+                    return "房间已经满员，请选择其他房间。";
+                case "host_not_ready":
+                case "host_offline":
+                    return "房主当前不在线或尚未准备好，请稍后重试。";
+                case "join_cancelled":
+                    return "这次加入已经取消，请重新加入。";
+                case "invalid_join_request":
+                    return "加入请求被大厅拒绝，请刷新列表后重试。";
+                case "rate_limited":
+                    return "加入请求过于频繁，请稍候片刻再试。";
+            }
+            if (status == 401 || status == 403) return "加入凭据已失效，请重新加入房间。";
+            if (status == 409) return "房间状态已经变化，请刷新列表后重试。";
+            if (status >= 500) return "Cloudflare 大厅暂时不可用，请稍后重试或使用手动连接。";
+            return "Cloudflare 大厅不可达，请检查网络或使用手动连接。";
         }
 
         /// <summary>
@@ -639,9 +1077,18 @@ namespace IFZ.ModPack
             public string Token = "";
             public string Name = "", City = "", Ip = "", SteamId = "";
             public volatile string Relay = "";
+            public string HostToken = "", SignalUrl = "", Transport = "";
+            public int HeartbeatSeconds;
             public string WorldId = "", RoomId = "";
             public int Port, Players = 1;
-            internal bool Registered { get { return !string.IsNullOrEmpty(Code) && !string.IsNullOrEmpty(Token); } }
+            public bool IsCloudflare
+            {
+                get { return !string.IsNullOrEmpty(HostToken)
+                    || !string.IsNullOrEmpty(SignalUrl)
+                    || string.Equals(Transport, "webrtc", StringComparison.OrdinalIgnoreCase); }
+            }
+            internal bool Registered { get { return !string.IsNullOrEmpty(Code)
+                && (!string.IsNullOrEmpty(Token) || !string.IsNullOrEmpty(HostToken)); } }
             public Lease() { }
             public Lease(string url, string code, string token)
             {

@@ -17,6 +17,7 @@
 用法：python modpack/tools/build_release.py [--skip-build]
 """
 import json
+import hashlib
 import os
 import re
 import shutil
@@ -39,6 +40,15 @@ HARMONY = MOD / "deps" / "harmony" / "lib" / "net472" / "0Harmony.dll"
 RELEASE_SRC = MOD / "install" / "release"
 CFG = MOD / "config" / "modpack.json"
 INFO = MOD / "src" / "ModPack.cs"
+NATIVE = MOD / "native" / "win-x64"
+LICENSES = MOD / "licenses"
+NATIVE_NAMES = ["datachannel.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"]
+NATIVE_HASHES = {
+    "datachannel.dll": "2c80edaf1900e09d62a8cc71c5495f91c2a2b4606565a49b4c0c248ddf5bf2bc",
+    "msvcp140.dll": "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9",
+    "vcruntime140.dll": "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066",
+    "vcruntime140_1.dll": "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f",
+}
 
 README_TXT = """IFZ.ModPack —— 安装说明
 
@@ -58,16 +68,18 @@ README_TXT = """IFZ.ModPack —— 安装说明
     Infection Free Zone_Data\\Managed\\IFZ.ModPack.dll   模组本体
     Infection Free Zone_Data\\Managed\\0Harmony.dll      Harmony 依赖（原版游戏没有）
     IFZ.ModPack\\modpack.json                            你的设置
-  「IFZ.ModPack」文件夹里只有配置文件是正常的，模组本体不在那儿。
+    IFZ.ModPack\\native\\win-x64\\                         WebRTC 与官方 VC++ 运行库
+    IFZ.ModPack\\licenses\\                                第三方许可证
+  native 文件不会写进游戏根目录，也不会登记成 Unity 程序集。
 
 二、卸载
-  双击 uninstall.cmd。会删掉上面两个 DLL、还原游戏原本的两个启动清单，
+  双击 uninstall.cmd。会删掉上面两个 DLL 和安装的 native 文件、还原游戏原本的两个启动清单，
   你改过的 modpack.json 会留着。如果这两个 DLL 本来就是你自己的（比如装过
   BepInEx），卸载会把它们还原成原样，不会顺手吃掉。
 
 三、更新
   装好之后不用再手动下包。主菜单起来几秒会自己问一次有没有新版本，
-  有就弹窗问你一句。点了下载，退出游戏时自动替换，下次启动就是新版。
+  有就弹窗问你一句。点了下载，退出游戏时自动替换管理 DLL 与 native 运行库，下次启动就是新版。
   不想更就点「这个版本先不更新」；想彻底关掉，把
   IFZ.ModPack/modpack.json 里 Update 的 Enabled 改成 false。
 
@@ -119,6 +131,54 @@ def version():
     if m is None:
         raise SystemExit("missing ModPackInfo.Version in modpack/src/ModPack.cs")
     return m.group(1)
+
+
+def verify_cloudflare_defaults():
+    source = (MOD / "src" / "NetLobby.cs").read_text(encoding="utf-8")
+    match = re.search(r'public const string CloudflareDefaultUrl\s*=\s*"([^"]*)"', source)
+    values = [item.strip().rstrip("/") for item in (match.group(1) if match else "").split(",")
+              if item.strip()]
+    https = [item for item in values if item.startswith("https://")]
+    workers = [item for item in https if ".workers.dev" in item]
+    custom = [item for item in https if ".workers.dev" not in item]
+    if len(https) < 2 or not workers or not custom:
+        raise SystemExit(
+            "[release] CloudflareDefaultUrl must contain both the formal custom "
+            "domain and its workers.dev fallback before a protocol-9 release is packaged")
+    return values
+
+
+def verify_worker_compatibility(version_value):
+    config = json.loads((MOD.parent / "cloudflare-lobby" / "wrangler.jsonc").read_text(encoding="utf-8"))
+    worker = config.get("vars", {})
+    session = (MOD / "src" / "NetSession.cs").read_text(encoding="utf-8")
+    mod = (MOD / "src" / "ModPack.cs").read_text(encoding="utf-8")
+    protocol = re.search(r'public const int ProtoVersion = (\d+);', session)
+    game = re.search(r'public const string GameBuild = "([^"]+)";', mod)
+    if (worker.get("MOD_VERSION") != version_value
+        or protocol is None or worker.get("PROTOCOL_VERSION") != protocol.group(1)
+        or game is None or worker.get("GAME_BUILD") != game.group(1)):
+        raise SystemExit("[release] Cloudflare Worker version/protocol/game build does not match the client")
+    return worker
+
+
+def verify_native_hash_sources():
+    sums = {}
+    for line in (NATIVE / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            sums[parts[1]] = parts[0].lower()
+    updater = (MOD / "src" / "AutoUpdate.cs").read_text(encoding="utf-8")
+    embedded = {
+        name: digest.lower()
+        for name, digest in re.findall(
+            r'new KeyValuePair<string,\s*string>\("([^"]+)",\s*"([0-9a-fA-F]{64})"\)',
+            updater,
+        )
+    }
+    if sums != NATIVE_HASHES or embedded != NATIVE_HASHES:
+        raise SystemExit(
+            "[release] native hashes drift between SHA256SUMS.txt, build_release.py and AutoUpdate.cs")
 
 
 # 框架程序集由 Unity 的 Mono 自带，不用放进包里。
@@ -275,8 +335,20 @@ def main():
         raise SystemExit("缺少 %s" % BIN)
     if not HARMONY.is_file():
         raise SystemExit("缺少 Harmony 依赖 %s" % HARMONY)
+    for name in NATIVE_NAMES:
+        if not (NATIVE / name).is_file():
+            raise SystemExit("[release] missing WebRTC native file: " + name)
+        actual = hashlib.sha256((NATIVE / name).read_bytes()).hexdigest()
+        if actual != NATIVE_HASHES[name]:
+            raise SystemExit("[release] WebRTC native hash mismatch: " + name)
+    for required_license in ("libdatachannel/LICENSE", "microsoft-vc-runtime/NOTICE.txt"):
+        if not (LICENSES / required_license).is_file():
+            raise SystemExit("[release] missing third-party notice: " + required_license)
 
     ver = version()
+    verify_cloudflare_defaults()
+    verify_worker_compatibility(ver)
+    verify_native_hash_sources()
     verify_binary_version(BIN, ver)
     verify_tested_candidate()
     notes = ROOT / "docs" / ("RELEASE-%s.md" % ver)
@@ -289,13 +361,14 @@ def main():
             raise SystemExit("缺少 modpack/install/release/%s" % name)
 
     zip_path = DIST / ("IFZ.ModPack-v%s.zip" % ver)
-    bare = DIST / "IFZ.ModPack.dll"
     with delivery_workspace() as work:
         stage = work / "stage"
         stage.mkdir()
         shutil.copy2(BIN, stage / "IFZ.ModPack.dll")
         shutil.copy2(HARMONY, stage / "0Harmony.dll")
         shutil.copy2(CFG, stage / "modpack.json")
+        shutil.copytree(NATIVE, stage / "native" / "win-x64")
+        shutil.copytree(LICENSES, stage / "licenses")
         for name in ("install.cmd", "uninstall.cmd", "install.ps1"):
             shutil.copy2(RELEASE_SRC / name, stage / name)
 
@@ -310,23 +383,20 @@ def main():
         readme = README_TXT.replace("IFZ.ModPack —— 安装说明", "IFZ.ModPack %s —— 安装说明" % ver, 1)
         (stage / "README.txt").write_text(readme, encoding="utf-8-sig", newline="\r\n")
         (stage / "CHANGELOG.md").write_text(notes.read_text(encoding="utf-8"), encoding="utf-8-sig", newline="\n")
-        packaged = [path.name for path in stage.iterdir()]
+        packaged = [path.relative_to(stage).as_posix() for path in stage.rglob("*") if path.is_file()]
         verify_dependencies(stage / "IFZ.ModPack.dll", packaged)
         candidate_zip = work / zip_path.name
         with zipfile.ZipFile(candidate_zip, "w", zipfile.ZIP_DEFLATED) as archive:
-            for path in sorted(stage.iterdir()):
-                archive.write(path, arcname=path.name)
-        commit_delivery([(candidate_zip, zip_path), (stage / bare.name, bare)], work)
+            for path in sorted(stage.rglob("*")):
+                if path.is_file():
+                    archive.write(path, arcname=path.relative_to(stage).as_posix())
+        commit_delivery([(candidate_zip, zip_path)], work)
 
     size = zip_path.stat().st_size
     print("[release] %s  (%.1f KB, %d 个文件)" % (zip_path.name, size / 1024.0, len(packaged)))
-    print("[release] 内容: install.cmd / uninstall.cmd / install.ps1 / "
-          "IFZ.ModPack.dll / 0Harmony.dll / modpack.json / README.txt / CHANGELOG.md")
+    print("[release] 内容: installers / assemblies / config / docs / native win-x64 / licenses")
 
-    # 裸 DLL 一起放进 dist：游戏内更新器优先拉它（不用解包），README 里也让人能
-    # 手动替换。发布时两个附件都传上去。
-    print("[release] %s  (%.1f KB, 更新器直接取这个)"
-          % (bare.name, bare.stat().st_size / 1024.0))
+    print("[release] 协议 9 只发布完整 zip；不再生成无法携带 native 运行库的裸 DLL")
     return 0
 
 

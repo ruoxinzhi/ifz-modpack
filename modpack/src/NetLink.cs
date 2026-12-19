@@ -34,6 +34,17 @@ namespace IFZ.ModPack
         bool TrySend(NetMessage message);
     }
 
+    /// <summary>
+    /// Optional transport metadata. The session keeps the byte-link contract independent
+    /// from WebRTC/Steam/TCP implementations, while the native room UI can still show the
+    /// path actually selected by the transport.
+    /// </summary>
+    public interface INetTransportInfo
+    {
+        string TransportKind { get; }
+        string CandidateType { get; }
+    }
+
     // A large world frame can be making progress before TryReceive has a complete message.
     internal interface INetReceiveProgress
     {
@@ -48,7 +59,7 @@ namespace IFZ.ModPack
     /// roles (host/client) use the same class - the only
     /// difference is who called Listen() and who called Connect().
     /// </summary>
-    public sealed class NetLink : INetLink, INetBackpressureLink, INetReceiveProgress
+    public sealed class NetLink : INetLink, INetBackpressureLink, INetReceiveProgress, INetTransportInfo
     {
         public const int HeaderBytes = 5;               // int32 length + byte type
         public const int MaxFrameBytes = 8 * 1024 * 1024; // full snapshot headroom
@@ -84,6 +95,7 @@ namespace IFZ.ModPack
         private volatile int _receiveRevision;
         int INetReceiveProgress.ReceiveRevision { get { return _receiveRevision; } }
         private int _queuedMessages;
+        private string _candidateType = "direct";
 
         // ---- heartbeat / latency ----
         private float _pingInterval = 1f;
@@ -96,6 +108,8 @@ namespace IFZ.ModPack
         /// <summary>Rough end-to-end latency of the link, -1 until first pong.</summary>
         public float RttMs { get { return _rttMs; } }
         public bool Connected { get { return _connected && !_closed; } }
+        public string TransportKind { get { return "tcp"; } }
+        public string CandidateType { get { return _candidateType; } }
         public string LastError { get { return _lastError; } }
         internal int QueuedMessageCount { get { return Volatile.Read(ref _queuedMessages); } }
         internal int QueuedMessageBytes { get { return Volatile.Read(ref _queuedMessageBytes); } }
@@ -157,6 +171,7 @@ namespace IFZ.ModPack
         public static NetLink Accepted(TcpClient client)
         {
             NetLink link = new NetLink();
+            link._candidateType = "direct";
             if (client == null) { link.Fail("accepted: null client"); return link; }
             try
             {
@@ -171,6 +186,7 @@ namespace IFZ.ModPack
         public static NetLink Connect(string host, int port)
         {
             NetLink link = new NetLink();
+            link._candidateType = "direct";
             Thread t = new Thread(delegate()
             {
                 try
@@ -200,6 +216,7 @@ namespace IFZ.ModPack
         {
             error = null;
             NetLink link = new NetLink();
+            link._candidateType = "relay";
             TcpClient client = null;
             Timer cancellation = null;
             try
@@ -302,6 +319,7 @@ namespace IFZ.ModPack
         public static NetLink Tunnel(string host, int port, string requestLine)
         {
             NetLink link = new NetLink();
+            link._candidateType = "relay";
             Thread t = new Thread(delegate()
             {
                 try

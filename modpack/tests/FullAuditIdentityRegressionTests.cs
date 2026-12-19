@@ -178,7 +178,7 @@ internal static class FullAuditIdentityRegressionTests
     {
         FieldInfo authSeat = typeof(NetSession).GetField("AuthenticatedSeatFor");
         FieldInfo identityDirectory = typeof(NetSession).GetField("IdentityDirectory");
-        check("Full audit identity: protocol 8 is required by the placement-command handshake", NetSession.ProtoVersion == 8, "protocol=" + NetSession.ProtoVersion);
+        check("Full audit identity: protocol 9 is required by the transport-capability handshake", NetSession.ProtoVersion == 9, "protocol=" + NetSession.ProtoVersion);
         foreach (string mode in new[] { "valid", "wrong-proof", "replay", "cancel", "timeout", "duplicate-hello" })
         {
             var hostLink = new ConnectionJourneyRegressionTests.Link();

@@ -25,7 +25,15 @@ namespace IFZ.ModPack
             ClearLobbySelection();
             _selectedTarget = (target ?? "").Trim(); _selectedPort = port;
             if (room == null) return;
-            _selectedRoom = new NetLobby.Room { WorldId = room.WorldId, RoomId = room.RoomId, Relay = room.Relay };
+            _selectedRoom = new NetLobby.Room
+            {
+                Code = room.Code, Name = room.Name, Ip = room.Ip, Port = room.Port,
+                SteamId = room.SteamId, Relay = room.Relay, WorldId = room.WorldId,
+                RoomId = room.RoomId, SignalUrl = room.SignalUrl, Transport = room.Transport,
+                Players = room.Players, MaxPlayers = room.MaxPlayers,
+                ModVersion = room.ModVersion, Protocol = room.Protocol,
+                GameBuild = room.GameBuild, Age = room.Age, Ping = room.Ping
+            };
             _selectedRoom.MergeSources(room);
             if (IsSteamId(target)) RememberLobbyRoute(target, room.Relay);
         }

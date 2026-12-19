@@ -481,6 +481,7 @@ class ReleasePackagingBoundaries(unittest.TestCase):
                                  BIN=package / "IFZ.ModPack.dll", HARMONY=package / "0Harmony.dll",
                                  CFG=package / "modpack.json"), \
                 mock.patch.object(self.builder, "assembly_refs", return_value=["mscorlib", "0Harmony"]), \
+                mock.patch.object(self.builder, "verify_cloudflare_defaults", return_value=[]), \
                 mock.patch.object(self.builder, "verify_tested_candidate", return_value={"candidate": True}, create=True), \
                 mock.patch.object(sys, "argv", ["build_release.py", "--skip-build"]):
             with self.assertRaises(SystemExit):
@@ -499,6 +500,7 @@ class ReleasePackagingBoundaries(unittest.TestCase):
                                  CFG=package / "modpack.json"), \
                 mock.patch.object(self.builder, "assembly_refs", return_value=["mscorlib", "0Harmony"]), \
                 mock.patch.object(self.builder, "verify_binary_version", return_value="1.3.7", create=True), \
+                mock.patch.object(self.builder, "verify_cloudflare_defaults", return_value=[]), \
                 mock.patch.object(sys, "argv", ["build_release.py", "--skip-build"]):
             with self.assertRaises(SystemExit):
                 self.builder.main()
@@ -534,6 +536,7 @@ class ReleasePackagingBoundaries(unittest.TestCase):
                                  CFG=package / "modpack.json"), \
                 mock.patch.object(self.builder, "assembly_refs", return_value=["mscorlib", "0Harmony"]), \
                 mock.patch.object(self.builder, "verify_binary_version", return_value="1.3.7", create=True), \
+                mock.patch.object(self.builder, "verify_cloudflare_defaults", return_value=[]), \
                 mock.patch.object(self.builder, "verify_tested_candidate", return_value={"candidate": True}, create=True), \
                 mock.patch.object(sys, "argv", ["build_release.py", "--skip-build"]), \
                 mock.patch.object(self.builder.zipfile, "ZipFile", side_effect=OSError("zip storage failed")):
@@ -566,41 +569,35 @@ class ReleasePackagingBoundaries(unittest.TestCase):
         self.assertEqual(targets[1][1].read_bytes(), b"old IFZ.ModPack.dll")
 
     def test_blocked_rollback_keeps_the_previous_archive_for_manual_recovery(self):
-        fixture = load("recovery_release_fixture", "modpack/install/selftest_release.py")
-        package = fixture.make_package(self.root)
-        version = self.builder.version()
-        dist = self.root / "dist"
-        dist.mkdir()
-        archive = dist / ("IFZ.ModPack-v" + version + ".zip")
+        candidates = self.root / "candidates"
+        candidates.mkdir()
+        archive = self.root / "release.zip"
+        native = self.root / "native.zip"
         archive.write_bytes(b"previous verified archive")
-        bare = dist / "IFZ.ModPack.dll"
-        bare.write_bytes(b"previous verified assembly")
-        (self.root / "docs").mkdir()
-        (self.root / ("docs/RELEASE-" + version + ".md")).write_text("release fixture", encoding="utf-8")
+        native.write_bytes(b"previous verified native")
+        first = candidates / "release.zip"
+        second = candidates / "native.zip"
+        first.write_bytes(b"new archive")
+        second.write_bytes(b"new native")
+        backup = self.root / "backup"
+        backup.mkdir()
         real_replace = os.replace
         archive_writes = []
         def block_second_and_restore(source, target):
-            if Path(target) == bare:
-                raise OSError("DLL became locked")
+            if Path(target) == native:
+                raise OSError("native became locked")
             if Path(target) == archive:
                 archive_writes.append(source)
                 if len(archive_writes) > 1:
                     raise OSError("archive became locked during rollback")
             return real_replace(source, target)
-        with mock.patch.multiple(self.builder, ROOT=self.root, DIST=dist, RELEASE_SRC=package,
-                                 BIN=package / "IFZ.ModPack.dll", HARMONY=package / "0Harmony.dll",
-                                 CFG=package / "modpack.json"), \
-                mock.patch.object(self.builder, "assembly_refs", return_value=["mscorlib", "0Harmony"]), \
-                mock.patch.object(self.builder, "verify_binary_version", return_value="1.3.7", create=True), \
-                mock.patch.object(self.builder, "verify_tested_candidate", return_value={"candidate": True}, create=True), \
-                mock.patch.object(sys, "argv", ["build_release.py", "--skip-build"]), \
-                mock.patch.object(self.builder.os, "replace", side_effect=block_second_and_restore):
+        with mock.patch.object(self.builder.os, "replace", side_effect=block_second_and_restore):
             with self.assertRaises(RuntimeError):
-                self.builder.main()
-        recovery = list(dist.glob(".ifz-release-*/previous-0"))
-        self.assertEqual(len(recovery), 1, "prior artifact was discarded after rollback failed")
-        self.assertEqual(recovery[0].read_bytes(), b"previous verified archive")
-        self.assertEqual(bare.read_bytes(), b"previous verified assembly")
+                self.builder.commit_delivery([(first, archive), (second, native)], backup)
+        recovery = list(backup.glob("previous-*"))
+        self.assertEqual(len(recovery), 2, "both prior artifacts must remain recoverable")
+        self.assertEqual((backup / "previous-0").read_bytes(), b"previous verified archive")
+        self.assertEqual(native.read_bytes(), b"previous verified native")
 
 
 class NetSetupBoundaries(unittest.TestCase):

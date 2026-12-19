@@ -6,6 +6,7 @@ using System.IO.Compression;
 using System.Net;
 using System.Net.Cache;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using Newtonsoft.Json.Linq;
@@ -36,6 +37,17 @@ namespace IFZ.ModPack
         private const string SkipFile = "skipped.txt";
         private const long MaxDownloadBytes = 24L * 1024 * 1024;
         private const long MaxDllBytes = 8L * 1024 * 1024;
+        private static readonly KeyValuePair<string, string>[] NativePayloads =
+        {
+            new KeyValuePair<string, string>("datachannel.dll",
+                "2c80edaf1900e09d62a8cc71c5495f91c2a2b4606565a49b4c0c248ddf5bf2bc"),
+            new KeyValuePair<string, string>("msvcp140.dll",
+                "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9"),
+            new KeyValuePair<string, string>("vcruntime140.dll",
+                "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066"),
+            new KeyValuePair<string, string>("vcruntime140_1.dll",
+                "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f")
+        };
         /// <summary>批处理每 3 秒试一次，最长等 6 小时；玩家开着游戏挂机也不会白丢。</summary>
         private const int ScriptRetries = 7200;
 
@@ -213,10 +225,14 @@ namespace IFZ.ModPack
                     TryDelete(result);
                 }
                 string staged = Path.Combine(dir, "staged", DllName);
-                if (File.Exists(staged))
+                string nativeStage = Path.Combine(dir, "staged", "native", "win-x64");
+                bool leftover = File.Exists(staged);
+                for (int i = 0; i < NativePayloads.Length; i++)
+                    leftover |= File.Exists(Path.Combine(nativeStage, NativePayloads[i].Key));
+                if (leftover)
                 {
                     ModPackLog.Warn("update: 丢掉上次没装上的暂存包");
-                    TryDelete(staged);
+                    TryDeleteStaged(dir);
                 }
             }
             catch (Exception e) { ModPackLog.VerboseInfo("update cleanup: " + e.Message); }
@@ -391,6 +407,7 @@ namespace IFZ.ModPack
                 lock (Gate)
                 {
                     if (!Current(work)) return;
+                    TryDeleteStaged(work.Directory);
                     _error = ModPackLog.Detail(e);
                     _state = 4;
                 }
@@ -402,12 +419,14 @@ namespace IFZ.ModPack
             }
         }
 
-        /// <summary>优先裸 DLL（无需解包），没有再退到发布 zip。</summary>
-        private static bool PickAsset(JArray assets, out string selectedName, out string selectedUrl)
+        /// <summary>
+        /// Protocol 9 carries native WebRTC binaries, so an update must come from the
+        /// complete release zip. A bare managed DLL would leave old players without them.
+        /// </summary>
+        internal static bool PickAsset(JArray assets, out string selectedName, out string selectedUrl)
         {
             selectedName = selectedUrl = "";
             if (assets == null) return false;
-            JToken zip = null;
             for (int i = 0; i < assets.Count; i++)
             {
                 JToken a = assets[i];
@@ -415,21 +434,14 @@ namespace IFZ.ModPack
                 string name = (string)a["name"] ?? "";
                 string url = (string)a["browser_download_url"] ?? "";
                 if (url.Length == 0) continue;
-                if (string.Equals(name, DllName, StringComparison.OrdinalIgnoreCase))
-                {
-                    // 裸 DLL 的地址不可信就继续往下找 zip，别直接放弃这次更新。
-                    if (IsTrustedDownload(url)) { selectedName = name; selectedUrl = url; return true; }
-                    continue;
-                }
-                if (zip == null && name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
-                    && name.IndexOf("IFZ.ModPack", StringComparison.OrdinalIgnoreCase) >= 0)
-                    zip = a;
+                if (!name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+                    || name.IndexOf("IFZ.ModPack", StringComparison.OrdinalIgnoreCase) < 0
+                    || !IsTrustedDownload(url)) continue;
+                selectedName = name;
+                selectedUrl = url;
+                return true;
             }
-            if (zip == null) return false;
-            string zipUrl = (string)zip["browser_download_url"];
-            if (!IsTrustedDownload(zipUrl)) return false;
-            selectedName = (string)zip["name"]; selectedUrl = zipUrl;
-            return true;
+            return false;
         }
 
         // --------------------------------------------------------------- prompt
@@ -531,15 +543,25 @@ namespace IFZ.ModPack
                 TryDelete(tmp);
                 Download(work, tmp, MaxDownloadBytes);
                 RequireCurrent(work);
+                byte[][] native = new byte[NativePayloads.Length][];
                 if (work.AssetName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
                 {
-                    byte[] inner = ReadZipEntry(File.ReadAllBytes(tmp), DllName);
+                    byte[] archive = File.ReadAllBytes(tmp);
+                    byte[] inner = ReadZipEntry(archive, DllName);
                     if (inner == null) throw new InvalidOperationException("压缩包里没有 " + DllName);
                     File.WriteAllBytes(candidate, inner);
+                    for (int i = 0; i < NativePayloads.Length; i++)
+                    {
+                        string entry = "native/win-x64/" + NativePayloads[i].Key;
+                        native[i] = ReadZipEntry(archive, entry);
+                        if (native[i] == null || !string.Equals(Sha256Hex(native[i]),
+                            NativePayloads[i].Value, StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidOperationException("更新包里的 WebRTC native 校验失败：" + entry);
+                    }
                 }
                 else
                 {
-                    File.Copy(tmp, candidate, true);
+                    throw new InvalidOperationException("协议 9 更新必须使用完整发布 zip");
                 }
                 if (!LooksLikeMod(candidate))
                     throw new InvalidOperationException("下载到的文件不是 IFZ.ModPack 程序集");
@@ -549,6 +571,10 @@ namespace IFZ.ModPack
                     string staged = Path.Combine(dir, "staged");
                     Directory.CreateDirectory(staged);
                     File.Copy(candidate, Path.Combine(staged, DllName), true);
+                    string nativeStage = Path.Combine(staged, "native", "win-x64");
+                    Directory.CreateDirectory(nativeStage);
+                    for (int i = 0; i < NativePayloads.Length; i++)
+                        File.WriteAllBytes(Path.Combine(nativeStage, NativePayloads[i].Key), native[i]);
                     WriteApplyScript(dir, work.InstallTarget);
                     using (Process installer = LaunchInstaller(dir)) { }
                     _bytes = work.Bytes;
@@ -640,6 +666,11 @@ namespace IFZ.ModPack
                 "rem The selected loader target is stored beside the staged assembly.",
                 "set \"ROOT=%~dp0..\\..\"",
                 "set \"STAGE=%~dp0staged\\" + DllName + "\"",
+                "set \"STAGENATIVE=%~dp0staged\\native\\win-x64\"",
+                "set \"NATIVEDST=%ROOT%\\IFZ.ModPack\\native\\win-x64\"",
+                "set \"ROLLBACK=%~dp0rollback\"",
+                "set \"BAKDLL=%ROLLBACK%\\IFZ.ModPack.dll\"",
+                "set \"BAKNATIVE=%ROLLBACK%\\native\"",
                 "set \"TARGETFILE=%~dp0" + TargetName + "\"",
                 "set \"RESULT=%~dp0last-result.txt\"",
                 "set \"DST=\"",
@@ -651,11 +682,76 @@ namespace IFZ.ModPack
                 "for %%F in (\"%DST%\") do set \"DSTDIR=%%~dpF\"",
                 "if not exist \"%DSTDIR%\" goto nodst",
                 "if not exist \"%STAGE%\" goto nostage",
+                "if not exist \"%STAGENATIVE%\\datachannel.dll\" goto nostage",
+                "if not exist \"%STAGENATIVE%\\msvcp140.dll\" goto nostage",
+                "if not exist \"%STAGENATIVE%\\vcruntime140.dll\" goto nostage",
+                "if not exist \"%STAGENATIVE%\\vcruntime140_1.dll\" goto nostage",
                 "if not defined DST goto nodst",
+                "set \"IFZ_UPDATE_GATE=%DST%\"",
                 "set /a N=0",
                 ":retry",
+                "powershell -NoProfile -NonInteractive -Command \"$s=[IO.File]::Open($env:IFZ_UPDATE_GATE,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None);$s.Dispose()\" >nul 2>nul",
+                "if errorlevel 1 goto retrywait",
+                "if not exist \"%ROLLBACK%\" mkdir \"%ROLLBACK%\" >nul 2>nul",
+                "if errorlevel 1 goto retrywait",
+                "if not exist \"%BAKNATIVE%\" mkdir \"%BAKNATIVE%\" >nul 2>nul",
+                "if errorlevel 1 goto retrywait",
+                "del /Q \"%BAKDLL%\" >nul 2>nul",
+                "del /Q \"%BAKNATIVE%\\vcruntime140.dll\" >nul 2>nul",
+                "del /Q \"%BAKNATIVE%\\vcruntime140_1.dll\" >nul 2>nul",
+                "del /Q \"%BAKNATIVE%\\msvcp140.dll\" >nul 2>nul",
+                "del /Q \"%BAKNATIVE%\\datachannel.dll\" >nul 2>nul",
+                "copy /Y \"%DST%\" \"%BAKDLL%\" >nul 2>nul",
+                "if errorlevel 1 goto retrywait",
+                "if not exist \"%NATIVEDST%\\vcruntime140.dll\" goto backup_v1_skip",
+                "copy /Y \"%NATIVEDST%\\vcruntime140.dll\" \"%BAKNATIVE%\\vcruntime140.dll\" >nul 2>nul",
+                "if errorlevel 1 goto retrywait",
+                ":backup_v1_skip",
+                "if not exist \"%NATIVEDST%\\vcruntime140_1.dll\" goto backup_v2_skip",
+                "copy /Y \"%NATIVEDST%\\vcruntime140_1.dll\" \"%BAKNATIVE%\\vcruntime140_1.dll\" >nul 2>nul",
+                "if errorlevel 1 goto retrywait",
+                ":backup_v2_skip",
+                "if not exist \"%NATIVEDST%\\msvcp140.dll\" goto backup_v3_skip",
+                "copy /Y \"%NATIVEDST%\\msvcp140.dll\" \"%BAKNATIVE%\\msvcp140.dll\" >nul 2>nul",
+                "if errorlevel 1 goto retrywait",
+                ":backup_v3_skip",
+                "if not exist \"%NATIVEDST%\\datachannel.dll\" goto backup_v4_skip",
+                "copy /Y \"%NATIVEDST%\\datachannel.dll\" \"%BAKNATIVE%\\datachannel.dll\" >nul 2>nul",
+                "if errorlevel 1 goto retrywait",
+                ":backup_v4_skip",
+                "if not exist \"%NATIVEDST%\" mkdir \"%NATIVEDST%\" >nul 2>nul",
+                "if errorlevel 1 goto rollback",
+                "copy /Y \"%STAGENATIVE%\\vcruntime140.dll\" \"%NATIVEDST%\\vcruntime140.dll\" >nul 2>nul",
+                "if errorlevel 1 goto rollback",
+                "copy /Y \"%STAGENATIVE%\\vcruntime140_1.dll\" \"%NATIVEDST%\\vcruntime140_1.dll\" >nul 2>nul",
+                "if errorlevel 1 goto rollback",
+                "copy /Y \"%STAGENATIVE%\\msvcp140.dll\" \"%NATIVEDST%\\msvcp140.dll\" >nul 2>nul",
+                "if errorlevel 1 goto rollback",
+                "copy /Y \"%STAGENATIVE%\\datachannel.dll\" \"%NATIVEDST%\\datachannel.dll\" >nul 2>nul",
+                "if errorlevel 1 goto rollback",
                 "copy /Y \"%STAGE%\" \"%DST%\" >nul 2>nul",
-                "if not errorlevel 1 goto done",
+                "if errorlevel 1 goto rollback",
+                "goto done",
+                ":rollback",
+                "set /a R=0",
+                "copy /Y \"%BAKDLL%\" \"%DST%\" >nul 2>nul",
+                "if errorlevel 1 set /a R=1",
+                "if exist \"%BAKNATIVE%\\vcruntime140.dll\" copy /Y \"%BAKNATIVE%\\vcruntime140.dll\" \"%NATIVEDST%\\vcruntime140.dll\" >nul 2>nul",
+                "if exist \"%BAKNATIVE%\\vcruntime140.dll\" if errorlevel 1 set /a R=1",
+                "if not exist \"%BAKNATIVE%\\vcruntime140.dll\" del /Q \"%NATIVEDST%\\vcruntime140.dll\" >nul 2>nul",
+                "if exist \"%BAKNATIVE%\\vcruntime140_1.dll\" copy /Y \"%BAKNATIVE%\\vcruntime140_1.dll\" \"%NATIVEDST%\\vcruntime140_1.dll\" >nul 2>nul",
+                "if exist \"%BAKNATIVE%\\vcruntime140_1.dll\" if errorlevel 1 set /a R=1",
+                "if not exist \"%BAKNATIVE%\\vcruntime140_1.dll\" del /Q \"%NATIVEDST%\\vcruntime140_1.dll\" >nul 2>nul",
+                "if exist \"%BAKNATIVE%\\msvcp140.dll\" copy /Y \"%BAKNATIVE%\\msvcp140.dll\" \"%NATIVEDST%\\msvcp140.dll\" >nul 2>nul",
+                "if exist \"%BAKNATIVE%\\msvcp140.dll\" if errorlevel 1 set /a R=1",
+                "if not exist \"%BAKNATIVE%\\msvcp140.dll\" del /Q \"%NATIVEDST%\\msvcp140.dll\" >nul 2>nul",
+                "if exist \"%BAKNATIVE%\\datachannel.dll\" copy /Y \"%BAKNATIVE%\\datachannel.dll\" \"%NATIVEDST%\\datachannel.dll\" >nul 2>nul",
+                "if exist \"%BAKNATIVE%\\datachannel.dll\" if errorlevel 1 set /a R=1",
+                "if not exist \"%BAKNATIVE%\\datachannel.dll\" del /Q \"%NATIVEDST%\\datachannel.dll\" >nul 2>nul",
+                "if %R% NEQ 0 echo rollback-incomplete %DATE% %TIME% > \"%RESULT%\"",
+                "if %R% EQU 0 echo rollback-ok %DATE% %TIME% > \"%RESULT%\"",
+                "exit /b 4",
+                ":retrywait",
                 "set /a N+=1",
                 "if %N% GEQ " + ScriptRetries + " goto giveup",
                 "rem ping is the only sleep that survives a window-less console.",
@@ -663,7 +759,16 @@ namespace IFZ.ModPack
                 "goto retry",
                 ":done",
                 "echo ok %DATE% %TIME% > \"%RESULT%\"",
+                "del /Q \"%BAKDLL%\" >nul 2>nul",
+                "del /Q \"%BAKNATIVE%\\vcruntime140.dll\" >nul 2>nul",
+                "del /Q \"%BAKNATIVE%\\vcruntime140_1.dll\" >nul 2>nul",
+                "del /Q \"%BAKNATIVE%\\msvcp140.dll\" >nul 2>nul",
+                "del /Q \"%BAKNATIVE%\\datachannel.dll\" >nul 2>nul",
                 "del /Q \"%STAGE%\" >nul 2>nul",
+                "del /Q \"%STAGENATIVE%\\vcruntime140.dll\" >nul 2>nul",
+                "del /Q \"%STAGENATIVE%\\vcruntime140_1.dll\" >nul 2>nul",
+                "del /Q \"%STAGENATIVE%\\msvcp140.dll\" >nul 2>nul",
+                "del /Q \"%STAGENATIVE%\\datachannel.dll\" >nul 2>nul",
                 "exit /b 0",
                 ":giveup",
                 "echo giveup-after-%N% %DATE% %TIME% > \"%RESULT%\"",
@@ -909,6 +1014,33 @@ namespace IFZ.ModPack
         {
             try { if (File.Exists(path)) File.Delete(path); }
             catch (Exception) { }
+        }
+
+        private static void TryDeleteStaged(string updateDir)
+        {
+            string staged = Path.Combine(updateDir, "staged");
+            TryDelete(Path.Combine(staged, DllName));
+            string native = Path.Combine(staged, "native", "win-x64");
+            for (int i = 0; i < NativePayloads.Length; i++)
+                TryDelete(Path.Combine(native, NativePayloads[i].Key));
+            try
+            {
+                if (Directory.Exists(native)) Directory.Delete(native);
+                string parent = Path.Combine(staged, "native");
+                if (Directory.Exists(parent)) Directory.Delete(parent);
+            }
+            catch (Exception) { }
+        }
+
+        internal static string Sha256Hex(byte[] bytes)
+        {
+            using (SHA256 hash = SHA256.Create())
+            {
+                byte[] digest = hash.ComputeHash(bytes ?? new byte[0]);
+                var text = new StringBuilder(digest.Length * 2);
+                for (int i = 0; i < digest.Length; i++) text.Append(digest[i].ToString("x2"));
+                return text.ToString();
+            }
         }
 
         /// <summary>

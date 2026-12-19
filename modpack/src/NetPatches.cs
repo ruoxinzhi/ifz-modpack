@@ -49,6 +49,10 @@ namespace IFZ.ModPack
         private static string _joinWorldId = "", _joinRoomId = "", _joinRelayCode = "";
         /// <summary>联机大厅注册信息；只有房主注册成功才非空。多台时它是第一台成功的那条。</summary>
         private static NetLobby.Registration _lobbyReg;
+        private static readonly Dictionary<string, CloudflareWebRtcHost> _cloudflareHosts =
+            new Dictionary<string, CloudflareWebRtcHost>(StringComparer.OrdinalIgnoreCase);
+        private static CloudflareWebRtcGuest _cloudflareGuest;
+        private static System.Threading.CancellationTokenSource _cloudflareJoinCancel;
         /// <summary>每一台成功登记的大厅租约：房间号和 token 各台不同，注销时要逐台退。</summary>
         private static readonly List<NetLobby.Lease> _lobbyLeases = new List<NetLobby.Lease>();
         /// <summary>
@@ -209,9 +213,31 @@ namespace IFZ.ModPack
 
         public static void CancelPendingSession()
         {
+            CancelCloudflareGuest();
             _pendingSession = null;
             _pendingSince = 0f;
             _pendingWarned = false;
+        }
+
+        private static void CancelCloudflareGuest()
+        {
+            System.Threading.CancellationTokenSource cancel = _cloudflareJoinCancel;
+            _cloudflareJoinCancel = null;
+            if (cancel != null) try { cancel.Cancel(); } catch (Exception) { }
+            CloudflareWebRtcGuest guest = _cloudflareGuest;
+            _cloudflareGuest = null;
+            if (guest == null) return;
+            if (!guest.IsReady)
+            {
+                guest.Dispose();
+                return;
+            }
+            // A ready guest's link has been handed to NetSession. Keep the native
+            // channel alive briefly so its queued Bye can flush before disposal.
+            System.Threading.Tasks.Task.Delay(350).ContinueWith(delegate
+            {
+                try { guest.Dispose(); } catch (Exception) { }
+            });
         }
 
         public static string PeerName
@@ -494,7 +520,9 @@ namespace IFZ.ModPack
                 }
                 string live = NetView.HudLine(SessionActive, PeerName,
                     _session == null ? -1f : _session.RttMs, NetPact.AtPeace,
-                    _hosting, NetBases.Count > 0 ? NetBases.Line() : "");
+                    _hosting, NetBases.Count > 0 ? NetBases.Line() : "",
+                    _session == null ? "tcp" : _session.SelectedTransport,
+                    _session == null ? "direct" : _session.SelectedCandidateType);
                 if (!string.IsNullOrEmpty(live)) return live;
                 // Not connected yet: say which stage we are at instead of a bare 未连接.
                 if (_pendingSession == "host") return "等待开局（房主）· 进图后自动开房";
@@ -2122,6 +2150,7 @@ namespace IFZ.ModPack
         /// </summary>
         private static void LobbyRegister()
         {
+            StopCloudflareHost();
             System.Threading.Thread previousHeartbeat = NetLobby.StopHeartbeat();
             var previousLeases = new List<NetLobby.Lease>(_lobbyLeases);
             _lobbyReg = null;
@@ -2167,9 +2196,31 @@ namespace IFZ.ModPack
                             int position = _lobbyLeases.FindIndex(item => urls.IndexOf(item.Url) > idx);
                             if (position < 0) position = _lobbyLeases.Count;
                             _lobbyLeases.Insert(position, lease);
+                            if (lease.IsCloudflare && lease.Registered)
+                            {
+                                StartCloudflareHost(lease, generation);
+                                if (reg != null) SetLobbyInvite(reg);
+                            }
                             // A slow directory must not delay publishing a newly ready relay on a live one.
                             if (_lobbyLeases.Count == 1)
                                 NetLobby.StartHeartbeat(_lobbyLeases, delegate { return NetPeerRegistry.ActiveCount; },
+                                    onRenewed: (renewedLease, registration) =>
+                                    {
+                                        if (!renewedLease.IsCloudflare || registration == null) return;
+                                        NetPatches.Post(delegate
+                                        {
+                                            if (generation == _roomGeneration && _hosting)
+                                            {
+                                                SetLobbyInvite(registration);
+                                                CloudflareWebRtcHost active =
+                                                    CloudflareHostFor(renewedLease.Url);
+                                                if (active != null)
+                                                    active.Reconfigure(renewedLease.SignalUrl,
+                                                        renewedLease.HostToken);
+                                                else StartCloudflareHost(renewedLease, generation);
+                                            }
+                                        });
+                                    },
                                     onAvailable: (live, checkedCount) => NetPatches.Post(delegate
                                     {
                                         if (generation != _roomGeneration || !_hosting || !_lobbyLeases.Contains(lease)) return;
@@ -2192,6 +2243,110 @@ namespace IFZ.ModPack
                         });
                     });
                 }
+            });
+        }
+
+        private static void StartCloudflareHost(NetLobby.Lease lease, int generation)
+        {
+            if (lease == null || !lease.IsCloudflare || string.IsNullOrEmpty(lease.SignalUrl)
+                || string.IsNullOrEmpty(lease.HostToken))
+                return;
+            StopCloudflareHost(lease.Url);
+            var host = new CloudflareWebRtcHost(lease.SignalUrl, lease.HostToken);
+            host.PeerReady += delegate(string peerId, WebRtcDataChannelLink link)
+            {
+                NetPatches.Post(delegate
+                {
+                    if (generation != _roomGeneration || !_hosting
+                        || !ReferenceEquals(CloudflareHostFor(lease.Url), host))
+                    { link.Dispose(); return; }
+                    if (!CanAcceptHostSession())
+                    {
+                        link.Dispose();
+                        PushNotice("房间已满或正在关闭，新的 WebRTC 客人未能加入。", 10f);
+                        return;
+                    }
+                    NetSession session = new NetSession(NetRole.Host, ModVersion());
+                    Wire(session);
+                    SetSessionCity(session);
+                    session.HostOn(link, _hostFingerprint);
+                    TrackHostSession(session);
+                    string route = link.CandidateType == "relay"
+                        ? "Cloudflare 中转" : "WebRTC P2P";
+                    ModPackLog.Info("accepted Cloudflare WebRTC peer " + peerId + " via " + route);
+                    Telemetry.Event("net", "join.webrtc", delegate(Newtonsoft.Json.Linq.JObject f)
+                    {
+                        f["candidate"] = link.CandidateType;
+                    });
+                });
+            };
+            host.PeerDropped += delegate(string peerId, string reason)
+            {
+                NetPatches.Post(delegate
+                {
+                    if (generation != _roomGeneration || !_hosting
+                        || !ReferenceEquals(CloudflareHostFor(lease.Url), host)) return;
+                    ModPackLog.Warn("Cloudflare WebRTC peer " + peerId + " failed: " + reason);
+                    PushNotice("一名 WebRTC 客人未能建立连接：" + PlainReason(reason), 12f);
+                });
+            };
+            host.SignallingFailed += delegate(string reason)
+            {
+                NetPatches.Post(delegate
+                {
+                    if (generation != _roomGeneration || !_hosting
+                        || !ReferenceEquals(CloudflareHostFor(lease.Url), host)) return;
+                    ModPackLog.Warn("Cloudflare signalling unavailable: " + reason);
+                    PushNotice("Cloudflare 大厅信令暂时不可用；已建立的连接、局域网和手工连接不受影响。", 15f);
+                });
+            };
+            _cloudflareHosts[lease.Url] = host;
+            if (!host.Start())
+            {
+                if (ReferenceEquals(CloudflareHostFor(lease.Url), host))
+                    _cloudflareHosts.Remove(lease.Url);
+                host.Dispose();
+                PushNotice("Cloudflare WebRTC 未能启动；仍可使用局域网、TCP 和 Steam。", 15f);
+            }
+        }
+
+        private static CloudflareWebRtcHost CloudflareHostFor(string url)
+        {
+            CloudflareWebRtcHost host;
+            return !string.IsNullOrEmpty(url) && _cloudflareHosts.TryGetValue(url, out host)
+                ? host : null;
+        }
+
+        private static void StopCloudflareHost(string url = null, bool deferDisposal = false)
+        {
+            if (!string.IsNullOrEmpty(url))
+            {
+                CloudflareWebRtcHost one;
+                if (_cloudflareHosts.TryGetValue(url, out one))
+                {
+                    _cloudflareHosts.Remove(url);
+                    DisposeCloudflareHosts(new List<CloudflareWebRtcHost> { one }, deferDisposal);
+                }
+                return;
+            }
+            var hosts = new List<CloudflareWebRtcHost>(_cloudflareHosts.Values);
+            _cloudflareHosts.Clear();
+            DisposeCloudflareHosts(hosts, deferDisposal);
+        }
+
+        private static void DisposeCloudflareHosts(List<CloudflareWebRtcHost> hosts, bool defer)
+        {
+            if (!defer)
+            {
+                for (int i = 0; i < hosts.Count; i++)
+                    if (hosts[i] != null) hosts[i].Dispose();
+                return;
+            }
+            System.Threading.Tasks.Task.Delay(350).ContinueWith(delegate
+            {
+                for (int i = 0; i < hosts.Count; i++)
+                    try { if (hosts[i] != null) hosts[i].Dispose(); }
+                    catch (Exception) { }
             });
         }
 
@@ -2434,6 +2589,7 @@ namespace IFZ.ModPack
         /// <summary>关房时逐台注销，不留幽灵条目；心跳一起停。</summary>
         private static void LobbyUnregister()
         {
+            StopCloudflareHost(null, true);
             System.Threading.Thread heartbeat = NetLobby.StopHeartbeat();
             List<NetLobby.Lease> leases = new List<NetLobby.Lease>(_lobbyLeases);
             _lobbyLeases.Clear();
@@ -2594,11 +2750,11 @@ namespace IFZ.ModPack
         {
             if (_session != null || _hosting || NetServer.Running)
             { PushNotice("你已经在房间或连接中，请先离开联机。", 10f); return; }
+            NetLobby.Room selected = NetMenuConfig.SelectedRoomFor(_s.HostIp, _s.Port);
             if (!_reconnectAllowed)
             {
                 _retryRelayNext = false;
                 ResetRoomTransient();
-                NetLobby.Room selected = NetMenuConfig.SelectedRoomFor(_s.HostIp, _s.Port);
                 _joinWorldId = selected == null ? "" : selected.WorldId;
                 _joinRoomId = selected == null ? "" : selected.RoomId;
                 _joinRelayCode = selected != null ? selected.Relay
@@ -2621,6 +2777,11 @@ namespace IFZ.ModPack
             s.ClientKey = SteamBridge.Identity(AssetDir());
             s.LegacyIdentityDirectory = AssetDir();
             s.OnCityInfo += delegate { OnHostCityOffered(s); };
+            if (selected != null && selected.IsCloudflare)
+            {
+                JoinCloudflare(s, selected, fingerprint);
+                return;
+            }
             // Switching transports is scoped to this retry. A failed relay can return to Steam.
             if (_reconnectAllowed && _retryRelayNext && NetMenuConfig.IsRelayCode(_joinRelayCode))
             {
@@ -2728,6 +2889,115 @@ namespace IFZ.ModPack
                     ModPackLog.Warn("relay join failed: " + relayError);
                 });
             });
+        }
+
+        private static void JoinCloudflare(NetSession session, NetLobby.Room room, int fingerprint)
+        {
+            int generation = _roomGeneration;
+            _session = session;
+            _hosting = false;
+            CancelCloudflareGuest();
+            var cancel = new System.Threading.CancellationTokenSource();
+            _cloudflareJoinCancel = cancel;
+            ModPackHud.SetNetLine("正在向 Cloudflare 大厅申请房间席位…");
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                // Once the POST can reserve a Worker seat, let the bounded request
+                // finish so a cancelled/stale UI can still release that exact reservation.
+                NetLobby.JoinResult joined = NetLobby.Join(room);
+                NetPatches.Post(delegate
+                {
+                    if (generation != _roomGeneration || !ReferenceEquals(_session, session)
+                        || !ReferenceEquals(_cloudflareJoinCancel, cancel))
+                    {
+                        if (joined.Ok)
+                            NetLobby.ReleaseReservation(joined.Ticket);
+                        return;
+                    }
+                    if (!joined.Ok)
+                    {
+                        _cloudflareJoinCancel = null;
+                        FailCloudflareJoin(session, generation, joined.Message);
+                        return;
+                    }
+                    CloudflareWebRtcGuest guest = null;
+                    try
+                    {
+                        guest = new CloudflareWebRtcGuest(joined.Ticket);
+                        _cloudflareGuest = guest;
+                        guest.Ready += delegate(WebRtcDataChannelLink link)
+                        {
+                            NetPatches.Post(delegate
+                            {
+                                if (generation != _roomGeneration || !ReferenceEquals(_session, session)
+                                    || !ReferenceEquals(_cloudflareGuest, guest))
+                                { link.Dispose(); return; }
+                                session.JoinOn(link, fingerprint);
+                                if (link.CandidateType == "relay") NetLinkStat.Relay++;
+                                else NetLinkStat.Direct++;
+                                string route = link.CandidateType == "relay"
+                                    ? "Cloudflare 中转" : "WebRTC P2P";
+                                ModPackHud.SetNetLine(route + "，正在完成联机握手…");
+                                ModPackLog.Info("joined Cloudflare WebRTC via " + route);
+                                Telemetry.Event("net", "join.webrtc", delegate(Newtonsoft.Json.Linq.JObject f)
+                                {
+                                    f["candidate"] = link.CandidateType;
+                                });
+                            });
+                        };
+                        guest.Failed += delegate(string reason)
+                        {
+                            NetPatches.Post(delegate
+                            {
+                                if (generation != _roomGeneration || !ReferenceEquals(_session, session)
+                                    || !ReferenceEquals(_cloudflareGuest, guest)) return;
+                                _cloudflareGuest = null;
+                                _cloudflareJoinCancel = null;
+                                guest.Dispose();
+                                FailCloudflareJoin(session, generation, reason);
+                            });
+                        };
+                        if (!guest.Start())
+                        {
+                            _cloudflareGuest = null;
+                            _cloudflareJoinCancel = null;
+                            guest.Dispose();
+                            FailCloudflareJoin(session, generation, "Cloudflare WebRTC 未能启动。");
+                            return;
+                        }
+                        ModPackHud.SetNetLine("正在建立 WebRTC P2P，失败时自动尝试 Cloudflare 中转…");
+                    }
+                    catch (Exception e)
+                    {
+                        if (guest != null) guest.Dispose();
+                        else NetLobby.ReleaseReservation(joined.Ticket);
+                        _cloudflareGuest = null;
+                        _cloudflareJoinCancel = null;
+                        FailCloudflareJoin(session, generation, "WebRTC 初始化失败：" + e.Message);
+                    }
+                });
+            });
+        }
+
+        private static void FailCloudflareJoin(NetSession session, int generation, string feedback)
+        {
+            if (generation != _roomGeneration || !ReferenceEquals(_session, session)) return;
+            _session = null;
+            session.Dispose();
+            NetLinkStat.Fail++;
+            ModPackLog.Warn("Cloudflare WebRTC join failed: " + feedback);
+            if (_reconnectAllowed)
+            {
+                _reconnectAt = Time.unscaledTime + 2f * (_reconnectTries + 1);
+                _reconnectReason = feedback;
+                PushNotice(feedback, 15f);
+                ModPackHud.SetNetLine("WebRTC 未接通，正在等待重连。");
+            }
+            else
+            {
+                ShowJoinFailure(feedback);
+                ModPackHud.SetNetLine(feedback);
+            }
         }
 
         private static void ConfirmManualRoom(NetSession session)
@@ -3209,6 +3479,9 @@ namespace IFZ.ModPack
             _guestScenePending = _guestRecovery && guestSceneLoading;
             if (_guestScenePending && _guestCityLoad != null)
                 _guestSceneDeadline = _guestCityLoad.QueuedAt + CityLoadTimeout;
+            NetSession closingSession = _session;
+            if (closingSession != null)
+                closingSession.Disconnect(reason ?? "closing");
             CancelPendingSession();
             unchecked { _roomGeneration++; }
             _selectedInviteIp = _hostLanAddress = "";
@@ -4648,7 +4921,9 @@ namespace IFZ.ModPack
             // (order refused, link dropped, a layer dead) gets its own line below.
             string line = NetView.HudLine(SessionActive, PeerName,
                 _session == null ? -1f : _session.RttMs, NetPact.AtPeace,
-                _hosting, NetBases.Count > 0 ? NetBases.Line() : "");
+                _hosting, NetBases.Count > 0 ? NetBases.Line() : "",
+                _session == null ? "tcp" : _session.SelectedTransport,
+                _session == null ? "direct" : _session.SelectedCandidateType);
             int unread = NetMenus.UnreadCount();
             if (unread > 0) line += " · 未读 " + unread;
 
