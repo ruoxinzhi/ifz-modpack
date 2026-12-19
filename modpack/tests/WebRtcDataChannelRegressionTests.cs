@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using IFZ.ModPack;
 
 internal static class WebRtcDataChannelRegressionTests
@@ -47,6 +48,8 @@ internal static class WebRtcDataChannelRegressionTests
         LargeFrameRoundTrip(check);
         MalformedAndBudgetFailures(check);
         BackpressureAndTransportMetadata(check);
+        GracefulByeDelivery(check);
+        SessionPumpsHandshake(check);
     }
 
     private static void LargeFrameRoundTrip(Action<string, bool, string> check)
@@ -62,6 +65,10 @@ internal static class WebRtcDataChannelRegressionTests
                 sender.TrySend(new NetMessage(NetMsg.Snapshot, body))
                     && sender.PendingFrameCount == 1,
                 "queued=" + sender.PendingFrameCount);
+            sender.Tick(.01f);
+            check("WebRTC link: one Unity tick sends at most 32 native chunks of a large frame",
+                sender.PendingFrameCount == 1 && senderChannel.Sent.Count == 32,
+                "pending=" + sender.PendingFrameCount + " sent=" + senderChannel.Sent.Count);
             for (int i = 0; i < 200 && sender.PendingFrameCount > 0; i++) sender.Tick(.01f);
             List<byte[]> chunks = senderChannel.Sent;
             for (int i = 0; i < chunks.Count; i++)
@@ -129,6 +136,18 @@ internal static class WebRtcDataChannelRegressionTests
                     && closed && flood.PendingFrameCount == 0,
                 flood.LastError);
         }
+
+        var countChannel = new FakeChannel { MaxMessageSize = 1024 };
+        using (var countLink = new WebRtcDataChannelLink(countChannel, "host", 0x67UL))
+        {
+            int impossible = (int)((WebRtcDataChannelLink.MaxFrameBytes + (1024 - 13) - 1) / (1024 - 13)) + 1;
+            countChannel.Push(WebRtcDataChannelLink.BuildTestChunk(1, 0, (ushort)impossible, 0x67UL,
+                new byte[1024 - 13]));
+            countLink.Tick(.01f);
+            check("WebRTC link: chunk count is bounded by the negotiated frame budget before allocation",
+                !countLink.Connected && countLink.LastError.Contains("chunk"),
+                countLink.LastError);
+        }
     }
 
     private static void BackpressureAndTransportMetadata(Action<string, bool, string> check)
@@ -164,6 +183,51 @@ internal static class WebRtcDataChannelRegressionTests
             check("WebRTC link: native ICE failure enters the game drop lifecycle",
                 !abortLink.Connected && aborted == "ICE failed" && abortChannel.Closed,
                 aborted ?? "no drop");
+        }
+    }
+
+    private static void SessionPumpsHandshake(Action<string, bool, string> check)
+    {
+        var channel = new FakeChannel { MaxMessageSize = 1024 };
+        using (var link = new WebRtcDataChannelLink(channel, "host", 0x79UL))
+        using (var session = new NetSession(NetRole.Client, "1.3.9"))
+        {
+            session.PlayerLabelSource = delegate { return "audit"; };
+            session.JoinOn(link, 0);
+            session.Tick(.01f);
+            check("WebRTC link: NetSession pumps queued Hello during Linking/Handshaking",
+                session.Phase == NetPhase.Handshaking
+                    && link.PendingFrameCount == 0 && channel.Sent.Count > 0,
+                "phase=" + session.Phase + " pending=" + link.PendingFrameCount
+                    + " sent=" + channel.Sent.Count);
+            link.UpdateCandidateType("relay");
+            session.Tick(.01f);
+            check("WebRTC link: late ICE path changes reach the active NetSession UI model",
+                session.SelectedTransport == "webrtc-relay"
+                    && session.SelectedCandidateType == "relay",
+                session.SelectedTransport + "/" + session.SelectedCandidateType);
+        }
+    }
+
+    private static void GracefulByeDelivery(Action<string, bool, string> check)
+    {
+        var senderChannel = new FakeChannel { MaxMessageSize = 256 };
+        var receiverChannel = new FakeChannel { MaxMessageSize = 256 };
+        using (var sender = new WebRtcDataChannelLink(senderChannel, "host", 0x7AUL))
+        using (var receiver = new WebRtcDataChannelLink(receiverChannel, "host", 0x7AUL))
+        {
+            sender.Send(new NetMessage(NetMsg.Chat, new byte[] { 1, 2, 3, 4 }));
+            sender.Send(new NetMessage(NetMsg.Bye, Encoding.UTF8.GetBytes("closing")));
+            sender.CloseAfterFlush();
+            int sent = senderChannel.Sent.Count;
+            for (int i = 0; i < sent; i++) receiverChannel.Push(senderChannel.Sent[i]);
+            receiver.Tick(.01f);
+            NetMessage message;
+            bool received = receiver.TryReceive(out message);
+            check("WebRTC link: graceful shutdown sends only the latest Bye ahead of older game traffic",
+                sent == 1 && received && message.Type == NetMsg.Bye
+                    && Encoding.UTF8.GetString(message.Payload) == "closing",
+                "sent=" + sent + " type=" + (received ? message.Type.ToString() : "none"));
         }
     }
 }

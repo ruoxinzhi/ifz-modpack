@@ -229,6 +229,23 @@ internal static class MultiRoomRegressionTests
         var replica = new NetLobby.Room { Name = fresh.Name, Ip = "other route", Port = 7788, Relay = fresh.Relay, Players = 1 };
         Identity(replica, "RoomId", "new-room"); merge.Invoke(null, new object[] { rows, replica });
         check("Multi-room: one room advertised by two lobbies is shown once", rows.Count == 2, "visible=" + rows.Count);
+        var legacyRoute = new NetLobby.Room
+        {
+            Name = "dual route", RoomId = "dual-room", WorldId = "dual-world",
+            Ip = "10.0.0.10", Port = 7777, Relay = "CCC234",
+        };
+        var cloudflareRoute = new NetLobby.Room
+        {
+            Name = legacyRoute.Name, RoomId = legacyRoute.RoomId, WorldId = legacyRoute.WorldId,
+            Code = "CFR123", SignalUrl = "wss://lobby.example.test/v1/rooms/CFR123/signal",
+            Transport = "webrtc", Age = 99,
+        };
+        rows = new List<NetLobby.Room> { legacyRoute };
+        merge.Invoke(null, new object[] { rows, cloudflareRoute });
+        merge.Invoke(null, new object[] { rows, legacyRoute });
+        check("Multi-room: a dual-listed room keeps Cloudflare signalling and its legacy fallback",
+            rows.Count == 1 && rows[0].IsCloudflare && rows[0].Relay == "CCC234",
+            "rows=" + rows.Count + " signal=" + rows[0].SignalUrl);
         var legacyA = new NetLobby.Room { Name = "legacy", Ip = "10.0.0.9", Port = 7777, Relay = "CCC234" };
         var legacyB = new NetLobby.Room { Name = legacyA.Name, Ip = legacyA.Ip, Port = legacyA.Port, Relay = "DDD234" };
         rows = new List<NetLobby.Room> { legacyA }; merge.Invoke(null, new object[] { rows, legacyB });

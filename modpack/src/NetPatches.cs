@@ -226,7 +226,18 @@ namespace IFZ.ModPack
             if (cancel != null) try { cancel.Cancel(); } catch (Exception) { }
             CloudflareWebRtcGuest guest = _cloudflareGuest;
             _cloudflareGuest = null;
-            if (guest != null) guest.Dispose();
+            if (guest == null) return;
+            if (!guest.IsReady)
+            {
+                guest.Dispose();
+                return;
+            }
+            // A ready guest's link has been handed to NetSession. Keep the native
+            // channel alive briefly so its queued Bye can flush before disposal.
+            System.Threading.Tasks.Task.Delay(350).ContinueWith(delegate
+            {
+                try { guest.Dispose(); } catch (Exception) { }
+            });
         }
 
         public static string PeerName
@@ -2186,7 +2197,10 @@ namespace IFZ.ModPack
                             if (position < 0) position = _lobbyLeases.Count;
                             _lobbyLeases.Insert(position, lease);
                             if (lease.IsCloudflare && lease.Registered)
+                            {
                                 StartCloudflareHost(lease, generation);
+                                if (reg != null) SetLobbyInvite(reg);
+                            }
                             // A slow directory must not delay publishing a newly ready relay on a live one.
                             if (_lobbyLeases.Count == 1)
                                 NetLobby.StartHeartbeat(_lobbyLeases, delegate { return NetPeerRegistry.ActiveCount; },
@@ -2303,7 +2317,7 @@ namespace IFZ.ModPack
                 ? host : null;
         }
 
-        private static void StopCloudflareHost(string url = null)
+        private static void StopCloudflareHost(string url = null, bool deferDisposal = false)
         {
             if (!string.IsNullOrEmpty(url))
             {
@@ -2311,13 +2325,29 @@ namespace IFZ.ModPack
                 if (_cloudflareHosts.TryGetValue(url, out one))
                 {
                     _cloudflareHosts.Remove(url);
-                    if (one != null) one.Dispose();
+                    DisposeCloudflareHosts(new List<CloudflareWebRtcHost> { one }, deferDisposal);
                 }
                 return;
             }
             var hosts = new List<CloudflareWebRtcHost>(_cloudflareHosts.Values);
             _cloudflareHosts.Clear();
-            for (int i = 0; i < hosts.Count; i++) if (hosts[i] != null) hosts[i].Dispose();
+            DisposeCloudflareHosts(hosts, deferDisposal);
+        }
+
+        private static void DisposeCloudflareHosts(List<CloudflareWebRtcHost> hosts, bool defer)
+        {
+            if (!defer)
+            {
+                for (int i = 0; i < hosts.Count; i++)
+                    if (hosts[i] != null) hosts[i].Dispose();
+                return;
+            }
+            System.Threading.Tasks.Task.Delay(350).ContinueWith(delegate
+            {
+                for (int i = 0; i < hosts.Count; i++)
+                    try { if (hosts[i] != null) hosts[i].Dispose(); }
+                    catch (Exception) { }
+            });
         }
 
         private static void SetLobbyInvite(NetLobby.Registration reg)
@@ -2559,7 +2589,7 @@ namespace IFZ.ModPack
         /// <summary>关房时逐台注销，不留幽灵条目；心跳一起停。</summary>
         private static void LobbyUnregister()
         {
-            StopCloudflareHost();
+            StopCloudflareHost(null, true);
             System.Threading.Thread heartbeat = NetLobby.StopHeartbeat();
             List<NetLobby.Lease> leases = new List<NetLobby.Lease>(_lobbyLeases);
             _lobbyLeases.Clear();
@@ -2872,15 +2902,16 @@ namespace IFZ.ModPack
             ModPackHud.SetNetLine("正在向 Cloudflare 大厅申请房间席位…");
             System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
-                NetLobby.JoinResult joined = NetLobby.Join(room, cancel.Token);
+                // Once the POST can reserve a Worker seat, let the bounded request
+                // finish so a cancelled/stale UI can still release that exact reservation.
+                NetLobby.JoinResult joined = NetLobby.Join(room);
                 NetPatches.Post(delegate
                 {
                     if (generation != _roomGeneration || !ReferenceEquals(_session, session)
                         || !ReferenceEquals(_cloudflareJoinCancel, cancel))
                     {
                         if (joined.Ok)
-                            CloudflareSignalingClient.ReleaseReservation(
-                                joined.Ticket.SignalUrl, joined.Ticket.JoinToken);
+                            NetLobby.ReleaseReservation(joined.Ticket);
                         return;
                     }
                     if (!joined.Ok)
@@ -2931,8 +2962,6 @@ namespace IFZ.ModPack
                             _cloudflareGuest = null;
                             _cloudflareJoinCancel = null;
                             guest.Dispose();
-                            CloudflareSignalingClient.ReleaseReservation(
-                                joined.Ticket.SignalUrl, joined.Ticket.JoinToken);
                             FailCloudflareJoin(session, generation, "Cloudflare WebRTC 未能启动。");
                             return;
                         }
@@ -2941,8 +2970,7 @@ namespace IFZ.ModPack
                     catch (Exception e)
                     {
                         if (guest != null) guest.Dispose();
-                        CloudflareSignalingClient.ReleaseReservation(
-                            joined.Ticket.SignalUrl, joined.Ticket.JoinToken);
+                        else NetLobby.ReleaseReservation(joined.Ticket);
                         _cloudflareGuest = null;
                         _cloudflareJoinCancel = null;
                         FailCloudflareJoin(session, generation, "WebRTC 初始化失败：" + e.Message);
@@ -3451,6 +3479,9 @@ namespace IFZ.ModPack
             _guestScenePending = _guestRecovery && guestSceneLoading;
             if (_guestScenePending && _guestCityLoad != null)
                 _guestSceneDeadline = _guestCityLoad.QueuedAt + CityLoadTimeout;
+            NetSession closingSession = _session;
+            if (closingSession != null)
+                closingSession.Disconnect(reason ?? "closing");
             CancelPendingSession();
             unchecked { _roomGeneration++; }
             _selectedInviteIp = _hostLanAddress = "";

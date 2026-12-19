@@ -213,12 +213,20 @@ namespace IFZ.ModPack
         internal static void RetireHandle(GCHandle handle)
         {
             if (!handle.IsAllocated) return;
-            ThreadPool.QueueUserWorkItem(delegate
+            Timer timer = null;
+            timer = new Timer(delegate
             {
-                Thread.Sleep(1500);
-                try { if (handle.IsAllocated) handle.Free(); }
+                try
+                {
+                    if (handle.IsAllocated) handle.Free();
+                }
                 catch (Exception) { }
-            });
+                finally
+                {
+                    Timer self = timer;
+                    if (self != null) self.Dispose();
+                }
+            }, null, 1500, Timeout.Infinite);
         }
     }
 

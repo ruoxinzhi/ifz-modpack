@@ -252,6 +252,14 @@ if ($Uninstall) {
         $null = [IO.File]::ReadAllBytes($source)
     }
     if ((Read-JsonFile $CfgSrc) -isnot [PSCustomObject]) { throw "默认配置必须是 JSON 对象。" }
+    if ($existingManifest -and $existingManifest.native) {
+        foreach ($record in @($existingManifest.native)) {
+            $savedUpgrade = Join-Path $backupDir ("native\win-x64\" + $record.name + ".orig")
+            if ($record.replaced -eq $true -and -not (Test-Path -LiteralPath $savedUpgrade)) {
+                throw "无法升级 native：缺少玩家原文件备份，未更改任何文件。"
+            }
+        }
+    }
     foreach ($j in @($saPath, $initPath)) {
         if (Test-Path -LiteralPath "$j.ifz-backup") { $null = Read-Boot "$j.ifz-backup" }
     }
@@ -449,28 +457,46 @@ if ($DryRun) {
         $saved = Join-Path $backupDir ("native\win-x64\" + $name + ".orig")
         $srcHash = Sha256 $src
         $installed = $false; $replaced = $false; $kept = $false
+        $old = $null
+        if ($prevManifest -and $prevManifest.native) {
+            $old = @($prevManifest.native | Where-Object { $_.name -eq $name }) | Select-Object -First 1
+        }
         $existed = Test-Path -LiteralPath $dst
         $currentHash = if ($existed) { Sha256 $dst } else { "" }
         if (-not $existed) {
             Copy-Item -LiteralPath $src -Destination $dst -Force
-            $installed = $true
-        } elseif ($currentHash -eq $srcHash) {
-            $kept = $true
-        } else {
-            if (-not (Test-Path -LiteralPath $saved)) {
-                [void][IO.Directory]::CreateDirectory((Split-Path -Parent $saved))
-                Copy-Item -LiteralPath $dst -Destination $saved -Force
-            }
-            Copy-Item -LiteralPath $src -Destination $dst -Force
-            $replaced = $true
-        }
-        if ($prevManifest -and $prevManifest.native) {
-            $old = @($prevManifest.native | Where-Object { $_.name -eq $name }) | Select-Object -First 1
             if ($old -and $old.replaced -eq $true -and (Test-Path -LiteralPath $saved)) {
-                $replaced = $true; $installed = $false; $kept = $false
-            } elseif ($old -and $old.installed -eq $true -and $currentHash -eq $srcHash) {
-                $installed = $true; $replaced = $false; $kept = $false
+                $replaced = $true
+            } else { $installed = $true }
+        } elseif ($currentHash -eq $srcHash) {
+            if ($old -and $old.installed -eq $true) { $installed = $true }
+            elseif ($old -and $old.replaced -eq $true -and (Test-Path -LiteralPath $saved)) { $replaced = $true }
+            else { $kept = $true }
+        } else {
+            $ownedByInstaller = $old -and $old.installed -eq $true
+            $replacesForeign = $old -and $old.replaced -eq $true
+            if ($ownedByInstaller) {
+                # Previous package installed this file. A newer package may replace
+                # it without pretending the old version was a player-owned original.
+                if (Test-Path -LiteralPath $saved) { Remove-Item -LiteralPath $saved -Force }
+                Copy-Item -LiteralPath $src -Destination $dst -Force
+                $installed = $true
+            } else {
+                if (-not $replacesForeign -and -not (Test-Path -LiteralPath $saved)) {
+                    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $saved))
+                    Copy-Item -LiteralPath $dst -Destination $saved -Force
+                }
+                if ($replacesForeign -and -not (Test-Path -LiteralPath $saved)) {
+                    throw "无法升级 native：缺少玩家原文件备份 $saved"
+                }
+                Copy-Item -LiteralPath $src -Destination $dst -Force
+                $replaced = $true
             }
+        }
+        if ($old -and $old.replaced -eq $true -and (Test-Path -LiteralPath $saved)) {
+            $replaced = $true; $installed = $false; $kept = $false
+        } elseif ($old -and $old.installed -eq $true) {
+            $installed = $true; $replaced = $false; $kept = $false
         }
         $nativeRecords += [PSCustomObject]@{
             name=$name; installed=$installed; replaced=$replaced; kept=$kept; sha256=$srcHash

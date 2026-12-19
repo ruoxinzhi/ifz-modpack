@@ -162,6 +162,25 @@ def verify_worker_compatibility(version_value):
     return worker
 
 
+def verify_native_hash_sources():
+    sums = {}
+    for line in (NATIVE / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            sums[parts[1]] = parts[0].lower()
+    updater = (MOD / "src" / "AutoUpdate.cs").read_text(encoding="utf-8")
+    embedded = {
+        name: digest.lower()
+        for name, digest in re.findall(
+            r'new KeyValuePair<string,\s*string>\("([^"]+)",\s*"([0-9a-fA-F]{64})"\)',
+            updater,
+        )
+    }
+    if sums != NATIVE_HASHES or embedded != NATIVE_HASHES:
+        raise SystemExit(
+            "[release] native hashes drift between SHA256SUMS.txt, build_release.py and AutoUpdate.cs")
+
+
 # 框架程序集由 Unity 的 Mono 自带，不用放进包里。
 FRAMEWORK = {
     "mscorlib.dll", "system.dll", "system.core.dll", "system.xml.dll",
@@ -329,6 +348,7 @@ def main():
     ver = version()
     verify_cloudflare_defaults()
     verify_worker_compatibility(ver)
+    verify_native_hash_sources()
     verify_binary_version(BIN, ver)
     verify_tested_candidate()
     notes = ROOT / "docs" / ("RELEASE-%s.md" % ver)

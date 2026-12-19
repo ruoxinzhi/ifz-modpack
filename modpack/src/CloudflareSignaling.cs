@@ -142,12 +142,22 @@ namespace IFZ.ModPack
             for (int i = 0; i < array.Count; i++)
             {
                 JObject raw = array[i] as JObject;
-                if (raw == null || !OnlyKeys(raw, "urls", "username", "password")) return false;
+                if (raw == null || !OnlyKeys(raw, "urls", "username", "password", "credential")) return false;
                 JArray urls = raw["urls"] as JArray;
                 if (urls == null || urls.Count == 0 || urls.Count > 8) return false;
-                string username = raw.Value<string>("username") ?? "";
-                string password = raw.Value<string>("password") ?? "";
-                if (username.Length > 256 || password.Length > 256) return false;
+                JToken usernameToken = raw["username"];
+                JToken credentialToken = raw["credential"];
+                JToken passwordToken = raw["password"];
+                if (usernameToken != null && usernameToken.Type != JTokenType.String) return false;
+                if (credentialToken != null && credentialToken.Type != JTokenType.String) return false;
+                if (passwordToken != null && passwordToken.Type != JTokenType.String) return false;
+                string username = usernameToken == null ? "" : (string)usernameToken;
+                string credential = credentialToken == null ? "" : (string)credentialToken;
+                string legacyPassword = passwordToken == null ? "" : (string)passwordToken;
+                if (credential.Length > 0 && legacyPassword.Length > 0
+                    && !string.Equals(credential, legacyPassword, StringComparison.Ordinal)) return false;
+                string password = credential.Length > 0 ? credential : legacyPassword;
+                if (username.Length > 256 || password.Length > 512) return false;
                 var server = new CloudflareIceServer { Username = username, Password = password };
                 for (int u = 0; u < urls.Count; u++)
                 {
@@ -229,6 +239,7 @@ namespace IFZ.ModPack
                     if (turn && (server.Username.Length == 0 || server.Password.Length == 0))
                     {
                         error = "TURN credentials are incomplete";
+                        result.Clear();
                         return result;
                     }
                     string uri, reason;
@@ -237,17 +248,19 @@ namespace IFZ.ModPack
                         turn ? server.Password : "", out uri, out reason))
                     {
                         error = reason;
+                        result.Clear();
                         return result;
                     }
                     result.Add(uri);
                     if (result.Count > 8)
                     {
                         error = "too many ICE server URLs";
+                        result.Clear();
                         return result;
                     }
                 }
             }
-            if (result.Count == 0) error = "no ICE servers";
+            if (result.Count == 0) error = error.Length > 0 ? error : "no ICE servers";
             return result;
         }
     }
@@ -259,11 +272,15 @@ namespace IFZ.ModPack
     /// </summary>
     public sealed class CloudflareSignalingClient : IDisposable
     {
-        private const int MaxOutgoingMessages = 64;
+        // Seven guests can negotiate at once; each contributes one SDP and multiple
+        // ICE messages before any DataChannel becomes ready.
+        private const int MaxOutgoingMessages = 512;
+        private const int MaxOutgoingBytes = 8 * 1024 * 1024;
         private readonly Uri _uri;
         private readonly string _bearer;
         private readonly object _gate = new object();
         private readonly Queue<string> _outgoing = new Queue<string>();
+        private int _outgoingBytes;
         private readonly AutoResetEvent _wake = new AutoResetEvent(false);
         private Thread _thread;
         private ClientWebSocket _socket;
@@ -337,12 +354,15 @@ namespace IFZ.ModPack
         {
             if (message == null || !IsOpen) return false;
             string text = message.ToString(Newtonsoft.Json.Formatting.None);
-            if (Encoding.UTF8.GetByteCount(text) > CloudflareSignalMessage.MaxBytes) return false;
+            int bytes = Encoding.UTF8.GetByteCount(text);
+            if (bytes > CloudflareSignalMessage.MaxBytes) return false;
             lock (_gate)
             {
                 if (!_open || Volatile.Read(ref _disposed) != 0
-                    || _outgoing.Count >= MaxOutgoingMessages) return false;
+                    || _outgoing.Count >= MaxOutgoingMessages
+                    || bytes > MaxOutgoingBytes - _outgoingBytes) return false;
                 _outgoing.Enqueue(text);
+                _outgoingBytes += bytes;
             }
             _wake.Set();
             return true;
@@ -395,11 +415,15 @@ namespace IFZ.ModPack
                     try { socket.Abort(); } catch (Exception) { }
                     try { socket.Dispose(); } catch (Exception) { }
                 }
-                lock (_gate) _outgoing.Clear();
+                lock (_gate)
+                {
+                    _outgoing.Clear();
+                    _outgoingBytes = 0;
+                }
                 if (Volatile.Read(ref _disposed) == 0)
                 {
                     Action<string> handler = ClosedEvent;
-                    if (handler != null) handler(closeReason.Length == 0 ? "Cloudflare 信令已断开" : closeReason);
+                    if (handler != null) handler(PlayerCloseReason(closeReason));
                 }
             }
         }
@@ -448,7 +472,10 @@ namespace IFZ.ModPack
             {
                 string text = null;
                 lock (_gate)
+                {
                     if (_outgoing.Count > 0) text = _outgoing.Dequeue();
+                    if (text != null) _outgoingBytes -= Encoding.UTF8.GetByteCount(text);
+                }
                 if (text == null) return;
                 byte[] bytes = Encoding.UTF8.GetBytes(text);
                 using (var timeout = new CancellationTokenSource(5000))
@@ -468,6 +495,38 @@ namespace IFZ.ModPack
             return "Cloudflare 信令不可达";
         }
 
+        internal static string PlayerCloseReason(string reason)
+        {
+            string original = (reason ?? "").Trim();
+            string value = original.ToLowerInvariant();
+            if (value.Length == 0) return "Cloudflare 信令连接已断开";
+            if (value == "room closed") return "房间已关闭";
+            if (value == "host signaling replaced") return "信令连接已由新连接接管";
+            if (value == "invalid or excessive turn request")
+                return "Cloudflare 中继凭据请求无效或过于频繁";
+            if (value == "signaling limit exceeded")
+                return "信令消息过于频繁，请稍后重试";
+            if (value == "unsupported signaling message")
+                return "信令消息类型不受支持";
+            if (value == "text signaling messages required" || value == "invalid signaling message")
+                return "信令消息格式无效";
+            if (value.IndexOf("too large", StringComparison.Ordinal) >= 0)
+                return "信令消息过大";
+            if (value.IndexOf("backpressure", StringComparison.Ordinal) >= 0)
+                return "Cloudflare 信令连接过于繁忙，请稍后重试";
+            if (value.StartsWith("invalid offer", StringComparison.Ordinal)
+                || value.StartsWith("invalid answer", StringComparison.Ordinal)
+                || value.StartsWith("invalid ice", StringComparison.Ordinal)
+                || value.StartsWith("missing media routing", StringComparison.Ordinal))
+                return "WebRTC 协商数据无效";
+            if (value.IndexOf("send failed", StringComparison.Ordinal) >= 0
+                || value == "signal error")
+                return "Cloudflare 信令连接发生错误";
+            for (int i = 0; i < original.Length; i++)
+                if (original[i] >= '\u4e00' && original[i] <= '\u9fff') return original;
+            return "Cloudflare 信令连接已断开";
+        }
+
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
@@ -478,7 +537,11 @@ namespace IFZ.ModPack
             Thread thread = _thread;
             if (thread != null && thread != Thread.CurrentThread) thread.Join(2000);
             _wake.Dispose();
-            lock (_gate) _outgoing.Clear();
+            lock (_gate)
+            {
+                _outgoing.Clear();
+                _outgoingBytes = 0;
+            }
         }
     }
 }

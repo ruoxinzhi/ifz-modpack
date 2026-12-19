@@ -205,8 +205,9 @@ def main():
     worker_out = (p.stdout or "") + (p.stderr or "")
     worker_tail = [line.strip() for line in worker_out.splitlines()
                    if "Tests" in line and "passed" in line]
+    worker_count = re.search(r"Tests\s+(\d+) passed", worker_out)
     check("Cloudflare Worker control-plane runtime",
-          p.returncode == 0 and "7 passed" in worker_out,
+          p.returncode == 0 and worker_count is not None and int(worker_count.group(1)) >= 11,
           worker_tail[-1] if worker_tail else worker_out[-1000:])
 
     p = run([sys.executable, "-B", str(TESTS / "test_lobby_room_identity.py")])
@@ -3523,7 +3524,9 @@ def main():
           and "native/win-x64/" in upd
           and "Sha256Hex(native[i])" in upd
           and upd.count("new KeyValuePair<string, string>(") >= 4
-          and "copy /Y \\\"%STAGENATIVE%\\\\datachannel.dll\\\"" in upd,
+          and "copy /Y \\\"%STAGENATIVE%\\\\datachannel.dll\\\"" in upd
+          and "IFZ_UPDATE_GATE" in upd and ":rollback" in upd
+          and "rollback-incomplete" in upd,
           "managed-only updates would leave old players without the native transport")
 
     # ---- Stage 119: 启动期提示的时机与队列归属 ----

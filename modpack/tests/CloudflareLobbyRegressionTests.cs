@@ -10,7 +10,7 @@ internal static class CloudflareLobbyRegressionTests
             + "\"modVersion\":\"1.3.9\",\"protocol\":\"9\",\"gameBuild\":\"0.26.12.2 14 BETA\","
             + "\"players\":2,\"maxPlayers\":8,\"transport\":\"webrtc\","
             + "\"signalUrl\":\"wss://lobby.example.test/v1/rooms/ABC234/signal\","
-            + "\"age\":4}]}";
+            + "\"worldId\":\"world-1\",\"roomId\":\"room-1\",\"age\":4}]}";
         var parsed = NetLobby.ParseRooms(rooms);
         check("Cloudflare lobby: v1 rooms preserve protocol, build, capacity and signaling endpoint",
             parsed.Count == 1
@@ -21,8 +21,15 @@ internal static class CloudflareLobbyRegressionTests
                 && parsed[0].ModVersion == "1.3.9"
                 && parsed[0].GameBuild == "0.26.12.2 14 BETA"
                 && parsed[0].SignalUrl == "wss://lobby.example.test/v1/rooms/ABC234/signal"
+                && parsed[0].WorldId == "world-1" && parsed[0].RoomId == "room-1"
                 && parsed[0].IsCloudflare,
             parsed.Count == 0 ? "no room" : parsed[0].SignalUrl);
+
+        var mismatchedRooms = NetLobby.ParseRooms(rooms.Replace(
+            "/v1/rooms/ABC234/signal", "/v1/rooms/ZZZ999/signal"));
+        check("Cloudflare lobby: search drops a signal route belonging to another room",
+            mismatchedRooms.Count == 0,
+            "rows=" + mismatchedRooms.Count);
 
         string registration = "{\"ok\":true,\"code\":\"ABC234\",\"hostToken\":\""
             + new string('a', 48)
@@ -38,6 +45,12 @@ internal static class CloudflareLobbyRegressionTests
                 && created.IsCloudflare,
             created == null ? "registration rejected" : created.SignalUrl);
 
+        NetLobby.Registration mismatched = NetLobby.ParseRegistration(registration.Replace(
+            "/v1/rooms/ABC234/signal", "/v1/rooms/ZZZ999/signal"));
+        check("Cloudflare lobby: registration rejects a signal route belonging to another room",
+            mismatched == null,
+            mismatched == null ? "rejected" : mismatched.SignalUrl);
+
         check("Cloudflare lobby: protocol 9 advertises all supported transport modes",
             NetSession.ProtoVersion == 9
                 && NetSession.TransportCapabilities.Contains("tcp")
@@ -51,6 +64,10 @@ internal static class CloudflareLobbyRegressionTests
             defaults.Count == 2 && defaults[0] == "https://lobby.ifz.example"
                 && defaults[1].EndsWith(".workers.dev", StringComparison.Ordinal),
             string.Join(",", defaults.ToArray()));
+        check("Cloudflare lobby: ordinary HTTPS lobbies keep the legacy self-hosted API",
+            NetLobby.IsCloudflareUrl("https://lobby.ifz.example.workers.dev")
+                && !NetLobby.IsCloudflareUrl("https://self-hosted.example.test"),
+            "workers.dev and configured origins only");
 
         NetMenuConfig.RememberRoom("ABC234", 7777, parsed[0]);
         NetLobby.Room remembered = NetMenuConfig.SelectedRoomFor("ABC234", 7777);
@@ -67,5 +84,35 @@ internal static class CloudflareLobbyRegressionTests
         check("Cloudflare lobby: native title row exposes a Cloudflare P2P join action",
             selected == "ABC234" && (string)targetArgs[1] == "Cloudflare P2P",
             selected + "/" + targetArgs[1]);
+
+        MethodInfo titlePort = typeof(MenuInject).GetMethod("TitleJoinPort",
+            BindingFlags.Static | BindingFlags.NonPublic);
+        int resolvedPort = titlePort == null ? 0 : (int)titlePort.Invoke(null, new object[] { parsed[0] });
+        check("Cloudflare lobby: code-addressed rooms use a non-zero draft placeholder instead of TCP port 0",
+            resolvedPort == 7777, resolvedPort.ToString());
+
+        var registrationPayload = NetLobby.CloudflareRegistrationPayload(
+            "Audit Room", "world-audit", "room-audit");
+        check("Cloudflare lobby: room registration carries both world and room identity",
+            (string)registrationPayload["worldId"] == "world-audit"
+                && (string)registrationPayload["roomId"] == "room-audit"
+                && (string)registrationPayload["protocol"] == "9",
+            registrationPayload.ToString(Newtonsoft.Json.Formatting.None));
+
+        MethodInfo signalMatch = typeof(NetLobby).GetMethod("SignalUrlMatchesRoom",
+            BindingFlags.Static | BindingFlags.NonPublic);
+        bool matched = (bool)signalMatch.Invoke(null, new object[]
+        {
+            "wss://lobby.example.test/v1/rooms/ABC234/signal", "ABC234",
+            "https://lobby.example.test/v1",
+        });
+        bool crossOrigin = (bool)signalMatch.Invoke(null, new object[]
+        {
+            "wss://attacker.example.test/v1/rooms/ABC234/signal", "ABC234",
+            "https://lobby.example.test/v1",
+        });
+        check("Cloudflare lobby: join response signaling route is bound to this room and API origin",
+            matched && !crossOrigin,
+            "matched=" + matched + " crossOrigin=" + crossOrigin);
     }
 }

@@ -39,6 +39,7 @@ namespace IFZ.ModPack
         public const int MaxFrameBytes = 8 * 1024 * 1024;
         public const ulong ProtocolEpoch = 0x49465A5745425231UL;
         internal const int ChunkHeader = 13;
+        private const int MaxChunkPayloadBytes = 16 * 1024;
         private const int MaxQueuedMessages = 1024;
         private const int MaxQueuedMessageBytes = 16 * 1024 * 1024;
         private const int MaxPendingIncomingChunks = 4096;
@@ -50,6 +51,9 @@ namespace IFZ.ModPack
         private const int MaxChunksPerTick = 32;
         private const float PingInterval = 1f;
         private const float ReassemblyTimeout = 15f;
+        private const int CloseFlushTimeoutMs = 1000;
+        private const int CloseDeliveryGraceMs = 150;
+        private const int CloseFlushPollMs = 20;
 
         private sealed class Incoming
         {
@@ -102,6 +106,11 @@ namespace IFZ.ModPack
         private volatile string _lastError = "";
         private bool _dropNotified;
         private int _disposed;
+        private int _closing;
+        private int _closeAfterFlushStarted;
+        private Timer _closeTimer;
+        private long _closeFlushStartedAt;
+        private long _closeFlushSentAt;
         private Action<string> _onDropped;
 
         public event Action<WebRtcDataChannelLink> Released;
@@ -113,7 +122,7 @@ namespace IFZ.ModPack
             _channel = channel;
             _epoch = epoch;
             _candidateType = NormalizeCandidateType(candidateType);
-            _chunkPayloadBytes = channel.MaxMessageSize - ChunkHeader;
+            _chunkPayloadBytes = Math.Min(MaxChunkPayloadBytes, channel.MaxMessageSize - ChunkHeader);
             if (_chunkPayloadBytes <= 0)
             {
                 _lastError = "WebRTC channel message size is too small";
@@ -149,7 +158,13 @@ namespace IFZ.ModPack
         }
         public string LastError { get { return _lastError; } }
         public float RttMs { get { return _rttMs; } }
-        public bool Connected { get { return !_closed && _channel.IsOpen; } }
+        public bool Connected
+        {
+            get
+            {
+                return !_closed && Volatile.Read(ref _closing) == 0 && _channel.IsOpen;
+            }
+        }
         public bool HasPendingMessages { get { return !_inbox.IsEmpty || HasCompletedAssembly(); } }
         public int PendingFrameCount { get { lock (_gate) return _outgoing.Count; } }
         public int ReceiveRevision { get { return Volatile.Read(ref _receiveRevision); } }
@@ -188,7 +203,8 @@ namespace IFZ.ModPack
             bool accepted = false;
             lock (_gate)
             {
-                if (_closed || _epoch == 0UL || _chunkPayloadBytes <= 0)
+                if (_closed || Volatile.Read(ref _closing) != 0
+                    || _epoch == 0UL || _chunkPayloadBytes <= 0)
                 { }
                 else
                 {
@@ -285,6 +301,7 @@ namespace IFZ.ModPack
                     return;
                 }
                 if (!sent) return;
+                chunks++;
 
                 lock (_gate)
                 {
@@ -295,7 +312,6 @@ namespace IFZ.ModPack
                     _outgoing.Dequeue();
                     _queuedSendBytes -= frame.FrameBytes;
                 }
-                chunks++;
             }
         }
 
@@ -391,7 +407,9 @@ namespace IFZ.ModPack
             byte streamId = packet[0];
             int index = (packet[1] << 8) | packet[2];
             int count = (packet[3] << 8) | packet[4];
-            if (streamId == 0 || count <= 0 || count > ushort.MaxValue || index < 0 || index >= count)
+            int maxChunks = (int)Math.Min(ushort.MaxValue,
+                (MaxFrameBytes + (long)_chunkPayloadBytes - 1L) / _chunkPayloadBytes);
+            if (streamId == 0 || count <= 0 || count > maxChunks || index < 0 || index >= count)
             {
                 MarkClosed("WebRTC chunk index/count is invalid", true);
                 return false;
@@ -580,6 +598,87 @@ namespace IFZ.ModPack
             try { _channel.Close(); } catch (Exception) { }
         }
 
+        /// <summary>
+        /// Send the queued Bye ahead of older game traffic, then close only after the
+        /// native channel has had a short bounded opportunity to transmit it.
+        /// </summary>
+        public void CloseAfterFlush()
+        {
+            if (Interlocked.Exchange(ref _closeAfterFlushStarted, 1) != 0) return;
+            if (Volatile.Read(ref _disposed) != 0) return;
+
+            bool hasBye = false;
+            lock (_gate)
+            {
+                if (_closed)
+                {
+                    // Fall through to immediate disposal outside the lock.
+                }
+                else
+                {
+                    Outgoing bye = null;
+                    foreach (Outgoing frame in _outgoing)
+                        if (frame.Message != null && frame.Message.Type == NetMsg.Bye) bye = frame;
+                    _outgoing.Clear();
+                    _queuedSendBytes = 0;
+                    if (bye != null)
+                    {
+                        _outgoing.Enqueue(bye);
+                        _queuedSendBytes = bye.FrameBytes;
+                        hasBye = true;
+                    }
+                    Volatile.Write(ref _closing, 1);
+                    _closeFlushStartedAt = Stopwatch.GetTimestamp();
+                }
+            }
+
+            if (!hasBye)
+            {
+                Dispose();
+                return;
+            }
+
+            // A control frame is small enough for this first pass in normal operation.
+            // A bounded timer finishes larger/backpressured queues without blocking Unity.
+            FlushOutgoing();
+            lock (_gate)
+            {
+                if (!_closed && _outgoing.Count == 0)
+                    _closeFlushSentAt = Stopwatch.GetTimestamp();
+                _closeTimer = new Timer(ContinueCloseAfterFlush, null,
+                    CloseFlushPollMs, CloseFlushPollMs);
+            }
+        }
+
+        private void ContinueCloseAfterFlush(object state)
+        {
+            if (Volatile.Read(ref _disposed) != 0) return;
+            FlushOutgoing();
+
+            bool dispose = false;
+            long now = Stopwatch.GetTimestamp();
+            lock (_gate)
+            {
+                if (_closed)
+                {
+                    dispose = true;
+                }
+                else if (_outgoing.Count == 0)
+                {
+                    if (_closeFlushSentAt == 0L)
+                        _closeFlushSentAt = now;
+                    long graceTicks = CloseDeliveryGraceMs * Stopwatch.Frequency / 1000;
+                    dispose = now - _closeFlushSentAt >= graceTicks;
+                }
+                else
+                {
+                    long timeoutTicks = CloseFlushTimeoutMs * Stopwatch.Frequency / 1000;
+                    dispose = now - _closeFlushStartedAt >= timeoutTicks;
+                }
+            }
+            if (dispose) Dispose();
+        }
+
         public static byte[] BuildTestChunk(byte streamId, ushort index, ushort count,
                                              ulong epoch, byte[] body)
         {
@@ -635,6 +734,13 @@ namespace IFZ.ModPack
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            Timer closeTimer;
+            lock (_gate)
+            {
+                closeTimer = _closeTimer;
+                _closeTimer = null;
+            }
+            if (closeTimer != null) closeTimer.Dispose();
             _channel.Message -= OnChannelMessage;
             _channel.ClosedEvent -= OnChannelClosed;
             Action<string> handler;

@@ -808,6 +808,14 @@ namespace IFZ.ModPack
 
             _phaseClock += unscaledDt;
             _sinceLastRecv += unscaledDt;
+            INetTransportInfo currentTransport = _link as INetTransportInfo;
+            if (currentTransport != null)
+            {
+                if (!string.IsNullOrEmpty(currentTransport.TransportKind))
+                    SelectedTransport = currentTransport.TransportKind;
+                if (!string.IsNullOrEmpty(currentTransport.CandidateType))
+                    SelectedCandidateType = currentTransport.CandidateType;
+            }
             if (_role == NetRole.Client && _worldReadySent && !WorldSynchronized) _baselineClock += unscaledDt;
             if (_role == NetRole.Host && Active && !_peerWorldReady) _worldLoadClock += unscaledDt;
 
@@ -956,7 +964,8 @@ namespace IFZ.ModPack
                 { Fail("world synchronization stalled"); return; }
             }
             if (_phase == NetPhase.Active) PumpOutbound();
-            if (_link != null && (_phase == NetPhase.Active || AwaitingRoomApproval
+            if (_link != null && (_phase == NetPhase.Active || _link is WebRtcDataChannelLink
+                || AwaitingRoomApproval
                 || _identityWork != null && _phaseClock >= 1f)) _link.Tick(unscaledDt);
         }
 
@@ -1199,7 +1208,12 @@ namespace IFZ.ModPack
                 {
                     NetLink tcp = link as NetLink;
                     if (flush && tcp != null) tcp.CloseAfterFlush();
-                    else link.Dispose();
+                    else
+                    {
+                        WebRtcDataChannelLink webrtc = link as WebRtcDataChannelLink;
+                        if (flush && webrtc != null) webrtc.CloseAfterFlush();
+                        else link.Dispose();
+                    }
                 }
             }
             catch (Exception) { try { link.Dispose(); } catch (Exception) { } }

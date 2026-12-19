@@ -701,6 +701,17 @@ public static class Program
               && script.Contains("ping -n 4 127.0.0.1")
               && !script.Contains("timeout /t"),
               "timeout 在没有控制台窗口时直接报错，重试循环会变成空转");
+        int managedSwap = script.IndexOf("copy /Y \"%STAGE%\" \"%DST%\"",
+            StringComparison.Ordinal);
+        int nativeSwap = script.IndexOf("copy /Y \"%STAGENATIVE%\\vcruntime140.dll\"",
+            StringComparison.Ordinal);
+        int lockGate = script.IndexOf("IFZ_UPDATE_GATE", StringComparison.Ordinal);
+        check("Stage 126 complete-zip update proves the game exited before transactional replacement",
+            lockGate >= 0 && nativeSwap > lockGate && managedSwap > nativeSwap
+                && script.Contains(":rollback") && script.Contains("rollback-incomplete")
+                && script.Contains("%STAGENATIVE%\\msvcp140.dll")
+                && script.Contains("%STAGENATIVE%\\vcruntime140_1.dll"),
+            "gate=" + lockGate + " native=" + nativeSwap + " managed=" + managedSwap);
     }
 
     /// <summary>

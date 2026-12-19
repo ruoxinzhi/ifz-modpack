@@ -329,7 +329,14 @@ namespace IFZ.ModPack
         {
             string target = TitleRoomTarget(room, out _);
             if (target == null) return TitleError("该房间没有可用的连接入口。");
-            return JoinFromTitle(target, room.Port, room);
+            return JoinFromTitle(target, TitleJoinPort(room), room);
+        }
+
+        private static int TitleJoinPort(NetLobby.Room room)
+        {
+            // Cloudflare rooms are addressed by room code and have no TCP port.
+            // A non-zero placeholder keeps the shared draft validator/config path intact.
+            return room != null && room.IsCloudflare ? DefaultTitlePort : room == null ? 0 : room.Port;
         }
 
         private static bool SameTitleRoom(NetLobby.Room first, NetLobby.Room second)

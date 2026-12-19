@@ -216,6 +216,27 @@ def main():
               rc == 0 and (data / "Managed" / "0Harmony.dll").read_bytes() == foreign,
               "玩家自己的 mod 框架不能被卸载流程吃掉")
 
+        # --- native 版本升级：旧文件由本安装器安装，不能误记成玩家原件 --------
+        game = make_game(root / "native-upgrade")
+        data = game / DATA_NAME
+        pkg = make_package(root / "native-upgrade")
+        rc, out = ps(pkg / "install.ps1", "-GamePath", str(game))
+        check("native upgrade fixture installs package A", rc == 0)
+        upgraded = game / "IFZ.ModPack" / "native" / "win-x64" / "datachannel.dll"
+        upgraded.write_bytes(b"installer-owned native version A")
+        rc, out = ps(pkg / "install.ps1", "-GamePath", str(game))
+        manifest = json.loads((game / "IFZ.ModPack" / "install-record.json")
+                              .read_text(encoding="utf-8-sig"))
+        record = next(item for item in manifest["native"] if item["name"] == "datachannel.dll")
+        saved_old = game / "IFZ.ModPack" / "backup" / "native" / "win-x64" / "datachannel.dll.orig"
+        check("native package upgrade keeps installer ownership instead of backing up its own old file",
+              rc == 0 and sha(upgraded) == sha(NATIVE / "datachannel.dll")
+              and record["installed"] is True and record["replaced"] is False
+              and not saved_old.exists())
+        rc, out = ps(pkg / "install.ps1", "-GamePath", str(game), "-Uninstall")
+        check("uninstall after native package upgrade removes the runtime",
+              rc == 0 and not upgraded.exists() and not saved_old.exists())
+
         # --- 安装包缺 Harmony：必须当场拒绝，且一个文件都不写 ----------
         game = make_game(root / "broken")
         data = game / DATA_NAME

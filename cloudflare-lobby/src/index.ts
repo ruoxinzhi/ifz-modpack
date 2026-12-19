@@ -41,6 +41,8 @@ interface RoomRecord {
   modVersion: string;
   protocol: string;
   gameBuild: string;
+  worldId: string;
+  roomId: string;
   players: number;
   maxPlayers: number;
   hostOnline: boolean;
@@ -55,6 +57,8 @@ interface RoomRow {
   mod_version: string;
   protocol: string;
   game_build: string;
+  world_id: string;
+  room_id: string;
   reported_players: number;
   max_players: number;
   host_online: number;
@@ -87,6 +91,11 @@ interface JoinRequest extends JsonRecord {
   protocol: string;
   gameBuild: string;
   playerName?: string;
+  reservation?: string;
+}
+
+interface ReleaseRequest extends JsonRecord {
+  reservation: string;
 }
 
 interface CreateRequest extends JsonRecord {
@@ -94,6 +103,8 @@ interface CreateRequest extends JsonRecord {
   modVersion: string;
   protocol: string;
   gameBuild: string;
+  worldId: string;
+  roomId: string;
 }
 
 interface DirectoryBindingRequest extends JsonRecord {
@@ -241,6 +252,10 @@ function validRoomName(name: unknown): name is string {
     && !/[\u0000-\u001f\u007f]/u.test(name);
 }
 
+function validReservationToken(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{40,128}$/u.test(value);
+}
+
 function validCompatibilityValue(value: unknown, maxLength = 96): value is string {
   return typeof value === "string"
     && value.length > 0
@@ -264,6 +279,8 @@ function roomFromRow(row: RoomRow): RoomRecord {
     modVersion: row.mod_version,
     protocol: row.protocol,
     gameBuild: row.game_build,
+    worldId: row.world_id,
+    roomId: row.room_id,
     players: row.reported_players,
     maxPlayers: row.max_players,
     hostOnline: row.host_online === 1,
@@ -279,6 +296,8 @@ function publicRoom(room: RoomRecord, now: number): JsonRecord {
     modVersion: room.modVersion,
     protocol: room.protocol,
     gameBuild: room.gameBuild,
+    worldId: room.worldId,
+    roomId: room.roomId,
     players: room.players,
     maxPlayers: room.maxPlayers,
     transport: "webrtc",
@@ -346,7 +365,9 @@ async function handleCreate(request: Request, env: Env, url: URL): Promise<Respo
   if (!validRoomName(body.name)) throw new HttpError(400, "invalid_room_name");
   if (!validCompatibilityValue(body.modVersion)
     || !validCompatibilityValue(body.protocol, 16)
-    || !validCompatibilityValue(body.gameBuild)) {
+    || !validCompatibilityValue(body.gameBuild)
+    || !validCompatibilityValue(body.worldId, 128)
+    || !validCompatibilityValue(body.roomId, 128)) {
     return failure(400, "invalid_room_version");
   }
   if (!compatible(body, env)) {
@@ -372,6 +393,8 @@ async function handleCreate(request: Request, env: Env, url: URL): Promise<Respo
       modVersion: body.modVersion,
       protocol: body.protocol,
       gameBuild: body.gameBuild,
+      worldId: body.worldId,
+      roomId: body.roomId,
       players: 1,
       maxPlayers: MAX_PLAYERS,
       hostOnline: false,
@@ -460,12 +483,9 @@ async function handleRoomRequest(
   if (action === "heartbeat" && request.method === "POST") {
     const limited = await directoryRateLimit(request, env, "room-heartbeat", 12, 60_000);
     if (limited) return limited;
-    const response = await roomStub.fetch(request);
-    if (!response.ok) return response;
-    const record = await response.clone().json() as RoomRecord;
-    const indexed = await postJson(getDirectoryStub(env), "/_internal/upsert", { record });
-    if (!indexed.ok) return failure(503, "directory_unavailable");
-    return response;
+    // RoomDurableObject owns the authoritative directory projection. Re-upserting
+    // a response snapshot here can overwrite a newer connect/close update.
+    return roomStub.fetch(request);
   }
 
   if (action === "join" && request.method === "POST") {
@@ -490,6 +510,20 @@ async function handleRoomRequest(
     }, 201);
   }
 
+  if (action === "release" && request.method === "POST") {
+    const limited = await directoryRateLimit(request, env, "room-release", 60, 10 * 60_000);
+    if (limited) return limited;
+    const body = await readJson<ReleaseRequest>(request, 1024);
+    if (!validReservationToken(body.reservation)) {
+      return failure(400, "invalid_reservation");
+    }
+    return roomStub.fetch(new Request("https://internal/_internal/release", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }));
+  }
+
   if (action === "signal" && request.method === "GET") {
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
       return failure(426, "websocket_required");
@@ -500,14 +534,9 @@ async function handleRoomRequest(
   }
 
   if (action === "" && request.method === "DELETE") {
-    const response = await roomStub.fetch(request);
-    if (!response.ok) return response;
-    const removed = await getDirectoryStub(env).fetch(
-      `https://internal/_internal/room/${code}`,
-      { method: "DELETE" },
-    );
-    if (!removed.ok) return failure(503, "directory_unavailable");
-    return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+    // RoomDurableObject owns both the offline tombstone and the Directory delete.
+    // Re-deleting here can turn a successful close into an unretryable 503.
+    return roomStub.fetch(request);
   }
 
   return failure(404, "not_found");
@@ -531,7 +560,7 @@ export default {
       if (url.pathname === "/v1/rooms" && request.method === "GET") {
         return await handleSearch(request, env, url);
       }
-      const roomRoute = /^\/v1\/rooms\/([A-HJ-NP-Z2-9]{6})(?:\/(heartbeat|join|signal))?$/u.exec(
+      const roomRoute = /^\/v1\/rooms\/([A-HJ-NP-Z2-9]{6})(?:\/(heartbeat|join|release|signal))?$/u.exec(
         url.pathname,
       );
       if (roomRoute) {
@@ -564,6 +593,8 @@ export class LobbyDirectory extends DurableObject<Env> {
         mod_version TEXT NOT NULL,
         protocol TEXT NOT NULL,
         game_build TEXT NOT NULL,
+        world_id TEXT NOT NULL DEFAULT '',
+        room_id TEXT NOT NULL DEFAULT '',
         players INTEGER NOT NULL,
         max_players INTEGER NOT NULL,
         host_online INTEGER NOT NULL,
@@ -574,9 +605,24 @@ export class LobbyDirectory extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS rate_limits (
         key TEXT PRIMARY KEY,
         window_started_at INTEGER NOT NULL,
-        request_count INTEGER NOT NULL
+        request_count INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
       );
     `);
+    const columns = this.sql.exec("PRAGMA table_info(rate_limits)").toArray() as Array<{ name?: unknown }>;
+    if (!columns.some((column) => column.name === "expires_at")) {
+      this.sql.exec(
+        "ALTER TABLE rate_limits ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0",
+      );
+    }
+    this.sql.exec("CREATE INDEX IF NOT EXISTS rate_limits_expiry ON rate_limits(expires_at)");
+    const roomColumns = this.sql.exec("PRAGMA table_info(rooms)").toArray() as Array<{ name?: unknown }>;
+    if (!roomColumns.some((column) => column.name === "world_id")) {
+      this.sql.exec("ALTER TABLE rooms ADD COLUMN world_id TEXT NOT NULL DEFAULT ''");
+    }
+    if (!roomColumns.some((column) => column.name === "room_id")) {
+      this.sql.exec("ALTER TABLE rooms ADD COLUMN room_id TEXT NOT NULL DEFAULT ''");
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -624,8 +670,8 @@ export class LobbyDirectory extends DurableObject<Env> {
       const protocol = url.searchParams.get("protocol") ?? "";
       const game = url.searchParams.get("game") ?? "";
       const rows = this.sql.exec(
-        `SELECT code, name, mod_version, protocol, game_build, players, max_players,
-                host_online, created_at, lease_until
+        `SELECT code, name, mod_version, protocol, game_build, players AS reported_players, max_players,
+                world_id, room_id, host_online, created_at, lease_until
          FROM rooms
          WHERE lease_until > ?
            AND host_online = 1
@@ -661,18 +707,21 @@ export class LobbyDirectory extends DurableObject<Env> {
     now: number,
   ): { allowed: boolean; retryAfter: number } {
     return this.ctx.storage.transactionSync(() => {
+      this.sql.exec("DELETE FROM rate_limits WHERE expires_at <= ?", now);
       const row = this.sql.exec(
         "SELECT window_started_at, request_count FROM rate_limits WHERE key = ?",
         key,
       ).toArray()[0] as { window_started_at: number; request_count: number } | undefined;
       if (!row || now - row.window_started_at >= windowMs || now < row.window_started_at) {
         this.sql.exec(
-          `INSERT INTO rate_limits (key, window_started_at, request_count)
-           VALUES (?, ?, 1)
+          `INSERT INTO rate_limits (key, window_started_at, request_count, expires_at)
+           VALUES (?, ?, 1, ?)
            ON CONFLICT(key) DO UPDATE SET window_started_at = excluded.window_started_at,
-                                          request_count = 1`,
+                                          request_count = 1,
+                                          expires_at = excluded.expires_at`,
           key,
           now,
+          now + windowMs,
         );
         return { allowed: true, retryAfter: 0 };
       }
@@ -697,14 +746,16 @@ export class LobbyDirectory extends DurableObject<Env> {
       if (existing.length === 0) throw new HttpError(503, "directory_full");
     }
     this.sql.exec(
-      `INSERT INTO rooms (code, name, mod_version, protocol, game_build, players, max_players,
-                          host_online, created_at, lease_until)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO rooms (code, name, mod_version, protocol, game_build, world_id, room_id,
+                          players, max_players, host_online, created_at, lease_until)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(code) DO UPDATE SET
          name = excluded.name,
          mod_version = excluded.mod_version,
          protocol = excluded.protocol,
          game_build = excluded.game_build,
+         world_id = excluded.world_id,
+         room_id = excluded.room_id,
          players = excluded.players,
          max_players = excluded.max_players,
          host_online = excluded.host_online,
@@ -714,6 +765,8 @@ export class LobbyDirectory extends DurableObject<Env> {
       record.modVersion,
       record.protocol,
       record.gameBuild,
+      record.worldId,
+      record.roomId,
       record.players,
       record.maxPlayers,
       record.hostOnline ? 1 : 0,
@@ -725,6 +778,10 @@ export class LobbyDirectory extends DurableObject<Env> {
 
 export class RoomDurableObject extends DurableObject<Env> {
   private readonly sql: SqlStorage;
+  private directorySyncRunning: Promise<void> | null = null;
+  private directorySyncRequested = false;
+  private closingRoom = false;
+  private closeRunning: Promise<boolean> | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -738,6 +795,8 @@ export class RoomDurableObject extends DurableObject<Env> {
         mod_version TEXT NOT NULL,
         protocol TEXT NOT NULL,
         game_build TEXT NOT NULL,
+        world_id TEXT NOT NULL DEFAULT '',
+        room_id TEXT NOT NULL DEFAULT '',
         reported_players INTEGER NOT NULL,
         max_players INTEGER NOT NULL,
         host_online INTEGER NOT NULL,
@@ -747,6 +806,7 @@ export class RoomDurableObject extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS join_tickets (
         token_hash TEXT PRIMARY KEY,
         peer_id TEXT NOT NULL UNIQUE,
+        reservation_hash TEXT NOT NULL DEFAULT '',
         state TEXT NOT NULL,
         expires_at INTEGER NOT NULL,
         signal_window_at INTEGER NOT NULL DEFAULT 0,
@@ -758,12 +818,32 @@ export class RoomDurableObject extends DurableObject<Env> {
         turn_count INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS join_tickets_expiry ON join_tickets(expires_at);
+      CREATE TABLE IF NOT EXISTS reservation_revocations (
+        reservation_hash TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS reservation_revocations_expiry
+        ON reservation_revocations(expires_at);
       CREATE TABLE IF NOT EXISTS host_limits (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
         turn_window_at INTEGER NOT NULL DEFAULT 0,
         turn_count INTEGER NOT NULL DEFAULT 0
       );
     `);
+    const roomColumns = this.sql.exec("PRAGMA table_info(room)").toArray() as Array<{ name?: unknown }>;
+    if (!roomColumns.some((column) => column.name === "world_id")) {
+      this.sql.exec("ALTER TABLE room ADD COLUMN world_id TEXT NOT NULL DEFAULT ''");
+    }
+    if (!roomColumns.some((column) => column.name === "room_id")) {
+      this.sql.exec("ALTER TABLE room ADD COLUMN room_id TEXT NOT NULL DEFAULT ''");
+    }
+    const ticketColumns = this.sql.exec("PRAGMA table_info(join_tickets)").toArray() as Array<{ name?: unknown }>;
+    if (!ticketColumns.some((column) => column.name === "reservation_hash")) {
+      this.sql.exec("ALTER TABLE join_tickets ADD COLUMN reservation_hash TEXT NOT NULL DEFAULT ''");
+    }
+    this.sql.exec(
+      "CREATE INDEX IF NOT EXISTS join_tickets_reservation ON join_tickets(reservation_hash)",
+    );
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -772,14 +852,18 @@ export class RoomDurableObject extends DurableObject<Env> {
       return this.create(request);
     }
     if (url.pathname === "/_internal/delete" && request.method === "DELETE") {
-      await this.closeRoom();
-      return new Response(null, { status: 204 });
+      return await this.closeRoom()
+        ? new Response(null, { status: 204 })
+        : failure(503, "directory_unavailable");
     }
     if (url.pathname === "/_internal/lease" && request.method === "POST") {
       return this.heartbeat(request);
     }
     if (url.pathname === "/_internal/join" && request.method === "POST") {
       return this.join(request);
+    }
+    if (url.pathname === "/_internal/release" && request.method === "POST") {
+      return this.release(request);
     }
     if (/\/signal$/u.test(url.pathname) && request.method === "GET") {
       return this.connectSignal(request);
@@ -799,7 +883,7 @@ export class RoomDurableObject extends DurableObject<Env> {
   async alarm(): Promise<void> {
     const room = this.room();
     if (!room) return;
-    if (room.lease_until > Date.now()) {
+    if (room.host_online === 1 && room.lease_until > Date.now()) {
       await this.ctx.storage.setAlarm(room.lease_until);
       return;
     }
@@ -807,7 +891,9 @@ export class RoomDurableObject extends DurableObject<Env> {
   }
 
   webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): void {
-    void this.handleSignalMessage(socket, message);
+    this.ctx.waitUntil(this.handleSignalMessage(socket, message).catch(() => {
+      try { socket.close(1011, "signal handler failed"); } catch { /* already closed */ }
+    }));
   }
 
   webSocketClose(socket: WebSocket, code: number): void {
@@ -819,7 +905,7 @@ export class RoomDurableObject extends DurableObject<Env> {
         attachment.ticketHash,
       );
       this.notifyHost({ type: "peer-left", peerId: attachment.peerId, code });
-      void this.syncDirectory();
+      this.scheduleDirectorySync();
       return;
     }
     const hasLiveHost = this.ctx.getWebSockets()
@@ -827,7 +913,7 @@ export class RoomDurableObject extends DurableObject<Env> {
         && (candidate.deserializeAttachment() as SocketAttachment | null)?.role === "host");
     if (!hasLiveHost) {
       this.updateHostOnline(false);
-      void this.syncDirectory();
+      this.scheduleDirectorySync();
     }
   }
 
@@ -837,6 +923,7 @@ export class RoomDurableObject extends DurableObject<Env> {
 
   private async create(request: Request): Promise<Response> {
     try {
+      if (this.closeRunning) await this.closeRunning;
       const body = await readJson<{
         record?: RoomRecord;
         hostTokenHash?: string;
@@ -847,7 +934,9 @@ export class RoomDurableObject extends DurableObject<Env> {
         || record.maxPlayers !== MAX_PLAYERS
         || !validCompatibilityValue(record.modVersion)
         || !validCompatibilityValue(record.protocol, 16)
-        || !validCompatibilityValue(record.gameBuild)) {
+        || !validCompatibilityValue(record.gameBuild)
+        || !validCompatibilityValue(record.worldId, 128)
+        || !validCompatibilityValue(record.roomId, 128)) {
         return failure(400, "invalid_room");
       }
 
@@ -855,14 +944,17 @@ export class RoomDurableObject extends DurableObject<Env> {
         if (this.room()) return false;
         this.sql.exec(
           `INSERT INTO room (singleton, code, name, host_token_hash, mod_version, protocol,
-                             game_build, reported_players, max_players, host_online, created_at, lease_until)
-           VALUES (1, ?, ?, ?, ?, ?, ?, 1, ?, 0, ?, ?)`,
+                             game_build, world_id, room_id, reported_players, max_players,
+                             host_online, created_at, lease_until)
+           VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, ?, ?)`,
           record.code,
           record.name,
           body.hostTokenHash,
           record.modVersion,
           record.protocol,
           record.gameBuild,
+          record.worldId,
+          record.roomId,
           MAX_PLAYERS,
           record.createdAt,
           record.leaseUntil,
@@ -870,6 +962,7 @@ export class RoomDurableObject extends DurableObject<Env> {
         return true;
       });
       if (!created) return failure(409, "room_code_collision");
+      this.closingRoom = false;
       await this.ctx.storage.setAlarm(record.leaseUntil);
       return json({ ok: true }, 201);
     } catch (error) {
@@ -891,19 +984,35 @@ export class RoomDurableObject extends DurableObject<Env> {
     if (!Number.isInteger(body.players) || body.players! < 1 || body.players! > MAX_PLAYERS) {
       return failure(400, "invalid_player_count");
     }
+    const current = this.room();
+    if (!current || current.lease_until <= Date.now()) return failure(404, "room_expired");
+    if (current.host_token_hash !== room.host_token_hash) {
+      return failure(401, "invalid_host_token");
+    }
 
     const now = Date.now();
     const ttl = leaseSeconds(this.env);
     const leaseUntil = now + ttl * 1000;
-    this.sql.exec(
-      "UPDATE room SET reported_players = ?, lease_until = ? WHERE singleton = 1",
-      body.players!,
-      leaseUntil,
-    );
+    this.ctx.storage.transactionSync(() => {
+      // A connected guest's signalling credential lives with the room lease, not
+      // with the original 90-second join window. Keeping both values in one
+      // transaction prevents a long-lived healthy room from silently expiring
+      // every connected ticket and undercounting occupancy in the directory.
+      this.sql.exec("DELETE FROM join_tickets WHERE expires_at <= ?", now);
+      this.sql.exec(
+        "UPDATE room SET reported_players = ?, lease_until = ? WHERE singleton = 1",
+        body.players!,
+        leaseUntil,
+      );
+      this.sql.exec(
+        "UPDATE join_tickets SET expires_at = ? WHERE state = 'connected'",
+        leaseUntil,
+      );
+    });
     await this.ctx.storage.setAlarm(leaseUntil);
     await this.syncDirectory();
-    const updated = this.room();
-    return updated ? json(roomFromRow(updated)) : failure(404, "room_expired");
+    const updated = this.currentRoomRecord();
+    return updated ? json({ ok: true, ...updated }) : failure(404, "room_expired");
   }
 
   private async join(request: Request): Promise<Response> {
@@ -921,15 +1030,25 @@ export class RoomDurableObject extends DurableObject<Env> {
     if (body.playerName !== undefined && !validRoomName(body.playerName)) {
       return failure(400, "invalid_player_name");
     }
+    if (body.reservation !== undefined && !validReservationToken(body.reservation)) {
+      return failure(400, "invalid_reservation");
+    }
     if (room.host_online !== 1) return failure(409, "host_not_ready");
 
     const joinToken = randomToken();
     const tokenHash = await sha256(joinToken);
+    const reservationHash = body.reservation ? await sha256(body.reservation) : "";
     const peerId = randomId();
     const expiresAt = now + JOIN_TICKET_SECONDS * 1000;
     const reserved = this.ctx.storage.transactionSync(() => {
       const current = this.room();
       if (!current || current.lease_until <= now || current.host_online !== 1) return "host_offline";
+      this.sql.exec("DELETE FROM reservation_revocations WHERE expires_at <= ?", now);
+      const revoked = this.sql.exec(
+        "SELECT 1 AS revoked FROM reservation_revocations WHERE reservation_hash = ?",
+        reservationHash,
+      ).toArray();
+      if (revoked.length > 0) return "cancelled";
       this.sql.exec("DELETE FROM join_tickets WHERE expires_at <= ? AND state = 'reserved'", now);
       const counts = this.sql.exec(
         `SELECT
@@ -943,22 +1062,55 @@ export class RoomDurableObject extends DurableObject<Env> {
       const occupancy = Math.max(current.reported_players, 1 + connected);
       if (occupancy + pending >= current.max_players) return "full";
       this.sql.exec(
-        `INSERT INTO join_tickets (token_hash, peer_id, state, expires_at)
-         VALUES (?, ?, 'reserved', ?)`,
+        `INSERT INTO join_tickets (token_hash, peer_id, reservation_hash, state, expires_at)
+         VALUES (?, ?, ?, 'reserved', ?)`,
         tokenHash,
         peerId,
+        reservationHash,
         expiresAt,
       );
       return "created";
     });
     if (reserved === "full") return failure(409, "room_full");
+    if (reserved === "cancelled") return failure(409, "join_cancelled");
     if (reserved !== "created") return failure(409, "host_not_ready");
     return json({
       ok: true,
       joinToken,
       peerId,
       expiresAt,
+      worldId: room.world_id,
+      roomId: room.room_id,
     }, 201);
+  }
+
+  private async release(request: Request): Promise<Response> {
+    let body: ReleaseRequest;
+    try {
+      body = await readJson<ReleaseRequest>(request, 1024);
+    } catch (error) {
+      return errorResponse(error);
+    }
+    if (!validReservationToken(body.reservation)) {
+      return failure(400, "invalid_reservation");
+    }
+    const reservationHash = await sha256(body.reservation);
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec("DELETE FROM reservation_revocations WHERE expires_at <= ?", now);
+      this.sql.exec(
+        "DELETE FROM join_tickets WHERE reservation_hash = ? AND state = 'reserved'",
+        reservationHash,
+      );
+      this.sql.exec(
+        `INSERT INTO reservation_revocations (reservation_hash, expires_at)
+         VALUES (?, ?)
+         ON CONFLICT(reservation_hash) DO UPDATE SET expires_at = excluded.expires_at`,
+        reservationHash,
+        now + JOIN_TICKET_SECONDS * 1000,
+      );
+    });
+    return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
   }
 
   private async connectSignal(request: Request): Promise<Response> {
@@ -975,6 +1127,15 @@ export class RoomDurableObject extends DurableObject<Env> {
     let attachment: SocketAttachment | null = null;
 
     if (await this.authorizedHost(request, room)) {
+      // Hash verification yields. A room may have entered closeRoom or been
+      // re-registered while this request was waiting for crypto.
+      const current = this.room();
+      if (!current || current.lease_until <= Date.now() || this.closingRoom) {
+        return failure(404, "room_expired");
+      }
+      if (current.host_token_hash !== room.host_token_hash) {
+        return failure(401, "invalid_signal_token");
+      }
       attachment = { role: "host", peerId: "", ticketHash: "" };
     } else {
       const claim = this.ctx.storage.transactionSync(() => {
@@ -1005,13 +1166,16 @@ export class RoomDurableObject extends DurableObject<Env> {
     if (attachment.role === "host") {
       for (const existing of this.ctx.getWebSockets()) {
         const old = existing.deserializeAttachment() as SocketAttachment | null;
-        if (old?.role === "host") existing.close(4001, "host signaling replaced");
+        if (old?.role === "host") {
+          try { existing.close(4001, "host signaling replaced"); }
+          catch { /* already closing */ }
+        }
       }
     }
     this.ctx.acceptWebSocket(server);
     if (attachment.role === "host") {
       this.updateHostOnline(true);
-      await this.syncDirectory();
+      this.scheduleDirectorySync();
       for (const guest of this.ctx.getWebSockets()) {
         const peer = guest.deserializeAttachment() as SocketAttachment | null;
         if (guest !== server && guest.readyState === WebSocket.OPEN && peer?.role === "guest") {
@@ -1020,7 +1184,7 @@ export class RoomDurableObject extends DurableObject<Env> {
         }
       }
     } else {
-      await this.syncDirectory();
+      this.scheduleDirectorySync();
       this.notifyHost({ type: "peer-joined", peerId: attachment.peerId });
     }
     return new Response(null, { status: 101, webSocket: client });
@@ -1030,13 +1194,34 @@ export class RoomDurableObject extends DurableObject<Env> {
     const room = this.room();
     if (!room) return failure(404, "room_not_found");
     if (!(await this.authorizedHost(request, room))) return failure(401, "invalid_host_token");
-    await this.closeRoom();
+    const current = this.room();
+    if (!current) return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+    if (current.host_token_hash !== room.host_token_hash) {
+      return failure(401, "invalid_host_token");
+    }
+    if (!await this.closeRoom()) return failure(503, "directory_unavailable");
     return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
   }
 
-  private async closeRoom(): Promise<void> {
+  private closeRoom(): Promise<boolean> {
+    if (this.closeRunning) return this.closeRunning;
+    const running = this.performCloseRoom();
+    this.closeRunning = running;
+    const clear = () => {
+      if (this.closeRunning === running) this.closeRunning = null;
+    };
+    running.then(clear, clear);
+    return running;
+  }
+
+  private async performCloseRoom(): Promise<boolean> {
     const room = this.room();
-    if (!room) return;
+    if (!room) {
+      this.closingRoom = false;
+      return true;
+    }
+    this.closingRoom = true;
+    this.directorySyncRequested = false;
     for (const socket of this.ctx.getWebSockets()) {
       try {
         socket.close(1001, "room closed");
@@ -1044,11 +1229,30 @@ export class RoomDurableObject extends DurableObject<Env> {
         // A failed socket is already leaving and must not block lease cleanup.
       }
     }
+    // lease_until = 0 makes the tombstone non-joinable and non-resurrectable while
+    // the Directory delete is retried after transient failures.
+    this.sql.exec(
+      "UPDATE room SET host_online = 0, lease_until = 0 WHERE singleton = 1",
+    );
     this.sql.exec("DELETE FROM join_tickets");
+    if (this.directorySyncRunning) await this.directorySyncRunning;
+    const directory = getDirectoryStub(this.env);
+    try {
+      const response = await directory.fetch(`https://internal/_internal/room/${room.code}`, {
+        method: "DELETE",
+      });
+      if (!response.ok) throw new Error("directory delete failed: " + response.status);
+    } catch {
+      // Keep an offline room tombstone so DELETE and the alarm can retry instead
+      // of leaving an undeletable, still-indexed room behind.
+      this.closingRoom = false;
+      try { await this.syncDirectory(); } catch { /* alarm retry owns recovery */ }
+      await this.ctx.storage.setAlarm(Date.now() + 30_000);
+      return false;
+    }
     this.sql.exec("DELETE FROM room WHERE singleton = 1");
     await this.ctx.storage.deleteAlarm();
-    const directory = getDirectoryStub(this.env);
-    await directory.fetch(`https://internal/_internal/room/${room.code}`, { method: "DELETE" });
+    return true;
   }
 
   private async authorizedHost(request: Request, room: RoomRow): Promise<boolean> {
@@ -1060,7 +1264,7 @@ export class RoomDurableObject extends DurableObject<Env> {
 
   private room(): RoomRow | undefined {
     return this.sql.exec(
-      `SELECT code, name, host_token_hash, mod_version, protocol, game_build,
+      `SELECT code, name, host_token_hash, mod_version, protocol, game_build, world_id, room_id,
               reported_players, max_players, host_online, created_at, lease_until
        FROM room WHERE singleton = 1`,
     ).toArray()[0] as RoomRow | undefined;
@@ -1085,14 +1289,32 @@ export class RoomDurableObject extends DurableObject<Env> {
     };
   }
 
+  private scheduleDirectorySync(): void {
+    if (this.closingRoom) return;
+    this.ctx.waitUntil(this.syncDirectory());
+  }
+
   private async syncDirectory(): Promise<void> {
-    const room = this.currentRoomRecord();
-    if (!room) return;
-    try {
-      await postJson(getDirectoryStub(this.env), "/_internal/upsert", { record: room });
-    } catch {
-      // Directory availability must not tear down an established signaling session.
-    }
+    if (this.closingRoom) return;
+    this.directorySyncRequested = true;
+    if (this.directorySyncRunning) return this.directorySyncRunning;
+    this.directorySyncRunning = (async () => {
+      while (this.directorySyncRequested) {
+        this.directorySyncRequested = false;
+        const room = this.currentRoomRecord();
+        if (!room) continue;
+        try {
+          const response = await postJson(getDirectoryStub(this.env), "/_internal/upsert", { record: room });
+          if (!response.ok) throw new Error("directory upsert failed: " + response.status);
+        } catch {
+          // Directory availability must not tear down an established signaling session.
+        }
+      }
+    })().finally(() => {
+      this.directorySyncRunning = null;
+      if (this.directorySyncRequested) this.scheduleDirectorySync();
+    });
+    return this.directorySyncRunning;
   }
 
   private async handleSignalMessage(socket: WebSocket, input: string | ArrayBuffer): Promise<void> {
@@ -1122,7 +1344,17 @@ export class RoomDurableObject extends DurableObject<Env> {
 
     const type = message.type;
     if (type === "turn-request") {
-      if (Object.keys(message).length !== 1 || !await this.allowSignal(attachment, "turn")) {
+      if (Object.keys(message).length !== 1) {
+        socket.close(1008, "invalid or excessive TURN request");
+        return;
+      }
+      if (!await this.allowSignal(attachment, "turn")) {
+        if (attachment.role === "host") {
+          // Keep the room's signalling socket alive. The host can continue with
+          // STUN and retry credentials after the bounded refresh window.
+          this.send(socket, { type: "turn-unavailable" });
+          return;
+        }
         socket.close(1008, "invalid or excessive TURN request");
         return;
       }
@@ -1336,11 +1568,14 @@ export class RoomDurableObject extends DurableObject<Env> {
     const room = this.room();
     if (!room) return null;
 
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5_000);
     try {
       const response = await fetch(
         `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(keyId)}/credentials/generate-ice-servers`,
         {
           method: "POST",
+          signal: controller.signal,
           headers: {
             authorization: `Bearer ${secret}`,
             "content-type": "application/json",
@@ -1378,6 +1613,8 @@ export class RoomDurableObject extends DurableObject<Env> {
       return servers.length > 0 ? servers : null;
     } catch {
       return null;
+    } finally {
+      clearTimeout(timeout);
     }
   }
 }
