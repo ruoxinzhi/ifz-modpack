@@ -22,6 +22,7 @@ internal static class FullAuditAsyncLifecycleRegressionTests
     {
         RetryDoesNotCrossReload(check, false);
         RetryDoesNotCrossReload(check, true);
+        RetryCancellationStopsWait(check);
         UpdaterLoaderTarget(check);
         UpdaterLiteralPath(check);
         UpdaterLiteralPath(check, "-bepinex", "Updater lifecycle: BepInEx updates the assembly currently loaded by the adapter", true);
@@ -451,6 +452,63 @@ internal static class FullAuditAsyncLifecycleRegressionTests
         {
             DownloadRetryPatches.RemoveAll();
             RequestsDispatcher.Calls = calls; RequestsDispatcher.FailNext = failures; RequestsDispatcher.FailAlways = always;
+        }
+    }
+
+    private static void RetryCancellationStopsWait(Action<string, bool, string> check)
+    {
+        int calls = RequestsDispatcher.Calls, failures = RequestsDispatcher.FailNext;
+        bool always = RequestsDispatcher.FailAlways;
+        try
+        {
+            DownloadRetryPatches.Apply(new ModPackConfig
+            {
+                Enabled = true,
+                DownloadRetry = new DownloadRetrySection
+                {
+                    Enabled = true,
+                    MaxAttempts = 3,
+                    DelaySeconds = 30f
+                }
+            });
+            RequestsDispatcher.Calls = 0; RequestsDispatcher.FailNext = 0;
+            RequestsDispatcher.FailAlways = false;
+            var source = new TaskCompletionSource<Response>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            object wrapped = source.Task;
+            DownloadRetryPatches.GetResponsePostfix(new RequestsDispatcher(), new URLRequest(),
+                CancellationToken.None, ref wrapped);
+            source.SetException(new InvalidOperationException("transient map download failure"));
+            FieldInfo waitsField = typeof(DownloadRetryPatches).GetField("_waitCancels", Hidden);
+            object waits = waitsField == null ? null : waitsField.GetValue(null);
+            PropertyInfo count = waits == null ? null : waits.GetType().GetProperty("Count");
+            var clock = Stopwatch.StartNew();
+            int active = 0;
+            while (clock.ElapsedMilliseconds < 1500)
+            {
+                active = count == null ? 0 : (int)count.GetValue(waits, null);
+                if (active > 0) break;
+                Thread.Sleep(10);
+            }
+            var released = Stopwatch.StartNew();
+            DownloadRetryPatches.RemoveAll();
+            Exception failure = null;
+            try { ((Task<Response>)wrapped).GetAwaiter().GetResult(); }
+            catch (Exception error) { failure = error; }
+            released.Stop();
+            check("Download lifecycle: disabling cancels an in-flight retry delay promptly",
+                active > 0 && released.ElapsedMilliseconds < 750
+                    && RequestsDispatcher.Calls == 0
+                    && failure is OperationCanceledException,
+                "active=" + active + " elapsed=" + released.ElapsedMilliseconds
+                    + " calls=" + RequestsDispatcher.Calls
+                    + " failure=" + (failure == null ? "none" : failure.GetType().Name));
+        }
+        finally
+        {
+            DownloadRetryPatches.RemoveAll();
+            RequestsDispatcher.Calls = calls; RequestsDispatcher.FailNext = failures;
+            RequestsDispatcher.FailAlways = always;
         }
     }
 }

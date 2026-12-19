@@ -49,7 +49,7 @@ namespace IFZ.ModPack
 
     public static class ModPackInfo
     {
-        public const string Version = "1.3.9.2";
+        public const string Version = "1.4";
         public const string GameBuild = "0.26.12.2 14 BETA";
         public const string ConfigFolder = "IFZ.ModPack";
         public const string ConfigFile = "modpack.json";
@@ -349,6 +349,9 @@ namespace IFZ.ModPack
     public class ModPackRunner : MonoBehaviour
     {
         private ModPackConfig _config;
+        private Action _perfTick;
+        private Action _solarTermTick;
+        private bool _runtimeClosed;
 
         /// <summary>Only offline games and the host may advance world state.</summary>
         public static bool ShouldAdvanceWorld(bool sessionActive, bool hosting)
@@ -361,6 +364,7 @@ namespace IFZ.ModPack
 
         private void Start()
         {
+            _runtimeClosed = false;
             StartCoroutine(Boot());
         }
 
@@ -370,24 +374,73 @@ namespace IFZ.ModPack
         /// </summary>
         private void OnApplicationQuit()
         {
-            ModPackLog.Shutdown();
-            NetDiscovery.Reset();
+            ShutdownRuntime();
             // Info 而不是 Warn：Warn 会被转发成遥测事件，退出时再入队没有意义。
-            try { Telemetry.Shutdown(); }
-            catch (Exception e) { ModPackLog.Info("telemetry shutdown skipped: " + e.Message); }
         }
 
         private void OnDestroy()
         {
-            NativeTextureLifetime.Tick();
-            NativeTextureLifetime.RemoveAll();
-            RemoveHud();
-            ModPackLog.Shutdown();
-            NetDiscovery.Reset();
-            UiGameplayBridge.RemoveAll();
-            GameplayPersistence.RemoveAll();
+            ShutdownRuntime();
+        }
+
+        private void ShutdownRuntime()
+        {
+            if (_runtimeClosed) return;
+            _runtimeClosed = true;
+            TryCleanup("updater", AutoUpdate.Disable);
+            TryCleanup("download retry", DownloadRetryPatches.RemoveAll);
+            TryCleanup("multiplayer", NetPatches.RemoveAllForShutdown);
+            TryCleanup("lobby server refresh", NetServers.Shutdown);
+            TryCleanup("discovery", NetDiscovery.Reset);
+            TryCleanup("behavior patches", BehaviourPatches.RemoveAll);
+            TryCleanup("gameplay mechanics", GameplayPatches.RemoveAll);
+            TryCleanup("combat", CombatPatches.RemoveAll);
+            TryCleanup("noise", NoisePatches.RemoveAll);
+            TryCleanup("infection", InfectionPatches.RemoveAll);
+            TryCleanup("veterancy", VeterancyPatches.RemoveAll);
+            TryCleanup("rationing", RationingPatches.RemoveAll);
+            TryCleanup("colony events", ColonyEventPatches.RemoveAll);
+            TryCleanup("security", SecurityPatches.RemoveAll);
+            TryCleanup("specialisation", SpecPatches.RemoveAll);
+            TryCleanup("weather", WeatherPatches.RemoveAll);
+            TryCleanup("logistics", LogisticsPatches.RemoveAll);
+            TryCleanup("solar terms", SolarTermPatches.RemoveAll);
+            TryCleanup("expedition", ExpeditionPatches.RemoveAll);
+            TryCleanup("faction", FactionPatches.RemoveAll);
+            TryCleanup("construction", BuildPatches.RemoveAll);
+            TryCleanup("decoy", DecoyPatches.RemoveAll);
+            TryCleanup("minefield", MinefieldPatches.RemoveAll);
+            TryCleanup("base damage", BaseDamagePatches.RemoveAll);
+            TryCleanup("morale", MoralePatches.RemoveAll);
+            TryCleanup("NPC AI", NpcAiPatches.RemoveAll);
+            TryCleanup("load speed", LoadSpeedPatches.RemoveAll);
+            TryCleanup("overwatch", OverwatchPatches.RemoveAll);
+            TryCleanup("trade", TradePatches.RemoveAll);
+            TryCleanup("disturbances", DisturbancePatches.RemoveAll);
+            TryCleanup("contracts", ContractPatches.RemoveAll);
+            TryCleanup("performance hooks", PerformanceHooks.RemoveAll);
+            TryCleanup("performance settings", delegate { PerformanceEngine.Restore(); });
+            TryCleanup("game bridge", GameBridge.Reset);
+            TryCleanup("title UI", MenuInject.RemoveAll);
+            TryCleanup("decision UI", DecisionPanel.Reset);
+            TryCleanup("native texture tick", NativeTextureLifetime.Tick);
+            TryCleanup("native textures", NativeTextureLifetime.RemoveAll);
+            TryCleanup("hud", RemoveHud);
+            TryCleanup("gameplay UI", UiGameplayBridge.RemoveAll);
+            TryCleanup("gameplay persistence", GameplayPersistence.RemoveAll);
             try { Telemetry.Shutdown(); }
             catch (Exception e) { ModPackLog.Info("telemetry shutdown skipped: " + e.Message); }
+            ModPackLog.Shutdown();
+        }
+
+        private static void TryCleanup(string layer, Action cleanup)
+        {
+            try { cleanup(); }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("shutdown cleanup failed: " + layer + " | " + e.GetType().Name
+                                + ": " + e.Message);
+            }
         }
 
         private static FieldInfo _gameStartedField;
@@ -454,16 +507,18 @@ namespace IFZ.ModPack
         /// </summary>
         private void Update()
         {
+            if (_runtimeClosed) return;
             ModPackLog.Pump();
             NativeTextureLifetime.Tick();
             NetDiscovery.Tick();
             TrackGameplayLifecycle();
             // Sample the frame cost first: every throttled layer below reads the same scale.
-            SafeTick("perf", delegate
+            if (_perfTick == null) _perfTick = delegate
             {
                 FrameBudget.Sample();
                 PerformanceEngine.Tick(_config == null || !_config.Enabled ? null : _config.Performance);
-            });
+            };
+            SafeTick("perf", _perfTick);
             if (NetPatches.WorldAuthority)
             {
                 SafeTick("combat", CombatPatches.Tick);
@@ -489,14 +544,15 @@ namespace IFZ.ModPack
             SafeTick("notice", TelemetryNotice.Tick);
             SafeTick("update", AutoUpdate.Tick);
             if (_config != null && _config.Enabled) SafeTick("hud", TrackHudLifecycle);
-            SafeTick("solarterm", delegate
+            if (_solarTermTick == null) _solarTermTick = delegate
             {
                 SolarTermPatches.Tick();
                 if (Time.frameCount % 30 == 0 && _wasInGame && ModPackHud.ShowStatus
                     && !ModPackHud.StatusHeld)
                     ModPackHud.SetStatus(ModPackHud.StatusLine(SecurityControl.Security,
                         SecurityPatches.StatusAvailable));
-            });
+            };
+            SafeTick("solarterm", _solarTermTick);
         }
 
         /// <summary>
@@ -537,6 +593,7 @@ namespace IFZ.ModPack
         /// </summary>
         public void Reload()
         {
+            if (_runtimeClosed) return;
             _config = ModPackConfig.Load();
             if (_config == null) _config = new ModPackConfig();
             ModPackLog.Verbose = _config.VerboseLog;
@@ -595,6 +652,7 @@ namespace IFZ.ModPack
         {
             // Let the game finish its own bootstrap (Zenject, Configs, scene objects).
             for (int i = 0; i < 30; i++) yield return null;
+            if (_runtimeClosed) yield break;
 
             _config = ModPackConfig.Load();
             if (_config == null || !_config.Enabled)
@@ -603,14 +661,17 @@ namespace IFZ.ModPack
                 yield break;
             }
             ModPackLog.Verbose = _config.VerboseLog;
+            NetServers.Reset();
 
             // Wait until the game's Config system is ready (max ~10 seconds).
             for (int attempt = 0; attempt < 60; attempt++)
             {
+                if (_runtimeClosed) yield break;
                 if (ConfigOverrideEngine.IsReady()) break;
                 if (attempt % 10 == 0) ModPackLog.Info("waiting for game Configs...");
                 yield return new WaitForSeconds(0.2f);
             }
+            if (_runtimeClosed) yield break;
 
             int overrides = ApplyAll();
             if (overrides == 0 || ConfigOverrideEngine.MissingTargets > 0)
@@ -619,6 +680,7 @@ namespace IFZ.ModPack
                 // later, e.g. after the main menu. Retry only config/quality overrides so an
                 // already-opened lobby UI, pending host request or active run is never torn down.
                 yield return new WaitForSeconds(20f);
+                if (_runtimeClosed) yield break;
                 if (_config != null && _config.Enabled)
                 {
                     int retried = ConfigOverrideEngine.Apply(_config);
@@ -641,7 +703,7 @@ namespace IFZ.ModPack
                 while (_config != null && _config.Enabled)
                 {
                     yield return wait;
-                    if (_config == null || !_config.Enabled) break;
+                    if (_runtimeClosed || _config == null || !_config.Enabled) break;
                     ConfigOverrideEngine.Apply(_config);
                     PerformanceEngine.Apply(_config.Performance, false);
                 }
@@ -650,7 +712,7 @@ namespace IFZ.ModPack
 
         private int ApplyAll()
         {
-            if (_config == null || !_config.Enabled) return 0;
+            if (_runtimeClosed || _config == null || !_config.Enabled) return 0;
             ModPackLog.Verbose = _config.VerboseLog;
             GameBridge.Reset();
             TickFailures.Clear();
@@ -829,8 +891,26 @@ namespace IFZ.ModPack
         private const int PumpBudget = 32;
         private static readonly Queue<Entry> Pending = new Queue<Entry>();
         private const int MaxDiskPending = 1024;
+        private const int MaxLateDiskPending = 32;
         private static readonly Queue<DiskEntry> DiskPending = new Queue<DiskEntry>();
+        private static readonly Queue<DiskEntry> LateDiskPending = new Queue<DiskEntry>();
+        private const int RateWindowMs = 10000;
+        private const int MaxWarnErrorPerWindow = 64;
+        private const int MaxInfoPerWindow = 256;
+        private const int MaxRateKeys = 512;
+        private const int MaxMessageChars = 1024;
+        private const int MaxErrorChars = 1024;
+        private static readonly HashSet<string> RateKeys = new HashSet<string>();
+        private static int _rateWindowStart;
+        private static int _rateWarnError;
+        private static int _rateInfo;
+        private static int _suppressedDuplicate;
+        private static int _suppressedRate;
+        private static int _rateAccepted;
+        private static int _rateSuppressed;
         private static System.Threading.Thread _diskThread;
+        private static readonly object DiskWriteGate = new object();
+        private static int _lateDiskDrain;
         private static int _mainThread;
         private static bool _stopped;
         private static string _directory;
@@ -868,6 +948,14 @@ namespace IFZ.ModPack
             {
                 _mainThread = thread;
                 _stopped = false;
+                _rateWindowStart = Environment.TickCount;
+                _rateWarnError = 0;
+                _rateInfo = 0;
+                _suppressedDuplicate = 0;
+                _suppressedRate = 0;
+                _rateAccepted = 0;
+                _rateSuppressed = 0;
+                RateKeys.Clear();
                 _directory = directory;
                 _logPath = string.IsNullOrEmpty(directory) ? null
                     : Path.Combine(directory, "IFZ.ModPack.log");
@@ -899,7 +987,7 @@ namespace IFZ.ModPack
             }
         }
 
-        /// <summary>Late worker diagnostics still reach disk after Unity begins unloading.</summary>
+        /// <summary>Stop accepting new work while allowing an already-draining disk batch to finish.</summary>
         public static void Shutdown()
         {
             System.Threading.Thread writer;
@@ -939,10 +1027,13 @@ namespace IFZ.ModPack
             Exception cur = e;
             string text = "";
             int depth = 0;
+            const int MaxInnerMessageChars = 512;
             while (cur != null && depth++ < 4)
             {
-                text += (text.Length == 0 ? "" : " <- ")
-                        + cur.GetType().Name + ": " + cur.Message;
+                string part = cur.GetType().Name + ": " + (cur.Message ?? "");
+                if (part.Length > MaxInnerMessageChars)
+                    part = part.Substring(0, MaxInnerMessageChars) + "...";
+                text += (text.Length == 0 ? "" : " <- ") + part;
                 cur = cur.InnerException;
             }
             return text.Length == 0 ? "unknown" : text;
@@ -955,39 +1046,162 @@ namespace IFZ.ModPack
 
         private static void Write(string level, string message, Exception error)
         {
+            bool drop = false;
+            string summary = null;
+            lock (Gate)
+            {
+                int now = Environment.TickCount;
+                int elapsed = unchecked(now - _rateWindowStart);
+                if (_rateWindowStart == 0 || elapsed < 0 || elapsed >= RateWindowMs)
+                {
+                    int duplicates = _suppressedDuplicate;
+                    int rateDrops = _suppressedRate;
+                    if (duplicates + rateDrops > 0)
+                        summary = "日志限流：此前 10 秒抑制 " + duplicates + " 条重复消息、"
+                            + rateDrops + " 条高频消息。";
+                    _rateWindowStart = now;
+                    _rateWarnError = 0;
+                    _rateInfo = 0;
+                    _suppressedDuplicate = 0;
+                    _suppressedRate = 0;
+                    RateKeys.Clear();
+                }
+
+                string key = RateKey(level, message, error);
+                bool noisy = level == "WARN " || level == "ERROR";
+                if (RateKeys.Contains(key))
+                {
+                    _suppressedDuplicate++;
+                    _rateSuppressed++;
+                    drop = true;
+                }
+                else if (noisy && _rateWarnError >= MaxWarnErrorPerWindow)
+                {
+                    _suppressedRate++;
+                    _rateSuppressed++;
+                    drop = true;
+                }
+                else if (!noisy && _rateInfo >= MaxInfoPerWindow)
+                {
+                    _suppressedRate++;
+                    _rateSuppressed++;
+                    drop = true;
+                }
+                else
+                {
+                    if (RateKeys.Count < MaxRateKeys) RateKeys.Add(key);
+                    if (noisy) _rateWarnError++;
+                    else _rateInfo++;
+                    _rateAccepted++;
+                }
+            }
+            if (summary != null) WriteCore("INFO ", summary, null);
+            if (drop) return;
+            WriteCore(level, message, error);
+        }
+
+        private static string RateKey(string level, string message, Exception error)
+        {
+            string text = message ?? "";
+            if (text.Length > 96) text = text.Substring(0, 96);
+            var key = new System.Text.StringBuilder(text.Length + 5);
+            key.Append(level);
+            for (int i = 0; i < text.Length; i++)
+            {
+                char ch = text[i];
+                if (!char.IsDigit(ch)) { key.Append(ch); continue; }
+                key.Append('#');
+                while (i + 1 < text.Length && char.IsDigit(text[i + 1])) i++;
+            }
+            if (error != null) key.Append('|').Append(error.GetType().Name);
+            return key.ToString();
+        }
+
+        private static void WriteCore(string level, string message, Exception error)
+        {
+            string text = message ?? "";
+            if (text.Length > MaxMessageChars) text = text.Substring(0, MaxMessageChars) + "...";
+            string errorText = error == null ? "" : Detail(error);
+            if (errorText.Length > MaxErrorChars) errorText = errorText.Substring(0, MaxErrorChars) + "...";
             Entry entry = new Entry
             {
-                Level = level, Message = message, Error = error,
+                Level = level, Message = text, Error = error,
                 Line = DateTime.Now.ToString("HH:mm:ss") + " [" + level + "] "
-                    + message + (error == null ? "" : ": " + error)
+                    + text + (errorText.Length == 0 ? "" : ": " + errorText)
             };
-            bool publish;
+            bool publish = false;
+            bool startLateDrain = false;
             lock (Gate)
             {
                 entry.NeedsFile = _logPath == null;
-                if (!entry.NeedsFile) QueueFile(entry.Line + Environment.NewLine);
-                if (_stopped) return;
-                publish = _mainThread != 0
-                    && System.Threading.Thread.CurrentThread.ManagedThreadId == _mainThread;
-                if (!publish)
+                if (!entry.NeedsFile)
                 {
-                    if (Pending.Count >= MaxPending) Pending.Dequeue();
-                    Pending.Enqueue(entry);
+                    string fileText = entry.Line + Environment.NewLine;
+                    if (_diskThread == null && _stopped)
+                    {
+                        // Shutdown may race a worker's final diagnostic. Keep that one
+                        // bounded and asynchronous, but never block the game thread or
+                        // reopen Unity/telemetry sinks after teardown.
+                        if (System.Threading.Thread.CurrentThread.ManagedThreadId != _mainThread)
+                        {
+                            if (LateDiskPending.Count >= MaxLateDiskPending)
+                                LateDiskPending.Dequeue();
+                            LateDiskPending.Enqueue(new DiskEntry { Path = _logPath, Text = fileText });
+                            if (_lateDiskDrain == 0)
+                            {
+                                _lateDiskDrain = 1;
+                                startLateDrain = true;
+                            }
+                        }
+                    }
+                    else QueueFile(fileText);
+                }
+                if (!_stopped)
+                {
+                    publish = _mainThread != 0
+                        && System.Threading.Thread.CurrentThread.ManagedThreadId == _mainThread;
+                    if (!publish)
+                    {
+                        if (Pending.Count >= MaxPending) Pending.Dequeue();
+                        Pending.Enqueue(entry);
+                    }
                 }
             }
+            if (startLateDrain)
+            {
+                try { System.Threading.ThreadPool.QueueUserWorkItem(DrainLateFiles); }
+                catch (Exception)
+                {
+                    lock (Gate)
+                    {
+                        LateDiskPending.Clear();
+                        _lateDiskDrain = 0;
+                    }
+                }
+            }
+            if (!publish) return;
             if (publish) Publish(entry);
         }
 
         // Gate protects queue ownership only; disk latency never holds gameplay callers.
         private static void QueueFile(string text)
         {
+            if (_diskThread == null && _stopped) return;
             if (DiskPending.Count >= MaxDiskPending) DiskPending.Dequeue();
             DiskPending.Enqueue(new DiskEntry { Path = _logPath, Text = text });
             if (_diskThread != null) return;
-            _diskThread = new System.Threading.Thread(WriteFiles);
-            _diskThread.IsBackground = true;
-            _diskThread.Name = "IFZ.LogDisk";
-            _diskThread.Start();
+            try
+            {
+                _diskThread = new System.Threading.Thread(WriteFiles);
+                _diskThread.IsBackground = true;
+                _diskThread.Name = "IFZ.LogDisk";
+                _diskThread.Start();
+            }
+            catch (Exception)
+            {
+                _diskThread = null;
+                DiskPending.Clear();
+            }
         }
 
         private static void WriteFiles()
@@ -1003,8 +1217,37 @@ namespace IFZ.ModPack
                     while (DiskPending.Count > 0 && string.Equals(DiskPending.Peek().Path, path, StringComparison.Ordinal))
                         text.Append(DiskPending.Dequeue().Text);
                 }
-                try { File.AppendAllText(path, text.ToString()); }
+                try
+                {
+                    lock (DiskWriteGate) File.AppendAllText(path, text.ToString());
+                }
                 catch (Exception) { /* disk full / permissions - never break the game */ }
+            }
+        }
+
+        private static void DrainLateFiles(object state)
+        {
+            while (true)
+            {
+                string path;
+                var text = new System.Text.StringBuilder();
+                lock (Gate)
+                {
+                    if (LateDiskPending.Count == 0)
+                    {
+                        _lateDiskDrain = 0;
+                        return;
+                    }
+                    path = LateDiskPending.Peek().Path;
+                    while (LateDiskPending.Count > 0
+                           && string.Equals(LateDiskPending.Peek().Path, path, StringComparison.Ordinal))
+                        text.Append(LateDiskPending.Dequeue().Text);
+                }
+                try
+                {
+                    lock (DiskWriteGate) File.AppendAllText(path, text.ToString());
+                }
+                catch (Exception) { /* late diagnostics are best-effort only */ }
             }
         }
 
@@ -1012,15 +1255,15 @@ namespace IFZ.ModPack
         {
             lock (Gate)
                 if (_stopped) return;
-            try { Debug.Log("[IFZ.ModPack] " + entry.Message
-                + (entry.Error == null ? "" : ": " + entry.Error)); }
+            try { Debug.Log("[IFZ.ModPack] " + entry.Line); }
             catch (Exception) { /* Unity not ready yet */ }
             try
             {
                 if (entry.Level == "WARN ")
                     Telemetry.WarnOnce("warn:" + Telemetry.Tag(entry.Message), entry.Message);
                 else if (entry.Level == "ERROR")
-                    Telemetry.Error("log", "error", entry.Error,
+                    Telemetry.ErrorOnce("error:" + Telemetry.Tag(entry.Message),
+                        "log", "error", entry.Error,
                         delegate(Newtonsoft.Json.Linq.JObject fields)
                         { fields["msg"] = Telemetry.Scrub(Telemetry.Short(entry.Message, 240)); });
             }

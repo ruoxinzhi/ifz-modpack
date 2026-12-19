@@ -45,6 +45,8 @@ namespace IFZ.ModPack
         /// own re-invocations, otherwise attempts would multiply per nesting level.</summary>
         private static readonly ConcurrentDictionary<object, byte> _inflight =
             new ConcurrentDictionary<object, byte>();
+        private static readonly ConcurrentDictionary<CancellationTokenSource, byte> _waitCancels =
+            new ConcurrentDictionary<CancellationTokenSource, byte>();
 
         private static readonly MethodInfo _wrapGeneric = typeof(DownloadRetryPatches).GetMethod(
             "WrapGeneric", BindingFlags.NonPublic | BindingFlags.Static);
@@ -96,6 +98,11 @@ namespace IFZ.ModPack
             _s = null;
             _getResponse = null;
             _inflight.Clear();
+            foreach (CancellationTokenSource wait in _waitCancels.Keys)
+            {
+                try { wait.Cancel(); }
+                catch (ObjectDisposedException) { }
+            }
         }
 
         public static void GetResponsePostfix(object __instance, object request,
@@ -126,40 +133,55 @@ namespace IFZ.ModPack
             MethodInfo downloader = _getResponse;
             int max = settings == null ? 1 : settings.MaxAttempts;
             float delay = settings == null ? 3f : settings.DelaySeconds;
-            try
+            using (CancellationTokenSource waitCancel =
+                CancellationTokenSource.CreateLinkedTokenSource(token))
             {
-                for (int attempt = 1; ; attempt++)
+                try
                 {
-                    try
+                    for (int attempt = 1; ; attempt++)
                     {
-                        return await task;
-                    }
-                    catch (Exception e) when (!(e is OperationCanceledException))
-                    {
-                        if (generation != Volatile.Read(ref _generation)) throw;
-                        if (attempt >= max || token.IsCancellationRequested)
+                        try
                         {
-                            ModPackLog.Warn("download failed after " + attempt + " attempt(s): "
-                                            + e.Message + " - the map may come out empty");
-                            throw;
+                            return await task;
                         }
-                        ModPackLog.Warn("download attempt " + attempt + "/" + max
-                                        + " failed (" + e.GetType().Name + ") - retrying in "
-                                        + delay.ToString("0.#") + "s");
-                        await Task.Delay(TimeSpan.FromSeconds(delay), token);
-                        if (generation != Volatile.Read(ref _generation)) throw;
-                        // Re-invoke the (patched) downloader: the vanilla multi-server
-                        // failover runs fresh inside every try. The postfix sees the request
-                        // in _inflight and returns this call's task unwrapped.
-                        task = (Task<T>)downloader.Invoke(instance,
-                            new object[] { request, token });
+                        catch (Exception e) when (!(e is OperationCanceledException))
+                        {
+                            if (generation != Volatile.Read(ref _generation)) throw;
+                            if (attempt >= max || waitCancel.IsCancellationRequested)
+                            {
+                                ModPackLog.Warn("download failed after " + attempt + " attempt(s): "
+                                                + e.Message + " - the map may come out empty");
+                                throw;
+                            }
+                            ModPackLog.Warn("download attempt " + attempt + "/" + max
+                                            + " failed (" + e.GetType().Name + ") - retrying in "
+                                            + delay.ToString("0.#") + "s");
+                            _waitCancels.TryAdd(waitCancel, 1);
+                            try
+                            {
+                                // Teardown may have incremented the generation before this
+                                // delay registered itself. Cancel immediately so a late entry
+                                // can never wait outside RemoveAll's cancellation snapshot.
+                                if (generation != Volatile.Read(ref _generation)
+                                    || waitCancel.IsCancellationRequested)
+                                    waitCancel.Cancel();
+                                await Task.Delay(TimeSpan.FromSeconds(delay), waitCancel.Token);
+                            }
+                            finally { _waitCancels.TryRemove(waitCancel, out _); }
+                            if (generation != Volatile.Read(ref _generation)) throw;
+                            // Re-invoke the (patched) downloader: the vanilla multi-server
+                            // failover runs fresh inside every try. The postfix sees the request
+                            // in _inflight and returns this call's task unwrapped.
+                            task = (Task<T>)downloader.Invoke(instance,
+                                new object[] { request, token });
+                        }
                     }
                 }
-            }
-            finally
-            {
-                if (generation == Volatile.Read(ref _generation))
-                    _inflight.TryRemove(request, out _);
+                finally
+                {
+                    if (generation == Volatile.Read(ref _generation))
+                        _inflight.TryRemove(request, out _);
+                }
             }
         }
 

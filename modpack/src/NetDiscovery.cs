@@ -151,6 +151,11 @@ namespace IFZ.ModPack
         private static readonly object WorkerGate = new object();
         private static Thread _beaconThread, _scanThread;
         private static DiscoveryWorker _beaconWorker, _scanWorker;
+        private static readonly List<DiscoveryWorker> _retiredBeaconWorkers =
+            new List<DiscoveryWorker>();
+        private static readonly List<DiscoveryWorker> _retiredScanWorkers =
+            new List<DiscoveryWorker>();
+        private static int _scanGeneration;
         private static string _roomName = "IFZ 房间";
         private static int _gamePort = 7777;
         private static Func<string> _cityName;
@@ -241,6 +246,8 @@ namespace IFZ.ModPack
             public volatile byte[] Payload;
             public volatile LanRoute[] Routes;
             public Thread Thread;
+            public bool Beacon;
+            public int Generation;
 
             public bool Attach(UdpClient socket)
             {
@@ -262,13 +269,11 @@ namespace IFZ.ModPack
                 }
             }
 
-            public void Stop()
+            public void RequestStop()
             {
                 Stopped = true;
                 try { Wake.Set(); } catch (ObjectDisposedException) { }
                 CloseSocket();
-                if (Thread != null && Thread != System.Threading.Thread.CurrentThread)
-                    Thread.Join(500);
             }
 
             public void Finished()
@@ -306,14 +311,28 @@ namespace IFZ.ModPack
             _worldId = worldId; _roomId = roomId;
             _beaconOwnerThread = Thread.CurrentThread.ManagedThreadId;
             DiscoveryWorker worker = new DiscoveryWorker();
+            worker.Beacon = true;
             RefreshBeacon(worker);
             worker.Thread = new Thread(delegate() { BeaconLoop(worker); });
             worker.Thread.IsBackground = true;
+            Exception startFailure = null;
             lock (WorkerGate)
             {
                 _beaconWorker = worker;
                 _beaconThread = worker.Thread;
-                worker.Thread.Start();
+                try { worker.Thread.Start(); }
+                catch (Exception e)
+                {
+                    if (ReferenceEquals(_beaconWorker, worker)) _beaconWorker = null;
+                    if (ReferenceEquals(_beaconThread, worker.Thread)) _beaconThread = null;
+                    startFailure = e;
+                }
+            }
+            if (startFailure != null)
+            {
+                worker.Finished();
+                ModPackLog.Warn("discovery beacon could not start: " + startFailure.Message);
+                return;
             }
             ModPackLog.Info("discovery beacon started | port=" + DiscoveryPort + " room=" + _roomName);
         }
@@ -345,14 +364,16 @@ namespace IFZ.ModPack
 
         public static void StopBeacon()
         {
-            DiscoveryWorker worker;
+            var workers = new List<DiscoveryWorker>();
             lock (WorkerGate)
             {
-                worker = _beaconWorker;
+                if (_beaconWorker != null) workers.Add(_beaconWorker);
                 _beaconWorker = null;
                 _beaconThread = null;
+                workers.AddRange(_retiredBeaconWorkers);
+                _retiredBeaconWorkers.Clear();
             }
-            if (worker != null) worker.Stop();
+            StopWorkers(workers, 500);
         }
 
         private sealed class BeaconSender : IDisposable
@@ -459,32 +480,91 @@ namespace IFZ.ModPack
             {
                 if (_scanWorker != null && !_scanWorker.Stopped) return;
                 DiscoveryWorker worker = new DiscoveryWorker();
+                worker.Generation = ++_scanGeneration;
                 worker.Thread = new Thread(delegate() { ScanLoop(worker); });
                 worker.Thread.IsBackground = true;
                 _scanWorker = worker;
                 _scanThread = worker.Thread;
-                worker.Thread.Start();
+                try { worker.Thread.Start(); }
+                catch (Exception e)
+                {
+                    if (ReferenceEquals(_scanWorker, worker)) _scanWorker = null;
+                    if (ReferenceEquals(_scanThread, worker.Thread)) _scanThread = null;
+                    worker.Finished();
+                    ModPackLog.Warn("discovery scan could not start: " + e.Message);
+                    return;
+                }
             }
             ModPackLog.Info("discovery scan started | port=" + DiscoveryPort);
         }
 
         public static void StopScan()
         {
-            DiscoveryWorker worker;
+            var workers = new List<DiscoveryWorker>();
             lock (WorkerGate)
             {
-                worker = _scanWorker;
+                _scanGeneration++;
+                if (_scanWorker != null) workers.Add(_scanWorker);
                 _scanWorker = null;
                 _scanThread = null;
+                workers.AddRange(_retiredScanWorkers);
+                _retiredScanWorkers.Clear();
             }
-            if (worker != null) worker.Stop();
+            StopWorkers(workers, 500);
         }
 
         public static void Reset()
         {
-            StopBeacon();
-            StopScan();
+            var workers = new List<DiscoveryWorker>();
+            lock (WorkerGate)
+            {
+                _scanGeneration++;
+                if (_beaconWorker != null) workers.Add(_beaconWorker);
+                if (_scanWorker != null) workers.Add(_scanWorker);
+                _beaconWorker = null;
+                _beaconThread = null;
+                _scanWorker = null;
+                _scanThread = null;
+                workers.AddRange(_retiredBeaconWorkers);
+                workers.AddRange(_retiredScanWorkers);
+                _retiredBeaconWorkers.Clear();
+                _retiredScanWorkers.Clear();
+            }
+            StopWorkers(workers, 500);
             Book.Clear();
+        }
+
+        private static void StopWorkers(List<DiscoveryWorker> workers, int timeoutMs)
+        {
+            var unique = new List<DiscoveryWorker>();
+            for (int i = 0; i < workers.Count; i++)
+            {
+                DiscoveryWorker worker = workers[i];
+                if (worker == null || unique.Contains(worker)) continue;
+                unique.Add(worker);
+                worker.RequestStop();
+            }
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < unique.Count; i++)
+            {
+                Thread thread = unique[i].Thread;
+                if (thread == null || ReferenceEquals(thread, Thread.CurrentThread)) continue;
+                int remaining = timeoutMs - (int)elapsed.ElapsedMilliseconds;
+                if (remaining <= 0) break;
+                try { thread.Join(remaining); }
+                catch (Exception) { }
+            }
+            lock (WorkerGate)
+            {
+                for (int i = 0; i < unique.Count; i++)
+                {
+                    DiscoveryWorker worker = unique[i];
+                    if (worker.Thread == null || !worker.Thread.IsAlive) continue;
+                    List<DiscoveryWorker> retired = worker.Beacon
+                        ? _retiredBeaconWorkers : _retiredScanWorkers;
+                    if (!retired.Contains(worker)) retired.Add(worker);
+                }
+            }
         }
 
         private static void ScanLoop(DiscoveryWorker worker)
@@ -505,7 +585,7 @@ namespace IFZ.ModPack
                         Peer peer;
                         if (worker.Stopped || !UsableAddress(from.Address) || !DecodeBeacon(data, out peer)) continue;
                         peer.Ip = from.Address.ToString();
-                        Book.Add(peer, UnityLikeTime());
+                        AddScannedPeer(peer, UnityLikeTime(), worker.Generation);
                     }
                     catch (SocketException) { if (worker.Stopped) break; }
                     catch (Exception) { if (worker.Stopped) break; }
@@ -516,6 +596,15 @@ namespace IFZ.ModPack
                 if (!worker.Stopped) ModPackLog.Warn("discovery scan failed: " + e.Message);
             }
             finally { worker.Finished(); }
+        }
+
+        private static void AddScannedPeer(Peer peer, float now, int generation)
+        {
+            lock (WorkerGate)
+            {
+                if (generation != _scanGeneration) return;
+                Book.Add(peer, now);
+            }
         }
 
         // ---------------------------------------------------------- install / remove

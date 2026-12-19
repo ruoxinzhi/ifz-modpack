@@ -776,6 +776,27 @@ def main():
                                     'SafeTick("net"', 'NetPatches.Apply(_config)',
                                     'NetPatches.RemoveAll()', '" net=" + net')),
           "same Apply/Tick/RemoveAll symmetry every other layer follows")
+    shutdown_body = runner.split("private void ShutdownRuntime()", 1)[1].split(
+        "private static void TryCleanup", 1)[0]
+    check("Stage 31 runtime shutdown closes multiplayer before sinks stop",
+          'TryCleanup("multiplayer", NetPatches.RemoveAllForShutdown);' in runner
+          and "Telemetry.Shutdown();" in shutdown_body
+          and "ModPackLog.Shutdown();" in shutdown_body
+          and shutdown_body.index("NetPatches.RemoveAllForShutdown")
+          < shutdown_body.index("Telemetry.Shutdown()")
+          < shutdown_body.index("ModPackLog.Shutdown()")
+          and "internal static void RemoveAllForShutdown()" in net
+          and 'RemoveNetworkHooks(false, "game ended", true)' in net
+          and "if (!transportCleared) CloseSessionTransport(shutdown, shutdown);" in net
+          and 'TryTransportCleanup("lobby lease", delegate { LobbyUnregister(waitForRelease, shutdown); });' in net
+          and "LobbyReleases.Add(finished.Task)" in net
+          and "WaitForLobbyRelease(remaining);" in net
+          and "CloseSessionTransport(true, true);" in net
+          and 'TryTransportCleanup("leave", delegate' in net
+          and 'TryTransportCleanup("menu hooks", NetMenus.RemoveAll);' in net
+          and "DiscardPostedWork" not in net
+          and "NetServers.Reset();" in runner.split("private IEnumerator Boot()", 1)[1][:800],
+          "application quit must send Bye, unregister leases and stop listeners even if one cleanup step throws")
     # The generated profiles used to say Enabled = false while the C# field defaults to
     # true. A fresh install copies the profile, so the menu entry vanished and co-op was
     # unreachable - the generator, not the runtime, decided whether the feature existed.
@@ -1472,14 +1493,16 @@ def main():
           "one listener serves every seat; the old path accepted exactly one")
     net_tests = (TESTS / "NetRegressionTests.cs").read_text(encoding="utf-8")
     check("Stage 63 every guest session is ticked",
-          "NetSession[] sessions = _hostSessions.ToArray();" in patches_src
+          ("NetSession[] sessions = _hostSessions.ToArray();" in patches_src
+           or ("_hostSessionSnapshot" in patches_src
+               and "_hostSessions.CopyTo(_hostSessionSnapshot, 0);" in patches_src))
           and "session.Tick(dt);" in patches_src
           and "public static List<Entry> Snapshot" in room_src
           and "两个待握手连接都进入房间" in net_tests,
           "a second joiner's handshake and heartbeat were never serviced; the host "
           "now pumps a snapshot of every tracked session once per frame")
     check("Stage 63 leaving stops the listener",
-          "NetServer.Stop();" in patches_src
+          "NetServer.Stop(shutdown ? 0 : 1000);" in patches_src
           and "NetRoom.Reset();" in patches_src,
           "no listener may outlive the room")
     check("Stage 63 per-seat colonies exist",
@@ -1830,7 +1853,8 @@ def main():
           and "public static bool Ensure(object nativeMenu)" in skin_src
           and "NativeSkin.Ensure(__instance)" in pausemenu
           and "NativeSkin.Ensure(__instance)" in menu
-          and any(l.strip() == "NativeSkin.Reset();" for l in patches_src.split("\n")),
+          and ('TryTransportCleanup("native skin", NativeSkin.Reset);' in patches_src
+               or any(l.strip() == "NativeSkin.Reset();" for l in patches_src.split("\n"))),
           "Unity overloads == so a scene-changed object is C# non-null but engine-dead")
     check("Stage 70 a thin button never lets the nine-slice eat its label",
           "return h >= borderV + 8f;" in skin_src
@@ -1902,7 +1926,8 @@ def main():
     check("Stage 71 native scaling respects ultrawide logical height",
           ui_verified("UI art: a 32-by-9 screen keeps the entire co-op panel inside the viewport"))
     check("Stage 71 mount state is reset on teardown",
-          "NativeMount.Reset();" in patches_src,
+          "TryTransportCleanup(\"native mount\", NativeMount.Reset);" in patches_src
+          or "NativeMount.Reset();" in patches_src,
           "a reload must forget the old menu reference")
 
     runner_src72 = (MOD / "src" / "ModPack.cs").read_text(encoding="utf-8")
@@ -1999,6 +2024,13 @@ def main():
           "private readonly object Gate = new object();" in discovery_src
           and "lock (Gate)" in discovery_src,
           "the scan thread wrote the Dictionary while the UI thread enumerated it")
+    check("Stage 73 LAN discovery tracks timed-out workers and rejects retired scans",
+          "_retiredBeaconWorkers" in discovery_src
+          and "_retiredScanWorkers" in discovery_src
+          and "StopWorkers(workers, 500);" in discovery_src
+          and "AddScannedPeer(peer, UnityLikeTime(), worker.Generation);" in discovery_src
+          and "if (generation != _scanGeneration) return;" in discovery_src,
+          "reset must not lose a slow worker or let it repopulate the next room list")
 
     # ---- Stage 74: the seven deferred audit items --------------------------------
     hud_src = (MOD / "src" / "ModPackHud.cs").read_text(encoding="utf-8")
@@ -2013,7 +2045,8 @@ def main():
           and "menu inject skipped: multiplayer disabled" in menu,
           "entry gated on the switch + switch shipped off = no entry at all")
     check("Stage 74 peer-left cleanup runs on the main thread",
-          "ConcurrentQueue<Action> _mainThreadWork" in patches_src
+          "Queue<Action> _mainThreadWork" in patches_src
+          and "lock (MainThreadWorkGate)" in patches_src
           and "Post(delegate { HandlePeerLeft(s, reason); });" in patches_src
           and "private static void HandlePeerLeft(NetSession s, string reason)" in patches_src
           and "DrainMainThreadWork();" in patches_src,
@@ -2602,7 +2635,9 @@ def main():
           "Combat = 20" in proto83
           and "EncCombat" in cmd83 and "DecCombat" in cmd83
           and "OnCombat" in sess83 and "case NetMsg.Combat:" in sess83
-          and "NetCombat.Bind()" in patch83 and "NetCombat.Unbind()" in patch83
+          and "NetCombat.Bind()" in patch83
+          and ('TryTransportCleanup("combat hooks", NetCombat.Unbind);' in patch83
+               or "NetCombat.Unbind()" in patch83)
           and "NetCombat.Collect()" in patch83
           and "NetCombat.Apply(NetCmd.DecCombat" in patch83
           and "_combatClock >= 0.05f" in patch83
@@ -2951,12 +2986,18 @@ def main():
           "old builds must be refused instead of misreading the new tails; "
           "版本号只有一个来源，UA 里再写一份就一定会忘")
     check("Stage 95 a host with no guest still tears the room down",
-          "if (_session == null && !_hosting && _lobbyReg == null && !NetServer.Running)"
-          in patches
+          "if (!shutdown && _session == null && _hostSessions.Count == 0 && !_hosting" in patches
+          and "_lobbyReg == null && _lobbyLeases.Count == 0" in patches
+          and "_cloudflareHosts.Count == 0 && _relaySeats.Count == 0" in patches
+          and "&& !NetServer.Running)" in patches
+          and "NetDiscovery.StopBeacon();" in patches
+          and "NetLobby.StopHeartbeat();" in patches
+          and "LobbyUnregister(shutdown, shutdown);" in patches
           and "if (_session == null) return;\n            _session.Dispose();" not in patches,
           "an early return left the beacon and the lobby lease live after closing an empty room")
     check("Stage 95 closing a room with no guest does not dereference a null session",
-          "if (_session != null) _session.Dispose();" in patches
+          'if (_session != null)\n            {\n                if (shutdown) _session.DisposeNow(reason ?? "closing");\n                else _session.Dispose();\n            }'
+          in patches
           and "            _session.Dispose();\n            _session = null;\n            _hosting = false;"
           not in patches,
           "the host has no _session until a guest arrives; an unconditional dispose threw")
@@ -2966,8 +3007,10 @@ def main():
     check("Stage 95 an in-flight heartbeat is joined before the room is deleted",
           verified("联机全流程：关房停止心跳不等待正在响应的服务器")
           and verified("联机全流程：新房间启动后旧心跳不复活且不触碰下一份旧租约")
-          and "if (heartbeat != null) heartbeat.Join();" in patches,
-          "a slow POST landing after the DELETE resurrects a ghost room")
+          and "heartbeat.Join(waitForRelease ? 1200 : 1500);" in patches
+          and source_precedes(patches.split("private static void ForgetLobbyLeases", 1)[1],
+                              "heartbeat.Join(waitForRelease", "NetLobby.Unregister("),
+          "the release worker joins the old heartbeat before DELETE without blocking normal play")
 
     # Stage 96: the 2026-11-23 co-op UI pass. One contract per fixed symptom, so a later
     # refactor cannot quietly bring the dead ends back.
@@ -3186,13 +3229,14 @@ def main():
 
     check("Stage 104 a dropped guest retries instead of ending the session",
           "MaxReconnectTries = 3" in patches
-          and "private static void Leave(string reason, bool byPlayer = false)" in patches
+          and "private static void Leave(string reason, bool byPlayer = false, bool shutdown = false)"
+          in patches
           and "_reconnectAllowed = true;" in patches
           and "reconnect gave up after" in patches,
           "losing the network meant quitting to the menu and re-joining by hand")
     check("Stage 104 leaving on purpose does not fight the player",
           verified("UI title lobby: confirming cancellation stops the connection and restores the direct form")
-          and 'if (guestSession && !byPlayer && dropped)' in patches
+          and 'if (!shutdown && guestSession && !byPlayer && dropped)' in patches
           and verified("联机全流程：取消准备中的加入后恢复未联机状态")
           and 'reason.StartsWith("connection lost", StringComparison.OrdinalIgnoreCase)'
           in patches
@@ -3392,7 +3436,11 @@ def main():
     check("Stage 110 telemetry uploads off the main thread",
           "_diskThread = new Thread(Persist);" in tel
           and "_diskThread.IsBackground = true;" in tel
-          and "Thread uploader = new Thread" in tel and "uploader.IsBackground = true;" in tel
+          and "Thread uploader = null;" in tel
+          and "uploader = new Thread(delegate() { Post(body, batch); });" in tel
+          and "_uploadThread = uploader;" in tel
+          and "uploader.IsBackground = true;" in tel
+          and "try { uploader.Start(); }" in tel
           and verified("Telemetry disk: flush returns while the real local sink is blocked")
           and verified("Telemetry disk: slow storage cannot hold the event collection lock"),
           "一次 HTTP 超时能把主线程卡掉两秒，那就是一帧 0.5fps")
@@ -3528,6 +3576,16 @@ def main():
           and "IFZ_UPDATE_GATE" in upd and ":rollback" in upd
           and "rollback-incomplete" in upd,
           "managed-only updates would leave old players without the native transport")
+    cloudflare_webrtc = (MOD / "src" / "CloudflareWebRtc.cs").read_text(encoding="utf-8")
+    guest_teardown = cloudflare_webrtc.split(
+        "public sealed class CloudflareWebRtcGuest", 1)[1].split("public void Dispose()", 1)[1]
+    check("Stage 126 Cloudflare guest teardown shares one bounded wait",
+          "Parallel.Invoke(" in guest_teardown
+          and "connection.Dispose();" in guest_teardown
+          and "signal.Dispose();" in guest_teardown
+          and guest_teardown.index("Parallel.Invoke(")
+          < guest_teardown.index("NetLobby.ReleaseReservation(_ticket);"),
+          "connection and signalling disposal must not add their shutdown budgets in sequence")
 
     # ---- Stage 119: 启动期提示的时机与队列归属 ----
     # 2026-11-28 实测那一局的三个时间戳：bootstrap 16:32:52、更新提示 16:33:36、
@@ -3679,9 +3737,9 @@ def main():
           and "ModPackLog.Warn(\"lobby servers: bad payload: \"" in servers_src,
           "缓存文件在玩家机器上，磁盘不等于可信")
     check("Stage 122 fetching the list never blocks the menu",
-          "Thread t = new Thread(RefreshLoop);" in servers_src
+          "Thread t = new Thread(() => RefreshLoop(generation, cancel));" in servers_src
           and "t.IsBackground = true;" in servers_src
-          and "if (_refreshing) return;" in servers_src
+          and "if (_refreshing || _closed) return;" in servers_src
           and "now - _lastTry >= RetryAfterSeconds" in servers_src,
           "主菜单的点按不能被一次跨境请求拖住，失败也不能每秒重试")
     check("Stage 122 a background refresh keeps the panel's error state",

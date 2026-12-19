@@ -56,7 +56,7 @@ namespace IFZ.ModPack
         private static JObject _env;
         private static float _nextFlush;
         private static volatile bool _busy;
-        private static bool _shuttingDown;
+        private static volatile bool _shuttingDown;
         private static JArray _inFlight;
         private static HttpWebRequest _activeUploadRequest;
         private static int _uploadFails;
@@ -67,9 +67,12 @@ namespace IFZ.ModPack
         private static readonly Dictionary<string, Queue<float>> Recent =
             new Dictionary<string, Queue<float>>(StringComparer.Ordinal);
         private static readonly object Gate = new object();
+        private static readonly object DiskGate = new object();
         private static bool _diskBusy;
+        private static bool _shutdownSnapshotBusy;
         private static bool _persistRequested, _flushRequested, _forceRequested;
         private static Thread _diskThread;
+        private static Thread _uploadThread;
         private static bool _recoverLocalPending;
 
         public static bool Enabled { get { return _enabled; } }
@@ -154,23 +157,41 @@ namespace IFZ.ModPack
 
         public static void Shutdown()
         {
-            Thread disk;
+            Thread disk, upload;
+            bool first;
             lock (Gate)
             {
-                if (!_booted || _shuttingDown) return;
-                _shuttingDown = true;
-                AbortActiveUploadLocked();
+                if (!_booted) return;
+                first = !_shuttingDown;
+                if (first)
+                {
+                    _shuttingDown = true;
+                    AbortActiveUploadLocked();
+                }
             }
-            Event("boot", "stop", delegate(JObject f)
+            if (first)
             {
-                f["queued"] = Queued;
-            });
+                Add("info", "boot", "stop", delegate(JObject f)
+                {
+                    f["queued"] = Queued;
+                }, null, true);
+            }
             lock (Gate)
             {
-                RequestPersistenceLocked();
+                if (first) RequestPersistenceLocked(true);
                 disk = _diskThread;
+                upload = _uploadThread;
             }
-            if (disk != null && !ReferenceEquals(disk, Thread.CurrentThread)) disk.Join(250);
+            JoinThread(disk, 250);
+            JoinThread(upload, 500);
+        }
+
+        private static void JoinThread(Thread thread, int timeoutMs)
+        {
+            if (thread == null || ReferenceEquals(thread, Thread.CurrentThread)) return;
+            try { thread.Join(timeoutMs); }
+            catch (ThreadStateException) { }
+            catch (ThreadInterruptedException) { Thread.CurrentThread.Interrupt(); }
         }
 
         // ------------------------------------------------------------ events
@@ -200,11 +221,23 @@ namespace IFZ.ModPack
         /// </summary>
         public static void WarnOnce(string key, string message)
         {
-            if (!_booted || !_warnGate(key)) return;
+            if (!_booted || _shuttingDown || !_warnGate(key)) return;
             Warn("log", key, delegate(JObject f)
             {
                 f["msg"] = Scrub(Short(message, 320));
             });
+        }
+
+        /// <summary>
+        /// Same 60-second key gate as WarnOnce, for errors that arrive from a loop.
+        /// The first event still flushes immediately; repeats are counted by the logger
+        /// and cannot spin the disk/upload workers.
+        /// </summary>
+        public static void ErrorOnce(string key, string category, string name, Exception e,
+                                     Action<JObject> fill = null)
+        {
+            if (!_booted || _shuttingDown || !_warnGate(key)) return;
+            Error(category, name, e, fill);
         }
 
         private static readonly Dictionary<string, float> WarnSeen =
@@ -249,13 +282,16 @@ namespace IFZ.ModPack
             for (int i = 0; i < head.Length; i++)
             {
                 char ch = head[i];
-                sb.Append(char.IsDigit(ch) ? '#' : ch);
+                if (!char.IsDigit(ch)) { sb.Append(ch); continue; }
+                sb.Append('#');
+                while (i + 1 < head.Length && char.IsDigit(head[i + 1])) i++;
             }
             return sb.ToString().Trim();
         }
 
         private static bool Add(string level, string category, string name,
-                                Action<JObject> fill, Exception e)
+                                Action<JObject> fill, Exception e,
+                                bool allowDuringShutdown = false)
         {
             if (!_booted) return false;
             string key = category + "\0" + name;
@@ -263,6 +299,7 @@ namespace IFZ.ModPack
 
             lock (Gate)
             {
+                if (!_booted || !allowDuringShutdown && _shuttingDown) return false;
                 Queue<float> times;
                 if (!Recent.TryGetValue(key, out times))
                 {
@@ -477,7 +514,7 @@ namespace IFZ.ModPack
         {
             lock (Gate)
             {
-                if (!_booted) return;
+                if (!_booted || _shuttingDown) return;
                 if (!force && _retryPending && Now() < _nextRetry) return;
                 if (!force && Queue.Count < 8 && PendingLocal.Count == 0) return;
                 _flushRequested = true;
@@ -486,10 +523,11 @@ namespace IFZ.ModPack
             }
         }
 
-        private static void RequestPersistenceLocked()
+        private static void RequestPersistenceLocked(bool allowDuringShutdown = false)
         {
+            if (_shuttingDown && !allowDuringShutdown) return;
             _persistRequested = true;
-            if (_diskBusy) return;
+            if (_diskBusy || _shutdownSnapshotBusy) return;
             _diskBusy = true;
             try
             {
@@ -592,12 +630,27 @@ namespace IFZ.ModPack
                 }
                 if (localSaved) SavePendingFile(LocalPendingPath, remainingLocal);
                 if (batch == null) continue;
-                try
+                Thread uploader = null;
+                lock (Gate)
                 {
-                    Thread uploader = new Thread(delegate() { Post(body, batch); });
-                    uploader.IsBackground = true; uploader.Start();
+                    if (!_shuttingDown)
+                    {
+                        uploader = new Thread(delegate() { Post(body, batch); });
+                        uploader.IsBackground = true;
+                        _uploadThread = uploader;
+                        try { uploader.Start(); }
+                        catch (Exception)
+                        {
+                            if (ReferenceEquals(_uploadThread, uploader)) _uploadThread = null;
+                            uploader = null;
+                        }
+                    }
                 }
-                catch (Exception) { CompleteUpload(batch, false); }
+                if (uploader == null)
+                {
+                    CompleteUpload(batch, false);
+                    continue;
+                }
             }
         }
 
@@ -681,32 +734,39 @@ namespace IFZ.ModPack
         private static void SavePendingFile(string path, JArray events)
         {
             if (path == null) return;
-            try
+            lock (DiskGate)
             {
-                if (events == null || events.Count == 0)
-                {
-                    if (File.Exists(path)) File.Delete(path);
-                    return;
-                }
-                // Replace the outstanding snapshot, retaining the newest complete lines.
-                var lines = new List<string>();
-                int bytes = 0;
-                for (int i = events.Count - 1; i >= 0 && lines.Count < MaxQueued; i--)
-                {
-                    string line = events[i].ToString(Newtonsoft.Json.Formatting.None);
-                    int size = Encoding.UTF8.GetByteCount(line) + 1;
-                    if (size > MaxPendingBytes) continue;
-                    if (bytes + size > MaxPendingBytes) break;
-                    lines.Add(line); bytes += size;
-                }
-                StringBuilder sb = new StringBuilder();
-                for (int i = lines.Count - 1; i >= 0; i--) sb.Append(lines[i]).Append('\n');
                 string temporary = path + ".tmp";
-                File.WriteAllText(temporary, sb.ToString(), new UTF8Encoding(false));
-                if (File.Exists(path)) File.Replace(temporary, path, null);
-                else File.Move(temporary, path);
+                try
+                {
+                    if (events == null || events.Count == 0)
+                    {
+                        if (File.Exists(path)) File.Delete(path);
+                        return;
+                    }
+                    // Replace the outstanding snapshot, retaining the newest complete lines.
+                    var lines = new List<string>();
+                    int bytes = 0;
+                    for (int i = events.Count - 1; i >= 0 && lines.Count < MaxQueued; i--)
+                    {
+                        string line = events[i].ToString(Newtonsoft.Json.Formatting.None);
+                        int size = Encoding.UTF8.GetByteCount(line) + 1;
+                        if (size > MaxPendingBytes) continue;
+                        if (bytes + size > MaxPendingBytes) break;
+                        lines.Add(line); bytes += size;
+                    }
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = lines.Count - 1; i >= 0; i--) sb.Append(lines[i]).Append('\n');
+                    File.WriteAllText(temporary, sb.ToString(), new UTF8Encoding(false));
+                    if (File.Exists(path)) File.Replace(temporary, path, null);
+                    else File.Move(temporary, path);
+                }
+                catch (Exception)
+                {
+                    try { if (File.Exists(temporary)) File.Delete(temporary); }
+                    catch (Exception) { }
+                }
             }
-            catch (Exception) { }
         }
 
         /// <summary>把上次没收到的补回队列最前面，让它们先发。</summary>
@@ -790,8 +850,12 @@ namespace IFZ.ModPack
             if (string.IsNullOrEmpty(_storageDirectory)) return false;
             string path = Path.Combine(_storageDirectory, "IFZ.Telemetry.jsonl");
             var recorded = new HashSet<string>(StringComparer.Ordinal);
-            if (!ReadRecordedLocal(path, targets, recorded)) return false;
-            if (recorded.Count != targets.Count && !ReadRecordedLocal(path + ".1", targets, recorded)) return false;
+            lock (DiskGate)
+            {
+                if (!ReadRecordedLocal(path, targets, recorded)) return false;
+                if (recorded.Count != targets.Count
+                    && !ReadRecordedLocal(path + ".1", targets, recorded)) return false;
+            }
             if (recorded.Count == 0) return true;
             unwritten = new List<JObject>();
             foreach (JObject ev in pending)
@@ -860,36 +924,39 @@ namespace IFZ.ModPack
         /// <summary>本地留一份：上传失败或服务器挂了，玩家还能把文件发过来。</summary>
         private static bool WriteLocal(string body)
         {
-            try
+            lock (DiskGate)
             {
-                if (string.IsNullOrEmpty(_storageDirectory)) return false;
-                string path = Path.Combine(_storageDirectory, "IFZ.Telemetry.jsonl");
-                FileInfo fi = new FileInfo(path);
-                if (fi.Exists && fi.Length > MaxFileBytes)
+                try
                 {
-                    string backup = path + ".1";
-                    if (File.Exists(backup)) File.Replace(path, backup, null);
-                    else File.Move(path, backup);
-                }
-                using (FileStream file = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read))
-                {
-                    if (file.Length > 0)
+                    if (string.IsNullOrEmpty(_storageDirectory)) return false;
+                    string path = Path.Combine(_storageDirectory, "IFZ.Telemetry.jsonl");
+                    FileInfo fi = new FileInfo(path);
+                    if (fi.Exists && fi.Length > MaxFileBytes)
                     {
-                        file.Seek(-1, SeekOrigin.End);
-                        int last = file.ReadByte();
-                        // A previous interrupted append must not swallow the next complete JSON line.
-                        if (last != '\n' && last != '\r')
-                        {
-                            byte[] separator = Encoding.UTF8.GetBytes(Environment.NewLine);
-                            file.Write(separator, 0, separator.Length);
-                        }
+                        string backup = path + ".1";
+                        if (File.Exists(backup)) File.Replace(path, backup, null);
+                        else File.Move(path, backup);
                     }
-                    byte[] record = Encoding.UTF8.GetBytes(body + Environment.NewLine);
-                    file.Write(record, 0, record.Length);
+                    using (FileStream file = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read))
+                    {
+                        if (file.Length > 0)
+                        {
+                            file.Seek(-1, SeekOrigin.End);
+                            int last = file.ReadByte();
+                            // A previous interrupted append must not swallow the next complete JSON line.
+                            if (last != '\n' && last != '\r')
+                            {
+                                byte[] separator = Encoding.UTF8.GetBytes(Environment.NewLine);
+                                file.Write(separator, 0, separator.Length);
+                            }
+                        }
+                        byte[] record = Encoding.UTF8.GetBytes(body + Environment.NewLine);
+                        file.Write(record, 0, record.Length);
+                    }
+                    return true;
                 }
-                return true;
+                catch (Exception) { return false; }
             }
-            catch (Exception) { return false; }
         }
 
         private static void Post(string body, JArray batch)
@@ -917,11 +984,15 @@ namespace IFZ.ModPack
                 // 复位必须在最外层：放在内层会让「成功」那条路径永远不解锁，
                 // 之后所有上传都会被 _busy 挡住，等于遥测静默死亡。
                 CompleteUpload(batch, success);
+                lock (Gate)
+                    if (ReferenceEquals(_uploadThread, Thread.CurrentThread)) _uploadThread = null;
             }
         }
 
         private static void CompleteUpload(JArray batch, bool success)
         {
+            JArray shutdownSnapshot = null;
+            bool idle = false;
             lock (Gate)
             {
                 if (ReferenceEquals(_inFlight, batch)) _inFlight = null;
@@ -945,8 +1016,41 @@ namespace IFZ.ModPack
                     _nextRetry = Now() + RetryDelays[Math.Min(_retryStep, RetryDelays.Length - 1)];
                     if (_retryStep < RetryDelays.Length) _retryStep++;
                 }
-                _busy = false;
-                RequestPersistenceLocked();
+                if (_shuttingDown)
+                {
+                    // Shutdown may already have stopped the disk worker. Reuse that
+                    // worker when it is still draining; otherwise update the durable
+                    // snapshot synchronously instead of starting a thread after quit.
+                    if (_diskBusy)
+                    {
+                        _persistRequested = true;
+                        idle = true;
+                    }
+                    else
+                    {
+                        _shutdownSnapshotBusy = true;
+                        shutdownSnapshot = OutstandingLocked();
+                    }
+                }
+                else
+                {
+                    RequestPersistenceLocked();
+                    idle = true;
+                }
+                if (idle) _busy = false;
+            }
+            if (shutdownSnapshot == null) return;
+            try { SavePending(shutdownSnapshot); }
+            finally
+            {
+                lock (Gate)
+                {
+                    _shutdownSnapshotBusy = false;
+                    _busy = false;
+                    // A hot re-enable can arrive while the final snapshot is being
+                    // replaced. Start its persistence only after this writer is done.
+                    if (!_shuttingDown) RequestPersistenceLocked();
+                }
             }
         }
 

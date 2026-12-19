@@ -55,6 +55,7 @@ internal static class ColonySessionRegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
+        RegressionLifecycle.OpenNetworkWork();
         NetCoop.Reset();
         NetTreasury.Reset();
         NetPeerRegistry.Reset();

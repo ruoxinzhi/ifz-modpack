@@ -15,6 +15,7 @@ internal static class GuestFlowRegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
+        RegressionLifecycle.OpenNetworkWork();
         var saved = new Dictionary<FieldInfo, object>();
         foreach (Type type in new[] { typeof(NetPatches), typeof(NetMirror), typeof(NetFreeze), typeof(NetClock),
             typeof(NetOrders), typeof(NetRecruit), typeof(NetInputGuard) })
@@ -39,7 +40,7 @@ internal static class GuestFlowRegressionTests
         }
         finally
         {
-            Call("Leave", "guest flow cleanup", true); NetPatches.RemoveAll();
+            Call("Leave", "guest flow cleanup", true, false); NetPatches.RemoveAll();
             NetCoop.ResetSaveState(); NetTreasury.Unbind(); NetTreasury.Reset();
             foreach (var field in saved) field.Key.SetValue(null, field.Value);
             ZenjectExtensions.Installers.GameInitializer.IsGameStarted = started;
@@ -288,7 +289,7 @@ internal static class GuestFlowRegressionTests
                 && NetStructureOrders.ProductionPrefix(null, null, false) && NetStructureOrders.RepairPrefix(null)
                 && NetStructureOrders.RepairAllPrefix(null) && NetStructureOrders.CancelRepairPrefix(null),
             "single-player native mutation remains enabled");
-        Call("Leave", "left by player", true);
+        Call("Leave", "left by player", true, false);
         Set("_guestRecovery", false); Set("_guestReadySent", false); Set("_reconnectAllowed", false);
         var failedLink = new ConnectionJourneyRegressionTests.Link();
         Controllers.Time.TimeController.SpeedMultiplier = 2f;
@@ -296,7 +297,7 @@ internal static class GuestFlowRegressionTests
         check("Guest flow: a failed join from a solo world never freezes that solo world",
             NetPatches.WorldAuthority && !NetFreeze.Frozen
             && Controllers.Time.TimeController.SpeedMultiplier == 2f, "speed=" + Controllers.Time.TimeController.SpeedMultiplier);
-        Call("Leave", "left by player", true);
+        Call("Leave", "left by player", true, false);
         Set("_hosting", true); NetPact.SetTide(1f);
         bool executed = (bool)Call("Issue", NetCmd.EncTide(1.5f, 250));
         check("Guest flow: host menu commands execute locally without a guest connection",
@@ -316,7 +317,7 @@ internal static class GuestFlowRegressionTests
 
     private static void RequestAccounting(Action<string, bool, string> check)
     {
-        Call("Leave", "request accounting setup", true);
+        Call("Leave", "request accounting setup", true, false);
         var link = new ConnectionJourneyRegressionTests.Link();
         using (var client = Client(link))
         {
@@ -333,7 +334,7 @@ internal static class GuestFlowRegressionTests
             bool resumed = (bool)Call("Issue", NetCmd.EncTide(1f, 1256));
             check("Guest flow: receiving an acknowledgement releases capacity for the next action",
                 resumed && link.Sent.FindAll(m => m.Type == NetMsg.Command).Count == 257, "pending capacity recovered");
-            Call("Leave", "left by player", true);
+            Call("Leave", "left by player", true, false);
             var pending = Get("_pendingOrders") as System.Collections.IDictionary;
             check("Guest flow: leaving clears all outstanding requests instead of carrying them to another room",
                 pending != null && pending.Count == 0, "pending=" + pending?.Count);
@@ -417,7 +418,7 @@ internal static class GuestFlowRegressionTests
             Activate(client, link); Set("_guestReadySent", false);
             check("Guest flow: an unsent headquarters request returns failure instead of leaving the picker pending",
                 NetHeadquarters.SendClaim(new HomeCandidate(), 1f, false) == 0, "no request was sent before baseline");
-            Call("Leave", "left by player", true);
+            Call("Leave", "left by player", true, false);
             check("Guest flow: explicitly cancelling a pending guest session releases pause and recovery restrictions",
                 NetPatches.WorldAuthority && !NetPatches.ConnectionPending && !NetFreeze.Frozen, "cancelled join");
         }

@@ -41,7 +41,7 @@ internal static class GuestJoinLifecycleRegressionTests
 
     private static void Reset()
     {
-        Call("Leave", "game ended", true); Call("DrainMainThreadWork");
+        Call("Leave", "game ended", true, false); Call("DrainMainThreadWork");
         ScenesManager.IsSceneSwitching = false; GameInitializer.IsGameStarted = false;
         ScenesManager.IsMainSceneActive = true;
         Loader.OnLoad = null; Loader.ThrowOnLoad = false; Loader.LoadCalls = 0;
@@ -51,6 +51,7 @@ internal static class GuestJoinLifecycleRegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
+        RegressionLifecycle.OpenNetworkWork();
         var saved = new Dictionary<FieldInfo, object>();
         foreach (Type type in new[] { typeof(NetPatches), typeof(NetClock), typeof(NetFreeze), typeof(NetHeadquarters) })
             foreach (FieldInfo field in type.GetFields(Hidden | BindingFlags.Public))
@@ -114,7 +115,7 @@ internal static class GuestJoinLifecycleRegressionTests
             var link = new ConnectionJourneyRegressionTests.Link();
             using (var guest = Join(link, 0, Welcome(Map())))
             {
-                if (disconnected) Call("Leave", "host city load failed", false);
+                if (disconnected) Call("Leave", "host city load failed", false, false);
                 ScenesManager.IsSceneSwitching = false; ScenesManager.IsMainSceneActive = false;
                 Call("TickInner");
                 check("Guest city recovery: an unstarted Game scene retains guest protection " + disconnected,
@@ -163,7 +164,7 @@ internal static class GuestJoinLifecycleRegressionTests
             check("Room address: a loopback address is never an invitation",
                 NetMenus.RoomCode() == "", NetMenus.RoomCode());
             Set("_hostLanAddress", "192.0.2.10");
-            Call("Leave", "left by player", true);
+            Call("Leave", "left by player", true, false);
             Set("_hosting", true);
             check("Room address: a later room cannot display the previous opening's local address",
                 NetMenus.RoomCode != null && NetMenus.RoomCode() == "",
@@ -291,7 +292,7 @@ internal static class GuestJoinLifecycleRegressionTests
                     "the normal baseline acknowledgment opens the HQ stage without a second load");
                 if (padding == 0)
                 {
-                    Call("Leave", "left by player", true);
+                    Call("Leave", "left by player", true, false);
                     check("Guest city: deliberately leaving a completed join releases the local world",
                         !NetPatches.SessionActive && !NetPatches.ConnectionPending
                             && NetPatches.WorldAuthority && !NetFreeze.Frozen,
@@ -457,7 +458,7 @@ internal static class GuestJoinLifecycleRegressionTests
                 check("Guest city cancellation: the paused completion status is published once" + stage,
                     (int)Get("_noticeRevision") == revision,
                     "later frames do not keep extending or reopening the completion notice");
-                Call("Leave", "left by player", true);
+                Call("Leave", "left by player", true, false);
                 check("Guest city cancellation: explicitly leaving the finished quarantined scene releases its restriction" + stage,
                     NetPatches.WorldAuthority && !NetFreeze.Frozen,
                     "pending load protection must not survive a later deliberate world release");
@@ -510,7 +511,7 @@ internal static class GuestJoinLifecycleRegressionTests
         link = new ConnectionJourneyRegressionTests.Link();
         using (var guest = Join(link, 0, Welcome(Map())))
         {
-            Call("Leave", "left by player", true); ScenesManager.IsSceneSwitching = false;
+            Call("Leave", "left by player", true, false); ScenesManager.IsSceneSwitching = false;
             Call("OnHostCityOffered", guest); Call("TickInner");
             check("Guest city: cancellation retires a deferred load and every stale offer callback",
                 Loader.LoadCalls == 0 && Get("_session") == null, "loads=" + Loader.LoadCalls);

@@ -114,6 +114,7 @@ internal static class NetRegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
+        RegressionLifecycle.OpenNetworkWork();
         List<UnitSample> live = new List<UnitSample>
         {
             new UnitSample { Id = 1, Kind = 1, X = 1f, Count = 2 }
@@ -668,7 +669,7 @@ internal static class NetRegressionTests
             Call("TickInner");
             check("网络回归：没有客人时房主世界仍正常推进",
                 NetPatches.Hosting && NetPatches.SessionActive, "等待客人不结束本局");
-            Call("Leave", "left by player", true);
+            Call("Leave", "left by player", true, false);
             check("网络回归：离房清理全部host连接", Get<List<NetSession>>("_hostSessions").Count == 0
                 && !NetPatches.Hosting && !NetPatches.SessionActive, "会话与房间清理");
 
@@ -689,7 +690,7 @@ internal static class NetRegressionTests
             Call("TickInner");
             check("网络回归：未活动时仍执行重连上限", !Get<bool>("_reconnectAllowed"), "第三次失败后终止");
             Set("_reconnectAllowed", true);
-            Call("Leave", "left by player", true);
+            Call("Leave", "left by player", true, false);
             check("网络回归：等待重连时主动退出可取消", !Get<bool>("_reconnectAllowed"), "无socket也能取消");
             NetSession graceful = new NetSession(NetRole.Client, "net-regression");
             graceful.JoinOn(new Link(), 42);
@@ -718,7 +719,7 @@ internal static class NetRegressionTests
                     && afterFallback.HostIp == selectedSteam && Get<bool>("_reconnectAllowed")
                     && Get<string>("_joinRelayCode") == fallbackCode && Get<bool>("_retryRelayNext"),
                 "switch only the next dial, preserving the selected Steam target");
-            Call("Leave", "left by player", true);
+            Call("Leave", "left by player", true, false);
             if (rememberRoute != null) rememberRoute.Invoke(null, new object[] { selectedSteam, null });
             NetSession fallbackSession = Get<NetSession>("_session");
             if (fallbackSession != null) fallbackSession.Dispose();

@@ -23,7 +23,10 @@ internal static class MultiRoomRegressionTests
     { return target.GetType().GetField(name)?.GetValue(target) as string ?? ""; }
 
     public static void Run(Action<string, bool, string> check)
-    { Handshake(check); ManualApproval(check); ManualPopup(check); Lobby(check); Lifecycle(check); WorldPersistence(check); }
+    {
+        RegressionLifecycle.OpenNetworkWork();
+        Handshake(check); ManualApproval(check); ManualPopup(check); Lobby(check); Lifecycle(check); WorldPersistence(check);
+    }
 
     private static void ManualPopup(Action<string, bool, string> check)
     {
@@ -64,7 +67,7 @@ internal static class MultiRoomRegressionTests
                         {
                             Action stale = popup.Buttons[0].Click;
                             if (mode == "timeout") guest.Tick(121f);
-                            else Call("Leave", "left by player", true);
+                            else Call("Leave", "left by player", true, false);
                             // Update observes the dropped offer before the next network tick posts its explanation.
                             DecisionPanel.Tick();
                             retired = !popup.Open;
@@ -80,7 +83,7 @@ internal static class MultiRoomRegressionTests
                                 : !guest.Active && loads == 0 && Get("_session") == null),
                             "waiting=" + waiting + " open=" + popup.Open + " loads=" + loads + " phase=" + guest.Phase);
                     }
-                    Call("Leave", "left by player", true);
+                    Call("Leave", "left by player", true, false);
                 }
             }
         }
@@ -297,7 +300,7 @@ internal static class MultiRoomRegressionTests
             typeof(NetMenus).GetField("_tradeGiveText", menuFlags).SetValue(null, "37.5");
             Set("_purseSeen", true); Set("_food", 987); Set("_hasHq", true); Set("_syncSeeded", true);
             ((IList)Get("_carriedOps")).Add(new BuildingOp()); NetChat.Receive("old room chat");
-            Call("Leave", "left by player", true);
+            Call("Leave", "left by player", true, false);
             check("Multi-room: even an already closed room clears chat and command targets",
                 NetChat.History.Count == 0 && (string)Get("_tradeCursor") == ""
                     && (int)typeof(NetMenus).GetField("_tradeEscort", menuFlags).GetValue(null) == 0
@@ -336,7 +339,7 @@ internal static class MultiRoomRegressionTests
                     && ((IList)Get("_lobbyLeases")).Count == 0 && Get("_lobbyReg") == null,
                     "hosting=" + NetPatches.Hosting + " relay seats=" + ((IList)Get("_relaySeats")).Count);
             }
-            finally { Call("Leave", "left by player", true); MapEssentials.Map.Coordinate = coordinate; }
+            finally { Call("Leave", "left by player", true, false); MapEssentials.Map.Coordinate = coordinate; }
             var activeLink = new ConnectionJourneyRegressionTests.Link();
             using (var active = new NetSession(NetRole.Host, "rooms") { Diagnostic = true })
             {
@@ -406,7 +409,7 @@ internal static class MultiRoomRegressionTests
                     check("Multi-room: production joining completes a proved TCP handshake when installation credential storage is blocked",
                         joined && retry.Active && retry.IdentityCode.Length == 8,
                         "joined=" + joined + " phase=" + retry.Phase + " reason=" + retry.Reason);
-                    Call("Leave", "could not reach peer: room changed", false);
+                    Call("Leave", "could not reach peer: room changed", false, false);
                     check("Multi-room: replacement-room refusal stops automatic reconnect",
                         !(bool)Get("_reconnectAllowed") && (string)Get("_joinRoomId") == "", "retry stopped");
                     Call("JoinRoom");
@@ -423,14 +426,14 @@ internal static class MultiRoomRegressionTests
                         rejoined && manual.AwaitingRoomApproval && firstKey == secondKey && !string.IsNullOrEmpty(firstKey),
                         "rejoined=" + rejoined + " sameKey=" + (firstKey == secondKey)
                             + " phase=" + manual.Phase + " reason=" + manual.Reason);
-                    Call("Leave", "left by player", true);
+                    Call("Leave", "left by player", true, false);
                 }
                 finally { retryListener.Stop(); }
             }
         }
         finally
         {
-            Call("Leave", "multi-room cleanup", true); NetCoop.ResetSaveState();
+            Call("Leave", "multi-room cleanup", true, false); NetCoop.ResetSaveState();
             DecisionPanel.Reset();
             foreach (var field in savedDecision) field.Key.SetValue(null, field.Value);
             foreach (var field in saved) field.Key.SetValue(null, field.Value);

@@ -33,6 +33,7 @@ internal static class Network137RegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
+        RegressionLifecycle.OpenNetworkWork();
         var oldPeers = NetPeerRegistry.Snapshot();
         var oldGuests = NetRoom.Snapshot;
         var hostSessions = (List<NetSession>)Get("_hostSessions");

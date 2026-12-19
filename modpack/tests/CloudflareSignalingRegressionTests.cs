@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Threading;
 using Newtonsoft.Json.Linq;
 using IFZ.ModPack;
 
@@ -96,6 +97,48 @@ internal static class CloudflareSignalingRegressionTests
                 queued && !queueOverflow,
                 "queued=" + queued + " overflowRejected=" + queueOverflow);
         }
+
+        CloudflareSignalMessage blocking;
+        bool blockingOk = CloudflareSignalMessage.TryParse(
+            "{\"type\":\"offer\",\"peerId\":\"peer-123\",\"sdp\":\"v=0\\r\\no=- 1 1 IN IP4 127.0.0.1\\r\\n\"}",
+            out blocking, out error);
+        var callbackEntered = new ManualResetEventSlim(false);
+        var releaseCallback = new ManualResetEventSlim(false);
+        bool disposeReturned = false;
+        bool callbackExited = false;
+        if (blockingOk)
+        {
+            using (var signal = new CloudflareSignalingClient(
+                "wss://lobby.example.test/v1/rooms/ABC234/signal", new string('s', 48)))
+            {
+                signal.Message += delegate
+                {
+                    callbackEntered.Set();
+                    releaseCallback.Wait();
+                };
+                MethodInfo dispatch = typeof(CloudflareSignalingClient).GetMethod(
+                    "DispatchMessage", BindingFlags.Instance | BindingFlags.NonPublic);
+                Thread callback = new Thread(new ThreadStart(delegate()
+                {
+                    try { dispatch.Invoke(signal, new object[] { blocking }); }
+                    catch (Exception) { }
+                }));
+                callback.IsBackground = true;
+                callback.Start();
+                callbackEntered.Wait(1000);
+                Thread disposer = new Thread(new ThreadStart(delegate { signal.Dispose(); }));
+                disposer.IsBackground = true;
+                disposer.Start();
+                disposeReturned = disposer.Join(900);
+                releaseCallback.Set();
+                callbackExited = callback.Join(1000);
+                disposer.Join(1000);
+            }
+        }
+        check("Cloudflare signalling: a stuck callback cannot hold Dispose forever",
+            blockingOk && callbackEntered.IsSet && disposeReturned && callbackExited,
+            "entered=" + callbackEntered.IsSet + " disposeReturned=" + disposeReturned
+                + " callbackExited=" + callbackExited);
 
         var iceQueue = new CloudflareIceQueue();
         bool queuedAll = true;

@@ -321,6 +321,140 @@ namespace IFZ.ModPack
             public int Attempt = 1;
             public bool Retry;
         }
+        private sealed class BackgroundReleaseBatch
+        {
+            public readonly CancellationTokenSource Cancellation =
+                new CancellationTokenSource();
+            public int Workers;
+            public bool Retired;
+            public bool Disposed;
+        }
+        private static readonly object BackgroundReleaseGate = new object();
+        private static readonly HashSet<Task> BackgroundReleases = new HashSet<Task>();
+        private static BackgroundReleaseBatch _backgroundReleaseBatch =
+            new BackgroundReleaseBatch();
+        private static bool _backgroundReleasesOpen = true;
+
+        private static CancellationTokenSource ReleaseBackgroundWorkerLocked(
+            BackgroundReleaseBatch batch)
+        {
+            if (batch == null) return null;
+            if (batch.Workers > 0) batch.Workers--;
+            if (!batch.Retired || batch.Workers != 0 || batch.Disposed) return null;
+            batch.Disposed = true;
+            return batch.Cancellation;
+        }
+
+        internal static void QueueBackgroundRelease(Action<CancellationToken> work)
+        {
+            if (work == null) return;
+            CancellationToken token;
+            BackgroundReleaseBatch batch;
+            TaskCompletionSource<bool> finished =
+                new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (BackgroundReleaseGate)
+            {
+                if (!_backgroundReleasesOpen) return;
+                batch = _backgroundReleaseBatch;
+                batch.Workers++;
+                token = batch.Cancellation.Token;
+                BackgroundReleases.Add(finished.Task);
+            }
+            WaitCallback run = delegate
+            {
+                CancellationTokenSource dispose = null;
+                try { work(token); }
+                catch (Exception) { }
+                finally
+                {
+                    lock (BackgroundReleaseGate)
+                    {
+                        BackgroundReleases.Remove(finished.Task);
+                        dispose = ReleaseBackgroundWorkerLocked(batch);
+                    }
+                    finished.TrySetResult(true);
+                    if (dispose != null) dispose.Dispose();
+                }
+            };
+            bool queued = false;
+            try { queued = ThreadPool.QueueUserWorkItem(run); }
+            catch (Exception) { }
+            if (queued) return;
+            try
+            {
+                var fallback = new Thread(delegate() { run(null); });
+                fallback.IsBackground = true;
+                fallback.Name = "ifz-seat-release";
+                fallback.Start();
+                return;
+            }
+            catch (Exception) { }
+            CancellationTokenSource failed = null;
+            lock (BackgroundReleaseGate)
+            {
+                BackgroundReleases.Remove(finished.Task);
+                failed = ReleaseBackgroundWorkerLocked(batch);
+            }
+            finished.TrySetResult(true);
+            if (failed != null) failed.Dispose();
+        }
+
+        internal static void CancelBackgroundReleases()
+        {
+            BackgroundReleaseBatch previous;
+            lock (BackgroundReleaseGate)
+            {
+                _backgroundReleasesOpen = false;
+                previous = _backgroundReleaseBatch;
+                _backgroundReleaseBatch = new BackgroundReleaseBatch();
+                if (previous != null)
+                {
+                    // Keep the source alive until Cancel has finished invoking callbacks.
+                    previous.Retired = true;
+                    previous.Workers++;
+                }
+            }
+            if (previous == null) return;
+            try { previous.Cancellation.Cancel(); }
+            catch (ObjectDisposedException) { }
+            catch (AggregateException) { }
+            finally
+            {
+                CancellationTokenSource dispose;
+                lock (BackgroundReleaseGate)
+                    dispose = ReleaseBackgroundWorkerLocked(previous);
+                if (dispose != null) dispose.Dispose();
+            }
+        }
+
+        internal static void OpenBackgroundReleases()
+        {
+            lock (BackgroundReleaseGate) _backgroundReleasesOpen = true;
+        }
+
+        internal static void CloseBackgroundReleases()
+        {
+            lock (BackgroundReleaseGate) _backgroundReleasesOpen = false;
+        }
+
+        internal static void WaitForBackgroundReleases(int timeoutMs)
+        {
+            Stopwatch elapsed = Stopwatch.StartNew();
+            while (elapsed.ElapsedMilliseconds < timeoutMs)
+            {
+                Task[] pending;
+                lock (BackgroundReleaseGate)
+                {
+                    if (BackgroundReleases.Count == 0) return;
+                    pending = new Task[BackgroundReleases.Count];
+                    BackgroundReleases.CopyTo(pending);
+                }
+                int remaining = timeoutMs - (int)elapsed.ElapsedMilliseconds;
+                if (remaining <= 0) return;
+                try { Task.WaitAll(pending, remaining); }
+                catch (Exception) { }
+            }
+        }
 
         private static void QueueReservationRelease(string api, string code,
                                                     string reservation, bool retry)
@@ -340,20 +474,19 @@ namespace IFZ.ModPack
 
         private static void SendReservationRelease(ReservationRelease state)
         {
-            RequestAsync(state.Endpoint, "POST", state.Body, CancellationToken.None, 3000)
-                .ContinueWith(delegate(Task<LobbyReply> task)
+            QueueBackgroundRelease(delegate(CancellationToken cancellationToken)
             {
-                bool released = false;
-                try { released = task.Result.Status == 204; }
-                catch (Exception) { }
                 int attempts = state.Retry ? 3 : 1;
-                if (released || state.Attempt >= attempts) return;
-                state.Attempt++;
-                int delay = state.Attempt == 2 ? 2000 : 10000;
-                Task.Delay(delay).ContinueWith(delegate
+                for (int attempt = state.Attempt; attempt <= attempts; attempt++)
                 {
-                    SendReservationRelease(state);
-                });
+                    if (cancellationToken.IsCancellationRequested) return;
+                    LobbyReply reply = RequestAsync(state.Endpoint, "POST", state.Body,
+                        cancellationToken, 3000).GetAwaiter().GetResult();
+                    if (reply.Status == 204 || attempt == attempts) return;
+                    int delay = attempt == 1 ? 2000 : 10000;
+                    for (int wait = 0; wait < delay && !cancellationToken.IsCancellationRequested; wait += 100)
+                        Thread.Sleep(100);
+                }
             });
         }
 
@@ -709,12 +842,22 @@ namespace IFZ.ModPack
                                             int players, string ip, string steamId, string relayCode,
                                             string worldId = "", string roomId = "")
         {
+            return RegisterCancelable(url, name, port, city, players, ip, steamId, relayCode,
+                worldId, roomId, CancellationToken.None);
+        }
+
+        private static Registration RegisterCancelable(string url, string name, int port, string city,
+                                                       int players, string ip, string steamId, string relayCode,
+                                                       string worldId, string roomId,
+                                                       CancellationToken cancellationToken)
+        {
             if (!ValidRoomName(name)) return null;
+            if (cancellationToken.IsCancellationRequested) return null;
             if (IsCloudflareUrl(url))
             {
                 JObject cloudflare = CloudflareRegistrationPayload(name, worldId, roomId);
-                Registration result = ParseRegistration(Request(BuildCloudflareApi(url, "/rooms"),
-                    "POST", cloudflare.ToString()));
+                Registration result = ParseRegistration(RequestCancelable(BuildCloudflareApi(url, "/rooms"),
+                    "POST", cloudflare.ToString(), cancellationToken));
                 if (result != null)
                 {
                     result.Ip = ip ?? "";
@@ -737,7 +880,8 @@ namespace IFZ.ModPack
             if (!string.IsNullOrEmpty(relayCode)) payload["relay"] = relayCode;
             payload["world_id"] = worldId ?? "";
             payload["room_id"] = roomId ?? "";
-            string json = Request(BuildApi(url, "/api/room"), "POST", payload.ToString());
+            string json = RequestCancelable(BuildApi(url, "/api/room"), "POST", payload.ToString(),
+                cancellationToken);
             return ParseRegistration(json);
         }
 
@@ -767,9 +911,11 @@ namespace IFZ.ModPack
             return status == 200 && IsOk(json);
         }
 
-        private static bool Heartbeat(Lease lease, int players, out bool expired)
+        private static bool Heartbeat(Lease lease, int players, out bool expired,
+                                      CancellationToken cancellationToken = default(CancellationToken))
         {
             expired = false;
+            if (cancellationToken.IsCancellationRequested) return false;
             if (lease == null || string.IsNullOrEmpty(lease.Code)
                 || string.IsNullOrEmpty(lease.Token) && string.IsNullOrEmpty(lease.HostToken)) return false;
             JObject payload = new JObject();
@@ -785,45 +931,68 @@ namespace IFZ.ModPack
                 json = RequestAuthorizedWithStatus(BuildCloudflareApi(lease.Url,
                     "/rooms/" + lease.Code + "/heartbeat"), "POST", payload.ToString(),
                     string.IsNullOrEmpty(lease.HostToken) ? lease.Token : lease.HostToken,
-                    out status);
+                    out status, cancellationToken);
             }
             else
             {
                 json = RequestWithStatus(BuildApi(lease.Url,
-                    "/api/room/" + lease.Code + "/heartbeat"), "POST", payload.ToString(), out status);
+                    "/api/room/" + lease.Code + "/heartbeat"), "POST", payload.ToString(), out status,
+                    cancellationToken);
             }
             expired = status == 404;
             return status == 200 && IsOk(json);
         }
 
-        private static string RequestWithStatus(string url, string method, string body, out int status)
+        private static string RequestWithStatus(string url, string method, string body, out int status,
+                                                CancellationToken cancellationToken = default(CancellationToken))
         {
-            return RequestCore(url, method, body, 4000, false, CancellationToken.None, out status);
+            return RequestCore(url, method, body, 4000, false, cancellationToken, out status);
         }
 
         private static string RequestAuthorizedWithStatus(string url, string method, string body,
-                                                         string authorization, out int status)
+                                                         string authorization, out int status,
+                                                         CancellationToken cancellationToken = default(CancellationToken))
         {
-            return RequestCore(url, method, body, 4000, false, CancellationToken.None,
+            return RequestCore(url, method, body, 4000, false, cancellationToken,
                 authorization, out status);
         }
 
         internal static bool HeartbeatOrRecover(Lease lease, int players, out Registration renewed)
         {
+            return HeartbeatOrRecoverCancelable(lease, players, out renewed, CancellationToken.None);
+        }
+
+        internal static bool HeartbeatOrRecoverCancelable(Lease lease, int players,
+                                                           out Registration renewed,
+                                                           CancellationToken cancellationToken)
+        {
             renewed = null;
-            if (lease == null) return false;
+            if (lease == null || cancellationToken.IsCancellationRequested) return false;
             if (lease.Registered)
             {
                 bool expired;
-                if (Heartbeat(lease, players, out expired)) return true;
-                if (!expired) return false;
+                if (Heartbeat(lease, players, out expired, cancellationToken)) return true;
+                if (!expired || cancellationToken.IsCancellationRequested) return false;
                 lease.Code = lease.Token = "";
             }
             if (!ValidRoomName(lease.Name)
-                || lease.Port < 1 || lease.Port > 65535) return false;
-            Registration registration = Register(lease.Url, lease.Name, lease.Port, lease.City,
-                players, lease.Ip, lease.SteamId, lease.Relay, lease.WorldId, lease.RoomId);
+                || lease.Port < 1 || lease.Port > 65535
+                || cancellationToken.IsCancellationRequested) return false;
+            // A registration POST can create server state before its response arrives.
+            // Let that bounded request finish so a cancelled room still has the token
+            // needed for an exact DELETE instead of becoming an unreachable ghost.
+            Registration registration = RegisterCancelable(lease.Url, lease.Name, lease.Port, lease.City,
+                players, lease.Ip, lease.SteamId, lease.Relay, lease.WorldId, lease.RoomId,
+                CancellationToken.None);
             if (registration == null) return false;
+            if (cancellationToken.IsCancellationRequested)
+            {
+                bool removed = Unregister(lease.Url, registration.Code, registration.Token);
+                ModPackLog.Info("cancelled lobby registration "
+                                + (removed ? "removed" : "could not be removed")
+                                + " | " + lease.Url);
+                return false;
+            }
             lease.Code = registration.Code;
             lease.Token = registration.Token;
             lease.HostToken = registration.HostToken;
@@ -1057,6 +1226,7 @@ namespace IFZ.ModPack
         private static Thread _hbThread;
         private static ManualResetEvent _hbStop;
         private static AutoResetEvent _routeChanged;
+        private static CancellationTokenSource _hbCancel;
         private static volatile string _publishedRelay = "";
         private static int _publishedPlayers;
         private static volatile bool _hbRunning;
@@ -1081,6 +1251,7 @@ namespace IFZ.ModPack
             public int HeartbeatSeconds;
             public string WorldId = "", RoomId = "";
             public int Port, Players = 1;
+            internal int ReleaseClaimed;
             public bool IsCloudflare
             {
                 get { return !string.IsNullOrEmpty(HostToken)
@@ -1147,26 +1318,78 @@ namespace IFZ.ModPack
             int generation = Volatile.Read(ref _hbGeneration);
             var stop = new ManualResetEvent(false);
             var routes = new AutoResetEvent(false);
-            _publishedRelay = _hbLeases[0].Relay;
-            _publishedPlayers = _hbLeases[0].Players;
-            _routeChanged = routes;
-            _hbStop = stop;
-            _hbThread = new Thread(delegate()
+            var cancel = new CancellationTokenSource();
+            Thread thread = null;
+            try
             {
-                try { HeartbeatLoop(generation, players, new WaitHandle[] { stop, routes }, onRenewed, onAvailable); }
-                finally
+                thread = new Thread(delegate()
                 {
-                    lock (HeartbeatGate)
+                    try
                     {
+                        HeartbeatLoop(generation, players, new WaitHandle[] { stop, routes },
+                            onRenewed, onAvailable, cancel.Token);
+                    }
+                    finally
+                    {
+                        lock (HeartbeatGate)
+                        {
+                            if (ReferenceEquals(_hbStop, stop)) _hbStop = null;
+                            if (ReferenceEquals(_routeChanged, routes)) _routeChanged = null;
+                            if (ReferenceEquals(_hbCancel, cancel)) _hbCancel = null;
+                            routes.Dispose();
+                            stop.Dispose();
+                        }
+                        cancel.Dispose();
+                    }
+                });
+                thread.IsBackground = true;
+                lock (HeartbeatGate)
+                {
+                    _publishedRelay = _hbLeases[0].Relay;
+                    _publishedPlayers = _hbLeases[0].Players;
+                    _routeChanged = routes;
+                    _hbStop = stop;
+                    _hbCancel = cancel;
+                    _hbThread = thread;
+                    try { thread.Start(); }
+                    catch
+                    {
+                        _hbThread = null;
+                        _hbRunning = false;
+                        Interlocked.Increment(ref _hbGeneration);
+                        _hbLastError = "";
+                        _hbCodes = "";
+                        _hbLeases.Clear();
                         if (ReferenceEquals(_hbStop, stop)) _hbStop = null;
                         if (ReferenceEquals(_routeChanged, routes)) _routeChanged = null;
-                        routes.Dispose();
-                        stop.Dispose();
+                        if (ReferenceEquals(_hbCancel, cancel)) _hbCancel = null;
+                        throw;
                     }
                 }
-            });
-            _hbThread.IsBackground = true;
-            _hbThread.Start();
+            }
+            catch (Exception e)
+            {
+                lock (HeartbeatGate)
+                {
+                    if (ReferenceEquals(_hbThread, thread))
+                    {
+                        _hbThread = null;
+                        _hbRunning = false;
+                        Interlocked.Increment(ref _hbGeneration);
+                        _hbLastError = "";
+                        _hbCodes = "";
+                        _hbLeases.Clear();
+                    }
+                    if (ReferenceEquals(_hbStop, stop)) _hbStop = null;
+                    if (ReferenceEquals(_routeChanged, routes)) _routeChanged = null;
+                    if (ReferenceEquals(_hbCancel, cancel)) _hbCancel = null;
+                }
+                try { routes.Dispose(); } catch (Exception) { }
+                try { stop.Dispose(); } catch (Exception) { }
+                try { cancel.Dispose(); } catch (Exception) { }
+                ModPackLog.Warn("lobby heartbeat could not start: " + e.Message);
+                return;
+            }
             ModPackLog.Info("lobby heartbeat started | " + _hbLeases.Count
                             + " lease(s) codes=" + _hbCodes);
         }
@@ -1212,24 +1435,32 @@ namespace IFZ.ModPack
 
         public static Thread StopHeartbeat()
         {
+            CancellationTokenSource cancel;
+            Thread thread;
             lock (HeartbeatGate)
             {
                 _hbRunning = false;
                 Interlocked.Increment(ref _hbGeneration);
                 if (_hbStop != null) _hbStop.Set();
-                Thread t = _hbThread;
+                cancel = _hbCancel;
+                _hbCancel = null;
+                thread = _hbThread;
                 _hbThread = null;
                 _hbLastError = "";
                 _hbCodes = "";
                 _hbLeases.Clear();
-                // The unregister worker drains this request before the final DELETE.
-                return t;
             }
+            if (cancel != null)
+                try { cancel.Cancel(); }
+                catch (ObjectDisposedException) { }
+            // The unregister worker drains this request before the final DELETE.
+            return thread;
         }
 
         private static void HeartbeatLoop(int generation, Func<int> playerCount,
                                           WaitHandle[] wake, Action<Lease, Registration> onRenewed,
-                                          Action<List<Registration>, int> onAvailable)
+                                          Action<List<Registration>, int> onAvailable,
+                                          CancellationToken cancellationToken)
         {
             while (WaitHandle.WaitAny(wake, HeartbeatSeconds * 1000) != 0 && Volatile.Read(ref _hbGeneration) == generation)
             {
@@ -1246,8 +1477,10 @@ namespace IFZ.ModPack
                 var liveLeases = new bool[snapshot.Length];
                 Parallel.For(0, snapshot.Length, new ParallelOptions { MaxDegreeOfParallelism = 3 }, i =>
                 {
-                    if (Volatile.Read(ref _hbGeneration) == generation)
-                        liveLeases[i] = HeartbeatOrRecover(snapshot[i], players, out renewed[i]);
+                    if (Volatile.Read(ref _hbGeneration) == generation
+                        && !cancellationToken.IsCancellationRequested)
+                        liveLeases[i] = HeartbeatOrRecoverCancelable(snapshot[i], players,
+                            out renewed[i], cancellationToken);
                 });
                 var available = new List<Registration>();
                 for (int i = 0; i < snapshot.Length && Volatile.Read(ref _hbGeneration) == generation; i++)

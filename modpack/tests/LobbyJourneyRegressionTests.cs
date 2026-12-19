@@ -22,7 +22,23 @@ internal static class LobbyJourneyRegressionTests
         Set(typeof(MenuInject), "_lobbyUrlOverride", new List<string>(list));
     }
     private static object Call(string name, params object[] args)
-    { return typeof(NetPatches).GetMethod(name, Hidden).Invoke(null, args); }
+    {
+        MethodInfo method = typeof(NetPatches).GetMethod(name, Hidden);
+        if (method == null) throw new MissingMethodException(typeof(NetPatches).FullName, name);
+        ParameterInfo[] parameters = method.GetParameters();
+        if (args.Length < parameters.Length)
+        {
+            object[] filled = new object[parameters.Length];
+            Array.Copy(args, filled, args.Length);
+            for (int i = args.Length; i < parameters.Length; i++)
+            {
+                if (!parameters[i].IsOptional) throw new TargetParameterCountException(name);
+                filled[i] = parameters[i].DefaultValue;
+            }
+            args = filled;
+        }
+        return method.Invoke(null, args);
+    }
     private static bool WaitUntil(Func<bool> ready, int timeoutMs = 4000)
     {
         Stopwatch watch = Stopwatch.StartNew();
@@ -221,7 +237,7 @@ internal static class LobbyJourneyRegressionTests
             check("Lobby route: a single directory needs only CONNECT, no seat preflight",
                 WaitUntil(() => Volatile.Read(ref only.Connects) == 1, 1000) && only.Requests.Count == 1,
                 "connects=" + only.Connects + " requests=" + only.Requests.Count);
-            Call("Leave", "single route cleanup", true); Call("DrainMainThreadWork");
+            Call("Leave", "single route cleanup", true, false); Call("DrainMainThreadWork");
         }
         foreach (bool stale in new[] { false, true })
         using (var slow = new Server("never") { Seats = 7, SearchDelay = 150 })
@@ -243,7 +259,7 @@ internal static class LobbyJourneyRegressionTests
                         : "Lobby route: the lowest latency available seat wins without a second lookup",
                 joined && rows.Count == 1 && full.Connects == 0 && fast.Connects == 1 && slow.Connects == (stale ? 1 : 0) && lookups == 0,
                 "joined=" + joined + " fast=" + fast.Connects + " slow=" + slow.Connects + " full=" + full.Connects + " lookups=" + lookups);
-            Call("Leave", "route cleanup", true);
+            Call("Leave", "route cleanup", true, false);
         }
         using (var slow = new Server("GET /api/relay"))
         using (var fast = new Server("GET /api/relay"))
@@ -256,7 +272,7 @@ internal static class LobbyJourneyRegressionTests
             timer.Stop(); slow.Release.Set();
             check("Lobby route: manual code dials immediately on the first positive seat response",
                 arrived && connected && timer.ElapsedMilliseconds < 300 && slow.Connects == 0, "ms=" + timer.ElapsedMilliseconds);
-            Call("Leave", "manual cleanup", true); Call("DrainMainThreadWork");
+            Call("Leave", "manual cleanup", true, false); Call("DrainMainThreadWork");
         }
         using (var stalled = new Server("GET /api/relay"))
         using (var first = new Server("GET /api/relay") { RefuseTunnel = true })
@@ -273,7 +289,7 @@ internal static class LobbyJourneyRegressionTests
                 arrived && refused && joined && backup.Connects == 1 && stalled.Connects == 0
                 && backup.Requests.Count == 2 && WaitUntil(stalled.ClientClosed, 500),
                 "first=" + first.Connects + " backup=" + backup.Connects + " stalled=" + stalled.Connects);
-            Call("Leave", "manual fallback cleanup", true); Call("DrainMainThreadWork");
+            Call("Leave", "manual fallback cleanup", true, false); Call("DrainMainThreadWork");
         }
         using (var sick = new Server("GET /api/rooms"))
         using (var working = new Server("never"))
@@ -296,8 +312,84 @@ internal static class LobbyJourneyRegressionTests
         }
     }
 
+    private static void HeartbeatShutdown(Action<string, bool, string> check)
+    {
+        using (var server = new Server("POST /api/room/ABC234/heartbeat ", true,
+                   "ABC234", "heartbeat-token"))
+        {
+            var lease = new NetLobby.Lease
+            {
+                Url = server.Url,
+                Code = "ABC234",
+                Token = "heartbeat-token",
+                HeartbeatSeconds = 1
+            };
+            NetLobby.StartHeartbeat(new List<NetLobby.Lease> { lease }, delegate { return 1; });
+            NetLobby.UpdatePlayers(2);
+            bool inFlight = server.Seen.WaitOne(2500);
+            Thread heartbeat = NetLobby.StopHeartbeat();
+            bool stopped = heartbeat != null && heartbeat.Join(1000);
+            server.Release.Set();
+            if (heartbeat != null && heartbeat.IsAlive) heartbeat.Join(2000);
+            check("Lobby heartbeat shutdown: stopping an in-flight heartbeat cancels it without renewing the retired lease",
+                inFlight && stopped && server.Registrations == 0
+                    && lease.Code == "ABC234" && lease.Token == "heartbeat-token",
+                "inFlight=" + inFlight + " stopped=" + stopped
+                    + " registrations=" + server.Registrations);
+        }
+    }
+
+    private static void PostedWorkCleanup(Action<string, bool, string> check)
+    {
+        int ran = 0;
+        Call("OpenPostedWork");
+        NetPatches.Post(delegate { Interlocked.Increment(ref ran); });
+        Call("ClosePostedWork");
+        NetPatches.Post(delegate { Interlocked.Increment(ref ran); });
+        Call("OpenPostedWork");
+        int nested = 0;
+        NetPatches.Post(delegate
+        {
+            Interlocked.Increment(ref ran);
+            NetPatches.Post(delegate { Interlocked.Increment(ref nested); });
+        });
+        Call("DrainMainThreadWork");
+        bool queueEmpty = ((Queue<Action>)typeof(NetPatches)
+            .GetField("_mainThreadWork", Hidden).GetValue(null)).Count == 0;
+
+        Call("OpenLobbyWorkGate");
+        Call("CloseLobbyWorkGate");
+        bool rejected = !(bool)Call("QueueLobbyWork",
+            new WaitCallback(delegate { Interlocked.Increment(ref ran); }));
+        Call("OpenLobbyWorkGate");
+        bool accepted = (bool)Call("QueueLobbyWork",
+            new WaitCallback(delegate { Interlocked.Increment(ref ran); }));
+        bool completed = WaitUntil(() => Volatile.Read(ref ran) == 2);
+
+        using (var rejectedRelease = new ManualResetEvent(false))
+        using (var acceptedRelease = new ManualResetEvent(false))
+        {
+            NetLobby.OpenBackgroundReleases();
+            NetLobby.CloseBackgroundReleases();
+            NetLobby.QueueBackgroundRelease(delegate { rejectedRelease.Set(); });
+            bool releaseRejected = !rejectedRelease.WaitOne(150);
+            NetLobby.OpenBackgroundReleases();
+            NetLobby.QueueBackgroundRelease(delegate { acceptedRelease.Set(); });
+            bool releaseAccepted = acceptedRelease.WaitOne(2000);
+
+            check("Lifecycle cleanup: unload drops queued main-thread work and rejects late background work",
+                ran == 2 && nested == 1 && queueEmpty && rejected && accepted && completed
+                    && releaseRejected && releaseAccepted,
+                "ran=" + ran + " nested=" + nested + " empty=" + queueEmpty + " rejected=" + rejected
+                    + " accepted=" + accepted + " completed=" + completed
+                    + " releaseRejected=" + releaseRejected
+                    + " releaseAccepted=" + releaseAccepted);
+        }
+    }
+
     public static void Run(Action<string, bool, string> check)
     {
+        RegressionLifecycle.OpenNetworkWork();
         TitleLobbyRegressionTests.Run(check);
         string oldPath = UnityEngine.Application.dataPath, oldPersistent = UnityEngine.Application.persistentDataPath;
         string directory = Path.Combine(Path.GetTempPath(), "ifz-lobby-journey-" + Guid.NewGuid().ToString("N"));
@@ -318,6 +410,8 @@ internal static class LobbyJourneyRegressionTests
             Set(typeof(NetPatches), "_hosting", false); Set(typeof(NetPatches), "_session", null);
             Set(typeof(NetPatches), "_reconnectAllowed", false);
             Latency(check);
+            HeartbeatShutdown(check);
+            PostedWorkCleanup(check);
             using (var socket = new TcpClient(AddressFamily.InterNetwork))
             using (var client = new NetSession(NetRole.Client, "early-eof") { Diagnostic = true })
             {
@@ -356,7 +450,7 @@ internal static class LobbyJourneyRegressionTests
                     if (operation == "unregister")
                     {
                         var leases = (List<NetLobby.Lease>)typeof(NetPatches).GetField("_lobbyLeases", Hidden).GetValue(null);
-                        leases.Add(new NetLobby.Lease(server.Url, "ABC234", "journey-token")); Call("LobbyUnregister");
+                        leases.Add(new NetLobby.Lease(server.Url, "ABC234", "journey-token")); Call("LobbyUnregister", false);
                     }
                     bool returnedBeforeResponse = !server.Release.WaitOne(0);
                     bool arrived = server.Seen.WaitOne(2000);
@@ -366,7 +460,7 @@ internal static class LobbyJourneyRegressionTests
                     if (cancel)
                     {
                         if (operation == "search") MenuInject.Hide();
-                        else Call("Leave", "left by player", true);
+                        else Call("Leave", "left by player", true, false);
                         if (operation == "search")
                             check("联机全流程：取消搜索后再次打开面板不会永远停在搜索中",
                                 !(bool)typeof(MenuInject).GetField("_searchPending", Hidden).GetValue(null),
@@ -414,7 +508,7 @@ internal static class LobbyJourneyRegressionTests
                     if (mode == "unregister")
                         check("联机全流程：关房确实注销远端租约",
                             WaitUntil(() => Volatile.Read(ref server.Deletes) > 0), "remote DELETE must finish after the local UI returns");
-                    Call("Leave", "lobby journey cleanup", true); Call("DrainMainThreadWork");
+                    Call("Leave", "lobby journey cleanup", true, false); Call("DrainMainThreadWork");
                     NetMenuConfig.RememberLobbyRoute("76561198000000123", "");
                 }
             }
@@ -453,7 +547,7 @@ internal static class LobbyJourneyRegressionTests
                     (string)posted["name"] == "host" && (int)posted["port"] == 7777 && posted["relay"] == null
                     && (string)posted["room_id"] == (string)typeof(NetPatches).GetField("_roomId", Hidden).GetValue(null)
                     && (string)posted["ip"] == (NetLobby.DialableIp(lan) ? lan : null), "POST body");
-                Call("Leave", "left by player", true);
+                Call("Leave", "left by player", true, false);
                 check("Lobby host: closing during partial registration removes both leases",
                     WaitUntil(() => fast.Deletes == 1 && slow.Deletes == 1), "fast=" + fast.Deletes + " slow=" + slow.Deletes);
                 var failed = new NetLobby.Lease { Url = fast.Url, Name = "host", Port = 7777 };
@@ -514,7 +608,7 @@ internal static class LobbyJourneyRegressionTests
                     secondInFlight && firstBeat && second.Beats == 0, "live=" + first.Beats + " held=" + second.Beats);
                 Thread previous = (Thread)typeof(NetLobby).GetField("_hbThread", Hidden).GetValue(null);
                 Stopwatch requestWatch = Stopwatch.StartNew();
-                Call("LobbyUnregister");
+                Call("LobbyUnregister", false);
                 requestWatch.Stop();
                 bool noEarlyDelete = first.Deletes == 0 && second.Deletes == 0;
                 NetLobby.StartHeartbeat(new List<NetLobby.Lease> {
@@ -585,7 +679,7 @@ internal static class LobbyJourneyRegressionTests
         }
         finally
         {
-            Call("Leave", "lobby journey cleanup", true); Call("DrainMainThreadWork");
+            Call("Leave", "lobby journey cleanup", true, false); Call("DrainMainThreadWork");
             foreach (var field in saved) field.Key.SetValue(null, field.Value);
             rooms.Clear(); rooms.AddRange(oldRooms); NetLobby.LastError = oldError; NetLobby.LastRoundTripMs = oldRtt;
             UnityEngine.Application.dataPath = oldPath; UnityEngine.Application.persistentDataPath = oldPersistent;

@@ -78,6 +78,10 @@ namespace IFZ.ModPack
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
         private static bool _applied;
         private static LoadSpeedSection _s;
+        private static readonly object LoadLifecycleGate = new object();
+        private static readonly HashSet<CancellationTokenSource> LoadLifetimes =
+            new HashSet<CancellationTokenSource>();
+        private static int _loadGeneration;
         private sealed class NativeFieldChange
         {
             public FieldInfo Field;
@@ -157,6 +161,7 @@ namespace IFZ.ModPack
 
         public static void RemoveAll()
         {
+            CancelLoads();
             try { Harmony.UnpatchAll(HarmonyId); }
             catch (Exception e) { ModPackLog.Warn("load-speed unpatch failed: " + e.Message); }
             RestoreNativeFields();
@@ -166,6 +171,49 @@ namespace IFZ.ModPack
             _pickerReady = false;
             _throttleField = null;
             _statsThrottleField = null;
+        }
+
+        private static void CancelLoads()
+        {
+            CancellationTokenSource[] cancels;
+            lock (LoadLifecycleGate)
+            {
+                Interlocked.Increment(ref _loadGeneration);
+                cancels = new CancellationTokenSource[LoadLifetimes.Count];
+                LoadLifetimes.CopyTo(cancels);
+                LoadLifetimes.Clear();
+            }
+            for (int i = 0; i < cancels.Length; i++)
+                try { cancels[i].Cancel(); }
+                catch (ObjectDisposedException) { }
+        }
+
+        private static CancellationTokenSource BeginLoad(CancellationToken nativeToken,
+                                                         out int generation)
+        {
+            CancellationTokenSource lifetime = CancellationTokenSource.CreateLinkedTokenSource(nativeToken);
+            bool current;
+            lock (LoadLifecycleGate)
+            {
+                generation = Volatile.Read(ref _loadGeneration);
+                current = generation == _loadGeneration;
+                if (current) LoadLifetimes.Add(lifetime);
+            }
+            if (!current) lifetime.Cancel();
+            return lifetime;
+        }
+
+        private static void EndLoad(CancellationTokenSource lifetime)
+        {
+            lock (LoadLifecycleGate) LoadLifetimes.Remove(lifetime);
+            lifetime.Dispose();
+        }
+
+        private static void RequireCurrentLoad(int generation, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (generation != Volatile.Read(ref _loadGeneration))
+                throw new OperationCanceledException(token);
         }
 
         // ---- hook 3: city picker / map download throttle -------------------------
@@ -593,8 +641,10 @@ namespace IFZ.ModPack
             // The task mirrors vanilla completion semantics (true / false-on-failed-tile) and
             // never faults - see the class doc. Anything a fault would have carried is turned
             // into vanilla's own failure outcome inside LoadAllTiles.
-            __result = LoadAllTiles(__instance, tileList, tileGrid, cacheParameters, token,
-                reassignID, progressUpdated);
+            int generation;
+            CancellationTokenSource lifetime = BeginLoad(token, out generation);
+            __result = LoadAllTiles(__instance, tileList, tileGrid, cacheParameters, lifetime,
+                generation, reassignID, progressUpdated);
             return false;
         }
 
@@ -633,11 +683,13 @@ namespace IFZ.ModPack
         }
 
         private static async Task<bool> LoadAllTiles(object instance, List<object> tileList,
-            object tileGrid, object cacheParameters, CancellationToken token, bool reassignID,
-            object progressUpdated)
+            object tileGrid, object cacheParameters, CancellationTokenSource lifetime,
+            int generation, bool reassignID, object progressUpdated)
         {
+            CancellationToken token = lifetime.Token;
             try
             {
+                RequireCurrentLoad(generation, token);
                 int total = tileList.Count;
                 if (total == 0) return true;   // vanilla: the foreach never runs
 
@@ -656,14 +708,14 @@ namespace IFZ.ModPack
                 {
                     if (j % readWindow == 0)
                     {
-                        token.ThrowIfCancellationRequested();
+                        RequireCurrentLoad(generation, token);
                         int count = Math.Min(readWindow, total - j);
                         var reads = new Task<TileBlob>[count];
                         for (int i = 0; i < count; i++)
                             reads[i] = ReadTile(cacheParameters, TileName(tileList[j + i]), token);
                         blobs = await Task.WhenAll(reads);
                     }
-                    token.ThrowIfCancellationRequested();
+                    RequireCurrentLoad(generation, token);
                     TileBlob blob = blobs[j % readWindow];
                     blobs[j % readWindow] = null;
                     object dataTile = null;
@@ -707,19 +759,25 @@ namespace IFZ.ModPack
 
                 // Vanilla's second loop: Add() runs only after every tile has loaded, so a
                 // failed load leaves the map data untouched (nothing half-added).
-                token.ThrowIfCancellationRequested();
+                RequireCurrentLoad(generation, token);
                 foreach (object dataTile in dataTiles)
+                {
+                    RequireCurrentLoad(generation, token);
                     _add.Invoke(instance, new object[] { dataTile });
+                }
                 return true;
             }
+            catch (OperationCanceledException) { return false; }
             catch (Exception e)
             {
                 // Absolute invariant: this task completes the way vanilla completes - `false`
                 // on failure, never a faulted task (a faulted task is what stalled the game
                 // on 2026-11-14).
-                ModPackLog.Warn("load-speed parallel load failed: " + e.Message);
+                if (generation == Volatile.Read(ref _loadGeneration) && !token.IsCancellationRequested)
+                    ModPackLog.Warn("load-speed parallel load failed: " + e.Message);
                 return false;
             }
+            finally { EndLoad(lifetime); }
         }
 
         /// <summary>
@@ -768,6 +826,7 @@ namespace IFZ.ModPack
                 byte[] data = await diskTask;
                 return new TileBlob { Data = data, UseJson = useJson, Name = tileName };
             }
+            catch (OperationCanceledException) { throw; }
             catch (Exception)
             {
                 return null;   // vanilla per-tile catch: a failed read is a null tile

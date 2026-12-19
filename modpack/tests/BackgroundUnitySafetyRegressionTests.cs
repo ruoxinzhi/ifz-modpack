@@ -23,8 +23,11 @@ internal static class BackgroundUnitySafetyRegressionTests
     {
         LoggerLifetime(check);
         DiscoveryLifetime(check);
+        LobbyServerRefreshLifetime(check);
+        TransportShutdownLifetime(check);
         ManagedClockAndTelemetryStorage(check);
         TelemetryBatchRecovery(check);
+        TelemetryShutdownSealsQueue(check);
     }
 
     private static void LoggerLifetime(Action<string, bool, string> check)
@@ -206,6 +209,101 @@ internal static class BackgroundUnitySafetyRegressionTests
         }
     }
 
+    private static void LobbyServerRefreshLifetime(Action<string, bool, string> check)
+    {
+        var saved = new Dictionary<FieldInfo, object>();
+        foreach (FieldInfo field in typeof(NetServers).GetFields(Private))
+            if (!field.IsLiteral && !field.IsInitOnly) saved[field] = field.GetValue(null);
+        try
+        {
+            NetServers.Shutdown();
+            FieldInfo closed = typeof(NetServers).GetField("_closed", Private);
+            FieldInfo refreshing = typeof(NetServers).GetField("_refreshing", Private);
+            FieldInfo lastTry = typeof(NetServers).GetField("_lastTry", Private);
+            NetServers.Resolve(null);
+            bool stopped = closed != null && (bool)closed.GetValue(null)
+                && refreshing != null && !(bool)refreshing.GetValue(null)
+                && lastTry != null && (long)lastTry.GetValue(null) == 0;
+
+            NetServers.Reset();
+            bool reopened = closed != null && !(bool)closed.GetValue(null);
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var known = new List<string> { "http://host.noblehost.cc:30811" };
+            typeof(NetServers).GetField("_known", Private).SetValue(null, known);
+            typeof(NetServers).GetField("_knownAt", Private).SetValue(null, now);
+            typeof(NetServers).GetField("_lastTry", Private).SetValue(null, now);
+            List<string> answer = NetServers.Resolve(null);
+            check("Lobby server list: shutdown cancels refreshes and Reset reopens the cached resolver",
+                stopped && reopened && answer.Count == 1 && answer[0] == known[0]
+                    && refreshing != null && !(bool)refreshing.GetValue(null),
+                "stopped=" + stopped + " reopened=" + reopened + " answer=" + answer.Count);
+        }
+        finally
+        {
+            foreach (KeyValuePair<FieldInfo, object> item in saved)
+                item.Key.SetValue(null, item.Value);
+        }
+    }
+
+    private static void TransportShutdownLifetime(Action<string, bool, string> check)
+    {
+        TcpListener probe = new TcpListener(IPAddress.Any, 0);
+        int port;
+        try
+        {
+            probe.Start();
+            port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        }
+        finally { probe.Stop(); }
+
+        NetLink pending = NetLink.Listen(port);
+        FieldInfo pendingListener = typeof(NetLink).GetField("_pendingListener",
+            BindingFlags.NonPublic | BindingFlags.Instance);
+        TcpListener listener = null;
+        bool bound = WaitUntil(delegate
+        {
+            listener = pendingListener == null ? null : pendingListener.GetValue(pending) as TcpListener;
+            return ListenerIsBound(listener);
+        });
+        var linkWait = System.Diagnostics.Stopwatch.StartNew();
+        pending.DisposeImmediate();
+        long linkElapsed = linkWait.ElapsedMilliseconds;
+        bool listenerStopped = listener != null && !ListenerIsBound(listener);
+
+        TcpClient accepted = null;
+        NetServer.Stop(0);
+        bool serverStarted = NetServer.Start(0);
+        try
+        {
+            accepted = new TcpClient();
+            accepted.Connect(IPAddress.Loopback, NetServer.Port);
+            bool queued = WaitUntil(() => NetServer.PendingCount > 0);
+            var serverWait = System.Diagnostics.Stopwatch.StartNew();
+            NetServer.Stop(0);
+            long serverElapsed = serverWait.ElapsedMilliseconds;
+            bool loopRetired = WaitUntil(() => NetServer.AcceptLoopCount == 0);
+            check("Shutdown transports: pending TCP listener and accept worker close without waiting",
+                bound && listenerStopped && linkElapsed < 500
+                    && serverStarted && queued && !NetServer.Running
+                    && NetServer.PendingCount == 0 && loopRetired && serverElapsed < 500,
+                "listener=" + bound + "/" + listenerStopped + " linkMs=" + linkElapsed
+                    + " server=" + serverStarted + "/" + queued + "/" + loopRetired
+                    + " serverMs=" + serverElapsed);
+        }
+        finally
+        {
+            NetServer.Stop(0);
+            if (accepted != null) accepted.Close();
+        }
+    }
+
+    private static bool ListenerIsBound(TcpListener listener)
+    {
+        if (listener == null) return false;
+        try { return listener.Server.IsBound; }
+        catch (ObjectDisposedException) { return false; }
+    }
+
     private static object TelemetryField(string name)
     {
         FieldInfo field = typeof(Telemetry).GetField(name, Private);
@@ -239,7 +337,21 @@ internal static class BackgroundUnitySafetyRegressionTests
     private static bool WaitForTelemetryPersistence()
     {
         FieldInfo disk = typeof(Telemetry).GetField("_diskBusy", Private);
-        return disk == null || WaitUntil(() => !(bool)disk.GetValue(null));
+        FieldInfo upload = typeof(Telemetry).GetField("_uploadThread", Private);
+        FieldInfo shutdownSnapshot = typeof(Telemetry).GetField("_shutdownSnapshotBusy", Private);
+        return disk == null && upload == null && shutdownSnapshot == null
+            || WaitUntil(() => (disk == null || !(bool)disk.GetValue(null))
+                && (upload == null || upload.GetValue(null) == null)
+                && (shutdownSnapshot == null || !(bool)shutdownSnapshot.GetValue(null)));
+    }
+
+    private static bool WaitForTelemetryDiskPersistence()
+    {
+        FieldInfo disk = typeof(Telemetry).GetField("_diskBusy", Private);
+        FieldInfo shutdownSnapshot = typeof(Telemetry).GetField("_shutdownSnapshotBusy", Private);
+        return disk == null && shutdownSnapshot == null
+            || WaitUntil(() => (disk == null || !(bool)disk.GetValue(null))
+                && (shutdownSnapshot == null || !(bool)shutdownSnapshot.GetValue(null)));
     }
 
     private static void TelemetryBatchRecovery(Action<string, bool, string> check)
@@ -315,7 +427,9 @@ internal static class BackgroundUnitySafetyRegressionTests
                 Telemetry.Flush(true);
                 Telemetry.Shutdown();
                 Telemetry.Shutdown();
-                bool shutdownPersisted = WaitForTelemetryPersistence();
+                // The upload response is still deliberately held. Shutdown durability
+                // must be observable without waiting for that request to finish.
+                bool shutdownPersisted = WaitForTelemetryDiskPersistence();
                 string before = File.Exists(pending) ? File.ReadAllText(pending) : "";
                 bool persisted = before.Contains(active) && before.Contains(waiting);
                 server.Release();
@@ -364,6 +478,85 @@ internal static class BackgroundUnitySafetyRegressionTests
             }
             endpoints.Clear(); endpoints.AddRange(oldEndpoints);
             foreach (KeyValuePair<string, object> item in saved) SetTelemetryField(item.Key, item.Value);
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    private static void TelemetryShutdownSealsQueue(Action<string, bool, string> check)
+    {
+        string root = Path.Combine(Path.GetTempPath(),
+            "ifz-telemetry-sealed-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var saved = new Dictionary<string, object>();
+        foreach (string name in new[] { "_booted", "_enabled", "_busy", "_diskBusy",
+            "_diskThread", "_persistRequested", "_flushRequested", "_forceRequested",
+            "_shuttingDown", "_inFlight", "_storageDirectory", "_retryPending",
+            "_retryStep", "_nextRetry" })
+            if (typeof(Telemetry).GetField(name, Private) != null) saved[name] = TelemetryField(name);
+        var queue = (List<JObject>)TelemetryField("Queue");
+        var oldQueue = new List<JObject>(queue);
+        var endpoints = (List<string>)TelemetryField("Endpoints");
+        var oldEndpoints = new List<string>(endpoints);
+        var written = TelemetryField("LocallyWritten") as HashSet<JObject>;
+        var oldWritten = written == null ? null : new List<JObject>(written);
+        var pendingLocal = TelemetryField("PendingLocal") as List<JObject>;
+        var oldPendingLocal = pendingLocal == null ? null : new List<JObject>(pendingLocal);
+        try
+        {
+            WaitForTelemetryPersistence();
+            queue.Clear(); endpoints.Clear();
+            if (written != null) written.Clear();
+            if (pendingLocal != null) pendingLocal.Clear();
+            SetTelemetryField("_booted", true);
+            SetTelemetryField("_enabled", false);
+            SetTelemetryField("_busy", false);
+            SetTelemetryField("_diskBusy", false);
+            SetTelemetryField("_diskThread", null);
+            SetTelemetryField("_persistRequested", false);
+            SetTelemetryField("_flushRequested", false);
+            SetTelemetryField("_forceRequested", false);
+            SetTelemetryField("_shuttingDown", false);
+            SetTelemetryField("_inFlight", null);
+            SetTelemetryField("_storageDirectory", root);
+            SetTelemetryField("_retryPending", false);
+            SetTelemetryField("_retryStep", 0);
+            SetTelemetryField("_nextRetry", 0f);
+
+            Telemetry.Shutdown();
+            bool stopped = WaitForTelemetryPersistence();
+            queue.Clear();
+            if (pendingLocal != null) pendingLocal.Clear();
+            string marker = "after-shutdown-" + Guid.NewGuid().ToString("N");
+            Telemetry.Event("shutdown-regression", marker);
+            Telemetry.Warn("shutdown-regression", marker);
+            Telemetry.Error("shutdown-regression", marker,
+                new InvalidOperationException(marker));
+            Telemetry.Flush(true);
+            bool stayedIdle = WaitUntil(() => !(bool)TelemetryField("_diskBusy"));
+            check("Telemetry shutdown: late events, errors and flushes cannot reopen the queue or disk worker",
+                stopped && stayedIdle && queue.Count == 0
+                    && !(bool)TelemetryField("_persistRequested")
+                    && !(bool)TelemetryField("_flushRequested"),
+                "queued=" + queue.Count + " busy=" + TelemetryField("_diskBusy")
+                    + " persist=" + TelemetryField("_persistRequested"));
+        }
+        finally
+        {
+            WaitForTelemetryPersistence();
+            queue.Clear(); queue.AddRange(oldQueue);
+            endpoints.Clear(); endpoints.AddRange(oldEndpoints);
+            if (written != null)
+            {
+                written.Clear();
+                if (oldWritten != null) foreach (JObject item in oldWritten) written.Add(item);
+            }
+            if (pendingLocal != null)
+            {
+                pendingLocal.Clear();
+                if (oldPendingLocal != null) pendingLocal.AddRange(oldPendingLocal);
+            }
+            foreach (KeyValuePair<string, object> item in saved)
+                SetTelemetryField(item.Key, item.Value);
             if (Directory.Exists(root)) Directory.Delete(root, true);
         }
     }

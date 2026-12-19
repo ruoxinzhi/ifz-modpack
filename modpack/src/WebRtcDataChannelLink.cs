@@ -86,11 +86,14 @@ namespace IFZ.ModPack
         private volatile string _candidateType;
         private readonly Queue<Incoming> _incoming = new Queue<Incoming>();
         private readonly Queue<Outgoing> _outgoing = new Queue<Outgoing>();
+        private readonly Queue<Outgoing> _urgentOutgoing = new Queue<Outgoing>();
         private readonly Dictionary<byte, Assembly> _assemblies = new Dictionary<byte, Assembly>();
         private readonly ConcurrentQueue<NetMessage> _inbox = new ConcurrentQueue<NetMessage>();
         private readonly ConcurrentDictionary<ushort, long> _pings =
             new ConcurrentDictionary<ushort, long>();
         private readonly object _gate = new object();
+        private readonly object _nativeGate = new object();
+        private readonly byte[] _sendPacket;
         private int _pendingIncomingBytes;
         private int _assemblyBytes;
         private int _bufferedBytes;
@@ -123,6 +126,7 @@ namespace IFZ.ModPack
             _epoch = epoch;
             _candidateType = NormalizeCandidateType(candidateType);
             _chunkPayloadBytes = Math.Min(MaxChunkPayloadBytes, channel.MaxMessageSize - ChunkHeader);
+            _sendPacket = _chunkPayloadBytes > 0 ? new byte[ChunkHeader + _chunkPayloadBytes] : null;
             if (_chunkPayloadBytes <= 0)
             {
                 _lastError = "WebRTC channel message size is too small";
@@ -162,11 +166,15 @@ namespace IFZ.ModPack
         {
             get
             {
-                return !_closed && Volatile.Read(ref _closing) == 0 && _channel.IsOpen;
+                lock (_gate)
+                    if (_closed || Volatile.Read(ref _closing) != 0
+                        || Volatile.Read(ref _disposed) != 0) return false;
+                try { return _channel.IsOpen; }
+                catch (Exception) { return false; }
             }
         }
         public bool HasPendingMessages { get { return !_inbox.IsEmpty || HasCompletedAssembly(); } }
-        public int PendingFrameCount { get { lock (_gate) return _outgoing.Count; } }
+        public int PendingFrameCount { get { lock (_gate) return _outgoing.Count + _urgentOutgoing.Count; } }
         public int ReceiveRevision { get { return Volatile.Read(ref _receiveRevision); } }
         int INetReceiveProgress.ReceiveRevision { get { return ReceiveRevision; } }
 
@@ -220,7 +228,7 @@ namespace IFZ.ModPack
                             MarkClosedLocked("WebRTC send frame has too many chunks", true);
                         else
                         {
-                            bool overflow = _outgoing.Count >= MaxQueuedFrames
+                            bool overflow = _outgoing.Count + _urgentOutgoing.Count >= MaxQueuedFrames
                                 || (_queuedSendBytes > 0 && frameBytes > MaxQueuedBytes - _queuedSendBytes);
                             if (overflow)
                             {
@@ -235,14 +243,16 @@ namespace IFZ.ModPack
                                     id = _nextStreamId++;
                                     if (_nextStreamId == 0) _nextStreamId = 1;
                                 } while (_assemblies.ContainsKey(id));
-                                _outgoing.Enqueue(new Outgoing
+                                Outgoing queued = new Outgoing
                                 {
                                     Message = message,
                                     StreamId = id,
                                     Index = 0,
                                     Chunks = (int)chunksLong,
                                     FrameBytes = frameBytes
-                                });
+                                };
+                                if (IsControlMessage(message.Type)) _urgentOutgoing.Enqueue(queued);
+                                else _outgoing.Enqueue(queued);
                                 _queuedSendBytes += frameBytes;
                                 accepted = true;
                             }
@@ -254,64 +264,94 @@ namespace IFZ.ModPack
             return accepted;
         }
 
+        private static bool IsControlMessage(byte type)
+        {
+            return type == NetMsg.Hello || type == NetMsg.Welcome
+                || type == NetMsg.IdentityChallenge || type == NetMsg.IdentityProof
+                || type == NetMsg.Command || type == NetMsg.CmdResult
+                || type == NetMsg.Chat || type == NetMsg.ChatReceipt
+                || type == NetMsg.Ping || type == NetMsg.Pong
+                || type == NetMsg.Bye || type == NetMsg.SaveNotice
+                || type == NetMsg.WorldReady;
+        }
+
         private void FlushOutgoing()
         {
             int chunks = 0;
             while (chunks < MaxChunksPerTick)
             {
-                Outgoing frame;
-                byte[] packet;
-                lock (_gate)
+                Outgoing frame = null;
+                Queue<Outgoing> queue = null;
+                byte[] packet = null;
+                int packetLength = 0;
+                bool sent = false;
+                string sendError = null;
+                lock (_nativeGate)
                 {
-                    if (_closed || _outgoing.Count == 0 || !_channel.IsOpen) return;
-                    if (_channel.BufferedAmount >= 512 * 1024) return;
-                    frame = _outgoing.Peek();
-                    int offset = frame.Index * _chunkPayloadBytes;
-                    int payloadLength = frame.FrameBytes - 1;
-                    int take = Math.Min(_chunkPayloadBytes, frame.FrameBytes - offset);
-                    packet = new byte[ChunkHeader + take];
-                    packet[0] = frame.StreamId;
-                    packet[1] = (byte)(frame.Index >> 8);
-                    packet[2] = (byte)frame.Index;
-                    packet[3] = (byte)(frame.Chunks >> 8);
-                    packet[4] = (byte)frame.Chunks;
-                    for (int i = 0; i < 8; i++)
-                        packet[ChunkHeader - 8 + i] = (byte)(_epoch >> ((7 - i) * 8));
-                    if (offset == 0)
+                    bool open = false;
+                    int buffered = 0;
+                    try
                     {
-                        packet[ChunkHeader] = messageType(frame.Message);
-                        int copy = Math.Min(take - 1, payloadLength);
-                        if (copy > 0)
-                            Buffer.BlockCopy(frame.Message.Payload, 0, packet, ChunkHeader + 1, copy);
+                        open = _channel.IsOpen;
+                        if (open) buffered = _channel.BufferedAmount;
                     }
-                    else
+                    catch (Exception e) { sendError = "WebRTC status: " + e.Message; }
+                    if (sendError == null && (!open || buffered >= 512 * 1024)) return;
+                    if (sendError == null)
                     {
-                        int copy = Math.Min(take, payloadLength - (offset - 1));
-                        if (copy > 0)
-                            Buffer.BlockCopy(frame.Message.Payload, offset - 1,
-                                packet, ChunkHeader, copy);
+                        lock (_gate)
+                        {
+                            if (_closed || _sendPacket == null) return;
+                            queue = _urgentOutgoing.Count > 0 ? _urgentOutgoing : _outgoing;
+                            if (queue.Count == 0) return;
+                            frame = queue.Peek();
+                            int offset = frame.Index * _chunkPayloadBytes;
+                            int payloadLength = frame.FrameBytes - 1;
+                            int take = Math.Min(_chunkPayloadBytes, frame.FrameBytes - offset);
+                            packetLength = ChunkHeader + take;
+                            packet = _sendPacket;
+                            packet[0] = frame.StreamId;
+                            packet[1] = (byte)(frame.Index >> 8);
+                            packet[2] = (byte)frame.Index;
+                            packet[3] = (byte)(frame.Chunks >> 8);
+                            packet[4] = (byte)frame.Chunks;
+                            for (int i = 0; i < 8; i++)
+                                packet[ChunkHeader - 8 + i] = (byte)(_epoch >> ((7 - i) * 8));
+                            if (offset == 0)
+                            {
+                                packet[ChunkHeader] = messageType(frame.Message);
+                                int copy = Math.Min(take - 1, payloadLength);
+                                if (copy > 0)
+                                    Buffer.BlockCopy(frame.Message.Payload, 0, packet, ChunkHeader + 1, copy);
+                            }
+                            else
+                            {
+                                int copy = Math.Min(take, payloadLength - (offset - 1));
+                                if (copy > 0)
+                                    Buffer.BlockCopy(frame.Message.Payload, offset - 1,
+                                        packet, ChunkHeader, copy);
+                            }
+                        }
+                        if (packet != null)
+                            try { sent = _channel.TrySend(packet, 0, packetLength); }
+                            catch (Exception e) { sendError = "WebRTC send: " + e.Message; }
                     }
+                    if (sendError == null && sent)
+                        lock (_gate)
+                        {
+                            if (_closed || queue.Count == 0) return;
+                            Outgoing current = queue.Peek();
+                            if (!ReferenceEquals(current, frame)) return;
+                            if (++frame.Index >= frame.Chunks)
+                            {
+                                queue.Dequeue();
+                                _queuedSendBytes -= frame.FrameBytes;
+                            }
+                        }
                 }
-
-                bool sent;
-                try { sent = _channel.TrySend(packet, 0, packet.Length); }
-                catch (Exception e)
-                {
-                    MarkClosed("WebRTC send: " + e.Message, true);
-                    return;
-                }
+                if (sendError != null) { MarkClosed(sendError, true); return; }
                 if (!sent) return;
                 chunks++;
-
-                lock (_gate)
-                {
-                    if (_closed || _outgoing.Count == 0) return;
-                    Outgoing current = _outgoing.Peek();
-                    if (!ReferenceEquals(current, frame)) return;
-                    if (++frame.Index < frame.Chunks) continue;
-                    _outgoing.Dequeue();
-                    _queuedSendBytes -= frame.FrameBytes;
-                }
             }
         }
 
@@ -351,9 +391,14 @@ namespace IFZ.ModPack
 
         public void Tick(float unscaledDt)
         {
-            if (_closed) return;
+            if (_closed || Volatile.Read(ref _disposed) != 0) return;
             IWebRtcDataChannelPump pump = _channel as IWebRtcDataChannelPump;
-            if (pump != null) pump.Tick();
+            if (pump != null)
+                lock (_nativeGate)
+                {
+                    if (_closed || Volatile.Read(ref _disposed) != 0) return;
+                    pump.Tick();
+                }
             if (_closed) return;
             DrainIncoming();
             if (_closed) return;
@@ -593,9 +638,13 @@ namespace IFZ.ModPack
 
         public void Abort(string reason)
         {
-            if (Volatile.Read(ref _disposed) != 0 || _closed) return;
+            if (Volatile.Read(ref _disposed) != 0) return;
             MarkClosed(reason ?? "WebRTC transport aborted", true);
-            try { _channel.Close(); } catch (Exception) { }
+            lock (_nativeGate)
+            {
+                if (Volatile.Read(ref _disposed) != 0) return;
+                try { _channel.Close(); } catch (Exception) { }
+            }
         }
 
         /// <summary>
@@ -610,6 +659,7 @@ namespace IFZ.ModPack
             bool hasBye = false;
             lock (_gate)
             {
+                if (Volatile.Read(ref _disposed) != 0) return;
                 if (_closed)
                 {
                     // Fall through to immediate disposal outside the lock.
@@ -619,11 +669,14 @@ namespace IFZ.ModPack
                     Outgoing bye = null;
                     foreach (Outgoing frame in _outgoing)
                         if (frame.Message != null && frame.Message.Type == NetMsg.Bye) bye = frame;
+                    foreach (Outgoing frame in _urgentOutgoing)
+                        if (frame.Message != null && frame.Message.Type == NetMsg.Bye) bye = frame;
                     _outgoing.Clear();
+                    _urgentOutgoing.Clear();
                     _queuedSendBytes = 0;
                     if (bye != null)
                     {
-                        _outgoing.Enqueue(bye);
+                        _urgentOutgoing.Enqueue(bye);
                         _queuedSendBytes = bye.FrameBytes;
                         hasBye = true;
                     }
@@ -641,12 +694,30 @@ namespace IFZ.ModPack
             // A control frame is small enough for this first pass in normal operation.
             // A bounded timer finishes larger/backpressured queues without blocking Unity.
             FlushOutgoing();
+            bool disposeNow = false;
             lock (_gate)
             {
-                if (!_closed && _outgoing.Count == 0)
-                    _closeFlushSentAt = Stopwatch.GetTimestamp();
-                _closeTimer = new Timer(ContinueCloseAfterFlush, null,
-                    CloseFlushPollMs, CloseFlushPollMs);
+                if (Volatile.Read(ref _disposed) != 0) return;
+                if (_closed)
+                {
+                    disposeNow = true;
+                }
+                else
+                {
+                    if (_outgoing.Count == 0 && _urgentOutgoing.Count == 0)
+                        _closeFlushSentAt = Stopwatch.GetTimestamp();
+                    try
+                    {
+                        _closeTimer = new Timer(ContinueCloseAfterFlush, null,
+                            CloseFlushPollMs, CloseFlushPollMs);
+                    }
+                    catch (Exception) { disposeNow = true; }
+                }
+            }
+            if (disposeNow)
+            {
+                Dispose();
+                return;
             }
         }
 
@@ -663,7 +734,7 @@ namespace IFZ.ModPack
                 {
                     dispose = true;
                 }
-                else if (_outgoing.Count == 0)
+                else if (_outgoing.Count == 0 && _urgentOutgoing.Count == 0)
                 {
                     if (_closeFlushSentAt == 0L)
                         _closeFlushSentAt = now;
@@ -712,6 +783,7 @@ namespace IFZ.ModPack
             _lastError = reason ?? "WebRTC link closed";
             _dropNotified = false;
             _outgoing.Clear();
+            _urgentOutgoing.Clear();
             _queuedSendBytes = 0;
             _assemblies.Clear();
             _assemblyBytes = 0;
@@ -739,15 +811,9 @@ namespace IFZ.ModPack
             {
                 closeTimer = _closeTimer;
                 _closeTimer = null;
-            }
-            if (closeTimer != null) closeTimer.Dispose();
-            _channel.Message -= OnChannelMessage;
-            _channel.ClosedEvent -= OnChannelClosed;
-            Action<string> handler;
-            lock (_gate)
-            {
                 _closed = true;
                 _outgoing.Clear();
+                _urgentOutgoing.Clear();
                 _queuedSendBytes = 0;
                 _assemblies.Clear();
                 _assemblyBytes = 0;
@@ -758,11 +824,16 @@ namespace IFZ.ModPack
                 _queuedMessages = 0;
                 _queuedMessageBytes = 0;
                 _bufferedBytes = 0;
-                handler = _onDropped;
                 _onDropped = null;
             }
-            try { _channel.Close(); } catch (Exception) { }
-            try { _channel.Dispose(); } catch (Exception) { }
+            try { _channel.Message -= OnChannelMessage; } catch (Exception) { }
+            try { _channel.ClosedEvent -= OnChannelClosed; } catch (Exception) { }
+            lock (_nativeGate)
+            {
+                try { _channel.Close(); } catch (Exception) { }
+                try { _channel.Dispose(); } catch (Exception) { }
+            }
+            if (closeTimer != null) closeTimer.Dispose();
             Action<WebRtcDataChannelLink> released = Released;
             if (released != null)
                 try { released(this); }

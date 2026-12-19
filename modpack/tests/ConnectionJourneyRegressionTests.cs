@@ -34,6 +34,7 @@ internal static class ConnectionJourneyRegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
+        RegressionLifecycle.OpenNetworkWork();
         string oldPath = UnityEngine.Application.dataPath, oldPersistent = UnityEngine.Application.persistentDataPath;
         string directory = Path.Combine(Path.GetTempPath(), "ifz-connect-journey-" + Guid.NewGuid().ToString("N"));
         var saved = new Dictionary<FieldInfo, object>();
@@ -47,7 +48,7 @@ internal static class ConnectionJourneyRegressionTests
             Directory.CreateDirectory(UnityEngine.Application.dataPath);
             Set("_session", null); Set("_hosting", false); Set("_reconnectAllowed", false);
             Set("_s", new MultiplayerSection { PlayerName = "旅途玩家" });
-            NetPatches.RequestSession("host"); Call("Leave", "left by player", true);
+            NetPatches.RequestSession("host"); Call("Leave", "left by player", true, false);
             check("联机全流程：尚未进图时取消开房不会在下一次进图偷偷开房",
                 NetPatches.PendingSession == null, "cancel must also clear requests that have no socket yet");
             using (var pending = new NetSession(NetRole.Client, "journey"))
@@ -56,7 +57,7 @@ internal static class ConnectionJourneyRegressionTests
                 check("联机全流程：异步连接准备期间可见取消入口且不提前取得世界权限",
                     NetPatches.ConnectionPending && !NetPatches.SessionActive,
                     "the joining UI must track pending work independently of gameplay authority");
-                Call("Leave", "left by player", true);
+                Call("Leave", "left by player", true, false);
                 check("联机全流程：取消准备中的加入后恢复未联机状态",
                     !NetPatches.ConnectionPending && !NetPatches.SessionActive, "the pending session cannot survive cancellation");
             }
@@ -136,7 +137,7 @@ internal static class ConnectionJourneyRegressionTests
             check("联机全流程：Steam不可用时Steam号不会被当作TCP主机地址",
                 typeof(NetPatches).GetField("_session", Hidden).GetValue(null) == null,
                 "an unavailable Steam route must offer relay instead of dialing a numeric DNS name");
-            Call("Leave", "left by player", true);
+            Call("Leave", "left by player", true, false);
 
             var resumeLink = new Link();
             using (var guest = new NetSession(NetRole.Client, "journey") { Diagnostic = true })
@@ -158,7 +159,7 @@ internal static class ConnectionJourneyRegressionTests
                     && !(bool)typeof(NetPatches).GetField("_reconnectAllowed", Hidden).GetValue(null),
                     "handshakeWait=" + waitsForWorld + " baselineWait=" + waitsForBaseline);
             }
-            Call("Leave", "left by player", true);
+            Call("Leave", "left by player", true, false);
             var kickedLink = new Link();
             using (var guest = new NetSession(NetRole.Client, "journey") { Diagnostic = true })
             {
@@ -179,7 +180,7 @@ internal static class ConnectionJourneyRegressionTests
         finally
         {
             Commands.MenuConsoleCommandsHandler.ThrowOnLoad = false;
-            Call("Leave", "journey test cleanup", true); Call("DrainMainThreadWork");
+            Call("Leave", "journey test cleanup", true, false); Call("DrainMainThreadWork");
             NetAdmin.Reset();
             foreach (string key in oldBans)
                 if (key.StartsWith("steam:")) NetAdmin.Ban(key.Substring(6), ""); else NetAdmin.Ban("", key.Substring(5));

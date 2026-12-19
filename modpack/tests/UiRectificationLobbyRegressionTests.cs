@@ -125,6 +125,7 @@ internal static class UiRectificationLobbyRegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
+        RegressionLifecycle.OpenNetworkWork();
         Type[] types = { Menu, typeof(NetPatches), typeof(NetServers), typeof(NetMenus), typeof(NativeMount), typeof(NetMenuConfig) };
         var saved = types.SelectMany(type => type.GetFields(Hidden | BindingFlags.Public))
             .Where(field => !field.IsLiteral && !field.IsInitOnly).ToDictionary(field => field, field => field.GetValue(null));

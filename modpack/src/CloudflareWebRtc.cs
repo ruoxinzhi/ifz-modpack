@@ -41,10 +41,13 @@ namespace IFZ.ModPack
         private readonly bool _turnUnavailable;
         private readonly LibDataChannelPeer _peer;
         private readonly object _gate = new object();
+        private readonly object _eventGate = new object();
+        [ThreadStatic] private static int s_callbackDepth;
         private volatile LibDataChannelDataChannel _channel;
         private volatile WebRtcDataChannelLink _link;
         private Thread _pump;
-        private volatile bool _disposed;
+        private int _disposed;
+        private int _eventCallbacks;
         private volatile bool _readyDelivered;
         private int _failed;
         private int _started;
@@ -55,6 +58,7 @@ namespace IFZ.ModPack
         private const long DisconnectGraceMs = 5000;
         private const long NegotiationTimeoutMs = 25000;
         private const long PathRefreshMs = 1000;
+        private const int ShutdownWaitMs = 500;
 
         public event Action<CloudflareWebRtcConnection, WebRtcDataChannelLink> Ready;
         public event Action<CloudflareWebRtcConnection, string> Failed;
@@ -96,33 +100,55 @@ namespace IFZ.ModPack
 
         public void StartPump()
         {
-            if (_disposed || Interlocked.Exchange(ref _started, 1) != 0) return;
-            _pump.Start();
+            lock (_gate)
+            {
+                if (Volatile.Read(ref _disposed) != 0 || _started != 0) return;
+                _started = 1;
+                try { _pump.Start(); }
+                catch
+                {
+                    _started = 0;
+                    throw;
+                }
+            }
         }
 
         public void AcceptOffer(string sdp)
         {
             if (_host) throw new InvalidOperationException("host does not accept an offer");
-            _peer.SetRemoteDescription("offer", sdp);
-            _peer.SetLocalDescription("answer");
+            lock (_gate)
+            {
+                if (Volatile.Read(ref _disposed) != 0) throw new ObjectDisposedException("CloudflareWebRtcConnection");
+                _peer.SetRemoteDescription("offer", sdp);
+                _peer.SetLocalDescription("answer");
+            }
         }
 
         public void AcceptAnswer(string sdp)
         {
             if (!_host) throw new InvalidOperationException("guest does not accept an answer");
-            _peer.SetRemoteDescription("answer", sdp);
+            lock (_gate)
+            {
+                if (Volatile.Read(ref _disposed) != 0) throw new ObjectDisposedException("CloudflareWebRtcConnection");
+                _peer.SetRemoteDescription("answer", sdp);
+            }
         }
 
         public void AcceptCandidate(string candidate, string mid)
         {
-            if (!string.IsNullOrEmpty(candidate)) _peer.AddRemoteCandidate(candidate, mid);
+            if (string.IsNullOrEmpty(candidate)) return;
+            lock (_gate)
+            {
+                if (Volatile.Read(ref _disposed) != 0) throw new ObjectDisposedException("CloudflareWebRtcConnection");
+                _peer.AddRemoteCandidate(candidate, mid);
+            }
         }
 
         private void AttachChannel(LibDataChannelDataChannel channel)
         {
             lock (_gate)
             {
-                if (_channel != null || _disposed) { channel.Dispose(); return; }
+                if (_channel != null || Volatile.Read(ref _disposed) != 0) { channel.Dispose(); return; }
                 _channel = channel;
                 channel.ClosedEvent += delegate(string reason)
                 {
@@ -135,7 +161,7 @@ namespace IFZ.ModPack
         {
             try
             {
-                while (!_disposed)
+                while (Volatile.Read(ref _disposed) == 0)
                 {
                     LibDataChannelPeer.Event value;
                     while (_peer.TryDequeue(out value))
@@ -143,18 +169,38 @@ namespace IFZ.ModPack
                     LibDataChannelDataChannel channel = _channel;
                     if (channel != null && _link == null) channel.Tick();
                     TryReady();
-                    if (!_disposed) _peer.WaitForEvents(100);
+                    if (Volatile.Read(ref _disposed) == 0) _peer.WaitForEvents(100);
                 }
             }
             catch (Exception e)
             {
-                if (!_disposed) Fail("WebRTC 传输异常：" + e.Message);
+                if (Volatile.Read(ref _disposed) == 0) Fail("WebRTC 传输异常：" + e.Message);
+            }
+            finally
+            {
+                WebRtcDataChannelLink link;
+                LibDataChannelDataChannel channel;
+                lock (_gate)
+                {
+                    link = _link;
+                    channel = _channel;
+                    _link = null;
+                    _channel = null;
+                }
+                if (link != null) link.Dispose();
+                else if (channel != null) channel.Dispose();
+                _peer.Dispose();
+                lock (_gate)
+                {
+                    _started = 2;
+                    Monitor.PulseAll(_gate);
+                }
             }
         }
 
         private void HandlePeerEvent(LibDataChannelPeer.Event value)
         {
-            if (_disposed || value == null) return;
+            if (Volatile.Read(ref _disposed) != 0 || value == null) return;
             if (value.Kind == LibDataChannelPeer.EventKind.LocalDescription)
             {
                 if (string.IsNullOrEmpty(value.Text) || value.Text.Length > 60 * 1024
@@ -247,7 +293,7 @@ namespace IFZ.ModPack
         {
             LibDataChannelSelectedPair selected;
             LibDataChannelDataChannel channel = _channel;
-            if (_disposed) return;
+            if (Volatile.Read(ref _disposed) != 0) return;
             if (_link != null)
             {
                 long pathNow = Stopwatch.GetTimestamp();
@@ -289,52 +335,128 @@ namespace IFZ.ModPack
                 WebRtcDataChannelLink.ProtocolEpoch);
             link.OnDropped += delegate(string reason)
             {
-                if (!_disposed) Fail("WebRTC 数据通道中断：" + reason);
+                if (Volatile.Read(ref _disposed) == 0) Fail("WebRTC 数据通道中断：" + reason);
             };
             link.Released += delegate(WebRtcDataChannelLink source)
             {
-                if (!_disposed) Fail("WebRTC 数据通道已结束");
+                if (Volatile.Read(ref _disposed) == 0) Fail("WebRTC 数据通道已结束");
             };
             lock (_gate)
             {
-                if (_disposed) { link.Dispose(); return; }
+                if (Volatile.Read(ref _disposed) != 0) { link.Dispose(); return; }
                 _link = link;
                 _nextPathRefreshAt = Stopwatch.GetTimestamp() + PathRefreshMs * Stopwatch.Frequency / 1000;
             }
-            if (_disposed) { link.Dispose(); return; }
-            Action<CloudflareWebRtcConnection, WebRtcDataChannelLink> handler = Ready;
-            if (handler != null)
-                try
-                {
+            if (Volatile.Read(ref _disposed) != 0) { link.Dispose(); return; }
+            if (!BeginCallback()) { link.Dispose(); return; }
+            Exception callbackFailure = null;
+            try
+            {
+                Action<CloudflareWebRtcConnection, WebRtcDataChannelLink> handler = Ready;
+                if (handler != null)
                     handler(this, link);
-                    _readyDelivered = true;
-                }
-                catch (Exception e) { Fail("接入 WebRTC 会话失败：" + e.Message); }
-            else _readyDelivered = true;
+                _readyDelivered = true;
+            }
+            catch (Exception e) { callbackFailure = e; }
+            finally { EndCallback(); }
+            if (callbackFailure != null)
+                Fail("接入 WebRTC 会话失败：" + callbackFailure.Message);
         }
 
         private void Fail(string reason)
         {
+            if (Volatile.Read(ref _disposed) != 0) return;
             if (Interlocked.Exchange(ref _failed, 1) != 0) return;
             WebRtcDataChannelLink link = _link;
             if (link != null) link.Abort(reason ?? "WebRTC 连接失败");
-            Action<CloudflareWebRtcConnection, string> handler = Failed;
-            if (handler != null)
-                try { handler(this, reason ?? "WebRTC 连接失败"); }
-                catch (Exception) { }
+            if (!BeginCallback()) return;
+            try
+            {
+                Action<CloudflareWebRtcConnection, string> handler = Failed;
+                if (handler != null)
+                    try { handler(this, reason ?? "WebRTC 连接失败"); }
+                    catch (Exception) { }
+            }
+            finally { EndCallback(); }
+        }
+
+        private bool BeginCallback()
+        {
+            lock (_eventGate)
+            {
+                if (Volatile.Read(ref _disposed) != 0) return false;
+                _eventCallbacks++;
+                s_callbackDepth++;
+                return true;
+            }
+        }
+
+        private void EndCallback()
+        {
+            lock (_eventGate)
+            {
+                if (_eventCallbacks > 0) _eventCallbacks--;
+                if (s_callbackDepth > 0) s_callbackDepth--;
+                if (_eventCallbacks == 0) Monitor.PulseAll(_eventGate);
+            }
+        }
+
+        private void WaitForCallbacks(int timeoutMs)
+        {
+            if (timeoutMs <= 0 || s_callbackDepth > 0) return;
+            int started = Environment.TickCount;
+            lock (_eventGate)
+            {
+                while (_eventCallbacks > 0)
+                {
+                    int remaining = timeoutMs - unchecked(Environment.TickCount - started);
+                    if (remaining <= 0) return;
+                    Monitor.Wait(_eventGate, remaining);
+                }
+            }
+        }
+
+        private static int RemainingWaitMs(int started, int timeoutMs)
+        {
+            int remaining = timeoutMs - unchecked(Environment.TickCount - started);
+            return remaining > 0 ? remaining : 0;
         }
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            int waitStarted = Environment.TickCount;
+            Interlocked.Exchange(ref _failed, 1);
             _peer.Wake();
-            Thread pump = _pump;
-            if (pump != null && pump != Thread.CurrentThread) pump.Join(1000);
             WebRtcDataChannelLink link;
-            lock (_gate) { link = _link; _link = null; _channel = null; }
-            if (link != null) link.Dispose();
-            _peer.Dispose();
+            LibDataChannelDataChannel channel;
+            bool disposeNative;
+            lock (_gate)
+            {
+                disposeNative = _started == 0;
+                link = disposeNative ? _link : null;
+                channel = disposeNative ? _channel : null;
+                if (disposeNative)
+                {
+                    _link = null;
+                    _channel = null;
+                    _started = 2;
+                }
+            }
+            if (disposeNative)
+            {
+                if (link != null) link.Dispose();
+                else if (channel != null) channel.Dispose();
+                _peer.Dispose();
+            }
+            Thread pump = _pump;
+            if (!disposeNative && pump != null && pump != Thread.CurrentThread)
+            {
+                int remaining = RemainingWaitMs(waitStarted, ShutdownWaitMs);
+                if (remaining > 0)
+                    try { pump.Join(remaining); } catch (Exception) { }
+            }
+            WaitForCallbacks(RemainingWaitMs(waitStarted, ShutdownWaitMs));
         }
     }
 
@@ -352,6 +474,7 @@ namespace IFZ.ModPack
         private bool _turnUnavailable;
         private int _disposed;
         private CloudflareSignalingClient _reconnectFor;
+        private Thread _reconnectThread;
         private int _failureReported;
         private Timer _turnRefresh;
         private long _nextTurnRequestAt;
@@ -459,55 +582,72 @@ namespace IFZ.ModPack
 
         private void ScheduleSignalReconnect(CloudflareSignalingClient closed)
         {
+            Thread worker = null;
             lock (_gate)
             {
                 if (Volatile.Read(ref _disposed) != 0
                     || !ReferenceEquals(_signal, closed)
-                    || _reconnectFor != null) return;
+                    || _reconnectFor != null || _reconnectThread != null) return;
                 _reconnectFor = closed;
-            }
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                bool retry = false;
-                CloudflareSignalingClient retrySignal = null;
-                try
+                worker = new Thread(delegate()
                 {
-                    Thread.Sleep(3000);
-                    CloudflareWebRtcConnection[] detached = null;
-                    CloudflareSignalingClient next = null;
-                    lock (_gate)
+                    bool retry = true;
+                    CloudflareSignalingClient retrySignal = closed;
+                    try
                     {
-                        if (Volatile.Read(ref _disposed) != 0
-                            || !ReferenceEquals(_signal, closed)) return;
-                        detached = DetachUnreadyConnectionsLocked();
-                        _signal = null;
-                        next = CreateSignal();
-                        _signal = next;
-                        if (!next.Start())
+                        for (int wait = 0; wait < 60 && Volatile.Read(ref _disposed) == 0; wait++)
+                            Thread.Sleep(50);
+                        if (Volatile.Read(ref _disposed) != 0) return;
+                        CloudflareWebRtcConnection[] detached = null;
+                        CloudflareSignalingClient next = null;
+                        lock (_gate)
                         {
-                            retry = true;
+                            if (Volatile.Read(ref _disposed) != 0
+                                || !ReferenceEquals(_signal, closed)) return;
+                            detached = DetachUnreadyConnectionsLocked();
+                            next = CreateSignal();
+                            _signal = next;
                             retrySignal = next;
+                            if (next.Start())
+                            {
+                                retry = false;
+                                retrySignal = null;
+                                if (ReferenceEquals(_reconnectFor, closed))
+                                    _reconnectFor = null;
+                            }
                         }
-                        else
+                        closed.Dispose();
+                        DisposeConnections(detached);
+                    }
+                    catch (Exception e)
+                    {
+                        if (Interlocked.Exchange(ref _failureReported, 1) == 0)
+                            ModPackLog.Warn("Cloudflare signal reconnect failed: " + e.Message);
+                    }
+                    finally
+                    {
+                        lock (_gate)
                         {
                             if (ReferenceEquals(_reconnectFor, closed))
                                 _reconnectFor = null;
+                            if (ReferenceEquals(_reconnectThread, Thread.CurrentThread))
+                                _reconnectThread = null;
                         }
                     }
-                    closed.Dispose();
-                    DisposeConnections(detached);
-                }
-                finally
+                    if (retry && retrySignal != null && Volatile.Read(ref _disposed) == 0)
+                        ScheduleSignalReconnect(retrySignal);
+                });
+                worker.IsBackground = true;
+                worker.Name = "ifz-cloudflare-reconnect";
+                _reconnectThread = worker;
+                try { worker.Start(); }
+                catch (Exception e)
                 {
-                    lock (_gate)
-                        if (ReferenceEquals(_reconnectFor, closed))
-                            _reconnectFor = null;
+                    if (ReferenceEquals(_reconnectThread, worker)) _reconnectThread = null;
+                    if (ReferenceEquals(_reconnectFor, closed)) _reconnectFor = null;
+                    ModPackLog.Warn("Cloudflare signal reconnect could not start: " + e.Message);
                 }
-                if (retry)
-                {
-                    ScheduleSignalReconnect(retrySignal);
-                }
-            });
+            }
         }
 
         private bool IsCurrentSignal(CloudflareSignalingClient signal)
@@ -542,8 +682,19 @@ namespace IFZ.ModPack
         private static void DisposeConnections(IEnumerable<CloudflareWebRtcConnection> connections)
         {
             if (connections == null) return;
+            var pending = new List<CloudflareWebRtcConnection>();
             foreach (CloudflareWebRtcConnection connection in connections)
-                if (connection != null) connection.Dispose();
+                if (connection != null) pending.Add(connection);
+            if (pending.Count == 0) return;
+            if (pending.Count == 1)
+            {
+                try { pending[0].Dispose(); } catch (Exception) { }
+                return;
+            }
+            System.Threading.Tasks.Parallel.ForEach(pending, delegate(CloudflareWebRtcConnection connection)
+            {
+                try { connection.Dispose(); } catch (Exception) { }
+            });
         }
 
         private void RequestTurnIfDue(CloudflareSignalingClient signal)
@@ -770,30 +921,44 @@ namespace IFZ.ModPack
 
         private void ScheduleTurnRefresh(CloudflareSignalingClient signal, TimeSpan delay)
         {
-            Timer previous;
+            Timer previous = null;
+            Exception timerFailure = null;
             lock (_gate)
             {
-                previous = _turnRefresh;
                 if (!ReferenceMatchesLocked(signal)) return;
-                _turnRefresh = new Timer(delegate
+                previous = _turnRefresh;
+                try
                 {
-                    lock (_gate)
+                    _turnRefresh = new Timer(delegate
                     {
-                        if (!ReferenceMatchesLocked(signal)) return;
-                        _nextTurnRequestAt = 0L;
-                    }
-                    RequestTurnIfDue(signal);
-                }, null, delay, Timeout.InfiniteTimeSpan);
+                        lock (_gate)
+                        {
+                            if (!ReferenceMatchesLocked(signal)) return;
+                            _nextTurnRequestAt = 0L;
+                        }
+                        RequestTurnIfDue(signal);
+                    }, null, delay, Timeout.InfiniteTimeSpan);
+                }
+                catch (Exception e)
+                {
+                    _turnRefresh = null;
+                    timerFailure = e;
+                }
             }
             if (previous != null) previous.Dispose();
+            if (timerFailure != null)
+                ModPackLog.Warn("Cloudflare TURN refresh could not be scheduled: "
+                                + timerFailure.Message);
         }
 
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            var elapsed = Stopwatch.StartNew();
             Timer refresh;
             CloudflareSignalingClient signal;
             CloudflareWebRtcConnection[] connections;
+            Thread reconnect;
             lock (_gate)
             {
                 refresh = _turnRefresh;
@@ -801,14 +966,38 @@ namespace IFZ.ModPack
                 signal = _signal;
                 _signal = null;
                 _reconnectFor = null;
+                reconnect = _reconnectThread;
+                _reconnectThread = null;
                 connections = new CloudflareWebRtcConnection[_connections.Count];
                 _connections.Values.CopyTo(connections, 0);
                 _connections.Clear();
                 _pending.Clear();
             }
             if (refresh != null) refresh.Dispose();
-            for (int i = 0; i < connections.Length; i++) connections[i].Dispose();
-            if (signal != null) signal.Dispose();
+            var cleanup = new List<Action>();
+            for (int i = 0; i < connections.Length; i++)
+            {
+                CloudflareWebRtcConnection connection = connections[i];
+                if (connection == null) continue;
+                cleanup.Add(delegate
+                {
+                    try { connection.Dispose(); } catch (Exception) { }
+                });
+            }
+            if (signal != null)
+                cleanup.Add(delegate
+                {
+                    try { signal.Dispose(); } catch (Exception) { }
+                });
+            if (cleanup.Count == 1) cleanup[0]();
+            else if (cleanup.Count > 1)
+                System.Threading.Tasks.Parallel.Invoke(cleanup.ToArray());
+            if (reconnect != null && reconnect != Thread.CurrentThread)
+            {
+                int remaining = 500 - (int)elapsed.ElapsedMilliseconds;
+                if (remaining > 0)
+                    try { reconnect.Join(remaining); } catch (Exception) { }
+            }
         }
     }
 
@@ -847,11 +1036,14 @@ namespace IFZ.ModPack
         {
             CloudflareSignalingClient signal = null;
             Timer deadline = null;
-            bool started;
+            bool started = false;
+            Exception startFailure = null;
             lock (_gate)
             {
                 if (Volatile.Read(ref _disposed) != 0 || _signal != null) return false;
-                signal = new CloudflareSignalingClient(_ticket.SignalUrl, _ticket.JoinToken);
+                try
+                {
+                    signal = new CloudflareSignalingClient(_ticket.SignalUrl, _ticket.JoinToken);
                 _signal = signal;
                 signal.Opened += delegate
                 {
@@ -897,12 +1089,23 @@ namespace IFZ.ModPack
                     if (ReferenceEquals(_signal, signal)) _signal = null;
                     if (ReferenceEquals(_deadline, deadline)) _deadline = null;
                 }
+                }
+                catch (Exception e)
+                {
+                    startFailure = e;
+                    started = false;
+                    if (ReferenceEquals(_signal, signal)) _signal = null;
+                    if (ReferenceEquals(_deadline, deadline)) _deadline = null;
+                }
             }
             if (!started)
             {
                 if (deadline != null) deadline.Dispose();
-                signal.Dispose();
+                if (signal != null) signal.Dispose();
             }
+            if (startFailure != null)
+                ModPackLog.Warn("Cloudflare WebRTC guest could not start: "
+                                + startFailure.Message);
             return started;
         }
 
@@ -1070,8 +1273,17 @@ namespace IFZ.ModPack
                 _signal = null;
                 _pendingIce.Clear();
             }
-            if (connection != null) connection.Dispose();
-            if (signal != null) signal.Dispose();
+            if (connection != null && signal != null)
+                System.Threading.Tasks.Parallel.Invoke(
+                    delegate { try { connection.Dispose(); } catch (Exception) { } },
+                    delegate { try { signal.Dispose(); } catch (Exception) { } });
+            else
+            {
+                if (connection != null)
+                    try { connection.Dispose(); } catch (Exception) { }
+                if (signal != null)
+                    try { signal.Dispose(); } catch (Exception) { }
+            }
             if (releaseReservation) NetLobby.ReleaseReservation(_ticket);
         }
     }

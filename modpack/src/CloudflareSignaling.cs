@@ -276,16 +276,22 @@ namespace IFZ.ModPack
         // ICE messages before any DataChannel becomes ready.
         private const int MaxOutgoingMessages = 512;
         private const int MaxOutgoingBytes = 8 * 1024 * 1024;
+        private const int ShutdownWaitMs = 500;
         private readonly Uri _uri;
         private readonly string _bearer;
         private readonly object _gate = new object();
+        private readonly object _eventGate = new object();
+        private readonly object _socketGate = new object();
         private readonly Queue<string> _outgoing = new Queue<string>();
         private int _outgoingBytes;
         private readonly AutoResetEvent _wake = new AutoResetEvent(false);
+        private readonly CancellationTokenSource _lifetime = new CancellationTokenSource();
         private Thread _thread;
         private ClientWebSocket _socket;
         private int _disposed;
+        private int _eventCallbacks;
         private volatile bool _open;
+        private bool _wakeDisposed;
 
         public event Action<CloudflareSignalMessage> Message;
         public event Action Opened;
@@ -318,18 +324,27 @@ namespace IFZ.ModPack
 
         public bool Start()
         {
-            if (Volatile.Read(ref _disposed) != 0 || _thread != null) return false;
-            _thread = new Thread(Run);
-            _thread.IsBackground = true;
-            _thread.Name = "ifz-cloudflare-signal";
-            _thread.Start();
-            return true;
+            lock (_gate)
+            {
+                if (Volatile.Read(ref _disposed) != 0 || _thread != null || _wakeDisposed) return false;
+                var thread = new Thread(Run);
+                thread.IsBackground = true;
+                thread.Name = "ifz-cloudflare-signal";
+                _thread = thread;
+                try { thread.Start(); }
+                catch
+                {
+                    if (ReferenceEquals(_thread, thread)) _thread = null;
+                    return false;
+                }
+                return true;
+            }
         }
 
         internal static void ReleaseReservation(string uri, string bearer)
         {
             if (!IsValidSignalEndpoint(uri) || string.IsNullOrEmpty(bearer)) return;
-            ThreadPool.QueueUserWorkItem(delegate
+            NetLobby.QueueBackgroundRelease(delegate(CancellationToken cancellation)
             {
                 try
                 {
@@ -337,8 +352,9 @@ namespace IFZ.ModPack
                     using (var socket = new ClientWebSocket())
                     {
                         socket.Options.SetRequestHeader("Authorization", "Bearer " + bearer);
-                        using (var timeout = new CancellationTokenSource(5000))
+                        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
                         {
+                            timeout.CancelAfter(5000);
                             socket.ConnectAsync(new Uri(uri, UriKind.Absolute), timeout.Token)
                                 .GetAwaiter().GetResult();
                             socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure,
@@ -363,28 +379,39 @@ namespace IFZ.ModPack
                     || bytes > MaxOutgoingBytes - _outgoingBytes) return false;
                 _outgoing.Enqueue(text);
                 _outgoingBytes += bytes;
+                SignalWakeLocked();
             }
-            _wake.Set();
             return true;
         }
 
         private void Run()
         {
             string closeReason = "";
+            ClientWebSocket socket = null;
             try
             {
                 NetLobby.EnableTls12();
-                var socket = new ClientWebSocket();
-                _socket = socket;
+                socket = new ClientWebSocket();
+                lock (_socketGate)
+                {
+                    if (Volatile.Read(ref _disposed) != 0) return;
+                    _socket = socket;
+                }
                 socket.Options.SetRequestHeader("Authorization", "Bearer " + _bearer);
                 socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
-                using (var timeout = new CancellationTokenSource(10000))
+                using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token))
+                {
+                    timeout.CancelAfter(10000);
                     socket.ConnectAsync(_uri, timeout.Token).GetAwaiter().GetResult();
-                _open = true;
-                Action opened = Opened;
-                if (opened != null) opened();
+                }
+                lock (_gate)
+                {
+                    if (Volatile.Read(ref _disposed) != 0 || _lifetime.IsCancellationRequested) return;
+                    _open = true;
+                }
+                DispatchOpened();
                 byte[] receiveBuffer = new byte[8192];
-                var receive = socket.ReceiveAsync(new ArraySegment<byte>(receiveBuffer), CancellationToken.None);
+                var receive = socket.ReceiveAsync(new ArraySegment<byte>(receiveBuffer), _lifetime.Token);
                 WatchReceive(receive);
                 using (var incoming = new MemoryStream())
                 while (Volatile.Read(ref _disposed) == 0)
@@ -394,11 +421,14 @@ namespace IFZ.ModPack
                         WebSocketReceiveResult result = receive.GetAwaiter().GetResult();
                         closeReason = ConsumeReceive(result, receiveBuffer, incoming);
                         if (closeReason.Length > 0) break;
-                        receive = socket.ReceiveAsync(new ArraySegment<byte>(receiveBuffer), CancellationToken.None);
+                        receive = socket.ReceiveAsync(new ArraySegment<byte>(receiveBuffer), _lifetime.Token);
                         WatchReceive(receive);
                         continue;
                     }
-                    if (_wake.WaitOne(250)) SendQueued(socket);
+                    bool woken;
+                    try { woken = _wake.WaitOne(250); }
+                    catch (ObjectDisposedException) { break; }
+                    if (woken && Volatile.Read(ref _disposed) == 0) SendQueued(socket);
                 }
             }
             catch (Exception e)
@@ -408,24 +438,104 @@ namespace IFZ.ModPack
             finally
             {
                 _open = false;
-                ClientWebSocket socket = _socket;
-                _socket = null;
                 if (socket != null)
                 {
-                    try { socket.Abort(); } catch (Exception) { }
-                    try { socket.Dispose(); } catch (Exception) { }
+                    lock (_socketGate)
+                    {
+                        if (ReferenceEquals(_socket, socket)) _socket = null;
+                        try { socket.Abort(); } catch (Exception) { }
+                        try { socket.Dispose(); } catch (Exception) { }
+                    }
                 }
+                DispatchClosed(PlayerCloseReason(closeReason));
                 lock (_gate)
                 {
                     _outgoing.Clear();
                     _outgoingBytes = 0;
-                }
-                if (Volatile.Read(ref _disposed) == 0)
-                {
-                    Action<string> handler = ClosedEvent;
-                    if (handler != null) handler(PlayerCloseReason(closeReason));
+                    if (ReferenceEquals(_thread, Thread.CurrentThread)) _thread = null;
+                    DisposeResourcesLocked();
                 }
             }
+        }
+
+        private void DispatchOpened()
+        {
+            if (!BeginCallback()) return;
+            try
+            {
+                Action handler = Opened;
+                if (handler != null)
+                    try { handler(); }
+                    catch (Exception) { }
+            }
+            finally { EndCallback(); }
+        }
+
+        private bool DispatchMessage(CloudflareSignalMessage message)
+        {
+            if (!BeginCallback()) return true;
+            try
+            {
+                Action<CloudflareSignalMessage> handler = Message;
+                if (handler != null)
+                    try { handler(message); }
+                    catch (Exception) { return false; }
+                return true;
+            }
+            finally { EndCallback(); }
+        }
+
+        private void DispatchClosed(string reason)
+        {
+            if (!BeginCallback()) return;
+            try
+            {
+                Action<string> handler = ClosedEvent;
+                if (handler != null)
+                    try { handler(reason); }
+                    catch (Exception) { }
+            }
+            finally { EndCallback(); }
+        }
+
+        private bool BeginCallback()
+        {
+            lock (_eventGate)
+            {
+                if (Volatile.Read(ref _disposed) != 0) return false;
+                _eventCallbacks++;
+                return true;
+            }
+        }
+
+        private void EndCallback()
+        {
+            lock (_eventGate)
+            {
+                if (_eventCallbacks > 0) _eventCallbacks--;
+                if (_eventCallbacks == 0) Monitor.PulseAll(_eventGate);
+            }
+        }
+
+        private void WaitForCallbacks(int timeoutMs)
+        {
+            if (timeoutMs <= 0) return;
+            int started = Environment.TickCount;
+            lock (_eventGate)
+            {
+                while (_eventCallbacks > 0)
+                {
+                    int remaining = timeoutMs - unchecked(Environment.TickCount - started);
+                    if (remaining <= 0) return;
+                    Monitor.Wait(_eventGate, remaining);
+                }
+            }
+        }
+
+        private static int RemainingWaitMs(int started, int timeoutMs)
+        {
+            int remaining = timeoutMs - unchecked(Environment.TickCount - started);
+            return remaining > 0 ? remaining : 0;
         }
 
         private string ConsumeReceive(WebSocketReceiveResult result, byte[] buffer, MemoryStream body)
@@ -447,7 +557,7 @@ namespace IFZ.ModPack
         {
             receive.ContinueWith(delegate
             {
-                try { _wake.Set(); } catch (ObjectDisposedException) { }
+                lock (_gate) SignalWakeLocked();
             }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
 
@@ -459,10 +569,8 @@ namespace IFZ.ModPack
             try { text = new UTF8Encoding(false, true).GetString(bytes); }
             catch (Exception) { return "Cloudflare 信令消息编码无效"; }
             if (!CloudflareSignalMessage.TryParse(text, out message, out error)) return error;
-            Action<CloudflareSignalMessage> handler = Message;
-            if (handler != null)
-                try { handler(message); }
-                catch (Exception) { return "处理 Cloudflare 信令消息失败"; }
+            if (Volatile.Read(ref _disposed) != 0) return "";
+            if (!DispatchMessage(message)) return "处理 Cloudflare 信令消息失败";
             return "";
         }
 
@@ -478,10 +586,28 @@ namespace IFZ.ModPack
                 }
                 if (text == null) return;
                 byte[] bytes = Encoding.UTF8.GetBytes(text);
-                using (var timeout = new CancellationTokenSource(5000))
+                using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token))
+                {
+                    timeout.CancelAfter(5000);
                     socket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true,
                         timeout.Token).GetAwaiter().GetResult();
+                }
             }
+        }
+
+        private void SignalWakeLocked()
+        {
+            if (_wakeDisposed) return;
+            try { _wake.Set(); }
+            catch (ObjectDisposedException) { }
+        }
+
+        private void DisposeResourcesLocked()
+        {
+            if (_wakeDisposed) return;
+            _wakeDisposed = true;
+            try { _wake.Dispose(); } catch (Exception) { }
+            try { _lifetime.Dispose(); } catch (Exception) { }
         }
 
         private static string FriendlyFailure(Exception exception)
@@ -530,17 +656,34 @@ namespace IFZ.ModPack
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            int waitStarted = Environment.TickCount;
             _open = false;
-            _wake.Set();
-            ClientWebSocket socket = _socket;
-            if (socket != null) try { socket.Abort(); } catch (Exception) { }
-            Thread thread = _thread;
-            if (thread != null && thread != Thread.CurrentThread) thread.Join(2000);
-            _wake.Dispose();
+            Thread thread;
+            lock (_gate)
+            {
+                SignalWakeLocked();
+                thread = _thread;
+            }
+            try { _lifetime.Cancel(); }
+            catch (ObjectDisposedException) { }
+            lock (_socketGate)
+            {
+                if (_socket != null)
+                    try { _socket.Abort(); } catch (Exception) { }
+            }
+            if (thread != null && thread != Thread.CurrentThread)
+            {
+                int remaining = RemainingWaitMs(waitStarted, ShutdownWaitMs);
+                if (remaining > 0)
+                    try { thread.Join(remaining); } catch (Exception) { }
+            }
+            if (thread != Thread.CurrentThread)
+                WaitForCallbacks(RemainingWaitMs(waitStarted, ShutdownWaitMs));
             lock (_gate)
             {
                 _outgoing.Clear();
                 _outgoingBytes = 0;
+                if (_thread == null) DisposeResourcesLocked();
             }
         }
     }

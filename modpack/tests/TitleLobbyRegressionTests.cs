@@ -41,6 +41,7 @@ internal static class TitleLobbyRegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
+        RegressionLifecycle.OpenNetworkWork();
         Type type = typeof(MenuInject);
         MethodInfo bind = typeof(UiArtAuditRegressionTests).GetMethod("Bind", Hidden);
         var saved = new[] { type, typeof(NativeMount) }.SelectMany(t => t.GetFields(Hidden)).Where(f => !f.IsInitOnly && !f.IsLiteral)
@@ -468,7 +469,7 @@ internal static class TitleLobbyRegressionTests
             Click("TitleLobby.Join.0");
             check("UI title lobby: a refreshed row between press and release cannot join the replacement room",
                 NetPatches.PendingSession == null && MenuInject.PanelOpen, "pending=" + NetPatches.PendingSession);
-            if (NetPatches.PendingSession != null) { call("Leave", new object[] { "replaced row cleanup", true }); MenuInject.Show(); }
+            if (NetPatches.PendingSession != null) { call("Leave", new object[] { "replaced row cleanup", true, false }); MenuInject.Show(); }
             var settings = new MultiplayerSection { HostIp = "192.0.2.14", Port = 1, PlayerName = "old", RoomName = "saved" };
             Set(network, "_s", settings); Set(network, "_applied", true);
             ((Input)Find("TitleLobby.PlayerName").GetComponent(typeof(Input))).text = "  joining  ";
@@ -485,7 +486,7 @@ internal static class TitleLobbyRegressionTests
                 NetPatches.PendingSession == NetMenuConfig.RoleJoin && NetMenus.PanelOpen
                     && NetMenuConfig.SelectedRoomFor("192.0.2.15", port)?.RoomId == "full-room",
                 "cached occupancy cannot decide which player owns a live seat");
-            call("Leave", new object[] { "full-room entry fixture cleanup", true });
+            call("Leave", new object[] { "full-room entry fixture cleanup", true, false });
             MenuInject.Show(); Click("TitleLobby.Tab.Direct");
             var lan = new NetDiscovery.Peer { Ip = "192.0.2.16", Port = port, Room = "full LAN room",
                 Players = NetPeerRegistry.MaxPeers, WorldId = "lan-full-world", RoomId = "lan-full-room" };
@@ -497,7 +498,7 @@ internal static class TitleLobbyRegressionTests
         finally
         {
             DecisionPanel.Reset();
-            call("Leave", new object[] { "title fixture cleanup", true });
+            call("Leave", new object[] { "title fixture cleanup", true, false });
             listener.Stop();
             foreach (var field in snapshot) field.Key.SetValue(null, field.Value);
             ZenjectExtensions.Installers.GameInitializer.IsGameStarted = oldStarted;

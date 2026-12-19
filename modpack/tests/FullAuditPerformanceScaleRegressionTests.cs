@@ -32,6 +32,7 @@ internal static class FullAuditPerformanceScaleRegressionTests
             StartedReads++;
             if (ReleaseReads) return Task.FromResult(new byte[] { 1 });
             var ready = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            token.Register(delegate { ready.TrySetCanceled(token); });
             HeldReads.Add(ready);
             return ready.Task;
         }
@@ -97,6 +98,33 @@ internal static class FullAuditPerformanceScaleRegressionTests
             check("Load scale: a corrupt first tile stops after the bounded window and leaves the map uncommitted",
                 failed && StartedReads <= 4 && failedMap.Added.Count == 0,
                 "failed=" + failed + " reads=" + StartedReads + " added=" + failedMap.Added.Count);
+
+            lock (ReadGate)
+            {
+                HeldReads.Clear();
+                ReleaseReads = false;
+                StartedReads = 0;
+            }
+            var retiredMap = new MapData();
+            task = null;
+            LoadSpeedPatches.LoadFromFilePrefix(retiredMap, grid, new CacheParameters(),
+                CancellationToken.None, true, null, ref task);
+            result = task as Task<bool>;
+            bool pending = result != null && !result.IsCompleted;
+            LoadSpeedPatches.RemoveAll();
+            bool retired = result != null && result.Wait(1000) && !result.Result;
+            int retiredReads;
+            lock (ReadGate)
+            {
+                ReleaseReads = true;
+                retiredReads = StartedReads;
+                foreach (var ready in HeldReads) ready.TrySetResult(new byte[] { 1 });
+            }
+            if (result != null) result.Wait(1000);
+            check("Load scale: disabling the module cancels an in-flight map load before it can commit retired tiles",
+                pending && retired && retiredReads <= 4 && retiredMap.Added.Count == 0,
+                "pending=" + pending + " retired=" + retired + " reads=" + retiredReads
+                    + " added=" + retiredMap.Added.Count);
         }
         finally
         {

@@ -109,7 +109,8 @@ internal static class SessionLifecycleRegressionTests
             string completeSave = File.ReadAllText(path);
             NetBases.Register("unsaved-home", "p2", 1, 1, null);
             hosting.SetValue(null, true);
-            typeof(NetPatches).GetMethod("Leave", flags).Invoke(null, new object[] { "left by player", true });
+            typeof(NetPatches).GetMethod("Leave", flags).Invoke(null,
+                new object[] { "left by player", true, false });
             check("会话持久化：房主离房不把未保存的未来写入旧存档",
                 File.ReadAllText(path) == completeSave,
                 "侧车必须与原版保存时间一致");

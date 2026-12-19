@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Text;
+using System.Threading;
 using IFZ.ModPack;
 
 internal static class WebRtcDataChannelRegressionTests
@@ -13,6 +15,7 @@ internal static class WebRtcDataChannelRegressionTests
         public bool IsOpen { get; set; } = true;
         public bool RejectSends;
         public bool Closed;
+        public Action SendObserved;
         public event Action<byte[], int> Message;
         public event Action<string> ClosedEvent;
 
@@ -22,6 +25,7 @@ internal static class WebRtcDataChannelRegressionTests
             byte[] copy = new byte[count];
             Buffer.BlockCopy(buffer, offset, copy, 0, count);
             Sent.Add(copy);
+            if (SendObserved != null) SendObserved();
             return true;
         }
 
@@ -49,6 +53,8 @@ internal static class WebRtcDataChannelRegressionTests
         MalformedAndBudgetFailures(check);
         BackpressureAndTransportMetadata(check);
         GracefulByeDelivery(check);
+        CloseAfterFlushDisposeRace(check);
+        NativeCallbackCanReenterDuringSend(check);
         SessionPumpsHandshake(check);
     }
 
@@ -228,6 +234,55 @@ internal static class WebRtcDataChannelRegressionTests
                 sent == 1 && received && message.Type == NetMsg.Bye
                     && Encoding.UTF8.GetString(message.Payload) == "closing",
                 "sent=" + sent + " type=" + (received ? message.Type.ToString() : "none"));
+        }
+    }
+
+    private static void CloseAfterFlushDisposeRace(Action<string, bool, string> check)
+    {
+        var channel = new FakeChannel { MaxMessageSize = 256 };
+        var link = new WebRtcDataChannelLink(channel, "host", 0x7BUL);
+        bool disposedDuringFlush = false;
+        channel.SendObserved = delegate
+        {
+            if (disposedDuringFlush) return;
+            disposedDuringFlush = true;
+            link.Dispose();
+        };
+        link.Send(new NetMessage(NetMsg.Bye, Encoding.UTF8.GetBytes("closing")));
+        link.CloseAfterFlush();
+        FieldInfo field = typeof(WebRtcDataChannelLink).GetField("_closeTimer",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        var leaked = field == null ? null : field.GetValue(link) as Timer;
+        bool orphanedTimer = leaked != null;
+        if (leaked != null) leaked.Dispose();
+        link.Dispose();
+        check("WebRTC link: Dispose during Bye flush cannot create an orphaned close timer",
+            disposedDuringFlush && !orphanedTimer,
+            !disposedDuringFlush ? "Dispose callback did not run"
+                : orphanedTimer ? "timer remained after Dispose" : "timer was released");
+    }
+
+    private static void NativeCallbackCanReenterDuringSend(Action<string, bool, string> check)
+    {
+        var channel = new FakeChannel { MaxMessageSize = 256 };
+        using (var link = new WebRtcDataChannelLink(channel, "host", 0x7CUL))
+        using (var callbackDone = new ManualResetEventSlim(false))
+        {
+            channel.SendObserved = delegate
+            {
+                var callback = new Thread(delegate()
+                {
+                    channel.Push(new byte[] { 1, 2, 3, 4 });
+                    callbackDone.Set();
+                });
+                callback.IsBackground = true;
+                callback.Start();
+            };
+            link.Send(new NetMessage(NetMsg.Chat, new byte[] { 1, 2, 3 }));
+            link.Tick(.01f);
+            bool entered = callbackDone.Wait(1000);
+            check("WebRTC link: native send callbacks can enter the receive queue without deadlocking",
+                entered, entered ? "callback completed" : "callback blocked on link state");
         }
     }
 }

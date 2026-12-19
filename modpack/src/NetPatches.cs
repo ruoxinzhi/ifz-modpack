@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
 
@@ -42,6 +43,7 @@ namespace IFZ.ModPack
         private static MultiplayerSection _s;
         private static NetSession _session;
         private static readonly List<NetSession> _hostSessions = new List<NetSession>();
+        private static NetSession[] _hostSessionSnapshot = new NetSession[16];
         private static readonly NetDelta _delta = new NetDelta();
         private static bool _hosting;
         private static int _roomGeneration, _nativeSavesInProgress;
@@ -55,6 +57,25 @@ namespace IFZ.ModPack
         private static System.Threading.CancellationTokenSource _cloudflareJoinCancel;
         /// <summary>每一台成功登记的大厅租约：房间号和 token 各台不同，注销时要逐台退。</summary>
         private static readonly List<NetLobby.Lease> _lobbyLeases = new List<NetLobby.Lease>();
+        private static readonly object LobbyReleaseGate = new object();
+        private static readonly HashSet<Task> LobbyReleases = new HashSet<Task>();
+        private static bool _lobbyWorkOpen = true;
+        private const int ShutdownCleanupWaitMs = 4500;
+        private static readonly object LobbyRegistrationGate = new object();
+        private static readonly List<NetLobby.Lease> PendingLobbyLeases = new List<NetLobby.Lease>();
+        private sealed class LobbyRegistrationBatch
+        {
+            public readonly System.Threading.CancellationTokenSource Cancellation =
+                new System.Threading.CancellationTokenSource();
+            public int Workers;
+            public bool Retired;
+            public bool Disposed;
+        }
+        private static LobbyRegistrationBatch _lobbyRegisterBatch;
+        private static readonly object PendingJoinGate = new object();
+        private static readonly HashSet<NetLink> PendingJoinLinks = new HashSet<NetLink>();
+        private static readonly HashSet<NetLobby.JoinTicket> PendingCloudflareTickets =
+            new HashSet<NetLobby.JoinTicket>();
         /// <summary>
         /// This machine's seat in the room. The host owns p0; a guest learns its own seat
         /// from Welcome. Everything attributed to "me" reads this instead of assuming
@@ -213,31 +234,66 @@ namespace IFZ.ModPack
 
         public static void CancelPendingSession()
         {
-            CancelCloudflareGuest();
+            CancelPendingSession(false);
+        }
+
+        internal static void CancelPendingSession(bool shutdown)
+        {
+            CancelCloudflareGuest(shutdown);
+            CancelPendingRelayLinks();
             _pendingSession = null;
             _pendingSince = 0f;
             _pendingWarned = false;
         }
 
-        private static void CancelCloudflareGuest()
+        private static void CancelPendingRelayLinks()
         {
-            System.Threading.CancellationTokenSource cancel = _cloudflareJoinCancel;
-            _cloudflareJoinCancel = null;
+            NetLink[] links;
+            lock (PendingJoinGate)
+            {
+                if (PendingJoinLinks.Count == 0) return;
+                links = new NetLink[PendingJoinLinks.Count];
+                PendingJoinLinks.CopyTo(links);
+                PendingJoinLinks.Clear();
+            }
+            for (int i = 0; i < links.Length; i++)
+                try { links[i].Dispose(); }
+                catch (Exception) { }
+        }
+
+        private static void CancelCloudflareGuest(bool shutdown = false)
+        {
+            System.Threading.CancellationTokenSource cancel;
+            NetLobby.JoinTicket[] tickets;
+            lock (PendingJoinGate)
+            {
+                cancel = _cloudflareJoinCancel;
+                _cloudflareJoinCancel = null;
+                tickets = PendingCloudflareTickets.Count == 0
+                    ? new NetLobby.JoinTicket[0]
+                    : new NetLobby.JoinTicket[PendingCloudflareTickets.Count];
+                PendingCloudflareTickets.CopyTo(tickets);
+                PendingCloudflareTickets.Clear();
+            }
             if (cancel != null) try { cancel.Cancel(); } catch (Exception) { }
+            for (int i = 0; i < tickets.Length; i++)
+                NetLobby.ReleaseReservation(tickets[i]);
             CloudflareWebRtcGuest guest = _cloudflareGuest;
             _cloudflareGuest = null;
             if (guest == null) return;
-            if (!guest.IsReady)
+            if (!guest.IsReady || shutdown)
             {
                 guest.Dispose();
                 return;
             }
             // A ready guest's link has been handed to NetSession. Keep the native
             // channel alive briefly so its queued Bye can flush before disposal.
-            System.Threading.Tasks.Task.Delay(350).ContinueWith(delegate
+            if (!QueueLobbyWork(delegate
             {
+                System.Threading.Thread.Sleep(350);
                 try { guest.Dispose(); } catch (Exception) { }
-            });
+            }))
+                try { guest.Dispose(); } catch (Exception) { }
         }
 
         public static string PeerName
@@ -275,6 +331,9 @@ namespace IFZ.ModPack
                 RemoveNetworkHooks(true);
                 return 0;
             }
+            OpenPostedWork();
+            OpenLobbyWorkGate();
+            NetLobby.OpenBackgroundReleases();
             _s = section;
             _applied = NetHost.Bind() | NetWorld.Bind();
             SteamP2P.AcceptIncoming = delegate { return _hosting && _s.LobbyEnabled && CanAcceptHostSession(); };
@@ -996,18 +1055,47 @@ namespace IFZ.ModPack
             RemoveNetworkHooks(false);
         }
 
-        private static void RemoveNetworkHooks(bool preserveWorld)
+        internal static void RemoveAllForShutdown()
         {
-            Leave("mod reloading");
-            NetDiscovery.Reset();
+            var cleanupWait = new System.Diagnostics.Stopwatch();
+            cleanupWait.Start();
+            try { RemoveNetworkHooks(false, "game ended", true); }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("shutdown network cleanup failed: " + e.GetType().Name
+                                + ": " + e.Message);
+                CloseSessionTransport(true, true);
+            }
+            finally
+            {
+                ClosePostedWork();
+                CloseLobbyWorkGate();
+                int remaining = RemainingShutdownWait(cleanupWait);
+                WaitForLobbyRelease(remaining);
+                remaining = RemainingShutdownWait(cleanupWait);
+                NetLobby.WaitForBackgroundReleases(remaining);
+                NetLobby.CancelBackgroundReleases();
+                NetLobby.WaitForBackgroundReleases(
+                    Math.Min(250, RemainingShutdownWait(cleanupWait)));
+            }
+        }
+
+        private static void RemoveNetworkHooks(bool preserveWorld, string leaveReason = "mod reloading",
+                                               bool shutdown = false)
+        {
+            TryTransportCleanup("leave", delegate
+            {
+                Leave(leaveReason ?? "mod reloading", shutdown: shutdown);
+            });
+            TryTransportCleanup("discovery", NetDiscovery.Reset);
             // The game owns native popup dismissal; discard only our modal-state flags.
             _diagOpen = false;
             _endingOpen = false;
             // Drop borrowed font/sprite references on teardown. A saved UnityEngine.Object
             // is a C# non-null but engine-destroyed "fake null" after a scene change;
             // reusing it would skin new controls with dead assets.
-            NativeSkin.Reset();
-            NativeMount.Reset();
+            TryTransportCleanup("native skin", NativeSkin.Reset);
+            TryTransportCleanup("native mount", NativeMount.Reset);
             NetRecruit.OwnerOf = null;
             NetRecruit.OnSquadReady = null;
             NetRecruit.GuestMode = null;
@@ -1021,32 +1109,32 @@ namespace IFZ.ModPack
             NetTrade.OrderMove = null;
             NetTrade.OnEvent = null;
             NetTradeConsent.OnChanged = null;
-            NetTradeConsent.Reset();
+            TryTransportCleanup("trade consent", NetTradeConsent.Reset);
             NetTradeConsent.IsReady = null;
-            NetTradeProtocol.Reset();
+            TryTransportCleanup("trade protocol", NetTradeProtocol.Reset);
             if (!preserveWorld)
             {
-                NetTrade.Reset();
-                NetRegions.Reset();
-                NetObjective.Reset();
-                NetWar.Reset();
-                NetEvents.Reset();
+                TryTransportCleanup("trade state", NetTrade.Reset);
+                TryTransportCleanup("region state", NetRegions.Reset);
+                TryTransportCleanup("objective state", NetObjective.Reset);
+                TryTransportCleanup("war state", NetWar.Reset);
+                TryTransportCleanup("event state", NetEvents.Reset);
             }
             NetEvents.Broadcast = null;
-            NetEnding.Uninstall();
+            TryTransportCleanup("ending hooks", NetEnding.Uninstall);
             NetMenus.EndingLine = null;
             NetMenus.ShowEnding = null;
             _warClock = -1f;
             _eventClock = -1f;
-            NetPvp.RemoveAll();
-            NetPlayerView.RemoveAll();
-            NetVision.RemoveAll();
+            TryTransportCleanup("pvp hooks", NetPvp.RemoveAll);
+            TryTransportCleanup("player view", NetPlayerView.RemoveAll);
+            TryTransportCleanup("vision hooks", NetVision.RemoveAll);
             NetVision.SendRevealBaseline = null;
             NetVision.SendRevealStructuresBaseline = null;
-            NetPvp.Reset();
-            NetDifficulty.RemoveAll();
+            TryTransportCleanup("pvp state", NetPvp.Reset);
+            TryTransportCleanup("difficulty hooks", NetDifficulty.RemoveAll);
             NetRecruit.Notify = null;
-            NetRecruit.RemoveAll();
+            TryTransportCleanup("recruit hooks", NetRecruit.RemoveAll);
             NetOrders.GuestMode = null;
             NetOrders.Active = null;
             NetOrders.CanSend = null;
@@ -1056,12 +1144,12 @@ namespace IFZ.ModPack
             NetOrders.SendMove = null;
             NetOrders.SendGround = null;
             NetOrders.Say = null;
-            NetOrders.RemoveAll();
-            NetStructureOrders.RemoveAll();
-            NetWorkOrders.RemoveAll();
-            NetAreaWorks.RemoveAll();
-            NetVehicleRepairs.RemoveAll();
-            NetConstructionOrders.RemoveAll();
+            TryTransportCleanup("order hooks", NetOrders.RemoveAll);
+            TryTransportCleanup("structure order hooks", NetStructureOrders.RemoveAll);
+            TryTransportCleanup("work order hooks", NetWorkOrders.RemoveAll);
+            TryTransportCleanup("area work hooks", NetAreaWorks.RemoveAll);
+            TryTransportCleanup("vehicle repair hooks", NetVehicleRepairs.RemoveAll);
+            TryTransportCleanup("construction order hooks", NetConstructionOrders.RemoveAll);
             NetMenus.SessionActive = null;
             NetMenus.ConnectionPending = null;
             NetMenus.CommandsReady = null; NetMenus.CommandPending = null; NetMenus.ConnectionStage = null;
@@ -1100,38 +1188,38 @@ namespace IFZ.ModPack
             NetMenus.GiftAmmo = null;
             NetMenus.ClaimBase = null;
             NetMenus.Leave = null;
-            NetMenus.RemoveAll();
+            TryTransportCleanup("menu hooks", NetMenus.RemoveAll);
             NetSelfTest.OnCompleted = null;
-            NetSelfTest.Cancel();
-            NetPick.RemoveAll();
-            NetHeadquarters.RemoveAll();
-            NetEconomy.RemoveAll();
-            NetPopulation.RemoveAll();
-            NetClock.RemoveInput();
+            TryTransportCleanup("self test", NetSelfTest.Cancel);
+            TryTransportCleanup("pick hooks", NetPick.RemoveAll);
+            TryTransportCleanup("headquarters hooks", NetHeadquarters.RemoveAll);
+            TryTransportCleanup("economy hooks", NetEconomy.RemoveAll);
+            TryTransportCleanup("population hooks", NetPopulation.RemoveAll);
+            TryTransportCleanup("clock input", NetClock.RemoveInput);
             SteamP2P.AcceptIncoming = null;
             NetBasesPatches.Active = null;
             NetBasesPatches.StructureOf = null;
             NetBasesPatches.CurrentDay = null;
-            NetBasesPatches.RemoveAll();
-            if (!preserveWorld) NetBases.Reset();
-            NetChat.Reset();
-            NetCoop.Disarm();
+            TryTransportCleanup("base hooks", NetBasesPatches.RemoveAll);
+            if (!preserveWorld) TryTransportCleanup("base state", NetBases.Reset);
+            TryTransportCleanup("chat state", NetChat.Reset);
+            TryTransportCleanup("coop save hooks", NetCoop.Disarm);
             NetBuild.BuilderSource = null;
-            if (!preserveWorld) NetBuild.Unbind();
-            NetSync.Unbind();
-            if (!preserveWorld) NetAdopt.Unbind();
-            NetClock.Unbind();
-            NetUnits.Unbind();
-            NetCombat.Unbind();
-            NetGroups.Unbind();
+            if (!preserveWorld) TryTransportCleanup("build hooks", NetBuild.Unbind);
+            TryTransportCleanup("sync hooks", NetSync.Unbind);
+            if (!preserveWorld) TryTransportCleanup("adopt hooks", NetAdopt.Unbind);
+            TryTransportCleanup("clock hooks", NetClock.Unbind);
+            TryTransportCleanup("unit hooks", NetUnits.Unbind);
+            TryTransportCleanup("combat hooks", NetCombat.Unbind);
+            TryTransportCleanup("group hooks", NetGroups.Unbind);
             NetHorde.OnWaveSpawned = null;
-            NetHorde.Uninstall();
-            NetHorde.Reset();
-            NetNative.Unbind();
+            TryTransportCleanup("horde hooks", NetHorde.Uninstall);
+            TryTransportCleanup("horde state", NetHorde.Reset);
+            TryTransportCleanup("native hooks", NetNative.Unbind);
             NetInputGuard.Restricted = null;
             NetInputGuard.CanSend = null;
-            NetPredict.Reset();
-            ResetBuildingRetries();
+            TryTransportCleanup("prediction state", NetPredict.Reset);
+            TryTransportCleanup("building retries", ResetBuildingRetries);
             _lastSnapshot = null;
             _baseSnapshot = null;
             _syncSeeded = false;
@@ -1141,18 +1229,21 @@ namespace IFZ.ModPack
             _slowClock = 0f;
             _lastSlowByOwner.Clear();
             _lastSlowFullByOwner.Clear();
-            NetLabor.Unbind();
-            NetCatalogue.Unload();
+            TryTransportCleanup("labor hooks", NetLabor.Unbind);
+            TryTransportCleanup("catalogue", NetCatalogue.Unload);
             // Native workers and structures still hold these exact purse/work
             // instances while networking is off. The world boundary owns disposal.
-            if (!preserveWorld) NetTreasury.Unbind();
-            NetHost.Unbind();
-            NetWorld.Unbind();
-            if (!preserveWorld) NetPact.Reset();
-            NetView.Reset();
-            ModPackHud.SetNetLine("");
+            if (!preserveWorld) TryTransportCleanup("treasury", NetTreasury.Unbind);
+            TryTransportCleanup("host hooks", NetHost.Unbind);
+            TryTransportCleanup("world hooks", NetWorld.Unbind);
+            if (!preserveWorld) TryTransportCleanup("pact state", NetPact.Reset);
+            TryTransportCleanup("network view", NetView.Reset);
+            TryTransportCleanup("network HUD", delegate { ModPackHud.SetNetLine(""); });
             _s = null;
             _applied = false;
+            ClosePostedWork();
+            CloseLobbyWorkGate();
+            if (!shutdown) NetLobby.CloseBackgroundReleases();
         }
 
         // ------------------------------------------------------ keybinds
@@ -1168,13 +1259,47 @@ namespace IFZ.ModPack
         // Work handed over from a socket read thread. Unity objects may only be touched
         // on the main thread; the old code ran the whole peer-left cleanup (registry,
         // bases, roster, even Leave) inline on the reader thread.
-        private static readonly System.Collections.Concurrent.ConcurrentQueue<Action> _mainThreadWork =
-            new System.Collections.Concurrent.ConcurrentQueue<Action>();
+        private static readonly Queue<Action> _mainThreadWork = new Queue<Action>();
+        private static readonly object MainThreadWorkGate = new object();
+        private static bool _postedWorkOpen = true;
+        private static int _postedWorkActive;
+        private const int PostedWorkShutdownWaitMs = 500;
+        [ThreadStatic] private static bool _runningPostedWork;
 
         /// <summary>Queue work to run on the next main-thread tick. Safe from any thread.</summary>
         public static void Post(Action work)
         {
-            if (work != null) _mainThreadWork.Enqueue(work);
+            if (work == null) return;
+            lock (MainThreadWorkGate)
+                if (_postedWorkOpen) _mainThreadWork.Enqueue(work);
+        }
+
+        private static void OpenPostedWork()
+        {
+            lock (MainThreadWorkGate)
+            {
+                _mainThreadWork.Clear();
+                _postedWorkOpen = true;
+            }
+        }
+
+        private static void ClosePostedWork()
+        {
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            lock (MainThreadWorkGate)
+            {
+                _postedWorkOpen = false;
+                _mainThreadWork.Clear();
+                if (!_runningPostedWork)
+                {
+                    while (_postedWorkActive > 0)
+                    {
+                        int remaining = PostedWorkShutdownWaitMs - (int)elapsed.ElapsedMilliseconds;
+                        if (remaining <= 0) break;
+                        Monitor.Wait(MainThreadWorkGate, remaining);
+                    }
+                }
+            }
         }
 
         /// <summary>Begin on the main thread; the returned completion may run on any thread.</summary>
@@ -1229,12 +1354,29 @@ namespace IFZ.ModPack
 
         private static void DrainMainThreadWork()
         {
-            Action work;
             int n = 0;
-            while (n++ < 32 && _mainThreadWork.TryDequeue(out work))
+            while (n++ < 32)
             {
+                Action work;
+                lock (MainThreadWorkGate)
+                {
+                    if (!_postedWorkOpen || _mainThreadWork.Count == 0) return;
+                    work = _mainThreadWork.Dequeue();
+                    _postedWorkActive++;
+                }
+                bool outer = _runningPostedWork;
+                _runningPostedWork = true;
                 try { work(); }
                 catch (Exception e) { ModPackLog.Warn("posted work failed: " + e.Message); }
+                finally
+                {
+                    _runningPostedWork = outer;
+                    lock (MainThreadWorkGate)
+                    {
+                        _postedWorkActive--;
+                        if (_postedWorkActive == 0) Monitor.PulseAll(MainThreadWorkGate);
+                    }
+                }
             }
         }
 
@@ -1300,10 +1442,13 @@ namespace IFZ.ModPack
                 if (_session != null) _session.Tick(dt);
                 return;
             }
-            NetSession[] sessions = _hostSessions.ToArray();
-            for (int i = 0; i < sessions.Length; i++)
+            int count = _hostSessions.Count;
+            if (count > _hostSessionSnapshot.Length)
+                Array.Resize(ref _hostSessionSnapshot, Math.Max(count, _hostSessionSnapshot.Length * 2));
+            _hostSessions.CopyTo(_hostSessionSnapshot, 0);
+            for (int i = 0; i < count; i++)
             {
-                NetSession session = sessions[i];
+                NetSession session = _hostSessionSnapshot[i];
                 if (session.Phase == NetPhase.Idle)
                 {
                     _hostSessions.Remove(session);
@@ -1316,6 +1461,8 @@ namespace IFZ.ModPack
                 for (int i = 0; i < _hostSessions.Count; i++)
                     if (_hostSessions[i].Phase != NetPhase.Dropped)
                     { _session = _hostSessions[i]; break; }
+            Array.Clear(_hostSessionSnapshot, _hostSessions.Count,
+                _hostSessionSnapshot.Length - _hostSessions.Count);
         }
 
         private static void ServiceReconnect()
@@ -2153,6 +2300,7 @@ namespace IFZ.ModPack
             StopCloudflareHost();
             System.Threading.Thread previousHeartbeat = NetLobby.StopHeartbeat();
             var previousLeases = new List<NetLobby.Lease>(_lobbyLeases);
+            CancelLobbyRegistration(previousLeases);
             _lobbyReg = null;
             _lobbyLeases.Clear();
             ForgetLobbyLeases(previousLeases, previousHeartbeat);
@@ -2163,36 +2311,61 @@ namespace IFZ.ModPack
             int generation = _roomGeneration, port = _hostPort > 0 ? _hostPort : _s.Port, players = NetPeerRegistry.ActiveCount;
             string city = CityName(), steam = SteamP2P.MyId, relay = RelayReady() ? _relayCode : "";
             string worldId = NetCoop.WorldId, roomId = _roomId;
-            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            var registrationBatch = new LobbyRegistrationBatch();
+            System.Threading.CancellationToken registrationToken = registrationBatch.Cancellation.Token;
+            lock (LobbyRegistrationGate) _lobbyRegisterBatch = registrationBatch;
+            bool queued = QueueLobbyRegistrationWork(registrationBatch, delegate
             {
+                if (registrationToken.IsCancellationRequested) return;
                 var routes = NetDiscovery.HostRoutes ?? NetDiscovery.ReadRoutes();
                 string ip = routes.Length > 0 ? routes[0].Ip : "";
                 NetPatches.Post(delegate
                 {
-                    if (generation == _roomGeneration && _hosting) _hostLanAddress = ip;
+                    if (!registrationToken.IsCancellationRequested
+                        && generation == _roomGeneration && _hosting) _hostLanAddress = ip;
                 });
                 int remaining = urls.Count;
                 for (int i = 0; i < urls.Count; i++)
                 {
+                    if (registrationToken.IsCancellationRequested) break;
                     int idx = i;
-                    System.Threading.ThreadPool.QueueUserWorkItem(delegate
+                    QueueLobbyRegistrationWork(registrationBatch, delegate
                     {
-                        if (System.Threading.Volatile.Read(ref _roomGeneration) != generation) return;
+                        if (registrationToken.IsCancellationRequested
+                            || System.Threading.Volatile.Read(ref _roomGeneration) != generation) return;
                         var lease = new NetLobby.Lease
                         {
                             Url = urls[idx], Name = name, City = city, Ip = ip, Port = port, Players = players,
                             SteamId = steam, Relay = relay, WorldId = worldId, RoomId = roomId
                         };
                         NetLobby.Registration reg;
-                        if (!NetLobby.HeartbeatOrRecover(lease, players, out reg))
+                        if (!NetLobby.HeartbeatOrRecoverCancelable(lease, players, out reg,
+                                registrationToken))
                             ModPackLog.Warn("lobby register failed at " + lease.Url);
+                        bool current;
+                        lock (LobbyRegistrationGate)
+                        {
+                            current = !registrationToken.IsCancellationRequested
+                                && System.Threading.Volatile.Read(ref _roomGeneration) == generation
+                                && _hosting
+                                && ReferenceEquals(_lobbyRegisterBatch, registrationBatch);
+                            if (current && lease.Registered) PendingLobbyLeases.Add(lease);
+                        }
+                        if (!current)
+                        {
+                            if (lease.Registered) UnregisterLateLobbyLease(lease);
+                            return;
+                        }
                         NetPatches.Post(delegate
                         {
-                            if (generation != _roomGeneration || !_hosting)
+                            bool accepted;
+                            lock (LobbyRegistrationGate)
                             {
-                                if (lease.Registered) ForgetLobbyLeases(new List<NetLobby.Lease> { lease });
-                                return;
+                                accepted = !registrationToken.IsCancellationRequested
+                                    && generation == _roomGeneration && _hosting
+                                    && PendingLobbyLeases.Remove(lease);
                             }
+                            if (!accepted) return;
                             int position = _lobbyLeases.FindIndex(item => urls.IndexOf(item.Url) > idx);
                             if (position < 0) position = _lobbyLeases.Count;
                             _lobbyLeases.Insert(position, lease);
@@ -2244,6 +2417,164 @@ namespace IFZ.ModPack
                     });
                 }
             });
+            if (!queued)
+            {
+                CancelLobbyRegistration();
+            }
+        }
+
+        private static bool QueueLobbyWork(System.Threading.WaitCallback work)
+        {
+            return QueueLobbyWorkCore(work, false);
+        }
+
+        private static bool QueueLobbyRelease(System.Threading.WaitCallback work)
+        {
+            return QueueLobbyWorkCore(work, true);
+        }
+
+        private static bool QueueLobbyWorkCore(System.Threading.WaitCallback work, bool allowClosed)
+        {
+            if (work == null) return false;
+            TaskCompletionSource<bool> finished =
+                new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (LobbyReleaseGate)
+            {
+                if (!allowClosed && !_lobbyWorkOpen) return false;
+                LobbyReleases.Add(finished.Task);
+            }
+            System.Threading.WaitCallback run = delegate
+            {
+                try { work(null); }
+                catch (Exception e)
+                {
+                    ModPackLog.Warn("lobby background work failed: " + e.GetType().Name
+                                    + ": " + e.Message);
+                }
+                finally
+                {
+                    lock (LobbyReleaseGate) LobbyReleases.Remove(finished.Task);
+                    finished.TrySetResult(true);
+                }
+            };
+            bool queued = false;
+            try { queued = System.Threading.ThreadPool.QueueUserWorkItem(run); }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("lobby background work could not start: " + e.Message);
+            }
+            if (queued) return true;
+            try
+            {
+                var fallback = new System.Threading.Thread(delegate() { run(null); });
+                fallback.IsBackground = true;
+                fallback.Name = "ifz-lobby-cleanup";
+                fallback.Start();
+                return true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("lobby cleanup fallback could not start: " + e.Message);
+            }
+            lock (LobbyReleaseGate) LobbyReleases.Remove(finished.Task);
+            finished.TrySetResult(true);
+            return false;
+        }
+
+        private static void CloseLobbyWorkGate()
+        {
+            lock (LobbyReleaseGate) _lobbyWorkOpen = false;
+        }
+
+        private static void OpenLobbyWorkGate()
+        {
+            lock (LobbyReleaseGate) _lobbyWorkOpen = true;
+        }
+
+        private static System.Threading.CancellationTokenSource ReleaseLobbyRegistrationWorkerLocked(
+            LobbyRegistrationBatch batch)
+        {
+            if (batch == null) return null;
+            if (batch.Workers > 0) batch.Workers--;
+            if (!batch.Retired || batch.Workers != 0 || batch.Disposed) return null;
+            batch.Disposed = true;
+            return batch.Cancellation;
+        }
+
+        private static void CompleteLobbyRegistrationWorker(LobbyRegistrationBatch batch)
+        {
+            System.Threading.CancellationTokenSource dispose;
+            lock (LobbyRegistrationGate)
+                dispose = ReleaseLobbyRegistrationWorkerLocked(batch);
+            if (dispose != null) dispose.Dispose();
+        }
+
+        private static bool QueueLobbyRegistrationWork(
+            LobbyRegistrationBatch batch, System.Threading.WaitCallback work)
+        {
+            if (batch == null || work == null) return false;
+            System.Threading.CancellationToken token;
+            lock (LobbyRegistrationGate)
+            {
+                if (batch.Retired || batch.Disposed) return false;
+                batch.Workers++;
+                token = batch.Cancellation.Token;
+            }
+            bool queued = QueueLobbyWork(delegate
+            {
+                try { work(token); }
+                finally { CompleteLobbyRegistrationWorker(batch); }
+            });
+            if (!queued) CompleteLobbyRegistrationWorker(batch);
+            return queued;
+        }
+
+        private static void CancelLobbyRegistration(List<NetLobby.Lease> pending = null)
+        {
+            LobbyRegistrationBatch batch;
+            lock (LobbyRegistrationGate)
+            {
+                batch = _lobbyRegisterBatch;
+                _lobbyRegisterBatch = null;
+                if (batch != null)
+                {
+                    // Hold one lease until Cancel has finished invoking callbacks.
+                    batch.Retired = true;
+                    batch.Workers++;
+                }
+                if (pending != null)
+                {
+                    pending.AddRange(PendingLobbyLeases);
+                    PendingLobbyLeases.Clear();
+                }
+            }
+            if (batch == null) return;
+            try { batch.Cancellation.Cancel(); }
+            catch (ObjectDisposedException) { }
+            catch (AggregateException) { }
+            finally { CompleteLobbyRegistrationWorker(batch); }
+        }
+
+        private static void UnregisterLateLobbyLease(NetLobby.Lease lease)
+        {
+            if (lease == null || !lease.Registered || !TryClaimLobbyLeaseRelease(lease)) return;
+            try
+            {
+                bool removed = NetLobby.Unregister(lease.Url, lease.Code,
+                    string.IsNullOrEmpty(lease.Token) ? lease.HostToken : lease.Token);
+                ModPackLog.Info("late lobby unregister " + (removed ? "ok" : "failed")
+                                + " | " + lease.Url);
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("late lobby unregister failed: " + e.Message);
+            }
+        }
+
+        private static bool TryClaimLobbyLeaseRelease(NetLobby.Lease lease)
+        {
+            return lease != null
+                && System.Threading.Interlocked.CompareExchange(ref lease.ReleaseClaimed, 1, 0) == 0;
         }
 
         private static void StartCloudflareHost(NetLobby.Lease lease, int generation)
@@ -2342,12 +2673,17 @@ namespace IFZ.ModPack
                     if (hosts[i] != null) hosts[i].Dispose();
                 return;
             }
-            System.Threading.Tasks.Task.Delay(350).ContinueWith(delegate
+            bool queued = QueueLobbyWork(delegate
             {
+                System.Threading.Thread.Sleep(350);
                 for (int i = 0; i < hosts.Count; i++)
                     try { if (hosts[i] != null) hosts[i].Dispose(); }
                     catch (Exception) { }
             });
+            if (queued) return;
+            for (int i = 0; i < hosts.Count; i++)
+                try { if (hosts[i] != null) hosts[i].Dispose(); }
+                catch (Exception) { }
         }
 
         private static void SetLobbyInvite(NetLobby.Registration reg)
@@ -2566,7 +2902,7 @@ namespace IFZ.ModPack
         }
 
         /// <summary>关掉房主预留的座位隧道，中转码作废。</summary>
-        private static void CloseRelay()
+        private static void CloseRelay(bool immediate = false)
         {
             for (int i = 0; i < _relaySeats.Count; i++)
             {
@@ -2575,7 +2911,9 @@ namespace IFZ.ModPack
                 {
                     try
                     {
-                        if (seat.Bound) seat.Link.CloseAfterFlush();
+                        NetLink tcp = seat.Link as NetLink;
+                        if (immediate && tcp != null) tcp.DisposeImmediate();
+                        else if (seat.Bound && !immediate) seat.Link.CloseAfterFlush();
                         else seat.Link.Dispose();
                     }
                     catch (Exception) { }
@@ -2587,34 +2925,137 @@ namespace IFZ.ModPack
         }
 
         /// <summary>关房时逐台注销，不留幽灵条目；心跳一起停。</summary>
-        private static void LobbyUnregister()
+        private static void LobbyUnregister(bool waitForRelease = false, bool shutdown = false)
         {
-            StopCloudflareHost(null, true);
+            StopCloudflareHost(null, !shutdown);
             System.Threading.Thread heartbeat = NetLobby.StopHeartbeat();
             List<NetLobby.Lease> leases = new List<NetLobby.Lease>(_lobbyLeases);
             _lobbyLeases.Clear();
+            CancelLobbyRegistration(leases);
             // 兼容只有一台、且是旧路径登记的场合。
             if (leases.Count == 0 && _lobbyReg != null)
                 leases.Add(new NetLobby.Lease(MenuInject.LobbyUrl(),
                                                _lobbyReg.Code, _lobbyReg.Token));
             _lobbyReg = null;
             SetMenuRoomCode("");
-            ForgetLobbyLeases(leases, heartbeat);
+            ForgetLobbyLeases(leases, heartbeat, waitForRelease);
         }
 
-        private static void ForgetLobbyLeases(List<NetLobby.Lease> leases, System.Threading.Thread heartbeat = null)
+        private static void ForgetLobbyLeases(List<NetLobby.Lease> leases,
+                                              System.Threading.Thread heartbeat = null,
+                                              bool waitForRelease = false)
         {
             if (leases == null || leases.Count == 0) return;
-            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            bool queued = QueueLobbyRelease(delegate
             {
-                if (heartbeat != null) heartbeat.Join();
-                foreach (NetLobby.Lease lease in leases)
+                if (heartbeat != null)
+                    heartbeat.Join(waitForRelease ? 1200 : 1500);
+                System.Threading.Tasks.Parallel.ForEach(leases, delegate(NetLobby.Lease lease)
                 {
-                    if (!lease.Registered) continue;
-                    bool removed = NetLobby.Unregister(lease.Url, lease.Code, lease.Token);
-                    ModPackLog.Info("lobby unregister " + (removed ? "ok" : "failed") + " | " + lease.Url);
-                }
+                    if (lease == null || !lease.Registered
+                        || !TryClaimLobbyLeaseRelease(lease)) return;
+                    try
+                    {
+                        bool removed = NetLobby.Unregister(lease.Url, lease.Code, lease.Token);
+                        ModPackLog.Info("lobby unregister " + (removed ? "ok" : "failed")
+                                        + " | " + lease.Url);
+                    }
+                    catch (Exception e)
+                    {
+                        ModPackLog.Warn("lobby unregister failed: " + e.Message);
+                    }
+                });
             });
+            if (queued) return;
+            // Thread creation failed: do the smallest possible final attempt rather than
+            // leaving a discoverable room behind indefinitely.
+            if (heartbeat != null && waitForRelease)
+                try { heartbeat.Join(1200); } catch (Exception) { }
+            foreach (NetLobby.Lease lease in leases)
+            {
+                if (lease == null || !lease.Registered
+                    || !TryClaimLobbyLeaseRelease(lease)) continue;
+                try { NetLobby.Unregister(lease.Url, lease.Code, lease.Token); }
+                catch (Exception) { }
+            }
+        }
+
+        private static int RemainingShutdownWait(System.Diagnostics.Stopwatch elapsed)
+        {
+            int remaining = ShutdownCleanupWaitMs - (int)elapsed.ElapsedMilliseconds;
+            return remaining > 0 ? remaining : 0;
+        }
+
+        private static void WaitForLobbyRelease(int timeoutMs)
+        {
+            if (timeoutMs <= 0) return;
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            while (elapsed.ElapsedMilliseconds < timeoutMs)
+            {
+                Task[] pending;
+                lock (LobbyReleaseGate)
+                {
+                    if (LobbyReleases.Count == 0) return;
+                    pending = new Task[LobbyReleases.Count];
+                    LobbyReleases.CopyTo(pending);
+                }
+                int remaining = timeoutMs - (int)elapsed.ElapsedMilliseconds;
+                if (remaining <= 0) return;
+                try { Task.WaitAll(pending, remaining); }
+                catch (Exception) { }
+            }
+        }
+
+        private static bool TrackPendingRelayLink(NetLink link, int generation,
+                                                  NetSession session)
+        {
+            if (link == null) return false;
+            lock (PendingJoinGate)
+            {
+                if (System.Threading.Volatile.Read(ref _roomGeneration) != generation
+                    || !ReferenceEquals(_session, session))
+                    return false;
+                PendingJoinLinks.Add(link);
+                return true;
+            }
+        }
+
+        private static bool TakePendingRelayLink(NetLink link)
+        {
+            lock (PendingJoinGate) return PendingJoinLinks.Remove(link);
+        }
+
+        private static bool TrackPendingCloudflareTicket(
+            NetLobby.JoinTicket ticket, int generation, NetSession session,
+            System.Threading.CancellationTokenSource cancel)
+        {
+            if (ticket == null || cancel == null) return false;
+            lock (PendingJoinGate)
+            {
+                if (cancel.IsCancellationRequested
+                    || System.Threading.Volatile.Read(ref _roomGeneration) != generation
+                    || !ReferenceEquals(_session, session)
+                    || !ReferenceEquals(_cloudflareJoinCancel, cancel))
+                    return false;
+                PendingCloudflareTickets.Add(ticket);
+                return true;
+            }
+        }
+
+        private static bool TakePendingCloudflareTicket(NetLobby.JoinTicket ticket)
+        {
+            lock (PendingJoinGate) return PendingCloudflareTickets.Remove(ticket);
+        }
+
+        private static bool CloudflareJoinCurrent(
+            int generation, NetSession session,
+            System.Threading.CancellationTokenSource cancel)
+        {
+            lock (PendingJoinGate)
+                return !cancel.IsCancellationRequested
+                    && System.Threading.Volatile.Read(ref _roomGeneration) == generation
+                    && ReferenceEquals(_session, session)
+                    && ReferenceEquals(_cloudflareJoinCancel, cancel);
         }
 
         /// <summary>主菜单面板可能已关闭；反射调用，找不到就默默跳过。</summary>
@@ -2840,9 +3281,13 @@ namespace IFZ.ModPack
             int generation = _roomGeneration;
             _session = session; _hosting = false;
             ModPackHud.SetNetLine("正在连接房主的中转房间…");
-            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            bool queued = QueueLobbyWork(delegate
             {
-                Func<bool> cancelled = delegate { return System.Threading.Volatile.Read(ref _roomGeneration) != generation; };
+                Func<bool> cancelled = delegate
+                {
+                    return System.Threading.Volatile.Read(ref _roomGeneration) != generation
+                        || !ReferenceEquals(_session, session);
+                };
                 bool tried = false, noSeats = false, noHost = false; string relayError = "";
                 foreach (string target in RankRelayHosts(code, urls, selected, cancelled))
                 {
@@ -2855,8 +3300,14 @@ namespace IFZ.ModPack
                         "CONNECT /relay?room=" + code + "&role=guest HTTP/1.1", 5000, out error, cancelled);
                     if (link != null)
                     {
+                        if (!TrackPendingRelayLink(link, generation, session))
+                        {
+                            link.Dispose();
+                            return;
+                        }
                         NetPatches.Post(delegate
                         {
+                            if (!TakePendingRelayLink(link)) return;
                             if (generation != _roomGeneration || !ReferenceEquals(_session, session))
                             { link.Dispose(); return; }
                             session.JoinOn(link, fingerprint);
@@ -2889,6 +3340,13 @@ namespace IFZ.ModPack
                     ModPackLog.Warn("relay join failed: " + relayError);
                 });
             });
+            if (!queued && ReferenceEquals(_session, session))
+            {
+                _session = null;
+                session.Dispose();
+                NetLinkStat.Fail++;
+                ShowJoinFailure("无法启动中转连接，请稍后重试。");
+            }
         }
 
         private static void JoinCloudflare(NetSession session, NetLobby.Room room, int fingerprint)
@@ -2898,17 +3356,23 @@ namespace IFZ.ModPack
             _hosting = false;
             CancelCloudflareGuest();
             var cancel = new System.Threading.CancellationTokenSource();
-            _cloudflareJoinCancel = cancel;
+            lock (PendingJoinGate) _cloudflareJoinCancel = cancel;
             ModPackHud.SetNetLine("正在向 Cloudflare 大厅申请房间席位…");
-            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            bool queued = QueueLobbyWork(delegate
             {
                 // Once the POST can reserve a Worker seat, let the bounded request
                 // finish so a cancelled/stale UI can still release that exact reservation.
-                NetLobby.JoinResult joined = NetLobby.Join(room);
+                NetLobby.JoinResult joined = NetLobby.Join(room, cancel.Token);
+                if (joined.Ok && !TrackPendingCloudflareTicket(joined.Ticket,
+                        generation, session, cancel))
+                {
+                    NetLobby.ReleaseReservation(joined.Ticket);
+                    return;
+                }
                 NetPatches.Post(delegate
                 {
-                    if (generation != _roomGeneration || !ReferenceEquals(_session, session)
-                        || !ReferenceEquals(_cloudflareJoinCancel, cancel))
+                    if (joined.Ok && !TakePendingCloudflareTicket(joined.Ticket)) return;
+                    if (!CloudflareJoinCurrent(generation, session, cancel))
                     {
                         if (joined.Ok)
                             NetLobby.ReleaseReservation(joined.Ticket);
@@ -2916,7 +3380,9 @@ namespace IFZ.ModPack
                     }
                     if (!joined.Ok)
                     {
-                        _cloudflareJoinCancel = null;
+                        lock (PendingJoinGate)
+                            if (ReferenceEquals(_cloudflareJoinCancel, cancel))
+                                _cloudflareJoinCancel = null;
                         FailCloudflareJoin(session, generation, joined.Message);
                         return;
                     }
@@ -2949,10 +3415,12 @@ namespace IFZ.ModPack
                         {
                             NetPatches.Post(delegate
                             {
-                                if (generation != _roomGeneration || !ReferenceEquals(_session, session)
+                                if (!CloudflareJoinCurrent(generation, session, cancel)
                                     || !ReferenceEquals(_cloudflareGuest, guest)) return;
                                 _cloudflareGuest = null;
-                                _cloudflareJoinCancel = null;
+                                lock (PendingJoinGate)
+                                    if (ReferenceEquals(_cloudflareJoinCancel, cancel))
+                                        _cloudflareJoinCancel = null;
                                 guest.Dispose();
                                 FailCloudflareJoin(session, generation, reason);
                             });
@@ -2960,7 +3428,9 @@ namespace IFZ.ModPack
                         if (!guest.Start())
                         {
                             _cloudflareGuest = null;
-                            _cloudflareJoinCancel = null;
+                            lock (PendingJoinGate)
+                                if (ReferenceEquals(_cloudflareJoinCancel, cancel))
+                                    _cloudflareJoinCancel = null;
                             guest.Dispose();
                             FailCloudflareJoin(session, generation, "Cloudflare WebRTC 未能启动。");
                             return;
@@ -2972,11 +3442,23 @@ namespace IFZ.ModPack
                         if (guest != null) guest.Dispose();
                         else NetLobby.ReleaseReservation(joined.Ticket);
                         _cloudflareGuest = null;
-                        _cloudflareJoinCancel = null;
+                        lock (PendingJoinGate)
+                            if (ReferenceEquals(_cloudflareJoinCancel, cancel))
+                                _cloudflareJoinCancel = null;
                         FailCloudflareJoin(session, generation, "WebRTC 初始化失败：" + e.Message);
                     }
                 });
             });
+            if (!queued)
+            {
+                lock (PendingJoinGate)
+                    if (ReferenceEquals(_cloudflareJoinCancel, cancel))
+                        _cloudflareJoinCancel = null;
+                try { cancel.Cancel(); } catch (Exception) { }
+                if (ReferenceEquals(_session, session))
+                    FailCloudflareJoin(session, generation,
+                        "无法启动 Cloudflare 加入请求，请稍后重试。");
+            }
         }
 
         private static void FailCloudflareJoin(NetSession session, int generation, string feedback)
@@ -3467,22 +3949,34 @@ namespace IFZ.ModPack
         }
 
         /// <summary>退出房间；玩家主动离开时不自动重连。</summary>
-        private static void Leave(string reason, bool byPlayer = false)
+        private static void Leave(string reason, bool byPlayer = false, bool shutdown = false)
         {
             bool dropped = IsDrop(reason);
             bool showRetry = dropped && !byPlayer && !_hosting && !GameStarted() && NetMenus.PanelOpen;
             bool guestSceneLoading = GuestSceneLoading();
             bool guestCopy = _guestRecovery || !_hosting && (_guestReadySent
                 || _guestCityLoad != null && _guestCityLoad.Started);
-            _guestRecovery = guestCopy && (!byPlayer || guestSceneLoading)
+            _guestRecovery = !shutdown && guestCopy && (!byPlayer || guestSceneLoading)
                 && reason != "mod reloading" && reason != "game ended";
-            _guestScenePending = _guestRecovery && guestSceneLoading;
+            _guestScenePending = !shutdown && _guestRecovery && guestSceneLoading;
+            if (shutdown)
+            {
+                _guestCityLoad = null;
+                _reconnectAllowed = false;
+                _retryRelayNext = false;
+                _reconnectReason = "";
+            }
             if (_guestScenePending && _guestCityLoad != null)
                 _guestSceneDeadline = _guestCityLoad.QueuedAt + CityLoadTimeout;
+            bool wasHost = _hosting;
+            bool retrying = _reconnectAllowed;
+            bool transportCleared = false;
+            try
+            {
             NetSession closingSession = _session;
             if (closingSession != null)
-                closingSession.Disconnect(reason ?? "closing");
-            CancelPendingSession();
+                closingSession.Disconnect(reason ?? "closing", !shutdown);
+            CancelPendingSession(shutdown);
             unchecked { _roomGeneration++; }
             _selectedInviteIp = _hostLanAddress = "";
             _hostPort = 0;
@@ -3492,7 +3986,7 @@ namespace IFZ.ModPack
             _guestReadySent = false;
             NetHeadquarters.Reset();
             ResetRoomTransient(byPlayer || !dropped);
-            if (_guestRecovery) HoldGuestWorld(); else NetFreeze.Thaw();
+            if (!shutdown && _guestRecovery) HoldGuestWorld(); else NetFreeze.Thaw();
             _roomId = "";
             if (byPlayer || !dropped)
             {
@@ -3503,24 +3997,37 @@ namespace IFZ.ModPack
             // A host with no guest yet has _session == null but the beacon and the lobby
             // lease are already live. The old early return skipped every cleanup below,
             // leaving a ghost room in the lobby and never resetting the ending.
-            bool wasHost = _hosting;
-            bool retrying = _reconnectAllowed;
-            if (_session == null && !_hosting && _lobbyReg == null && !NetServer.Running)
+            if (!shutdown && _session == null && _hostSessions.Count == 0 && !_hosting
+                && _lobbyReg == null && _lobbyLeases.Count == 0
+                && _cloudflareHosts.Count == 0 && _relaySeats.Count == 0
+                && !NetServer.Running)
             {
+                NetDiscovery.StopBeacon();
+                NetLobby.StopHeartbeat();
                 if (byPlayer || !dropped)
                 {
                     _reconnectAllowed = false;
                     _reconnectReason = "";
                 }
+                transportCleared = true;
                 return;
             }
             // The host can be alone: _hosting is true while no guest ever connected, so
             // _session is null here. Disposing it unconditionally threw and aborted the
             // rest of the teardown (including the mod-reload path).
-            if (_session != null) _session.Dispose();
+            if (_session != null)
+            {
+                if (shutdown) _session.DisposeNow(reason ?? "closing");
+                else _session.Dispose();
+            }
             for (int i = 0; i < _hostSessions.Count; i++)
-                if (!ReferenceEquals(_hostSessions[i], _session)) _hostSessions[i].Dispose();
+                if (!ReferenceEquals(_hostSessions[i], _session))
+                {
+                    if (shutdown) _hostSessions[i].DisposeNow(reason ?? "closing");
+                    else _hostSessions[i].Dispose();
+                }
             _hostSessions.Clear();
+            Array.Clear(_hostSessionSnapshot, 0, _hostSessionSnapshot.Length);
             _session = null;
             _hosting = false;
             _lastSlowByOwner.Clear();
@@ -3529,15 +4036,15 @@ namespace IFZ.ModPack
             NetHorde.Uninstall(); NetHorde.Reset();
             _hordeClock = 0f;
             NetInputGuard.Uninstall();
-            if (_guestRecovery) NetInputGuard.Install();
+            if (!shutdown && _guestRecovery) NetInputGuard.Install();
             NetNative.Uninstall();
             LocalOrders = 0;
             _delta.Clear();
             _lastHudText = null;
             NetDiscovery.StopBeacon();
-            LobbyUnregister();          // 大厅里也下架，别留搜得到却连不上的幽灵房间
-            NetServer.Stop();           // stop accepting new TCP guests
-            CloseRelay();               // 房主预留的座位隧道一起关掉
+            LobbyUnregister(shutdown, shutdown);  // 大厅里也下架，别留搜得到却连不上的幽灵房间
+            NetServer.Stop(shutdown ? 0 : 1000); // stop accepting new TCP guests
+            CloseRelay(shutdown);       // 房主预留的座位隧道一起关掉
             SteamP2P.Reset();          // and forget every Steam peer
             NetRoom.Reset();            // every guest socket is gone with the session
             NetPeerRegistry.DeactivateAll(); // connections end; colony identities remain with their owners
@@ -3547,13 +4054,23 @@ namespace IFZ.ModPack
             _rosterBaseRevision = -1;
             _rosterOwnershipRevision = -1;
             NetPerf.Reset();
+            transportCleared = true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("session cleanup failed: " + e.GetType().Name + ": " + e.Message);
+            }
+            finally
+            {
+                if (!transportCleared) CloseSessionTransport(shutdown, shutdown);
+            }
             NativePanelInject.SetLine("");
             _detachedNotice = "联机已断开：" + PlainReason(reason);
             _detachedUntil = Time.unscaledTime + 12f;
             ModPackLog.Info("session closed: " + reason);
             // 客人被网络断掉时自动重连；主动退出、换图、mod 重载都不重连。
             bool guestSession = !wasHost && _s != null && !string.IsNullOrEmpty(_s.HostIp);
-            if (guestSession && !byPlayer && dropped)
+            if (!shutdown && guestSession && !byPlayer && dropped)
             {
                 _reconnectAllowed = true;
                 if (!retrying) _reconnectTries = 0;
@@ -3568,6 +4085,95 @@ namespace IFZ.ModPack
             {
                 _reconnectAllowed = false;
                 _reconnectReason = "";
+            }
+        }
+
+        private static void CloseSessionTransport(bool waitForRelease = false, bool shutdown = false)
+        {
+            if (shutdown)
+            {
+                _guestRecovery = false;
+                _guestScenePending = false;
+                _guestCityLoad = null;
+                _reconnectAllowed = false;
+                _retryRelayNext = false;
+                _reconnectReason = "";
+            }
+            CancelPendingSession(shutdown);
+            unchecked { _roomGeneration++; }
+            NetSession primary = _session;
+            NetSession[] hosts = _hostSessions.ToArray();
+            _session = null;
+            _hostSessions.Clear();
+            Array.Clear(_hostSessionSnapshot, 0, _hostSessionSnapshot.Length);
+            _hosting = false;
+            _pendingSession = null;
+            TryTransportCleanup("primary session", delegate
+            {
+                if (primary == null) return;
+                if (shutdown) primary.DisposeNow("closing");
+                else primary.Dispose();
+            });
+            TryTransportCleanup("host sessions", delegate
+            {
+                for (int i = 0; i < hosts.Length; i++)
+                {
+                    NetSession session = hosts[i];
+                    if (session == null || ReferenceEquals(session, primary)) continue;
+                    try
+                    {
+                        if (shutdown) session.DisposeNow("closing");
+                        else session.Dispose();
+                    }
+                    catch (Exception e)
+                    {
+                        ModPackLog.Warn("host session disposal failed: " + e.GetType().Name
+                                        + ": " + e.Message);
+                    }
+                }
+            });
+            TryTransportCleanup("horde hooks", delegate
+            {
+                NetHorde.OnWaveSpawned = null;
+                NetHorde.Uninstall();
+                NetHorde.Reset();
+                _hordeClock = 0f;
+            });
+            TryTransportCleanup("input guard", delegate
+            {
+                NetInputGuard.Uninstall();
+                if (!shutdown && _guestRecovery) NetInputGuard.Install();
+            });
+            TryTransportCleanup("native build hooks", NetNative.Uninstall);
+            LocalOrders = 0;
+            _delta.Clear();
+            _lastHudText = null;
+            TryTransportCleanup("discovery", NetDiscovery.StopBeacon);
+            TryTransportCleanup("self test", NetSelfTest.Cancel);
+            TryTransportCleanup("lobby lease", delegate { LobbyUnregister(waitForRelease, shutdown); });
+            TryTransportCleanup("tcp listener", delegate { NetServer.Stop(shutdown ? 0 : 1000); });
+            TryTransportCleanup("relay seats", delegate { CloseRelay(shutdown); });
+            TryTransportCleanup("steam links", SteamP2P.Reset);
+            TryTransportCleanup("room index", NetRoom.Reset);
+            TryTransportCleanup("peer presence", NetPeerRegistry.DeactivateAll);
+            _awaySeats.Clear();
+            _rosterBaseRevision = _rosterOwnershipRevision = -1;
+            NetPerf.Reset();
+            TryTransportCleanup("moderation state", delegate { NetAdmin.Save(AssetDir()); });
+            TryTransportCleanup("native panel", delegate { NativePanelInject.SetLine(""); });
+            TryTransportCleanup("world gate", delegate
+            {
+                if (!shutdown && _guestRecovery) HoldGuestWorld(); else NetFreeze.Thaw();
+            });
+        }
+
+        private static void TryTransportCleanup(string name, Action cleanup)
+        {
+            try { cleanup(); }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("session cleanup step failed: " + name + " | "
+                                + e.GetType().Name + ": " + e.Message);
             }
         }
 

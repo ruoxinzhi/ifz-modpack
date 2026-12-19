@@ -801,6 +801,9 @@ public static class Program
         string tagA = Telemetry.Tag("host: cannot listen on port 7777");
         string tagB = Telemetry.Tag("host: cannot listen on port 7788");
         check("telemetry treats 'port N' as one repeating warning", tagA == tagB, tagA);
+        string tagC = Telemetry.Tag("host: cannot listen on port 777");
+        check("telemetry treats digit runs of different length as one repeating warning",
+              tagA == tagC, tagA + " vs " + tagC);
 
         // ---- 积压补传：断网期间写下的 pending，启动时必须回到队列 ----
         string tmpDir = Path.Combine(Path.GetTempPath(),
@@ -829,6 +832,37 @@ public static class Program
         check("telemetry truncates long messages",
               Telemetry.Short(new string('x', 50), 10).Length <= 11,
               Telemetry.Short(new string('x', 50), 10));
+    }
+
+    private static void LogRateLimitTests(Action<string, bool, string> check)
+    {
+        BindingFlags priv = BindingFlags.NonPublic | BindingFlags.Static;
+        Type log = typeof(ModPackLog);
+        log.GetField("_rateWindowStart", priv).SetValue(null, Environment.TickCount);
+        log.GetField("_rateAccepted", priv).SetValue(null, 0);
+        log.GetField("_rateSuppressed", priv).SetValue(null, 0);
+        log.GetField("_rateWarnError", priv).SetValue(null, 0);
+        log.GetField("_rateInfo", priv).SetValue(null, 0);
+        log.GetField("_suppressedDuplicate", priv).SetValue(null, 0);
+        log.GetField("_suppressedRate", priv).SetValue(null, 0);
+        ((HashSet<string>)log.GetField("RateKeys", priv).GetValue(null)).Clear();
+
+        for (int i = 0; i < 200; i++)
+            ModPackLog.Error("rate-limit probe " + i, new InvalidOperationException("loop"));
+        for (int i = 0; i < 200; i++)
+            ModPackLog.Error("rate-limit probe " + i, new ArgumentException("loop"));
+
+        int accepted = (int)log.GetField("_rateAccepted", priv).GetValue(null);
+        int suppressed = (int)log.GetField("_rateSuppressed", priv).GetValue(null);
+        check("logging: a loop of numbered errors writes one line per exception type",
+              accepted == 2 && suppressed == 398,
+              "accepted=" + accepted + " suppressed=" + suppressed);
+
+        Exception nested = new InvalidOperationException("outer",
+            new ArgumentException(new string('x', 5000)));
+        string detail = ModPackLog.Detail(nested);
+        check("logging: exception detail is bounded before it reaches disk",
+              detail.Length <= 2100, "chars=" + detail.Length);
     }
 
     private static void Check(string name, bool ok, string detail)
@@ -8243,6 +8277,7 @@ public static class Program
             OverlayTests(Check);
             UpdateTests(Check);
             TelemetryTests(Check);
+            LogRateLimitTests(Check);
             GameplayAuditRegressionTests.Run(Check);
             UiManagementRectificationRegressionTests.Run(Check);
             UiManagementLifecycleRegressionTests.Run(Check);

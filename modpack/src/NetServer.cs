@@ -66,9 +66,32 @@ namespace IFZ.ModPack
             _listener = listener;
             int generation = Interlocked.Increment(ref _generation);
             _running = true;
-            _thread = new Thread(new ThreadStart(delegate { AcceptLoop(listener, generation); }));
-            _thread.IsBackground = true;
-            _thread.Start();
+            Thread thread = null;
+            try
+            {
+                thread = new Thread(new ThreadStart(delegate { AcceptLoop(listener, generation); }));
+                thread.IsBackground = true;
+                _thread = thread;
+                thread.Start();
+            }
+            catch (Exception e)
+            {
+                _running = false;
+                Interlocked.Increment(ref _generation);
+                if (ReferenceEquals(_listener, listener)) _listener = null;
+                if (ReferenceEquals(_thread, thread)) _thread = null;
+                _port = 0;
+                _lastError = "listen worker: " + e.Message;
+                try { listener.Stop(); } catch (Exception) { }
+                lock (PendingGate)
+                {
+                    TcpClient leftover;
+                    while (Pending.TryDequeue(out leftover))
+                        try { leftover.Close(); } catch (Exception) { }
+                }
+                ModPackLog.Warn("net server: " + _lastError);
+                return false;
+            }
             ModPackLog.Info("net server listening on " + port
                             + " | seats=" + NetPeerRegistry.MaxPeers);
             return true;
@@ -156,7 +179,7 @@ namespace IFZ.ModPack
             finally { try { client.Close(); } catch (Exception) { } }
         }
 
-        public static void Stop()
+        public static void Stop(int timeoutMs = 1000)
         {
             _running = false;
             Interlocked.Increment(ref _generation);
@@ -168,8 +191,8 @@ namespace IFZ.ModPack
             catch (Exception) { }
             try
             {
-                if (thread != null && thread != Thread.CurrentThread)
-                    thread.Join(1000);
+                if (timeoutMs > 0 && thread != null && thread != Thread.CurrentThread)
+                    thread.Join(timeoutMs);
             }
             catch (Exception) { }
             lock (PendingGate)

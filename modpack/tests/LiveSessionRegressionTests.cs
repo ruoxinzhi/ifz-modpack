@@ -18,6 +18,7 @@ internal static class LiveSessionRegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
+        RegressionLifecycle.OpenNetworkWork();
         var scene = new Zenject.SceneContext();
         var service = new SceneService();
         scene.Container.Values[typeof(SceneService)] = service;

@@ -856,9 +856,10 @@ namespace IFZ.ModPack
             }
         }
 
-        private static void StartAvailableTitleSearchWorkersLocked()
+        private static bool StartAvailableTitleSearchWorkersLocked()
         {
             TitleLobbySearch search = _lobbySearch;
+            bool startFailed = false;
             while (search != null && search.Workers < 3 && search.Next < search.Urls.Count
                    && _lobbySearchWorkers < 3)
             {
@@ -866,12 +867,24 @@ namespace IFZ.ModPack
                 _lobbySearchWorkers++;
                 TitleLobbySearch assigned = search;
                 System.Threading.CancellationToken cancellation = search.Cancellation.Token;
-                var worker = new System.Threading.Thread(new System.Threading.ThreadStart(delegate
-                { SearchTitleLobbyNodes(assigned, cancellation); }));
-                worker.IsBackground = true;
-                worker.Name = "ifz-lobby-search";
-                worker.Start();
+                try
+                {
+                    var worker = new System.Threading.Thread(new System.Threading.ThreadStart(delegate
+                    { SearchTitleLobbyNodes(assigned, cancellation); }));
+                    worker.IsBackground = true;
+                    worker.Name = "ifz-lobby-search";
+                    worker.Start();
+                }
+                catch (Exception e)
+                {
+                    search.Workers--;
+                    _lobbySearchWorkers--;
+                    startFailed = true;
+                    ModPackLog.Warn("lobby search worker could not start: " + e.Message);
+                    break;
+                }
             }
+            return startFailed;
         }
 
         public static string SearchLobby()
@@ -898,16 +911,28 @@ namespace IFZ.ModPack
             _lastTitleRefreshAttemptAt = UnityEngine.Time.unscaledTime;
             _hasTitleSearch = true;
             _searchPending = true;
+            bool finishWithoutWorkers;
+            bool startFailed;
             lock (LobbySearchGate)
             {
                 RetireTitleSearchLocked(_lobbySearch);
                 search.Generation = ++_lobbySearchGeneration;
                 _lobbySearch = search;
-                StartAvailableTitleSearchWorkersLocked();
+                startFailed = StartAvailableTitleSearchWorkersLocked();
+                // A full global worker cap is temporary: retiring workers restart this
+                // generation from their finally blocks. Finish immediately only when
+                // this generation could not obtain a worker because thread creation failed.
+                finishWithoutWorkers = search.Urls.Count == 0
+                    || startFailed && search.Workers == 0;
+                if (finishWithoutWorkers)
+                {
+                    RetireTitleSearchLocked(search);
+                    _lobbySearch = null;
+                }
             }
-            if (search.Urls.Count == 0)
+            if (finishWithoutWorkers)
             {
-                ShowLobbyResults(search.Found, 0, 0, query);
+                ShowLobbyResults(search.Found, 0, search.Urls.Count, query);
             }
             else RefreshTitleSearchStatus();
             SetLobbyButton(_searchButton, true);

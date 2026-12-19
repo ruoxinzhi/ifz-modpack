@@ -74,6 +74,7 @@ namespace IFZ.ModPack
         }
 
         private TcpClient _client;
+        private TcpListener _pendingListener;
         private NetworkStream _stream;
         private Thread _reader, _writer;
         private bool _writerStarted, _writeSignalDisposed;
@@ -140,26 +141,53 @@ namespace IFZ.ModPack
         public static NetLink Listen(int port)
         {
             NetLink link = new NetLink();
-            Thread t = new Thread(delegate()
+            try
             {
-                try
+                Thread t = new Thread(delegate()
                 {
-                    TcpListener listener = new TcpListener(IPAddress.Any, port);
-                    listener.Server.SetSocketOption(SocketOptionLevel.Socket,
-                        SocketOptionName.ReuseAddress, true);
-                    listener.Start(1);
-                    TcpClient client = listener.AcceptTcpClient();
-                    client.NoDelay = true;
-                    listener.Stop();
-                    link.Attach(client);
-                }
-                catch (Exception e)
-                {
-                    link.Fail("listen: " + e.Message);
-                }
-            });
-            t.IsBackground = true;
-            t.Start();
+                    TcpListener listener = null;
+                    try
+                    {
+                        listener = new TcpListener(IPAddress.Any, port);
+                        listener.Server.SetSocketOption(SocketOptionLevel.Socket,
+                            SocketOptionName.ReuseAddress, true);
+                        lock (link._outboxGate)
+                        {
+                            if (link._closed) return;
+                            listener.Start(1);
+                            link._pendingListener = listener;
+                        }
+                        TcpClient client = listener.AcceptTcpClient();
+                        client.NoDelay = true;
+                        lock (link._outboxGate)
+                        {
+                            if (ReferenceEquals(link._pendingListener, listener))
+                                link._pendingListener = null;
+                            if (link._closed)
+                            {
+                                try { client.Close(); } catch (Exception) { }
+                                return;
+                            }
+                        }
+                        listener.Stop();
+                        link.Attach(client);
+                    }
+                    catch (Exception e)
+                    {
+                        if (listener != null)
+                        {
+                            lock (link._outboxGate)
+                                if (ReferenceEquals(link._pendingListener, listener))
+                                    link._pendingListener = null;
+                            try { listener.Stop(); } catch (Exception) { }
+                        }
+                        if (!link._closed) link.Fail("listen: " + e.Message);
+                    }
+                });
+                t.IsBackground = true;
+                t.Start();
+            }
+            catch (Exception e) { link.Fail("listen worker: " + e.Message); }
             return link;
         }
 
@@ -187,23 +215,27 @@ namespace IFZ.ModPack
         {
             NetLink link = new NetLink();
             link._candidateType = "direct";
-            Thread t = new Thread(delegate()
+            try
             {
-                try
+                Thread t = new Thread(delegate()
                 {
-                    TcpClient client = link.CreatePendingClient();
-                    if (client == null) return;
-                    client.Connect(host, port);
-                    client.NoDelay = true;
-                    link.Attach(client);
-                }
-                catch (Exception e)
-                {
-                    link.Fail("connect: " + e.Message);
-                }
-            });
-            t.IsBackground = true;
-            t.Start();
+                    try
+                    {
+                        TcpClient client = link.CreatePendingClient();
+                        if (client == null) return;
+                        client.Connect(host, port);
+                        client.NoDelay = true;
+                        link.Attach(client);
+                    }
+                    catch (Exception e)
+                    {
+                        link.Fail("connect: " + e.Message);
+                    }
+                });
+                t.IsBackground = true;
+                t.Start();
+            }
+            catch (Exception e) { link.Fail("connect worker: " + e.Message); }
             return link;
         }
 
@@ -301,8 +333,14 @@ namespace IFZ.ModPack
 
                 _writer = new Thread(WriteLoop);
                 _writer.IsBackground = true;
-                _writer.Start();
                 _writerStarted = true;
+                try { _writer.Start(); }
+                catch
+                {
+                    _writerStarted = false;
+                    _writer = null;
+                    throw;
+                }
 
                 _reader = new Thread(ReadLoop);
                 _reader.IsBackground = true;
@@ -320,22 +358,26 @@ namespace IFZ.ModPack
         {
             NetLink link = new NetLink();
             link._candidateType = "relay";
-            Thread t = new Thread(delegate()
+            try
             {
-                try
+                Thread t = new Thread(delegate()
                 {
-                    TcpClient client = link.CreatePendingClient();
-                    if (client == null) return;
-                    OpenTunnel(client, host, port, requestLine, 5000);
-                    link.Attach(client);
-                }
-                catch (Exception e)
-                {
-                    link.Fail("relay connect: " + e.Message);
-                }
-            });
-            t.IsBackground = true;
-            t.Start();
+                    try
+                    {
+                        TcpClient client = link.CreatePendingClient();
+                        if (client == null) return;
+                        OpenTunnel(client, host, port, requestLine, 5000);
+                        link.Attach(client);
+                    }
+                    catch (Exception e)
+                    {
+                        link.Fail("relay connect: " + e.Message);
+                    }
+                });
+                t.IsBackground = true;
+                t.Start();
+            }
+            catch (Exception e) { link.Fail("relay worker: " + e.Message); }
             return link;
         }
 
@@ -351,6 +393,7 @@ namespace IFZ.ModPack
                 SignalWriterLocked();
                 h = _onDropped;
                 _onDropped = null;
+                if (!_writerStarted) DisposeWriterSignalLocked();
             }
             CloseTransport();
             if (discardInbox) ClearInbox();
@@ -599,12 +642,19 @@ namespace IFZ.ModPack
 
         private void CloseTransport()
         {
-            try
+            NetworkStream stream;
+            TcpClient client;
+            TcpListener listener;
+            lock (_outboxGate)
             {
-                if (_stream != null) _stream.Close();
-                if (_client != null) _client.Close();
+                stream = _stream;
+                client = _client;
+                listener = _pendingListener;
+                _pendingListener = null;
             }
-            catch (Exception) { }
+            if (listener != null) try { listener.Stop(); } catch (Exception) { }
+            if (stream != null) try { stream.Close(); } catch (Exception) { }
+            if (client != null) try { client.Close(); } catch (Exception) { }
         }
 
         // -------------------------------------------------------------- read
@@ -708,7 +758,12 @@ namespace IFZ.ModPack
                 {
                     _closing = true;
                     _connected = false;
-                    _closeTimer = new Timer(delegate { Dispose(); }, null, 1000, Timeout.Infinite);
+                    try
+                    {
+                        _closeTimer = new Timer(delegate { Dispose(); }, null,
+                            1000, Timeout.Infinite);
+                    }
+                    catch (Exception) { immediate = true; }
                     SignalWriterLocked();
                 }
             }
@@ -717,7 +772,18 @@ namespace IFZ.ModPack
 
         public void Dispose()
         {
+            Dispose(true);
+        }
+
+        internal void DisposeImmediate()
+        {
+            Dispose(false);
+        }
+
+        private void Dispose(bool waitForThreads)
+        {
             Timer timer;
+            Thread reader, writer;
             lock (_outboxGate)
             {
                 _closed = true;
@@ -725,10 +791,23 @@ namespace IFZ.ModPack
                 timer = _closeTimer; _closeTimer = null;
                 SignalWriterLocked();
                 if (!_writerStarted) DisposeWriterSignalLocked();
+                reader = _reader;
+                writer = _writer;
             }
             if (timer != null) timer.Dispose();
             CloseTransport();
             ClearInbox();
+            if (!waitForThreads) return;
+            var wait = Stopwatch.StartNew();
+            JoinThread(writer, 500 - (int)wait.ElapsedMilliseconds);
+            JoinThread(reader, 500 - (int)wait.ElapsedMilliseconds);
+        }
+
+        private static void JoinThread(Thread thread, int timeoutMs)
+        {
+            if (thread == null || thread == Thread.CurrentThread || timeoutMs <= 0 || !thread.IsAlive) return;
+            try { thread.Join(timeoutMs); }
+            catch (ThreadStateException) { }
         }
     }
 }

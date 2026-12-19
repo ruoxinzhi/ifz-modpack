@@ -214,19 +214,30 @@ namespace IFZ.ModPack
         {
             if (!handle.IsAllocated) return;
             Timer timer = null;
-            timer = new Timer(delegate
+            try
+            {
+                timer = new Timer(delegate
+                {
+                    try
+                    {
+                        if (handle.IsAllocated) handle.Free();
+                    }
+                    catch (Exception) { }
+                    finally
+                    {
+                        Timer self = timer;
+                        if (self != null) self.Dispose();
+                    }
+                }, null, 1500, Timeout.Infinite);
+            }
+            catch (Exception)
             {
                 try
                 {
                     if (handle.IsAllocated) handle.Free();
                 }
                 catch (Exception) { }
-                finally
-                {
-                    Timer self = timer;
-                    if (self != null) self.Dispose();
-                }
-            }, null, 1500, Timeout.Infinite);
+            }
         }
     }
 

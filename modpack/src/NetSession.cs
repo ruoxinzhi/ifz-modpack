@@ -36,6 +36,7 @@ namespace IFZ.ModPack
         private const int MaxDeferredMessages = 4096;
         private IEnumerator<NetMessage> _baselineSource;
         private readonly Queue<NetMessage> _deferred = new Queue<NetMessage>();
+        private readonly Stopwatch _pumpClock = new Stopwatch();
         private NetMessage _outgoing, _baselineMarker;
         private bool _capturingBaseline, _sendingBaseline, _outgoingIsMarker;
         private int _deferredBytes;
@@ -759,11 +760,20 @@ namespace IFZ.ModPack
         private void PumpOutbound()
         {
             if (_capturingBaseline || _link == null || !Active) return;
-            var clock = Stopwatch.StartNew(); int sent = 0, bytes = 0, steps = 0;
+            Stopwatch clock = _pumpClock;
+            clock.Reset();
+            bool clockStarted = false;
+            int sent = 0, bytes = 0, steps = 0;
             try
             {
                 while (sent < 24 && steps++ < 48 && _link != null && Active)
                 {
+                    if (!clockStarted && (_outgoing != null || _baselineSource != null
+                        || _deferred.Count > 0 || _sendingBaseline))
+                    {
+                        clock.Start();
+                        clockStarted = true;
+                    }
                     if (_outgoing == null)
                     {
                         if (_baselineSource != null)
@@ -1170,6 +1180,16 @@ namespace IFZ.ModPack
 
         public void Disconnect(string reason)
         {
+            Disconnect(reason, true);
+        }
+
+        internal void DisposeNow(string reason)
+        {
+            Disconnect(reason, false);
+        }
+
+        internal void Disconnect(string reason, bool flush)
+        {
             CancelIdentityWork();
             CancelOutbound();
             INetLink link = _link;
@@ -1178,7 +1198,7 @@ namespace IFZ.ModPack
                 if (link.Connected)
                     Send(Msg(NetMsg.Bye, new NetWriter().Text(reason ?? "closing").Build()));
                 _link = null;
-                DisposeLink(link, true);
+                DisposeLink(link, flush);
             }
             _loadingCity = _cityOffered = false;
             _hostSaving = false;
@@ -1207,7 +1227,11 @@ namespace IFZ.ModPack
                 else
                 {
                     NetLink tcp = link as NetLink;
-                    if (flush && tcp != null) tcp.CloseAfterFlush();
+                    if (tcp != null)
+                    {
+                        if (flush) tcp.CloseAfterFlush();
+                        else tcp.DisposeImmediate();
+                    }
                     else
                     {
                         WebRtcDataChannelLink webrtc = link as WebRtcDataChannelLink;

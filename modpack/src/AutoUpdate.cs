@@ -83,6 +83,7 @@ namespace IFZ.ModPack
         private static bool _playerAsked;  // 玩家点过「现在下载」：失败必须告诉他
         private static bool _cleaned;      // 退出收尾只做一次，热重载不能删掉已下载的包
         private static int _busy;          // 后台线程互斥
+        private static Thread _workerThread;
         internal static Func<string> ActiveAssemblyLocation = delegate
         { return typeof(ModPackInfo).Assembly.Location; };
         private static string _remote = "";
@@ -90,6 +91,7 @@ namespace IFZ.ModPack
         private static string _assetUrl = "";
         private static string _error = "";
         private static long _bytes;
+        private static HttpWebRequest _activeRequest;
 
         private sealed class Work
         {
@@ -142,18 +144,26 @@ namespace IFZ.ModPack
         /// <summary>mod 整个被关掉时调用：之后不再发任何请求。</summary>
         public static void Disable()
         {
+            Thread worker;
             lock (Gate)
             {
                 RetireWork();
                 _enabled = false;
                 _booted = false;
+                worker = _workerThread;
             }
+            if (worker != null && worker != Thread.CurrentThread) worker.Join(500);
             DecisionPanel.RemoveByIdPrefix("update_");
         }
 
         private static void RetireWork()
         {
             _generation++;
+            HttpWebRequest request = _activeRequest;
+            _activeRequest = null;
+            if (request != null)
+                try { request.Abort(); }
+                catch (Exception) { }
             _elapsed = 0f; _checked = false; _offerTried = false;
             _gameTold = false; _notified = false; _playerAsked = false;
             _error = "";
@@ -166,6 +176,25 @@ namespace IFZ.ModPack
 
         private static void RequireCurrent(Work work)
         { lock (Gate) if (!Current(work)) throw new OperationCanceledException(); }
+
+        private static void TrackRequest(Work work, HttpWebRequest request)
+        {
+            lock (Gate)
+            {
+                if (!Current(work))
+                {
+                    try { request.Abort(); } catch (Exception) { }
+                    throw new OperationCanceledException();
+                }
+                _activeRequest = request;
+            }
+        }
+
+        private static void UntrackRequest(HttpWebRequest request)
+        {
+            lock (Gate)
+                if (ReferenceEquals(_activeRequest, request)) _activeRequest = null;
+        }
 
         private static Work CaptureWork()
         {
@@ -343,16 +372,27 @@ namespace IFZ.ModPack
 
         private static void StartCheck()
         {
-            Work work;
             lock (Gate)
             {
                 if (!_booted || !_enabled || Interlocked.CompareExchange(ref _busy, 1, 0) != 0) return;
-                work = CaptureWork(); _checked = true;
+                try
+                {
+                    Work work = CaptureWork();
+                    _checked = true;
+                    Thread t = new Thread(delegate() { CheckWorker(work); });
+                    t.IsBackground = true;
+                    t.Name = "IFZ.UpdateCheck";
+                    _workerThread = t;
+                    t.Start();
+                }
+                catch (Exception e)
+                {
+                    _checked = false;
+                    _workerThread = null;
+                    Interlocked.Exchange(ref _busy, 0);
+                    ModPackLog.VerboseInfo("update check could not start: " + e.Message);
+                }
             }
-            Thread t = new Thread(delegate() { CheckWorker(work); });
-            t.IsBackground = true;
-            t.Name = "IFZ.UpdateCheck";
-            t.Start();
         }
 
         private static void CheckWorker(Work work)
@@ -361,7 +401,7 @@ namespace IFZ.ModPack
             {
                 RequireCurrent(work);
                 string url = "https://api.github.com/repos/" + work.Repo + "/releases/latest";
-                JObject release = JObject.Parse(HttpGetJson(url, 8000));
+                JObject release = JObject.Parse(HttpGetJson(url, 8000, work));
                 RequireCurrent(work);
                 string tag = (string)release["tag_name"];
                 if (string.IsNullOrEmpty(tag)) throw new InvalidOperationException("release 没有 tag_name");
@@ -415,6 +455,8 @@ namespace IFZ.ModPack
             }
             finally
             {
+                lock (Gate)
+                    if (ReferenceEquals(_workerThread, Thread.CurrentThread)) _workerThread = null;
                 Interlocked.Exchange(ref _busy, 0);
             }
         }
@@ -529,36 +571,37 @@ namespace IFZ.ModPack
 
         private static void StartDownload()
         {
-            Work work;
             lock (Gate)
             {
                 if (!_booted || !_enabled || _state == 2 || _state == 3) return;
                 if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0) return;
                 try
                 {
-                    work = CaptureWork();
+                    Work work = CaptureWork();
                     work.InstallTarget = InstallTargetRelativePath(EmbeddedResources.GameRoot(),
                         ActiveAssemblyLocation());
+                    _state = 2; _playerAsked = true;
+                    Thread t = new Thread(delegate() { DownloadWorker(work); });
+                    t.IsBackground = true;
+                    t.Name = "IFZ.UpdateDownload";
+                    _workerThread = t;
+                    t.Start();
                 }
                 catch (Exception e)
                 {
                     _error = "无法确定当前安装位置：" + ModPackLog.Detail(e);
                     _state = 4; _playerAsked = true;
+                    _workerThread = null;
                     Interlocked.Exchange(ref _busy, 0);
-                    return;
                 }
-                _state = 2; _playerAsked = true;
             }
-            Thread t = new Thread(delegate() { DownloadWorker(work); });
-            t.IsBackground = true;
-            t.Name = "IFZ.UpdateDownload";
-            t.Start();
         }
 
         private static void DownloadWorker(Work work)
         {
             string tmp = Path.Combine(work.Directory, "download-" + work.Generation + ".tmp");
             string candidate = Path.Combine(work.Directory, "candidate-" + work.Generation + ".dll");
+            bool staging = false, committed = false;
             try
             {
                 RequireCurrent(work);
@@ -592,19 +635,28 @@ namespace IFZ.ModPack
                 if (!AssemblyVersionMatches(candidate, work.Remote))
                     throw new InvalidOperationException("下载到的程序集版本与目标版本不一致：" + work.Remote);
                 lock (Gate)
+                    if (!Current(work)) return;
+                string staged = Path.Combine(dir, "staged");
+                Directory.CreateDirectory(staged);
+                staging = true;
+                File.Copy(candidate, Path.Combine(staged, DllName), true);
+                RequireCurrent(work);
+                string nativeStage = Path.Combine(staged, "native", "win-x64");
+                Directory.CreateDirectory(nativeStage);
+                for (int i = 0; i < NativePayloads.Length; i++)
+                {
+                    RequireCurrent(work);
+                    File.WriteAllBytes(Path.Combine(nativeStage, NativePayloads[i].Key), native[i]);
+                }
+                RequireCurrent(work);
+                WriteApplyScript(dir, work.InstallTarget);
+                lock (Gate)
                 {
                     if (!Current(work)) return;
-                    string staged = Path.Combine(dir, "staged");
-                    Directory.CreateDirectory(staged);
-                    File.Copy(candidate, Path.Combine(staged, DllName), true);
-                    string nativeStage = Path.Combine(staged, "native", "win-x64");
-                    Directory.CreateDirectory(nativeStage);
-                    for (int i = 0; i < NativePayloads.Length; i++)
-                        File.WriteAllBytes(Path.Combine(nativeStage, NativePayloads[i].Key), native[i]);
-                    WriteApplyScript(dir, work.InstallTarget);
                     using (Process installer = LaunchInstaller(dir)) { }
                     _bytes = work.Bytes;
                     _state = 3;
+                    committed = true;
                 }
                 Telemetry.Event("update", "staged", delegate(JObject f)
                 {
@@ -625,7 +677,10 @@ namespace IFZ.ModPack
             }
             finally
             {
+                if (staging && !committed) TryDeleteStaged(work.Directory);
                 TryDelete(tmp); TryDelete(candidate);
+                lock (Gate)
+                    if (ReferenceEquals(_workerThread, Thread.CurrentThread)) _workerThread = null;
                 Interlocked.Exchange(ref _busy, 0);
             }
         }
@@ -874,7 +929,7 @@ namespace IFZ.ModPack
 
         // ----------------------------------------------------------------- http
 
-        private static string HttpGetJson(string url, int timeoutMs)
+        private static string HttpGetJson(string url, int timeoutMs, Work work)
         {
             HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
             req.Method = "GET";
@@ -884,10 +939,15 @@ namespace IFZ.ModPack
             req.ReadWriteTimeout = timeoutMs;
             req.AllowAutoRedirect = false;
             req.CachePolicy = new RequestCachePolicy(RequestCacheLevel.NoCacheNoStore);
-            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-            using (Stream s = resp.GetResponseStream())
-            using (StreamReader sr = new StreamReader(s, Encoding.UTF8))
-                return sr.ReadToEnd();
+            TrackRequest(work, req);
+            try
+            {
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream s = resp.GetResponseStream())
+                using (StreamReader sr = new StreamReader(s, Encoding.UTF8))
+                    return sr.ReadToEnd();
+            }
+            finally { UntrackRequest(req); }
         }
 
         /// <summary>手动跟重定向：每一跳都要重新过域名白名单，不能被 302 带去别处。</summary>
@@ -909,6 +969,9 @@ namespace IFZ.ModPack
                 req.Timeout = 20000;
                 req.ReadWriteTimeout = 20000;
                 req.AllowAutoRedirect = false;
+                TrackRequest(work, req);
+                try
+                {
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                 {
                     RequireCurrent(work);
@@ -939,6 +1002,8 @@ namespace IFZ.ModPack
                     }
                     return;
                 }
+                }
+                finally { UntrackRequest(req); }
             }
             throw new InvalidOperationException("重定向次数过多");
         }

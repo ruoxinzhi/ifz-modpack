@@ -503,8 +503,9 @@ namespace IFZ.ModPack
         private static void CompleteSave(PendingSave pending)
         {
             if (pending == null || Interlocked.Exchange(ref pending.Finished, 1) != 0) return;
+            bool current = pending.Generation == Volatile.Read(ref _generation);
             lock (SaveGuardLock) InFlightSaves.Remove(pending);
-            if (pending.CompleteSaveNotice != null) pending.CompleteSaveNotice();
+            if (current && pending.CompleteSaveNotice != null) pending.CompleteSaveNotice();
         }
 
         public static void NativeSnapshotPreparedPostfix(string dirPath)

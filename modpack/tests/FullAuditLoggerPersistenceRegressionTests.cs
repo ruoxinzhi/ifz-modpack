@@ -11,6 +11,27 @@ internal static class FullAuditLoggerPersistenceRegressionTests
         MainThreadWrite(check);
         SharedStateAndShutdown(check, false);
         SharedStateAndShutdown(check, true);
+        ShutdownCannotRestartDiskWorker(check);
+    }
+
+    private static void ShutdownCannotRestartDiskWorker(Action<string, bool, string> check)
+    {
+        using (var fixture = new Fixture())
+        using (var stall = new FullAuditTelemetryPersistenceRegressionTests.StorageStall(fixture.Path))
+        {
+            ModPackLog.Shutdown();
+            string marker = "late-after-shutdown-" + Guid.NewGuid().ToString("N");
+            var clock = Stopwatch.StartNew();
+            ModPackLog.Info(marker);
+            long elapsed = clock.ElapsedMilliseconds;
+            bool writerStarted = stall.WaitForBreak(300);
+            System.Reflection.FieldInfo field = typeof(ModPackLog).GetField("_diskThread",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            bool noWriter = field == null || field.GetValue(null) == null;
+            check("Logger lifecycle: a diagnostic after shutdown returns promptly without restarting disk work",
+                elapsed < 300 && !writerStarted && noWriter,
+                "elapsedMs=" + elapsed + " storageBreak=" + writerStarted + " writer=" + !noWriter);
+        }
     }
 
     private static void MainThreadWrite(Action<string, bool, string> check)

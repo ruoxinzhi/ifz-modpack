@@ -69,6 +69,7 @@ internal static class CoopNativeSaveRegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
+        RegressionLifecycle.OpenNetworkWork();
         string root = Path.Combine(Path.GetTempPath(), "ifz-coop-native-save-" + Guid.NewGuid().ToString("N"));
         string previousRoot = UnityEngine.Application.persistentDataPath;
         string previousData = UnityEngine.Application.dataPath;
@@ -158,7 +159,8 @@ internal static class CoopNativeSaveRegressionTests
             Seed(7f, "unsaved-home");
             Ifz.SaveHandler.LastMapPlayed = "save-A";
             hosting.SetValue(null, true); tracked.SetValue(null, false);
-            typeof(NetPatches).GetMethod("Leave", Private).Invoke(null, new object[] { "left by player", true });
+            typeof(NetPatches).GetMethod("Leave", Private).Invoke(null,
+                new object[] { "left by player", true, false });
             check("Coop native save: leaving without saving cannot overwrite the last native snapshot",
                 EqualFiles(goodFiles, sidecarA) && Restore(sidecarA, 271f, "saved-A-home"),
                 "the original game remains at A, so unsaved future ownership and resources must not replace A's sidecar");
@@ -512,7 +514,8 @@ internal static class CoopNativeSaveRegressionTests
             Persistence("NativeSavePrefix");
             Task.Run(delegate { Persistence("NativeSavedPostfix", false, null); }).GetAwaiter().GetResult();
             Persistence("NativeSaveScopedPostfix", new object[] { null });
-            typeof(NetPatches).GetMethod("Leave", Private).Invoke(null, new object[] { "left by player", true });
+            typeof(NetPatches).GetMethod("Leave", Private).Invoke(null,
+                new object[] { "left by player", true, false });
             hosting.SetValue(null, true);
             NetRoom.Add("p2", second);
             drain.Invoke(null, null);

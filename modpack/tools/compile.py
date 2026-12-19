@@ -34,9 +34,12 @@ def product_version():
     if match is None:
         raise SystemExit("missing ModPackInfo.Version in modpack/src/ModPack.cs")
     value = match.group(1)
-    if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", value) is None:
-        raise SystemExit("ModPackInfo.Version must be a four-part numeric version: " + value)
-    return value
+    if re.fullmatch(r"\d+(?:\.\d+){0,3}", value) is None:
+        raise SystemExit("ModPackInfo.Version must be a numeric version: " + value)
+    parts = value.split(".")
+    while len(parts) < 4:
+        parts.append("0")
+    return ".".join(parts)
 
 
 def write_assembly_info(version):

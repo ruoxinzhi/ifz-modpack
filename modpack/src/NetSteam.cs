@@ -554,6 +554,7 @@ namespace IFZ.ModPack
         private sealed class Outgoing
         { public NetMessage Message; public uint Id; public int Index, Chunks, Bytes; }
         private readonly Queue<Outgoing> _outgoing = new Queue<Outgoing>();
+        private readonly byte[] _sendPacket = new byte[ChunkHeader + SteamBridge.ChunkBytes];
         private int _queuedSendBytes;
 
         private sealed class Assembly
@@ -665,7 +666,8 @@ namespace IFZ.ModPack
                 if (frame.Chunks > 1 && bulkSent >= 2) break;
                 int offset = frame.Index * SteamBridge.ChunkBytes;
                 int take = Math.Min(SteamBridge.ChunkBytes, frame.Bytes - offset);
-                byte[] packet = new byte[ChunkHeader + take]; uint id = frame.Id;
+                int packetLength = ChunkHeader + take;
+                byte[] packet = _sendPacket; uint id = frame.Id;
                 packet[0] = (byte)(id >> 24); packet[1] = (byte)(id >> 16); packet[2] = (byte)(id >> 8); packet[3] = (byte)id;
                 packet[4] = (byte)(frame.Index >> 8); packet[5] = (byte)frame.Index;
                 packet[6] = (byte)(frame.Chunks >> 8); packet[7] = (byte)frame.Chunks;
@@ -673,7 +675,7 @@ namespace IFZ.ModPack
                 if (offset == 0)
                 { packet[ChunkHeader] = frame.Message.Type; if (take > 1) Buffer.BlockCopy(frame.Message.Payload, 0, packet, ChunkHeader + 1, take - 1); }
                 else Buffer.BlockCopy(frame.Message.Payload, offset - 1, packet, ChunkHeader, take);
-                if (!SteamBridge.Send(_remote, packet, packet.Length))
+                if (!SteamBridge.Send(_remote, packet, packetLength))
                 { MarkClosed("steam reliable send rejected (queued chunk)", true); return; }
                 if (frame.Chunks > 1) bulkSent++;
                 sent++;
@@ -695,7 +697,8 @@ namespace IFZ.ModPack
             {
                 int offset = i * SteamBridge.ChunkBytes;
                 int take = Math.Min(SteamBridge.ChunkBytes, total - offset);
-                byte[] packet = new byte[ChunkHeader + take];
+                int packetLength = ChunkHeader + take;
+                byte[] packet = _sendPacket;
                 packet[0] = (byte)(frameId >> 24);
                 packet[1] = (byte)(frameId >> 16);
                 packet[2] = (byte)(frameId >> 8);
@@ -714,7 +717,7 @@ namespace IFZ.ModPack
                 {
                     Buffer.BlockCopy(payload, offset - 1, packet, ChunkHeader, take);
                 }
-                if (!SteamBridge.Send(_remote, packet, packet.Length))
+                if (!SteamBridge.Send(_remote, packet, packetLength))
                 {
                     // Reliable delivery starts only after Steam accepts the packet.
                     // Continuing would leave the peer waiting on an incomplete frame.

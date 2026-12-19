@@ -380,7 +380,15 @@ internal static class NetworkLatencyRegressionTests
                 check("Steam发送：正常可靠分片仍完整到达并保持原协议",
                     equal && reliable && attempts == 3 && sender.Connected, "chunks=" + attempts);
                 var chunks = new System.Collections.Generic.List<byte[]>();
-                Steamworks.SteamNetworking.SendPacket = (id, data, count, mode, channel) => { chunks.Add(data); return true; };
+                // Steam copies the packet inside SendP2PPacket before returning; the stub must
+                // do the same now that SteamLink reuses one send buffer per connection.
+                Steamworks.SteamNetworking.SendPacket = (id, data, count, mode, channel) =>
+                {
+                    byte[] copy = new byte[count];
+                    Buffer.BlockCopy(data, 0, copy, 0, (int)count);
+                    chunks.Add(copy);
+                    return true;
+                };
                 sender.Send(new NetMessage(NetMsg.Snapshot, payload));
                 Steamworks.SteamNetworking.SendPacket = delegate { return true; };
                 receiver.Consume(chunks[0], chunks[0].Length);

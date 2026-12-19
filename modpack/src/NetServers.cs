@@ -56,6 +56,11 @@ namespace IFZ.ModPack
         private static long _knownAt;            // 它是什么时候从网络拿到的（0 = 内置）
         private static long _lastTry;            // 上次尝试刷新的时刻，用来限流
         private static bool _refreshing;
+        private static int _refreshGeneration;
+        private static CancellationTokenSource _refreshCancel;
+        private static Thread _refreshThread;
+        private static readonly List<Thread> _retiredRefreshThreads = new List<Thread>();
+        private static bool _closed;
         private static string _path;             // 缓存文件路径，第一次调用时确定
 
         /// <summary>
@@ -114,7 +119,8 @@ namespace IFZ.ModPack
                     }
                 }
                 answer = _known != null ? new List<string>(_known) : Builtin();
-                needRefresh = !IsFresh(_knownAt, now) && now - _lastTry >= RetryAfterSeconds;
+                needRefresh = !_closed && !IsFresh(_knownAt, now)
+                    && now - _lastTry >= RetryAfterSeconds;
             }
             if (needRefresh) RefreshAsync();
             return answer;
@@ -128,24 +134,50 @@ namespace IFZ.ModPack
 
         private static void RefreshAsync()
         {
+            int generation;
+            CancellationTokenSource cancel;
             lock (_lock)
             {
-                if (_refreshing) return;
+                if (_refreshing || _closed) return;
                 _refreshing = true;
                 _lastTry = Now();
+                generation = ++_refreshGeneration;
+                cancel = new CancellationTokenSource();
+                _refreshCancel = cancel;
             }
-            Thread t = new Thread(RefreshLoop);
+            Thread t = new Thread(() => RefreshLoop(generation, cancel));
             t.IsBackground = true;
             t.Name = "ifz-lobby-servers";
-            try { t.Start(); }
-            catch (Exception e)
+            Exception startFailure = null;
+            lock (_lock)
             {
-                lock (_lock) { _refreshing = false; }
-                ModPackLog.Warn("lobby servers: cannot start refresh thread: " + e.Message);
+                if (generation != _refreshGeneration || _closed)
+                {
+                    cancel.Dispose();
+                    return;
+                }
+                _refreshThread = t;
+                try { t.Start(); }
+                catch (Exception e)
+                {
+                    if (generation == _refreshGeneration)
+                    {
+                        _refreshing = false;
+                        if (ReferenceEquals(_refreshCancel, cancel)) _refreshCancel = null;
+                        if (ReferenceEquals(_refreshThread, t)) _refreshThread = null;
+                    }
+                    startFailure = e;
+                }
+            }
+            if (startFailure != null)
+            {
+                cancel.Dispose();
+                ModPackLog.Warn("lobby servers: cannot start refresh thread: "
+                                + startFailure.Message);
             }
         }
 
-        private static void RefreshLoop()
+        private static void RefreshLoop(int generation, CancellationTokenSource cancel)
         {
             try
             {
@@ -153,11 +185,19 @@ namespace IFZ.ModPack
                 NetLobby.PreferResponsive(candidates);
                 for (int i = 0; i < candidates.Count; i++)
                 {
-                    List<string> got = Fetch(candidates[i]);
+                    if (cancel.IsCancellationRequested) return;
+                    List<string> got = Fetch(candidates[i], cancel.Token);
                     if (got == null || got.Count == 0) continue;
                     long at = Now();
-                    lock (_lock) { _known = got; _knownAt = at; }
-                    Save(_path, got, at);
+                    string path;
+                    lock (_lock)
+                    {
+                        if (cancel.IsCancellationRequested || generation != _refreshGeneration
+                            || _closed) return;
+                        _known = got; _knownAt = at;
+                        path = _path;
+                    }
+                    Save(path, got, at, generation, cancel);
                     ModPackLog.Info("lobby servers: " + got.Count + " node(s) from "
                                     + candidates[i]);
                     return;
@@ -171,7 +211,19 @@ namespace IFZ.ModPack
             }
             finally
             {
-                lock (_lock) { _refreshing = false; }
+                lock (_lock)
+                {
+                    if (generation == _refreshGeneration)
+                    {
+                        _refreshing = false;
+                        if (ReferenceEquals(_refreshCancel, cancel)) _refreshCancel = null;
+                        if (ReferenceEquals(_refreshThread, Thread.CurrentThread)) _refreshThread = null;
+                    }
+                    for (int i = _retiredRefreshThreads.Count - 1; i >= 0; i--)
+                        if (ReferenceEquals(_retiredRefreshThreads[i], Thread.CurrentThread))
+                            _retiredRefreshThreads.RemoveAt(i);
+                }
+                cancel.Dispose();
             }
         }
 
@@ -195,11 +247,17 @@ namespace IFZ.ModPack
         /// <summary>问一台大厅要节点列表。失败返回空表，绝不抛。</summary>
         public static List<string> Fetch(string baseUrl)
         {
+            return Fetch(baseUrl, CancellationToken.None);
+        }
+
+        private static List<string> Fetch(string baseUrl, CancellationToken cancel)
+        {
             if (string.IsNullOrEmpty(baseUrl)) return new List<string>();
             // 走「安静」通道：后台线程不能改 LastError / LastRoundTripMs，
             // 那两个字段是给面板显示用的，被后台请求写会让玩家看到假报错。
-            string json = NetLobby.Request(NetLobby.BuildApi(baseUrl, "/api/servers"),
-                                           "GET", null, FetchTimeoutMs, false);
+            string json = NetLobby.RequestCancelable(
+                NetLobby.BuildApi(baseUrl, "/api/servers"),
+                "GET", null, cancel, FetchTimeoutMs, false);
             return ParseServers(json);
         }
 
@@ -396,9 +454,11 @@ namespace IFZ.ModPack
             catch (Exception) { return null; }
         }
 
-        private static void Save(string path, List<string> urls, long at)
+        private static void Save(string path, List<string> urls, long at,
+                                 int generation, CancellationTokenSource cancel)
         {
             if (string.IsNullOrEmpty(path) || urls == null || urls.Count == 0) return;
+            string tmp = "";
             try
             {
                 JObject o = new JObject();
@@ -408,15 +468,27 @@ namespace IFZ.ModPack
                 o["fetched_at"] = at;
                 string dir = Path.GetDirectoryName(path);
                 if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                string tmp = path + ".tmp";
+                tmp = path + ".tmp-" + generation + "-" + Guid.NewGuid().ToString("N");
                 File.WriteAllText(tmp, o.ToString(), new UTF8Encoding(false));
-                File.Copy(tmp, path, true);
-                File.Delete(tmp);
+                lock (_lock)
+                {
+                    if (cancel.IsCancellationRequested || generation != _refreshGeneration || _closed)
+                        return;
+                    if (File.Exists(path)) File.Replace(tmp, path, null, true);
+                    else File.Move(tmp, path);
+                    tmp = "";
+                }
             }
             catch (Exception e)
             {
                 // 缓存写不进去只是「下次启动要重新问一遍」，不值得打扰玩家。
                 ModPackLog.Warn("lobby servers: cache write failed: " + e.Message);
+            }
+            finally
+            {
+                if (tmp.Length > 0)
+                    try { File.Delete(tmp); }
+                    catch (Exception) { }
             }
         }
 
@@ -429,12 +501,74 @@ namespace IFZ.ModPack
         /// <summary>测试/诊断用：清掉进程内状态，下次 Resolve 重新读盘。</summary>
         public static void Reset()
         {
+            CancellationTokenSource cancel;
+            Thread retired = null;
             lock (_lock)
             {
+                _closed = false;
+                _refreshGeneration++;
+                cancel = _refreshCancel;
+                _refreshCancel = null;
+                retired = _refreshThread;
+                _refreshThread = null;
+                if (retired != null)
+                {
+                    bool tracked = false;
+                    for (int i = 0; i < _retiredRefreshThreads.Count; i++)
+                        if (ReferenceEquals(_retiredRefreshThreads[i], retired))
+                        { tracked = true; break; }
+                    if (!tracked) _retiredRefreshThreads.Add(retired);
+                }
+                _refreshing = false;
                 _known = null;
                 _knownAt = 0;
                 _lastTry = 0;
                 _path = null;
+            }
+            if (cancel != null)
+            {
+                try { cancel.Cancel(); }
+                catch (ObjectDisposedException) { }
+            }
+        }
+
+        public static void Shutdown()
+        {
+            CancellationTokenSource cancel;
+            var threads = new List<Thread>();
+            lock (_lock)
+            {
+                _closed = true;
+                _refreshGeneration++;
+                cancel = _refreshCancel;
+                _refreshCancel = null;
+                if (_refreshThread != null) threads.Add(_refreshThread);
+                _refreshThread = null;
+                for (int i = 0; i < _retiredRefreshThreads.Count; i++)
+                    if (_retiredRefreshThreads[i] != null
+                        && !threads.Contains(_retiredRefreshThreads[i]))
+                        threads.Add(_retiredRefreshThreads[i]);
+                _retiredRefreshThreads.Clear();
+                _refreshing = false;
+                _known = null;
+                _knownAt = 0;
+                _lastTry = 0;
+                _path = null;
+            }
+            if (cancel != null)
+            {
+                try { cancel.Cancel(); }
+                catch (ObjectDisposedException) { }
+            }
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < threads.Count; i++)
+            {
+                Thread thread = threads[i];
+                if (thread == null || ReferenceEquals(thread, Thread.CurrentThread)) continue;
+                int remaining = 1200 - (int)elapsed.ElapsedMilliseconds;
+                if (remaining <= 0) break;
+                try { thread.Join(remaining); }
+                catch (Exception) { }
             }
         }
     }
