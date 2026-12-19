@@ -6,6 +6,12 @@
   "observability": {
     "enabled": true
   },
+  "routes": [
+    {
+      "pattern": "ifz-lobby.xyz.ci",
+      "custom_domain": true
+    }
+  ],
   "durable_objects": {
     "bindings": [
       {
