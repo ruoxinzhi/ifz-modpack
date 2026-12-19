@@ -3,6 +3,8 @@
   "name": "ifz-cloudflare-lobby",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-15",
+  "workers_dev": true,
+  "preview_urls": true,
   "observability": {
     "enabled": true
   },
