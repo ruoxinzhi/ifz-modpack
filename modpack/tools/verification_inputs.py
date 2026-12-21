@@ -3,6 +3,8 @@ import hashlib
 import json
 from pathlib import Path
 
+LEGACY_MANAGED = "binaries/managed-0.26.12.2_14_BETA"
+
 # Generated reports, manifests, build outputs and human documentation are excluded.
 # Their consumers and fixtures are included, as are runtime assets and game references.
 SOURCE_PATTERNS = (
@@ -22,6 +24,7 @@ SOURCE_PATTERNS = (
     "modpack/deps/ref472/build/.NETFramework/v4.7.2/*.dll",
     "modpack/deps/ref472/build/.NETFramework/v4.7.2/Facades/*.dll",
     "binaries/managed/*.dll", "binaries/managed/GAME_VERSION.txt",
+    f"{LEGACY_MANAGED}/*.dll", f"{LEGACY_MANAGED}/GAME_VERSION.txt",
     "index/config-fields.json", "NET-SETUP.bat", "README.md", "tools/refresh_game.py",
 )
 

@@ -223,6 +223,21 @@ namespace IFZ.ModPack
             }
         }
 
+        /// <summary>Move the legacy host alias onto the live host seat after a room opens.</summary>
+        public static bool MigrateLegacyHostSeat(string owner)
+        {
+            if (string.IsNullOrEmpty(owner) || owner != HostSeat) return false;
+            bool changed = false;
+            for (int i = 0; i < Bases.Count; i++)
+                if (Bases[i].Owner == HostOwner)
+                {
+                    Bases[i].Owner = owner;
+                    changed = true;
+                }
+            if (changed) Revision++;
+            return changed;
+        }
+
         /// <summary>
         /// Which base the i-th horde group should attack.
         ///

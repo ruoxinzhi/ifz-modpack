@@ -57,6 +57,8 @@ namespace IFZ.ModPack
         public string PeerTransportCapabilities { get; private set; } = "";
         public string SelectedTransport { get; private set; } = "tcp";
         public string SelectedCandidateType { get; private set; } = "direct";
+        public string ConnectionTarget { get; private set; } = "";
+        public string SelectedAddress { get; private set; } = "";
         private ulong _steamRemoteId;
         // Host: Map.Coordinate grid origin (not the center), preserved on the wire.
         private int _cityTx, _cityTy, _cityZoom;
@@ -226,7 +228,19 @@ namespace IFZ.ModPack
         /// <summary>Client: dial the host by ip/port.</summary>
         public void Join(string host, int port, int mapFingerprint)
         {
+            ConnectionTarget = (host ?? "") + ":" + port;
             Begin(NetLink.Connect(host, port), mapFingerprint);
+        }
+
+        /// <summary>Client: try the advertised VPN and LAN addresses with bounded timeouts.</summary>
+        public void JoinAny(IEnumerable<string> hosts, int port, int mapFingerprint)
+        {
+            string first = "";
+            if (hosts != null)
+                foreach (string host in hosts)
+                    if (!string.IsNullOrWhiteSpace(host)) { first = host.Trim(); break; }
+            ConnectionTarget = first.Length == 0 ? "" : first + ":" + port;
+            Begin(NetLink.ConnectAny(hosts, port), mapFingerprint);
         }
 
         /// <summary>
@@ -826,6 +840,8 @@ namespace IFZ.ModPack
                 if (!string.IsNullOrEmpty(currentTransport.CandidateType))
                     SelectedCandidateType = currentTransport.CandidateType;
             }
+            NetLink tcp = _link as NetLink;
+            if (tcp != null && !string.IsNullOrEmpty(tcp.RemoteAddress)) SelectedAddress = tcp.RemoteAddress;
             if (_role == NetRole.Client && _worldReadySent && !WorldSynchronized) _baselineClock += unscaledDt;
             if (_role == NetRole.Host && Active && !_peerWorldReady) _worldLoadClock += unscaledDt;
 
@@ -1081,6 +1097,7 @@ namespace IFZ.ModPack
                 case NetMsg.AreaWorkState:
                 case NetMsg.VehicleState:
                 case NetMsg.ConstructionState:
+                case NetMsg.PowerState:
                     {
                         Action<NetMessage> h = OnNativeTaskState;
                         if (h != null) h(msg);

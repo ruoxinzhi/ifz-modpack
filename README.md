@@ -32,8 +32,10 @@
 
 ## 更新
 
-**[1.3.9 更新说明与升级方式](docs/RELEASE-1.3.9.md)** 涵盖原生 UI 全流程整合、诱饵与布雷放置、聊天和天气界面修复，以及局域网和第三方组网支持。房主与客人请使用同一份正式版 DLL。
+**[1.4.1 更新说明与升级方式](docs/RELEASE-1.4.1.md)** 涵盖新版与旧版游戏构建兼容、原生电网/车辆/地图放置修复、UI 挂载更新和 Cloudflare 双构建大厅。房主与客人请使用同一份正式版 DLL。
 
+[1.4 更新说明](docs/RELEASE-1.4.md) 涵盖日志与错误限流、联机发送热路径优化和版本号统一。
+[1.3.9 更新说明](docs/RELEASE-1.3.9.md) 涵盖原生 UI 全流程整合、诱饵与布雷放置、聊天和天气界面修复，以及局域网和第三方组网支持。
 [1.3.8 更新说明](docs/RELEASE-1.3.8.md) 涵盖联机选路、进房与重连、地图显示、建筑同步和多人性能。
 [1.3.7.1 更新说明](docs/RELEASE-1.3.7.1.md) 涵盖本机身份凭据失败、
 满房时老玩家无法重连，以及城市加载失败回菜单后无法再次加入的问题。
@@ -51,7 +53,7 @@
 - 在主菜单检查更新。进入游戏后才收到的版本提示，可在时钟的「模组状态」中查看
 - 打了一局退回来会重新查一次，不用重启游戏才会看到新版本
 
-自动更新只换 DLL，配置和安装器脚本不动。**完全关掉**：把 `IFZ.ModPack/modpack.json` 里的
+自动更新使用完整发布 ZIP 校验 DLL 与 WebRTC native 运行库，退出游戏后安装；安装器脚本和默认配置不随自动更新改变。**完全关掉**：把 `IFZ.ModPack/modpack.json` 里的
 
 ```json
 "Update": { "Enabled": false, "Repo": "ruoxinzhi/ifz-modpack", "DelaySeconds": 6.0 }
@@ -148,12 +150,10 @@
 ```bash
 python modpack/tools/compile.py          # 编译出 modpack/bin/IFZ.ModPack.dll
 python modpack/tests/run_regression.py   # 全量回归（需要离线 .NET SDK）
-python modpack/tools/build_release.py    # 打 dist/IFZ.ModPack-v*.zip + 裸 DLL
+python modpack/tools/build_release.py    # 打 dist/IFZ.ModPack-v*.zip + SHA256SUMS-v*.txt
 ```
 
-发布时两个产物都传：[Releases](https://github.com/ruoxinzhi/ifz-modpack/releases) 里的裸 `IFZ.ModPack.dll` 是游戏内更新器优先取的
-（不用解包），zip 留给第一次装的人。仓库改名的话记得同步 `modpack.json` 里的 `Update.Repo`，
-否则更新器会一直查一个不存在的仓库。
+协议 `9` 只发布完整 ZIP 和校验文件，不再发布无法携带 WebRTC native 运行库的裸 DLL；游戏内更新器会读取完整 ZIP 并校验包内文件。仓库改名的话记得同步 `modpack.json` 里的 `Update.Repo`，否则更新器会一直查一个不存在的仓库。
 
 离线构建依赖 `modpack/tests/UnityStubs.cs` 里的 Unity 桩，因此不需要安装游戏也能跑测试。
 安装器在 `modpack/install/release/`，打 zip 时会带上。
@@ -172,8 +172,9 @@ docs/              发布、兼容、UI、联机、遥测和维护索引
 
 ## 已知限制
 
-- 联机要求双方 mod 版本与游戏版本**完全一致**，差一个补丁号也会拒绝
-- 自动更新只换 DLL：安装器脚本和默认配置不会跟着变，要那些就重新下 zip 跑一遍 `install.cmd`
+- 联机要求双方 mod 版本与游戏版本**完全一致**，差一个补丁号也会拒绝；1.4.1 支持两套游戏分支，但同一房间不能混用
+- 自动更新会替换 DLL 与 WebRTC native 运行库；安装器脚本和默认配置不会跟着变，要那些就重新下 ZIP 跑一遍 `install.cmd`
+- Cloudflare 当前部署未配置 TURN 中转密钥，只提供 P2P/STUN 信令；严格 NAT 或 UDP 受限网络可能需要自建中转、TCP、局域网或第三方组网
 - 1.3.2 及更早的包缺 Harmony 依赖，装完不生效，必须手动重装一次新版
 - 每条中转隧道服务一位客人，房主为最多 7 位客人预留中转隧道
 - UI 只有中文

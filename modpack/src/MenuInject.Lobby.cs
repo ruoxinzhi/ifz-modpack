@@ -22,7 +22,7 @@ namespace IFZ.ModPack
         private static object[] _titleTabButtons;
         private static float _titleTextScale = 1f;
         private static TitleRoomRow[] _roomRows;
-        private static object _lanPanel, _lanState, _lanName, _lanDetails, _lanCount, _lanJoin, _lanJoinText, _previousLan, _nextLan;
+        private static object _lanPanel, _lanState, _lanName, _lanDetails, _lanCount, _lanJoin, _lanJoinText, _previousLan, _nextLan, _lanRoute, _lanRouteText;
         private static object _portRow, _portLabel, _portError, _hostAdvancedText, _titleErrorFocus;
         private static object _publicHost, _lanHost, _hostNetworkStatus;
         private static object _titlePopup;
@@ -133,6 +133,8 @@ namespace IFZ.ModPack
             _lanDetails = LobbyText("TitleLobby.Lan.Details", _lanPanel, "", 15, -101, -13, 592, 23, quiet: true);
             _lanJoin = LobbyButton("TitleLobby.Lan.Join", _lanPanel, "加入", 333, 0, 122, 40,
                 delegate { UseFoundRoom(); }, out _lanJoinText, true);
+            _lanRoute = LobbyButton("TitleLobby.Lan.Route", _lanPanel, "地址 1/1", 233, 0, 72, 36,
+                CycleLanRoute, out _lanRouteText);
             _lanCount = LobbyText("TitleLobby.Lan.Page", parent, "", 15, 263, -122, 72, 36, "Center");
             _previousLan = LobbyButton("TitleLobby.Lan.Previous", parent, "上一间", 169, -122, 98, 37, delegate { MoveLan(-1); });
             _nextLan = LobbyButton("TitleLobby.Lan.Next", parent, "下一间", 364, -122, 98, 37, delegate { MoveLan(1); });
@@ -141,6 +143,7 @@ namespace IFZ.ModPack
             SetActive(_lanPanel, false);
             SetActive(GoOf(_previousLan), false);
             SetActive(GoOf(_nextLan), false);
+            SetActive(GoOf(_lanRoute), false);
         }
 
         private static void BuildTitleHost(object parent)
@@ -393,15 +396,34 @@ namespace IFZ.ModPack
 
         private static bool SameLanRoom(NetDiscovery.Peer a, NetDiscovery.Peer b)
         {
-            return a != null && b != null && a.Ip == b.Ip && a.Port == b.Port
-                && a.WorldId == b.WorldId && a.RoomId == b.RoomId;
+            if (a == null || b == null || a.Port != b.Port) return false;
+            if (!string.IsNullOrEmpty(a.RoomId) || !string.IsNullOrEmpty(b.RoomId)
+                || !string.IsNullOrEmpty(a.WorldId) || !string.IsNullOrEmpty(b.WorldId))
+                return a.WorldId == b.WorldId && a.RoomId == b.RoomId;
+            return a.Ip == b.Ip;
         }
 
         private static void RenderTitleLan(List<NetDiscovery.Peer> peers)
         {
+            if (peers == null) peers = new List<NetDiscovery.Peer>();
+            peers.RemoveAll(peer => peer != null && !NetDiscovery.GameBuildCompatible(peer));
+            NetDiscovery.Peer previous = _lanSelected;
+            foreach (NetDiscovery.Peer peer in peers)
+            {
+                if (peer.Routes == null) peer.Routes = new List<string>();
+                if (!string.IsNullOrEmpty(peer.Ip) && !peer.Routes.Contains(peer.Ip)) peer.Routes.Add(peer.Ip);
+                NetDiscovery.SortRoutes(peer.Routes);
+                if (peer.Routes.Count > 0) peer.Ip = peer.Routes[0];
+            }
             int remembered = peers.FindIndex(peer => SameLanRoom(peer, _lanSelected));
             _lanIndex = Math.Max(0, Math.Min(remembered >= 0 ? remembered : _lanIndex, peers.Count - 1));
             _lanSelected = peers.Count == 0 ? null : peers[_lanIndex];
+            if (_lanSelected != null && previous != null && SameLanRoom(previous, _lanSelected)
+                && previous.Routes.Contains(previous.Ip))
+            {
+                _lanSelected.Ip = previous.Ip;
+                if (!_lanSelected.Routes.Contains(previous.Ip)) _lanSelected.Routes.Add(previous.Ip);
+            }
             SetText(_lanState, peers.Count == 0 ? "尚未发现房间。已组网可直接输入房主的虚拟 IP 和端口。" : "已发现 " + peers.Count + " 间房间");
             SetActive(_lanPanel, _lanSelected != null);
             SetActive(GoOf(_previousLan), peers.Count > 1);
@@ -409,15 +431,40 @@ namespace IFZ.ModPack
             SetLobbyButton(_previousLan, _lanIndex > 0);
             SetLobbyButton(_nextLan, _lanIndex + 1 < peers.Count);
             SetText(_lanCount, peers.Count > 1 ? (_lanIndex + 1) + " / " + peers.Count : "");
+            RenderSelectedLan();
+        }
+
+        private static void RenderSelectedLan()
+        {
             if (_lanSelected == null) return;
             NativeButtonState.SetPointerTarget(_lanJoin, _lanSelected);
             SetText(_lanName, LobbyInline(_lanSelected.Room, "未命名房间"));
             string city = LobbyInline(_lanSelected.City, "");
             SetText(_lanDetails, _lanSelected.Ip + ":" + _lanSelected.Port
                 + "  ·  " + Math.Max(0, _lanSelected.Players) + " / " + NetPeerRegistry.MaxPeers
-                + (city.Length == 0 ? "" : "  ·  " + city));
+                + (city.Length == 0 ? "" : "  ·  " + city)
+                + (_lanSelected.Routes.Count > 1 ? "  ·  " + _lanSelected.Routes.Count + " 个网络地址" : ""));
             SetLobbyButton(_lanJoin, true);
             SetText(_lanJoinText, "加入");
+            SetActive(GoOf(_lanRoute), _lanSelected.Routes.Count > 1);
+            int routeIndex = _lanSelected.Routes.IndexOf(_lanSelected.Ip);
+            SetText(_lanRouteText, "地址 " + Math.Max(1, routeIndex + 1) + "/" + _lanSelected.Routes.Count);
+            SetLobbyButton(_lanRoute, _lanSelected.Routes.Count > 1);
+        }
+
+        private static void CycleLanRoute()
+        {
+            if (_lanSelected == null || _lanSelected.Routes.Count < 2) return;
+            int current = _lanSelected.Routes.IndexOf(_lanSelected.Ip);
+            int next = (current + 1 + _lanSelected.Routes.Count) % _lanSelected.Routes.Count;
+            NetDiscovery.Peer selected = new NetDiscovery.Peer
+            {
+                Ip = _lanSelected.Routes[next], Room = _lanSelected.Room, Port = _lanSelected.Port,
+                City = _lanSelected.City, WorldId = _lanSelected.WorldId, RoomId = _lanSelected.RoomId,
+                Players = _lanSelected.Players, Routes = new List<string>(_lanSelected.Routes)
+            };
+            _lanSelected = selected;
+            RenderSelectedLan();
         }
 
         public static string UseFoundRoom()
@@ -432,7 +479,21 @@ namespace IFZ.ModPack
                 RenderTitleLan(peers);
                 return TitleError("这间局域网房间已经离线，请重新选择。");
             }
-            return JoinFromTitle(peer.Ip, peer.Port, new NetLobby.Room { WorldId = peer.WorldId, RoomId = peer.RoomId });
+            if (!NetDiscovery.GameBuildCompatible(peer))
+            {
+                RenderTitleLan(peers);
+                return TitleError("这间局域网房间使用另一游戏版本，请双方使用相同游戏构建后再加入。");
+            }
+            string target = _lanSelected != null && !string.IsNullOrEmpty(_lanSelected.Ip) ? _lanSelected.Ip : peer.Ip;
+            var routes = new List<string>();
+            if (!string.IsNullOrEmpty(target)) routes.Add(target);
+            if (peer.Routes != null)
+                foreach (string route in peer.Routes)
+                    if (!string.IsNullOrEmpty(route) && !routes.Contains(route)) routes.Add(route);
+            NetDiscovery.SortRoutes(routes);
+            var room = new NetLobby.Room { WorldId = peer.WorldId, RoomId = peer.RoomId,
+                Ip = target, Port = peer.Port, DirectRoutes = routes };
+            return JoinFromTitle(target, peer.Port, room);
         }
 
         private static void RefreshHostPort()

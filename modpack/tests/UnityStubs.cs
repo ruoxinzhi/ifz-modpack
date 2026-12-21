@@ -74,10 +74,14 @@ namespace UnityEngine
     public class Transform : Object
     {
         private Vector3 _position;
+        private Vector3 _localPosition;
         public Vector3 position { get { return _position; } set { _position = value; } }
+        public Vector3 localPosition { get { return _localPosition; } set { _localPosition = value; } }
         public Quaternion rotation { get; set; } = Quaternion.identity;
         public Vector3 localScale { get; set; } = new Vector3(1f, 1f, 1f);
         public Vector3 eulerAngles { get { return rotation.eulerAngles; } set { rotation = Quaternion.Euler(value.x, value.y, value.z); } }
+        public Transform parent { get; private set; }
+        public void SetParent(Transform value, bool worldPositionStays = true) { parent = value; }
     }
 
     public struct Quaternion
@@ -99,15 +103,64 @@ namespace UnityEngine
         public object StartCoroutine(IEnumerator routine) { return null; }
     }
 
+    public enum PrimitiveType { Sphere, Capsule, Cylinder, Cube, Plane, Quad }
+
     public class GameObject : Object
     {
+        private readonly System.Collections.Generic.List<Component> _components =
+            new System.Collections.Generic.List<Component>();
         public string name;
         public int layer;
+        public Transform transform { get; private set; } = new Transform();
         public GameObject(string n) { name = n; }
-        public T AddComponent<T>() where T : Component, new() { return new T(); }
+        public T AddComponent<T>() where T : Component, new()
+        {
+            var component = new T { gameObject = this, transform = transform };
+            _components.Add(component);
+            return component;
+        }
+        public Component AddComponent(Type type)
+        {
+            var component = Activator.CreateInstance(type) as Component;
+            if (component == null) return null;
+            component.gameObject = this; component.transform = transform;
+            _components.Add(component);
+            return component;
+        }
+        public T GetComponent<T>() where T : Component
+        {
+            for (int i = 0; i < _components.Count; i++)
+                if (_components[i] is T) return (T)_components[i];
+            return null;
+        }
+        public static GameObject CreatePrimitive(PrimitiveType type)
+        {
+            var gameObject = new GameObject(type.ToString());
+            gameObject.AddComponent<MeshRenderer>();
+            gameObject.AddComponent<Collider>();
+            return gameObject;
+        }
     }
 
-    public class Collider : Component { }
+    public class Collider : Component { public bool enabled = true; }
+    public class MeshRenderer : Renderer { }
+    public class Renderer : Component
+    {
+        public Material material { get; set; } = new Material(Shader.Find("stub"));
+        public Material sharedMaterial { get { return material; } set { material = value; } }
+    }
+    public class Shader : Object
+    {
+        public string name;
+        public static Shader Find(string name) { return string.IsNullOrEmpty(name) ? null : new Shader { name = name }; }
+    }
+    public class Material : Object
+    {
+        public Shader shader;
+        public Color color;
+        public Material(Shader shader) { this.shader = shader; }
+        public void EnableKeyword(string keyword) { }
+    }
 
     public static class LayerMask
     {
@@ -143,6 +196,7 @@ namespace UnityEngine
 
     public static class Application
     {
+        public static string version { get; set; } = "";
         public static string dataPath = "";
         public static string persistentDataPath = "";
         public static int targetFrameRate = -1;
@@ -623,6 +677,8 @@ namespace Gameplay.Rebuilding.Walls
     {
         public static bool StubValid = true;
         public bool IsValid() { return StubValid; }
+        public bool IsValid(out Gameplay.Rebuilding.BuildBlockReason reason)
+        { reason = Gameplay.Rebuilding.BuildBlockReason.None; return StubValid; }
     }
 }
 
@@ -715,6 +771,8 @@ namespace Gameplay.Units
         public bool StubEmpty;
         public Gameplay.Units.Enemy.TargetHandler StubHandler =
             new Gameplay.Units.Enemy.TargetHandler();
+        public Gameplay.Units.Player.OrdersHandlers OrdersHandlers { get; } =
+            new Gameplay.Units.Player.OrdersHandlers();
 
         public UnityEngine.Vector3 Position { get { return StubPos; } }
         public bool IsEmpty() { return StubEmpty; }
@@ -734,6 +792,24 @@ namespace Gameplay.Units
         {
             get { return StubSelected; }
         }
+    }
+}
+
+namespace Gameplay.Units.Player
+{
+    public sealed class OrdersHandlers
+    {
+        public Gameplay.Units.Orders.MoveOrder LastOrder;
+        public bool LastClearOrders, LastOverrideClearByShifting, LastCheckLoop;
+        public int ClearCalls;
+        public bool GiveOrder(Gameplay.Units.Orders.MoveOrder order, bool clearOrders,
+            bool overrideClearByShifting, bool checkLoop)
+        {
+            LastOrder = order; LastClearOrders = clearOrders;
+            LastOverrideClearByShifting = overrideClearByShifting; LastCheckLoop = checkLoop;
+            return true;
+        }
+        public void ClearOrders() { ClearCalls++; }
     }
 }
 

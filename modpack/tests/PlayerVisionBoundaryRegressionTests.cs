@@ -207,6 +207,162 @@ internal static class PlayerVisionBoundaryRegressionTests
         YieldedMembershipChange(check);
         YieldedNativeRetirement(check, false);
         YieldedNativeRetirement(check, true);
+        PowerVision(check);
+        PowerTransport(check);
+    }
+
+    private static void PowerVision(Action<string, bool, string> check)
+    {
+        using (var fixture = new Fixture())
+        {
+            NetCoop.RegisterControlledStructure("power-visible", "p1", 0f, 0f, null);
+            NetCoop.RegisterControlledStructure("power-hidden", "p2", 100000f, 100000f, null);
+            Type stateType = typeof(NetPower).GetNestedType("State", BindingFlags.NonPublic);
+            MethodInfo encode = typeof(NetPower).GetMethod("EncodeState", Hidden);
+            MethodInfo packet = typeof(NetPower).GetMethod("Packet", Hidden);
+            Func<string, byte[]> body = delegate(string key)
+            {
+                object state = Activator.CreateInstance(stateType, true);
+                stateType.GetField("Key").SetValue(state, key);
+                stateType.GetField("Owner").SetValue(state, key == "power-visible" ? "p1" : "p2");
+                stateType.GetField("Resource").SetValue(state, "");
+                return (byte[])encode.Invoke(null, new[] { state });
+            };
+            var bodies = new List<byte[]> { body("power-visible"), body("power-hidden") };
+            NetMessage raw = (NetMessage)packet.Invoke(null, new object[] { bodies });
+            NetMessage filtered = NetVision.FilterFor("p1", raw);
+            NetReader reader = filtered == null ? null : new NetReader(filtered.Payload);
+            byte kind = reader == null ? (byte)255 : reader.U8();
+            int count = reader == null ? 0 : reader.U8();
+            string key = count == 1 ? reader.Text() : null;
+            check("Player vision power: a state batch cannot reveal another colony's hidden structure",
+                kind == 1 && count == 1 && key == "power-visible",
+                "kind=" + kind + " count=" + count + " first=" + key);
+            NetMessage remove(string id) => new NetMessage(NetMsg.PowerState, new NetWriter().U8(4).Text(id).Build());
+            check("Player vision power: only previously disclosed keys can be withdrawn, exactly once",
+                NetVision.FilterFor("p1", remove("power-hidden")) == null
+                && NetVision.FilterFor("p1", remove("power-visible")) != null
+                && NetVision.FilterFor("p1", remove("power-visible")) == null, "visible and hidden tombstones");
+        }
+    }
+
+    private static void PowerTransport(Action<string, bool, string> check)
+    {
+        using (var fixture = new Fixture(true))
+        {
+            var active = NetPower.Active; var guest = NetPower.GuestMode; var publish = NetPower.Publish;
+            var snapshot = NetStructureOrders.Snapshot;
+            float now = Time.unscaledTime, dt = Time.unscaledDeltaTime;
+            try
+            {
+                NetPower.Reset(); NetStructureOrders.Reset();
+                NetPower.Active = () => true; NetPower.GuestMode = () => false; NetPower.Publish = NetRoom.Broadcast;
+                var grid = new PowerGridData();
+                var grids = new PowerGridsController(); grids.PowerGrids.Add(grid);
+                var wires = new MapEssentials.MapObjects.Electricity.ElectricController();
+                var router = new Gameplay.ObjectOnMap.PlaceableObjectsController { ElectricController = wires };
+                var pole = new MapEssentials.MapObjects.Electricity.ElectricPole { Id = "mine-pole" };
+                var other = new MapEssentials.MapObjects.Electricity.ElectricPole { Id = "private-pole" };
+                var plant = new PowerCompatibilityRegressionTests.PowerBuilding { Id = "private-plant", Production = 12 };
+                var load = new PowerCompatibilityRegressionTests.PowerBuilding { Id = "private-load" };
+                var structures = new List<object> { pole, other, plant, load };
+                NetStructureOrders.Snapshot = () => structures;
+                NetCoop.BindStructureKey(pole.Id, "p1");
+                foreach (string id in new[] { other.Id, plant.Id, load.Id })
+                {
+                    NetCoop.BindStructureKey(id, "p2");
+                    NetCoop.RegisterControlledStructure(id, "p2", 1000f, 0f, null);
+                }
+                grid.ConnectedElectricPoles.AddRange(new object[] { pole, other });
+                grid.Providers.Add(new ProviderView { ProviderStructure = plant });
+                grid.PotentialConsumers.Add(load);
+                wires.Connections.Add(new MapEssentials.MapObjects.Electricity.ElectricConnection { PoleA = pole, PoleB = other });
+                var types = (Dictionary<string, Type>)Field(typeof(ReflectionUtil), "Resolved");
+                types[wires.GetType().FullName] = wires.GetType();
+                void Bind()
+                {
+                    foreach (object target in new object[] { grids, router })
+                    {
+                        types[target.GetType().FullName] = target.GetType();
+                        ((IDictionary)Field(typeof(GameBridge), "Resolved"))[target.GetType()] = target;
+                        ((IDictionary)Field(typeof(GameBridge), "ResolvedAt"))[target.GetType()] = Time.unscaledTime;
+                    }
+                    Set(typeof(ReflectionUtil), "_assemblyCount", AppDomain.CurrentDomain.GetAssemblies().Length);
+                }
+                void Step()
+                {
+                    fixture.Link.Sent.Clear();
+                    Time.unscaledTime += 1.1f; Bind(); NetPower.Tick();
+                }
+                string Wire(byte kind) => string.Concat(fixture.Link.Sent.Where(m => m.Type == NetMsg.PowerState
+                    && m.Payload[0] == kind).Select(m => System.Text.Encoding.UTF8.GetString(m.Payload)));
+                string GraphWire() => Wire(2) + Wire(5);
+                Time.unscaledTime = 300f; Time.unscaledDeltaTime = .25f; Bind();
+                fixture.Link.Sent.Clear();
+                fixture.Session.BeginBaseline(NetPower.BaselineStream("p1"));
+                for (int i = 0; i < 20 && fixture.Session.SendingBaseline; i++) fixture.Session.Tick(0f);
+                bool scoped = GraphWire().Contains(pole.Id) && !GraphWire().Contains("private-") && !Wire(1).Contains("private-");
+                var isolated = new MapEssentials.MapObjects.Electricity.ElectricPole { Id = "private-extra" };
+                NetCoop.BindStructureKey(isolated.Id, "p2"); grid.ConnectedElectricPoles.Add(isolated);
+                Step();
+                bool silent = GraphWire() == "" && Wire(1) == "" && Wire(4) == "";
+                Eye eye = fixture.AddSensor("p1", 1000f);
+                Step();
+                bool revealed = Wire(1).Contains(plant.Id) && GraphWire().Contains(plant.Id)
+                    && GraphWire().Contains(other.Id) && !GraphWire().Contains(isolated.Id);
+                eye.DetectionEnabled = false; Step();
+                bool revoked = Wire(4).Contains(plant.Id) && Wire(1) == "" && GraphWire() != "" && !GraphWire().Contains("private-");
+                Step();
+                check("Player vision power: baseline and changes hide private endpoints, reveal and revoke unchanged assets",
+                    scoped && silent && revealed && revoked && GraphWire() == "" && Wire(4) == "",
+                    "scoped=" + scoped + " silent=" + silent + " revealed=" + revealed + " revoked=" + revoked);
+                var secondLink = new Link();
+                using (var second = new NetSession(NetRole.Host, "1.4") { Diagnostic = true })
+                {
+                    second.HostOn(secondLink, 0);
+                    typeof(NetSession).GetField("_phase", Instance).SetValue(second, NetPhase.Active);
+                    NetRoom.Add("p2", second);
+                    for (int i = 0; i < 600; i++)
+                    {
+                        var privatePole = new MapEssentials.MapObjects.Electricity.ElectricPole
+                            { Id = "private-" + i + "-配电设施联机测试" };
+                        NetCoop.BindStructureKey(privatePole.Id, "p2");
+                        grid.ConnectedElectricPoles.Add(privatePole);
+                    }
+                    var mine = new MapEssentials.MapObjects.Electricity.ElectricPole { Id = "added-while-joining" };
+                    NetCoop.BindStructureKey(mine.Id, "p1");
+                    grid.ConnectedElectricPoles.Add(mine);
+                    second.BeginBaseline(NetPower.BaselineStream("p2"));
+                    Step();
+                    for (int i = 0; i < 40 && second.SendingBaseline; i++) second.Tick(0f);
+                    var pieces = secondLink.Sent.Where(m => m.Type == NetMsg.PowerState && m.Payload[0] == 2).ToList();
+                    bool isolatedParts = pieces.All(m => NetVision.FilterFor("p1", m) == null);
+                    var json = new System.Text.StringBuilder();
+                    foreach (var piece in pieces)
+                    {
+                        var r = new NetReader(piece.Payload);
+                        r.U8(); r.I32(); r.U16(); r.U16(); json.Append(r.Text());
+                    }
+                    var secondView = Newtonsoft.Json.JsonConvert.DeserializeObject<NetPower.Graph>(json.ToString());
+                    bool separate = GraphWire().Contains(mine.Id) && !GraphWire().Contains("private-")
+                        && secondView != null && secondView.Grids.Count == 1
+                        && secondView.Grids[0].Poles.Contains("private-599-配电设施联机测试")
+                        && !secondView.Grids[0].Poles.Contains(pole.Id) && secondView.Links.Count == 0;
+                    secondLink.Sent.Clear(); Step();
+                    check("Player vision power: a late join has independent multipart topology and cannot consume another seat's edits",
+                        pieces.Count >= 2 && isolatedParts && separate && GraphWire() == ""
+                        && !secondLink.Sent.Any(m => m.Type == NetMsg.PowerState),
+                        "parts=" + pieces.Count + " isolated=" + isolatedParts + " independent=" + separate);
+                    NetRoom.Remove("p2");
+                }
+            }
+            finally
+            {
+                Time.unscaledTime = now; Time.unscaledDeltaTime = dt;
+                NetPower.Reset(); NetStructureOrders.Reset(); NetPower.Active = active;
+                NetPower.GuestMode = guest; NetPower.Publish = publish; NetStructureOrders.Snapshot = snapshot;
+            }
+        }
     }
 
     private static IEnumerable<NetMessage> BaselineFrames(NetMessage message, bool pauseFirst = false)

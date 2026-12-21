@@ -1210,6 +1210,27 @@ public static class Program
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
             }
+            if (Array.IndexOf(args, "--full-audit-power-only") >= 0)
+            {
+                PowerCompatibilityRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--network-optimization-only") >= 0)
+            {
+                PowerCompatibilityRegressionTests.Run(Check);
+                PlayerVisionBoundaryRegressionTests.Run(Check);
+                NetRegressionTests.Run(Check);
+                FullAuditVehicleRepairRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--native-clock-only") >= 0)
+            {
+                NativeClockRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
             if (Array.IndexOf(args, "--full-audit-population-scale-only") >= 0)
             {
                 FullAuditPopulationScaleRegressionTests.Run(Check);
@@ -3326,7 +3347,7 @@ public static class Program
             Check("Stage 21 individual placement gates are patched",
                   buildHooks >= 10 && BuildPatches.Applied
                   && HarmonyLib.Harmony.CountFor("ifz.modpack.build") == buildHooks,
-                  "hooks=" + buildHooks);
+                  "hooks=" + buildHooks + " harmony=" + HarmonyLib.Harmony.CountFor("ifz.modpack.build"));
 
             MapObjectValidator.StubResult = false;
             MapObjectValidator.StubReason = BuildBlockReason.OutsideOfMap;
@@ -4679,6 +4700,10 @@ public static class Program
                   && NetKinds.Of("Minefield") == NetKinds.Mine
                   && NetKinds.Of("FishermanStructure") == NetKinds.Fish
                   && NetKinds.Of("ClayPitStructure") == NetKinds.Clay
+                  && NetKinds.Of("SolarFarm") == NetKinds.Solar
+                  && NetKinds.Of("WindTurbine") == NetKinds.Wind
+                  && NetKinds.Of("ElectricPole") == NetKinds.Pole
+                  && NetKinds.Of("Streetlight") == null
                   && NetKinds.Of("Building") == null
                   && NetKinds.Of("AdoptBuilding") == NetKinds.Adopt
                   && !NetKinds.Placeable(NetKinds.Adopt)
@@ -4690,6 +4715,9 @@ public static class Program
                   && NetKinds.ControllerField(NetKinds.Mine) == "MinefieldController"
                   && NetKinds.ControllerField(NetKinds.Fish) == "FishermanStructureController"
                   && NetKinds.ControllerField(NetKinds.Clay) == "ClayPitStructureController"
+                  && NetKinds.ControllerField(NetKinds.Solar) == "SolarFarmsController"
+                  && NetKinds.ControllerField(NetKinds.Wind) == "WindTurbinesController"
+                  && NetKinds.Placeable(NetKinds.Pole)
                   && NetKinds.Factory(NetKinds.Tower) == "Gameplay.Rebuilding.Towers.TowerFactory"
                   && NetKinds.Factory(NetKinds.Wall) == "Gameplay.Rebuilding.Walls.WallFactory"
                   && NetKinds.Factory(NetKinds.Gate) == "Gameplay.Rebuilding.Gates.GateFactory"
@@ -8342,6 +8370,7 @@ public static class Program
             FullAuditAreaWorkRegressionTests.Run(Check);
             NativeTextureLifetimeRegressionTests.Run(Check);
             FullAuditVehicleRepairRegressionTests.Run(Check);
+            PowerCompatibilityRegressionTests.Run(Check);
             FullAuditPopulationScaleRegressionTests.Run(Check);
             FullAuditSquadOwnershipScaleRegressionTests.Run(Check);
             FullAuditCombatDeathDeliveryRegressionTests.Run(Check);

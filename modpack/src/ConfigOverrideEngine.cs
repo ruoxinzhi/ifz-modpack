@@ -547,6 +547,12 @@ namespace IFZ.ModPack
             return found;
         }
 
+        /// <summary>Find a type that only newer supported game builds provide.</summary>
+        public static Type FindOptionalType(string fullName)
+        {
+            return FindType(fullName);
+        }
+
         private static Type Exact(string fullName)
         {
             foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())

@@ -106,6 +106,17 @@ internal static class GameplayPlacementRegressionTests
         check("Gameplay placement protocol: an unexpected trailing byte is rejected",
             !NetCmd.DecGameplayPlacement(extended, out action, out handle, out decoded), "");
 
+        NetMessage cancel = NetCmd.EncGameplayPlacementCancel(77, 10);
+        bool cancelRoundTrip = NetCmd.DecGameplayPlacement(cancel.Payload, out action, out handle, out decoded);
+        check("Gameplay placement protocol: cancelling travel uses the same bounded command without a map point",
+            cancelRoundTrip && action == 2 && handle == 77
+                && decoded.x == 0f && decoded.y == 0f && decoded.z == 0f,
+            "ok=" + cancelRoundTrip + " action=" + action + " handle=" + handle);
+        bool invalidAction = !NetCmd.DecGameplayPlacement(
+            NetCmd.EncGameplayPlacement(3, 77, Vector3.zero, 10).Payload,
+            out action, out handle, out decoded);
+        check("Gameplay placement protocol: unknown placement operations stay rejected", invalidAction, "");
+
         IDictionary handles = (IDictionary)typeof(NetHost).GetField("Handles", Hidden).GetValue(null);
         IDictionary byHandle = (IDictionary)typeof(NetHost).GetField("ByHandle", Hidden).GetValue(null);
         IDictionary owners = (IDictionary)typeof(NetCoop).GetField("SquadOwner", Hidden).GetValue(null);
@@ -118,6 +129,7 @@ internal static class GameplayPlacementRegressionTests
         var mapTypes = (Dictionary<string, Type>)typeof(ReflectionUtil).GetField("Resolved", Hidden).GetValue(null);
         object squad = new object();
         int squadHandle = 0, executed = 0;
+        byte receivedAction = 255;
         Vector3 received = Vector3.zero;
         string detail = null;
         try
@@ -147,7 +159,8 @@ internal static class GameplayPlacementRegressionTests
                 GameplayPlacement = (kind, target, point) =>
                 {
                     executed++;
-                    received = point;
+                    receivedAction = kind;
+                    if (kind != 2) received = point;
                     return null;
                 }
             };
@@ -159,12 +172,23 @@ internal static class GameplayPlacementRegressionTests
                 acceptedPlacement && executed == 1 && received.x == 8f && received.y == 2f && received.z == 9f,
                 detail);
 
+            Vector3 beforeCancel = received;
+            MapEssentials.Map.RawBound = new Rect(100f, 100f, 20f, 20f);
+            NetMessage canceled = NetCmd.Execute(NetCmd.EncGameplayPlacementCancel(squadHandle, 111), env);
+            NetReader cancelOk = new NetReader(canceled.Payload); cancelOk.U16();
+            bool acceptedCancel = cancelOk.Bool(); string cancelDetail = cancelOk.Text();
+            check("Gameplay placement authority: cancel travel is accepted even when the origin is outside the map",
+                acceptedCancel && executed == 2 && receivedAction == 2 && received.x == beforeCancel.x
+                    && received.y == beforeCancel.y && received.z == beforeCancel.z,
+                cancelDetail);
+            MapEssentials.Map.RawBound = new Rect(-50f, -50f, 100f, 100f);
+
             NetMessage outside = NetCmd.Execute(NetCmd.EncGameplayPlacement(1, squadHandle,
                 new Vector3(51f, 0f, 0f), 12), env);
             NetReader outOfBounds = new NetReader(outside.Payload); outOfBounds.U16();
             bool rejectedBounds = !outOfBounds.Bool();
             check("Gameplay placement authority: the host rejects map-edge violations before execution",
-                rejectedBounds && executed == 1, "executed=" + executed);
+                rejectedBounds && executed == 2, "executed=" + executed);
 
             NetCoop.NoteSquadOwner(squadHandle, "p1");
             NetMessage foreign = NetCmd.Execute(NetCmd.EncGameplayPlacement(1, squadHandle,
@@ -172,7 +196,7 @@ internal static class GameplayPlacementRegressionTests
             NetReader ownership = new NetReader(foreign.Payload); ownership.U16();
             bool rejectedOwner = !ownership.Bool();
             check("Gameplay placement authority: a guest cannot place against another seat's squad",
-                rejectedOwner && executed == 1, "executed=" + executed);
+                rejectedOwner && executed == 2, "executed=" + executed);
         }
         finally
         {

@@ -53,7 +53,8 @@ namespace IFZ.ModPack
         private static float _refreshAt;
         private static readonly string[] Controllers = { "BuildingsController", "FarmlandsController",
             "TowersController", "WallsController", "GatesController", "MinefieldController",
-            "FishermanStructureController", "ClayPitStructureController" };
+            "FishermanStructureController", "ClayPitStructureController", "SolarFarmsController",
+            "WindTurbinesController", "ElectricController" };
         private static int _mirror, _cursor;
         private static float _clock, _fullClock;
         public static Func<bool> Active, GuestMode, CanSend;
@@ -764,7 +765,7 @@ namespace IFZ.ModPack
                 if (indexed != null)
                 { CollectIndexedBuildings(indexed, result, seen, ownedOnly); continue; }
                 IEnumerable items = (GameBridge.Member(controller, "Objects") ?? GameBridge.Member(controller, "Buildings")
-                    ?? GameBridge.Member(controller, "Gates")) as IEnumerable;
+                    ?? GameBridge.Member(controller, "Gates") ?? GameBridge.Member(controller, "Poles")) as IEnumerable;
                 CollectOwned(items, result, seen, ownedOnly);
             }
             return result;
@@ -787,6 +788,17 @@ namespace IFZ.ModPack
         }
         internal static object FindOwnedStructure(string key)
         { RefreshCandidates(); object structure; return CandidateIndex.TryGetValue(key, out structure) && GameBridge.Alive(structure) ? structure : null; }
+        internal static List<object> PowerStructures()
+        {
+            // Electricity mirrors every player-owned structure, including placeable
+            // generators and poles that do not have production/repair work.
+            return Structures(false);
+        }
+        internal static IReadOnlyList<object> PowerCandidates()
+        {
+            RefreshCandidates();
+            return _candidates;
+        }
         internal static void PublishWorkChanges(object source, bool all)
         {
             if (Broadcast == null) return;

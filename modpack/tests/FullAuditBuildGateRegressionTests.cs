@@ -48,6 +48,12 @@ internal static class FullAuditBuildGateRegressionTests
         {
             var cfg = new ModPackConfig { Enabled = true, Build = new BuildSection() };
             BuildPatches.Apply(cfg);
+            bool wallPatched = false;
+            foreach (string entry in HarmonyLib.Harmony.Active)
+                if (entry.StartsWith("ifz.modpack.build|", StringComparison.Ordinal)
+                    && entry.Contains("WallConstructor.IsValid")) wallPatched = true;
+            check("Build gates: overloaded WallConstructor validation patches the executable core without ambiguity",
+                wallPatched && BuildPlacementGates.Applied, "wallPatched=" + wallPatched);
             BuildBlockReason reason;
             bool valid = Validate(false, true, false, out reason);
             check("Build gates: ignoring a slope continues to the native water rejection",

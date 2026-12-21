@@ -149,7 +149,9 @@ class VerificationEvidence(unittest.TestCase):
 
     def test_configuration_asset_reference_and_fixture_changes_invalidate_results(self):
         for relative in ("modpack/config/modpack.json", "modpack/assets/menu.png",
-                         "binaries/managed/Ifz.dll", "modpack/tests/fixtures/native/Example.cs"):
+                         "binaries/managed/Ifz.dll", "modpack/tests/fixtures/native/Example.cs",
+                         "binaries/managed-0.26.12.2_14_BETA/Ifz.dll",
+                         "binaries/managed-0.26.12.2_14_BETA/GAME_VERSION.txt"):
             with self.subTest(path=relative):
                 path = self.root / relative
                 path.parent.mkdir(parents=True, exist_ok=True)

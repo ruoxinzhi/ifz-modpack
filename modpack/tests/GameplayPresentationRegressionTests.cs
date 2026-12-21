@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using IFZ.ModPack;
+using UnityEngine;
 using static UiArtAuditRegressionTests;
 
 internal static class GameplayPresentationRegressionTests
@@ -34,6 +35,7 @@ internal static class GameplayPresentationRegressionTests
         WorkerTooltipLifecycle(check);
         SquadFacts(check);
         ActionOutcomes(check);
+        SquadDeployment(check);
         RepairOutcomes(check);
         EventDelivery(check);
         OutcomeNotifications(check);
@@ -933,6 +935,246 @@ internal static class GameplayPresentationRegressionTests
         }
     }
 
+    private static void SquadDeployment(Action<string, bool, string> check)
+    {
+        Type presentation = typeof(NetGameplay).Assembly.GetType("IFZ.ModPack.GameplayPresentation");
+        FieldInfo moveField = presentation == null ? null : presentation.GetField("DeploymentMove", All);
+        FieldInfo stopField = presentation == null ? null : presentation.GetField("DeploymentStop", All);
+        FieldInfo worldHost = typeof(NetPatches).GetField("_hosting", All);
+        FieldInfo mySeat = typeof(NetPatches).GetField("_mySeat", All);
+        FieldInfo mineApplied = typeof(MinefieldPatches).GetField("<Applied>k__BackingField", All);
+        FieldInfo decoyApplied = typeof(DecoyPatches).GetField("_applied", All);
+        FieldInfo decoySettings = typeof(DecoyPatches).GetField("_s", All);
+        FieldInfo targetFactory = typeof(DecoyPatches).GetField("GroundTargetFactory", All);
+        FieldInfo targetDestroyer = typeof(DecoyPatches).GetField("GroundTargetDestroyer", All);
+        if (moveField == null || stopField == null || presentation == null)
+        {
+            check("UI gameplay deployment: selected destination routes the squad through its native movement order",
+                false, "the deployment move boundary is not implemented");
+            return;
+        }
+
+        var netFields = new Dictionary<FieldInfo, object>();
+        foreach (FieldInfo field in typeof(NetPatches).GetFields(All))
+            if (!field.IsLiteral && !field.IsInitOnly) netFields[field] = field.GetValue(null);
+        string oldCoopOwner = NetCoop.CurrentOwner;
+        object oldMineApplied = mineApplied.GetValue(null), oldDecoyApplied = decoyApplied.GetValue(null);
+        object oldDecoySettings = decoySettings.GetValue(null), oldFactory = targetFactory.GetValue(null);
+        object oldDestroyer = targetDestroyer.GetValue(null), oldMove = moveField.GetValue(null);
+        object oldStop = stopField.GetValue(null);
+        Action<object> oldOrderGiven = NetOrders.PlayerOrderGiven;
+        MethodInfo replacement = presentation.GetMethod("ReplacementOrderGiven", All);
+        FieldInfo notificationSink = typeof(NetGameplay).Assembly.GetType("IFZ.ModPack.GameplayPresentation")
+            .GetField("NotificationSink", All);
+        object oldNotificationSink = notificationSink.GetValue(null);
+        var oldPeers = NetPeerRegistry.Snapshot();
+        var oldRoom = NetRoom.Snapshot;
+        var nativeWorld = new Dictionary<FieldInfo, object>();
+        foreach (FieldInfo field in typeof(NetWorld).GetFields(All))
+            if (!field.IsLiteral && !field.IsInitOnly) nativeWorld[field] = field.GetValue(null);
+        var bridge = new Dictionary<FieldInfo, object>();
+        foreach (FieldInfo field in typeof(GameBridge).GetFields(All))
+            if (!field.IsInitOnly && !field.IsLiteral) bridge[field] = field.GetValue(null);
+        MinefieldProgress oldMines = MinefieldControl.Capture(GameBridge.Now);
+        Rect oldBounds = MapEssentials.Map.RawBound;
+        var oldMarkers = new List<GameplayPresentation.WorldMarker>();
+        PropertyInfo markerSnapshot = typeof(GameplayWorldMarkers).GetProperty("Current", All);
+        if (markerSnapshot != null)
+            foreach (GameplayWorldMarkers.Marker marker in (IEnumerable)markerSnapshot.GetValue(null, null))
+                oldMarkers.Add(new GameplayPresentation.WorldMarker
+                {
+                    Key = marker.Key, Kind = marker.Kind, Position = marker.Position, Remaining = marker.Remaining
+                });
+
+        try
+        {
+            typeof(NetPatches).GetField("_hosting", All).SetValue(null, false);
+            typeof(NetPatches).GetField("_guestRecovery", All).SetValue(null, false);
+            typeof(NetPatches).GetField("_guestReadySent", All).SetValue(null, false);
+            typeof(NetPatches).GetField("_session", All).SetValue(null, null);
+            typeof(NetPatches).GetField("_mySeat", All).SetValue(null, "p0");
+            NetPeerRegistry.Reset(); NetPeerRegistry.StartHost("host", "deployment-test-host");
+            NetRoom.Reset();
+            NetWorld.Bind();
+            mineApplied.SetValue(null, true);
+            decoyApplied.SetValue(null, true);
+            var cfg = new ModPackConfig();
+            decoySettings.SetValue(null, cfg.Decoy);
+            targetFactory.SetValue(null, new System.Func<Vector3, object>(position => new object()));
+            targetDestroyer.SetValue(null, new Action<object>(delegate { }));
+            MinefieldControl.ResetSession();
+            DecoyControl.Reset();
+            MapEssentials.Map.RawBound = new Rect(-200f, -200f, 400f, 400f);
+            var stockroom = new Controllers.StockroomsController();
+            stockroom.Container.Resources[Gameplay.GameResources.ResourceID.res_ammo] = 30f;
+            typeof(GameBridge).GetField("_pContainer", All).SetValue(null, null);
+            GameBridge.CaptureStockrooms(stockroom);
+            Call(presentation, "Apply", cfg);
+            NetOrders.PlayerOrderGiven = (Action<object>)Delegate.CreateDelegate(
+                typeof(Action<object>), replacement);
+
+            var squad = new Gameplay.Units.Group { Id = "mine-deployment", StubPos = Vector3.zero };
+            Vector3 mineSite = new Vector3(90f, 0f, -45f);
+            string queued = Call(presentation, "ExecuteSquadPlacement", "p0", squad, (byte)1, mineSite) as string;
+            float afterQueue = stockroom.Container.GetResourceQuantity(Gameplay.GameResources.ResourceID.res_ammo);
+            Gameplay.Units.Orders.MoveOrder mineMove = squad.OrdersHandlers.LastOrder;
+            check("UI gameplay deployment: mine orders move first and defer the mine and ammo charge until arrival",
+                queued == null && mineMove != null && mineMove.Target.x == mineSite.x && mineMove.Target.z == mineSite.z
+                    && MinefieldControl.Mines.Count == 0 && afterQueue == 30f
+                    && (presentation.GetProperty("LastActionResult", All).GetValue(null) as string ?? "").Contains("前往"),
+                "result=" + (queued ?? "accepted") + " order=" + (mineMove == null ? "none" : mineMove.Target.x + "," + mineMove.Target.z)
+                    + " mines=" + MinefieldControl.Mines.Count + " ammo=" + afterQueue);
+            Call(presentation, "Tick", 0.1f);
+            bool notEarly = MinefieldControl.Mines.Count == 0;
+            squad.StubPos = mineSite;
+            Call(presentation, "Tick", 0.1f);
+            Mine mine = MinefieldControl.Mines.Count == 0 ? null : MinefieldControl.Mines[0];
+            check("UI gameplay deployment: mine is planted at the selected point only after the squad arrives",
+                notEarly && mine != null && mine.Pos.x == mineSite.x && mine.Pos.z == mineSite.z
+                    && stockroom.Container.GetResourceQuantity(Gameplay.GameResources.ResourceID.res_ammo) == 24f,
+                "mine=" + (mine == null ? "none" : mine.Pos.x + "," + mine.Pos.z));
+
+            var cancelSquad = new Gameplay.Units.Group { Id = "cancel-deployment", StubPos = Vector3.zero };
+            var otherSquad = new Gameplay.Units.Group { Id = "other-deployment", StubPos = Vector3.zero };
+            string cancelQueue = Call(presentation, "ExecuteSquadPlacement", "p0", cancelSquad, (byte)1,
+                new Vector3(50f, 0f, 50f)) as string;
+            int mineState = Convert.ToInt32(Call(presentation, "DeploymentState", cancelSquad));
+            int otherState = Convert.ToInt32(Call(presentation, "DeploymentState", otherSquad));
+            string cancelResult = Call(presentation, "CancelSquadPlacement", "p0", cancelSquad) as string;
+            check("UI gameplay deployment: a travelling order can be cancelled explicitly without spending ammunition",
+                cancelQueue == null && mineState == 2 && otherState == 3 && cancelResult == null
+                    && Convert.ToInt32(Call(presentation, "DeploymentState", cancelSquad)) == 0
+                    && cancelSquad.OrdersHandlers.ClearCalls == 1
+                    && stockroom.Container.GetResourceQuantity(Gameplay.GameResources.ResourceID.res_ammo) == 24f
+                    && (presentation.GetProperty("LastActionResult", All).GetValue(null) as string ?? "").Contains("未消耗弹药"),
+                "queue=" + (cancelQueue ?? "accepted") + " states=" + mineState + "/" + otherState
+                    + " clear=" + cancelSquad.OrdersHandlers.ClearCalls + " result=" + (cancelResult ?? "ok"));
+
+            var redirectSquad = new Gameplay.Units.Group { Id = "redirect-deployment", StubPos = Vector3.zero };
+            string redirectQueue = Call(presentation, "ExecuteSquadPlacement", "p0", redirectSquad, (byte)1,
+                new Vector3(60f, 0f, -60f)) as string;
+            string redirect = NetWorld.MoveGround(redirectSquad, new NetOrders.GroundMove
+            {
+                X = 15f, Y = 0f, Z = 25f, MouseX = 15f, MouseY = 0f, MouseZ = 25f
+            });
+            check("UI gameplay deployment: a new native move order cancels the pending site and reports why",
+                redirectQueue == null && redirect == null
+                    && Convert.ToInt32(Call(presentation, "DeploymentState", redirectSquad)) == 0
+                    && MinefieldControl.Mines.Count == 1
+                    && stockroom.Container.GetResourceQuantity(Gameplay.GameResources.ResourceID.res_ammo) == 24f
+                    && (presentation.GetProperty("LastActionResult", All).GetValue(null) as string ?? "").Contains("新的小队指令"),
+                "order=" + (redirect ?? "ok") + " result="
+                    + presentation.GetProperty("LastActionResult", All).GetValue(null));
+
+            var baitSquad = new Gameplay.Units.Group { Id = "decoy-deployment", StubPos = Vector3.zero };
+            Vector3 baitSite = new Vector3(-75f, 0f, 110f);
+            string baitQueue = Call(presentation, "ExecuteSquadPlacement", "p0", baitSquad, (byte)0, baitSite) as string;
+            Gameplay.Units.Orders.MoveOrder baitMove = baitSquad.OrdersHandlers.LastOrder;
+            bool baitNotEarly = !DecoyControl.Active;
+            baitSquad.StubPos = baitSite;
+            Call(presentation, "Tick", 0.1f);
+            check("UI gameplay deployment: decoy activation waits for the selected squad to reach its site",
+                baitQueue == null && baitMove != null && baitMove.Target.x == baitSite.x && baitMove.Target.z == baitSite.z
+                    && baitNotEarly && DecoyControl.Active && DecoyControl.Position.x == baitSite.x
+                    && DecoyControl.Position.z == baitSite.z
+                    && stockroom.Container.GetResourceQuantity(Gameplay.GameResources.ResourceID.res_ammo) == 16f,
+                "result=" + (baitQueue ?? "accepted") + " active=" + DecoyControl.Active
+                    + " position=" + DecoyControl.Position.x + "," + DecoyControl.Position.z);
+            var saveSquad = new Gameplay.Units.Group { Id = "save-deployment", StubPos = Vector3.zero };
+            Vector3 saveSite = new Vector3(120f, 0f, 80f);
+            string saveQueue = Call(presentation, "ExecuteSquadPlacement", "p0", saveSquad, (byte)1, saveSite) as string;
+            int minesBeforeSave = MinefieldControl.Mines.Count;
+            float ammoBeforeSave = stockroom.Container.GetResourceQuantity(Gameplay.GameResources.ResourceID.res_ammo);
+            FieldInfo saveConfig = typeof(GameplayPersistence).GetField("_config", All);
+            object oldSaveConfig = saveConfig.GetValue(null);
+            bool saveHeldArrival = false, saveCompletedAfter = false;
+            try
+            {
+                saveConfig.SetValue(null, new ModPackConfig { Enabled = true });
+                GameplayPersistence.NativeSavePrefix();
+                saveSquad.StubPos = saveSite;
+                Call(presentation, "Tick", 0.1f);
+                saveHeldArrival = MinefieldControl.Mines.Count == minesBeforeSave
+                    && stockroom.Container.GetResourceQuantity(Gameplay.GameResources.ResourceID.res_ammo) == ammoBeforeSave;
+                GameplayPersistence.NativeSavedPostfix(false, null);
+                Call(presentation, "Tick", 0.1f);
+                saveCompletedAfter = MinefieldControl.Mines.Count == minesBeforeSave + 1
+                    && stockroom.Container.GetResourceQuantity(Gameplay.GameResources.ResourceID.res_ammo)
+                        == ammoBeforeSave - MinefieldControl.CostAmmo;
+            }
+            finally
+            {
+                if (GameplayPersistence.NativeSaveInProgress) GameplayPersistence.NativeSavedPostfix(false, null);
+                saveConfig.SetValue(null, oldSaveConfig);
+            }
+            check("UI gameplay deployment: a pending arrival waits for an in-flight native save",
+                saveQueue == null && saveHeldArrival && saveCompletedAfter,
+                "queued=" + (saveQueue ?? "ok") + " held=" + saveHeldArrival + " completed=" + saveCompletedAfter);
+            List<GameplayWorldMarkers.Marker> current = GameplayWorldMarkers.Current;
+            check("UI gameplay deployment: the live 3D decoy marker uses its map position and has a model",
+                current.Exists(marker => marker.Key == "decoy" && marker.Position.x == baitSite.x
+                    && marker.Position.z == baitSite.z && marker.Root != null && marker.Parts.Count >= 5),
+                "markers=" + current.Count + " parts="
+                    + (current.Find(marker => marker.Key == "decoy")?.Parts.Count ?? 0));
+            check("UI gameplay deployment: the armed mine remains visibly marked at its exact selected point",
+                current.Exists(marker => marker.Key.StartsWith("mine:", StringComparison.Ordinal)
+                    && marker.Kind == GameplayPresentation.MineMarker && marker.Position.x == mineSite.x
+                    && marker.Position.z == mineSite.z && marker.Parts.Count >= 5),
+                "markers=" + current.Count);
+            NetMessage state = NetGameplay.Encode("p0");
+            typeof(NetPatches).GetField("_hosting", All).SetValue(null, false);
+            typeof(NetPatches).GetField("_guestReadySent", All).SetValue(null, true);
+            bool applied = NetGameplay.Apply(state.Payload);
+            List<GameplayWorldMarkers.Marker> remoteMarkers = GameplayWorldMarkers.Current;
+            check("UI gameplay deployment: authoritative mine and decoy markers reach the joining player's map",
+                applied && remoteMarkers.Exists(marker => marker.Key == "decoy")
+                    && remoteMarkers.Exists(marker => marker.Key.StartsWith("mine:", StringComparison.Ordinal)),
+                "applied=" + applied + " markers=" + remoteMarkers.Count);
+            NetGameplay.Disconnect();
+            check("UI gameplay deployment: leaving a room removes the previous host's world markers",
+                GameplayWorldMarkers.Current.Count == 0,
+                "markers remaining after disconnect=" + GameplayWorldMarkers.Current.Count);
+            typeof(NetPatches).GetField("_hosting", All).SetValue(null, false);
+            typeof(NetPatches).GetField("_guestReadySent", All).SetValue(null, false);
+            typeof(NetPatches).GetField("_session", All).SetValue(null, null);
+            typeof(NetPatches).GetField("_guestRecovery", All).SetValue(null, false);
+            typeof(NetPatches).GetField("_mySeat", All).SetValue(null, "p0");
+            int notices = 0;
+            notificationSink.SetValue(null, new Action<string, string>((title, body) => notices++));
+            var inFlightSquad = new Gameplay.Units.Group { Id = "cancelled-deployment", StubPos = Vector3.zero };
+            string inFlight = Call(presentation, "ExecuteSquadPlacement", "p0", inFlightSquad, (byte)1,
+                new Vector3(130f, 0f, 130f)) as string;
+            inFlightSquad.StubEmpty = true;
+            Call(presentation, "Tick", 0.1f);
+            check("UI gameplay deployment: a cancelled travelling squad sends its refusal to the owner only",
+                inFlight == null && notices > 0
+                    && (presentation.GetProperty("LastActionResult", All).GetValue(null) as string ?? "").Contains("放置已取消"),
+                "notices=" + notices + " result=" + presentation.GetProperty("LastActionResult", All).GetValue(null));
+        }
+        finally
+        {
+            Call(presentation, "RemoveAll");
+            DecoyControl.Reset();
+            MinefieldControl.Restore(oldMines, GameBridge.Now);
+            mineApplied.SetValue(null, oldMineApplied); decoyApplied.SetValue(null, oldDecoyApplied);
+            decoySettings.SetValue(null, oldDecoySettings); targetFactory.SetValue(null, oldFactory);
+            targetDestroyer.SetValue(null, oldDestroyer); moveField.SetValue(null, oldMove);
+            stopField.SetValue(null, oldStop);
+            MapEssentials.Map.RawBound = oldBounds;
+            foreach (KeyValuePair<FieldInfo, object> field in bridge) field.Key.SetValue(null, field.Value);
+            NetWorld.Unbind();
+            NetRoom.Reset();
+            foreach (NetRoom.Entry entry in oldRoom) NetRoom.Add(entry.Owner, entry.Session);
+            NetPeerRegistry.ApplyRoster(oldPeers);
+            NetCoop.Enter(oldCoopOwner);
+            foreach (KeyValuePair<FieldInfo, object> field in nativeWorld) field.Key.SetValue(null, field.Value);
+            foreach (KeyValuePair<FieldInfo, object> field in netFields) field.Key.SetValue(null, field.Value);
+            notificationSink.SetValue(null, oldNotificationSink);
+            NetOrders.PlayerOrderGiven = oldOrderGiven;
+            GameplayWorldMarkers.Sync(oldMarkers);
+        }
+    }
+
     private static void OutcomeNotifications(Action<string, bool, string> check)
     {
         Type presentation = typeof(NetGameplay).Assembly.GetType("IFZ.ModPack.GameplayPresentation");
@@ -1030,6 +1272,16 @@ internal static class GameplayPresentationRegressionTests
             check("UI gameplay repair: the same colony cannot bypass its repair cooldown",
                 repeated != null && BaseDamagePatches.LastRepairBatch == 0,
                 repeated ?? "a repeated repair must remain rate limited");
+            cooldown.Clear();
+            string ongoing = Call(presentation, "ExecuteRepair", "p0") as string;
+            string ongoingSummary = BaseDamageControl.Summary();
+            string ongoingResult = presentation.GetProperty("LastActionResult", All).GetValue(null) as string ?? "";
+            check("UI gameplay repair: an already-running repair is acknowledged instead of reported as a native failure",
+                ongoing == null && BaseDamagePatches.LastRepairBatch == 0
+                    && BaseDamagePatches.LastRepairWaiting == 1
+                    && ongoingResult.Contains("正在维修") && !ongoingResult.Contains("未能启动")
+                    && ongoingSummary.Contains("1 处维修中"),
+                "result=" + ongoingResult + "; summary=" + ongoingSummary);
             target = new RepairCandidate { Accept = true }; targets = new object[] { target };
             string otherColony = Call(presentation, "ExecuteRepair", "p1") as string;
             check("UI gameplay repair: one colony's repair cooldown cannot block another colony's damaged building",
@@ -1039,7 +1291,6 @@ internal static class GameplayPresentationRegressionTests
             check("UI gameplay repair: each colony retains its own cooldown after an independent repair",
                 otherRepeated != null && BaseDamagePatches.LastRepairBatch == 0,
                 otherRepeated ?? "the second colony must also be rate limited");
-
             FieldInfo saveConfig = typeof(GameplayPersistence).GetField("_config", All);
             object previousSaveConfig = saveConfig.GetValue(null);
             try
@@ -1061,6 +1312,19 @@ internal static class GameplayPresentationRegressionTests
                 if (GameplayPersistence.NativeSaveInProgress) GameplayPersistence.NativeSavedPostfix(false, null);
                 saveConfig.SetValue(null, previousSaveConfig);
             }
+            target = null;
+            targets = Enumerable.Range(0, 30)
+                .Select(index => (object)new RepairCandidate { Accept = true }).ToArray();
+            cooldown.Clear();
+            string batch = Call(presentation, "ExecuteRepair", "p0") as string;
+            string batchResult = presentation.GetProperty("LastActionResult", All).GetValue(null) as string ?? "";
+            check("UI gameplay repair: a capped batch reports deferred work without blaming missing resources",
+                batch == null && BaseDamagePatches.LastRepairBatch == 24
+                    && BaseDamagePatches.LastRepairRemaining == 6
+                    && batchResult.Contains("稍后再次维修")
+                    && !batchResult.Contains("请检查材料与劳工"),
+                "batch=" + BaseDamagePatches.LastRepairBatch + " remaining=" + BaseDamagePatches.LastRepairRemaining
+                    + " result=" + batchResult);
         }
         finally
         {

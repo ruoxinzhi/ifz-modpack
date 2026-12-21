@@ -36,6 +36,26 @@ internal static class FullAuditConstructionRegressionTests
                 FieldInfo submit = Bridge.GetField("Submit", Static);
                 submit.SetValue(null, Delegate.CreateDelegate(submit.FieldType, typeof(FullAuditConstructionRegressionTests).GetMethod("Capture", Static)));
             }
+            var currentScavenge = new CurrentScavengeBuilding();
+            object currentWork = Call("CreateScavengeWork", currentScavenge);
+            check("Construction scavenge: the current split initializer creates the native empty work without the removed legacy method",
+                currentScavenge.TryCalls == 1 && ReferenceEquals(currentWork, currentScavenge.ScavengeWork),
+                "calls=" + currentScavenge.TryCalls + " created=" + (currentWork != null));
+            var legacyScavenge = new LegacyScavengeBuilding();
+            object legacyWork = Call("CreateScavengeWork", legacyScavenge);
+            check("Construction scavenge: the legacy initializer remains the fallback on 0.26.12.2",
+                legacyScavenge.LegacyCalls == 1 && ReferenceEquals(legacyWork, legacyScavenge.ScavengeWork),
+                "calls=" + legacyScavenge.LegacyCalls + " created=" + (legacyWork != null));
+            var overloadedScavenge = new OverloadedScavengeBuilding();
+            object overloadedWork = null;
+            bool overloadedThrew = false;
+            try { overloadedWork = Call("CreateScavengeWork", overloadedScavenge); }
+            catch (TargetInvocationException) { overloadedThrew = true; }
+            check("Construction scavenge: a same-arity IGroup overload cannot shadow the resource-list initializer",
+                !overloadedThrew && overloadedScavenge.GroupCalls == 0 && overloadedScavenge.TryCalls == 1
+                    && ReferenceEquals(overloadedWork, overloadedScavenge.ScavengeWork),
+                "threw=" + overloadedThrew + " group=" + overloadedScavenge.GroupCalls
+                    + " try=" + overloadedScavenge.TryCalls + " created=" + (overloadedWork != null));
             NetWorkOrders.Active = () => true; NetWorkOrders.GuestMode = () => Guest;
             var source = new Building(); source.Start(false);
             source.PartialBuildingHandler.TargetValue = .75f; source.PartialBuildingHandler.CurrentPartialValue = .3f;
@@ -295,6 +315,30 @@ internal static class FullAuditConstructionRegressionTests
     public sealed class Health { public float Hp = 50f, MaxHp = 100f; public void SetHp(float v) { Hp = v; } public void SetMaxHpWithoutIncrease(float v) { MaxHp = v; } }
     public sealed class Crate { public Resource ResourceID; public float Quantity, MaxQuantity; public Crate(Resource resource, float quantity, float maximum) { ResourceID = resource; Quantity = quantity; MaxQuantity = maximum; } }
     public sealed class Scavenge { public float _timeToScavenge, _timeLeftToScavenge; public List<Crate> ResourcesToFind = new List<Crate>(); public float TimeToScavenge { get { return _timeToScavenge; } } public float TimeLeftToScavenge { get { return _timeLeftToScavenge; } } }
+    public sealed class CurrentScavengeBuilding
+    {
+        public int TryCalls;
+        public Scavenge ScavengeWork;
+        public bool TryInitializeScavengeWork(List<object> resources)
+        { TryCalls++; ScavengeWork = new Scavenge(); return true; }
+    }
+    public interface ScavengeGroup { }
+    public sealed class OverloadedScavengeBuilding
+    {
+        public int GroupCalls, TryCalls;
+        public Scavenge ScavengeWork;
+        public bool TryInitializeScavengeWork(ScavengeGroup group)
+        { GroupCalls++; return false; }
+        public bool TryInitializeScavengeWork(List<object> resources)
+        { TryCalls++; ScavengeWork = new Scavenge(); return true; }
+    }
+    public sealed class LegacyScavengeBuilding
+    {
+        public int LegacyCalls;
+        public Scavenge ScavengeWork;
+        public void InitializeScavengeWork(List<object> resources)
+        { LegacyCalls++; ScavengeWork = new Scavenge(); }
+    }
     public class Store
     {
         public readonly Dictionary<Resource, float> _resources = new Dictionary<Resource, float> { { Resource.res_wood, 0f }, { Resource.res_metal, 0f } };

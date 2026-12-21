@@ -49,8 +49,9 @@ namespace IFZ.ModPack
 
     public static class ModPackInfo
     {
-        public const string Version = "1.4";
-        public const string GameBuild = "0.26.12.2 14 BETA";
+        public const string Version = "1.4.1";
+        public const string GameBuild = "0.26.12.15 3 BETA";
+        public const string LegacyGameBuild = "0.26.12.2 14 BETA";
         public const string ConfigFolder = "IFZ.ModPack";
         public const string ConfigFile = "modpack.json";
     }
@@ -745,6 +746,9 @@ namespace IFZ.ModPack
             int download = RunStartupLayer("download retry", () => DownloadRetryPatches.Apply(_config), DownloadRetryPatches.RemoveAll);
             int overwatch = RunStartupLayer("overwatch", () => OverwatchPatches.Apply(_config), OverwatchPatches.RemoveAll);
             int trade = RunStartupLayer("trade", () => TradePatches.Apply(_config), TradePatches.RemoveAll);
+            // Capture Application.version on Unity's thread before starting any lobby work.
+            string updateWarning = VersionGuard.Check(ModPackConfig.ConfigDirectory);
+            if (!string.IsNullOrEmpty(updateWarning)) _pendingVersionWarning = updateWarning;
             int net = RunStartupLayer("multiplayer", () => NetPatches.Apply(_config), NetPatches.RemoveAll);
             RunStartupLayer("gameplay UI bridge", () => UiGameplayBridge.Apply(_config), UiGameplayBridge.RemoveAll);
             ModPackHud.Apply(_config.Hud);
@@ -761,10 +765,6 @@ namespace IFZ.ModPack
             int menuBtn = RunStartupLayer("title menu", () => MenuInject.Apply(coopOn), MenuInject.RemoveAll);
             if (menuBtn > 0)
                 RunStartupLayer("existing title menu", MenuInject.InjectExisting, MenuInject.RemoveAll);
-            // Game-update guard: report a version change and any spine a patch renamed,
-            // so an update shows up as a clear warning instead of silent failure.
-            string updateWarning = VersionGuard.Check(ModPackConfig.ConfigDirectory);
-            if (!string.IsNullOrEmpty(updateWarning)) _pendingVersionWarning = updateWarning;
             int disturbance = RunStartupLayer("disturbances", () => DisturbancePatches.Apply(_config), DisturbancePatches.RemoveAll);
             int contracts = RunStartupLayer("contracts", () => ContractPatches.Apply(_config), ContractPatches.RemoveAll);
             int perf = RunStartupLayer("performance settings", () => PerformanceEngine.Apply(_config.Performance, true),

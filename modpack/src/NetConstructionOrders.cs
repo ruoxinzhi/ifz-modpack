@@ -186,9 +186,8 @@ namespace IFZ.ModPack
         public static bool ScavengeCreationPrefix(object __instance)
         {
             if (!Enabled() || !Guest()) return true;
-            MethodInfo initialize = Method(__instance, "InitializeScavengeWork", 1);
-            if (initialize == null) throw new MissingMethodException("InitializeScavengeWork");
-            initialize.Invoke(__instance, new[] { Activator.CreateInstance(initialize.GetParameters()[0].ParameterType) });
+            if (CreateScavengeWork(__instance) == null)
+                throw new MissingMethodException("InitializeScavengeWork");
             return false;
         }
         public static bool CancelFromPanel(object __instance)
@@ -653,8 +652,8 @@ namespace IFZ.ModPack
         private static void ApplyScavenge(object structure, Scavenge loot)
         {
             if (loot == null) return; object work = GameBridge.Member(structure, "ScavengeWork");
-            if (work == null)
-            { MethodInfo init = Method(structure, "InitializeScavengeWork", 1); if (init == null) throw new MissingMethodException("InitializeScavengeWork"); init.Invoke(structure, new[] { Activator.CreateInstance(init.GetParameters()[0].ParameterType) }); work = GameBridge.Member(structure, "ScavengeWork"); }
+            if (work == null) work = CreateScavengeWork(structure);
+            if (work == null) throw new MissingMemberException("ScavengeWork");
             IList crates = GameBridge.Member(work, "ResourcesToFind") as IList; if (crates == null) throw new MissingMemberException("ResourcesToFind");
             Type crateType = crates.GetType().GetGenericArguments()[0]; var pending = new List<object>();
             if (loot.Crates.Count > 0)
@@ -664,8 +663,40 @@ namespace IFZ.ModPack
                 foreach (Crate crate in loot.Crates) pending.Add(create.Invoke(new[] { Enum.Parse(create.GetParameters()[0].ParameterType, crate.Resource), (object)crate.Quantity, crate.Maximum }));
             }
             crates.Clear(); foreach (object crate in pending) crates.Add(crate);
+            WriteOptional(structure, "<HadResourcesToFind>k__BackingField", loot.Crates.Count > 0);
             Write(work, "_timeToScavenge", loot.Total); Write(work, "_timeLeftToScavenge", loot.Left);
             WriteOptional(work, "_timeScavenged", loot.Worked); WriteOptional(work, "_discoverTime", loot.Discover); WriteOptional(work, "_oneDiscoverTime", loot.OneDiscover);
+        }
+        private static object CreateScavengeWork(object structure)
+        {
+            if (structure == null) return null;
+            // 0.26.12.15 split validation from resource generation and made the
+            // constructor return whether it actually created the work. Guest mirrors
+            // need an empty work now and inject the host's exact crates afterwards.
+            MethodInfo current = ScavengeInitializer(structure, "TryInitializeScavengeWork", true);
+            if (current != null)
+            {
+                current.Invoke(structure, new[] { Activator.CreateInstance(current.GetParameters()[0].ParameterType) });
+                return GameBridge.Member(structure, "ScavengeWork");
+            }
+            MethodInfo legacy = ScavengeInitializer(structure, "InitializeScavengeWork", false);
+            if (legacy == null) return null;
+            legacy.Invoke(structure, new[] { Activator.CreateInstance(legacy.GetParameters()[0].ParameterType) });
+            return GameBridge.Member(structure, "ScavengeWork");
+        }
+        private static MethodInfo ScavengeInitializer(object structure, string name, bool requireResult)
+        {
+            foreach (MethodInfo method in structure.GetType().GetMethods(
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+            {
+                if (method.Name != name || requireResult && method.ReturnType != typeof(bool)) continue;
+                ParameterInfo[] parameters = method.GetParameters();
+                if (parameters.Length != 1) continue;
+                Type parameter = parameters[0].ParameterType;
+                if (!parameter.IsInterface && !parameter.IsAbstract && typeof(IList).IsAssignableFrom(parameter))
+                    return method;
+            }
+            return null;
         }
         private static void ApplyContainer(object target, Container state)
         {

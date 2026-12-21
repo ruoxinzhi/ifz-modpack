@@ -624,11 +624,12 @@ namespace IFZ.ModPack
         }
 
         /// <summary>Character.ReceiveDamage: one fatal blow per cooldown leaves 1 hp.</summary>
-        public static bool ReceiveDamagePrefix(object __instance, ref float dmg, object attackedWith, object reason)
+        public static bool ReceiveDamagePrefix(object __instance, ref float dmg, object attackedWith, object reason, object[] __args = null)
         {
             CombatSection s = _s;
             if (!_applied || s == null || !NetPatches.WorldAuthority
                 || __instance == null || dmg <= 0f) return true;
+            if (!NativeCompatibility.DamageAllowed(__instance, attackedWith, __args)) return true;
             try
             {
                 // garrison cover: walls and rooftops stop bullets (Stage 27)

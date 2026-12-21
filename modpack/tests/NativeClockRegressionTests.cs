@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using IFZ.ModPack;
@@ -16,6 +17,29 @@ internal static class NativeClockRegressionTests
         public void SetSpeedMultiplier(float speed, bool playSound = true)
         { Speed = speed; SpeedEvents++; }
     }
+    private enum NativeTimeSpeed { Pause, Normal, Medium, Fast }
+    private sealed class CurrentSetter
+    {
+        public bool IsGameplayTimeChangingLocked { get; set; }
+        public bool IsSpeedChangingLocked { get; set; }
+        public NativeTimeSpeed Current = NativeTimeSpeed.Pause;
+        public int Calls;
+        public bool TrySetTimeSpeed(NativeTimeSpeed speed)
+        {
+            Calls++;
+            if (IsGameplayTimeChangingLocked) return false;
+            if (IsSpeedChangingLocked && (speed == NativeTimeSpeed.Medium || speed == NativeTimeSpeed.Fast)) return false;
+            if (Current == speed) return false;
+            Current = speed; return true;
+        }
+    }
+    private sealed class LegacySetter
+    {
+        public bool IsGameplayTimeChangingLocked { get; set; }
+        public NativeTimeSpeed Current = NativeTimeSpeed.Pause;
+        public int Calls;
+        public void TrySetTimeSpeed(NativeTimeSpeed speed) { Calls++; if (!IsGameplayTimeChangingLocked) Current = speed; }
+    }
 
     public static void Run(Action<string, bool, string> check)
     {
@@ -24,6 +48,7 @@ internal static class NativeClockRegressionTests
             if (!field.IsInitOnly && !field.IsLiteral) saved[field] = field.GetValue(null);
         try
         {
+            CheckApplyRequests(check);
             var native = new NativeClock();
             Type fixture = typeof(NativeClock);
             Set("_bound", true);
@@ -63,4 +88,53 @@ internal static class NativeClockRegressionTests
 
     private static void Set(string name, object value)
     { typeof(NetClock).GetField(name, BindingFlags.Static | BindingFlags.NonPublic).SetValue(null, value); }
+    private static void CheckApplyRequests(Action<string, bool, string> check)
+    {
+        var current = new CurrentSetter { IsSpeedChangingLocked = true };
+        string message = ApplyTimeRequest(current, 2);
+        check("native clock: a speed-lock refusal is reported instead of claiming the new speed applied",
+            message != null && current.Calls == 0 && current.Current == NativeTimeSpeed.Pause,
+            "message=" + message + " calls=" + current.Calls);
+        current.IsSpeedChangingLocked = false; current.Current = NativeTimeSpeed.Medium;
+        message = ApplyTimeRequest(current, 2);
+        check("native clock: requesting the speed already active on the host is an idempotent success",
+            message == null && current.Current == NativeTimeSpeed.Medium,
+            "message=" + message + " speed=" + current.Current);
+        current.Current = NativeTimeSpeed.Pause;
+        message = ApplyTimeRequest(current, 3);
+        check("native clock: the current bool-returning setter is invoked with the requested enum",
+            message == null && current.Current == NativeTimeSpeed.Fast,
+            "message=" + message + " speed=" + current.Current);
+        var legacy = new LegacySetter();
+        message = ApplyTimeRequest(legacy, 1);
+        check("native clock: the void setter remains supported on 0.26.12.2",
+            message == null && legacy.Current == NativeTimeSpeed.Normal,
+            "message=" + message + " speed=" + legacy.Current);
+    }
+    private static string ApplyTimeRequest(object setter, byte speed)
+    {
+        const BindingFlags Hidden = BindingFlags.Static | BindingFlags.NonPublic;
+        var types = (Dictionary<string, Type>)typeof(ReflectionUtil).GetField("Resolved", Hidden).GetValue(null);
+        var instances = (IDictionary)typeof(GameBridge).GetField("Resolved", Hidden).GetValue(null);
+        var times = (IDictionary)typeof(GameBridge).GetField("ResolvedAt", Hidden).GetValue(null);
+        var oldTypes = new Dictionary<string, Type>(types);
+        var oldInstances = new Dictionary<object, object>();
+        var oldTimes = new Dictionary<object, object>();
+        foreach (DictionaryEntry pair in instances) oldInstances[pair.Key] = pair.Value;
+        foreach (DictionaryEntry pair in times) oldTimes[pair.Key] = pair.Value;
+        try
+        {
+            typeof(ReflectionUtil).GetField("_assemblyCount", Hidden).SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
+            types["UI.Clock.TimeSpeedSetter"] = setter.GetType();
+            instances[setter.GetType()] = setter;
+            times[setter.GetType()] = UnityEngine.Time.unscaledTime;
+            return NetClock.ApplyRequest(speed);
+        }
+        finally
+        {
+            types.Clear(); foreach (var pair in oldTypes) types[pair.Key] = pair.Value;
+            instances.Clear(); foreach (var pair in oldInstances) instances[pair.Key] = pair.Value;
+            times.Clear(); foreach (var pair in oldTimes) times[pair.Key] = pair.Value;
+        }
+    }
 }

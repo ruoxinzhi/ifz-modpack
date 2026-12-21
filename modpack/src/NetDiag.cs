@@ -61,6 +61,15 @@ namespace IFZ.ModPack
                          + "（含你）"
             });
 
+            bool netReady = hosting ? NetServer.Running : NetPatches.SessionActive;
+            items.Add(new Item
+            {
+                Label = "网络通道",
+                Ok = netReady,
+                Pending = hosting && NetServer.Running && NetPeerRegistry.ActiveCount <= 1,
+                Detail = NetPatches.NetworkLine(hosting)
+            });
+
             items.Add(GuestOnly(hosting, "世界时钟",
                 NetClock.Bound,
                 NetClock.Following ? Safe(NetClock.Line()) : "未跟随",
@@ -126,17 +135,28 @@ namespace IFZ.ModPack
                     : Safe(NetGroups.Unavailable)
             });
 
-            bool hordeHealthy = NetHorde.Installed && !NetHorde.Suppressed;
-            bool hordePending = false;
-            string hordeDetail = NetHorde.Installed ? "房主决定" : "未接入";
-            if (!hosting) NetHorde.Diagnose(out hordeHealthy, out hordePending, out hordeDetail);
-            items.Add(new Item
+            if (!hosting)
             {
-                Label = "尸潮",
-                Ok = hordeHealthy,
-                Pending = hordePending,
-                Detail = hordeDetail
-            });
+                bool healthy, pending; string detail;
+                NetHorde.Diagnose(out healthy, out pending, out detail);
+                items.Add(new Item
+                {
+                    Label = "尸潮", Ok = healthy, Pending = pending, Detail = detail
+                });
+            }
+            else if (NetRoom.Count == 0)
+                items.Add(new Item
+                {
+                    Label = "尸潮", Ok = false, Pending = true,
+                    Detail = "客人加入后启用并验证尸潮转发"
+                });
+            else
+                items.Add(new Item
+                {
+                    Label = "尸潮", Ok = NetHorde.HostHook,
+                    Detail = NetHorde.HostHook ? "房主生成并转发尸潮"
+                        : "房主尸潮转发钩子未接入"
+                });
 
             items.Add(GuestOnly(hosting, "原生建造菜单",
                 NetNative.Installed,
@@ -179,10 +199,13 @@ namespace IFZ.ModPack
                     : "只接管 " + NetRecruit.HookCount + " 处，招兵可能没反应"
             });
 
+            bool hostBaseWaiting = hosting && NetRoom.Count == 0
+                && NetBases.Of(NetPatches.CurrentSeat) != null;
             items.Add(new Item
             {
                 Label = "双基地",
-                Ok = BasesReady(hosting, NetPatches.CurrentSeat, NetPeerRegistry.ActiveOwners()),
+                Ok = hostBaseWaiting || BasesReady(hosting, NetPatches.CurrentSeat, NetPeerRegistry.ActiveOwners()),
+                Pending = hostBaseWaiting,
                 Detail = BaseDetail(hosting),
                 NotNeeded = false
             });
@@ -226,6 +249,8 @@ namespace IFZ.ModPack
                     return "正在选择并等待房主确认你的总部";
                 return "你还没有确认自己的总部";
             }
+            if (hosting && NetRoom.Count == 0)
+                return NetBases.Line() + "（客人加入后检查第二基地）";
             List<string> owners = NetPeerRegistry.ActiveOwners();
             for (int i = 0; i < owners.Count; i++)
                 if (NetBases.Of(owners[i]) == null)

@@ -36,9 +36,9 @@
     }
   ],
   "vars": {
-    "MOD_VERSION": "1.4",
+    "MOD_VERSION": "1.4.1",
     "PROTOCOL_VERSION": "9",
-    "GAME_BUILD": "0.26.12.2 14 BETA",
+    "GAME_BUILD": "0.26.12.15 3 BETA,0.26.12.2 14 BETA",
     "ROOM_TTL_SECONDS": "90",
     "HEARTBEAT_SECONDS": "30"
   }

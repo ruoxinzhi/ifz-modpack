@@ -42,18 +42,25 @@ namespace IFZ.ModPack
         public const byte TradeState = 33; // private proposals and settlement feedback for each participant
         public const byte AssetSight = 34; // recipient-specific native task visibility lifecycle
         public const byte PersonState = 35; // private on-demand gameplay detail for an owned person
+        public const byte PowerState = 36;  // host-authoritative electricity settings, grid and outputs
     }
 
-    /// <summary>Immutable received message; payload is still wire bytes.</summary>
+    /// <summary>Owns the wire bytes. Once constructed, do not mutate the payload:
+    /// outbound queues share it until every connection finishes writing.</summary>
     public sealed class NetMessage
     {
         public readonly byte Type;
         public readonly byte[] Payload;
+        // Local routing metadata only. A pre-filtered graph fragment must never be broadcast to another seat.
+        internal readonly string Recipient;
 
-        public NetMessage(byte type, byte[] payload)
+        public NetMessage(byte type, byte[] payload) : this(type, payload, null) { }
+
+        internal NetMessage(byte type, byte[] payload, string recipient)
         {
             Type = type;
             Payload = payload ?? new byte[0];
+            Recipient = recipient;
         }
 
         public static NetMessage Ping(ushort id)

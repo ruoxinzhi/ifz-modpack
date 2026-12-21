@@ -30,10 +30,12 @@ namespace IFZ.ModPack
         public sealed class Peer
         {
             public string Ip = "";
+            public List<string> Routes = new List<string>();
             public string Room = "";
             public int Port;
             public string City = "";
             public string WorldId = "", RoomId = "";
+            public string GameBuild = "";
             public int Players;
         }
 
@@ -41,16 +43,17 @@ namespace IFZ.ModPack
 
         /// <summary>Beacon payload: magic + room + port + city + player count.</summary>
         public static byte[] EncodeBeacon(string room, int port, string city, int players,
-                                          string worldId = "", string roomId = "")
+                                          string worldId = "", string roomId = "", string gameBuild = "")
         {
-            return new NetWriter()
+            NetWriter writer = new NetWriter()
                 .I32(0x49465A31)                 // "IFZ1" magic: ignore stray datagrams
                 .Text(room ?? "")
                 .I32(port)
                 .Text(city ?? "")
                 .I32(players)
-                .Text(worldId ?? "").Text(roomId ?? "")
-                .Build();
+                .Text(worldId ?? "").Text(roomId ?? "");
+            if (!string.IsNullOrEmpty(gameBuild)) writer.Text(gameBuild);
+            return writer.Build();
         }
 
         /// <summary>Read a beacon. False for anything malformed or foreign.</summary>
@@ -69,8 +72,10 @@ namespace IFZ.ModPack
                 p.Players = r.I32();
                 p.WorldId = r.HasMore() ? r.Text() : "";
                 p.RoomId = r.HasMore() ? r.Text() : "";
+                p.GameBuild = r.HasMore() ? r.Text() : "";
                 if (r.HasMore()) return false;
-                if (p.Port < 1 || p.Port > 65535) return false;
+                if (p.Port < 1 || p.Port > 65535 || p.GameBuild.Length > 96
+                    || p.GameBuild.IndexOf('\0') >= 0) return false;
                 peer = p;
                 return true;
             }
@@ -120,13 +125,48 @@ namespace IFZ.ModPack
             private List<Peer> VisibleRooms()
             {
                 var list = new List<Peer>();
-                var rooms = new HashSet<(string Room, string World, int Port)>();
+                var rooms = new Dictionary<string, Peer>(StringComparer.Ordinal);
                 foreach (Peer peer in _peers.Values)
                 {
-                    if (!string.IsNullOrEmpty(peer.RoomId) && !rooms.Add((peer.RoomId, peer.WorldId, peer.Port))) continue;
-                    list.Add(peer);
+                    if (string.IsNullOrEmpty(peer.RoomId))
+                    {
+                        list.Add(Copy(peer));
+                        continue;
+                    }
+                    string key = peer.RoomId + "\0" + peer.WorldId + "\0" + peer.Port;
+                    Peer combined;
+                    if (!rooms.TryGetValue(key, out combined))
+                    {
+                        combined = Copy(peer);
+                        rooms.Add(key, combined);
+                        list.Add(combined);
+                    }
+                    AddRoute(combined, peer.Ip);
+                }
+                foreach (Peer peer in list)
+                {
+                    SortRoutes(peer.Routes);
+                    if (peer.Routes.Count > 0) peer.Ip = peer.Routes[0];
                 }
                 return list;
+            }
+
+            private static Peer Copy(Peer source)
+            {
+                var copy = new Peer
+                {
+                    Ip = source.Ip, Room = source.Room, Port = source.Port, City = source.City,
+                    WorldId = source.WorldId, RoomId = source.RoomId, Players = source.Players,
+                    GameBuild = source.GameBuild
+                };
+                AddRoute(copy, source.Ip);
+                for (int i = 0; i < source.Routes.Count; i++) AddRoute(copy, source.Routes[i]);
+                return copy;
+            }
+
+            private static void AddRoute(Peer peer, string ip)
+            {
+                if (!string.IsNullOrEmpty(ip) && !peer.Routes.Contains(ip)) peer.Routes.Add(ip);
             }
 
             public List<Peer> List()
@@ -197,6 +237,37 @@ namespace IFZ.ModPack
             return bytes[0] > 0 && bytes[0] < 224 && !(bytes[0] == 169 && bytes[1] == 254);
         }
 
+        internal static int RoutePriority(string value)
+        {
+            IPAddress ip;
+            if (!IPAddress.TryParse(value, out ip) || ip.AddressFamily != AddressFamily.InterNetwork) return 99;
+            byte[] b = ip.GetAddressBytes();
+            if (b[0] == 26) return 0;
+            if (b[0] == 25) return 1;
+            if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) return 2;
+            if (b[0] == 10) return 3;
+            if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return 4;
+            if (b[0] == 192 && b[1] == 168) return 5;
+            return 6;
+        }
+
+        internal static void SortRoutes(List<string> routes)
+        {
+            routes.Sort(delegate(string a, string b)
+            {
+                int order = RoutePriority(a).CompareTo(RoutePriority(b));
+                return order != 0 ? order : string.CompareOrdinal(a, b);
+            });
+        }
+
+        internal static bool GameBuildCompatible(Peer peer)
+        {
+            if (peer == null) return false;
+            string running = VersionGuard.RunningBuild;
+            return string.IsNullOrEmpty(peer.GameBuild) || string.IsNullOrEmpty(running)
+                || string.Equals(peer.GameBuild, running, StringComparison.Ordinal);
+        }
+
         // Called only by network workers. Some Mono/virtual adapters expose an address
         // but throw when queried for a mask. It is still a valid TCP invitation.
         internal static LanRoute[] ReadRoutes()
@@ -234,6 +305,11 @@ namespace IFZ.ModPack
                 }
                 catch (Exception) { }
             }
+            routes.Sort(delegate(LanRoute a, LanRoute b)
+            {
+                int order = RoutePriority(a.Ip).CompareTo(RoutePriority(b.Ip));
+                return order != 0 ? order : string.CompareOrdinal(a.Ip, b.Ip);
+            });
             return routes.ToArray();
         }
 
@@ -353,12 +429,14 @@ namespace IFZ.ModPack
             {
                 string city = _cityName == null ? "" : (_cityName() ?? "");
                 int players = _players == null ? 1 : _players();
-                worker.Payload = EncodeBeacon(_roomName, _gamePort, city, players, _worldId, _roomId);
+                worker.Payload = EncodeBeacon(_roomName, _gamePort, city, players, _worldId, _roomId,
+                    VersionGuard.RunningBuild);
             }
             catch (Exception)
             {
                 if (worker.Payload == null)
-                    worker.Payload = EncodeBeacon(_roomName, _gamePort, "", 1, _worldId, _roomId);
+                    worker.Payload = EncodeBeacon(_roomName, _gamePort, "", 1, _worldId, _roomId,
+                        VersionGuard.RunningBuild);
             }
         }
 

@@ -1,5 +1,6 @@
 """Real tool boundaries: isolated game trees and loopback HTTP only."""
 import ctypes
+import hashlib
 import importlib.util
 import json
 import os
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import zipfile
 from unittest import mock
 from email.message import Message
 from http.server import ThreadingHTTPServer
@@ -465,6 +467,37 @@ class ReleasePackagingBoundaries(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_worker_must_cover_exactly_the_verified_game_branches(self):
+        version = self.builder.version()
+        config = json.loads((ROOT / "cloudflare-lobby/wrangler.jsonc").read_text(encoding="utf-8"))
+        self.assertEqual(set(self.builder.verify_worker_compatibility(version)["GAME_BUILD"].split(",")),
+                         {"0.26.12.15 3 BETA", "0.26.12.2 14 BETA"})
+        for builds in ("0.26.12.15 3 BETA", "0.26.12.2 14 BETA",
+                       config["vars"]["GAME_BUILD"] + ",unknown"):
+            config["vars"]["GAME_BUILD"] = builds
+            with self.subTest(builds=builds), mock.patch.object(self.builder.json, "loads", return_value=config), \
+                    self.assertRaises(SystemExit):
+                self.builder.verify_worker_compatibility(version)
+
+    def test_package_publishes_checksums_for_exact_zip_and_contained_plugin(self):
+        version = self.builder.version()
+        (self.root / "docs").mkdir()
+        (self.root / "docs" / ("RELEASE-" + version + ".md")).write_text("notes", encoding="utf-8")
+        with mock.patch.multiple(self.builder, ROOT=self.root, DIST=self.root / "dist"), \
+                mock.patch.object(self.builder, "assembly_refs", return_value=["mscorlib", "0Harmony"]), \
+                mock.patch.object(self.builder, "verify_tested_candidate"), \
+                mock.patch.object(self.builder, "verify_worker_compatibility"), \
+                mock.patch.object(self.builder, "verify_binary_version"), \
+                mock.patch.object(sys, "argv", ["build_release.py", "--skip-build"]):
+            self.assertEqual(self.builder.main(), 0)
+        archive = self.root / "dist" / ("IFZ.ModPack-v" + version + ".zip")
+        sums = archive.with_name("SHA256SUMS-v" + version + ".txt")
+        with zipfile.ZipFile(archive) as package:
+            self.assertEqual(sums.read_text(encoding="ascii").splitlines(), [
+                hashlib.sha256(archive.read_bytes()).hexdigest() + "  " + archive.name,
+                hashlib.sha256(package.read("IFZ.ModPack.dll")).hexdigest() + "  IFZ.ModPack.dll",
+            ])
 
     def test_unreadable_assembly_references_cannot_approve_a_package(self):
         with self.assertRaises(SystemExit):

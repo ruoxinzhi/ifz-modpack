@@ -12,6 +12,10 @@ internal static class FullAuditHordeDiagnosticRegressionTests
     internal static void Run(Action<string, bool, string> check)
     {
         var saved = new Dictionary<FieldInfo, object>();
+        var oldRoom = NetRoom.Snapshot;
+        var oldPeers = NetPeerRegistry.Snapshot();
+        FieldInfo hosting = typeof(NetPatches).GetField("_hosting", Static);
+        object oldHosting = hosting.GetValue(null);
         Action<string, object> set = (name, value) =>
         {
             FieldInfo field = typeof(NetHorde).GetField(name, Static);
@@ -21,6 +25,7 @@ internal static class FullAuditHordeDiagnosticRegressionTests
         try
         {
             NetHorde.ResetRoomTransient(false, false);
+            HostRole(check, set);
             set("_harmony", new HarmonyLib.Harmony("ifz.audit.horde-diagnostic"));
             set("_suppress", true);
             set("_groupCharacters", typeof(HordeVisibilityRegressionTests.Group).GetProperty("Characters"));
@@ -88,7 +93,43 @@ internal static class FullAuditHordeDiagnosticRegressionTests
         {
             NetHorde.ResetRoomTransient(false, false);
             foreach (var entry in saved) entry.Key.SetValue(null, entry.Value);
+            NetRoom.Reset();
+            foreach (NetRoom.Entry entry in oldRoom) NetRoom.Add(entry.Owner, entry.Session);
+            NetPeerRegistry.ApplyRoster(oldPeers);
+            hosting.SetValue(null, oldHosting);
         }
+    }
+
+    private static void HostRole(Action<string, bool, string> check, Action<string, object> set)
+    {
+        NetRoom.Reset();
+        NetPeerRegistry.Reset();
+        NetPeerRegistry.StartHost("host", "host-key");
+        typeof(NetPatches).GetField("_hosting", Static).SetValue(null, true);
+        set("_harmony", null);
+        set("_hostHook", false);
+
+        NetDiag.Item item = HordeItem(true);
+        check("Horde diagnostics: a host with no guests waits for wave forwarding instead of reporting a fault",
+            item.Pending && !item.Ok && !item.NotNeeded && item.Detail.Contains("客人"),
+            item.Detail + " pending=" + item.Pending);
+
+        NetRoom.Add("p1", new NetSession(NetRole.Host, "horde-diagnostic"));
+        item = HordeItem(true);
+        check("Horde diagnostics: an occupied host room requires the wave forwarding hook",
+            !item.Pending && !item.Ok && !item.NotNeeded && item.Detail.Contains("钩子"),
+            item.Detail + " pending=" + item.Pending);
+
+        set("_harmony", new HarmonyLib.Harmony("ifz.audit.horde-host"));
+        set("_hostHook", true);
+        item = HordeItem(true);
+        check("Horde diagnostics: an occupied host room passes once its wave hook is installed",
+            item.Ok && !item.Pending && !item.NotNeeded, item.Detail);
+
+        NetRoom.Reset();
+        NetPeerRegistry.Reset();
+        set("_harmony", null);
+        set("_hostHook", false);
     }
 
     private static HordeVisibilityRegressionTests.Group Group()
@@ -111,8 +152,11 @@ internal static class FullAuditHordeDiagnosticRegressionTests
     }
 
     private static NetDiag.Item HordeItem()
+    { return HordeItem(false); }
+
+    private static NetDiag.Item HordeItem(bool hosting)
     {
-        foreach (NetDiag.Item item in NetDiag.Collect(false)) if (item.Label == "尸潮") return item;
+        foreach (NetDiag.Item item in NetDiag.Collect(hosting)) if (item.Label == "尸潮") return item;
         throw new InvalidOperationException("Missing horde diagnostic row");
     }
 

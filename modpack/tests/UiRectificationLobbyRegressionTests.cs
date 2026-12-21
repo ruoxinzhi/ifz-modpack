@@ -493,7 +493,9 @@ internal static class UiRectificationLobbyRegressionTests
     private static void ConfigureNodes(IEnumerable<string> urls)
     {
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        Set(typeof(NetServers), "_known", urls.ToList()); Set(typeof(NetServers), "_knownAt", now);
+        List<string> configured = urls.ToList();
+        Set(Menu, "_lobbyUrlOverride", configured);
+        Set(typeof(NetServers), "_known", configured); Set(typeof(NetServers), "_knownAt", now);
         Set(typeof(NetServers), "_lastTry", now);
         Set(typeof(NetServers), "_path", NetServers.CachePath(ConfigPath));
     }

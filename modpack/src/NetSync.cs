@@ -62,7 +62,7 @@ namespace IFZ.ModPack
         {
             "FarmlandsController", "MinefieldController", "FishermanStructureController",
             "ClayPitStructureController", "TowersController", "WallsController",
-            "GatesController"
+            "GatesController", "SolarFarmsController", "WindTurbinesController", "ElectricController"
         };
 
         private static Type _structureType;
@@ -190,6 +190,7 @@ namespace IFZ.ModPack
             // GatesController is the native placeable exception: it exposes Gates,
             // but does not implement IObjectsContainer.
             if (objects == null) objects = GameBridge.Member(controller, "Gates") as IEnumerable;
+            if (objects == null) objects = GameBridge.Member(controller, "Poles") as IEnumerable;
             if (objects == null) return new object[0];
             // Native lists can change between generated frames. Capture their references
             // once; reflection and serialization remain bounded by ScanStream steps.

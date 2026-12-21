@@ -400,6 +400,24 @@ namespace IFZ.ModPack
                     return null;
                 }
 
+                // Electric poles use the native electric cursor factory. Invoking its
+                // private constructor is what attaches the placed provider event and
+                // adds the pole to ElectricController.Poles during OnCursorReleased.
+                if (kind == NetKinds.Pole)
+                {
+                    object router = GameBridge.Resolve(
+                        "Gameplay.ObjectOnMap.PlaceableObjectsController");
+                    object controller = router == null ? null : ReadField(router, "ElectricController");
+                    MethodInfo create = controller == null ? null : controller.GetType().GetMethod(
+                        "CreateElectricPole", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (create == null || create.GetParameters().Length != 2
+                        || create.GetParameters()[1].ParameterType != typeof(bool))
+                    { error = "没有可用的原生电线杆工厂"; return null; }
+                    object pole = create.Invoke(controller, new[] { draft, (object)false });
+                    if (pole == null) { error = "电线杆工厂没有产出"; return null; }
+                    return pole;
+                }
+
                 // farm / minefield / fisherman / clay pit: the controller owns the
                 // registration list, so let it create the structure
                 string field = NetKinds.ControllerField(kind);
@@ -408,11 +426,11 @@ namespace IFZ.ModPack
                     object router = GameBridge.Resolve(
                         "Gameplay.ObjectOnMap.PlaceableObjectsController");
                     object controller = router == null ? null : ReadField(router, field);
-                    MethodInfo create = controller == null ? null
-                        : controller.GetType().GetMethod("CreateStructure",
-                            BindingFlags.Public | BindingFlags.Instance);
+                    MethodInfo create = StructureFactory(controller == null ? null : controller.GetType());
                     if (create == null) { error = "没有可用的建筑控制器"; return null; }
-                    object made = create.Invoke(controller, new[] { draft });
+                    object[] arguments = create.GetParameters().Length == 2
+                        ? new[] { draft, (object)false } : new[] { draft };
+                    object made = create.Invoke(controller, arguments);
                     if (made == null) { error = "控制器没有产出"; return null; }
                     return made;
                 }
@@ -462,6 +480,20 @@ namespace IFZ.ModPack
                 error = "创建失败：" + e.Message;
                 return null;
             }
+        }
+
+        private static MethodInfo StructureFactory(Type controller)
+        {
+            if (controller == null) return null;
+            MethodInfo single = null;
+            foreach (MethodInfo method in controller.GetMethods(BindingFlags.Instance | BindingFlags.Public))
+            {
+                if (method.Name != "CreateStructure") continue;
+                ParameterInfo[] parameters = method.GetParameters();
+                if (parameters.Length == 1) single = method;
+                if (parameters.Length == 2 && parameters[1].ParameterType == typeof(bool)) return method;
+            }
+            return single;
         }
 
         private static MethodInfo PickCreate(Type factoryType, string kind)

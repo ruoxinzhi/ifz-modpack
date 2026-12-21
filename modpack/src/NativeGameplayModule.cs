@@ -31,6 +31,8 @@ namespace IFZ.ModPack
 
         public static Func<object, string> SquadSummary;
         internal static Func<object, string> SquadPreview;
+        internal static Func<object, int> DeploymentState;
+        internal static Action<object, byte> CancelDeployment;
         public static Action OpenColony, Repair;
         public static Func<object, bool> CanControl;
         public static Func<bool> CanSubmit;
@@ -184,6 +186,21 @@ namespace IFZ.ModPack
                 Refresh(panel, module);
                 return;
             }
+            int deployment = DeploymentState == null ? GameplayPresentation.DeploymentNone
+                : DeploymentState(module.Target);
+            if (deployment == (action == 1 ? GameplayPresentation.DeploymentMine : GameplayPresentation.DeploymentDecoy))
+            {
+                Action<object, byte> cancel = CancelDeployment;
+                if (cancel != null)
+                    cancel(module.Target, action);
+                if (Current(panel, module)) Refresh(panel, module);
+                return;
+            }
+            if (deployment != GameplayPresentation.DeploymentNone)
+            {
+                Refresh(panel, module);
+                return;
+            }
             if (NativeGameplayPlacement.Active && ReferenceEquals(NativeGameplayPlacement.Target, module.Target)
                 && NativeGameplayPlacement.Action == action)
             {
@@ -220,6 +237,8 @@ namespace IFZ.ModPack
             bool allowed = Allowed(module), ready = Ready();
             if (module.Squad)
             {
+                int deployment = DeploymentState == null ? GameplayPresentation.DeploymentNone
+                    : DeploymentState(module.Target);
                 // Keep both actions visible. The full text is available in Details.
                 string summary;
                 object rect = GameBridge.Member(GameBridge.Member(module.Flow.Root, "transform"), "rect");
@@ -234,8 +253,20 @@ namespace IFZ.ModPack
                     summary += "\n等待同步或当前操作结束。";
                 }
                 else summary = SquadPreview == null ? Summary(module) : SquadPreview(module.Target);
+                if (ready)
+                {
+                    if (deployment == GameplayPresentation.DeploymentOther)
+                        summary += "\n已有小队正在前往放置点，抵达或取消后可继续。";
+                    else if ((deployment == GameplayPresentation.DeploymentDecoy
+                              || deployment == GameplayPresentation.DeploymentMine)
+                             && summary.IndexOf("正在前往", StringComparison.Ordinal) < 0)
+                        summary += "\n正在前往" + (deployment == GameplayPresentation.DeploymentMine ? "布雷" : "诱饵")
+                            + "点；抵达前不扣弹药。";
+                }
                 string prompt = NativeGameplayPlacement.PromptFor(module.Target);
                 if (!string.IsNullOrEmpty(prompt)) summary += "\n" + prompt;
+                string hookProblem = NativeGameplayPlacement.HookProblem;
+                if (allowed && ready && !string.IsNullOrEmpty(hookProblem)) summary += "\n" + hookProblem;
                 if (summary != module.LastSummary || Math.Abs(width - module.SummaryWidth) > .5f)
                 {
                     module.LastSummary = summary;
@@ -255,10 +286,13 @@ namespace IFZ.ModPack
                     }
                 }
                 bool inputReady = NativeGameplayPlacement.InputAvailable && NativeGameplayPlacement.Submit != null;
-                if (allowed && ready && !inputReady && !string.IsNullOrEmpty(NativeGameplayPlacement.HookProblem))
-                    summary += "\n" + NativeGameplayPlacement.HookProblem;
-                NativeButtonState.SetEnabled(module.First, allowed && ready && inputReady);
-                NativeButtonState.SetEnabled(module.Second, allowed && ready && inputReady);
+                bool pendingDecoy = deployment == GameplayPresentation.DeploymentDecoy;
+                bool pendingMine = deployment == GameplayPresentation.DeploymentMine;
+                bool deploymentIdle = deployment == GameplayPresentation.DeploymentNone;
+                NativeButtonState.SetEnabled(module.First,
+                    allowed && ready && (pendingDecoy || deploymentIdle && inputReady));
+                NativeButtonState.SetEnabled(module.Second,
+                    allowed && ready && (pendingMine || deploymentIdle && inputReady));
                 bool placingDecoy = NativeGameplayPlacement.Active
                     && ReferenceEquals(NativeGameplayPlacement.Target, module.Target)
                     && NativeGameplayPlacement.Action == 0;
@@ -267,10 +301,12 @@ namespace IFZ.ModPack
                     && NativeGameplayPlacement.Action == 1;
                 bool activeDecoy = NativeGameplayPlacement.HasActiveDecoyFor != null
                     && NativeGameplayPlacement.HasActiveDecoyFor(module.Target);
-                module.Flow.Caption(module.First, placingDecoy ? "取消选点" : activeDecoy ? "取消诱饵" : "诱饵");
-                module.Flow.Caption(module.Second, placingMine ? "取消选点" : "布雷");
-                NativeButtonState.SetSelected(module.First, placingDecoy || activeDecoy);
-                NativeButtonState.SetSelected(module.Second, placingMine);
+                module.Flow.Caption(module.First, placingDecoy ? "取消选点"
+                    : pendingDecoy ? "取消前往" : activeDecoy ? "取消诱饵" : "诱饵");
+                module.Flow.Caption(module.Second, placingMine ? "取消选点"
+                    : pendingMine ? "取消前往" : "布雷");
+                NativeButtonState.SetSelected(module.First, placingDecoy || pendingDecoy || activeDecoy);
+                NativeButtonState.SetSelected(module.Second, placingMine || pendingMine);
             }
             else
             {
@@ -333,6 +369,7 @@ namespace IFZ.ModPack
             Harmony.UnpatchAll(HarmonyId);
             NativeGameplayPlacement.RemoveAll();
             SquadSummary = SquadPreview = null; OpenColony = Repair = null;
+            DeploymentState = null; CancelDeployment = null;
             CanControl = null; CanSubmit = null;
         }
     }

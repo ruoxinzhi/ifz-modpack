@@ -28,11 +28,56 @@ namespace IFZ.ModPack
         private static readonly HashSet<string> Known = new HashSet<string>(StringComparer.Ordinal);
         private static readonly HashSet<string> Seen = new HashSet<string>(StringComparer.Ordinal);
         private static readonly Dictionary<string, Motion> Motions = new Dictionary<string, Motion>(StringComparer.Ordinal);
+        private static readonly Dictionary<string, VehicleWatch> Watches = new Dictionary<string, VehicleWatch>(StringComparer.Ordinal);
+        private static readonly List<VehicleWatch> Fleet = new List<VehicleWatch>();
+        private static int _priorityCursor;
         private static readonly List<WeakReference> Panels = new List<WeakReference>();
         private static readonly JsonSerializerSettings NativeVehicleJsonSettings = CreateNativeVehicleJsonSettings();
         private static bool _receivingBaseline, _visionBaseline;
         private static int _generation, _mirror, _executing, _cursor, _pendingCursor, _bindingVisuals;
         private static float _nextTick;
+        private sealed class VehicleWatch
+        {
+            internal readonly object Vehicle;
+            internal readonly string Key;
+            private readonly object _health;
+            private readonly EventInfo _updated;
+            internal bool Dirty, Damaged, Polled;
+            internal float RecentUntil;
+
+            internal VehicleWatch(object vehicle, string key)
+            {
+                Vehicle = vehicle; Key = key;
+                _health = GameBridge.Member(vehicle, "Health");
+                if (_health == null) return;
+                _updated = _health.GetType().GetEvent("OnHealthUpdated", Instance);
+                if (_updated != null && _updated.EventHandlerType == typeof(Action))
+                    _updated.AddEventHandler(_health, (Action)HealthChanged);
+                Damaged = Number(_health, "Hp") < Number(_health, "MaxHp");
+            }
+
+            private void HealthChanged() { Dirty = true; }
+            internal void Detach()
+            {
+                if (_updated != null && _updated.EventHandlerType == typeof(Action))
+                    _updated.RemoveEventHandler(_health, (Action)HealthChanged);
+            }
+            internal void Poll(float now)
+            {
+                Polled = true;
+                Dirty = false;
+                if (_health != null) Damaged = Number(_health, "Hp") < Number(_health, "MaxHp");
+                NetMessage message = Pack(Describe(Vehicle));
+                byte[] previous;
+                if (Last.TryGetValue(Key, out previous))
+                {
+                    if (SameBytes(previous, message.Payload)) return;
+                    RecentUntil = now + .5f;
+                }
+                Last[Key] = message.Payload;
+                if (Publish != null) Publish(message);
+            }
+        }
         public static Func<bool> Active, GuestMode, CanSend;
         public static Func<string> MySeat;
         public static Action<Intent> Submit;
@@ -148,9 +193,15 @@ namespace IFZ.ModPack
         public static void RemoveAll()
         { Harmony.UnpatchAll(HarmonyId); Reset(); Active = GuestMode = CanSend = null; MySeat = null; Submit = null; Publish = null; Say = null; Snapshot = null; }
         public static void Reset()
-        { Owners.Clear(); Jobs.Clear(); Pending.Clear(); PendingFailures.Clear(); PendingRetryAt.Clear(); Last.Clear(); Known.Clear(); Seen.Clear(); Motions.Clear(); Panels.Clear(); _receivingBaseline = _visionBaseline = false; _generation = _mirror = _executing = _cursor = _pendingCursor = _bindingVisuals = 0; _nextTick = 0f; }
+        { Owners.Clear(); Jobs.Clear(); _generation = 0; ResetTransport(); }
         public static void ResetTransport()
-        { Pending.Clear(); PendingFailures.Clear(); PendingRetryAt.Clear(); Last.Clear(); Known.Clear(); Seen.Clear(); Motions.Clear(); Panels.Clear(); _receivingBaseline = _visionBaseline = false; _mirror = _executing = _cursor = _pendingCursor = _bindingVisuals = 0; _nextTick = 0f; }
+        {
+            foreach (VehicleWatch watch in Watches.Values) watch.Detach();
+            Watches.Clear(); Fleet.Clear(); _priorityCursor = 0;
+            Pending.Clear(); PendingFailures.Clear(); PendingRetryAt.Clear(); Last.Clear(); Known.Clear(); Seen.Clear();
+            Motions.Clear(); Panels.Clear(); _receivingBaseline = _visionBaseline = false;
+            _mirror = _executing = _cursor = _pendingCursor = _bindingVisuals = 0; _nextTick = 0f;
+        }
         public static bool HasSaveState { get { return Owners.Count > 0; } }
         public static void CollectRecoveryAssetOwners(HashSet<string> into)
         { if (into != null) foreach (string owner in Owners.Values) if (!string.IsNullOrEmpty(owner)) into.Add(owner); }
@@ -488,10 +539,10 @@ namespace IFZ.ModPack
         {
             if (!Guest()) BindOwnerConsumers(vehicle);
             string key = Key(vehicle); Type serialized = ReflectionUtil.FindType("VehicleSerialized");
-            ConstructorInfo ctor = serialized == null ? null : serialized.GetConstructor(new[] { vehicle.GetType() });
+            ConstructorInfo ctor = SnapshotConstructor(serialized, vehicle);
             if (string.IsNullOrEmpty(key) || ctor == null) throw new InvalidOperationException("原生车辆存储接口尚未就绪。");
             object group = GameBridge.Member(vehicle, "Owner"); int handle = 0; if (group != null) handle = NetHost.HandleOf(group);
-            var state = new State { Key = key, Owner = OwnerOf(vehicle) ?? "", OwnerHandle = handle, VehicleJson = SerializeNativeVehicle(ctor.Invoke(new[] { vehicle })) };
+            var state = new State { Key = key, Owner = OwnerOf(vehicle) ?? "", OwnerHandle = handle, VehicleJson = SerializeNativeVehicle(ctor.Invoke(SnapshotArguments(ctor, vehicle))) };
             if (System.Text.Encoding.UTF8.GetByteCount(state.VehicleJson) > 64000) throw new InvalidOperationException("单辆车原生状态超过传输上限。");
             object work = GameBridge.Member(vehicle, "RepairWork"); if (work == null || Flag(work, "IsDone")) { Jobs.Remove(key); return state; }
             var w = new WorkState { Generation = Generation(vehicle, work), Maximum = (int)Number(work, "MaxWorkers"), Initial = (int)Number(work, "InitialMaxWorkers"),
@@ -503,6 +554,35 @@ namespace IFZ.ModPack
             object container = GameBridge.Member(work, "ResourcesContainer");
             if (container != null) w.Resources = JsonConvert.SerializeObject(Invoke(container, "ConvertToResourceQuantityList"));
             state.Work = w; return state;
+        }
+        private static ConstructorInfo SnapshotConstructor(Type serialized, object vehicle)
+        {
+            if (serialized == null || vehicle == null) return null;
+            ConstructorInfo single = null, current = null;
+            foreach (ConstructorInfo candidate in serialized.GetConstructors(Instance))
+            {
+                ParameterInfo[] parameters = candidate.GetParameters();
+                if (parameters.Length == 0 || !parameters[0].ParameterType.IsInstanceOfType(vehicle)) continue;
+                if (parameters.Length == 1) single = candidate;
+                else if (parameters.Length == 2 && parameters[1].ParameterType == typeof(bool)) current = candidate;
+            }
+            // The current game added includeCargo as an optional final parameter. Reflection
+            // does not synthesize that optional argument, so call the two-argument form explicitly
+            // and retain the one-argument fallback for 0.26.12.2.
+            return current ?? single;
+        }
+        private static object[] SnapshotArguments(ConstructorInfo constructor, object vehicle)
+        {
+            ParameterInfo[] parameters = constructor.GetParameters();
+            var arguments = new object[parameters.Length];
+            arguments[0] = vehicle;
+            for (int i = 1; i < parameters.Length; i++)
+                arguments[i] = parameters[i].HasDefaultValue ? parameters[i].DefaultValue : ActivationDefault(parameters[i].ParameterType);
+            return arguments;
+        }
+        private static object ActivationDefault(Type type)
+        {
+            return type.IsValueType ? Activator.CreateInstance(type) : null;
         }
         private static void ReadLedger(object work, string member, Dictionary<string, int> into)
         { IDictionary ledger = GameBridge.Member(work, member) as IDictionary; if (ledger != null) foreach (DictionaryEntry entry in ledger) into.Add(entry.Key.ToString(), Convert.ToInt32(entry.Value)); }
@@ -774,8 +854,8 @@ namespace IFZ.ModPack
                 foreach (string key in retired) Motions.Remove(key);
                 var pending = new List<string>(Pending.Keys);
                 if (_pendingCursor >= pending.Count) _pendingCursor = 0;
-                int budget = Math.Min(16, pending.Count);
-                while (budget-- > 0)
+                int pendingBudget = Math.Min(16, pending.Count);
+                while (pendingBudget-- > 0)
                 {
                     string key = pending[_pendingCursor++];
                     if (_pendingCursor == pending.Count) _pendingCursor = 0;
@@ -786,17 +866,53 @@ namespace IFZ.ModPack
             }
             if (Time.unscaledTime < _nextTick) return; _nextTick = Time.unscaledTime + .25f;
             List<object> vehicles = Vehicles(); if (vehicles.Count > MaximumVehicles) throw new InvalidOperationException("车辆数量超过支持上限");
-            var live = new HashSet<string>(StringComparer.Ordinal); foreach (object vehicle in vehicles) if (GameBridge.Alive(vehicle)) { string key = Key(vehicle); if (!string.IsNullOrEmpty(key)) live.Add(key); }
-            foreach (string key in new List<string>(Known)) if (!live.Contains(key))
-            { if (Publish != null) Publish(new NetMessage(StateMessage, new NetWriter().U8(3).Text(key).Build())); Known.Remove(key); Owners.Remove(key); Jobs.Remove(key); Last.Remove(key); NetCoop.MarkDirty(); }
-            foreach (string key in live) Known.Add(key);
-            for (int i = 0; i < Math.Min(16, vehicles.Count); i++)
+            float now = Time.unscaledTime;
+            Fleet.Clear(); Seen.Clear();
+            foreach (object vehicle in vehicles)
+                if (GameBridge.Alive(vehicle))
+                {
+                    string key = Key(vehicle);
+                    if (string.IsNullOrEmpty(key) || !Seen.Add(key)) continue;
+                    VehicleWatch watch;
+                    if (!Watches.TryGetValue(key, out watch) || !ReferenceEquals(watch.Vehicle, vehicle))
+                    {
+                        if (watch != null) watch.Detach();
+                        Watches[key] = watch = new VehicleWatch(vehicle, key);
+                    }
+                    watch.Polled = false;
+                    Fleet.Add(watch);
+                }
+            Known.ExceptWith(Seen);
+            foreach (string key in Known)
             {
-                if (_cursor >= vehicles.Count) _cursor = 0; object vehicle = vehicles[_cursor++]; if (!GameBridge.Alive(vehicle)) continue;
-                State state = Describe(vehicle); NetMessage message = Pack(state);
-                byte[] previous; if (Last.TryGetValue(state.Key, out previous) && SameBytes(previous, message.Payload)) continue;
-                Last[state.Key] = message.Payload;
-                if (Publish != null) Publish(message);
+                VehicleWatch watch;
+                if (Watches.TryGetValue(key, out watch)) { watch.Detach(); Watches.Remove(key); }
+                if (Publish != null) Publish(new NetMessage(StateMessage, new NetWriter().U8(3).Text(key).Build()));
+                Owners.Remove(key); Jobs.Remove(key); Last.Remove(key); NetCoop.MarkDirty();
+            }
+            Known.Clear(); Known.UnionWith(Seen); Seen.Clear();
+            float frameMs = FrameBudget.SmoothedFrameMs;
+            int budget = frameMs > 25f ? 8 : frameMs <= 0f || frameMs > 12f ? 16 : frameMs > 8f ? 32 : 64;
+            int polled = 0, priorityLimit = budget * 3 / 4;
+            // A health event outranks persistent damage. Keep a quarter of each slice for all other vehicles.
+            for (int pass = 0; pass < 2 && polled < priorityLimit; pass++)
+            {
+                for (int i = 0; i < Fleet.Count && polled < priorityLimit; i++)
+                {
+                    if (_priorityCursor >= Fleet.Count) _priorityCursor = 0;
+                    VehicleWatch watch = Fleet[_priorityCursor++];
+                    if (watch.Polled) continue;
+                    if (pass == 0 ? !watch.Dirty : !watch.Damaged && watch.RecentUntil <= now
+                        && !NetAssetVision.VehicleVisibleToPeer(watch.Key)) continue;
+                    watch.Poll(now); polled++;
+                }
+            }
+            for (int i = 0; i < Fleet.Count && polled < budget; i++)
+            {
+                if (_cursor >= Fleet.Count) _cursor = 0;
+                VehicleWatch watch = Fleet[_cursor++];
+                if (watch.Polled) continue;
+                watch.Poll(now); polled++;
             }
         }
         private static bool ApplyPendingState(string key)

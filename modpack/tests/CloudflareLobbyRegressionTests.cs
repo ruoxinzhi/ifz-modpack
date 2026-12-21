@@ -6,6 +6,25 @@ internal static class CloudflareLobbyRegressionTests
 {
     public static void Run(Action<string, bool, string> check)
     {
+        string original = UnityEngine.Application.version;
+        try
+        {
+            foreach (string build in new[] { "0.26.12.2 14 BETA", "0.26.12.15 3 BETA", "0.26.12.20 1 BETA" })
+            {
+                UnityEngine.Application.version = build;
+                VersionGuard.Check(null);
+                UnityEngine.Application.version = "";
+                var request = NetLobby.CloudflareRegistrationPayload("Branch", "world", "room");
+                check("Cloudflare lobby: registration uses captured game build " + build,
+                    (string)request["gameBuild"] == build, (string)request["gameBuild"]);
+            }
+        }
+        finally
+        {
+            UnityEngine.Application.version = original;
+            VersionGuard.Check(null);
+        }
+
         string rooms = "{\"ok\":true,\"rooms\":[{\"code\":\"ABC234\",\"name\":\"North Harbor\","
             + "\"modVersion\":\"1.3.9\",\"protocol\":\"9\",\"gameBuild\":\"0.26.12.2 14 BETA\","
             + "\"players\":2,\"maxPlayers\":8,\"transport\":\"webrtc\","

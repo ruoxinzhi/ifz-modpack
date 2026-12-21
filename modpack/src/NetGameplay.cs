@@ -24,6 +24,7 @@ namespace IFZ.ModPack
             _displayed = _submitted = _expired = null;
             _remoteOwner = null; _remoteFaction = null; _remoteSettings = null;
             _factionEnabled = false; Last.Clear();
+            if (!NetPatches.WorldAuthority) GameplayWorldMarkers.Sync(null);
             GameplayPresentation.ClearRemote();
             DecisionPanel.RemoveByIdPrefix(DecisionPrefix);
         }

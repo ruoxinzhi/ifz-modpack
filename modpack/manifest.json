@@ -1,13 +1,13 @@
 {
   "name": "IFZ.ModPack",
-  "version": "1.4",
-  "built_at": "2026-12-19T16:50:27+08:00",
+  "version": "1.4.1",
+  "built_at": "2026-12-21T22:22:38+08:00",
   "target_game": {
     "title": "Infection Free Zone",
     "unity": "6000.0.26f1 (Unity 6)",
     "backend": "Mono",
     "root": "D:\\SteamLibrary\\steamapps\\common\\Infection Free Zone",
-    "verified_build": "0.26.12.2 14 BETA",
+    "verified_build": "0.26.12.15 3 BETA",
     "compat_gate": "python modpack/tools/compat_check.py"
   },
   "verification": {
@@ -23,12 +23,12 @@
     "candidate": {
       "schema": 1,
       "sources": {
-        "sha256": "b61df7b6d69ad1283687ab46cdf2e99012a24e5b5d5a26f64169efecc5499a01",
-        "files": 986
+        "sha256": "03fabcdff6e27972cf077aedb50b4fb41e3a322dac4f671e6099179ab63f44fd",
+        "files": 1227
       },
-      "plugin_sha256": "9858ee68494c002d5311dfd87ca7aa0cfddd0e68693c54759cf84edd7eca4e6d",
-      "harness_sha256": "53960baea76dc99072c920222f8a3922b4a1c35cfd9c8cdd1312b2ba3b162abb",
-      "preset_report_sha256": "109224df8950022b154f7ab544eff89163b60759fe31fa57a563389425220a81"
+      "plugin_sha256": "6edddeeca92e19759eaa803fbe5de99bf779f6dc4ffb728c79d3bd109a21fa50",
+      "harness_sha256": "a9bc87f67e900f93d8f9739d0432dc7ef9ca78217c7880c115fc0561702ad16a",
+      "preset_report_sha256": "d02393a41a30c9de8a9a84efa8f1e403fd0f759233e1e324145706c53f18f47e"
     },
     "installer_selftest": {
       "passed": 50,
@@ -45,16 +45,16 @@
       }
     },
     "regression_gate": {
-      "passed": 581,
-      "total": 581,
+      "passed": 583,
+      "total": 583,
       "all_passed": true,
       "freshness": {
         "matches_candidate": true,
         "reason": "matched tested candidate inputs"
       },
       "historical": {
-        "passed": 581,
-        "total": 581,
+        "passed": 583,
+        "total": 583,
         "all_passed": true
       }
     },
@@ -68,7 +68,7 @@
   "artifacts": {
     "plugin_dll": {
       "path": "modpack/bin/IFZ.ModPack.dll",
-      "sha256": "9858ee68494c002d5311dfd87ca7aa0cfddd0e68693c54759cf84edd7eca4e6d"
+      "sha256": "6edddeeca92e19759eaa803fbe5de99bf779f6dc4ffb728c79d3bd109a21fa50"
     },
     "harmony_dll": {
       "path": "modpack/deps/harmony/lib/net472/0Harmony.dll",
@@ -93,7 +93,7 @@
       }
     },
     "third_party_licenses": "modpack/licenses/",
-    "source_files": 140,
+    "source_files": 144,
     "config_profiles": 3,
     "biome_overlay_balanced": 22,
     "biome_overlay_aggressive": 22

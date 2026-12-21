@@ -32,7 +32,7 @@ PROJ = TESTS / "IFZ.ModPack.Tests.csproj"
 HARNESS_DLL = TESTS / "bin" / "Release" / "net8.0" / "IFZ.ModPack.Tests.dll"
 REPORT = TESTS / "regression-report.json"
 sys.path.insert(0, str(MOD / "tools"))
-from verification_inputs import candidate_snapshot, file_sha, source_fingerprint
+from verification_inputs import LEGACY_MANAGED, candidate_snapshot, file_sha, source_fingerprint
 
 
 REQUIRED_FIX_ASSERTIONS = {
@@ -236,20 +236,27 @@ def main():
     plugin = MOD / "bin" / "IFZ.ModPack.dll"
     plugin_tested = file_sha(plugin) if p.returncode == 0 and plugin.is_file() else None
 
-    native_ok, native_out = False, "current plugin compilation failed"
+    legacy_managed = ROOT / LEGACY_MANAGED
+    native_targets = [("Native game contracts: building IL, NPC isolation, native consumption and movement boundaries", [])]
+    if legacy_managed.is_dir():
+        native_targets.append(("Native game contracts: 0.26.12.2 14 BETA", [str(legacy_managed)]))
+    native_dll, build_error = None, "current plugin compilation failed"
     if plugin_tested is not None:
         native_project = MOD / "tools" / "NativeBuildGateProbe" / "NativeBuildGateProbe.csproj"
         native_build = run([str(SDK), "build", str(native_project), "-c", "Release", "--nologo",
                             "-t:Rebuild", "-p:UseSharedCompilation=false", "-v:quiet"])
-        native_out = (native_build.stdout or "") + (native_build.stderr or "")
+        build_error = (native_build.stdout or "") + (native_build.stderr or "")
         if native_build.returncode == 0:
             native_dll = native_project.parent / "bin" / "Release" / "net8.0" / "NativeBuildGateProbe.dll"
-            native_result = run([str(SDK), str(native_dll), str(ROOT)])
-            native_out = (native_result.stdout or "") + (native_result.stderr or "")
-            native_ok = native_result.returncode == 0
-    print(native_out.rstrip())
-    check("Native game contracts: building IL, NPC isolation, native consumption and movement boundaries",
-          native_ok, native_out[-1800:])
+    # Load each game's assemblies in a fresh process, against the same compiled plugin.
+    for label, args in native_targets:
+        if native_dll is None:
+            check(label, False, build_error[-1800:])
+            continue
+        native_result = run([str(SDK), str(native_dll), str(ROOT), *args])
+        native_out = (native_result.stdout or "") + (native_result.stderr or "")
+        print(native_out.rstrip())
+        check(label, native_result.returncode == 0, native_out[-1800:])
 
     # Installer end-to-end (includes both F-001 rollback scenarios).
     p = run([sys.executable, str(MOD / "install" / "selftest.py")])
@@ -2617,6 +2624,15 @@ def main():
     check("game API compatibility gate (compat_check.py)",
           p.returncode == 0 and "COMPAT: PASS" in co,
           ([l for l in co.splitlines() if l.startswith(("COMPAT:", "FAIL", "game build:"))] or ["no output"])[-1])
+    if legacy_managed.is_dir():
+        legacy = run([sys.executable, str(MOD / "tools" / "compat_check.py"),
+                      "--managed", str(legacy_managed)])
+        legacy_output = (legacy.stdout or "") + (legacy.stderr or "")
+        check("supported legacy game API profile (0.26.12.2 14 BETA)",
+              legacy.returncode == 0 and "COMPAT: PASS" in legacy_output
+                  and "matched supported game profile: 0.26.12.2 14 BETA" in legacy_output,
+              ([line for line in legacy_output.splitlines()
+                if line.startswith(("COMPAT:", "FAIL", "matched supported", "game build:"))] or ["no output"])[-1])
     p = run([sys.executable, str(TESTS / "test_compat_check.py")])
     compatibility_tests = (p.stdout or "") + (p.stderr or "")
     check("compatibility gate detects real removals and signature changes after source refactors",

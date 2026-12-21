@@ -66,6 +66,7 @@ namespace IFZ.ModPack
             public string WorldId = "", RoomId = "";
             public string Name = "";
             public string Ip = "";
+            public List<string> DirectRoutes = new List<string>();
             public int Port;
             public string City = "";
             public int Players;
@@ -94,6 +95,12 @@ namespace IFZ.ModPack
 
             internal void MergeSources(Room other)
             {
+                if (other.DirectRoutes != null)
+                    for (int i = 0; i < other.DirectRoutes.Count; i++)
+                        if (!string.IsNullOrEmpty(other.DirectRoutes[i]) && !DirectRoutes.Contains(other.DirectRoutes[i]))
+                            DirectRoutes.Add(other.DirectRoutes[i]);
+                if (!string.IsNullOrEmpty(other.Ip) && !DirectRoutes.Contains(other.Ip)) DirectRoutes.Add(other.Ip);
+                NetDiscovery.SortRoutes(DirectRoutes);
                 if (other.Directories != null)
                 {
                     if (Directories == null) Directories = new HashSet<string>();
@@ -892,7 +899,7 @@ namespace IFZ.ModPack
             payload["modVersion"] = ModPackInfo.Version;
             payload["protocol"] = NetSession.ProtoVersion.ToString(
                 System.Globalization.CultureInfo.InvariantCulture);
-            payload["gameBuild"] = ModPackInfo.GameBuild;
+            payload["gameBuild"] = VersionGuard.RunningBuild;
             payload["worldId"] = worldId ?? "";
             payload["roomId"] = roomId ?? "";
             return payload;
@@ -1046,7 +1053,7 @@ namespace IFZ.ModPack
                     + "&version=" + Uri.EscapeDataString(ModPackInfo.Version)
                     + "&protocol=" + Uri.EscapeDataString(NetSession.ProtoVersion.ToString(
                         System.Globalization.CultureInfo.InvariantCulture))
-                    + "&game=" + Uri.EscapeDataString(ModPackInfo.GameBuild))
+                    + "&game=" + Uri.EscapeDataString(VersionGuard.RunningBuild))
                 : BuildApi(url, "/api/rooms?q=" + q);
             string json = RequestCancelable(endpoint, "GET", null,
                 cancellationToken, timeoutMs, false);
@@ -1096,7 +1103,7 @@ namespace IFZ.ModPack
             body["modVersion"] = ModPackInfo.Version;
             body["protocol"] = NetSession.ProtoVersion.ToString(
                 System.Globalization.CultureInfo.InvariantCulture);
-            body["gameBuild"] = ModPackInfo.GameBuild;
+            body["gameBuild"] = VersionGuard.RunningBuild;
             string reservation = NewReservationNonce();
             body["reservation"] = reservation;
             LobbyReply reply = RequestAsync(BuildCloudflareApi(api, "/rooms/" + room.Code + "/join"),

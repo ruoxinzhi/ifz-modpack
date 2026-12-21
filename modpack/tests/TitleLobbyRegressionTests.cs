@@ -490,10 +490,86 @@ internal static class TitleLobbyRegressionTests
             MenuInject.Show(); Click("TitleLobby.Tab.Direct");
             var lan = new NetDiscovery.Peer { Ip = "192.0.2.16", Port = port, Room = "full LAN room",
                 Players = NetPeerRegistry.MaxPeers, WorldId = "lan-full-world", RoomId = "lan-full-room" };
-            title.GetMethod("RenderTitleLan", Hidden).Invoke(null, new object[] { new List<NetDiscovery.Peer> { lan } });
+            lan.Routes.Add("26.5.4.3");
+            var lanPeers = new List<NetDiscovery.Peer> { lan };
+            title.GetMethod("RenderTitleLan", Hidden).Invoke(null, new object[] { lanPeers });
             check("UI title lobby: a full LAN beacon preserves its identity verification action",
                 ((Button)Find("TitleLobby.Lan.Join").GetComponent(typeof(Button))).interactable,
                 "the host remains the seat authority for LAN and directory joining");
+            check("UI title lobby: a discovered room exposes its alternate virtual adapter route",
+                Find("TitleLobby.Lan.Route") != null
+                    && ((Button)Find("TitleLobby.Lan.Route").GetComponent(typeof(Button))).interactable
+                    && ((Label)Find("TitleLobby.Lan.Route.Label").GetComponent(typeof(Label))).text == "地址 1/2"
+                    && ((Label)Find("TitleLobby.Lan.Details").GetComponent(typeof(Label))).text.Contains("26.5.4.3")
+                    && lanPeers[0].Routes.Count == 2 && lanPeers[0].Ip == "26.5.4.3",
+                "routes=" + string.Join(",", lan.Routes.ToArray()));
+            Click("TitleLobby.Lan.Route");
+            check("UI title lobby: the player can select the Radmin adapter explicitly",
+                ((Label)Find("TitleLobby.Lan.Route.Label").GetComponent(typeof(Label))).text == "地址 2/2"
+                    && ((Label)Find("TitleLobby.Lan.Details").GetComponent(typeof(Label))).text.StartsWith("192.0.2.16:"),
+                ((Label)Find("TitleLobby.Lan.Details").GetComponent(typeof(Label))).text);
+            var vpnOnly = new NetDiscovery.Peer
+            {
+                Ip = "26.5.4.3", Port = port, Room = lan.Room, Players = lan.Players,
+                WorldId = lan.WorldId, RoomId = lan.RoomId
+            };
+            title.GetMethod("RenderTitleLan", Hidden).Invoke(null,
+                new object[] { new List<NetDiscovery.Peer> { vpnOnly } });
+            check("UI title lobby: a manual adapter choice survives a refresh while its route is temporarily unseen",
+                ((Label)Find("TitleLobby.Lan.Details").GetComponent(typeof(Label))).text.StartsWith("192.0.2.16:")
+                    && ((Button)Find("TitleLobby.Lan.Route").GetComponent(typeof(Button))).interactable
+                    && vpnOnly.Routes.Contains("192.0.2.16"),
+                ((Label)Find("TitleLobby.Lan.Details").GetComponent(typeof(Label))).text);
+            var freshPeer = new NetDiscovery.Peer
+            {
+                Ip = "26.5.4.3", Port = port, Room = lan.Room, Players = lan.Players,
+                WorldId = lan.WorldId, RoomId = lan.RoomId
+            };
+            object book = typeof(NetDiscovery).GetField("Book", Hidden).GetValue(null);
+            string endpoint = freshPeer.Ip + ":" + freshPeer.Port;
+            var peerRows = (System.Collections.IDictionary)book.GetType()
+                .GetField("_peers", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(book);
+            var peerSeen = (System.Collections.IDictionary)book.GetType()
+                .GetField("_seen", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(book);
+            try
+            {
+                book.GetType().GetMethod("Add").Invoke(book, new object[] { freshPeer, 1e9f });
+                string joinResult = MenuInject.UseFoundRoom();
+                NetLobby.Room remembered = NetMenuConfig.SelectedRoomFor("192.0.2.16", port);
+                check("UI title lobby: joining uses the manually selected adapter even when only another adapter was rescanned",
+                    joinResult == null && settings.HostIp == "192.0.2.16"
+                        && remembered != null && remembered.DirectRoutes != null
+                        && remembered.DirectRoutes.Contains("192.0.2.16")
+                        && remembered.DirectRoutes.Contains("26.5.4.3"),
+                    "result=" + (joinResult ?? "ok") + " target=" + settings.HostIp);
+            }
+            finally
+            {
+                peerRows.Remove(endpoint); peerSeen.Remove(endpoint);
+                call("Leave", new object[] { "manual adapter join fixture cleanup", true, false });
+            }
+            FieldInfo runningBuild = typeof(VersionGuard).GetField("<RunningBuild>k__BackingField", Hidden);
+            object oldRunningBuild = runningBuild.GetValue(null);
+            try
+            {
+                runningBuild.SetValue(null, ModPackInfo.GameBuild);
+                var otherBuild = new NetDiscovery.Peer
+                {
+                    Ip = "192.0.2.21", Port = port, Room = "other build room", Players = 1,
+                    WorldId = "old-world", RoomId = "old-room", GameBuild = ModPackInfo.LegacyGameBuild
+                };
+                var sameBuild = new NetDiscovery.Peer
+                {
+                    Ip = "192.0.2.20", Port = port, Room = "current build room", Players = 1,
+                    WorldId = "new-world", RoomId = "new-room", GameBuild = ModPackInfo.GameBuild
+                };
+                title.GetMethod("RenderTitleLan", Hidden).Invoke(null,
+                    new object[] { new List<NetDiscovery.Peer> { otherBuild, sameBuild } });
+                check("UI title lobby: LAN discovery hides rooms advertised for the other game branch",
+                    ((Label)Find("TitleLobby.Lan.Name").GetComponent(typeof(Label))).text.Contains("current build room"),
+                    ((Label)Find("TitleLobby.Lan.Name").GetComponent(typeof(Label))).text);
+            }
+            finally { runningBuild.SetValue(null, oldRunningBuild); }
         }
         finally
         {

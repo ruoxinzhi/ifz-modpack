@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -21,6 +22,10 @@ internal static class MultiRoomRegressionTests
     { target.GetType().GetField(name)?.SetValue(target, value); }
     private static string Text(object target, string name)
     { return target.GetType().GetField(name)?.GetValue(target) as string ?? ""; }
+    private sealed class ExistingHeadquarters : UnityEngine.Component
+    {
+        public string GetId() { return "multi-room-saved-hq"; }
+    }
 
     public static void Run(Action<string, bool, string> check)
     {
@@ -261,15 +266,77 @@ internal static class MultiRoomRegressionTests
         var vpn = new NetDiscovery.Peer { Ip = "26.5.4.3", Port = 8111, RoomId = wifi.RoomId, WorldId = wifi.WorldId };
         book.Clear(); book.Add(wifi, 0f); book.Add(vpn, 1f);
         string first = book.List()[0].Ip;
+        List<string> routes = book.List()[0].Routes;
         book.Add(vpn, 3f); book.Add(wifi, 3f); book.Add(vpn, 4f);
         bool stable = book.Count == 1 && book.List()[0].Ip == first;
         book.Prune(3.5f + NetDiscovery.PeerTtlSeconds);
-        check("Virtual LAN: one opening stays stable across adapters and survives losing one route",
-            stable && book.Count == 1 && book.List()[0].Ip == vpn.Ip, "stale route expired independently");
+        check("Virtual LAN: one opening retains all adapter routes and prioritizes Radmin",
+            stable && first == vpn.Ip && routes.Count == 2 && routes[0] == vpn.Ip
+                && routes.Contains(wifi.Ip), "routes=" + string.Join(",", routes.ToArray()));
+        check("Virtual LAN: one opening survives when its physical route expires",
+            book.Count == 1 && book.List()[0].Routes.Count == 1 && book.List()[0].Ip == vpn.Ip,
+            "stale route expired independently");
+        var connectListener = new TcpListener(IPAddress.Loopback, 0);
+        TcpClient accepted = null;
+        NetLink routeLink = null;
+        try
+        {
+            connectListener.Start();
+            int connectPort = ((IPEndPoint)connectListener.LocalEndpoint).Port;
+            routeLink = NetLink.ConnectAny(new[] { "192.0.2.1", IPAddress.Loopback.ToString() }, connectPort, 150);
+            Stopwatch elapsed = Stopwatch.StartNew();
+            while (elapsed.ElapsedMilliseconds < 3000 && (!routeLink.Connected || accepted == null))
+            {
+                if (accepted == null && connectListener.Pending()) accepted = connectListener.AcceptTcpClient();
+                Thread.Sleep(5);
+            }
+            check("Virtual LAN: direct join falls through from an unreachable route to the reachable adapter",
+                routeLink.Connected && routeLink.RemoteAddress == "127.0.0.1:" + connectPort
+                    && routeLink.CandidateType == "lan-routes" && accepted != null,
+                "connected=" + routeLink.Connected + " remote=" + routeLink.RemoteAddress
+                    + " pending=" + connectListener.Pending());
+        }
+        finally
+        {
+            if (routeLink != null) routeLink.Dispose();
+            if (accepted != null) accepted.Close();
+            connectListener.Stop();
+        }
+        var selectedRoute = new NetLobby.Room
+        {
+            Ip = "192.0.2.16", DirectRoutes = new List<string> { "26.5.4.3", "10.0.0.8", "192.0.2.16" }
+        };
+        List<string> orderedRoutes = NetPatches.DirectJoinRoutes("10.0.0.8", selectedRoute);
+        check("Virtual LAN: a manually selected adapter is dialed before automatic route priority",
+            orderedRoutes.Count == 3 && orderedRoutes[0] == "10.0.0.8"
+                && orderedRoutes[1] == "26.5.4.3" && orderedRoutes[2] == selectedRoute.Ip,
+            "routes=" + string.Join(",", orderedRoutes.ToArray()));
+        var manyRoutes = new List<string> { "192.0.2.7" };
+        for (int i = 1; i <= 12; i++) manyRoutes.Add("10.1.0." + i);
+        List<string> boundedRoutes = NetPatches.DirectJoinRoutes("192.0.2.7", new NetLobby.Room
+        {
+            Ip = "192.0.2.7", DirectRoutes = manyRoutes
+        });
+        check("Virtual LAN: route fallback stays within the bounded join budget without dropping the selection",
+            boundedRoutes.Count == 8 && boundedRoutes[0] == "192.0.2.7"
+                && boundedRoutes.Distinct().Count() == boundedRoutes.Count,
+            "routes=" + boundedRoutes.Count);
         NetDiscovery.Peer beacon;
         check("Multi-room: LAN discovery carries the selected world and opening",
             NetDiscovery.DecodeBeacon(NetDiscovery.EncodeBeacon("A", 7777, "city", 1, "world-A", "room-A"), out beacon)
                 && beacon.WorldId == "world-A" && beacon.RoomId == "room-A", "beacon roundtrip");
+        string beaconBuild = "0.26.12.15 3 BETA";
+        NetDiscovery.Peer builtBeacon = null, legacyBeacon = null;
+        var legacyFormat = new NetWriter().I32(0x49465A31).Text("A").I32(7777).Text("city")
+            .I32(1).Text("world-A").Text("room-A").Build();
+        check("Multi-room: LAN discovery carries the exact game build while still reading old beacons",
+            NetDiscovery.DecodeBeacon(NetDiscovery.EncodeBeacon("A", 7777, "city", 1,
+                    "world-A", "room-A", beaconBuild), out builtBeacon)
+                && builtBeacon.GameBuild == beaconBuild
+                && NetDiscovery.DecodeBeacon(legacyFormat, out legacyBeacon)
+                && legacyBeacon.GameBuild == "",
+            "current=" + (builtBeacon == null ? "missing" : builtBeacon.GameBuild)
+                + " legacy=" + (legacyBeacon == null ? "missing" : legacyBeacon.GameBuild));
         NetMenuConfig.RememberRoom("76561198000000001", 7777, old);
         NetMenuConfig.RememberRoom("76561198000000001", 7777, fresh);
         check("Multi-room: choosing a new room replaces its Steam fallback and expected identity",
@@ -288,6 +355,9 @@ internal static class MultiRoomRegressionTests
         foreach (FieldInfo field in typeof(DecisionPanel).GetFields(Hidden))
             if (!field.IsLiteral && !field.IsInitOnly) savedDecision[field] = field.GetValue(null);
         string oldPath = UnityEngine.Application.dataPath;
+        object oldHeadquarters = Controllers.HqController.MainHeadquarter;
+        FieldInfo hostHqProperty = typeof(NetHost).GetField("_hqProperty2", Hidden);
+        object oldHostHqProperty = hostHqProperty.GetValue(null);
         string directory = Path.Combine(Path.GetTempPath(), "ifz-multi-room-" + Guid.NewGuid().ToString("N"));
         try
         {
@@ -330,16 +400,34 @@ internal static class MultiRoomRegressionTests
             object coordinate = MapEssentials.Map.Coordinate;
             try
             {
+                var savedHeadquarters = new ExistingHeadquarters();
+                savedHeadquarters.transform.position = new UnityEngine.Vector3(123f, 7f, -456f);
+                Controllers.HqController.MainHeadquarter = savedHeadquarters;
+                hostHqProperty.SetValue(null, null);
+                NetWorld.Bind();
+                NetBases.Reset();
                 MapEssentials.Map.Coordinate = new MapCoord { Tx = 10, Ty = 20, Zoom = 16 };
                 ((MultiplayerSection)Get("_s")).Port = 0;
                 Call("HostRoom");
+                NetBases.Base hostBase = NetBases.Of(NetPatches.CurrentSeat);
                 check("Virtual LAN: opening a room uses the TCP listener without a directory or relay",
                     NetPatches.Hosting && NetServer.Running && NetServer.Port > 0 && (int)Get("_hostPort") == NetServer.Port
                     && (string)Get("_relayCode") == "" && ((IList)Get("_relaySeats")).Count == 0
                     && ((IList)Get("_lobbyLeases")).Count == 0 && Get("_lobbyReg") == null,
                     "hosting=" + NetPatches.Hosting + " relay seats=" + ((IList)Get("_relaySeats")).Count);
+                check("Virtual LAN: opening an existing save registers the host's live headquarters before any guest joins",
+                    hostBase != null && hostBase.Owner == NetPatches.CurrentSeat
+                        && hostBase.X == 123f && hostBase.Z == -456f
+                        && ReferenceEquals(hostBase.Structure, savedHeadquarters),
+                    hostBase == null ? "host base is not registered" : hostBase.Key + " @ " + hostBase.X + "," + hostBase.Z);
             }
-            finally { Call("Leave", "left by player", true, false); MapEssentials.Map.Coordinate = coordinate; }
+            finally
+            {
+                Call("Leave", "left by player", true, false);
+                MapEssentials.Map.Coordinate = coordinate;
+                Controllers.HqController.MainHeadquarter = oldHeadquarters;
+                hostHqProperty.SetValue(null, oldHostHqProperty);
+            }
             var activeLink = new ConnectionJourneyRegressionTests.Link();
             using (var active = new NetSession(NetRole.Host, "rooms") { Diagnostic = true })
             {

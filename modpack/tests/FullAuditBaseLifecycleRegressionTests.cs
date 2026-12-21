@@ -24,6 +24,7 @@ internal static class FullAuditBaseLifecycleRegressionTests
     {
         var records = (List<NetBases.Base>)NetBases.All;
         var savedRecords = new List<NetBases.Base>(records);
+        List<NetPeer> savedPeers = NetPeerRegistry.Snapshot();
         var saved = new Dictionary<FieldInfo, object>();
         foreach (Type type in new[] { typeof(NetBases), typeof(NetBasesPatches) })
             foreach (FieldInfo field in type.GetFields(Hidden))
@@ -110,9 +111,22 @@ internal static class FullAuditBaseLifecycleRegressionTests
             NetBases.Reset();
             check("Base lifecycle: a genuinely empty room retains its no-headquarters status",
                 NetBases.Line() == "无基地", NetBases.Line());
+
+            NetPeerRegistry.Reset(); NetPeerRegistry.StartHost("host", "legacy-seat-test");
+            NetBases.Import(new List<NetBases.SaveData>
+            {
+                new NetBases.SaveData { Key = "legacy-host-hq", Owner = NetBases.HostOwner, Alive = true, X = 12f, Z = 34f }
+            });
+            NetBases.Base legacyHost = NetBases.Find("legacy-host-hq");
+            bool migrated = NetBases.MigrateLegacyHostSeat("p0");
+            check("Base lifecycle: opening a modern p0 host migrates the saved legacy host base onto its live seat",
+                migrated && legacyHost != null && legacyHost.Owner == "p0" && NetBases.Of("p0") == legacyHost
+                    && NetBases.Of(NetBases.HostOwner) == null,
+                legacyHost == null ? "base disappeared" : "owner=" + legacyHost.Owner);
         }
         finally
         {
+            NetPeerRegistry.ApplyRoster(savedPeers);
             records.Clear(); records.AddRange(savedRecords);
             foreach (var field in saved) field.Key.SetValue(null, field.Value);
         }

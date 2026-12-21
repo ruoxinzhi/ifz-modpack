@@ -115,6 +115,7 @@ internal static class NetRegressionTests
     public static void Run(Action<string, bool, string> check)
     {
         RegressionLifecycle.OpenNetworkWork();
+        SharedFrameAllocation(check);
         List<UnitSample> live = new List<UnitSample>
         {
             new UnitSample { Id = 1, Kind = 1, X = 1f, Count = 2 }
@@ -841,6 +842,76 @@ internal static class NetRegressionTests
             NetServers.Reset();
             try { if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true); }
             catch (Exception) { }
+        }
+    }
+
+    private static void SharedFrameAllocation(Action<string, bool, string> check)
+    {
+        TcpListener listener = null;
+        TcpClient peer = null, accepted = null;
+        NetLink link = null;
+        try
+        {
+            listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            peer = new TcpClient();
+            peer.Connect(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
+            accepted = listener.AcceptTcpClient();
+            link = NetLink.Accepted(accepted);
+            peer.ReceiveTimeout = 3000;
+            var stream = peer.GetStream();
+            const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+            object gate = typeof(NetLink).GetField("_outboxGate", fields).GetValue(link);
+            lock (gate)
+            {
+                for (int i = 0; i < 40; i++)
+                    link.Send(new NetMessage(NetMsg.Delta, new byte[] { (byte)i }));
+                link.Send(new NetMessage(NetMsg.BaselineReady, null));
+                for (ushort i = 0; i < 9; i++) link.Send(NetMessage.Ping(i));
+            }
+            bool ordered = true;
+            for (int i = 0; i < 50; i++)
+            {
+                var frame = new byte[5];
+                stream.ReadExactly(frame);
+                int size = IPAddress.NetworkToHostOrder(BitConverter.ToInt32(frame, 0)) - 1;
+                var payload = new byte[size];
+                stream.ReadExactly(payload);
+                if (i < 8 || i == 9)
+                    ordered &= frame[4] == NetMsg.Ping && size == 2 && BitConverter.ToUInt16(payload, 0) == (i == 9 ? 8 : i);
+                else if (i == 49) ordered &= frame[4] == NetMsg.BaselineReady && size == 0;
+                else ordered &= frame[4] == NetMsg.Delta && size == 1 && payload[0] == (i == 8 ? 0 : i - 9);
+            }
+            SpinWait.SpinUntil(() => link.QueuedOutboundBytes == 0, 1500);
+            int reserved = (int)typeof(NetLink).GetField("_queuedOutboundFrames", fields).GetValue(link);
+            check("Broadcast transport: coalesced frames keep burst order, empty marker and release every reservation",
+                ordered && reserved == 0 && link.QueuedOutboundBytes == 0, "ordered=" + ordered + " reserved=" + reserved);
+            var message = new NetMessage(NetMsg.Delta, new byte[512 * 1024]);
+            message.Payload[0] = 91;
+            message.Payload[message.Payload.Length - 1] = 92;
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            link.Send(message);
+            link.Send(message);
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            check("Broadcast transport: queuing the same large message does not copy its payload per send",
+                link.Connected && allocated < 64 * 1024, "allocated=" + allocated);
+            link.Send(new NetMessage(NetMsg.BaselineReady, null));
+            byte[] wire = new byte[(message.Payload.Length + 5) * 2];
+            stream.ReadExactly(wire);
+            bool exact = true;
+            for (int off = 0; off < wire.Length; off += message.Payload.Length + 5)
+                exact &= IPAddress.NetworkToHostOrder(BitConverter.ToInt32(wire, off)) == message.Payload.Length + 1
+                    && wire[off + 4] == NetMsg.Delta
+                    && wire.AsSpan(off + 5, message.Payload.Length).SequenceEqual(message.Payload);
+            check("Broadcast transport: consecutive large frames preserve both type bytes and payloads",
+                exact, "first type=" + wire[4]);
+        }
+        finally
+        {
+            if (link != null) link.Dispose();
+            else if (accepted != null) accepted.Close();
+            if (peer != null) peer.Close();
+            if (listener != null) listener.Stop();
         }
     }
 }

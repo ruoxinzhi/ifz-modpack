@@ -584,6 +584,37 @@ def compare(base, now, lits, verified_alternatives=()):
     return problems
 
 
+def supported_profiles(base):
+    """All exact game-build profiles accepted by the compatibility gate."""
+    if not base:
+        return []
+    primary = {key: base[key] for key in ("game_version", "members", "field_shapes") if key in base}
+    profiles = [primary]
+    for item in base.get("supported_builds", []):
+        if isinstance(item, dict) and "members" in item:
+            profiles.append({key: item[key] for key in ("game_version", "members", "field_shapes") if key in item})
+    return profiles
+
+
+def tracked_member_keys(base):
+    keys = set()
+    for profile in supported_profiles(base):
+        keys.update(profile.get("members", {}).keys())
+    return tuple(sorted(keys))
+
+
+def compare_supported(base, now, lits, verified_alternatives=()):
+    """Compare against each supported exact build; one complete match is a pass."""
+    best = None
+    for profile in supported_profiles(base):
+        problems = compare(profile, now, lits, verified_alternatives)
+        if not problems:
+            return [], profile
+        if best is None or len(problems) < len(best[0]):
+            best = (problems, profile)
+    return best if best is not None else ([], None)
+
+
 def api_diff(old_dir, new_dir):
     a, b = load_api(old_dir), load_api(new_dir)
     noise = re.compile(r"<|\$|__\d|DisplayClass|PrivateImplementationDetails")
@@ -638,7 +669,7 @@ def main(argv=None):
     api = load_api(managed)
     lits = source_literals()
     base = json.loads(BASELINE.read_text(encoding="utf-8")) if BASELINE.exists() else None
-    now = snapshot(api, lits, base.get("members", {}) if base is not None else ())
+    now = snapshot(api, lits, tracked_member_keys(base) if base is not None else ())
     now["game_version"] = version
 
     type_names = all_type_names(managed)
@@ -646,8 +677,11 @@ def main(argv=None):
     errors = check_configs(api, type_names) + check_required_members(api) + alternative_errors
 
     if not args.update_baseline and base is not None:
-        problems = compare(base, now, lits, verified_alternatives)
-        print("baseline: game", base.get("game_version", "?"), "| %d members tracked" % len(base["members"]))
+        problems, matched = compare_supported(base, now, lits, verified_alternatives)
+        print("baseline: game", base.get("game_version", "?"), "| %d supported builds | %d members tracked"
+              % (len(supported_profiles(base)), len(base["members"])))
+        if matched is not None:
+            print("matched supported game profile:", matched.get("game_version", "?"))
         if not args.game and version != base.get("game_version"):
             print("note: binaries/managed is %s, the baseline is %s - if the game was updated,\n"
                   "      run  python tools/refresh_game.py  first (or pass --game to read it directly)"
@@ -678,6 +712,20 @@ def main(argv=None):
               % (len(dead), ", ".join(dead)))
 
     if args.update_baseline and not errors:
+        if base is not None:
+            previous = supported_profiles(base)
+            current_key = json.dumps({key: now.get(key) for key in ("game_version", "members", "field_shapes")},
+                                     sort_keys=True)
+            preserved = []
+            seen = set()
+            for profile in previous:
+                key = json.dumps(profile, sort_keys=True)
+                if key == current_key or key in seen:
+                    continue
+                seen.add(key)
+                preserved.append(profile)
+            if preserved:
+                now["supported_builds"] = preserved
         BASELINE.write_text(json.dumps(now, indent=1, ensure_ascii=False, sort_keys=True), encoding="utf-8")
         print("baseline written:", BASELINE.relative_to(ROOT), "(%d members)" % len(now["members"]))
 

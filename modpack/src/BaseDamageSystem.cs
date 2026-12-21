@@ -11,6 +11,7 @@ namespace IFZ.ModPack
         public object Structure;
         public string Label;
         public float Ratio;
+        public bool Repairing;
     }
 
     /// <summary>
@@ -35,12 +36,14 @@ namespace IFZ.ModPack
         public static readonly List<StructureDamage> Damaged = new List<StructureDamage>();
         public static int Repairs { get; private set; }
         public static int Scans { get; private set; }
+        public static int RepairingCount { get; private set; }
         /// <summary>最严重的那处的血量比例（1 = 完好）。</summary>
         public static float WorstRatio { get; private set; }
 
         public static int Scan(int keep = 40)
         {
             Damaged.Clear();
+            RepairingCount = 0;
             WorstRatio = 1f;
             Scans++;
             Func<IEnumerable<object>> src = Structures;
@@ -55,7 +58,11 @@ namespace IFZ.ModPack
                     string label;
                     try { label = LabelOf == null ? "建筑" : LabelOf(s); }
                     catch (Exception) { label = "建筑"; }
-                    Damaged.Add(new StructureDamage { Structure = s, Label = label, Ratio = r });
+                    bool repairing = IsBeingRepaired(s);
+                    Damaged.Add(new StructureDamage
+                    {
+                        Structure = s, Label = label, Ratio = r, Repairing = repairing
+                    });
                     if (r < WorstRatio) WorstRatio = r;
                 }
             }
@@ -66,6 +73,8 @@ namespace IFZ.ModPack
                 return a.Ratio.CompareTo(b.Ratio);     // 最破的排最前
             });
             if (Damaged.Count > keep) Damaged.RemoveRange(keep, Damaged.Count - keep);
+            for (int i = 0; i < Damaged.Count; i++)
+                if (Damaged[i].Repairing) RepairingCount++;
             return Damaged.Count;
         }
 
@@ -82,6 +91,16 @@ namespace IFZ.ModPack
             catch (Exception) { return false; }
         }
 
+        private static bool IsBeingRepaired(object structure)
+        {
+            try
+            {
+                return GameBridge.HasMember(structure, "IsRepairing")
+                    && Equals(GameBridge.Member(structure, "IsRepairing"), true);
+            }
+            catch (Exception) { return false; }
+        }
+
         /// <summary>HUD 一行。完好时返回空串，界面不留痕迹。</summary>
         public static string Summary()
         {
@@ -89,7 +108,8 @@ namespace IFZ.ModPack
             int pct = (int)((1f - WorstRatio) * 100f + 0.5f);
             string worst = Damaged[0].Label;
             string more = Damaged.Count > 1 ? " 等 " + Damaged.Count + " 处" : "";
-            return "破损 " + Damaged.Count + " 处 · 最重 " + worst + " 掉 " + pct + "%" + more;
+            string repairing = RepairingCount > 0 ? "（" + RepairingCount + " 处维修中）" : "";
+            return "破损 " + Damaged.Count + " 处" + repairing + " · 最重 " + worst + " 掉 " + pct + "%" + more;
         }
 
         /// <summary>按最破优先修，最多 cap 处。返回实际发起维修的数量。</summary>
@@ -105,9 +125,10 @@ namespace IFZ.ModPack
                     object structure = Damaged[i].Structure;
                     float ratio;
                     if (!CanRepair(structure, out ratio)) continue;
+                    if (IsBeingRepaired(structure)) continue;
                     repair(structure);
                     if (GameBridge.HasMember(structure, "IsRepairing")
-                        && !Equals(GameBridge.Member(structure, "IsRepairing"), true)) continue;
+                        && !IsBeingRepaired(structure)) continue;
                     done++;
                 }
                 catch (Exception e)
@@ -124,6 +145,7 @@ namespace IFZ.ModPack
             Damaged.Clear();
             Repairs = 0;
             Scans = 0;
+            RepairingCount = 0;
             WorstRatio = 1f;
         }
 
@@ -157,6 +179,8 @@ namespace IFZ.ModPack
 
         public static bool Applied { get; private set; }
         public static int LastRepairBatch { get; private set; }
+        public static int LastRepairWaiting { get; private set; }
+        public static int LastRepairRemaining { get; private set; }
 
         public static void ResetSession()
         {
@@ -165,6 +189,7 @@ namespace IFZ.ModPack
             RepairUntilByOwner.Clear();
             _repairOwner = null;
             LastRepairBatch = 0;
+            LastRepairWaiting = LastRepairRemaining = 0;
             ModPackHud.SetDamageLine("");
         }
 
@@ -258,7 +283,7 @@ namespace IFZ.ModPack
 
         internal static string RepairFor(string owner)
         {
-            LastRepairBatch = 0;
+            LastRepairBatch = LastRepairWaiting = LastRepairRemaining = 0;
             if (!Applied || !NetPatches.WorldAuthority || BaseDamageControl.Repair == null) return "维修系统当前不可用。";
             if (string.IsNullOrEmpty(owner)) return "殖民地身份无效。";
             if (RepairCooling(owner, Time.unscaledTime)) return "维修操作正在冷却，请稍后重试。";
@@ -267,10 +292,12 @@ namespace IFZ.ModPack
             {
                 _repairOwner = owner;
                 int damaged = BaseDamageControl.Scan();
+                LastRepairWaiting = BaseDamageControl.RepairingCount;
                 LastRepairBatch = BaseDamageControl.RepairAll();
+                LastRepairRemaining = Math.Max(0, damaged - LastRepairWaiting - LastRepairBatch);
                 RepairUntilByOwner[owner] = Time.unscaledTime + RepairCooldown;
                 _nextScan = 0f;
-                return damaged > 0 && LastRepairBatch == 0
+                return damaged > 0 && LastRepairWaiting + LastRepairBatch == 0
                     ? "检测到 " + damaged + " 处受损建筑，但原生系统未能启动维修；请检查建筑状态后重试。" : null;
             }
             finally { _repairOwner = previous; }

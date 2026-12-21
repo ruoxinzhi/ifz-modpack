@@ -212,8 +212,9 @@ internal static class FullAuditLaborKindsRegressionTests
             Fixture.Set(typeof(NetNative), "_position", typeof(UnityEngine.Transform).GetProperty("position"));
             NetNative.ShouldRoute = () => true; NetNative.RegisterLocal = null;
             NetNative.OrderBuildRequest = null; NetNative.OrderBuildGeometry = null;
-            string[] types = { "Farm", "Minefield", "FishermanStructure", "ClayPitStructure", "Tower", "Wall", "Gate" };
-            string[] expected = { "farm", "mine", "fish", "clay", "tower", "wall", "gate" };
+            string[] types = { "Farm", "Minefield", "FishermanStructure", "ClayPitStructure", "Tower", "Wall", "Gate",
+                "SolarFarm", "WindTurbine", "ElectricPole" };
+            string[] expected = { "farm", "mine", "fish", "clay", "tower", "wall", "gate", "solar", "wind", "pole" };
             for (int i = 0; i < types.Length; i++)
             {
                 string kind = null; int calls = 0;
@@ -224,7 +225,7 @@ internal static class FullAuditLaborKindsRegressionTests
             }
             int builds = 0, adopts = 0; NetNative.OrderBuild = (id, kind, x, z) => builds++;
             NetNative.OrderAdopt = (id, x, z) => adopts++;
-            foreach (string type in new[] { "AdoptBuilding", "Building", "ConvoyStructure" })
+            foreach (string type in new[] { "AdoptBuilding", "Building", "ConvoyStructure", "Streetlight" })
                 NetNative.OnPlaced(new Placement { Draft = new Draft { PlaceableObjectType = type } }, true);
             check("Kinds native routing: adoption keeps its own command and nonplaceable native types never build",
                 builds == 0 && adopts == 1, "builds=" + builds + " adopts=" + adopts);
@@ -251,7 +252,8 @@ internal static class FullAuditLaborKindsRegressionTests
         {
             var section = new Section { SectionId = "FoodProduction" };
             string[] names = { "Building", "AdoptBuilding", "Tower", "Wall", "Gate", "Farm",
-                "FishermanStructure", "ConvoyStructure", "ClayPitStructure", "Minefield" };
+                "FishermanStructure", "ConvoyStructure", "ClayPitStructure", "Minefield",
+                "SolarFarm", "WindTurbine", "ElectricPole" };
             foreach (string name in names) section.PlaceableObjects.Add(new Draft { Id = "kind-" + name, PlaceableObjectType = name });
             Catalogue previous = Catalogue.Instance; Catalogue.Instance = new Catalogue(); Catalogue.Instance.Sections.Add(section);
             try
@@ -259,8 +261,10 @@ internal static class FullAuditLaborKindsRegressionTests
                 ((IDictionary)typeof(ReflectionUtil).GetField("Resolved", Hidden).GetValue(null))["Data.Building.BuildingsDatas"] = typeof(Catalogue);
                 Fixture.Set(typeof(ReflectionUtil), "_assemblyCount", AppDomain.CurrentDomain.GetAssemblies().Length);
                 NetCatalogue.Unload(); bool loaded = NetCatalogue.Load();
-                check("Kinds catalogue: the native ten-type menu yields seven build kinds and one adoption entry",
-                    loaded && NetCatalogue.Count == 8 && NetCatalogue.At(0).Kind == "adopt" && NetCatalogue.At(7).Kind == "mine",
+                check("Kinds catalogue: the current menu yields ten build kinds and one adoption entry",
+                    loaded && NetCatalogue.Count == 11 && NetCatalogue.At(0).Kind == "adopt"
+                        && NetCatalogue.At(7).Kind == "mine" && NetCatalogue.At(8).Kind == "solar"
+                        && NetCatalogue.At(9).Kind == "wind" && NetCatalogue.At(10).Kind == "pole",
                     "loaded=" + loaded + " entries=" + NetCatalogue.Count);
             }
             finally { Catalogue.Instance = previous; }

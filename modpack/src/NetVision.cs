@@ -50,6 +50,7 @@ namespace IFZ.ModPack
         private sealed class Peer
         {
             public NetSession Session;
+            public readonly NetPower.Projection Power = new NetPower.Projection();
             public int Revision;
             public HashSet<string> Groups = new HashSet<string>(StringComparer.Ordinal);
             public readonly HashSet<string> SentGroups = new HashSet<string>(StringComparer.Ordinal);
@@ -158,7 +159,7 @@ namespace IFZ.ModPack
         private static bool Hosting()
         { return _hosting != null && _hosting(); }
 
-        private static bool Shared(string observer, string owner)
+        internal static bool Shared(string observer, string owner)
         { return !string.IsNullOrEmpty(observer) && !string.IsNullOrEmpty(owner)
             && (observer == owner || NetPact.AreAllied(observer, owner)); }
 
@@ -663,6 +664,8 @@ namespace IFZ.ModPack
             return peer;
         }
 
+        internal static NetPower.Projection PowerFor(string owner) { return For(owner).Power; }
+
         internal static void BeginBaseline(string owner)
         {
             if (string.IsNullOrEmpty(owner) || !Live() || !Hosting()) return;
@@ -777,7 +780,7 @@ namespace IFZ.ModPack
         public static NetMessage FilterFor(string owner, NetMessage message)
         {
             if (message == null) return null;
-            if (_active == null) return message;
+            if (_active == null) return message.Type == NetMsg.PowerState ? null : message;
             if (!ScopedWorldMessage(message.Type) && message.Type != NetMsg.Roster) return message;
             if (string.IsNullOrEmpty(owner)) return null;
             if (!Hosting()) return ScopedWorldMessage(message.Type) ? null : message;
@@ -805,6 +808,8 @@ namespace IFZ.ModPack
                     Peer state = For(owner);
                     return NetStructureOrders.FilterFor(message, key => CanSeeStructure(owner, key),
                         key => state.Structures.Add(key));
+                case NetMsg.PowerState:
+                    return NetPower.FilterFor(owner, message, For(owner).Power);
                 case NetMsg.AreaWorkState:
                 case NetMsg.VehicleState:
                 case NetMsg.ConstructionState:
@@ -871,7 +876,7 @@ namespace IFZ.ModPack
                 || type == NetMsg.Snapshot || type == NetMsg.Delta || type == NetMsg.Wave
                 || type == NetMsg.Buildings || type == NetMsg.StructureState || type == NetMsg.SightState
                 || type == NetMsg.AreaWorkState || type == NetMsg.VehicleState
-                || type == NetMsg.ConstructionState || type == NetMsg.AssetSight;
+                || type == NetMsg.ConstructionState || type == NetMsg.AssetSight || type == NetMsg.PowerState;
         }
 
         public static bool CanSeeStructure(string owner, string key)

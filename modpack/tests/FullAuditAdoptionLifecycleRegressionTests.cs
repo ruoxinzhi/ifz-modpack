@@ -214,6 +214,25 @@ internal static class FullAuditAdoptionLifecycleRegressionTests
                 && ReferenceEquals(citizens.Citizens[0].HouseData.House, f.Building)
                 && ReferenceEquals(citizens.Citizens[1].HouseData.House, f.Building);
         });
+        Case(check, "Population setup: native trait policy replaces the raw opening adult and child counts", delegate(Fixture f)
+        {
+            var workers = new InitialPopulationWorkers();
+            MethodInfo policy = typeof(NetPopulation).GetMethod("InitialPopulationCounts", Static);
+            object[] invocation = { workers, 12, 4, 0, 0 };
+            if (policy == null) return false;
+            policy.Invoke(null, invocation);
+            return (int)invocation[3] == 1 && (int)invocation[4] == 0;
+        });
+        Case(check, "Population setup: only the first current opening squad receives the militaristic trait flag", delegate(Fixture f)
+        {
+            var creator = new TraitAwareSquadsCreator();
+            MethodInfo create = typeof(NetPopulation).GetMethod("SpawnOpeningSquads", Static);
+            object seed = Activator.CreateInstance(typeof(NetPopulation).GetNestedType("SeedState"));
+            if (create == null) return false;
+            object error = create.Invoke(null, new object[] { creator, f.Building, 3, seed, "p2" });
+            return error == null && creator.Flags.Count == 3
+                && creator.Flags[0] && !creator.Flags[1] && !creator.Flags[2];
+        });
         Case(check, "HQ recovery: a population-stage refusal cannot leave two unregistered native headquarters", delegate(Fixture f)
         {
             f.ConfigureHeadquarters(); f.Set(typeof(NetPopulation), "Active", (Func<bool>)(() => true));
@@ -657,5 +676,22 @@ internal static class FullAuditAdoptionLifecycleRegressionTests
             person.HouseData.FailOnce = _registry.Citizens.Count == 0;
             _registry.Citizens.Add(person); return new[] { person };
         }
+    }
+    public sealed class InitialPopulationWorkers
+    {
+        public void GetInitialPopulation(int adults, int children, out int selectedAdults, out int selectedChildren)
+        { selectedAdults = 1; selectedChildren = 0; }
+    }
+    public enum OpeningTrait { OneManStand, MilitaristicGroup }
+    public sealed class OpeningTraits
+    {
+        public bool IsTraitActive(OpeningTrait trait) { return trait == OpeningTrait.MilitaristicGroup; }
+    }
+    public sealed class TraitAwareSquadsCreator
+    {
+        public readonly List<bool> Flags = new List<bool>();
+        private readonly OpeningTraits _traitsController = new OpeningTraits();
+        public object TransformCiviliansToSquadAtBuilding(object home, bool makeThemMilitaristic)
+        { Flags.Add(makeThemMilitaristic); return null; }
     }
 }

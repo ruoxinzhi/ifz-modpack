@@ -12,7 +12,11 @@ internal static class FullAuditVehicleRepairRegressionTests
     private enum ResourceID { None, res_metal, res_wood }
     private static Type Bridge { get { return typeof(NetCmd).Assembly.GetType("IFZ.ModPack.NetVehicleRepairs"); } }
     private sealed class Health
-    { public float Hp = 50f, MaxHp = 100f; public bool IsMax { get { return Hp >= MaxHp; } } public void SetHp(float hp) { Hp = hp; } }
+    {
+        public float Hp = 50f, MaxHp = 100f; public bool IsMax { get { return Hp >= MaxHp; } }
+        public event Action OnHealthUpdated;
+        public void SetHp(float hp) { Hp = hp; OnHealthUpdated?.Invoke(); }
+    }
     private sealed class Group
     { public string Id = "vehicle-group"; public Handler VehicleHandler; public readonly Orders OrdersHandlers = new Orders(); }
     private sealed class Orders
@@ -33,6 +37,20 @@ internal static class FullAuditVehicleRepairRegressionTests
         public NativeVehicleSnapshot() { }
         public NativeVehicleSnapshot(Vehicle vehicle) { Id = vehicle.Id; MapObject = new NativeMapObject { Position = vehicle.Position, Rotation = vehicle.transform.eulerAngles, Scale = vehicle.transform.localScale }; IsDiscovered = vehicle.IsDiscovered; IsWaiting = vehicle.IsWaiting; Hp = vehicle.Health.Hp; ResourcesInTrunk = vehicle.Trunk.ConvertToResourceQuantityList(); }
     }
+    private sealed class CurrentNativeVehicleSnapshot
+    {
+        public string Id; public NativeMapObject MapObject; public bool IsDiscovered, IsWaiting; public float Hp, CurrentBatteryCharge; public int VehicleType;
+        public List<object> ResourcesInTrunk;
+        public CurrentNativeVehicleSnapshot() { }
+        public CurrentNativeVehicleSnapshot(Vehicle vehicle, bool includeCargo)
+        {
+            Id = vehicle.Id;
+            MapObject = new NativeMapObject { Position = vehicle.Position, Rotation = vehicle.transform.eulerAngles, Scale = vehicle.transform.localScale };
+            IsDiscovered = vehicle.IsDiscovered; IsWaiting = vehicle.IsWaiting; Hp = vehicle.Health.Hp;
+            CurrentBatteryCharge = 73f;
+            if (includeCargo) ResourcesInTrunk = vehicle.Trunk.ConvertToResourceQuantityList();
+        }
+    }
     private sealed class NativeMapObject { public Vector3 Position, Rotation, Scale; }
     private sealed class NativeController
     {
@@ -40,6 +58,8 @@ internal static class FullAuditVehicleRepairRegressionTests
         public NativeController(List<object> vehicles) { Vehicles = vehicles; _vehicleFactory = new NativeFactory(); }
         public void AddVehicle(Vehicle vehicle) { Vehicles.Add(vehicle); }
         public void SetInfoToLoadedVehicle(Vehicle vehicle, NativeVehicleSnapshot snapshot)
+        { Loads++; vehicle.Health.SetHp(snapshot.Hp); vehicle.transform.position = snapshot.MapObject.Position; vehicle.transform.localScale = snapshot.MapObject.Scale; vehicle.Trunk.LoadResources(snapshot.ResourcesInTrunk); }
+        public void SetInfoToLoadedVehicle(Vehicle vehicle, CurrentNativeVehicleSnapshot snapshot)
         { Loads++; vehicle.Health.SetHp(snapshot.Hp); vehicle.transform.position = snapshot.MapObject.Position; vehicle.transform.localScale = snapshot.MapObject.Scale; vehicle.Trunk.LoadResources(snapshot.ResourcesInTrunk); }
         private void OnPriorityChange(PrioritySignal signal) { PriorityChanges++; signal.WorkBase.Priority = signal.NewPriority; }
     }
@@ -290,6 +310,16 @@ internal static class FullAuditVehicleRepairRegressionTests
             bool subtype = true; int subtypeMessages = 0;
             try { foreach (object message in (IEnumerable)Call("BaselineStream")) if (message != null) subtypeMessages++; } catch (Exception) { subtype = false; }
             check("Vehicle repair: native derived vehicle types retain the base VehicleSerialized contract", subtype && subtypeMessages == 3, "baselineCompleted=" + subtype + " messages=" + subtypeMessages);
+            vehicles.Clear(); vehicles.Add(new Vehicle { Id = "current-snapshot" });
+            assemblyCount.SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
+            types["VehicleSerialized"] = typeof(CurrentNativeVehicleSnapshot);
+            types["Controllers.VehiclesController"] = typeof(NativeController);
+            instances[typeof(NativeController)] = controller; timestamps[typeof(NativeController)] = Time.unscaledTime;
+            bool currentSnapshot = true; int currentMessages = 0; string currentError = "none";
+            try { foreach (object message in (IEnumerable)Call("BaselineStream")) if (message != null) currentMessages++; }
+            catch (Exception currentFailure) { currentSnapshot = false; currentError = currentFailure.GetType().Name; }
+            check("Vehicle repair: the current VehicleSerialized(Vehicle, bool) constructor carries battery-bearing snapshots",
+                currentSnapshot && currentMessages == 3, "completed=" + currentSnapshot + " messages=" + currentMessages + " error=" + currentError);
             RunLifecycle(check, types, instances, timestamps, assemblyCount, controller, vehicles, group);
             Call("Reset");
             check("Vehicle repair: changing worlds clears retained vehicle identities", Call("OwnerOf", vehicle) == null, "old world ownership must not survive reset");
@@ -342,6 +372,63 @@ internal static class FullAuditVehicleRepairRegressionTests
             var published = new List<NetMessage>(); Set("Publish", (Action<NetMessage>)(message => published.Add(message)));
             foreach (object ignored in (IEnumerable)Call("BaselineStream")) { } vehicles.Clear(); prepare(); Call("Tick");
             check("Vehicle repair: vehicles removed after baseline and before the first delta produce a tombstone", published.Count == 1 && published[0].Payload[0] == 3, "published=" + published.Count); Set("Publish", null);
+
+            Call("Reset"); vehicles.Clear();
+            var fleetOwners = new Dictionary<string, string>();
+            for (int i = 0; i < 40; i++)
+            {
+                string id = "hot-vehicle-" + i;
+                vehicles.Add(new Vehicle { Id = id }); fleetOwners[id] = "p1";
+            }
+            Call("ImportOwners", fleetOwners); prepare(); published.Clear();
+            Set("Publish", (Action<NetMessage>)(message => published.Add(message)));
+            float hotOldTime = Time.unscaledTime, hotOldDelta = Time.unscaledDeltaTime;
+            FieldInfo frameTime = typeof(FrameBudget).GetField("_smoothMs", Static);
+            object previousFrame = frameTime.GetValue(null);
+            bool hotSent;
+            try
+            {
+                frameTime.SetValue(null, 16f);
+                Time.unscaledTime = 80f; Time.unscaledDeltaTime = .25f;
+                Call("Tick"); published.Clear();
+                ((Vehicle)vehicles[39]).Health.SetHp(18f);
+                Time.unscaledTime += .25f; Call("Tick");
+                hotSent = false;
+                foreach (NetMessage message in published)
+                {
+                    if (message.Type != 31 || message.Payload.Length == 0 || message.Payload[0] != 1) continue;
+                    var reader = new NetReader(message.Payload); reader.U8();
+                    if (reader.Text() == "hot-vehicle-39") { hotSent = true; break; }
+                }
+                int hotCount = published.Count;
+                check("Vehicle repair scale: a health change prioritizes that vehicle ahead of the fixed idle cursor",
+                    hotSent && hotCount <= 16, "hotSent=" + hotSent + " published=" + hotCount);
+                Call("Reset"); Call("ImportOwners", fleetOwners);
+                frameTime.SetValue(null, 35f);
+                ((Vehicle)vehicles[38]).Health.SetHp(100f);
+                var delivered = new HashSet<string>();
+                int peak = 0;
+                for (int tick = 0; tick < 22; tick++)
+                {
+                    for (int i = 0; i < 18; i++) ((Vehicle)vehicles[i]).Health.SetHp(10f + tick);
+                    published.Clear(); Time.unscaledTime += .25f; Call("Tick");
+                    peak = Math.Max(peak, published.Count);
+                    foreach (NetMessage message in published)
+                    {
+                        var reader = new NetReader(message.Payload);
+                        if (reader.U8() == 1) delivered.Add(reader.Text());
+                    }
+                }
+                check("Vehicle repair scale: a slow frame limits serialization while a healthy vehicle still gets a turn",
+                    peak == 8 && delivered.Count == 40, "peak=" + peak + " distinct=" + delivered.Count);
+            }
+            finally
+            {
+                frameTime.SetValue(null, previousFrame);
+                Time.unscaledTime = hotOldTime; Time.unscaledDeltaTime = hotOldDelta;
+                Set("Publish", null);
+            }
+            vehicles.Clear();
             var loaded = new Vehicle { Id = "loaded-repair" }; loaded.InitRepairWork(false); vehicles.Add(loaded); prepare();
             Call("ImportOwners", new Dictionary<string, string> { { loaded.Id, "p1" } });
             check("Vehicle repair: sidecar owners rebind an already restored native vehicle and repair to its colony purse", loaded.Payer == "p1" && loaded.RepairWork.Payer == "p1", "vehicle=" + loaded.Payer + " repair=" + loaded.RepairWork.Payer);

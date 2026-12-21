@@ -64,11 +64,18 @@ namespace IFZ.ModPack
             {
                 PropertyInfo locked = setter.GetType().GetProperty("IsGameplayTimeChangingLocked");
                 if (locked != null && (bool)locked.GetValue(setter, null)) return "房主当前不能调整时间";
-                MethodInfo method = setter.GetType().GetMethod("TrySetTimeSpeed");
+                PropertyInfo speedLocked = setter.GetType().GetProperty("IsSpeedChangingLocked");
+                if (speed >= 2 && speedLocked != null && (bool)speedLocked.GetValue(setter, null))
+                    return "房主当前锁定了加速";
+                MethodInfo method = ReflectionUtil.FindMethod(setter.GetType(), "TrySetTimeSpeed");
                 if (method == null) return "房主的时间接口不可用";
                 Type type = method.GetParameters()[0].ParameterType;
                 string name = new[] { "Pause", "Normal", "Medium", "Fast" }[speed];
-                method.Invoke(setter, new[] { Enum.Parse(type, name) });
+                object applied = method.Invoke(setter, new[] { Enum.Parse(type, name) });
+                // The current game reports refusals as bool. The two lock reasons
+                // are checked above, so a remaining false means the host is already
+                // at the requested speed; that is an idempotent success for a guest.
+                if (applied is bool && !(bool)applied) return null;
                 return null;
             }
             catch (Exception e) { return "调整时间失败：" + (e.InnerException ?? e).Message; }

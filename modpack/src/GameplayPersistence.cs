@@ -209,6 +209,10 @@ namespace IFZ.ModPack
         {
             get { lock (SaveGuardLock) return InFlightSaves.Count != 0; }
         }
+        internal static bool NativeLoadInProgress
+        {
+            get { return ReadBool(SaveHandlerType(), "LoadingData"); }
+        }
 
         public static int Apply(ModPackConfig config)
         {

@@ -79,8 +79,9 @@ namespace IFZ.ModPack
         private Thread _reader, _writer;
         private bool _writerStarted, _writeSignalDisposed;
         private readonly object _outboxGate = new object();
-        private readonly Queue<byte[]> _outbox = new Queue<byte[]>();
-        private readonly Queue<byte[]> _interactive = new Queue<byte[]>();
+        private readonly List<TcpClient> _dialClients = new List<TcpClient>();
+        private readonly Queue<NetMessage> _outbox = new Queue<NetMessage>();
+        private readonly Queue<NetMessage> _interactive = new Queue<NetMessage>();
         private const int MaxInteractiveBurst = 8;
         private readonly AutoResetEvent _outboxReady = new AutoResetEvent(false);
         private int _queuedOutboundFrames, _queuedOutboundBytes;
@@ -97,6 +98,7 @@ namespace IFZ.ModPack
         int INetReceiveProgress.ReceiveRevision { get { return _receiveRevision; } }
         private int _queuedMessages;
         private string _candidateType = "direct";
+        private volatile string _remoteAddress = "";
 
         // ---- heartbeat / latency ----
         private float _pingInterval = 1f;
@@ -112,6 +114,7 @@ namespace IFZ.ModPack
         public string TransportKind { get { return "tcp"; } }
         public string CandidateType { get { return _candidateType; } }
         public string LastError { get { return _lastError; } }
+        public string RemoteAddress { get { return _remoteAddress; } }
         internal int QueuedMessageCount { get { return Volatile.Read(ref _queuedMessages); } }
         internal int QueuedMessageBytes { get { return Volatile.Read(ref _queuedMessageBytes); } }
         internal int QueuedOutboundBytes { get { return Volatile.Read(ref _queuedOutboundBytes); } }
@@ -235,6 +238,64 @@ namespace IFZ.ModPack
                 t.IsBackground = true;
                 t.Start();
             }
+            catch (Exception e) { link.Fail("connect worker: " + e.Message); }
+            return link;
+        }
+
+        /// <summary>Try virtual and physical LAN routes in a bounded order.</summary>
+        public static NetLink ConnectAny(IEnumerable<string> hosts, int port, int timeoutPerRouteMs = 1800)
+        {
+            NetLink link = new NetLink();
+            link._candidateType = "lan-routes";
+            var candidates = new List<string>();
+            if (hosts != null)
+                foreach (string host in hosts)
+                    if (!string.IsNullOrWhiteSpace(host) && !candidates.Contains(host.Trim()))
+                        candidates.Add(host.Trim());
+            if (candidates.Count == 0 || port < 1 || port > 65535)
+            {
+                link.Fail("connect: no valid LAN route");
+                return link;
+            }
+            Thread thread = new Thread(delegate()
+            {
+                string lastError = "no route answered";
+                for (int i = 0; i < candidates.Count && i < 8; i++)
+                {
+                    TcpClient client = new TcpClient();
+                    bool attached = false;
+                    lock (link._outboxGate)
+                    {
+                        if (link._closed) { client.Close(); return; }
+                        link._dialClients.Add(client);
+                    }
+                    try
+                    {
+                        IAsyncResult connect = client.BeginConnect(candidates[i], port, null, null);
+                        using (WaitHandle ready = connect.AsyncWaitHandle)
+                        {
+                            if (!ready.WaitOne(Math.Max(100, timeoutPerRouteMs)))
+                                throw new IOException("route timeout");
+                        }
+                        client.EndConnect(connect);
+                        client.NoDelay = true;
+                        link._remoteAddress = candidates[i] + ":" + port;
+                        lock (link._outboxGate) link._dialClients.Remove(client);
+                        link.Attach(client);
+                        attached = link.Connected;
+                        return;
+                    }
+                    catch (Exception e) { lastError = candidates[i] + ": " + e.Message; }
+                    finally
+                    {
+                        lock (link._outboxGate) link._dialClients.Remove(client);
+                        if (!attached) try { client.Close(); } catch (Exception) { }
+                    }
+                }
+                link.Fail("connect routes failed: " + lastError);
+            });
+            thread.IsBackground = true;
+            try { thread.Start(); }
             catch (Exception e) { link.Fail("connect worker: " + e.Message); }
             return link;
         }
@@ -470,15 +531,13 @@ namespace IFZ.ModPack
             bool reserved = false;
             try
             {
-                byte[] payload = msg.Payload;
-                int payloadLength = payload == null ? 0 : payload.Length;
+                int payloadLength = msg.Payload.Length;
                 long totalLong = 1L + payloadLength;
                 if (totalLong > MaxFrameBytes)
                 {
                     Fail("send: frame size " + totalLong + " out of range");
                     return false;
                 }
-                int total = (int)totalLong;
                 frameBytes = HeaderBytes + payloadLength;
                 bool overflow;
                 if (!TryReserveOutbound(frameBytes, out overflow, !disconnectOnOverflow))
@@ -488,13 +547,6 @@ namespace IFZ.ModPack
                 }
                 reserved = true;
 
-                byte[] frame = new byte[frameBytes];
-                frame[0] = (byte)(total >> 24);
-                frame[1] = (byte)(total >> 16);
-                frame[2] = (byte)(total >> 8);
-                frame[3] = (byte)total;
-                frame[4] = (byte)msg.Type;
-                if (payloadLength > 0) Buffer.BlockCopy(payload, 0, frame, HeaderBytes, payloadLength);
                 lock (_outboxGate)
                 {
                     if (_closed || _closing || _stream == null)
@@ -504,8 +556,8 @@ namespace IFZ.ModPack
                         return false;
                     }
                     bool wake = _interactive.Count == 0 && _outbox.Count == 0;
-                    if (Interactive(msg.Type)) _interactive.Enqueue(frame);
-                    else _outbox.Enqueue(frame);
+                    if (Interactive(msg.Type)) _interactive.Enqueue(msg);
+                    else _outbox.Enqueue(msg);
                     if (wake) SignalWriterLocked();
                     reserved = false;
                 }
@@ -544,9 +596,9 @@ namespace IFZ.ModPack
             }
         }
 
-        private void ReleaseOutbound(int bytes)
+        private void ReleaseOutbound(int bytes, int frames = 1)
         {
-            Interlocked.Decrement(ref _queuedOutboundFrames);
+            Interlocked.Add(ref _queuedOutboundFrames, -frames);
             Interlocked.Add(ref _queuedOutboundBytes, -bytes);
         }
 
@@ -560,33 +612,63 @@ namespace IFZ.ModPack
                 || type == NetMsg.ChatReceipt || type == NetMsg.CmdResult || type == NetMsg.SaveNotice;
         }
 
-        private byte[] TakeFrameLocked(ref int burst)
+        private static void WriteHeader(byte[] destination, int offset, NetMessage frame)
         {
-            if (_interactive.Count != 0 && (_outbox.Count == 0 || burst < MaxInteractiveBurst
-                || _outbox.Peek()[4] == NetMsg.Bye))
-            {
-                burst = _outbox.Count == 0 ? 0 : burst + 1;
-                return _interactive.Dequeue();
-            }
-            burst = 0;
-            return _outbox.Count == 0 ? null : _outbox.Dequeue();
+            int total = frame.Payload.Length + 1;
+            destination[offset] = (byte)(total >> 24);
+            destination[offset + 1] = (byte)(total >> 16);
+            destination[offset + 2] = (byte)(total >> 8);
+            destination[offset + 3] = (byte)total;
+            destination[offset + 4] = frame.Type;
+        }
+
+        private NetMessage TakeFrameLocked(ref int burst, int remaining)
+        {
+            bool interactive = _interactive.Count != 0 && (_outbox.Count == 0
+                || burst < MaxInteractiveBurst || _outbox.Peek().Type == NetMsg.Bye);
+            Queue<NetMessage> queue = interactive ? _interactive : _outbox;
+            if (queue.Count == 0 || HeaderBytes + queue.Peek().Payload.Length > remaining) return null;
+            burst = interactive && _outbox.Count > 0 ? burst + 1 : 0;
+            return queue.Dequeue();
         }
 
         private void WriteLoop()
         {
             int burst = 0;
+            const int CoalesceBytes = 64 * 1024;
+            const int MaxCoalescedFrames = 32;
+            byte[] batch = new byte[CoalesceBytes];
             try
             {
                 while (!_closed)
                 {
-                    byte[] frame;
+                    NetMessage large = null;
                     bool closing;
+                    int batchBytes = 0;
+                    int batchFrames = 0;
                     lock (_outboxGate)
                     {
                         closing = _closing;
-                        frame = TakeFrameLocked(ref burst);
+                        while (batchFrames < MaxCoalescedFrames)
+                        {
+                            NetMessage frame = TakeFrameLocked(ref burst,
+                                batchFrames == 0 ? int.MaxValue : batch.Length - batchBytes);
+                            if (frame == null) break;
+                            WriteHeader(batch, batchBytes, frame);
+                            batchFrames++;
+                            batchBytes += HeaderBytes;
+                            if (frame.Payload.Length > batch.Length - batchBytes)
+                            {
+                                // Only the first frame may exceed the buffer. Write its payload in place.
+                                large = frame;
+                                batchBytes += frame.Payload.Length;
+                                break;
+                            }
+                            Buffer.BlockCopy(frame.Payload, 0, batch, batchBytes, frame.Payload.Length);
+                            batchBytes += frame.Payload.Length;
+                        }
                     }
-                    if (frame == null)
+                    if (batchFrames == 0)
                     {
                         if (closing)
                         {
@@ -603,14 +685,22 @@ namespace IFZ.ModPack
                     try
                     {
                         NetworkStream stream = _stream;
-                        if (!_closed && stream != null) stream.Write(frame, 0, frame.Length);
+                        if (!_closed && stream != null)
+                        {
+                            if (large != null)
+                            {
+                                stream.Write(batch, 0, HeaderBytes);
+                                stream.Write(large.Payload, 0, large.Payload.Length);
+                            }
+                            else stream.Write(batch, 0, batchBytes);
+                        }
                     }
                     catch (Exception e)
                     {
                         Fail("send: " + e.Message);
                         return;
                     }
-                    finally { ReleaseOutbound(frame.Length); }
+                    finally { ReleaseOutbound(batchBytes, batchFrames); }
                 }
             }
             catch (ObjectDisposedException) { }
@@ -619,8 +709,8 @@ namespace IFZ.ModPack
             {
                 lock (_outboxGate)
                 {
-                    while (_outbox.Count > 0) ReleaseOutbound(_outbox.Dequeue().Length);
-                    while (_interactive.Count > 0) ReleaseOutbound(_interactive.Dequeue().Length);
+                    while (_outbox.Count > 0) ReleaseOutbound(HeaderBytes + _outbox.Dequeue().Payload.Length);
+                    while (_interactive.Count > 0) ReleaseOutbound(HeaderBytes + _interactive.Dequeue().Payload.Length);
                     DisposeWriterSignalLocked();
                 }
             }
@@ -645,16 +735,21 @@ namespace IFZ.ModPack
             NetworkStream stream;
             TcpClient client;
             TcpListener listener;
+            TcpClient[] dialClients;
             lock (_outboxGate)
             {
                 stream = _stream;
                 client = _client;
                 listener = _pendingListener;
                 _pendingListener = null;
+                dialClients = _dialClients.ToArray();
+                _dialClients.Clear();
             }
             if (listener != null) try { listener.Stop(); } catch (Exception) { }
             if (stream != null) try { stream.Close(); } catch (Exception) { }
             if (client != null) try { client.Close(); } catch (Exception) { }
+            for (int i = 0; i < dialClients.Length; i++)
+                try { dialClients[i].Close(); } catch (Exception) { }
         }
 
         // -------------------------------------------------------------- read

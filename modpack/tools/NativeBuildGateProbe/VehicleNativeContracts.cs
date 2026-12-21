@@ -76,7 +76,14 @@ internal static class VehicleNativeContracts
             "vehicle outer factory assigns the stable saved Id");
 
         Type serialized = game.GetType("VehicleSerialized", true);
-        var snapshotIl = PatchProcessor.GetOriginalInstructions(serialized.GetConstructor(new[] { vehicle }), out _);
+        ConstructorInfo snapshot = serialized.GetConstructors(Members)
+            .Where(candidate => candidate.GetParameters().Length >= 1
+                && candidate.GetParameters()[0].ParameterType == vehicle
+                && (candidate.GetParameters().Length == 1
+                    || candidate.GetParameters().Length == 2 && candidate.GetParameters()[1].ParameterType == typeof(bool)))
+            .OrderByDescending(candidate => candidate.GetParameters().Length).FirstOrDefault();
+        Require(snapshot != null, "vehicle snapshot has either legacy (Vehicle) or current (Vehicle, bool) constructor");
+        var snapshotIl = PatchProcessor.GetOriginalInstructions(snapshot, out _);
         Require(snapshotIl.Any(i => i.operand is MethodInfo m && m.Name == "get_localEulerAngles"),
             "vehicle snapshot carries local rotation for existing replica updates");
         Console.WriteLine("PASS native vehicle contract: 13 hook endpoints, inherited fields, repair/take/factory/rotation IL");

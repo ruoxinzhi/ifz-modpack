@@ -70,6 +70,8 @@ namespace IFZ.ModPack
         public static Func<GroundMove, bool> SendGround;
         public static Action<Intent> SendIntent;
         public static Action<int, string> SendRename;
+        /// <summary>A real, non-mirrored native order now owns this squad.</summary>
+        public static Action<object> PlayerOrderGiven;
         /// <summary>One line for the player.</summary>
         public static Action<string> Say;
 
@@ -131,7 +133,8 @@ namespace IFZ.ModPack
                         .GetMethod("MoveInputPrefix", BindingFlags.Public | BindingFlags.Static)),
                     null, null, new HarmonyMethod(typeof(NetOrders).GetMethod("MoveInputFinalizer")));
                 Harmony.Patch(_giveOrder,
-                    new HarmonyMethod(typeof(NetOrders).GetMethod("GroundOrderPrefix")), null);
+                    new HarmonyMethod(typeof(NetOrders).GetMethod("GroundOrderPrefix")),
+                    new HarmonyMethod(typeof(NetOrders).GetMethod("GroundOrderPostfix")));
                 applied++;
                 applied++;
                 foreach (MethodInfo method in _squadsControllerType.GetMethods(
@@ -260,6 +263,13 @@ namespace IFZ.ModPack
             }
             catch (Exception e)
             { Notify("移动命令未发出：" + (e.InnerException ?? e).Message); return false; }
+        }
+
+        public static void GroundOrderPostfix(object __instance)
+        {
+            if (_mirror > 0 || IsGuest() || _orderGroup == null) return;
+            try { NotifyOrderGiven(_orderGroup.GetValue(__instance)); }
+            catch (Exception e) { ModPackLog.VerboseInfo("native order observer: " + e.Message); }
         }
 
         public static bool SelectPrefix(object __0)
@@ -433,6 +443,29 @@ namespace IFZ.ModPack
                     : parameters[i].HasDefaultValue ? parameters[i].DefaultValue : (object)false;
             BeginMirror();
             try { give.Invoke(handler, values); }
+            finally { EndMirror(); }
+            NotifyOrderGiven(group);
+            return null;
+        }
+
+        private static void NotifyOrderGiven(object group)
+        {
+            if (group == null) return;
+            Action<object> changed = PlayerOrderGiven;
+            if (changed == null) return;
+            try { changed(group); }
+            catch (Exception e) { ModPackLog.VerboseInfo("player order observer: " + e.Message); }
+        }
+
+        internal static string ClearNativeOrders(object group)
+        {
+            object handler = GameBridge.Member(group, "OrdersHandlers");
+            MethodInfo clear = handler == null ? null : handler.GetType().GetMethod(
+                "ClearOrders", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            if (clear == null) return "小队指令控制器缺少停止接口";
+            BeginMirror();
+            try { clear.Invoke(handler, null); }
+            catch (Exception e) { return "小队停止失败：" + (e.InnerException ?? e).Message; }
             finally { EndMirror(); }
             return null;
         }

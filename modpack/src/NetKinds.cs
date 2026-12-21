@@ -30,6 +30,9 @@ namespace IFZ.ModPack
         public const string Wall = "wall";
         public const string Gate = "gate";
         public const string Adopt = "adopt";
+        public const string Solar = "solar";
+        public const string Wind = "wind";
+        public const string Pole = "pole";
 
         private static readonly Dictionary<string, string> ByTypeName =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -41,7 +44,10 @@ namespace IFZ.ModPack
             { "Tower", Tower },
             { "Wall", Wall },
             { "Gate", Gate },
-            { "AdoptBuilding", Adopt }
+            { "AdoptBuilding", Adopt },
+            { "SolarFarm", Solar },
+            { "WindTurbine", Wind },
+            { "ElectricPole", Pole }
         };
 
         private static readonly Dictionary<string, string> ControllerFields =
@@ -50,7 +56,9 @@ namespace IFZ.ModPack
             { Farm, "FarmlandsController" },
             { Mine, "MinefieldController" },
             { Fish, "FishermanStructureController" },
-            { Clay, "ClayPitStructureController" }
+            { Clay, "ClayPitStructureController" },
+            { Solar, "SolarFarmsController" },
+            { Wind, "WindTurbinesController" }
         };
 
         private static readonly Dictionary<string, string> Factories =
@@ -90,7 +98,8 @@ namespace IFZ.ModPack
         public static bool Placeable(string kind)
         {
             return !string.IsNullOrEmpty(kind)
-                   && (ControllerFields.ContainsKey(kind) || Factories.ContainsKey(kind));
+                   && (ControllerFields.ContainsKey(kind) || Factories.ContainsKey(kind)
+                       || string.Equals(kind, Pole, StringComparison.OrdinalIgnoreCase));
         }
 
         /// <summary>PlaceableObjectsController field to pull the controller from.</summary>

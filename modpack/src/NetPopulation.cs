@@ -630,22 +630,96 @@ namespace IFZ.ModPack
             if (config == null || customize == null) return "开局人口配置尚未就绪";
             float multiplier = Convert.ToSingle(GameBridge.Member(customize, "PeopleCountMultiplier") ?? 1f);
             int adults = (int)(Convert.ToSingle(GameBridge.Member(config, "workersInitialValue") ?? 0f)*multiplier);
-            int children = (int)(Convert.ToSingle(GameBridge.Member(config, "childrenInitialValue") ?? 0f)*multiplier);
+            int children = (int)Math.Round(Convert.ToSingle(GameBridge.Member(config, "childrenInitialValue") ?? 0f)*multiplier);
+            int selectedAdults, selectedChildren;
+            InitialPopulationCounts(workers, adults, children, out selectedAdults, out selectedChildren);
+            adults = selectedAdults;
+            children = selectedChildren;
             string refusal = Seed(owner, home, workers, citizens, adults, children);
             if (refusal != null) return refusal;
             object creator = GameBridge.Resolve("Gameplay.Units.SquadsCreator");
-            MethodInfo transform = creator == null ? null : creator.GetType().GetMethod("TransformCiviliansToSquadAtBuilding", Instance);
-            if (transform == null) return "原生开局小队接口尚未就绪";
+            if (creator == null) return "原生开局小队接口尚未就绪";
             int squads = Convert.ToBoolean(GameBridge.Member(customize, "TutorialEvents") ?? true) ? 1 : 3;
             SeedState seed = Seeds[owner];
+            string squadError = SpawnOpeningSquads(creator, home, squads, seed, owner);
+            if (squadError != null) return squadError;
+            return null;
+        }
+
+        private static void InitialPopulationCounts(object workers, int adults, int children,
+            out int selectedAdults, out int selectedChildren)
+        {
+            selectedAdults = adults;
+            selectedChildren = children;
+            if (workers == null || adults < 0 || children < 0) return;
+            MethodInfo policy = null;
+            foreach (MethodInfo candidate in workers.GetType().GetMethods(Instance))
+            {
+                if (candidate.Name != "GetInitialPopulation") continue;
+                ParameterInfo[] parameters = candidate.GetParameters();
+                if (parameters.Length != 4 || parameters[0].ParameterType != typeof(int)
+                    || parameters[1].ParameterType != typeof(int)
+                    || !parameters[2].IsOut || parameters[2].ParameterType != typeof(int).MakeByRefType()
+                    || !parameters[3].IsOut || parameters[3].ParameterType != typeof(int).MakeByRefType()) continue;
+                policy = candidate;
+                break;
+            }
+            if (policy == null) return;
+            object[] arguments = { adults, children, 0, 0 };
+            policy.Invoke(workers, arguments);
+            selectedAdults = (int)arguments[2];
+            selectedChildren = (int)arguments[3];
+            if (selectedAdults < 0 || selectedChildren < 0)
+                throw new InvalidOperationException("原生开局人口规则返回了负数");
+        }
+
+        private static string SpawnOpeningSquads(object creator, object home, int squads,
+            SeedState seed, string owner)
+        {
+            MethodInfo transform = null;
+            foreach (MethodInfo candidate in creator.GetType().GetMethods(Instance))
+            {
+                if (candidate.Name != "TransformCiviliansToSquadAtBuilding") continue;
+                ParameterInfo[] parameters = candidate.GetParameters();
+                if (parameters.Length == 1 && parameters[0].ParameterType.IsInstanceOfType(home))
+                { transform = candidate; break; }
+                if (parameters.Length == 2 && parameters[0].ParameterType.IsInstanceOfType(home)
+                    && parameters[1].ParameterType == typeof(bool))
+                { transform = candidate; break; }
+            }
+            if (transform == null) return "原生开局小队接口尚未就绪";
+            bool militaristic = transform.GetParameters().Length == 2
+                && IsTraitActive(creator, "MilitaristicGroup");
             while (seed.SquadAttempts < squads)
             {
-                object group = transform.Invoke(creator, new[] { home }); seed.SquadAttempts++;
+                bool makeMilitaristic = militaristic && seed.SquadAttempts == 0;
+                object[] arguments = transform.GetParameters().Length == 2
+                    ? new[] { home, (object)makeMilitaristic }
+                    : new[] { home };
+                object group = transform.Invoke(creator, arguments);
+                seed.SquadAttempts++;
                 NetCoop.MarkDirty();
                 if (group == null) continue;
                 NetCoop.BindSquad(NetHost.HandleOf(group), owner);
             }
             return null;
+        }
+
+        private static bool IsTraitActive(object source, string traitName)
+        {
+            if (source == null || string.IsNullOrEmpty(traitName)) return false;
+            object traits = GameBridge.Member(source, "_traitsController");
+            if (traits == null) return false;
+            MethodInfo method = null;
+            foreach (MethodInfo candidate in traits.GetType().GetMethods(Instance))
+                if (candidate.Name == "IsTraitActive" && candidate.GetParameters().Length == 1
+                    && candidate.GetParameters()[0].ParameterType.IsEnum)
+                { method = candidate; break; }
+            if (method == null) return false;
+            object trait;
+            try { trait = Enum.Parse(method.GetParameters()[0].ParameterType, traitName); }
+            catch (ArgumentException) { return false; }
+            return Equals(method.Invoke(traits, new[] { trait }), true);
         }
 
         public static void AttributeHostCitizens()

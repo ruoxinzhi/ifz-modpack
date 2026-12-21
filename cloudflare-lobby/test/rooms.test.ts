@@ -2,8 +2,11 @@ import { exports } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const entry = exports.default as ExportedHandler;
-const gameBuild = "0.26.12.2 14 BETA";
-const modVersion = "1.4";
+const currentGameBuild = "0.26.12.15 3 BETA";
+const legacyGameBuild = "0.26.12.2 14 BETA";
+const unsupportedGameBuild = "0.26.12.20 1 BETA";
+const gameBuild = currentGameBuild;
+const modVersion = "1.4.1";
 const protocol = "9";
 const worldId = "world-audit";
 const roomId = "room-audit";
@@ -32,7 +35,7 @@ async function call(path: string, init: RequestInit = {}): Promise<Response> {
   return entry.fetch(request(path, init), {} as never, {} as never);
 }
 
-async function createRoom(name: string, version = modVersion): Promise<{
+async function createRoom(name: string, build = gameBuild): Promise<{
   code: string;
   hostToken: string;
 }> {
@@ -40,9 +43,9 @@ async function createRoom(name: string, version = modVersion): Promise<{
     method: "POST",
     body: JSON.stringify({
       name,
-      modVersion: version,
+      modVersion,
       protocol,
-      gameBuild,
+      gameBuild: build,
       worldId,
       roomId,
     }),
@@ -70,7 +73,7 @@ describe("Cloudflare room directory and room leases", () => {
       method: "POST",
       body: JSON.stringify({
         name: "Wrong Build",
-        modVersion: "1.3.8",
+        modVersion: "1.4",
         protocol,
         gameBuild,
         worldId,
@@ -376,5 +379,50 @@ describe("Cloudflare room directory and room leases", () => {
       headers: { authorization: `Bearer ${joinToken}` },
     });
     expect(response.status).toBe(426);
+  });
+});
+
+describe("multi-build compatibility", () => {
+  const search = (build: string) => call(
+    `/v1/rooms?q=Branch&version=${modVersion}&protocol=${protocol}&game=${encodeURIComponent(build)}`,
+  );
+  const join = (code: string, build: string) => call(`/v1/rooms/${code}/join`, {
+    method: "POST",
+    body: JSON.stringify({ modVersion, protocol, gameBuild: build }),
+  });
+
+  it.each([
+    [currentGameBuild, legacyGameBuild],
+    [legacyGameBuild, currentGameBuild],
+  ])("only lists and joins online rooms for the exact build %s", async (own, other) => {
+    const room = await createRoom("Branch A", own);
+    const foreign = await createRoom("Branch B", other);
+    const response = await search(own);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      rooms: [{ code: room.code, gameBuild: own }],
+    });
+    const refused = await join(foreign.code, own);
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ error: "room_incompatible" });
+    expect((await join(room.code, own)).status).toBe(201);
+  });
+
+  it("rejects unsupported builds for creation, search and join", async () => {
+    const response = await call("/v1/rooms", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "UnsupportedBuildRoom",
+        modVersion,
+        protocol,
+        gameBuild: unsupportedGameBuild,
+        worldId,
+        roomId,
+      }),
+    });
+    expect(response.status).toBe(409);
+    expect((await search(unsupportedGameBuild)).status).toBe(409);
+    const room = await createRoom("Supported");
+    expect((await join(room.code, unsupportedGameBuild)).status).toBe(409);
   });
 });

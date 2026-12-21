@@ -44,6 +44,7 @@ namespace IFZ.ModPack
         public const byte AreaWorkIntent = NetAreaWorks.CommandKind;
         public const byte VehicleIntent = NetVehicleRepairs.CommandKind;
         public const byte ConstructionIntent = NetConstructionOrders.CommandKind;
+        public const byte PowerIntent = NetPower.CommandKind;
         public const byte TradeDecision = 31;
 
         public static NetMessage EncWorkIntent(NetWorkOrders.Intent intent, ushort command)
@@ -69,6 +70,11 @@ namespace IFZ.ModPack
                 .I32(NetFixed.FromMeters(position.y)).I32(NetFixed.FromMeters(position.z)).Build());
         }
 
+        public static NetMessage EncGameplayPlacementCancel(int handle, ushort command)
+        {
+            return EncGameplayPlacement(2, handle, Vector3.zero, command);
+        }
+
         public static bool DecGameplayPlacement(byte[] payload, out byte action, out int handle, out Vector3 position)
         {
             action = 0;
@@ -84,7 +90,7 @@ namespace IFZ.ModPack
                 handle = reader.I32();
                 position = new Vector3(NetFixed.ToMeters(reader.I32()),
                     NetFixed.ToMeters(reader.I32()), NetFixed.ToMeters(reader.I32()));
-                return action <= 1 && handle > 0 && !reader.HasMore();
+                return action <= 2 && handle > 0 && !reader.HasMore();
             }
             catch (Exception) { return false; }
         }
@@ -1120,9 +1126,9 @@ namespace IFZ.ModPack
                             byte action = r.U8(); int handle = r.I32();
                             Vector3 position = new Vector3(NetFixed.ToMeters(r.I32()),
                                 NetFixed.ToMeters(r.I32()), NetFixed.ToMeters(r.I32()));
-                            if (action > 1 || handle <= 0 || r.HasMore())
+                            if (action > 2 || handle <= 0 || r.HasMore())
                                 return EncResult(id, false, "无效的地图放置命令。");
-                            if (!GameplayPlacementMap.Contains(position))
+                            if (action != 2 && !GameplayPlacementMap.Contains(position))
                                 return EncResult(id, false, "放置位置超出地图范围。");
                             string wrong = NotMine(handle);
                             if (wrong != null) return EncResult(id, false, wrong);
@@ -1145,6 +1151,8 @@ namespace IFZ.ModPack
                             string refusal = NetConstructionOrders.ExecutePayload(cmd.Payload);
                             return EncResult(id, refusal == null, refusal ?? "施工操作已确认。");
                         }
+                    case PowerIntent:
+                        return NetPower.ExecuteCommand(cmd);
                     case WorkIntent:
                         {
                             var intent = new NetWorkOrders.Intent { Key = r.Text(), Slot = r.Text(), Generation = r.I32(),

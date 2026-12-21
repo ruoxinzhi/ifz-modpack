@@ -280,6 +280,21 @@ namespace IFZ.ModPack
             return true;
         }
 
+        internal static bool BindStructureKey(string key, string owner)
+        {
+            if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(owner)) return false;
+            string previous;
+            if (StructureOwners.TryGetValue(key, out previous))
+            {
+                if (previous != owner) return false;
+                return true;
+            }
+            StructureOwners[key] = owner;
+            OwnershipRevision++;
+            MarkDirty();
+            return true;
+        }
+
         internal static void ForgetStructure(string key, string owner)
         {
             string indexed;

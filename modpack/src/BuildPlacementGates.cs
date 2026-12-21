@@ -74,14 +74,42 @@ namespace IFZ.ModPack
         private static int Patch(Type type, string name, string postfix, string transpiler, string prefix = null)
         {
             if (type == null) return 0;
-            MethodInfo method = type.GetMethod(name, Instance);
-            if (method == null || method.IsAbstract) return 0;
-            try
+            var candidates = new List<MethodInfo>();
+            foreach (MethodInfo method in type.GetMethods(Instance))
+                if (method.Name == name && method.DeclaringType == type
+                    && !method.IsAbstract && !method.ContainsGenericParameters)
+                    candidates.Add(method);
+            if (type.Name == "WallConstructor" && name == "IsValid" && candidates.Count > 1)
             {
-                Harmony.Patch(method, Hook(prefix), Hook(postfix), Hook(transpiler));
-                return 1;
+                MethodInfo current = candidates.Find(method =>
+                {
+                    ParameterInfo[] parameters = method.GetParameters();
+                    return parameters.Length == 1 && parameters[0].IsOut
+                        && parameters[0].ParameterType.IsByRef
+                        && parameters[0].ParameterType.GetElementType()?.FullName == "Gameplay.Rebuilding.BuildBlockReason";
+                });
+                MethodInfo chosen = current ?? candidates.Find(method => method.GetParameters().Length == 0);
+                candidates.Clear();
+                if (chosen != null) candidates.Add(chosen);
             }
-            catch (Exception e) { ModPackLog.Warn("build gate " + name + ": " + e.Message); return 0; }
+            int applied = 0;
+            Exception last = null;
+            foreach (MethodInfo method in candidates)
+            {
+                try
+                {
+                    Harmony.Patch(method, Hook(prefix), Hook(postfix), Hook(transpiler));
+                    applied++;
+                }
+                catch (Exception e) { last = e; }
+            }
+            // The current WallConstructor exposes both IsValid() and a private
+            // IsValid(out BuildBlockReason). Only the latter retains the four
+            // native collision calls, so test each overload rather than letting
+            // GetMethod throw AmbiguousMatchException and roll back the whole layer.
+            if (applied == 0 && last != null)
+                ModPackLog.Warn("build gate " + name + ": " + last.Message);
+            return applied;
         }
 
         private static HarmonyMethod Hook(string name)

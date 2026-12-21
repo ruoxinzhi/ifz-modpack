@@ -104,6 +104,12 @@ namespace IFZ.ModPack
             if (refusal != null) throw new InvalidOperationException(refusal);
         }
 
+        public static string StopGroup(object group)
+        {
+            if (!_bound || group == null) return "小队停止接口尚未就绪，请稍后重试";
+            return NetOrders.ClearNativeOrders(group);
+        }
+
         private static void BindMoveOrder()
         {
             Type type = ReflectionUtil.FindType("Gameplay.Units.Orders.MoveOrder");

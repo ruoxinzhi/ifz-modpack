@@ -138,10 +138,17 @@ internal static class NativeGameplayModuleRegressionTests
         var main = CreateSquad(first); var secondary = CreateSquad(second);
         bool allowed = true, ready = true;
         var submitted = new List<string>();
+        int firstDeployment = GameplayPresentation.DeploymentNone;
+        int secondDeployment = GameplayPresentation.DeploymentNone;
+        var cancelled = new List<string>();
         Set("CanControl", (Func<object, bool>)(target => allowed));
         Set("CanSubmit", (Func<bool>)(() => ready));
         Set("SquadSummary", (Func<object, string>)(target => ((Target)target).GroupName + "：布雷需6发弹药，布防10秒"));
         Set("SquadPreview", (Func<object, string>)(target => "诱饵：未启用\n布雷：余2枚"));
+        Set("DeploymentState", (Func<object, int>)(target =>
+            ReferenceEquals(target, first) ? firstDeployment : secondDeployment));
+        Set("CancelDeployment", (Action<object, byte>)((target, action) =>
+            cancelled.Add(((Target)target).GroupName + "/" + action)));
         NativeGameplayPlacement.CanControl = target => allowed;
         NativeGameplayPlacement.CanSubmit = () => ready;
         NativeGameplayPlacement.Submit = (target, action, point) =>
@@ -167,6 +174,31 @@ internal static class NativeGameplayModuleRegressionTests
         check("Native gameplay module: a valid map click submits the chosen decoy or mine coordinate once",
             submitted.SequenceEqual(new[] { "西部巡逻队/decoy@40,50", "东部巡逻队/mine@12,34" }),
             string.Join(",", submitted));
+        firstDeployment = GameplayPresentation.DeploymentOther;
+        secondDeployment = GameplayPresentation.DeploymentMine;
+        Time.unscaledTime += 1; Call("Tick");
+        Button cancelTravel = FindButton(secondary.gameObject, "取消前往");
+        Button blockedMine = FindButton(main.gameObject, "布雷");
+        var secondarySurface = UiGo.All.Single(go => go.activeInHierarchy && Descendant(go, secondary.gameObject)
+            && go.name == "IFZ.ModPack.Gameplay");
+        var secondarySummary = secondarySurface.transform.Children
+            .Single(child => child.gameObject.name == "Label").gameObject;
+        string travelText = ((Label)secondarySummary.GetComponent(typeof(Label))).text;
+        cancelTravel?.onClick.Invoke();
+        check("Native gameplay module: a travelling deployment exposes cancel and blocks other squads",
+            cancelTravel != null && cancelTravel.interactable && blockedMine != null && !blockedMine.interactable
+                && travelText.Contains("正在前往布雷点") && cancelled.SequenceEqual(new[] { "西部巡逻队/1" })
+                && submitted.Count == 2,
+            "cancel=" + (cancelTravel == null ? "missing" : cancelTravel.interactable.ToString())
+                + " other=" + (blockedMine == null ? "missing" : blockedMine.interactable.ToString())
+                + " cancelled=" + string.Join(",", cancelled) + " text=" + travelText);
+        firstDeployment = secondDeployment = GameplayPresentation.DeploymentNone;
+        Time.unscaledTime += 1; Call("Tick");
+        check("Native gameplay module: clearing travel restores the normal placement actions",
+            FindButton(main.gameObject, "布雷")?.interactable == true
+                && FindButton(secondary.gameObject, "诱饵")?.interactable == true
+                && cancelled.Count == 1,
+            "normal actions were not restored after travel");
         var canvas = new UiGo("Native info panels canvas", new[] { typeof(UiRect) });
         main.transform.parent = canvas.transform; secondary.transform.parent = canvas.transform;
         canvas.SetActive(false); Time.unscaledTime += 1; Call("Tick");
@@ -215,6 +247,35 @@ internal static class NativeGameplayModuleRegressionTests
         check("Native gameplay module: a recovered baseline restores the existing native command",
             submitted.LastOrDefault() == "西部巡逻队/mine@20,30" && submitted.Count == 3,
             "ready recovery enables one current command");
+        FieldInfo installedField = typeof(NativeGameplayPlacement).GetField("_installed", Hidden);
+        FieldInfo primaryField = typeof(NativeGameplayPlacement).GetField("_primaryHooks", Hidden);
+        FieldInfo secondaryField = typeof(NativeGameplayPlacement).GetField("_secondaryHooks", Hidden);
+        FieldInfo problemField = typeof(NativeGameplayPlacement).GetField("_hookProblem", Hidden);
+        object oldInstalled = installedField.GetValue(null), oldPrimary = primaryField.GetValue(null),
+            oldSecondary = secondaryField.GetValue(null), oldProblem = problemField.GetValue(null);
+        string hookText;
+        try
+        {
+            installedField.SetValue(null, true);
+            primaryField.SetValue(null, 1);
+            secondaryField.SetValue(null, 1);
+            problemField.SetValue(null, "地图放置输入部分未就绪，部分原生光标下可能无法选点。");
+            Time.unscaledTime += 1; Call("Tick");
+            var hooked = UiGo.All.Single(go => go.activeInHierarchy && Descendant(go, main.gameObject)
+                && go.name == "IFZ.ModPack.Gameplay");
+            var hookedSummary = hooked.transform.Children.Single(child => child.gameObject.name == "Label").gameObject;
+            hookText = ((Label)hookedSummary.GetComponent(typeof(Label))).text;
+        }
+        finally
+        {
+            installedField.SetValue(null, oldInstalled);
+            primaryField.SetValue(null, oldPrimary);
+            secondaryField.SetValue(null, oldSecondary);
+            problemField.SetValue(null, oldProblem);
+        }
+        check("Native gameplay module: partial placement hooks keep their visible cause in the squad panel",
+            hookText.Contains("部分原生光标") && hookText.Contains("地图放置输入部分未就绪"),
+            hookText);
         Call("PanelClosedPostfix", main); main.ClosePanel();
         nextMine?.onClick.Invoke();
         check("Native gameplay module: closing a panel immediately retires its old command", submitted.Count == 3

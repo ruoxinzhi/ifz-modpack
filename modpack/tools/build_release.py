@@ -155,9 +155,17 @@ def verify_worker_compatibility(version_value):
     mod = (MOD / "src" / "ModPack.cs").read_text(encoding="utf-8")
     protocol = re.search(r'public const int ProtoVersion = (\d+);', session)
     game = re.search(r'public const string GameBuild = "([^"]+)";', mod)
+    legacy = re.search(r'public const string LegacyGameBuild = "([^"]+)";', mod)
+    worker_builds = [item.strip() for item in str(worker.get("GAME_BUILD", "")).split(",") if item.strip()]
+    expected_builds = set()
+    if game is not None:
+        expected_builds.add(game.group(1))
+    if legacy is not None:
+        expected_builds.add(legacy.group(1))
     if (worker.get("MOD_VERSION") != version_value
         or protocol is None or worker.get("PROTOCOL_VERSION") != protocol.group(1)
-        or game is None or worker.get("GAME_BUILD") != game.group(1)):
+        or game is None or legacy is None or len(worker_builds) != len(expected_builds)
+        or set(worker_builds) != expected_builds):
         raise SystemExit("[release] Cloudflare Worker version/protocol/game build does not match the client")
     return worker
 
@@ -390,11 +398,19 @@ def main():
             for path in sorted(stage.rglob("*")):
                 if path.is_file():
                     archive.write(path, arcname=path.relative_to(stage).as_posix())
-        commit_delivery([(candidate_zip, zip_path)], work)
+        checksum = work / ("SHA256SUMS-v%s.txt" % ver)
+        checksum.write_text(
+            "%s  %s\n%s  IFZ.ModPack.dll\n"
+            % (hashlib.sha256(candidate_zip.read_bytes()).hexdigest(), zip_path.name,
+               hashlib.sha256((stage / "IFZ.ModPack.dll").read_bytes()).hexdigest()),
+            encoding="ascii",
+        )
+        commit_delivery([(candidate_zip, zip_path), (checksum, DIST / checksum.name)], work)
 
     size = zip_path.stat().st_size
     print("[release] %s  (%.1f KB, %d 个文件)" % (zip_path.name, size / 1024.0, len(packaged)))
     print("[release] 内容: installers / assemblies / config / docs / native win-x64 / licenses")
+    print("[release] SHA256SUMS: %s" % ("SHA256SUMS-v%s.txt" % ver))
 
     print("[release] 协议 9 只发布完整 zip；不再生成无法携带 native 运行库的裸 DLL")
     return 0

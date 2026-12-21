@@ -414,10 +414,11 @@ namespace IFZ.ModPack
         }
 
         /// <summary>Wounds are recorded here; the Anchor reduction also applies here.</summary>
-        public static void ReceiveDamagePrefix(object __instance, ref float dmg)
+        public static void ReceiveDamagePrefix(object __instance, ref float dmg, object attackedWith = null, object[] __args = null)
         {
             if (!_applied || _s == null || !NetPatches.WorldAuthority
                 || __instance == null || dmg <= 0f) return;
+            if (!NativeCompatibility.DamageAllowed(__instance, attackedWith, __args)) return;
             try
             {
                 if (!GameBridge.IsPlayer(__instance)) return;

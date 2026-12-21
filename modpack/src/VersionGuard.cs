@@ -45,7 +45,8 @@ namespace IFZ.ModPack
         /// Game builds checked by native API signatures and offline behavior probes.
         /// This list does not imply Unity gameplay acceptance. Other builds show a notice.
         /// </summary>
-        public static readonly string[] TestedGameVersions = { "0.26.10.21", "0.26.12.2 14 BETA" };
+        public static readonly string[] TestedGameVersions = { "0.26.10.21", ModPackInfo.LegacyGameBuild, ModPackInfo.GameBuild };
+        internal static string RunningBuild { get; private set; } = ModPackInfo.GameBuild;
 
         /// <summary>
         /// Members whose shape the mod depends on beyond "the type exists". A type-level
@@ -217,7 +218,8 @@ namespace IFZ.ModPack
         /// </summary>
         public static string Check(string directory)
         {
-            string now = GameVersion();
+            string now = GameVersion().Trim();
+            RunningBuild = now;
             string last = ReadStamp(directory);
             List<string> missing = MissingSpines();
             List<string> surfaces = BrokenSurfaces();

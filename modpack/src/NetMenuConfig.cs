@@ -28,12 +28,16 @@ namespace IFZ.ModPack
             _selectedRoom = new NetLobby.Room
             {
                 Code = room.Code, Name = room.Name, Ip = room.Ip, Port = room.Port,
+                DirectRoutes = new List<string>(room.DirectRoutes ?? new List<string>()),
                 SteamId = room.SteamId, Relay = room.Relay, WorldId = room.WorldId,
                 RoomId = room.RoomId, SignalUrl = room.SignalUrl, Transport = room.Transport,
                 Players = room.Players, MaxPlayers = room.MaxPlayers,
                 ModVersion = room.ModVersion, Protocol = room.Protocol,
                 GameBuild = room.GameBuild, Age = room.Age, Ping = room.Ping
             };
+            if (!string.IsNullOrEmpty(room.Ip) && !_selectedRoom.DirectRoutes.Contains(room.Ip))
+                _selectedRoom.DirectRoutes.Add(room.Ip);
+            NetDiscovery.SortRoutes(_selectedRoom.DirectRoutes);
             _selectedRoom.MergeSources(room);
             if (IsSteamId(target)) RememberLobbyRoute(target, room.Relay);
         }

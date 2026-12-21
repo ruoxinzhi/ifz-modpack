@@ -32,7 +32,8 @@ internal static class AreaNativeContracts
         };
         foreach(string[] test in cases){Type type=game.GetType(test[0],true)!;MethodInfo method=type.GetMethods(flags).Single(m=>m.Name==test[1]&&m.GetParameters().Length==int.Parse(test[2]));Console.WriteLine("PASS "+method.DeclaringType!.FullName+"."+method);}
         Type area=game.GetType("Gameplay.Units.Workers.AreaWork",true)!,work=game.GetType("Gameplay.Units.Player.Workers.WorkSystem.WorkBase",true)!;
-        if(area.GetMethod("DeleteWork",flags)!.DeclaringType!.Name!="AggregateWork")throw new Exception("native delete override drift");
+        string owner = area.GetMethod("DeleteWork",flags)!.DeclaringType!.Name;
+        if(owner!="AggregateWork" && owner!="AreaWork")throw new Exception("native delete override drift: "+owner);
         foreach(string name in new[]{"OnWorkerAdded","OnWorkerRemoved","OnMaxWorkerChange","OnWorkersCountChange","OnPriorityChanged","OnWorkerRested"}){if(work.GetField(name,flags)==null)throw new Exception("native event backing field missing: "+name);Console.WriteLine("PASS native event "+name);}
         Type icon=game.GetType("Gameplay.Units.Workers.WorkSystem.AreaWorkSystem.AreaWorkIcon",true)!;
         if(!icon.GetMethods(flags).Any(m=>m.Name.EndsWith(".OnSpawned")&&m.GetParameters().Length==3))throw new Exception("native icon capture missing");

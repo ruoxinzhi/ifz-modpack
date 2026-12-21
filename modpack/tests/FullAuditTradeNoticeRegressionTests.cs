@@ -53,6 +53,22 @@ internal static class FullAuditTradeNoticeRegressionTests
             f.First.Sent.Clear(); f.Second.Sent.Clear(); f.Home();
             return deal && NetCoop.Holdings("p1", "res_ammo") == 10f && Notice(f.First).Contains("入库") && Notice(f.Second) == "";
         });
+        Case(check, "trade status lists only this recipient's active convoy and identifies the recall target", f =>
+        {
+            f.Send("p2", "", 0f);
+            string mine = Call("LocalTradeStatus", "p1") as string ?? "";
+            string observer = Call("LocalTradeStatus", "p3") as string ?? "";
+            return mine.Contains("在途 1") && mine.Contains("运往 target")
+                && mine.Contains("木料 20") && mine.Contains("召回车队")
+                && observer.Contains("你相关 0 支") && !observer.Contains("运往 target");
+        });
+        Case(check, "finished convoy history no longer counts as currently in transit", f =>
+        {
+            f.Send("p2", "", 0f); f.Target();
+            string status = Call("LocalTradeStatus", "p1") as string ?? "";
+            return NetTrade.Count == 1 && NetTrade.All[0].State == 1
+                && status.Contains("当前没有在途车队") && status.Contains("送达 1");
+        });
         check("Trade notice: native hook teardown clears trade callbacks and cached private state",
             NetTrade.OnEvent == null && NetTrade.Snapshot == null && NetTrade.OrderMove == null
                 && NetTradeConsent.IsReady == null && NetTradeConsent.OnChanged == null

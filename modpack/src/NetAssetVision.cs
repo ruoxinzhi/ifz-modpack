@@ -45,6 +45,14 @@ namespace IFZ.ModPack
         private static readonly Vector3[] NoPositions = new Vector3[0];
         private static float _nextTick;
 
+        internal static bool VehicleVisibleToPeer(string key)
+        {
+            var id = new Id(NetMsg.VehicleState, key);
+            foreach (Peer peer in Peers.Values)
+                if (peer.Visible.Contains(id)) return true;
+            return false;
+        }
+
         private static Peer For(string owner)
         {
             NetSession session = NetRoom.SessionOf(owner);

@@ -269,7 +269,12 @@ function compatible(
 ): boolean {
   return candidate.modVersion === env.MOD_VERSION
     && candidate.protocol === env.PROTOCOL_VERSION
-    && candidate.gameBuild === env.GAME_BUILD;
+    && validCompatibilityValue(candidate.gameBuild)
+    && supportedGameBuilds(env).includes(candidate.gameBuild);
+}
+
+function supportedGameBuilds(env: Pick<Env, "GAME_BUILD">): string[] {
+  return env.GAME_BUILD.split(",").map(s => s.trim()).filter(Boolean);
 }
 
 function roomFromRow(row: RoomRow): RoomRecord {
@@ -441,7 +446,7 @@ async function handleSearch(request: Request, env: Env, url: URL): Promise<Respo
   const protocol = url.searchParams.get("protocol") ?? "";
   const gameBuild = url.searchParams.get("game") ?? "";
   if (query.length > 64) throw new HttpError(400, "query_too_long");
-  if (version !== env.MOD_VERSION || protocol !== env.PROTOCOL_VERSION || gameBuild !== env.GAME_BUILD) {
+  if (!compatible({ modVersion: version, protocol, gameBuild }, env)) {
     return failure(409, "client_incompatible", {
       supported: {
         modVersion: env.MOD_VERSION,
@@ -1026,7 +1031,10 @@ export class RoomDurableObject extends DurableObject<Env> {
     } catch (error) {
       return errorResponse(error);
     }
-    if (!compatible(body, this.env)) return failure(409, "room_incompatible");
+    if (!compatible(body, this.env) || body.gameBuild !== room.game_build
+      || body.modVersion !== room.mod_version || body.protocol !== room.protocol) {
+      return failure(409, "room_incompatible");
+    }
     if (body.playerName !== undefined && !validRoomName(body.playerName)) {
       return failure(400, "invalid_player_name");
     }
@@ -1042,7 +1050,8 @@ export class RoomDurableObject extends DurableObject<Env> {
     const expiresAt = now + JOIN_TICKET_SECONDS * 1000;
     const reserved = this.ctx.storage.transactionSync(() => {
       const current = this.room();
-      if (!current || current.lease_until <= now || current.host_online !== 1) return "host_offline";
+      if (!current || current.lease_until <= Date.now() || current.host_online !== 1
+        || current.host_token_hash !== room.host_token_hash) return "host_offline";
       this.sql.exec("DELETE FROM reservation_revocations WHERE expires_at <= ?", now);
       const revoked = this.sql.exec(
         "SELECT 1 AS revoked FROM reservation_revocations WHERE reservation_hash = ?",

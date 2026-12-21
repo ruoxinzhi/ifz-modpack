@@ -10,8 +10,25 @@ internal static class FullAuditCombatTradeRegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
+        NativeDamageGate(check);
         WoundFallback(check);
         ConvoyAffiliations(check);
+    }
+
+    private static void NativeDamageGate(Action<string, bool, string> check)
+    {
+        var group = new ModernDamageGroup { Allowed = false };
+        var modern = new ModernDamageCharacter { IGroup = group };
+        object[] args = { null, 15f, "Enemy", null, Gameplay.Units.GroupDamageType.Explosion };
+        bool blocked = NativeCompatibility.DamageAllowed(modern, null, args);
+        group.Allowed = true;
+        bool allowed = NativeCompatibility.DamageAllowed(modern, null, args);
+        check("Native damage gate: a rejected modern damage type cannot feed hit, stress or last-stand accounting",
+            !blocked && allowed && group.LastDamageType == Gameplay.Units.GroupDamageType.Explosion && group.Calls == 2,
+            "blocked=" + blocked + " allowed=" + allowed + " type=" + group.LastDamageType);
+        bool legacy = NativeCompatibility.DamageAllowed(new LegacyDamageCharacter(), null, args);
+        check("Native damage gate: legacy characters without group damage types retain their existing accounting path",
+            legacy, "legacy=" + legacy);
     }
 
     private static void WoundFallback(Action<string, bool, string> check)
@@ -53,6 +70,28 @@ internal static class FullAuditCombatTradeRegressionTests
     public sealed class NativeGroup
     {
         public Affiliations AffiliationProvider { get; } = new Affiliations();
+    }
+    public sealed class ModernDamageGroup
+    {
+        public bool Allowed = true;
+        public int Calls;
+        public Gameplay.Units.GroupDamageType LastDamageType;
+        public bool CanReceiveDamage(Gameplay.Units.GroupDamageType damageType, object weaponId)
+        { Calls++; LastDamageType = damageType; return Allowed; }
+    }
+    public sealed class ModernDamageCharacter
+    {
+        public ModernDamageGroup IGroup;
+        public bool ReceiveDamage(object attackedWith, float damage, object reason = null,
+            object applier = null, Gameplay.Units.GroupDamageType damageType = Gameplay.Units.GroupDamageType.ConventionalWeapon)
+        { return true; }
+    }
+    public sealed class LegacyDamageCharacter
+    {
+        public object IGroup;
+        public bool ReceiveDamage(object attackedWith, float damage, object reason = null,
+            object applier = null)
+        { return true; }
     }
 
     private static void ConvoyAffiliations(Action<string, bool, string> check)
@@ -101,4 +140,9 @@ internal static class FullAuditCombatTradeRegressionTests
             ((IDictionary)typeof(NetHost).GetField("ByHandle", Hidden).GetValue(null)).Remove(handle);
         }
     }
+}
+
+namespace Gameplay.Units
+{
+    public enum GroupDamageType { Any, ConventionalWeapon, Explosion, RoadKill }
 }

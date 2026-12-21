@@ -211,5 +211,6 @@ namespace Gameplay.ObjectOnMap
         public object TowersController;
         public object WallsController;
         public object GatesController;
+        public object ElectricController;
     }
 }

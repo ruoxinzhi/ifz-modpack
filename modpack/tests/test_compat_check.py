@@ -35,14 +35,15 @@ def demolition_baseline(name):
             "type": "bool"} for type_name in (STRUCTURE, BUILDING)}
 
 
-def run_gate(api, baseline_members, update=False, primaries=()):
+def run_gate(api, baseline_members, update=False, primaries=(), supported_builds=None):
     with tempfile.TemporaryDirectory(prefix="ifz-compat-regression-") as directory:
         root = Path(directory)
         (root / "Ifz.dll").touch()
         baseline = root / "baseline.json"
         if baseline_members is not None:
             baseline.write_text(json.dumps({"game_version": "fixture",
-                "members": baseline_members, "field_shapes": {}}), encoding="utf-8")
+                "members": baseline_members, "field_shapes": {},
+                "supported_builds": supported_builds or []}), encoding="utf-8")
         before = baseline.read_bytes() if baseline.exists() else None
         output = io.StringIO()
         with patch.multiple(compat, ROOT=root, BASELINE=baseline, CONFIGS=[],
@@ -86,6 +87,59 @@ class CompatibilityGateTests(unittest.TestCase):
         status, output = self.gate({"Run": [changed]})
         self.assertEqual(status, 1, output)
         self.assertIn("now: (string count) -> void", output)
+
+    def test_any_complete_supported_build_profile_accepts_old_and_new_signatures(self):
+        old_method = dict(self.METHOD)
+        new_method = dict(self.METHOD, params=["int", "bool"], names=["count", "generated"])
+        old = demolition_api({LEGACY_DEMOLITION: "bool"})
+        old[self.TYPE] = {"base": "", "fields": {}, "props": {},
+                          "methods": {"Run": [old_method]}}
+        new = demolition_api({LEGACY_DEMOLITION: "bool"})
+        new[self.TYPE] = {"base": "", "fields": {}, "props": {},
+                          "methods": {"Run": [new_method]}}
+        baseline = {self.TYPE + "::Run": {"kind": "method", "owner": self.TYPE,
+                    "overloads": [new_method]}}
+        supported = [{"game_version": "old", "field_shapes": {},
+                      "members": {self.TYPE + "::Run": {"kind": "method", "owner": self.TYPE,
+                                                          "overloads": [old_method]}}}]
+        for api, version in ((new, "matched supported game profile: fixture"),
+                             (old, "matched supported game profile: old")):
+            with self.subTest(version=version):
+                status, output, _, _ = run_gate(api, baseline,
+                    supported_builds=supported)
+                self.assertEqual(status, 0, output)
+                self.assertIn(version, output)
+
+    def test_unhandled_change_fails_every_supported_build_profile(self):
+        old_method = dict(self.METHOD)
+        new_method = dict(self.METHOD, params=["int", "bool"], names=["count", "generated"])
+        broken = dict(self.METHOD, params=["string"], names=["count"])
+        api = demolition_api({LEGACY_DEMOLITION: "bool"})
+        api[self.TYPE] = {"base": "", "fields": {}, "props": {},
+                          "methods": {"Run": [broken]}}
+        baseline = {self.TYPE + "::Run": {"kind": "method", "owner": self.TYPE,
+                    "overloads": [new_method]}}
+        supported = [{"game_version": "old", "field_shapes": {},
+                      "members": {self.TYPE + "::Run": {"kind": "method", "owner": self.TYPE,
+                                                          "overloads": [old_method]}}}]
+        status, output, _, _ = run_gate(api, baseline, supported_builds=supported)
+        self.assertEqual(status, 1, output)
+        self.assertIn("signature changed: " + self.TYPE + "::Run", output)
+
+    def test_update_baseline_preserves_the_previous_supported_build_profile(self):
+        old_method = dict(self.METHOD)
+        new_method = dict(self.METHOD, params=["int", "bool"], names=["count", "generated"])
+        api = demolition_api({LEGACY_DEMOLITION: "bool"})
+        api[self.TYPE] = {"base": "", "fields": {}, "props": {},
+                          "methods": {"Run": [new_method]}}
+        old = {self.TYPE + "::Run": {"kind": "method", "owner": self.TYPE,
+                                     "overloads": [old_method]}}
+        status, output, _, after = run_gate(api, old, update=True)
+        self.assertEqual(status, 0, output)
+        saved = json.loads(after.decode("utf-8"))
+        self.assertEqual(saved["members"][self.TYPE + "::Run"]["overloads"], [new_method])
+        self.assertEqual(saved["supported_builds"][0]["members"][self.TYPE + "::Run"]["overloads"],
+                         [old_method])
 
 
 class PurseRestoreCompatibilityGateTests(unittest.TestCase):

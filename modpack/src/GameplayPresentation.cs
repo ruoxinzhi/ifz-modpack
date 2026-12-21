@@ -12,6 +12,9 @@ namespace IFZ.ModPack
     {
         private const string HarmonyId = "ifz.modpack.gameplaypresentation";
         private const int HistoryLimit = 40, PersonLimit = 64;
+        private const int MaxWorldMarkers = MinefieldControl.MaxMines + 2;
+        private const float DeploymentArrivalMeters = 8f, DeploymentTimeoutSeconds = 120f;
+        internal const int DeploymentNone = 0, DeploymentDecoy = 1, DeploymentMine = 2, DeploymentOther = 3;
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
         private static ModPackConfig _config;
         private static int _nextEvent;
@@ -27,6 +30,29 @@ namespace IFZ.ModPack
         public static Action<string, string> NotificationSink;
         public static Func<string, bool> RequestPerson;
         public static string LastActionResult { get; private set; }
+        internal static Func<object, Vector3, string> DeploymentMove;
+        internal static Func<object, string> DeploymentStop;
+
+        private sealed class PendingDeployment
+        {
+            internal object Squad;
+            internal string Owner;
+            internal byte Action;
+            internal Vector3 Position;
+            internal float Elapsed, Timeout;
+        }
+        private static PendingDeployment _pendingDeployment;
+
+        internal const byte MineMarker = 1, DecoyMarker = 2,
+            MineDeploymentMarker = 3, DecoyDeploymentMarker = 4;
+
+        internal sealed class WorldMarker
+        {
+            internal string Key;
+            internal byte Kind;
+            internal Vector3 Position;
+            internal float Remaining;
+        }
 
         internal sealed class EventEntry
         {
@@ -39,6 +65,7 @@ namespace IFZ.ModPack
         {
             internal readonly string[] Sections = new string[4];
             internal readonly List<EventEntry> History = new List<EventEntry>();
+            internal readonly List<WorldMarker> Markers = new List<WorldMarker>();
             internal float ColdUntil, QuietUntil;
             internal string Solar;
             internal bool MineAvailable, DecoyAvailable, DecoyActive;
@@ -75,6 +102,15 @@ namespace IFZ.ModPack
             RetireWorkerTooltips();
             _config = config;
             if (config == null || !config.Enabled) { RemoveAll(); return 0; }
+            DeploymentMove = delegate(object squad, Vector3 destination)
+            {
+                return NetWorld.MoveGround(squad, new NetOrders.GroundMove
+                {
+                    X = destination.x, Y = destination.y, Z = destination.z,
+                    MouseX = destination.x, MouseY = destination.y, MouseZ = destination.z
+                });
+            };
+            DeploymentStop = NetWorld.StopGroup;
             Type tooltip = ReflectionUtil.FindType("UI.Tooltips.SquadMemberTooltip");
             MethodInfo description = tooltip == null ? null : tooltip.GetMethod("GetSoldierDescription", BindingFlags.NonPublic | BindingFlags.Instance);
             int applied = 0;
@@ -150,6 +186,8 @@ namespace IFZ.ModPack
         {
             try { Harmony.UnpatchAll(HarmonyId); } catch (Exception) { }
             _config = null;
+            DeploymentMove = null;
+            DeploymentStop = null;
             RefreshPersonTooltip(null);
             ResetSession();
         }
@@ -157,6 +195,8 @@ namespace IFZ.ModPack
         public static void ResetSession()
         {
             History.Clear(); _nextEvent = 0; LastActionResult = null;
+            _pendingDeployment = null;
+            GameplayWorldMarkers.Reset();
             NetGameplay.Disconnect();
         }
 
@@ -172,6 +212,9 @@ namespace IFZ.ModPack
         {
             if (_config == null || !_config.Enabled) return;
             float now = Time.unscaledTime;
+            TickDeployment(deltaTime);
+            if (NetPatches.WorldAuthority)
+                GameplayWorldMarkers.Sync(CaptureWorldMarkers());
             if (_tooltipRefreshedAt < 0f || now < _tooltipRefreshedAt || now - _tooltipRefreshedAt >= .5f)
             {
                 _tooltipRefreshedAt = now;
@@ -310,8 +353,49 @@ namespace IFZ.ModPack
             view.Sections[3] = "寒潮工作效率系数 " + Percent(ColonyEventDirector.ColdEfficiencyFactor(GameBridge.Now)) + "。"
                 + "\n" + (DecoyControl.Active && DecoyControl.Owner == owner ? DecoyControl.StatusLine() : "本殖民地没有运作中的诱饵。")
                 + "\n地雷全局剩余额度 " + (MinefieldControl.MaxMines - MinefieldControl.Mines.Count) + " 枚。";
+            view.Markers.AddRange(CaptureWorldMarkers());
             view.History.AddRange(EventsFor(owner));
             return view;
+        }
+
+        private static List<WorldMarker> CaptureWorldMarkers()
+        {
+            var markers = new List<WorldMarker>();
+            foreach (Mine mine in MinefieldControl.Mines)
+                markers.Add(new WorldMarker
+                {
+                    Key = "mine:" + mine.Id,
+                    Kind = MineMarker,
+                    Position = mine.Pos,
+                    Remaining = Math.Max(0f, mine.ArmedAt - GameBridge.Now)
+                });
+            if (DecoyControl.Active)
+                markers.Add(new WorldMarker
+                {
+                    Key = "decoy",
+                    Kind = DecoyMarker,
+                    Position = DecoyControl.Position,
+                    Remaining = DecoyControl.HoursLeft * GameBridge.HourSeconds
+                });
+            if (_pendingDeployment != null)
+            {
+                int handle;
+                if (!NetHost.TryHandleOf(_pendingDeployment.Squad, out handle))
+                    handle = NetPatches.WorldAuthority ? NetHost.HandleOf(_pendingDeployment.Squad)
+                        : NetGroups.HandleOf(_pendingDeployment.Squad);
+                float distance = 0f;
+                object current = GameBridge.Member(_pendingDeployment.Squad, "Position");
+                if (current is Vector3)
+                    distance = Vector3.Distance((Vector3)current, _pendingDeployment.Position);
+                markers.Add(new WorldMarker
+                {
+                    Key = "deployment:" + handle,
+                    Kind = _pendingDeployment.Action == 1 ? MineDeploymentMarker : DecoyDeploymentMarker,
+                    Position = _pendingDeployment.Position,
+                    Remaining = Finite(distance) ? Math.Max(0f, distance) : 0f
+                });
+            }
+            return markers;
         }
 
         private static string HistoryBody(List<EventEntry> events)
@@ -336,7 +420,7 @@ namespace IFZ.ModPack
         internal static void WriteColonyTail(NetWriter writer, string owner)
         {
             ColonyView view = CaptureColony(owner); FactionSection s = view.Rules;
-            writer.U8(1).F32(s.ConcedeGain).F32(s.RefuseLoss).F32(s.SuppressLoss).F32(s.RecoveryPerDay)
+            writer.U8(2).F32(s.ConcedeGain).F32(s.RefuseLoss).F32(s.SuppressLoss).F32(s.RecoveryPerDay)
                 .F32(s.StrikeThreshold).F32(s.StrikeEfficiency).F32(s.HighLoyaltyThreshold).F32(s.HighLoyaltyBonus)
                 .F32(s.SoldierRefusalChance).F32(view.ColdUntil).F32(view.QuietUntil);
             foreach (string section in view.Sections) writer.Text(Bound(section, 3072));
@@ -347,13 +431,18 @@ namespace IFZ.ModPack
             writer.U8((byte)view.History.Count);
             foreach (EventEntry entry in view.History)
                 writer.I32(entry.Id).I32(entry.Day).F32(entry.Until).Text(entry.Title).Text(entry.Body).Bool(entry.Notify);
+            writer.U8((byte)view.Markers.Count);
+            foreach (WorldMarker marker in view.Markers)
+                writer.Text(marker.Key).U8(marker.Kind).F32(marker.Position.x).F32(marker.Position.y)
+                    .F32(marker.Position.z).F32(marker.Remaining);
         }
 
         internal static bool ReadColonyTail(NetReader reader, FactionSection rules, out ColonyView view)
         {
             view = null;
             if (!reader.HasMore()) return true;
-            if (reader.U8() != 1) return false;
+            byte schema = reader.U8();
+            if (schema != 1 && schema != 2) return false;
             var candidate = new ColonyView { Rules = rules };
             rules.ConcedeGain = reader.F32(); rules.RefuseLoss = reader.F32(); rules.SuppressLoss = reader.F32();
             rules.RecoveryPerDay = reader.F32(); rules.StrikeThreshold = reader.F32(); rules.StrikeEfficiency = reader.F32();
@@ -390,6 +479,26 @@ namespace IFZ.ModPack
                     || entry.Title.Length == 0 || entry.Title.Length > 96 || entry.Body.Length == 0 || entry.Body.Length > 768) return false;
                 candidate.History.Add(entry); previous = entry.Id;
             }
+            if (schema >= 2)
+            {
+                int markers = reader.U8();
+                if (markers > MaxWorldMarkers) return false;
+                var keys = new HashSet<string>(System.StringComparer.Ordinal);
+                for (int i = 0; i < markers; i++)
+                {
+                    var marker = new WorldMarker
+                    {
+                        Key = reader.Text(), Kind = reader.U8(),
+                        Position = new Vector3(reader.F32(), reader.F32(), reader.F32()),
+                        Remaining = reader.F32()
+                    };
+                    if (string.IsNullOrEmpty(marker.Key) || marker.Key.Length > 96 || !keys.Add(marker.Key)
+                        || marker.Kind < MineMarker || marker.Kind > DecoyDeploymentMarker
+                        || !Finite(marker.Position.x) || !Finite(marker.Position.y) || !Finite(marker.Position.z)
+                        || !Finite(marker.Remaining) || marker.Remaining < 0f) return false;
+                    candidate.Markers.Add(marker);
+                }
+            }
             view = candidate;
             return !reader.HasMore();
         }
@@ -398,6 +507,7 @@ namespace IFZ.ModPack
         {
             int previous = _remote != null && _remoteOwner == owner ? (_remote.History.Count > 0 ? _remote.History[0].Id : 0) : -1;
             _remote = view; _remoteOwner = owner;
+            GameplayWorldMarkers.Sync(view == null ? null : view.Markers);
             if (view == null || previous < 0) return;
             for (int i = view.History.Count - 1; i >= 0; i--)
                 if (view.History[i].Id > previous && view.History[i].Notify) ShowNotice(view.History[i].Title, view.History[i].Body);
@@ -474,15 +584,73 @@ namespace IFZ.ModPack
                     : view.DecoyCost.ToString("0.##") + " 弹药/小时";
                 string mines = !view.MineAvailable ? "未启用" : view.MinesRemaining == 0 ? "已达上限"
                     : view.MineCost.ToString("0.##") + " 弹药，余 " + view.MinesRemaining + " 枚";
-                return "诱饵：" + decoy + "\n布雷：" + mines;
+                string pending = DeploymentLine(target, view, handle);
+                return "诱饵：" + decoy + "\n布雷：" + mines
+                    + (pending.Length == 0 ? "" : "\n" + pending);
             }
             string decoyStatus = !view.DecoyAvailable ? "未启用" : thisDecoy ? "本队正在执行，" + Remaining(view.DecoyUntil)
                 : view.DecoyActive ? "已有其他小队正在执行" : view.DecoyCooldown > 0f ? "冷却还剩 " + view.DecoyCooldown.ToString("0.0") + " 游戏小时" : "本队尚未执行";
+            string deployment = DeploymentLine(target, view, handle);
             return TargetName(target) + "\n诱饵：" + decoyStatus + "。每游戏小时 " + view.DecoyCost.ToString("0.##")
                 + " 弹药，最多 " + view.DecoyDuration.ToString("0.#") + " 游戏小时，作用半径 " + view.DecoyRadius.ToString("0.#")
                 + " 米；开始时预付至多一小时，最后不足一小时按比例结算。\n布雷：" + (view.MineAvailable ? "可用" : "未启用")
                 + "；每枚 " + view.MineCost.ToString("0.##") + " 弹药，布防需 " + view.MineArm.ToString("0.#")
-                + " 游戏秒，地图选点放置。全局还可布置 " + view.MinesRemaining + " 枚。";
+                + " 游戏秒，地图选点放置。全局还可布置 " + view.MinesRemaining + " 枚。"
+                + (deployment.Length == 0 ? "" : "\n" + deployment);
+        }
+
+        private static string DeploymentLine(object target, ColonyView view, int handle)
+        {
+            if (NetPatches.WorldAuthority)
+            {
+                PendingDeployment pending = _pendingDeployment;
+                if (pending == null || !ReferenceEquals(pending.Squad, target)) return "";
+                float remaining = 0f;
+                object current = GameBridge.Member(pending.Squad, "Position");
+                if (current is Vector3)
+                    remaining = Vector3.Distance((Vector3)current, pending.Position);
+                return "正在前往" + (pending.Action == 1 ? "布雷" : "诱饵") + "点（"
+                    + pending.Position.x.ToString("0.0") + ", " + pending.Position.z.ToString("0.0")
+                    + "）" + (Finite(remaining) ? "，剩余 " + remaining.ToString("0")
+                        + " 米" : "") + "；抵达前不扣弹药";
+            }
+            if (view == null || handle <= 0) return "";
+            for (int i = 0; i < view.Markers.Count; i++)
+            {
+                WorldMarker marker = view.Markers[i];
+                if ((marker.Kind != MineDeploymentMarker && marker.Kind != DecoyDeploymentMarker)
+                    || marker.Key != "deployment:" + handle) continue;
+                return "正在前往" + (marker.Kind == MineDeploymentMarker ? "布雷" : "诱饵") + "点（"
+                    + marker.Position.x.ToString("0.0") + ", " + marker.Position.z.ToString("0.0")
+                    + "）" + (marker.Remaining > 0f ? "，剩余 " + marker.Remaining.ToString("0")
+                        + " 米" : "") + "；抵达前不扣弹药";
+            }
+            return "";
+        }
+
+        internal static int DeploymentState(object target)
+        {
+            if (target == null) return DeploymentNone;
+            if (NetPatches.WorldAuthority)
+            {
+                PendingDeployment pending = _pendingDeployment;
+                if (pending == null) return DeploymentNone;
+                if (!ReferenceEquals(pending.Squad, target)) return DeploymentOther;
+                return pending.Action == 1 ? DeploymentMine : DeploymentDecoy;
+            }
+            ColonyView view = _remote;
+            if (view == null) return DeploymentNone;
+            int handle = NetGroups.HandleOf(target);
+            bool other = false;
+            for (int i = 0; i < view.Markers.Count; i++)
+            {
+                WorldMarker marker = view.Markers[i];
+                if (marker.Kind != MineDeploymentMarker && marker.Kind != DecoyDeploymentMarker) continue;
+                if (handle > 0 && marker.Key == "deployment:" + handle)
+                    return marker.Kind == MineDeploymentMarker ? DeploymentMine : DeploymentDecoy;
+                other = true;
+            }
+            return other ? DeploymentOther : DeploymentNone;
         }
 
         public static string PersonSummary(object person)
@@ -971,40 +1139,217 @@ namespace IFZ.ModPack
                 refusal = "只能操作自己当前拥有的小队。";
             else if (!GameplayPlacementMap.Contains(position))
                 refusal = "放置位置超出地图范围。";
-            else if (action == 1)
+            else if (action > 1) refusal = "未知的地图放置操作。";
+            else if (_pendingDeployment != null) refusal = "已有小队正在前往放置点，请先取消或等待抵达。";
+            else refusal = ValidateDeployment(owner, target, action);
+            if (refusal != null)
             {
-                if (!MinefieldPatches.Applied) refusal = "布雷未启用。";
-                else
+                FinishAction(owner, action == 1 ? "布雷结果" : "诱饵结果", refusal);
+                return refusal;
+            }
+
+            object currentPosition = GameBridge.Member(target, "Position");
+            if (!(currentPosition is Vector3))
+            {
+                refusal = "无法取得小队当前位置，放置未执行。";
+                FinishAction(owner, action == 1 ? "布雷结果" : "诱饵结果", refusal);
+                return refusal;
+            }
+
+            Vector3 from = (Vector3)currentPosition;
+            float distance = Vector3.Distance(from, position);
+            if (distance <= DeploymentArrivalMeters)
+                return CompleteDeployment(owner, target, action, position);
+
+            Func<object, Vector3, string> move = DeploymentMove;
+            if (move == null)
+                refusal = "小队移动接口尚未就绪，放置未执行。";
+            else
+            {
+                try { refusal = move(target, position); }
+                catch (Exception e) { refusal = "小队移动失败：" + (e.InnerException ?? e).Message; }
+            }
+            if (!string.IsNullOrEmpty(refusal))
+            {
+                FinishAction(owner, action == 1 ? "布雷结果" : "诱饵结果", refusal);
+                return refusal;
+            }
+
+            _pendingDeployment = new PendingDeployment
+            {
+                Squad = target,
+                Owner = owner,
+                Action = action,
+                Position = position,
+                Timeout = Math.Min(600f, DeploymentTimeoutSeconds + distance / 1.5f)
+            };
+            LastActionResult = TargetName(target) + "正在前往放置点（"
+                + position.x.ToString("0.0") + ", " + position.z.ToString("0.0")
+                + "）；抵达后自动" + (action == 1 ? "布雷。" : "布置诱饵。");
+            FinishAction(owner, action == 1 ? "布雷结果" : "诱饵结果", null);
+            return null;
+        }
+
+        internal static string CancelSquadPlacement(string owner, object target)
+        {
+            if (GameplayPersistence.NativeSaveInProgress)
+            {
+                const string saveRefusal = "房主正在存档，暂时不能改变世界状态。";
+                NetMenus.ActionFailed = true;
+                ModPackHud.SetStatus(saveRefusal, 8f);
+                return saveRefusal;
+            }
+            PendingDeployment pending = _pendingDeployment;
+            if (pending == null)
+            {
+                const string missing = "当前没有正在前往的放置任务。";
+                LastActionResult = missing;
+                FinishAction(owner, "放置结果", missing);
+                return missing;
+            }
+            if (pending.Owner != owner || !ReferenceEquals(pending.Squad, target))
+            {
+                const string other = "这项放置任务属于另一支小队，不能从这里取消。";
+                LastActionResult = other;
+                FinishAction(owner, "放置结果", other);
+                return other;
+            }
+            if (!GameBridge.Alive(target) || EmptySquad(target))
+            {
+                _pendingDeployment = null;
+                const string gone = "小队已失效或已无成员，放置已取消。";
+                LastActionResult = gone;
+                FinishAction(owner, pending.Action == 1 ? "布雷结果" : "诱饵结果", gone);
+                return gone;
+            }
+
+            Func<object, string> stop = DeploymentStop;
+            string refusal;
+            try { refusal = stop == null ? "小队停止接口尚未就绪，暂时不能取消。" : stop(target); }
+            catch (Exception e) { refusal = "小队停止失败：" + (e.InnerException ?? e).Message; }
+            if (!string.IsNullOrEmpty(refusal))
+            {
+                LastActionResult = refusal;
+                FinishAction(owner, pending.Action == 1 ? "布雷结果" : "诱饵结果", refusal);
+                return refusal;
+            }
+
+            _pendingDeployment = null;
+            LastActionResult = TargetName(target) + "已取消前往"
+                + (pending.Action == 1 ? "布雷" : "诱饵") + "点，未消耗弹药。";
+            FinishAction(owner, pending.Action == 1 ? "布雷结果" : "诱饵结果", null);
+            return null;
+        }
+
+        internal static void ReplacementOrderGiven(object target)
+        {
+            PendingDeployment pending = _pendingDeployment;
+            if (!NetPatches.WorldAuthority || pending == null || !ReferenceEquals(pending.Squad, target)) return;
+            _pendingDeployment = null;
+            string reason = TargetName(target) + "接到了新的小队指令，已自动取消前往"
+                + (pending.Action == 1 ? "布雷" : "诱饵") + "点，未消耗弹药。";
+            LastActionResult = reason;
+            Record(pending.Owner, pending.Action == 1 ? "布雷结果" : "诱饵结果", reason, 0f, true);
+        }
+
+        private static string ValidateDeployment(string owner, object target, byte action)
+        {
+            float ammo = GameplayColonies.Resource(owner, "res_ammo");
+            if (ammo < 0f) return "无法读取所属殖民地弹药，放置未执行。";
+            if (action == 1)
+            {
+                if (!MinefieldPatches.Applied) return "布雷未启用。";
+                if (MinefieldControl.Mines.Count >= MinefieldControl.MaxMines) return "地雷已经布满了。";
+                if (ammo < MinefieldControl.CostAmmo) return "弹药不够布雷。";
+                return null;
+            }
+
+            DecoySection settings = DecoyPatches.Settings;
+            if (!DecoyPatches.CanUse(settings)) return "诱饵当前不可用。";
+            if (DecoyControl.Active) return "已有一个诱饵在运作，请先取消当前诱饵。";
+            if (DecoyControl.CooldownHoursRemaining > 0f) return "诱饵仍在冷却，暂时不能开始。";
+            float prepaid = Math.Min(1f, settings.DurationHours) * Math.Max(0f, settings.AmmoPerHour);
+            if (settings.DurationHours <= 0f || !Finite(prepaid) || ammo < prepaid) return "弹药不足，无法启用诱饵。";
+            return null;
+        }
+
+        private static string CompleteDeployment(string owner, object target, byte action, Vector3 position)
+        {
+            string refusal;
+            if (!GameBridge.Alive(target) || EmptySquad(target))
+                refusal = "小队已失效或已无成员，放置已取消。";
+            else if (NetPatches.SessionActive && NetCoop.OwnerOfGroup(target) != owner)
+                refusal = "小队控制权已变化，放置已取消。";
+            else
+            {
+                refusal = ValidateDeployment(owner, target, action);
+                if (refusal == null && action == 1)
                 {
                     refusal = MinefieldControl.TryPlace(position, GameBridge.Now,
                         amount => GameplayColonies.Consume(owner, "res_ammo", amount));
                     if (refusal == null)
-                        LastActionResult = TargetName(target) + "已在地图坐标（"
-                            + position.x.ToString("0.0") + ", " + position.z.ToString("0.0")
-                            + "）布置地雷；消耗 " + MinefieldControl.CostAmmo.ToString("0.##")
-                            + " 弹药，" + MinefieldControl.ArmSeconds.ToString("0.#")
-                            + " 游戏秒后布防。";
+                        LastActionResult = TargetName(target) + "已在放置点布置地雷；消耗 "
+                            + MinefieldControl.CostAmmo.ToString("0.##") + " 弹药，"
+                            + MinefieldControl.ArmSeconds.ToString("0.#") + " 游戏秒后完成布防。";
                 }
-            }
-            else if (action == 0)
-            {
-                DecoySection settings = DecoyPatches.Settings;
-                if (!DecoyPatches.CanUse(settings)) refusal = "诱饵当前不可用。";
-                else if (DecoyControl.Active) refusal = "已有一个诱饵在运作，请先取消当前诱饵。";
-                else
+                else if (refusal == null)
                 {
+                    DecoySection settings = DecoyPatches.Settings;
                     refusal = DecoyPatches.TryStartAt(target, owner, position, settings, GameBridge.Now,
                         GameplayColonies.Resource(owner, "res_ammo"),
                         amount => GameplayColonies.Consume(owner, "res_ammo", amount));
                     if (refusal == null)
-                        LastActionResult = "已在地图坐标（" + position.x.ToString("0.0") + ", "
-                            + position.z.ToString("0.0") + "）放置诱饵，最多持续 "
+                        LastActionResult = "小队已抵达放置点，诱饵已启用，最多持续 "
                             + DecoyControl.HoursLeft.ToString("0.#") + " 游戏小时。";
                 }
             }
-            else refusal = "未知的地图放置操作。";
-            FinishAction(owner, action == 1 ? "布雷结果" : "诱饵结果", refusal);
-            return refusal;
+            if (refusal != null)
+            {
+                FinishAction(owner, action == 1 ? "布雷结果" : "诱饵结果", refusal);
+                return refusal;
+            }
+            Record(owner, action == 1 ? "布雷完成" : "诱饵完成", LastActionResult, 0f, true);
+            return null;
+        }
+
+        private static void TickDeployment(float deltaTime)
+        {
+            PendingDeployment pending = _pendingDeployment;
+            if (pending == null) return;
+            if (!NetPatches.WorldAuthority)
+            {
+                _pendingDeployment = null;
+                return;
+            }
+            if (GameplayPersistence.NativeSaveInProgress) return;
+            pending.Elapsed += GameBridge.Paused ? 0f : Math.Max(0f, deltaTime);
+            if (!GameBridge.Alive(pending.Squad) || EmptySquad(pending.Squad))
+            {
+                _pendingDeployment = null;
+                FailDeployment(pending, "小队已失效或已无成员，放置已取消。");
+                return;
+            }
+            object current = GameBridge.Member(pending.Squad, "Position");
+            if (current is Vector3 && Vector3.Distance((Vector3)current, pending.Position) <= DeploymentArrivalMeters)
+            {
+                _pendingDeployment = null;
+                CompleteDeployment(pending.Owner, pending.Squad, pending.Action, pending.Position);
+                return;
+            }
+            if (pending.Elapsed >= pending.Timeout)
+            {
+                _pendingDeployment = null;
+                FailDeployment(pending, "小队未能抵达放置点，放置已取消，未消耗弹药。");
+            }
+        }
+
+        private static void FailDeployment(PendingDeployment pending, string reason)
+        {
+            LastActionResult = reason;
+            string title = pending.Action == 1 ? "布雷结果" : "诱饵结果";
+            Record(pending.Owner, title, reason, 0f, true);
+            if (pending.Owner == GameplayColonies.LocalOwner)
+                ModPackHud.SetStatus(title + "：" + reason, 8f);
         }
 
         public static string ExecuteRepair(string owner)
@@ -1017,9 +1362,23 @@ namespace IFZ.ModPack
             }
             LastActionResult = null;
             string refusal = BaseDamagePatches.RepairFor(owner);
-            if (refusal == null) LastActionResult = BaseDamagePatches.LastRepairBatch > 0
-                ? "已向 " + BaseDamagePatches.LastRepairBatch + " 处建筑发起原生维修。材料与劳工由原生施工系统处理。"
-                : "已检查本殖民地，没有可发起维修的受损建筑。";
+            if (refusal == null)
+            {
+                if (BaseDamagePatches.LastRepairBatch > 0)
+                {
+                    LastActionResult = "已向 " + BaseDamagePatches.LastRepairBatch
+                        + " 处建筑发起原生维修。材料与劳工由原生施工系统处理。";
+                    if (BaseDamagePatches.LastRepairWaiting > 0)
+                        LastActionResult += "另有 " + BaseDamagePatches.LastRepairWaiting + " 处正在维修。";
+                    if (BaseDamagePatches.LastRepairRemaining > 0)
+                        LastActionResult += "仍有 " + BaseDamagePatches.LastRepairRemaining
+                            + " 处暂未启动，可稍后再次维修。";
+                }
+                else if (BaseDamagePatches.LastRepairWaiting > 0)
+                    LastActionResult = "已有 " + BaseDamagePatches.LastRepairWaiting
+                        + " 处建筑正在维修。材料与劳工由原生施工系统处理。";
+                else LastActionResult = "已检查本殖民地，没有可发起维修的受损建筑。";
+            }
             FinishAction(owner, "维修结果", refusal);
             return refusal;
         }
@@ -1029,7 +1388,7 @@ namespace IFZ.ModPack
             if (refusal != null) LastActionResult = refusal;
             RecordActionOutcome(owner, title, LastActionResult);
             if (owner == GameplayColonies.LocalOwner)
-                ModPackHud.SetStatus(LastActionResult, 8f);
+                ModPackHud.SetStatus(title + "：" + LastActionResult, 8f);
         }
 
         internal static string TargetName(object target)

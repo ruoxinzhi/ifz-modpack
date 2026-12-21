@@ -1,5 +1,6 @@
 # ── third-party read-only corpus (regenerable from the game install) ──
 decompiled/
+decompiled-0.26.12.2_14_BETA/
 binaries/
 index/
 # Root-level third-party corpus only. A bare `tools/` also matched modpack/tools/,

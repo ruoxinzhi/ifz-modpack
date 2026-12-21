@@ -10,9 +10,9 @@ internal static class Program
 {
     private static int Main(string[] args)
     {
-        if (args.Length != 1) throw new ArgumentException("pass the repository root");
+        if (args.Length < 1 || args.Length > 2) throw new ArgumentException("pass the repository root and optional managed directory");
         string root = Path.GetFullPath(args[0]);
-        string managed = Path.Combine(root, "binaries", "managed");
+        string managed = args.Length == 2 ? Path.GetFullPath(args[1]) : Path.Combine(root, "binaries", "managed");
         AssemblyLoadContext.Default.Resolving += (context, name) =>
         {
             string path = Path.Combine(managed, name.Name + ".dll");
@@ -30,23 +30,44 @@ internal static class Program
             new[] { "Gameplay.Rebuilding.CustomBuildings.CustomBuildingData", "FilterWaterTag", "CustomWaterRules", "1" },
             new[] { "Gameplay.Rebuilding.Walls.WallConstructor", "IsValid", "WallRules", "4" }
         };
+        int verifiedCases = 0;
         foreach (string[] sample in cases)
         {
-            MethodInfo native = game.GetType(sample[0], true).GetMethod(sample[1],
-                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            List<CodeInstruction> original = PatchProcessor.GetOriginalInstructions(native, out var generator);
+            Type nativeType = game.GetType(sample[0], true);
+            MethodInfo[] candidates = nativeType.GetMethods(
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly)
+                .Where(method => method.Name == sample[1]).ToArray();
+            if (candidates.Length == 0 && sample[0] == "Gameplay.Rebuilding.Farmlands.AreaStructure")
+            {
+                Console.WriteLine("PASS " + sample[0] + "." + sample[1] + " removed; current game no longer imposes the old road override");
+                continue;
+            }
             MethodInfo patch = gates.GetMethod(sample[2], BindingFlags.Static | BindingFlags.NonPublic);
-            object[] arguments = sample[2] == "SpacingRules" ? new object[] { original, native } : new object[] { original };
-            var transformed = ((IEnumerable<CodeInstruction>)patch.Invoke(null, arguments)).ToList();
             int expected = int.Parse(sample[3]);
-            if (transformed.Count - original.Count != expected) throw new InvalidDataException("unexpected inserted instruction count");
-            int index = 0;
-            foreach (CodeInstruction instruction in transformed)
-                if (index < original.Count && ReferenceEquals(instruction, original[index])) index++;
-            if (index != original.Count) throw new InvalidDataException("native instructions, labels or exception regions were replaced");
-            Console.WriteLine("PASS " + sample[0] + "." + sample[1] + " native=" + original.Count + " inserted=" + expected);
+            Exception last = null;
+            bool accepted = false;
+            foreach (MethodInfo native in candidates)
+            {
+                try
+                {
+                    List<CodeInstruction> original = PatchProcessor.GetOriginalInstructions(native, out _);
+                    object[] arguments = sample[2] == "SpacingRules" ? new object[] { original, native } : new object[] { original };
+                    var transformed = ((IEnumerable<CodeInstruction>)patch.Invoke(null, arguments)).ToList();
+                    if (transformed.Count - original.Count != expected) continue;
+                    int index = 0;
+                    foreach (CodeInstruction instruction in transformed)
+                        if (index < original.Count && ReferenceEquals(instruction, original[index])) index++;
+                    if (index != original.Count) throw new InvalidDataException("native instructions, labels or exception regions were replaced");
+                    Console.WriteLine("PASS " + sample[0] + "." + sample[1] + " native=" + original.Count + " inserted=" + expected);
+                    accepted = true;
+                    verifiedCases++;
+                    break;
+                }
+                catch (Exception error) { last = error; }
+            }
+            if (!accepted) throw new InvalidDataException("no compatible native overload for " + sample[0] + "." + sample[1], last);
         }
-        Console.WriteLine("PASS native build IL: 7 consumers, all native instructions retained");
+        Console.WriteLine("PASS native build IL: " + verifiedCases + " consumers, all native instructions retained");
         Type npc = game.GetType("NpcZoneController", true);
         MethodInfo factory = npc.GetMethod("MeasurePlaceForFarm", BindingFlags.Instance | BindingFlags.NonPublic);
         Type structure = game.GetType("Gameplay.Rebuilding.ValidatableStructure", true);
@@ -121,6 +142,7 @@ internal static class Program
         VehicleNativeContracts.Verify(game);
         AreaNativeContracts.Verify(game);
         PopulationNativeContracts.Verify(game);
+        if (game.GetType("PowerGridsController", false) != null) PowerNativeContracts.Verify(game);
         VerifyPresentationHooks(game, mod);
         return 0;
     }
@@ -286,13 +308,14 @@ internal static class Program
         MethodInfo movingUpdate = movingValues.GetMethod("CustomUpdate");
         FieldInfo callbacks = movingValues.GetField("OnPositionChanged");
         List<CodeInstruction> awake = PatchProcessor.GetOriginalInstructions(movement.GetMethod("Awake", instance), out _);
+        bool nodeCallback = awake.Any(i => i.operand is MethodInfo m && m.Name == "UpdateNodeTag");
+        bool expeditionCallback = awake.Any(i => i.operand is MethodInfo m && m.Name == "UpdateIsOnExpedition");
+        bool groundCallback = awake.Any(i => i.operand is MethodInfo m && m.Name == "UpdateIsOnGround");
         if (callbacks == null || movingUpdate == null
             || perf.GetMethod("NativeCadenceRequirement", hooks).Invoke(null, new object[] { movingUpdate }) == null
-            || !awake.Any(i => i.operand is MethodInfo m && m.Name == "UpdateNodeTag")
-            || !awake.Any(i => i.operand is MethodInfo m && m.Name == "UpdateIsOnExpedition")
-            || !awake.Any(i => i.operand is MethodInfo m && m.Name == "UpdateIsOnGround"))
+            || nodeCallback != expeditionCallback || !groundCallback)
             throw new InvalidDataException("movement state callbacks are not protected from presentation throttling");
         Console.WriteLine("PASS native performance: work refresh precedes leaf Repath; 3 forced boundaries, exception-safe scopes and ecological movement consumer verified");
-        Console.WriteLine("PASS native movement: position refresh owns navigation, expedition and ground-state callbacks; old configs cannot skip it");
+        Console.WriteLine("PASS native movement: position refresh and its supported navigation/ground callbacks cannot be skipped by old throttle configs");
     }
 }

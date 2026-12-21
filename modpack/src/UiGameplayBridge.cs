@@ -28,6 +28,8 @@ namespace IFZ.ModPack
             NativeGameplayModule.Apply();
             NativeGameplayModule.SquadSummary = GameplayPresentation.SquadSummary;
             NativeGameplayModule.SquadPreview = GameplayPresentation.SquadPreview;
+            NativeGameplayModule.DeploymentState = GameplayPresentation.DeploymentState;
+            NativeGameplayModule.CancelDeployment = NetPatches.SubmitGameplayPlacementCancel;
             NativeGameplayModule.OpenColony = NetMenus.OpenColony;
             NativeGameplayModule.Repair = NetMenus.RepairColony;
             NativeGameplayModule.CanSubmit = () => (NetPatches.WorldAuthority || NetPatches.GuestCommandsReady)
@@ -75,6 +77,9 @@ namespace IFZ.ModPack
             NetMenus.ReceiveMessage(title, body, "notice", "");
             NetMenus.ShowRoomFeedback(body, 8f);
             NativeMessageEntry.ShowNotice(title, body);
+            if (title == "布雷结果" || title == "布雷完成"
+                || title == "诱饵结果" || title == "诱饵完成" || title == "训练完成")
+                ModPackHud.SetStatus(title + "：" + body, 10f);
         }
 
         private static void ReceiveRoomEvent(NetEvents.Item item)
