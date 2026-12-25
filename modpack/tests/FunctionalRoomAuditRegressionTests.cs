@@ -270,7 +270,17 @@ internal static class FunctionalRoomAuditRegressionTests
                 check("Transport capacity: abandoned and distant vehicles do not grant a truck load",
                     NetTrade.VehiclesNear(0f, 0f, 150f) == 0 && NetTrade.CapacityFor("p1") == 150f,
                     "native Vector3 coordinates are fields");
-                vehicles.Vehicles.Add(new TransportVehicle { Owner = new object(), Position = new UnityEngine.Vector3(150f, 0f, 0f) });
+                object foreignVehicleOwner = new object();
+                NetCoop.BindSquad(NetHost.HandleOf(foreignVehicleOwner), "p2");
+                vehicles.Vehicles.Add(new TransportVehicle { Owner = foreignVehicleOwner, Position = new UnityEngine.Vector3(150f, 0f, 0f) });
+                check("Transport capacity: another player's vehicle does not grant this player a truck load",
+                    NetTrade.VehiclesNear(0f, 0f, 150f) == 1 && NetTrade.CapacityFor("p1") == 150f,
+                    "near=" + NetTrade.VehiclesNear(0f, 0f, 150f)
+                        + " capacity=" + NetTrade.CapacityFor("p1"));
+                vehicles.Vehicles.RemoveAt(vehicles.Vehicles.Count - 1);
+                object ownVehicleOwner = new object();
+                NetCoop.BindSquad(NetHost.HandleOf(ownVehicleOwner), "p1");
+                vehicles.Vehicles.Add(new TransportVehicle { Owner = ownVehicleOwner, Position = new UnityEngine.Vector3(150f, 0f, 0f) });
                 string pending;
                 string proposal = NetTradeConsent.Request("p1", "p2", "res_food_rations", 500f, "res_ammo", 500f, 0, out pending);
                 vehicles.Vehicles.RemoveAt(vehicles.Vehicles.Count - 1);
@@ -278,7 +288,9 @@ internal static class FunctionalRoomAuditRegressionTests
                 check("Transport capacity: losing the available truck after proposal prevents acceptance and debit",
                     proposal == null && changedCapacity != null && orders == 0 && NetTrade.Count == 0
                         && purse.Container.GetResourceQuantity(ResourceID.res_food_rations) == 1000f, "refusal=" + changedCapacity);
-                vehicles.Vehicles.Add(new TransportVehicle { Owner = new object(), Position = new UnityEngine.Vector3(150f, 0f, 0f) });
+                object replacementVehicleOwner = new object();
+                NetCoop.BindSquad(NetHost.HandleOf(replacementVehicleOwner), "p1");
+                vehicles.Vehicles.Add(new TransportVehicle { Owner = replacementVehicleOwner, Position = new UnityEngine.Vector3(150f, 0f, 0f) });
                 accepted = AcceptedTransport(500f, "res_ammo", 500f);
                 check("Transport capacity: a vehicle at the garage boundary enables both truck legs",
                     NetTrade.VehiclesNear(0f, 0f, 150f) == 1 && NetTrade.CapacityFor("p1") == 500f

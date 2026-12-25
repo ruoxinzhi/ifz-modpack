@@ -255,11 +255,9 @@ namespace IFZ.ModPack
                 else summary = SquadPreview == null ? Summary(module) : SquadPreview(module.Target);
                 if (ready)
                 {
-                    if (deployment == GameplayPresentation.DeploymentOther)
-                        summary += "\n已有小队正在前往放置点，抵达或取消后可继续。";
-                    else if ((deployment == GameplayPresentation.DeploymentDecoy
-                              || deployment == GameplayPresentation.DeploymentMine)
-                             && summary.IndexOf("正在前往", StringComparison.Ordinal) < 0)
+                    if ((deployment == GameplayPresentation.DeploymentDecoy
+                         || deployment == GameplayPresentation.DeploymentMine)
+                        && summary.IndexOf("正在前往", StringComparison.Ordinal) < 0)
                         summary += "\n正在前往" + (deployment == GameplayPresentation.DeploymentMine ? "布雷" : "诱饵")
                             + "点；抵达前不扣弹药。";
                 }

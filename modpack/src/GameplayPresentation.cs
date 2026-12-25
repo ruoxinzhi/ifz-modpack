@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Text;
@@ -12,9 +13,10 @@ namespace IFZ.ModPack
     {
         private const string HarmonyId = "ifz.modpack.gameplaypresentation";
         private const int HistoryLimit = 40, PersonLimit = 64;
-        private const int MaxWorldMarkers = MinefieldControl.MaxMines + 2;
+        internal const int MaxPendingDeployments = NetPeerRegistry.MaxPeers * 4;
+        internal const int MaxWorldMarkers = MinefieldControl.MaxMines + MaxPendingDeployments + 1;
         private const float DeploymentArrivalMeters = 8f, DeploymentTimeoutSeconds = 120f;
-        internal const int DeploymentNone = 0, DeploymentDecoy = 1, DeploymentMine = 2, DeploymentOther = 3;
+        internal const int DeploymentNone = 0, DeploymentDecoy = 1, DeploymentMine = 2;
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
         private static ModPackConfig _config;
         private static int _nextEvent;
@@ -41,7 +43,7 @@ namespace IFZ.ModPack
             internal Vector3 Position;
             internal float Elapsed, Timeout;
         }
-        private static PendingDeployment _pendingDeployment;
+        private static readonly List<PendingDeployment> PendingDeployments = new List<PendingDeployment>();
 
         internal const byte MineMarker = 1, DecoyMarker = 2,
             MineDeploymentMarker = 3, DecoyDeploymentMarker = 4;
@@ -195,7 +197,7 @@ namespace IFZ.ModPack
         public static void ResetSession()
         {
             History.Clear(); _nextEvent = 0; LastActionResult = null;
-            _pendingDeployment = null;
+            PendingDeployments.Clear();
             GameplayWorldMarkers.Reset();
             NetGameplay.Disconnect();
         }
@@ -377,21 +379,22 @@ namespace IFZ.ModPack
                     Position = DecoyControl.Position,
                     Remaining = DecoyControl.HoursLeft * GameBridge.HourSeconds
                 });
-            if (_pendingDeployment != null)
+            for (int i = 0; i < PendingDeployments.Count; i++)
             {
+                PendingDeployment pending = PendingDeployments[i];
                 int handle;
-                if (!NetHost.TryHandleOf(_pendingDeployment.Squad, out handle))
-                    handle = NetPatches.WorldAuthority ? NetHost.HandleOf(_pendingDeployment.Squad)
-                        : NetGroups.HandleOf(_pendingDeployment.Squad);
+                if (!NetHost.TryHandleOf(pending.Squad, out handle))
+                    handle = NetPatches.WorldAuthority ? NetHost.HandleOf(pending.Squad)
+                        : NetGroups.HandleOf(pending.Squad);
                 float distance = 0f;
-                object current = GameBridge.Member(_pendingDeployment.Squad, "Position");
+                object current = GameBridge.Member(pending.Squad, "Position");
                 if (current is Vector3)
-                    distance = Vector3.Distance((Vector3)current, _pendingDeployment.Position);
+                    distance = Vector3.Distance((Vector3)current, pending.Position);
                 markers.Add(new WorldMarker
                 {
                     Key = "deployment:" + handle,
-                    Kind = _pendingDeployment.Action == 1 ? MineDeploymentMarker : DecoyDeploymentMarker,
-                    Position = _pendingDeployment.Position,
+                    Kind = pending.Action == 1 ? MineDeploymentMarker : DecoyDeploymentMarker,
+                    Position = pending.Position,
                     Remaining = Finite(distance) ? Math.Max(0f, distance) : 0f
                 });
             }
@@ -603,8 +606,8 @@ namespace IFZ.ModPack
         {
             if (NetPatches.WorldAuthority)
             {
-                PendingDeployment pending = _pendingDeployment;
-                if (pending == null || !ReferenceEquals(pending.Squad, target)) return "";
+                PendingDeployment pending = FindPendingDeployment(target);
+                if (pending == null) return "";
                 float remaining = 0f;
                 object current = GameBridge.Member(pending.Squad, "Position");
                 if (current is Vector3)
@@ -633,24 +636,21 @@ namespace IFZ.ModPack
             if (target == null) return DeploymentNone;
             if (NetPatches.WorldAuthority)
             {
-                PendingDeployment pending = _pendingDeployment;
+                PendingDeployment pending = FindPendingDeployment(target);
                 if (pending == null) return DeploymentNone;
-                if (!ReferenceEquals(pending.Squad, target)) return DeploymentOther;
                 return pending.Action == 1 ? DeploymentMine : DeploymentDecoy;
             }
             ColonyView view = _remote;
             if (view == null) return DeploymentNone;
             int handle = NetGroups.HandleOf(target);
-            bool other = false;
             for (int i = 0; i < view.Markers.Count; i++)
             {
                 WorldMarker marker = view.Markers[i];
                 if (marker.Kind != MineDeploymentMarker && marker.Kind != DecoyDeploymentMarker) continue;
                 if (handle > 0 && marker.Key == "deployment:" + handle)
                     return marker.Kind == MineDeploymentMarker ? DeploymentMine : DeploymentDecoy;
-                other = true;
             }
-            return other ? DeploymentOther : DeploymentNone;
+            return DeploymentNone;
         }
 
         public static string PersonSummary(object person)
@@ -1140,7 +1140,8 @@ namespace IFZ.ModPack
             else if (!GameplayPlacementMap.Contains(position))
                 refusal = "放置位置超出地图范围。";
             else if (action > 1) refusal = "未知的地图放置操作。";
-            else if (_pendingDeployment != null) refusal = "已有小队正在前往放置点，请先取消或等待抵达。";
+            else if (FindPendingDeployment(target) != null) refusal = "本小队已有正在前往的放置任务，请先取消或等待抵达。";
+            else if (PendingDeployments.Count >= MaxPendingDeployments) refusal = "同时进行的放置任务过多，请先等待部分小队抵达。";
             else refusal = ValidateDeployment(owner, target, action);
             if (refusal != null)
             {
@@ -1175,14 +1176,14 @@ namespace IFZ.ModPack
                 return refusal;
             }
 
-            _pendingDeployment = new PendingDeployment
+            PendingDeployments.Add(new PendingDeployment
             {
                 Squad = target,
                 Owner = owner,
                 Action = action,
                 Position = position,
                 Timeout = Math.Min(600f, DeploymentTimeoutSeconds + distance / 1.5f)
-            };
+            });
             LastActionResult = TargetName(target) + "正在前往放置点（"
                 + position.x.ToString("0.0") + ", " + position.z.ToString("0.0")
                 + "）；抵达后自动" + (action == 1 ? "布雷。" : "布置诱饵。");
@@ -1199,7 +1200,7 @@ namespace IFZ.ModPack
                 ModPackHud.SetStatus(saveRefusal, 8f);
                 return saveRefusal;
             }
-            PendingDeployment pending = _pendingDeployment;
+            PendingDeployment pending = FindPendingDeployment(target);
             if (pending == null)
             {
                 const string missing = "当前没有正在前往的放置任务。";
@@ -1216,7 +1217,7 @@ namespace IFZ.ModPack
             }
             if (!GameBridge.Alive(target) || EmptySquad(target))
             {
-                _pendingDeployment = null;
+                PendingDeployments.Remove(pending);
                 const string gone = "小队已失效或已无成员，放置已取消。";
                 LastActionResult = gone;
                 FinishAction(owner, pending.Action == 1 ? "布雷结果" : "诱饵结果", gone);
@@ -1234,7 +1235,7 @@ namespace IFZ.ModPack
                 return refusal;
             }
 
-            _pendingDeployment = null;
+            PendingDeployments.Remove(pending);
             LastActionResult = TargetName(target) + "已取消前往"
                 + (pending.Action == 1 ? "布雷" : "诱饵") + "点，未消耗弹药。";
             FinishAction(owner, pending.Action == 1 ? "布雷结果" : "诱饵结果", null);
@@ -1243,13 +1244,89 @@ namespace IFZ.ModPack
 
         internal static void ReplacementOrderGiven(object target)
         {
-            PendingDeployment pending = _pendingDeployment;
-            if (!NetPatches.WorldAuthority || pending == null || !ReferenceEquals(pending.Squad, target)) return;
-            _pendingDeployment = null;
+            PendingDeployment pending = FindPendingDeployment(target);
+            if (!NetPatches.WorldAuthority || pending == null) return;
+            PendingDeployments.Remove(pending);
             string reason = TargetName(target) + "接到了新的小队指令，已自动取消前往"
                 + (pending.Action == 1 ? "布雷" : "诱饵") + "点，未消耗弹药。";
             LastActionResult = reason;
             Record(pending.Owner, pending.Action == 1 ? "布雷结果" : "诱饵结果", reason, 0f, true);
+        }
+
+        internal static List<SquadDeploymentProgress> CaptureDeployments()
+        {
+            var saved = new List<SquadDeploymentProgress>();
+            for (int i = 0; i < PendingDeployments.Count; i++)
+            {
+                PendingDeployment pending = PendingDeployments[i];
+                if (!GameBridge.Alive(pending.Squad) || EmptySquad(pending.Squad)
+                    || pending.Elapsed >= pending.Timeout) continue;
+                var entry = new SquadDeploymentProgress
+                {
+                    Owner = pending.Owner,
+                    SquadId = GameBridge.Member(pending.Squad, "Id") as string,
+                    Action = pending.Action,
+                    X = pending.Position.x,
+                    Y = pending.Position.y,
+                    Z = pending.Position.z,
+                    Elapsed = pending.Elapsed,
+                    Timeout = pending.Timeout
+                };
+                var memberIds = new List<string>();
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                IEnumerable members = GameBridge.Member(pending.Squad, "Characters") as IEnumerable;
+                if (members != null)
+                {
+                    foreach (object person in members)
+                    {
+                        string id = GameplayPersistence.CharacterId(person);
+                        if (id != null && seen.Add(id)) memberIds.Add(id);
+                    }
+                }
+                entry.MemberIds = memberIds.ToArray();
+                if (string.IsNullOrEmpty(entry.SquadId) && entry.MemberIds.Length == 0) continue;
+                saved.Add(entry);
+            }
+            return saved;
+        }
+
+        internal static void RestoreDeployments(List<SquadDeploymentProgress> saved,
+            Dictionary<string, object> people, ModPackConfig config)
+        {
+            PendingDeployments.Clear();
+            if (saved == null) return;
+            foreach (SquadDeploymentProgress entry in saved)
+            {
+                if (entry == null || entry.Elapsed >= entry.Timeout) continue;
+                if (entry.Action == 1)
+                {
+                    if (config == null || config.Minefield == null || !config.Minefield.Enabled
+                        || MinefieldControl.Mines.Count >= MinefieldControl.MaxMines) continue;
+                }
+                else if (config == null || config.Decoy == null || !config.Decoy.Enabled
+                    || DecoyControl.Active)
+                    continue;
+
+                object squad = GameplayPersistence.ResolveSavedSquad(
+                    entry.SquadId, entry.MemberIds, people);
+                if (!GameBridge.Alive(squad) || EmptySquad(squad)) continue;
+                bool duplicate = false;
+                for (int i = 0; i < PendingDeployments.Count; i++)
+                    if (ReferenceEquals(PendingDeployments[i].Squad, squad)) { duplicate = true; break; }
+                if (duplicate) continue;
+                string actualOwner = NetCoop.OwnerOfGroup(squad);
+                if (!string.IsNullOrEmpty(actualOwner) && actualOwner != entry.Owner) continue;
+
+                PendingDeployments.Add(new PendingDeployment
+                {
+                    Squad = squad,
+                    Owner = entry.Owner,
+                    Action = entry.Action,
+                    Position = new Vector3(entry.X, entry.Y, entry.Z),
+                    Elapsed = entry.Elapsed,
+                    Timeout = entry.Timeout
+                });
+            }
         }
 
         private static string ValidateDeployment(string owner, object target, byte action)
@@ -1314,33 +1391,56 @@ namespace IFZ.ModPack
 
         private static void TickDeployment(float deltaTime)
         {
-            PendingDeployment pending = _pendingDeployment;
-            if (pending == null) return;
             if (!NetPatches.WorldAuthority)
             {
-                _pendingDeployment = null;
+                PendingDeployments.Clear();
                 return;
             }
             if (GameplayPersistence.NativeSaveInProgress) return;
-            pending.Elapsed += GameBridge.Paused ? 0f : Math.Max(0f, deltaTime);
-            if (!GameBridge.Alive(pending.Squad) || EmptySquad(pending.Squad))
+            for (int i = PendingDeployments.Count - 1; i >= 0; i--)
             {
-                _pendingDeployment = null;
-                FailDeployment(pending, "小队已失效或已无成员，放置已取消。");
-                return;
+                PendingDeployment pending = PendingDeployments[i];
+                pending.Elapsed += GameBridge.Paused ? 0f : Math.Max(0f, deltaTime);
+                if (!GameBridge.Alive(pending.Squad) || EmptySquad(pending.Squad))
+                {
+                    PendingDeployments.RemoveAt(i);
+                    FailDeployment(pending, "小队已失效或已无成员，放置已取消。");
+                    continue;
+                }
+                object current = GameBridge.Member(pending.Squad, "Position");
+                if (current is Vector3 && Vector3.Distance((Vector3)current, pending.Position) <= DeploymentArrivalMeters)
+                {
+                    PendingDeployments.RemoveAt(i);
+                    CompleteDeployment(pending.Owner, pending.Squad, pending.Action, pending.Position);
+                    continue;
+                }
+                if (pending.Elapsed >= pending.Timeout)
+                {
+                    PendingDeployments.RemoveAt(i);
+                    string reason = "小队未能抵达放置点，放置已取消，未消耗弹药。";
+                    Func<object, string> stop = DeploymentStop;
+                    try
+                    {
+                        string stopError = stop == null ? "小队停止接口尚未就绪。"
+                            : stop(pending.Squad);
+                        if (!string.IsNullOrEmpty(stopError))
+                            reason += " " + stopError + " 小队仍在沿原路线移动。";
+                    }
+                    catch (Exception e)
+                    {
+                        reason += " 停止小队失败：" + (e.InnerException ?? e).Message
+                            + "。小队仍在沿原路线移动。";
+                    }
+                    FailDeployment(pending, reason);
+                }
             }
-            object current = GameBridge.Member(pending.Squad, "Position");
-            if (current is Vector3 && Vector3.Distance((Vector3)current, pending.Position) <= DeploymentArrivalMeters)
-            {
-                _pendingDeployment = null;
-                CompleteDeployment(pending.Owner, pending.Squad, pending.Action, pending.Position);
-                return;
-            }
-            if (pending.Elapsed >= pending.Timeout)
-            {
-                _pendingDeployment = null;
-                FailDeployment(pending, "小队未能抵达放置点，放置已取消，未消耗弹药。");
-            }
+        }
+
+        private static PendingDeployment FindPendingDeployment(object target)
+        {
+            for (int i = 0; i < PendingDeployments.Count; i++)
+                if (ReferenceEquals(PendingDeployments[i].Squad, target)) return PendingDeployments[i];
+            return null;
         }
 
         private static void FailDeployment(PendingDeployment pending, string reason)

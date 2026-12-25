@@ -129,6 +129,11 @@ namespace IFZ.ModPack
         /// </summary>
         public static int VehiclesNear(float x, float z, float radius)
         {
+            return VehiclesNear(x, z, radius, null);
+        }
+
+        public static int VehiclesNear(float x, float z, float radius, string owner)
+        {
             try
             {
                 object controller = GameBridge.Resolve("Controllers.VehiclesController");
@@ -140,6 +145,8 @@ namespace IFZ.ModPack
                 {
                     object v = list[i];
                     if (!GameBridge.Alive(v) || GameBridge.Member(v, "Owner") == null) continue;
+                    if (!string.IsNullOrEmpty(owner)
+                        && !string.Equals(NetVehicleRepairs.OwnerOf(v), owner, StringComparison.Ordinal)) continue;
                     object position = GameBridge.Member(v, "Position");
                     if (!(position is UnityEngine.Vector3)) return -1;
                     UnityEngine.Vector3 pos = (UnityEngine.Vector3)position;
@@ -159,7 +166,7 @@ namespace IFZ.ModPack
         {
             NetBases.Base home = NetBases.Of(owner);
             if (home == null) return MaxCargo;
-            int cars = VehiclesNear(home.X, home.Z, GarageRadius);
+            int cars = VehiclesNear(home.X, home.Z, GarageRadius, owner);
             if (cars < 0) return MaxCargo;
             return cars > 0 ? MaxCargo : FootCapacity;
         }

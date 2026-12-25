@@ -31,7 +31,7 @@ namespace IFZ.ModPack
         private static readonly HashSet<string> Seen = new HashSet<string>(StringComparer.Ordinal);
         private static readonly Dictionary<string, Material> Materials =
             new Dictionary<string, Material>(StringComparer.Ordinal);
-        private const int MaximumMarkers = MinefieldControl.MaxMines + 2;
+        private const int MaximumMarkers = GameplayPresentation.MaxWorldMarkers;
 
         internal static List<Marker> Current
         {

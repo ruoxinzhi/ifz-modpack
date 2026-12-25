@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
@@ -12,6 +13,18 @@ internal static class GameplayPersistenceRegressionTests
         public string Id { get; set; }
         public string Fraction { get { return "Player"; } }
         public Gameplay.Units.Health Health { get; } = new Gameplay.Units.Health();
+        public object IGroup { get; set; }
+    }
+
+    private sealed class DecoySquad : Gameplay.Units.Interfaces.IGroup
+    {
+        public string Id { get; set; }
+        public Gameplay.Units.Group PositionSource { get; set; }
+        public List<object> Characters { get; } = new List<object>();
+        public UnityEngine.Vector3 Position
+        {
+            get { return PositionSource == null ? UnityEngine.Vector3.zero : PositionSource.Position; }
+        }
     }
 
     private static Type Persistence
@@ -54,6 +67,12 @@ internal static class GameplayPersistenceRegressionTests
     private static bool Load(string directory, Person person, float now, int day, ModPackConfig config)
     {
         object result = Call("Load", directory, new object[] { person }, now, day, config);
+        return result is bool && (bool)result;
+    }
+
+    private static bool Load(string directory, object[] people, float now, int day, ModPackConfig config)
+    {
+        object result = Call("Load", directory, people, now, day, config);
         return result is bool && (bool)result;
     }
 
@@ -248,7 +267,9 @@ internal static class GameplayPersistenceRegressionTests
                 SpecControl.Tracked == 700 && first != null && first.RangedKills == 1,
                 "只回收死亡和销毁的对象，不能清空仍活着的居民");
 
+            DecoyPersistence(check, root, config);
             MinePersistence(check, root, config);
+            DeploymentPersistence(check, root, config);
         }
         finally
         {
@@ -261,6 +282,147 @@ internal static class GameplayPersistenceRegressionTests
     }
 
     private static float _mineRadius, _mineDamage;
+
+    private static void DeploymentPersistence(Action<string, bool, string> check,
+        string root, ModPackConfig config)
+    {
+        Type pendingType = typeof(GameplayPresentation).GetNestedType(
+            "PendingDeployment", BindingFlags.NonPublic);
+        FieldInfo listField = typeof(GameplayPresentation).GetField(
+            "PendingDeployments", BindingFlags.NonPublic | BindingFlags.Static);
+        const BindingFlags pendingFields = BindingFlags.Instance
+            | BindingFlags.Public | BindingFlags.NonPublic;
+        if (pendingType == null || listField == null)
+        {
+            check("Deployment persistence: pending site state is available", false,
+                "private pending deployment storage was not found");
+            return;
+        }
+        IList pending = listField.GetValue(null) as IList;
+        var original = new List<object>();
+        foreach (object entry in pending) original.Add(entry);
+        try
+        {
+            pending.Clear();
+            var squad = new DecoySquad { Id = "squad-deployment-save" };
+            var member = new Person { Id = "deployment-member-001", IGroup = squad };
+            squad.Characters.Add(member);
+            object queued = Activator.CreateInstance(pendingType, true);
+            pendingType.GetField("Squad", pendingFields).SetValue(queued, squad);
+            pendingType.GetField("Owner", pendingFields).SetValue(queued, "p0");
+            pendingType.GetField("Action", pendingFields).SetValue(queued, (byte)1);
+            pendingType.GetField("Position", pendingFields).SetValue(queued, new UnityEngine.Vector3(40f, 0f, 60f));
+            pendingType.GetField("Elapsed", pendingFields).SetValue(queued, 24f);
+            pendingType.GetField("Timeout", pendingFields).SetValue(queued, 180f);
+            pending.Add(queued);
+
+            string native = Path.Combine(root, "Saves", "deployment-save");
+            string sidecar = Path.Combine(root, "IFZ.ModPack", "Saves", "deployment-save");
+            Call("NativeSavePrefix");
+            Call("NativeSavedPostfix", true, native);
+            pending.Clear();
+
+            var restoredSquad = new DecoySquad { Id = "squad-deployment-save" };
+            var restoredMember = new Person { Id = "deployment-member-001", IGroup = restoredSquad };
+            restoredSquad.Characters.Add(restoredMember);
+            bool loaded = Load(sidecar, new object[] { restoredMember }, 500f, 5, config);
+            List<SquadDeploymentProgress> restored = GameplayPresentation.CaptureDeployments();
+            check("Deployment persistence: a squad keeps traveling to its saved placement site",
+                loaded && restored.Count == 1 && restored[0].Owner == "p0"
+                    && restored[0].Action == 1 && restored[0].SquadId == restoredSquad.Id
+                    && restored[0].MemberIds != null && restored[0].MemberIds.Length == 1
+                    && restored[0].MemberIds[0] == restoredMember.Id
+                    && Math.Abs(restored[0].Elapsed - 24f) < 0.001f
+                    && Math.Abs(restored[0].Timeout - 180f) < 0.001f
+                    && Math.Abs(restored[0].X - 40f) < 0.001f
+                    && Math.Abs(restored[0].Z - 60f) < 0.001f
+                    && GameplayPresentation.DeploymentState(restoredSquad) == GameplayPresentation.DeploymentMine,
+                "loaded=" + loaded + " count=" + restored.Count
+                    + (restored.Count == 0 ? "" : " elapsed=" + restored[0].Elapsed
+                        + " owner=" + restored[0].Owner + " squad=" + restored[0].SquadId));
+        }
+        finally
+        {
+            pending.Clear();
+            foreach (object entry in original) pending.Add(entry);
+        }
+    }
+
+    private static void DecoyPersistence(Action<string, bool, string> check,
+        string root, ModPackConfig config)
+    {
+        var squad = new DecoySquad { Id = "squad-decoy-save" };
+        var person = new Person { Id = "decoy-member-001", IGroup = squad };
+        var secondPerson = new Person { Id = "decoy-member-002", IGroup = squad };
+        squad.Characters.Add(person);
+        squad.Characters.Add(secondPerson);
+        squad.PositionSource = new Gameplay.Units.Group { StubPos = new UnityEngine.Vector3(12f, 0f, 18f) };
+        FieldInfo factory = typeof(DecoyPatches).GetField("GroundTargetFactory",
+            BindingFlags.NonPublic | BindingFlags.Static);
+        FieldInfo destroyer = typeof(DecoyPatches).GetField("GroundTargetDestroyer",
+            BindingFlags.NonPublic | BindingFlags.Static);
+        object oldFactory = factory.GetValue(null), oldDestroyer = destroyer.GetValue(null);
+        try
+        {
+            DecoyPatches.Apply(config);
+            factory.SetValue(null, new Func<UnityEngine.Vector3, object>(delegate { return new object(); }));
+            destroyer.SetValue(null, new Action<object>(delegate { }));
+            int payments = 0;
+            float hourSeconds = GameBridge.HourSeconds > 0f ? GameBridge.HourSeconds : 60f;
+            Controllers.Time.TimeController.GameplayTime = 100f;
+            string started = DecoyControl.TryStart(squad, config.Decoy, 100f, 100f,
+                delegate (float amount) { payments++; return true; });
+            DecoyControl.OnRedirected();
+            DecoyControl.Tick(config.Decoy, 130f, true, delegate { return true; });
+
+            string native = Path.Combine(root, "Saves", "decoy-save");
+            string sidecar = Path.Combine(root, "IFZ.ModPack", "Saves", "decoy-save");
+            Call("NativeSavePrefix");
+            Call("NativeSavedPostfix", true, native);
+            DecoyPatches.ResetSession();
+
+            var restoredSquad = new DecoySquad { Id = "squad-decoy-save" };
+            var restoredPerson = new Person { Id = "decoy-member-001", IGroup = restoredSquad };
+            var otherSquad = new DecoySquad { Id = "squad-decoy-other" };
+            var movedPerson = new Person { Id = "decoy-member-002", IGroup = otherSquad };
+            otherSquad.Characters.Add(movedPerson);
+            restoredSquad.Characters.Add(restoredPerson);
+            object[] restoredPeople = { movedPerson, restoredPerson };
+            bool decoyEnabled = config.Decoy.Enabled;
+            config.Decoy.Enabled = false;
+            bool disabledLoad = Load(sidecar, restoredPeople, 500f, 5, config)
+                && !DecoyControl.Active;
+            config.Decoy.Enabled = decoyEnabled;
+            bool loaded = Load(sidecar, restoredPeople, 500f, 5, config);
+            int paidAfterLoad = payments;
+            DecoyControl.Tick(config.Decoy, 500f, true, delegate { payments++; return true; });
+            bool paidUnchanged = payments == paidAfterLoad;
+            float secondPaymentAt = 500f + hourSeconds - 30f;
+            DecoyControl.Tick(config.Decoy, secondPaymentAt, true,
+                delegate { payments++; return true; });
+            DecoyControl.Tick(config.Decoy, secondPaymentAt + 1f, true,
+                delegate { payments++; return true; });
+            check("Decoy persistence restores the paid target without charging again",
+                started == null && disabledLoad && loaded && DecoyControl.Active
+                    && object.ReferenceEquals(DecoyControl.Squad, restoredSquad)
+                    && DecoyControl.Redirects == 1
+                    && Math.Abs(DecoyControl.HoursLeft - (5f - 1f / hourSeconds)) < 0.002f
+                    && paidAfterLoad == 1 && paidUnchanged && payments == 2
+                    && DecoyControl.GroundTarget != null,
+                "started=" + (started ?? "ok") + " disabledLoad=" + disabledLoad + " loaded=" + loaded
+                    + " squad=" + object.ReferenceEquals(DecoyControl.Squad, restoredSquad)
+                    + " redirects=" + DecoyControl.Redirects
+                    + " paid=" + paidAfterLoad + "/" + paidUnchanged
+                    + " target=" + (DecoyControl.GroundTarget != null)
+                    + " payments=" + payments + " hours=" + DecoyControl.HoursLeft);
+        }
+        finally
+        {
+            DecoyPatches.RemoveAll();
+            factory.SetValue(null, oldFactory);
+            destroyer.SetValue(null, oldDestroyer);
+        }
+    }
 
     private static int RecordMineDetonation(Mine mine)
     {

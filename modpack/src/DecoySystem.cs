@@ -234,6 +234,75 @@ namespace IFZ.ModPack
             if (Active) _redirects++;
         }
 
+        internal static DecoyProgress Capture(float now)
+        {
+            SampleClock(now);
+            float hourSeconds = _hourSeconds > 0f ? _hourSeconds : GameBridge.HourSeconds;
+            if (hourSeconds <= 0f) hourSeconds = 60f;
+            var progress = new DecoyProgress
+            {
+                Active = Active,
+                CooldownHours = _cooldownRemaining / hourSeconds,
+                HourSeconds = hourSeconds
+            };
+            if (!Active) return progress;
+
+            progress.Owner = _owner;
+            progress.X = _position.x;
+            progress.Y = _position.y;
+            progress.Z = _position.z;
+            progress.HoursLeft = _hoursLeft;
+            progress.PaidHoursLeft = _paidHoursLeft;
+            progress.AmmoPerHour = _ammoPerHour;
+            progress.Redirects = _redirects;
+            progress.SquadId = GameBridge.Member(_squad, "Id") as string;
+            progress.MemberIds = SquadMemberIds(_squad);
+            return progress;
+        }
+
+        internal static object ResolveSavedSquad(DecoyProgress saved,
+            Dictionary<string, object> people)
+        {
+            return saved == null ? null
+                : GameplayPersistence.ResolveSavedSquad(saved.SquadId, saved.MemberIds, people);
+        }
+
+        internal static void Restore(DecoyProgress saved, object squad, float now)
+        {
+            float hourSeconds = saved.HourSeconds > 0f ? saved.HourSeconds : GameBridge.HourSeconds;
+            if (hourSeconds <= 0f) hourSeconds = 60f;
+            _hourSeconds = hourSeconds;
+            _cooldownRemaining = saved.CooldownHours * hourSeconds;
+            _lastSample = now > 0f ? now : 0f;
+            _hasSample = now > 0f;
+            if (!saved.Active) return;
+
+            _squad = squad;
+            _owner = saved.Owner;
+            _position = new Vector3(saved.X, saved.Y, saved.Z);
+            _hoursLeft = saved.HoursLeft;
+            _paidHoursLeft = saved.PaidHoursLeft;
+            _ammoPerHour = saved.AmmoPerHour;
+            _redirects = saved.Redirects;
+            _stopReason = "";
+        }
+
+        private static string[] SquadMemberIds(object squad)
+        {
+            var ids = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            IEnumerable members = GameBridge.Member(squad, "Characters") as IEnumerable;
+            if (members != null)
+            {
+                foreach (object person in members)
+                {
+                    string id = GameplayPersistence.CharacterId(person);
+                    if (id != null && seen.Add(id)) ids.Add(id);
+                }
+            }
+            return ids.ToArray();
+        }
+
         public static string StatusLine()
         {
             if (!Active) return "";
@@ -294,6 +363,38 @@ namespace IFZ.ModPack
         {
             DecoyControl.Reset();
             ModPackHud.SetDecoyLine("");
+        }
+
+        internal static bool Restore(DecoyProgress saved,
+            Dictionary<string, object> people, float now, DecoySection settings)
+        {
+            ResetSession();
+            if (saved == null) return true;
+            object squad = null;
+            object target = null;
+            if (saved.Active)
+            {
+                if (!CanUse(settings)) return false;
+                squad = DecoyControl.ResolveSavedSquad(saved, people);
+                if (squad == null)
+                {
+                    ModPackLog.Warn("saved decoy squad could not be restored");
+                    return false;
+                }
+                target = CreateGroundTarget(new Vector3(saved.X, saved.Y, saved.Z));
+                if (target == null)
+                {
+                    ModPackLog.Warn("saved decoy target could not be restored");
+                    return false;
+                }
+            }
+            DecoyControl.Restore(saved, squad, now);
+            if (saved.Active)
+            {
+                _groundTarget = target;
+                DecoyControl.AttachGroundTarget(target);
+            }
+            return true;
         }
 
         public static int Apply(ModPackConfig cfg)

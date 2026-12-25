@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
@@ -21,6 +22,8 @@ namespace IFZ.ModPack
         public FactionProgress Faction;
         public Dictionary<string, FactionProgress> FactionColonies;
         public MinefieldProgress Minefield;
+        public DecoyProgress Decoy;
+        public List<SquadDeploymentProgress> Deployments;
         public SecurityProgress Security;
         public ContractProgress Contracts;
     }
@@ -58,6 +61,25 @@ namespace IFZ.ModPack
     public sealed class MinefieldProgressEntry
     {
         public float X, Y, Z, Radius, Damage, ArmRemaining;
+    }
+
+    [Serializable]
+    public sealed class DecoyProgress
+    {
+        public bool Active;
+        public string Owner, SquadId;
+        public string[] MemberIds = new string[0];
+        public float X, Y, Z, HoursLeft, PaidHoursLeft, AmmoPerHour, CooldownHours, HourSeconds;
+        public int Redirects;
+    }
+
+    [Serializable]
+    public sealed class SquadDeploymentProgress
+    {
+        public string Owner, SquadId;
+        public string[] MemberIds = new string[0];
+        public byte Action;
+        public float X, Y, Z, Elapsed, Timeout;
     }
 
     [Serializable]
@@ -378,6 +400,8 @@ namespace IFZ.ModPack
                         Specialization = SpecControl.Capture(), Faction = FactionControl.CaptureFor(GameplayColonies.HostOwner),
                         FactionColonies = FactionControl.CaptureAll(),
                         Minefield = MinefieldControl.Capture(now),
+                        Decoy = DecoyControl.Capture(now),
+                        Deployments = GameplayPresentation.CaptureDeployments(),
                         Security = SecurityPatches.Capture(), Contracts = ContractBoard.Capture()
                     };
                     Validate(progress);
@@ -844,6 +868,13 @@ namespace IFZ.ModPack
                 if (config.Faction != null && config.Faction.Enabled)
                     FactionControl.RestoreAll(progress.FactionColonies, progress.Faction, day, config.Faction);
                 if (config.Minefield != null && config.Minefield.Enabled) MinefieldControl.Restore(progress.Minefield, now);
+                if (config.Decoy != null && config.Decoy.Enabled)
+                {
+                    if (!DecoyPatches.Restore(progress.Decoy, index, now, config.Decoy))
+                        throw new InvalidDataException("Saved decoy target could not be restored");
+                }
+                else DecoyPatches.ResetSession();
+                GameplayPresentation.RestoreDeployments(progress.Deployments, index, config);
                 if (config.Security != null && config.Security.Enabled) SecurityPatches.Restore(progress.Security, day, config.Security);
                 if (config.Contracts != null && config.Contracts.Enabled) ContractBoard.Restore(progress.Contracts, now, day, config.Contracts);
                 return true;
@@ -864,6 +895,36 @@ namespace IFZ.ModPack
             if (string.IsNullOrEmpty(id))
                 id = GameBridge.Member(GameBridge.Member(character, "CharacterInfo"), "CharacterId") as string;
             return string.IsNullOrWhiteSpace(id) ? null : id;
+        }
+
+        internal static object ResolveSavedSquad(string expectedId, string[] memberIds,
+            Dictionary<string, object> people)
+        {
+            if (memberIds != null && people != null)
+            {
+                for (int i = 0; i < memberIds.Length; i++)
+                {
+                    object person;
+                    if (!people.TryGetValue(memberIds[i], out person)) continue;
+                    object group = GameBridge.Member(person, "IGroup");
+                    if (!GameBridge.Alive(group)) continue;
+                    string actualId = GameBridge.Member(group, "Id") as string;
+                    if (string.IsNullOrEmpty(expectedId)
+                        || string.Equals(actualId, expectedId, StringComparison.Ordinal))
+                        return group;
+                }
+            }
+            if (string.IsNullOrEmpty(expectedId)) return null;
+            object controller = GameBridge.Resolve("Gameplay.Units.SquadsController");
+            IEnumerable squads = GameBridge.Member(controller, "Squads") as IEnumerable;
+            if (squads == null) return null;
+            foreach (object group in squads)
+            {
+                if (GameBridge.Alive(group)
+                    && string.Equals(GameBridge.Member(group, "Id") as string,
+                        expectedId, StringComparison.Ordinal)) return group;
+            }
+            return null;
         }
 
         internal static bool LiveCharacter(object character, object health)
@@ -934,6 +995,13 @@ namespace IFZ.ModPack
         {
             return !string.IsNullOrWhiteSpace(id) && id.Length <= 512 && ids.Add(id);
         }
+        private static bool ValidOwner(string owner)
+        {
+            if (string.IsNullOrEmpty(owner) || owner[0] != 'p') return false;
+            int seat;
+            return int.TryParse(owner.Substring(1), out seat) && seat >= 0 && seat < NetPeerRegistry.MaxPeers
+                && owner == "p" + seat;
+        }
 
         private static void Validate(GameplayProgress data)
         {
@@ -994,6 +1062,60 @@ namespace IFZ.ModPack
                         || !Finite(entry.Radius) || entry.Radius <= 0f || !Nonnegative(entry.Damage)
                         || !Nonnegative(entry.ArmRemaining))
                         throw new InvalidDataException("Invalid saved mine");
+            }
+            DecoyProgress decoy = data.Decoy;
+            if (decoy != null)
+            {
+                if (!Nonnegative(decoy.CooldownHours) || !Nonnegative(decoy.HourSeconds)
+                    || decoy.CooldownHours > 0f && decoy.HourSeconds <= 0f)
+                    throw new InvalidDataException("Invalid saved decoy clock");
+                if (decoy.Active)
+                {
+                    if (!ValidOwner(decoy.Owner) || !Finite(decoy.X) || !Finite(decoy.Y)
+                        || !Finite(decoy.Z) || !Finite(decoy.HoursLeft) || decoy.HoursLeft <= 0f
+                        || !Finite(decoy.PaidHoursLeft) || decoy.PaidHoursLeft <= 0f
+                        || decoy.PaidHoursLeft > decoy.HoursLeft + 0.00001f
+                        || !Nonnegative(decoy.AmmoPerHour) || decoy.Redirects < 0
+                        || decoy.HourSeconds <= 0f
+                        || (string.IsNullOrEmpty(decoy.SquadId)
+                            && (decoy.MemberIds == null || decoy.MemberIds.Length == 0)))
+                        throw new InvalidDataException("Invalid saved decoy");
+                    if (decoy.MemberIds != null)
+                    {
+                        if (decoy.MemberIds.Length > 1024) throw new InvalidDataException("Too many saved decoy members");
+                        var decoyIds = new HashSet<string>(StringComparer.Ordinal);
+                        foreach (string id in decoy.MemberIds)
+                            if (!IdValid(id, decoyIds)) throw new InvalidDataException("Invalid saved decoy member");
+                    }
+                }
+            }
+            List<SquadDeploymentProgress> deployments = data.Deployments;
+            if (deployments != null)
+            {
+                if (deployments.Count > GameplayPresentation.MaxPendingDeployments)
+                    throw new InvalidDataException("Too many saved deployments");
+                var savedSquads = new HashSet<string>(StringComparer.Ordinal);
+                var savedMembers = new HashSet<string>(StringComparer.Ordinal);
+                foreach (SquadDeploymentProgress deployment in deployments)
+                {
+                    if (deployment == null || !ValidOwner(deployment.Owner) || deployment.Action > 1
+                        || !Finite(deployment.X) || !Finite(deployment.Y) || !Finite(deployment.Z)
+                        || !Nonnegative(deployment.Elapsed) || !Finite(deployment.Timeout)
+                        || deployment.Timeout <= 0f || deployment.Elapsed > deployment.Timeout
+                        || (string.IsNullOrEmpty(deployment.SquadId)
+                            && (deployment.MemberIds == null || deployment.MemberIds.Length == 0))
+                        || !string.IsNullOrEmpty(deployment.SquadId)
+                            && !IdValid(deployment.SquadId, savedSquads))
+                        throw new InvalidDataException("Invalid saved deployment");
+                    if (deployment.MemberIds != null)
+                    {
+                        if (deployment.MemberIds.Length > 1024)
+                            throw new InvalidDataException("Too many saved deployment members");
+                        foreach (string id in deployment.MemberIds)
+                            if (!IdValid(id, savedMembers))
+                                throw new InvalidDataException("Invalid saved deployment member");
+                    }
+                }
             }
             SecurityProgress security = data.Security;
             if (security != null && (!Nonnegative(security.Rating) || security.LairsCleared < 0

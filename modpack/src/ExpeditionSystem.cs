@@ -346,11 +346,38 @@ namespace IFZ.ModPack
         public static void SpawnHordePostfix(ref bool __result)
         {
             if (__result || _s == null || !NetPatches.WorldAuthority || _currentDepth <= 0f) return;
+            if (!NativeSpawnAllowed(_currentTile)) return;
             float extra = ExpeditionMath.ExtraHordeChance(_currentDepth, _s);
             if (extra <= 0f) return;
             if (UnityEngine.Random.value >= extra) return;
             __result = true;
             ExpeditionControl.OnHordeForced();
+        }
+
+        private static bool NativeSpawnAllowed(object tile)
+        {
+            if (tile == null) return false;
+            try
+            {
+                MethodInfo enemies = GameBridge.Method(tile.GetType(), "ArePlayerEnemiesInside", 1);
+                if (enemies == null) return false;
+                object occupied = enemies.Invoke(tile, new object[] { false });
+                if (!(occupied is bool) || (bool)occupied) return false;
+
+                object last = GameBridge.Member(tile, "LastSpawnedHordeTime");
+                if (last == null) return false;
+                float lastTime = Convert.ToSingle(last);
+                float hourSeconds = GameBridge.HourSeconds;
+                if (hourSeconds <= 0f) return false;
+                if (lastTime != 0f && (GameBridge.Now - lastTime) / hourSeconds <= 24f)
+                    return false;
+                return true;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.VerboseInfo("expedition native guard unavailable: " + ModPackLog.Detail(e));
+                return false;
+            }
         }
 
         public static void HordeSizePostfix(ref int __result)

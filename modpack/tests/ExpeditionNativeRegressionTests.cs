@@ -11,7 +11,8 @@ public static class ExpeditionNativeRegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
-        string[] fields = { "_s", "_infection", "_subtractHp", "_woundReason", "_hqController" };
+        string[] fields = { "_s", "_infection", "_subtractHp", "_woundReason", "_hqController",
+            "_currentTile", "_currentDepth" };
         Dictionary<string, object> previous = new Dictionary<string, object>();
         foreach (string name in fields) previous[name] = Field(name).GetValue(null);
         FieldInfo session = typeof(NetPatches).GetField("_session", Private);
@@ -29,6 +30,7 @@ public static class ExpeditionNativeRegressionTests
             PlayerOnly(check);
             InfectionDisabled(check);
             DeadMember(check);
+            NativeHordeGuards(check);
         }
         finally
         {
@@ -161,6 +163,13 @@ public static class ExpeditionNativeRegressionTests
         public Tile(params object[] members) { CharactersInside = new List<object>(members); }
     }
 
+    private sealed class GateTile
+    {
+        public bool Enemies;
+        public float LastSpawnedHordeTime;
+        public bool ArePlayerEnemiesInside(bool checkVisibility) { return Enemies; }
+    }
+
     private sealed class Member
     {
         public object Health { get; private set; }
@@ -176,5 +185,52 @@ public static class ExpeditionNativeRegressionTests
         public void SubtractHp(float amount, SubtractionHpReason reason,
             object damageWeapon = null, bool shouldInvokeOnDeath = true)
         { Attempts++; throw new InvalidOperationException("damage refused"); }
+    }
+
+    private static void NativeHordeGuards(Action<string, bool, string> check)
+    {
+        FieldInfo section = Field("_s");
+        FieldInfo tile = Field("_currentTile");
+        FieldInfo depth = Field("_currentDepth");
+        object oldSection = section.GetValue(null), oldTile = tile.GetValue(null), oldDepth = depth.GetValue(null);
+        float oldNow = Controllers.Time.TimeController.GameplayTime;
+        try
+        {
+            ExpeditionControl.Reset();
+            section.SetValue(null, new ExpeditionSection());
+            var gate = new GateTile();
+            tile.SetValue(null, gate);
+            depth.SetValue(null, 4f);
+            Controllers.Time.TimeController.GameplayTime = 1000f;
+            UnityEngine.Random.Value = 0f;
+
+            bool blockedByEnemies = false;
+            gate.Enemies = true;
+            ExpeditionPatches.SpawnHordePostfix(ref blockedByEnemies);
+            bool enemiesGuarded = !blockedByEnemies && ExpeditionControl.HordesForced == 0;
+
+            bool blockedByCooldown = false;
+            gate.Enemies = false;
+            gate.LastSpawnedHordeTime = 1000f - GameBridge.HourSeconds * 10f;
+            ExpeditionPatches.SpawnHordePostfix(ref blockedByCooldown);
+            bool cooldownGuarded = !blockedByCooldown && ExpeditionControl.HordesForced == 0;
+
+            bool forcedAfterGates = false;
+            gate.LastSpawnedHordeTime = 1000f - GameBridge.HourSeconds * 25f;
+            ExpeditionPatches.SpawnHordePostfix(ref forcedAfterGates);
+            check("Expedition extra horde still obeys occupied-tile and 24-hour guards",
+                enemiesGuarded && cooldownGuarded && forcedAfterGates
+                    && ExpeditionControl.HordesForced == 1,
+                "enemies=" + enemiesGuarded + " cooldown=" + cooldownGuarded
+                    + " forced=" + forcedAfterGates + " count=" + ExpeditionControl.HordesForced);
+        }
+        finally
+        {
+            ExpeditionControl.Reset();
+            section.SetValue(null, oldSection);
+            tile.SetValue(null, oldTile);
+            depth.SetValue(null, oldDepth);
+            Controllers.Time.TimeController.GameplayTime = oldNow;
+        }
     }
 }

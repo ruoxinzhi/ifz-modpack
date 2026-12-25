@@ -1038,16 +1038,30 @@ internal static class GameplayPresentationRegressionTests
             var otherSquad = new Gameplay.Units.Group { Id = "other-deployment", StubPos = Vector3.zero };
             string cancelQueue = Call(presentation, "ExecuteSquadPlacement", "p0", cancelSquad, (byte)1,
                 new Vector3(50f, 0f, 50f)) as string;
+            string otherQueue = Call(presentation, "ExecuteSquadPlacement", "p0", otherSquad, (byte)1,
+                new Vector3(-50f, 0f, 50f)) as string;
             int mineState = Convert.ToInt32(Call(presentation, "DeploymentState", cancelSquad));
             int otherState = Convert.ToInt32(Call(presentation, "DeploymentState", otherSquad));
+            var deploymentMarkers = Call(presentation, "CaptureWorldMarkers") as IEnumerable;
+            int pendingMarkerCount = 0;
+            if (deploymentMarkers != null)
+                foreach (GameplayPresentation.WorldMarker marker in deploymentMarkers)
+                    if (marker.Kind == GameplayPresentation.MineDeploymentMarker
+                        || marker.Kind == GameplayPresentation.DecoyDeploymentMarker) pendingMarkerCount++;
             string cancelResult = Call(presentation, "CancelSquadPlacement", "p0", cancelSquad) as string;
-            check("UI gameplay deployment: a travelling order can be cancelled explicitly without spending ammunition",
-                cancelQueue == null && mineState == 2 && otherState == 3 && cancelResult == null
+            int otherAfterCancel = Convert.ToInt32(Call(presentation, "DeploymentState", otherSquad));
+            string otherCleanup = Call(presentation, "CancelSquadPlacement", "p0", otherSquad) as string;
+            check("UI gameplay deployment: squads keep independent travelling orders and markers",
+                cancelQueue == null && otherQueue == null && mineState == 2 && otherState == 2
+                    && pendingMarkerCount == 2 && cancelResult == null && otherAfterCancel == 2
+                    && otherCleanup == null
                     && Convert.ToInt32(Call(presentation, "DeploymentState", cancelSquad)) == 0
+                    && Convert.ToInt32(Call(presentation, "DeploymentState", otherSquad)) == 0
                     && cancelSquad.OrdersHandlers.ClearCalls == 1
                     && stockroom.Container.GetResourceQuantity(Gameplay.GameResources.ResourceID.res_ammo) == 24f
                     && (presentation.GetProperty("LastActionResult", All).GetValue(null) as string ?? "").Contains("未消耗弹药"),
-                "queue=" + (cancelQueue ?? "accepted") + " states=" + mineState + "/" + otherState
+                "queues=" + (cancelQueue ?? "accepted") + "/" + (otherQueue ?? "accepted")
+                    + " states=" + mineState + "/" + otherState + " markers=" + pendingMarkerCount
                     + " clear=" + cancelSquad.OrdersHandlers.ClearCalls + " result=" + (cancelResult ?? "ok"));
 
             var redirectSquad = new Gameplay.Units.Group { Id = "redirect-deployment", StubPos = Vector3.zero };
@@ -1139,6 +1153,26 @@ internal static class GameplayPresentationRegressionTests
             typeof(NetPatches).GetField("_session", All).SetValue(null, null);
             typeof(NetPatches).GetField("_guestRecovery", All).SetValue(null, false);
             typeof(NetPatches).GetField("_mySeat", All).SetValue(null, "p0");
+            var timeoutSquad = new Gameplay.Units.Group { Id = "timeout-deployment", StubPos = Vector3.zero };
+            int timeoutStops = 0;
+            stopField.SetValue(null, new System.Func<object, string>(delegate(object target)
+            {
+                if (ReferenceEquals(target, timeoutSquad)) timeoutStops++;
+                return null;
+            }));
+            string timeoutQueue = Call(presentation, "ExecuteSquadPlacement", "p0", timeoutSquad, (byte)1,
+                new Vector3(130f, 0f, 130f)) as string;
+            float ammoBeforeTimeout = stockroom.Container.GetResourceQuantity(Gameplay.GameResources.ResourceID.res_ammo);
+            int minesBeforeTimeout = MinefieldControl.Mines.Count;
+            Call(presentation, "TickDeployment", 1000f);
+            check("UI gameplay deployment: a timed-out site cancels the native move instead of leaving the squad walking",
+                timeoutQueue == null && timeoutStops == 1
+                    && Convert.ToInt32(Call(presentation, "DeploymentState", timeoutSquad)) == 0
+                    && MinefieldControl.Mines.Count == minesBeforeTimeout
+                    && stockroom.Container.GetResourceQuantity(Gameplay.GameResources.ResourceID.res_ammo) == ammoBeforeTimeout
+                    && (presentation.GetProperty("LastActionResult", All).GetValue(null) as string ?? "").Contains("放置已取消"),
+                "queued=" + (timeoutQueue ?? "ok") + " stops=" + timeoutStops
+                    + " result=" + presentation.GetProperty("LastActionResult", All).GetValue(null));
             int notices = 0;
             notificationSink.SetValue(null, new Action<string, string>((title, body) => notices++));
             var inFlightSquad = new Gameplay.Units.Group { Id = "cancelled-deployment", StubPos = Vector3.zero };

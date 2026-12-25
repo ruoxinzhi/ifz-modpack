@@ -174,23 +174,23 @@ internal static class NativeGameplayModuleRegressionTests
         check("Native gameplay module: a valid map click submits the chosen decoy or mine coordinate once",
             submitted.SequenceEqual(new[] { "西部巡逻队/decoy@40,50", "东部巡逻队/mine@12,34" }),
             string.Join(",", submitted));
-        firstDeployment = GameplayPresentation.DeploymentOther;
+        firstDeployment = GameplayPresentation.DeploymentNone;
         secondDeployment = GameplayPresentation.DeploymentMine;
         Time.unscaledTime += 1; Call("Tick");
         Button cancelTravel = FindButton(secondary.gameObject, "取消前往");
-        Button blockedMine = FindButton(main.gameObject, "布雷");
+        Button availableMine = FindButton(main.gameObject, "布雷");
         var secondarySurface = UiGo.All.Single(go => go.activeInHierarchy && Descendant(go, secondary.gameObject)
             && go.name == "IFZ.ModPack.Gameplay");
         var secondarySummary = secondarySurface.transform.Children
             .Single(child => child.gameObject.name == "Label").gameObject;
         string travelText = ((Label)secondarySummary.GetComponent(typeof(Label))).text;
         cancelTravel?.onClick.Invoke();
-        check("Native gameplay module: a travelling deployment exposes cancel and blocks other squads",
-            cancelTravel != null && cancelTravel.interactable && blockedMine != null && !blockedMine.interactable
+        check("Native gameplay module: a travelling deployment exposes cancel without blocking another squad",
+            cancelTravel != null && cancelTravel.interactable && availableMine != null && availableMine.interactable
                 && travelText.Contains("正在前往布雷点") && cancelled.SequenceEqual(new[] { "西部巡逻队/1" })
                 && submitted.Count == 2,
             "cancel=" + (cancelTravel == null ? "missing" : cancelTravel.interactable.ToString())
-                + " other=" + (blockedMine == null ? "missing" : blockedMine.interactable.ToString())
+                + " other=" + (availableMine == null ? "missing" : availableMine.interactable.ToString())
                 + " cancelled=" + string.Join(",", cancelled) + " text=" + travelText);
         firstDeployment = secondDeployment = GameplayPresentation.DeploymentNone;
         Time.unscaledTime += 1; Call("Tick");
