@@ -769,6 +769,8 @@ namespace Gameplay.Units
         public string Type { get; set; }
         public UnityEngine.Vector3 StubPos;
         public bool StubEmpty;
+        public UnityEngine.Vector3 LastMoveTarget;
+        public int MoveCount;
         public Gameplay.Units.Enemy.TargetHandler StubHandler =
             new Gameplay.Units.Enemy.TargetHandler();
         public Gameplay.Units.Player.OrdersHandlers OrdersHandlers { get; } =
@@ -776,6 +778,11 @@ namespace Gameplay.Units
 
         public UnityEngine.Vector3 Position { get { return StubPos; } }
         public bool IsEmpty() { return StubEmpty; }
+        public void MoveTo(UnityEngine.Vector3 position)
+        {
+            LastMoveTarget = position;
+            MoveCount++;
+        }
         public void Retire() { OnEmpty?.Invoke(this); }
         public Gameplay.Units.Enemy.TargetHandler TargetHandler { get { return StubHandler; } }
     }

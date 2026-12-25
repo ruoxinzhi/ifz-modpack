@@ -1,7 +1,11 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
+using System.Threading;
 using IFZ.ModPack;
 using UnityEngine;
 using Object = UnityEngine.Object;
@@ -23,12 +27,140 @@ internal static class NetworkLatencyRegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
+        ParallelDirectRoutes(check);
+        LanRoomUsesDirectTcp(check);
+        HostRelayOrderUsesMeasuredLatency(check);
         GroupDelivery(check);
         ResidentDelivery(check);
         CombatDelivery(check);
         SteamSendFailure(check);
         SteamSingleChunkBurstAndCachedBridge(check);
         TransportDisplay(check);
+    }
+
+    private static void ParallelDirectRoutes(Action<string, bool, string> check)
+    {
+        TcpListener listener = null;
+        NetLink link = null;
+        try
+        {
+            listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            Stopwatch elapsed = Stopwatch.StartNew();
+            link = NetLink.ConnectAny(new[] { "192.0.2.1", "127.0.0.1" }, port, 1500);
+            bool ready = SpinWait.SpinUntil(
+                delegate { return link.Connected || !string.IsNullOrEmpty(link.LastError); }, 700);
+            elapsed.Stop();
+            check("选路延迟：失效地址不能堵住同时可用的直连地址",
+                ready && link.Connected && elapsed.ElapsedMilliseconds < 700,
+                "connected=" + link.Connected + " elapsed=" + elapsed.ElapsedMilliseconds + "ms");
+        }
+        finally
+        {
+            if (link != null) link.Dispose();
+            if (listener != null) listener.Stop();
+        }
+    }
+
+    private static void LanRoomUsesDirectTcp(Action<string, bool, string> check)
+    {
+        var remoteRoom = new NetLobby.Room
+        {
+            Code = "LAN234",
+            SignalUrl = "wss://example.test/v1/rooms/LAN234/signal",
+            Transport = "webrtc",
+            Ip = "192.168.20.9",
+            Port = 7888,
+            DirectRoutes = new List<string> { "192.168.20.9" }
+        };
+        var method = typeof(MenuInject).GetMethod("TitleRoomTarget", Hidden);
+        object[] remoteArgs = { remoteRoom, null };
+        string remoteTarget = method.Invoke(null, remoteArgs) as string;
+        string remoteRoute = remoteArgs[1] as string;
+        int port = (int)typeof(MenuInject).GetMethod("TitleJoinPort", Hidden)
+            .Invoke(null, new object[] { remoteRoom });
+        MethodInfo cloudflare = typeof(NetPatches).GetMethod("ShouldUseCloudflare", Hidden);
+        bool remoteByCode = cloudflare != null && (bool)cloudflare.Invoke(null,
+            new object[] { remoteRoom, remoteRoom.Code });
+        check("选路延迟：远端玩家不会因大厅行里的房主私网地址被强拉去直连",
+            remoteTarget == remoteRoom.Code && remoteRoute == "Cloudflare P2P"
+                && port == 7777 && remoteByCode,
+            "target=" + remoteTarget + " route=" + remoteRoute + " port=" + port);
+        bool manualIp = cloudflare == null || (bool)cloudflare.Invoke(null,
+            new object[] { remoteRoom, "192.168.20.9" });
+        check("选路延迟：只有显式直连目标才绕过 Cloudflare 分支",
+            cloudflare != null && !manualIp,
+            "manualIp=" + manualIp);
+    }
+
+    private sealed class ProbeServer : IDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly Thread _thread;
+        private readonly int _delayMs;
+        public readonly string Url;
+
+        public ProbeServer(int delayMs)
+        {
+            _delayMs = delayMs;
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.Start();
+            Url = "http://127.0.0.1:" + ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _thread = new Thread(Run) { IsBackground = true };
+            _thread.Start();
+        }
+
+        private void Run()
+        {
+            try
+            {
+                while (true)
+                {
+                    TcpClient client = _listener.AcceptTcpClient();
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        try
+                        {
+                            using (client)
+                            {
+                                NetworkStream stream = client.GetStream();
+                                byte[] request = new byte[2048];
+                                stream.Read(request, 0, request.Length);
+                                Thread.Sleep(_delayMs);
+                                byte[] response = System.Text.Encoding.ASCII.GetBytes(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                                stream.Write(response, 0, response.Length);
+                            }
+                        }
+                        catch (Exception) { }
+                    });
+                }
+            }
+            catch (Exception) { }
+        }
+
+        public void Dispose()
+        {
+            _listener.Stop();
+            _thread.Join(200);
+        }
+    }
+
+    private static void HostRelayOrderUsesMeasuredLatency(Action<string, bool, string> check)
+    {
+        using (var slow = new ProbeServer(140))
+        using (var fast = new ProbeServer(5))
+        {
+            NetLobby.Request(slow.Url + "/api/relay?room=ORDER1", "GET", null, 1000, false);
+            NetLobby.Request(fast.Url + "/api/relay?room=ORDER1", "GET", null, 1000, false);
+            var urls = new List<string> { slow.Url, fast.Url };
+            var method = typeof(NetLobby).GetMethod("PreferLowestLatency", Hidden);
+            if (method != null) method.Invoke(null, new object[] { urls });
+            check("开房选路：房主优先为实测更快的服务器预留中转座位",
+                method != null && urls[0] == fast.Url,
+                "order=" + string.Join(",", urls));
+        }
     }
 
     private static void TransportDisplay(Action<string, bool, string> check)
@@ -159,6 +291,9 @@ internal static class NetworkLatencyRegressionTests
                     session.Active && session.WorldSynchronized && !session.SendingBaseline
                         && packetCap && packets == 4 && joined.Count == 200,
                     "packets=" + packets + " received=" + joined.Count + "/200");
+                check("入房同步：基线不再夹带无人消费的重复移动快照",
+                    !link.Sent.Exists(m => m.Type == NetMsg.Snapshot),
+                    "units and groups already carry the renderable world baseline");
                 }
                 finally
                 {
@@ -185,6 +320,80 @@ internal static class NetworkLatencyRegressionTests
             NetGroups.Reset();
             check("队伍同步：换世界重置后相同队伍仍重新发送", NetGroups.Collect().Count == 1,
                 "a previous room's baseline cannot suppress a new world");
+
+            // A receive-only guest copy uses the same native group class. The
+            // final host position must converge after movement stops even when it
+            // is closer than the anti-jitter pathfinding threshold.
+            controller.StubSquads[0].StubPos = new Vector3(0f, 0f, 0f);
+            controller.StubSquads[0].MoveCount = 0;
+            Time.unscaledTime = 100f;
+            NetGroups.Reset();
+            Set(typeof(NetGroups), "_bound", true);
+            Set(typeof(NetGroups), "_moveTo",
+                typeof(Gameplay.Units.Group).GetMethod("MoveTo", BindingFlags.Public | BindingFlags.Instance));
+            var index = (IDictionary)typeof(NetGroups).GetField("Index", Hidden).GetValue(null);
+            var lastTarget = (IDictionary)typeof(NetGroups).GetField("LastTarget", Hidden).GetValue(null);
+            index["settle-squad"] = controller.StubSquads[0];
+            lastTarget["settle-squad"] = new[] { 0f, 0f };
+            var settleState = new GroupState
+            {
+                Id = "settle-squad", X = 3f, Z = 0f, Members = 3,
+                Owner = "p1", Handle = 1, Draft = "squad"
+            };
+            typeof(NetGroups).GetMethod("Follow", Hidden).Invoke(null, new object[] { settleState });
+            check("队伍同步：未越过重寻路门槛时先保持原目标以防抖动",
+                controller.StubSquads[0].MoveCount == 0,
+                "moves=" + controller.StubSquads[0].MoveCount);
+            Time.unscaledTime = 100.3f;
+            NetGroups.ApplyPending();
+            check("队伍同步：房主停下后客机最终落到准确位置",
+                controller.StubSquads[0].MoveCount == 1
+                    && Math.Abs(controller.StubSquads[0].LastMoveTarget.x - 3f) < 0.01f,
+                "moves=" + controller.StubSquads[0].MoveCount
+                    + " target=" + controller.StubSquads[0].LastMoveTarget.x);
+            ((Squad)controller.StubSquads[0]).Characters.Add(new object());
+            controller.StubSquads[0].transform.position = new Vector3(4f, 0f, 0f);
+            Time.unscaledTime = 110f;
+            NetGroups.Reset();
+            NetGroups.Collect();
+            bool membershipOnReliable = NetGroups.LastCollectedNeedsReliable;
+            controller.StubSquads[0].transform.position = new Vector3(5f, 0f, 0f);
+            List<GroupState> fastMarch = NetGroups.Collect();
+            check("WebRTC fast state: squad composition stays reliable while pure movement can use fast",
+                membershipOnReliable && fastMarch.Count == 1
+                    && !NetGroups.LastCollectedNeedsReliable,
+                "membershipReliable=" + membershipOnReliable
+                    + " movementReliable=" + NetGroups.LastCollectedNeedsReliable);
+            List<GroupState> squadStop = NetGroups.Collect();
+            bool squadStopReliable = NetGroups.LastCollectedNeedsReliable;
+            int squadQuiet = NetGroups.Collect().Count;
+            check("WebRTC fast state: a stopped squad sends one reliable final tail against loss",
+                squadStop.Count == 1 && squadStopReliable && squadQuiet == 0,
+                "stopCount=" + squadStop.Count + " reliable=" + squadStopReliable
+                    + " quiet=" + squadQuiet);
+            Time.unscaledTime = 111f;
+            controller.StubSquads[0].transform.position = new Vector3(6f, 0f, 0f);
+            List<GroupState> jitterStart = NetGroups.Collect();
+            bool jitterStartReliable = NetGroups.LastCollectedNeedsReliable;
+            controller.StubSquads[0].transform.position = new Vector3(6.1f, 0f, 0f);
+            List<GroupState> jitterStop = NetGroups.Collect();
+            bool jitterReliable = NetGroups.LastCollectedNeedsReliable;
+            check("WebRTC fast state: sub-20cm jitter still produces the reliable stop tail",
+                jitterStart.Count == 1 && !jitterStartReliable
+                    && jitterStop.Count == 1 && jitterReliable,
+                "start=" + jitterStart.Count + " stop=" + jitterStop.Count
+                    + " startReliable=" + jitterStartReliable + " stopReliable=" + jitterReliable);
+            var alreadyApplied = new GroupState { Id = "settle-squad", FastSequence = 20U };
+            typeof(NetGroups).GetMethod("RecordFastApplied", Hidden)
+                .Invoke(null, new object[] { alreadyApplied });
+            var accepted = new List<GroupState>();
+            NetGroups.Apply(new List<GroupState>
+            {
+                new GroupState { Id = "settle-squad", Members = 0, FastSequence = 19U }
+            }, accepted);
+            check("WebRTC fast state: stale squad states never reach physical mirror mutations",
+                accepted.Count == 0,
+                "accepted=" + accepted.Count);
         }
         finally
         {
@@ -230,12 +439,22 @@ internal static class NetworkLatencyRegressionTests
             citizens.Citizens.Add(person);
             List<UnitState> first = NetUnits.Collect();
             check("居民同步：首次发送创建资料而静止居民不占下一轮带宽",
-                first.Count == 1 && !string.IsNullOrEmpty(first[0].Info) && NetUnits.Collect().Count == 0,
+                first.Count == 1 && !string.IsNullOrEmpty(first[0].Info)
+                    && NetUnits.LastCollectedNeedsReliable && NetUnits.Collect().Count == 0,
                 "unchanged people should leave queue capacity for actions and moving units");
             person.Position = new Vector3(41f, 0f, 52f);
             List<UnitState> moved = NetUnits.Collect();
             check("居民同步：位置变化仍在下一轮准确发送",
-                moved.Count == 1 && moved[0].X == 41f && moved[0].Z == 52f, "a stationary baseline cannot suppress movement");
+                moved.Count == 1 && moved[0].X == 41f && moved[0].Z == 52f
+                    && !NetUnits.LastCollectedNeedsReliable,
+                "a stationary baseline cannot suppress movement");
+            List<UnitState> stoppedUnit = NetUnits.Collect();
+            bool unitStopReliable = NetUnits.LastCollectedNeedsReliable;
+            int unitQuiet = NetUnits.Collect().Count;
+            check("WebRTC fast state: a stopped resident sends one reliable final tail against loss",
+                stoppedUnit.Count == 1 && unitStopReliable && unitQuiet == 0,
+                "stopCount=" + stoppedUnit.Count + " reliable=" + unitStopReliable
+                    + " quiet=" + unitQuiet);
             Time.unscaledTime = 26f;
             check("居民同步：静止居民定期补发以修复本地漂移",
                 NetUnits.Collect().Count == 1, "wall-clock refresh remains active while the game is paused");
@@ -249,6 +468,76 @@ internal static class NetworkLatencyRegressionTests
             List<UnitState> ownership = NetUnits.Collect();
             check("居民同步：原地归属变化不能被位置过滤吞掉",
                 ownership.Count == 1 && ownership[0].Owner == "p1", "ownership is part of the wire state");
+            NetUnits.Apply(new List<UnitState>
+            {
+                new UnitState { Id = person.Id, X = 80f, Z = 80f, Owner = "p1", Soldier = true,
+                    FastSequence = 20U, FastTimestamp = 200UL }
+            });
+            NetUnits.Apply(new List<UnitState>
+            {
+                new UnitState { Id = person.Id, X = 10f, Z = 10f, Owner = "p1", Soldier = true,
+                    FastSequence = 19U, FastTimestamp = 190UL }
+            });
+            check("WebRTC fast state: a late older unit packet cannot rewind an applied position",
+                Math.Abs(person.Position.x - 80f) < .01f && Math.Abs(person.Position.z - 80f) < .01f,
+                "position=" + person.Position.x + "," + person.Position.z);
+            NetUnits.Apply(new List<UnitState>
+            {
+                new UnitState { Id = person.Id, X = 60f, Z = 60f, Owner = "p1", Soldier = true }
+            });
+            NetUnits.Apply(new List<UnitState>
+            {
+                new UnitState { Id = person.Id, X = 70f, Z = 70f, Owner = "p1", Soldier = true,
+                    FastSequence = 21U, FastTimestamp = 210UL }
+            });
+            NetUnits.Apply(new List<UnitState>
+            {
+                new UnitState { Id = person.Id, X = 90f, Z = 90f, Owner = "p1", Soldier = true,
+                    FastSequence = 20U, FastTimestamp = 220UL }
+            });
+            check("WebRTC fast state: reliable corrections establish a new ordering barrier",
+                Math.Abs(person.Position.x - 70f) < .01f && Math.Abs(person.Position.z - 70f) < .01f,
+                "position=" + person.Position.x + "," + person.Position.z);
+            NetUnits.Apply(new List<UnitState>
+            {
+                new UnitState { Id = person.Id, X = 30f, Z = 30f, Owner = "p1", Soldier = true,
+                    FastSequence = 30U, FastTimestamp = 300UL }
+            });
+            var fencedCorrection = new UnitState
+            {
+                Id = person.Id, X = 50f, Z = 50f, Owner = "p1", Soldier = true
+            };
+            FieldInfo watermark = typeof(UnitState).GetField("FastWatermark",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            if (watermark != null) watermark.SetValue(fencedCorrection, 30U);
+            NetUnits.Apply(new List<UnitState> { fencedCorrection });
+            NetUnits.Apply(new List<UnitState>
+            {
+                new UnitState { Id = person.Id, X = 20f, Z = 20f, Owner = "p1", Soldier = true,
+                    FastSequence = 30U, FastTimestamp = 310UL }
+            });
+            check("WebRTC fast state: delayed packet sent before a reliable correction cannot rewind it",
+                Math.Abs(person.Position.x - 50f) < .01f && Math.Abs(person.Position.z - 50f) < .01f,
+                "position=" + person.Position.x + "," + person.Position.z);
+            NetUnits.Apply(new List<UnitState>
+            {
+                new UnitState { Id = person.Id, X = 80f, Z = 80f, Owner = "p1", Soldier = true,
+                    FastSequence = 32U, FastTimestamp = 320UL }
+            });
+            var olderReliable = new UnitState
+            {
+                Id = person.Id, X = 40f, Z = 40f, Owner = "p1", Soldier = true
+            };
+            if (watermark != null) watermark.SetValue(olderReliable, 31U);
+            NetUnits.Apply(new List<UnitState> { olderReliable });
+            NetUnits.Apply(new List<UnitState>
+            {
+                new UnitState { Id = person.Id, X = 10f, Z = 10f, Owner = "p1", Soldier = true,
+                    FastSequence = 31U, FastTimestamp = 310UL }
+            });
+            check("WebRTC fast state: a newer fast position cannot be rewound by an older reliable frame",
+                Math.Abs(person.Position.x - 80f) < .01f && Math.Abs(person.Position.z - 80f) < .01f,
+                "position=" + person.Position.x + "," + person.Position.z);
 
             citizens.Citizens.Add(new PopulationRegressionTests.Resident { Id = "latency-newborn",
                 CharacterInfo = new { CharacterId = "latency-newborn", Age = 1 } });

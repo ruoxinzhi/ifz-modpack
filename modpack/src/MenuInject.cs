@@ -778,6 +778,13 @@ namespace IFZ.ModPack
             return list;
         }
 
+        public static List<string> TelemetryUrls()
+        {
+            List<string> list = LobbyUrls();
+            list.RemoveAll(NetLobby.IsCloudflareUrl);
+            return list;
+        }
+
         /// <summary>
         /// 配置里 LobbyUrl 填的地址，**只有确实改过才返回非空**。
         /// 判据是域名：指向我们自己的域名 = 出厂值（不管哪一版发的、几台），指向别处

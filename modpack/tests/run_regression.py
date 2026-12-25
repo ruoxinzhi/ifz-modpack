@@ -56,6 +56,29 @@ REQUIRED_FIX_ASSERTIONS = {
     "updater loader target resolution": (
         "Stage 117 the swap script finds the game relative to itself",
     ),
+    "large colony population scan reuse": (
+        "Gameplay colonies: repeated population and owner reads reuse the same 1000-person scan",
+        "Gameplay colonies: untracked population changes refresh within the bounded cache interval",
+        "Gameplay colonies: replacing the captured citizen controller invalidates immediately",
+        "Gameplay colonies: an empty live roster does not resurrect tracked residents",
+    ),
+    "night event settlement, click feedback and clear copy": (
+        "Decisions: a default click during a save restores the original prompt without settling it",
+        "Night events: a shortage names the required wood without attempting a native removal",
+        "Night events: an unaffordable default releases the queue without charging Rats",
+        "Night events: an unaffordable default releases the queue without charging Trader",
+        "Night events: an unpaid expiry retires once without leaving a permanent modal",
+        "Night events: a failed delivery explains the refund on screen and permits one retry",
+        "Night event settlement: a successful exchange commits both stock changes and receipts",
+        "Night event settlement: failed incoming goods refund prior payment and emit no success receipt",
+        "Night event settlement: an incoming-resource shortfall tells the player the shortage and refund outcome",
+        "Night event settlement: a later resource failure rolls back every earlier payment",
+        "Night event copy: every card has two concrete player-facing choices and no internal resource ids",
+        "Night event copy: configured percentages, duration, population, and resource choice match actual effects",
+        "Night event copy: every resource trade and timed consequence is disclosed in the decision body",
+        "夜间事件：点击原生选项只结算一次、关闭原事件并反馈实际影响",
+        "夜间事件：资源不足时保留选择并解释失败，不伪装成已完成",
+    ),
     "room joining credential, admission and failed native load recovery": (
         "Identity credential: the saved schema contains a complete 2048-bit private key across runtimes",
         "Identity credential: moving storage preserves an existing installation credential",
@@ -3270,12 +3293,15 @@ def main():
           and "t == 1 ? MidEveryTicks : FarEveryTicks" in delta_src
           and "private const float MidInterestRadius = 600f;" in patches,
           "two tiers made everything past 300m equally slow")
-    check("Stage 104 delta strength follows the frame budget",
+    check("Stage 104 the unused legacy delta no longer spends live bandwidth",
           "public void TuneForFrame(float frameMs)" in delta_src
           and "frameMs > 33f" in delta_src
           and "FarEveryTicks = 8" in delta_src
-          and "_delta.TuneForFrame(FrameBudget.SmoothedFrameMs);" in patches,
-          "a stalled frame kept sending the full delta at full rate")
+          and "_delta.BuildDelta()" not in patches
+          and "_delta.BuildSnapshot()" not in patches
+          and verified("殖民地回归：已无消费者的旧移动通道不再占用实时带宽")
+          and verified("入房同步：基线不再夹带无人消费的重复移动快照"),
+          "units and groups already carry the renderable state; a second raw movement stream only competed for send time")
     # Stage 105: latency/bandwidth budget. Squad orders and wounds are the two
     # state changes a guest feels directly; both are filtered before serialization.
     groups105 = (MOD / "src" / "NetGroups.cs").read_text(encoding="utf-8")

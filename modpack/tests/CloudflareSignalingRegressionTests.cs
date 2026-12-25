@@ -184,6 +184,15 @@ internal static class CloudflareSignalingRegressionTests
                     "wss://lobby.example.test/v1/rooms/bad/signal"),
             "endpoint policy");
 
+        using (var host = new CloudflareWebRtcHost(
+                   "wss://lobby.example.test/v1/rooms/ABC234/signal", "host-token"))
+        {
+            bool exposed = typeof(CloudflareWebRtcHost).GetEvent("SignallingOpened") != null
+                && typeof(CloudflareWebRtcHost).GetEvent("SignallingClosed") != null;
+            check("Cloudflare signalling: invite publication waits for an explicit open signal",
+                !host.SignallingReady && exposed, "ready=" + host.SignallingReady + " event=" + exposed);
+        }
+
         check("Cloudflare signalling: worker close codes become player-safe Chinese feedback",
             CloudflareSignalingClient.PlayerCloseReason("room closed") == "房间已关闭"
                 && CloudflareSignalingClient.PlayerCloseReason(

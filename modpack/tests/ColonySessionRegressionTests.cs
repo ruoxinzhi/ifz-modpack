@@ -98,6 +98,12 @@ internal static class ColonySessionRegressionTests
                 "解码小队前先建立玩家编号表");
             first.Sent.Clear(); second.Sent.Clear();
             Call("HostBroadcast", 0.11f);
+        first.Sent.Clear(); second.Sent.Clear();
+        Set("_deltaClock", 0f);
+        Call("HostBroadcast", 0.11f);
+        check("殖民地回归：已无消费者的旧移动通道不再占用实时带宽",
+            first.Last(NetMsg.Delta) == null && second.Last(NetMsg.Delta) == null,
+            "duplicate raw movement deltas compete with units, groups and commands");
             check("殖民地回归：各自库存未变时不会反复发送",
                 first.Last(NetMsg.SlowState) == null && second.Last(NetMsg.SlowState) == null,
                 "每位客人独立维护变化基线");

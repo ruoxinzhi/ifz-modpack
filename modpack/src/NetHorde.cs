@@ -430,9 +430,28 @@ namespace IFZ.ModPack
 
         public static int ApplyPhysicalGroups(byte[] payload)
         {
+            return ApplyPhysicalGroupsWithOrder(payload, 0U, 0UL, 0U);
+        }
+
+        public static int ApplyPhysicalGroupsWithOrder(byte[] payload, uint fastSequence,
+            ulong fastTimestamp, uint fastWatermark)
+        {
             List<GroupState> states = NetCmd.DecGroups(payload);
-            int applied = NetGroups.Apply(states);
-            foreach (GroupState state in states)
+            if (fastSequence != 0U)
+            {
+                for (int i = 0; i < states.Count; i++)
+                    if (states[i] != null)
+                    {
+                        states[i].FastSequence = fastSequence;
+                        states[i].FastTimestamp = fastTimestamp;
+                    }
+            }
+            else if (fastWatermark != 0U)
+                for (int j = 0; j < states.Count; j++)
+                    if (states[j] != null) states[j].FastWatermark = fastWatermark;
+            var accepted = new List<GroupState>();
+            int applied = NetGroups.Apply(states, accepted);
+            foreach (GroupState state in accepted)
             {
                 if (state == null || string.IsNullOrEmpty(state.Id)) continue;
                 if (_receivingBaseline && state.Members > 0) BaselinePhysical.Add(state.Id);

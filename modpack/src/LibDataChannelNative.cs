@@ -662,7 +662,29 @@ namespace IFZ.ModPack
             }
         }
 
+        internal static LibDataChannelNative.Reliability DataChannelReliability(bool fast)
+        {
+            if (!fast) return new LibDataChannelNative.Reliability();
+            return new LibDataChannelNative.Reliability
+            {
+                Unordered = true,
+                Unreliable = true,
+                MaxPacketLifeTime = 150,
+                MaxRetransmits = 0
+            };
+        }
+
         public LibDataChannelDataChannel CreateDataChannel(string label)
+        {
+            return CreateDataChannel(label, false);
+        }
+
+        public LibDataChannelDataChannel CreateFastDataChannel(string label)
+        {
+            return CreateDataChannel(label, true);
+        }
+
+        private LibDataChannelDataChannel CreateDataChannel(string label, bool fast)
         {
             if (Disposed) throw new ObjectDisposedException("LibDataChannelPeer");
             IntPtr name = LibDataChannelNative.AllocUtf8(string.IsNullOrEmpty(label) ? "ifz-game" : label);
@@ -672,10 +694,7 @@ namespace IFZ.ModPack
                 var init = new LibDataChannelNative.DataChannelInit
                 {
                     Protocol = protocol,
-                    Reliability = new LibDataChannelNative.Reliability
-                    {
-                        Unordered = false, Unreliable = false
-                    }
+                    Reliability = DataChannelReliability(fast)
                 };
                 int id = LibDataChannelNative.CreateDataChannelEx(_id, name, ref init);
                 if (id < 0) throw new InvalidOperationException("data channel creation failed: " + id);
@@ -917,18 +936,22 @@ namespace IFZ.ModPack
             if (Volatile.Read(ref _disposed) != 0) return;
             int drained = 0;
             Event value;
-            while (drained++ < 256 && _events.TryDequeue(out value))
+            while (drained++ < 256 && _events.TryPeek(out value))
             {
                 if (value.Kind == EventKind.Message)
                 {
+                    if (Message == null) return;
+                    if (!_events.TryDequeue(out value)) continue;
                     Interlocked.Decrement(ref _queueCount);
                     Interlocked.Add(ref _queueBytes, -value.Count);
                     Action<byte[], int> handler = Message;
                     if (handler != null) handler(value.Bytes, value.Count);
                 }
-                else if (value.Kind == EventKind.Closed || value.Kind == EventKind.Error)
+                else
                 {
-                    if (Interlocked.Exchange(ref _fatalReported, 1) == 0)
+                    if (!_events.TryDequeue(out value)) continue;
+                    if ((value.Kind == EventKind.Closed || value.Kind == EventKind.Error)
+                        && Interlocked.Exchange(ref _fatalReported, 1) == 0)
                     {
                         Action<string> handler = ClosedEvent;
                         if (handler != null) handler(value.Text);

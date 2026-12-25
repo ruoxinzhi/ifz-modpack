@@ -294,7 +294,7 @@ internal static class MultiRoomRegressionTests
                 routeLink.Connected && routeLink.RemoteAddress == "127.0.0.1:" + connectPort
                     && routeLink.CandidateType == "lan-routes" && accepted != null,
                 "connected=" + routeLink.Connected + " remote=" + routeLink.RemoteAddress
-                    + " pending=" + connectListener.Pending());
+                    + " pending=" + connectListener.Pending() + " error=" + routeLink.LastError);
         }
         finally
         {

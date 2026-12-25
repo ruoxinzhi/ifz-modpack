@@ -752,7 +752,9 @@ internal static class NetRegressionTests
         check("网络回归：正常节点地址原样接受",
             NetServers.Normalize("http://host.noblehost.cc:30811") == "http://host.noblehost.cc:30811"
             && NetServers.Normalize("  https://au3.nodaroo.fun:25927/  ") == "https://au3.nodaroo.fun:25927"
-            && NetServers.Normalize("http://sg-sgp05.altare.global") == "http://sg-sgp05.altare.global",
+            && NetServers.Normalize("http://sg-sgp05.altare.global") == "http://sg-sgp05.altare.global"
+            && NetServers.Normalize("http://mc.yqst.top:31037") == "http://mc.yqst.top:31037"
+            && NetServers.Normalize("http://har.yqst.top:31037") == "http://har.yqst.top:31037",
             "尾斜杠与空白要归一化，缺端口也要能用");
         check("网络回归：非 http 协议一律拒绝",
             NetServers.Normalize("ftp://host.noblehost.cc") == null

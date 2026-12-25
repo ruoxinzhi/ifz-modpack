@@ -32,6 +32,23 @@ internal static class FullAuditPopulationScaleRegressionTests
     {
         public Members Characters { get; } = new Members();
     }
+    internal enum ResidentFraction { Player }
+    internal enum ResidentType { Human }
+    internal sealed class ColonyHealth { public float Hp { get { return 10f; } } }
+    internal sealed class ColonyResident : UnityEngine.Object
+    {
+        public ColonyHealth Health { get; } = new ColonyHealth();
+        public string Id { get; set; }
+        public ResidentFraction Fraction { get { return ResidentFraction.Player; } }
+        public ResidentType Type { get { return ResidentType.Human; } }
+    }
+    internal sealed class ColonyCitizens
+    {
+        private readonly List<ColonyResident> _people = new List<ColonyResident>();
+        internal int Reads;
+        public IEnumerable Citizens { get { Reads++; return _people; } }
+        internal void Add(string id) { _people.Add(new ColonyResident { Id = id }); }
+    }
     internal sealed class Enemies
     {
         public List<Group> Groups { get; } = new List<Group>();
@@ -112,6 +129,71 @@ internal static class FullAuditPopulationScaleRegressionTests
         DestroyedCachedCitizenIsNotTransmitted(check);
         RosterReplacementAndFairness(check);
         BaselineSnapshotSurvivesInterleaving(check);
+        ColonyPopulationReadsAreBounded(check);
+    }
+
+    private static void ColonyPopulationReadsAreBounded(Action<string, bool, string> check)
+    {
+        FieldInfo citizensField = typeof(GameBridge).GetField("_citizens", Hidden);
+        object oldCitizens = citizensField.GetValue(null);
+        float oldTime = UnityEngine.Time.unscaledTime;
+        NetPopulation.SaveData oldPopulation = NetPopulation.Export();
+        try
+        {
+            NetPopulation.Reset();
+            var people = new ColonyCitizens();
+            for (int i = 0; i < 1000; i++) people.Add("colony-resident-" + i);
+            GameBridge.CaptureCitizens(people);
+            UnityEngine.Time.unscaledTime = 100f;
+
+            Dictionary<string, int> first = GameplayColonies.Population();
+            List<string> firstOwners = GameplayColonies.Owners();
+            Dictionary<string, int> repeated = GameplayColonies.Population();
+            List<string> repeatedOwners = GameplayColonies.Owners();
+            check("Gameplay colonies: repeated population and owner reads reuse the same 1000-person scan",
+                first.ContainsKey(GameplayColonies.HostOwner) && first[GameplayColonies.HostOwner] == 1000
+                    && repeated[GameplayColonies.HostOwner] == 1000 && firstOwners.Contains(GameplayColonies.HostOwner)
+                    && repeatedOwners.Contains(GameplayColonies.HostOwner) && people.Reads == 1,
+                "citizensEnumerations=" + people.Reads + " population=" + repeated[GameplayColonies.HostOwner]);
+
+            people.Add("colony-resident-late");
+            Dictionary<string, int> withinTtl = GameplayColonies.Population();
+            UnityEngine.Time.unscaledTime += 0.51f;
+            Dictionary<string, int> afterTtl = GameplayColonies.Population();
+            check("Gameplay colonies: untracked population changes refresh within the bounded cache interval",
+                withinTtl[GameplayColonies.HostOwner] == 1000
+                    && afterTtl[GameplayColonies.HostOwner] == 1001 && people.Reads == 2,
+                "withinTtl=" + withinTtl[GameplayColonies.HostOwner]
+                    + " afterTtl=" + afterTtl[GameplayColonies.HostOwner] + " enumerations=" + people.Reads);
+
+            var replacement = new ColonyCitizens();
+            replacement.Add("replacement-resident");
+            GameBridge.CaptureCitizens(replacement);
+            Dictionary<string, int> switched = GameplayColonies.Population();
+            check("Gameplay colonies: replacing the captured citizen controller invalidates immediately",
+                switched[GameplayColonies.HostOwner] == 1 && replacement.Reads == 1,
+                "population=" + switched[GameplayColonies.HostOwner] + " replacementEnumerations=" + replacement.Reads);
+            var seen = (List<object>)typeof(GameBridge).GetField("Seen", Hidden).GetValue(null);
+            object[] savedSeen = seen.ToArray();
+            try
+            {
+                GameBridge.Track(new ColonyResident { Id = "no-longer-resident" });
+                GameBridge.CaptureCitizens(new ColonyCitizens());
+                int count = GameBridge.PlayerCitizenCount();
+                int listed = GameBridge.PlayerCitizens().Count;
+                check("Gameplay colonies: an empty live roster does not resurrect tracked residents",
+                    count == 0 && listed == 0 && GameplayColonies.Population().Count == 0,
+                    "count=" + count + " listed=" + listed);
+            }
+            finally { seen.Clear(); seen.AddRange(savedSeen); }
+        }
+        finally
+        {
+            NetPopulation.Import(oldPopulation);
+            citizensField.SetValue(null, oldCitizens);
+            UnityEngine.Time.unscaledTime = oldTime;
+            GameplayColonies.InvalidatePopulation();
+        }
     }
 
     private static void BaselineHasBoundedPreparation(Action<string, bool, string> check, int size)

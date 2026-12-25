@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Text;
 using System.Threading;
 using IFZ.ModPack;
 
@@ -83,6 +84,7 @@ internal static class LibDataChannelNativeRegressionTests
             using (var host = new LibDataChannelPeer(new List<string>()))
             using (var guest = new LibDataChannelPeer(new List<string>()))
             using (LibDataChannelDataChannel hostChannel = host.CreateDataChannel("ifz-game"))
+            using (LibDataChannelDataChannel hostFast = host.CreateFastDataChannel("ifz-fast"))
             {
                 host.SetLocalDescription("offer");
                 string offer = WaitDescription(host, "offer", 5000);
@@ -91,6 +93,7 @@ internal static class LibDataChannelNativeRegressionTests
                 string answer = WaitDescription(guest, "answer", 5000);
                 host.SetRemoteDescription("answer", answer);
                 LibDataChannelDataChannel guestChannel = null;
+                LibDataChannelDataChannel guestFast = null;
                 var guestCandidates = new List<KeyValuePair<string, string>>();
                 var hostCandidates = new List<KeyValuePair<string, string>>();
                 var clock = Stopwatch.StartNew();
@@ -107,8 +110,14 @@ internal static class LibDataChannelNativeRegressionTests
                         if (value.Kind == LibDataChannelPeer.EventKind.LocalCandidate)
                             guestCandidates.Add(new KeyValuePair<string, string>(value.Text, value.Type));
                         else if (value.Kind == LibDataChannelPeer.EventKind.IncomingChannel
-                            && guestChannel == null && value.Channel != null)
-                            guestChannel = value.Channel;
+                            && value.Channel != null)
+                        {
+                            if (value.Channel.Label == "ifz-game" && guestChannel == null)
+                                guestChannel = value.Channel;
+                            else if (value.Channel.Label == "ifz-fast" && guestFast == null)
+                                guestFast = value.Channel;
+                            else value.Channel.Dispose();
+                        }
                     }
                     for (int i = 0; i < hostCandidates.Count; i++)
                         guest.AddRemoteCandidate(hostCandidates[i].Key, hostCandidates[i].Value);
@@ -117,46 +126,99 @@ internal static class LibDataChannelNativeRegressionTests
                         host.AddRemoteCandidate(guestCandidates[i].Key, guestCandidates[i].Value);
                     guestCandidates.Clear();
                     hostChannel.Tick();
+                    hostFast.Tick();
                     if (guestChannel != null) guestChannel.Tick();
-                    if (guestChannel != null && guestChannel.IsOpen && hostChannel.IsOpen) break;
+                    if (guestFast != null) guestFast.Tick();
+                    if (guestChannel != null && guestFast != null
+                        && guestChannel.IsOpen && guestFast.IsOpen
+                        && hostChannel.IsOpen && hostFast.IsOpen) break;
                     Thread.Sleep(10);
                 }
                 LibDataChannelSelectedPair hostPair = null, guestPair = null;
-                bool connected = guestChannel != null && hostChannel.IsOpen && guestChannel.IsOpen
+                bool connected = guestChannel != null && guestFast != null
+                    && hostChannel.IsOpen && hostFast.IsOpen
+                    && guestChannel.IsOpen && guestFast.IsOpen
                     && host.TryGetSelectedPair(out hostPair) && guest.TryGetSelectedPair(out guestPair);
                 if (connected)
                 {
-                    using (var sender = new WebRtcDataChannelLink(hostChannel, hostPair.CandidateType,
+                    byte[] hello = Encoding.UTF8.GetBytes("pre-subscription-hello");
+                    bool helloQueued = guestChannel.TrySend(hello, 0, hello.Length);
+                    for (int i = 0; i < 60; i++)
+                    {
+                        hostChannel.Tick();
+                        Thread.Sleep(5);
+                    }
+                    byte[] helloReceived = null;
+                    Action<byte[], int> receiveHello = delegate(byte[] bytes, int count)
+                    {
+                        if (count != hello.Length) return;
+                        var copy = new byte[count];
+                        Array.Copy(bytes, copy, count);
+                        helloReceived = copy;
+                    };
+                    hostChannel.Message += receiveHello;
+                    for (int i = 0; i < 100 && helloReceived == null; i++)
+                    {
+                        hostChannel.Tick();
+                        Thread.Sleep(5);
+                    }
+                    hostChannel.Message -= receiveHello;
+                    bool helloRetained = helloQueued && helloReceived != null
+                        && Encoding.UTF8.GetString(helloReceived) == "pre-subscription-hello";
+                    check("WebRTC native: a first message survives Tick calls before Message subscription",
+                        helloRetained, "queued=" + helloQueued + " received=" + (helloReceived != null));
+
+                    using (var sender = new WebRtcDataChannelLink(hostChannel, hostFast, hostPair.CandidateType,
                                WebRtcDataChannelLink.ProtocolEpoch))
-                    using (var receiver = new WebRtcDataChannelLink(guestChannel, guestPair.CandidateType,
+                    using (var receiver = new WebRtcDataChannelLink(guestChannel, guestFast, guestPair.CandidateType,
                                WebRtcDataChannelLink.ProtocolEpoch))
                     {
                         byte[] body = new byte[96 * 1024 + 13];
                         for (int i = 0; i < body.Length; i++) body[i] = (byte)(i * 17 + 3);
                         bool queued = sender.TrySend(new NetMessage(NetMsg.Snapshot, body));
-                        NetMessage received = null;
-                        bool got = false;
-                        for (int i = 0; i < 400 && !got; i++)
+                        byte[] fastBody = new byte[22 * 1024];
+                        for (int i = 0; i < fastBody.Length; i++) fastBody[i] = (byte)(i * 13 + 9);
+                        var fast = new NetMessage(NetMsg.Groups, fastBody)
+                        {
+                            PreferFast = true
+                        };
+                        bool fastQueued = sender.TrySend(fast);
+                        NetMessage received = null, receivedFast = null;
+                        bool got = false, gotFast = false;
+                        for (int i = 0; i < 400 && (!got || !gotFast); i++)
                         {
                             sender.Tick(.01f);
                             receiver.Tick(.01f);
-                            got = receiver.TryReceive(out received);
-                            if (!got) Thread.Sleep(2);
+                            NetMessage next;
+                            while (receiver.TryReceive(out next))
+                            {
+                                if (next.Type == NetMsg.Snapshot) { received = next; got = true; }
+                                else if (next.Type == NetMsg.Groups) { receivedFast = next; gotFast = true; }
+                            }
+                            if (!got || !gotFast) Thread.Sleep(2);
                         }
                         ok = queued && got && received.Type == NetMsg.Snapshot
-                            && received.Payload.Length == body.Length;
+                            && received.Payload.Length == body.Length
+                            && fastQueued && gotFast && receivedFast.FastSequence > 0
+                            && receivedFast.FastTimestamp > 0
+                            && receivedFast.Payload.Length == fastBody.Length;
                         if (ok)
+                        {
                             for (int i = 0; i < body.Length; i++)
                                 if (received.Payload[i] != body[i]) { ok = false; break; }
+                            for (int i = 0; ok && i < fastBody.Length; i++)
+                                if (receivedFast.Payload[i] != fastBody[i]) { ok = false; break; }
+                        }
                         detail = "pair=" + hostPair.CandidateType + "/" + guestPair.CandidateType
-                            + " queued=" + queued + " got=" + got;
+                            + " reliable=" + queued + "/" + got
+                            + " fast=" + fastQueued + "/" + gotFast;
                     }
                 }
                 else detail = "native DataChannel did not open before deadline";
             }
         }
         catch (Exception e) { detail = e.GetType().Name + ": " + e.Message; }
-        check("WebRTC native: local SDP/ICE loopback carries a fragmented game snapshot end to end",
+        check("WebRTC native: local SDP/ICE loopback carries reliable and fast channels together",
             ok, detail);
     }
 

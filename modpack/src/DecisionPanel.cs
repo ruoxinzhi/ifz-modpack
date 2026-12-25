@@ -12,6 +12,8 @@ namespace IFZ.ModPack
         public string Label;
         public string Detail;
         public Action Resolve;
+        /// <summary>Runs after a successful selection is cleared and before the next decision opens.</summary>
+        public Action OnResolved;
         public bool Enabled = true;
     }
 
@@ -41,6 +43,12 @@ namespace IFZ.ModPack
     /// </summary>
     public static class DecisionPanel
     {
+        // Only explicitly player-facing rejection messages may be displayed verbatim.
+        internal sealed class Rejected : InvalidOperationException
+        {
+            internal Rejected(string message) : base(message) { }
+        }
+
         private static readonly List<Decision> Queue = new List<Decision>();
         private static Decision _current;
         private static string _text = "";
@@ -338,10 +346,10 @@ namespace IFZ.ModPack
             if (index < 0 || index >= _current.Options.Count) return false;
             DecisionOption option = _current.Options[index];
             if (option == null || !option.Enabled) return false;
-            return ResolveCurrent(option.Resolve, "decision option failed: ");
+            return ResolveCurrent(option.Resolve, "decision option failed: ", option.OnResolved);
         }
 
-        private static bool ResolveCurrent(Action resolve, string error)
+        private static bool ResolveCurrent(Action resolve, string error, Action onResolved = null)
         {
             if (_current == null || _resolving || GameplayPersistence.NativeSaveInProgress) return false;
             Decision decision = _current;
@@ -352,7 +360,8 @@ namespace IFZ.ModPack
                 ModPackLog.Warn(error + e.Message);
                 if (_current == decision)
                 {
-                    _failure = "处理时出了问题，结果可能已部分生效。请先核对，再决定是否重试。";
+                    _failure = e is Rejected ? e.Message
+                        : "处理时出了问题，结果可能已部分生效。请先核对，再决定是否重试。";
                     _text = Compose(decision) + "\n" + _failure;
                     _failedExpiryDay = GameBridge.Day;
                     _decisionPage = 0;
@@ -372,6 +381,11 @@ namespace IFZ.ModPack
             ClearRecovery();
             CloseNative(true);
             _waitingForNative = false;
+            if (onResolved != null)
+            {
+                try { onResolved(); }
+                catch (Exception e) { ModPackLog.Warn("decision success feedback failed: " + ModPackLog.Detail(e)); }
+            }
             Advance();
             return true;
         }
@@ -1349,11 +1363,11 @@ namespace IFZ.ModPack
                     }));
                 }
                 if (d.OnExpire != null)
-                    buttons.Add(Button("按默认处理", delegate { if (_current == d) ExpireNow(); }));
+                    buttons.Add(Button("按默认处理", delegate { if (_current == d && !ExpireNow()) _refresh = true; }));
                 else if (options.Count == 0)
                     buttons.Add(Button("关闭", delegate
                     {
-                        if (_current == d) ResolveCurrent(d.OnCancel, "decision cancel failed: ");
+                        if (_current == d && !ResolveCurrent(d.OnCancel, "decision cancel failed: ")) _refresh = true;
                     }));
             }
             AddNavigation(buttons, page, total, next =>

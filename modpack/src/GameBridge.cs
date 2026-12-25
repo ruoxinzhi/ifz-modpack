@@ -87,6 +87,7 @@ namespace IFZ.ModPack
             _pNow = _pHour = _pDay = _pHourSeconds = _pDaySeconds = _pPaused = null;
             _stockrooms = null;
             _citizens = null;
+            GameplayColonies.InvalidatePopulation();
             _lastResolveAttempt = -1f;
             _resourceIdType = null;
             _addReasonType = null;
@@ -309,9 +310,10 @@ namespace IFZ.ModPack
                 {
                     foreach (object item in items)
                         if (Alive(item) && IsPlayer(item)) result.Add(item);
+                    // A live, empty roster is authoritative. Seen is only for a missing roster.
+                    return result;
                 }
             }
-            if (result.Count > 0) return result;
             for (int i = 0; i < Seen.Count; i++)
             {
                 object c = Seen[i];
@@ -373,7 +375,11 @@ namespace IFZ.ModPack
 
         public static void CaptureCitizens(object instance)
         {
-            if (instance != null) _citizens = instance;
+            if (instance != null && !ReferenceEquals(_citizens, instance))
+            {
+                _citizens = instance;
+                GameplayColonies.InvalidatePopulation();
+            }
         }
 
         /// <summary>Resolve a game singleton from the Zenject project container, or null.</summary>

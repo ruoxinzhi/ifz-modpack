@@ -20,6 +20,7 @@ internal static class FullAuditTelemetryPersistenceRegressionTests
 
     internal static void Run(Action<string, bool, string> check)
     {
+        PayloadUsesFreshCumulativeLinkStats(check);
         BlockedStorageDoesNotBlockGameplay(check);
         FailedStorageCanRecover(check);
         UploadAcknowledgementRetainsFailedLocalWrite(check);
@@ -40,6 +41,45 @@ internal static class FullAuditTelemetryPersistenceRegressionTests
         CompletedAppendSurvivesInterruptedBacklogCleanup(check);
         UploadBacklogDoesNotDuplicateLocalHistory(check, false);
         UploadBacklogDoesNotDuplicateLocalHistory(check, true);
+    }
+
+    private static void PayloadUsesFreshCumulativeLinkStats(Action<string, bool, string> check)
+    {
+        FieldInfo field = typeof(Telemetry).GetField("_env", Private);
+        JObject old = field == null ? null : field.GetValue(null) as JObject;
+        int epoch = NetLinkStat.Epoch, direct = NetLinkStat.Direct, relay = NetLinkStat.Relay, steam = NetLinkStat.Steam;
+        int fail = NetLinkStat.Fail, drops = NetLinkStat.Drops;
+        bool ok = false;
+        try
+        {
+            JObject boot = new JObject
+            {
+                ["mod"] = "fixture",
+                ["net"] = new JObject { ["direct"] = 1 }
+            };
+            field.SetValue(null, boot);
+            NetLinkStat.Reset();
+            NetLinkStat.Direct = 7;
+            NetLinkStat.Relay = 3;
+            MethodInfo build = typeof(Telemetry).GetMethod("BuildPayloadEnv", Private);
+            JObject env = build == null ? null : build.Invoke(null, null) as JObject;
+            ok = env != null && (int)env["net"]["epoch"] == epoch + 1
+                && (int)env["net"]["direct"] == 7
+                && (int)env["net"]["relay"] == 3
+                && (int)boot["net"]["direct"] == 1;
+        }
+        finally
+        {
+            field.SetValue(null, old);
+            NetLinkStat.Epoch = epoch;
+            NetLinkStat.Direct = direct;
+            NetLinkStat.Relay = relay;
+            NetLinkStat.Steam = steam;
+            NetLinkStat.Fail = fail;
+            NetLinkStat.Drops = drops;
+        }
+        check("Telemetry payload: each batch carries the current cumulative link counters",
+            ok, "fresh counters or boot snapshot was reused");
     }
 
     internal static int RunRestartChild(string[] args)

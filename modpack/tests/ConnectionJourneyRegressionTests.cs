@@ -95,7 +95,7 @@ internal static class ConnectionJourneyRegressionTests
                     host.Active && host.WorldSynchronized && !host.SendingBaseline
                     && end > 0 && end == baselineLink.Sent.Count - 1
                     && baselineLink.Sent.Exists(m => m.Type == NetMsg.Roster)
-                    && baselineLink.Sent.Exists(m => m.Type == NetMsg.Snapshot)
+                    && !baselineLink.Sent.Exists(m => m.Type == NetMsg.Snapshot)
                     && baselineLink.Sent.Exists(m => m.Type == NetMsg.SlowState)
                     && baselineLink.Sent.Exists(m => m.Type == NetMsg.GameplayState),
                     "baselineEnd=" + end + " messages=" + baselineLink.Sent.Count);

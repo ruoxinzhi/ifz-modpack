@@ -734,8 +734,10 @@ namespace IFZ.ModPack
 
         private NetMessage PrepareOutbound(NetMessage msg)
         {
-            return _role == NetRole.Host && Active
-                ? NetVision.FilterFor(NetRoom.OwnerOf(this), msg) : msg;
+            if (_role != NetRole.Host || !Active) return msg;
+            NetMessage filtered = NetVision.FilterFor(NetRoom.OwnerOf(this), msg);
+            if (filtered != null) filtered.PreferFast = msg.PreferFast;
+            return filtered;
         }
 
         private void Send(NetMessage msg, bool scope = true)

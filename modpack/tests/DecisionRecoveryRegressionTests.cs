@@ -87,6 +87,8 @@ internal static class DecisionRecoveryRegressionTests
             check("决策恢复：原生窗口恢复后只结算一次",
                 resolved == 1 && expired == 0 && DecisionPanel.Pending == 0,
                 "重试不能提前结算或重复执行");
+            NightEventClickLifecycle(popup, check);
+            DefaultDuringSave(popup, check);
 
             popup.Fail = true;
             DecisionPanel.Push(new Decision { Id = "recovery-close", Title = "Close",
@@ -202,6 +204,140 @@ internal static class DecisionRecoveryRegressionTests
             ZenjectExtensions.Installers.GameInitializer.IsGameStarted = oldStarted;
         }
     }
+    private static void DefaultDuringSave(Popup popup, Action<string, bool, string> check)
+    {
+        DecisionPanel.Reset();
+        int defaults = 0;
+        DecisionPanel.Push(new Decision { Id = "save-default", Title = "保存期间",
+            Options = new List<DecisionOption> { new DecisionOption { Label = "选择" } },
+            OnExpire = delegate { defaults++; } });
+        DecisionPanel.Tick();
+        object saves = Field(typeof(GameplayPersistence), "InFlightSaves").GetValue(null);
+        object pending = Activator.CreateInstance(saves.GetType().GetGenericArguments()[0], true);
+        var args = new[] { pending };
+        saves.GetType().GetMethod("Add").Invoke(saves, args);
+        try { popup.Click(1); }
+        finally { saves.GetType().GetMethod("Remove").Invoke(saves, args); }
+        DecisionPanel.Tick();
+        bool reopened = defaults == 0 && popup.Open && DecisionPanel.Pending == 1;
+        if (reopened) popup.Click(1);
+        check("Decisions: a default click during a save restores the original prompt without settling it",
+            reopened && defaults == 1 && DecisionPanel.Pending == 0, "reopened=" + reopened + " defaults=" + defaults);
+        DecisionPanel.Reset();
+        popup.ResetPopup();
+    }
+
+    private static void NightEventClickLifecycle(Popup popup, Action<string, bool, string> check)
+    {
+        bool wasArmed = DisturbanceDeck.Armed;
+        DisturbanceSection oldSettings = DisturbanceDeck.Settings;
+        Action<NightEffectKind, float> oldSink = DisturbancePatches.EffectSink;
+        FieldInfo stockroomsField = Field(typeof(GameBridge), "_stockrooms");
+        object oldStockrooms = stockroomsField.GetValue(null);
+        object oldHudDisplay = Field(typeof(ModPackHud), "_display").GetValue(null);
+        object oldHudLine = Field(typeof(ModPackHud), "_line2").GetValue(null);
+        object oldHudHold = Field(typeof(ModPackHud), "_holdUntil").GetValue(null);
+        int effects = 0;
+        try
+        {
+            ModPackHud.Apply(new HudSection());
+            DisturbanceDeck.Arm(new DisturbanceSection
+            { SlowWorkPenalty = 0.1f, ExtraFoodBurn = 0.12f, BiggerHordeBonus = 0.15f, EffectHours = 12f }, 0);
+            DisturbancePatches.EffectSink = delegate { effects++; };
+            DecisionPanel.Reset();
+            DecisionPanel.Push(DisturbanceDeck.AsDecision(DisturbanceDeck.Spec(NightCard.Static), 1));
+            DecisionPanel.Tick();
+            bool shown = popup.Open && !string.IsNullOrWhiteSpace(popup.Body)
+                && popup.Buttons != null && popup.Buttons.Length > 0;
+            popup.Click(0);
+            bool confirmation = popup.Open && popup.Title == "夜间事件已结算"
+                && popup.Body.Contains("工作效率降低 10%") && popup.Body.Contains("12 小时");
+            if (confirmation) popup.Click(0);
+            check("夜间事件：点击原生选项只结算一次、关闭原事件并反馈实际影响",
+                shown && confirmation && !popup.Open && DecisionPanel.Current == null && DecisionPanel.Pending == 0
+                    && effects == 1 && ModPackHud.Text.Contains("工作效率降低 10%")
+                    && ModPackHud.Text.Contains("12 小时"),
+                "shown=" + shown + " confirmation=" + confirmation + " popupOpen=" + popup.Open + " pending=" + DecisionPanel.Pending
+                    + " effects=" + effects + " status=" + ModPackHud.Text);
+
+            var noWood = new Controllers.StockroomsController();
+            noWood.Container.Resources[Gameplay.GameResources.ResourceID.res_wood] = 0f;
+            GameBridge.CaptureStockrooms(noWood);
+            DecisionPanel.Reset();
+            DecisionPanel.Push(DisturbanceDeck.AsDecision(DisturbanceDeck.Spec(NightCard.Leak), 2));
+            DecisionPanel.Tick();
+            popup.Click(0);
+            DecisionPanel.Tick();
+            string decisionText = Field(typeof(DecisionPanel), "_text").GetValue(null) as string;
+            check("夜间事件：资源不足时保留选择并解释失败，不伪装成已完成",
+                DecisionPanel.Current != null && DecisionPanel.Current.Id.Contains("_" + (int)NightCard.Leak)
+                    && popup.Open && decisionText != null && decisionText.Contains("资源不足")
+                    && noWood.Container.GetResourceQuantity(Gameplay.GameResources.ResourceID.res_wood) == 0f,
+                "current=" + (DecisionPanel.Current == null ? "none" : DecisionPanel.Current.Id)
+                    + " popupOpen=" + popup.Open + " text=" + decisionText);
+            check("Night events: a shortage names the required wood without attempting a native removal",
+                popup.Open && popup.Body.Contains("资源不足") && popup.Body.Contains("需要 6")
+                    && popup.Body.Contains("木材") && noWood.Container.RemoveAttempts == 0,
+                "attempts=" + noWood.Container.RemoveAttempts + " body=" + popup.Body);
+            DecisionPanel.Reset();
+            const Gameplay.GameResources.ResourceID food = Gameplay.GameResources.ResourceID.res_food_rations;
+            const Gameplay.GameResources.ResourceID ammo = Gameplay.GameResources.ResourceID.res_ammo;
+            noWood.Container.Resources[food] = 2f;
+            foreach (NightCard kind in new[] { NightCard.Rats, NightCard.Trader })
+            {
+                DecisionPanel.Reset();
+                int before = effects;
+                DecisionPanel.Push(DisturbanceDeck.AsDecision(DisturbanceDeck.Spec(kind), 3));
+                DecisionPanel.Push(new Decision { Id = "after-shortage", Title = "下一件事",
+                    Options = new List<DecisionOption> { new DecisionOption { Label = "确认" } } });
+                DecisionPanel.Tick();
+                popup.Click(0);
+                DecisionPanel.Tick();
+                bool retry = popup.Open && DecisionPanel.Pending == 2 && popup.Body.Contains("资源不足");
+                if (retry) popup.Click(2);
+                DecisionPanel.Tick();
+                check("Night events: an unaffordable default releases the queue without charging " + kind,
+                    retry && DecisionPanel.Current != null && DecisionPanel.Current.Id == "after-shortage"
+                        && popup.Open && popup.Body.Contains("下一件事") && effects == before
+                        && noWood.Container.GetResourceQuantity(food) == 2f && ModPackHud.Text.Contains("未结算"),
+                    "retry=" + retry + " pending=" + DecisionPanel.Pending + " body=" + popup.Body);
+            }
+            DecisionPanel.Reset();
+            DecisionPanel.Push(DisturbanceDeck.AsDecision(DisturbanceDeck.Spec(NightCard.Trader), 3));
+            DecisionPanel.Tick();
+            bool expired = DecisionPanel.Expire(10);
+            check("Night events: an unpaid expiry retires once without leaving a permanent modal",
+                expired && DecisionPanel.Pending == 0 && !DecisionPanel.Expire(11)
+                    && noWood.Container.GetResourceQuantity(food) == 2f && ModPackHud.Text.Contains("未结算"),
+                "expired=" + expired + " pending=" + DecisionPanel.Pending);
+            DecisionPanel.Reset();
+            noWood.Container.Resources[food] = 20f;
+            noWood.Container.FailNextAdd = ammo;
+            DecisionPanel.Push(DisturbanceDeck.AsDecision(DisturbanceDeck.Spec(NightCard.Trader), 4));
+            DecisionPanel.Tick();
+            popup.Click(0);
+            DecisionPanel.Tick();
+            bool refunded = popup.Open && popup.Body.Contains("已退回") && popup.Body.Contains("弹药")
+                && noWood.Container.GetResourceQuantity(food) == 20f && noWood.Container.GetResourceQuantity(ammo) == 0f;
+            if (popup.Open) popup.Click(0);
+            check("Night events: a failed delivery explains the refund on screen and permits one retry",
+                refunded && DecisionPanel.Pending == 0 && noWood.Container.GetResourceQuantity(food) == 0f
+                    && noWood.Container.GetResourceQuantity(ammo) == 25f, "refunded=" + refunded + " body=" + popup.Body);
+        }
+        finally
+        {
+            DecisionPanel.Reset();
+            popup.ResetPopup();
+            DisturbancePatches.EffectSink = oldSink;
+            stockroomsField.SetValue(null, oldStockrooms);
+            ModPackHud.Apply(oldHudDisplay as HudSection);
+            Field(typeof(ModPackHud), "_line2").SetValue(null, oldHudLine);
+            Field(typeof(ModPackHud), "_holdUntil").SetValue(null, oldHudHold);
+            if (wasArmed && oldSettings != null) DisturbanceDeck.Arm(oldSettings, GameBridge.Day);
+            else DisturbanceDeck.Disarm();
+        }
+    }
+
     private static FieldInfo Field(Type owner, string name) { return owner.GetField(name, Hidden); }
     internal static void Bind(Popup popup)
     {

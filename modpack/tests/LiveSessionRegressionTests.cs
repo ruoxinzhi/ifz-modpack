@@ -137,8 +137,13 @@ internal static class LiveSessionRegressionTests
             NetCoop.EnsureWorldId();
             Field("_roomId").SetValue(null, "live-relay-opening");
             guest = new NetSession(NetRole.Client, (string)Call("ModVersion"));
-            int snapshots = 0;
-            guest.OnSnapshot += delegate { snapshots++; };
+            int baselines = 0;
+            Action<NetMessage> previousSlow = guest.OnSlowState;
+            guest.OnSlowState += delegate(NetMessage message)
+            {
+                baselines++;
+                if (previousSlow != null) previousSlow(message);
+            };
             guest.ClientKey = "live-guest";
             guest.IdentityDirectory = SignedHandshake.DirectoryFor("live-guest");
             guest.JoinOn(NetLink.Accepted(peer), 0);
@@ -150,12 +155,12 @@ internal static class LiveSessionRegressionTests
             }
             check("实机回归：真正到达的中转客人能够收到Welcome",
                 guest.Active, "等到首个协议帧后才启动主机握手");
-            int beforeReady = snapshots;
+            int beforeReady = baselines;
             guest.SendTo(new NetMessage(NetMsg.WorldReady, new byte[0]));
             for (int i = 0; i < 1000 && !guest.WorldSynchronized && guest.Phase != NetPhase.Dropped; i++)
             { Call("PumpSessions", 0.005f); guest.Tick(0.005f); Thread.Sleep(1); }
             check("实机回归：客人地图加载完成后可以重新请求初始状态",
-                beforeReady == 0 && snapshots == 1 && guest.WorldSynchronized,
+                beforeReady == 0 && baselines == 1 && guest.WorldSynchronized,
                 "地图就绪后才发送一次完整基线，且客机必须收到结束确认");
         }
         finally

@@ -18,6 +18,9 @@ namespace IFZ.ModPack
         public string[] CharacterIds = new string[0];
         internal long MembershipRevision;
         internal bool MembershipEventsTracked;
+        internal uint FastSequence;
+        internal ulong FastTimestamp;
+        internal uint FastWatermark;
     }
 
     /// <summary>
@@ -40,6 +43,14 @@ namespace IFZ.ModPack
     {
         /// <summary>A new destination must differ by this much before we re-order.</summary>
         public static float RepathDistance = 4f;
+
+        /// <summary>
+        /// Continuous movement tolerates the pathfinding dead-band above.
+        /// Once the host destination stops changing, the guest closes the
+        /// remaining gap so a stop is never permanently a few metres off.
+        /// </summary>
+        public static float SettleDelaySeconds = 0.25f;
+        public const int SettleEpsilonCm = 5;
 
         /// <summary>Deaths applied per tick, so a wiped squad does not stall a frame.</summary>
         public static int TrimPerTick = 8;
@@ -96,6 +107,7 @@ namespace IFZ.ModPack
         private static int _cursor;
         /// <summary>How many groups the last Collect() put on the wire.</summary>
         public static int LastSent;
+        public static bool LastCollectedNeedsReliable { get; private set; }
 
         private static Type _groupType;
         private static Type _draftType;
@@ -130,6 +142,16 @@ namespace IFZ.ModPack
             new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
         private static readonly Dictionary<string, object> CharacterAliases =
             new Dictionary<string, object>(StringComparer.Ordinal);
+        private sealed class FollowTarget
+        {
+            public float X, Z, StableSince;
+        }
+        private static readonly Dictionary<string, FollowTarget> FollowTargets =
+            new Dictionary<string, FollowTarget>(StringComparer.Ordinal);
+        private static readonly Dictionary<string, uint> AppliedFastSequences =
+            new Dictionary<string, uint>(StringComparer.Ordinal);
+        private static readonly HashSet<string> FastMovingGroups =
+            new HashSet<string>(StringComparer.Ordinal);
         private static int _driven;
         private static int _spawned;
         private static int _ordered;
@@ -221,12 +243,16 @@ namespace IFZ.ModPack
             ByHandleMap.Clear();
             HandleIds.Clear();
             GroupCharacters.Clear(); CharacterAliases.Clear(); KnownGroups.Clear();
+            FollowTargets.Clear();
+            AppliedFastSequences.Clear();
+            FastMovingGroups.Clear();
             // Match NetCombat.Unbind(): a room that ends must not leave the next room
             // a change baseline built from the previous run's squads.
             LastSentState.Clear();
             LastSentAt.Clear();
             _cursor = 0;
             LastSent = 0;
+            LastCollectedNeedsReliable = false;
             _driven = _spawned = _ordered = _trimmed = _wiped = 0;
             _why = "unbound";
         }
@@ -240,10 +266,14 @@ namespace IFZ.ModPack
             ByHandleMap.Clear();
             HandleIds.Clear();
             GroupCharacters.Clear(); CharacterAliases.Clear(); KnownGroups.Clear();
+            FollowTargets.Clear();
+            AppliedFastSequences.Clear();
+            FastMovingGroups.Clear();
             LastSentState.Clear();
             LastSentAt.Clear();
             _cursor = 0;
             LastSent = 0;
+            LastCollectedNeedsReliable = false;
             _driven = _spawned = _ordered = _trimmed = _wiped = 0;
         }
 
@@ -353,6 +383,7 @@ namespace IFZ.ModPack
         public static List<GroupState> Collect(bool forceFull)
         {
             var result = new List<GroupState>();
+            LastCollectedNeedsReliable = forceFull;
             if (!_bound) { if (!forceFull) LastSent = 0; return result; }
             List<object> all = Gather();
             BeginMembershipScan(all);
@@ -388,11 +419,12 @@ namespace IFZ.ModPack
                     GroupState previous = known.Value;
                     result.Add(new GroupState { Id = previous.Id, Draft = previous.Draft,
                         Handle = previous.Handle, Owner = previous.Owner, X = previous.X, Z = previous.Z });
+                    LastCollectedNeedsReliable = true;
                 }
                 retired.Add(known.Key);
             }
             foreach (string id in retired)
-            { KnownGroups.Remove(id); LastSentState.Remove(id); LastSentAt.Remove(id); }
+            { KnownGroups.Remove(id); LastSentState.Remove(id); LastSentAt.Remove(id); FastMovingGroups.Remove(id); }
             if (all.Count == 0)
             {
                 _cursor = 0; LastSent = result.Count;
@@ -410,8 +442,15 @@ namespace IFZ.ModPack
                 float sentAt;
                 bool refresh = !LastSentAt.TryGetValue(state.Id, out sentAt)
                     || now - sentAt >= FullResyncSeconds || now < sentAt;
-                if (!ShouldSend(state, prev, refresh)) continue;
+                bool positionChanged = prev != null
+                    && (Math.Abs(NetFixed.FromMeters(state.X) - NetFixed.FromMeters(prev.X)) > MoveEpsilonCm
+                        || Math.Abs(NetFixed.FromMeters(state.Z) - NetFixed.FromMeters(prev.Z)) > MoveEpsilonCm);
+                bool stopped = prev != null && !positionChanged && FastMovingGroups.Contains(state.Id);
+                if (!ShouldSend(state, prev, refresh) && !stopped) continue;
                 result.Add(state);
+                if (RequiresReliable(state, prev) || stopped) LastCollectedNeedsReliable = true;
+                if (LastCollectedNeedsReliable) FastMovingGroups.Remove(state.Id);
+                else if (positionChanged) FastMovingGroups.Add(state.Id);
                 // Store a copy: Describe() hands out a fresh object each collect, and the
                 // cache must not be mutated by the guest-side Apply() path.
                 LastSentState[state.Id] = new GroupState
@@ -429,6 +468,21 @@ namespace IFZ.ModPack
             LastSent = result.Count;
             PruneMembershipWatches();
             return result;
+        }
+
+        private static bool RequiresReliable(GroupState next, GroupState previous)
+        {
+            if (next == null || previous == null) return true;
+            if (next.Members <= 0 || previous.Members <= 0) return true;
+            if (next.Members != previous.Members || next.Handle != previous.Handle
+                || next.MembershipRevision != previous.MembershipRevision
+                || next.MembershipEventsTracked != previous.MembershipEventsTracked
+                || !string.Equals(next.Id, previous.Id, StringComparison.Ordinal)
+                || !string.Equals(next.Draft, previous.Draft, StringComparison.Ordinal)
+                || !string.Equals(next.Owner, previous.Owner, StringComparison.Ordinal)
+                || !string.Equals(next.Name, previous.Name, StringComparison.Ordinal)) return true;
+            return !SameIdentities(next.CharacterIds ?? new string[0],
+                previous.CharacterIds ?? new string[0]);
         }
 
         private static void BeginMembershipScan(List<object> groups)
@@ -679,6 +733,12 @@ namespace IFZ.ModPack
         /// </summary>
         public static int Apply(List<GroupState> states)
         {
+            return Apply(states, null);
+        }
+
+        internal static int Apply(List<GroupState> states, List<GroupState> accepted)
+        {
+            if (accepted != null) accepted.Clear();
             if (!_bound || states == null) return 0;
             if (Index.Count == 0) RebuildIndex();
             int followed = 0;
@@ -686,6 +746,8 @@ namespace IFZ.ModPack
             {
                 GroupState state = states[i];
                 if (state == null || string.IsNullOrEmpty(state.Id)) continue;
+                if (FastAlreadyApplied(state)) continue;
+                if (accepted != null) accepted.Add(state);
                 object group;
                 if (state.Members <= 0)
                 {
@@ -698,14 +760,17 @@ namespace IFZ.ModPack
                         else if (!Reconcile(state, group)) { PendingGroups[state.Id] = state; continue; }
                     }
                     Forget(state.Id, null);
+                    RecordFastApplied(state);
                     continue;
                 }
+                bool created = false;
                 if (!Index.TryGetValue(state.Id, out group) || !GameBridge.Alive(group))
                 {
                     Forget(state.Id, null);
                     group = Spawn(state);
                     if (group == null) { PendingGroups[state.Id] = state; continue; }
                     Index[state.Id] = group;
+                    created = true;
                 }
                 PendingGroups.Remove(state.Id);
                 NetVision.NoteGroup(state.Id, group);
@@ -728,16 +793,50 @@ namespace IFZ.ModPack
                     if (!ReconcileNpcMembers(state, group)) { PendingGroups[state.Id] = state; continue; }
                 }
                 else if (!Reconcile(state, group)) { PendingGroups[state.Id] = state; continue; }
-                if (Follow(state)) followed++;
+                if (!(!created && ReliablePositionIsStale(state)) && Follow(state)) followed++;
+                RecordFastApplied(state);
             }
             _driven = followed;
             return followed;
         }
 
+        private static bool FastAlreadyApplied(GroupState state)
+        {
+            if (state == null || state.FastSequence == 0U) return false;
+            uint previous;
+            return AppliedFastSequences.TryGetValue(state.Id, out previous)
+                && !IsNewerFastSequence(state.FastSequence, previous);
+        }
+
+        private static void RecordFastApplied(GroupState state)
+        {
+            if (state == null || string.IsNullOrEmpty(state.Id)) return;
+            uint next = state.FastSequence == 0U
+                ? state.FastWatermark : state.FastSequence;
+            uint previous;
+            if (AppliedFastSequences.TryGetValue(state.Id, out previous)
+                && IsNewerFastSequence(previous, next)) return;
+            AppliedFastSequences[state.Id] = next;
+        }
+
+        private static bool ReliablePositionIsStale(GroupState state)
+        {
+            if (state == null || state.FastSequence != 0U) return false;
+            uint applied;
+            return AppliedFastSequences.TryGetValue(state.Id, out applied)
+                && IsNewerFastSequence(applied, state.FastWatermark);
+        }
+
+        private static bool IsNewerFastSequence(uint candidate, uint previous)
+        {
+            return candidate != previous && unchecked((int)(candidate - previous)) > 0;
+        }
+
         public static void ApplyPending()
         {
-            if (PendingGroups.Count == 0) return;
-            Apply(NetSync.PendingBatch(PendingGroups, MaxPerMessage, ref _pendingCursor));
+            if (PendingGroups.Count > 0)
+                Apply(NetSync.PendingBatch(PendingGroups, MaxPerMessage, ref _pendingCursor));
+            SettleFollowTargets();
         }
 
         private static bool ReconcileNpcMembers(GroupState state, object group)
@@ -975,6 +1074,21 @@ namespace IFZ.ModPack
         {
             float lastX, lastZ;
             bool hasLast = LastTargetOf(state.Id, out lastX, out lastZ);
+            float now = UnityEngine.Time.unscaledTime;
+            FollowTarget heard;
+            if (!FollowTargets.TryGetValue(state.Id, out heard))
+            {
+                heard = new FollowTarget { X = state.X, Z = state.Z, StableSince = now };
+                FollowTargets[state.Id] = heard;
+            }
+            else if (NetFixed.FromMeters(heard.X) != NetFixed.FromMeters(state.X)
+                || NetFixed.FromMeters(heard.Z) != NetFixed.FromMeters(state.Z))
+            {
+                heard.X = state.X;
+                heard.Z = state.Z;
+                heard.StableSince = now;
+            }
+            else if (now < heard.StableSince) heard.StableSince = now;
             if (!ShouldIssueMove(lastX, lastZ, state.X, state.Z, hasLast)) return true;
             try
             {
@@ -984,6 +1098,32 @@ namespace IFZ.ModPack
                 return true;
             }
             catch (Exception) { return false; }
+        }
+
+        private static void SettleFollowTargets()
+        {
+            if (!_bound || FollowTargets.Count == 0 || _moveTo == null) return;
+            float now = UnityEngine.Time.unscaledTime;
+            foreach (KeyValuePair<string, FollowTarget> pair in FollowTargets)
+            {
+                FollowTarget heard = pair.Value;
+                if (heard == null || now < heard.StableSince
+                    || now - heard.StableSince < SettleDelaySeconds) continue;
+                object group;
+                if (!Index.TryGetValue(pair.Key, out group) || !GameBridge.Alive(group)) continue;
+                float lastX, lastZ;
+                if (LastTargetOf(pair.Key, out lastX, out lastZ)
+                    && Math.Abs(NetFixed.FromMeters(heard.X) - NetFixed.FromMeters(lastX)) <= SettleEpsilonCm
+                    && Math.Abs(NetFixed.FromMeters(heard.Z) - NetFixed.FromMeters(lastZ)) <= SettleEpsilonCm)
+                    continue;
+                try
+                {
+                    _moveTo.Invoke(group, new[] { NewVector(heard.X, 0f, heard.Z) });
+                    LastTarget[pair.Key] = new[] { heard.X, heard.Z };
+                    _ordered++;
+                }
+                catch (Exception) { }
+            }
         }
 
         /// <summary>Last destination we sent a group to (host id). Asserted offline.</summary>
@@ -1079,6 +1219,9 @@ namespace IFZ.ModPack
             object group;
             if (!Index.TryGetValue(hostId, out group)) return;
             Index.Remove(hostId); PendingGroups.Remove(hostId); LastTarget.Remove(hostId);
+            FollowTargets.Remove(hostId);
+            AppliedFastSequences.Remove(hostId);
+            FastMovingGroups.Remove(hostId);
             var handles = new List<int>();
             foreach (var pair in ByHandleMap) if (ReferenceEquals(pair.Value, group)) handles.Add(pair.Key);
             foreach (int handle in handles) { ByHandleMap.Remove(handle); HandleIds.Remove(handle); }
@@ -1091,6 +1234,9 @@ namespace IFZ.ModPack
             object current;
             if (group != null && Index.TryGetValue(hostId, out current) && !ReferenceEquals(current, group)) return;
             Index.Remove(hostId); LastTarget.Remove(hostId); PendingGroups.Remove(hostId);
+            FollowTargets.Remove(hostId);
+            AppliedFastSequences.Remove(hostId);
+            FastMovingGroups.Remove(hostId);
             Dictionary<string, object> members;
             if (GroupCharacters.TryGetValue(hostId, out members))
             {

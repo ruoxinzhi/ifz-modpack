@@ -38,6 +38,7 @@ namespace IFZ.ModPack
             // 2026-12-04：Altare 重置后新机器只给 altare.global 域名，
             // tryaltare.ai 的子域解析不出来了。旧客户端会直接丢掉这条。
             "altare.global",
+            "yqst.top",
         };
 
         public const int MaxCount = 8;

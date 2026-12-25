@@ -73,58 +73,58 @@ namespace IFZ.ModPack
                 Kind = NightCard.Leak, Title = "后半夜漏雨",
                 Body = "仓库顶被风掀开一角，雨水正往口粮堆上滴。",
                 OptionA = "连夜上房补顶（用掉 6 份木料）",
-                OptionB = "先睡，明早再说（口粮要糟蹋一批）",
+                OptionB = "暂不修补（损失 25 份口粮，工作效率降低）",
                 A = new[] { new NightEffect(NightEffectKind.TakeWood, 6f) },
                 B = new[] { new NightEffect(NightEffectKind.TakeFood, 25f),
                             new NightEffect(NightEffectKind.SlowWork, 1f) } },
             new NightCardSpec {
                 Kind = NightCard.Rats, Title = "仓里闹鼠",
                 Body = "守夜的人听见粮袋后面有动静，脚印一直通到墙根。",
-                OptionA = "派两个人守到天亮（耗 8 份口粮）",
-                OptionB = "不管，少翻一批",
+                OptionA = "守到天亮（消耗 8 份口粮）",
+                OptionB = "放任鼠患（损失 30 份口粮）",
                 A = new[] { new NightEffect(NightEffectKind.TakeFood, 8f) },
                 B = new[] { new NightEffect(NightEffectKind.TakeFood, 30f) } },
             new NightCardSpec {
                 Kind = NightCard.DampAmmo, Title = "弹药返潮",
                 Body = "靠墙那几箱子弹摸着发凉，得摊开晾一晾。",
-                OptionA = "腾人手去晾（今天干活慢些）",
-                OptionB = "先封回去（怕是要废一批）",
+                OptionA = "腾出人手晾晒弹药（工作效率降低）",
+                OptionB = "封存报废（损失 20 发弹药）",
                 A = new[] { new NightEffect(NightEffectKind.SlowWork, 1f) },
                 B = new[] { new NightEffect(NightEffectKind.TakeAmmo, 20f) } },
             new NightCardSpec {
                 Kind = NightCard.Blackout, Title = "锅炉熄了",
-                Body = "半夜火灭了，楼里开始返潮。要现在生火，还是熬到天亮。",
-                OptionA = "立刻生火（烧掉 12 份燃料）",
-                OptionB = "熬到天亮（今晚大家得多吃些）",
+                Body = "锅炉熄火。点火会消耗 12 份燃料；继续停炉会使口粮消耗增加。",
+                OptionA = "立即生火（消耗 12 份燃料）",
+                OptionB = "继续停炉（口粮消耗增加）",
                 A = new[] { new NightEffect(NightEffectKind.TakeFuel, 12f) },
                 B = new[] { new NightEffect(NightEffectKind.MoreFood, 1f) } },
             new NightCardSpec {
                 Kind = NightCard.Trader, Title = "门口来了辆车",
                 Body = "一支路过的车队愿意换点东西，只停到天亮。",
-                OptionA = "拿 20 份口粮换 25 发子弹",
-                OptionB = "送 4 份口粮作路费，放他们走",
+                OptionA = "交易：支付 20 份口粮，获得 25 发弹药",
+                OptionB = "拒绝交易：支付 4 份口粮作路费",
                 A = new[] { new NightEffect(NightEffectKind.TakeFood, 20f),
                             new NightEffect(NightEffectKind.GiveAmmo, 25f) },
                 B = new[] { new NightEffect(NightEffectKind.TakeFood, 4f) } },
             new NightCardSpec {
                 Kind = NightCard.Static, Title = "电台里全是杂音",
                 Body = "值夜班说频段不对劲，像有什么东西在往外挪。",
-                OptionA = "加一班岗，盯到天亮（今天干活慢些）",
-                OptionB = "照常休息（今晚怕是不太平）",
+                OptionA = "加岗监测（工作效率降低）",
+                OptionB = "照常休息（敌群进攻压力增加）",
                 A = new[] { new NightEffect(NightEffectKind.SlowWork, 1f) },
                 B = new[] { new NightEffect(NightEffectKind.BiggerHorde, 1f) } },
             new NightCardSpec {
                 Kind = NightCard.Fatigue, Title = "都熬累了",
                 Body = "连着几夜没睡好，上工的人动作都慢了半拍。",
-                OptionA = "放半天假，缓一缓",
-                OptionB = "照常上工，多开一顿饭",
+                OptionA = "减少工作安排（工作效率降低）",
+                OptionB = "维持工时（口粮消耗增加）",
                 A = new[] { new NightEffect(NightEffectKind.SlowWork, 1f) },
                 B = new[] { new NightEffect(NightEffectKind.MoreFood, 1f) } },
             new NightCardSpec {
                 Kind = NightCard.Visitors, Title = "有人在敲门",
                 Body = "三个逃难的人站在门外，最小的那个走不动了。",
-                OptionA = "收留他们（拿 25 份口粮，换回 2 份药）",
-                OptionB = "不开门",
+                OptionA = "提供 25 份口粮换 2 份药品（居民人数不变）",
+                OptionB = "拒绝接纳（敌群进攻压力增加）",
                 A = new[] { new NightEffect(NightEffectKind.TakeFood, 25f),
                             new NightEffect(NightEffectKind.GiveDrugs, 2f) },
                 B = new[] { new NightEffect(NightEffectKind.BiggerHorde, 1f) } },
@@ -262,22 +262,101 @@ namespace IFZ.ModPack
             {
                 Id = "night_" + day + "_" + (int)card.Kind,
                 Title = card.Title,
-                Body = card.Body,
+                Body = ClearDescription(card, s),
                 ExpiresOnDay = day + Mathf.Max(1, s.AnswerDays),
-                Hint = "默认：" + card.OptionB + "。"
+                Hint = "默认：" + card.OptionB + "。" + (Array.Exists(card.B, e => DisturbancePatches.IsPayment(e.Kind))
+                    ? "默认所需物资不足时，结束本事件，不扣物资，也不施加效果。" : "")
             };
             d.Options.Add(new DecisionOption
             {
                 Label = card.OptionA,
-                Resolve = delegate { DisturbancePatches.Settle(card.Kind, true, GameBridge.Now); }
+                Resolve = delegate { ResolveCard(card, true, false); },
+                OnResolved = delegate { ShowResolution(card, true); }
             });
             d.Options.Add(new DecisionOption
             {
                 Label = card.OptionB,
-                Resolve = delegate { DisturbancePatches.Settle(card.Kind, false, GameBridge.Now); }
+                Resolve = delegate { ResolveCard(card, false, false); },
+                OnResolved = delegate { ShowResolution(card, false); }
             });
-            d.OnExpire = delegate { DisturbancePatches.Settle(card.Kind, false, GameBridge.Now); };
+            d.OnExpire = delegate { ResolveCard(card, false, true); };
             return d;
+        }
+
+        private static string ClearDescription(NightCardSpec card, DisturbanceSection settings)
+        {
+            string duration = Mathf.Max(1f, settings.EffectHours).ToString("0") + " 小时";
+            string slow = "工作效率降低 " + (Mathf.Clamp(settings.SlowWorkPenalty, 0f, 0.6f) * 100f).ToString("0") + "%（" + duration + "）";
+            string hungry = "口粮消耗增加 " + (Mathf.Max(0f, settings.ExtraFoodBurn) * 100f).ToString("0") + "%（" + duration + "）";
+            string horde = "尸群压力增加 " + (Mathf.Max(0f, settings.BiggerHordeBonus) * 100f).ToString("0") + "%（" + duration + "）";
+            switch (card.Kind)
+            {
+                case NightCard.Leak: return "仓库屋顶漏雨。修补会消耗 6 木材；暂不修补会损失 25 口粮，并使 " + slow + "。";
+                case NightCard.Rats: return "鼠群进入粮仓。守到天亮会消耗 8 口粮；放任不管会损失 30 口粮。";
+                case NightCard.DampAmmo: return "一批弹药受潮。立即晾晒会使 " + slow + "；封存会损失 20 发弹药。";
+                case NightCard.Blackout: return "锅炉熄火。点火会消耗 12 份燃料；继续停炉会使 " + hungry + "。";
+                case NightCard.Trader: return "商队只停留到天亮。交易消耗 20 口粮并获得 25 发弹药；拒绝交易消耗 4 口粮作为路费。";
+                case NightCard.Static: return "无线电收到不明信号。加派值守会使 " + slow + "；照常休息会使 " + horde + "。";
+                case NightCard.Fatigue: return "连续失眠让居民疲惫。减少工作会使 " + slow + "；照常工作会使 " + hungry + "。";
+                case NightCard.Visitors: return "三名难民请求入内。本事件不会增加居民：接纳会消耗 25 口粮并获得 2 药品；拒绝会使 " + horde + "。";
+                default: return card.Body;
+            }
+        }
+
+        private static void ResolveCard(NightCardSpec card, bool choseFirst, bool byDefault)
+        {
+            NightEffect[] effects = choseFirst ? card.A : card.B;
+            string failure;
+            bool insufficient;
+            DisturbancePatches.ApplyEffects(effects, GameBridge.Now, out failure, out insufficient);
+            if (failure != null)
+            {
+                // A confirmed shortfall before any withdrawal must not lock the modal queue.
+                if (!byDefault || !insufficient) throw new DecisionPanel.Rejected(failure);
+                string message = card.Title + "未结算：" + failure + "已结束本事件。";
+                ModPackHud.SetStatus(message, 20f);
+                if (!ModPackHud.ShowStatus) DecisionPanel.ShowMessage(message, "夜间事件结束", "知道了", null);
+                return;
+            }
+            if (byDefault) ModPackHud.SetStatus(card.Title + "已按默认处理：" + DescribeEffects(effects, Settings), 12f);
+        }
+
+        private static void ShowResolution(NightCardSpec card, bool choseFirst)
+        {
+            NightEffect[] effects = choseFirst ? card.A : card.B;
+            string text = "已选择：" + (choseFirst ? card.OptionA : card.OptionB)
+                + "\n实际影响：" + DescribeEffects(effects, Settings);
+            ModPackHud.SetStatus(text, 12f);
+            if (DecisionPanel.Pending == 0 || !ModPackHud.ShowStatus)
+                DecisionPanel.ShowMessage(text, "夜间事件已结算", "知道了", null);
+        }
+
+        private static string DescribeEffects(NightEffect[] effects, DisturbanceSection settings)
+        {
+            var lines = new List<string>();
+            if (effects == null) return "无";
+            for (int i = 0; i < effects.Length; i++)
+            {
+                NightEffect effect = effects[i];
+                string duration = Mathf.Max(1f, settings.EffectHours).ToString("0") + " 小时";
+                switch (effect.Kind)
+                {
+                    case NightEffectKind.TakeFood: lines.Add("损失 " + effect.Amount.ToString("0") + " 份口粮"); break;
+                    case NightEffectKind.TakeWood: lines.Add("消耗 " + effect.Amount.ToString("0") + " 份木材"); break;
+                    case NightEffectKind.TakeAmmo: lines.Add("损失 " + effect.Amount.ToString("0") + " 发弹药"); break;
+                    case NightEffectKind.TakeFuel: lines.Add("消耗 " + effect.Amount.ToString("0") + " 份燃料"); break;
+                    case NightEffectKind.GiveFood: lines.Add("获得 " + effect.Amount.ToString("0") + " 份口粮"); break;
+                    case NightEffectKind.GiveAmmo: lines.Add("获得 " + effect.Amount.ToString("0") + " 发弹药"); break;
+                    case NightEffectKind.GiveDrugs: lines.Add("获得 " + effect.Amount.ToString("0") + " 份药品"); break;
+                    case NightEffectKind.SlowWork:
+                        lines.Add("工作效率降低 " + (Mathf.Clamp(settings.SlowWorkPenalty, 0f, 0.6f) * 100f).ToString("0") + "%，持续 " + duration); break;
+                    case NightEffectKind.MoreFood:
+                        lines.Add("口粮消耗增加 " + (Mathf.Max(0f, settings.ExtraFoodBurn) * 100f).ToString("0") + "%，持续 " + duration); break;
+                    case NightEffectKind.BiggerHorde:
+                        lines.Add("敌群进攻压力增加 " + (Mathf.Max(0f, settings.BiggerHordeBonus) * 100f).ToString("0") + "%，持续 " + duration); break;
+                }
+            }
+            return lines.Count == 0 ? "无" : string.Join("；", lines.ToArray());
         }
     }
 
@@ -387,11 +466,57 @@ namespace IFZ.ModPack
         /// <summary>Every effect lands on a real consumer. Resource ids stay internal.</summary>
         public static int ApplyEffects(NightEffect[] effects, float now)
         {
+            string failure;
+            bool insufficient;
+            return ApplyEffects(effects, now, out failure, out insufficient);
+        }
+
+        internal static bool IsPayment(NightEffectKind kind)
+        {
+            return kind == NightEffectKind.TakeFood || kind == NightEffectKind.TakeWood
+                || kind == NightEffectKind.TakeAmmo || kind == NightEffectKind.TakeFuel;
+        }
+
+        private static string ResourceName(NightEffectKind kind)
+        {
+            switch (kind)
+            {
+                case NightEffectKind.TakeFood:
+                case NightEffectKind.GiveFood: return "口粮";
+                case NightEffectKind.TakeWood: return "木材";
+                case NightEffectKind.TakeFuel: return "燃料";
+                case NightEffectKind.TakeAmmo:
+                case NightEffectKind.GiveAmmo: return "弹药";
+                case NightEffectKind.GiveDrugs: return "药品";
+                default: return "物资";
+            }
+        }
+
+        internal static int ApplyEffects(NightEffect[] effects, float now, out string failure, out bool insufficient)
+        {
+            failure = null;
+            insufficient = false;
             if (effects == null) return 0;
             DisturbanceSection s = _s;
             int applied = 0;
-            bool shortfall = false;
-            bool incomingShortfall = false;
+            // Even a rejected native withdrawal updates consumption and food expiry counters.
+            for (int i = 0; i < effects.Length; i++)
+            {
+                NightEffect payment = effects[i];
+                if (!IsPayment(payment.Kind)) continue;
+                float required = payment.Amount;
+                for (int j = 0; j < i; j++)
+                    if (effects[j].Kind == payment.Kind) required += effects[j].Amount;
+                float available = GameBridge.ResourceQuantity(ResourceFor(payment.Kind));
+                if (available >= required) continue;
+                insufficient = available >= 0f;
+                string name = ResourceName(payment.Kind);
+                failure = insufficient
+                    ? "资源不足：需要 " + required.ToString("0.##") + " 份" + name + "，现有 " + available.ToString("0.##") + " 份。未扣除物资。"
+                    : "暂时无法读取" + name + "库存，未扣除物资。请稍后重试。";
+                ModPackHud.SetStatus(failure, 20f);
+                return 0;
+            }
             var moved = new List<AppliedResourceEffect>();
             for (int i = 0; i < effects.Length; i++)
             {
@@ -399,14 +524,11 @@ namespace IFZ.ModPack
                 string resource = ResourceFor(e.Kind);
                 if (resource != null)
                 {
-                    bool take = e.Kind == NightEffectKind.TakeFood || e.Kind == NightEffectKind.TakeWood
-                                || e.Kind == NightEffectKind.TakeAmmo || e.Kind == NightEffectKind.TakeFuel;
+                    bool take = IsPayment(e.Kind);
                     bool ok = take ? GameBridge.ConsumeResource(resource, e.Amount)
                                    : GameBridge.AddResource(resource, e.Amount);
                     if (!ok)
                     {
-                        if (take) shortfall = true;
-                        else incomingShortfall = true;
                         ModPackLog.Warn("night effect could not move " + resource);
                         bool refunded = true;
                         for (int j = moved.Count - 1; j >= 0; j--)
@@ -424,12 +546,11 @@ namespace IFZ.ModPack
                         }
                         ModPackLog.Warn("night event transaction rolled back | failed=" + resource
                                         + " refunded=" + refunded);
-                        ModPackHud.SetStatus(refunded
-                            ? ((shortfall || incomingShortfall)
-                                ? (incomingShortfall ? "库存容量不足，本次交换没做成，已退回先前支付。"
-                                                      : "手里东西不够，本次交换没做成，已退回先前支付。")
-                                         : "资源没能完整结算，已撤销本次交换。")
-                            : "事件结算失败且资源回退未完成，请检查库存与日志。", 25f);
+                        failure = take ? "未能扣除" + ResourceName(e.Kind) + "。"
+                            : ResourceName(e.Kind) + "未能入库，请检查是否容量不足。";
+                        if (!refunded) failure += "资源回退未完成，请先核对库存，避免重复支付。";
+                        else if (moved.Count > 0) failure += "已退回先前支付的物资。";
+                        ModPackHud.SetStatus(failure, 25f);
                         return 0;
                     }
                     else

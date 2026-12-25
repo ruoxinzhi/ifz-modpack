@@ -351,6 +351,8 @@ namespace Gameplay.GameResources
     {
         public readonly Dictionary<ResourceID, float> Resources = new Dictionary<ResourceID, float>();
         public ResourceID? FailNextAdd;
+        // MainResourcesContainer updates usage and shelf-life counters even on a rejected removal.
+        public int RemoveAttempts;
 
         public float GetResourceQuantity(ResourceID id)
         {
@@ -360,6 +362,7 @@ namespace Gameplay.GameResources
 
         public bool TryRemoveResource(ResourceID id, float quantity, bool removeAllIfNeed = false)
         {
+            RemoveAttempts++;
             if (quantity <= 0f) return false;
             float have = GetResourceQuantity(id);
             if (have < quantity)
@@ -1018,6 +1021,12 @@ public static class Program
             if (Array.IndexOf(args, "--area-mirror-only") >= 0)
             {
                 NetAreaMirrorRecoveryRegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--decision-recovery-only") >= 0)
+            {
+                DecisionRecoveryRegressionTests.Run(Check);
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
             }
@@ -8408,6 +8417,8 @@ public static class Program
             FunctionalMovementAuditRegressionTests.Run(Check);
             FullAuditUiLifecycleRegressionTests.Run(Check);
             GuestJoinLifecycleRegressionTests.Run(Check);
+            DecisionRecoveryRegressionTests.Run(Check);
+            NightEventsSettlementRegressionTests.Run(Check);
 
             Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL")
                               + " (" + _failures + " failures)");

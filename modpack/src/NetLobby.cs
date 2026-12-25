@@ -670,11 +670,30 @@ namespace IFZ.ModPack
 
         private static readonly Dictionary<string, NodeTimeouts> Timeouts =
             new Dictionary<string, NodeTimeouts>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, NodeLatency> Latencies =
+            new Dictionary<string, NodeLatency>(StringComparer.OrdinalIgnoreCase);
+        private sealed class NodeLatency
+        {
+            internal int Milliseconds;
+            internal long At;
+        }
 
         // One missed request is common on a long route. A second within 90s lowers
         // priority for 60s. A response immediately restores the node's position.
-        private static void RecordResponse(string origin, bool timedOut)
+        private static void RecordResponse(string origin, bool timedOut, int milliseconds = -1)
         {
+            lock (Latencies)
+            {
+                if (timedOut) Latencies.Remove(origin);
+                else if (milliseconds >= 0)
+                {
+                    if (Latencies.Count >= 64) Latencies.Clear();
+                    Latencies[origin] = new NodeLatency
+                    {
+                        Milliseconds = milliseconds, At = Stopwatch.GetTimestamp()
+                    };
+                }
+            }
             lock (Timeouts)
             {
                 if (!timedOut) { Timeouts.Remove(origin); return; }
@@ -713,6 +732,40 @@ namespace IFZ.ModPack
                 if (Deprioritized(url)) continue;
                 if (i != next) { urls.RemoveAt(i); urls.Insert(next, url); }
                 next++;
+            }
+        }
+
+        internal static void PreferLowestLatency(List<string> urls)
+        {
+            if (urls == null || urls.Count < 2) return;
+            long now = Stopwatch.GetTimestamp();
+            for (int i = 1; i < urls.Count; i++)
+            {
+                string url = urls[i];
+                int score = LatencyScore(url, now);
+                int at = i;
+                while (at > 0 && score < LatencyScore(urls[at - 1], now))
+                {
+                    urls[at] = urls[at - 1];
+                    at--;
+                }
+                urls[at] = url;
+            }
+        }
+
+        private static int LatencyScore(string url, long now)
+        {
+            Uri endpoint;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out endpoint)) return int.MaxValue;
+            if (Deprioritized(url)) return int.MaxValue;
+            string origin = endpoint.GetLeftPart(UriPartial.Authority);
+            lock (Latencies)
+            {
+                NodeLatency latency;
+                if (!Latencies.TryGetValue(origin, out latency)
+                    || now - latency.At >= 5L * 60L * Stopwatch.Frequency)
+                    return int.MaxValue;
+                return latency.Milliseconds;
             }
         }
 
@@ -808,7 +861,7 @@ namespace IFZ.ModPack
                             HttpCompletionOption.ResponseContentRead, requestTimeout.Token).ConfigureAwait(false))
                         {
                             cancellationToken.ThrowIfCancellationRequested();
-                            RecordResponse(origin, false);
+                            RecordResponse(origin, false, (int)watch.ElapsedMilliseconds);
                             int status = (int)response.StatusCode;
                             if (!response.IsSuccessStatusCode)
                             {
@@ -863,8 +916,11 @@ namespace IFZ.ModPack
             if (IsCloudflareUrl(url))
             {
                 JObject cloudflare = CloudflareRegistrationPayload(name, worldId, roomId);
-                Registration result = ParseRegistration(RequestCancelable(BuildCloudflareApi(url, "/rooms"),
-                    "POST", cloudflare.ToString(), cancellationToken));
+                int status;
+                string cloudflareJson = RequestAuthorizedWithStatus(BuildCloudflareApi(url, "/rooms"),
+                    "POST", cloudflare.ToString(), "", out status, cancellationToken);
+                Registration result = status >= 200 && status < 300
+                    ? ParseRegistration(cloudflareJson) : null;
                 if (result != null)
                 {
                     result.Ip = ip ?? "";
@@ -887,9 +943,10 @@ namespace IFZ.ModPack
             if (!string.IsNullOrEmpty(relayCode)) payload["relay"] = relayCode;
             payload["world_id"] = worldId ?? "";
             payload["room_id"] = roomId ?? "";
-            string json = RequestCancelable(BuildApi(url, "/api/room"), "POST", payload.ToString(),
-                cancellationToken);
-            return ParseRegistration(json);
+            int directStatus;
+            string json = RequestWithStatus(BuildApi(url, "/api/room"), "POST", payload.ToString(),
+                out directStatus, cancellationToken);
+            return directStatus == 200 ? ParseRegistration(json) : null;
         }
 
         internal static JObject CloudflareRegistrationPayload(string name, string worldId, string roomId)

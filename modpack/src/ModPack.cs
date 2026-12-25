@@ -49,7 +49,7 @@ namespace IFZ.ModPack
 
     public static class ModPackInfo
     {
-        public const string Version = "1.4.1";
+        public const string Version = "1.4.2";
         public const string GameBuild = "0.26.12.15 3 BETA";
         public const string LegacyGameBuild = "0.26.12.2 14 BETA";
         public const string ConfigFolder = "IFZ.ModPack";
@@ -800,7 +800,7 @@ namespace IFZ.ModPack
             // 启动遥测。之后每层挂了多少钩子都进结构化日志：文字 ready 行有三十个
             // 数字，人眼只能看出「好像有值」，机器才能回答「哪一层是 0」。
             TelemetrySection tel = _config.Telemetry ?? new TelemetrySection();
-            Telemetry.Boot(MenuInject.LobbyUrls(), tel.Endpoint, tel.Enabled);
+            Telemetry.Boot(MenuInject.TelemetryUrls(), tel.Endpoint, tel.Enabled);
             Telemetry.Event("layer", "applied", delegate(Newtonsoft.Json.Linq.JObject f)
             {
                 f["profile"] = _config.Profile;

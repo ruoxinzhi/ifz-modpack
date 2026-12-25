@@ -53,6 +53,8 @@ namespace IFZ.ModPack
         private static NetLobby.Registration _lobbyReg;
         private static readonly Dictionary<string, CloudflareWebRtcHost> _cloudflareHosts =
             new Dictionary<string, CloudflareWebRtcHost>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, NetLobby.Registration> _cloudflareRegistrations =
+            new Dictionary<string, NetLobby.Registration>(StringComparer.OrdinalIgnoreCase);
         private static CloudflareWebRtcGuest _cloudflareGuest;
         private static System.Threading.CancellationTokenSource _cloudflareJoinCancel;
         /// <summary>每一台成功登记的大厅租约：房间号和 token 各台不同，注销时要逐台退。</summary>
@@ -107,6 +109,7 @@ namespace IFZ.ModPack
         private static float _hordeClock;
         private static float _syncClock;
         private static bool _syncSeeded;
+        private static bool _syncUrgent;
         private static List<WorldBuilding> _baseSnapshot;   // world as it was when we started hosting
         private static List<WorldBuilding> _lastSnapshot;   // last diffed state
         internal static IReadOnlyList<WorldBuilding> CurrentBuildings { get { return _lastSnapshot; } }
@@ -2399,6 +2402,7 @@ namespace IFZ.ModPack
             string name = PlayerLabelForRoom();
             List<string> urls = MenuInject.LobbyUrls();
             NetLobby.PreferResponsive(urls);
+            NetLobby.PreferLowestLatency(urls);
             int generation = _roomGeneration, port = _hostPort > 0 ? _hostPort : _s.Port, players = NetPeerRegistry.ActiveCount;
             string city = CityName(), steam = SteamP2P.MyId, relay = RelayReady() ? _relayCode : "";
             string worldId = NetCoop.WorldId, roomId = _roomId;
@@ -2440,7 +2444,7 @@ namespace IFZ.ModPack
                                 && System.Threading.Volatile.Read(ref _roomGeneration) == generation
                                 && _hosting
                                 && ReferenceEquals(_lobbyRegisterBatch, registrationBatch);
-                            if (current && lease.Registered) PendingLobbyLeases.Add(lease);
+                            if (current) PendingLobbyLeases.Add(lease);
                         }
                         if (!current)
                         {
@@ -2462,8 +2466,7 @@ namespace IFZ.ModPack
                             _lobbyLeases.Insert(position, lease);
                             if (lease.IsCloudflare && lease.Registered)
                             {
-                                StartCloudflareHost(lease, generation);
-                                if (reg != null) SetLobbyInvite(reg);
+                                StartCloudflareHost(lease, generation, reg);
                             }
                             // A slow directory must not delay publishing a newly ready relay on a live one.
                             if (_lobbyLeases.Count == 1)
@@ -2475,13 +2478,19 @@ namespace IFZ.ModPack
                                         {
                                             if (generation == _roomGeneration && _hosting)
                                             {
-                                                SetLobbyInvite(registration);
                                                 CloudflareWebRtcHost active =
                                                     CloudflareHostFor(renewedLease.Url);
                                                 if (active != null)
+                                                {
+                                                    RememberCloudflareRegistration(
+                                                        renewedLease.Url, registration);
                                                     active.Reconfigure(renewedLease.SignalUrl,
                                                         renewedLease.HostToken);
-                                                else StartCloudflareHost(renewedLease, generation);
+                                                    if (active.SignallingReady)
+                                                        SetLobbyInvite(registration);
+                                                }
+                                                else StartCloudflareHost(
+                                                    renewedLease, generation, registration);
                                             }
                                         });
                                     },
@@ -2489,13 +2498,15 @@ namespace IFZ.ModPack
                                     {
                                         if (generation != _roomGeneration || !_hosting || !_lobbyLeases.Contains(lease)) return;
                                         if (checkedCount != _lobbyLeases.Count) return;
+                                        if (lease.IsCloudflare) return;
                                         if (_lobbyReg != null && live.Exists(r => r.Code == _lobbyReg.Code)) return;
                                         SetLobbyInvite(live.Count == 0 ? null : live[0]);
                                     }));
                             else NetLobby.AddHeartbeatLease(lease, position);
                             NetLobby.UpdatePlayers(NetPeerRegistry.ActiveCount);
                             NetLobby.UpdateRelay(RelayReady() ? _relayCode : "");
-                            if (_lobbyReg == null && reg != null) SetLobbyInvite(reg);
+                            if (_lobbyReg == null && reg != null && !lease.IsCloudflare)
+                                SetLobbyInvite(reg);
                             if (--remaining != 0) return;
                             if (_lobbyReg == null)
                                 PushNotice("房间已开，大厅暂时连不上。将自动重试登记。", 12f);
@@ -2668,12 +2679,14 @@ namespace IFZ.ModPack
                 && System.Threading.Interlocked.CompareExchange(ref lease.ReleaseClaimed, 1, 0) == 0;
         }
 
-        private static void StartCloudflareHost(NetLobby.Lease lease, int generation)
+        private static void StartCloudflareHost(NetLobby.Lease lease, int generation,
+                                                NetLobby.Registration registration)
         {
             if (lease == null || !lease.IsCloudflare || string.IsNullOrEmpty(lease.SignalUrl)
                 || string.IsNullOrEmpty(lease.HostToken))
                 return;
             StopCloudflareHost(lease.Url);
+            RememberCloudflareRegistration(lease.Url, registration);
             var host = new CloudflareWebRtcHost(lease.SignalUrl, lease.HostToken);
             host.PeerReady += delegate(string peerId, WebRtcDataChannelLink link)
             {
@@ -2722,11 +2735,35 @@ namespace IFZ.ModPack
                     PushNotice("Cloudflare 大厅信令暂时不可用；已建立的连接、局域网和手工连接不受影响。", 15f);
                 });
             };
+            host.SignallingOpened += delegate
+            {
+                NetPatches.Post(delegate
+                {
+                    if (generation != _roomGeneration || !_hosting
+                        || !ReferenceEquals(CloudflareHostFor(lease.Url), host)) return;
+                    NetLobby.Registration current = CurrentCloudflareRegistration(lease.Url);
+                    if (current != null) SetLobbyInvite(current);
+                });
+            };
+            host.SignallingClosed += delegate
+            {
+                NetPatches.Post(delegate
+                {
+                    if (generation != _roomGeneration || !_hosting
+                        || !ReferenceEquals(CloudflareHostFor(lease.Url), host)) return;
+                    NetLobby.Registration current =
+                        CurrentCloudflareRegistration(lease.Url);
+                    if (current != null && _lobbyReg != null
+                        && _lobbyReg.Code == current.Code)
+                        SetLobbyInvite(null);
+                });
+            };
             _cloudflareHosts[lease.Url] = host;
             if (!host.Start())
             {
                 if (ReferenceEquals(CloudflareHostFor(lease.Url), host))
                     _cloudflareHosts.Remove(lease.Url);
+                RememberCloudflareRegistration(lease.Url, null);
                 host.Dispose();
                 PushNotice("Cloudflare WebRTC 未能启动；仍可使用局域网、TCP 和 Steam。", 15f);
             }
@@ -2739,10 +2776,33 @@ namespace IFZ.ModPack
                 ? host : null;
         }
 
+        private static void RememberCloudflareRegistration(string url,
+                                                            NetLobby.Registration registration)
+        {
+            if (string.IsNullOrEmpty(url)) return;
+            lock (LobbyRegistrationGate)
+            {
+                if (registration == null) _cloudflareRegistrations.Remove(url);
+                else _cloudflareRegistrations[url] = registration;
+            }
+        }
+
+        private static NetLobby.Registration CurrentCloudflareRegistration(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return null;
+            lock (LobbyRegistrationGate)
+            {
+                NetLobby.Registration registration;
+                return _cloudflareRegistrations.TryGetValue(url, out registration)
+                    ? registration : null;
+            }
+        }
+
         private static void StopCloudflareHost(string url = null, bool deferDisposal = false)
         {
             if (!string.IsNullOrEmpty(url))
             {
+                RememberCloudflareRegistration(url, null);
                 CloudflareWebRtcHost one;
                 if (_cloudflareHosts.TryGetValue(url, out one))
                 {
@@ -2753,6 +2813,7 @@ namespace IFZ.ModPack
             }
             var hosts = new List<CloudflareWebRtcHost>(_cloudflareHosts.Values);
             _cloudflareHosts.Clear();
+            lock (LobbyRegistrationGate) _cloudflareRegistrations.Clear();
             DisposeCloudflareHosts(hosts, deferDisposal);
         }
 
@@ -2793,6 +2854,7 @@ namespace IFZ.ModPack
             if (string.IsNullOrEmpty(_relayCode)) _relayCode = NewRelayCode();
             List<string> urls = MenuInject.LobbyUrls();
             NetLobby.PreferResponsive(urls);
+            NetLobby.PreferLowestLatency(urls);
             int opened = 0, relayHosts = 0;
             for (int u = 0; u < urls.Count && relayHosts < RelayMaxLobbies; u++)
             {
@@ -3309,7 +3371,7 @@ namespace IFZ.ModPack
             s.ClientKey = SteamBridge.Identity(AssetDir());
             s.LegacyIdentityDirectory = AssetDir();
             s.OnCityInfo += delegate { OnHostCityOffered(s); };
-            if (selected != null && selected.IsCloudflare)
+            if (ShouldUseCloudflare(selected, _s.HostIp))
             {
                 JoinCloudflare(s, selected, fingerprint);
                 return;
@@ -3371,6 +3433,15 @@ namespace IFZ.ModPack
                 f["addr"] = Telemetry.Scrub(directRoutes[0]);   // 只保留前两段，看得出类型
                 f["port"] = _s.Port;
             });
+        }
+
+        private static bool ShouldUseCloudflare(NetLobby.Room selected, string target)
+        {
+            // A merged lobby row stays IsCloudflare even when the player
+            // explicitly selected its LAN/direct address. Joining Cloudflare
+            // in that case silently discards the lower-latency TCP route.
+            return selected != null && selected.IsCloudflare
+                && !NetMenuConfig.ValidIp(target == null ? "" : target.Trim());
         }
 
         internal static List<string> DirectJoinRoutes(string preferred, NetLobby.Room selected)
@@ -4043,7 +4114,7 @@ namespace IFZ.ModPack
             NetAreaWorks.ResetTransport();
             NetVehicleRepairs.ResetTransport();
             _delta.Clear();
-            _lastSnapshot = _baseSnapshot = null; _syncSeeded = false; _carriedOps.Clear();
+            _lastSnapshot = _baseSnapshot = null; _syncSeeded = false; _syncUrgent = false; _carriedOps.Clear();
             _syncClock = _combatClock = _slowClock = _sinceDelta = 0f;
             _unitClock = _groupClock = _deltaClock = _hordeClock = 0f;
             _warClock = _eventClock = -1f;
@@ -4539,14 +4610,31 @@ namespace IFZ.ModPack
             };
             s.OnUnits += delegate(NetMessage m)
             {
-                NetUnits.Apply(NetCmd.DecUnits(m.Payload));
+                List<UnitState> units = NetCmd.DecUnits(m.Payload);
+                if (m.FastSequence != 0U)
+                {
+                    for (int i = 0; i < units.Count; i++)
+                        if (units[i] != null)
+                        {
+                            units[i].FastSequence = m.FastSequence;
+                            units[i].FastTimestamp = m.FastTimestamp;
+                        }
+                }
+                else if (m.FastWatermark != 0U)
+                    for (int j = 0; j < units.Count; j++)
+                        if (units[j] != null) units[j].FastWatermark = m.FastWatermark;
+                NetUnits.Apply(units);
             };
             s.OnCombat += delegate(NetMessage m) { NetCombat.Apply(NetCmd.DecCombat(m.Payload)); };
             s.OnGameplayState += delegate(NetMessage m)
             { if (!_hosting && ReferenceEquals(_session, s)) NetGameplay.Apply(m.Payload); };
             s.OnPersonState += delegate(NetMessage m)
             { if (!_hosting && ReferenceEquals(_session, s)) NetGameplay.ApplyPerson(m.Payload); };
-            s.OnGroups += delegate(NetMessage m) { NetHorde.ApplyPhysicalGroups(m.Payload); };
+            s.OnGroups += delegate(NetMessage m)
+            {
+                NetHorde.ApplyPhysicalGroupsWithOrder(m.Payload, m.FastSequence,
+                    m.FastTimestamp, m.FastWatermark);
+            };
             s.OnWave += delegate(NetMessage m) { NetHorde.ApplyWaveMessage(m); };
             s.OnSnapshot += delegate(NetMessage m)
             {
@@ -4591,6 +4679,7 @@ namespace IFZ.ModPack
                 NetCoop.Enter(owner);
                 try { result = NetCmd.Execute(m, BuildEnv()); }
                 finally { NetCoop.Exit(); }
+                if (CommandAccepted(result)) RequestUrgentBuildingSync();
                 NotifyTradeDecision(tradeOffer, m, result);
                 byte kind = NetCmd.KindOf(m.Payload);
                 if ((kind == NetCmd.TruceSeat || kind == NetCmd.ClaimBase
@@ -4667,7 +4756,6 @@ namespace IFZ.ModPack
             yield return NetCmd.EncRoster(NetPeerRegistry.Snapshot(), NetPact.ExportPairs());
             NetMessage sight = NetVision.InitialSightFor(NetRoom.OwnerOf(s));
             if (sight != null) yield return sight;
-            yield return _delta.BuildSnapshot();
             foreach (NetMessage building in BuildingBaselineStream(cities)) yield return building;
             cities = null;
             foreach (NetMessage state in NetConstructionOrders.BaselineStream()) yield return state;
@@ -4776,12 +4864,31 @@ namespace IFZ.ModPack
                 {
                     if (ReferenceEquals(_session, s))
                     {
+                        NetLobby.Room cloudflareFallback = null;
+                        if (IsDrop(reason) && NetMenuConfig.ValidIp(_s.HostIp))
+                        {
+                            NetLobby.Room selected = NetMenuConfig.SelectedRoomFor(_s.HostIp, _s.Port);
+                            if (selected != null && selected.IsCloudflare
+                                && NetLobby.ValidCode(selected.Code)
+                                && CloudflareSignalingClient.IsValidSignalEndpoint(selected.SignalUrl))
+                                cloudflareFallback = selected;
+                        }
                         string relayFallback = IsDrop(reason) && s.SteamRemoteId != 0
                             ? (!string.IsNullOrEmpty(s.RoomId) ? _joinRelayCode
                                 : !string.IsNullOrEmpty(s.ExpectedRelayCode) ? s.ExpectedRelayCode
                                 : NetMenuConfig.RelayFallbackFor(s.SteamRemoteId.ToString())) : "";
                         Leave(reason);
-                        if (_reconnectAllowed && NetMenuConfig.IsRelayCode(relayFallback))
+                        if (_reconnectAllowed && cloudflareFallback != null)
+                        {
+                            _s.HostIp = cloudflareFallback.Code;
+                            _s.Port = 7777;
+                            NetMenuConfig.RememberRoom(_s.HostIp, _s.Port, cloudflareFallback);
+                            _reconnectAt = Time.unscaledTime;
+                            if (!_guestScenePending)
+                                ModPackHud.SetNetLine("局域网直连不可用，正在切换到 Cloudflare 房间线路。");
+                            ModPackLog.Info("reconnect route switched from direct LAN to Cloudflare");
+                        }
+                        else if (_reconnectAllowed && NetMenuConfig.IsRelayCode(relayFallback))
                         {
                             _joinRelayCode = relayFallback;
                             _retryRelayNext = true;
@@ -5018,6 +5125,7 @@ namespace IFZ.ModPack
                 r.U16();
                 bool ok = r.Bool();
                 string detail = r.Text();
+                if (ok) RequestUrgentBuildingSync();
                 // Callers read a non-null string as "the reason it failed". Returning the
                 // success token made the host see "convoy sent" instead of the Chinese
                 // notice written for exactly that moment.
@@ -5140,7 +5248,6 @@ namespace IFZ.ModPack
                     NetRoom.Broadcast(NetCmd.EncWave(wave));
                 NetRoom.Broadcast(NetHorde.CollectVirtualGroups());
             }
-            if (_delta.Source == null) _delta.Source = NetHost.CollectUnits;
             // squads: check every frame, send at most ~30 times a second. Collect() keeps
             // a baseline and returns only squads that actually changed, so a standing
             // guard costs nothing and a new destination leaves in the next frame instead
@@ -5152,7 +5259,12 @@ namespace IFZ.ModPack
             {
                 _groupClock %= 1f / 30f;
                 List<GroupState> squads = NetGroups.Collect();
-                if (squads.Count > 0) NetRoom.Broadcast(NetCmd.EncGroups(squads));
+                if (squads.Count > 0)
+                {
+                    NetMessage update = NetCmd.EncGroups(squads);
+                    update.PreferFast = !NetGroups.LastCollectedNeedsReliable;
+                    NetRoom.Broadcast(update);
+                }
             }
             // people: 10 Hz ring sample, so the guest's world follows ours
             _unitClock += dt;
@@ -5160,7 +5272,12 @@ namespace IFZ.ModPack
             {
                 _unitClock %= NetDelta.SendInterval;
                 List<UnitState> people = NetUnits.Collect();
-                if (people.Count > 0) NetRoom.Broadcast(NetCmd.EncUnits(people));
+                if (people.Count > 0)
+                {
+                    NetMessage update = NetCmd.EncUnits(people);
+                    update.PreferFast = !NetUnits.LastCollectedNeedsReliable;
+                    NetRoom.Broadcast(update);
+                }
             }
             // wounds: check every frame, send at most 20 times a second. NetCombat keeps
             // a per-person baseline and rotates through the roster, so a hit is caught in
@@ -5172,14 +5289,11 @@ namespace IFZ.ModPack
                 List<CombatState> wounds = NetCombat.Collect();
                 if (wounds.Count > 0) NetRoom.Broadcast(NetCmd.EncCombat(wounds));
             }
-            _deltaClock += dt;
-            if (_deltaClock >= NetDelta.SendInterval)
-            {
-                _deltaClock %= NetDelta.SendInterval;
-                // 每包之前按当前帧耗时定强度：画面吃紧就少发远处的、一包装少一点。
-                _delta.TuneForFrame(FrameBudget.SmoothedFrameMs);
-                NetRoom.Broadcast(_delta.BuildDelta());
-            }
+            // The raw movement stream predates native unit/group mirrors and
+            // no production renderer consumes it. Keep receiving Delta frames
+            // for old hosts, but do not spend a second sampling, serialising
+            // and queue slot on every guest for data that is already sent by
+            // NetUnits/NetGroups.
             // slow heartbeat: sample ten times a second, but put it on the wire only
             // when the purse / clock / pact / order actually moved. A full copy every
             // five seconds heals any drift so a long room never goes stale.
@@ -5529,16 +5643,18 @@ namespace IFZ.ModPack
         // ------------------------------------------------------- world sync
 
         /// <summary>
-        /// Host side: every half second, diff the placeables in the world and ship
-        /// the changes. The first pass seeds change tracking; each joining peer
-        /// receives the complete current state through SendBuildingBaseline.
+        /// Host side: diff the placeables and ship their changes. Idle scans run
+        /// twice a second; an accepted command may bring the next scan forward to
+        /// 0.1s. The first pass seeds change tracking; each joining peer receives
+        /// the complete current state through SendBuildingBaseline.
         /// </summary>
         private static void SyncBuildings(float dt)
         {
             if (!_hosting || !NetSync.Bound) return;
             _syncClock += dt;
-            if (_syncClock < 0.5f) return;
+            if (_syncClock < (_syncUrgent ? 0.1f : 0.5f)) return;
             _syncClock = 0f;
+            _syncUrgent = false;
             List<WorldBuilding> now = NetSync.Scan();
             if (!_syncSeeded)
             {
@@ -5569,6 +5685,23 @@ namespace IFZ.ModPack
             }
             if (send.Count == 0) return;
             NetRoom.Broadcast(NetCmd.EncBuildings(send));
+        }
+
+        private static bool CommandAccepted(NetMessage result)
+        {
+            if (result == null || result.Payload == null || result.Payload.Length < 3) return false;
+            try
+            {
+                NetReader reader = new NetReader(result.Payload);
+                reader.U16();
+                return reader.Bool();
+            }
+            catch (Exception) { return false; }
+        }
+
+        private static void RequestUrgentBuildingSync()
+        {
+            if (_hosting && _syncSeeded) _syncUrgent = true;
         }
 
         private static List<BuildingOp> MergeBuildingUpdates(List<BuildingOp> updates)

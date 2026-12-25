@@ -141,7 +141,7 @@ namespace IFZ.ModPack
             for (int i = 0; !changed && i < configured.Count; i++)
                 changed = !string.Equals(Endpoints[i], configured[i], StringComparison.Ordinal);
             if (changed) AbortActiveUploadLocked();
-            _enabled = enabled;
+            _enabled = enabled && configured.Count > 0;
             Endpoints.Clear(); Endpoints.AddRange(configured);
             _endpoint = Endpoints.Count == 0 ? "" : Endpoints[0];
         }
@@ -406,6 +406,13 @@ namespace IFZ.ModPack
             return env;
         }
 
+        private static JObject BuildPayloadEnv()
+        {
+            JObject env = _env == null ? BuildEnv() : (JObject)_env.DeepClone();
+            env["net"] = LinkStats();
+            return env;
+        }
+
         private static string Screen()
         {
             string w = Stat("UnityEngine.Screen", "width");
@@ -418,6 +425,7 @@ namespace IFZ.ModPack
         private static JObject LinkStats()
         {
             JObject n = new JObject();
+            n["epoch"] = NetLinkStat.Epoch;
             n["direct"] = NetLinkStat.Direct;
             n["relay"] = NetLinkStat.Relay;
             n["steam"] = NetLinkStat.Steam;
@@ -673,7 +681,7 @@ namespace IFZ.ModPack
             return new JObject
             {
                 ["v"] = ProtoVersion, ["session"] = _session,
-                ["env"] = _env, ["events"] = events
+                ["env"] = BuildPayloadEnv(), ["events"] = events
             };
         }
 
@@ -1105,8 +1113,8 @@ namespace IFZ.ModPack
     /// <summary>链路计数，给环境快照用。分开累加是为了能回答「到底走的哪条路」。</summary>
     public static class NetLinkStat
     {
-        public static int Direct, Relay, Steam, Fail, Drops;
+        public static int Epoch, Direct, Relay, Steam, Fail, Drops;
 
-        public static void Reset() { Direct = Relay = Steam = Fail = Drops = 0; }
+        public static void Reset() { Epoch++; Direct = Relay = Steam = Fail = Drops = 0; }
     }
 }

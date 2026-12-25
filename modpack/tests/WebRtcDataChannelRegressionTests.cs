@@ -11,9 +11,20 @@ internal static class WebRtcDataChannelRegressionTests
     {
         public readonly List<byte[]> Sent = new List<byte[]>();
         public int MaxMessageSize { get; set; } = 1024;
-        public int BufferedAmount { get; set; }
+        private int _bufferedAmount;
+        public int BufferedAmount
+        {
+            get
+            {
+                if (ThrowStatus) throw new InvalidOperationException("native status failed");
+                return _bufferedAmount;
+            }
+            set { _bufferedAmount = value; }
+        }
         public bool IsOpen { get; set; } = true;
         public bool RejectSends;
+        public bool ThrowStatus;
+        public bool ThrowSend;
         public bool Closed;
         public Action SendObserved;
         public event Action<byte[], int> Message;
@@ -22,6 +33,7 @@ internal static class WebRtcDataChannelRegressionTests
         public bool TrySend(byte[] buffer, int offset, int count)
         {
             if (!IsOpen || RejectSends || count > MaxMessageSize) return false;
+            if (ThrowSend) throw new InvalidOperationException("native send failed");
             byte[] copy = new byte[count];
             Buffer.BlockCopy(buffer, offset, copy, 0, count);
             Sent.Add(copy);
@@ -49,6 +61,11 @@ internal static class WebRtcDataChannelRegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
+        FastChannelContract(check);
+        FastChannelSeparatesTraffic(check);
+        FastFailuresStayNonBlocking(check);
+        ReliableBarrierFencesDelayedFastState(check);
+        StreamIdsStayIsolatedAcrossChannels(check);
         LargeFrameRoundTrip(check);
         MalformedAndBudgetFailures(check);
         BackpressureAndTransportMetadata(check);
@@ -56,6 +73,279 @@ internal static class WebRtcDataChannelRegressionTests
         CloseAfterFlushDisposeRace(check);
         NativeCallbackCanReenterDuringSend(check);
         SessionPumpsHandshake(check);
+    }
+
+    private static void FastChannelContract(Action<string, bool, string> check)
+    {
+        MethodInfo method = typeof(LibDataChannelPeer).GetMethod(
+            "DataChannelReliability", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        bool unordered = false, unreliable = false, lifetime = false, noRetransmit = false;
+        if (method != null)
+        {
+            object value = method.Invoke(null, new object[] { true });
+            Type type = value.GetType();
+            unordered = (bool)type.GetField("Unordered").GetValue(value);
+            unreliable = (bool)type.GetField("Unreliable").GetValue(value);
+            uint ms = (uint)type.GetField("MaxPacketLifeTime").GetValue(value);
+            uint retries = (uint)type.GetField("MaxRetransmits").GetValue(value);
+            lifetime = ms >= 100 && ms <= 200;
+            noRetransmit = retries == 0;
+        }
+        check("WebRTC fast channel: unordered partial reliability never blocks later position packets",
+            method != null && unordered && unreliable && lifetime && noRetransmit,
+            "unordered=" + unordered + " unreliable=" + unreliable
+                + " lifetime=" + lifetime + " noRetransmit=" + noRetransmit);
+    }
+
+    private static void FastChannelSeparatesTraffic(Action<string, bool, string> check)
+    {
+        var reliable = new FakeChannel { MaxMessageSize = 1024 };
+        var fast = new FakeChannel { MaxMessageSize = 1024 };
+        var peerReliable = new FakeChannel { MaxMessageSize = 1024 };
+        var peerFast = new FakeChannel { MaxMessageSize = 1024 };
+        ConstructorInfo constructor = typeof(WebRtcDataChannelLink).GetConstructor(
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null,
+            new[] { typeof(IWebRtcDataChannel), typeof(IWebRtcDataChannel), typeof(string), typeof(ulong) }, null);
+        FieldInfo preferFast = typeof(NetMessage).GetField("PreferFast",
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        FieldInfo sequence = typeof(NetMessage).GetField("FastSequence",
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        FieldInfo timestamp = typeof(NetMessage).GetField("FastTimestamp",
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        bool separated = false, delivered = false, ordered = false, stamped = false;
+        if (constructor != null && preferFast != null && sequence != null && timestamp != null)
+        {
+            using (var sender = (WebRtcDataChannelLink)constructor.Invoke(
+                new object[] { reliable, fast, "host", 0x41UL }))
+            using (var receiver = (WebRtcDataChannelLink)constructor.Invoke(
+                new object[] { peerReliable, peerFast, "host", 0x41UL }))
+            {
+                var live = new NetMessage(NetMsg.Groups, new byte[] { 1, 2, 3, 4 });
+                preferFast.SetValue(live, true);
+                bool queued = sender.TrySend(live);
+                sender.Tick(.01f);
+                separated = queued && fast.Sent.Count == 1 && reliable.Sent.Count == 0;
+                if (separated)
+                {
+                    for (int i = 0; i < fast.Sent.Count; i++) peerFast.Push(fast.Sent[i]);
+                    receiver.Tick(.01f);
+                    NetMessage got;
+                    delivered = receiver.TryReceive(out got)
+                        && got.Type == NetMsg.Groups;
+                    if (delivered)
+                        stamped = (uint)sequence.GetValue(got) > 0 && (ulong)timestamp.GetValue(got) > 0;
+                }
+                bool commandQueued = sender.TrySend(new NetMessage(NetMsg.Chat, new byte[] { 9 }));
+                sender.Tick(.01f);
+                ordered = commandQueued && reliable.Sent.Count == 1 && fast.Sent.Count == 1;
+                fast.Drop("fast path lost");
+                var fallback = new NetMessage(NetMsg.Groups, new byte[] { 7, 8, 9 });
+                preferFast.SetValue(fallback, true);
+                bool fallbackQueued = sender.TrySend(fallback);
+                sender.Tick(.01f);
+                ordered &= fallbackQueued && sender.Connected
+                    && reliable.Sent.Count == 3 && fast.Sent.Count == 1;
+            }
+        }
+        check("WebRTC fast channel: live positions use fast while commands stay ordered reliable",
+            separated && delivered && ordered && stamped,
+            "separated=" + separated + " delivered=" + delivered
+                + " reliable=" + ordered + " stamped=" + stamped);
+        bool lossIndependent = false;
+        if (constructor != null && preferFast != null)
+        {
+            var lossReliable = new FakeChannel { MaxMessageSize = 1024 };
+            var lossFast = new FakeChannel { MaxMessageSize = 1024 };
+            var peerLossReliable = new FakeChannel { MaxMessageSize = 1024 };
+            var peerLossFast = new FakeChannel { MaxMessageSize = 1024 };
+            using (var sender = (WebRtcDataChannelLink)constructor.Invoke(
+                new object[] { lossReliable, lossFast, "host", 0x43UL }))
+            using (var receiver = (WebRtcDataChannelLink)constructor.Invoke(
+                new object[] { peerLossReliable, peerLossFast, "host", 0x43UL }))
+            {
+                var lostPosition = new NetMessage(NetMsg.Groups, new byte[] { 1, 3, 5 });
+                preferFast.SetValue(lostPosition, true);
+                sender.TrySend(lostPosition);
+                sender.TrySend(new NetMessage(NetMsg.Chat, new byte[] { 9 }));
+                sender.Tick(.01f);
+                // The fast packet is deliberately never delivered. The reliable
+                // command must still be consumed on its own channel immediately.
+                if (lossReliable.Sent.Count > 0) peerLossReliable.Push(lossReliable.Sent[0]);
+                receiver.Tick(.01f);
+                NetMessage got;
+                lossIndependent = lossFast.Sent.Count == 1 && lossReliable.Sent.Count == 1
+                    && receiver.Connected && receiver.TryReceive(out got) && got.Type == NetMsg.Chat;
+            }
+        }
+        check("WebRTC fast channel: a lost position packet cannot head-of-line block a command",
+            lossIndependent, "lossIndependent=" + lossIndependent);
+        bool largeReliable = false;
+        if (constructor != null && preferFast != null)
+        {
+            var bigReliable = new FakeChannel { MaxMessageSize = 1024 };
+            var bigFast = new FakeChannel { MaxMessageSize = 1024 };
+            using (var sender = (WebRtcDataChannelLink)constructor.Invoke(
+                new object[] { bigReliable, bigFast, "host", 0x42UL }))
+            {
+                var large = new NetMessage(NetMsg.Groups, new byte[2000]);
+                preferFast.SetValue(large, true);
+                bool queued = sender.TrySend(large);
+                sender.Tick(.01f);
+                largeReliable = queued && bigFast.Sent.Count == 0 && bigReliable.Sent.Count > 0;
+            }
+        }
+        check("WebRTC fast channel: oversized state falls back intact to reliable framing",
+            largeReliable, "largeReliable=" + largeReliable);
+    }
+
+    private static void FastFailuresStayNonBlocking(Action<string, bool, string> check)
+    {
+        bool rejected = false, thrown = false, dropped = false;
+        foreach (bool throwSend in new[] { false, true })
+        {
+            var reliable = new FakeChannel { MaxMessageSize = 1024 };
+            var fast = new FakeChannel { MaxMessageSize = 1024, RejectSends = !throwSend, ThrowSend = throwSend };
+            using (var sender = new WebRtcDataChannelLink(reliable, fast, "host", 0x45UL))
+            {
+                var live = new NetMessage(NetMsg.Groups, new byte[] { 1, 2, 3 }) { PreferFast = true };
+                var commandState = new NetMessage(NetMsg.Buildings, new byte[] { 4, 5, 6 });
+                bool queuedLive = sender.TrySend(live);
+                bool queuedReliable = sender.TrySend(commandState);
+                sender.Tick(.01f);
+                bool good = queuedLive && queuedReliable && sender.Connected
+                    && reliable.Sent.Count == 1 && fast.Sent.Count == 0;
+                if (throwSend) good &= fast.Closed;
+                if (throwSend) thrown = good; else rejected = good;
+            }
+        }
+        var fullReliable = new FakeChannel { MaxMessageSize = 1024 };
+        var fullFast = new FakeChannel { MaxMessageSize = 1024 };
+        using (var sender = new WebRtcDataChannelLink(fullReliable, fullFast, "host", 0x46UL))
+        {
+            for (int i = 0; i < 256; i++)
+                sender.TrySend(new NetMessage(NetMsg.Buildings, new byte[] { (byte)i }));
+            var fast = new NetMessage(NetMsg.Groups, new byte[] { 9 }) { PreferFast = true };
+            dropped = sender.TrySend(fast) && sender.Connected;
+        }
+        check("WebRTC fast channel: rejected/throwing fast sends and full fast queues never block reliable or kick the room",
+            rejected && thrown && dropped,
+            "rejected=" + rejected + " thrown=" + thrown + " fullDropHandled=" + dropped);
+    }
+
+    private static void ReliableBarrierFencesDelayedFastState(Action<string, bool, string> check)
+    {
+        var reliable = new FakeChannel { MaxMessageSize = 1024 };
+        var fast = new FakeChannel { MaxMessageSize = 1024 };
+        var peerReliable = new FakeChannel { MaxMessageSize = 1024 };
+        var peerFast = new FakeChannel { MaxMessageSize = 1024 };
+        using (var sender = new WebRtcDataChannelLink(reliable, fast, "host", 0x47UL))
+        using (var receiver = new WebRtcDataChannelLink(peerReliable, peerFast, "host", 0x47UL))
+        {
+            var delayed = new NetMessage(NetMsg.Units, new byte[] { 1, 2, 3 }) { PreferFast = true };
+            var correction = new NetMessage(NetMsg.Units, new byte[] { 4, 5, 6 });
+            bool queued = sender.TrySend(delayed) && sender.TrySend(correction);
+            sender.Tick(.01f);
+            for (int i = 0; i < reliable.Sent.Count; i++) peerReliable.Push(reliable.Sent[i]);
+            receiver.Tick(.01f);
+            NetMessage corrected;
+            bool gotCorrection = receiver.TryReceive(out corrected)
+                && corrected.Payload.Length == 3 && corrected.Payload[0] == 4
+                && corrected.FastWatermark == 1U;
+            bool barrierConsumed = !receiver.HasPendingMessages;
+            for (int i = 0; i < fast.Sent.Count; i++) peerFast.Push(fast.Sent[i]);
+            receiver.Tick(.01f);
+            NetMessage delayedMessage;
+            bool acceptedDelayed = receiver.TryReceive(out delayedMessage);
+            bool delayedStamped = acceptedDelayed && delayedMessage.FastSequence == 1U
+                && delayedMessage.FastTimestamp > 0UL;
+            check("WebRTC fast channel: reliable correction carries the sender watermark for entity filtering",
+                queued && reliable.Sent.Count >= 2 && fast.Sent.Count == 1
+                    && barrierConsumed && gotCorrection && delayedStamped,
+                "reliablePackets=" + reliable.Sent.Count + " fast=" + fast.Sent.Count
+                    + " correction=" + gotCorrection + " delayed=" + delayedStamped
+                    + " barrierConsumed=" + barrierConsumed);
+        }
+        bool closedBarrier = false;
+        var closedReliable = new FakeChannel { MaxMessageSize = 1024 };
+        var closedFast = new FakeChannel { MaxMessageSize = 1024 };
+        var peerClosedReliable = new FakeChannel { MaxMessageSize = 1024 };
+        var peerClosedFast = new FakeChannel { MaxMessageSize = 1024 };
+        using (var sender = new WebRtcDataChannelLink(closedReliable, closedFast, "host", 0x48UL))
+        using (var receiver = new WebRtcDataChannelLink(peerClosedReliable, peerClosedFast, "host", 0x48UL))
+        {
+            var live = new NetMessage(NetMsg.Units, new byte[] { 1, 2, 3 }) { PreferFast = true };
+            sender.TrySend(live);
+            sender.Tick(.01f);
+            closedFast.Drop("fast disabled");
+            sender.TrySend(new NetMessage(NetMsg.Units, new byte[] { 4, 5, 6 }));
+            sender.Tick(.01f);
+            for (int i = 0; i < closedReliable.Sent.Count; i++) peerClosedReliable.Push(closedReliable.Sent[i]);
+            receiver.Tick(.01f);
+            NetMessage corrected;
+            closedBarrier = closedReliable.Sent.Count >= 2
+                && receiver.TryReceive(out corrected) && corrected.FastWatermark == 1U;
+        }
+        check("WebRTC fast channel: reliable updates keep advancing the watermark after fast closes",
+            closedBarrier, "closedBarrier=" + closedBarrier);
+    }
+
+    private static void StreamIdsStayIsolatedAcrossChannels(Action<string, bool, string> check)
+    {
+        var reliable = new FakeChannel { MaxMessageSize = 1024 };
+        var fast = new FakeChannel { MaxMessageSize = 1024 };
+        var peerReliable = new FakeChannel { MaxMessageSize = 1024 };
+        var peerFast = new FakeChannel { MaxMessageSize = 1024 };
+        using (var sender = new WebRtcDataChannelLink(reliable, fast, "host", 0x44UL))
+        using (var receiver = new WebRtcDataChannelLink(peerReliable, peerFast, "host", 0x44UL))
+        {
+            byte[] body = new byte[40 * 1000];
+            for (int i = 0; i < body.Length; i++) body[i] = (byte)(i * 7 + 3);
+            sender.TrySend(new NetMessage(NetMsg.Snapshot, body));
+            sender.Tick(.01f);
+            int reliableSeen = 0;
+            for (int i = 0; i < reliable.Sent.Count; i++) peerReliable.Push(reliable.Sent[i]);
+            reliableSeen = reliable.Sent.Count;
+            receiver.Tick(.01f);
+            for (int i = 0; i < 254; i++)
+            {
+                var live = new NetMessage(NetMsg.Groups, new byte[] { (byte)i, 4, 5 });
+                live.PreferFast = true;
+                sender.TrySend(live);
+            }
+            int fastSeen = 0;
+            for (int tick = 0; tick < 100 && fastSeen < 254; tick++)
+            {
+                sender.Tick(.01f);
+                for (; fastSeen < fast.Sent.Count; fastSeen++) peerFast.Push(fast.Sent[fastSeen]);
+                receiver.Tick(.01f);
+            }
+            var wrap = new NetMessage(NetMsg.Groups, new byte[] { 9, 9, 9 });
+            wrap.PreferFast = true;
+            sender.TrySend(wrap);
+            sender.Tick(.01f);
+            for (; fastSeen < fast.Sent.Count; fastSeen++) peerFast.Push(fast.Sent[fastSeen]);
+            receiver.Tick(.01f);
+            int expectedChunks = (reliable.Sent[0][3] << 8) | reliable.Sent[0][4];
+            for (int tick = 0; tick < 100 && reliableSeen < expectedChunks; tick++)
+            {
+                sender.Tick(.01f);
+                for (; reliableSeen < reliable.Sent.Count; reliableSeen++)
+                    peerReliable.Push(reliable.Sent[reliableSeen]);
+                receiver.Tick(.01f);
+            }
+            bool same = false;
+            NetMessage message;
+            while (receiver.TryReceive(out message))
+            {
+                if (message.Type != NetMsg.Snapshot || message.Payload.Length != body.Length) continue;
+                same = true;
+                for (int i = 0; i < body.Length; i++)
+                    if (message.Payload[i] != body[i]) { same = false; break; }
+            }
+            check("WebRTC fast channel: wrapping fast stream ids cannot destroy an in-flight reliable frame",
+                same && reliableSeen == expectedChunks,
+                "reliableChunks=" + reliableSeen + "/" + expectedChunks + " same=" + same);
+        }
     }
 
     private static void LargeFrameRoundTrip(Action<string, bool, string> check)

@@ -43,6 +43,8 @@ namespace IFZ.ModPack
         public const byte AssetSight = 34; // recipient-specific native task visibility lifecycle
         public const byte PersonState = 35; // private on-demand gameplay detail for an owned person
         public const byte PowerState = 36;  // host-authoritative electricity settings, grid and outputs
+        public const byte FastBarrierGroups = 37; // reliable watermark before a reliable Groups state
+        public const byte FastBarrierUnits = 38;  // reliable watermark before a reliable Units state
     }
 
     /// <summary>Owns the wire bytes. Once constructed, do not mutate the payload:
@@ -53,6 +55,12 @@ namespace IFZ.ModPack
         public readonly byte[] Payload;
         // Local routing metadata only. A pre-filtered graph fragment must never be broadcast to another seat.
         internal readonly string Recipient;
+        // Transport-only metadata. These fields never change the game payload and
+        // are assigned by the receiving WebRTC fast channel before dispatch.
+        internal bool PreferFast;
+        internal uint FastSequence;
+        internal ulong FastTimestamp;
+        internal uint FastWatermark;
 
         public NetMessage(byte type, byte[] payload) : this(type, payload, null) { }
 

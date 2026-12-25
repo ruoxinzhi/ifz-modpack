@@ -259,40 +259,123 @@ namespace IFZ.ModPack
             }
             Thread thread = new Thread(delegate()
             {
+                int count = Math.Min(candidates.Count, 8);
+                // A loaded main/Unity machine can preempt a loopback completion
+                // beyond 100 ms. Every route gets its own full parallel window.
+                int waitMs = Math.Max(300, timeoutPerRouteMs);
+                TcpClient[] clients = new TcpClient[count];
+                IAsyncResult[] results = new IAsyncResult[count];
+                var handles = new List<WaitHandle>();
+                var allHandles = new List<WaitHandle>();
+                var handleIndexes = new List<int>();
+                long[] deadlines = new long[count];
+                string[] failures = new string[count];
                 string lastError = "no route answered";
-                for (int i = 0; i < candidates.Count && i < 8; i++)
+                int chosen = -1;
+                long waitTicks = (long)waitMs * Stopwatch.Frequency / 1000L;
+                try
                 {
-                    TcpClient client = new TcpClient();
-                    bool attached = false;
-                    lock (link._outboxGate)
+                    for (int i = 0; i < count; i++)
                     {
-                        if (link._closed) { client.Close(); return; }
-                        link._dialClients.Add(client);
-                    }
-                    try
-                    {
-                        IAsyncResult connect = client.BeginConnect(candidates[i], port, null, null);
-                        using (WaitHandle ready = connect.AsyncWaitHandle)
+                        TcpClient client = new TcpClient();
+                        lock (link._outboxGate)
                         {
-                            if (!ready.WaitOne(Math.Max(100, timeoutPerRouteMs)))
-                                throw new IOException("route timeout");
+                            if (link._closed) { client.Close(); return; }
+                            link._dialClients.Add(client);
                         }
-                        client.EndConnect(connect);
-                        client.NoDelay = true;
-                        link._remoteAddress = candidates[i] + ":" + port;
-                        lock (link._outboxGate) link._dialClients.Remove(client);
-                        link.Attach(client);
-                        attached = link.Connected;
-                        return;
+                        clients[i] = client;
                     }
-                    catch (Exception e) { lastError = candidates[i] + ": " + e.Message; }
-                    finally
+
+                    // Happy-eyeballs with asynchronous socket completions: no
+                    // worker-thread startup delay can consume a short LAN
+                    // budget when the host is under load.
+                    for (int i = 0; i < count; i++)
                     {
-                        lock (link._outboxGate) link._dialClients.Remove(client);
-                        if (!attached) try { client.Close(); } catch (Exception) { }
+                        try
+                        {
+                            results[i] = clients[i].BeginConnect(candidates[i], port, null, null);
+                            WaitHandle handle = results[i].AsyncWaitHandle;
+                            deadlines[i] = Stopwatch.GetTimestamp() + waitTicks;
+                            handles.Add(handle);
+                            allHandles.Add(handle);
+                            handleIndexes.Add(i);
+                        }
+                        catch (Exception e)
+                        {
+                            failures[i] = candidates[i] + ": " + e.Message;
+                            lastError = failures[i];
+                        }
+                    }
+                    while (handles.Count > 0)
+                    {
+                        long now = Stopwatch.GetTimestamp(), earliest = long.MaxValue;
+                        for (int i = 0; i < handleIndexes.Count; i++)
+                            if (deadlines[handleIndexes[i]] < earliest)
+                                earliest = deadlines[handleIndexes[i]];
+                        long remainingTicks = earliest - now;
+                        if (remainingTicks <= 0L)
+                        {
+                            for (int i = handles.Count - 1; i >= 0; i--)
+                            {
+                                int expired = handleIndexes[i];
+                                if (deadlines[expired] > now) continue;
+                                failures[expired] = candidates[expired] + ": route timeout";
+                                lastError = failures[expired];
+                                handles.RemoveAt(i);
+                                handleIndexes.RemoveAt(i);
+                                try { clients[expired].Close(); } catch (Exception) { }
+                            }
+                            continue;
+                        }
+                        int remaining = (int)Math.Max(1L,
+                            (remainingTicks * 1000L + Stopwatch.Frequency - 1L) / Stopwatch.Frequency);
+                        int which = WaitHandle.WaitAny(handles.ToArray(), remaining);
+                        if (which == WaitHandle.WaitTimeout) continue;
+                        int index = handleIndexes[which];
+                        handles.RemoveAt(which);
+                        handleIndexes.RemoveAt(which);
+                        try
+                        {
+                            clients[index].EndConnect(results[index]);
+                            clients[index].NoDelay = true;
+                            chosen = index;
+                            break;
+                        }
+                        catch (Exception e)
+                        {
+                            failures[index] = candidates[index] + ": " + e.Message;
+                            lastError = failures[index];
+                        }
                     }
                 }
-                link.Fail("connect routes failed: " + lastError);
+                catch (Exception e)
+                {
+                    link.Fail("connect worker: " + e.Message);
+                    return;
+                }
+                finally
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        TcpClient client = clients[i];
+                        if (client == null || i == chosen) continue;
+                        lock (link._outboxGate) link._dialClients.Remove(client);
+                        try { client.Close(); } catch (Exception) { }
+                    }
+                    for (int i = 0; i < allHandles.Count; i++)
+                        try { allHandles[i].Dispose(); } catch (Exception) { }
+                }
+                if (chosen < 0)
+                {
+                    link.Fail("connect routes failed: " + lastError);
+                    return;
+                }
+                TcpClient accepted = clients[chosen];
+                string address = candidates[chosen] + ":" + port;
+                lock (link._outboxGate) link._dialClients.Remove(accepted);
+                link._remoteAddress = address;
+                link.Attach(accepted);
+                if (!link.Connected) try { accepted.Close(); } catch (Exception) { }
             });
             thread.IsBackground = true;
             try { thread.Start(); }

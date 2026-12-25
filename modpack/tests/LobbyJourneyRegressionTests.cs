@@ -60,7 +60,7 @@ internal static class LobbyJourneyRegressionTests
         private readonly ManualResetEvent _stop = new ManualResetEvent(false);
         public int Deletes, Beats, Registrations;
         public int Seats = -1, SearchDelay, Connects;
-        public bool KeepOpen, RefuseTunnel;
+        public bool KeepOpen, RefuseTunnel, FailRegistration;
         public int Connections { get { lock (_clients) return _clients.Count; } }
         public string Url;
         public volatile string SearchBody;
@@ -146,6 +146,8 @@ internal static class LobbyJourneyRegressionTests
                     Interlocked.Increment(ref Registrations);
                 bool directory = request.StartsWith("GET /api/servers ", StringComparison.Ordinal);
                 string status = directory ? "503 Service Unavailable" : expired ? "404 Not Found" : "200 OK";
+                if (FailRegistration && request.StartsWith("POST /api/room ", StringComparison.Ordinal))
+                    status = "503 Service Unavailable";
                 if (SearchDelay > 0 && request.StartsWith("GET /api/rooms")) Thread.Sleep(SearchDelay);
                 string seats = Seats < 0 ? "" : ",\"relay\":\"ABC234\",\"relay_free\":" + Seats
                     + ",\"world_id\":\"world-a\",\"room_id\":\"opening-a\"";
@@ -229,6 +231,14 @@ internal static class LobbyJourneyRegressionTests
             check("Lobby search: a confirmed closure disappears despite an unrelated outage",
                 refresh() && rows.Count == 0, "rows=" + rows.Count);
             MenuInject.Hide();
+        }
+        {
+            string cloudflare = "https://ifz-lobby.example.workers.dev";
+            SetLobbyUrls(new[] { cloudflare, "http://127.0.0.1:31001" });
+            List<string> telemetryUrls = MenuInject.TelemetryUrls();
+            check("Telemetry routes exclude Cloudflare control-plane endpoints",
+                telemetryUrls.Count == 1 && telemetryUrls[0] == "http://127.0.0.1:31001",
+                string.Join(",", telemetryUrls.ToArray()));
         }
         using (var only = new Server("GET /api/relay"))
         {
@@ -569,6 +579,39 @@ internal static class LobbyJourneyRegressionTests
                         && (int)Newtonsoft.Json.Linq.JObject.Parse(r.Substring(r.IndexOf("\r\n\r\n") + 4))["players"] == 1)),
                     "beats=" + fast.Beats);
                 NetLobby.StopHeartbeat()?.Join(1000);
+            }
+            using (var retrying = new Server("never", false, "RET234", "retry-token")
+            {
+                FailRegistration = true
+            })
+            {
+                SetLobbyUrls(new[] { retrying.Url });
+                long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                Set(typeof(NetServers), "_knownAt", now); Set(typeof(NetServers), "_lastTry", now);
+                Set(typeof(NetServers), "_path",
+                    NetServers.CachePath(NetMenuConfig.ConfigPath(EmbeddedResources.GameRoot())));
+                Set(typeof(NetPatches), "_s",
+                    new MultiplayerSection { LobbyEnabled = true, RoomName = "retrying", Port = 7777 });
+                Set(typeof(NetPatches), "_hosting", true);
+                Set(typeof(NetPatches), "_lobbyReg", null);
+                Call("LobbyRegister");
+                var leases = (List<NetLobby.Lease>)typeof(NetPatches)
+                    .GetField("_lobbyLeases", Hidden).GetValue(null);
+                bool retained = WaitUntil(() => leases.Count == 1 && !leases[0].Registered
+                    && retrying.Registrations == 1, 3000);
+                retrying.FailRegistration = false;
+                NetLobby.UpdateRelay("RET234");
+                NetLobby.UpdatePlayers(2);
+                bool recovered = WaitUntil(() =>
+                    typeof(NetPatches).GetField("_lobbyReg", Hidden).GetValue(null) != null
+                    && leases.Count == 1 && leases[0].Registered
+                    && retrying.Registrations >= 2, 5000);
+                check("Lobby host: a failed first registration stays leased and recovers through heartbeat wake-up",
+                    retained && recovered,
+                    "retained=" + retained + " recovered=" + recovered
+                        + " registrations=" + retrying.Registrations + " leases=" + leases.Count);
+                Call("Leave", "retry test done", true, false);
+                Call("DrainMainThreadWork");
             }
             using (var first = new Server("never", false, "ABC234", "first-host-token"))
             using (var second = new Server("POST /api/room/DEF456/heartbeat ", false,

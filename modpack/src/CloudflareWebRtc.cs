@@ -44,6 +44,7 @@ namespace IFZ.ModPack
         private readonly object _eventGate = new object();
         [ThreadStatic] private static int s_callbackDepth;
         private volatile LibDataChannelDataChannel _channel;
+        private volatile LibDataChannelDataChannel _fastChannel;
         private volatile WebRtcDataChannelLink _link;
         private Thread _pump;
         private int _disposed;
@@ -82,6 +83,8 @@ namespace IFZ.ModPack
                 {
                     LibDataChannelDataChannel channel = _peer.CreateDataChannel("ifz-game");
                     AttachChannel(channel);
+                    LibDataChannelDataChannel fast = _peer.CreateFastDataChannel("ifz-fast");
+                    AttachFastChannel(fast);
                     _peer.SetLocalDescription("offer");
                 }
             }
@@ -90,6 +93,9 @@ namespace IFZ.ModPack
                 LibDataChannelDataChannel channel = _channel;
                 _channel = null;
                 if (channel != null) channel.Dispose();
+                LibDataChannelDataChannel fast = _fastChannel;
+                _fastChannel = null;
+                if (fast != null) fast.Dispose();
                 _peer.Dispose();
                 throw;
             }
@@ -157,6 +163,22 @@ namespace IFZ.ModPack
             }
         }
 
+        private void AttachFastChannel(LibDataChannelDataChannel channel)
+        {
+            lock (_gate)
+            {
+                if (channel == null || ReferenceEquals(channel, _channel)
+                    || _fastChannel != null || Volatile.Read(ref _disposed) != 0)
+                {
+                    if (channel != null) channel.Dispose();
+                    return;
+                }
+                _fastChannel = channel;
+                WebRtcDataChannelLink link = _link;
+                if (link != null) link.AttachFast(channel);
+            }
+        }
+
         private void Pump()
         {
             try
@@ -168,6 +190,8 @@ namespace IFZ.ModPack
                         HandlePeerEvent(value);
                     LibDataChannelDataChannel channel = _channel;
                     if (channel != null && _link == null) channel.Tick();
+                    LibDataChannelDataChannel fast = _fastChannel;
+                    if (fast != null && _link == null) fast.Tick();
                     TryReady();
                     if (Volatile.Read(ref _disposed) == 0) _peer.WaitForEvents(100);
                 }
@@ -180,15 +204,22 @@ namespace IFZ.ModPack
             {
                 WebRtcDataChannelLink link;
                 LibDataChannelDataChannel channel;
+                LibDataChannelDataChannel fast;
                 lock (_gate)
                 {
                     link = _link;
                     channel = _channel;
+                    fast = _fastChannel;
                     _link = null;
                     _channel = null;
+                    _fastChannel = null;
                 }
                 if (link != null) link.Dispose();
-                else if (channel != null) channel.Dispose();
+                else
+                {
+                    if (channel != null) channel.Dispose();
+                    if (fast != null) fast.Dispose();
+                }
                 _peer.Dispose();
                 lock (_gate)
                 {
@@ -231,18 +262,22 @@ namespace IFZ.ModPack
             }
             else if (value.Kind == LibDataChannelPeer.EventKind.IncomingChannel)
             {
-                if (_channel != null || value.Channel == null)
+                LibDataChannelDataChannel incoming = value.Channel;
+                if (incoming == null) return;
+                if (string.Equals(incoming.Label, "ifz-game", StringComparison.Ordinal))
                 {
-                    if (value.Channel != null) value.Channel.Dispose();
+                    if (_channel != null) { incoming.Dispose(); return; }
+                    AttachChannel(incoming);
                     return;
                 }
-                if (!string.Equals(value.Channel.Label, "ifz-game", StringComparison.Ordinal))
+                if (string.Equals(incoming.Label, "ifz-fast", StringComparison.Ordinal))
                 {
-                    value.Channel.Dispose();
-                    Fail("WebRTC 收到了未知的数据通道");
+                    if (_fastChannel != null) { incoming.Dispose(); return; }
+                    AttachFastChannel(incoming);
                     return;
                 }
-                AttachChannel(value.Channel);
+                incoming.Dispose();
+                Fail("WebRTC 收到了未知的数据通道");
             }
             else if (value.Kind == LibDataChannelPeer.EventKind.State)
             {
@@ -331,7 +366,7 @@ namespace IFZ.ModPack
                 Fail("WebRTC 未能确认所选网络路径");
                 return;
             }
-            var link = new WebRtcDataChannelLink(channel, candidate,
+            var link = new WebRtcDataChannelLink(channel, _fastChannel, candidate,
                 WebRtcDataChannelLink.ProtocolEpoch);
             link.OnDropped += delegate(string reason)
             {
@@ -430,23 +465,30 @@ namespace IFZ.ModPack
             _peer.Wake();
             WebRtcDataChannelLink link;
             LibDataChannelDataChannel channel;
+            LibDataChannelDataChannel fast;
             bool disposeNative;
             lock (_gate)
             {
                 disposeNative = _started == 0;
                 link = disposeNative ? _link : null;
                 channel = disposeNative ? _channel : null;
+                fast = disposeNative ? _fastChannel : null;
                 if (disposeNative)
                 {
                     _link = null;
                     _channel = null;
+                    _fastChannel = null;
                     _started = 2;
                 }
             }
             if (disposeNative)
             {
                 if (link != null) link.Dispose();
-                else if (channel != null) channel.Dispose();
+                else
+                {
+                    if (channel != null) channel.Dispose();
+                    if (fast != null) fast.Dispose();
+                }
                 _peer.Dispose();
             }
             Thread pump = _pump;
@@ -482,6 +524,16 @@ namespace IFZ.ModPack
         public event Action<string, WebRtcDataChannelLink> PeerReady;
         public event Action<string, string> PeerDropped;
         public event Action<string> SignallingFailed;
+        public event Action SignallingOpened;
+        public event Action SignallingClosed;
+
+        public bool SignallingReady
+        {
+            get
+            {
+                lock (_gate) return _signal != null && _signal.IsOpen;
+            }
+        }
 
         public CloudflareWebRtcHost(string signalUrl, string hostToken)
         {
@@ -516,6 +568,10 @@ namespace IFZ.ModPack
             {
                 Interlocked.Exchange(ref _failureReported, 0);
                 RequestTurnIfDue(signal);
+                Action handler = SignallingOpened;
+                if (handler != null)
+                    try { handler(); }
+                    catch (Exception e) { ModPackLog.Warn("Cloudflare signalling callback failed: " + e.Message); }
             };
             signal.Message += delegate(CloudflareSignalMessage message)
             {
@@ -535,6 +591,10 @@ namespace IFZ.ModPack
                     && Interlocked.Exchange(ref _failureReported, 1) == 0)
                     ReportSignallingFailure(string.IsNullOrEmpty(reason)
                         ? "Cloudflare 信令不可达" : reason);
+                Action handler = SignallingClosed;
+                if (handler != null)
+                    try { handler(); }
+                    catch (Exception e) { ModPackLog.Warn("Cloudflare close callback failed: " + e.Message); }
                 ScheduleSignalReconnect(signal);
             };
             return signal;

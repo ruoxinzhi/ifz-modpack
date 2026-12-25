@@ -30,7 +30,7 @@ internal static class BuildingBaselineRegressionTests
         foreach (FieldInfo field in typeof(NetSync).GetFields(Static))
             if (!field.IsInitOnly && !field.IsLiteral) savedSync[field] = field.GetValue(null);
         var savedPatches = new Dictionary<FieldInfo, object>();
-        foreach (string name in new[] { "_hosting", "_syncSeeded", "_syncClock", "_baseSnapshot", "_lastSnapshot" })
+        foreach (string name in new[] { "_hosting", "_syncSeeded", "_syncClock", "_syncUrgent", "_baseSnapshot", "_lastSnapshot" })
         {
             FieldInfo field = typeof(NetPatches).GetField(name, Static);
             savedPatches[field] = field.GetValue(null);
@@ -117,6 +117,17 @@ internal static class BuildingBaselineRegressionTests
                     link.Sent.Exists(m => m.Type == NetMsg.Buildings && NetCmd.DecBuildings(m.Payload).Exists(op =>
                         op.Op == BuildingOp.OpProgress && op.Key == "before-host-42" && op.Progress >= .44f)),
                     "five 0.6 percentage point steps, updates=" + link.Sent.Count);
+                link.Sent.Clear();
+                objects.Objects[42].IsDone = true;
+                typeof(NetPatches).GetField("_syncClock", Static).SetValue(null, .11f);
+                MethodInfo urgent = typeof(NetPatches).GetMethod("RequestUrgentBuildingSync", Static);
+                if (urgent != null) urgent.Invoke(null, null);
+                typeof(NetPatches).GetMethod("SyncBuildings", Static).Invoke(null, new object[] { 0f });
+                check("建筑持续同步：已接受的经营指令不必再等完整半秒扫描周期",
+                    urgent != null && link.Sent.Exists(m => m.Type == NetMsg.Buildings
+                        && NetCmd.DecBuildings(m.Payload).Exists(op =>
+                            op.Key == "before-host-42" && op.Op == BuildingOp.OpComplete)),
+                    "urgent=" + (urgent != null) + " updates=" + link.Sent.Count);
                 link.Sent.Clear();
                 for (int i = 0; i < 1000; i++)
                     objects.Objects.Add(new Structure

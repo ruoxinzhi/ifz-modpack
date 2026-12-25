@@ -13,6 +13,9 @@ namespace IFZ.ModPack
         public string Owner;   // seat this person's squad belongs to (null = NPC / horde)
         public string Info = "";
         public bool Soldier;
+        internal uint FastSequence;
+        internal ulong FastTimestamp;
+        internal uint FastWatermark;
     }
 
     /// <summary>
@@ -53,6 +56,9 @@ namespace IFZ.ModPack
         private static readonly Dictionary<string, float> LastSentAt = new Dictionary<string, float>();
         private static readonly Dictionary<string, object> LastSentCharacters = new Dictionary<string, object>();
         private static readonly Dictionary<string, UnitState> Pending = new Dictionary<string, UnitState>();
+        private static readonly Dictionary<string, uint> AppliedFastSequences =
+            new Dictionary<string, uint>(StringComparer.Ordinal);
+        private static readonly HashSet<string> FastMoving = new HashSet<string>(StringComparer.Ordinal);
         private static int _pendingCursor;
         private static readonly Dictionary<string, bool> Roles = new Dictionary<string, bool>();
         private static readonly Newtonsoft.Json.JsonSerializerSettings SafeCharacterJsonSettings =
@@ -114,6 +120,7 @@ namespace IFZ.ModPack
         public static int Missing { get { return _missing; } }
         public static int Indexed { get { return Index.Count; } }
         public static int RosterRefreshes { get { return _rosterRefreshes; } }
+        public static bool LastCollectedNeedsReliable { get; private set; }
         public const float RosterCacheIntervalSeconds = 0.5f;
         public const float DefinitionRefreshSeconds = 15f;
         public const float PositionRefreshSeconds = 5f;
@@ -183,6 +190,8 @@ namespace IFZ.ModPack
             Definitions.Clear(); Pending.Clear(); _pendingCursor = 0;
             LastSentState.Clear(); LastSentAt.Clear();
             LastSentCharacters.Clear();
+            AppliedFastSequences.Clear();
+            FastMoving.Clear();
             Roles.Clear();
             RosterCache.Clear();
             CombatRosterCache.Clear();
@@ -199,6 +208,7 @@ namespace IFZ.ModPack
             _rosterRefreshes = 0;
             _cursor = 0;
             _driven = _missing = 0;
+            LastCollectedNeedsReliable = false;
             _why = "unbound";
         }
 
@@ -211,6 +221,7 @@ namespace IFZ.ModPack
         public static List<UnitState> Collect()
         {
             var result = new List<UnitState>();
+            LastCollectedNeedsReliable = false;
             if (!_bound) return result;
             List<object> all = CachedRoster(false);
             if (all.Count == 0) return result;
@@ -227,13 +238,21 @@ namespace IFZ.ModPack
                 UnitState previous; float sentAt;
                 bool refresh = !LastSentAt.TryGetValue(state.Id, out sentAt)
                     || now - sentAt >= PositionRefreshSeconds || now < sentAt;
-                bool changed = !LastSentState.TryGetValue(state.Id, out previous)
-                    || NetFixed.FromMeters(state.X) != NetFixed.FromMeters(previous.X)
-                    || NetFixed.FromMeters(state.Z) != NetFixed.FromMeters(previous.Z)
-                    || state.Owner != previous.Owner || state.Soldier != previous.Soldier
-                    || !string.IsNullOrEmpty(state.Info);
-                if (!changed && !refresh) continue;
+                bool hadPrevious = LastSentState.TryGetValue(state.Id, out previous);
+                bool positionChanged = hadPrevious
+                    && (Math.Abs(NetFixed.FromMeters(state.X) - NetFixed.FromMeters(previous.X)) > NetDelta.MoveEpsilonCm
+                    || Math.Abs(NetFixed.FromMeters(state.Z) - NetFixed.FromMeters(previous.Z)) > NetDelta.MoveEpsilonCm
+                    );
+                bool definitionChanged = !hadPrevious || state.Owner != previous.Owner
+                    || state.Soldier != previous.Soldier || !string.IsNullOrEmpty(state.Info);
+                bool changed = positionChanged || definitionChanged;
+                bool stopped = !changed && hadPrevious && FastMoving.Contains(state.Id);
+                if (!changed && !refresh && !stopped) continue;
+                if (stopped) LastCollectedNeedsReliable = true;
                 result.Add(state);
+                if (definitionChanged) LastCollectedNeedsReliable = true;
+                if (LastCollectedNeedsReliable) FastMoving.Remove(state.Id);
+                else if (positionChanged) FastMoving.Add(state.Id);
                 LastSentState[state.Id] = new UnitState
                 { Id = state.Id, X = state.X, Z = state.Z, Owner = state.Owner, Soldier = state.Soldier };
                 LastSentAt[state.Id] = now;
@@ -402,12 +421,14 @@ namespace IFZ.ModPack
             {
                 UnitState state = units[i];
                 if (state == null || string.IsNullOrEmpty(state.Id)) continue;
+                if (FastAlreadyApplied(state)) continue;
                 object character;
                 if (NetCombat.ResidentDeathReceived(state.Id))
                 {
                     Pending.Remove(state.Id);
                     if (Index.TryGetValue(state.Id, out character)) NetCombat.ApplyResidentDeath(state.Id, character);
                     Index.Remove(state.Id); Roles.Remove(state.Id);
+                    RecordFastApplied(state);
                     continue;
                 }
                 if (!Index.TryGetValue(state.Id, out character) || !GameBridge.Alive(character))
@@ -424,6 +445,7 @@ namespace IFZ.ModPack
                     Index[state.Id] = character;
                 }
                 Pending.Remove(state.Id);
+                bool stalePosition = ReliablePositionIsStale(state);
                 if (!string.IsNullOrEmpty(state.Owner)) NetPopulation.Bind(character, state.Owner);
                 bool previousRole;
                 if (!Roles.TryGetValue(state.Id, out previousRole))
@@ -439,10 +461,45 @@ namespace IFZ.ModPack
                 }
                 // Soldiers walk through the group driver; their definitions still travel
                 // here so the group can reference the same native character identities.
-                if (state.Soldier && NetGroups.Bound || WritePosition(character, state.X, state.Z)) applied++;
+                if (!stalePosition
+                    && (state.Soldier && NetGroups.Bound || WritePosition(character, state.X, state.Z)))
+                    applied++;
+                RecordFastApplied(state);
             }
             _driven = applied;
             return applied;
+        }
+
+        private static bool FastAlreadyApplied(UnitState state)
+        {
+            if (state == null || state.FastSequence == 0U) return false;
+            uint previous;
+            return AppliedFastSequences.TryGetValue(state.Id, out previous)
+                && !IsNewerFastSequence(state.FastSequence, previous);
+        }
+
+        private static void RecordFastApplied(UnitState state)
+        {
+            if (state == null || string.IsNullOrEmpty(state.Id)) return;
+            uint next = state.FastSequence == 0U
+                ? state.FastWatermark : state.FastSequence;
+            uint previous;
+            if (AppliedFastSequences.TryGetValue(state.Id, out previous)
+                && IsNewerFastSequence(previous, next)) return;
+            AppliedFastSequences[state.Id] = next;
+        }
+
+        private static bool ReliablePositionIsStale(UnitState state)
+        {
+            if (state == null || state.FastSequence != 0U) return false;
+            uint applied;
+            return AppliedFastSequences.TryGetValue(state.Id, out applied)
+                && IsNewerFastSequence(applied, state.FastWatermark);
+        }
+
+        private static bool IsNewerFastSequence(uint candidate, uint previous)
+        {
+            return candidate != previous && unchecked((int)(candidate - previous)) > 0;
         }
 
         public static void ApplyPending()
