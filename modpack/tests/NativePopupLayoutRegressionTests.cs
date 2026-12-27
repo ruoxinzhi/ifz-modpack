@@ -502,7 +502,7 @@ internal static class NativePopupLayoutRegressionTests
                     bool colony = popup.Press(expected[i]);
                     string recipient = "接收玩家 · " + session.IdentityCode;
                     bool player = colony && popup.Press(recipient);
-                    mapped &= player && popup.CurrentContainerLabel == "确认交还旧殖民地"
+                    mapped &= player && popup.CurrentContainerLabel == "确认交还旧基地"
                         && popup.Body.Contains("总部坐标 " + i * 100 + ", 200")
                         && popup.Body.Contains("「接收玩家」") && popup.Body.Contains(session.IdentityCode)
                         && NetBases.Find("popup-old-" + i).Owner == "p" + i;

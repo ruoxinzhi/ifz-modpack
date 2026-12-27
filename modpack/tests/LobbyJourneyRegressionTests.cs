@@ -60,6 +60,7 @@ internal static class LobbyJourneyRegressionTests
         private readonly ManualResetEvent _stop = new ManualResetEvent(false);
         public int Deletes, Beats, Registrations;
         public int Seats = -1, SearchDelay, Connects;
+        public int GameRttMs = -1, Probes, ClosedTunnels;
         public bool KeepOpen, RefuseTunnel, FailRegistration;
         public int Connections { get { lock (_clients) return _clients.Count; } }
         public string Url;
@@ -135,7 +136,26 @@ internal static class LobbyJourneyRegressionTests
                         stream.Write(refusal, 0, refusal.Length); return;
                     }
                     byte[] accepted = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
-                    stream.Write(accepted, 0, accepted.Length); _stop.WaitOne(4000); return;
+                    stream.Write(accepted, 0, accepted.Length);
+                    if (GameRttMs >= 0)
+                    {
+                        try
+                        {
+                            byte[] packet = new byte[7];
+                            while (!_stop.WaitOne(0))
+                            {
+                                stream.ReadExactly(packet);
+                                if (packet[3] != 3 || packet[4] != NetMsg.Ping) return;
+                                Interlocked.Increment(ref Probes);
+                                if (_stop.WaitOne(GameRttMs)) return;
+                                packet[4] = NetMsg.Pong;
+                                stream.Write(packet, 0, packet.Length);
+                            }
+                        }
+                        finally { Interlocked.Increment(ref ClosedTunnels); }
+                    }
+                    else _stop.WaitOne(4000);
+                    return;
                 }
                 if (request.StartsWith("DELETE ", StringComparison.Ordinal)) Interlocked.Increment(ref Deletes);
                 bool heartbeat = request.StartsWith("POST /api/room/", StringComparison.Ordinal)
@@ -180,6 +200,114 @@ internal static class LobbyJourneyRegressionTests
                     catch (SocketException) { return true; }
             return false;
         }
+    }
+
+    private static void RelayGameLatency(Action<string, bool, string> check)
+    {
+        using (var nearDirectory = new Server("never") { GameRttMs = 125 })
+        using (var nearPlayer = new Server("never") { GameRttMs = 5 })
+        using (var full = new Server("never") { GameRttMs = 0 })
+        {
+            SetLobbyUrls(new[] { nearDirectory.Url, full.Url, nearPlayer.Url });
+            Set(typeof(NetPatches), "_s", new MultiplayerSection { HostIp = "ABC234", Port = 7777 });
+            var room = new NetLobby.Room { WorldId = "world-a", RoomId = "opening-a", Relay = "ABC234",
+                RelayHints = new Dictionary<string, NetLobby.RelayHint> {
+                    [nearDirectory.Url] = new NetLobby.RelayHint(7, 2),
+                    [nearPlayer.Url] = new NetLobby.RelayHint(1, 55),
+                    [full.Url] = new NetLobby.RelayHint(0, 1) } };
+            NetMenuConfig.RememberRoom("ABC234", 7777, room);
+            Call("JoinRoom");
+            bool joined = WaitUntil(() => ((NetSession)typeof(NetPatches).GetField("_session", Hidden)
+                .GetValue(null))?.Phase == NetPhase.Linking, 2500);
+            bool released = WaitUntil(() => nearDirectory.ClosedTunnels == 1, 500);
+            check("Relay route: real game RTT overrides faster HTTP and releases the slow tunnel",
+                joined && released && nearDirectory.Probes > 0 && nearPlayer.Probes > 0
+                && nearPlayer.ClosedTunnels == 0 && full.Connects == 0,
+                "joined=" + joined + " probes=" + nearDirectory.Probes + "/" + nearPlayer.Probes + " released=" + released);
+            Call("Leave", "probe cleanup", true, false);
+            NetMenuConfig.ClearLobbySelection();
+        }
+        using (var listed = new Server("never") { Seats = 7, GameRttMs = 120 })
+        using (var unlisted = new Server("GET /api/relay") { Seats = 1, GameRttMs = 5 })
+        using (var stalled = new Server("GET /api/relay"))
+        {
+            SetLobbyUrls(new[] { listed.Url, unlisted.Url, stalled.Url });
+            NetLobby.Room partial = NetLobby.Search(listed.Url, "")[0];
+            NetMenuConfig.RememberRoom("ABC234", 7777, partial);
+            Call("JoinRoom");
+            bool dialed = WaitUntil(() => listed.Connects == 1, 1500);
+            unlisted.Release.Set();
+            bool joined = WaitUntil(() => ((NetSession)typeof(NetPatches).GetField("_session", Hidden)
+                .GetValue(null))?.Phase == NetPhase.Linking, 1500);
+            check("Relay route: partial room results compare a missing fast seat and cancel stalled lookups",
+                dialed && joined && unlisted.Probes == 2 && unlisted.ClosedTunnels == 0
+                && listed.Requests.Count == 2 && listed.Probes > 0 && WaitUntil(() => listed.ClosedTunnels == 1, 500)
+                && stalled.Connects == 0 && WaitUntil(stalled.ClientClosed, 500),
+                "joined=" + joined + " listed/fast requests=" + listed.Requests.Count + "/" + unlisted.Requests.Count
+                + " probes=" + listed.Probes + "/" + unlisted.Probes + " closed=" + listed.ClosedTunnels
+                + "/" + unlisted.ClosedTunnels + " stalled=" + stalled.Requests.Count);
+            Call("Leave", "partial search cleanup", true, false);
+        }
+        using (var lost = new Server("never") { RefuseTunnel = true })
+        using (var full = new Server("never") { Seats = 0, RefuseTunnel = true })
+        using (var available = new Server("never") { Seats = 1 })
+        {
+            SetLobbyUrls(new[] { lost.Url, full.Url, available.Url });
+            NetMenuConfig.RememberRoom("ABC234", 7777, new NetLobby.Room { Relay = "ABC234",
+                RelayHints = new Dictionary<string, NetLobby.RelayHint> {
+                    [lost.Url] = new NetLobby.RelayHint(1, 15),
+                    [full.Url] = new NetLobby.RelayHint(0, 1),
+                    [available.Url] = new NetLobby.RelayHint(0, 10) } });
+            Call("JoinRoom");
+            bool joined = WaitUntil(() => ((NetSession)typeof(NetPatches).GetField("_session", Hidden)
+                .GetValue(null))?.Phase == NetPhase.Linking, 1500);
+            check("Relay route: losing the last advertised seat refreshes previously full nodes",
+                joined && lost.Connects == 1 && full.Connects == 0 && available.Connects == 1
+                && available.Requests.Count == 2,
+                "joined=" + joined + " full connects=" + full.Connects + " available requests=" + available.Requests.Count);
+            Call("Leave", "full hint cleanup", true, false);
+        }
+        using (var first = new Server("never") { GameRttMs = 105 })
+        using (var second = new Server("GET /api/relay") { GameRttMs = 5 })
+        {
+            SetLobbyUrls(new[] { first.Url, second.Url });
+            Call("JoinRoom");
+            bool dialed = WaitUntil(() => first.Connects == 1, 1500);
+            second.Release.Set();
+            bool joined = WaitUntil(() => ((NetSession)typeof(NetPatches).GetField("_session", Hidden)
+                .GetValue(null))?.Phase == NetPhase.Linking, 2500);
+            check("Relay route: manual code compares late seat replies while probing the first tunnel",
+                dialed && joined && first.Probes >= 1 && second.Probes == 2 && WaitUntil(() => first.ClosedTunnels == 1, 500)
+                && second.ClosedTunnels == 0, "probes=" + first.Probes + "/" + second.Probes);
+            Call("Leave", "manual measurement cleanup", true, false);
+        }
+        foreach (bool refused in new[] { false, true })
+        using (var silent = new Server("never"))
+        {
+            SetLobbyUrls(new[] { silent.Url });
+            var settings = new MultiplayerSection { HostIp = "ABC234", Port = 7777 };
+            Set(typeof(NetPatches), "_s", settings);
+            var room = new NetLobby.Room { Code = "DEF456", WorldId = "original-world", RoomId = "original-room",
+                Relay = "ABC234", SignalUrl = "wss://example.test/v1/rooms/DEF456/signal", Transport = "webrtc" };
+            NetMenuConfig.RememberRoom(settings.HostIp, settings.Port, room);
+            Call("JoinRoom");
+            NetSession session = null;
+            bool joined = WaitUntil(() => (session = (NetSession)typeof(NetPatches).GetField("_session", Hidden)
+                .GetValue(null))?.Phase == NetPhase.Linking, 1500);
+            if (joined)
+            {
+                if (refused) Call("HandlePeerLeft", session, "peer left: room full");
+                else { session.Tick(.01f); session.Tick(60f); Call("DrainMainThreadWork"); }
+            }
+            bool retry = (bool)typeof(NetPatches).GetField("_reconnectAllowed", Hidden).GetValue(null);
+            check("Relay route: only an unanswered handshake may retry the same cloud room, refused=" + refused,
+                joined && (refused ? !retry && settings.HostIp == "ABC234" : retry && settings.HostIp == "DEF456"
+                    && NetMenuConfig.SelectedRoomFor(settings.HostIp, 7777)?.RoomId == "original-room"
+                    && (string)typeof(NetPatches).GetField("_joinWorldId", Hidden).GetValue(null) == "original-world"),
+                "target=" + settings.HostIp + " retry=" + retry);
+            Call("Leave", "silent tunnel cleanup", true, false);
+        }
+        Set(typeof(NetPatches), "_s", new MultiplayerSection { HostIp = "ABC234", Port = 7777 });
     }
 
     private static void Latency(Action<string, bool, string> check)
@@ -251,7 +379,7 @@ internal static class LobbyJourneyRegressionTests
         }
         foreach (bool stale in new[] { false, true })
         using (var slow = new Server("never") { Seats = 7, SearchDelay = 150 })
-        using (var fast = new Server("never") { Seats = 1, SearchDelay = 25, RefuseTunnel = stale })
+        using (var fast = new Server("never") { Seats = 1, SearchDelay = 25, RefuseTunnel = stale, GameRttMs = 1 })
         using (var full = new Server("never") { Seats = 0 })
         {
             SetLobbyUrls(new[] { slow.Url, full.Url, fast.Url });
@@ -420,6 +548,7 @@ internal static class LobbyJourneyRegressionTests
             Set(typeof(NetPatches), "_hosting", false); Set(typeof(NetPatches), "_session", null);
             Set(typeof(NetPatches), "_reconnectAllowed", false);
             Latency(check);
+            RelayGameLatency(check);
             HeartbeatShutdown(check);
             PostedWorkCleanup(check);
             using (var socket = new TcpClient(AddressFamily.InterNetwork))

@@ -45,6 +45,7 @@ namespace IFZ.ModPack
             public int Handle;
             public float X, Y, Z, MouseX, MouseY, MouseZ;
             public bool Queued, Offroad, CheckLoop = true;
+            internal ushort Request; // Local Harmony state only; not part of the wire format.
         }
         private const string HarmonyId = "ifz.modpack.orders";
         private static readonly Harmony Harmony = new Harmony(HarmonyId);
@@ -196,6 +197,12 @@ namespace IFZ.ModPack
         public static bool RenamePrefix(object __instance, ref string __0)
         {
             if (_mirror > 0 || Active == null || !Active() || !GameBridge.IsPlayer(__instance)) return true;
+            string current = GameBridge.Member(__instance, "GroupName") as string;
+            if (string.Equals(current, __0, StringComparison.Ordinal)) return false;
+            // GroupBuilder assigns a name before publishing GroupCreateSignal.
+            // Looking up an existing handle must not register the group early.
+            if (string.IsNullOrEmpty(current) && !NetHost.TryHandleOf(__instance, out _)
+                && NetGroups.HandleOf(__instance) == 0) return true;
             if (CanControl == null || !CanControl(__instance))
             { Notify("那是别人的小队"); return false; }
             if (!NetGroups.ValidName(__0)) { Notify("小队名称为空、过长或含控制字符"); return false; }
@@ -238,8 +245,9 @@ namespace IFZ.ModPack
         // Capture the native order after map/slope checks and formation spacing, before
         // its one local execution. Sending the raw click would lose all three decisions.
         public static bool GroundOrderPrefix(object __instance, object order, bool clearOrders,
-                                              bool overrideClearByShifting, bool checkLoop)
+                                              bool overrideClearByShifting, bool checkLoop, ref GroundMove __state)
         {
+            __state = null;
             if (_groundInputDepth == 0 || _mirror > 0 || !IsGuest()) return true;
             if (order == null || order.GetType().FullName != "Gameplay.Units.Orders.MoveOrder") return true;
             try
@@ -255,18 +263,25 @@ namespace IFZ.ModPack
                 var point = (UnityEngine.Vector3)target; var click = (UnityEngine.Vector3)mouse;
                 bool shift = Convert.ToBoolean(GameBridge.Member(GameBridge.Member(__instance,
                     "_gameKeysController"), "IsShifPressed") ?? false);
-                return SendGround(new GroundMove { Handle = handle, X = point.x, Y = point.y, Z = point.z,
+                var move = new GroundMove { Handle = handle,
+                    X = point.x, Y = point.y, Z = point.z,
                     MouseX = click.x, MouseY = click.y, MouseZ = click.z,
                     Queued = !clearOrders || overrideClearByShifting && shift,
                     Offroad = Convert.ToBoolean(GameBridge.Member(order, "DonUseMovePenalty") ?? false),
-                    CheckLoop = checkLoop });
+                    CheckLoop = checkLoop };
+                if (!SendGround(move)) return false;
+                __state = move;
+                return true;
             }
             catch (Exception e)
             { Notify("移动命令未发出：" + (e.InnerException ?? e).Message); return false; }
         }
 
-        public static void GroundOrderPostfix(object __instance)
+        public static void GroundOrderPostfix(object __instance, object order, GroundMove __state)
         {
+            // A blocked/full queue can discard a submitted order inside GiveOrder.
+            if (__state != null && ContainsOrder(GameBridge.Member(__instance, "OrdersQueue"), order))
+                NetPatches.TrackGroundOrder(__state, order);
             if (_mirror > 0 || IsGuest() || _orderGroup == null) return;
             try { NotifyOrderGiven(_orderGroup.GetValue(__instance)); }
             catch (Exception e) { ModPackLog.VerboseInfo("native order observer: " + e.Message); }
@@ -455,6 +470,34 @@ namespace IFZ.ModPack
             if (changed == null) return;
             try { changed(group); }
             catch (Exception e) { ModPackLog.VerboseInfo("player order observer: " + e.Message); }
+        }
+
+        private static bool ContainsOrder(object queue, object order)
+        {
+            if (order == null || queue == null) return false;
+            if (ReferenceEquals(GameBridge.Member(queue, "CurrentOrder"), order)) return true;
+            if (GameBridge.Member(queue, "Orders") is IEnumerable orders)
+                foreach (object item in orders) if (ReferenceEquals(item, order)) return true;
+            return false;
+        }
+
+        internal static bool WithdrawGroundOrder(object group, object order)
+        {
+            if (order == null || !GameBridge.Alive(group)) return false;
+            object queue = GameBridge.Member(GameBridge.Member(group, "OrdersHandlers"), "OrdersQueue");
+            // RemoveFromQueue disposes even an unknown order. A later click may
+            // already have replaced it, or the order may have finished naturally.
+            if (!ContainsOrder(queue, order)) return false;
+            BeginMirror();
+            try
+            {
+                queue.GetType().GetMethod("RemoveFromQueue", BindingFlags.Public | BindingFlags.Instance)
+                    .Invoke(queue, new[] { order });
+                return true;
+            }
+            catch (Exception e)
+            { ModPackLog.Warn("withdraw refused movement: " + (e.InnerException ?? e).Message); return false; }
+            finally { EndMirror(); }
         }
 
         internal static string ClearNativeOrders(object group)

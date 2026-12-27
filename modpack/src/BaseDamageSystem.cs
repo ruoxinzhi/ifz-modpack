@@ -285,7 +285,7 @@ namespace IFZ.ModPack
         {
             LastRepairBatch = LastRepairWaiting = LastRepairRemaining = 0;
             if (!Applied || !NetPatches.WorldAuthority || BaseDamageControl.Repair == null) return "维修系统当前不可用。";
-            if (string.IsNullOrEmpty(owner)) return "殖民地身份无效。";
+            if (string.IsNullOrEmpty(owner)) return "尚未确认基地归属，无法维修。";
             if (RepairCooling(owner, Time.unscaledTime)) return "维修操作正在冷却，请稍后重试。";
             string previous = _repairOwner;
             try

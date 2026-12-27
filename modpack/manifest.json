@@ -1,7 +1,7 @@
 {
   "name": "IFZ.ModPack",
   "version": "1.4.2",
-  "built_at": "2026-12-26T01:06:08+08:00",
+  "built_at": "2026-12-27T12:41:38+08:00",
   "target_game": {
     "title": "Infection Free Zone",
     "unity": "6000.0.26f1 (Unity 6)",
@@ -23,11 +23,11 @@
     "candidate": {
       "schema": 1,
       "sources": {
-        "sha256": "fc4785aeb9aec322f07f6f4cd80a0c26f04c2e1d6f50697e8b444b9da1da341f",
-        "files": 1227
+        "sha256": "debb361a2c12b3df7baea5626f9a39cd154477e9e7b3299f33cb7ff8d2a4ea48",
+        "files": 1231
       },
-      "plugin_sha256": "beda95cff3d4138b48efd8ca31d8fd5ea9b920b45221364571bd8e8440039f00",
-      "harness_sha256": "fd16cce40f057b2a5091e3eaecc8102b03cca0ace6317d31a6f7a8990e89e7ad",
+      "plugin_sha256": "dcb1ca8cef09f7206bff98ca7a6ed7596cf33bdbd20637a22649c4951058399d",
+      "harness_sha256": "783d79be573e0f13b731dd0740fd9c1056feb257188a1b134d219c3aeb0299b5",
       "preset_report_sha256": "d02393a41a30c9de8a9a84efa8f1e403fd0f759233e1e324145706c53f18f47e"
     },
     "installer_selftest": {
@@ -68,7 +68,7 @@
   "artifacts": {
     "plugin_dll": {
       "path": "modpack/bin/IFZ.ModPack.dll",
-      "sha256": "beda95cff3d4138b48efd8ca31d8fd5ea9b920b45221364571bd8e8440039f00"
+      "sha256": "dcb1ca8cef09f7206bff98ca7a6ed7596cf33bdbd20637a22649c4951058399d"
     },
     "harmony_dll": {
       "path": "modpack/deps/harmony/lib/net472/0Harmony.dll",
@@ -93,7 +93,7 @@
       }
     },
     "third_party_licenses": "modpack/licenses/",
-    "source_files": 144,
+    "source_files": 146,
     "config_profiles": 3,
     "biome_overlay_balanced": 22,
     "biome_overlay_aggressive": 22

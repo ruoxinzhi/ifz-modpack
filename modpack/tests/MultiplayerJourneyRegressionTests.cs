@@ -47,9 +47,9 @@ internal static class MultiplayerJourneyRegressionTests
                 var popup = new DecisionRecoveryRegressionTests.Popup();
                 DecisionRecoveryRegressionTests.Bind(popup);
                 Call("ShowLegacyRecovery", null, 0, generation);
-                bool firstPage = popup.Title == "选择旧殖民地";
+                bool firstPage = popup.Title == "选择旧基地";
                 popup.Click(0); bool recipientPage = popup.Title == "选择接收玩家";
-                popup.Click(0); bool confirmation = popup.Title == "确认交还旧殖民地" && popup.Body.Contains("100, 200");
+                popup.Click(0); bool confirmation = popup.Title == "确认交还旧基地" && popup.Body.Contains("100, 200");
                 Action stale = popup.Buttons == null ? null : popup.Buttons[0].Click;
                 typeof(NetPatches).GetField("_roomGeneration", Hidden).SetValue(null, generation + 1);
                 if (stale != null) stale();

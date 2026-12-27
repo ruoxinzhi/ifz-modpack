@@ -541,7 +541,7 @@ namespace IFZ.ModPack
     /// One Steam connection instance. Chunk header: uint frameId, ushort index, ushort
     /// count, ulong connection epoch, then [byte type][payload] split across chunks.
     /// </summary>
-    public sealed class SteamLink : INetLink, INetBackpressureLink, INetReceiveProgress, INetTransportInfo
+    public sealed class SteamLink : INetLink, INetBackpressureLink, INetReceiveProgress, INetTransportInfo, INetLatency
     {
         internal const int ChunkHeader = 16;
         private const int MaxFrame = 8 * 1024 * 1024;
@@ -584,7 +584,8 @@ namespace IFZ.ModPack
 
         private float _pingCountdown;
         private ushort _pingId;
-        private float _rttMs = -1f;
+        private readonly NetLatencySamples _roundTrips = new NetLatencySamples();
+        NetLatencySamples INetLatency.RoundTrips { get { return _roundTrips; } }
         private readonly ConcurrentDictionary<ushort, long> _pings =
             new ConcurrentDictionary<ushort, long>();
 
@@ -631,7 +632,7 @@ namespace IFZ.ModPack
         public ulong Remote { get { return _remote; } }
         public string RemoteText { get { return _remote == 0 ? "" : _remote.ToString(); } }
         public bool HostSide { get { return _hostSide; } }
-        public float RttMs { get { return _rttMs; } }
+        public float RttMs { get { return _roundTrips.SmoothedMs; } }
         public string TransportKind { get { return "tcp"; } }
         public string CandidateType { get { return "steam"; } }
         public bool HasPendingMessages { get { return !_inbox.IsEmpty; } }
@@ -885,9 +886,7 @@ namespace IFZ.ModPack
         {
             long sent;
             if (!_pings.TryRemove(id, out sent)) return;
-            float ms = (float)((Stopwatch.GetTimestamp() - sent) * 1000d / Stopwatch.Frequency);
-            if (_rttMs < 0f) _rttMs = ms;
-            else _rttMs = _rttMs * 0.8f + ms * 0.2f;
+            _roundTrips.Record((Stopwatch.GetTimestamp() - sent) * 1000d / Stopwatch.Frequency);
         }
 
         public void MarkClosed(string reason)

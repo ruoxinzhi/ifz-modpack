@@ -340,6 +340,33 @@ public static class NativeBuildPersistenceRegressionTests
             return accepted && key == made.Id && key == "command-host-key"
                 && NetCoop.Jobs.Count == 1 && made.Placements == 1;
         });
+        using (var seat = new FullAuditGuestAuthorityRegressionTests.Fixture())
+        {
+            seat.Synchronize();
+            Case(check, "Native build order: only successful construction accelerates the building update", delegate(Fixture f)
+            {
+                typeof(NetPatches).GetField("_syncSeeded", Static).SetValue(null, true);
+                FieldInfo urgent = typeof(NetPatches).GetField("_syncUrgent", Static);
+                urgent.SetValue(null, false);
+                bool? refused = seat.Send(NetCmd.EncBuild("", NetKinds.Tower, 12f, 30f, 124));
+                if (refused != false || (bool)urgent.GetValue(null))
+                    throw new InvalidOperationException("invalid draft ack=" + refused + " urgent=" + urgent.GetValue(null));
+                NativeStructure made = f.Restored("expedited-tower", 12f, 30f, 0f);
+                f.PrepareCommand(made);
+                bool? accepted = seat.Send(NetCmd.EncBuild("bld_tower", NetKinds.Tower, 12f, 30f, 125));
+                if (accepted == true && made.Placements == 1 && NetCoop.StructureOwner(made.Id) == seat.Owner
+                    && (bool)urgent.GetValue(null)) return true;
+                var reply = seat.Link.Sent.FindLast(m => m.Type == NetMsg.CmdResult);
+                string detail = "no result";
+                if (reply != null)
+                {
+                    var reader = new NetReader(reply.Payload);
+                    detail = reader.U16() + ":" + reader.Bool() + ":" + reader.Text();
+                }
+                throw new InvalidOperationException(detail + " placements=" + made.Placements + " seat=" + seat.Owner
+                    + " owner=" + NetCoop.StructureOwner(made.Id) + " urgent=" + urgent.GetValue(null));
+            });
+        }
         Case(check, "Native preview command ordering: reversed acknowledgements bind each exact local structure", delegate(Fixture f)
         {
             NativeStructure first = f.Restored("first-preview", 12f, 30f, 0f);

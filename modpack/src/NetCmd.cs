@@ -708,9 +708,11 @@ namespace IFZ.ModPack
         }
 
         public static List<UnitState> DecUnits(byte[] payload)
+        { return ReadUnits(new NetReader(payload)); }
+
+        internal static List<UnitState> ReadUnits(NetReader r)
         {
             var list = new List<UnitState>();
-            NetReader r = new NetReader(payload);
             int count = r.U16();
             for (int i = 0; i < count; i++)
             {
@@ -1093,7 +1095,33 @@ namespace IFZ.ModPack
             NetReader r = new NetReader(cmd.Payload);
             ushort id = r.U16();
             byte type = r.U8();
+            // Compile only the required handler group on first use. Keep one reader,
+            // one exception boundary and the original seat context for the whole order.
             try
+            {
+                switch (type)
+                {
+                    case Contribute: case OfferAlliance: case AcceptAlliance: case LeaveAlliance:
+                    case RecallConvoy: case Trade: case TradeDecision: case TruceSeat:
+                        return Relations();
+                    case SquadRecruit: case ClaimBase: case Build: case Gift: case SquadCreate:
+                        return BaseOrders();
+                    case Adopt: case PartialAdapt: return Adoption();
+                    case SquadMove: return Move();
+                    case SquadAttack: return Attack();
+                    case SquadIntent: case TimeSpeed: case Raid: case Strike: case Tide: case Pact:
+                    case Recall:
+                        return FieldOrders();
+                    default:
+                        return CityOrders();
+                }
+            }
+            catch (Exception e)
+            {
+                return EncResult(id, false, e.Message);
+            }
+
+            NetMessage CityOrders()
             {
                 switch (type)
                 {
@@ -1103,13 +1131,13 @@ namespace IFZ.ModPack
                             if (string.IsNullOrEmpty(person) || person.Length > 128 || r.HasMore())
                                 return EncResult(id, false, "人物身份无效。");
                             bool allowed = env.CanInspectPerson != null && env.CanInspectPerson(person);
-                            return EncResult(id, allowed, allowed ? "人物状态已发送。" : "只能查看自己殖民地中仍存在的人物。");
+                            return EncResult(id, allowed, allowed ? "人物状态已发送。" : "只能查看自己基地里仍在的居民。");
                         }
                     case GameplayAction:
                         {
                             byte action = r.U8(); int handle = r.I32();
                             if (action > 2 || (action == 2 ? handle != 0 : handle <= 0) || r.HasMore())
-                                return EncResult(id, false, "无效的殖民地操作。");
+                                return EncResult(id, false, "无效的基地操作。");
                             object target = null;
                             if (action != 2)
                             {
@@ -1176,9 +1204,9 @@ namespace IFZ.ModPack
                         {
                             byte faction = r.U8(); int issuedDay = r.I32(); byte choice = r.U8();
                             if (faction < 1 || faction > 3 || issuedDay < 0 || choice > 2 || r.HasMore())
-                                return EncResult(id, false, "无效的派系答复。");
+                                return EncResult(id, false, "这项居民诉求已无法答复。");
                             string refusal = FactionPatches.ResolveRemote(NetCoop.CurrentOwner, (Faction)faction, issuedDay, choice);
-                            return EncResult(id, refusal == null, refusal ?? "派系答复已确认。");
+                            return EncResult(id, refusal == null, refusal ?? "已答复居民诉求。");
                         }
                     case StructureIntent:
                         {
@@ -1187,6 +1215,14 @@ namespace IFZ.ModPack
                             string refusal = NetStructureOrders.Execute(intent);
                             return EncResult(id, refusal == null, refusal ?? "structure operation accepted");
                         }
+                    default: return EncResult(id, false, "unknown command " + type);
+                }
+            }
+
+            NetMessage FieldOrders()
+            {
+                switch (type)
+                {
                     case SquadIntent:
                         {
                             var intent = new NetOrders.Intent { Kind = r.U8(), Handle = r.I32(),
@@ -1248,6 +1284,23 @@ namespace IFZ.ModPack
                             if (env.SetPact != null) env.SetPact(truce);
                             return EncResult(id, true, truce ? "truce" : "backstab");
                         }
+                    case Recall:
+                        {
+                            int handle = r.I32();
+                            string wrong = NotMine(handle);
+                            if (wrong != null) return EncResult(id, false, wrong);
+                            object group = GroupOrThrow(env, handle);
+                            if (env.ClearTarget != null) env.ClearTarget(group);
+                            return EncResult(id, true, Name(Recall));
+                        }
+                    default: return EncResult(id, false, "unknown command " + type);
+                }
+            }
+
+            NetMessage BaseOrders()
+            {
+                switch (type)
+                {
                     case SquadRecruit:
                         {
                             float rx = ClampWorld(NetFixed.ToMeters(r.I32()));
@@ -1303,15 +1356,6 @@ namespace IFZ.ModPack
                                 ? EncResult(id, true, "base claimed")
                                 : EncResult(id, false, refusal);
                         }
-                    case Recall:
-                        {
-                            int handle = r.I32();
-                            string wrong = NotMine(handle);
-                            if (wrong != null) return EncResult(id, false, wrong);
-                            object group = GroupOrThrow(env, handle);
-                            if (env.ClearTarget != null) env.ClearTarget(group);
-                            return EncResult(id, true, Name(Recall));
-                        }
                     case Build:
                         {
                             string draftId = r.Text();
@@ -1360,38 +1404,47 @@ namespace IFZ.ModPack
                             // clear answer instead of silence; use SquadRecruit instead.
                             return EncResult(id, false, "招小队已改为在兵营里训练（点兵营 → 创建小队）");
                         }
-                    case SquadMove:
-                        {
-                            int handle = r.I32();
-                            float x = ClampWorld(NetFixed.ToMeters(r.I32()));
-                            float z = ClampWorld(NetFixed.ToMeters(r.I32()));
-                            var move = new NetOrders.GroundMove { Handle = handle, X = x, Z = z, MouseX = x, MouseZ = z };
-                            bool extended = r.HasMore();
-                            if (extended)
-                            {
-                                move.Queued = r.Bool(); move.Offroad = r.Bool(); move.Y = r.F32();
-                                move.MouseX = ClampWorld(NetFixed.ToMeters(r.I32())); move.MouseY = r.F32();
-                                move.MouseZ = ClampWorld(NetFixed.ToMeters(r.I32()));
-                                if (r.HasMore()) move.CheckLoop = r.Bool();
-                                if (r.HasMore() || float.IsNaN(move.Y) || float.IsInfinity(move.Y)
-                                    || float.IsNaN(move.MouseY) || float.IsInfinity(move.MouseY)
-                                    || Math.Abs(move.Y) > MaxWorldMeters || Math.Abs(move.MouseY) > MaxWorldMeters)
-                                    return EncResult(id, false, "invalid move destination");
-                            }
-                            string wrong = NotMine(handle);
-                            if (wrong != null) return EncResult(id, false, wrong);
-                            object group = GroupOrThrow(env, handle);
-                            if (env.GroundMove != null)
-                            {
-                                string refusal = env.GroundMove(group, move);
-                                return EncResult(id, refusal == null, refusal ?? Name(SquadMove));
-                            }
-                            if (extended) return EncResult(id, false, "no native move bridge");
-                            if (env.OrderMoveGroup == null)
-                                return EncResult(id, false, "no move bridge");
-                            env.OrderMoveGroup(group, x, z);
-                            return EncResult(id, true, Name(SquadMove));
-                        }
+                    default: return EncResult(id, false, "unknown command " + type);
+                }
+            }
+
+            NetMessage Move()
+            {
+                int handle = r.I32();
+                float x = ClampWorld(NetFixed.ToMeters(r.I32()));
+                float z = ClampWorld(NetFixed.ToMeters(r.I32()));
+                var move = new NetOrders.GroundMove { Handle = handle, X = x, Z = z, MouseX = x, MouseZ = z };
+                bool extended = r.HasMore();
+                if (extended)
+                {
+                    move.Queued = r.Bool(); move.Offroad = r.Bool(); move.Y = r.F32();
+                    move.MouseX = ClampWorld(NetFixed.ToMeters(r.I32())); move.MouseY = r.F32();
+                    move.MouseZ = ClampWorld(NetFixed.ToMeters(r.I32()));
+                    if (r.HasMore()) move.CheckLoop = r.Bool();
+                    if (r.HasMore() || float.IsNaN(move.Y) || float.IsInfinity(move.Y)
+                        || float.IsNaN(move.MouseY) || float.IsInfinity(move.MouseY)
+                        || Math.Abs(move.Y) > MaxWorldMeters || Math.Abs(move.MouseY) > MaxWorldMeters)
+                        return EncResult(id, false, "invalid move destination");
+                }
+                string wrong = NotMine(handle);
+                if (wrong != null) return EncResult(id, false, wrong);
+                object group = GroupOrThrow(env, handle);
+                if (env.GroundMove != null)
+                {
+                    string refusal = env.GroundMove(group, move);
+                    return EncResult(id, refusal == null, refusal ?? Name(SquadMove));
+                }
+                if (extended) return EncResult(id, false, "no native move bridge");
+                if (env.OrderMoveGroup == null)
+                    return EncResult(id, false, "no move bridge");
+                env.OrderMoveGroup(group, x, z);
+                return EncResult(id, true, Name(SquadMove));
+            }
+
+            NetMessage Adoption()
+            {
+                switch (type)
+                {
                     case Adopt:
                         {
                             string draftId = r.Text();
@@ -1418,6 +1471,14 @@ namespace IFZ.ModPack
                                 ? EncResult(id, true, "partial adapt")
                                 : EncResult(id, false, refusal);
                         }
+                    default: return EncResult(id, false, "unknown command " + type);
+                }
+            }
+
+            NetMessage Relations()
+            {
+                switch (type)
+                {
                     case Contribute:
                         {
                             float amount = r.F32();
@@ -1516,37 +1577,33 @@ namespace IFZ.ModPack
                                 (truce ? "truce: " : "hostile: ") + other
                                 + (changed ? "" : " (unchanged)"));
                         }
-                    case SquadAttack:
-                        {
-                            int handle = r.I32();
-                            int targetHandle = r.I32();
-                            string wrong = NotMine(handle);
-                            if (wrong != null) return EncResult(id, false, wrong);
-                            object group = GroupOrThrow(env, handle);
-                            object target = GroupOrThrow(env, targetHandle);
-                            if (env.OrderTarget == null) return EncResult(id, false, "no targeting");
-                            // Player-versus-player is a decision, not an accident: the two
-                            // seats must differ and must not be at peace. Everything else
-                            // (hordes, wildlife) stays on the vanilla faction rules.
-                            string mine = NetCoop.CurrentOwner;
-                            string theirs = NetCoop.OwnerOfSquad(targetHandle);
-                            if (theirs != null && mine != null)
-                            {
-                                if (string.Equals(mine, theirs, StringComparison.Ordinal))
-                                    return EncResult(id, false, "那是自己的小队");
-                                if (!NetPact.CanFight(mine, theirs))
-                                    return EncResult(id, false, "你们在停战，先解除再动手");
-                            }
-                            env.OrderTarget(group, target, false, true);
-                            return EncResult(id, true, Name(SquadAttack));
-                        }
-                    default:
-                        return EncResult(id, false, "unknown command " + type);
+                    default: return EncResult(id, false, "unknown command " + type);
                 }
             }
-            catch (Exception e)
+
+            NetMessage Attack()
             {
-                return EncResult(id, false, e.Message);
+                int handle = r.I32();
+                int targetHandle = r.I32();
+                string wrong = NotMine(handle);
+                if (wrong != null) return EncResult(id, false, wrong);
+                object group = GroupOrThrow(env, handle);
+                object target = GroupOrThrow(env, targetHandle);
+                if (env.OrderTarget == null) return EncResult(id, false, "no targeting");
+                // Player-versus-player is a decision, not an accident: the two
+                // seats must differ and must not be at peace. Everything else
+                // (hordes, wildlife) stays on the vanilla faction rules.
+                string mine = NetCoop.CurrentOwner;
+                string theirs = NetCoop.OwnerOfSquad(targetHandle);
+                if (theirs != null && mine != null)
+                {
+                    if (string.Equals(mine, theirs, StringComparison.Ordinal))
+                        return EncResult(id, false, "那是自己的小队");
+                    if (!NetPact.CanFight(mine, theirs))
+                        return EncResult(id, false, "你们在停战，先解除再动手");
+                }
+                env.OrderTarget(group, target, false, true);
+                return EncResult(id, true, Name(SquadAttack));
             }
         }
 

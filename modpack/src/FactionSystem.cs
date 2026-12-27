@@ -452,7 +452,7 @@ namespace IFZ.ModPack
             if (settings == null || !settings.Enabled || !Colonies.TryGetValue(owner, out ledger)
                 || ledger.DemandFaction != faction || faction == Faction.None || ledger.LastDemandDay != issuedDay
                 || GameBridge.Day > ledger.DemandExpiresOnDay || choice > 2)
-                return "这条诉求已失效，请查看最新的派系消息。";
+                return "这条诉求已失效，请查看最新的居民诉求。";
             string keep = _owner; _owner = owner;
             try
             {
@@ -581,23 +581,23 @@ namespace IFZ.ModPack
 
         internal static string DemandBody(Faction f, float loyalty, FactionSection s, int day, int compliantUntil)
         {
-            if (s == null) return "当前派系规则尚未同步，请等待房主状态。";
-            string text = FactionMath.FactionName(f) + "当前忠诚度 " + Percent(loyalty)
-                + "。按诉求间隔，由忠诚度最低的派系提出本次要求。\n"
-                + "让步：交付 " + FactionMath.DemandCost(f, s).ToString("0.##") + " "
-                + FactionMath.DemandResourceName(f) + "，忠诚度增加 " + Percent(s.ConcedeGain)
-                + "，至 " + Percent(FactionMath.AfterConcede(loyalty, s)) + "。库存不足按拒绝处理。\n"
-                + "拒绝或逾期：忠诚度减少 " + Percent(s.RefuseLoss) + "，至 "
+            if (s == null) return "正在等待房主同步居民诉求。";
+            string text = "本基地的" + FactionMath.FactionName(f) + "需要 " + FactionMath.DemandCost(f, s).ToString("0.##")
+                + " " + FactionMath.DemandResourceName(f) + "。当前忠诚度 " + Percent(loyalty) + "。\n"
+                + "让步：交付物资，忠诚度升至 " + Percent(FactionMath.AfterConcede(loyalty, s)) + "。库存不足视为拒绝。\n"
+                + "拒绝或逾期：保留物资，忠诚度降低 " + Percent(s.RefuseLoss) + "，至 "
                 + Percent(FactionMath.AfterRefuse(loyalty, s)) + "。\n"
-                + "压下：忠诚度减少 " + Percent(s.SuppressLoss) + "，至 "
-                + Percent(FactionMath.AfterSuppress(loyalty, s)) + "，并维持 " + s.SuppressComplianceDays + " 天服从。\n"
-                + "没有强制服从时，忠诚度低于 " + Percent(s.StrikeThreshold) + "，工作效率为 "
-                + Percent(s.StrikeEfficiency) + "；达到 " + Percent(s.HighLoyaltyThreshold)
-                + " 时效率增加 " + Percent(s.HighLoyaltyBonus) + "。每天忠诚度恢复 " + Percent(s.RecoveryPerDay) + "。";
+                + "压下：强制服从 " + s.SuppressComplianceDays + " 天，忠诚度降至 " + Percent(FactionMath.AfterSuppress(loyalty, s)) + "。\n"
+                + "忠诚度低于 " + Percent(s.StrikeThreshold) + " 时，工作效率降至 " + Percent(s.StrikeEfficiency)
+                + "。强制服从期间不减速。";
             if (f == Faction.Soldiers)
-                text += "\n士兵低于阈值时按身份作稳定拒射判定，当前判定比例 "
-                    + Percent(s.SoldierRefusalChance * (1f - loyalty)) + "；阈值以上或强制服从期间不触发。";
-            if (compliantUntil > day) text += "\n当前强制服从至第 " + compliantUntil + " 天，还剩 " + (compliantUntil - day) + " 天。";
+            {
+                float risk = s.SoldierRefusalChance * (1f - loyalty);
+                text += FactionMath.Striking(loyalty, compliantUntil > day, s) && risk >= .01f
+                    ? "\n当前约有 " + Percent(risk) + " 的士兵可能拒绝开火。"
+                    : "\n士兵当前不会拒绝开火。";
+            }
+            if (compliantUntil > day) text += "\n强制服从还剩 " + (compliantUntil - day) + " 天。";
             return text;
         }
 
@@ -703,7 +703,7 @@ namespace IFZ.ModPack
 
         internal static string ResolveRemote(string owner, Faction faction, int issuedDay, byte choice)
         {
-            if (!_applied || !NetPatches.WorldAuthority) return "派系系统当前不可用。";
+            if (!_applied || !NetPatches.WorldAuthority) return "当前无法答复居民诉求。";
             return FactionControl.ResolveFor(owner, faction, issuedDay, choice, _s);
         }
 

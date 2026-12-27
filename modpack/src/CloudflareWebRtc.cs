@@ -370,7 +370,10 @@ namespace IFZ.ModPack
                 WebRtcDataChannelLink.ProtocolEpoch);
             link.OnDropped += delegate(string reason)
             {
-                if (Volatile.Read(ref _disposed) == 0) Fail("WebRTC 数据通道中断：" + reason);
+                // Fail removes the host's peer and disposes the link. Let NetSession
+                // consume pre-close frames first; Released below completes teardown.
+                if (Volatile.Read(ref _disposed) == 0 && !link.HasPendingMessages)
+                    Fail("WebRTC 数据通道中断：" + reason);
             };
             link.Released += delegate(WebRtcDataChannelLink source)
             {

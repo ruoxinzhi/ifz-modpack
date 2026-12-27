@@ -732,8 +732,10 @@ namespace IFZ.ModPack
 
         public static object SpawnMirror(UnitState state)
         {
-            if (state == null || string.IsNullOrEmpty(state.Info) || string.IsNullOrEmpty(state.Owner)
-                || HomeOf(state.Owner) == null) return null;
+            if (state == null || string.IsNullOrEmpty(state.Info) || string.IsNullOrEmpty(state.Owner)) return null;
+            // A visible patrol can belong to a player whose HQ is still in the fog.
+            object home = HomeOf(state.Owner);
+            if (home == null && (!state.Soldier || !IsGuest() || state.Owner == NetPatches.CurrentSeat)) return null;
             string previous = _creatingOwner;
             _creatingOwner = state.Owner;
             object person = null, registry = null;
@@ -746,6 +748,8 @@ namespace IFZ.ModPack
                 if (info == null || !string.Equals(GameBridge.Member(info, "CharacterId") as string,
                     state.Id, StringComparison.Ordinal)) return null;
                 bool child = Convert.ToBoolean(GameBridge.Member(info, "IsChild") ?? false);
+                // Native SpawnChild immediately teleports to House; CreateWorker does not.
+                if (child && home == null) return null;
                 registry = GameBridge.Resolve(child ? "Controllers.CharacterLogic.CitizensController"
                     : "Gameplay.Units.Player.Workers.WorkersController");
                 if (registry == null) return null;
@@ -763,7 +767,7 @@ namespace IFZ.ModPack
                 object nativeInfo = GameBridge.Member(person, "CharacterInfo");
                 FieldInfo age = infoType.GetField("Age");
                 if (age != null && nativeInfo != null) age.SetValue(nativeInfo, age.GetValue(info));
-                SetHouse(person, HomeOf(state.Owner));
+                SetHouse(person, home);
                 return person;
             }
             catch (Exception e)

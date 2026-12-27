@@ -34,6 +34,47 @@ namespace IFZ.ModPack
         bool TrySend(NetMessage message);
     }
 
+    // The game thread is the only reader. Never pull a receipt past a state
+    // change, save notice or disconnect to service it earlier in the frame.
+    internal interface INetOrderedInbox
+    {
+        bool TryPeek(out NetMessage message);
+    }
+
+    internal interface INetLatency
+    {
+        NetLatencySamples RoundTrips { get; }
+    }
+
+    // TCP records on the reader thread. The HUD reads the smoothed value;
+    // the diagnostics page takes a consistent snapshot of the raw counts.
+    internal sealed class NetLatencySamples
+    {
+        private readonly object _gate = new object();
+        private int _count, _slow;
+        private double _peak;
+        internal volatile float SmoothedMs = -1f, LastMs = -1f;
+
+        internal void Record(double ms)
+        {
+            lock (_gate)
+            {
+                _count++;
+                if (ms >= 100d) _slow++;
+                _peak = Math.Max(_peak, ms);
+                LastMs = (float)ms;
+                SmoothedMs = _count == 1 ? LastMs : SmoothedMs * .8f + LastMs * .2f;
+            }
+        }
+
+        internal string Summary(string label)
+        {
+            lock (_gate)
+                return _count == 0 ? "" : label + "：峰值 " + _peak.ToString("0.##")
+                    + " ms，≥100 ms " + _slow + "/" + _count + " 次";
+        }
+    }
+
     /// <summary>
     /// Optional transport metadata. The session keeps the byte-link contract independent
     /// from WebRTC/Steam/TCP implementations, while the native room UI can still show the
@@ -59,7 +100,7 @@ namespace IFZ.ModPack
     /// roles (host/client) use the same class - the only
     /// difference is who called Listen() and who called Connect().
     /// </summary>
-    public sealed class NetLink : INetLink, INetBackpressureLink, INetReceiveProgress, INetTransportInfo
+    public sealed class NetLink : INetLink, INetBackpressureLink, INetReceiveProgress, INetTransportInfo, INetOrderedInbox, INetLatency
     {
         public const int HeaderBytes = 5;               // int32 length + byte type
         public const int MaxFrameBytes = 8 * 1024 * 1024; // full snapshot headroom
@@ -106,10 +147,14 @@ namespace IFZ.ModPack
         private ushort _pingId;
         private readonly ConcurrentDictionary<ushort, long> _pings =
             new ConcurrentDictionary<ushort, long>();
-        private float _rttMs = -1f;                       // smoothed, -1 = unknown
+        private readonly NetLatencySamples _roundTrips = new NetLatencySamples();
+        NetLatencySamples INetLatency.RoundTrips { get { return _roundTrips; } }
+        private int _probeId = -1;
+        private long _probeStart;
+        private volatile float _probeMs = -1f;
 
         /// <summary>Rough end-to-end latency of the link, -1 until first pong.</summary>
-        public float RttMs { get { return _rttMs; } }
+        public float RttMs { get { return _roundTrips.SmoothedMs; } }
         public bool Connected { get { return _connected && !_closed; } }
         public string TransportKind { get { return "tcp"; } }
         public string CandidateType { get { return _candidateType; } }
@@ -840,6 +885,7 @@ namespace IFZ.ModPack
         private void ReadLoop()
         {
             int reservedBytes = 0;
+            int probesLeft = _candidateType == "relay" ? 2 : 0;
             try
             {
                 byte[] header = new byte[HeaderBytes];
@@ -855,7 +901,32 @@ namespace IFZ.ModPack
                     reservedBytes = total;
                     byte[] payload = new byte[total - 1];
                     if (payload.Length > 0) ReadExact(payload, payload.Length);
-                    if (!EnqueueReserved(new NetMessage(type, payload), reservedBytes))
+                    var message = new NetMessage(type, payload);
+                    if (type == NetMsg.Command || type == NetMsg.CmdResult)
+                        message.ReceivedAt = Stopwatch.GetTimestamp();
+                    // Only fixed-size heartbeats are safe on this worker. Keep their
+                    // inbox entries for session liveness and malformed-frame checks.
+                    if (payload.Length == 2 && (type == NetMsg.Ping || type == NetMsg.Pong))
+                    {
+                        ushort id = (ushort)(payload[0] | (payload[1] << 8));
+                        if (type == NetMsg.Ping) Send(NetMessage.Pong(id));
+                        // Before Hello, probe frames must not promote a reserved
+                        // tunnel to a player session. Regular traffic ends this window.
+                        if (probesLeft > 0 && (id == 0 || id == ushort.MaxValue))
+                        {
+                            probesLeft--;
+                            if (type == NetMsg.Pong && Volatile.Read(ref _probeId) == id)
+                                _probeMs = (float)((Stopwatch.GetTimestamp() - Interlocked.Read(ref _probeStart))
+                                    * 1000d / Stopwatch.Frequency);
+                            ReleaseReserved(reservedBytes);
+                            reservedBytes = 0;
+                            continue;
+                        }
+                        if (type == NetMsg.Pong) OnPong(id);
+                        message.HeartbeatHandled = true;
+                    }
+                    probesLeft = 0;
+                    if (!EnqueueReserved(message, reservedBytes))
                     { reservedBytes = 0; return; }
                     reservedBytes = 0;
                 }
@@ -885,6 +956,31 @@ namespace IFZ.ModPack
         }
 
         // -------------------------------------------------------------- pump
+
+        // Join worker only, before NetSession owns this tunnel. Measure two real
+        // guest-relay-host round trips, without putting samples into live HUD RTT.
+        internal float MeasureRelay(Func<bool> cancelled)
+        {
+            var timer = Stopwatch.StartNew();
+            float worst = 0;
+            for (int sample = 0; sample < 2; sample++)
+            {
+                ushort id = sample == 0 ? (ushort)0 : ushort.MaxValue;
+                _probeMs = -1f;
+                Interlocked.Exchange(ref _probeStart, Stopwatch.GetTimestamp());
+                Volatile.Write(ref _probeId, id);
+                if (!TrySend(NetMessage.Ping(id))) return float.MaxValue;
+                while (_probeMs < 0)
+                {
+                    if (!Connected || cancelled() || timer.ElapsedMilliseconds >= 300) return float.MaxValue;
+                    Thread.Sleep(3);
+                }
+                worst = Math.Max(worst, _probeMs);
+            }
+            return worst;
+        }
+
+        bool INetOrderedInbox.TryPeek(out NetMessage message) { return _inbox.TryPeek(out message); }
 
         /// <summary>Drain received messages; returns false when the queue was empty.</summary>
         public bool TryReceive(out NetMessage msg)
@@ -917,9 +1013,7 @@ namespace IFZ.ModPack
         {
             long sent;
             if (!_pings.TryRemove(id, out sent)) return;
-            float ms = (float)((Stopwatch.GetTimestamp() - sent) * 1000d / Stopwatch.Frequency);
-            if (_rttMs < 0f) _rttMs = ms;
-            else _rttMs = _rttMs * 0.8f + ms * 0.2f;
+            _roundTrips.Record((Stopwatch.GetTimestamp() - sent) * 1000d / Stopwatch.Frequency);
         }
 
         // ------------------------------------------------------------ close

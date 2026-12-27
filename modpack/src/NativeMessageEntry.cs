@@ -28,26 +28,28 @@ namespace IFZ.ModPack
 
         internal static object ManagementMountParent
         {
-            get
+            get { return NativeMount.Alive(_flow?.Root) ? HudParent(_radio) : null; }
+        }
+
+        internal static object HudParent(object radio)
+        {
+            if (!NativeMount.Alive(radio)) return null;
+            try
             {
-                if (!NativeMount.Alive(_radio) || !NativeMount.Alive(_flow == null ? null : _flow.Root)) return null;
-                try
-                {
-                    Type canvasType = ReflectionUtil.FindType("UnityEngine.Canvas");
-                    object radioTransform = GameBridge.Member(_radio, "transform");
-                    MethodInfo getParent = canvasType == null || radioTransform == null ? null : radioTransform.GetType().GetMethod(
-                        "GetComponentInParent", new[] { typeof(Type) });
-                    object canvas = getParent == null ? null : getParent.Invoke(radioTransform, new object[] { canvasType });
-                    object root = GameBridge.Member(canvas, "rootCanvas") ?? canvas;
-                    object transform = GameBridge.Member(root, "transform")
-                        ?? GameBridge.Member(GameBridge.Member(root, "gameObject"), "transform");
-                    return NativeMount.Alive(transform) ? transform : null;
-                }
-                catch (Exception e)
-                {
-                    ModPackLog.VerboseInfo("native message canvas: " + ModPackLog.Detail(e));
-                    return null;
-                }
+                Type canvasType = ReflectionUtil.FindType("UnityEngine.Canvas");
+                object radioTransform = GameBridge.Member(radio, "transform");
+                MethodInfo getParent = canvasType == null || radioTransform == null ? null : radioTransform.GetType().GetMethod(
+                    "GetComponentInParent", new[] { typeof(Type) });
+                object canvas = getParent == null ? null : getParent.Invoke(radioTransform, new object[] { canvasType });
+                object root = GameBridge.Member(canvas, "rootCanvas") ?? canvas;
+                object transform = GameBridge.Member(root, "transform")
+                    ?? GameBridge.Member(GameBridge.Member(root, "gameObject"), "transform");
+                return NativeMount.Alive(transform) ? transform : null;
+            }
+            catch (Exception e)
+            {
+                ModPackLog.VerboseInfo("native HUD canvas: " + ModPackLog.Detail(e));
+                return null;
             }
         }
 
@@ -154,7 +156,7 @@ namespace IFZ.ModPack
                 _flow.Caption(_messages, "消息 " + (count > 9999 ? "9999+" : count.ToString()));
                 _showingChat = InRoom == null || InRoom();
                 NativeButtonState.SetPointerTarget(_chat, _showingChat);
-                _flow.Caption(_chat, _showingChat ? "聊天" : "殖民地");
+                _flow.Caption(_chat, _showingChat ? "聊天" : "基地管理");
                 _flow.Caption(_summary, notice ? _noticeTitle + (string.IsNullOrEmpty(_noticeBody) ? "" : "：" + _noticeBody) : "");
                 SetActive(_noticeRow, notice);
                 NativeButtonState.SetEnabled(_messages, OpenMessages != null);

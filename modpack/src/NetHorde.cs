@@ -660,6 +660,9 @@ namespace IFZ.ModPack
                         // The high-rate Groups channel can beat the wave packet. Adopt its
                         // native body instead of making a second group with the same host id.
                         group = NetGroups.ByHostId(g.HostGroupId);
+                        // A scouted wave carries the total, not the visible roster. Let Groups
+                        // create the bodies, then adopt them on the next wave update.
+                        if (wave.Partial && !GameBridge.Alive(group)) continue;
                         if (!GameBridge.Alive(group)) group = BuildGroup(g);
                         if (group == null || _swarmAdd == null) { complete = false; continue; }
                         try
@@ -790,7 +793,7 @@ namespace IFZ.ModPack
                 if (list != null)
                     foreach (object character in list)
                     {
-                        if (!GameBridge.Alive(character)) continue;
+                        if (!GameBridge.Alive(character) || !NetVision.MemberVisible(group, character)) continue;
                         bool inside;
                         if (!TryReadInside(character, out inside)) continue;
                         object root = _characterGameObject == null ? null
@@ -837,7 +840,7 @@ namespace IFZ.ModPack
                 bool inspected = false;
                 foreach (object character in list)
                 {
-                    if (!GameBridge.Alive(character)) continue;
+                    if (!GameBridge.Alive(character) || !NetVision.MemberVisible(group, character)) continue;
                     bool inside;
                     if (!TryReadInside(character, out inside)) return GroupVisibility.Missing;
                     if (inside) continue;

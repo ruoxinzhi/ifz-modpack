@@ -35,7 +35,7 @@ namespace IFZ.ModPack
     /// Tick performs all protocol and game-facing work on the Unity thread.
     /// </summary>
     public sealed class WebRtcDataChannelLink : INetLink, INetBackpressureLink,
-        INetReceiveProgress, INetTransportInfo
+        INetReceiveProgress, INetTransportInfo, INetOrderedInbox, INetLatency
     {
         public const int MaxFrameBytes = 8 * 1024 * 1024;
         public const ulong ProtocolEpoch = 0x49465A5745425231UL;
@@ -52,6 +52,8 @@ namespace IFZ.ModPack
         private const int MaxQueuedFrames = 256;
         private const int MaxQueuedBytes = 16 * 1024 * 1024;
         private const int MaxChunksPerTick = 32;
+        private int _remainingChunks = MaxChunksPerTick;
+        private int _incomingLeft;
         private const float PingInterval = 1f;
         private const float ReassemblyTimeout = 15f;
         private const float FastReassemblyTimeout = 0.25f;
@@ -125,8 +127,10 @@ namespace IFZ.ModPack
         private uint _lastFastSequence;
         private uint _groupsFastWatermark;
         private uint _unitsFastWatermark;
-        private float _rttMs = -1f;
+        private readonly NetLatencySamples _roundTrips = new NetLatencySamples();
+        NetLatencySamples INetLatency.RoundTrips { get { return _roundTrips; } }
         private volatile bool _closed;
+        private volatile bool _draining;
         private volatile string _lastError = "";
         private bool _dropNotified;
         private int _disposed;
@@ -232,7 +236,7 @@ namespace IFZ.ModPack
             if (normalized != "unknown") _candidateType = normalized;
         }
         public string LastError { get { return _lastError; } }
-        public float RttMs { get { return _rttMs; } }
+        public float RttMs { get { return _roundTrips.SmoothedMs; } }
         public bool Connected
         {
             get
@@ -244,7 +248,7 @@ namespace IFZ.ModPack
                 catch (Exception) { return false; }
             }
         }
-        public bool HasPendingMessages { get { return !_inbox.IsEmpty || HasCompletedAssembly(); } }
+        public bool HasPendingMessages { get { return _draining || !_inbox.IsEmpty; } }
         public int PendingFrameCount
         {
             get { lock (_gate) return _outgoing.Count + _urgentOutgoing.Count + _fastOutgoing.Count; }
@@ -424,10 +428,18 @@ namespace IFZ.ModPack
                 || type == NetMsg.WorldReady;
         }
 
-        private void FlushOutgoing()
+        // A click may arrive after the session's regular Update. Spend one of
+        // this frame's remaining sends without pumping the inbox or bulk stream.
+        internal void FlushPlayerInput(int chunks = 1)
+        {
+            FlushOutgoing(true, chunks);
+        }
+
+        private void FlushOutgoing(bool frameBudget = false, int controlLimit = 0)
         {
             int chunks = 0;
-            while (chunks < MaxChunksPerTick)
+            bool skipBlockedUrgent = false;
+            while (chunks < (controlLimit > 0 ? controlLimit : MaxChunksPerTick))
             {
                 Outgoing frame = null;
                 Queue<Outgoing> queue = null;
@@ -443,9 +455,11 @@ namespace IFZ.ModPack
                     lock (_gate)
                     {
                         if (_closed || _sendPacket == null) return;
+                        if (frameBudget && _remainingChunks <= 0) return;
+                        if (controlLimit > 0 && _urgentOutgoing.Count == 0) return;
                         bool fastOpen = FastChannelOpenLocked();
                         if (!fastOpen && _fastOutgoing.Count > 0) DropFastOutgoingLocked();
-                        if (_urgentOutgoing.Count > 0)
+                        if (_urgentOutgoing.Count > 0 && !skipBlockedUrgent)
                         {
                             queue = _urgentOutgoing; channel = _channel;
                         }
@@ -458,6 +472,7 @@ namespace IFZ.ModPack
                             queue = _outgoing; channel = _channel;
                         }
                         if (queue.Count == 0) return;
+                        if (frameBudget) _remainingChunks--;
                         frame = queue.Peek();
                         fastFrame = frame.Fast;
                         int chunkPayload = fastFrame ? _fastChunkPayloadBytes : _chunkPayloadBytes;
@@ -526,6 +541,15 @@ namespace IFZ.ModPack
                         {
                             lock (_gate) DropFastOutgoingLocked();
                             chunks++;
+                            continue;
+                        }
+                        bool canSkipBlockedUrgent = false;
+                        lock (_gate)
+                            canSkipBlockedUrgent = controlLimit == 0 && queue == _urgentOutgoing
+                                && _fastOutgoing.Count > 0 && FastChannelOpenLocked();
+                        if (canSkipBlockedUrgent)
+                        {
+                            skipBlockedUrgent = true;
                             continue;
                         }
                         return;
@@ -624,9 +648,11 @@ namespace IFZ.ModPack
         {
             string detail = string.IsNullOrEmpty(reason)
                 ? "WebRTC data channel closed" : "WebRTC data channel closed: " + reason;
-            if (!detail.ToLowerInvariant().Contains("closed"))
-                detail += " (closed)";
-            MarkClosed(detail, false);
+            var native = _channel as LibDataChannelDataChannel;
+            lock (_gate) MarkClosedLocked(detail, native != null && native.Faulted);
+            // A synchronous drop handler can join the worker that needs _nativeGate
+            // to dispose this channel. PumpIncoming notifies after releasing it.
+            if (native == null || !Monitor.IsEntered(_nativeGate)) FlushDropNotification();
         }
 
         private void OnFastChannelClosed(string reason)
@@ -664,14 +690,37 @@ namespace IFZ.ModPack
 
         public void Tick(float unscaledDt)
         {
-            if (_closed || Volatile.Read(ref _disposed) != 0) return;
+            PumpIncoming();
+            FinishTick(unscaledDt);
+        }
+
+        // NetSession dispatches between these two phases, so a command can be
+        // received and acknowledged without waiting for another Unity update.
+        internal void PumpIncoming(int lateLimit = 0)
+        {
+            if ((_closed && !_draining) || Volatile.Read(ref _disposed) != 0) return;
+            if (lateLimit == 0)
+            {
+                _remainingChunks = MaxChunksPerTick;
+                _incomingLeft = 256;
+            }
+            else if (_incomingLeft <= 0) return;
             IWebRtcDataChannelPump pump = _channel as IWebRtcDataChannelPump;
-            if (pump != null)
+            if (!_closed && pump != null)
+            {
                 lock (_nativeGate)
                 {
                     if (_closed || Volatile.Read(ref _disposed) != 0) return;
-                    pump.Tick();
+                    if (lateLimit > 0 && pump is LibDataChannelDataChannel native) native.DrainEvents(lateLimit);
+                    else pump.Tick();
                 }
+                if (_closed) FlushDropNotification();
+            }
+            if (lateLimit > 0 || _closed)
+            {
+                DrainIncoming(lateLimit > 0 ? lateLimit : _incomingLeft);
+                return;
+            }
             IWebRtcDataChannel fastPump;
             lock (_gate) fastPump = _fastChannel;
             IWebRtcDataChannelPump fast = fastPump as IWebRtcDataChannelPump;
@@ -683,10 +732,12 @@ namespace IFZ.ModPack
                     fast.Tick();
                 }
             if (_closed) return;
-            DrainIncoming();
-            if (_closed) return;
-            FlushOutgoing();
-            if (_closed) return;
+            DrainIncoming(_incomingLeft);
+        }
+
+        internal void FinishTick(float unscaledDt)
+        {
+            if (_closed || Volatile.Read(ref _disposed) != 0) return;
             ExpireAssemblies(unscaledDt);
             _pingCountdown -= unscaledDt;
             if (_pingCountdown <= 0f)
@@ -696,25 +747,33 @@ namespace IFZ.ModPack
                 _pings[id] = Stopwatch.GetTimestamp();
                 Send(NetMessage.Ping(id));
             }
+            FlushOutgoing(true);
         }
 
-        private void DrainIncoming()
+        private void DrainIncoming(int limit)
         {
-            int drained = 0;
-            while (drained < 256)
+            while (_incomingLeft > 0 && limit-- > 0)
             {
                 Incoming packet;
                 lock (_gate)
                 {
-                    if (_closed || _incoming.Count == 0) return;
+                    if (_incoming.Count == 0) break;
+                    // The native Closed event can itself be behind several pumps
+                    // of data. Reserve room for a complete frame in either case.
+                    if ((_queuedMessages >= MaxQueuedMessages
+                            || _queuedMessageBytes > MaxQueuedMessageBytes - MaxFrameBytes)
+                        && (_draining || _channel is LibDataChannelDataChannel native && !native.IsOpen)) break;
                     packet = _incoming.Dequeue();
                     _pendingIncomingBytes -= packet.Count;
                 }
-                drained++;
+                _incomingLeft--;
                 bool keepGoing = ConsumeChunk(packet.Bytes, packet.Count, packet.Fast);
                 FlushDropNotification();
-                if (!keepGoing) return;
+                if (!keepGoing) break;
             }
+            if (_draining)
+                lock (_gate)
+                    if (_incoming.Count == 0) ClearFragmentsLocked();
         }
 
         private bool ConsumeChunk(byte[] packet, int length, bool fast)
@@ -771,7 +830,7 @@ namespace IFZ.ModPack
             bool result = true;
             lock (_gate)
             {
-                if (_closed) result = false;
+                if (_closed && !_draining) result = false;
                 else
                 {
                 Assembly assembly;
@@ -954,16 +1013,6 @@ namespace IFZ.ModPack
             if (handler != null) handler(reason);
         }
 
-        private bool HasCompletedAssembly()
-        {
-            lock (_gate)
-            {
-                foreach (Assembly assembly in _assemblies.Values)
-                    if (assembly.Have == assembly.Count) return true;
-            }
-            return false;
-        }
-
         private void ExpireAssemblies(float unscaledDt)
         {
             List<ushort> expired = null;
@@ -1030,12 +1079,14 @@ namespace IFZ.ModPack
             return true;
         }
 
+        bool INetOrderedInbox.TryPeek(out NetMessage message) { return _inbox.TryPeek(out message); }
+
         public bool TryReceive(out NetMessage message)
         {
-            if (!_inbox.TryDequeue(out message)) return false;
-            int bytes = (message.Payload == null ? 0 : message.Payload.Length) + 1;
             lock (_gate)
             {
+                if (!_inbox.TryDequeue(out message)) return false;
+                int bytes = (message.Payload == null ? 0 : message.Payload.Length) + 1;
                 _queuedMessages--;
                 _queuedMessageBytes -= bytes;
                 _bufferedBytes -= bytes;
@@ -1047,9 +1098,7 @@ namespace IFZ.ModPack
         {
             long sent;
             if (!_pings.TryRemove(id, out sent)) return;
-            float ms = (float)((Stopwatch.GetTimestamp() - sent) * 1000d / Stopwatch.Frequency);
-            if (_rttMs < 0f) _rttMs = ms;
-            else _rttMs = _rttMs * 0.8f + ms * 0.2f;
+            _roundTrips.Record((Stopwatch.GetTimestamp() - sent) * 1000d / Stopwatch.Frequency);
         }
 
         public void Abort(string reason)
@@ -1187,28 +1236,26 @@ namespace IFZ.ModPack
 
         private void MarkClosed(string reason, bool discardPending)
         {
-            lock (_gate)
-            {
-                if (_closed) return;
-                MarkClosedLocked(reason, discardPending);
-            }
+            lock (_gate) MarkClosedLocked(reason, discardPending);
             FlushDropNotification();
         }
 
         private void MarkClosedLocked(string reason, bool discardPending)
         {
-            if (_closed) return;
-            _closed = true;
-            _lastError = reason ?? "WebRTC link closed";
-            _dropNotified = false;
-            _outgoing.Clear();
-            _urgentOutgoing.Clear();
-            _fastOutgoing.Clear();
-            _queuedSendBytes = 0;
-            _assemblies.Clear();
-            _assemblyBytes = 0;
-            _incoming.Clear();
-            _pendingIncomingBytes = 0;
+            if (!_closed)
+            {
+                _closed = true;
+                _lastError = reason ?? "WebRTC link closed";
+                _outgoing.Clear();
+                _urgentOutgoing.Clear();
+                _fastOutgoing.Clear();
+                _queuedSendBytes = 0;
+            }
+            else if (!discardPending) return;
+            // Native Message and Closed callbacks may be delivered in one pump.
+            // Notify immediately, but keep fragments preceding a clean EOF in FIFO.
+            _draining = !discardPending && _incoming.Count != 0;
+            if (!_draining) ClearFragmentsLocked();
             if (discardPending)
             {
                 NetMessage message;
@@ -1217,10 +1264,16 @@ namespace IFZ.ModPack
                 _queuedMessageBytes = 0;
                 _bufferedBytes = 0;
             }
-            else
-            {
-                _bufferedBytes = _queuedMessageBytes;
-            }
+        }
+
+        private void ClearFragmentsLocked()
+        {
+            _draining = false;
+            _assemblies.Clear();
+            _assemblyBytes = 0;
+            _incoming.Clear();
+            _pendingIncomingBytes = 0;
+            _bufferedBytes = _queuedMessageBytes;
         }
 
         public void Dispose()
@@ -1236,10 +1289,7 @@ namespace IFZ.ModPack
                 _urgentOutgoing.Clear();
                 _fastOutgoing.Clear();
                 _queuedSendBytes = 0;
-                _assemblies.Clear();
-                _assemblyBytes = 0;
-                _incoming.Clear();
-                _pendingIncomingBytes = 0;
+                ClearFragmentsLocked();
                 NetMessage message;
                 while (_inbox.TryDequeue(out message)) { }
                 _queuedMessages = 0;

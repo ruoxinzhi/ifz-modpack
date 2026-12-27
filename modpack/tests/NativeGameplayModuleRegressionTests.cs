@@ -24,7 +24,12 @@ internal static class NativeGameplayModuleRegressionTests
     {
         public float minHeight, preferredHeight, flexibleHeight, minWidth, preferredWidth, flexibleWidth;
     }
-    private sealed class Target : UnityEngine.Object { public string GroupName { get; set; } }
+    private sealed class Target : UnityEngine.Object
+    {
+        public string GroupName { get; set; }
+        public string GetId() { return GroupName; }
+        public bool IsClaimedByPlayer, IsDemolishedOrRubble, IsHq;
+    }
     private sealed class Header
     {
         public UiGo gameObject;
@@ -124,8 +129,110 @@ internal static class NativeGameplayModuleRegressionTests
             types["UI.InfoPanels.NewStructurePanelInfo"] = typeof(StructurePanel);
             typeof(ReflectionUtil).GetField("_assemblyCount", Hidden).SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
             float oldTime = Time.unscaledTime;
-            try { Lifecycle(check); }
+            try { Lifecycle(check); StructureOwnership(check); }
             finally { Call("RemoveAll"); UiGo.All.Clear(); Time.unscaledTime = oldTime; }
+        }
+    }
+
+    private static void StructureOwnership(Action<string, bool, string> check)
+    {
+        var saved = new[] { "_hosting", "_session", "_mySeat", "_guestRecovery", "_guestReadySent", "_reconnectAllowed", "_pendingSession" }
+            .Select(name => typeof(NetPatches).GetField(name, Hidden)).ToDictionary(f => f, f => f.GetValue(null));
+        var owners = NetCoop.ExportStructureOwners();
+        var target = new Target { GroupName = "ui-ownership-house" };
+        var go = new UiGo("Ownership panel", new[] { typeof(UiRect) }); go.AddComponent(typeof(Layout));
+        var panel = new StructurePanel { gameObject = go, header = CreateHeader(go), Structure = target };
+        Func<int> rows = () => UiGo.All.Count(item => item.activeInHierarchy && Descendant(item, go) && item.name == "IFZ.ModPack.Gameplay");
+        Action refresh = () => { Time.unscaledTime += 1f; Call("Tick"); };
+        using (var guest = new NetSession(NetRole.Client, ModPackInfo.Version))
+        try
+        {
+            foreach (FieldInfo field in saved.Keys) field.SetValue(null, field.FieldType == typeof(bool) ? (object)false : null);
+            Call("Apply");
+            Set("ShowStructureModule", (Func<object, bool>)UiGameplayBridge.CanControlStructure);
+            Set("CanSubmit", (Func<bool>)(() => true));
+            int opened = 0, repaired = 0, refreshed = 0;
+            Set("RefreshStructurePanel", (Action<object, object>)((sender, building) =>
+            {
+                if (ReferenceEquals(sender, panel) && ReferenceEquals(building, target)) refreshed++;
+            }));
+            Set("OpenColony", (Action)(() => opened++)); Set("Repair", (Action)(() => repaired++));
+
+            Call("StructurePreparedPostfix", panel, target);
+            check("Native gameplay module: an unclaimed structure receives no colony controls", rows() == 0,
+                "the single-player panel has no mod label, actions, or empty layout row");
+            target.IsClaimedByPlayer = true;
+            for (int i = 0; i < 5; i++) refresh();
+            check("Native gameplay module: a native claim mounts one row without reopening", rows() == 1,
+                "an open single-player panel follows the native claim");
+            target.IsClaimedByPlayer = false; refresh();
+            check("Native gameplay module: unclaiming the open panel removes its entire row", rows() == 0,
+                "a permanent read-only caption must not displace native controls");
+
+            target.IsClaimedByPlayer = true;
+            typeof(NetPatches).GetField("_hosting", Hidden).SetValue(null, true);
+            typeof(NetPatches).GetField("_mySeat", Hidden).SetValue(null, "p0");
+            NetCoop.ImportStructureOwners(null);
+            Call("StructurePreparedPostfix", panel, target);
+            for (int i = 0; i < 5; i++) refresh();
+            check("Native gameplay module: a native claim alone cannot identify the host as owner", rows() == 0,
+                "the player claim flag is shared by every base");
+            NetCoop.BindStructure(target, "p1"); refresh();
+            check("Native gameplay module: a visitor cannot open colony controls on another player's structure", rows() == 0,
+                "a host looking at a guest building gets only the native panel");
+            int previous = refreshed; refresh();
+            check("Native gameplay module: native recruitment checks continue on a foreign panel without a mod row",
+                previous > 0 && refreshed == previous + 1, "a hidden maintenance bar must not skip the native ownership check");
+
+            typeof(NetSession).GetField("_phase", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(guest, NetPhase.Active);
+            typeof(NetPatches).GetField("_hosting", Hidden).SetValue(null, false);
+            typeof(NetPatches).GetField("_session", Hidden).SetValue(null, guest);
+            typeof(NetPatches).GetField("_mySeat", Hidden).SetValue(null, "p1");
+            refresh();
+            Button manage = FindButton(go, "基地管理"), repair = FindButton(go, "维修全基地");
+            manage?.onClick.Invoke(); repair?.onClick.Invoke();
+            check("Native gameplay module: a late ownership assignment restores both actions for the current guest",
+                rows() == 1 && opened == 1 && repaired == 1, "only the identified player can use the base controls");
+            NetCoop.ImportStructureOwners(new Dictionary<string, string> { { target.GetId(), "p0" } });
+            manage?.onClick.Invoke(); repair?.onClick.Invoke(); refresh();
+            check("Native gameplay module: owner transfer blocks both old callbacks before refresh and releases the layout",
+                rows() == 0 && opened == 1 && repaired == 1, "the same target now belongs to a different seat");
+            NetCoop.ImportStructureOwners(new Dictionary<string, string> { { target.GetId(), "p1" } }); refresh();
+            manage?.onClick.Invoke(); repair?.onClick.Invoke();
+            check("Native gameplay module: reassignment does not revive retired callbacks",
+                rows() == 1 && opened == 1 && repaired == 1 && !ReferenceEquals(manage, FindButton(go, "基地管理")),
+                "a fresh row has replaced the stale controls");
+            target.IsClaimedByPlayer = false; refresh();
+            check("Native gameplay module: stale multiplayer ownership cannot override an unclaimed native structure",
+                rows() == 0, "both the native claim and matching ownership are required");
+            target.IsClaimedByPlayer = true; target.IsDemolishedOrRubble = true; refresh();
+            check("Native gameplay module: rubble cannot regain base controls from stale ownership", rows() == 0,
+                "a demolished building may still have an owner in an older snapshot");
+            target.IsDemolishedOrRubble = false;
+            typeof(NetPatches).GetField("_session", Hidden).SetValue(null, null);
+            typeof(NetPatches).GetField("_guestRecovery", Hidden).SetValue(null, true); refresh();
+            check("Native gameplay module: reconnecting never falls back to single-player structure authority", rows() == 0,
+                "no structures become local while an old guest world is recovering");
+            using (new NativeUiRectificationRegressionTests.Scope(typeof(NetBases)))
+            {
+                typeof(NetPatches).GetField("_hosting", Hidden).SetValue(null, true);
+                typeof(NetPatches).GetField("_mySeat", Hidden).SetValue(null, "ui-hq-owner");
+                typeof(NetPatches).GetField("_guestRecovery", Hidden).SetValue(null, false);
+                target.IsHq = true;
+                NetBases.Register(target.GetId(), "ui-hq-owner", 0, 0, target); refresh();
+                Button oldManage = FindButton(go, "基地管理");
+                NetBases.Register("ui-next-hq", "ui-hq-owner", 10, 0, null);
+                oldManage?.onClick.Invoke(); refresh();
+                check("Native gameplay module: moving headquarters retires controls on the former HQ",
+                    oldManage != null && rows() == 0 && opened == 1,
+                    "the historical headquarters still has an owner but is no longer the active base");
+            }
+        }
+        finally
+        {
+            Call("RemoveAll");
+            foreach (var pair in saved) pair.Key.SetValue(null, pair.Value);
+            NetCoop.ImportStructureOwners(owners);
         }
     }
 
@@ -284,11 +391,12 @@ internal static class NativeGameplayModuleRegressionTests
 
         int opened = 0, repaired = 0;
         Set("OpenColony", (Action)(() => opened++)); Set("Repair", (Action)(() => repaired++));
+        Set("ShowStructureModule", (Func<object, bool>)(target => allowed));
         var buildingGo = new UiGo("Structure panel", new[] { typeof(UiRect) }); buildingGo.AddComponent(typeof(Layout));
         var building = new StructurePanel { gameObject = buildingGo, header = CreateHeader(buildingGo), Structure = first };
         Call("StructurePreparedPostfix", building, first);
-        Button repairButton = FindButton(buildingGo, "全城维修");
-        FindButton(buildingGo, "殖民地")?.onClick.Invoke(); repairButton?.onClick.Invoke();
+        Button repairButton = FindButton(buildingGo, "维修全基地");
+        FindButton(buildingGo, "基地管理")?.onClick.Invoke(); repairButton?.onClick.Invoke();
         check("Native gameplay module: structure maintenance identifies the colony-wide repair command", opened == 1 && repaired == 1,
             "the action applies to every eligible building in the colony");
         buildingGo.transform.parent = canvas.transform;
@@ -297,13 +405,13 @@ internal static class NativeGameplayModuleRegressionTests
         canvas.SetActive(true); Time.unscaledTime += 1; Call("Tick");
         repairButton?.onClick.Invoke();
         check("Native gameplay module: a target replaced while hidden retires the previous structure binding",
-            repaired == 1 && FindButton(buildingGo, "全城维修") == null,
+            repaired == 1 && FindButton(buildingGo, "维修全基地") == null,
             "temporary hiding must not extend the old target's authority");
         Call("StructurePreparedPostfix", building, second);
         var popupField = typeof(DecisionPanel).GetField("_popup", Hidden);
         object popup = popupField.GetValue(null);
         popupField.SetValue(null, new BlockingPopup());
-        FindButton(buildingGo, "殖民地")?.onClick.Invoke();
+        FindButton(buildingGo, "基地管理")?.onClick.Invoke();
         secondaryDecoy?.onClick.Invoke();
         check("Native gameplay module: a newly opened native popup owns input before the next module refresh",
             opened == 1 && submitted.Count == 3, "stale native callbacks cannot replace the active popup with colony or squad actions");

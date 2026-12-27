@@ -167,10 +167,39 @@ internal static class ColonySessionRegressionTests
             feedback.SendTo(new NetMessage(NetMsg.WorldReady, new byte[0])); Set("_guestReadySent", true);
             clientLink.Incoming.Enqueue(new NetMessage(NetMsg.BaselineReady, new byte[0])); feedback.Tick(0.01f);
             Call("Issue", NetCmd.EncGift("res_food_rations", 10f, false, 899));
-            clientLink.Incoming.Enqueue(NetCmd.EncResult(899, false, "not enough res_food_rations")); feedback.Tick(0.01f);
+            bool beforeAck = NetPatches.NetworkLine(false).Contains("上次指令");
+            var refusal = NetCmd.EncResult(899, false, "not enough res_food_rations");
+            refusal.ReceivedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            clientLink.Incoming.Enqueue(refusal); feedback.Tick(0.01f);
+            check("Order latency: only a matched host receipt provides the last command time",
+                !beforeAck && NetPatches.NetworkLine(false).Contains("上次指令"), NetPatches.NetworkLine(false));
+            var duplicate = NetCmd.EncResult(899, true, "duplicate");
+            duplicate.ReceivedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            clientLink.Incoming.Enqueue(duplicate); feedback.Tick(.01f);
+            string timings = NetDiag.Page(false);
+            check("Order latency: diagnostic totals count a refused order once and ignore duplicate receipts",
+                timings.Contains("指令回执") && timings.Contains("客机等候处理") && timings.Contains("/1 次")
+                    && !timings.Contains("/2 次"), NetPatches.NetworkLine(false));
             check("殖民地回归：收到拒绝后提供面向玩家的失败原因",
                 NetPatches.NoticeLine().Contains("口粮") && !NetPatches.NoticeLine().Contains("res_"),
                 "拒绝原因经过实际回执消费路径转换");
+            float now = UnityEngine.Time.unscaledTime;
+            try
+            {
+                Call("Issue", NetCmd.EncGift("res_food_rations", 1f, false, 900));
+                bool waiting = NetDiag.Page(false).Contains("等待回执 1 条");
+                UnityEngine.Time.unscaledTime += 31;
+                Call("ExpirePendingOrders");
+                clientLink.Incoming.Enqueue(NetCmd.EncResult(900, true, "late")); feedback.Tick(.01f);
+                string afterTimeout = NetDiag.Page(false);
+                check("Order latency: expired receipts remain separate from measured acknowledgements",
+                    waiting && afterTimeout.Contains("超时未收到 1 条") && afterTimeout.Contains("/1 次"), afterTimeout);
+                feedback.JoinOn(new Link(), 42);
+                check("Order latency: reconnect starts fresh counters", feedback.LastOrderMs < 0
+                    && feedback.ExpiredOrders == 0 && feedback.OrderTimes.Summary("test") == ""
+                    && feedback.OrderQueueTimes.Summary("test") == "", "new connection");
+            }
+            finally { UnityEngine.Time.unscaledTime = now; }
             feedback.Dispose();
             Set("_session", null); Set("_guestReadySent", false); Set("_hosting", true);
 

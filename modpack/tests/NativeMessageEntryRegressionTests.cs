@@ -139,9 +139,9 @@ internal static class NativeMessageEntryRegressionTests
                         && !UiGo.All.Where(go => go.activeInHierarchy).Select(go => go.GetComponent(typeof(Label)) as Label)
                             .Any(label => label?.text.Contains("Old cargo.") == true),
                     "resetting room history must also retire the old room's visible one-line notification");
-                ButtonNamed("殖民地")?.onClick.Invoke();
+                ButtonNamed("基地管理")?.onClick.Invoke();
                 check("Native message entry: leaving a room switches to colony management without dispatching a stale chat click",
-                    chat == 1 && colonies == 1 && ReferenceEquals(roomChat, ButtonNamed("殖民地")),
+                    chat == 1 && colonies == 1 && ReferenceEquals(roomChat, ButtonNamed("基地管理")),
                     "single player has no room chat and keeps the same native button");
                 int afterReset = messages;
                 roomSummary?.onClick.Invoke();

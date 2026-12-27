@@ -319,9 +319,10 @@ namespace IFZ.ModPack
                                         + " | food=" + food.ToString("0") + " citizens=" + citizens
                                         + " days=" + days.ToString("0.0"));
                         GameplayPresentation.RecordEvent(colony.Key, "自动配给变化",
-                            "口粮和罐头约可维持 " + days.ToString("0.0") + " 天，评估人数 " + citizens
-                            + "；配给消耗系数 " + (RationingMath.ConsumptionFactor(level, _s) * 100f).ToString("0.#")
-                            + "%，工作效率系数 " + (RationingMath.EfficiencyFactor(level, _s) * 100f).ToString("0.#") + "%。", 0f);
+                            (level == 0 ? "恢复正常配给。" : level == 1 ? "改为节省配给。" : "改为紧急配给。")
+                            + "按正常饭量，口粮和罐头够 " + citizens + " 人吃约 " + days.ToString("0.0")
+                            + " 天。耗粮为平时的 " + (RationingMath.ConsumptionFactor(level, _s) * 100f).ToString("0.#")
+                            + "%，工作效率为平时的 " + (RationingMath.EfficiencyFactor(level, _s) * 100f).ToString("0.#") + "%。", 0f);
                     }
                 }
             }

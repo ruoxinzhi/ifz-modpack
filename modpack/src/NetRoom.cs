@@ -113,9 +113,16 @@ namespace IFZ.ModPack
         {
             if (msg == null) return;
             List<Entry> list = Snapshot;
+            // Only the decoded input can be shared. Visibility, missing definitions
+            // and the reliability decision are private to each session.
+            var units = msg.Type == NetMsg.Units ? new NetVision.UnitBroadcast(msg) : null;
             for (int i = 0; i < list.Count; i++)
             {
-                try { list[i].Session.SendTo(msg); }
+                try
+                {
+                    if (units == null) list[i].Session.SendTo(msg);
+                    else list[i].Session.SendUnits(units);
+                }
                 catch (Exception e) { ModPackLog.Warn("broadcast to " + list[i].Owner + ": " + e.Message); }
             }
         }

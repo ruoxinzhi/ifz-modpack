@@ -84,8 +84,7 @@ namespace IFZ.ModPack
             /// </summary>
             public string SteamId = "";
             /// <summary>
-            /// 房主的中转码。没有 Steam、也不能开端口时的兜底：数据经大厅服务器转发，
-            /// 优先使用 Steam，其次是中转，最后是 IP 直连。
+            /// 房主的中转码。公开房间优先使用已登记的服务器中转。
             /// </summary>
             public string Relay = "";
             internal int RelayFree = -1;
@@ -126,13 +125,13 @@ namespace IFZ.ModPack
                 get { return !string.IsNullOrEmpty(SignalUrl)
                     || string.Equals(Transport, "webrtc", StringComparison.OrdinalIgnoreCase); }
             }
-            /// <summary>Best dial string: Steam id, then the relay code, then ip:port.</summary>
+            /// <summary>Prefer the room relay over a Steam peer.</summary>
             public string DialTarget
             {
                 get
                 {
+                    if (NetMenuConfig.IsRelayCode(Relay)) return Relay;
                     if (HasSteam) return SteamId;
-                    if (HasRelay) return Relay;
                     return Address;
                 }
             }
@@ -149,7 +148,7 @@ namespace IFZ.ModPack
                     // 空格分隔而不是「·」：每去掉一个分隔就省两列，430px 的框装得下
                     // 「码 名 3人 46ms 中转」这一整行。
                     return Code + " " + name + " " + Players + "人" + ping
-                        + (HasSteam ? " Steam" : (HasRelay ? " 中转" : ""));
+                        + (NetMenuConfig.IsRelayCode(Relay) ? " 中转" : (HasSteam ? " Steam" : ""));
                 }
             }
         }

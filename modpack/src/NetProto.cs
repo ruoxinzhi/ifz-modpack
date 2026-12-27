@@ -61,6 +61,8 @@ namespace IFZ.ModPack
         internal uint FastSequence;
         internal ulong FastTimestamp;
         internal uint FastWatermark;
+        internal bool HeartbeatHandled;
+        internal long ReceivedAt; // Local monotonic time when TCP finished reading an order or receipt.
 
         public NetMessage(byte type, byte[] payload) : this(type, payload, null) { }
 

@@ -308,7 +308,7 @@ namespace IFZ.ModPack
         {
             int problems = Problems(hosting);
             if (problems == 0) return "";
-            return "自检 " + problems + " 项异常（Esc → 殖民地与联机 → 概览 → 联机自检）";
+            return "自检 " + problems + " 项异常（Esc → 基地与联机 → 概览 → 联机自检）";
         }
 
         /// <summary>
@@ -335,6 +335,21 @@ namespace IFZ.ModPack
             }
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("联机自检　" + (hosting ? "房主" : "客机"));
+            sb.AppendLine("低延迟模式：" + NetFramePacing.Status);
+            if (hosting)
+            {
+                foreach (var guest in NetRoom.Snapshot)
+                {
+                    if (!guest.Session.Active) continue;
+                    string queued = guest.Session.OrderQueueTimes?.Summary("房主等候处理来自" + NetPeerRegistry.NameOf(guest.Owner) + "的指令");
+                    if (!string.IsNullOrEmpty(queued)) sb.AppendLine(queued);
+                }
+            }
+            else if (NetPatches.SessionActive)
+            {
+                sb.AppendLine(NetPatches.NetworkLine(false));
+                NetPatches.AppendGuestTimings(sb);
+            }
             sb.AppendLine();
             if (broken.Count == 0 && pending.Count == 0)
             {

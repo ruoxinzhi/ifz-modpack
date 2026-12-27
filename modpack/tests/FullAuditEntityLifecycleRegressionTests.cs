@@ -147,6 +147,69 @@ internal static class FullAuditEntityLifecycleRegressionTests
             check("Entity survivors: an omitted host member dies while the identified survivor keeps its native body and health",
                 first.Health.Hp == 0f && second.Health.Hp == 100f && local.People.Count == 1 && ReferenceEquals(local.People[0], second),
                 "firstHp=" + first.Health.Hp + " secondHp=" + second.Health.Hp + " members=" + local.People.Count);
+
+            var partialNpc = new Group { Id = "audit-partial-npc", Type = "inf_human" };
+            Person partialNpcVisible = partialNpc.Add("local-partial-npc-visible");
+            Person partialNpcHidden = partialNpc.Add("local-partial-npc-hidden");
+            NetGroups.Register(partialNpc.Id, partialNpc);
+            NetGroups.Apply(new List<GroupState> { new GroupState
+            {
+                Id = partialNpc.Id, Draft = "inf_human", Members = 3,
+                CharacterIds = new[] { "host-partial-npc-visible" }
+            } });
+            IDictionary unitIndex = (IDictionary)typeof(NetUnits).GetField("Index", Hidden).GetValue(null);
+            var partialOwned = new Group { Id = "audit-partial-owned" };
+            Person partialOwnedVisible = partialOwned.Add("host-partial-owned-visible");
+            Person partialOwnedHidden = partialOwned.Add("host-partial-owned-hidden");
+            unitIndex[partialOwnedVisible.Id] = partialOwnedVisible;
+            unitIndex[partialOwnedHidden.Id] = partialOwnedHidden;
+            NetGroups.Register(partialOwned.Id, partialOwned);
+            NetGroups.Apply(new List<GroupState> { new GroupState
+            {
+                Id = partialOwned.Id, Owner = "p1", Members = 2,
+                CharacterIds = new[] { partialOwnedVisible.Id }
+            } });
+            NetGroups.Apply(new List<GroupState> { new GroupState
+            {
+                Id = "audit-partial-spawn", Draft = "inf_human", Members = 3,
+                CharacterIds = new[] { "host-partial-spawn-visible" }
+            } });
+            Group partialSpawned = NetGroups.ByHostId("audit-partial-spawn") as Group;
+            IDictionary pendingGroups = (IDictionary)typeof(NetGroups).GetField("PendingGroups", Hidden).GetValue(null);
+            bool partialPending = pendingGroups.Contains(partialNpc.Id)
+                || pendingGroups.Contains(partialOwned.Id) || pendingGroups.Contains("audit-partial-spawn");
+            check("Partial squad view: omitted fog-hidden members remain alive and do not block visible membership",
+                !partialPending && partialNpc.People.Count == 2
+                    && ReferenceEquals(NetUnits.Find("host-partial-npc-visible"), partialNpcVisible)
+                    && partialNpcVisible.Deaths == 0 && partialNpcHidden.Deaths == 0
+                    && partialOwned.People.Count == 2
+                    && partialOwned.People.Contains(partialOwnedVisible)
+                    && partialOwned.People.Contains(partialOwnedHidden),
+                "partialPending=" + partialPending + " pendingCount=" + pendingGroups.Count
+                    + " npc=" + partialNpc.People.Count
+                    + " npcDeaths=" + partialNpcVisible.Deaths + "/" + partialNpcHidden.Deaths
+                    + " owned=" + partialOwned.People.Count);
+            check("Partial squad view: first discovery spawns only members visible to this guest",
+                partialSpawned != null && partialSpawned.People.Count == 1
+                    && ReferenceEquals(NetUnits.Find("host-partial-spawn-visible"), partialSpawned.People[0]),
+                "spawned=" + (partialSpawned == null ? -1 : partialSpawned.People.Count));
+
+            var rotating = new GroupState { Id = "audit-partial-spawn", Draft = "inf_human", Members = 3,
+                CharacterIds = new[] { "second-visible" } };
+            object original = NetUnits.Find("host-partial-spawn-visible");
+            NetGroups.Apply(new List<GroupState> { rotating });
+            object rotated = NetUnits.Find("second-visible");
+            check("Partial squad view: changing sight adds the newly visible NPC without recycling an identified body",
+                rotated != null && !ReferenceEquals(original, rotated) && partialSpawned.People.Count == 2
+                    && ReferenceEquals(NetUnits.Find("host-partial-spawn-visible"), original)
+                    && !pendingGroups.Contains(rotating.Id), "bound=" + (rotated != null));
+            rotating.Members = 2; rotating.CharacterIds = new[] { "second-visible", "third-visible" };
+            NetGroups.Apply(new List<GroupState> { rotating });
+            check("Partial squad view: an authoritative roster restores missing NPCs and retires only confirmed losses",
+                rotated != null && ReferenceEquals(NetUnits.Find("second-visible"), rotated)
+                    && NetUnits.Find("third-visible") != null && NetUnits.Find("host-partial-spawn-visible") == null
+                    && ((Person)original).Deaths == 1 && partialSpawned.People.Count == 2, "survivor=" + (rotated != null));
+
             state.Members = 0; state.CharacterIds = new string[0];
             NetGroups.Apply(new List<GroupState> { state });
             float retiredX, retiredZ;
@@ -331,6 +394,20 @@ internal static class FullAuditEntityLifecycleRegressionTests
             wave.Groups.Clear(); NetHorde.ApplyWave(wave);
             check("Entity wave retirement: removing a physical wave group clears the destination mapping",
                 NetGroups.ByHostId("audit-wave-group") == null, "retainedGroup=" + (NetGroups.ByHostId("audit-wave-group") != null));
+
+            var projectedWave = new WaveState { Id = "fog-wave", Partial = true };
+            projectedWave.Groups.Add(new WaveGroup { HostGroupId = "fog-wave-group", Draft = "inf_human", Members = 3 });
+            NetHorde.ApplyWave(projectedWave);
+            bool waitedForRoster = NetGroups.ByHostId("fog-wave-group") == null;
+            NetGroups.Apply(new List<GroupState> { new GroupState { Id = "fog-wave-group", Draft = "inf_human",
+                Members = 3, CharacterIds = new[] { "fog-wave-visible" } } });
+            var projectedGroup = NetGroups.ByHostId("fog-wave-group") as Group;
+            NetHorde.ApplyWave(projectedWave);
+            var projectedSwarm = factory.Created[factory.Created.Count - 1];
+            check("Partial squad view: an early scouted wave adopts the visible roster instead of spawning hidden members",
+                waitedForRoster && projectedGroup != null && projectedGroup.People.Count == 1
+                    && projectedSwarm.Groups.Count == 1 && ReferenceEquals(projectedSwarm.Groups[0], projectedGroup),
+                "waited=" + waitedForRoster + " attached=" + projectedSwarm.Groups.Count);
 
             var virtuals = new Gameplay.Units.Enemy.VirtualGroupsController();
             scene.Container.Values[virtuals.GetType()] = virtuals; GameBridge.ClearResolveCache();

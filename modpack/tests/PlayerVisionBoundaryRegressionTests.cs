@@ -23,7 +23,7 @@ internal static class PlayerVisionBoundaryRegressionTests
     }
     public sealed class Model
     {
-        public readonly Display gameObject = new Display();
+        public Display gameObject { get; } = new Display();
         public Person Person;
         public object GetComponentInParent(Type type) { return type == typeof(Person) ? Person : null; }
         public void EnableRenderer()
@@ -56,12 +56,15 @@ internal static class PlayerVisionBoundaryRegressionTests
         public static int IdentityReads, ViewReads;
         public string Identity;
         private readonly Model _view;
+        public object CharacterInfo { get; set; }
         public Person(string id) { Identity = id; _view = new Model { Person = this }; }
         public string Id { get { IdentityReads++; return Identity; } }
         public Model View { get { ViewReads++; return _view; } }
         public Group IGroup { get; set; }
-        public readonly Display gameObject = new Display();
-        public Vector3 Position { get { return IGroup == null ? new Vector3() : IGroup.Position; } }
+        public Display gameObject { get; } = new Display();
+        public Vector3? IndividualPosition;
+        public string Fraction { get; set; }
+        public Vector3 Position { get { return IndividualPosition ?? (IGroup == null ? new Vector3() : IGroup.Position); } }
         public bool Inside;
         public bool IsInsideEnterable() { return Inside; }
         public void EnableObjectAndRenderer()
@@ -200,6 +203,10 @@ internal static class PlayerVisionBoundaryRegressionTests
         PrefilteredWave(check); DestroyedCharacter(check); Diplomacy(check); Buildings(check);
         Presentation(check); ConnectedPopulation(check); PartialMirror(check);
         BaselineTransport(check); ProtocolTransport(check); SynchronizingSight(check);
+        NewlyVisibleUnitDefinition(check);
+        SharedUnitDelivery(check);
+        ResidentCorrectionBursts(check);
+        PartialGroupMembershipVisibility(check);
         ReplacedConnection(check); LoadingWorldBaseline(check); RepeatedBaselineMovement(check);
         StructureRevealRouting(check); StructureVisibilityChanges(check); VisibilityWithdrawal(check);
         ReconnectVisibility(check);
@@ -426,6 +433,297 @@ internal static class PlayerVisionBoundaryRegressionTests
             check("Player vision transport: protocol sessions without scouting retain their outbound messages",
                 fixture.Link.Sent.Count == 1 && ReferenceEquals(fixture.Link.Sent[0], protocol),
                 "diagnostic transport does not require a gameplay colony");
+        }
+    }
+
+    private static void SharedUnitDelivery(Action<string, bool, string> check)
+    {
+        using (var fixture = new Fixture(true))
+        using (var other = new NetSession(NetRole.Host, "1.4.2") { Diagnostic = true })
+        {
+            var link = new Link();
+            other.HostOn(link, 0);
+            typeof(NetSession).GetField("_phase", Instance).SetValue(other, NetPhase.Active);
+            NetRoom.Add("p2", other);
+            fixture.AddSensor("p2", 100f);
+            fixture.Link.Sent.Clear(); link.Sent.Clear();
+            var rows = new List<UnitState> {
+                new UnitState { Id = "private", Owner = "p1", X = 10f, Info = "private details" },
+                new UnitState { Id = "shared", Owner = "p1", X = 100f, Info = "visible" }
+            };
+            NetMessage source = NetCmd.EncUnits(rows);
+            source.PreferFast = true;
+            NetRoom.Broadcast(source);
+            NetMessage all = fixture.Link.Sent.Single(), part = link.Sent.Single();
+            var expected = NetCmd.EncUnits(new List<UnitState> { rows[1] });
+            check("Player vision transport: fully visible unit bytes are reused without sharing seat-specific delivery flags",
+                ReferenceEquals(all.Payload, source.Payload) && !ReferenceEquals(all, source)
+                    && source.PreferFast && !all.PreferFast && !part.PreferFast
+                    && part.Payload.SequenceEqual(expected.Payload),
+                "full=" + all.Payload.Length + " partial=" + part.Payload.Length);
+            fixture.Link.Sent.Clear(); link.Sent.Clear();
+            NetRoom.Broadcast(new NetMessage(NetMsg.Units, source.Payload.Concat(new byte[] { 99 }).ToArray()));
+            check("Player vision transport: unknown trailing bytes never pass through a unit projection",
+                fixture.Link.Sent.Single().Payload.SequenceEqual(source.Payload)
+                    && link.Sent.Single().Payload.SequenceEqual(expected.Payload), "only decoded rows belong in the result");
+        }
+    }
+
+    private static void ResidentCorrectionBursts(Action<string, bool, string> check)
+    {
+        using (var fixture = new Fixture(true))
+        {
+            UnityEngine.Object[] old;
+            bool hadScene = Resources.All.TryGetValue(typeof(Zenject.SceneContext), out old);
+            float now = Time.unscaledTime;
+            var citizens = new Controllers.CharacterLogic.CitizensController();
+            var scene = new Zenject.SceneContext();
+            scene.Container.Values[typeof(Controllers.CharacterLogic.CitizensController)] = citizens;
+            var people = new List<PopulationRegressionTests.Resident>();
+            try
+            {
+                Resources.All[typeof(Zenject.SceneContext)] = new UnityEngine.Object[] { scene };
+                GameBridge.ClearResolveCache(); NetUnits.Unbind();
+                Set(typeof(NetUnits), "_bound", true);
+                Set(typeof(NetUnits), "_id", typeof(PopulationRegressionTests.Resident).GetProperty("Id"));
+                Set(typeof(NetUnits), "_position", typeof(PopulationRegressionTests.Resident).GetProperty("Position"));
+                Set(typeof(NetUnits), "_transform", null);
+                Set(typeof(NetUnits), "_citizens", citizens.GetType().GetProperty("Citizens"));
+                Set(typeof(NetUnits), "_workers", null);
+                NetUnits.MaxPerTick = 400;
+                for (int i = 0; i < 399; i++)
+                {
+                    var resident = new PopulationRegressionTests.Resident { Id = "burst-" + i,
+                        CharacterInfo = new { Age = 31, Details = new string('x', 320) } };
+                    citizens.Citizens.Add(resident); people.Add(resident);
+                }
+                List<UnitState> Send(float time)
+                {
+                    Time.unscaledTime = time;
+                    fixture.Link.Sent.Clear();
+                    List<UnitState> rows = NetUnits.Collect();
+                    if (rows.Count > 0)
+                    {
+                        NetMessage message = NetCmd.EncUnits(rows);
+                        message.PreferFast = !NetUnits.LastCollectedNeedsReliable;
+                        NetRoom.Broadcast(message);
+                    }
+                    return fixture.Link.Sent.SelectMany(m => NetCmd.DecUnits(m.Payload)).ToList();
+                }
+
+                int first = Send(30f).Count(p => !string.IsNullOrEmpty(p.Info));
+                foreach (var person in people) person.Position = new Vector3(18f, 0f, 1f);
+                int moved = Send(30.1f).Count;
+                int stopped = Send(30.2f).Count;
+                bool reliable = fixture.Link.Sent.Count == 1 && !fixture.Link.Sent[0].PreferFast;
+                var corrected = new HashSet<string>(); int peak = 0;
+                for (int tick = 3; tick <= 54; tick++)
+                {
+                    var updates = Send(30f + tick * .1f);
+                    peak = Math.Max(peak, updates.Count);
+                    foreach (var row in updates) corrected.Add(row.Id);
+                }
+                check("Resident burst: group stop stays reliable and periodic position corrections stay staggered",
+                    first == 399 && moved == 399 && stopped == 399 && reliable && peak <= 48 && corrected.Count == 399,
+                    "first=" + first + " moved=" + moved + " stopped=" + stopped + " reliable=" + reliable
+                        + " corrected=" + corrected.Count + " peak=" + peak);
+
+                for (int tick = 55; tick < 108; tick++) Send(30f + tick * .1f);
+                citizens.Citizens.Add(new PopulationRegressionTests.Resident { Id = "burst-new",
+                    CharacterInfo = new { Age = 1 } });
+                people[395].Position = new Vector3(20f, 0f, 1f);
+                people[396].IsSoldier = true;
+                int maxDefinitions = 0, total = 0;
+                var identities = new HashSet<string>(); bool fresh = false;
+                for (int tick = 133; tick <= 156; tick++)
+                {
+                    var updates = Send(30f + tick * .1f);
+                    if (tick == 133)
+                        fresh = updates.Any(p => p.Id == "burst-new" && !string.IsNullOrEmpty(p.Info))
+                            && updates.Any(p => p.Id == "burst-395" && p.X == 20f)
+                            && updates.Any(p => p.Id == "burst-396" && p.Soldier)
+                            && !fixture.Link.Sent.Single().PreferFast;
+                    int count = 0;
+                    foreach (var row in updates)
+                        if (!string.IsNullOrEmpty(row.Info)) { count++; identities.Add(row.Id); }
+                    total += count; maxDefinitions = Math.Max(maxDefinitions, count);
+                }
+                check("Resident burst: a long frame cannot bunch periodic definitions or block births, movement or roles",
+                    fresh && identities.Count > 300 && identities.Count == total && maxDefinitions <= 40,
+                    "fresh=" + fresh + " corrected=" + identities.Count + " total=" + total + " peak=" + maxDefinitions);
+            }
+            finally
+            {
+                Time.unscaledTime = now;
+                NetUnits.Unbind();
+                if (hadScene) Resources.All[typeof(Zenject.SceneContext)] = old;
+                else Resources.All.Remove(typeof(Zenject.SceneContext));
+            }
+        }
+    }
+
+    private static void NewlyVisibleUnitDefinition(Action<string, bool, string> check)
+    {
+        using (var fixture = new Fixture(true))
+        {
+            IDictionary index = (IDictionary)Field(typeof(NetUnits), "Index");
+            var savedIndex = new Dictionary<string, object>();
+            foreach (DictionaryEntry entry in index) savedIndex[(string)entry.Key] = entry.Value;
+            try
+            {
+                index.Clear();
+                Set(typeof(NetUnits), "_bound", true);
+                Set(typeof(NetUnits), "_characterType", typeof(Person));
+                Set(typeof(NetUnits), "_id", typeof(Person).GetProperty("Id"));
+                Set(typeof(NetUnits), "_position", typeof(Person).GetProperty("Position"));
+                Set(typeof(NetUnits), "_transform", null);
+                var group = new Group { Id = "late-visible-group" };
+                group.transform.position = new Vector3(100f, 0f, 0f);
+                var person = new Person("late-visible-person")
+                {
+                    IGroup = group,
+                    CharacterInfo = new Dictionary<string, string> { { "Name", "Visible later" } }
+                };
+                index[person.Identity] = person;
+
+                fixture.Link.Sent.Clear();
+                fixture.Session.SendTo(NetCmd.EncUnits(new List<UnitState>
+                {
+                    new UnitState { Id = person.Identity, Owner = "p2", X = 100f, Info = "{\"Name\":\"Visible later\"}" }
+                }));
+                fixture.Session.SendTo(NetCmd.EncCombat(new List<CombatState>
+                    { new CombatState { Id = "not-in-sight", Hp01 = .4f } }));
+                fixture.Session.SendTo(NetCmd.EncGroups(new List<GroupState>
+                    { new GroupState { Id = group.Id, Owner = "p2", Members = 1, X = 100f } }));
+                fixture.Session.SendTo(NetCmd.EncBuildings(new List<BuildingOp>()));
+                int hiddenCount = fixture.Link.Sent.Count;
+                check("Player vision transport: empty incremental world updates never occupy the receive budget",
+                    hiddenCount == 0, "empty packets=" + hiddenCount);
+                fixture.Link.Sent.Clear();
+                group.transform.position = new Vector3(10f, 0f, 0f);
+                NetMessage nowVisible = NetCmd.EncUnits(new List<UnitState>
+                {
+                    new UnitState { Id = person.Identity, Owner = "p2", X = 10f }
+                });
+                nowVisible.PreferFast = true;
+                fixture.Session.SendTo(nowVisible);
+                NetMessage deliveredMessage = fixture.Link.Sent.Last();
+                List<UnitState> delivered = NetCmd.DecUnits(deliveredMessage.Payload);
+                check("Player vision transport: first visible unit definition is resent reliably after hidden filtering",
+                    hiddenCount == 0 && delivered.Count == 1 && delivered[0].Info.Contains("Visible later")
+                        && !deliveredMessage.PreferFast,
+                    "hidden=" + hiddenCount + " visible=" + delivered.Count
+                        + " definition=" + (delivered.Count > 0 && !string.IsNullOrEmpty(delivered[0].Info))
+                        + " reliable=" + !deliveredMessage.PreferFast);
+            }
+            finally
+            {
+                index.Clear();
+                foreach (KeyValuePair<string, object> entry in savedIndex) index[entry.Key] = entry.Value;
+            }
+        }
+    }
+
+    private static void PartialGroupMembershipVisibility(Action<string, bool, string> check)
+    {
+        using (var fixture = new Fixture(true))
+        {
+            IDictionary index = (IDictionary)Field(typeof(NetUnits), "Index");
+            var savedIndex = new Dictionary<string, object>();
+            foreach (DictionaryEntry entry in index) savedIndex[(string)entry.Key] = entry.Value;
+            try
+            {
+                index.Clear();
+                Set(typeof(NetUnits), "_bound", true);
+                Set(typeof(NetUnits), "_characterType", typeof(Person));
+                Set(typeof(NetUnits), "_id", typeof(Person).GetProperty("Id"));
+                Set(typeof(NetUnits), "_position", typeof(Person).GetProperty("Position"));
+                Set(typeof(NetUnits), "_transform", null);
+                var controller = new Controller(); fixture.Bind(controller);
+                var squad = new Group { Id = "partial-host-squad" };
+                squad.transform.position = new Vector3(10f, 0f, 0f);
+                var visible = new Person("partial-visible") { Fraction = "Infected", CharacterInfo = new { Name = "npc" } };
+                var hidden = new Person("partial-hidden") { Fraction = "Infected", IndividualPosition = new Vector3(100f, 0f, 0f) };
+                squad.Add(visible); squad.Add(hidden); controller.Groups.Add(squad);
+                List<GroupState> collected = NetGroups.Collect(true);
+                var update = NetCmd.EncGroups(collected); update.PreferFast = true;
+                fixture.Session.SendTo(update);
+                NetMessage projected = fixture.Link.Sent.Last();
+                fixture.Session.SendTo(update);
+                bool steadyFast = fixture.Link.Sent.Last().PreferFast;
+                NetVision.SightFor("p1", collected, true);
+                List<GroupState> groups = NetCmd.DecGroups(projected.Payload);
+                check("Player vision transport: a visible squad carries only individually visible member identities",
+                    groups.Count == 1 && groups[0].Members == 2
+                        && groups[0].CharacterIds.Length == 1 && groups[0].CharacterIds[0] == visible.Identity,
+                    "groups=" + groups.Count + " total=" + (groups.Count == 0 ? -1 : groups[0].Members)
+                        + " projected=" + (groups.Count == 0 ? -1 : groups[0].CharacterIds.Length));
+                var hits = NetCmd.EncCombat(new List<CombatState> {
+                    new CombatState { Id = visible.Identity, Hp01 = .6f }, new CombatState { Id = hidden.Identity, Hp01 = .7f } });
+                var wounds = NetCmd.DecCombat(NetVision.FilterFor("p1", hits).Payload);
+                check("Partial squad view: combat can resolve a visible NPC outside the resident index",
+                    wounds.Count == 1 && wounds[0].Id == visible.Identity, "wounds=" + wounds.Count);
+                var members = NetUnits.CollectGroupMembers(collected);
+                members.Add(new Person("friendly-soldier") { Fraction = "Player", CharacterInfo = new { Name = "soldier" } });
+                var definitions = NetUnits.CollectFull(members);
+                check("Partial squad view: revelation sends player definitions without turning NPCs into residents",
+                    members.Count == 3 && definitions.Count == 1 && definitions[0].Id == "friendly-soldier",
+                    "members=" + members.Count + " definitions=" + definitions.Count);
+                visible.IndividualPosition = new Vector3(105f, 0f, 0f);
+                var unseen = NetCmd.DecGroups(NetVision.FilterFor("p1", NetCmd.EncGroups(collected)).Payload);
+                NetMessage withdrawn = NetVision.SightFor("p1", collected, false);
+                var sight = withdrawn == null ? null : new NetReader(withdrawn.Payload);
+                check("Partial squad view: losing every member does not send a false retirement",
+                    unseen.Count == 0 && sight != null && sight.I32() > 0 && sight.U16() == 0 && !sight.HasMore(), "groups=" + unseen.Count
+                        + " sightChanged=" + (withdrawn != null));
+                visible.IndividualPosition = null; hidden.IndividualPosition = null;
+                fixture.Session.SendTo(update);
+                var restored = NetCmd.DecGroups(fixture.Link.Sent.Last().Payload);
+                check("Partial squad view: changed projections use reliable delivery and steady movement stays fast",
+                    !projected.PreferFast && steadyFast && !fixture.Link.Sent.Last().PreferFast,
+                    "firstFast=" + projected.PreferFast + " steadyFast=" + steadyFast);
+                check("Partial squad view: restored sight sends the complete roster",
+                    NetVision.SightFor("p1", collected, false) != null && restored.Count == 1
+                        && restored[0].CharacterIds.SequenceEqual(new[] { visible.Identity, hidden.Identity }),
+                    "groups=" + restored.Count);
+                controller.Groups.Clear(); NetGroups.Collect(true);
+                check("Partial squad view: retired host membership no longer reveals wounds",
+                    NetCmd.DecCombat(NetVision.FilterFor("p1", hits).Payload).Count == 0, "host group removed");
+                Set(typeof(NetVision), "_hosting", (Func<bool>)(() => false));
+                NetGroups.Register(squad.Id, squad);
+                NetGroups.Apply(groups);
+                hidden.EnableObjectAndRenderer();
+                check("Partial squad view: the guest hides omitted models even after native renderer activation",
+                    visible.ModelActive && !hidden.ModelActive && hidden.gameObject.activeSelf,
+                    "visible=" + visible.ModelActive + " hidden=" + hidden.ModelActive);
+                Set(typeof(NetHorde), "_groupIsVisible", null);
+                Set(typeof(NetHorde), "_groupCharacters", typeof(Group).GetProperty("Characters"));
+                Set(typeof(NetHorde), "_characterGameObject", typeof(Person).GetProperty("gameObject"));
+                Set(typeof(NetHorde), "_characterView", typeof(Person).GetProperty("View"));
+                Set(typeof(NetHorde), "_viewGameObject", typeof(Model).GetProperty("gameObject"));
+                Set(typeof(NetHorde), "_gameObjectActiveInHierarchy", null);
+                Set(typeof(NetHorde), "_gameObjectActiveSelf", typeof(Display).GetProperty("activeSelf"));
+                Set(typeof(NetHorde), "_characterIsInsideEnterable", typeof(Person).GetMethod("IsInsideEnterable"));
+                Set(typeof(NetHorde), "_characterEnableObjectAndRenderer", typeof(Person).GetMethod("EnableObjectAndRenderer"));
+                visible.View.gameObject.SetActive(false);
+                bool repaired = (bool)typeof(NetHorde).GetMethod("EnsureVisible", Hidden).Invoke(null, new object[] { squad });
+                check("Partial squad view: infected model repair ignores fog-hidden members and restores visible ones",
+                    repaired && visible.ModelActive && !hidden.ModelActive, "repaired=" + repaired);
+                NetGroups.Apply(restored);
+                check("Partial squad view: restored members recover their models",
+                    hidden.ModelActive && visible.ModelActive, "hidden=" + hidden.ModelActive);
+                groups[0].FastSequence = 32U;
+                NetGroups.Apply(groups);
+                restored[0].FastWatermark = 30U;
+                NetGroups.Apply(restored);
+                check("Partial squad view: a late reliable roster cannot undo a newer fast projection",
+                    visible.ModelActive && !hidden.ModelActive, "hidden=" + hidden.ModelActive);
+            }
+            finally
+            {
+                index.Clear();
+                foreach (KeyValuePair<string, object> entry in savedIndex) index[entry.Key] = entry.Value;
+            }
         }
     }
 

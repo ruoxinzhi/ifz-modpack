@@ -61,7 +61,8 @@ namespace IFZ.ModPack
             string net = split < 0 ? _netLine : _netLine.Substring(0, split);
             string networkNotice = split < 0 ? "" : _netLine.Substring(split + 1);
             string alert = !string.IsNullOrEmpty(_damageLine) ? _damageLine
-                : StatusHeld ? _line2 : !string.IsNullOrEmpty(networkNotice) ? networkNotice : "";
+                : !string.IsNullOrEmpty(_line3) ? _line3 : StatusHeld ? _line2
+                : !string.IsNullOrEmpty(networkNotice) ? networkNotice : "";
             string summary = !string.IsNullOrEmpty(net) ? net : _line2;
             if (summary == alert) summary = "";
             return new[] { summary, alert, term };

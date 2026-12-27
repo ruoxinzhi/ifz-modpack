@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using IFZ.ModPack;
@@ -13,6 +15,7 @@ internal static class LibDataChannelNativeRegressionTests
         IceCredentialsCannotDrift(check);
         SelectedCandidateIsClassifiedByTyp(check);
         NativeObjectsHaveBoundedLifecycle(check);
+        if (LibDataChannelRuntime.Available) NativeFailureRejectsPendingInput(check);
         NativeLoopbackCarriesGameFrame(check);
     }
 
@@ -75,6 +78,48 @@ internal static class LibDataChannelNativeRegressionTests
         check("WebRTC native: peer and reliable channel construct, refuse pre-open send and dispose", ok, detail);
     }
 
+    private static void NativeFailureRejectsPendingInput(Action<string, bool, string> check)
+    {
+        using (var peer = new LibDataChannelPeer(new List<string>()))
+        using (var channel = peer.CreateDataChannel("ifz-game"))
+        using (var link = new WebRtcDataChannelLink(channel, "host", 0x84UL))
+        {
+            // Inject the native error callback independently of an orderly SCTP close.
+            var target = GCHandle.Alloc(channel);
+            try
+            {
+                int drops = 0;
+                bool cleared = false, joined = false;
+                Thread cleanup = null;
+                link.OnDropped += _ =>
+                {
+                    drops++;
+                    cleared = !link.HasPendingMessages;
+                    // The host synchronously joins the worker that disposes this link.
+                    cleanup = new Thread(link.Dispose) { IsBackground = true };
+                    cleanup.Start();
+                    joined = cleanup.Join(1000);
+                };
+                byte[] packet = WebRtcDataChannelLink.BuildTestChunk(1, 0, 1, 0x84UL, new byte[] { NetMsg.Chat });
+                typeof(WebRtcDataChannelLink).GetMethod("OnChannelMessage", BindingFlags.Instance | BindingFlags.NonPublic)
+                    .Invoke(link, new object[] { packet, packet.Length });
+                link.Tick(.01f);
+                bool pending = link.HasPendingMessages;
+                typeof(LibDataChannelDataChannel).GetMethod("OnError", BindingFlags.Static | BindingFlags.NonPublic)
+                    .Invoke(null, new object[] { 0, IntPtr.Zero, GCHandle.ToIntPtr(target) });
+                link.Tick(.01f);
+                if (cleanup != null && !joined) cleanup.Join(1000);
+                NetMessage message;
+                check("WebRTC native: an error is terminal even when a complete frame was waiting",
+                    pending && drops == 1 && cleared && !link.TryReceive(out message),
+                    "before=" + pending + " cleared=" + cleared + " drops=" + drops);
+                check("WebRTC native: a drop callback can join the worker releasing its channel",
+                    joined, "joined=" + joined + " drops=" + drops);
+            }
+            finally { target.Free(); }
+        }
+    }
+
     private static void NativeLoopbackCarriesGameFrame(Action<string, bool, string> check)
     {
         bool ok = false;
@@ -82,10 +127,14 @@ internal static class LibDataChannelNativeRegressionTests
         try
         {
             using (var host = new LibDataChannelPeer(new List<string>()))
-            using (var guest = new LibDataChannelPeer(new List<string>()))
+            using (var connection = new CloudflareWebRtcConnection(null, false, "local", new List<string>(), false))
             using (LibDataChannelDataChannel hostChannel = host.CreateDataChannel("ifz-game"))
             using (LibDataChannelDataChannel hostFast = host.CreateFastDataChannel("ifz-fast"))
             {
+                // Drive signalling locally, but keep the real connection's drop/release callbacks.
+                const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+                Type owner = typeof(CloudflareWebRtcConnection);
+                var guest = (LibDataChannelPeer)owner.GetField("_peer", hidden).GetValue(connection);
                 host.SetLocalDescription("offer");
                 string offer = WaitDescription(host, "offer", 5000);
                 guest.SetRemoteDescription("offer", offer);
@@ -168,10 +217,12 @@ internal static class LibDataChannelNativeRegressionTests
                     check("WebRTC native: a first message survives Tick calls before Message subscription",
                         helloRetained, "queued=" + helloQueued + " received=" + (helloReceived != null));
 
+                    owner.GetMethod("AttachChannel", hidden).Invoke(connection, new object[] { guestChannel });
+                    owner.GetMethod("AttachFastChannel", hidden).Invoke(connection, new object[] { guestFast });
+                    owner.GetMethod("TryReady", hidden).Invoke(connection, null);
                     using (var sender = new WebRtcDataChannelLink(hostChannel, hostFast, hostPair.CandidateType,
                                WebRtcDataChannelLink.ProtocolEpoch))
-                    using (var receiver = new WebRtcDataChannelLink(guestChannel, guestFast, guestPair.CandidateType,
-                               WebRtcDataChannelLink.ProtocolEpoch))
+                    using (var receiver = connection.Link)
                     {
                         byte[] body = new byte[96 * 1024 + 13];
                         for (int i = 0; i < body.Length; i++) body[i] = (byte)(i * 17 + 3);
@@ -212,14 +263,67 @@ internal static class LibDataChannelNativeRegressionTests
                         detail = "pair=" + hostPair.CandidateType + "/" + guestPair.CandidateType
                             + " reliable=" + queued + "/" + got
                             + " fast=" + fastQueued + "/" + gotFast;
+                        if (ok) NativeCloseKeepsLastReceipt(check, connection, sender, receiver, hostChannel, guestChannel);
                     }
                 }
                 else detail = "native DataChannel did not open before deadline";
             }
         }
-        catch (Exception e) { detail = e.GetType().Name + ": " + e.Message; }
+        catch (Exception e) { ok = false; detail = e.GetType().Name + ": " + e.Message; }
         check("WebRTC native: local SDP/ICE loopback carries reliable and fast channels together",
             ok, detail);
+    }
+
+    private static void NativeCloseKeepsLastReceipt(Action<string, bool, string> check,
+        CloudflareWebRtcConnection connection, WebRtcDataChannelLink sender, WebRtcDataChannelLink receiver,
+        LibDataChannelDataChannel host, LibDataChannelDataChannel guest)
+    {
+        int drops = 0, releases = 0, packets = 0;
+        // The host removes and disposes the connection when its failure callback fires.
+        connection.Failed += (source, reason) => { releases++; source.Dispose(); };
+        receiver.OnDropped += _ => drops++;
+        guest.Message += (bytes, count) => packets++;
+        // Queue more than the decoded inbox can hold. The native close marker
+        // now sits several 256-event pumps behind the first pending result.
+        const int prefix = 1280;
+        for (ushort i = 0; i < prefix; i++)
+        {
+            sender.Send(NetCmd.EncResult(i, true, "done"));
+            if ((i + 1) % 32 == 0) sender.Tick(0f);
+        }
+        sender.Send(NetCmd.EncResult(1400, true, "ok"));
+        sender.Send(new NetMessage(NetMsg.Bye, new NetWriter().Text("finished").Build()));
+        sender.Tick(0f);
+        bool sent = sender.PendingFrameCount == 0;
+        host.Close();
+        bool closed = SpinWait.SpinUntil(() => !guest.IsOpen, 5000);
+        int received = 0;
+        bool ordered = true;
+        NetMessage message;
+        for (int frame = 0; received < prefix && frame < 48; frame++)
+        {
+            receiver.Tick(.01f);
+            for (int n = 0; n < 32 && received < prefix && receiver.TryReceive(out message); n++)
+            {
+                ordered &= message.Type == NetMsg.CmdResult && new NetReader(message.Payload).U16() == received;
+                received++;
+            }
+        }
+        // OnClosed clears IsOpen just before enqueuing the actual close event.
+        if (drops == 0) SpinWait.SpinUntil(() => { receiver.Tick(0f); return drops != 0; }, 1000);
+        bool held = drops == 1 && releases == 0 && !receiver.Connected && receiver.HasPendingMessages;
+        bool receipt = receiver.TryReceive(out message) && message.Type == NetMsg.CmdResult
+            && new NetReader(message.Payload).U16() == 1400;
+        bool bye = receiver.TryReceive(out message) && message.Type == NetMsg.Bye
+            && new NetReader(message.Payload).Text() == "finished";
+        bool drained = !receiver.TryReceive(out message) && !receiver.HasPendingMessages;
+        receiver.Dispose();
+        check("WebRTC native: a paused receiver reads the last receipt and Bye before connection teardown",
+            sent && closed && packets == prefix + 2 && received == prefix && ordered && held
+                && receipt && bye && drained && drops == 1 && releases == 1,
+            "sent=" + sent + " closed=" + closed + " packets=" + packets + " held=" + held
+                + " prefix=" + received + " ordered=" + ordered + " receipt=" + receipt
+                + " bye=" + bye + " drops=" + drops + " releases=" + releases);
     }
 
     private static string WaitDescription(LibDataChannelPeer peer, string type, int timeoutMs)

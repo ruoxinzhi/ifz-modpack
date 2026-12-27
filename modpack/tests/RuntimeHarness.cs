@@ -5698,7 +5698,7 @@ public static class Program
                   "off never rewrites the guest IP");
 
             Check("Stage 51 the panel points at the real entry, not a dead key",
-                  NetMenuConfig.Summary(new NetMenuConfig.Draft { Role = NetMenuConfig.RoleHost })                      .Contains("自动开好")
+                  NetMenuConfig.Summary(new NetMenuConfig.Draft { Role = NetMenuConfig.RoleHost }).Contains("进图后自动开房")
                   && NetMenuConfig.Summary(new NetMenuConfig.Draft { Role = NetMenuConfig.RoleJoin }).Contains("自动连接并加载房主的城市")
                   && !NetMenuConfig.Summary(new NetMenuConfig.Draft { Role = NetMenuConfig.RoleHost }).Contains("Alt+"),
                   "host opens after loading; guests connect first and load the host city automatically");

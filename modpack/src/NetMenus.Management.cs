@@ -291,7 +291,7 @@ namespace IFZ.ModPack
                 }
             }
             catch (Exception e) { ModPackLog.Warn("open native management menu: " + ModPackLog.Detail(e)); }
-            NetPatches.PushNotice("请先关闭当前原生窗口，再打开殖民地或消息。", 8f);
+            NetPatches.PushNotice("请先关闭当前窗口，再打开基地管理或消息。", 8f);
             return false;
         }
 
@@ -308,7 +308,7 @@ namespace IFZ.ModPack
         {
             if (_managementView == 1)
             {
-                string[] names = { "食品", "供暖", "派系", "风险与事件", "历史记录" };
+                string[] names = { "食品", "供暖", "居民诉求", "天气与防御", "事件记录" };
                 for (int i = 0; i < names.Length; i++)
                 {
                     int section = i; object label;
@@ -317,7 +317,7 @@ namespace IFZ.ModPack
                 }
             }
             else
-                Heading(panel, _managementView == 2 ? "消息与待办" : _managementView == 4 ? "交还离线殖民地" : "选择" + PickerTitle(), 19, -165, 218, 434, 36);
+                Heading(panel, _managementView == 2 ? "消息与待办" : _managementView == 4 ? "交还离线基地" : "选择" + PickerTitle(), 19, -165, 218, 434, 36);
         }
 
         private static void BuildManagementBody(object panel)
@@ -326,11 +326,11 @@ namespace IFZ.ModPack
             if (_managementView == 2) { BuildMessages(panel); return; }
             if (_managementView == 4) { BuildRecovery(panel); return; }
             Section(panel, 0, -7, 764, 370);
-            _managementText = Text(panel, "正在读取殖民地状态…", 15, 0, -7, 744, 350, "TopLeft");
+            _managementText = Text(panel, "正在读取基地状态…", 15, 0, -7, 744, 350, "TopLeft");
             _managementPrevious = SmallButton(panel, "上一页", -323, -226, 118, 36, () => { _colonyPage = Math.Max(0, _colonyPage - 1); RefreshManagement(); });
             _managementCounter = Text(panel, "", 13, -207, -226, 94, 32, "Center");
             _managementNext = SmallButton(panel, "下一页", -91, -226, 118, 36, () => { _colonyPage++; RefreshManagement(); });
-            _repairColonyButton = Button(panel, "一键维修", 270, -226, 224, 40, CommandAction(NetCmd.GameplayAction, RepairColony));
+            _repairColonyButton = Button(panel, "维修全基地", 270, -226, 224, 40, CommandAction(NetCmd.GameplayAction, RepairColony));
             RefreshManagement();
         }
 
@@ -498,9 +498,9 @@ namespace IFZ.ModPack
             {
                 SetControlEnabled(_repairColonyButton, RepairColony != null && CanCommand(NetCmd.GameplayAction));
                 string owner = MySeat == null ? null : MySeat();
-                string body = ColonyContent == null ? "殖民地状态暂不可用，请稍后重试。" : ColonyContent(owner, _colonySection);
+                string body = ColonyContent == null ? "基地状态暂不可用，请稍后重试。" : ColonyContent(owner, _colonySection);
                 RenderInlinePages(_managementText, _managementCounter, _managementPrevious, _managementNext,
-                    _colonyLayout.Measure(_managementText, EscapeRichText(body ?? "等待房主同步殖民地状态。"), 744, 350), ref _colonyPage);
+                    _colonyLayout.Measure(_managementText, EscapeRichText(body ?? "等待房主同步基地状态。"), 744, 350), ref _colonyPage);
             }
         }
 
@@ -526,8 +526,8 @@ namespace IFZ.ModPack
 
         private static void BuildRecovery(object panel)
         {
-            if (!IsHost()) { Text(panel, "只有房主能交还旧殖民地。", 16, 0, 100, 744, 48, "Left"); return; }
-            Text(panel, "查找原玩家，选择殖民地后核对接收玩家的身份码。", 14, 0, 166, 744, 40, "Left");
+            if (!IsHost()) { Text(panel, "只有房主能交还旧基地。", 16, 0, 100, 744, 48, "Left"); return; }
+            Text(panel, "选择要交还的基地，再核对接收玩家的身份码。", 14, 0, 166, 744, 40, "Left");
             _recoveryInput = FormInput(panel, "姓名或身份", _recoveryDraft, -106, 114, 532, 80);
             SmallButton(panel, "搜索", 274, 114, 216, 40, delegate
             { _recoveryQuery = ReadInput(_recoveryInput).Trim(); _recoveryPage = 0; RebuildPanel(); });
@@ -546,13 +546,13 @@ namespace IFZ.ModPack
                 object row = Button(panel, caption, 0, 68 - (i % 8) * 40, 744, 34, delegate
                 {
                     if (!IsHost() || generation != _recoveryGeneration || !NetPeerRegistry.UnlinkedColonies().Contains(owner))
-                    { ShowRoomFeedback("该殖民地的状态已变化，请重新选择。"); return; }
+                    { ShowRoomFeedback("该基地的状态已变化，请重新选择。"); return; }
                     _recoverySelected?.Invoke(owner);
                 });
                 NativeTypography.RegisterControl(FindComponent(row, _buttonType), 34f, _panelTextScale, 39f);
                 SetName(row, "Recovery identity");
             }
-            if (owners.Count == 0) Text(panel, "没有符合条件的离线殖民地。", 16, 0, 20, 744, 48, "Left");
+            if (owners.Count == 0) Text(panel, "没有符合条件的离线基地。", 16, 0, 20, 744, 48, "Left");
             SmallButton(panel, "上一页", -300, -252, 150, 34, _recoveryPage > 0 ? (Action)(() => { _recoveryPage--; RebuildBody(false); }) : null);
             Text(panel, (_recoveryPage + 1) + " / " + pages + " · 共 " + owners.Count + " 项", 13, 0, -252, 260, 32, "Center");
             SmallButton(panel, "下一页", 300, -252, 150, 34, _recoveryPage + 1 < pages ? (Action)(() => { _recoveryPage++; RebuildBody(false); }) : null);

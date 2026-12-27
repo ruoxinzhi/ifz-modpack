@@ -41,11 +41,13 @@ namespace IFZ.ModPack
         internal static void Sync(IList<GameplayPresentation.WorldMarker> requested)
         {
             Seen.Clear();
+            GameplayPresentation.WorldMarker decoy = null;
             if (requested != null)
                 for (int i = 0; i < requested.Count; i++)
                 {
                     GameplayPresentation.WorldMarker spec = requested[i];
                     if (spec == null || string.IsNullOrEmpty(spec.Key) || !Finite(spec.Position)) continue;
+                    if (spec.Kind == GameplayPresentation.DecoyMarker) decoy = spec;
                     Marker marker;
                     if (!Markers.ContainsKey(spec.Key) && Markers.Count >= MaximumMarkers) continue;
                     Seen.Add(spec.Key);
@@ -64,6 +66,9 @@ namespace IFZ.ModPack
                         marker.Root.transform.position = spec.Position;
                     }
                 }
+
+            // The HUD must survive a missing primitive, shader, or world-space model.
+            DecoyMapHud.Sync(decoy);
 
             var retired = new List<string>();
             foreach (KeyValuePair<string, Marker> item in Markers)
@@ -190,6 +195,7 @@ namespace IFZ.ModPack
 
         internal static void Reset()
         {
+            DecoyMapHud.Sync(null);
             foreach (Marker marker in Markers.Values) Destroy(marker);
             Markers.Clear();
             Seen.Clear();

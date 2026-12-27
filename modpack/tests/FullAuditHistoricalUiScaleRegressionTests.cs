@@ -167,10 +167,10 @@ internal static class FullAuditHistoricalUiScaleRegressionTests
         NetMenus.RestoreLegacyColony = () => { }; NetMenus.Hosting = () => true;
         Set("_tab", 3); Call("RebuildPanel");
         check("Full audit historical UI: historical colonies keep the host recovery action reachable",
-            Caption("交还离线殖民地") != null, "offline colony history is retained at 5000 seats");
+            Caption("交还离线基地") != null, "offline colony history is retained at 5000 seats");
         NetMenus.Hosting = () => false; Call("TickRefresh", 1f);
         check("Full audit historical UI: losing the host role removes management and recovery controls",
-            (int)Get("_tab") == 0 && Caption("管理") == null && Caption("交还离线殖民地") == null,
+            (int)Get("_tab") == 0 && Caption("管理") == null && Caption("交还离线基地") == null,
             "native navigation must follow the current role");
         NetMenus.IdentityCode = () => "AB12CD34";
         Set("_tab", 0); Call("RebuildPanel");

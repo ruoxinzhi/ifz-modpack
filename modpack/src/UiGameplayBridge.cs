@@ -36,6 +36,8 @@ namespace IFZ.ModPack
                 && !NetPatches.HasPendingCommand(NetCmd.GameplayAction)
                 && !NetPatches.HasPendingCommand(NetCmd.GameplayPlacement);
             NativeGameplayModule.CanControl = CanControl;
+            NativeGameplayModule.ShowStructureModule = CanControlStructure;
+            NativeGameplayModule.RefreshStructurePanel = NetRecruit.RefreshPanel;
             NativeGameplayPlacement.CanControl = CanControl;
             NativeGameplayPlacement.IsWorldCursor = IsWorldCursor;
             NativeGameplayPlacement.HasActiveDecoyFor = GameplayPresentation.DecoyActiveFor;
@@ -54,13 +56,26 @@ namespace IFZ.ModPack
             NativeMessageEntry.Apply();
         }
 
+        internal static bool CanControlStructure(object target)
+        {
+            if (!GameBridge.Alive(target) || !Equals(GameBridge.Member(target, "IsClaimedByPlayer"), true)
+                || Equals(GameBridge.Member(target, "IsNpcStructure"), true)
+                || Equals(GameBridge.Member(target, "IsDeconstructing"), true)
+                || GameBridge.IsDemolishedOrRubble(target)) return false;
+            if (!NetPatches.SessionActive) return NetPatches.WorldAuthority && !NetPatches.ConnectionPending;
+            string owner = NetCoop.OwnerOfStructure(target);
+            if (string.IsNullOrEmpty(owner) || owner != NetPatches.CurrentSeat) return false;
+            // The lookup by structure also retains fallen headquarters after a move.
+            return !Equals(GameBridge.Member(target, "IsHq"), true)
+                || NetBases.Of(owner)?.Key == NetHeadquarters.Key(target);
+        }
+
         private static bool CanControl(object target)
         {
             if (!GameBridge.Alive(target)) return false;
-            if (!NetPatches.SessionActive)
-                return GameBridge.IsPlayer(target) || Equals(GameBridge.Member(target, "IsClaimedByPlayer"), true);
-            string owner = NetCoop.OwnerOfGroup(target) ?? NetCoop.OwnerOfStructure(target);
-            return owner != null && owner == NetPatches.CurrentSeat;
+            if (!NetPatches.SessionActive) return GameBridge.IsPlayer(target);
+            string owner = NetCoop.OwnerOfGroup(target);
+            return !string.IsNullOrEmpty(owner) && owner == NetPatches.CurrentSeat;
         }
 
         private static bool IsWorldCursor(object instance)

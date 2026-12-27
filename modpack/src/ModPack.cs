@@ -513,6 +513,7 @@ namespace IFZ.ModPack
             NativeTextureLifetime.Tick();
             NetDiscovery.Tick();
             TrackGameplayLifecycle();
+            if (NetPatches.SessionActive) SafeTick("net-early-input", NetPatches.TickEarlyInput);
             // Sample the frame cost first: every throttled layer below reads the same scale.
             if (_perfTick == null) _perfTick = delegate
             {
@@ -554,6 +555,11 @@ namespace IFZ.ModPack
                         SecurityPatches.StatusAvailable));
             };
             SafeTick("solarterm", _solarTermTick);
+        }
+
+        private void LateUpdate()
+        {
+            if (!_runtimeClosed && NetPatches.SessionActive) SafeTick("net-input", NetPatches.TickLateInput);
         }
 
         /// <summary>

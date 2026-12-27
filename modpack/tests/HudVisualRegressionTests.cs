@@ -172,6 +172,11 @@ internal static class HudVisualRegressionTests
             check("HUD visual: re-enabling the clock reads the latest retained samples and actions",
                 ShowTooltip(date).Contains("网络重连") && ShowTooltip(date).Contains("本局警告")
                     && RecoveryTaskRegistry.Snapshot().Count == 1 && NativePanelInject.Injected, ShowTooltip(date));
+            ModPackHud.SetDecoyLine("诱饵运作中 · 剩余 12 分钟");
+            check("HUD visual: active decoy status is included in the clock tooltip",
+                string.Join("\n", ModPackHud.ClockRows()).Contains("诱饵运作中"),
+                string.Join(" | ", ModPackHud.ClockRows()));
+            ModPackHud.SetDecoyLine("");
             RecoveryTaskRegistry.Remove("hud-visual-test");
             NativePanelInject.SetLine("已连接 · 延迟 42 ms");
             ModPackHud.SetStatus(new string('紧', 90) + "\n" + new string('急', 90), 25f);

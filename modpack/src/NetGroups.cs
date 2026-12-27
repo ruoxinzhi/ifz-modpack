@@ -100,6 +100,36 @@ namespace IFZ.ModPack
         }
         private static readonly Dictionary<object, MembershipWatch> MembershipWatches =
             new Dictionary<object, MembershipWatch>(NetEconomy.ReferenceComparer.Instance);
+        private struct HostMember
+        {
+            public MembershipWatch Watch;
+            public object Person;
+        }
+        // Enemy groups are not part of the citizens/workers index.
+        private static readonly Dictionary<string, HostMember> HostMembers =
+            new Dictionary<string, HostMember>(StringComparer.Ordinal);
+
+        internal static object HostCharacter(string id)
+        {
+            HostMember member;
+            return !string.IsNullOrEmpty(id) && HostMembers.TryGetValue(id, out member)
+                && GameBridge.Alive(member.Person) ? member.Person : null;
+        }
+
+        internal static string[] HostRoster(string id)
+        {
+            object group;
+            MembershipWatch watch;
+            return GroupsById.TryGetValue(id, out group) && MembershipWatches.TryGetValue(group, out watch)
+                ? watch.CharacterIds : null;
+        }
+
+        private static void UnindexMembers(MembershipWatch watch)
+        {
+            foreach (string id in watch.CharacterIds)
+                if (HostMembers.TryGetValue(id, out HostMember member) && ReferenceEquals(member.Watch, watch))
+                    HostMembers.Remove(id);
+        }
         private static readonly Dictionary<string, object> GroupsById =
             new Dictionary<string, object>(StringComparer.Ordinal);
         private static readonly List<object> RetiredMembershipGroups = new List<object>();
@@ -145,6 +175,16 @@ namespace IFZ.ModPack
         private sealed class FollowTarget
         {
             public float X, Z, StableSince;
+            public bool HasPosition;
+            public LocalMove Prediction;
+        }
+        internal sealed class LocalMove
+        {
+            internal string Id, Owner;
+            internal int Handle;
+            internal object Group, Order;
+            internal bool Waiting, Accepted;
+            internal float Started, Until;
         }
         private static readonly Dictionary<string, FollowTarget> FollowTargets =
             new Dictionary<string, FollowTarget>(StringComparer.Ordinal);
@@ -530,23 +570,11 @@ namespace IFZ.ModPack
             unchecked { watch.ChangeVersion++; }
         }
 
-        private static bool SameIdentities(string[] left, string[] right)
+        internal static bool SameIdentities(string[] left, string[] right)
         {
             if (left == null || right == null || left.Length != right.Length) return false;
             for (int i = 0; i < left.Length; i++) if (!string.Equals(left[i], right[i], StringComparison.Ordinal)) return false;
             return true;
-        }
-
-        private static void ReleaseMembership(object group, MembershipWatch watch)
-        {
-            try { if (watch.CountEvent != null && watch.CountHandler != null) watch.CountEvent.RemoveEventHandler(group, watch.CountHandler); }
-            catch (Exception) { }
-            try { if (watch.SwapEvent != null && watch.SwapHandler != null) watch.SwapEvent.RemoveEventHandler(group, watch.SwapHandler); }
-            catch (Exception) { }
-            MembershipWatches.Remove(group);
-            if (watch.Ready && GroupsById.TryGetValue(watch.Id, out object current) && ReferenceEquals(current, group))
-                GroupsById.Remove(watch.Id);
-            NetHost.ForgetGroup(group);
         }
 
         public static void ForgetNativeGroup(object group)
@@ -557,6 +585,7 @@ namespace IFZ.ModPack
             catch (Exception) { }
             try { if (watch.SwapEvent != null && watch.SwapHandler != null) watch.SwapEvent.RemoveEventHandler(group, watch.SwapHandler); }
             catch (Exception) { }
+            UnindexMembers(watch);
             MembershipWatches.Remove(group);
             if (watch.Ready && GroupsById.TryGetValue(watch.Id, out object current) && ReferenceEquals(current, group))
                 GroupsById.Remove(watch.Id);
@@ -567,7 +596,11 @@ namespace IFZ.ModPack
             RetiredMembershipGroups.Clear();
             foreach (KeyValuePair<object, MembershipWatch> pair in MembershipWatches)
                 if (pair.Value.SeenGeneration != _membershipGeneration) RetiredMembershipGroups.Add(pair.Key);
-            foreach (object group in RetiredMembershipGroups) ReleaseMembership(group, MembershipWatches[group]);
+            foreach (object group in RetiredMembershipGroups)
+            {
+                ForgetNativeGroup(group);
+                NetHost.ForgetGroup(group);
+            }
             RetiredMembershipGroups.Clear();
         }
 
@@ -580,7 +613,7 @@ namespace IFZ.ModPack
                 try { if (pair.Value.SwapEvent != null && pair.Value.SwapHandler != null) pair.Value.SwapEvent.RemoveEventHandler(pair.Key, pair.Value.SwapHandler); }
                 catch (Exception) { }
             }
-            MembershipWatches.Clear(); GroupsById.Clear(); RetiredMembershipGroups.Clear(); _membershipGeneration = 0;
+            MembershipWatches.Clear(); HostMembers.Clear(); GroupsById.Clear(); RetiredMembershipGroups.Clear(); _membershipGeneration = 0;
         }
 
         private static List<object> Gather()
@@ -670,9 +703,16 @@ namespace IFZ.ModPack
             }
             else if (people != null) foreach (object person in people) snapshot.Add(person);
             var identities = new List<string>(); int visited = 0;
-            foreach (object person in snapshot)
+            for (int i = 0; i < snapshot.Count; i++)
             {
-                string id = GameBridge.Member(person, "Id") as string; if (!string.IsNullOrEmpty(id)) identities.Add(id);
+                object person = snapshot[i];
+                string id = GameBridge.Member(person, "Id") as string;
+                if (!string.IsNullOrEmpty(id))
+                {
+                    // Keep the identified bodies aligned with the wire list even when an ID is missing.
+                    snapshot[identities.Count] = person;
+                    identities.Add(id);
+                }
                 if (++visited == 128) { visited = 0; yield return true; }
             }
             // Native retirement or reset can invalidate this watch while the baseline yields.
@@ -681,6 +721,9 @@ namespace IFZ.ModPack
                 || !ReferenceEquals(current, watch)) yield break;
             string[] next = identities.ToArray();
             bool changed = !watch.Ready || watch.Count != snapshot.Count || !SameIdentities(watch.CharacterIds, next);
+            UnindexMembers(watch);
+            for (int i = 0; i < next.Length; i++)
+                HostMembers[next[i]] = new HostMember { Watch = watch, Person = snapshot[i] };
             watch.Count = snapshot.Count; watch.CharacterIds = next; watch.Ready = true;
             // Baselines yield between chunks. Events since the snapshot was taken
             // must survive this commit so the next poll reads the new membership.
@@ -746,7 +789,9 @@ namespace IFZ.ModPack
             {
                 GroupState state = states[i];
                 if (state == null || string.IsNullOrEmpty(state.Id)) continue;
-                if (FastAlreadyApplied(state)) continue;
+                // Fast group frames carry the roster too. A late live correction must
+                // not undo a newer projection, but terminal retirements still apply.
+                if (FastAlreadyApplied(state) || (state.Members > 0 && ReliableStateIsStale(state))) continue;
                 if (accepted != null) accepted.Add(state);
                 object group;
                 if (state.Members <= 0)
@@ -763,14 +808,12 @@ namespace IFZ.ModPack
                     RecordFastApplied(state);
                     continue;
                 }
-                bool created = false;
                 if (!Index.TryGetValue(state.Id, out group) || !GameBridge.Alive(group))
                 {
                     Forget(state.Id, null);
                     group = Spawn(state);
                     if (group == null) { PendingGroups[state.Id] = state; continue; }
                     Index[state.Id] = group;
-                    created = true;
                 }
                 PendingGroups.Remove(state.Id);
                 NetVision.NoteGroup(state.Id, group);
@@ -793,7 +836,8 @@ namespace IFZ.ModPack
                     if (!ReconcileNpcMembers(state, group)) { PendingGroups[state.Id] = state; continue; }
                 }
                 else if (!Reconcile(state, group)) { PendingGroups[state.Id] = state; continue; }
-                if (!(!created && ReliablePositionIsStale(state)) && Follow(state)) followed++;
+                NetVision.NoteMembers(group, HasPartialMembership(state) ? state.CharacterIds : null);
+                if (Follow(state)) followed++;
                 RecordFastApplied(state);
             }
             _driven = followed;
@@ -819,7 +863,7 @@ namespace IFZ.ModPack
             AppliedFastSequences[state.Id] = next;
         }
 
-        private static bool ReliablePositionIsStale(GroupState state)
+        private static bool ReliableStateIsStale(GroupState state)
         {
             if (state == null || state.FastSequence != 0U) return false;
             uint applied;
@@ -839,9 +883,16 @@ namespace IFZ.ModPack
             SettleFollowTargets();
         }
 
+        private static bool HasPartialMembership(GroupState state)
+        {
+            return state != null && state.Members > 0 && state.CharacterIds != null
+                && state.CharacterIds.Length > 0 && state.CharacterIds.Length < state.Members;
+        }
+
         private static bool ReconcileNpcMembers(GroupState state, object group)
         {
-            if (state.CharacterIds.Length != state.Members) return false;
+            bool partial = HasPartialMembership(state);
+            if (state.CharacterIds == null || (!partial && state.CharacterIds.Length != state.Members)) return false;
             var wanted = new HashSet<string>(StringComparer.Ordinal);
             foreach (string id in state.CharacterIds)
                 if (string.IsNullOrEmpty(id) || !wanted.Add(id)) return false;
@@ -883,7 +934,8 @@ namespace IFZ.ModPack
                 foreach (string id in state.CharacterIds)
                 { object person; if (members.TryGetValue(id, out person)) keep.Add(person); }
                 var remove = new List<object>();
-                foreach (object person in people) if (!keep.Contains(person)) remove.Add(person);
+                if (!partial)
+                    foreach (object person in people) if (!keep.Contains(person)) remove.Add(person);
                 int missing = 0;
                 foreach (string id in state.CharacterIds) if (!members.ContainsKey(id)) missing++;
                 if (missing > 0)
@@ -967,7 +1019,8 @@ namespace IFZ.ModPack
 
         private static bool ReconcileMembers(GroupState state, object group)
         {
-            if (state.CharacterIds == null || state.CharacterIds.Length != state.Members) return false;
+            bool partial = HasPartialMembership(state);
+            if (state.CharacterIds == null || (!partial && state.CharacterIds.Length != state.Members)) return false;
             try
             {
                 IList list = _characters.GetValue(group, null) as IList;
@@ -984,8 +1037,9 @@ namespace IFZ.ModPack
                 // never becomes empty halfway through a same-size roster change.
                 foreach (object person in wanted)
                     if (!list.Contains(person)) AssignGroup(person, group);
-                foreach (object person in previous)
-                    if (!wanted.Contains(person)) AssignGroup(person, null);
+                if (!partial)
+                    foreach (object person in previous)
+                        if (!wanted.Contains(person)) AssignGroup(person, null);
                 return true;
             }
             catch (Exception e)
@@ -1072,28 +1126,39 @@ namespace IFZ.ModPack
 
         private static bool Follow(GroupState state)
         {
-            float lastX, lastZ;
-            bool hasLast = LastTargetOf(state.Id, out lastX, out lastZ);
             float now = UnityEngine.Time.unscaledTime;
             FollowTarget heard;
             if (!FollowTargets.TryGetValue(state.Id, out heard))
-            {
-                heard = new FollowTarget { X = state.X, Z = state.Z, StableSince = now };
-                FollowTargets[state.Id] = heard;
-            }
-            else if (NetFixed.FromMeters(heard.X) != NetFixed.FromMeters(state.X)
+                FollowTargets[state.Id] = heard = new FollowTarget();
+            if (!heard.HasPosition || NetFixed.FromMeters(heard.X) != NetFixed.FromMeters(state.X)
                 || NetFixed.FromMeters(heard.Z) != NetFixed.FromMeters(state.Z))
             {
+                heard.HasPosition = true;
                 heard.X = state.X;
                 heard.Z = state.Z;
                 heard.StableSince = now;
             }
             else if (now < heard.StableSince) heard.StableSince = now;
+            LocalMove previous = heard.Prediction;
+            if (previous != null && (previous.Owner != state.Owner || previous.Handle != state.Handle))
+            {
+                heard.Prediction = null;
+                if (ReferenceEquals(previous.Group, Index[state.Id])
+                    && NetOrders.WithdrawGroundOrder(previous.Group, previous.Order)) LastTarget.Remove(state.Id);
+            }
+            if (HoldingMove(heard, now)) return true;
+            float lastX, lastZ;
+            bool hasLast = LastTargetOf(state.Id, out lastX, out lastZ);
             if (!ShouldIssueMove(lastX, lastZ, state.X, state.Z, hasLast)) return true;
+            return MoveMirror(state.Id, Index[state.Id], heard);
+        }
+
+        private static bool MoveMirror(string id, object group, FollowTarget heard)
+        {
             try
             {
-                _moveTo.Invoke(Index[state.Id], new[] { NewVector(state.X, 0f, state.Z) });
-                LastTarget[state.Id] = new[] { state.X, state.Z };
+                _moveTo.Invoke(group, new[] { NewVector(heard.X, 0f, heard.Z) });
+                LastTarget[id] = new[] { heard.X, heard.Z };
                 _ordered++;
                 return true;
             }
@@ -1107,8 +1172,14 @@ namespace IFZ.ModPack
             foreach (KeyValuePair<string, FollowTarget> pair in FollowTargets)
             {
                 FollowTarget heard = pair.Value;
-                if (heard == null || now < heard.StableSince
-                    || now - heard.StableSince < SettleDelaySeconds) continue;
+                if (heard == null) continue;
+                if (!heard.HasPosition)
+                {
+                    if (heard.Prediction != null && now >= heard.Prediction.Until) heard.Prediction = null;
+                    continue;
+                }
+                if (now < heard.StableSince
+                    || now - heard.StableSince < SettleDelaySeconds || HoldingMove(heard, now)) continue;
                 object group;
                 if (!Index.TryGetValue(pair.Key, out group) || !GameBridge.Alive(group)) continue;
                 float lastX, lastZ;
@@ -1116,13 +1187,7 @@ namespace IFZ.ModPack
                     && Math.Abs(NetFixed.FromMeters(heard.X) - NetFixed.FromMeters(lastX)) <= SettleEpsilonCm
                     && Math.Abs(NetFixed.FromMeters(heard.Z) - NetFixed.FromMeters(lastZ)) <= SettleEpsilonCm)
                     continue;
-                try
-                {
-                    _moveTo.Invoke(group, new[] { NewVector(heard.X, 0f, heard.Z) });
-                    LastTarget[pair.Key] = new[] { heard.X, heard.Z };
-                    _ordered++;
-                }
-                catch (Exception) { }
+                MoveMirror(pair.Key, group, heard);
             }
         }
 
@@ -1141,10 +1206,6 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
-        /// Only re-order when the host's destination really moved: re-issuing every
-        /// tick would restart the walk cycle and the squad would jitter in place.
-        /// </summary>
-        /// <summary>
         /// Map the host's order handle onto our own copy of that group. This is what lets
         /// the guest carry out its own orders immediately instead of waiting a round trip.
         /// </summary>
@@ -1159,10 +1220,84 @@ namespace IFZ.ModPack
             if (!string.IsNullOrEmpty(id)) HandleIds[handle] = id;
         }
 
-        /// <summary>
-        /// We already sent this group to (x, z) ourselves. Recording it keeps the host's
-        /// destination stream from restarting the walk the player just watched start.
-        /// </summary>
+        // Group frames contain the host's current position, not the order's destination.
+        // Keep recording them while a native click gets started, including after an ACK
+        // that can overtake the first movement sample. No packet can extend this budget.
+        internal static LocalMove BeginLocalMove(int handle, object order, bool queued)
+        {
+            string id;
+            if (order == null || !NetPatches.GuestCommandsReady || !HandleIds.TryGetValue(handle, out id)
+                || string.IsNullOrEmpty(id)) return null;
+            object group = ByHandle(handle);
+            string owner = NetPatches.CurrentSeat;
+            if (group == null || !ReferenceEquals(ByHostId(id), group) || !NetCoop.OwnsSquad(owner, handle)) return null;
+            float now = UnityEngine.Time.unscaledTime;
+            var move = new LocalMove { Id = id, Handle = handle, Owner = owner, Group = group, Order = order,
+                Waiting = queued && !ReferenceEquals(GameBridge.Member(group, "CurrentOrder")
+                    ?? GameBridge.Member(group, "FirstOrder"), order),
+                Started = now, Until = now + .5f };
+            if (!move.Waiting)
+            {
+                FollowTarget heard;
+                if (!FollowTargets.TryGetValue(id, out heard)) FollowTargets[id] = heard = new FollowTarget();
+                heard.Prediction = move;
+            }
+            return move;
+        }
+
+        internal static LocalMove CurrentLocalMove(int handle)
+        {
+            string id;
+            FollowTarget heard;
+            return HandleIds.TryGetValue(handle, out id) && FollowTargets.TryGetValue(id, out heard)
+                ? heard.Prediction : null;
+        }
+
+        private static bool HoldingMove(FollowTarget heard, float now)
+        {
+            LocalMove move = heard.Prediction;
+            if (move == null) return false;
+            if (now >= move.Started && NetPatches.GuestCommandsReady && NetPatches.CurrentSeat == move.Owner
+                && NetCoop.OwnsSquad(move.Owner, move.Handle) && ReferenceEquals(ByHandle(move.Handle), move.Group))
+            {
+                object current = GameBridge.Member(move.Group, "CurrentOrder");
+                bool running = ReferenceEquals(current, move.Order);
+                bool active = running || current == null
+                    && ReferenceEquals(GameBridge.Member(move.Group, "FirstOrder"), move.Order);
+                if (active && (now < move.Until || NetClock.Following && NetClock.HostSpeed <= 0f)) return true;
+                // Once started, compare positions, not the distant destination with a
+                // point along the route. A stationary host still gets the normal settle.
+                float x, z;
+                if (move.Accepted && running && now - heard.StableSince < SettleDelaySeconds
+                    && ReadPosition(move.Group, out x, out z)
+                    && !ShouldIssueMove(x, z, heard.X, heard.Z, true)) return true;
+                // MoveOrder.Execute reapplies its old destination on the next tick.
+                // End only that active instance before the authoritative MoveTo.
+                if (active && NetOrders.WithdrawGroundOrder(move.Group, move.Order)) LastTarget.Remove(move.Id);
+            }
+            heard.Prediction = null;
+            return false;
+        }
+
+        internal static void ResolveLocalMove(LocalMove move, bool accepted)
+        {
+            if (move == null || move.Owner != NetPatches.CurrentSeat || !NetCoop.OwnsSquad(move.Owner, move.Handle)
+                || !ReferenceEquals(ByHostId(move.Id), move.Group)
+                || !ReferenceEquals(ByHandle(move.Handle), move.Group)) return;
+            FollowTarget heard;
+            bool latest = FollowTargets.TryGetValue(move.Id, out heard) && ReferenceEquals(heard.Prediction, move);
+            if (accepted)
+            {
+                move.Accepted = true;
+                if (latest) move.Until = Math.Min(move.Until, UnityEngine.Time.unscaledTime + SettleDelaySeconds);
+                return;
+            }
+            if (latest) heard.Prediction = null;
+            if (NetOrders.WithdrawGroundOrder(move.Group, move.Order) && !move.Waiting && heard != null
+                && heard.Prediction == null && heard.HasPosition)
+                MoveMirror(move.Id, move.Group, heard);
+        }
+
         public static void RememberTarget(int handle, float x, float z)
         {
             string id;
@@ -1261,8 +1396,9 @@ namespace IFZ.ModPack
         {
             if (_build == null) return null;
             if (state.Members <= 0) return null;
-            if (!string.IsNullOrEmpty(state.Owner) && (state.Members <= 0 || state.CharacterIds == null
-                || state.CharacterIds.Length != state.Members)) return null;
+            bool partial = HasPartialMembership(state);
+            if (!string.IsNullOrEmpty(state.Owner) && (state.CharacterIds == null
+                || (!partial && state.CharacterIds.Length != state.Members))) return null;
             try
             {
                 object draft = null;
@@ -1289,7 +1425,7 @@ namespace IFZ.ModPack
                 if (!string.IsNullOrEmpty(state.Owner) && state.CharacterIds != null && state.CharacterIds.Length > 0)
                 {
                     Type characterType = NetUnits.CharacterType;
-                    if (characterType == null || state.CharacterIds.Length != state.Members) return null;
+                    if (characterType == null) return null;
                     Array people = Array.CreateInstance(characterType, state.CharacterIds.Length);
                     for (int i = 0; i < state.CharacterIds.Length; i++)
                     {
@@ -1301,7 +1437,12 @@ namespace IFZ.ModPack
                     if (use == null) return null;
                     use.Invoke(builder, new object[] { people });
                 }
-                else Call(t, builder, "SetCharactersCountToCreate", Math.Max(1, state.Members));
+                else
+                {
+                    int count = partial ? state.CharacterIds.Length : state.Members;
+                    if (count <= 0) return null;
+                    Call(t, builder, "SetCharactersCountToCreate", count);
+                }
                 Call(t, builder, "SetPosition", NewVector(state.X, 0f, state.Z));
                 object group = _build.Invoke(builder, new[] { draft });
                 if (group == null) return null;

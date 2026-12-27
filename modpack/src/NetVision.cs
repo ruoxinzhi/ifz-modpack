@@ -36,6 +36,7 @@ namespace IFZ.ModPack
             public bool PointerHidden, VehicleHidden;
             public object Pointer, Vehicle;
             public readonly Dictionary<object, WeakReference> HiddenModels = new Dictionary<object, WeakReference>();
+            public HashSet<object> VisibleMembers;
             public bool? Visible;
             public bool MembersDirty = true;
             public object Members;
@@ -51,9 +52,10 @@ namespace IFZ.ModPack
         {
             public NetSession Session;
             public readonly NetPower.Projection Power = new NetPower.Projection();
+            public readonly HashSet<string> UnitDefinitions = new HashSet<string>(StringComparer.Ordinal);
             public int Revision;
             public HashSet<string> Groups = new HashSet<string>(StringComparer.Ordinal);
-            public readonly HashSet<string> SentGroups = new HashSet<string>(StringComparer.Ordinal);
+            public readonly Dictionary<string, string[]> SentGroups = new Dictionary<string, string[]>(StringComparer.Ordinal);
             public HashSet<string> VisibleScratch = new HashSet<string>(StringComparer.Ordinal);
             public readonly HashSet<int> MovementScratch = new HashSet<int>();
             public readonly HashSet<string> NewlyVisible = new HashSet<string>(StringComparer.Ordinal);
@@ -325,6 +327,33 @@ namespace IFZ.ModPack
             PresentGroup(group);
         }
 
+        internal static void NoteMembers(object group, string[] projected)
+        {
+            if (!Live() || Hosting()) return;
+            View view = Observe(group);
+            if (projected == null && view.VisibleMembers == null) return;
+            if (projected == null) view.VisibleMembers = null;
+            else
+            {
+                if (view.VisibleMembers == null) view.VisibleMembers = new HashSet<object>(NetEconomy.ReferenceComparer.Instance);
+                view.VisibleMembers.Clear();
+                foreach (string id in projected)
+                {
+                    object person = NetGroups.FindCharacter(id) ?? NetUnits.Find(id);
+                    if (person != null) view.VisibleMembers.Add(person);
+                }
+            }
+            view.MembersDirty = true;
+            PresentGroup(group);
+        }
+
+        internal static bool MemberVisible(object group, object person)
+        {
+            View view;
+            return !Live() || (Visible(group) && (!_views.TryGetValue(group, out view)
+                || view.VisibleMembers == null || view.VisibleMembers.Contains(person)));
+        }
+
         public static void ForgetGroup(object group)
         {
             if (group == null) return;
@@ -518,20 +547,19 @@ namespace IFZ.ModPack
                     if (NativeVisible(group) && ReferenceEquals(pointer, view.Pointer)) Invoke(pointer, "ShowImmediately");
                     view.PointerHidden = false; view.Pointer = null;
                 }
-                IEnumerable people = GameBridge.Member(group, "Characters") as IEnumerable;
-                if (!visible && people != null)
-                    foreach (object person in people)
+                if (visible)
+                {
+                    if (NativeVisible(group)) RestoreModels(view);
+                    view.HiddenModels.Clear();
+                }
+                if ((!visible || view.VisibleMembers != null) && members != null)
+                    foreach (object person in members)
                     {
+                        if (visible && view.VisibleMembers.Contains(person)) continue;
                         object model = GameBridge.Member(person, "View");
                         if (GameBridge.Alive(model) && PartActive(model))
                         { view.HiddenModels[model] = new WeakReference(person); SetPart(model, false); }
                     }
-                else if (visible)
-                {
-                    if (NativeVisible(group))
-                        RestoreModels(view);
-                    view.HiddenModels.Clear();
-                }
                 object vehicle = GameBridge.Member(GameBridge.Member(group, "VehicleHandler"), "Vehicle");
                 if (!visible && GameBridge.Alive(vehicle))
                 { view.Vehicle = vehicle; view.VehicleHidden = true; Invoke(vehicle, "Hide"); }
@@ -567,7 +595,7 @@ namespace IFZ.ModPack
             if (!Live() || _rendering) return true;
             object person = Parent(__instance, _characterType);
             object group = GameBridge.Member(person, "IGroup");
-            if (group == null || Visible(group)) return true;
+            if (group == null || MemberVisible(group, person)) return true;
             Observe(group).HiddenModels[__instance] = new WeakReference(person);
             return false;
         }
@@ -576,7 +604,7 @@ namespace IFZ.ModPack
         {
             if (!Live()) return;
             object group = GameBridge.Member(__instance, "IGroup");
-            if (group == null || Visible(group)) return;
+            if (group == null || MemberVisible(group, __instance)) return;
             object model = GameBridge.Member(__instance, "View");
             if (GameBridge.Alive(model))
             { Observe(group).HiddenModels[model] = new WeakReference(__instance); SetPart(model, false); }
@@ -705,7 +733,8 @@ namespace IFZ.ModPack
             Peer peer = For(owner);
             HashSet<string> visible=peer.VisibleScratch;visible.Clear();
             foreach (SightGroup group in groups)
-                if (!string.IsNullOrEmpty(group.Id) && (Shared(owner, group.Owner) || CanSee(owner, group.X, group.Z)))
+                if (!string.IsNullOrEmpty(group.Id) && (Shared(owner, group.Owner)
+                    || CanSee(owner, group.X, group.Z) && HasVisibleMember(owner, group.Id)))
                     visible.Add(group.Id);
             if (movement != null)
             {
@@ -778,6 +807,9 @@ namespace IFZ.ModPack
         }
 
         public static NetMessage FilterFor(string owner, NetMessage message)
+        { return FilterFor(owner, message, false); }
+
+        internal static NetMessage FilterFor(string owner, NetMessage message, bool skipEmptyDeltas, UnitBroadcast units = null)
         {
             if (message == null) return null;
             if (_active == null) return message.Type == NetMsg.PowerState ? null : message;
@@ -790,20 +822,21 @@ namespace IFZ.ModPack
                 case NetMsg.Roster:
                     return FilterRoster(owner, message);
                 case NetMsg.Groups:
-                    return FilterGroups(owner, message);
+                    return FilterGroups(owner, message, skipEmptyDeltas);
                 case NetMsg.Units:
-                    return FilterUnits(owner, message);
+                    return FilterUnits(owner, units ?? new UnitBroadcast(message), skipEmptyDeltas);
                 case NetMsg.Combat:
                     Peer known = For(owner);
-                    return NetCmd.EncCombat(NetCmd.DecCombat(message.Payload).FindAll(c =>
-                        c.Dead && known.Characters.Contains(c.Id) || CharacterVisible(owner, c.Id)));
+                    var hits = NetCmd.DecCombat(message.Payload).FindAll(c =>
+                        c.Dead && known.Characters.Contains(c.Id) || CharacterVisible(owner, c.Id));
+                    return skipEmptyDeltas && hits.Count == 0 ? null : NetCmd.EncCombat(hits);
                 case NetMsg.Snapshot:
                 case NetMsg.Delta:
                     return FilterMovement(owner, message);
                 case NetMsg.Wave:
                     return FilterWave(owner, message);
                 case NetMsg.Buildings:
-                    return FilterBuildings(owner, message);
+                    return FilterBuildings(owner, message, skipEmptyDeltas);
                 case NetMsg.StructureState:
                     Peer state = For(owner);
                     return NetStructureOrders.FilterFor(message, key => CanSeeStructure(owner, key),
@@ -914,9 +947,17 @@ namespace IFZ.ModPack
             return NetPick.PositionOf(structure, out x, out z) && CanSee(owner, x, z);
         }
 
+        private static bool HasVisibleMember(string owner, string groupId)
+        {
+            string[] ids = NetGroups.HostRoster(groupId);
+            if (ids == null || ids.Length == 0) return true;
+            foreach (string id in ids) if (CharacterVisible(owner, id)) return true;
+            return false;
+        }
+
         private static bool CharacterVisible(string owner, string id)
         {
-            object person = NetUnits.Find(id);
+            object person = NetGroups.HostCharacter(id) ?? NetUnits.Find(id);
             if (!GameBridge.Alive(person)) return false;
             if (Shared(owner, NetCoop.OwnerOfGroup(GameBridge.Member(person, "IGroup")))
                 || GameBridge.IsPlayer(person) && Shared(owner, NetPopulation.OwnerOf(person))) return true;
@@ -924,33 +965,106 @@ namespace IFZ.ModPack
             return p is Vector3 && CanSee(owner, ((Vector3)p).x, ((Vector3)p).z);
         }
 
-        private static NetMessage FilterUnits(string owner, NetMessage message)
+        internal sealed class UnitBroadcast
         {
-            Peer peer = For(owner);
-            List<UnitState> visible = NetCmd.DecUnits(message.Payload).FindAll(u => VisibleCharacterFor(owner, u));
-            foreach (UnitState person in visible) if (!string.IsNullOrEmpty(person.Id)) peer.Characters.Add(person.Id);
-            return NetCmd.EncUnits(visible);
+            internal readonly NetMessage Source;
+            private List<UnitState> _states;
+            internal bool Exact { get; private set; }
+
+            internal UnitBroadcast(NetMessage source) { Source = source; }
+
+            internal List<UnitState> Rows()
+            {
+                if (_states == null)
+                {
+                    var reader = new NetReader(Source.Payload);
+                    _states = NetCmd.ReadUnits(reader);
+                    Exact = !reader.HasMore();
+                }
+                return _states;
+            }
         }
 
-        private static NetMessage FilterGroups(string owner, NetMessage message)
+        private static NetMessage FilterUnits(string owner, UnitBroadcast units, bool skipEmptyDeltas)
+        {
+            Peer peer = For(owner);
+            List<UnitState> states = units.Rows();
+            var visible = new List<UnitState>(states.Count);
+            bool hasDefinition = false, changed = !units.Exact;
+            for (int i = 0; i < states.Count; i++)
+            {
+                UnitState person = states[i];
+                if (!VisibleCharacterFor(owner, person)) continue;
+                if (string.IsNullOrEmpty(person.Id)) { visible.Add(person); continue; }
+                if (string.IsNullOrEmpty(person.Info) && !peer.UnitDefinitions.Contains(person.Id))
+                {
+                    UnitState full = NetUnits.CollectFullById(person.Id);
+                    if (full != null && !string.IsNullOrEmpty(full.Info))
+                    {
+                        full.X = person.X;
+                        full.Z = person.Z;
+                        full.Owner = person.Owner;
+                        full.Soldier = person.Soldier;
+                        person = full;
+                        changed = true;
+                    }
+                }
+                if (!string.IsNullOrEmpty(person.Info))
+                {
+                    peer.UnitDefinitions.Add(person.Id);
+                    hasDefinition = true;
+                }
+                peer.Characters.Add(person.Id);
+                visible.Add(person);
+            }
+            if (skipEmptyDeltas && visible.Count == 0) return null;
+            NetMessage filtered = !changed && visible.Count == states.Count
+                ? new NetMessage(NetMsg.Units, units.Source.Payload) : NetCmd.EncUnits(visible);
+            filtered.PreferFast = units.Source.PreferFast && !hasDefinition;
+            return filtered;
+        }
+
+        private static NetMessage FilterGroups(string owner, NetMessage message, bool skipEmptyDeltas)
         {
             Peer peer = For(owner);
             var visible = new List<GroupState>();
+            bool fast = message.PreferFast;
             foreach (GroupState group in NetCmd.DecGroups(message.Payload))
             {
                 bool retired = group.Members == 0 && peer.SentGroups.Remove(group.Id);
+                if (retired) fast = false;
                 if (!VisibleGroupFor(owner, group))
                 {
                     // A retirement needs the identity, never the last hidden position.
                     if (retired) visible.Add(new GroupState { Id = group.Id, Owner = group.Owner });
                     continue;
                 }
+                if (group.Members > 0 && !Shared(owner, group.Owner) && group.CharacterIds.Length > 0)
+                {
+                    var visibleMembers = new List<string>();
+                    foreach (string id in group.CharacterIds)
+                        if (!string.IsNullOrEmpty(id) && CharacterVisible(owner, id)) visibleMembers.Add(id);
+                    if (visibleMembers.Count == 0) continue;
+                    group.CharacterIds = visibleMembers.ToArray();
+                }
                 visible.Add(group);
-                if (group.Members > 0) peer.SentGroups.Add(group.Id);
+                if (group.Members > 0)
+                {
+                    string[] previous;
+                    if (!peer.SentGroups.TryGetValue(group.Id, out previous)
+                        || !NetGroups.SameIdentities(previous, group.CharacterIds))
+                    {
+                        peer.SentGroups[group.Id] = group.CharacterIds;
+                        fast = false;
+                    }
+                }
                 if (group.CharacterIds != null) foreach (string id in group.CharacterIds)
                     if (!string.IsNullOrEmpty(id)) peer.Characters.Add(id);
             }
-            return NetCmd.EncGroups(visible);
+            if (skipEmptyDeltas && visible.Count == 0) return null;
+            NetMessage filtered = NetCmd.EncGroups(visible);
+            filtered.PreferFast = fast;
+            return filtered;
         }
 
         public static void ResetPeer(string owner)
@@ -1008,7 +1122,7 @@ namespace IFZ.ModPack
             return NetCmd.EncWave(visible);
         }
 
-        private static NetMessage FilterBuildings(string owner, NetMessage message)
+        private static NetMessage FilterBuildings(string owner, NetMessage message, bool skipEmptyDeltas)
         {
             Peer peer = For(owner);
             var kept = new List<BuildingOp>();
@@ -1044,7 +1158,7 @@ namespace IFZ.ModPack
                 }
                 kept.Add(op);
             }
-            return NetCmd.EncBuildings(kept);
+            return skipEmptyDeltas && kept.Count == 0 ? null : NetCmd.EncBuildings(kept);
         }
 
         private struct StructurePosition

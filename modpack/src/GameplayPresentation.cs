@@ -216,7 +216,9 @@ namespace IFZ.ModPack
             float now = Time.unscaledTime;
             TickDeployment(deltaTime);
             if (NetPatches.WorldAuthority)
-                GameplayWorldMarkers.Sync(CaptureWorldMarkers());
+                GameplayWorldMarkers.Sync(CaptureWorldMarkers(GameplayColonies.LocalOwner));
+            DecoyMapHud.Tick();
+            if (NetPatches.WorldAuthority && NetPatches.SessionActive) NetGameplay.TickDecoy();
             if (_tooltipRefreshedAt < 0f || now < _tooltipRefreshedAt || now - _tooltipRefreshedAt >= .5f)
             {
                 _tooltipRefreshedAt = now;
@@ -236,10 +238,10 @@ namespace IFZ.ModPack
             Action<string, string> sink = NotificationSink;
             if (sink != null)
             {
-                try { sink(title ?? "殖民地", body); return; }
+                try { sink(title ?? "基地", body); return; }
                 catch (Exception e) { ModPackLog.VerboseInfo("gameplay notice: " + e.Message); }
             }
-            ModPackHud.SetStatus((title ?? "殖民地") + "：" + body, 10f);
+            ModPackHud.SetStatus((title ?? "基地") + "：" + body, 10f);
         }
 
         public static void RecordEvent(string owner, string title, string body, float until)
@@ -282,8 +284,8 @@ namespace IFZ.ModPack
             ColonyView view;
             if (!NetPatches.WorldAuthority)
             {
-                if (owner != NetPatches.CurrentSeat) return "仅可查看自己的殖民地状态。";
-                if (_remote == null || _remoteOwner != owner) return "正在等待房主发送殖民地状态。";
+                if (owner != NetPatches.CurrentSeat) return "仅可查看自己的基地状态。";
+                if (_remote == null || _remoteOwner != owner) return "正在等待房主发送基地状态。";
                 view = _remote;
             }
             else view = CaptureColony(owner);
@@ -293,8 +295,8 @@ namespace IFZ.ModPack
             {
                 if ((_config == null || _config.Hud == null || _config.Hud.ShowSolarTerm) && !string.IsNullOrEmpty(view.Solar))
                     body += "\n" + view.Solar;
-                body += "\n寒潮修正：" + Remaining(view.ColdUntil) + "。";
-                body += "\n额外夜袭与静默催生暂缓期：" + Remaining(view.QuietUntil) + "。";
+                if (view.ColdUntil > GameBridge.Now) body += "\n寒潮" + Remaining(view.ColdUntil) + "。";
+                if (view.QuietUntil > GameBridge.Now) body += "\n额外夜袭和增援已暂停，" + Remaining(view.QuietUntil) + "。";
             }
             return body;
         }
@@ -311,56 +313,87 @@ namespace IFZ.ModPack
             bool rationing = RationingPatches.Applied;
             int level = ration == null ? 0 : ration.Level;
             float dailyFood = r.DailyFoodPerCitizen > 0f ? r.DailyFoodPerCitizen : 1f;
-            view.Sections[0] = ration == null ? "配给尚未完成首次评估，当前食物天数未知。"
-                : "口粮储备约 " + ration.Days.ToString("0.0") + " 天；评估人数 " + ration.Citizens
-                    + "。\n配给评估基准：每人每日 " + dailyFood.ToString("0.##")
-                    + " 份，合计 " + (Math.Max(1, ration.Citizens) * dailyFood).ToString("0.##")
-                    + " 份。口粮和罐头共同计入储备。";
+            view.Sections[0] = ration == null ? "尚未统计口粮和罐头能吃几天。"
+                : "按正常饭量，口粮和罐头约够吃 " + ration.Days.ToString("0.0") + " 天。"
+                    + "\n" + ration.Citizens + " 人，每人每天 " + dailyFood.ToString("0.##")
+                    + " 份，合计 " + (Math.Max(1, ration.Citizens) * dailyFood).ToString("0.##") + " 份。";
             float stockRations = GameplayColonies.Resource(owner, "res_food_rations"), stockCans = GameplayColonies.Resource(owner, "res_cans");
             if (stockRations >= 0f && stockCans >= 0f) view.Sections[0] += "\n当前口粮 " + stockRations.ToString("0.##")
                 + "，罐头 " + stockCans.ToString("0.##") + "。";
-            view.Sections[0] += "\n自动配给：" + (!rationing ? "未启用" : level == 0 ? "全额" : level == 1 ? "半额" : "紧急配给")
-                + "；配给消耗系数 " + Percent(rationing ? RationingMath.ConsumptionFactor(level, r) : 1f)
-                + "，工作效率系数 " + Percent(rationing ? RationingMath.EfficiencyFactor(level, r) : 1f)
-                + "。手动口粮法律更严格时优先采用法律。\n寒潮额外食物消耗系数 "
+            if (!rationing) view.Sections[0] += "\n自动配给未启用。";
+            else
+            {
+                if (ration != null)
+                    view.Sections[0] += "\n\n" + (level == 0 ? "正常配给" : level == 1 ? "节省配给" : "紧急配给")
+                        + "：耗粮为平时的 " + Percent(RationingMath.ConsumptionFactor(level, r))
+                        + "，工作效率为平时的 " + Percent(RationingMath.EfficiencyFactor(level, r)) + "。";
+                if (r.DaysForFullRations > Math.Max(0f, r.DaysForHalfRations))
+                    view.Sections[0] += "\n储备不足 " + r.DaysForFullRations.ToString("0.##") + " 天时，自动节省口粮。";
+                if (r.DaysForHalfRations > 0f)
+                    view.Sections[0] += "\n储备不足 " + r.DaysForHalfRations.ToString("0.##") + " 天时，改为紧急配给。";
+                view.Sections[0] += "\n补足储备后自动恢复。口粮法令更严格时，以法令为准。";
+            }
+            if (view.ColdUntil > 0f) view.Sections[0] += "\n寒潮期间耗粮再乘以 "
                 + Percent(ColonyEventDirector.ColdConsumptionFactor(GameBridge.Now)) + "。";
             float? nativeConsumption = RationingPatches.ConsumptionFor(owner);
-            view.Sections[0] += nativeConsumption.HasValue ? "\n原生当前食物消耗系数 " + Percent(nativeConsumption.Value) + "。"
-                : "\n原生食物消耗尚未读取，按法律与当前修正结算。";
+            view.Sections[0] += nativeConsumption.HasValue ? "\n当前实际耗粮为平时的 " + Percent(nativeConsumption.Value) + "。"
+                : "\n当前实际耗粮尚未确认。";
             LogisticsState.Ledger supply = LogisticsState.For(owner);
             LogisticsSection s = cfg.Logistics ?? new LogisticsSection();
-            view.Sections[1] = "供暖系统" + (LogisticsPatches.Applied ? "已启用" : "未启用") + "。\n"
-                + (supply == null ? "尚未完成供暖结算。" : "最近供暖覆盖 " + Percent(supply.Coverage)
-                    + "；累计燃料 " + supply.Fuel.ToString("0.##") + "、木材 " + supply.Wood.ToString("0.##")
-                    + "，不足 " + supply.ShortChecks + "/" + supply.Checks + " 次。")
-                + "\n当前易腐食物每日腐坏比例 " + Percent(LogisticsPatches.Applied && cfg.Weather != null && cfg.Weather.Enabled && EnvironmentModel.Valid
+            bool heating = LogisticsPatches.Applied && cfg.Weather != null && cfg.Weather.Enabled;
+            view.Sections[1] = (!heating ? "自动供暖未启用。" : (supply == null || supply.Checks == 0 ? "尚未统计供暖情况。"
+                    : "最近一次满足了 " + Percent(supply.Coverage) + " 的供暖需求。"
+                        + (supply.Coverage < .999f ? "请补充燃料或木材。" : "")
+                        + "\n累计消耗燃料 " + supply.Fuel.ToString("0.##") + "、木材 " + supply.Wood.ToString("0.##")
+                        + "。共检查 " + supply.Checks + " 次，供暖不足 " + supply.ShortChecks + " 次。")
+                    + "\n低于 " + s.HeatingStartTemperature.ToString("0.#") + "°C 时优先烧燃料，不足时再烧木材。")
+                + "\n\n易腐食物每日腐坏比例 " + Percent(heating && EnvironmentModel.Valid
                     ? LogisticsMath.SpoilageFractionPerDay(EnvironmentModel.Temperature, s) : 0f)
-                + "；累计损失 " + (supply == null ? "0" : supply.Spoiled.ToString("0.##")) + "。罐头不在腐坏清单内。";
-            FactionProgress factions = FactionControl.CaptureFor(owner);
-            var politics = new StringBuilder();
-            politics.Append(FactionPatches.Applied ? "派系已启用。" : "派系未启用。");
-            foreach (FactionProgressEntry entry in factions.Factions)
-            {
-                bool compliant = entry.ComplianceUntilDay > GameBridge.Day;
-                politics.Append("\n").Append(FactionMath.FactionName((Faction)entry.Faction)).Append("：忠诚 ").Append(Percent(entry.Loyalty))
-                    .Append("，效率 ").Append(Percent(FactionMath.EfficiencyMultiplier(entry.Loyalty, compliant, view.Rules)));
-                if (compliant) politics.Append("，强制服从还剩 ").Append(entry.ComplianceUntilDay - GameBridge.Day).Append(" 天");
-            }
-            if (factions.Factions.Count == 0) politics.Append("\n尚未完成首次派系评估。");
-            if (factions.DemandFaction != 0) politics.Append("\n待答复：").Append(FactionMath.FactionName((Faction)factions.DemandFaction))
-                .Append("，第 ").Append(factions.DemandExpiresOnDay).Append(" 天后逾期。逾期按拒绝处理。");
-            politics.Append("\n忠诚低于 ").Append(Percent(view.Rules.StrikeThreshold)).Append(" 且未被强制服从时效率为 ")
-                .Append(Percent(view.Rules.StrikeEfficiency)).Append("；士兵拒射按身份稳定判定。");
-            view.Sections[2] = politics.ToString();
-            view.Sections[3] = "寒潮工作效率系数 " + Percent(ColonyEventDirector.ColdEfficiencyFactor(GameBridge.Now)) + "。"
-                + "\n" + (DecoyControl.Active && DecoyControl.Owner == owner ? DecoyControl.StatusLine() : "本殖民地没有运作中的诱饵。")
-                + "\n地雷全局剩余额度 " + (MinefieldControl.MaxMines - MinefieldControl.Mines.Count) + " 枚。";
-            view.Markers.AddRange(CaptureWorldMarkers());
+                + "；累计损失 " + (supply == null ? "0" : supply.Spoiled.ToString("0.##")) + "。罐头不会因此腐坏。";
+            view.Sections[2] = FactionPatches.Applied ? ResidentStatus(FactionControl.CaptureFor(owner), view.Rules) : "居民诉求未启用。";
+            view.Sections[3] = (view.ColdUntil > 0f ? "寒潮期间工作效率为平时的 " + Percent(ColonyEventDirector.ColdEfficiencyFactor(GameBridge.Now)) + "。" : "当前没有寒潮。")
+                + "\n" + (DecoyControl.Active && DecoyControl.Owner == owner ? DecoyControl.StatusLine() : "本基地没有运作中的诱饵。")
+                + "\n全地图还可布设 " + (MinefieldControl.MaxMines - MinefieldControl.Mines.Count) + " 枚地雷。";
+            view.Markers.AddRange(CaptureWorldMarkers(owner));
             view.History.AddRange(EventsFor(owner));
             return view;
         }
 
-        private static List<WorldMarker> CaptureWorldMarkers()
+        private static string ResidentStatus(FactionProgress factions, FactionSection rules)
+        {
+            var politics = new StringBuilder();
+            if (factions.DemandFaction != 0)
+            {
+                var group = (Faction)factions.DemandFaction;
+                politics.Append("待答复：").Append(FactionMath.FactionName(group)).Append("需要 ")
+                    .Append(FactionMath.DemandCost(group, rules).ToString("0.##")).Append(" ").Append(FactionMath.DemandResourceName(group))
+                    .Append("。截止第 ").Append(factions.DemandExpiresOnDay).Append(" 天，逾期视为拒绝。");
+            }
+            else politics.Append("目前没有需要答复的诉求。");
+            politics.Append("\n本基地的工人、士兵和老住户各有诉求。忠诚度最低的一组会提出物资请求。\n");
+            foreach (FactionProgressEntry entry in factions.Factions)
+            {
+                bool compliant = entry.ComplianceUntilDay > GameBridge.Day;
+                politics.Append("\n").Append(FactionMath.FactionName((Faction)entry.Faction)).Append("：忠诚度 ").Append(Percent(entry.Loyalty))
+                    .Append("，工作效率 ").Append(Percent(FactionMath.EfficiencyMultiplier(entry.Loyalty, compliant, rules)));
+                if (compliant) politics.Append("，强制服从还剩 ").Append(entry.ComplianceUntilDay - GameBridge.Day).Append(" 天");
+            }
+            if (factions.Factions.Count == 0) politics.Append("\n尚未统计居民忠诚度。");
+            politics.Append("\n\n满足诉求会提高忠诚度，拒绝则降低。")
+                .Append("\n低于 ").Append(Percent(rules.StrikeThreshold)).Append(" 时，工作效率降至 ").Append(Percent(rules.StrikeEfficiency)).Append("。");
+            if (rules.SoldierRefusalChance > 0f) politics.Append("部分士兵还会拒绝开火。");
+            politics.Append("强制服从期间不受这些惩罚。")
+                .Append("\n达到 ").Append(Percent(rules.HighLoyaltyThreshold)).Append(" 时，工作效率提高 ").Append(Percent(rules.HighLoyaltyBonus)).Append("。");
+            return politics.ToString();
+        }
+
+        internal static bool DecoyVisibleTo(string observer)
+        {
+            return DecoyControl.Active && (NetVision.Shared(observer, DecoyControl.Owner)
+                || NetVision.CanSee(observer, DecoyControl.Position.x, DecoyControl.Position.z));
+        }
+
+        private static List<WorldMarker> CaptureWorldMarkers(string observer)
         {
             var markers = new List<WorldMarker>();
             foreach (Mine mine in MinefieldControl.Mines)
@@ -371,7 +404,7 @@ namespace IFZ.ModPack
                     Position = mine.Pos,
                     Remaining = Math.Max(0f, mine.ArmedAt - GameBridge.Now)
                 });
-            if (DecoyControl.Active)
+            if (DecoyVisibleTo(observer))
                 markers.Add(new WorldMarker
                 {
                     Key = "decoy",
@@ -382,6 +415,8 @@ namespace IFZ.ModPack
             for (int i = 0; i < PendingDeployments.Count; i++)
             {
                 PendingDeployment pending = PendingDeployments[i];
+                // A planned destination is not yet a device that an opponent could observe.
+                if (pending.Action == 0 && !NetVision.Shared(observer, pending.Owner)) continue;
                 int handle;
                 if (!NetHost.TryHandleOf(pending.Squad, out handle))
                     handle = NetPatches.WorldAuthority ? NetHost.HandleOf(pending.Squad)
@@ -707,7 +742,7 @@ namespace IFZ.ModPack
                         .Append("，工作效率 ").Append(Percent(InfectionControl.EfficiencyFor(health, now, infection))).Append("。");
                     if (!state.Symptomatic(now)) body.Append(" 距发病 ").Append(((state.SymptomaticAt - now) / hour).ToString("0.0")).Append(" 游戏小时。");
                     if (infection.DrugsCure) body.Append("\n治疗：发病后每 ").Append(Math.Max(0.5f, infection.DrugCheckHours).ToString("0.#"))
-                        .Append(" 游戏小时尝试消耗所属殖民地 1 份药品，严重度减少 ").Append(Percent(infection.DrugCureSeverity))
+                        .Append(" 游戏小时尝试消耗所属基地 1 份药品，严重度减少 ").Append(Percent(infection.DrugCureSeverity))
                         .Append("；下次检查还剩 ").Append((Math.Max(0f, state.NextDrugCheck - now) / hour).ToString("0.0")).Append(" 游戏小时。");
                     else body.Append("\n药品治疗未启用。");
                     body.Append(" 严重度低于 60% 时每游戏小时自然恢复概率 ").Append(Percent(infection.NaturalRecoveryChancePerHour)).Append("。");
@@ -1102,18 +1137,11 @@ namespace IFZ.ModPack
             {
                 DecoySection settings = DecoyPatches.Settings;
                 if (!DecoyPatches.CanUse(settings)) refusal = "诱饵当前不可用。";
-                else if (DecoyControl.Active)
-                {
-                    if (!ReferenceEquals(DecoyControl.Squad, target) || DecoyControl.Owner != owner) refusal = "已有其他小队正在执行诱饵任务。";
-                    else { DecoyControl.Stop("手动取消", GameBridge.Now, settings); LastActionResult = TargetName(target) + "的诱饵任务已撤销。"; }
-                }
-                else
-                {
-                    refusal = DecoyControl.TryStart(target, settings, GameBridge.Now, GameplayColonies.Resource(owner, "res_ammo"),
-                        amount => GameplayColonies.Consume(owner, "res_ammo", amount));
-                    if (refusal == null) LastActionResult = TargetName(target) + "已启用诱饵，最多持续 " + DecoyControl.HoursLeft.ToString("0.#")
-                        + " 游戏小时，每游戏小时消耗 " + settings.AmmoPerHour.ToString("0.##") + " 弹药。";
-                }
+                // Placement has its own command. A late cancellation must never start a new decoy.
+                else if (!DecoyControl.Active) refusal = "诱饵已结束，无需取消。";
+                else if (!ReferenceEquals(DecoyControl.Squad, target) || DecoyControl.Owner != owner)
+                    refusal = "已有其他小队正在执行诱饵任务。";
+                else { DecoyControl.Stop("手动取消", GameBridge.Now, settings); LastActionResult = TargetName(target) + "的诱饵任务已撤销。"; }
             }
             else refusal = "未知的小队操作。";
             FinishAction(owner, action == 1 ? "布雷结果" : "诱饵结果", refusal);
@@ -1332,7 +1360,7 @@ namespace IFZ.ModPack
         private static string ValidateDeployment(string owner, object target, byte action)
         {
             float ammo = GameplayColonies.Resource(owner, "res_ammo");
-            if (ammo < 0f) return "无法读取所属殖民地弹药，放置未执行。";
+            if (ammo < 0f) return "无法读取基地弹药库存，放置未执行。";
             if (action == 1)
             {
                 if (!MinefieldPatches.Applied) return "布雷未启用。";
@@ -1477,7 +1505,7 @@ namespace IFZ.ModPack
                 else if (BaseDamagePatches.LastRepairWaiting > 0)
                     LastActionResult = "已有 " + BaseDamagePatches.LastRepairWaiting
                         + " 处建筑正在维修。材料与劳工由原生施工系统处理。";
-                else LastActionResult = "已检查本殖民地，没有可发起维修的受损建筑。";
+                else LastActionResult = "已检查本基地，没有可发起维修的受损建筑。";
             }
             FinishAction(owner, "维修结果", refusal);
             return refusal;

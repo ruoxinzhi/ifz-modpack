@@ -215,7 +215,7 @@ namespace IFZ.ModPack
             if (d == null) return "";
             if (d.Role == RoleOff) return "单机：不开联机，正常玩。";
             // No hotkeys exist: the session opens by itself once a city is loaded.
-            if (d.Role == RoleHost) return "开房：进图后自动开好房间。新游戏独立进度，读档继续原殖民地；改房名不重置进度。";
+            if (d.Role == RoleHost) return "进图后自动开房。新游戏从头开始，读档继续原基地；改房名不重置进度。";
             return "加入：选房后自动连接并加载房主的城市；手动IP或Steam号先确认存档，无需自己选图。";
         }
 

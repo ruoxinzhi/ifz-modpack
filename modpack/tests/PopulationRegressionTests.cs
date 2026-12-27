@@ -464,6 +464,7 @@ internal static class PopulationRegressionTests
     private static void NativeCreation(Action<string, bool, string> check)
     {
         var bases = NetBases.Export();
+        var oldGuest = NetPopulation.GuestMode;
         UnityEngine.Object[] oldScenes;
         UnityEngine.Resources.All.TryGetValue(typeof(Zenject.SceneContext), out oldScenes);
         try
@@ -485,9 +486,25 @@ internal static class PopulationRegressionTests
                     && Convert.ToInt32(GameBridge.Member(adult.CharacterInfo, "Age")) == 38
                     && child != null && child.IsChild && child.TextureApplied && child.ModelScaled,
                 "只调Factory会漏掉纹理、儿童缩放及原生注册步骤");
+
+            NetPopulation.GuestMode = () => true;
+            var soldier = new UnitState { Id = "fog-soldier", Owner = "p2", Soldier = true,
+                Info = "{\"CharacterId\":\"fog-soldier\",\"Age\":31,\"IsChild\":false}" };
+            var visible = NetPopulation.SpawnMirror(soldier) as Resident;
+            check("Fog soldier: a visible remote soldier needs no disclosed headquarters or borrowed house",
+                NetPopulation.HomeOf("p2") == null && visible != null && visible.Id == "fog-soldier"
+                    && NetPopulation.AttributedOwner(visible) == "p2" && visible.HouseData.House == null
+                    && ReferenceEquals(visible, NetPopulation.SpawnMirror(soldier)),
+                "created=" + (visible != null) + " remoteHome=" + (NetPopulation.HomeOf("p2") != null));
+            var waitingChild = new UnitState { Id = "fog-child", Owner = "p2", Soldier = true,
+                Info = "{\"CharacterId\":\"fog-child\",\"Age\":5,\"IsChild\":true}" };
+            check("Fog soldier: a soldier flag cannot bypass the native child housing requirement",
+                NetPopulation.SpawnMirror(waitingChild) == null && citizens.Citizens.Count == 1,
+                "children=" + citizens.Citizens.Count);
         }
         finally
         {
+            NetPopulation.GuestMode = oldGuest;
             NetBases.Import(bases);
             if (oldScenes == null) UnityEngine.Resources.All.Remove(typeof(Zenject.SceneContext));
             else UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = oldScenes;

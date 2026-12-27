@@ -269,7 +269,7 @@ namespace IFZ.ModPack
                     _titleEscapeHook = true;
                 }
                 InjectExisting();
-                ModPackLog.Info("pause menu hook armed（殖民地与联机入口在 Esc 菜单里）");
+                ModPackLog.Info("pause menu hook armed（基地与联机入口在 Esc 菜单里）");
                 return 1;
             }
             catch (Exception e)
@@ -644,7 +644,7 @@ namespace IFZ.ModPack
                     Set(img, "raycastTarget", true);
                 }
                 int size = (int)Math.Min((width - 20f) / 7f, Math.Min(height * .6f, NativeTypography.FontSize(sourceText, 18f)));
-                object label = Text(go, "殖民地与联机", size, 0, 0, width - 20f, height - 4f, "Center");
+                object label = Text(go, "基地与联机", size, 0, 0, width - 20f, height - 4f, "Center");
                 object btn = Add(go, _buttonType);
                 if (btn == null || img == null || label == null) throw new InvalidOperationException("entry button unavailable");
                 Set(btn, "targetGraphic", img);
@@ -661,7 +661,7 @@ namespace IFZ.ModPack
                 _pendingAnchor = anchor;
                 _pendingFrames = 0;
                 SetSiblingLast(t);
-                ModPackLog.Info("pause menu button added: 殖民地与联机");
+                ModPackLog.Info("pause menu button added: 基地与联机");
                 return true;
             }
             catch (Exception e)
@@ -820,8 +820,8 @@ namespace IFZ.ModPack
                 };
                 if (DecisionPanel.ShowActions("正在连接房间，游戏菜单暂时无法显示进度。", "连接房间", actions, null, current)) return;
             }
-            const string reason = "游戏菜单尚未就绪，请稍后重新打开殖民地与联机。";
-            if (!DecisionPanel.ShowMessage(reason, "殖民地与联机", "返回", null)) NetPatches.PushNotice(reason, 6f);
+            const string reason = "游戏菜单尚未就绪，请稍后重新打开基地与联机。";
+            if (!DecisionPanel.ShowMessage(reason, "基地与联机", "返回", null)) NetPatches.PushNotice(reason, 6f);
         }
 
         public static void Open()
@@ -920,7 +920,7 @@ namespace IFZ.ModPack
                     }
                 }
 
-                Heading(panel, connecting ? "连接房间" : live ? "殖民地与联机" : "殖民地管理", 24, -245, 321, 274, 46);
+                Heading(panel, connecting ? "连接房间" : live ? "基地与联机" : "基地管理", 24, -245, 321, 274, 46);
                 _roleLabel = Text(panel, "", 14, 275, 321, 214, 32, "Right");
                 _statusLabel = Text(panel, "", 15, 0, 272, 764, 44, "Left");
                 Rule(panel, 0f, 246f, 764f);
@@ -1063,7 +1063,7 @@ namespace IFZ.ModPack
 
         private static void BuildFooter(object panel)
         {
-            _colonyButton = Button(panel, "殖民地", -228, -336, 156, 44, OpenColonyOnCurrentCanvas);
+            _colonyButton = Button(panel, "基地管理", -228, -336, 156, 44, OpenColonyOnCurrentCanvas);
             object unread;
             _messagesButton = Control(panel, "消息", -34, -336, 172, 44, 15, OpenMessagesOnCurrentCanvas, false, out unread);
             _messagesButtonLabel = unread;
@@ -1084,7 +1084,7 @@ namespace IFZ.ModPack
             ClearManagementBindings();
             _chatHistoryLabel = _chatInput = _chatSendLabel = _sendChatButton = null;
             _chatPageLabel = _chatOlderButton = _chatNewerButton = null;
-            _identityLabel = _territoryLabel = _copyButton = _switchInviteButton = _roomCodeLabel = null;
+            _identityLabel = _territoryLabel = _copyButton = _switchInviteButton = _roomCodeLabel = _pacingLabel = null;
             _displayedInvite = "";
             _tradeStatusLabel = _warStatusLabel = _eventsLabel = _objectiveLabel = null;
             _tradeDetailsLabel = _tradePageLabel = _tradePreviousButton = _tradeNextButton = null;
@@ -1324,7 +1324,7 @@ namespace IFZ.ModPack
         {
             bool hosting = IsHost();
             bool hasHq = HasLocalHeadquarters();
-            Heading(panel, "你的殖民地", 18, -174, 166, 416, 32);
+            Heading(panel, "我的基地", 18, -174, 166, 416, 32);
             Heading(panel, hosting ? "邀请好友" : "本局信息", 18, 235, 166, 294, 32);
             Rule(panel, -174, 143, 416);
             Rule(panel, 235, 143, 294);
@@ -1360,7 +1360,8 @@ namespace IFZ.ModPack
                 Text(panel, (identityCode.Length > 0 ? "身份核对码：" + identityCode + "\n" : "")
                     + "房主保存地图与联机进度", 14, 235, 108, 294, 42, "Left");
             }
-            Button(panel, "联机自检", 235, 2, 294, 40, WithClosedPanel(ShowDiag));
+            Button(panel, "联机自检", 159, 2, 142, 40, WithClosedPanel(ShowDiag));
+            Control(panel, "低延迟模式", 311, 2, 142, 40, 15, ToggleFramePacing, false, out _pacingLabel);
             _eventsLabel = Text(panel, "", 14, 235, -42, 294, 42, "TopLeft");
             _warStatusLabel = Text(panel, "", 14, 235, -112, 294, 88, "TopLeft");
             _scorePreviousButton = SmallButton(panel, "战绩上一页", 150, -184, 124, 36, delegate
@@ -1375,11 +1376,36 @@ namespace IFZ.ModPack
             RefreshRoom();
         }
 
-        private static object _contributeButton;
+        private static object _contributeButton, _pacingLabel;
+
+        private static void ToggleFramePacing()
+        {
+            if (NetFramePacing.Enabled)
+            {
+                NetFramePacing.Disable();
+                RefreshRoom();
+                return;
+            }
+            if (!NetPatches.CanUseFramePacing())
+            {
+                ShowRoomFeedback("请等双方进入同一座城市并完成同步。");
+                return;
+            }
+            Confirm("开启低延迟模式", "仅本局生效。需限帧 30 FPS 并关闭垂直同步。\n"
+                + "画面目标仍为 30 FPS，游戏目标每秒更新 120 次。CPU 负载会升高，性能不足时自动关闭。",
+                delegate
+                {
+                    if (!NetPatches.CanUseFramePacing()) { NetPatches.PushNotice("本局尚未同步，未开启低延迟模式。", 6f); return; }
+                    string reason;
+                    if (!NetFramePacing.TryEnable(out reason)) NetPatches.PushNotice(reason, 6f);
+                    RefreshRoom();
+                }, true);
+        }
 
         private static void RefreshRoom()
         {
             if (_identityLabel == null) return;
+            if (_pacingLabel != null) SetText(_pacingLabel, NetFramePacing.Enabled ? "关闭低延迟" : "开启低延迟");
             string mine = MySeat == null ? null : MySeat();
             int count = NetPeerRegistry.ActiveCount;
             string name = mine == null ? "正在分配" : UiText.Clip(EscapeRichText(NetPeerRegistry.NameOf(mine)), 9);
@@ -1696,7 +1722,7 @@ namespace IFZ.ModPack
             SmallButton(panel, "提高", 307, -23, 150, 36, TideUp == null ? null : (Action)delegate
                 { if (Run(TideUp)) RebuildPanel(); });
             if (NetPeerRegistry.UnlinkedColonies().Count > 0 && RestoreLegacyColony != null)
-                Button(panel, "交还离线殖民地", 227, -89, 310, 40, RestoreLegacyColony);
+                Button(panel, "交还离线基地", 227, -89, 310, 40, RestoreLegacyColony);
             Button(panel, "查看最近自检结果", 227, -141, 310, 40,
                 NetSelfTest.LastResult != null && !NetSelfTest.Running
                     ? WithClosedPanel(NetPatches.ShowSelfTestResult) : null);
@@ -1713,7 +1739,7 @@ namespace IFZ.ModPack
             Text(panel, NetRegions.Line(target), 14, 151, -4, 454, 68, "TopLeft");
             if (target == mine)
             {
-                Text(panel, "这是你的殖民地。", 14, 151, -60, 454, 36, "Left");
+                Text(panel, "这是你的基地。", 14, 151, -60, 454, 36, "Left");
                 return;
             }
             bool allied = NetPact.AreAllied(mine, target), fighting = NetPact.CanFight(mine, target);

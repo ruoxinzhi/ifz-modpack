@@ -29,6 +29,11 @@ internal static class NetworkLatencyRegressionTests
     {
         ParallelDirectRoutes(check);
         LanRoomUsesDirectTcp(check);
+        RelayBeforePeers(check);
+        LatencySummary(check);
+        TcpHeartbeatWithoutUnity(check);
+        EarlyTcpOrders(check);
+        LateTcpOrders(check);
         HostRelayOrderUsesMeasuredLatency(check);
         GroupDelivery(check);
         ResidentDelivery(check);
@@ -36,6 +41,356 @@ internal static class NetworkLatencyRegressionTests
         SteamSendFailure(check);
         SteamSingleChunkBurstAndCachedBridge(check);
         TransportDisplay(check);
+    }
+
+    private static void EarlyTcpOrders(Action<string, bool, string> check)
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var phase = typeof(NetSession).GetField("_phase", instance);
+        var synced = typeof(NetSession).GetProperty("WorldSynchronized");
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            using (var client = NetLink.Connect("127.0.0.1", port))
+            using (var socket = NetLink.Accepted(listener.AcceptTcpClient()))
+            using (var host = new NetSession(NetRole.Host, ModPackInfo.Version) { Diagnostic = true })
+            using (var guest = new NetSession(NetRole.Client, ModPackInfo.Version) { Diagnostic = true })
+            {
+                if (!SpinWait.SpinUntil(() => client.Connected && socket.Connected, 2000))
+                    throw new Exception("early TCP pair did not connect");
+                host.HostOn(socket, 0); guest.JoinOn(client, 0);
+                typeof(NetSession).GetField("_peerWorldReady", instance).SetValue(host, true);
+                foreach (var session in new[] { host, guest })
+                {
+                    phase.SetValue(session, NetPhase.Active);
+                    synced.SetValue(session, true);
+                }
+                int last = -1, main = Thread.CurrentThread.ManagedThreadId;
+                bool ordered = true;
+                var received = new List<int>();
+                guest.OnRoster = msg => received.Add(-1);
+                guest.OnCmdResult = msg => received.Add(new NetReader(msg.Payload).U16());
+                host.OnCommand = msg =>
+                {
+                    ushort id = new NetReader(msg.Payload).U16();
+                    ordered &= id == ++last && Thread.CurrentThread.ManagedThreadId == main;
+                    if (id != 1) return;
+                    host.PumpEarlyInput(); host.Tick(.01f); host.PumpLateInput();
+                    host.SendTo(NetCmd.EncResult(id, true, "ok"));
+                };
+                client.Send(NetCmd.EncSquadMove(77, 1, 2, 0));
+                if (!SpinWait.SpinUntil(() => socket.HasPendingMessages, 2000)) throw new Exception("missing initial order");
+                host.PumpEarlyInput();
+                check("Early input: a new TCP link needs a regular tick first", last == -1, "last=" + last);
+                host.Tick(.01f);
+                if (!SpinWait.SpinUntil(() => socket.RttMs >= 0 && socket.HasPendingMessages, 2000))
+                    throw new Exception("missing initial host heartbeat");
+                guest.Tick(.01f);
+                if (!SpinWait.SpinUntil(() => client.RttMs >= 0 && client.HasPendingMessages, 2000))
+                    throw new Exception("missing initial guest heartbeat");
+                host.Tick(.01f); guest.Tick(.01f); host.PumpLateInput(); guest.PumpLateInput();
+
+                // The TCP reader reserves before reading the payload. Frame 34 proves 33 complete orders.
+                for (ushort id = 1; id <= 34; id++) client.Send(NetCmd.EncSquadMove(77, 2, 3, id));
+                if (!SpinWait.SpinUntil(() => socket.QueuedMessageCount >= 34, 2000)) throw new Exception("short TCP burst");
+                EarlyTcpBarriers(check, host, () => last);
+                host.PumpEarlyInput(); host.PumpEarlyInput();
+                check("Early input: repeated and nested pumps share one eight-message allowance on the game thread",
+                    ordered && last == 8, "last=" + last);
+                if (last > 0 && !SpinWait.SpinUntil(() => client.HasPendingMessages, 2000)) throw new Exception("missing early reply");
+                guest.PumpEarlyInput();
+                check("Early input: a queued TCP reply reaches the guest before its next regular tick",
+                    received.Count == 1 && received[0] == 1, "received=" + received.Count);
+                host.Tick(.01f); host.PumpLateInput();
+                check("Early input: early, regular and late dispatch share the same 32-message ceiling",
+                    ordered && last == 32 && socket.HasPendingMessages, "last=" + last);
+                host.PumpEarlyInput();
+                check("Early input: a full previous frame does not starve the next one",
+                    ordered && last >= 33 && last <= 34, "last=" + last);
+
+                guest.Tick(.01f); guest.PumpLateInput();
+                socket.Send(new NetMessage(NetMsg.Roster, new byte[0]));
+                if (!SpinWait.SpinUntil(() => client.HasPendingMessages, 2000)) throw new Exception("missing roster");
+                socket.Send(NetCmd.EncResult(2, true, "ok"));
+                socket.Send(NetSession.EncSaveNotice(true));
+                socket.Send(NetMessage.Pong(0));
+                if (!SpinWait.SpinUntil(() => client.QueuedMessageCount >= 4, 2000)) throw new Exception("short reply burst");
+                guest.PumpEarlyInput();
+                bool blocked = received.Count == 1;
+                guest.Tick(.01f); guest.PumpLateInput();
+                check("Early input: a preceding roster is applied in FIFO order by the regular tick",
+                    blocked && received.Count == 3 && received[1] == -1 && received[2] == 2, "received=" + received.Count);
+                socket.Send(NetCmd.EncResult(3, true, "ok"));
+                socket.Send(NetSession.EncSaveNotice(false));
+                if (!SpinWait.SpinUntil(() => client.QueuedMessageCount >= 2, 2000)) throw new Exception("missing save reply");
+                guest.PumpEarlyInput();
+                check("Early input: an active host save holds guest receipts for a regular tick",
+                    received.Count == 3 && client.HasPendingMessages, "received=" + received.Count);
+
+                if (last == 33 && !SpinWait.SpinUntil(() => socket.HasPendingMessages, 2000))
+                    throw new Exception("missing last burst order");
+                host.Tick(.01f); host.PumpLateInput();
+                client.Send(NetCmd.EncSquadMove(77, 3, 4, 35));
+                if (!SpinWait.SpinUntil(() => socket.HasPendingMessages, 2000)) throw new Exception("missing post-hitch order");
+                host.PumpEarlyInput();
+                bool drained = last == 35 && !socket.HasPendingMessages;
+                host.Tick(NetSession.IdleTimeoutSec + 1f);
+                check("Early input: the previous frame hitch cannot expire a peer just heard from",
+                    ordered && drained && last == 35 && host.Active, "last=" + last + " drained=" + drained + " reason=" + host.Reason);
+            }
+        }
+        finally { listener.Stop(); }
+    }
+
+    private static void EarlyTcpBarriers(Action<string, bool, string> check, NetSession host, Func<int> last)
+    {
+        using (new NativeUiRectificationRegressionTests.Scope(typeof(NetPatches), typeof(Ifz.SaveHandler),
+            typeof(ZenjectExtensions.Installers.GameInitializer), typeof(ZenjectExtensions.Installers.ScenesManager)))
+        {
+            Set(typeof(NetPatches), "_session", host);
+            Set(typeof(NetPatches), "_s", new MultiplayerSection { Enabled = true });
+            Set(typeof(NetPatches), "_hosting", true);
+            Set(typeof(NetPatches), "_applied", true);
+            Set(typeof(NetPatches), "_nativeSavesInProgress", 0);
+            ZenjectExtensions.Installers.GameInitializer.IsGameStarted = true;
+            ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = false;
+            Ifz.SaveHandler.LoadingData = false;
+            var peers = (List<NetSession>)typeof(NetPatches).GetField("_hostSessions", Hidden).GetValue(null);
+            peers.Clear(); peers.Add(host);
+            var queue = (Queue<Action>)typeof(NetPatches).GetField("_mainThreadWork", Hidden).GetValue(null);
+            lock (typeof(NetPatches).GetField("MainThreadWorkGate", Hidden).GetValue(null))
+            {
+                Action[] saved = queue.ToArray();
+                queue.Clear();
+                try
+                {
+                    Set(typeof(NetPatches), "_postedWorkOpen", false);
+                    NetPatches.TickEarlyInput();
+                    Set(typeof(NetPatches), "_postedWorkOpen", true);
+                    Set(typeof(NetPatches), "_nativeSavesInProgress", 1);
+                    NetPatches.TickEarlyInput();
+                    Set(typeof(NetPatches), "_nativeSavesInProgress", 0);
+                    Ifz.SaveHandler.LoadingData = true;
+                    NetPatches.TickEarlyInput();
+                    Ifz.SaveHandler.LoadingData = false;
+                    ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = true;
+                    NetPatches.TickEarlyInput();
+                    ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = false;
+                    check("Early input: shutdown, save, load and scene switching leave TCP orders untouched",
+                        last() == 0, "last=" + last());
+                    bool ran = false;
+                    NetPatches.Post(() => ran = true);
+                    NetPatches.TickEarlyInput();
+                    check("Early input: posted main-thread cleanup precedes new commands without running early",
+                        !ran && queue.Count == 1 && last() == 0, "ran=" + ran + " last=" + last());
+                    typeof(NetPatches).GetMethod("DrainMainThreadWork", Hidden).Invoke(null, null);
+                    NetPatches.TickEarlyInput();
+                    check("Early input: a ready host resumes once the previous work is drained",
+                        ran && last() == 8, "ran=" + ran + " last=" + last());
+                }
+                finally
+                {
+                    queue.Clear();
+                    foreach (Action item in saved) queue.Enqueue(item);
+                }
+            }
+        }
+    }
+
+    private static void LateTcpOrders(Action<string, bool, string> check)
+    {
+        var queue = (Queue<Action>)typeof(NetPatches).GetField("_mainThreadWork", Hidden).GetValue(null);
+        lock (typeof(NetPatches).GetField("MainThreadWorkGate", Hidden).GetValue(null))
+        {
+            Action[] saved = queue.ToArray();
+            bool wasOpen = (bool)typeof(NetPatches).GetField("_postedWorkOpen", Hidden).GetValue(null);
+            try
+            {
+                // Like Apply, a new room gets its own live work queue after prior shutdown.
+                typeof(NetPatches).GetMethod("OpenPostedWork", Hidden).Invoke(null, null);
+                LateTcpRoom(check);
+            }
+            finally
+            {
+                queue.Clear();
+                foreach (Action item in saved) queue.Enqueue(item);
+                Set(typeof(NetPatches), "_postedWorkOpen", wasOpen);
+            }
+        }
+    }
+
+    private static void LateTcpRoom(Action<string, bool, string> check)
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var late = typeof(ModPackRunner).GetMethod("LateUpdate", instance);
+        var runner = new ModPackRunner();
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            using (new NativeUiRectificationRegressionTests.Scope(typeof(NetPatches),
+                typeof(ZenjectExtensions.Installers.GameInitializer), typeof(ZenjectExtensions.Installers.ScenesManager)))
+            using (var client = NetLink.Connect("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port))
+            using (var socket = NetLink.Accepted(listener.AcceptTcpClient()))
+            using (var host = new NetSession(NetRole.Host, ModPackInfo.Version) { Diagnostic = true })
+            {
+                if (!SpinWait.SpinUntil(() => client.Connected && socket.Connected, 1500))
+                    throw new Exception("late TCP pair did not connect");
+                host.HostOn(socket, 0);
+                typeof(NetSession).GetField("_phase", instance).SetValue(host, NetPhase.Active);
+                var synced = typeof(NetSession).GetProperty("WorldSynchronized");
+                synced.SetValue(host, true);
+                Set(typeof(NetPatches), "_session", host);
+                Set(typeof(NetPatches), "_s", new MultiplayerSection { Enabled = true });
+                Set(typeof(NetPatches), "_hosting", true);
+                Set(typeof(NetPatches), "_applied", true);
+                var peers = (List<NetSession>)typeof(NetPatches).GetField("_hostSessions", Hidden).GetValue(null);
+                peers.Clear(); peers.Add(host);
+                int commands = 0, thread = 0;
+                long received = 0;
+                host.OnCommand = msg => {
+                    commands++; thread = Thread.CurrentThread.ManagedThreadId;
+                    received = msg.ReceivedAt;
+                    host.SendTo(NetCmd.EncResult(new NetReader(msg.Payload).U16(), true, "ok"));
+                };
+                host.Tick(.01f);
+                if (!SpinWait.SpinUntil(() => socket.RttMs >= 0 && socket.HasPendingMessages, 1000))
+                    throw new Exception("initial TCP heartbeat did not complete");
+                host.Tick(.01f);
+                long start = Stopwatch.GetTimestamp();
+                client.Send(NetCmd.EncSquadMove(77, 2, 3, 9));
+                bool waiting = SpinWait.SpinUntil(() => socket.HasPendingMessages, 1000);
+                long queued = Stopwatch.GetTimestamp();
+                bool noWorkerDispatch = commands == 0;
+                ZenjectExtensions.Installers.GameInitializer.IsGameStarted = false;
+                late.Invoke(runner, null);
+                ZenjectExtensions.Installers.GameInitializer.IsGameStarted = true;
+                ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = true;
+                bool pacingBlocked = !NetPatches.CanUseFramePacing();
+                late.Invoke(runner, null);
+                ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = false;
+                synced.SetValue(host, false);
+                pacingBlocked &= !NetPatches.CanUseFramePacing();
+                late.Invoke(runner, null);
+                synced.SetValue(host, true);
+                check("Frame pacing: a host needs a synchronized player in a stable city",
+                    pacingBlocked && NetPatches.CanUseFramePacing(), "blocked=" + pacingBlocked);
+                Set(typeof(NetPatches), "_nativeSavesInProgress", 1);
+                late.Invoke(runner, null);
+                Set(typeof(NetPatches), "_nativeSavesInProgress", 0);
+                check("Late input: a TCP command waits through loading and native saves on the game thread",
+                    waiting && noWorkerDispatch && commands == 0 && socket.HasPendingMessages, "commands=" + commands);
+                late.Invoke(runner, null);
+                bool ack = SpinWait.SpinUntil(() => {
+                    while (client.TryReceive(out NetMessage reply))
+                        if (reply.Type == NetMsg.CmdResult)
+                        {
+                            var result = new NetReader(reply.Payload);
+                            return result.U16() == 9 && result.Bool() && reply.ReceivedAt >= queued;
+                        }
+                    return false;
+                }, 500);
+                check("Late input: runner confirms already queued TCP intents before the next Update",
+                    commands == 1 && thread == Thread.CurrentThread.ManagedThreadId && ack && !socket.HasPendingMessages,
+                    "commands=" + commands + " ack=" + ack);
+                check("Late input: TCP receive timestamp precedes main thread dispatch",
+                    received >= start && received <= queued, "timestamp=" + received);
+                host.Tick(.01f);
+                check("Late input: the next regular update cannot apply the order twice", commands == 1, "commands=" + commands);
+                client.Send(NetCmd.EncSquadMove(77, 3, 4, 10));
+                waiting = SpinWait.SpinUntil(() => socket.HasPendingMessages, 1000);
+                typeof(ModPackRunner).GetField("_runtimeClosed", instance).SetValue(runner, true);
+                late.Invoke(runner, null);
+                var update = typeof(ModPackRunner).GetMethod("Update", instance);
+                update.Invoke(runner, null);
+                check("Late input: shutdown skips incoming commands", waiting && commands == 1 && socket.HasPendingMessages,
+                    "commands=" + commands);
+                int beforeWorld = -1;
+                typeof(ModPackRunner).GetField("_runtimeClosed", instance).SetValue(runner, false);
+                typeof(ModPackRunner).GetField("_perfTick", instance).SetValue(runner, (Action)delegate
+                {
+                    beforeWorld = commands;
+                    // This isolated link has no live world or real room to advance.
+                    Set(typeof(NetPatches), "_applied", false);
+                });
+                update.Invoke(runner, null);
+                check("Early input: the runner dispatches before the first world tick exactly once",
+                    beforeWorld == 2 && commands == 2 && thread == Thread.CurrentThread.ManagedThreadId,
+                    "beforeWorld=" + beforeWorld + " commands=" + commands);
+            }
+        }
+        finally { listener.Stop(); }
+    }
+
+    private static void RelayBeforePeers(Action<string, bool, string> check)
+    {
+        var merge = typeof(MenuInject).GetMethod("MergeRoom", Hidden);
+        var target = typeof(MenuInject).GetMethod("TitleRoomTarget", Hidden);
+        var useCloud = typeof(NetPatches).GetMethod("ShouldUseCloudflare", Hidden);
+        foreach (bool cloudFirst in new[] { true, false })
+        {
+            var cloud = new NetLobby.Room { WorldId = "world", RoomId = "opening", Code = "ABC234",
+                SignalUrl = "wss://example.test/v1/rooms/ABC234/signal", Transport = "webrtc" };
+            var relay = new NetLobby.Room { WorldId = "world", RoomId = "opening", Code = "DEF456",
+                SteamId = "76561198000000001", Relay = "TRN234", Port = 7777, Ip = "192.168.0.7" };
+            var rows = new List<NetLobby.Room> { cloudFirst ? cloud : relay };
+            merge.Invoke(null, new object[] { rows, cloudFirst ? relay : cloud });
+            object[] args = { rows[0], null };
+            string address = (string)target.Invoke(null, args);
+            bool p2p = (bool)useCloud.Invoke(null, new object[] { rows[0], address });
+            bool cloudByCode = (bool)useCloud.Invoke(null, new object[] { rows[0], "ABC234" });
+            check("Relay route: mixed directory entry selects its server and preserves fallback " + cloudFirst,
+                rows.Count == 1 && address == "TRN234" && (string)args[1] == "服务器中转" && !p2p && cloudByCode,
+                "address=" + address + " route=" + args[1] + " cloud=" + p2p);
+        }
+    }
+
+    private static void LatencySummary(Action<string, bool, string> check)
+    {
+        var samples = new NetLatencySamples();
+        bool empty = samples.SmoothedMs < 0 && samples.Summary("测试") == "";
+        samples.Record(30);
+        samples.Record(100);
+        samples.Record(120);
+        samples.Record(40);
+        string summary = samples.Summary("测试");
+        check("Order latency: raw 100 ms boundary and peak survive smoothing",
+            empty && samples.SmoothedMs < 100 && samples.LastMs == 40 && summary.Contains("2/4")
+                && summary.Contains("120 ms"), summary);
+    }
+
+    private static void TcpHeartbeatWithoutUnity(Action<string, bool, string> check)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            using (var guest = NetLink.Connect("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port))
+            using (var host = NetLink.Accepted(listener.AcceptTcpClient()))
+            {
+                if (!SpinWait.SpinUntil(() => guest.Connected && host.Connected, 1500))
+                    throw new Exception("TCP test pair did not connect");
+                guest.Tick(1.01f);
+                bool measured = SpinWait.SpinUntil(() => guest.RttMs >= 0, 500);
+                check("TCP latency: network threads finish a heartbeat during a game frame stall",
+                    measured && host.Connected && guest.Connected, "measured=" + measured);
+                guest.OnPong(1);
+                string summary = ((INetLatency)guest).RoundTrips.Summary("往返");
+                check("TCP latency: duplicate pongs do not inflate the sample count", summary.Contains("/1"), summary);
+                guest.Send(new NetMessage(NetMsg.Command, new byte[] { 1, 2, 3 }));
+                bool received = false;
+                SpinWait.SpinUntil(() => {
+                    NetMessage message;
+                    while (host.TryReceive(out message))
+                        if (message.Type == NetMsg.Command) return received = message.Payload[2] == 3;
+                    return false;
+                }, 1000);
+                check("TCP latency: world commands still require main-thread dispatch", received, "received=" + received);
+            }
+        }
+        finally { listener.Stop(); }
     }
 
     private static void ParallelDirectRoutes(Action<string, bool, string> check)
@@ -551,11 +906,17 @@ internal static class NetworkLatencyRegressionTests
             for (int i = 0; i < 1000; i++) citizens.Citizens.Add(new PopulationRegressionTests.Resident
             { Id = "latency-load-" + i, CharacterInfo = new { CharacterId = "latency-load-" + i, Age = 30 } });
             NetUnits.CollectFull();
-            long actual = 0, unfiltered = 0; int sent = 0;
+            long actual = 0, unfiltered = 0; int sent = 0, peakPositionRows = 0;
+            var corrected = new HashSet<string>();
             for (int tick = 0; tick < 100; tick++)
             {
                 Time.unscaledTime = 30f + tick * 0.1f;
                 List<UnitState> packet = NetUnits.Collect(); sent += packet.Count;
+                if (tick >= 3)
+                {
+                    peakPositionRows = Math.Max(peakPositionRows, packet.Count);
+                    if (tick <= 56) foreach (UnitState update in packet) corrected.Add(update.Id);
+                }
                 if (packet.Count > 0) actual += NetCmd.EncUnits(packet).Payload.Length;
                 var all = new List<UnitState>();
                 for (int i = 0; i < 400; i++) all.Add(new UnitState { Id = "latency-load-" + ((tick * 400 + i) % 1000) });
@@ -564,18 +925,50 @@ internal static class NetworkLatencyRegressionTests
             check("居民带宽：千人静止十秒在保留补发时至少减少八成位置流量",
                 sent >= 2000 && actual * 5 < unfiltered,
                 "sent=" + sent + " filteredBytes=" + actual + " previousPositionBytes=" + unfiltered);
-            citizens.Citizens.Clear(); Time.unscaledTime = 42f; NetUnits.Collect();
+            check("居民带宽：首轮位置校正不挤在同帧，仍在五秒加轮询时间内覆盖全员",
+                peakPositionRows <= 100 && corrected.Count == 1000,
+                "peak=" + peakPositionRows + " corrected=" + corrected.Count);
+            var refreshes = new Dictionary<string, float>();
+            int peak = 0, refreshCount = 0;
+            bool timely = true;
+            for (int tick = 100; tick <= 315; tick++)
+            {
+                Time.unscaledTime = 30f + tick * 0.1f;
+                if (tick == 106) NetUnits.CollectFull();
+                int definitions = 0;
+                foreach (UnitState update in NetUnits.Collect())
+                {
+                    if (string.IsNullOrEmpty(update.Info)) continue;
+                    definitions++;
+                    float last;
+                    if (refreshes.TryGetValue(update.Id, out last))
+                        timely &= Time.unscaledTime - last >= 15f && Time.unscaledTime - last < 15.4f;
+                    else timely &= Time.unscaledTime <= 45.6f;
+                    refreshes[update.Id] = Time.unscaledTime;
+                }
+                peak = Math.Max(peak, definitions);
+                refreshCount += definitions;
+            }
+            check("居民带宽：两轮资料校正分散到不同帧，私人快照不重置公共刷新时钟",
+                refreshes.Count == 1000 && refreshCount == 2000 && timely && peak <= 80,
+                "people=" + refreshes.Count + " definitions=" + refreshCount + " peak=" + peak + " timely=" + timely);
+            citizens.Citizens.Clear(); Time.unscaledTime = 62f; NetUnits.Collect();
             var replacement = new PopulationRegressionTests.Resident { Id = "latency-load-0",
                 CharacterInfo = new { CharacterId = "latency-load-0", Age = 30 } };
             citizens.Citizens.Add(replacement); NetUnits.CollectFull();
             List<UnitState> recreated = NetUnits.Collect();
             check("居民同步：离开名单的旧基线被回收，同身份人物重新出现会附带创建资料",
                 recreated.Count == 1 && !string.IsNullOrEmpty(recreated[0].Info), "stale records cannot suppress recreation");
-            Time.unscaledTime = 58f;
+            Time.unscaledTime = 78f;
             replacement.CharacterInfo = new { CharacterId = "latency-load-0", Age = 31 };
             List<UnitState> definition = NetUnits.Collect();
             check("居民同步：位置不变时人物资料仍按周期刷新",
                 definition.Count == 1 && definition[0].Info.Contains("31"), "metadata refresh survives position filtering");
+            Time.unscaledTime = .1f;
+            var rewind = NetUnits.Collect();
+            check("居民带宽：时钟回退时重发一次资料，随后静止不反复刷新",
+                rewind.Count == 1 && !string.IsNullOrEmpty(rewind[0].Info) && NetUnits.Collect().Count == 0,
+                "clock rewind refreshes the correction baseline");
             NetUnits.Unbind(); Set(typeof(NetUnits), "_bound", true);
             List<UnitState> reloaded = NetUnits.Collect();
             check("居民同步：换世界后同身份人物重新发送创建资料",

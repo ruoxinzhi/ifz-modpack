@@ -7,8 +7,35 @@ namespace IFZ.ModPack
     public static class NetGameplay
     {
         private const string DecisionPrefix = "net_faction_";
+        // Only changes of site, squad or visibility warrant sending outside the ordinary countdown poll.
+        private struct DecoySite
+        {
+            private string _owner;
+            private int _handle;
+            private UnityEngine.Vector3 _position;
+
+            internal static DecoySite Current()
+            {
+                if (!DecoyControl.Active) return default(DecoySite);
+                int handle;
+                NetHost.TryHandleOf(DecoyControl.Squad, out handle);
+                return new DecoySite { _owner = DecoyControl.Owner, _handle = handle, _position = DecoyControl.Position };
+            }
+
+            internal bool Same(DecoySite other)
+            {
+                return _owner == other._owner && _handle == other._handle
+                    && _position.x == other._position.x && _position.y == other._position.y && _position.z == other._position.z;
+            }
+        }
+        private static DecoySite _lastDecoy;
         private sealed class Sent
-        { internal byte[] Payload; internal float PolledAt, SentAt; }
+        {
+            internal WeakReference Session;
+            internal DecoySite Decoy;
+            internal byte[] Payload;
+            internal float PolledAt, SentAt;
+        }
         private static readonly Dictionary<string, Sent> Last = new Dictionary<string, Sent>(StringComparer.Ordinal);
         public static Func<byte, int, byte, bool> SubmitFaction;
         private static string _displayed, _submitted, _expired;
@@ -22,9 +49,10 @@ namespace IFZ.ModPack
         {
             unchecked { _generation++; }
             _displayed = _submitted = _expired = null;
+            // Voluntary leave can reset the guest flags before this cleanup runs.
+            if (_remoteOwner != null || !NetPatches.WorldAuthority) GameplayWorldMarkers.Sync(null);
             _remoteOwner = null; _remoteFaction = null; _remoteSettings = null;
-            _factionEnabled = false; Last.Clear();
-            if (!NetPatches.WorldAuthority) GameplayWorldMarkers.Sync(null);
+            _factionEnabled = false; Last.Clear(); _lastDecoy = default(DecoySite);
             GameplayPresentation.ClearRemote();
             DecisionPanel.RemoveByIdPrefix(DecisionPrefix);
         }
@@ -52,15 +80,32 @@ namespace IFZ.ModPack
             return new NetMessage(NetMsg.GameplayState, w.Build());
         }
 
-        internal static void Send(NetSession session, string owner, bool force)
+        internal static void TickDecoy()
         {
-            if (session == null || !session.Active || string.IsNullOrEmpty(owner)) return;
+            DecoySite current = DecoySite.Current();
+            if (current.Same(_lastDecoy)) return;
+            _lastDecoy = current;
+            foreach (NetRoom.Entry entry in NetRoom.Snapshot)
+                if (entry.Session.WorldSynchronized) Deliver(entry.Session, entry.Owner, false, true, current);
+        }
+
+        internal static void Send(NetSession session, string owner, bool force)
+        { Deliver(session, owner, force, false, DecoySite.Current()); }
+
+        private static void Deliver(NetSession session, string owner, bool force, bool decoyOnly, DecoySite site)
+        {
+            if (session == null || !session.Active || session.AwaitingGuestCity || string.IsNullOrEmpty(owner)) return;
             float now = UnityEngine.Time.unscaledTime; Sent previous;
             Last.TryGetValue(owner, out previous);
-            if (!force && previous != null && now >= previous.PolledAt && now - previous.PolledAt < 1f) return;
+            if (previous != null && !ReferenceEquals(previous.Session.Target, session)) previous = null;
+            if (!GameplayPresentation.DecoyVisibleTo(owner)) site = default(DecoySite);
+            bool siteChanged = !site.Same(previous == null ? default(DecoySite) : previous.Decoy);
+            bool recentlyPolled = previous != null && now >= previous.PolledAt && now - previous.PolledAt < 1f;
+            if (!force && !siteChanged && (decoyOnly || recentlyPolled)) return;
             NetMessage message = Encode(owner);
             bool changed = previous == null || !Same(previous.Payload, message.Payload);
-            if (previous == null) Last[owner] = previous = new Sent();
+            if (previous == null) Last[owner] = previous = new Sent { Session = new WeakReference(session) };
+            previous.Decoy = site;
             previous.PolledAt = now;
             if (!force && !changed && now >= previous.SentAt && now - previous.SentAt < 5f) return;
             previous.Payload = message.Payload; previous.SentAt = now;

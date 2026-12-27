@@ -798,6 +798,7 @@ namespace IFZ.ModPack
         private int _fatalReported;
         private int _queueCount;
         private int _queueBytes;
+        private int _eventsLeft;
         private readonly ConcurrentQueue<Event> _events = new ConcurrentQueue<Event>();
         private static readonly LibDataChannelNative.OpenCallback OpenHandler = OnOpen;
         private static readonly LibDataChannelNative.ClosedCallback ClosedHandler = OnClosed;
@@ -806,6 +807,7 @@ namespace IFZ.ModPack
 
         public event Action<byte[], int> Message;
         public event Action<string> ClosedEvent;
+        internal bool Faulted { get; private set; }
 
         internal LibDataChannelDataChannel(int id)
         {
@@ -933,11 +935,17 @@ namespace IFZ.ModPack
 
         public void Tick()
         {
+            _eventsLeft = 256;
+            DrainEvents(_eventsLeft);
+        }
+
+        internal void DrainEvents(int limit)
+        {
             if (Volatile.Read(ref _disposed) != 0) return;
-            int drained = 0;
             Event value;
-            while (drained++ < 256 && _events.TryPeek(out value))
+            while (_eventsLeft > 0 && limit-- > 0 && _events.TryPeek(out value))
             {
+                _eventsLeft--;
                 if (value.Kind == EventKind.Message)
                 {
                     if (Message == null) return;
@@ -953,6 +961,7 @@ namespace IFZ.ModPack
                     if ((value.Kind == EventKind.Closed || value.Kind == EventKind.Error)
                         && Interlocked.Exchange(ref _fatalReported, 1) == 0)
                     {
+                        Faulted = value.Kind == EventKind.Error;
                         Action<string> handler = ClosedEvent;
                         if (handler != null) handler(value.Text);
                     }

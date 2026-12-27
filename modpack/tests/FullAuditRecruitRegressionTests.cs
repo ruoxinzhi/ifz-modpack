@@ -17,8 +17,30 @@ internal static class FullAuditRecruitRegressionTests
     private sealed class Structure : Building
     {
         public readonly SquadCreatorModule SquadCreatorModule = new SquadCreatorModule();
+        public readonly Draft Draft = new Draft();
         public string Owner;
+        public bool IsHq;
+        public bool IsClaimedByPlayer = true, IsDeconstructing, IsNpcStructure, IsDemolished, IsRuined;
+        public string GetId() { return "recruit-hq"; }
         public int Residents = 4, Weapons = 8, Gear = 8;
+    }
+    private sealed class Draft { public bool HasSquadCreationModule = true; }
+    private sealed class Section
+    {
+        public readonly SectionObject gameObject = new SectionObject();
+        public Structure _structure;
+        public void Disable() { gameObject.activeSelf = false; }
+        public void Enable(Structure target, bool enabled) { if (enabled) gameObject.activeSelf = true; }
+        public void ClosePanel() { gameObject.activeSelf = false; }
+    }
+    private sealed class SectionObject { public bool activeSelf = true; }
+    private sealed class Bar { public Request SquadCreationRequest; }
+    private sealed class BuildingPanel
+    {
+        public Structure _displayedStructure;
+        public readonly Section createSquadPanel = new Section();
+        public readonly Section squadRequestsQueuePanel = new Section();
+        public readonly Section skillTrainingModule = new Section();
     }
     private sealed class Request
     {
@@ -31,11 +53,13 @@ internal static class FullAuditRecruitRegressionTests
     private sealed class SquadCreatorController
     {
         public readonly List<Structure> StructuresWithSquadCreator = new List<Structure>();
-        public bool Refuse;
+        public bool Refuse, Intercept;
         public int Attempts;
         public void AddCreationRequestAtStructure(List<StaticSkillInfo> staticSkillInfos,
             ResourceID selectedWeapon, ResourceID selectedGear, Structure structure, bool duringTraining = false)
         {
+            if (Intercept && !NetRecruit.AddRequestPrefix(new object[] {
+                staticSkillInfos, selectedWeapon, selectedGear, structure, duringTraining })) return;
             Attempts++;
             if (Refuse || structure.Residents <= 0) return;
             int take = Math.Min(structure.Residents, 4);
@@ -111,12 +135,162 @@ internal static class FullAuditRecruitRegressionTests
                 result != null && mine.SquadCreatorModule.Requests.Count == 0
                     && mine.Residents == 4 && mine.Weapons == 8 && mine.Gear == 8 && native.Attempts == 3, result);
             SaveAdmission(check, native, mine);
+            RecruitmentAuthority(check, native, mine);
         }
         finally
         {
             foreach (var item in state) item.Key.SetValue(null, item.Value);
             Restore(types, oldTypes); Restore(resolved, oldResolved); Restore(times, oldTimes);
             assemblyCount.SetValue(null, oldCount);
+        }
+    }
+
+    private static void RecruitmentAuthority(Action<string, bool, string> check,
+        SquadCreatorController native, Structure headquarters)
+    {
+        FieldInfo hosting = typeof(NetPatches).GetField("_hosting", Hidden);
+        object wasHosting = hosting.GetValue(null);
+        string previousSeat = NetCoop.CurrentOwner;
+        var oldBases = NetBases.Export();
+        var liveBases = new List<NetBases.Base>(NetBases.All);
+        var panel = new BuildingPanel { _displayedStructure = headquarters };
+        panel.squadRequestsQueuePanel._structure = headquarters;
+        Action update = () => NetRecruit.RefreshPanel(panel, headquarters);
+        var bar = new Bar();
+        Func<bool> mayChangeQueue = () => NetRecruit.QueueActionPrefix(panel.squadRequestsQueuePanel, bar);
+        Func<bool> mayOpenTraining = () => NetRecruit.PanelActionPrefix(panel);
+        try
+        {
+            NetBases.Reset();
+            headquarters.IsHq = true;
+            NetBases.Base home = NetBases.Register(headquarters.GetId(), "p1", 20f, 40f, headquarters);
+            NetRecruit.OwnerOf = NetCoop.OwnerOfStructure;
+            NetRecruit.MySeat = () => "p0";
+            NetRecruit.GuestMode = () => false;
+            NetRecruit.Notify = _ => { };
+            hosting.SetValue(null, true);
+            native.Intercept = true;
+            headquarters.Residents = 4; headquarters.Weapons = headquarters.Gear = 8;
+            headquarters.SquadCreatorModule.Requests.Clear();
+            int before = native.Attempts;
+            var skills = new List<StaticSkillInfo>();
+            Action click = () => native.AddCreationRequestAtStructure(skills, ResourceID.eq_pistol,
+                ResourceID.eq_vest, headquarters, true);
+            update();
+            check("Recruit authority: foreign HQ hides creation, queue and open training choices",
+                !panel.createSquadPanel.gameObject.activeSelf && !panel.squadRequestsQueuePanel.gameObject.activeSelf
+                && !panel.skillTrainingModule.gameObject.activeSelf && !mayOpenTraining(),
+                "controls=" + panel.createSquadPanel.gameObject.activeSelf + " training=" + mayOpenTraining());
+            click();
+            check("Recruit authority: a host cannot spend another player's HQ residents or equipment",
+                native.Attempts == before && headquarters.Residents == 4 && headquarters.Weapons == 8
+                && headquarters.Gear == 8 && headquarters.SquadCreatorModule.Requests.Count == 0,
+                "attempts=" + (native.Attempts - before) + " residents=" + headquarters.Residents);
+
+            headquarters.Residents = 4; headquarters.Weapons = headquarters.Gear = 8;
+            headquarters.SquadCreatorModule.Requests.Clear();
+            before = native.Attempts;
+            string result = NetRecruit.RecruitAt(20f, 40f, "", 2, 3, null, 1);
+            check("Recruit authority: empty seats cannot queue training",
+                result != null && native.Attempts == before && headquarters.Residents == 4,
+                result ?? "accepted a missing seat");
+
+            headquarters.Residents = 4; headquarters.Weapons = headquarters.Gear = 8;
+            headquarters.SquadCreatorModule.Requests.Clear();
+            before = native.Attempts;
+            NetCoop.Enter("p1");
+            var env = new NetCmd.Env { RecruitEx = NetRecruit.RecruitAt };
+            NetMessage request = NetCmd.EncSquadRecruit(20f, 40f, "p0", 2, 3, null, 1, 17);
+            var answer = new NetReader(NetCmd.Execute(request, env).Payload);
+            answer.U16();
+            click();
+            check("Recruit authority: authenticated guest replay runs once without lending its seat to host clicks",
+                answer.Bool() && native.Attempts == before + 1 && headquarters.Residents == 0
+                && headquarters.Weapons == 4 && headquarters.Gear == 4 && headquarters.SquadCreatorModule.Requests.Count == 1,
+                "attempts=" + (native.Attempts - before));
+            NetCoop.Enter("p2");
+            before = native.Attempts;
+            request = NetCmd.EncSquadRecruit(20f, 40f, "p1", 2, 3, null, 1, 18);
+            answer = new NetReader(NetCmd.Execute(request, env).Payload);
+            answer.U16();
+            check("Recruit authority: a forged owner field cannot override the sender's actual seat",
+                !answer.Bool() && native.Attempts == before, "attempts=" + (native.Attempts - before));
+
+            home.Owner = "p0";
+            update();
+            headquarters.Residents = 4;
+            click();
+            check("Recruit authority: acquiring the HQ restores its native creation and queue controls",
+                panel.createSquadPanel.gameObject.activeSelf && panel.squadRequestsQueuePanel.gameObject.activeSelf
+                && native.Attempts == before + 1 && headquarters.Residents == 0 && mayOpenTraining(),
+                "attempts=" + (native.Attempts - before));
+            bar.SquadCreationRequest = new Request();
+            bool staleBar = mayChangeQueue();
+            bar.SquadCreationRequest = headquarters.SquadCreatorModule.Requests[0];
+            check("Recruit authority: the owner can act on a live queue entry but not a recycled one",
+                !staleBar && mayChangeQueue(), "stale=" + staleBar + " current=" + mayChangeQueue());
+            foreach (string condition in new[] { "unclaimed", "deconstructing", "npc", "ruined", "demolished" })
+            {
+                headquarters.IsClaimedByPlayer = condition != "unclaimed";
+                headquarters.IsDeconstructing = condition == "deconstructing";
+                headquarters.IsNpcStructure = condition == "npc";
+                headquarters.IsRuined = condition == "ruined";
+                headquarters.IsDemolished = condition == "demolished";
+                headquarters.Residents = 4;
+                int prior = native.Attempts;
+                update();
+                click();
+                check("Recruit authority: stale seat ownership cannot reopen training after state change: " + condition,
+                    !panel.createSquadPanel.gameObject.activeSelf && !mayOpenTraining() && !mayChangeQueue()
+                    && native.Attempts == prior && headquarters.Residents == 4, "attempts=" + (native.Attempts - prior));
+            }
+            headquarters.IsDemolished = false;
+            update();
+            home.Owner = "p1";
+            headquarters.Residents = 4;
+            before = native.Attempts;
+            click();
+            check("Recruit authority: ownership changes invalidate an already open confirm callback immediately",
+                native.Attempts == before && headquarters.Residents == 4, "attempts=" + (native.Attempts - before));
+            check("Recruit authority: a stale queue callback cannot cancel or reorder another HQ's training",
+                !mayChangeQueue() && !mayOpenTraining(), "allowed=" + mayChangeQueue());
+            hosting.SetValue(null, false);
+            int guestOrders = 0;
+            NetRecruit.GuestMode = () => true;
+            NetRecruit.CanSend = () => true;
+            NetRecruit.SendRecruitEx = (x, z, owner, weapon, gear, ids, training) => guestOrders++;
+            click();
+            check("Recruit authority: a guest cannot issue training orders to a foreign HQ",
+                native.Attempts == before && guestOrders == 0, "guest orders=" + guestOrders);
+            NetRecruit.MySeat = () => "p1";
+            click();
+            check("Recruit authority: a guest forwards its own training without mutating the local queue",
+                native.Attempts == before && guestOrders == 1 && headquarters.Residents == 4,
+                "guest orders=" + guestOrders);
+            NetBases.Fallen(home.Key, 1);
+            click();
+            check("Recruit authority: retired HQ ownership cannot authorize new orders",
+                native.Attempts == before && guestOrders == 1, "guest orders=" + guestOrders);
+            hosting.SetValue(null, true);
+            NetRecruit.GuestMode = () => false;
+            NetBases.Reset();
+            click();
+            check("Recruit authority: unassigned buildings cannot supply local multiplayer recruitment",
+                native.Attempts == before, "attempts=" + (native.Attempts - before));
+            hosting.SetValue(null, false);
+            before = native.Attempts;
+            click();
+            check("Recruit authority: single player retains native recruitment without network ownership",
+                native.Attempts == before + 1 && mayChangeQueue() && mayOpenTraining(),
+                "attempts=" + (native.Attempts - before));
+        }
+        finally
+        {
+            native.Intercept = false;
+            hosting.SetValue(null, wasHosting);
+            NetCoop.Enter(previousSeat);
+            NetBases.Import(oldBases);
+            foreach (NetBases.Base old in liveBases) NetBases.Find(old.Key).Structure = old.Structure;
         }
     }
 

@@ -2286,7 +2286,8 @@ def main():
           and "EncSquadCreate" not in patches_src,
           "no hotkey or menu path reaches SpawnSquadAt any more")
     check("Stage 59 you cannot train at someone else's barracks",
-          "if (!string.IsNullOrEmpty(owner) && actualOwner != owner)" in recruit
+          verified("Recruit authority: a host cannot spend another player's HQ residents or equipment")
+          and verified("Recruit authority: empty seats cannot queue training")
           and "这个兵营不是你的" in recruit
           and "d > 60f * 60f" in recruit,
           "ownership and reach are both checked before a request is queued")
@@ -3394,7 +3395,7 @@ def main():
           and 'GetMethod("GetHealthAmount01"' in damage_src
           and 'GetMethod("StartRepairing"' in damage_src
           and 'SetAction2(RepairActionKey, "一键维修"' not in damage_src
-          and "全城维修" in (MOD / "src" / "NativeGameplayModule.cs").read_text(encoding="utf-8")
+          and verified("Native gameplay module: structure maintenance identifies the colony-wide repair command")
           and "BaseDamagePatches.Apply(_config)" in runner
           and 'SafeTick("basedamage"' in runner
           and "BaseDamagePatches.RemoveAll()" in runner,

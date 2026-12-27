@@ -51,9 +51,14 @@ namespace IFZ.ModPack
         private static string _why = "not bound";
 
         private static readonly Dictionary<string, object> Index = new Dictionary<string, object>();
-        private static readonly Dictionary<string, float> Definitions = new Dictionary<string, float>();
+        private struct RefreshStamp
+        {
+            public float SentAt, Interval;
+        }
+        private static readonly Dictionary<string, RefreshStamp> Definitions = new Dictionary<string, RefreshStamp>();
+        private static int _definitionSlot, _positionSlot;
         private static readonly Dictionary<string, UnitState> LastSentState = new Dictionary<string, UnitState>();
-        private static readonly Dictionary<string, float> LastSentAt = new Dictionary<string, float>();
+        private static readonly Dictionary<string, RefreshStamp> LastSentAt = new Dictionary<string, RefreshStamp>();
         private static readonly Dictionary<string, object> LastSentCharacters = new Dictionary<string, object>();
         private static readonly Dictionary<string, UnitState> Pending = new Dictionary<string, UnitState>();
         private static readonly Dictionary<string, uint> AppliedFastSequences =
@@ -137,6 +142,18 @@ namespace IFZ.ModPack
             return now - last >= Math.Max(1f, interval);
         }
 
+        // Start a new phase after a state change, then retain the full interval
+        // for routine corrections so a mass stop cannot synchronise every timer.
+        private static RefreshStamp Correction(float now, float interval, bool stagger, int slots, ref int slot)
+        {
+            if (stagger)
+            {
+                interval -= slot * NetDelta.SendInterval;
+                slot = (slot + 1) % slots;
+            }
+            return new RefreshStamp { SentAt = now, Interval = interval };
+        }
+
         public static bool Bind()
         {
             _why = "";
@@ -187,7 +204,7 @@ namespace IFZ.ModPack
             _bound = false;
             ClearCombatGroups();
             Index.Clear();
-            Definitions.Clear(); Pending.Clear(); _pendingCursor = 0;
+            Definitions.Clear(); _definitionSlot = _positionSlot = 0; Pending.Clear(); _pendingCursor = 0;
             LastSentState.Clear(); LastSentAt.Clear();
             LastSentCharacters.Clear();
             AppliedFastSequences.Clear();
@@ -229,22 +246,27 @@ namespace IFZ.ModPack
             int start, take;
             NextWindow(all.Count, _cursor, MaxPerTick, out start, out take);
             _cursor = (start + take) % all.Count;
+            // A long frame can collapse many scheduled JSON refreshes into one
+            // poll. Leave excess timers due for the ring's next visit. Allow at
+            // least twice the steady-state demand even for very large rosters.
+            int corrections = Math.Max(24, (int)Math.Ceiling(2d * all.Count / (DefinitionRefreshSeconds * NetDelta.SendHz)));
             for (int i = 0; i < take; i++)
             {
                 object character = all[(start + i) % all.Count];
                 if (character == null) continue;
-                UnitState state = Describe(character);
+                UnitState state = DescribeCore(character, false, corrections > 0);
                 if (state == null) continue;
-                UnitState previous; float sentAt;
-                bool refresh = !LastSentAt.TryGetValue(state.Id, out sentAt)
-                    || now - sentAt >= PositionRefreshSeconds || now < sentAt;
+                Index[state.Id] = character;
+                UnitState previous; RefreshStamp stamp;
+                bool initial = !LastSentAt.TryGetValue(state.Id, out stamp) || now < stamp.SentAt;
+                bool refresh = initial || now - stamp.SentAt >= stamp.Interval;
                 bool hadPrevious = LastSentState.TryGetValue(state.Id, out previous);
                 bool positionChanged = hadPrevious
                     && (Math.Abs(NetFixed.FromMeters(state.X) - NetFixed.FromMeters(previous.X)) > NetDelta.MoveEpsilonCm
                     || Math.Abs(NetFixed.FromMeters(state.Z) - NetFixed.FromMeters(previous.Z)) > NetDelta.MoveEpsilonCm
                     );
-                bool definitionChanged = !hadPrevious || state.Owner != previous.Owner
-                    || state.Soldier != previous.Soldier || !string.IsNullOrEmpty(state.Info);
+                bool roleChanged = !hadPrevious || state.Owner != previous.Owner || state.Soldier != previous.Soldier;
+                bool definitionChanged = roleChanged || !string.IsNullOrEmpty(state.Info);
                 bool changed = positionChanged || definitionChanged;
                 bool stopped = !changed && hadPrevious && FastMoving.Contains(state.Id);
                 if (!changed && !refresh && !stopped) continue;
@@ -255,9 +277,15 @@ namespace IFZ.ModPack
                 else if (positionChanged) FastMoving.Add(state.Id);
                 LastSentState[state.Id] = new UnitState
                 { Id = state.Id, X = state.X, Z = state.Z, Owner = state.Owner, Soldier = state.Soldier };
-                LastSentAt[state.Id] = now;
+                LastSentAt[state.Id] = Correction(now, PositionRefreshSeconds, initial || positionChanged || stopped || roleChanged,
+                    5 * NetDelta.SendHz / 2, ref _positionSlot);
                 LastSentCharacters[state.Id] = character;
-                if (!string.IsNullOrEmpty(state.Info)) Definitions[state.Id] = now;
+                if (!string.IsNullOrEmpty(state.Info))
+                {
+                    bool first = !Definitions.TryGetValue(state.Id, out stamp) || now < stamp.SentAt;
+                    if (!first) corrections--;
+                    Definitions[state.Id] = Correction(now, DefinitionRefreshSeconds, first, 5 * NetDelta.SendHz, ref _definitionSlot);
+                }
             }
             return result;
         }
@@ -322,10 +350,39 @@ namespace IFZ.ModPack
             var seen = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < characters.Count; i++)
             {
+                // NPCs are built by GroupBuilder, never by the resident mirror factory.
+                if (!GameBridge.IsPlayer(characters[i])) continue;
                 UnitState state = Describe(characters[i], true);
                 if (state != null && seen.Add(state.Id)) result.Add(state);
             }
             return result;
+        }
+
+        public static UnitState CollectFullById(string id)
+        {
+            if (!_bound || string.IsNullOrEmpty(id)) return null;
+            object character;
+            if (!Index.TryGetValue(id, out character) || !GameBridge.Alive(character))
+            {
+                character = null;
+                List<object> all = CachedRoster(false);
+                for (int i = 0; i < all.Count; i++)
+                {
+                    object candidate = all[i];
+                    if (!GameBridge.Alive(candidate)) continue;
+                    try
+                    {
+                        if (!string.Equals(_id.GetValue(candidate, null) as string, id,
+                                           StringComparison.Ordinal)) continue;
+                        character = candidate;
+                        Index[id] = candidate;
+                        break;
+                    }
+                    catch (Exception) { }
+                }
+                if (character == null) character = NetGroups.FindCharacter(id);
+            }
+            return GameBridge.Alive(character) ? Describe(character, true) : null;
         }
 
         public static IEnumerable<NetMessage> BaselineStream()
@@ -365,7 +422,10 @@ namespace IFZ.ModPack
             catch (Exception) { return new object[0]; }
         }
 
-        private static UnitState Describe(object character, bool full = false)
+        private static UnitState Describe(object character, bool full)
+        { return DescribeCore(character, full, true); }
+
+        private static UnitState DescribeCore(object character, bool full, bool allowCorrection)
         {
             if (!GameBridge.Alive(character)) return null;
             try
@@ -375,10 +435,10 @@ namespace IFZ.ModPack
                 float x, z;
                 if (!ReadPosition(character, out x, out z)) return null;
                 string info = "";
-                float last;
+                RefreshStamp last;
                 float now = UnityEngine.Time.unscaledTime;
-                if (full || !Definitions.TryGetValue(id, out last)
-                    || ShouldRefreshDefinition(now, last, DefinitionRefreshSeconds, false))
+                if (full || !Definitions.TryGetValue(id, out last) || now < last.SentAt
+                    || allowCorrection && ShouldRefreshDefinition(now, last.SentAt, last.Interval, false))
                 {
                     object data = GameBridge.Member(character, "CharacterInfo");
                     if (data != null) info = Newtonsoft.Json.JsonConvert.SerializeObject(data, SafeCharacterJsonSettings);

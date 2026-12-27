@@ -32,6 +32,11 @@ namespace IFZ.ModPack
         public const float BaselineTimeoutSec = 120f;
         public const float WorldLoadTimeoutSec = 600f;
         private const int MaxMessagesPerTick = 32;
+        private const int InputPrefixLimit = 8;
+        private enum EarlyWindow { Inactive, Ready, Used }
+        private EarlyWindow _earlyWindow;
+        private bool _pumping;
+        private int _messagesLeft;
         private const int OutboundBytesPerTick = 192 * 1024, MaxDeferredBytes = 16 * 1024 * 1024;
         private const int MaxDeferredMessages = 4096;
         private IEnumerator<NetMessage> _baselineSource;
@@ -157,6 +162,11 @@ namespace IFZ.ModPack
         }
         public string Reason { get { return _reason; } }
         public float RttMs { get { return _link == null ? -1f : _link.RttMs; } }
+        internal NetLatencySamples RoundTrips { get { return (_link as INetLatency)?.RoundTrips; } }
+        internal NetLatencySamples OrderTimes { get; private set; }
+        internal NetLatencySamples OrderQueueTimes { get; private set; }
+        internal int ExpiredOrders;
+        internal float LastOrderMs { get { return OrderTimes == null ? -1f : OrderTimes.LastMs; } }
         public bool Active { get { return _phase == NetPhase.Active; } }
         public ulong SteamRemoteId
         {
@@ -268,6 +278,9 @@ namespace IFZ.ModPack
             _steamRemoteId = steam == null ? 0UL : steam.Remote;
             _mapFingerprint = mapFingerprint;
             _phase = NetPhase.Linking;
+            OrderTimes = new NetLatencySamples();
+            OrderQueueTimes = new NetLatencySamples();
+            ExpiredOrders = 0;
             _phaseClock = 0f;
             _reason = "";
             _peerName = "";
@@ -692,11 +705,18 @@ namespace IFZ.ModPack
         public void SendCommand(NetMessage cmd)
         {
             Send(cmd);
+            if (_role == NetRole.Client && Active && cmd != null && cmd.Type == NetMsg.Command
+                && _link is WebRtcDataChannelLink rtc) rtc.FlushPlayerInput();
         }
 
         public void SendTo(NetMessage msg)
         {
             Send(msg);
+        }
+
+        internal void SendUnits(NetVision.UnitBroadcast units)
+        {
+            Send(units.Source, units: units);
         }
 
         public bool BeginBaseline(IEnumerable<NetMessage> source)
@@ -732,19 +752,20 @@ namespace IFZ.ModPack
             Send(Msg(NetMsg.SaveNotice, new NetWriter().Bool(begin).Build()));
         }
 
-        private NetMessage PrepareOutbound(NetMessage msg)
+        private NetMessage PrepareOutbound(NetMessage msg, NetVision.UnitBroadcast units = null)
         {
             if (_role != NetRole.Host || !Active) return msg;
-            NetMessage filtered = NetVision.FilterFor(NetRoom.OwnerOf(this), msg);
-            if (filtered != null) filtered.PreferFast = msg.PreferFast;
+            NetMessage filtered = NetVision.FilterFor(NetRoom.OwnerOf(this), msg, true, units);
+            if (filtered != null && msg.Type != NetMsg.Units && msg.Type != NetMsg.Groups)
+                filtered.PreferFast = msg.PreferFast;
             return filtered;
         }
 
-        private void Send(NetMessage msg, bool scope = true)
+        private void Send(NetMessage msg, bool scope = true, NetVision.UnitBroadcast units = null)
         {
             // A loading guest discards live world data. The ordered baseline supplies it after WorldReady.
             if (msg == null || AwaitingGuestCity && !AllowedDuringLoad(msg.Type)) return;
-            if (scope) msg = PrepareOutbound(msg);
+            if (scope) msg = PrepareOutbound(msg, units);
             if (msg == null) return;
             if (_role == NetRole.Client && msg != null && msg.Type == NetMsg.WorldReady)
             { _loadingCity = false; _worldReadySent = true; _baselineReceived = WorldSynchronized = false; _baselineClock = 0f; }
@@ -830,10 +851,25 @@ namespace IFZ.ModPack
         /// <summary>Main-thread pump: handshake progress, heartbeats, message dispatch.</summary>
         public void Tick(float unscaledDt)
         {
-            if (_link == null || _phase == NetPhase.Idle || _phase == NetPhase.Dropped) return;
+            INetLink link = _link;
+            if (_pumping || link == null || _phase == NetPhase.Idle || _phase == NetPhase.Dropped) return;
+            _pumping = true;
+            try
+            {
+                if (_earlyWindow != EarlyWindow.Used) _messagesLeft = MaxMessagesPerTick;
+                _earlyWindow = EarlyWindow.Inactive;
+                TickSession(link, unscaledDt);
+                if (link is NetLink && CanPumpInput(link)) _earlyWindow = EarlyWindow.Ready;
+            }
+            finally { _pumping = false; }
+        }
 
+        private void TickSession(INetLink link, float unscaledDt)
+        {
             _phaseClock += unscaledDt;
-            _sinceLastRecv += unscaledDt;
+            // A spent slot means this frame's early drain already reset the idle
+            // clock. The preceding frame's elapsed time predates that receipt.
+            if (_messagesLeft == MaxMessagesPerTick) _sinceLastRecv += unscaledDt;
             INetTransportInfo currentTransport = _link as INetTransportInfo;
             if (currentTransport != null)
             {
@@ -849,21 +885,67 @@ namespace IFZ.ModPack
 
             if (_phase == NetPhase.Linking && _link.Connected) OnLinkUp();
 
-            INetLink link = _link;
+            if (!ReferenceEquals(_link, link)) return;
+            WebRtcDataChannelLink rtc = link as WebRtcDataChannelLink;
+            if (rtc != null) rtc.PumpIncoming();
             if (_role == NetRole.Client && link is INetReceiveProgress transport)
             {
                 int revision = transport.ReceiveRevision;
                 if (revision != _receiveRevision) _sinceLastRecv = 0f;
                 _receiveRevision = revision;
             }
-            NetMessage msg;
-            int processed = 0;
-            // A bounded queue protects memory, but draining all 1024 queued messages
-            // in one Unity frame can still turn a burst into a multi-frame hitch.
-            // Remaining frames stay queued and are serviced on following ticks.
-            while (processed < MaxMessagesPerTick && link.TryReceive(out msg))
+            DrainInbox(link, MaxMessagesPerTick, null);
+            if (!ReferenceEquals(_link, link) || _phase == NetPhase.Idle || _phase == NetPhase.Dropped) return;
+            FinishSessionTick(link, rtc, unscaledDt);
+        }
+
+        private bool CanPumpInput(INetLink link)
+        {
+            return ReferenceEquals(_link, link) && Active && WorldSynchronized && !_hostSaving && !_loadingCity
+                && _linkFailure == null && link.Connected;
+        }
+
+        // TCP has a worker-fed inbox. Open the coming Tick's budget once, before
+        // gameplay work, without driving another transport or advancing world time.
+        internal void PumpEarlyInput()
+        {
+            if (_pumping || _earlyWindow != EarlyWindow.Ready || !(_link is NetLink tcp) || !CanPumpInput(tcp)) return;
+            _pumping = true;
+            _earlyWindow = EarlyWindow.Used;
+            _messagesLeft = MaxMessagesPerTick;
+            try { DrainInbox(tcp, InputPrefixLimit, tcp); }
+            finally { _pumping = false; }
+        }
+
+        // Only consume an interactive prefix and spend what Update left this frame.
+        internal void PumpLateInput()
+        {
+            var link = _link;
+            if (_pumping || _earlyWindow == EarlyWindow.Used || _messagesLeft <= 0
+                || !(link is INetOrderedInbox inbox) || !CanPumpInput(link)) return;
+            _pumping = true;
+            try
             {
-                processed++;
+                var rtc = link as WebRtcDataChannelLink;
+                if (rtc != null) rtc.PumpIncoming(InputPrefixLimit);
+                if (CanPumpInput(link)) DrainInbox(link, InputPrefixLimit, inbox);
+                _messagesLeft = 0;
+                if (rtc != null && ReferenceEquals(_link, link) && Active && _linkFailure == null)
+                    rtc.FlushPlayerInput(InputPrefixLimit);
+            }
+            finally { _pumping = false; }
+        }
+
+        private void DrainInbox(INetLink link, int limit, INetOrderedInbox interactive)
+        {
+            NetMessage msg;
+            while (_messagesLeft > 0 && limit-- > 0)
+            {
+                if (interactive != null && (!interactive.TryPeek(out msg)
+                    || msg.Type != NetMsg.Ping && msg.Type != NetMsg.Pong
+                    && msg.Type != (_role == NetRole.Host ? NetMsg.Command : NetMsg.CmdResult))) break;
+                if (!link.TryReceive(out msg)) break;
+                _messagesLeft--;
                 _receivedReply = true;
                 _sinceLastRecv = 0f;
                 try
@@ -887,10 +969,10 @@ namespace IFZ.ModPack
                                 HandleIdentityProof(new NetReader(msg.Payload));
                             break;
                         case NetMsg.Ping:
-                            Send(NetMessage.Pong(new NetReader(msg.Payload).U16()));
+                            if (!msg.HeartbeatHandled) Send(NetMessage.Pong(new NetReader(msg.Payload).U16()));
                             break;
                         case NetMsg.Pong:
-                            _link.OnPong(new NetReader(msg.Payload).U16());
+                            if (!msg.HeartbeatHandled) _link.OnPong(new NetReader(msg.Payload).U16());
                             break;
                         case NetMsg.Bye:
                             Fail(new NetReader(msg.Payload).Text(), true);
@@ -911,8 +993,12 @@ namespace IFZ.ModPack
                 // 握手拒绝或同步回调离房后，不再处理旧连接队列里的后续消息。
                 if (!ReferenceEquals(_link, link) || _phase == NetPhase.Idle
                     || _phase == NetPhase.Dropped) return;
+                if (interactive != null && !CanPumpInput(link)) return;
             }
+        }
 
+        private void FinishSessionTick(INetLink link, WebRtcDataChannelLink rtc, float unscaledDt)
+        {
             ServiceIdentityWork();
             if (!ReferenceEquals(_link, link) || _phase == NetPhase.Idle || _phase == NetPhase.Dropped) return;
 
@@ -992,9 +1078,11 @@ namespace IFZ.ModPack
                 { Fail("world synchronization stalled"); return; }
             }
             if (_phase == NetPhase.Active) PumpOutbound();
-            if (_link != null && (_phase == NetPhase.Active || _link is WebRtcDataChannelLink
+            if (_link == null || !ReferenceEquals(_link, link)) return;
+            if (rtc != null) rtc.FinishTick(unscaledDt);
+            else if (_phase == NetPhase.Active
                 || AwaitingRoomApproval
-                || _identityWork != null && _phaseClock >= 1f)) _link.Tick(unscaledDt);
+                || _identityWork != null && _phaseClock >= 1f) link.Tick(unscaledDt);
         }
 
         private static bool AllowedDuringLoad(byte type)
@@ -1220,6 +1308,8 @@ namespace IFZ.ModPack
                 DisposeLink(link, flush);
             }
             _loadingCity = _cityOffered = false;
+            _earlyWindow = EarlyWindow.Inactive;
+            _messagesLeft = 0;
             _hostSaving = false;
             _worldReadySent = _baselineReceived = WorldSynchronized = false;
             _peerWorldReady = false; _worldLoadClock = 0f;

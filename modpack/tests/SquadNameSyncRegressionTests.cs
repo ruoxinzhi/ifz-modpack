@@ -19,6 +19,7 @@ internal static class SquadNameSyncRegressionTests
         var guest = NetOrders.GuestMode; var active = NetOrders.Active;
         var canSend = NetOrders.CanSend; var canControl = NetOrders.CanControl;
         var handleOf = NetOrders.HandleOf;
+        var previousSay = NetOrders.Say;
         string previousOwner = NetCoop.CurrentOwner;
         FieldInfo send = typeof(NetOrders).GetField("SendRename", Static);
         object oldSend = send?.GetValue(null);
@@ -70,11 +71,37 @@ internal static class SquadNameSyncRegressionTests
             bool runLocal = prefix == null || (bool)prefix.Invoke(null, new object[] { squad, "客人改名" });
             check("Squad names: the guest's native edit forwards one intent and waits for host state",
                 !runLocal && forwarded == 1 && squad.GroupName != "客人改名", "forwarded=" + forwarded);
+
+            int alerts = 0, attempts = 0;
+            NetOrders.Say = _ => alerts++;
+            NetOrders.CanControl = _ => false;
+            NetOrders.SendRename = (_, __) => attempts++;
+            var spawning = new Squad();
+            spawning.SetGroupName(null);
+            string generated = "小队 1";
+            if (NetOrders.RenamePrefix(spawning, ref generated)) spawning.SetGroupName(generated);
+            check("Squad names: native creation can name an unregistered group without sending edits or ownership alerts",
+                spawning.GroupName == "小队 1" && alerts == 0 && attempts == 0,
+                "name=" + spawning.GroupName + " alerts=" + alerts);
+            alerts = 0;
+            string existing = squad.GroupName;
+            for (int i = 0; i < 22; i++) NetOrders.RenamePrefix(squad, ref existing);
+            check("Squad names: an unchanged name never produces repeated ownership notices or orders",
+                alerts == 0 && attempts == 0, "alerts=" + alerts + " requests=" + attempts);
+            alerts = 0;
+            string different = "更改其他玩家的名字";
+            bool denied = !NetOrders.RenamePrefix(squad, ref different);
+            squad.SetGroupName(null);
+            bool unnamedDenied = !NetOrders.RenamePrefix(squad, ref different);
+            check("Squad names: even a temporarily unnamed registered foreign squad still rejects edits",
+                denied && unnamedDenied && alerts == 2 && attempts == 0,
+                "alerts=" + alerts + " requests=" + attempts);
         }
         finally
         {
             NetOrders.GuestMode = guest; NetOrders.Active = active; NetOrders.CanSend = canSend;
             NetOrders.CanControl = canControl; NetOrders.HandleOf = handleOf;
+            NetOrders.Say = previousSay;
             send?.SetValue(null, oldSend);
             NetCoop.Reset(); NetCoop.Enter(previousOwner); NetPeerRegistry.ApplyRoster(peers);
         }

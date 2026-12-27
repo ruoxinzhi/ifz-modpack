@@ -36,6 +36,7 @@ internal static class GameplayPresentationRegressionTests
         SquadFacts(check);
         ActionOutcomes(check);
         SquadDeployment(check);
+        DecoyMapHudRegressionTests.Run(check);
         RepairOutcomes(check);
         EventDelivery(check);
         OutcomeNotifications(check);
@@ -137,6 +138,33 @@ internal static class GameplayPresentationRegressionTests
             body.Contains("22%") && body.Contains("25") && body.Contains("弹药")
                 && body.Contains("30%") && body.Contains("27.3%") && body.Contains("12%")
                 && !body.Contains("见底") && !body.Contains("搬走") && !body.Contains("不出墙"), body);
+        string compliant = FactionControl.DemandBody(Faction.Soldiers, 0.22f, new FactionSection(), 10, 12);
+        string recovered = FactionControl.DemandBody(Faction.Soldiers, 0.30f, new FactionSection(), 10, 10);
+        check("UI gameplay faction: protected or recovered soldiers are not warned about an active refusal risk",
+            compliant.Contains("不会拒绝开火") && !compliant.Contains("27.3%") && compliant.Contains("2 天")
+                && recovered.Contains("不会拒绝开火") && !recovered.Contains("24.5%"), compliant + " / " + recovered);
+        using (new NativeUiRectificationRegressionTests.Scope(typeof(FactionPatches), typeof(FactionControl), typeof(RationingPatches), typeof(RationingState)))
+        {
+            typeof(FactionPatches).GetField("_applied", All).SetValue(null, false);
+            string disabled = GameplayPresentation.ColonySection("ui-test-base", 2);
+            check("UI gameplay faction: disabled resident requests do not imply active penalties",
+                disabled.Contains("未启用") && !disabled.Contains("效率") && !disabled.Contains("拒射"), disabled);
+            var settings = new FactionSection { StrikeThreshold = .43f, StrikeEfficiency = .65f, HighLoyaltyThreshold = .85f };
+            typeof(FactionPatches).GetField("_applied", All).SetValue(null, true);
+            typeof(FactionPatches).GetField("_s", All).SetValue(null, settings);
+            FactionControl.OnDayFor("ui-test-base", 1, settings);
+            string residents = GameplayPresentation.ColonySection("ui-test-base", 2);
+            check("UI gameplay faction: household status explains whose requests matter and shows configured effects",
+                residents.Contains("本基地") && residents.Contains("工人") && residents.Contains("士兵") && residents.Contains("老住户")
+                    && residents.Contains("43%") && residents.Contains("65%") && residents.Contains("85%")
+                    && residents.Contains("拒绝开火") && !residents.Contains("派系"), residents);
+            typeof(RationingPatches).GetField("_applied", All).SetValue(null, true);
+            RationingState.ApplyRemote("ui-test-base", 2, 1.5f, 12, 3);
+            string food = GameplayPresentation.ColonySection("ui-test-base", 0);
+            check("UI gameplay food: an emergency ration reports the real consumption and work tradeoff",
+                food.Contains("1.5 天") && food.Contains("紧急配给") && food.Contains("40%") && food.Contains("75%")
+                    && food.Contains("不足 3 天") && food.Contains("不足 6 天"), food);
+        }
     }
 
     private static void PersonDetails(Action<string, bool, string> check)
@@ -1042,7 +1070,7 @@ internal static class GameplayPresentationRegressionTests
                 new Vector3(-50f, 0f, 50f)) as string;
             int mineState = Convert.ToInt32(Call(presentation, "DeploymentState", cancelSquad));
             int otherState = Convert.ToInt32(Call(presentation, "DeploymentState", otherSquad));
-            var deploymentMarkers = Call(presentation, "CaptureWorldMarkers") as IEnumerable;
+            var deploymentMarkers = Call(presentation, "CaptureWorldMarkers", "p0") as IEnumerable;
             int pendingMarkerCount = 0;
             if (deploymentMarkers != null)
                 foreach (GameplayPresentation.WorldMarker marker in deploymentMarkers)
@@ -1085,8 +1113,36 @@ internal static class GameplayPresentationRegressionTests
             string baitQueue = Call(presentation, "ExecuteSquadPlacement", "p0", baitSquad, (byte)0, baitSite) as string;
             Gameplay.Units.Orders.MoveOrder baitMove = baitSquad.OrdersHandlers.LastOrder;
             bool baitNotEarly = !DecoyControl.Active;
-            baitSquad.StubPos = baitSite;
-            Call(presentation, "Tick", 0.1f);
+            var ownRoute = (GameplayPresentation.ColonyView)Call(presentation, "CaptureColony", "p0");
+            var foreignRoute = (GameplayPresentation.ColonyView)Call(presentation, "CaptureColony", "p3");
+            check("UI gameplay deployment: another player's future decoy site stays private even on visible ground",
+                ownRoute.Markers.Exists(m => m.Kind == GameplayPresentation.DecoyDeploymentMarker)
+                && !foreignRoute.Markers.Exists(m => m.Kind == GameplayPresentation.DecoyDeploymentMarker)
+                && foreignRoute.Markers.Exists(m => m.Kind == GameplayPresentation.MineMarker),
+                "own=" + ownRoute.Markers.Count + " other=" + foreignRoute.Markers.Count);
+            using (var observer = new NetSession(NetRole.Host, "decoy-arrival") { Diagnostic = true })
+            {
+                var link = new ConnectionJourneyRegressionTests.Link();
+                observer.HostOn(link, 0);
+                typeof(NetSession).GetField("_phase", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(observer, NetPhase.Active);
+                typeof(NetSession).GetProperty("WorldSynchronized").SetValue(observer, true);
+                NetRoom.Add("p3", observer);
+                NetCoop.BindSquad(NetHost.HandleOf(baitSquad), "p0");
+                worldHost.SetValue(null, true);
+                try
+                {
+                    NetGameplay.Send(observer, "p3", true);
+                    link.Sent.Clear();
+                    baitSquad.StubPos = baitSite;
+                    Call(presentation, "Tick", 0.1f);
+                    var arrived = link.Sent.Find(m => m.Type == NetMsg.GameplayState);
+                    check("UI gameplay deployment: a travelling squad's arrival sends the observer its exact updated map on that frame",
+                        arrived != null && arrived.Payload.SequenceEqual(NetGameplay.Encode("p3").Payload)
+                        && link.Sent.Count(m => m.Type == NetMsg.GameplayState) == 1,
+                        "packets=" + link.Sent.Count);
+                }
+                finally { worldHost.SetValue(null, false); NetRoom.Remove("p3"); }
+            }
             check("UI gameplay deployment: decoy activation waits for the selected squad to reach its site",
                 baitQueue == null && baitMove != null && baitMove.Target.x == baitSite.x && baitMove.Target.z == baitSite.z
                     && baitNotEarly && DecoyControl.Active && DecoyControl.Position.x == baitSite.x
@@ -1153,6 +1209,25 @@ internal static class GameplayPresentationRegressionTests
             typeof(NetPatches).GetField("_session", All).SetValue(null, null);
             typeof(NetPatches).GetField("_guestRecovery", All).SetValue(null, false);
             typeof(NetPatches).GetField("_mySeat", All).SetValue(null, "p0");
+            int baitHandle = NetHost.HandleOf(baitSquad);
+            try
+            {
+                NetCoop.BindSquad(baitHandle, "p0");
+                NetCoop.Enter("p0");
+                cfg.Decoy.CooldownHours = 0f;
+                var env = (NetCmd.Env)Call(typeof(NetPatches), "BuildEnv", false);
+                var before = stockroom.Container.GetResourceQuantity(Gameplay.GameResources.ResourceID.res_ammo);
+                var first = new NetReader(NetCmd.Execute(NetCmd.EncGameplayAction(0, baitHandle, 331), env).Payload);
+                bool cancelled = first.U16() == 331 && first.Bool() && !DecoyControl.Active;
+                var repeat = new NetReader(NetCmd.Execute(NetCmd.EncGameplayAction(0, baitHandle, 332), env).Payload);
+                bool rejected = repeat.U16() == 332 && !repeat.Bool() && !string.IsNullOrEmpty(repeat.Text());
+                var after = stockroom.Container.GetResourceQuantity(Gameplay.GameResources.ResourceID.res_ammo);
+                check("UI gameplay deployment: a repeated cancel cannot restart a decoy or charge more ammunition",
+                    cancelled && rejected && !DecoyControl.Active && before >= cfg.Decoy.AmmoPerHour && after == before,
+                    "cancelled=" + cancelled + " rejected=" + rejected + " active=" + DecoyControl.Active
+                    + " ammo=" + before + " -> " + after);
+            }
+            finally { NetHost.ForgetGroup(baitSquad); }
             var timeoutSquad = new Gameplay.Units.Group { Id = "timeout-deployment", StubPos = Vector3.zero };
             int timeoutStops = 0;
             stopField.SetValue(null, new System.Func<object, string>(delegate(object target)

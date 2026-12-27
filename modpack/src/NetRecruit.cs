@@ -47,13 +47,13 @@ namespace IFZ.ModPack
         private static PropertyInfo _skillIdOf;        // StaticSkillInfo.SkillId
         private static object _squadsConfig;           // cached ScriptableObject
         private static int _hooks;
+        [ThreadStatic] private static object _replayStructure;
 
         /// <summary>Which owner the barracks must belong to. Set by the facade.</summary>
         public static Func<object, string> OwnerOf;
         /// <summary>Called with the finished Group so the guest's corps can take it.</summary>
         public static Action<object, string> OnSquadReady;
-        /// <summary>True while this machine is a guest in a live session. Hosts and
-        /// single-player never see the intercept.</summary>
+        /// <summary>True while this machine is a guest in a live session.</summary>
         public static Func<bool> GuestMode;
         /// <summary>Sends a recruit order to the host: x, z, owner, weapon, gear, skills.</summary>
         public static Action<float, float, string, int, int, int[]> SendRecruit;
@@ -170,6 +170,12 @@ namespace IFZ.ModPack
                             .GetMethod("CreatedPostfix", BindingFlags.Public | BindingFlags.Static)));
                     applied++;
                 }
+                Type panel = ReflectionUtil.FindType("UI.InfoPanels.NewStructurePanelInfo");
+                Type queue = ReflectionUtil.FindType("UI.InfoPanels.NestedUIElements.SquadRequestsQueuePanel");
+                applied += PatchClick(panel, "HandleCreateSquadClicked", nameof(PanelActionPrefix));
+                applied += PatchClick(panel, "HandleSquadCreationConfirmClicked", nameof(PanelActionPrefix));
+                applied += PatchClick(queue, "HandleBarClicked", nameof(QueueActionPrefix));
+                applied += PatchClick(queue, "HandleBarDeleteClicked", nameof(QueueActionPrefix));
             }
             catch (Exception e) { ModPackLog.Warn("recruit patch failed: " + e.Message); }
             _hooks = applied;
@@ -177,6 +183,14 @@ namespace IFZ.ModPack
             ModPackLog.Info("recruit layer armed | hooks=" + applied
                             + "（原生兵营按钮接管 + 完工归属，无快捷键）");
             return applied;
+        }
+
+        private static int PatchClick(Type panel, string method, string prefix)
+        {
+            MethodInfo click = panel?.GetMethod(method, BindingFlags.Instance | BindingFlags.NonPublic);
+            if (click == null) return 0;
+            Harmony.Patch(click, new HarmonyMethod(typeof(NetRecruit).GetMethod(prefix)), null);
+            return 1;
         }
 
         public static void RemoveAll()
@@ -191,7 +205,7 @@ namespace IFZ.ModPack
         /// <summary>
         /// Prefix on SquadCreatorController.AddCreationRequestAtStructure.
         ///
-        /// A native save blocks training. Otherwise host and single player return true.
+        /// A native save blocks training. Single player retains the vanilla path.
         /// Guest: the barracks, the workers and the weapons all live in the host's world,
         /// so the same order travels there and this side queues nothing. The player
         /// pressed the game's own button, which is the whole point - no hotkey to learn.
@@ -204,17 +218,22 @@ namespace IFZ.ModPack
             {
                 if (GameplayPersistence.NativeSaveInProgress)
                 { Say("房主正在存档，暂时不能开始训练。"); return false; }
-                if (GuestMode == null || !GuestMode()) return true;
-                if (CanSend != null && !CanSend())
+                bool guest = GuestMode != null && GuestMode();
+                if (!guest && !NetPatches.Hosting) return true;
+                if (guest && CanSend != null && !CanSend())
                 { Say("联机世界尚未就绪，训练没有发出，请等待同步或重连。"); return false; }
                 if (__args == null || __args.Length < 4)
                 { Say("训练参数尚未就绪，请重新打开自己的兵营。"); return false; }
                 object structure = __args[3];
-                if (structure == null) { Say("请先选择自己的兵营。"); return false; }
+                if (!GameBridge.Alive(structure)) { Say("请先选择自己的兵营。"); return false; }
 
-                string owner = OwnerOf == null ? null : OwnerOf(structure);
-                string mine = MySeat == null ? null : MySeat();
-                if (owner == null || mine == null || owner != mine)
+                // Only the synchronous, authenticated RecruitAt call can borrow the
+                // sender's seat. NetCoop.CurrentOwner alone has a non-host idle default.
+                bool replay = !guest && ReferenceEquals(_replayStructure, structure);
+                if (replay) _replayStructure = null;
+                string owner = TrainingOwner(structure);
+                string mine = replay ? NetCoop.CurrentOwner : MySeat == null ? null : MySeat();
+                if (string.IsNullOrEmpty(owner) || owner != mine)
                 {
                     // The fallback path hands over the first barracks in the world, which is
                     // normally the host's. Training there would spend the host's workers
@@ -222,6 +241,7 @@ namespace IFZ.ModPack
                     Say("这个兵营不是你的，训练要在自己的兵营里");
                     return false;
                 }
+                if (!guest) return true;
 
                 float x, z;
                 if (!PositionOf(structure, out x, out z))
@@ -255,6 +275,78 @@ namespace IFZ.ModPack
                 Say("联机招兵出错：" + e.Message);
                 return false;
             }
+        }
+
+        private static string TrainingOwner(object structure)
+        {
+            if (!GameBridge.Alive(structure) || OwnerOf == null) return null;
+            string owner = OwnerOf(structure);
+            if (string.IsNullOrEmpty(owner)) return null;
+            // The ownership index can outlive a native claim or demolition.
+            if (Equals(GameBridge.Member(structure, "IsClaimedByPlayer"), false)
+                || Equals(GameBridge.Member(structure, "IsNpcStructure"), true)
+                || Equals(GameBridge.Member(structure, "IsDeconstructing"), true)
+                || Equals(GameBridge.Member(structure, "IsRuined"), true)
+                || GameBridge.IsDemolishedOrRubble(structure)) return null;
+            if (Equals(GameBridge.Member(structure, "IsHq"), true))
+            {
+                NetBases.Base home = NetBases.Of(owner);
+                if (home == null || home.Key != NetHeadquarters.Key(structure)) return null;
+            }
+            return owner;
+        }
+
+        private static bool LocalTrainingAllowed(object structure)
+        {
+            string owner = TrainingOwner(structure);
+            return owner != null && MySeat != null && owner == MySeat();
+        }
+
+        public static bool PanelActionPrefix(object __instance)
+        {
+            if (!NetPatches.Hosting && (GuestMode == null || !GuestMode())) return true;
+            object structure = GameBridge.Member(__instance, "_displayedStructure");
+            return !Equals(GameBridge.Member(__instance, "IsPanelClose"), true)
+                && LocalTrainingAllowed(structure);
+        }
+
+        public static bool QueueActionPrefix(object __instance, object __0)
+        {
+            if (!NetPatches.Hosting && (GuestMode == null || !GuestMode())) return true;
+            if (GameplayPersistence.NativeSaveInProgress) return false;
+            object structure = GameBridge.Member(__instance, "_structure");
+            if (!LocalTrainingAllowed(structure)) return false;
+            // Production bars are pooled. Their previous request may already have
+            // completed or belong to a different building when the click runs.
+            object request = GameBridge.Member(__0, "SquadCreationRequest");
+            object module = GameBridge.Member(structure, "SquadCreatorModule");
+            IList queue = GameBridge.Member(module, "Requests") as IList;
+            return request != null && queue != null && queue.Contains(request);
+        }
+
+        internal static void RefreshPanel(object panel, object structure)
+        {
+            if (!NetPatches.Hosting && (GuestMode == null || !GuestMode())) return;
+            if (!ReferenceEquals(GameBridge.Member(panel, "_displayedStructure"), structure)
+                || !Equals(GameBridge.Member(GameBridge.Member(structure, "Draft"), "HasSquadCreationModule"), true)) return;
+            bool allowed = LocalTrainingAllowed(structure);
+            SetModule(GameBridge.Member(panel, "createSquadPanel"), structure, allowed, false);
+            SetModule(GameBridge.Member(panel, "squadRequestsQueuePanel"), structure, allowed, false);
+            if (!allowed) SetModule(GameBridge.Member(panel, "skillTrainingModule"), structure, false, true);
+        }
+
+        // Use the native lifecycle, including queue event unsubscription. Re-enabling
+        // every refresh would repeatedly subscribe the queue to its building.
+        private static void SetModule(object module, object structure, bool show, bool training)
+        {
+            object active = GameBridge.Member(GameBridge.Member(module, "gameObject"), "activeSelf");
+            if (!(active is bool) || (bool)active == show) return;
+            try
+            {
+                string method = show ? "Enable" : training ? "ClosePanel" : "Disable";
+                module.GetType().GetMethod(method).Invoke(module, show ? new object[] { structure, true } : null);
+            }
+            catch (Exception e) { ModPackLog.Warn("recruit panel: " + (e.InnerException ?? e).Message); }
         }
 
         private static int ArgInt(object boxed, int fallback)
@@ -317,8 +409,8 @@ namespace IFZ.ModPack
             if (_addRequest == null) return "招兵接口未就绪";
             object structure = FindBarracksNear(x, z);
             if (structure == null) return "这附近没有兵营（要先盖一个带训练模块的建筑）";
-            string actualOwner = OwnerOf == null ? null : OwnerOf(structure);
-            if (!string.IsNullOrEmpty(owner) && actualOwner != owner)
+            string actualOwner = TrainingOwner(structure);
+            if (string.IsNullOrEmpty(owner) || actualOwner != owner)
                 return "这个兵营不是你的";
 
             object module = _moduleField.GetValue(structure);
@@ -336,7 +428,10 @@ namespace IFZ.ModPack
                 object[] args = BuildRequestArgs(_addRequestParams, skillList, selectedWeapon,
                                                  selectedGear, structure, duringTraining, out problem);
                 if (args == null) return "招兵接口参数对不上：" + problem;
-                _addRequest.Invoke(Controller(), args);
+                object controller = Controller();
+                _replayStructure = structure;
+                try { _addRequest.Invoke(controller, args); }
+                finally { _replayStructure = null; }
 
                 int after = CountRequests(module);
                 if (after <= queued)

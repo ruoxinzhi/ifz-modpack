@@ -27,6 +27,8 @@ internal static class FullAuditGuestAuthorityRegressionTests
             NetRoom.Reset(); NetPeerRegistry.Reset(); NetPact.Reset(); NetChat.Reset(); NetCoop.Reset(); NetBases.Reset();
             NetPeerRegistry.StartHost("authority-host", "authority-host-key"); NetCoop.EnsureWorldId();
             Set(typeof(NetPatches), "_hosting", true); Set(typeof(NetPatches), "_roomId", "authority-room");
+            // This fixture skips the host startup that clears the previous room's outstanding notices.
+            Set(typeof(NetPatches), "_nativeSavesInProgress", 0);
             Set(typeof(NetPatches), "_s", new MultiplayerSection { PlayerName = "authority-host" });
             SignedHandshake.PrepareNativeWorld();
             Session = new NetSession(NetRole.Host, ModPackInfo.Version) { Diagnostic = true };
@@ -65,6 +67,37 @@ internal static class FullAuditGuestAuthorityRegressionTests
 
     internal static void Run(Action<string, bool, string> check)
     {
+        using (var fixture = new Fixture())
+        {
+            fixture.Synchronize();
+            Set(typeof(NetPatches), "_syncSeeded", true);
+            Set(typeof(NetPatches), "_syncUrgent", false);
+            bool peace = !NetPact.TruceBetween(fixture.Owner, "p0");
+            var decision = NetCmd.EncTruceSeat("p0", peace, 37);
+            decision.ReceivedAt = System.Diagnostics.Stopwatch.GetTimestamp() - System.Diagnostics.Stopwatch.Frequency / 5;
+            bool? changed = fixture.Send(decision);
+            var sent = fixture.Link.Sent;
+            int ack = sent.FindIndex(m => m.Type == NetMsg.CmdResult);
+            int roster = sent.FindIndex(m => m.Type == NetMsg.Roster);
+            check("Order boundary: a committed decision replies before its own roster blocks late input",
+                changed == true && NetPact.TruceBetween(fixture.Owner, "p0") == peace
+                    && ack >= 0 && roster > ack && new NetReader(sent[ack].Payload).U16() == 37
+                    && sent.FindAll(m => m.Type == NetMsg.CmdResult).Count == 1,
+                "ack=" + ack + " roster=" + roster + " accepted=" + changed);
+            bool urgentGuest = (bool)typeof(NetPatches).GetField("_syncUrgent", Hidden).GetValue(null);
+            Set(typeof(NetPatches), "_syncUrgent", false);
+            string error = (string)Call("RunLocal", NetCmd.EncTruceSeat(fixture.Owner, !peace, 38), "p0");
+            bool urgentHost = (bool)typeof(NetPatches).GetField("_syncUrgent", Hidden).GetValue(null);
+            check("Order boundary: diplomacy does not trigger an accelerated citywide building scan",
+                changed == true && error == null && !urgentGuest && !urgentHost,
+                "guest=" + urgentGuest + " host=" + urgentHost + " error=" + error);
+            fixture.Send(NetCmd.EncTruceSeat("p0", peace, 39));
+            string page = NetDiag.Page(true);
+            NetRoom.Remove(fixture.Owner);
+            check("Order boundary: host reports only timed commands on live seats, excluding detached seats",
+                page.Contains("房主等候处理") && page.Contains("1/1 次") && !NetDiag.Page(true).Contains("房主等候处理"),
+                "queue=" + page.Contains("房主等候处理"));
+        }
         using (var fixture = new Fixture())
         {
             bool? early = fixture.Send(NetCmd.EncAlliance(NetCmd.OfferAlliance, "p0", 1));
@@ -116,6 +149,32 @@ internal static class FullAuditGuestAuthorityRegressionTests
             check("Guest authority: changing Gift direction cannot withdraw another player's resources",
                 theft == false && GameBridge.ResourceQuantity("res_food_rations") == 50f
                     && NetCoop.Holdings(fixture.Owner, "res_food_rations") == 20f, "ack=" + theft);
+            bool loading = Ifz.SaveHandler.LoadingData;
+            bool switching = ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching;
+            int saves = (int)typeof(NetPatches).GetField("_nativeSavesInProgress", Hidden).GetValue(null);
+            try
+            {
+                ushort request = 20;
+                foreach (string stage in new[] { "load", "switch", "save" })
+                {
+                    Ifz.SaveHandler.LoadingData = stage == "load";
+                    ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = stage == "switch";
+                    Set(typeof(NetPatches), "_nativeSavesInProgress", stage == "save" ? 1 : 0);
+                    bool? ack = fixture.Send(NetCmd.EncGift("res_food_rations", 1f, false, request));
+                    NetMessage reply = fixture.Link.Sent.FindLast(m => m.Type == NetMsg.CmdResult);
+                    check("Order boundary: " + stage + " rejects guest transfers without changing stock",
+                        ack == false && new NetReader(reply.Payload).U16() == request
+                            && GameBridge.ResourceQuantity("res_food_rations") == 50f
+                            && NetCoop.Holdings(fixture.Owner, "res_food_rations") == 20f, "ack=" + ack);
+                    request++;
+                }
+            }
+            finally
+            {
+                Ifz.SaveHandler.LoadingData = loading;
+                ZenjectExtensions.Installers.ScenesManager.IsSceneSwitching = switching;
+                Set(typeof(NetPatches), "_nativeSavesInProgress", saves);
+            }
             bool? gift = fixture.Send(NetCmd.EncGift("res_food_rations", 10f, false, 11));
             check("Guest authority: a guest may still give its own resources to the host",
                 gift == true && GameBridge.ResourceQuantity("res_food_rations") == 60f

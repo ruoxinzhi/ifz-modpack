@@ -7,7 +7,7 @@ using IFZ.ModPack;
 
 internal static class WebRtcDataChannelRegressionTests
 {
-    private sealed class FakeChannel : IWebRtcDataChannel
+    private sealed class FakeChannel : IWebRtcDataChannel, IWebRtcDataChannelPump
     {
         public readonly List<byte[]> Sent = new List<byte[]>();
         public int MaxMessageSize { get; set; } = 1024;
@@ -27,6 +27,8 @@ internal static class WebRtcDataChannelRegressionTests
         public bool ThrowSend;
         public bool Closed;
         public Action SendObserved;
+        public int Pumps;
+        public byte[] OnNextPump;
         public event Action<byte[], int> Message;
         public event Action<string> ClosedEvent;
 
@@ -43,6 +45,14 @@ internal static class WebRtcDataChannelRegressionTests
 
         public void Push(byte[] chunk)
         { if (Message != null) Message(chunk, chunk.Length); }
+
+        public void Tick()
+        {
+            Pumps++;
+            byte[] packet = OnNextPump;
+            OnNextPump = null;
+            if (packet != null) Push(packet);
+        }
 
         public void Drop(string reason)
         {
@@ -70,9 +80,130 @@ internal static class WebRtcDataChannelRegressionTests
         MalformedAndBudgetFailures(check);
         BackpressureAndTransportMetadata(check);
         GracefulByeDelivery(check);
+        SessionDrainsClosedChannel(check);
+        ClosedTailHonorsBudget(check);
+        ClosedTailDoesNotOverrunInbox(check);
+        ClosedTailCanBeAborted(check);
         CloseAfterFlushDisposeRace(check);
         NativeCallbackCanReenterDuringSend(check);
         SessionPumpsHandshake(check);
+        NoExtraFrameForNetworkDispatch(check);
+        LateOrderDispatch(check);
+    }
+
+    private static void LateOrderDispatch(Action<string, bool, string> check)
+    {
+        const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+        var a = new FakeChannel(); var b = new FakeChannel();
+        using (var guestLink = new WebRtcDataChannelLink(a, "host", 0x93UL))
+        using (var hostLink = new WebRtcDataChannelLink(b, "host", 0x93UL))
+        using (var host = new NetSession(NetRole.Host, ModPackInfo.Version) { Diagnostic = true })
+        using (var guest = new NetSession(NetRole.Client, ModPackInfo.Version) { Diagnostic = true })
+        {
+            host.HostOn(hostLink, 0); guest.JoinOn(guestLink, 0);
+            foreach (var s in new[] { host, guest })
+            {
+                typeof(NetSession).GetField("_phase", hidden).SetValue(s, NetPhase.Active);
+                typeof(NetSession).GetProperty("WorldSynchronized").SetValue(s, true);
+            }
+            typeof(NetSession).GetField("_worldReadySent", hidden).SetValue(guest, true);
+            int applied = 0, orders = 0, receipts = 0;
+            guest.ApplyPendingWorld = dt => { applied++; return true; };
+            host.OnCommand = m => { orders++; host.SendTo(NetCmd.EncResult(1, true, "ok")); };
+            guest.OnCmdResult = m => receipts++;
+            guest.Tick(.01f); host.Tick(.01f);
+            guest.SendCommand(NetCmd.EncSquadMove(77, 2, 3, 1));
+            b.OnNextPump = a.Sent[0];
+            host.PumpLateInput();
+            if (b.Sent.Count > 0) a.OnNextPump = b.Sent[0];
+            guest.PumpLateInput();
+            check("Late input: WebRTC command and receipt finish before the next Update without reapplying the world",
+                orders == 1 && receipts == 1 && applied == 1, "orders=" + orders + " receipts=" + receipts + " world=" + applied);
+            guest.Tick(.01f); host.Tick(.01f);
+            int before = receipts;
+            b.Sent.Clear();
+            host.SendSaveNotice(true);
+            host.SendTo(NetCmd.EncResult(2, true, "after save"));
+            host.Tick(.01f);
+            foreach (var packet in b.Sent) a.Push(packet);
+            guest.PumpLateInput();
+            bool held = receipts == before && applied == 2;
+            guest.Tick(.01f);
+            check("Late input: a save notice remains a FIFO barrier to a later receipt",
+                held && receipts == before + 1 && applied == 3, "held=" + held + " receipts=" + receipts);
+            a.Sent.Clear();
+            for (int i = 0; i < 32; ++i) guest.SendCommand(NetCmd.EncSquadMove(77, 2, 3, (ushort)(i + 10)));
+            foreach (var packet in a.Sent) b.Push(packet);
+            int sentBefore = b.Sent.Count;
+            int beforeOrders = orders;
+            host.Tick(.01f);
+            guest.Tick(.01f); guest.SendCommand(NetCmd.EncSquadMove(77, 2, 3, 56));
+            b.OnNextPump = a.Sent[a.Sent.Count - 1];
+            host.PumpLateInput();
+            bool bounded = orders == beforeOrders + 32 && b.Sent.Count == sentBefore + 32;
+            host.Tick(.01f);
+            check("Late input: a full 32-message update defers overflow, with no second write allowance",
+                bounded && orders == beforeOrders + 33 && b.Sent.Count == sentBefore + 33,
+                "bounded=" + bounded + " received=" + (orders - beforeOrders));
+        }
+    }
+
+    private static void NoExtraFrameForNetworkDispatch(Action<string, bool, string> check)
+    {
+        var wire = new FakeChannel();
+        var peer = new FakeChannel();
+        using (var link = new WebRtcDataChannelLink(wire, "host", 0x91UL))
+        using (var other = new WebRtcDataChannelLink(peer, "host", 0x91UL))
+        using (var host = new NetSession(NetRole.Host, "1.4.2") { Diagnostic = true })
+        {
+            other.Tick(1.01f);
+            check("WebRTC latency: a due ping leaves in the same pump",
+                peer.Sent.Count == 1 && peer.Sent[0][WebRtcDataChannelLink.ChunkHeader] == NetMsg.Ping,
+                "sent=" + peer.Sent.Count);
+            other.Tick(.01f);
+            host.HostOn(link, 0);
+            wire.OnNextPump = peer.Sent[0];
+            host.Tick(.01f);
+            check("WebRTC latency: a received ping is answered before the next frame",
+                wire.Pumps == 1 && wire.Sent.Count == 1 && wire.Sent[0][WebRtcDataChannelLink.ChunkHeader] == NetMsg.Pong,
+                "pumps=" + wire.Pumps + " sent=" + wire.Sent.Count);
+        }
+
+        var guestWire = new FakeChannel();
+        var hostWire = new FakeChannel();
+        using (var guestLink = new WebRtcDataChannelLink(guestWire, "host", 0x92UL))
+        using (var hostLink = new WebRtcDataChannelLink(hostWire, "host", 0x92UL))
+        using (var host = new NetSession(NetRole.Host, "1.4.2") { Diagnostic = true })
+        using (var guest = new NetSession(NetRole.Client, "1.4.2") { Diagnostic = true })
+        {
+            host.HostOn(hostLink, 0);
+            guest.JoinOn(guestLink, 0);
+            // Isolate live traffic from identity setup; the packet path itself is real.
+            var phase = typeof(NetSession).GetField("_phase", BindingFlags.NonPublic | BindingFlags.Instance);
+            phase.SetValue(host, NetPhase.Active);
+            phase.SetValue(guest, NetPhase.Active);
+            int commands = 0, receipts = 0;
+            host.OnCommand = cmd => { commands++; host.SendTo(new NetMessage(NetMsg.CmdResult, cmd.Payload)); };
+            guest.OnCmdResult = msg => { if (msg.Payload[0] == 42) receipts++; };
+            guest.SendCommand(new NetMessage(NetMsg.Command, new byte[] { 42 }));
+            check("WebRTC latency: a player order after Update can leave before the next game frame",
+                guestWire.Sent.Count == 1 && guestWire.Pumps == 0, "sent=" + guestWire.Sent.Count);
+            guest.Tick(.02f);
+            hostWire.OnNextPump = guestWire.Sent[0];
+            host.Tick(.02f);
+            if (hostWire.Sent.Count > 0) guestWire.OnNextPump = hostWire.Sent[0];
+            guest.Tick(.02f);
+            check("WebRTC latency: command and receipt dispatch on their first respective receive frames",
+                commands == 1 && receipts == 1 && hostWire.Pumps == 1 && guestWire.Pumps == 2,
+                "commands=" + commands + " receipts=" + receipts);
+            guestWire.Sent.Clear();
+            for (int i = 0; i < 36; i++) guest.SendCommand(new NetMessage(NetMsg.Command, new byte[] { 43 }));
+            check("WebRTC latency: immediate player orders share the existing per-frame send budget",
+                guestWire.Sent.Count == 32 && guestLink.PendingFrameCount == 4, "sent=" + guestWire.Sent.Count);
+            guest.Tick(.01f);
+            check("WebRTC latency: overflow after immediate orders drains once next frame",
+                guestWire.Sent.Count == 36 && guestLink.PendingFrameCount == 0, "sent=" + guestWire.Sent.Count);
+        }
     }
 
     private static void FastChannelContract(Action<string, bool, string> check)
@@ -151,6 +282,28 @@ internal static class WebRtcDataChannelRegressionTests
             separated && delivered && ordered && stamped,
             "separated=" + separated + " delivered=" + delivered
                 + " reliable=" + ordered + " stamped=" + stamped);
+        bool independentUnderReliableBackpressure = false;
+        if (constructor != null && preferFast != null)
+        {
+            var blockedReliable = new FakeChannel { MaxMessageSize = 1024, BufferedAmount = 512 * 1024 };
+            var availableFast = new FakeChannel { MaxMessageSize = 1024 };
+            using (var sender = (WebRtcDataChannelLink)constructor.Invoke(
+                new object[] { blockedReliable, availableFast, "host", 0x47UL }))
+            {
+                bool commandQueued = sender.TrySend(new NetMessage(NetMsg.Chat, new byte[] { 9 }));
+                var live = new NetMessage(NetMsg.Groups, new byte[] { 1, 2, 3 }) { PreferFast = true };
+                bool liveQueued = sender.TrySend(live);
+                sender.Tick(.01f);
+                independentUnderReliableBackpressure = commandQueued && liveQueued
+                    && blockedReliable.Sent.Count == 0 && availableFast.Sent.Count == 1 && sender.Connected;
+                blockedReliable.BufferedAmount = 0;
+                sender.Tick(.01f);
+                independentUnderReliableBackpressure &= blockedReliable.Sent.Count == 1;
+            }
+        }
+        check("WebRTC fast channel: reliable backpressure does not stall fresh fast state",
+            independentUnderReliableBackpressure,
+            "independent=" + independentUnderReliableBackpressure);
         bool lossIndependent = false;
         if (constructor != null && preferFast != null)
         {
@@ -524,6 +677,132 @@ internal static class WebRtcDataChannelRegressionTests
                 sent == 1 && received && message.Type == NetMsg.Bye
                     && Encoding.UTF8.GetString(message.Payload) == "closing",
                 "sent=" + sent + " type=" + (received ? message.Type.ToString() : "none"));
+        }
+    }
+
+    private static void SessionDrainsClosedChannel(Action<string, bool, string> check)
+    {
+        var outbound = new FakeChannel();
+        var inbound = new FakeChannel();
+        using (var sender = new WebRtcDataChannelLink(outbound, "host", 0x81UL))
+        using (var receiver = new WebRtcDataChannelLink(inbound, "host", 0x81UL))
+        using (var guest = new NetSession(NetRole.Client, ModPackInfo.Version) { Diagnostic = true })
+        {
+            guest.JoinOn(receiver, 0);
+            typeof(NetSession).GetField("_phase", BindingFlags.Instance | BindingFlags.NonPublic)
+                .SetValue(guest, NetPhase.Active);
+            int receipts = 0, drops = 0, left = 0;
+            bool ordered = true;
+            string reason = "";
+            receiver.OnDropped += _ => drops++;
+            guest.OnCmdResult = msg =>
+            {
+                var reader = new NetReader(msg.Payload);
+                receipts++;
+                ordered &= reader.U16() == receipts && reader.Bool() && left == 0;
+            };
+            guest.OnPeerLeft = text => { left++; reason = text; };
+            for (ushort i = 1; i <= 33; i++) sender.Send(NetCmd.EncResult(i, true, "done"));
+            sender.Send(new NetMessage(NetMsg.Bye, new NetWriter().Text("finished").Build()));
+            sender.Tick(.01f);
+            sender.Tick(.01f);
+            foreach (byte[] packet in outbound.Sent) inbound.Push(packet);
+            inbound.Drop("native data channel closed");
+            bool signalled = drops == 1 && !receiver.Connected && receiver.HasPendingMessages
+                && !receiver.TrySend(NetMessage.Ping(4));
+            guest.Tick(.01f);
+            guest.PumpLateInput();
+            bool bounded = guest.Active && receipts == 32 && left == 0;
+            guest.Tick(.01f);
+            guest.Tick(.01f);
+            check("WebRTC close: pending receipts drain within the session budget before graceful Bye",
+                signalled && bounded && ordered && receipts == 33 && left == 1 && drops == 1
+                    && reason == "peer left: finished" && guest.Phase == NetPhase.Dropped,
+                "signalled=" + signalled + " bounded=" + bounded + " receipts=" + receipts
+                    + " left=" + left + " drops=" + drops + " reason=" + reason);
+        }
+    }
+
+    private static void ClosedTailHonorsBudget(Action<string, bool, string> check)
+    {
+        var channel = new FakeChannel { MaxMessageSize = 256 };
+        using (var link = new WebRtcDataChannelLink(channel, "host", 0x82UL))
+        {
+            int drops = 0;
+            link.OnDropped += _ => drops++;
+            byte[] head = new byte[256 - WebRtcDataChannelLink.ChunkHeader];
+            head[0] = NetMsg.Snapshot;
+            for (ushort i = 0; i < 256; i++)
+                channel.Push(WebRtcDataChannelLink.BuildTestChunk(1, i, 257, 0x82UL, head));
+            link.Tick(.01f);
+            channel.Push(WebRtcDataChannelLink.BuildTestChunk(1, 256, 257, 0x82UL, new byte[] { 99 }));
+            // An unfinished second frame must neither be exposed nor keep the link alive.
+            channel.Push(WebRtcDataChannelLink.BuildTestChunk(2, 0, 2, 0x82UL, head));
+            channel.Drop("native data channel closed");
+            channel.Push(WebRtcDataChannelLink.BuildTestChunk(2, 1, 2, 0x82UL, new byte[] { 100 }));
+            link.PumpIncoming(8);
+            NetMessage message;
+            bool held = link.ReceiveRevision == 256 && !link.TryReceive(out message)
+                && link.HasPendingMessages && drops == 1;
+            link.Tick(.01f);
+            bool complete = link.TryReceive(out message) && message.Type == NetMsg.Snapshot
+                && message.Payload.Length == 256 * head.Length && message.Payload[message.Payload.Length - 1] == 99;
+            check("WebRTC close: reassembly survives EOF without extra fragment budget or post-close input",
+                held && complete && !link.HasPendingMessages && !link.TryReceive(out message) && drops == 1,
+                "held=" + held + " complete=" + complete + " revision=" + link.ReceiveRevision + " drops=" + drops);
+        }
+    }
+
+    private static void ClosedTailDoesNotOverrunInbox(Action<string, bool, string> check)
+    {
+        var channel = new FakeChannel();
+        using (var link = new WebRtcDataChannelLink(channel, "host", 0x85UL))
+        {
+            for (int i = 0; i < 1280; i++)
+                channel.Push(WebRtcDataChannelLink.BuildTestChunk(1, 0, 1, 0x85UL,
+                    new byte[] { NetMsg.CmdResult, (byte)(i >> 8), (byte)i }));
+            channel.Drop("native data channel closed");
+            int received = 0;
+            bool ordered = true;
+            for (int frame = 0; frame < 40; frame++)
+            {
+                link.Tick(.01f);
+                NetMessage m;
+                for (int n = 0; n < 32 && link.TryReceive(out m); n++)
+                {
+                    ordered &= ((m.Payload[0] << 8) | m.Payload[1]) == received;
+                    received++;
+                }
+            }
+            check("WebRTC close: a bounded consumer drains a tail larger than the decoded inbox",
+                ordered && received == 1280 && !link.HasPendingMessages, "received=" + received);
+        }
+    }
+
+    private static void ClosedTailCanBeAborted(Action<string, bool, string> check)
+    {
+        foreach (string failure in new[] { "Abort", "Dispose", "wrong epoch" })
+        {
+            var channel = new FakeChannel();
+            using (var link = new WebRtcDataChannelLink(channel, "host", 0x83UL))
+            {
+                int drops = 0;
+                link.OnDropped += _ => drops++;
+                byte[] packet = WebRtcDataChannelLink.BuildTestChunk(1, 0, 1, 0x83UL, new byte[] { NetMsg.Chat });
+                channel.Push(packet);
+                link.Tick(.01f);
+                channel.Push(packet);
+                if (failure == "wrong epoch")
+                    channel.Push(WebRtcDataChannelLink.BuildTestChunk(2, 0, 1, 0x84UL, new byte[] { NetMsg.Bye }));
+                channel.Drop("native data channel closed");
+                if (failure == "Dispose") link.Dispose();
+                else if (failure == "Abort") link.Abort("ICE failed");
+                link.Tick(.01f);
+                NetMessage message;
+                check("WebRTC close: " + failure + " invalidates both stages of the receive tail",
+                    drops == 1 && !link.HasPendingMessages && !link.TryReceive(out message),
+                    "drops=" + drops + " pending=" + link.HasPendingMessages);
+            }
         }
     }
 

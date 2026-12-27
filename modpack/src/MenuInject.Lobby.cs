@@ -171,7 +171,7 @@ namespace IFZ.ModPack
             LobbyButton("TitleLobby.Host.Load", parent, "读取存档", 212, -94, 404, 58,
                 delegate { StartHostFromTitle(true); }, size: 21);
             LobbyText("TitleLobby.Host.NewNote", parent, "选择城市，建立独立进度。", 16, -212, -145, 380, 32, "Center", true);
-            LobbyText("TitleLobby.Host.LoadNote", parent, "用已有存档继续这座殖民地。", 16, 212, -145, 380, 32, "Center", true);
+            LobbyText("TitleLobby.Host.LoadNote", parent, "加载存档，继续经营原来的基地。", 16, 212, -145, 380, 32, "Center", true);
             LobbyText("TitleLobby.Host.RoomSize", parent, "进图后开放房间  ·  最多 " + NetPeerRegistry.MaxPeers + " 人",
                 16, 0, -189, ContentWidth, 32, quiet: true);
             RefreshHostPort();
@@ -290,13 +290,13 @@ namespace IFZ.ModPack
 
         private static string TitleRoomTarget(NetLobby.Room room, out string route)
         {
+            if (room.HasRelay && NetMenuConfig.IsRelayCode(room.Relay))
+            { route = "服务器中转"; return room.Relay; }
             if (room.IsCloudflare && NetLobby.ValidCode(room.Code)
                 && CloudflareSignalingClient.IsValidSignalEndpoint(room.SignalUrl))
             { route = "Cloudflare P2P"; return room.Code; }
             if (room.HasSteam && SteamBridge.Available && NetMenuConfig.IsSteamId(room.SteamId))
             { route = "Steam"; return room.SteamId; }
-            if (room.HasRelay && NetMenuConfig.IsRelayCode(room.Relay))
-            { route = "服务器中转"; return room.Relay; }
             if (NetMenuConfig.RemoteIp(room.Ip) && NetMenuConfig.ValidPort(room.Port))
             { route = "IP 直连"; return room.Ip; }
             route = "暂无连接入口";

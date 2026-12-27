@@ -115,7 +115,7 @@ namespace IFZ.ModPack
             {
                 NetPeer old = OfLocked(owner), current = OfLocked(recipient);
                 if (old == null || owner == "p0" || old.Active || owner == recipient)
-                    return "该殖民地正在使用或不可交还，请重新选择。";
+                    return "该基地正在使用或不可交还，请重新选择。";
                 if (current == null || recipient == "p0" || !current.Active
                     || current.AuthVersion != 1 || !NetIdentity.IsPublicKey(current.PublicKey))
                     return "接收玩家已离房或身份不可用，请重新选择。";
@@ -182,7 +182,7 @@ namespace IFZ.ModPack
                         int slot = ParseSlot(owner);
                         if (slot < 0 || !owners.Add(owner)) continue;
                         if (Seats.Count >= MaxHistoricalPeers) throw new InvalidDataException("too many saved colony owners");
-                        Seats.Add(new NetPeer { Owner = owner, Name = "已保存殖民地", Key = "" });
+                        Seats.Add(new NetPeer { Owner = owner, Name = "已保存的基地", Key = "" });
                         _nextSlot = Math.Max(_nextSlot, slot + 1);
                     }
             }

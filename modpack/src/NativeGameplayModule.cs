@@ -36,6 +36,8 @@ namespace IFZ.ModPack
         public static Action OpenColony, Repair;
         public static Func<object, bool> CanControl;
         public static Func<bool> CanSubmit;
+        internal static Func<object, bool> ShowStructureModule;
+        internal static Action<object, object> RefreshStructurePanel;
 
         public static int Apply()
         {
@@ -94,7 +96,28 @@ namespace IFZ.ModPack
             var module = new Module { Target = target, Squad = squad };
             _modules.Add(panel, module);
             Panels.Add(new WeakReference(panel));
-            Build(panel, module);
+            UpdatePanel(panel, module);
+        }
+
+        private static void UpdatePanel(object panel, Module module)
+        {
+            // A claim or a seat snapshot can arrive after PreparePanel. Keep the binding, not the controls.
+            if (!module.Squad)
+            {
+                RefreshStructurePanel?.Invoke(panel, module.Target);
+                if (!Allowed(module))
+                {
+                    module.BuildAttempts = 0;
+                    if (module.Flow != null)
+                    {
+                        ReleaseControls(module);
+                        NativeGameplayUi.Rebuild(panel, GameBridge.Member(panel, "gameObject"));
+                    }
+                    return;
+                }
+            }
+            if (module.Flow == null) Build(panel, module);
+            else Refresh(panel, module);
         }
 
         private static void Build(object panel, Module module)
@@ -122,13 +145,13 @@ namespace IFZ.ModPack
                 }
                 else
                 {
-                    module.Summary = module.Flow.Label("殖民地状态与维护", 14, 20f);
+                    module.Summary = module.Flow.Label("我的基地", 14, 20f);
                     object row = module.Flow.Row(30f);
-                    module.First = module.Flow.Button(row, "殖民地", delegate
+                    module.First = module.Flow.Button(row, "基地管理", delegate
                     {
-                        if (Current(panel, module) && OpenColony != null) OpenColony();
+                        if (Current(panel, module) && Allowed(module) && OpenColony != null) OpenColony();
                     });
-                    module.Second = module.Flow.Button(row, "全城维修", () => Submit(panel, module, "repair"));
+                    module.Second = module.Flow.Button(row, "维修全基地", () => Submit(panel, module, "repair"));
                 }
                 Refresh(panel, module, true);
                 NativeGameplayUi.Rebuild(panel, module.Flow.Root);
@@ -153,7 +176,10 @@ namespace IFZ.ModPack
         { return Bound(panel, module) && Open(panel); }
 
         private static bool Allowed(Module module)
-        { return CanControl != null && CanControl(module.Target); }
+        {
+            Func<object, bool> check = module.Squad ? CanControl : ShowStructureModule;
+            return check != null && check(module.Target);
+        }
 
         private static bool Ready()
         { return CanSubmit != null && CanSubmit() && !DecisionPanel.InputBlocked; }
@@ -226,7 +252,7 @@ namespace IFZ.ModPack
                 facts = (GameBridge.Member(module.Target, "GroupName") as string ?? "当前小队")
                     + "\n布雷：" + MinefieldControl.CostAmmo.ToString("0.#", CultureInfo.InvariantCulture)
                     + "发弹药，布防" + MinefieldControl.ArmSeconds.ToString("0.#", CultureInfo.InvariantCulture) + "秒。";
-            if (!Allowed(module)) facts += "\n只读：当前对象不归你控制。";
+            if (!Allowed(module)) facts += "\n无法下达命令：这支小队不属于你的基地。";
             else if (!Ready()) facts += "\n等待同步或当前操作结束。";
             return facts;
         }
@@ -243,7 +269,7 @@ namespace IFZ.ModPack
                 string summary;
                 object rect = GameBridge.Member(GameBridge.Member(module.Flow.Root, "transform"), "rect");
                 float width = NativeTypography.Number(GameBridge.Member(rect, "width")) - 20f;
-                if (!allowed) summary = "只读：当前对象不归你控制。";
+                if (!allowed) summary = "无法操作：这不是你基地的小队。";
                 else if (!ready)
                 {
                     string name = GameBridge.Member(module.Target, "GroupName") as string;
@@ -308,12 +334,18 @@ namespace IFZ.ModPack
             }
             else
             {
-                string summary = !allowed ? "只读：当前对象不归你控制。" : !ready ? "等待同步或当前操作结束。" : "殖民地状态与维护";
+                string summary = !ready ? "正在同步，请稍后再试。" : "我的基地";
                 if (summary != module.LastSummary)
                 { NativeSkin.Set(module.Summary, "text", summary); module.LastSummary = summary; }
-                NativeButtonState.SetEnabled(module.First, OpenColony != null && !DecisionPanel.InputBlocked);
+                NativeButtonState.SetEnabled(module.First, allowed && OpenColony != null && !DecisionPanel.InputBlocked);
                 NativeButtonState.SetEnabled(module.Second, allowed && ready && Repair != null);
             }
+        }
+
+        private static void ReleaseControls(Module module)
+        {
+            if (module.Flow != null) module.Flow.Dispose();
+            module.Flow = null; module.Summary = module.First = module.Second = null;
         }
 
         public static void PanelClosedPostfix(object __instance)
@@ -324,8 +356,8 @@ namespace IFZ.ModPack
                 NativeGameplayPlacement.Cancel();
             module.Retired = true;
             _modules.Remove(__instance);
-            if (module.Flow != null) module.Flow.Dispose();
-            module.Flow = null; module.Target = module.Summary = module.First = module.Second = null;
+            ReleaseControls(module);
+            module.Target = null;
             // Tick walks this list backwards. Other destroyed panels still need their own cleanup.
             Panels.RemoveAll(reference => ReferenceEquals(reference.Target, __instance));
         }
@@ -344,7 +376,7 @@ namespace IFZ.ModPack
                 if (!_modules.TryGetValue(panel, out module)) { Panels.RemoveAt(i); continue; }
                 if (!Bound(panel, module)) { PanelClosedPostfix(panel); continue; }
                 if (!Open(panel)) continue;
-                try { Build(panel, module); Refresh(panel, module); }
+                try { UpdatePanel(panel, module); }
                 catch (Exception e) { ModPackLog.VerboseInfo("native gameplay module refresh: " + ModPackLog.Detail(e)); }
             }
         }
@@ -368,7 +400,7 @@ namespace IFZ.ModPack
             NativeGameplayPlacement.RemoveAll();
             SquadSummary = SquadPreview = null; OpenColony = Repair = null;
             DeploymentState = null; CancelDeployment = null;
-            CanControl = null; CanSubmit = null;
+            CanControl = null; CanSubmit = null; ShowStructureModule = null; RefreshStructurePanel = null;
         }
     }
 
@@ -610,7 +642,7 @@ namespace IFZ.ModPack
         private static object Transform(object go)
         { return GameBridge.Member(go, "transform"); }
 
-        private static object New(string name, object parent)
+        internal static object New(string name, object parent)
         {
             Type go = ReflectionUtil.FindType("UnityEngine.GameObject"), rect = ReflectionUtil.FindType("UnityEngine.RectTransform");
             if (go == null || rect == null) throw new InvalidOperationException("native RectTransform is unavailable");
@@ -629,7 +661,7 @@ namespace IFZ.ModPack
             return created;
         }
 
-        private static object Add(object go, string type)
+        internal static object Add(object go, string type)
         {
             Type component = ReflectionUtil.FindType(type);
             MethodInfo add = go == null ? null : go.GetType().GetMethod("AddComponent", new[] { typeof(Type) });
