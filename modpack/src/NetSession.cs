@@ -1075,7 +1075,11 @@ namespace IFZ.ModPack
                 }
                 if (!ReferenceEquals(_link, link) || !Active) return;
                 if (!WorldSynchronized && _baselineClock > BaselineTimeoutSec)
-                { Fail("world synchronization stalled"); return; }
+                {
+                    Fail(_baselineReceived ? "world synchronization stalled: application incomplete"
+                        : "world synchronization stalled: marker not received");
+                    return;
+                }
             }
             if (_phase == NetPhase.Active) PumpOutbound();
             if (_link == null || !ReferenceEquals(_link, link)) return;

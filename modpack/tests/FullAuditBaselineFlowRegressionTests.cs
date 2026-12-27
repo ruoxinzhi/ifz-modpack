@@ -51,7 +51,7 @@ internal static class FullAuditBaselineFlowRegressionTests
     { typeof(NetSession).GetMethod("Dispatch", Hidden).Invoke(session, new object[] { new NetMessage(NetMsg.WorldReady, new byte[0]) }); }
     public static void Run(Action<string, bool, string> check)
     {
-        Admission(check); BackpressureAndCancellation(check); Ordering(check); Fairness(check); TcpRecovery(check); SteamFlow(check); SourceFailure(check);
+        Admission(check); BackpressureAndCancellation(check); Ordering(check); Fairness(check); TcpRecovery(check); TcpLargeFrameControl(check); SteamFlow(check); SourceFailure(check);
         NativeBuildingPacing(check); NativeCombatPacing(check); NativeCityPacing(check); NativeGroupPacing(check); NativeStructureOwnershipPacing(check);
     }
     private sealed class NativeGroup : Gameplay.Units.Group
@@ -462,6 +462,59 @@ internal static class FullAuditBaselineFlowRegressionTests
         }
         finally { listener.Stop(); }
     }
+    private static void TcpLargeFrameControl(Action<string, bool, string> check)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            using (var peer = new TcpClient())
+            {
+                peer.Connect(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
+                using (TcpClient socket = listener.AcceptTcpClient())
+                using (var link = new NetLink())
+                {
+                    // Hold the writer so the queued snapshot cannot drain before the heartbeat.
+                    typeof(NetLink).GetField("_client", Hidden).SetValue(link, socket);
+                    typeof(NetLink).GetField("_stream", Hidden).SetValue(link, socket.GetStream());
+                    typeof(NetLink).GetField("_connected", Hidden).SetValue(link, true);
+                    int frameBytes = NetLink.MaxQueuedOutboundBytes - 1;
+                    bool accepted = link.TrySend(new NetMessage(NetMsg.Snapshot, new byte[frameBytes - NetLink.HeaderBytes]));
+                    link.Send(NetMessage.Ping(1));
+                    bool reserved = accepted && link.Connected && link.QueuedOutboundBytes == frameBytes + NetLink.HeaderBytes + 2;
+                    bool refused = !link.TrySend(new NetMessage(NetMsg.Snapshot, new byte[1]));
+                    check("Real TCP baseline: a near-limit snapshot leaves room for a heartbeat but not more bulk data",
+                        reserved && refused && link.Connected, "accepted=" + accepted + " connected=" + link.Connected);
+
+                    var control = new NetMessage(NetMsg.Chat, new byte[4096 - NetLink.HeaderBytes]);
+                    int controls = 0;
+                    while (controls < 16 && link.TrySend(control)) controls++;
+                    check("Real TCP baseline: a large snapshot has a bounded short-control allowance",
+                        controls == 15 && !link.TrySend(control) && link.Connected,
+                        "controls=" + controls + " bytes=" + link.QueuedOutboundBytes);
+                }
+            }
+            using (var peer = new TcpClient())
+            {
+                peer.Connect(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
+                using (TcpClient socket = listener.AcceptTcpClient())
+                using (var link = new NetLink())
+                {
+                    typeof(NetLink).GetField("_client", Hidden).SetValue(link, socket);
+                    typeof(NetLink).GetField("_stream", Hidden).SetValue(link, socket.GetStream());
+                    typeof(NetLink).GetField("_connected", Hidden).SetValue(link, true);
+                    var frame = new NetMessage(NetMsg.Snapshot, new byte[NetLink.MaxQueuedOutboundBytes / 2 - NetLink.HeaderBytes]);
+                    link.Send(frame);
+                    link.Send(frame);
+                    check("Real TCP baseline: ordinary frames cannot borrow the large-frame control allowance",
+                        link.QueuedOutboundBytes == NetLink.MaxQueuedOutboundBytes && !link.TrySend(NetMessage.Ping(1)) && link.Connected,
+                        "bytes=" + link.QueuedOutboundBytes + " connected=" + link.Connected);
+                }
+            }
+        }
+        finally { listener.Stop(); }
+    }
+
     private static void SteamFlow(Action<string, bool, string> check)
     {
         bool running = Steamworks.SteamAPI.Running; var previous = Steamworks.SteamNetworking.SendPacket;

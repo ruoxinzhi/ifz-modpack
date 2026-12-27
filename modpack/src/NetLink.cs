@@ -108,6 +108,7 @@ namespace IFZ.ModPack
         private const int MaxQueuedOutboundFrames = 256;
         internal const int MaxQueuedMessageBytes = 16 * 1024 * 1024;
         internal const int MaxQueuedOutboundBytes = 4 * 1024 * 1024;
+        private const int OutboundControlReserveBytes = 64 * 1024;
 
         private sealed class ReceiveQueueLimitException : IOException
         {
@@ -126,6 +127,7 @@ namespace IFZ.ModPack
         private const int MaxInteractiveBurst = 8;
         private readonly AutoResetEvent _outboxReady = new AutoResetEvent(false);
         private int _queuedOutboundFrames, _queuedOutboundBytes;
+        private int _largeOutboundBytes;
         private readonly ConcurrentQueue<NetMessage> _inbox = new ConcurrentQueue<NetMessage>();
         private readonly object _inboxGate = new object();
         private int _queuedMessageBytes;
@@ -655,8 +657,6 @@ namespace IFZ.ModPack
         private bool QueueFrame(NetMessage msg, bool disconnectOnOverflow)
         {
             if (msg == null || _closed || _closing || _stream == null) return false;
-            int frameBytes = 0;
-            bool reserved = false;
             try
             {
                 int payloadLength = msg.Payload.Length;
@@ -666,68 +666,49 @@ namespace IFZ.ModPack
                     Fail("send: frame size " + totalLong + " out of range");
                     return false;
                 }
-                frameBytes = HeaderBytes + payloadLength;
-                bool overflow;
-                if (!TryReserveOutbound(frameBytes, out overflow, !disconnectOnOverflow))
-                {
-                    if (overflow && disconnectOnOverflow) Fail("send queue limit exceeded");
-                    return false;
-                }
-                reserved = true;
-
+                int frameBytes = HeaderBytes + payloadLength;
+                bool interactive = Interactive(msg.Type);
                 lock (_outboxGate)
                 {
-                    if (_closed || _closing || _stream == null)
+                    if (_closed || _closing || _stream == null) return false;
+                    bool bulk = !disconnectOnOverflow && !interactive;
+                    int limit = MaxQueuedOutboundBytes - (bulk ? OutboundControlReserveBytes : 0);
+                    // Expand only for short controls while a large data frame is outstanding.
+                    if (interactive && frameBytes <= 4096 && _largeOutboundBytes != 0)
+                        limit = Math.Max(limit, _largeOutboundBytes + OutboundControlReserveBytes);
+                    if (_queuedOutboundFrames < MaxQueuedOutboundFrames - (bulk ? 8 : 0)
+                        && (_queuedOutboundBytes == 0 || _queuedOutboundBytes + frameBytes <= limit))
                     {
-                        ReleaseOutbound(frameBytes);
-                        reserved = false;
-                        return false;
+                        bool wake = _interactive.Count == 0 && _outbox.Count == 0;
+                        if (interactive) _interactive.Enqueue(msg);
+                        else _outbox.Enqueue(msg);
+                        _queuedOutboundFrames++;
+                        _queuedOutboundBytes += frameBytes;
+                        if (!interactive && UsesLargeFrameBudget(frameBytes)) _largeOutboundBytes = frameBytes;
+                        if (wake) SignalWriterLocked();
+                        return true;
                     }
-                    bool wake = _interactive.Count == 0 && _outbox.Count == 0;
-                    if (Interactive(msg.Type)) _interactive.Enqueue(msg);
-                    else _outbox.Enqueue(msg);
-                    if (wake) SignalWriterLocked();
-                    reserved = false;
                 }
-                return true;
+                if (disconnectOnOverflow) Fail("send queue limit exceeded");
+                return false;
             }
             catch (Exception e)
             {
-                if (reserved) ReleaseOutbound(frameBytes);
                 Fail("send: " + e.Message);
                 return false;
             }
         }
 
-        private bool TryReserveOutbound(int bytes, out bool overflow, bool bulk = false)
+        private static bool UsesLargeFrameBudget(int bytes)
         {
-            overflow = false;
-            lock (_outboxGate)
-            {
-                if (_closed || _closing || _stream == null) return false;
-                int currentBytes = Volatile.Read(ref _queuedOutboundBytes);
-                int frames = Interlocked.Increment(ref _queuedOutboundFrames);
-                int queuedBytes = Interlocked.Add(ref _queuedOutboundBytes, bytes);
-                // One legal full snapshot may exceed the queue budget on its own.
-                // Allow that single frame, but never let it accumulate behind more data.
-                int limit = bulk ? MaxQueuedOutboundBytes - 64 * 1024 : MaxQueuedOutboundBytes;
-                bool smallControlBehindSnapshot = !bulk && bytes <= 4096 && currentBytes >= MaxQueuedOutboundBytes
-                    && queuedBytes <= MaxFrameBytes + 64 * 1024;
-                if (frames > MaxQueuedOutboundFrames - (bulk ? 8 : 0)
-                    || (currentBytes > 0 && queuedBytes > limit && !smallControlBehindSnapshot))
-                {
-                    ReleaseOutbound(bytes);
-                    overflow = true;
-                    return false;
-                }
-                return true;
-            }
+            return bytes > MaxQueuedOutboundBytes - OutboundControlReserveBytes;
         }
 
-        private void ReleaseOutbound(int bytes, int frames = 1)
+        private void ReleaseOutboundLocked(int bytes, int frames, NetMessage large)
         {
-            Interlocked.Add(ref _queuedOutboundFrames, -frames);
-            Interlocked.Add(ref _queuedOutboundBytes, -bytes);
+            _queuedOutboundFrames -= frames;
+            _queuedOutboundBytes -= bytes;
+            if (large != null && !Interactive(large.Type) && UsesLargeFrameBudget(bytes)) _largeOutboundBytes = 0;
         }
 
         // Keep handshake traffic and player input ordered with other interactive
@@ -828,7 +809,10 @@ namespace IFZ.ModPack
                         Fail("send: " + e.Message);
                         return;
                     }
-                    finally { ReleaseOutbound(batchBytes, batchFrames); }
+                    finally
+                    {
+                        lock (_outboxGate) ReleaseOutboundLocked(batchBytes, batchFrames, large);
+                    }
                 }
             }
             catch (ObjectDisposedException) { }
@@ -837,8 +821,12 @@ namespace IFZ.ModPack
             {
                 lock (_outboxGate)
                 {
-                    while (_outbox.Count > 0) ReleaseOutbound(HeaderBytes + _outbox.Dequeue().Payload.Length);
-                    while (_interactive.Count > 0) ReleaseOutbound(HeaderBytes + _interactive.Dequeue().Payload.Length);
+                    while (_outbox.Count > 0)
+                    {
+                        NetMessage frame = _outbox.Dequeue();
+                        ReleaseOutboundLocked(HeaderBytes + frame.Payload.Length, 1, frame);
+                    }
+                    while (_interactive.Count > 0) ReleaseOutboundLocked(HeaderBytes + _interactive.Dequeue().Payload.Length, 1, null);
                     DisposeWriterSignalLocked();
                 }
             }

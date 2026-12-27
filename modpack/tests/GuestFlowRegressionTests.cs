@@ -438,7 +438,19 @@ internal static class GuestFlowRegressionTests
             for (int i = 0; i < 125 && client.Active; i++)
             { link.Incoming.Enqueue(NetMessage.Ping(1)); client.Tick(1f); }
             check("Guest flow: live heartbeats cannot leave a guest waiting forever for a missing baseline end marker",
-                client.Phase == NetPhase.Dropped && client.Reason.Contains("synchronization"), "phase=" + client.Phase + " reason=" + client.Reason);
+                client.Phase == NetPhase.Dropped && client.Reason.Contains("marker not received"), "phase=" + client.Phase + " reason=" + client.Reason);
+        }
+        link = new ConnectionJourneyRegressionTests.Link();
+        using (var client = new NetSession(NetRole.Client, "guest-flow") { Diagnostic = true })
+        {
+            client.JoinOn(link, 42); Activate(client, link);
+            client.ApplyPendingWorld = dt => false;
+            client.SendTo(new NetMessage(NetMsg.WorldReady, new byte[0]));
+            link.Incoming.Enqueue(new NetMessage(NetMsg.BaselineReady, new byte[0]));
+            for (int i = 0; i < 125 && client.Active; i++)
+            { link.Incoming.Enqueue(NetMessage.Ping(1)); client.Tick(1f); }
+            check("Guest flow: a baseline application timeout is distinguished from a missing marker",
+                client.Phase == NetPhase.Dropped && client.Reason.Contains("application incomplete"), "phase=" + client.Phase + " reason=" + client.Reason);
         }
         link = new ConnectionJourneyRegressionTests.Link();
         using (var client = new NetSession(NetRole.Client, "guest-flow") { Diagnostic = true })
