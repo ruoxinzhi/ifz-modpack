@@ -674,7 +674,7 @@ namespace IFZ.ModPack
                     bool bulk = !disconnectOnOverflow && !interactive;
                     int limit = MaxQueuedOutboundBytes - (bulk ? OutboundControlReserveBytes : 0);
                     // Expand only for short controls while a large data frame is outstanding.
-                    if (interactive && frameBytes <= 4096 && _largeOutboundBytes != 0)
+                    if ((interactive || msg.Type == NetMsg.Bye) && frameBytes <= 4096 && _largeOutboundBytes != 0)
                         limit = Math.Max(limit, _largeOutboundBytes + OutboundControlReserveBytes);
                     if (_queuedOutboundFrames < MaxQueuedOutboundFrames - (bulk ? 8 : 0)
                         && (_queuedOutboundBytes == 0 || _queuedOutboundBytes + frameBytes <= limit))

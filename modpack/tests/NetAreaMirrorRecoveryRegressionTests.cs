@@ -162,10 +162,10 @@ internal static class NetAreaMirrorRecoveryRegressionTests
         times[type] = Time.unscaledTime;
     }
 
-    private static void ReceiveWorld(string id)
+    private static void ReceiveWorld(string id, string draft = "test_tree")
     {
         NetMessage message = new NetMessage(NetAreaWorks.MessageType, new NetWriter()
-            .U8(2).Text(id).Bool(false).Bool(false).Text("test_tree")
+            .U8(2).Text(id).Bool(false).Bool(false).Text(draft)
             .Text("{\"ID\":" + id + "}").Text("")
             .F32(1f).F32(2f).F32(3f).F32(0f)
             .F32(1f).F32(2f).F32(3f).F32(1f).F32(1f).F32(1f)
@@ -175,7 +175,49 @@ internal static class NetAreaMirrorRecoveryRegressionTests
 
     private static int PendingWorldCount()
     {
-        return ((IDictionary)typeof(NetAreaWorks).GetField("PendingWorld", All).GetValue(null)).Count;
+        return PendingCount("PendingWorld");
+    }
+
+    private static void ReceiveTask(string key, bool retired)
+    {
+        NetAreaWorks.Receive(new NetWriter().U8(1).Text(key).Text("p1").I32(1).Bool(retired)
+            .Text("missing_work_type").Text("").I32(0).I32(0).U8(0).U16(0).I32(0).F32(0f)
+            .U16(0).U16(0).U16(0).U16(0).Build());
+    }
+
+    private static int PendingTaskCount()
+    {
+        return PendingCount("Pending");
+    }
+
+    private static int PendingCount(string field)
+    {
+        object queue = typeof(NetAreaWorks).GetField(field, All).GetValue(null);
+        return (int)queue.GetType().GetProperty("Count").GetValue(queue, null);
+    }
+
+    private static void ReadyUpdatesPassDeferredItems(Action<string, bool, string> check)
+    {
+        var map = new AreaMap();
+        var container = new Container();
+        var controller = new Controller(map, container);
+        ResetAndBind(map, container, controller);
+        for (int i = 1; i <= 32; i++) ReceiveWorld(i.ToString(), "missing_tree_draft");
+        for (int i = 1; i <= 8; i++) ReceiveTask("blocked-" + i, false);
+        ReceiveWorld("33");
+        ReceiveTask("ready", true);
+
+        NetAreaWorks.ApplyPending();
+        int afterFirstWorld = controller.Created, afterFirstTask = PendingTaskCount();
+        NetAreaWorks.ApplyPending();
+        check("Area mirror recovery: cooling map updates do not block a ready tree beyond the first frame budget",
+            afterFirstWorld == 0 && controller.Created == 1 && container.GatherableObjects.ContainsKey(33)
+                && PendingWorldCount() == 32,
+            "firstFrameCreated=" + afterFirstWorld + " secondFrameCreated=" + controller.Created + " pending=" + PendingWorldCount());
+        ReceiveTask("ready", false);
+        check("Area mirror recovery: cooling area tasks do not block a ready retirement beyond the first frame budget",
+            afterFirstTask == 9 && PendingTaskCount() == 8,
+            "firstFramePending=" + afterFirstTask + " pendingAfterReplay=" + PendingTaskCount());
     }
 
     public static void Run(Action<string, bool, string> check)
@@ -243,6 +285,8 @@ internal static class NetAreaMirrorRecoveryRegressionTests
             check("Area mirror recovery: persistent construction failures stop after bounded retries",
                 controller.Created <= 3 && PendingWorldCount() == 0,
                 "attempts=" + controller.Created + " pending=" + PendingWorldCount());
+
+            ReadyUpdatesPassDeferredItems(check);
         }
         finally
         {

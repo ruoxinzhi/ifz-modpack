@@ -128,13 +128,15 @@ internal static class FullAuditNativeTaskIntegrationRegressionTests
             check("Native task save: a pending native area restore requires a sidecar", NetCoop.HasSaveState, "area-only world");
             check("Native task recovery: an owner with only a pending area task is retained", NetCoop.RecoveryAssetOwners().Contains("p58"), "owner=p58");
             NetVehicleRepairs.ImportOwners(new Dictionary<string, string> { { "retained-task-vehicle", "p57" } });
-            var pendingArea = (System.Collections.IDictionary)typeof(NetAreaWorks).GetField("Pending", Hidden).GetValue(null);
+            var pendingArea = typeof(NetAreaWorks).GetField("Pending", Hidden).GetValue(null);
             var pendingVehicle = (System.Collections.IDictionary)typeof(NetVehicleRepairs).GetField("Pending", Hidden).GetValue(null);
-            pendingArea.Add("late-area", Activator.CreateInstance(typeof(NetAreaWorks).GetNestedType("State", BindingFlags.NonPublic), true));
+            pendingArea.GetType().GetMethod("Set", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(pendingArea,
+                new object[] { "late-area", Activator.CreateInstance(typeof(NetAreaWorks).GetNestedType("State", BindingFlags.NonPublic), true) });
             pendingVehicle.Add("late-vehicle", Activator.CreateInstance(typeof(NetVehicleRepairs).GetNestedType("State", BindingFlags.NonPublic), true));
             typeof(NetPatches).GetMethod("ResetRoomTransient", Hidden).Invoke(null, new object[] { true });
+            int pendingAreaCount = (int)pendingArea.GetType().GetProperty("Count").GetValue(pendingArea);
             check("Native task disconnect: obsolete incoming state is cleared when the room closes",
-                pendingArea.Count == 0 && pendingVehicle.Count == 0, "area=" + pendingArea.Count + " vehicle=" + pendingVehicle.Count);
+                pendingAreaCount == 0 && pendingVehicle.Count == 0, "area=" + pendingAreaCount + " vehicle=" + pendingVehicle.Count);
             check("Native task disconnect: same-world ownership and native task restore survive closure",
                 NetVehicleRepairs.ExportOwners().ContainsKey("retained-task-vehicle") && NetAreaWorks.Export().Count == 1, "retain native world state");
             NetCoop.Reset();

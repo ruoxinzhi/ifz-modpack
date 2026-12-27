@@ -51,6 +51,8 @@ namespace IFZ.ModPack
         private const int MaxBufferedBytes = 16 * 1024 * 1024;
         private const int MaxQueuedFrames = 256;
         private const int MaxQueuedBytes = 16 * 1024 * 1024;
+        private const int ControlReserveFrames = 8;
+        private const int ControlReserveBytes = 2048;
         private const int MaxChunksPerTick = 32;
         private int _remainingChunks = MaxChunksPerTick;
         private int _incomingLeft;
@@ -123,6 +125,7 @@ namespace IFZ.ModPack
         private byte _nextFastStreamId = 1;
         private float _pingCountdown;
         private ushort _pingId;
+        private bool _pingQueued;
         private uint _nextFastSequence = 1;
         private uint _lastFastSequence;
         private uint _groupsFastWatermark;
@@ -301,7 +304,11 @@ namespace IFZ.ModPack
                     else
                     {
                         int frameBytes = (int)frameLong;
-                        bool fast = message.PreferFast && !IsControlMessage(message.Type)
+                        bool control = IsControlMessage(message.Type);
+                        bool ping = message.Type == NetMsg.Ping && payloadBytes == 2;
+                        bool heartbeat = ping || (message.Type == NetMsg.Pong && payloadBytes == 2);
+                        if (ping && _pingQueued) return false;
+                        bool fast = message.PreferFast && !control
                             && FastChannelOpenLocked()
                             && frameLong <= _fastChunkPayloadBytes;
                         bool barrier = !fast && (_fastChannel != null || _lastFastSequence != 0U)
@@ -314,9 +321,13 @@ namespace IFZ.ModPack
                             MarkClosedLocked("WebRTC send frame has too many chunks", true);
                         else
                         {
+                            // Leave room for short controls without increasing either hard cap.
+                            bool reserved = control && frameBytes <= ControlReserveBytes;
+                            int frameLimit = reserved ? MaxQueuedFrames : MaxQueuedFrames - ControlReserveFrames;
+                            int byteLimit = reserved ? MaxQueuedBytes : MaxQueuedBytes - ControlReserveBytes;
                             int framesQueued = _outgoing.Count + _urgentOutgoing.Count + _fastOutgoing.Count;
-                            bool overflow = framesQueued + additions > MaxQueuedFrames
-                                || frameBytes + barrierBytes > MaxQueuedBytes - _queuedSendBytes;
+                            bool overflow = framesQueued + additions > frameLimit
+                                || frameBytes + barrierBytes > byteLimit - _queuedSendBytes;
                             // Fast state is newest-wins. Under congestion discard the
                             // oldest unsent position state instead of disconnecting
                             // the reliable command/resource channel.
@@ -325,23 +336,21 @@ namespace IFZ.ModPack
                                 Outgoing discarded = _fastOutgoing.Dequeue();
                                 _queuedSendBytes -= discarded.FrameBytes;
                                 framesQueued--;
-                                overflow = framesQueued + additions > MaxQueuedFrames
-                                    || frameBytes + barrierBytes > MaxQueuedBytes - _queuedSendBytes;
+                                overflow = framesQueued + additions > frameLimit
+                                    || frameBytes + barrierBytes > byteLimit - _queuedSendBytes;
                             }
                             if (overflow)
                             {
                                 if (fast) accepted = true; // deliberately dropped, never retried
-                                else if (disconnectOnOverflow)
+                                else if (disconnectOnOverflow && !heartbeat)
                                     MarkClosedLocked("WebRTC send queue limit exceeded", true);
                             }
                             else
                             {
                                 if (barrier) EnqueueFastBarrierLocked(message.Type);
-                                byte id = NextStreamIdLocked(fast);
                                 Outgoing queued = new Outgoing
                                 {
                                     Message = message,
-                                    StreamId = id,
                                     Index = 0,
                                     Chunks = (int)chunksLong,
                                     FrameBytes = frameBytes,
@@ -350,9 +359,10 @@ namespace IFZ.ModPack
                                     Timestamp = fast ? unchecked((ulong)Stopwatch.GetTimestamp()) : 0UL
                                 };
                                 if (fast) _fastOutgoing.Enqueue(queued);
-                                else if (IsControlMessage(message.Type)) _urgentOutgoing.Enqueue(queued);
+                                else if (control) _urgentOutgoing.Enqueue(queued);
                                 else _outgoing.Enqueue(queued);
                                 _queuedSendBytes += frameBytes;
+                                if (ping) _pingQueued = true;
                                 accepted = true;
                             }
                         }
@@ -370,9 +380,11 @@ namespace IFZ.ModPack
 
         private byte NextStreamIdLocked(bool fast)
         {
-            byte value;
-            do
+            // IDs belong to frames that have started sending, not queued frames.
+            // This keeps all 256 queue slots usable with a 255-value wire ID.
+            for (int attempt = 0; attempt < byte.MaxValue; attempt++)
             {
+                byte value;
                 if (fast)
                 {
                     value = _nextFastStreamId++;
@@ -383,8 +395,18 @@ namespace IFZ.ModPack
                     value = _nextReliableStreamId++;
                     if (_nextReliableStreamId == 0) _nextReliableStreamId = 1;
                 }
-            } while (_assemblies.ContainsKey(AssemblyKey(value, fast)));
-            return value;
+                if (fast ? !UsesStreamId(_fastOutgoing, value)
+                    : !UsesStreamId(_outgoing, value) && !UsesStreamId(_urgentOutgoing, value))
+                    return value;
+            }
+            throw new InvalidOperationException("WebRTC outgoing stream id space exhausted");
+        }
+
+        private static bool UsesStreamId(Queue<Outgoing> queue, byte value)
+        {
+            foreach (Outgoing frame in queue)
+                if (frame.StreamId == value) return true;
+            return false;
         }
 
         private void EnqueueFastBarrierLocked(byte domain)
@@ -395,7 +417,6 @@ namespace IFZ.ModPack
             Outgoing barrier = new Outgoing
             {
                 Message = new NetMessage(type, payload),
-                StreamId = NextStreamIdLocked(false),
                 Index = 0,
                 Chunks = 1,
                 FrameBytes = 5,
@@ -448,6 +469,7 @@ namespace IFZ.ModPack
                 int packetLength = 0;
                 bool fastFrame = false;
                 bool sent = false;
+                long pingSentAt = 0;
                 string sendError = null;
                 string fastFailure = null;
                 lock (_nativeGate)
@@ -475,6 +497,7 @@ namespace IFZ.ModPack
                         if (frameBudget) _remainingChunks--;
                         frame = queue.Peek();
                         fastFrame = frame.Fast;
+                        if (frame.StreamId == 0) frame.StreamId = NextStreamIdLocked(fastFrame);
                         int chunkPayload = fastFrame ? _fastChunkPayloadBytes : _chunkPayloadBytes;
                         int header = fastFrame ? FastChunkHeader : ChunkHeader;
                         packet = fastFrame ? _fastSendPacket : _sendPacket;
@@ -555,7 +578,13 @@ namespace IFZ.ModPack
                         return;
                     }
                     if (sendError == null && fastFailure == null && packet != null)
-                        try { sent = channel.TrySend(packet, 0, packetLength); }
+                        try
+                        {
+                            if (frame.Message.Type == NetMsg.Ping && frame.FrameBytes == 3
+                                && frame.Index + 1 == frame.Chunks)
+                                pingSentAt = Stopwatch.GetTimestamp();
+                            sent = channel.TrySend(packet, 0, packetLength);
+                        }
                         catch (Exception e)
                         {
                             if (fastFrame) fastFailure = "fast channel send: " + e.Message;
@@ -571,6 +600,15 @@ namespace IFZ.ModPack
                             {
                                 queue.Dequeue();
                                 _queuedSendBytes -= frame.FrameBytes;
+                                if (pingSentAt != 0)
+                                {
+                                    byte[] payload = frame.Message.Payload;
+                                    ushort id = (ushort)(payload[0] | (payload[1] << 8));
+                                    long expired;
+                                    _pings.TryRemove(unchecked((ushort)(id - 16)), out expired);
+                                    _pings[id] = pingSentAt;
+                                    _pingQueued = false;
+                                }
                             }
                         }
                 }
@@ -743,9 +781,8 @@ namespace IFZ.ModPack
             if (_pingCountdown <= 0f)
             {
                 _pingCountdown = PingInterval;
-                ushort id = ++_pingId;
-                _pings[id] = Stopwatch.GetTimestamp();
-                Send(NetMessage.Ping(id));
+                ushort id = unchecked((ushort)(_pingId + 1));
+                if (TrySend(NetMessage.Ping(id))) _pingId = id;
             }
             FlushOutgoing(true);
         }

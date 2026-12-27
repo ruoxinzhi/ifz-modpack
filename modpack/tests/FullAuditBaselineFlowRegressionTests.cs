@@ -486,12 +486,57 @@ internal static class FullAuditBaselineFlowRegressionTests
                     check("Real TCP baseline: a near-limit snapshot leaves room for a heartbeat but not more bulk data",
                         reserved && refused && link.Connected, "accepted=" + accepted + " connected=" + link.Connected);
 
+                    bool byeAccepted = link.TrySend(new NetMessage(NetMsg.Bye, new NetWriter().Text("large frame closure").Build()));
+                    var fifo = (System.Collections.IEnumerable)typeof(NetLink).GetField("_outbox", Hidden).GetValue(link);
+                    var types = new List<byte>();
+                    foreach (NetMessage queued in fifo) types.Add(queued.Type);
+                    check("Real TCP baseline: a short close reason shares the bounded reserve and stays behind the world frame",
+                        byeAccepted && types.Count == 2 && types[0] == NetMsg.Snapshot && types[1] == NetMsg.Bye && link.Connected,
+                        "accepted=" + byeAccepted + " fifo=" + string.Join(",", types));
+
                     var control = new NetMessage(NetMsg.Chat, new byte[4096 - NetLink.HeaderBytes]);
                     int controls = 0;
                     while (controls < 16 && link.TrySend(control)) controls++;
                     check("Real TCP baseline: a large snapshot has a bounded short-control allowance",
-                        controls == 15 && !link.TrySend(control) && link.Connected,
+                        controls == 15 && !link.TrySend(control)
+                            && !link.TrySend(new NetMessage(NetMsg.Bye, new byte[4096 - NetLink.HeaderBytes])) && link.Connected,
                         "controls=" + controls + " bytes=" + link.QueuedOutboundBytes);
+                }
+            }
+            using (var peer = new TcpClient())
+            {
+                peer.Connect(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
+                using (TcpClient socket = listener.AcceptTcpClient())
+                using (var link = new NetLink())
+                using (NetLink receiver = NetLink.Accepted(peer))
+                {
+                    typeof(NetLink).GetField("_client", Hidden).SetValue(link, socket);
+                    typeof(NetLink).GetField("_stream", Hidden).SetValue(link, socket.GetStream());
+                    typeof(NetLink).GetField("_connected", Hidden).SetValue(link, true);
+                    int payloadBytes = NetLink.MaxQueuedOutboundBytes - NetLink.HeaderBytes - 1;
+                    bool accepted = link.TrySend(new NetMessage(NetMsg.Snapshot, new byte[payloadBytes]));
+                    link.Send(new NetMessage(NetMsg.Bye, new NetWriter().Text("large frame closure").Build()));
+                    bool admitted = accepted && link.Connected;
+                    var writer = new Thread(() => typeof(NetLink).GetMethod("WriteLoop", Hidden).Invoke(link, null)) { IsBackground = true };
+                    typeof(NetLink).GetField("_writer", Hidden).SetValue(link, writer);
+                    typeof(NetLink).GetField("_writerStarted", Hidden).SetValue(link, true);
+                    writer.Start();
+                    link.CloseAfterFlush();
+                    var received = new List<NetMessage>();
+                    DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+                    while (DateTime.UtcNow < deadline)
+                    {
+                        NetMessage message;
+                        while (receiver.TryReceive(out message)) received.Add(message);
+                        if (received.Exists(m => m.Type == NetMsg.Bye)) break;
+                        Thread.Sleep(1);
+                    }
+                    writer.Join(2000);
+                    check("Real TCP close: a large world frame reaches the peer before the complete close reason",
+                        admitted && received.Count == 2 && received[0].Type == NetMsg.Snapshot
+                            && received[0].Payload.Length == payloadBytes && received[1].Type == NetMsg.Bye
+                            && new NetReader(received[1].Payload).Text() == "large frame closure" && !writer.IsAlive,
+                        "admitted=" + admitted + " received=" + received.Count + " error=" + link.LastError);
                 }
             }
             using (var peer = new TcpClient())

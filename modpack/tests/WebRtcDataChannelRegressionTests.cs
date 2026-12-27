@@ -76,9 +76,11 @@ internal static class WebRtcDataChannelRegressionTests
         FastFailuresStayNonBlocking(check);
         ReliableBarrierFencesDelayedFastState(check);
         StreamIdsStayIsolatedAcrossChannels(check);
+        ReliableStreamIdsSurviveControlWrap(check);
         LargeFrameRoundTrip(check);
         MalformedAndBudgetFailures(check);
         BackpressureAndTransportMetadata(check);
+        ControlCapacityUnderBackpressure(check);
         GracefulByeDelivery(check);
         SessionDrainsClosedChannel(check);
         ClosedTailHonorsBudget(check);
@@ -459,15 +461,13 @@ internal static class WebRtcDataChannelRegressionTests
             for (int i = 0; i < reliable.Sent.Count; i++) peerReliable.Push(reliable.Sent[i]);
             reliableSeen = reliable.Sent.Count;
             receiver.Tick(.01f);
-            for (int i = 0; i < 254; i++)
+            int fastSeen = 0;
+            for (int i = 0; i < byte.MaxValue; i++)
             {
                 var live = new NetMessage(NetMsg.Groups, new byte[] { (byte)i, 4, 5 });
                 live.PreferFast = true;
                 sender.TrySend(live);
-            }
-            int fastSeen = 0;
-            for (int tick = 0; tick < 100 && fastSeen < 254; tick++)
-            {
+                if ((i + 1) % 32 != 0 && i + 1 != byte.MaxValue) continue;
                 sender.Tick(.01f);
                 for (; fastSeen < fast.Sent.Count; fastSeen++) peerFast.Push(fast.Sent[fastSeen]);
                 receiver.Tick(.01f);
@@ -496,8 +496,58 @@ internal static class WebRtcDataChannelRegressionTests
                     if (message.Payload[i] != body[i]) { same = false; break; }
             }
             check("WebRTC fast channel: wrapping fast stream ids cannot destroy an in-flight reliable frame",
-                same && reliableSeen == expectedChunks,
-                "reliableChunks=" + reliableSeen + "/" + expectedChunks + " same=" + same);
+                same && reliableSeen == expectedChunks && fastSeen == byte.MaxValue + 1
+                    && fast.Sent[fastSeen - 1][0] == reliable.Sent[0][0],
+                "reliableChunks=" + reliableSeen + "/" + expectedChunks + " fast=" + fastSeen + " same=" + same);
+        }
+    }
+
+    private static void ReliableStreamIdsSurviveControlWrap(Action<string, bool, string> check)
+    {
+        var wire = new FakeChannel { MaxMessageSize = 1024 };
+        var peer = new FakeChannel { MaxMessageSize = 1024 };
+        using (var sender = new WebRtcDataChannelLink(wire, "host", 0x45UL))
+        using (var receiver = new WebRtcDataChannelLink(peer, "host", 0x45UL))
+        {
+            byte[] body = new byte[80 * 1000];
+            for (int i = 0; i < body.Length; i++) body[i] = (byte)(i * 11 + 5);
+            sender.TrySend(new NetMessage(NetMsg.Snapshot, body));
+            sender.Tick(.01f);
+            int seen = 0, receipts = 0;
+            Action deliver = () =>
+            {
+                for (; seen < wire.Sent.Count; seen++) peer.Push(wire.Sent[seen]);
+                receiver.Tick(0f);
+            };
+            deliver();
+            bool accepted = true;
+            for (int i = 0; i < 255; i++)
+            {
+                accepted &= sender.TrySend(new NetMessage(NetMsg.ChatReceipt, new byte[] { (byte)i }));
+                sender.PumpIncoming();
+                sender.FlushPlayerInput();
+                deliver();
+                NetMessage control;
+                while (receiver.TryReceive(out control))
+                    if (control.Type == NetMsg.ChatReceipt) receipts++;
+            }
+            bool same = false;
+            for (int i = 0; i < 10 && sender.PendingFrameCount > 0; i++)
+            {
+                sender.Tick(.01f);
+                deliver();
+            }
+            NetMessage message;
+            while (receiver.TryReceive(out message))
+            {
+                if (message.Type != NetMsg.Snapshot || message.Payload.Length != body.Length) continue;
+                same = true;
+                for (int i = 0; i < body.Length; i++)
+                    if (message.Payload[i] != body[i]) { same = false; break; }
+            }
+            check("WebRTC reliable stream: control id wrap preserves an unfinished snapshot and every receipt",
+                accepted && same && receipts == 255 && sender.Connected && receiver.Connected,
+                "same=" + same + " receipts=" + receipts + " error=" + receiver.LastError);
         }
     }
 
@@ -655,6 +705,102 @@ internal static class WebRtcDataChannelRegressionTests
                 session.SelectedTransport == "webrtc-relay"
                     && session.SelectedCandidateType == "relay",
                 session.SelectedTransport + "/" + session.SelectedCandidateType);
+        }
+    }
+
+    private static void ControlCapacityUnderBackpressure(Action<string, bool, string> check)
+    {
+        const ulong epoch = 0x87UL;
+        var wire = new FakeChannel { RejectSends = true };
+        var fast = new FakeChannel();
+        using (var link = new WebRtcDataChannelLink(wire, fast, "host", epoch))
+        using (var host = new NetSession(NetRole.Host, ModPackInfo.Version) { Diagnostic = true })
+        {
+            host.HostOn(link, 0);
+            int bulk = 0;
+            while (bulk < 300 && link.TrySend(new NetMessage(NetMsg.Buildings,
+                new byte[] { (byte)bulk }))) bulk++;
+            wire.Push(WebRtcDataChannelLink.BuildTestChunk(1, 0, 1, epoch,
+                new byte[] { NetMsg.Ping, 42, 0 }));
+            host.Tick(1.01f);
+            link.OnPong(1);
+            bool held = link.Connected && wire.Sent.Count == 0 && link.PendingFrameCount == bulk + 2
+                && link.RttMs < 0f;
+            wire.RejectSends = false;
+            for (int i = 0; i < 10 && link.PendingFrameCount > 0; i++) host.Tick(.01f);
+            int h = WebRtcDataChannelLink.ChunkHeader;
+            bool ordered = bulk > 0 && wire.Sent.Count == bulk + 2
+                && wire.Sent[0][h] == NetMsg.Pong && wire.Sent[0][h + 1] == 42
+                && wire.Sent[1][h] == NetMsg.Ping;
+            for (int i = 0; ordered && i < bulk; i++)
+                ordered = wire.Sent[i + 2][h] == NetMsg.Buildings && wire.Sent[i + 2][h + 1] == (byte)i;
+            link.OnPong(1);
+            check("WebRTC backlog: a full frame queue preserves Ping, Pong and reliable FIFO after recovery",
+                held && ordered && link.Connected && link.PendingFrameCount == 0 && link.RttMs >= 0f,
+                "held=" + held + " bulk=" + bulk + " sent=" + wire.Sent.Count + " error=" + link.LastError);
+        }
+
+        var bytesWire = new FakeChannel { MaxMessageSize = 16 * 1024 + WebRtcDataChannelLink.ChunkHeader,
+            RejectSends = true };
+        var bytesFast = new FakeChannel();
+        using (var link = new WebRtcDataChannelLink(bytesWire, bytesFast, "host", epoch))
+        {
+            int queued = 0;
+            if (link.TrySend(new NetMessage(NetMsg.Snapshot, new byte[WebRtcDataChannelLink.MaxFrameBytes - 1]))) queued++;
+            if (link.TrySend(new NetMessage(NetMsg.Snapshot,
+                new byte[WebRtcDataChannelLink.MaxFrameBytes - 2049]))) queued++;
+            bool blockedBulk = !link.TrySend(new NetMessage(NetMsg.Snapshot, new byte[2048]));
+            for (int i = 0; i < 40; i++) link.Tick(1.01f);
+            bool held = queued == 2 && blockedBulk && link.Connected && bytesWire.Sent.Count == 0
+                && link.PendingFrameCount == queued + 1;
+            bytesWire.RejectSends = false;
+            for (int i = 0; i < 40 && link.PendingFrameCount > 0; i++) link.Tick(.01f);
+            int h = WebRtcDataChannelLink.ChunkHeader;
+            int snapshots = 0, pings = 0, bytes = 0;
+            foreach (byte[] packet in bytesWire.Sent)
+            {
+                if (packet[1] == 0 && packet[2] == 0)
+                {
+                    if (packet[h] == NetMsg.Ping) { pings++; continue; }
+                    if (packet[h] == NetMsg.Snapshot) snapshots++;
+                }
+                bytes += packet.Length - h;
+            }
+            check("WebRTC backlog: byte pressure and repeated heartbeats do not disconnect or discard reliable frames",
+                held && link.Connected && link.PendingFrameCount == 0 && pings > 0 && snapshots == 2
+                    && bytes == (16 * 1024 * 1024) - 2048,
+                "held=" + held + " pings=" + pings + " snapshots=" + snapshots + " bytes=" + bytes);
+        }
+
+        var reliable = new FakeChannel { RejectSends = true };
+        var latest = new FakeChannel();
+        using (var link = new WebRtcDataChannelLink(reliable, latest, "host", epoch))
+        {
+            for (int i = 0; i < 260; i++)
+                link.Send(new NetMessage(NetMsg.Groups, new byte[] { (byte)(i >> 8), (byte)i }) { PreferFast = true });
+            link.Tick(1.01f);
+            reliable.RejectSends = false;
+            for (int i = 0; i < 10 && link.PendingFrameCount > 0; i++) link.Tick(.01f);
+            byte[] last = latest.Sent.Count == 0 ? null : latest.Sent[latest.Sent.Count - 1];
+            int h = WebRtcDataChannelLink.FastChunkHeader;
+            check("WebRTC backlog: fast state evicts old updates without sacrificing the latest update or heartbeat",
+                link.Connected && link.PendingFrameCount == 0 && reliable.Sent.Count == 1
+                    && reliable.Sent[0][WebRtcDataChannelLink.ChunkHeader] == NetMsg.Ping
+                    && latest.Sent.Count > 0 && latest.Sent.Count < 260
+                    && last[h + 1] == 1 && last[h + 2] == 3,
+                "reliable=" + reliable.Sent.Count + " fast=" + latest.Sent.Count + " error=" + link.LastError);
+        }
+
+        var saturated = new FakeChannel { RejectSends = true };
+        using (var link = new WebRtcDataChannelLink(saturated, "host", epoch))
+        {
+            int queued = 0;
+            while (queued < 257 && link.TrySend(new NetMessage(NetMsg.ChatReceipt, new byte[] { 1 }))) queued++;
+            link.Send(NetMessage.Pong(7));
+            link.Tick(1.01f);
+            check("WebRTC backlog: if short controls use every slot, heartbeats skip without growing the queue or dropping the link",
+                queued == 256 && link.Connected && link.PendingFrameCount == queued,
+                "queued=" + queued + " pending=" + link.PendingFrameCount + " error=" + link.LastError);
         }
     }
 
