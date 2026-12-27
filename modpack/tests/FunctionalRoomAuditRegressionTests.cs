@@ -341,6 +341,14 @@ internal static class FunctionalRoomAuditRegressionTests
             catch (Exception) { rejected = true; }
             check("Purse snapshot: native read failure refuses the snapshot instead of serializing invented zero balances",
                 rejected, "a failed read is not an authoritative empty warehouse");
+            purse.Container.FailReads = false;
+            purse.Container.Stock[ResourceID.res_cans] = -1f;
+            NetTreasury.Enter("p1");
+            Dictionary<string, float> live = NetTreasury.SnapshotResourcesForNetwork();
+            NetTreasury.Enter("p3");
+            check("Purse snapshot: an invalid native resource cannot block live room heartbeats",
+                live == null,
+                "the caller falls back to core balances without clearing the untrusted resource");
             check("Purse snapshot: both success and failure restore the caller's purse context",
                 NetTreasury.CurrentOwner == "p3" && NetCoop.CurrentOwner == "p3",
                 "purse=" + NetTreasury.CurrentOwner + " colony=" + NetCoop.CurrentOwner);

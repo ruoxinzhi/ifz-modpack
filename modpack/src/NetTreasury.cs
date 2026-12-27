@@ -1031,6 +1031,21 @@ namespace IFZ.ModPack
             return snapshot;
         }
 
+        /// <summary>
+        /// Live room heartbeats can fall back to the legacy core balances when one
+        /// native resource is temporarily invalid. Durable snapshots still use the
+        /// strict method above so an unreadable balance is never persisted as zero.
+        /// </summary>
+        public static Dictionary<string, float> SnapshotResourcesForNetwork()
+        {
+            try { return SnapshotResources(); }
+            catch (Exception e)
+            {
+                ModPackLog.Warn("network resource snapshot skipped: " + e.Message);
+                return null;
+            }
+        }
+
         public static bool TrySpend(string resource, float amount)
         {
             if (string.IsNullOrEmpty(resource) || amount <= 0f || float.IsNaN(amount) || float.IsInfinity(amount)) return false;

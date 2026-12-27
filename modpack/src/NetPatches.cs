@@ -5578,7 +5578,7 @@ namespace IFZ.ModPack
                 Wood = (int)NetTreasury.Get("res_wood"),
                 Fuel = (int)NetTreasury.Get("res_fuel"),
                 Drugs = (int)NetTreasury.Get("res_drugs"),
-                Resources = NetTreasury.SnapshotResources(),
+                Resources = NetTreasury.SnapshotResourcesForNetwork(),
                 TradeLine = LocalTradeStatus(NetCoop.CurrentOwner),
                 WarLine = shared.WarLine,
                 SiegeLine = NetWar.SiegeLine(NetCoop.CurrentOwner),
