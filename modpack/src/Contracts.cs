@@ -129,6 +129,23 @@ namespace IFZ.ModPack
 
         public static bool OnDay(int day, float food, float ammo, float wood, int lairs, float now)
         {
+            return AdvanceClock(day, now) && EvaluateDay(day, food, ammo, wood, lairs);
+        }
+
+        internal static void Poll(int day, float now)
+        {
+            // Observe every clock sample, including same-day save rewinds. Stock is
+            // consumed only at a day change and must be sampled before any payout.
+            if (!AdvanceClock(day, now)) return;
+            float food = GameBridge.ResourceQuantity("res_food_rations");
+            float ammo = GameBridge.ResourceQuantity("res_ammo");
+            float wood = GameBridge.ResourceQuantity("res_wood");
+            int lairs = SecurityPatches.Applied ? SecurityControl.LairsCleared : -1;
+            EvaluateDay(day, food, ammo, wood, lairs);
+        }
+
+        private static bool AdvanceClock(int day, float now)
+        {
             ContractSection s = Settings;
             if (!Armed || s == null || !s.Enabled) return false;
             if (_lastDay < 0)
@@ -148,7 +165,12 @@ namespace IFZ.ModPack
                 NextIssueDay = day + Math.Max(1, s.DaysBetween);
                 return false;
             }
-            if (day == _lastDay) return false;
+            return day != _lastDay;
+        }
+
+        private static bool EvaluateDay(int day, float food, float ammo, float wood, int lairs)
+        {
+            ContractSection s = Settings;
             _lastDay = day;
 
             bool changed = false;
@@ -381,13 +403,7 @@ namespace IFZ.ModPack
         public static void Tick()
         {
             if (!_armed || _s == null || GameplayPersistence.NativeSaveInProgress) return;
-            int day = GameBridge.Day;
-            float now = GameBridge.Now;
-            float food = GameBridge.ResourceQuantity("res_food_rations");
-            float ammo = GameBridge.ResourceQuantity("res_ammo");
-            float wood = GameBridge.ResourceQuantity("res_wood");
-            int lairs = SecurityPatches.Applied ? SecurityControl.LairsCleared : -1;
-            ContractBoard.OnDay(day, food, ammo, wood, lairs, now);
+            ContractBoard.Poll(GameBridge.Day, GameBridge.Now);
         }
 
         public static bool Pay(string resource, float amount)

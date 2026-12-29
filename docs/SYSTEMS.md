@@ -164,24 +164,21 @@
 
 ---
 
-## 10. CPU 性能层（Stage 17）
+## 10. 性能与显示设置（Stage 17）
 
-这不是"关几个画质开关"。游戏后期卡的那一半在 **CPU 模拟侧**：`GameManager.Update` 每帧驱动 22 个控制器，每个角色还有自己的 `CustomUpdate`；寻路是托管的 `AstarPathfindingProject`。玩家说"降画质也没用"恰好印证瓶颈不在显卡。
+四套预设默认 `Performance.Enabled=true`、`LegacyTuning=false`。没有 `LegacyTuning` 字段的旧配置也按关闭处理。默认不改帧率上限、垂直同步、抗锯齿、LOD、阴影、后处理、角色更新槽位、HUD 更新频率或寻路请求。玩家主动开启的联机低延迟模式是另一项功能。
 
-| 机制 | 落点 | 为什么是真的 |
-|---|---|---|
-| **自适应帧预算** `FrameBudget.cs` | 每帧读 `unscaledDeltaTime` 做 EMA，超预算就把全局 `Scale` 上调（1→MaxScale），所有节流层按 priority 拉长间隔；帧时间回落再逐档恢复（±25% 滞回带，30 帧冷却） | 不是固定"每 N 帧"，是机器越吃力退得越多；priority 0 永不退让、1 加法、2 乘法 |
-| **官方单位分频** | 反射写 `Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames`（原版 15） | 游戏自己的控制台命令 `SetCharactersUpdateDivider` 写的就是同一个字段，有 `Character.CustomUpdate` / `GroupMovement` 等真实消费者。不是 placebo |
-| **14 条安全节流白名单** | `PerformanceHooks.FrameSkipPrefix` 按 `Type.Method` 挂 Harmony bool prefix | 4→14 条：成就轮询、通知、输入提示、鸟群、路径线预览、移动动画值、迷雾观察者计数、遥测采样、炮塔动画、UI 闪烁等 |
-| **A\* 重寻路去抖** | `Movement.Repath` prefix，按实例记绝对 `GameplayTime` | 同一单位在 `MinRepathIntervalGts` 内重复要路径直接跳过；正常 5 秒一次不会触发，只在多系统同时要求重算时省掉重复 |
-| **重渲染组件重扫** | `PerformanceEngine.Tick` 每 N 秒重新 `FindObjectsOfType` 并禁用 | 场景切换后新生成的雾/后处理不会再偷偷跑起来 |
-| 画质档 | `PerformanceEngine.Apply` 原有 | LOD bias / 阴影距离 / 抗锯齿 / 目标帧率 / 禁用体积雾与 Beautify |
+| 优化 | 处理范围 |
+|---|---|
+| 动画移除 | 对内置动画器的大批量移除，按出现次数保序压缩列表；小批量和不支持的对象沿用原路径。 |
+| 建筑轮廓 | 只在同一次轮廓遍历内复用已选的渲染器列表；保留原绘制、可见性检查、列表修改和下一帧的重新选择。 |
+| 三维距离判定 | 原地计算三个轴的差值与距离平方，保留浮点运算顺序、阈值、位置读取和目标列表次序。 |
+| 目标距离排序 | 同一探测器含 32–2048 个内置小组时，每次排序按游戏原生整数距离算一次键。保留列表、平局和重复目标；小队列、未知类型和不兼容的寻路库走原版。 |
+| 模组更新 | 复用固定回调和时钟属性的读取方法；视野先按原距离筛选，委托只在需要推进时查询库存，受击检查缓存签名。 |
 
-**一条铁律**：`FrameSkips` 里只能放**纯表现**，或**用 `(GameplayTime - lastTime)` 绝对差值**判定的队列。凡是用 `Time.deltaTime` / `GameplayDeltaTime` **累加**的方法一律排除——跳掉那些帧等于把游戏时间拨慢，不是省 CPU。`EventsLimiter`、`ImmigrantsSpawner`、`LawsController`、`MoodController`、`TimeController`、`CitizensController`、`Character`、`Group` 等全部被明确排除，`build_presets.py` 里有完整清单。
+原生算法只在核对过的程序集和指令上启用。其他模组重建同一方法时，本模组让出原指令；Harmony 补丁表变化后，各优化在下次使用前复查自己的依赖，遇到冲突就退回原路径。无法读取已核对的 Harmony 和 Mono 补丁表修订号时，不安装这四项优化。进入城市时再复查冲突，并重试清理已停用的算法和显示钩子。排序依赖只要有 Harmony 补丁记录（包括卸载后留下的空记录），本次进程就沿用原版排序。`Performance.Enabled=false` 先停用优化，再逐个撤钩。日志 `nativeOptimizations` 统计登记数，包含撤钩失败后已停用的残留项；`updateHz` 来自平滑更新间隔，两者都不是实测画面帧率。
 
-**可调**（`Performance` 段）：`AdaptiveFrameBudget` / `BudgetTargetMs=16.7` / `BudgetMaxScale=4` / `BudgetAdjustFrames=30`、`CharacterUpdateDivider`（0=不动）、`MinRepathIntervalGts`（0=关）、`HeavyComponentRescanSeconds`、`FrameSkips[].Priority`。四套预设：complete/hardcore=20 分频、performance-first=30 分频且开重扫、vanilla-plus 全关。
-
-**边界**：能削 CPU 模拟开销，削不了 GPU、内存、着色器、原生崩溃。草地/植被渲染那条仍无解（Built-in 管线，Shader 编译在 `resources.assets` 里）。
+兼容旧配置：只有显式设置 `Performance.Enabled=true` 和 `Performance.LegacyTuning=true` 才会按配置应用旧画质、角色分频、跳帧、自适应预算、寻路去抖和后处理重扫。旧模式仍排除迷雾握手和累计时间的更新方法。临时限帧不写玩家偏好；加载中首次启用会等场景稳定再取快照，地图生成期间暂停重放。玩家在官方面板应用帧率、垂直同步和抗锯齿，或用官方控制台保存帧率后，退出旧模式会保留这些选择，即使与临时值相同。后台重放和进城不会抢回限帧；显式重载配置可重新应用临时上限。已有角色占用固定槽位时，分频修改或恢复延后到角色清空。
 
 ## 11. 二十四节气 `SolarTerms`（Stage 18）
 
@@ -324,7 +321,8 @@
 1. **跳过过场**：`PlayIntro` prefix 调游戏自己的公开方法 `MarkIntroToBeSkipped()`，让原方法走它自己的跳过分支——菜单音乐与结束回调全部保持原样。
 2. **读盘并行**（Stage 24 重写）：替换 `MapData.LoadFromFile`——**只并行读盘（IO），反序列化与合并按原版顺序串行**（游戏的 tile 序列化器共享内部缓冲，非线程安全）。**失败语义逐行复刻原版**：原版私有 per-tile 加载器 `catch(Exception)→Log→null→外层 return false`，`LoadFromFile` 的 Task **永不 fault**；复刻保持同一不变量，任何失败（读盘失败/反序列化异常/意外异常）都 LogError + 完成 `false`，与原版损坏文件的行为一致——游戏本来就处理 false，绝不会再出现 2026-11-14 那种 Task fault 进 await 导致的永久卡死。反射 prelude（Clear/TileGrid/新 IdAssigner/ObjectsInTiles.Clear/枚举 tile）同步跑在 prefix 的 try 里，失败即返回 `true` 让原版整体接管（Clear 幂等可重入）。关键细节：`MapData.Add` 有多个重载，必须按 `参数类型名==DataTile + 非泛型` 精确匹配（无参 `GetMethod` 会 AmbiguousMatchException）；反序列化返回 `Task<Dto.DataTile>`，不能强转 `Task<object>`（泛型不变），要用开放泛型助手 `AwaitGenericResult<T>` 经 `MakeGenericMethod` await；**.NET 的 async Task 运行时类型是内部 `AsyncStateMachineBox<T>`（继承 Task<T>），类型判定必须沿 `BaseType` 链找 `Task<>` 祖先**；进度分母用 `tileGrid.TilesCount`（不是本地枚举数）。
 3. **每帧实例化预算**：`MapOperator.MapConfig` 的 `Min/MaxObjectsInstantiatePerFrame` 30/100 → 12/40（`loadspeed` 组 override，所有非 vanilla 档生效）。
-4. **装饰生成开关**：仅 `performance-first` 档关闭树/草/装饰/车辆/路灯/屋顶（画面变少、加载变快）；其余档不动画面对象。
+4. **装饰与植被**：四套预设都保留树、草、车辆、路灯、屋顶等生成器。修改这些 `MapEssentials.MapConfig` 开关需显式打开 `LegacyTuning`。开发用 `install.py` 默认保留原生植被文件；仅用户程序集安装显式指定 `--legacy-biomes` 时写入旧密度覆盖。使用 `--force` 升级或卸载时，只还原仍与安装内容相符的文件；已修改、已删除或无法确认归属的文件及其原备份保留现状。升级收据记录排除名单，连续 `--force --legacy-biomes` 也会跳过这些文件。还原前校验植被原件格式和新收据中的原件 SHA256；旧收据没有原件指纹时只能检查格式。`--force --dry-run` 同样核对备份，列出植被恢复、移除、保留和写入数量。只更换 DLL 不会还原旧文件。
+5. **启动清单**：用户程序集安装记录两个启动 JSON 的原件、写入后指纹和新增条目。文件未变时按原字节还原；游戏或其他组件已更新清单时，只撤销本次安装新增的程序集与初始化项，保留其余内容。旧收据从原件推算新增项。遇到重复、类型冲突或原件不一致时，预演、重装和卸载都会在写入前中止。
 
 **宿主测试**（Stage 24，2026-11-15）：此前回归宿主没有 `MapData/FileReader` 桩链，并行加载器从未在宿主跑过——这正是真机首炸的原因之一。现补齐同名桩链（FileReader/IdAssigner/双序列化器/CacheParameters/TileGridStub/UnityTile），9 条断言覆盖：双钩子接管、成功路径（added=4、新 IdAssigner、ObjectsInTiles 清空、byte=3/json=1 分流、进度 4 次）、三种失败（读盘失败/反序列化异常/意外异常）全部完成 `false` 且 added=0、teardown。变异测试：外层兜底改 rethrow → outer-guard 断言红（faulted=True，即卡死签名）→ 逐字节还原。
 

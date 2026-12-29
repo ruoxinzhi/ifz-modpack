@@ -40,4 +40,4 @@
 
 ## 验证
 
-行为测试：`modpack/tests/NativePlayerMapRegressionTests.cs`；UI 导航与几何测试：`modpack/tests/UiArtAuditRegressionTests.cs`。已整合的视野、归属和结算修复见 [1.3.6 审计摘要](AUDIT-1.3.6.md)，当前候选验证见 [1.3.7 审计摘要](AUDIT-1.3.7.md)。旧地图检查记录按[文档索引](README.md#审计资料保留)从 Git 历史查阅。
+行为测试：`modpack/tests/NativePlayerMapRegressionTests.cs`；UI 导航与几何测试：`modpack/tests/UiArtAuditRegressionTests.cs`。视野、归属和结算修复的历史验证及旧地图检查记录，见[文档索引的审计资料](README.md#审计资料保留)。

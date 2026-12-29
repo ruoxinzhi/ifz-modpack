@@ -1032,6 +1032,7 @@
   },
   "Performance": {
     "Enabled": true,
+    "LegacyTuning": false,
     "TargetFrameRate": 60,
     "VSyncCount": 0,
     "LodBias": 0.85,

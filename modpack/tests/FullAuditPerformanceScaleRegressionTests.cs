@@ -186,7 +186,7 @@ internal static class FullAuditPerformanceScaleRegressionTests
         float originalTime = Controllers.Time.TimeController.GameplayTime;
         try
         {
-            PerformanceHooks.Apply(new PerformanceSection { Enabled = true, MinRepathIntervalGts = 2f });
+            PerformanceHooks.Apply(new PerformanceSection { Enabled = true, LegacyTuning = true, MinRepathIntervalGts = 2f });
             var movement = new MovementProbe();
             Controllers.Time.TimeController.GameplayTime = 100f; movement.Repath();
             movement.Work.NoPath = true;
@@ -252,7 +252,7 @@ internal static class FullAuditPerformanceScaleRegressionTests
         {
             var trigger = new Achievements.EcoAchievementTrigger();
             MethodInfo update = trigger.GetType().GetMethod("CustomUpdate");
-            PerformanceHooks.Apply(new PerformanceSection { Enabled = true, FrameSkips = new List<FrameSkipRule> {
+            PerformanceHooks.Apply(new PerformanceSection { Enabled = true, LegacyTuning = true, FrameSkips = new List<FrameSkipRule> {
                 new FrameSkipRule { Type = trigger.GetType().FullName, Method = update.Name, Interval = 4, Priority = 1 } } });
             for (int frame = 0; frame < 8; frame++)
             {
@@ -277,7 +277,7 @@ internal static class FullAuditPerformanceScaleRegressionTests
             bool outsideMap = false;
             int nodeRefreshes = 0;
             refresh.OnPositionChanged.Add(() => { outsideMap = refresh.Position.x > 4f; nodeRefreshes++; });
-            PerformanceHooks.Apply(new PerformanceSection { Enabled = true, FrameSkips = new List<FrameSkipRule> {
+            PerformanceHooks.Apply(new PerformanceSection { Enabled = true, LegacyTuning = true, FrameSkips = new List<FrameSkipRule> {
                 new FrameSkipRule { Type = refresh.GetType().FullName, Method = method.Name, Interval = 3, Priority = 2 } } });
             UnityEngine.Time.frameCount = 0; UnityEngine.Time.time = 4f;
             if (PerformanceHooks.FrameSkipPrefix(method, refresh)) refresh.CustomUpdate();
@@ -296,7 +296,7 @@ internal static class FullAuditPerformanceScaleRegressionTests
         UnityEngine.Object[] original;
         bool hadOriginal = UnityEngine.Object.Registry.TryGetValue(typeof(RenderProbe), out original);
         PerformanceEngine.Restore();
-        var settings = new PerformanceSection { Enabled = true, TargetFrameRate = 0,
+        var settings = new PerformanceSection { Enabled = true, LegacyTuning = true, TargetFrameRate = 0,
             DisableHeavyPostProcessing = true, HeavyComponentRescanSeconds = 1,
             DisableComponents = new List<string> { typeof(RenderProbe).FullName }, CharacterUpdateDivider = 0 };
         try

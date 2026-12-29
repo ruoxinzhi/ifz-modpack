@@ -72,7 +72,7 @@ namespace IFZ.ModPack
 
         private static bool Enabled
         {
-            get { return _s == null || _s.AdaptiveFrameBudget; }
+            get { return _s != null && _s.UseLegacyTuning && _s.AdaptiveFrameBudget; }
         }
 
         /// <summary>Called once per frame from ModPackRunner.Update, before any throttled layer ticks.</summary>
@@ -140,8 +140,9 @@ namespace IFZ.ModPack
 
         public static string StatsLine()
         {
-            float fps = _smoothMs > 0.01f ? 1000f / _smoothMs : 0f;
-            return "perf budget | fps=" + fps.ToString("0.0")
+            // On-demand rendering may render only a subset of Update calls.
+            float updateHz = _smoothMs > 0.01f ? 1000f / _smoothMs : 0f;
+            return "perf budget | updateHz=" + updateHz.ToString("0.0")
                    + " frame=" + _smoothMs.ToString("0.0") + "ms"
                    + " target=" + TargetMs.ToString("0.0") + "ms"
                    + " scale=" + _scale

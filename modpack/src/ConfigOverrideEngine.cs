@@ -129,6 +129,23 @@ namespace IFZ.ModPack
             }
         }
 
+        private static bool Enabled(ModPackConfig cfg, ConfigOverride rule)
+        {
+            if (rule == null || !rule.Enabled) return false;
+            // Asset lookup accepts short and full names without regard to case. Group is
+            // just a profile label; a renamed or missing group must not bypass this guard.
+            if (cfg.Performance?.UseLegacyTuning == true
+                || !(string.Equals(rule.Type, "MapEssentials.MapConfig", StringComparison.OrdinalIgnoreCase)
+                     || string.Equals(rule.Type, "MapConfig", StringComparison.OrdinalIgnoreCase))) return true;
+            switch (rule.Field)
+            {
+                case "trees": case "grass": case "decorations": case "vehicles":
+                case "banners": case "graveyards": case "streetlights": case "roofElements":
+                    return false;
+                default: return true;
+            }
+        }
+
         public static int Apply(ModPackConfig cfg)
         {
             MissingTargets = 0;
@@ -148,7 +165,7 @@ namespace IFZ.ModPack
             if (!IsReady())
             {
                 foreach (ConfigOverride rule in cfg.ConfigOverrides)
-                    if (rule != null && rule.Enabled) MissingTargets++;
+                    if (Enabled(cfg, rule)) MissingTargets++;
                 Restore();
                 return 0;
             }
@@ -192,7 +209,7 @@ namespace IFZ.ModPack
             List<Prepared> prepared = new List<Prepared>();
             foreach (ConfigOverride ov in cfg.ConfigOverrides)
             {
-                if (ov == null || !ov.Enabled || string.IsNullOrEmpty(ov.Type) || string.IsNullOrEmpty(ov.Field)) continue;
+                if (!Enabled(cfg, ov) || string.IsNullOrEmpty(ov.Type) || string.IsNullOrEmpty(ov.Field)) continue;
                 string mode = NormalizeMode(ov.Mode);
                 if (mode == null)
                 {
@@ -352,7 +369,7 @@ namespace IFZ.ModPack
         {
             foreach (ConfigOverride ov in cfg.ConfigOverrides)
             {
-                if (ov == null || string.IsNullOrEmpty(ov.Type) || map.ContainsKey(ov.Type)) continue;
+                if (!Enabled(cfg, ov) || string.IsNullOrEmpty(ov.Type) || map.ContainsKey(ov.Type)) continue;
                 Type type = ReflectionUtil.FindType(ov.Type);
                 if (type == null) continue;
                 foreach (object obj in LoadedAssets(type)) AddInstance(map, obj);

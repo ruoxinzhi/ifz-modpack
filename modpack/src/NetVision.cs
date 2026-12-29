@@ -182,7 +182,9 @@ namespace IFZ.ModPack
         }
 
         private static int Cell(float value) { return (int)Math.Floor(value / SensorCellMeters); }
-        private static long CellKey(int x, int z) { return ((long)x << 32) ^ (uint)z; }
+        // Mono XORs the halves of Int64 for hashing; raw (x,x) would always hash to zero.
+        // Odd multiplication permutes all 32 bits of x while keeping the cell key unique.
+        private static long CellKey(int x, int z) { return unchecked(((long)((uint)x * 0x9E3779B1u) << 32) ^ (uint)z); }
 
         private static void IndexSensor(Sensor sensor, string owner, Vector3 position, float radius)
         {
@@ -268,26 +270,31 @@ namespace IFZ.ModPack
         {
             if (!Live()) return true;
             if (string.IsNullOrEmpty(observer) || !Finite(x) || !Finite(z)) return false;
-            int targetX = Cell(x), targetZ = Cell(z);
-            foreach (string sensorOwner in SensorCells.Keys)
+            foreach (var owner in SensorCells)
             {
-                if (!Shared(observer, sensorOwner)) continue;
+                if (!Shared(observer, owner.Key)) continue;
                 float maxRadius;
-                if (!MaxSensorRadius.TryGetValue(sensorOwner, out maxRadius) || maxRadius <= 0f) continue;
-                int reach = (int)Math.Ceiling(maxRadius / SensorCellMeters);
-                Dictionary<long, List<Sensor>> ownerCells = SensorCells[sensorOwner];
-                for (int cx = targetX - reach; cx <= targetX + reach; cx++)
-                    for (int cz = targetZ - reach; cz <= targetZ + reach; cz++)
+                if (!MaxSensorRadius.TryGetValue(owner.Key, out maxRadius) || maxRadius <= 0f) continue;
+                // Any observer passing the strict circle check lies within these closed
+                // bounds. Keep the original x/z visit order and exact test at cell edges.
+                int firstX = Cell(x - maxRadius), lastX = Cell(x + maxRadius);
+                int firstZ = Cell(z - maxRadius), lastZ = Cell(z + maxRadius);
+                Dictionary<long, List<Sensor>> ownerCells = owner.Value;
+                for (int cx = firstX; cx <= lastX; cx++)
+                    for (int cz = firstZ; cz <= lastZ; cz++)
                     {
                         List<Sensor> bucket;
                         if (!ownerCells.TryGetValue(CellKey(cx, cz), out bucket)) continue;
                         for (int i = bucket.Count - 1; i >= 0; i--)
                         {
-                            Sensor sensor = bucket[i]; object eye = sensor.Eye.Target;
-                            if (!GameBridge.Alive(eye) || !GameBridge.Alive(sensor.Source.Target)) continue;
-                            if (!object.Equals(GameBridge.Member(eye, "DetectionEnabled"), true)) continue;
+                            Sensor sensor = bucket[i];
                             float dx = sensor.Position.x - x, dz = sensor.Position.z - z;
-                            if (sensor.Radius > 0f && dx * dx + dz * dz < sensor.Radius * sensor.Radius) return true;
+                            // Cells include many observers outside the exact circle. Only matching
+                            // circles need live Unity state; never cache detection across queries.
+                            if (!(sensor.Radius > 0f && dx * dx + dz * dz < sensor.Radius * sensor.Radius)) continue;
+                            object eye = sensor.Eye.Target;
+                            if (!GameBridge.Alive(eye) || !GameBridge.Alive(sensor.Source.Target)) continue;
+                            if (GameBridge.Member(eye, "DetectionEnabled") is bool enabled && enabled) return true;
                         }
                     }
             }

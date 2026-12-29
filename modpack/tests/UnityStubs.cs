@@ -626,6 +626,7 @@ namespace MapEssentials
 
     public static class Map
     {
+        public static System.Threading.Tasks.Task Generate() => System.Threading.Tasks.Task.CompletedTask;
         public static object Coordinate { get; set; }
         public static UnityEngine.Rect RawBound;
         public static UnityEngine.Rect Bound;
@@ -635,6 +636,7 @@ namespace MapEssentials
 
 namespace Settings
 {
+    public sealed class SettingsApplier { public void Apply(bool init = false) { } }
     public enum TemperatureUnits { Celsius, Fahrenheit }
 
     public sealed class GameSettings

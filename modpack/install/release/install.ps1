@@ -232,14 +232,27 @@ $reportPath   = Join-Path $modDir "install-report.txt"
 $null = Read-Boot $saPath
 $null = Read-Boot $initPath
 $existingManifest = $null
-if (Test-Path -LiteralPath $manifestPath) { $existingManifest = Read-JsonFile $manifestPath }
+$legacy = Join-Path $modDir "install-manifest.json"
+$pluginRecord = Join-Path $game "BepInEx\plugins\IFZ.ModPack\install-manifest.json"
+if (Test-Path -LiteralPath $pluginRecord) { throw "请先用原安装器卸载 BepInEx 版 IFZ.ModPack。" }
+if (Test-Path -LiteralPath $legacy) {
+    $legacyRecord = Read-JsonFile $legacy
+    if (-not $legacyRecord.harmony) { throw "检测到开发安装器记录，请先用原安装器卸载 IFZ.ModPack。" }
+}
+if (Test-Path -LiteralPath $manifestPath) {
+    $existingManifest = Read-JsonFile $manifestPath
+    if (-not $existingManifest.harmony) { throw "安装记录不完整，未更改任何文件。" }
+} elseif ($legacyRecord) {
+    $existingManifest = $legacyRecord
+}
+if ($existingManifest -and $existingManifest.harmony.replaced -eq $true -and
+    -not [IO.File]::Exists((Join-Path $backupDir "0Harmony.dll.orig"))) {
+    throw "缺少原 Harmony 备份，未更改任何文件。"
+}
 $restoreBoot = @{}
 if ($Uninstall) {
+    if (-not $existingManifest) { Say "  未找到此安装器的安装记录，未更改任何文件。"; exit 0 }
     foreach ($j in @($saPath, $initPath)) { $restoreBoot[$j] = Restore-Plan $j }
-    if ($existingManifest -and $existingManifest.harmony.replaced -eq $true -and
-        -not (Test-Path -LiteralPath (Join-Path $backupDir "0Harmony.dll.orig"))) {
-        throw "无法卸载：缺少原 Harmony 备份，未更改任何文件。"
-    }
     if ($existingManifest -and $existingManifest.modpack.replaced -eq $true -and
         -not (Test-Path -LiteralPath (Join-Path $backupDir "IFZ.ModPack.dll.orig"))) {
         throw "无法卸载：缺少原模组备份，未更改任何文件。"
@@ -280,7 +293,7 @@ if (-not $DryRun) {
     $snapshotTargets = @($dllDst, $harmonyDst, $saPath, $initPath,
         "$saPath.ifz-backup", "$initPath.ifz-backup",
         (Join-Path $backupDir "0Harmony.dll.orig"), (Join-Path $backupDir "IFZ.ModPack.dll.orig"),
-        (Join-Path $modDir "modpack.json"), $manifestPath, $reportPath)
+        (Join-Path $modDir "modpack.json"), $manifestPath, $legacy, $reportPath)
     foreach ($name in $NativeNames) {
         $snapshotTargets += (Join-Path $nativeDst $name)
         $snapshotTargets += (Join-Path $backupDir ("native\win-x64\" + $name + ".orig"))
@@ -302,21 +315,7 @@ if ($Uninstall) {
     # Harmony 有三种来历：我们装的（可以删）、我们替换掉的别人的（要还原）、
     # 玩家自己或 BepInEx 本来就有的（绝对不许碰）。只有 manifest 记过才动它。
     $harmonyNote = "未动"
-    $mf = $null
-    if (Test-Path -LiteralPath $manifestPath) {
-        try { $mf = Read-JsonFile $manifestPath } catch { $mf = $null }
-    }
-    # 兼容用早期版本装过的：那时台账还叫 install-manifest.json（和开发安装器同名，
-    # 两边会互相覆盖，所以分开了）。
-    if (-not $mf) {
-        $legacy = Join-Path $modDir "install-manifest.json"
-        if (Test-Path -LiteralPath $legacy) {
-            try {
-                $probe = Read-JsonFile $legacy
-                if ($probe.harmony) { $mf = $probe }
-            } catch { $mf = $null }
-        }
-    }
+    $mf = $existingManifest
     if ($mf -and $mf.harmony) {
         if ($mf.harmony.installed -eq $true) {
             if (Test-Path -LiteralPath $harmonyDst) { Remove-Item -LiteralPath $harmonyDst -Force }
@@ -364,6 +363,7 @@ if ($Uninstall) {
         Say ("  已恢复 " + (Split-Path -Leaf $j))
     }
     if (Test-Path -LiteralPath $manifestPath) { Remove-Item -LiteralPath $manifestPath -Force }
+    if ($legacyRecord) { Remove-Item -LiteralPath $legacy -Force }
     if (Test-Path -LiteralPath $reportPath) { Remove-Item -LiteralPath $reportPath -Force }
     Say "  配置目录保留在 $modDir（要彻底清掉请自行删除）"
     Say "  卸载完成。"
@@ -380,6 +380,12 @@ if ($missing.Count -gt 0) {
 }
 
 Say "  正在安装…"
+
+# 首次接管时即使无须追加条目，也要记下原先已有的注册，卸载时才能区分归属。
+if (-not $DryRun -and -not $existingManifest) {
+    Backup-Once $saPath
+    Backup-Once $initPath
+}
 
 $report = New-Object System.Collections.ArrayList
 [void]$report.Add("IFZ.ModPack 安装报告")
@@ -438,7 +444,9 @@ if (-not $DryRun) {
         } else {
             if (-not (Test-Path -LiteralPath $backupDir)) { [void][IO.Directory]::CreateDirectory($backupDir) }
             $saved = Join-Path $backupDir "0Harmony.dll.orig"
-            if (-not (Test-Path -LiteralPath $saved)) { Copy-Item -LiteralPath $harmonyDst -Destination $saved -Force }
+            if (-not $existingManifest.harmony.installed -and -not $existingManifest.harmony.replaced) {
+                Copy-Item -LiteralPath $harmonyDst -Destination $saved -Force
+            }
             Copy-Item -LiteralPath $HarmonySrc -Destination $harmonyDst -Force
             $harmonyReplaced = $true
             Report-Line $true ($HarmonyName + " 版本不一致，已备份原文件并替换（卸载会还原）")
@@ -447,13 +455,11 @@ if (-not $DryRun) {
 }
 
 # 重装时不能把上一次的「这个 Harmony 是我们装的」记账弄丢，否则卸载会漏删/漏还原。
-$prevManifest = $null
-if (Test-Path -LiteralPath $manifestPath) {
-    try { $prevManifest = Read-JsonFile $manifestPath } catch { $prevManifest = $null }
-}
-if ($prevManifest -and $prevManifest.harmony) {
-    if ($prevManifest.harmony.installed -eq $true -and -not $harmonyReplaced) { $harmonyInstalled = $true }
-    if ($prevManifest.harmony.replaced -eq $true -and -not $harmonyInstalled) { $harmonyReplaced = $true }
+$prevManifest = $existingManifest
+if ($prevManifest.harmony.replaced -eq $true) {
+    $harmonyReplaced = $true; $harmonyInstalled = $false; $harmonyKept = $false
+} elseif ($prevManifest.harmony.installed -eq $true) {
+    $harmonyInstalled = $true; $harmonyReplaced = $false; $harmonyKept = $false
 }
 
 # 3) WebRTC native 运行库：隔离在 IFZ.ModPack/native，不登记进 Unity 程序集清单
@@ -616,6 +622,7 @@ if (-not $DryRun) {
         modpack = [PSCustomObject]@{ installed=$modInstalled; replaced=$modReplaced }
     }
     Write-Json $manifestPath $mf
+    if ($legacyRecord) { Remove-Item -LiteralPath $legacy -Force }
 
     if ($script:failures -eq 0) {
         [void]$report.Add("")

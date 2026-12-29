@@ -9,10 +9,8 @@ namespace IFZ.ModPack
     /// <summary>
     /// Install the embedded default configuration on first run. Player edits always win.
     ///
-    /// Biome overlays are deliberately NOT embedded: the game reads StreamingAssets/Biomes
-    /// before our Init runs, and biome files are loader-independent install.py payloads
-    /// (normal overlay is a no-op vs the shipped biomes; only performance-first's aggressive
-    /// set is a real change and is placed by install.py).
+    /// The game reads StreamingAssets/Biomes before Init. Leave native files alone;
+    /// only install.py --legacy-biomes opts into the old density overrides.
     /// </summary>
     public static class EmbeddedResources
     {

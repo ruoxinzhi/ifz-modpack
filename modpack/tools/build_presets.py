@@ -513,8 +513,7 @@ DECOY = {
 }
 
 # Stage 22: the load-speed layer. Structural cuts only - no bigger caches, no skipped
-# downloads. The generator switches that change what the map looks like ride along in the
-# loadspeed override group and only switch on in the performance profile.
+# downloads. Keep optional scenery switches inactive in every shipped profile.
 LOADSPEED = {
     "complete": dict(Enabled=True, SkipIntro=True, ParallelDiskLoad=True,
                      FastCityPicker=True, CityPickerConcurrency=30),
@@ -891,14 +890,7 @@ def overrides_for(profile):
         if typ.endswith("SwarmConfig") and fld == "RefreshRateGts":
             enabled = False  # risky, opt-in only
         if group == "loadspeed":
-            # Only the per-frame budget knobs apply outside the performance profile;
-            # generator switches change what the map looks like, that stays opt-in.
-            if profile == "performance-first":
-                enabled = True
-            elif profile == "vanilla-plus":
-                enabled = False   # vanilla-plus keeps the vanilla look and flow
-            else:
-                enabled = "MapEssentials" not in typ
+            enabled = profile != "vanilla-plus" and "MapEssentials" not in typ
         ov = {
             "Group": group,
             "Enabled": enabled,
@@ -986,6 +978,7 @@ def make_config(profile):
         },
         "Performance": {
             "Enabled": True,
+            "LegacyTuning": False,
             "TargetFrameRate": 60,
             "VSyncCount": 0,
             "LodBias": 0.85,

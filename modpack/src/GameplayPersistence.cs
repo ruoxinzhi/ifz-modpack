@@ -799,13 +799,15 @@ namespace IFZ.ModPack
                 ShowUnsavedWarning(notice);
             }
             if (_config == null || !_config.Enabled || _gameStartedField == null) return;
-            bool started = object.Equals(_gameStartedField.GetValue(null), true);
+            var read = SceneFlag.GameStarted(_gameStartedField);
+            bool started = read != null ? read() : object.Equals(_gameStartedField.GetValue(null), true);
             if (_wasGameStarted && !started)
             {
                 ResetSession();
                 _loadingDirectory = null;
                 _observedWorldBoundary = false;
             }
+            if (started && !_wasGameStarted) PerformanceHooks.RevalidateAtWorldStart();
             _wasGameStarted = started;
             if (!started || _observedWorldBoundary) return;
             _observedWorldBoundary = true;

@@ -29,7 +29,7 @@ internal static class NativeUpdateTimingRegressionTests
                     Interval = i >= 4 ? 4 : 3, Priority = 2 });
                 updates[i] = type.GetMethod(methods[i]);
             }
-            PerformanceHooks.Apply(new PerformanceSection { Enabled = true,
+            PerformanceHooks.Apply(new PerformanceSection { Enabled = true, LegacyTuning = true,
                 AdaptiveFrameBudget = false, MinRepathIntervalGts = 0f, FrameSkips = rules });
             gun.UpdateTarget();
             int firstShot = -1;

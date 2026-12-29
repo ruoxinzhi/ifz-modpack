@@ -335,6 +335,39 @@ def build():
         raise SystemExit("compile failed")
 
 
+def stage_archive(work, ver, notes):
+    """Build the same isolated archive for regression and for verified delivery."""
+    stage = work / "stage"
+    stage.mkdir()
+    shutil.copy2(BIN, stage / "IFZ.ModPack.dll")
+    shutil.copy2(HARMONY, stage / "0Harmony.dll")
+    shutil.copy2(CFG, stage / "modpack.json")
+    shutil.copytree(NATIVE, stage / "native" / "win-x64")
+    shutil.copytree(LICENSES, stage / "licenses")
+    for name in ("install.cmd", "uninstall.cmd", "install.ps1"):
+        shutil.copy2(RELEASE_SRC / name, stage / name)
+
+    # The source version owns both the package filename and installer receipt.
+    ps1 = stage / "install.ps1"
+    ps1_text = ps1.read_text(encoding="utf-8-sig")
+    ps1_text, n_sub = re.subn(r'version\s*=\s*"[^"]*"', 'version   = "%s"' % ver,
+                              ps1_text, count=1)
+    if n_sub != 1:
+        raise SystemExit("install.ps1 里找不到 version = \"...\"，无法同步版本号")
+    ps1.write_text(ps1_text, encoding="utf-8-sig")
+    readme = README_TXT.replace("IFZ.ModPack —— 安装说明", "IFZ.ModPack %s —— 安装说明" % ver, 1)
+    (stage / "README.txt").write_text(readme, encoding="utf-8-sig", newline="\r\n")
+    (stage / "CHANGELOG.md").write_text(notes.read_text(encoding="utf-8"), encoding="utf-8-sig", newline="\n")
+    packaged = [path.relative_to(stage).as_posix() for path in stage.rglob("*") if path.is_file()]
+    verify_dependencies(stage / "IFZ.ModPack.dll", packaged)
+    candidate_zip = work / ("IFZ.ModPack-v%s.zip" % ver)
+    with zipfile.ZipFile(candidate_zip, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path in sorted(stage.rglob("*")):
+            if path.is_file():
+                archive.write(path, arcname=path.relative_to(stage).as_posix())
+    return candidate_zip, packaged
+
+
 def main():
     skip = "--skip-build" in sys.argv
     if not skip:
@@ -370,39 +403,12 @@ def main():
 
     zip_path = DIST / ("IFZ.ModPack-v%s.zip" % ver)
     with delivery_workspace() as work:
-        stage = work / "stage"
-        stage.mkdir()
-        shutil.copy2(BIN, stage / "IFZ.ModPack.dll")
-        shutil.copy2(HARMONY, stage / "0Harmony.dll")
-        shutil.copy2(CFG, stage / "modpack.json")
-        shutil.copytree(NATIVE, stage / "native" / "win-x64")
-        shutil.copytree(LICENSES, stage / "licenses")
-        for name in ("install.cmd", "uninstall.cmd", "install.ps1"):
-            shutil.copy2(RELEASE_SRC / name, stage / name)
-
-        # The source version owns both the package filename and installer receipt.
-        ps1 = stage / "install.ps1"
-        ps1_text = ps1.read_text(encoding="utf-8-sig")
-        ps1_text, n_sub = re.subn(r'version\s*=\s*"[^"]*"', 'version   = "%s"' % ver,
-                                  ps1_text, count=1)
-        if n_sub != 1:
-            raise SystemExit("install.ps1 里找不到 version = \"...\"，无法同步版本号")
-        ps1.write_text(ps1_text, encoding="utf-8-sig")
-        readme = README_TXT.replace("IFZ.ModPack —— 安装说明", "IFZ.ModPack %s —— 安装说明" % ver, 1)
-        (stage / "README.txt").write_text(readme, encoding="utf-8-sig", newline="\r\n")
-        (stage / "CHANGELOG.md").write_text(notes.read_text(encoding="utf-8"), encoding="utf-8-sig", newline="\n")
-        packaged = [path.relative_to(stage).as_posix() for path in stage.rglob("*") if path.is_file()]
-        verify_dependencies(stage / "IFZ.ModPack.dll", packaged)
-        candidate_zip = work / zip_path.name
-        with zipfile.ZipFile(candidate_zip, "w", zipfile.ZIP_DEFLATED) as archive:
-            for path in sorted(stage.rglob("*")):
-                if path.is_file():
-                    archive.write(path, arcname=path.relative_to(stage).as_posix())
+        candidate_zip, packaged = stage_archive(work, ver, notes)
         checksum = work / ("SHA256SUMS-v%s.txt" % ver)
         checksum.write_text(
             "%s  %s\n%s  IFZ.ModPack.dll\n"
             % (hashlib.sha256(candidate_zip.read_bytes()).hexdigest(), zip_path.name,
-               hashlib.sha256((stage / "IFZ.ModPack.dll").read_bytes()).hexdigest()),
+               hashlib.sha256((work / "stage" / "IFZ.ModPack.dll").read_bytes()).hexdigest()),
             encoding="ascii",
         )
         commit_delivery([(candidate_zip, zip_path), (checksum, DIST / checksum.name)], work)

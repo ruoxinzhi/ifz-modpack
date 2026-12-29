@@ -1,7 +1,7 @@
 {
   "name": "IFZ.ModPack",
   "version": "1.4.2",
-  "built_at": "2026-12-27T22:12:09+08:00",
+  "built_at": "2026-12-29T20:25:32+08:00",
   "target_game": {
     "title": "Infection Free Zone",
     "unity": "6000.0.26f1 (Unity 6)",
@@ -23,38 +23,38 @@
     "candidate": {
       "schema": 1,
       "sources": {
-        "sha256": "7de4e1b654a127cd37b8d41cf2bbc9b0775ce1782ec005e1cf900cc1ccc66df3",
-        "files": 1231
+        "sha256": "7bc4e666e747f2f7c5f0385e534c1e2b931b745252eccb44576016ab51dadbc3",
+        "files": 1245
       },
-      "plugin_sha256": "6f728fc36d4863a38f93a180454b26bdabb76085541fd9dce96a7009af3acf85",
-      "harness_sha256": "aa29915507bafb017fb3464ba319680707dfadb1c674e28b742fc8f8b259e393",
+      "plugin_sha256": "fae25a00e7f1fc03dbd73286e68282fd67e412cdf9dcecb1e287e9093268b8d1",
+      "harness_sha256": "79941d5bbd4637d03dc6ae364e9b809a7eac32d1e0815e23eb72a0877c9b424b",
       "preset_report_sha256": "d02393a41a30c9de8a9a84efa8f1e403fd0f759233e1e324145706c53f18f47e"
     },
     "installer_selftest": {
-      "passed": 50,
-      "total": 50,
+      "passed": 88,
+      "total": 88,
       "all_passed": true,
       "freshness": {
         "matches_candidate": true,
         "reason": "matched tested candidate inputs"
       },
       "historical": {
-        "passed": 50,
-        "total": 50,
+        "passed": 88,
+        "total": 88,
         "all_passed": true
       }
     },
     "regression_gate": {
-      "passed": 587,
-      "total": 587,
+      "passed": 588,
+      "total": 588,
       "all_passed": true,
       "freshness": {
         "matches_candidate": true,
         "reason": "matched tested candidate inputs"
       },
       "historical": {
-        "passed": 587,
-        "total": 587,
+        "passed": 588,
+        "total": 588,
         "all_passed": true
       }
     },
@@ -68,7 +68,7 @@
   "artifacts": {
     "plugin_dll": {
       "path": "modpack/bin/IFZ.ModPack.dll",
-      "sha256": "6f728fc36d4863a38f93a180454b26bdabb76085541fd9dce96a7009af3acf85"
+      "sha256": "fae25a00e7f1fc03dbd73286e68282fd67e412cdf9dcecb1e287e9093268b8d1"
     },
     "harmony_dll": {
       "path": "modpack/deps/harmony/lib/net472/0Harmony.dll",
@@ -93,7 +93,7 @@
       }
     },
     "third_party_licenses": "modpack/licenses/",
-    "source_files": 146,
+    "source_files": 152,
     "config_profiles": 3,
     "biome_overlay_balanced": 22,
     "biome_overlay_aggressive": 22
@@ -102,7 +102,7 @@
     "bin": "compiled plugin + runtime dependency",
     "src": "C# plugin sources: bootstrap, configuration, gameplay, networking, native UI and performance",
     "config": "modpack.json + 3 switchable profiles (hardcore / performance-first / vanilla-plus)",
-    "data": "StreamingAssets Biomes overlay (two intensity levels)",
+    "data": "Optional vegetation overlays (install.py --legacy-biomes only)",
     "install": "install.py (install / --verify / --uninstall / --dry-run), selftest.py, install.cmd",
     "tools": "compile.py, build_presets.py, extract_fields.py, build_manifest.py, compat_check.py (game-update gate); ../tools/refresh_game.py syncs a new game build",
     "tests": "run_regression.py + UnityStubs.cs + RuntimeHarness.cs (real C# runtime checks)",

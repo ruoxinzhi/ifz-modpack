@@ -121,6 +121,31 @@ def report_ok(game):
     return ("结论: OK" in text), ("ok" if "结论: OK" in text else text.strip().splitlines()[-1:])
 
 
+def ownership_checks(root, pkg):
+    game = make_game(root / "ownership", harmony=b"original framework")
+    dll = game / DATA_NAME / "Managed" / "0Harmony.dll"
+    script = pkg / "install.ps1"
+    rc, _ = ps(script, "-GamePath", str(game))
+    dll.unlink()  # e.g. game file repair removed the injected copy
+    repair, _ = ps(script, "-GamePath", str(game))
+    remove, _ = ps(script, "-GamePath", str(game), "-Uninstall")
+    check("repair of missing Harmony retains ownership of the original backup",
+          rc == repair == remove == 0 and dll.is_file() and dll.read_bytes() == b"original framework")
+
+    game = make_game(root / "lost-original", harmony=b"existing framework")
+    rc, _ = ps(script, "-GamePath", str(game))
+    (game / "IFZ.ModPack" / "backup" / "0Harmony.dll.orig").unlink()
+    before = tree(game)
+    repair, _ = ps(script, "-GamePath", str(game))
+    check("repair refuses a lost original Harmony backup before writing", rc == 0 and repair != 0 and tree(game) == before)
+
+    game = make_game(root / "unmanaged", harmony=b"other framework")
+    (game / DATA_NAME / "Managed" / "IFZ.ModPack.dll").write_bytes(b"external assembly")
+    before = tree(game)
+    ps(script, "-GamePath", str(game), "-Uninstall")
+    check("uninstall without any install records preserves unmanaged files", tree(game) == before)
+
+
 def main():
     zip_mode = None
     if "--zip" in sys.argv:
@@ -199,11 +224,11 @@ def main():
         check("manifest and report cleaned up",
               not (game / "IFZ.ModPack" / "install-record.json").exists()
               and not (game / "IFZ.ModPack" / "install-report.txt").exists())
+        ownership_checks(root, pkg)
 
         # --- 玩家原本就有别人的 Harmony（BepInEx）：替换后要能还原 ------
         game = make_game(root / "bepinex", harmony=b"someone else's harmony 2.3")
         data = game / DATA_NAME
-        pkg = make_package(root / "bepinex")
         foreign = (data / "Managed" / "0Harmony.dll").read_bytes()
         rc, out = ps(pkg / "install.ps1", "-GamePath", str(game))
         check("foreign harmony install exits 0", rc == 0)
@@ -219,11 +244,12 @@ def main():
         # --- native 版本升级：旧文件由本安装器安装，不能误记成玩家原件 --------
         game = make_game(root / "native-upgrade")
         data = game / DATA_NAME
-        pkg = make_package(root / "native-upgrade")
         rc, out = ps(pkg / "install.ps1", "-GamePath", str(game))
         check("native upgrade fixture installs package A", rc == 0)
         upgraded = game / "IFZ.ModPack" / "native" / "win-x64" / "datachannel.dll"
         upgraded.write_bytes(b"installer-owned native version A")
+        old_harmony = data / "Managed" / "0Harmony.dll"
+        old_harmony.write_bytes(b"installer-owned harmony version A")
         rc, out = ps(pkg / "install.ps1", "-GamePath", str(game))
         manifest = json.loads((game / "IFZ.ModPack" / "install-record.json")
                               .read_text(encoding="utf-8-sig"))
@@ -236,11 +262,15 @@ def main():
         rc, out = ps(pkg / "install.ps1", "-GamePath", str(game), "-Uninstall")
         check("uninstall after native package upgrade removes the runtime",
               rc == 0 and not upgraded.exists() and not saved_old.exists())
+        check("uninstall after Harmony upgrade removes the installer-owned runtime",
+              rc == 0 and not old_harmony.exists())
 
         # --- 安装包缺 Harmony：必须当场拒绝，且一个文件都不写 ----------
         game = make_game(root / "broken")
         data = game / DATA_NAME
-        pkg = make_package(root / "broken", with_harmony=False)
+        complete_pkg = pkg
+        pkg = root / "broken" / "package"
+        shutil.copytree(complete_pkg, pkg, ignore=shutil.ignore_patterns("0Harmony.dll"))
         before_tree = tree(game)
         rc, out = ps(pkg / "install.ps1", "-GamePath", str(game))
         check("package without harmony is rejected",
@@ -252,8 +282,7 @@ def main():
         wrong = root / "not-a-game"
         wrong.mkdir()
         (wrong / "readme.txt").write_text("x", encoding="utf-8")
-        pkg = make_package(root / "wrong")
-        rc, out = ps(pkg / "install.ps1", "-GamePath", str(wrong))
+        rc, out = ps(complete_pkg / "install.ps1", "-GamePath", str(wrong))
         check("wrong folder is refused", rc != 0 and not (wrong / "IFZ.ModPack").exists())
 
     passed = sum(results)

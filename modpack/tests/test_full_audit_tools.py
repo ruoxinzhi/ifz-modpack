@@ -86,6 +86,26 @@ class ReleaseInstallerFailures(unittest.TestCase):
         self.assertTrue(old.is_file())
         self.assertEqual(old.read_bytes(), b"previous independent mod installation")
 
+    def test_reinstall_retains_preexisting_startup_registrations(self):
+        for name in ("IFZ.ModPack.dll", "0Harmony.dll"):
+            (self.data / "Managed" / name).write_bytes(b"previous installation")
+        sa_path = self.data / "ScriptingAssemblies.json"
+        sa = json.loads(sa_path.read_bytes())
+        sa["names"].extend(["IFZ.ModPack.dll", "0Harmony.dll"])
+        sa["types"].extend([16, 16])
+        sa_path.write_text(json.dumps(sa), encoding="utf-8")
+        init_path = self.data / "RuntimeInitializeOnLoads.json"
+        init = json.loads(init_path.read_bytes())
+        init["root"].append({"assemblyName": "IFZ.ModPack", "nameSpace": "IFZ.ModPack",
+                            "className": "ModPackBootstrap", "methodName": "Init", "loadTypes": 0,
+                            "isUnityClass": False})
+        init_path.write_text(json.dumps(init), encoding="utf-8")
+        before = [self.fixture.sha(path) for path in (sa_path, init_path)]
+        for args in [(), (), ("-Uninstall",)]:
+            code, output = self.invoke(*args)
+            self.assertEqual(code, 0, output)
+        self.assertEqual([self.fixture.sha(path) for path in (sa_path, init_path)], before)
+
     def test_uninstall_preserves_other_mods_registered_after_installation(self):
         code, output = self.invoke()
         self.assertEqual(code, 0, output)

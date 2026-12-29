@@ -15,15 +15,8 @@ namespace IFZ.ModPack
     /// </summary>
     public static class GameBridge
     {
-        private static bool _timeResolved;
+        private static ClockReaders _clock;
         private static float _lastTimeResolveAttempt = -1f;
-        private static Type _timeType;
-        private static PropertyInfo _pNow;
-        private static PropertyInfo _pHour;
-        private static PropertyInfo _pDay;
-        private static PropertyInfo _pHourSeconds;
-        private static PropertyInfo _pDaySeconds;
-        private static PropertyInfo _pPaused;
 
         private static object _stockrooms;
         private static float _lastResolveAttempt = -1f;
@@ -81,10 +74,8 @@ namespace IFZ.ModPack
 
         public static void Reset()
         {
-            _timeResolved = false;
+            _clock = null;
             _lastTimeResolveAttempt = -1f;
-            _timeType = null;
-            _pNow = _pHour = _pDay = _pHourSeconds = _pDaySeconds = _pPaused = null;
             _stockrooms = null;
             _citizens = null;
             GameplayColonies.InvalidatePopulation();
@@ -97,33 +88,65 @@ namespace IFZ.ModPack
 
         // ------------------------------------------------------------------ game time
 
-        private static void EnsureTime()
+        // Bind accessors, never values: pauses, save rewinds and calendar changes can
+        // happen within one frame. Only nonstandard signatures need boxed reflection.
+        private sealed class ClockReaders
         {
-            if (_timeResolved) return;
+            public readonly Func<float> Now, HourSeconds, DaySeconds;
+            public readonly Func<int> Hour, Day;
+            public readonly Func<bool> Paused;
+
+            public ClockReaders(Type type)
+            {
+                Now = Bind<float>(RefCache.Property(type, "GameplayTime"), Convert.ToSingle);
+                Hour = Bind<int>(RefCache.Property(type, "HourInt"), Convert.ToInt32);
+                Day = Bind<int>(RefCache.Property(type, "Day"), Convert.ToInt32);
+                HourSeconds = Duration(RefCache.Property(type, "HourLengthInGts"));
+                DaySeconds = Duration(RefCache.Property(type, "DayLengthInSeconds"));
+                Paused = Bind<bool>(RefCache.Property(type, "IsPaused"), value => (bool)value);
+            }
+
+            private static Func<float> Duration(PropertyInfo property)
+            {
+                // Native periods are ints. Other numeric types must retain fractional seconds.
+                if (property?.PropertyType != typeof(int)) return Bind<float>(property, Convert.ToSingle);
+                var seconds = Bind<int>(property, Convert.ToInt32);
+                return () => seconds();
+            }
+
+            private static Func<T> Bind<T>(PropertyInfo property, Func<object, T> convert)
+            {
+                if (property == null) return null;
+                try
+                {
+                    MethodInfo getter = property.GetGetMethod(true);
+                    if (getter != null && getter.IsStatic && getter.ReturnType == typeof(T))
+                        return (Func<T>)getter.CreateDelegate(typeof(Func<T>));
+                }
+                catch (Exception) { /* Runtime disallows binding: keep the original reflection path. */ }
+                return () => convert(property.GetValue(null, null));
+            }
+        }
+
+        private static ClockReaders ResolveClockReaders()
+        {
             float now;
             try { now = Time.time; }
             catch (Exception) { now = 0f; }
             if (_lastTimeResolveAttempt >= 0f && now >= _lastTimeResolveAttempt &&
-                now - _lastTimeResolveAttempt < 5f) return;
+                now - _lastTimeResolveAttempt < 5f) return null;
             _lastTimeResolveAttempt = now;
-            _timeType = ReflectionUtil.FindType("Controllers.Time.TimeController");
-            if (_timeType == null) return;
-            _timeResolved = true;
-            const BindingFlags flags = BindingFlags.Public | BindingFlags.Static;
-            // RefCache resolves once, logs a single Warn on a miss and invalidates on
-            // assembly change. These six are required: without them every timed system drifts.
-            _pNow = RefCache.Property(_timeType, "GameplayTime", true);
-            _pHour = RefCache.Property(_timeType, "HourInt", true);
-            _pDay = RefCache.Property(_timeType, "Day", true);
-            _pHourSeconds = RefCache.Property(_timeType, "HourLengthInGts", true);
-            _pDaySeconds = RefCache.Property(_timeType, "DayLengthInSeconds", true);
-            _pPaused = RefCache.Property(_timeType, "IsPaused", true);
+            Type type = ReflectionUtil.FindType("Controllers.Time.TimeController");
+            if (type == null) return null;
+            return _clock = new ClockReaders(type);
         }
+
+        private static ClockReaders Clock { get { return _clock ?? ResolveClockReaders(); } }
 
         /// <summary>True once the game's gameplay clock has been resolved.</summary>
         public static bool TimeKnown
         {
-            get { EnsureTime(); return _pNow != null; }
+            get { return Clock?.Now != null; }
         }
 
         /// <summary>
@@ -137,13 +160,10 @@ namespace IFZ.ModPack
         {
             get
             {
-                EnsureTime();
-                if (_pNow != null)
-                {
-                    try { return Convert.ToSingle(_pNow.GetValue(null, null)); }
-                    catch (Exception) { }
-                }
-                return 0f;
+                var read = Clock?.Now;
+                if (read == null) return 0f;
+                try { return read(); }
+                catch (Exception) { return 0f; }
             }
         }
 
@@ -151,9 +171,9 @@ namespace IFZ.ModPack
         {
             get
             {
-                EnsureTime();
-                if (_pHour == null) return 0;
-                try { return Convert.ToInt32(_pHour.GetValue(null, null)); }
+                var read = Clock?.Hour;
+                if (read == null) return 0;
+                try { return read(); }
                 catch (Exception) { return 0; }
             }
         }
@@ -162,9 +182,9 @@ namespace IFZ.ModPack
         {
             get
             {
-                EnsureTime();
-                if (_pDay == null) return 1;
-                try { return Convert.ToInt32(_pDay.GetValue(null, null)); }
+                var read = Clock?.Day;
+                if (read == null) return 1;
+                try { return read(); }
                 catch (Exception) { return 1; }
             }
         }
@@ -173,11 +193,11 @@ namespace IFZ.ModPack
         {
             get
             {
-                EnsureTime();
-                if (_pHourSeconds == null) return 60f;
+                var read = Clock?.HourSeconds;
+                if (read == null) return 60f;
                 try
                 {
-                    float v = Convert.ToSingle(_pHourSeconds.GetValue(null, null));
+                    float v = read();
                     return v > 0f ? v : 60f;
                 }
                 catch (Exception) { return 60f; }
@@ -188,11 +208,11 @@ namespace IFZ.ModPack
         {
             get
             {
-                EnsureTime();
-                if (_pDaySeconds == null) return HourSeconds * 24f;
+                var read = Clock?.DaySeconds;
+                if (read == null) return HourSeconds * 24f;
                 try
                 {
-                    float v = Convert.ToSingle(_pDaySeconds.GetValue(null, null));
+                    float v = read();
                     return v > 0f ? v : HourSeconds * 24f;
                 }
                 catch (Exception) { return HourSeconds * 24f; }
@@ -203,9 +223,9 @@ namespace IFZ.ModPack
         {
             get
             {
-                EnsureTime();
-                if (_pPaused == null) return false;
-                try { return (bool)_pPaused.GetValue(null, null); }
+                var read = Clock?.Paused;
+                if (read == null) return false;
+                try { return read(); }
                 catch (Exception) { return false; }
             }
         }

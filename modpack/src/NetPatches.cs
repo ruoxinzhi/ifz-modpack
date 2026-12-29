@@ -4221,11 +4221,20 @@ namespace IFZ.ModPack
             }
         }
 
+        private static volatile SceneFlag _switching;
+
         internal static bool SceneSwitching()
         {
             Type type = ReflectionUtil.FindType("ZenjectExtensions.Installers.ScenesManager");
-            FieldInfo field = type == null ? null : type.GetField("IsSceneSwitching", BindingFlags.Public | BindingFlags.Static);
-            return field != null && (bool)field.GetValue(null);
+            if (type == null) return false;
+            var reader = _switching;
+            if (reader == null || reader.Field.DeclaringType != type)
+            {
+                FieldInfo field = type.GetField("IsSceneSwitching", BindingFlags.Public | BindingFlags.Static);
+                if (field == null) return false;
+                _switching = reader = new SceneFlag(field);
+            }
+            return reader.Read != null ? reader.Read() : (bool)reader.Field.GetValue(null);
         }
 
         // Transport-local state must never be interpreted against a later world's owners.

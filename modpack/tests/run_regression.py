@@ -7,11 +7,13 @@ self-test, the offline Roslyn build, the preset generator and static source asse
   python modpack/tests/run_regression.py --harness-only   # used by .hunt/evidence/repro.py Probe B
 """
 import ast
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -764,7 +766,7 @@ def main():
         "private int ApplyAll")[0]
     check("Stage 30 periodic replay is in-memory, not a file poll",
           "ConfigOverrideEngine.Apply(_config);" in replay_loop
-          and "PerformanceEngine.Apply(_config.Performance, false);" in replay_loop
+          and "PerformanceEngine.Replay(_config.Performance);" in replay_loop
           and "ModPackConfig.Load()" not in replay_loop,
           "the interval loop keeps already-loaded values applied when the game rewrites "
           "its own Configs; Reload() is the one path that re-reads modpack.json and "
@@ -3557,7 +3559,7 @@ def main():
           and "if (_done) return;" in notice
           and "PlayerPrefs" not in notice      # 测试期每次启动都提醒，不记已读
           and "private const float DelaySeconds = 2.5f" in notice
-          and 'SafeTick("notice", TelemetryNotice.Tick);' in runner
+          and 'SafeTick("notice", () => TelemetryNotice.Tick());' in runner
           and "!Telemetry.Enabled" in notice,
           "只在主菜单弹、进程内只弹一次、关掉遥测不弹；测试期每次都提醒")
 
@@ -3568,7 +3570,7 @@ def main():
     cfg_json = json.loads((MOD / "config" / "modpack.json").read_text(encoding="utf-8"))
     check("Stage 116 the updater is booted with the config and never runs on defaults",
           'RunStartupLayer("updater", () => AutoUpdate.Boot(_config.Update), AutoUpdate.Disable)' in runner
-          and 'SafeTick("update", AutoUpdate.Tick);' in runner
+          and 'SafeTick("update", () => AutoUpdate.Tick());' in runner
           and "if (!_booted || !_enabled) return;" in upd
           and cfg_json.get("Update", {}).get("Enabled") is True,
           "没读到配置就不该联网：默认值是「开」，会让关掉更新的人白发一次请求")
@@ -3693,20 +3695,22 @@ def main():
           p.returncode == 0 and "RELEASE SELFTEST: PASS" in rs,
           tail[-1] if tail else "no RELEASE SELFTEST line")
 
-    # 打包产物本身也要过一遍：玩家拿来双击的就是这个 zip，不是仓库里的脚本。
-    ver_m = re.search(r'public const string Version = "([^"]+)"', runner)
-    ver = ver_m.group(1) if ver_m else ""
-    zip_path = ROOT / "dist" / ("IFZ.ModPack-v%s.zip" % ver)
-    if zip_path.is_file():
+    # Same version does not imply same installer or DLL. Stage the actual candidate
+    # with the delivery packager, without publishing or replacing anything in dist.
+    ver = build_release.version()
+    with tempfile.TemporaryDirectory(prefix="ifz-regression-package-") as tmp:
+        zip_path, _ = build_release.stage_archive(Path(tmp), ver, ROOT / "docs" / ("RELEASE-%s.md" % ver))
         p = run([sys.executable, str(MOD / "install" / "selftest_release.py"),
                  "--zip", str(zip_path)])
         zs = (p.stdout or "") + (p.stderr or "")
         ztail = [l for l in zs.splitlines() if l.startswith("RELEASE SELFTEST:")]
-        check("Stage 121 the released zip installs on a clean machine",
+        check("Stage 121 the current candidate zip installs on a clean machine",
               p.returncode == 0 and "RELEASE SELFTEST: PASS" in zs,
               ztail[-1] if ztail else "no RELEASE SELFTEST line")
         with zipfile.ZipFile(zip_path) as zf:
             names = zf.namelist()
+            packed_sha = hashlib.sha256(zf.read("IFZ.ModPack.dll")).hexdigest()
+            check("Stage 121 packaged plugin matches the tested assembly", packed_sha == plugin_tested, packed_sha)
         required_zip = {
             "0Harmony.dll", "IFZ.ModPack.dll", "install.cmd", "uninstall.cmd",
             "install.ps1", "modpack.json", "README.txt", "CHANGELOG.md",
@@ -3806,7 +3810,6 @@ def main():
 
     # 服务端函数级真跑：导入没有副作用，不起端口、不碰网络。
     import importlib.util
-    import tempfile
 
     probe_dir = tempfile.mkdtemp(prefix="ifz-srv-probe-")
     probe_file = os.path.join(probe_dir, "servers.json")

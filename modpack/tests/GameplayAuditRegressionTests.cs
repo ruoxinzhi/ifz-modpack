@@ -519,13 +519,13 @@ public static class GameplayAuditRegressionTests
             Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames = vanillaDivider;
             UnityEngine.Object.Registry[characterType] = new UnityEngine.Object[0];
             PerformanceEngine.Apply(new PerformanceSection
-            { Enabled = true, CharacterUpdateDivider = 30, TargetFrameRate = 0 }, false);
+            { Enabled = true, LegacyTuning = true, CharacterUpdateDivider = 30, TargetFrameRate = 0 }, false);
             bool appliedBeforeCharacters = Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames == 30;
 
             UnityEngine.Object.Registry[characterType] = new UnityEngine.Object[]
                 { new UnityEngine.Object() };
             PerformanceEngine.Apply(new PerformanceSection
-            { Enabled = true, CharacterUpdateDivider = 12, TargetFrameRate = 0 }, false);
+            { Enabled = true, LegacyTuning = true, CharacterUpdateDivider = 12, TargetFrameRate = 0 }, false);
             bool reloadPreservedSlots = Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames == 30;
 
             PerformanceEngine.Restore();
@@ -542,6 +542,32 @@ public static class GameplayAuditRegressionTests
             UnityEngine.Time.unscaledTime = 10f;
             PerformanceEngine.Tick(new PerformanceSection { Enabled = false });
             bool restoredAfterCharactersGone = Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames == vanillaDivider;
+
+            var live = new PerformanceSection { LegacyTuning = true, CharacterUpdateDivider = 30 };
+            PerformanceEngine.Apply(live, false);
+            UnityEngine.Object.Registry[characterType] = new UnityEngine.Object[] { new UnityEngine.Object() };
+            live.CharacterUpdateDivider = 0;
+            PerformanceEngine.Apply(live, false);
+            bool slotsIntact = Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames == 30;
+            UnityEngine.Object.Registry[characterType] = new UnityEngine.Object[0];
+            UnityEngine.Time.unscaledTime = 20f;
+            PerformanceEngine.Tick(live);
+            check("Zero divider releases only the slot override once all characters are gone",
+                slotsIntact && Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames == vanillaDivider,
+                "divider=" + Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames);
+
+            var retarget = new PerformanceSection { LegacyTuning = true, CharacterUpdateDivider = 30 };
+            PerformanceEngine.Apply(retarget, false);
+            UnityEngine.Object.Registry[characterType] = new UnityEngine.Object[] { new UnityEngine.Object() };
+            retarget.CharacterUpdateDivider = 12;
+            PerformanceEngine.Apply(retarget, false);
+            bool retargetWaited = Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames == 30;
+            UnityEngine.Object.Registry[characterType] = new UnityEngine.Object[0];
+            UnityEngine.Time.unscaledTime = 30f;
+            PerformanceEngine.Tick(retarget);
+            check("Positive divider reload is applied once occupied character slots release",
+                retargetWaited && Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames == 12,
+                "waited=" + retargetWaited + " divider=" + Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames);
 
             check("性能：只在角色创建前设置分片，存活期间不改槽位且停用扫描限频",
                 appliedBeforeCharacters && reloadPreservedSlots && restorePreservedSlots
@@ -572,11 +598,17 @@ public static class GameplayAuditRegressionTests
             UnityEngine.QualitySettings.vSyncCount = 2;
             UnityEngine.QualitySettings.lodBias = 1.4f;
             PerformanceEngine.Apply(new PerformanceSection
-            { Enabled = true, UseGameFpsHandler = false, TargetFrameRate = 24,
+            { Enabled = true, LegacyTuning = true, UseGameFpsHandler = false, TargetFrameRate = 24,
               VSyncCount = 0, LodBias = 0.5f, CharacterUpdateDivider = 0 }, false);
             bool optimized = UnityEngine.Application.targetFrameRate == 24
                 && UnityEngine.QualitySettings.vSyncCount == 0
                 && UnityEngine.QualitySettings.lodBias == 0.5f;
+
+            PerformanceEngine.Apply(new PerformanceSection
+            { LegacyTuning = true, TargetFrameRate = 0, VSyncCount = 0, LodBias = 0.5f, CharacterUpdateDivider = 0 }, false);
+            check("Clearing a temporary FPS cap on reload keeps other tuning active",
+                UnityEngine.Application.targetFrameRate == 53 && UnityEngine.QualitySettings.vSyncCount == 0
+                && UnityEngine.QualitySettings.lodBias == 0.5f, "fps=" + UnityEngine.Application.targetFrameRate);
 
             PerformanceEngine.Tick(new PerformanceSection { Enabled = false });
             bool restored = UnityEngine.Application.targetFrameRate == 53
@@ -614,7 +646,7 @@ public static class GameplayAuditRegressionTests
             UnityEngine.Object.Registry[type] = new UnityEngine.Object[] { alreadyOff, turnedOff };
             PerformanceEngine.Apply(new PerformanceSection
             {
-                Enabled = true, UseGameFpsHandler = false, TargetFrameRate = 24,
+                Enabled = true, LegacyTuning = true, UseGameFpsHandler = false, TargetFrameRate = 24,
                 CharacterUpdateDivider = 0, DisableHeavyPostProcessing = true,
                 DisableComponents = new List<string> { type.FullName }
             }, false);
@@ -629,7 +661,7 @@ public static class GameplayAuditRegressionTests
 
             var section = new PerformanceSection
             {
-                Enabled = true, TargetFrameRate = 0, CharacterUpdateDivider = 0,
+                Enabled = true, LegacyTuning = true, TargetFrameRate = 0, CharacterUpdateDivider = 0,
                 DisableHeavyPostProcessing = true, HeavyComponentRescanSeconds = 1,
                 DisableComponents = new List<string> { type.FullName }
             };

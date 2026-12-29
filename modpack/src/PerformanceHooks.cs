@@ -8,7 +8,8 @@ using UnityEngine;
 namespace IFZ.ModPack
 {
     /// <summary>
-    /// Code-level performance work, as opposed to config fields.
+    /// Install equivalent native algorithms on supported game builds. Cadence changes
+    /// below are only for players who explicitly opt into the old tuning profile.
     ///
     /// The game drives ~22 controllers from a single GameManager.Update() every frame, and
     /// every character does its own CustomUpdate. Many of those methods are pure presentation,
@@ -67,13 +68,30 @@ namespace IFZ.ModPack
         [ThreadStatic] private static int _movementRepathDepth;
         [ThreadStatic] private static int _forcedRepathDepth;
         private static float _minRepathInterval;
-        private static bool _pathApplied;
         private static long _skipped;
         private static long _ran;
         private static long _repathsSuppressed;
 
-        public static int AppliedCount { get { return Intervals.Count; } }
-        public static int PathHookCount { get { return _pathApplied ? 1 : 0; } }
+        private static readonly HashSet<MethodBase> FrameTargets = new HashSet<MethodBase>();
+        private static readonly HashSet<MethodBase> PathTargets = new HashSet<MethodBase>();
+#if !IFZ_OFFLINE_HARNESS
+        private static readonly NativeRewrite[] Native = { MeshBatchOptimization.Hook,
+            OutlinePassOptimization.Hook, DistanceCheckOptimization.Hook, TargetSortOptimization.Hook };
+#endif
+
+        public static int AppliedCount { get { return FrameTargets.Count; } }
+        public static int OptimizationCount
+        {
+            get
+            {
+                int count = 0;
+#if !IFZ_OFFLINE_HARNESS
+                foreach (var hook in Native) if (hook.Target != null) count++;
+#endif
+                return count;
+            }
+        }
+        public static int PathHookCount { get { return PathTargets.Count == 0 ? 0 : 1; } }
         public static long SkippedCalls { get { return _skipped; } }
         public static long RunCalls { get { return _ran; } }
         public static long RepathsSuppressed { get { return _repathsSuppressed; } }
@@ -96,6 +114,13 @@ namespace IFZ.ModPack
             RemoveAll();
             if (section == null || !section.Enabled) return 0;
             FrameBudget.Configure(section);
+
+            // Each hook owns its own version check, conflict detection and rollback.
+            MeshBatchOptimization.Apply(Harmony);
+            OutlinePassOptimization.Apply(Harmony);
+            DistanceCheckOptimization.Apply(Harmony);
+            TargetSortOptimization.Apply(Harmony);
+            if (!section.UseLegacyTuning) return 0;
 
             MethodInfo prefix = typeof(PerformanceHooks).GetMethod(
                 "FrameSkipPrefix", BindingFlags.Public | BindingFlags.Static);
@@ -124,12 +149,15 @@ namespace IFZ.ModPack
                             + "." + method.Name + " requires " + requiredCadence);
                         continue;
                     }
+                    // Never reactivate a prefix that could not be removed on the last reload.
+                    if (FrameTargets.Contains(method) && !Intervals.ContainsKey(method)) continue;
                     Intervals[method] = new ThrottleEntry
                     {
                         Interval = rule.Interval,
                         Priority = Mathf.Clamp(rule.Priority, 0, 2),
                         Label = type.Name + "." + rule.Method,
                     };
+                    if (!FrameTargets.Add(method)) continue;
                     Harmony.Patch(method, new HarmonyMethod(prefix), null);
                     applied++;
                     ModPackLog.VerboseInfo("frame skip " + rule.Interval + "x p" + rule.Priority
@@ -171,6 +199,7 @@ namespace IFZ.ModPack
 
         private static void ApplyPathThrottle(PerformanceSection section)
         {
+            if (PathTargets.Count != 0) return;
             _minRepathInterval = Mathf.Max(0f, section.MinRepathIntervalGts);
             if (_minRepathInterval <= 0f) return;
             Type movement = ReflectionUtil.FindType("Gameplay.Units.Movements.Movement");
@@ -200,32 +229,86 @@ namespace IFZ.ModPack
                 var leave = new HarmonyMethod(typeof(PerformanceHooks).GetMethod("MovementRepathFinalizer", hooks));
                 var force = new HarmonyMethod(typeof(PerformanceHooks).GetMethod("ForcedRepathPrefix", hooks));
                 var release = new HarmonyMethod(typeof(PerformanceHooks).GetMethod("ForcedRepathFinalizer", hooks));
+                PathTargets.Add(repath);
                 PathHarmony.Patch(repath, enter, null, null, leave);
+                PathTargets.Add(request);
                 PathHarmony.Patch(request, new HarmonyMethod(typeof(PerformanceHooks).GetMethod("PathRepathPrefix", hooks)), null);
                 foreach (MethodInfo boundary in new[] { workerUpdate, groupUpdate, shown })
+                {
+                    PathTargets.Add(boundary);
                     PathHarmony.Patch(boundary, force, null, null, release);
-                _pathApplied = true;
+                }
                 ModPackLog.Info("repath debounce armed: minGameSeconds=" + _minRepathInterval.ToString("0.0"));
             }
             catch (Exception e)
             {
-                PathHarmony.UnpatchAll(PathHarmonyId);
                 _minRepathInterval = 0f;
+                RemoveTargets(PathHarmony, PathTargets);
                 ModPackLog.Warn("repath debounce skipped: " + e.Message);
             }
         }
 
         public static void RemoveAll()
         {
-            try { Harmony.UnpatchAll(HarmonyId); }
-            catch (Exception e) { ModPackLog.Warn("perf-hook unpatch failed: " + e.Message); }
-            try { PathHarmony.UnpatchAll(PathHarmonyId); }
-            catch (Exception e) { ModPackLog.Warn("path-hook unpatch failed: " + e.Message); }
+            // Rebuilding any individual method may run third-party code and fail.
+            // Disarm every layer first, independently of Harmony's registration state.
             Intervals.Clear();
-            ResetSession();
-            _pathApplied = false;
             _minRepathInterval = 0f;
-            FrameBudget.Reset();
+#if !IFZ_OFFLINE_HARNESS
+            foreach (var hook in Native) hook.Enabled = false;
+            foreach (var hook in Native) hook.Remove();
+#endif
+            RemoveTargets(Harmony, FrameTargets);
+            RemoveTargets(PathHarmony, PathTargets);
+            ResetSession();
+            FrameBudget.Configure(null);
+        }
+
+        internal static void RemoveTargets(Harmony owner, HashSet<MethodBase> targets)
+        {
+#if IFZ_OFFLINE_HARNESS
+            owner.UnpatchAll(owner.Id);
+            targets.Clear();
+#else
+            if (targets.Count == 0) return;
+            // Frame prefixes and native transpilers share an owner but not a lifecycle.
+            var kind = owner == Harmony ? HarmonyPatchType.Prefix : HarmonyPatchType.All;
+            foreach (var target in new List<MethodBase>(targets))
+            {
+                if (owner == Harmony && Intervals.ContainsKey(target)) continue;
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    try
+                    {
+                        if (Registered(owner, target)) owner.Unpatch(target, kind, owner.Id);
+                        if (!Registered(owner, target)) { targets.Remove(target); break; }
+                    }
+                    catch (Exception e) { ModPackLog.Warn(owner.Id + " cleanup failed: " + target + " | " + e.Message); }
+                }
+            }
+#endif
+        }
+
+#if !IFZ_OFFLINE_HARNESS
+        private static bool Registered(Harmony owner, MethodBase target)
+        {
+            var info = Harmony.GetPatchInfo(target);
+            if (info == null) return false;
+            if (owner != Harmony) return info.Owners.Contains(owner.Id);
+            foreach (var patch in info.Prefixes) if (patch.owner == owner.Id) return true;
+            return false;
+        }
+#endif
+
+        // Also retry any inert registration left behind after a failed teardown.
+        internal static void RevalidateAtWorldStart()
+        {
+#if !IFZ_OFFLINE_HARNESS
+            foreach (var hook in Native) hook.Revalidate();
+            if (FrameTargets.Count != Intervals.Count) RemoveTargets(Harmony, FrameTargets);
+            if (_minRepathInterval <= 0f) RemoveTargets(PathHarmony, PathTargets);
+            PerformanceEngine.RetryDisplayCleanup();
+#endif
         }
 
         public static void ResetSession()
@@ -324,7 +407,8 @@ namespace IFZ.ModPack
 
         public static string StatsLine()
         {
-            return "perf hooks | layers=" + Intervals.Count + " path=" + PathHookCount
+            return "perf hooks | layers=" + AppliedCount + " path=" + PathHookCount
+                   + " nativeOptimizations=" + OptimizationCount
                    + " skipped=" + _skipped + " ran=" + _ran
                    + " repathSuppressed=" + _repathsSuppressed
                    + " | " + FrameBudget.StatsLine();

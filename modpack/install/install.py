@@ -13,6 +13,7 @@ Without --game the installer uses %IFZ_GAME%, then the first Steam library that 
 """
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -23,8 +24,12 @@ import tempfile
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 MOD = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(MOD / "tools"))
+from build_presets import strip_trailing_commas
+
 _version = re.search(r'public const string Version = "([^"]+)"',
                      (MOD / "src" / "ModPack.cs").read_text(encoding="utf-8"))
 if _version is None:
@@ -164,6 +169,89 @@ def validate_boot_json(path, content):
     return value
 
 
+def compact_json(value):
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def injected_boot(path, original):
+    # Also reconstruct what the pre-fingerprint installer would have written.
+    doc = validate_boot_json(path, original)
+    added = []
+    if path.name == "ScriptingAssemblies.json":
+        for dll in DLLS:
+            if dll.name not in doc["names"]:
+                doc["names"].append(dll.name)
+                doc["types"].append(16)
+                added.append(dll.name)
+    elif not any(e.get("assemblyName") == INIT_ENTRY["assemblyName"] for e in doc["root"]):
+        doc["root"].append(INIT_ENTRY)
+        added.append(INIT_ENTRY)
+    return (compact_json(doc) if added else original), added
+
+
+def rollback_boot(path, original, action):
+    installed, added = injected_boot(path, original)
+    digest = hashlib.sha256(installed).hexdigest()
+    if action.get("installed_sha256", digest) != digest or action.get("added", added) != added:
+        raise ValueError("boot receipt does not match its original")
+    if not path.exists():
+        return original
+    current = path.read_bytes()
+    if current == installed:
+        return original
+    # Steam or a later mod changed this file. Do not restore a stale document,
+    # and do not assume the entries are still at the end or even still present.
+    doc = validate_boot_json(path, current)
+    changed = False
+    for entry in added:
+        if path.name == "ScriptingAssemblies.json":
+            indices = [i for i, name in enumerate(doc["names"]) if name == entry]
+            if not indices:
+                continue
+            i = indices[0]
+            if len(indices) != 1 or doc["types"][i] != 16:
+                raise ValueError("ambiguous assembly entry: " + entry)
+            del doc["names"][i], doc["types"][i]
+        else:
+            matches = [item for item in doc["root"] if item.get("assemblyName") == entry["assemblyName"]]
+            if not matches:
+                continue
+            if matches != [entry]:
+                raise ValueError("ambiguous bootstrap entry")
+            doc["root"].remove(entry)
+        changed = True
+    return compact_json(doc) if changed else current
+
+
+def validate_biome(path, content, action=None):
+    if action and "original_sha256" in action:
+        if hashlib.sha256(content).hexdigest() != action["original_sha256"]:
+            raise ValueError("biome original fingerprint mismatch: " + str(path))
+    # Some shipped biomes have trailing commas. Parse like the preset builder,
+    # but never normalize the bytes that will actually be restored.
+    text = content.decode("utf-8-sig")
+    if not isinstance(json.loads(strip_trailing_commas(text)), dict):
+        raise ValueError("invalid biome object: " + str(path))
+
+
+def biome_overlay(profile):
+    return MOD / "data" / ("Biomes-aggressive" if profile == "performance-first" else "Biomes")
+
+
+def matches_installed_biome(dst, action, profile):
+    # A game update may replace an overlay, remove that biome or supply a file
+    # where none existed before. A stale backup cannot identify today's owner.
+    if dst.is_symlink() or not dst.is_file():
+        return False
+    if "installed_sha256" in action:
+        return hashlib.sha256(dst.read_bytes()).hexdigest() == action["installed_sha256"]
+    # Older receipts only identified the template by profile and file name.
+    if profile not in PROFILE_FILES:
+        return False
+    src = biome_overlay(profile) / dst.name
+    return src.is_file() and src.read_bytes() == dst.read_bytes()
+
+
 def install_inputs(args, p):
     if args.profile not in PROFILE_FILES:
         raise SystemExit("unknown profile: " + args.profile)
@@ -185,14 +273,16 @@ def install_inputs(args, p):
     read_json(cfg)
     if args.bepinex:
         return []
-    for key in ("scripting", "init"):
-        validate_boot_json(p[key], p[key].read_bytes())
-    overlay = MOD / "data" / ("Biomes-aggressive" if args.profile == "performance-first" else "Biomes")
+    # Even the old "balanced" overlay replaces version-specific scenery files.
+    # Leave them alone unless explicitly requested, regardless of selected preset.
+    if not getattr(args, "legacy_biomes", False):
+        return []
+    overlay = biome_overlay(args.profile)
     if not overlay.is_dir():
         raise SystemExit("missing biome overlay: " + str(overlay))
     files = sorted(overlay.glob("*.json"))
     for src in files:
-        read_json(src)
+        validate_biome(src, src.read_bytes())
     return files
 
 
@@ -242,9 +332,20 @@ def installation_transaction(targets, dry):
         raise
 
 
+class RollbackPlan(NamedTuple):
+    manifest: Path
+    actions: list
+    prepared: list
+    protected_biomes: set
+
+
 def install(args):
     p = paths(args.game)
     require_game(p)
+    other = p["manifest"] if args.bepinex else p["plugins_manifest"]
+    if other.exists() or (p["mod_dir"] / "install-record.json").exists():
+        raise SystemExit("another IFZ.ModPack installation owns the shared files; "
+                         "uninstall it with its original installer first")
     if args.bepinex:
         require_bepinex(p)
     manifest_path = p["plugins_manifest"] if args.bepinex else p["manifest"]
@@ -252,8 +353,7 @@ def install(args):
         raise SystemExit("already installed. Use --force or --uninstall.\nmanifest: " + str(manifest_path))
     biomes = install_inputs(args, p)
     adapter = build_bepinex_adapter(p) if args.bepinex else None
-    rollback = (prepare_uninstall(args) if args.force
-                and not args.dry_run and manifest_path.exists() else None)
+    rollback = prepare_uninstall(args) if args.force and manifest_path.exists() else None
     retained = []
     targets = [manifest_path]
     for dll in DLLS:
@@ -269,6 +369,20 @@ def install(args):
                         p["backup"] / "plugins" / ADAPTER_NAME,
                         p["mod_dir"] / "modpack.json", p["backup"] / "modpack.json"])
     else:
+        protected = rollback.protected_biomes if rollback else set()
+        biomes = [src for src in biomes if src.name.casefold() not in protected]
+        # Preview and execution plan against the same post-rollback bytes before
+        # the first write, including any updates made since the last install.
+        prior = {Path(a["dst"]): data for a, data in rollback.prepared} if rollback else {}
+        try:
+            boots = [plan_boot_json(p[key], p["backup"], prior, not manifest_path.exists())
+                     for key in ("scripting", "init")]
+            for src in biomes:
+                dst = p["biomes"] / src.name
+                if dst not in prior and dst.exists():
+                    validate_biome(dst, dst.read_bytes())
+        except (OSError, ValueError) as exc:
+            raise SystemExit("installation ABORTED - invalid original: " + str(exc)) from exc
         targets.extend([p["scripting"], p["init"], p["backup"] / p["scripting"].name,
                         p["backup"] / p["init"].name, p["mod_dir"] / "modpack.json",
                         p["backup"] / "modpack.json"])
@@ -279,33 +393,47 @@ def install(args):
             # upgrades and carry its original receipt forward for an explicit uninstall.
             retired_icon = (p["mod_dir"] / "assets" / "solar-term.png").absolute()
             restore = []
-            for action, original in rollback[2]:
+            for action, original in rollback.prepared:
                 if action.get("kind") == "copy" and Path(action["dst"]).absolute() == retired_icon:
                     retained.append(action)
                 else:
                     restore.append((action, original))
-            rollback = manifest_path, rollback[1], restore
+            rollback = rollback._replace(prepared=restore)
+            biome_dir = p["biomes"].resolve()
+            old = [(Path(a["dst"]), data) for a, data in restore
+                   if Path(a["dst"]).parent.resolve() == biome_dir]
+            print(("DRY  " if args.dry_run else "PLAN ") + "biomes: restore={} remove={} keep={} write={}".format(
+                sum(data is not None for _, data in old),
+                sum(data is None and dst.exists() for dst, data in old), len(protected), len(biomes)))
     if rollback is not None:
-        targets.extend(Path(a["dst"]) for a, _ in rollback[2])
+        targets.extend(Path(a["dst"]) for a, _ in rollback.prepared)
     with installation_transaction(targets, args.dry_run):
         if rollback is not None:
             uninstall(args, rollback)
         if args.bepinex:
             install_bepinex(args, p, adapter)
         else:
-            install_user_assemblies(args, p, biomes, retained)
+            install_user_assemblies(args, p, biomes, retained, rollback, boots)
 
 
-def record_boot_json(path, backup_root, dry, actions, already_present):
+def plan_boot_json(path, backup_root, prior, recover):
     bak = backup_root / path.name
-    if already_present and bak.is_file():
-        original = bak.read_bytes()
-        validate_boot_json(path, original)
-    else:
-        original = path.read_bytes()
-        backup(path, backup_root, path.name, dry, actions)
-    actions.append({"kind": "json", "dst": str(path), "backup": str(bak),
-                    "existed": True, "original_b64": base64.b64encode(original).decode("ascii")})
+    original = prior[path] if path in prior else path.read_bytes()
+    installed, added = injected_boot(path, original)
+    # A lost receipt can be recovered only when replaying the retained backup
+    # exactly explains the existing installation, not merely a shared Harmony DLL.
+    if recover and not added and bak.is_file():
+        saved = bak.read_bytes()
+        replay, entries = injected_boot(path, saved)
+        if replay == original:
+            original, added = saved, entries
+    doc = validate_boot_json(path, installed)
+    if path.name == "ScriptingAssemblies.json":
+        if any(doc["names"].count(d.name) != 1 for d in DLLS):
+            raise ValueError("duplicate mod assembly: " + str(path))
+    elif [e for e in doc["root"] if e.get("assemblyName") == INIT_ENTRY["assemblyName"]] != [INIT_ENTRY]:
+        raise ValueError("ambiguous bootstrap entry: " + str(path))
+    return path, bak, original, installed, added
 
 
 def install_native_files(p, dry, actions):
@@ -331,8 +459,9 @@ def install_license_files(p, dry):
     print(("DRY  " if dry else "OK   ") + "third-party licenses -> " + str(p["licenses"]))
 
 
-def install_user_assemblies(args, p, biomes, actions):
+def install_user_assemblies(args, p, biomes, actions, rollback, boots):
     dry = args.dry_run
+
     if not dry:
         p["mod_dir"].mkdir(parents=True, exist_ok=True)
         p["backup"].mkdir(parents=True, exist_ok=True)
@@ -347,34 +476,16 @@ def install_user_assemblies(args, p, biomes, actions):
         actions.append({"kind": "copy", "dst": str(dst), "backup": bak, "existed": existed})
         print(("DRY  " if dry else "OK   ") + "assembly -> " + str(dst))
 
-    # 2. ScriptingAssemblies.json
-    sa = read_json(p["scripting"])
-    names, types = sa["names"], sa["types"]
-    sa_changed = False
-    already_present = any(dll.name in names for dll in DLLS)
-    record_boot_json(p["scripting"], p["backup"], dry, actions, already_present)
-    for dll in DLLS:
-        if dll.name not in names:
-            names.append(dll.name)
-            types.append(16)  # user assembly, matches the shipped list
-            sa_changed = True
-    if sa_changed and not dry:
-        write_json(p["scripting"], sa)
-    print(("DRY  " if dry else "OK   ") + "ScriptingAssemblies.json: +2 assemblies"
-          + ("" if sa_changed else " (already present)"))
-
-    # 3. RuntimeInitializeOnLoads.json
-    rio = read_json(p["init"])
-    root = rio["root"]
-    already_present = any(e.get("assemblyName") == "IFZ.ModPack" for e in root)
-    record_boot_json(p["init"], p["backup"], dry, actions, already_present)
-    if not already_present:
-        root.append(INIT_ENTRY)
+    # 2-3. Both Unity startup lists use the same original/installed receipt.
+    for path, bak, original, installed, added in boots:
         if not dry:
-            write_json(p["init"], rio)
-        print(("DRY  " if dry else "OK   ") + "RuntimeInitializeOnLoads.json + bootstrap entry")
-    else:
-        print("SKIP bootstrap entry already present")
+            bak.write_bytes(original)
+            if path.read_bytes() != installed:
+                path.write_bytes(installed)
+        actions.append({"kind": "json", "dst": str(path), "backup": str(bak), "existed": True,
+                        "original_b64": base64.b64encode(original).decode("ascii"), "added": added,
+                        "installed_sha256": hashlib.sha256(installed).hexdigest()})
+        print(("DRY  " if dry else "OK   ") + path.name + ": +" + str(len(added)) + " entries")
 
     # 4. config file (never overwrite a user-edited config unless --sync-config is explicit)
     cfg_src = PROFILE_FILES[args.profile]
@@ -403,10 +514,19 @@ def install_user_assemblies(args, p, biomes, actions):
         existed = dst.exists()
         bak = backup(dst, p["backup"], "Biomes/" + src.name, dry, actions) if existed else None
         if not dry:
+            action = {"kind": "copy", "dst": str(dst), "backup": bak, "existed": existed}
+            if existed:
+                content = Path(bak).read_bytes()
+                validate_biome(dst, content)
+                action["original_sha256"] = hashlib.sha256(content).hexdigest()
             shutil.copy2(src, dst)
-        actions.append({"kind": "copy", "dst": str(dst), "backup": bak, "existed": existed})
-    overlay_name = "Biomes-aggressive" if args.profile == "performance-first" else "Biomes"
-    print(("DRY  " if dry else "OK   ") + "biome overlay: " + str(len(biomes)) + " files from " + overlay_name)
+            action["installed_sha256"] = hashlib.sha256(dst.read_bytes()).hexdigest()
+            actions.append(action)
+    if biomes:
+        overlay_name = biome_overlay(args.profile).name
+        print(("DRY  " if dry else "OK   ") + "biome overlay: " + str(len(biomes)) + " files from " + overlay_name)
+    elif not rollback:
+        print("KEEP native biomes")
     install_native_files(p, dry, actions)
     install_license_files(p, dry)
 
@@ -421,6 +541,9 @@ def install_user_assemblies(args, p, biomes, actions):
         "plugin": PLUGIN,
         "actions": actions,
     }
+    if rollback and rollback.protected_biomes:
+        # Exclusions confer no ownership: never restore or delete these on uninstall.
+        manifest["protected_biomes"] = sorted(rollback.protected_biomes)
     write_json(p["manifest"], manifest, compact=False)
     print("\nINSTALLED. manifest: " + str(p["manifest"]))
     print("Start the game, then check %APPDATA%/../LocalLow/JutsuGames/Infection Free Zone/IFZ.ModPack.log")
@@ -505,11 +628,7 @@ def install_bepinex(args, p, adapter):
     else:
         print("KEEP existing config " + str(config))
 
-    # Biome overlays are NOT handled here: they are loader-independent install.py payloads
-    # and the game reads StreamingAssets/Biomes before our Init runs (timing-sensitive).
-    # Use the user-assembly installer for the performance-first biome optimization, or copy
-    # data/Biomes-aggressive manually. The complete profile does not need a biome overlay.
-    print("SKIP biome overlay (use user-assembly install for performance-first biomes)")
+    print("KEEP native biomes")
     install_native_files(p, dry, actions)
     install_license_files(p, dry)
 
@@ -548,7 +667,12 @@ def verify_bepinex(args):
         "config": (p["mod_dir"] / "modpack.json").exists(),
     }
     if report["installed"]:
-        report["profile"] = read_json(p["plugins_manifest"]).get("profile")
+        try:
+            prepare_uninstall(args)
+            report["profile"] = read_json(p["plugins_manifest"]).get("profile")
+        except (OSError, ValueError, SystemExit) as exc:
+            print("VERIFY: INCOMPLETE - " + str(exc))
+            return 2
     print(json.dumps(report, indent=2, ensure_ascii=False))
     ok = (framework and report["installed"] and all(report["dlls"].values())
           and all(report["native"].values())
@@ -572,10 +696,16 @@ def prepare_uninstall(args):
     if not isinstance(manifest, dict) or not isinstance(manifest.get("actions"), list):
         raise SystemExit("rollback ABORTED - invalid installation manifest: " + str(manifest_path))
     actions = manifest.get("actions", [])
-    if not all(isinstance(action, dict) for action in actions):
+    if not actions or not all(isinstance(action, dict) for action in actions):
         raise SystemExit("rollback ABORTED - invalid installation actions: " + str(manifest_path))
     restorable = [a for a in actions if not a.get("keep_on_uninstall")]
     critical = {str(p["scripting"]).lower(), str(p["init"]).lower()}
+    biome_dir = p["biomes"].resolve()
+    exclusions = manifest.get("protected_biomes", [])
+    if not isinstance(exclusions, list) or not all(
+            isinstance(name, str) and name and Path(name).name == name for name in exclusions):
+        raise SystemExit("rollback ABORTED - invalid protected biome names: " + str(manifest_path))
+    protected = {name.casefold() for name in exclusions}
 
     # Pre-flight: a rollback is all-or-nothing. If any backup is missing we must NOT
     # touch the game tree - in particular never unlink a pre-existing file just because
@@ -588,41 +718,57 @@ def prepare_uninstall(args):
         try:
             # A copied/moved game tree still contains absolute paths in old receipts.
             # Never apply that receipt to a different installation or follow links out.
-            Path(dst).resolve().relative_to(p["game"].resolve())
+            target = Path(dst)
+            target.resolve().relative_to(p["game"].resolve())
             if bak:
                 Path(bak).resolve().relative_to(p["backup"].resolve())
+            biome = a.get("kind") == "copy" and target.parent.resolve() == biome_dir
+            if biome and (target.name.casefold() in protected
+                          or not matches_installed_biome(target, a, manifest.get("profile"))):
+                protected.add(target.name.casefold())
+                if not getattr(args, "verify", False):
+                    print("KEEP changed, missing or unrecognized biome: " + dst)
+                continue
+            boot = a.get("kind") == "json" or dst.lower() in critical
             original = None
             if a.get("original_b64") is not None:
                 original = base64.b64decode(a["original_b64"], validate=True)
-                if a.get("kind") == "json" or dst.lower() in critical:
-                    validate_boot_json(Path(dst), original)
             if bak and Path(bak).is_file():
-                original = Path(bak).read_bytes()
-                if a.get("kind") == "json" or dst.lower() in critical:
-                    validate_boot_json(Path(dst), original)
+                stored = Path(bak).read_bytes()
+                if boot and original is not None and stored != original:
+                    raise ValueError("boot backup and embedded original disagree")
+                original = stored
             elif original is None:
-                if bak or a.get("existed") or dst.lower() in critical:
+                if bak or a.get("existed") is not False or boot or "original_sha256" in a:
                     raise ValueError("missing backup " + str(bak or "(none)")
                                      + " and no embedded original")
+            if boot:
+                original = rollback_boot(target, original, a)
+            if biome and original is not None:
+                validate_biome(target, original, a)
             prepared.append((a, original))
         except (OSError, ValueError, TypeError) as exc:
             problems.append(dst + " -> " + str(exc))
     if problems:
         raise SystemExit(
-            "rollback ABORTED - no file was changed, backup set is incomplete:\n  "
+            "rollback ABORTED - no file was changed, incomplete backup or conflicting changes:\n  "
             + "\n  ".join(problems)
             + "\nRestore the files under " + str(p["backup"])
             + " and retry, or repair the game files manually."
             + "\nRefusing to delete originals (ScriptingAssemblies.json / "
             + "RuntimeInitializeOnLoads.json are required for the game to start).")
-    return manifest_path, actions, prepared
+    return RollbackPlan(manifest_path, actions, prepared, protected)
 
 
 def uninstall(args, rollback=None):
     p = paths(args.game)
-    manifest_path, actions, prepared = rollback if rollback is not None else prepare_uninstall(args)
+    manifest_path, actions, prepared, _ = rollback if rollback is not None else prepare_uninstall(args)
     if args.dry_run:
-        print("DRY RUN COMPLETE - would restore " + str(len(prepared)) + " recorded changes; nothing was written.")
+        restore = sum(original is not None for _, original in prepared)
+        remove = sum(original is None and Path(a["dst"]).exists() for a, original in prepared)
+        print("DRY  rollback: restore={} remove={} keep={}".format(restore, remove, len(actions) - len(prepared)))
+        if rollback is None:
+            print("DRY RUN COMPLETE - nothing was written.")
         return
     critical = {str(p["scripting"]).lower(), str(p["init"]).lower()}
     restored = 0
@@ -632,9 +778,10 @@ def uninstall(args, rollback=None):
             dst = Path(a["dst"])
             if original is not None:
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(original)
+                if not dst.exists() or dst.read_bytes() != original:
+                    dst.write_bytes(original)
                 restored += 1
-            elif not a.get("existed"):
+            elif a.get("existed") is False:
                 # Only recorded installer-created files may be removed.
                 if str(dst).lower() in critical:
                     raise SystemExit("rollback ABORTED - refusing to delete " + str(dst))
@@ -653,8 +800,18 @@ def uninstall(args, rollback=None):
 def verify(args):
     p = paths(args.game)
     require_game(p)
-    sa = read_json(p["scripting"])
-    rio = read_json(p["init"])
+    try:
+        sa = validate_boot_json(p["scripting"], p["scripting"].read_bytes())
+        rio = validate_boot_json(p["init"], p["init"].read_bytes())
+        if p["manifest"].exists():
+            plan = prepare_uninstall(args)
+            for action, _ in plan.prepared:
+                dst = Path(action["dst"])
+                if dst.parent == p["biomes"]:
+                    validate_biome(dst, dst.read_bytes())
+    except (OSError, ValueError, SystemExit) as exc:
+        print("VERIFY: INCOMPLETE - " + str(exc))
+        return 2
     report = {
         "game_root": str(p["game"]),
         "installed": p["manifest"].exists(),
@@ -662,9 +819,9 @@ def verify(args):
         "native": {n.name: (p["native"] / n.name).is_file() for n in NATIVE_FILES},
         "licenses": {str(n.relative_to(LICENSE_SOURCE)): (p["licenses"] /
             n.relative_to(LICENSE_SOURCE)).is_file() for n in LICENSE_FILES},
-        "scripting_entries": [d.name in sa["names"] for d in DLLS],
+        "scripting_entries": [sa["names"].count(d.name) == 1 for d in DLLS],
         "scripting_types_aligned": len(sa["names"]) == len(sa["types"]),
-        "bootstrap_entry": any(e.get("assemblyName") == "IFZ.ModPack" for e in rio["root"]),
+        "bootstrap_entry": [e for e in rio["root"] if e.get("assemblyName") == "IFZ.ModPack"] == [INIT_ENTRY],
         "config": (p["mod_dir"] / "modpack.json").exists(),
         "json_valid": True,
     }
@@ -672,7 +829,7 @@ def verify(args):
         report["profile"] = read_json(p["manifest"]).get("profile")
         report["managed_changes"] = len(read_json(p["manifest"]).get("actions", []))
     print(json.dumps(report, indent=2, ensure_ascii=False))
-    ok = (all(report["dlls"].values()) and all(report["native"].values())
+    ok = (report["installed"] and all(report["dlls"].values()) and all(report["native"].values())
           and all(report["licenses"].values())
           and all(report["scripting_entries"])
           and report["bootstrap_entry"] and report["config"] and report["scripting_types_aligned"])
@@ -685,6 +842,8 @@ def main():
     ap.add_argument("--game", type=Path, default=None,
                     help="game folder (default: %%IFZ_GAME%% or the Steam library that has it)")
     ap.add_argument("--profile", default="complete", choices=sorted(PROFILE_FILES))
+    ap.add_argument("--legacy-biomes", action="store_true",
+                    help="opt in to the old reduced vegetation density (user-assembly install only)")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--sync-config", action="store_true",
@@ -696,6 +855,8 @@ def main():
                    help="load via BepInEx 5 (Unity Mono): builds the loader adapter and copies "
                         "the plugin into BepInEx/plugins/IFZ.ModPack, no Managed/JSON edits")
     args = ap.parse_args()
+    if args.legacy_biomes and args.bepinex:
+        ap.error("--legacy-biomes is only supported by the user-assembly installer")
     if args.game is None:
         args.game = detect_game()
         print("game folder:", args.game)

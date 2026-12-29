@@ -175,6 +175,10 @@ namespace IFZ.ModPack
     public class PerformanceSection
     {
         public bool Enabled = true;
+        // Older presets explicitly specify quality and skip values even when the player
+        // never chose them. Only an explicit opt-in may change graphics or update cadence.
+        public bool LegacyTuning = false;
+        internal bool UseLegacyTuning { get { return Enabled && LegacyTuning; } }
         public int TargetFrameRate = 60;
         public int VSyncCount = 0;
         public float LodBias = 1.0f;
@@ -460,7 +464,11 @@ namespace IFZ.ModPack
                     : gi.GetField("IsGameStarted", BindingFlags.Public | BindingFlags.Static);
             }
             if (_gameStartedField == null) return true;
-            try { return (bool)_gameStartedField.GetValue(null); }
+            try
+            {
+                var read = SceneFlag.GameStarted(_gameStartedField);
+                return read != null ? read() : (bool)_gameStartedField.GetValue(null);
+            }
             catch (Exception) { return true; }
         }
 
@@ -506,6 +514,8 @@ namespace IFZ.ModPack
         /// Per-frame driver for the combat layer (bleeding ticks in game time). Cheap when no
         /// wound is open: CombatPatches.Tick returns immediately on an empty registry.
         /// </summary>
+        // In C# 7.3 Roslyn caches non-capturing lambdas but allocates a delegate per method-group
+        // conversion. Keep the static ticks capture-free on this per-frame path.
         private void Update()
         {
             if (_runtimeClosed) return;
@@ -513,7 +523,7 @@ namespace IFZ.ModPack
             NativeTextureLifetime.Tick();
             NetDiscovery.Tick();
             TrackGameplayLifecycle();
-            if (NetPatches.SessionActive) SafeTick("net-early-input", NetPatches.TickEarlyInput);
+            if (NetPatches.SessionActive) SafeTick("net-early-input", () => NetPatches.TickEarlyInput());
             // Sample the frame cost first: every throttled layer below reads the same scale.
             if (_perfTick == null) _perfTick = delegate
             {
@@ -523,29 +533,29 @@ namespace IFZ.ModPack
             SafeTick("perf", _perfTick);
             if (NetPatches.WorldAuthority)
             {
-                SafeTick("combat", CombatPatches.Tick);
-                SafeTick("noise", NoisePatches.Tick);
-                SafeTick("infection", InfectionPatches.Tick);
-                SafeTick("veterancy", VeterancyPatches.Tick);
-                SafeTick("rationing", RationingPatches.Tick);
-                SafeTick("security", SecurityPatches.Tick);
-                SafeTick("weather", WeatherPatches.Tick);
-                SafeTick("logistics", LogisticsPatches.Tick);
-                SafeTick("faction", FactionPatches.Tick);
-                SafeTick("disturbance", DisturbancePatches.Tick);
-                SafeTick("contracts", ContractPatches.Tick);
-                SafeTick("decoy", DecoyPatches.Tick);
-                SafeTick("minefield", MinefieldPatches.Tick);
-                SafeTick("basedamage", BaseDamagePatches.Tick);
-                SafeTick("morale", MoralePatches.Tick);
+                SafeTick("combat", () => CombatPatches.Tick());
+                SafeTick("noise", () => NoisePatches.Tick());
+                SafeTick("infection", () => InfectionPatches.Tick());
+                SafeTick("veterancy", () => VeterancyPatches.Tick());
+                SafeTick("rationing", () => RationingPatches.Tick());
+                SafeTick("security", () => SecurityPatches.Tick());
+                SafeTick("weather", () => WeatherPatches.Tick());
+                SafeTick("logistics", () => LogisticsPatches.Tick());
+                SafeTick("faction", () => FactionPatches.Tick());
+                SafeTick("disturbance", () => DisturbancePatches.Tick());
+                SafeTick("contracts", () => ContractPatches.Tick());
+                SafeTick("decoy", () => DecoyPatches.Tick());
+                SafeTick("minefield", () => MinefieldPatches.Tick());
+                SafeTick("basedamage", () => BaseDamagePatches.Tick());
+                SafeTick("morale", () => MoralePatches.Tick());
             }
-            SafeTick("net", NetPatches.Tick);
-            SafeTick("decision", DecisionPanel.Tick);
-            SafeTick("gameplay-ui", UiGameplayBridge.Tick);
-            SafeTick("telemetry", Telemetry.Tick);
-            SafeTick("notice", TelemetryNotice.Tick);
-            SafeTick("update", AutoUpdate.Tick);
-            if (_config != null && _config.Enabled) SafeTick("hud", TrackHudLifecycle);
+            SafeTick("net", () => NetPatches.Tick());
+            SafeTick("decision", () => DecisionPanel.Tick());
+            SafeTick("gameplay-ui", () => UiGameplayBridge.Tick());
+            SafeTick("telemetry", () => Telemetry.Tick());
+            SafeTick("notice", () => TelemetryNotice.Tick());
+            SafeTick("update", () => AutoUpdate.Tick());
+            if (_config != null && _config.Enabled) SafeTick("hud", () => TrackHudLifecycle());
             if (_solarTermTick == null) _solarTermTick = delegate
             {
                 SolarTermPatches.Tick();
@@ -559,7 +569,7 @@ namespace IFZ.ModPack
 
         private void LateUpdate()
         {
-            if (!_runtimeClosed && NetPatches.SessionActive) SafeTick("net-input", NetPatches.TickLateInput);
+            if (!_runtimeClosed && NetPatches.SessionActive) SafeTick("net-input", () => NetPatches.TickLateInput());
         }
 
         /// <summary>
@@ -647,7 +657,12 @@ namespace IFZ.ModPack
                 NativeTextureLifetime.RemoveAll();
                 PerformanceEngine.Restore();
                 GameBridge.Reset();
-                ModPackLog.Info("configuration reloaded: mod disabled, all changes reverted");
+                int remaining = PerformanceHooks.OptimizationCount + PerformanceHooks.AppliedCount
+                    + PerformanceHooks.PathHookCount + PerformanceEngine.DisplayHookCount;
+                if (remaining != 0)
+                    ModPackLog.Warn("configuration reloaded: mod disabled, inactive performance hooks pending cleanup | "
+                        + PerformanceHooks.StatsLine() + " display=" + PerformanceEngine.DisplayHookCount);
+                else ModPackLog.Info("configuration reloaded: mod disabled, all changes reverted");
                 return;
             }
 
@@ -691,7 +706,7 @@ namespace IFZ.ModPack
                 if (_config != null && _config.Enabled)
                 {
                     int retried = ConfigOverrideEngine.Apply(_config);
-                    if (overrides == 0) PerformanceEngine.Apply(_config.Performance, false);
+                    if (overrides == 0) PerformanceEngine.Replay(_config.Performance);
                     ModPackLog.Info("delayed retry applied " + retried + " overrides; unresolved rules "
                                     + ConfigOverrideEngine.MissingTargets);
                 }
@@ -712,7 +727,7 @@ namespace IFZ.ModPack
                     yield return wait;
                     if (_runtimeClosed || _config == null || !_config.Enabled) break;
                     ConfigOverrideEngine.Apply(_config);
-                    PerformanceEngine.Apply(_config.Performance, false);
+                    PerformanceEngine.Replay(_config.Performance);
                 }
             }
         }
@@ -793,11 +808,12 @@ namespace IFZ.ModPack
                             + " night=" + disturbance + " chores=" + contracts
                             + " net=" + net
                             + " perf=" + perf + " frameHooks=" + frameHooks
+                            + " nativeOptimizations=" + PerformanceHooks.OptimizationCount
                             + " textureLifetime=" + textureLifetime
                             + " pathHooks=" + PerformanceHooks.PathHookCount
                             + " solar=" + solar + " hud=" + hudState
                             + " update=" + AutoUpdate.Status
-                            + " budget=" + (_config.Performance != null && _config.Performance.AdaptiveFrameBudget
+                            + " budget=" + (_config.Performance?.UseLegacyTuning == true && _config.Performance.AdaptiveFrameBudget
                                             ? "adaptive" : "fixed")
                             + " profile=" + _config.Profile);
             string failures = TickFailureSummary();

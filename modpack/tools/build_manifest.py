@@ -130,7 +130,7 @@ def main():
             "bin": "compiled plugin + runtime dependency",
             "src": "C# plugin sources: bootstrap, configuration, gameplay, networking, native UI and performance",
             "config": "modpack.json + 3 switchable profiles (hardcore / performance-first / vanilla-plus)",
-            "data": "StreamingAssets Biomes overlay (two intensity levels)",
+            "data": "Optional vegetation overlays (install.py --legacy-biomes only)",
             "install": "install.py (install / --verify / --uninstall / --dry-run), selftest.py, install.cmd",
             "tools": "compile.py, build_presets.py, extract_fields.py, build_manifest.py, "
                      "compat_check.py (game-update gate); ../tools/refresh_game.py syncs a new game build",

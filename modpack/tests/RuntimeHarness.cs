@@ -437,8 +437,11 @@ public static class FakeGame
 
 public static class FpsHandler
 {
-    public static int LastFps;
-    public static void SetTargetFrameRate(int fps, bool persist) { LastFps = fps; }
+    public static void SetTargetFrameRate(int fps, bool persist)
+    {
+        UnityEngine.Application.targetFrameRate = fps;
+        if (persist) UnityEngine.PlayerPrefs.SetInt("FrameRateTarget", fps);
+    }
 }
 
 public static class Program
@@ -946,7 +949,7 @@ public static class Program
             },
             Performance = new PerformanceSection
             {
-                Enabled = true, TargetFrameRate = 60, VSyncCount = 0, LodBias = 0.85f,
+                Enabled = true, LegacyTuning = true, TargetFrameRate = 60, VSyncCount = 0, LodBias = 0.85f,
                 ShadowDistance = 60f, AntiAliasing = 0, UseGameFpsHandler = true,
                 DisableHeavyPostProcessing = true,
                 DisableComponents = new List<string> { "VolumetricFogAndMist.VolumetricFog" },
@@ -1515,6 +1518,7 @@ public static class Program
             UnityEngine.QualitySettings.antiAliasing = 4;
             UnityEngine.QualitySettings.maximumLODLevel = 0;
             UnityEngine.Application.targetFrameRate = -1;
+            UnityEngine.PlayerPrefs.DeleteKey("FrameRateTarget");
 
             NetPeerRegistry.Reset();
             NetPeer unsafeName = NetPeerRegistry.Join("<color=#ff0000>玩家</color>\r\n第二行", "ui-name-test");
@@ -1679,6 +1683,9 @@ public static class Program
             Check("Harmony patches are installed after the first Reload", activeAfterFirstReload.Count > 0,
                   "active=" + HarmonyLib.Harmony.Active.Count);
             Check("post-processing component disabled", !fog.enabled, "enabled=" + fog.enabled);
+            Check("F-003 legacy tuning changes the runtime cap without writing a player preference",
+                  UnityEngine.Application.targetFrameRate == 60 && !UnityEngine.PlayerPrefs.HasKey("FrameRateTarget"),
+                  "fps=" + UnityEngine.Application.targetFrameRate + " pref=" + UnityEngine.PlayerPrefs.GetInt("FrameRateTarget"));
 
             // ---- repeated Reload / periodic replay must be idempotent ----
             for (int i = 1; i <= 60; i++)
@@ -1725,9 +1732,9 @@ public static class Program
                   "active=" + HarmonyLib.Harmony.Active.Count);
             Check("F-003 Enabled=false restores quality + re-enables component",
                   fog.enabled && Math.Abs(UnityEngine.QualitySettings.lodBias - 1.5f) < 0.001f
-                  && FpsHandler.LastFps == -1,
+                  && UnityEngine.Application.targetFrameRate == -1 && !UnityEngine.PlayerPrefs.HasKey("FrameRateTarget"),
                   "fog=" + fog.enabled + " lodBias=" + UnityEngine.QualitySettings.lodBias
-                  + " fps=" + FpsHandler.LastFps);
+                  + " fps=" + UnityEngine.Application.targetFrameRate + " hasPref=" + UnityEngine.PlayerPrefs.HasKey("FrameRateTarget"));
 
             // ---- re-enable recaptures the baseline and applies once ----
             current = MakeConfig(true, 1.25f);
@@ -1876,7 +1883,7 @@ public static class Program
                   && !PerformanceHooks.ShouldRun(3, 2) && PerformanceHooks.ShouldRun(1, 7), "");
             PerformanceSection skipSection = new PerformanceSection
             {
-                Enabled = true,
+                Enabled = true, LegacyTuning = true,
                 FrameSkips = new List<FrameSkipRule>
                 {
                     new FrameSkipRule { Type = "Gameplay.Units.Spawning.SwarmSpawner",
@@ -2630,7 +2637,7 @@ public static class Program
             // a fast one must return to full fidelity, and a frameCount rewind must not wedge it.
             PerformanceSection budgetSection = new PerformanceSection
             {
-                Enabled = true,
+                Enabled = true, LegacyTuning = true,
                 AdaptiveFrameBudget = true,
                 BudgetTargetMs = 16.7f,
                 BudgetMaxScale = 4,
@@ -2691,7 +2698,7 @@ public static class Program
             // before creation but must never rewrite it once Characters exist.
             PerformanceSection dividerSection = new PerformanceSection
             {
-                Enabled = true,
+                Enabled = true, LegacyTuning = true,
                 CharacterUpdateDivider = 30,
                 AdaptiveFrameBudget = false,
                 MinRepathIntervalGts = 0f,
@@ -2723,7 +2730,7 @@ public static class Program
                 Gameplay.Units.Characters.UpdateFrameProvider.MaxFrames = 30;
                 PerformanceSection smallerDivider = new PerformanceSection
                 {
-                    Enabled = true,
+                    Enabled = true, LegacyTuning = true,
                     CharacterUpdateDivider = 15,
                     AdaptiveFrameBudget = false,
                     MinRepathIntervalGts = 0f,
@@ -2760,7 +2767,7 @@ public static class Program
             // Heavy-component rescan must survive a clock rewind (F-008 pattern).
             PerformanceSection scanSection = new PerformanceSection
             {
-                Enabled = true,
+                Enabled = true, LegacyTuning = true,
                 CharacterUpdateDivider = 0,
                 AdaptiveFrameBudget = false,
                 MinRepathIntervalGts = 0f,
@@ -2792,7 +2799,7 @@ public static class Program
             // re-anchors the cursor instead of suppressing every later request.
             PerformanceSection pathSection = new PerformanceSection
             {
-                Enabled = true,
+                Enabled = true, LegacyTuning = true,
                 MinRepathIntervalGts = 2f,
                 CharacterUpdateDivider = 0,
                 AdaptiveFrameBudget = false,
@@ -8342,6 +8349,14 @@ public static class Program
             UiConsolidationRegressionTests.Run(Check);
             PlayerVisionRegressionTests.Run(Check);
             PlayerVisionBoundaryRegressionTests.Run(Check);
+            ModHotPathRegressionTests.Run(Check);
+            BridgeClockRegressionTests.Run(Check);
+            SceneFlagRegressionTests.Run(Check);
+            MeshBatchRegressionTests.Run(Check);
+            OutlinePassRegressionTests.Run(Check);
+            DistanceCheckRegressionTests.Run(Check);
+            TargetSortRegressionTests.Run(Check);
+            NativePresentationRegressionTests.Run(Check);
             SquadNameSyncRegressionTests.Run(Check);
             NetSummaryViewRegressionTests.Run(Check);
             FullAuditAssetVisionRegressionTests.Run(Check);

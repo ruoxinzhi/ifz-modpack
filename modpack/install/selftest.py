@@ -49,11 +49,13 @@ def build_mock():
     return data
 
 
+def biome_snapshot(data):
+    return {str(p): sha(p) for p in (data / "StreamingAssets" / "Biomes").glob("*.json")}
+
+
 def snapshot(data):
-    files = {}
+    files = biome_snapshot(data)
     for p in [data / "ScriptingAssemblies.json", data / "RuntimeInitializeOnLoads.json"]:
-        files[str(p)] = sha(p)
-    for p in sorted((data / "StreamingAssets" / "Biomes").glob("*.json")):
         files[str(p)] = sha(p)
     return files
 
@@ -87,6 +89,203 @@ def run_in_process(*args):
                 return installer.main(), output.getvalue()
             except SystemExit as exc:
                 return exc.code, output.getvalue() + str(exc)
+
+
+def biome_rollback_regressions(results):
+    for profile, command, legacy in (("performance-first", "--force", True),
+                                     ("complete", "--uninstall", True),
+                                     ("performance-first", "--uninstall", False)):
+        build_mock()
+        p = installer.paths(MOCK)
+        changed, removed, replaced, created, untouched = sorted(p["biomes"].glob("*.json"))[:5]
+        original = untouched.read_bytes()
+        # Two files were absent from the game when the overlay was installed.
+        replaced.unlink()
+        created.unlink()
+        rc, _ = run_in_process("--profile", profile, "--legacy-biomes")
+        receipt = installer.read_json(p["manifest"])
+        actions = [a for a in receipt["actions"] if Path(a["dst"]).parent == p["biomes"]]
+        label = ("legacy " if legacy else "hashed ") + profile + " " + command
+        if legacy:
+            for action in actions:
+                action.pop("installed_sha256", None)
+            installer.write_json(p["manifest"], receipt)
+        else:
+            results.append(check("overlay receipt fingerprints installed bytes",
+                                 actions and all(a.get("installed_sha256") == sha(a["dst"]) for a in actions)))
+        # Another preset's payload is not the one recorded for this installation.
+        update = ((MOD / "data" / "Biomes" / changed.name).read_bytes()
+                  if profile == "performance-first" else b'{"updated":true}')
+        changed.write_bytes(update)
+        removed.unlink()
+        replaced.write_bytes(b'{"new":true}')
+        # A future release might no longer ship the same templates. A fingerprint
+        # must work independently; an old receipt uses its own profile, not the CLI.
+        sources = MOD if legacy else MOCK.parent / "no-templates"
+        with mock.patch.object(installer, "MOD", sources):
+            rc2, _ = run_in_process(command)
+        results.append(check(label + " restores or removes only untouched overlays",
+                             rc == rc2 == 0 and untouched.read_bytes() == original and not created.exists()))
+        results.append(check(label + " keeps updated, missing and newly supplied game files",
+                             changed.read_bytes() == update and not removed.exists()
+                             and replaced.is_file() and replaced.read_bytes() == b'{"new":true}'))
+        if command == "--force":
+            receipt = installer.read_json(p["manifest"])
+            results.append(check("upgraded receipt releases all old biome paths",
+                                 not any(Path(a["dst"]).parent == p["biomes"] for a in receipt["actions"])))
+
+    data = build_mock()
+    p = installer.paths(MOCK)
+    rc, _ = run_in_process("--legacy-biomes")
+    # If an old template disappears, restoring the backup is no longer safe.
+    receipt = installer.read_json(p["manifest"])
+    for action in receipt["actions"]:
+        action.pop("installed_sha256", None)
+    installer.write_json(p["manifest"], receipt)
+    before = biome_snapshot(data)
+    with mock.patch.object(installer, "MOD", MOCK.parent / "no-templates"):
+        rc2, _ = run_in_process("--force")
+    results.append(check("unknown legacy overlay contents are preserved",
+                         rc == rc2 == 0 and biome_snapshot(data) == before))
+
+    build_mock()
+    rc, _ = run_in_process("--legacy-biomes")
+    next((p["backup"] / "Biomes").glob("*.json")).unlink()
+    before = tree_state()
+    preview_rc, preview = run_in_process("--force", "--dry-run")
+    results.append(check("force preview rejects incomplete backups without touching the installation",
+                         preview_rc != 0 and "ABORTED" in preview and tree_state() == before))
+    rc2, out = run_in_process("--force")
+    results.append(check("missing original biome backup aborts upgrade before any changes",
+                         rc == 0 and rc2 != 0 and "ABORTED" in out and tree_state() == before))
+
+    for legacy in (True, False):
+        build_mock()
+        files = sorted(p["biomes"].glob("*.json"))
+        edited, deleted, created, untouched = files[:4]
+        original = untouched.read_bytes()
+        created.unlink()
+        rc, _ = run_in_process("--legacy-biomes")
+        receipt = installer.read_json(p["manifest"])
+        if legacy:
+            for action in receipt["actions"]:
+                action.pop("installed_sha256", None)
+            installer.write_json(p["manifest"], receipt)
+        edited.write_bytes(b'{"custom":true}')
+        deleted.unlink()
+        backups = [p["backup"] / "Biomes" / f.name for f in (edited, deleted)]
+        saved = [sha(f) for f in backups]
+        label = "legacy receipt" if legacy else "hashed receipt"
+        for step, options in enumerate((("--legacy-biomes",), (), ("--legacy-biomes", "--profile", "performance-first"))):
+            before = tree_state()
+            plan = "biomes: restore={} remove={} keep=2 write={}".format(
+                len(files) - 3 if step < 2 else 0, int(step < 2), len(files) - 2 if options else 0)
+            dry_rc, dry = run_in_process("--force", "--dry-run", *options)
+            preview_ok = dry_rc == 0 and tree_state() == before and plan in dry
+            force_rc, output = run_in_process("--force", *options)
+            claimed = {Path(a["dst"]) for a in installer.read_json(p["manifest"])["actions"]}
+            results.append(check(label + " force #" + str(step + 1) + " honors preview and protected files",
+                                 rc == force_rc == 0 and preview_ok and plan in output
+                                 and not claimed.intersection({edited, deleted})
+                                 and edited.read_bytes() == b'{"custom":true}' and not deleted.exists()
+                                 and [sha(f) for f in backups] == saved and (created in claimed) == bool(options)
+                                 and created.exists() == bool(options) and (untouched in claimed) == bool(options)))
+        rc, _ = run_in_process("--uninstall")
+        results.append(check(label + " leaves released paths untouched after repeated upgrades and uninstall",
+                             rc == 0 and edited.read_bytes() == b'{"custom":true}' and not deleted.exists()
+                             and not created.exists() and untouched.read_bytes() == original
+                             and [sha(f) for f in backups] == saved))
+
+
+def biome_integrity_regressions(results):
+    p = installer.paths(MOCK)
+    for legacy, damage in ((True, b'{"broken":'), (True, b'[]'), (False, b'{"edited":true}')):
+        build_mock()
+        dst = p["biomes"] / "alps_mountains.json"
+        original = dst.read_bytes()
+        rc, _ = run_in_process("--legacy-biomes")
+        receipt = installer.read_json(p["manifest"])
+        if legacy:
+            for action in receipt["actions"]:
+                action.pop("installed_sha256", None)
+                action.pop("original_sha256", None)
+                action.pop("added", None)
+            installer.write_json(p["manifest"], receipt)
+        bak = p["backup"] / "Biomes" / dst.name
+        bak.write_bytes(damage)
+        before = tree_state()
+        refused = all("ABORTED" in run_in_process(*opts)[1] and before == tree_state()
+                      for opts in [("--force", "--dry-run"), ("--force",), ("--uninstall",)])
+        rejected = run_in_process("--verify")[0] == 2 and before == tree_state()
+        bak.write_bytes(original)
+        results.append(check("biome recovery rejects damaged backup and accepts repaired original: " + repr(damage),
+                             rc == 0 and refused and rejected and run_in_process("--force")[0] == 0
+                             and dst.read_bytes() == original and run_in_process("--verify")[0] == 0))
+
+
+def updated_game_regressions(results):
+    p = installer.paths(MOCK)
+    for legacy in (True, False):
+        for replaced in (True, False):
+            build_mock()
+            # Harmony belonged to another component before this installation.
+            sa = installer.read_json(p["scripting"])
+            sa["names"].append("0Harmony.dll")
+            sa["types"].append(16)
+            installer.write_json(p["scripting"], sa)
+            rio = installer.read_json(p["init"])
+            rc, _ = run_in_process()
+            receipt = installer.read_json(p["manifest"])
+            if legacy:
+                for action in receipt["actions"]:
+                    action.pop("installed_sha256", None)
+                    action.pop("added", None)
+                installer.write_json(p["manifest"], receipt)
+            # A full update removes the injection. An incremental edit keeps it
+            # but moves the installed entries away from the ends of their lists.
+            for key, expected in (("scripting", sa), ("init", rio)):
+                current = installer.read_json(p[key]) if not replaced else expected
+                for doc in ([expected] if replaced else [current, expected]):
+                    doc["extra"] = "keep"
+                    if key == "scripting":
+                        doc["names"].append("New.dll")
+                        doc["types"].append(32)
+                    else:
+                        doc["root"].append({"assemblyName": "New", "methodName": "Start"})
+                installer.write_json(p[key], current, compact=False)
+            before = tree_state()
+            preview, _ = run_in_process("--force", "--dry-run")
+            unchanged = before == tree_state()
+            force, _ = run_in_process("--force")
+            verified, _ = run_in_process("--verify")
+            after = installer.read_json(p["scripting"])
+            hooks = installer.read_json(p["init"])["root"]
+            remove, _ = run_in_process("--uninstall")
+            results.append(check(f"update preserves later entries and shared Harmony: legacy={legacy}, replaced={replaced}",
+                                 rc == preview == force == verified == remove == 0 and unchanged
+                                 and after["names"].count("IFZ.ModPack.dll") == 1 and "New.dll" in after["names"]
+                                 and installer.INIT_ENTRY in hooks and rio["root"][-1] in hooks
+                                 and installer.read_json(p["scripting"]) == sa and installer.read_json(p["init"]) == rio))
+
+    for kind in ("duplicate", "type", "initializer", "backup mismatch"):
+        build_mock()
+        run_in_process()
+        target = p["init"] if kind == "initializer" else p["scripting"]
+        if kind == "backup mismatch":
+            target = p["backup"] / target.name
+        current = installer.read_json(target)
+        if kind == "initializer":
+            current["root"][-1]["methodName"] = "Different"
+        elif kind == "type":
+            current["types"][-1] = 32
+        else:
+            current["names"].append("IFZ.ModPack.dll")
+            current["types"].append(16)
+        installer.write_json(target, current)
+        before = tree_state()
+        results.append(check("ambiguous startup list rejected before any change: " + kind,
+                             all("ABORTED" in run_in_process(*opts)[1] and before == tree_state()
+                                 for opts in [("--force", "--dry-run"), ("--force",), ("--uninstall",)])))
 
 
 def failure_regressions(results):
@@ -125,7 +324,7 @@ def failure_regressions(results):
         failed = False
         with mock.patch.object(installer.shutil, "copy2", side_effect=fail_mid_copy):
             try:
-                run_in_process("--force" if force else "--sync-config")
+                run_in_process("--force" if force else "--sync-config", "--legacy-biomes")
             except OSError as exc:
                 failed = "injected" in str(exc)
         label = "force reinstall" if force else "fresh install"
@@ -267,6 +466,37 @@ def failure_regressions(results):
                              failed and tree_state() == before))
 
 
+def receipt_regressions(results):
+    build_mock()
+    p = installer.paths(MOCK)
+    rc, _ = run_in_process()
+    record = installer.read_json(p["manifest"])
+    action = next(a for a in record["actions"] if a["kind"] == "copy" and not a["existed"])
+    del action["existed"]
+    installer.write_json(p["manifest"], record)
+    before = tree_state()
+    results.append(check("missing ownership flag cannot authorize removal or reinstall",
+                         rc == 0 and all(run_in_process(*args)[0] != 0 and tree_state() == before
+                                         for args in [("--verify",), ("--force",), ("--uninstall",)])))
+    for first, second in [((), ("--bepinex",)), (("--bepinex",), ())]:
+        build_mock()
+        p["bepinex_core"].parent.mkdir(parents=True)
+        p["bepinex_core"].write_bytes(b"framework")
+        p["doorstop"][0].write_bytes(b"doorstop")
+        with mock.patch.object(installer, "build_bepinex_adapter", return_value=b"MZ test adapter"):
+            rc, _ = run_in_process(*first)
+            before = tree_state()
+            switch, _ = run_in_process(*second, "--force")
+            results.append(check("second loader must not take ownership of shared files: " + str(second),
+                                 rc == 0 and switch != 0 and before == tree_state()))
+            if first:
+                manifest = installer.read_json(p["plugins_manifest"])
+                manifest["actions"] = None
+                installer.write_json(p["plugins_manifest"], manifest)
+                results.append(check("BepInEx verify rejects broken rollback receipt",
+                                     run_in_process(*first, "--verify")[0] == 2))
+
+
 def run_selftests():
     candidate_before = candidate_snapshot(MOD.parent)
     data = build_mock()
@@ -296,13 +526,9 @@ def run_selftests():
     results.append(check("native HUD requires no installed graphics or icon setting",
                          not (MOCK / "IFZ.ModPack" / "assets").exists()
                          and "IconPng" not in installer.read_json(MOCK / "IFZ.ModPack" / "modpack.json")["Hud"]))
-    sample = next((data / "StreamingAssets" / "Biomes").glob("*.json"))
-    original = BIOMES_SRC / sample.name
-    a = json.loads(original.read_text(encoding="utf-8-sig"))
-    b = json.loads(sample.read_text(encoding="utf-8-sig"))
-    results.append(check("biome density scaled",
-                         isinstance(a.get("treesDensity"), (int, float)) and
-                         abs(b["treesDensity"] - round(a["treesDensity"] * 0.85, 6)) < 1e-9))
+    native_biomes = {p: digest for p, digest in before.items() if Path(p).parent.name == "Biomes"}
+    results.append(check("complete preserves all native biomes",
+                         bool(native_biomes) and native_biomes == biome_snapshot(data)))
 
     rc, out = run("--verify")
     results.append(check("verify PASS", rc == 0 and "PASS" in out, [l for l in out.splitlines() if "VERIFY" in l][:1].__str__()))
@@ -318,6 +544,20 @@ def run_selftests():
     results.append(check("user config kept after rollback",
                          (MOCK / "IFZ.ModPack" / "modpack.json").exists()))
     results.append(check("manifest removed", not (MOCK / "IFZ.ModPack" / "install-manifest.json").exists()))
+
+    for profile, factor in (("complete", 0.85), ("performance-first", 0.70)):
+        data = build_mock()
+        sample = next((data / "StreamingAssets" / "Biomes").glob("*.json"))
+        a = installer.read_json(sample)
+        rc, _ = run("--profile", profile, "--legacy-biomes")
+        b = installer.read_json(sample)
+        results.append(check(profile + " scales biome density only on request", rc == 0 and
+                             abs(b["treesDensity"] - round(a["treesDensity"] * factor, 6)) < 1e-9))
+        rc, _ = run("--profile", profile, "--force")
+        receipt = installer.read_json(MOCK / "IFZ.ModPack" / "install-manifest.json")
+        results.append(check(profile + " upgrade restores original biomes and relinquishes ownership",
+                             rc == 0 and native_biomes == biome_snapshot(data) and
+                             not any(Path(act["dst"]).parent.name == "Biomes" for act in receipt["actions"])))
 
     # F-001 regression A: backups deleted -> embedded originals still restore byte-for-byte.
     data = build_mock()
@@ -359,7 +599,11 @@ def run_selftests():
                              for n in ("ScriptingAssemblies.json", "RuntimeInitializeOnLoads.json"))))
     results.append(check("F-001 manifest preserved for retry", mf.exists()))
 
+    biome_rollback_regressions(results)
+    biome_integrity_regressions(results)
+    updated_game_regressions(results)
     failure_regressions(results)
+    receipt_regressions(results)
     candidate = candidate_snapshot(MOD.parent)
     stable = candidate_before == candidate and candidate.get("plugin_sha256") is not None
     results.append(check("installer verification inputs stayed unchanged", stable))

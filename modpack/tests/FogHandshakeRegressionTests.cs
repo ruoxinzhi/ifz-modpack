@@ -15,7 +15,7 @@ internal static class FogHandshakeRegressionTests
         {
             var section = new PerformanceSection
             {
-                Enabled = true, AdaptiveFrameBudget = false, MinRepathIntervalGts = 0f,
+                Enabled = true, LegacyTuning = true, AdaptiveFrameBudget = false, MinRepathIntervalGts = 0f,
                 FrameSkips = new List<FrameSkipRule>
                 {
                     // A pre-upgrade player configuration must be rejected at the hook entry.

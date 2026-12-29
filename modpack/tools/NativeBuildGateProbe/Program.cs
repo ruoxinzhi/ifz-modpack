@@ -135,6 +135,7 @@ internal static class Program
             throw new InvalidDataException("native consumption no longer invokes the scoped laws consumer");
         Console.WriteLine("PASS native rationing: FoodConsumer owner, two-argument entry, laws call and exception-safe context contract");
         VerifyRepath(game, mod);
+        VerifyPerformancePeers(game, mod, managed);
         VerifyPartialAdaptation(game, mod);
         VerifyRewardNotifications(game);
         VerifyNativeConstruction(game);
@@ -145,6 +146,36 @@ internal static class Program
         if (game.GetType("PowerGridsController", false) != null) PowerNativeContracts.Verify(game);
         VerifyPresentationHooks(game, mod);
         return 0;
+    }
+
+    private static void VerifyPerformancePeers(Assembly game, Assembly mod, string managed)
+    {
+        var mesh = Assembly.LoadFrom(Path.Combine(managed, "MeshAnimator.dll"));
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        // Replay the production transpilers outside their initial install, as Harmony
+        // does before a later peer can look for List.Sort, Remove or a native getter.
+        void Replay(string hook, MethodInfo target, string call, int expected)
+        {
+            var rewrite = mod.GetType("IFZ.ModPack." + hook, true).GetMethod("Rewrite", flags);
+            var input = PatchProcessor.GetOriginalInstructions(target, out var generator);
+            var original = input.Select(op => (op.opcode, op.operand)).ToArray();
+            object[] args = rewrite.GetParameters().Select(p => p.Name == "__originalMethod" ? (object)target
+                : p.ParameterType == typeof(System.Reflection.Emit.ILGenerator) ? (object)generator : input).ToArray();
+            var output = ((IEnumerable<CodeInstruction>)rewrite.Invoke(null, args)).ToList();
+            if (!original.SequenceEqual(output.Select(op => (op.opcode, op.operand)))
+                || output.Count(op => op.operand is MethodInfo m && m.Name == call) != expected)
+                throw new InvalidDataException(hook + " changed a subsequent peer's input: " + target);
+        }
+        Replay("TargetSortOptimization", game.GetType("Gameplay.CollisionDetections.CollisionDetector", true)
+            .GetMethod("SortGroupsByDistance", flags), "Sort", 1);
+        Replay("MeshBatchOptimization", mesh.GetType("FSG.MeshAnimator.MeshAnimatorManager", true)
+            .GetMethod("UpdateTick", flags), "Remove", 1);
+        Replay("OutlinePassOptimization", game.GetType("OutlineEffect.OutlineEffect", true)
+            .GetMethod("LateUpdate", flags), "get_Renderers", 3);
+        Replay("DistanceCheckOptimization", game.GetType("Utilities.Extensions.VectorsExtensions", true)
+            .GetMethods(flags).Single(m => m.Name == "InDistance" && m.GetParameters().Select(p => p.ParameterType.FullName)
+                .SequenceEqual(new[] { "UnityEngine.Vector3", "UnityEngine.Vector3", "System.Single" })), "get_sqrMagnitude", 1);
+        Console.WriteLine("PASS native performance: all four rewrites preserve peer IL during rebuild");
     }
 
     private static void VerifyPresentationHooks(Assembly game, Assembly mod)

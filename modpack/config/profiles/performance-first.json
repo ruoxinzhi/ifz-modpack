@@ -512,7 +512,7 @@
     },
     {
       "Group": "loadspeed",
-      "Enabled": true,
+      "Enabled": false,
       "Type": "MapEssentials.MapConfig",
       "Field": "trees",
       "Mode": "set",
@@ -523,7 +523,7 @@
     },
     {
       "Group": "loadspeed",
-      "Enabled": true,
+      "Enabled": false,
       "Type": "MapEssentials.MapConfig",
       "Field": "grass",
       "Mode": "set",
@@ -534,7 +534,7 @@
     },
     {
       "Group": "loadspeed",
-      "Enabled": true,
+      "Enabled": false,
       "Type": "MapEssentials.MapConfig",
       "Field": "decorations",
       "Mode": "set",
@@ -545,7 +545,7 @@
     },
     {
       "Group": "loadspeed",
-      "Enabled": true,
+      "Enabled": false,
       "Type": "MapEssentials.MapConfig",
       "Field": "vehicles",
       "Mode": "set",
@@ -556,7 +556,7 @@
     },
     {
       "Group": "loadspeed",
-      "Enabled": true,
+      "Enabled": false,
       "Type": "MapEssentials.MapConfig",
       "Field": "banners",
       "Mode": "set",
@@ -567,7 +567,7 @@
     },
     {
       "Group": "loadspeed",
-      "Enabled": true,
+      "Enabled": false,
       "Type": "MapEssentials.MapConfig",
       "Field": "graveyards",
       "Mode": "set",
@@ -578,7 +578,7 @@
     },
     {
       "Group": "loadspeed",
-      "Enabled": true,
+      "Enabled": false,
       "Type": "MapEssentials.MapConfig",
       "Field": "streetlights",
       "Mode": "set",
@@ -589,7 +589,7 @@
     },
     {
       "Group": "loadspeed",
-      "Enabled": true,
+      "Enabled": false,
       "Type": "MapEssentials.MapConfig",
       "Field": "roofElements",
       "Mode": "set",
@@ -1032,6 +1032,7 @@
   },
   "Performance": {
     "Enabled": true,
+    "LegacyTuning": false,
     "TargetFrameRate": 60,
     "VSyncCount": 0,
     "LodBias": 0.85,

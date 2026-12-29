@@ -40,7 +40,7 @@ public static class PerformanceCadenceRegressionTests
         Type type = staticTarget ? typeof(StaticTarget) : typeof(NativeSlotTarget);
         PerformanceHooks.Apply(new PerformanceSection
         {
-            Enabled = true, AdaptiveFrameBudget = true, MinRepathIntervalGts = 1f,
+            Enabled = true, LegacyTuning = true, AdaptiveFrameBudget = true, MinRepathIntervalGts = 1f,
             FrameSkips = new List<FrameSkipRule>
             {
                 new FrameSkipRule { Type = type.FullName, Method = "CustomUpdate",
