@@ -333,6 +333,74 @@ internal static class FunctionalStructureAuditRegressionTests
     private static readonly List<NetMessage> Broadcasts = new List<NetMessage>();
     public static void Capture(object request) { Requests.Add(request); }
 
+    private sealed class BuildingActions
+    {
+        private void OnDeconstructCallback() { }
+        private void OnDeadaptCallback() { }
+        private void OnPlantExplosivesCallback() { }
+        private void OnDetonateCallback() { }
+    }
+    private sealed class DemolishPanel { private void OnDeleted() { } private void OnResumed() { } }
+    private sealed class DeadaptPanel { private void OnDeleted() { } private void OnResumed() { } }
+    private sealed class ExplosivesPanel { private void OnCancelButtonClicked() { } }
+
+    private static void CheckBuildingActions(Action<string, bool, string> check)
+    {
+        var panels = new Dictionary<string, Type>
+        {
+            { "UI.InfoPanels.NewStructurePanelInfo", typeof(BuildingActions) },
+            { "UI.InfoPanels.WorksPanels.DemolishWorkPanel", typeof(DemolishPanel) },
+            { "UI.InfoPanels.WorksPanels.DeadaptWorkPanel", typeof(DeadaptPanel) },
+            { "UI.InfoPanels.StructurePlantingExplosivesPanelInfo", typeof(ExplosivesPanel) }
+        };
+        var types = (Dictionary<string, Type>)typeof(ReflectionUtil).GetField("Resolved", Static).GetValue(null);
+        var savedTypes = new Dictionary<string, Type>(types);
+        var active = new HashSet<string>(HarmonyLib.Harmony.Active);
+        var observer = HarmonyLib.Harmony.PrefixInstalled;
+        var prefixes = new Dictionary<MethodBase, MethodInfo>();
+        var notices = new List<string>();
+        var say = NetStructureOrders.Say;
+        var room = NetStructureOrders.Active;
+        var guestMode = NetStructureOrders.GuestMode;
+        var mirrorDepth = typeof(NetStructureOrders).GetField("_mirror", Static).GetValue(null);
+        try
+        {
+            foreach (var panel in panels) types[panel.Key] = panel.Value;
+            HarmonyLib.Harmony.PrefixInstalled = (target, prefix) =>
+            { if (panels.ContainsValue(target.DeclaringType)) prefixes.Add(target, prefix); };
+            NetStructureOrders.Install();
+            NetStructureOrders.Say = notices.Add;
+            void Verify(string stage, bool activeRoom, bool guest, bool mirror, bool allow)
+            {
+                NetStructureOrders.Active = () => activeRoom;
+                NetStructureOrders.GuestMode = () => guest;
+                Set(typeof(NetStructureOrders), "_mirror", mirror ? 1 : 0);
+                notices.Clear();
+                int admitted = 0;
+                foreach (var prefix in prefixes.Values)
+                    if ((bool)prefix.Invoke(null, null)) admitted++;
+                check("Functional structure: destructive native building actions " + stage,
+                    prefixes.Count == 9 && admitted == (allow ? 9 : 0) && Requests.Count == 0
+                    && notices.Count == (allow ? 0 : 9) && notices.TrueForAll(text => text.Contains("房主")),
+                    "hooks=" + prefixes.Count + " allowed=" + admitted + " notices=" + notices.Count);
+            }
+            Verify("are refused on a synchronized guest", true, true, false, false);
+            Verify("stay refused while recovering", false, true, false, false);
+            Verify("preserve replica application", true, true, true, true);
+            Verify("remain native for the host", true, false, false, true);
+            Verify("remain native in solo play", false, false, false, true);
+        }
+        finally
+        {
+            NetStructureOrders.Say = say;
+            NetStructureOrders.Active = room; NetStructureOrders.GuestMode = guestMode;
+            Set(typeof(NetStructureOrders), "_mirror", mirrorDepth);
+            HarmonyLib.Harmony.PrefixInstalled = observer;
+            HarmonyLib.Harmony.Active.Clear(); HarmonyLib.Harmony.Active.UnionWith(active);
+            types.Clear(); foreach (var pair in savedTypes) types[pair.Key] = pair.Value;
+        }
+    }
+
     public static void Run(Action<string, bool, string> check)
     {
         Type module = typeof(NetCmd).Assembly.GetType("IFZ.ModPack.NetStructureOrders");
@@ -364,6 +432,7 @@ internal static class FunctionalStructureAuditRegressionTests
             if (send != null) send.SetValue(null, Delegate.CreateDelegate(send.FieldType,
                 typeof(FunctionalStructureAuditRegressionTests).GetMethod("Capture")));
             Requests.Clear();
+            CheckBuildingActions(check);
             object routed = Call(module, "ProductionPrefix", new ProductionPanel { _productionWork = own.ProductionWork },
                 new Bar { ProductionData = own.ProductionWork.Data.GetProductionData("ammo") }, true);
             check("Functional structure: guest native recipe selection routes once without mutating its local workshop",

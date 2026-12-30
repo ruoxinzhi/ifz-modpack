@@ -72,6 +72,16 @@ namespace IFZ.ModPack
             count += Hook("UI.InfoPanels.NestedUIElements.ProductionPanel", "OnProductionBarClicked", "ProductionPrefix");
             count += Hook("UI.InfoPanels.NewStructurePanelInfo", "OnRepairCallback", "RepairPrefix");
             count += Hook("UI.InfoPanels.NewStructurePanelInfo", "OnRepairAllCallback", "RepairAllPrefix");
+            // Buttons and hotkeys meet here. No command routes these jobs to the host;
+            // keep the work methods themselves available to the native loader and replicas.
+            foreach (string action in new[] { "OnDeconstructCallback", "OnDeadaptCallback", "OnPlantExplosivesCallback", "OnDetonateCallback" })
+                count += Hook("UI.InfoPanels.NewStructurePanelInfo", action, nameof(HostOnlyActionPrefix));
+            foreach (string panel in new[] { "UI.InfoPanels.WorksPanels.DemolishWorkPanel", "UI.InfoPanels.WorksPanels.DeadaptWorkPanel" })
+            {
+                count += Hook(panel, "OnDeleted", nameof(HostOnlyActionPrefix));
+                count += Hook(panel, "OnResumed", nameof(HostOnlyActionPrefix));
+            }
+            count += Hook("UI.InfoPanels.StructurePlantingExplosivesPanelInfo", "OnCancelButtonClicked", nameof(HostOnlyActionPrefix));
             count += Hook("UI.InfoPanels.StructureInRepairPanelInfo", "OnCancelButtonClicked", "CancelRepairPrefix");
             count += Hook("UI.InfoPanels.StructureInRepairPanelInfo", "UpdateCostProgress", "RepairCostProgressPrefix");
             count += Hook("Gameplay.Production.ProductionWork", "ChangeProduction", "MutationPrefix");
@@ -144,6 +154,12 @@ namespace IFZ.ModPack
         }
         public static bool MutationPrefix() { return _mirror > 0 || !IsGuest(); }
         public static bool SimulationPrefix() { return !IsGuest(); }
+        public static bool HostOnlyActionPrefix()
+        {
+            if (MutationPrefix()) return true;
+            Notify("请让房主在建筑面板执行此操作。");
+            return false;
+        }
 
         public static void RepairCostProgressPrefix(object __0, object __1, ref float __2, ref float __3)
         {

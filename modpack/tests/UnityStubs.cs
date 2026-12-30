@@ -396,6 +396,7 @@ namespace HarmonyLib
         public static int PatchCalls;
         public static int UnpatchCalls;
         public static Func<MethodBase, Exception> PatchFailure;
+        public static Action<MethodBase, MethodInfo> PrefixInstalled;
 
         public Harmony(string id) { Id = id; }
 
@@ -405,6 +406,7 @@ namespace HarmonyLib
             PatchCalls++;
             Exception failure = PatchFailure == null ? null : PatchFailure(original);
             if (failure != null) throw failure;
+            if (prefix != null) PrefixInstalled?.Invoke(original, prefix.Method);
             Active.Add(Id + "|" + original.DeclaringType.FullName + "." + original.Name
                        + "|" + (prefix != null) + "|" + (postfix != null));
         }
