@@ -169,6 +169,23 @@ internal static class FullAuditSteamReconnectRegressionTests
             check("Steam loading: repeated pumps respect the byte budget before the next consumer tick",
                 first.Active && ordered && largeDelivered == 400 && Guest.Incoming.Count == 0,
                 "received=" + largeDelivered + " remaining=" + Guest.Incoming.Count + " reason=" + first.Reason);
+            int built = 0, consumed = 0, peakOutstanding = 0;
+            IEnumerable<NetMessage> Stream()
+            {
+                while (built < 3000) yield return new NetMessage(NetMsg.Snapshot, new NetWriter().I32(++built).Build());
+            }
+            first.OnSnapshot = m => ordered &= new NetReader(m.Payload).I32() == ++consumed;
+            original.OnWorldReady = () => original.BeginBaseline(Stream());
+            At(Guest, () => first.SendTo(new NetMessage(NetMsg.WorldReady, Array.Empty<byte>())));
+            for (int step = 0; step < 280 && first.Active && !first.WorldSynchronized; step++)
+            {
+                for (int i = 0; i < 4; i++) At(Host, hostTick);
+                peakOutstanding = Math.Max(peakOutstanding, built - consumed);
+                if (step >= 48) At(Guest, () => { SteamP2P.Pump(); first.Tick(.04f); });
+            }
+            check("Steam loading: the host stops building for a stalled guest, then resumes in order before the marker",
+                first.WorldSynchronized && original.WorldSynchronized && ordered && consumed == 3000 && peakOutstanding <= 512,
+                "received=" + consumed + " peak=" + peakOutstanding + " reason=" + first.Reason);
             Packet hello = Guest.Sent[0];
             Host.Incoming.Enqueue(hello); At(Host, hostTick);
             check("Steam reconnect: a duplicate Hello from the same connection does not retire an active owner",
