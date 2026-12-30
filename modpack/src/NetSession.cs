@@ -931,7 +931,7 @@ namespace IFZ.ModPack
                 if (CanPumpInput(link)) DrainInbox(link, InputPrefixLimit, inbox);
                 _messagesLeft = 0;
                 if (rtc != null && ReferenceEquals(_link, link) && Active && _linkFailure == null)
-                    rtc.FlushPlayerInput(InputPrefixLimit);
+                    rtc.FlushLateInput(InputPrefixLimit);
             }
             finally { _pumping = false; }
         }
@@ -1083,7 +1083,8 @@ namespace IFZ.ModPack
             }
             if (_phase == NetPhase.Active) PumpOutbound();
             if (_link == null || !ReferenceEquals(_link, link)) return;
-            if (rtc != null) rtc.FinishTick(unscaledDt);
+            if (rtc != null) rtc.FinishTick(unscaledDt,
+                reserveLate: _role == NetRole.Host && _messagesLeft > 0 && CanPumpInput(link));
             else if (_phase == NetPhase.Active
                 || AwaitingRoomApproval
                 || _identityWork != null && _phaseClock >= 1f) link.Tick(unscaledDt);

@@ -55,6 +55,7 @@ namespace IFZ.ModPack
         private const int ControlReserveBytes = 2048;
         private const int MaxChunksPerTick = 32;
         private int _remainingChunks = MaxChunksPerTick;
+        private bool _heldWorldChunk;
         private int _incomingLeft;
         private const float PingInterval = 1f;
         private const float ReassemblyTimeout = 15f;
@@ -456,7 +457,14 @@ namespace IFZ.ModPack
             FlushOutgoing(true, chunks);
         }
 
-        private void FlushOutgoing(bool frameBudget = false, int controlLimit = 0)
+        internal void FlushLateInput(int limit)
+        {
+            // A held slot is the last one in this frame. Reuse it for world
+            // traffic if no late receipt arrived; never grant a second budget.
+            FlushOutgoing(true, _heldWorldChunk ? 0 : limit);
+        }
+
+        private void FlushOutgoing(bool frameBudget = false, int controlLimit = 0, bool reserveLate = false)
         {
             int chunks = 0;
             bool skipBlockedUrgent = false;
@@ -494,6 +502,11 @@ namespace IFZ.ModPack
                             queue = _outgoing; channel = _channel;
                         }
                         if (queue.Count == 0) return;
+                        if (reserveLate && _remainingChunks == 1 && queue != _urgentOutgoing)
+                        {
+                            _heldWorldChunk = true;
+                            return;
+                        }
                         if (frameBudget) _remainingChunks--;
                         frame = queue.Peek();
                         fastFrame = frame.Fast;
@@ -740,6 +753,7 @@ namespace IFZ.ModPack
             if (lateLimit == 0)
             {
                 _remainingChunks = MaxChunksPerTick;
+                _heldWorldChunk = false;
                 _incomingLeft = 256;
             }
             else if (_incomingLeft <= 0) return;
@@ -773,7 +787,7 @@ namespace IFZ.ModPack
             DrainIncoming(_incomingLeft);
         }
 
-        internal void FinishTick(float unscaledDt)
+        internal void FinishTick(float unscaledDt, bool reserveLate = false)
         {
             if (_closed || Volatile.Read(ref _disposed) != 0) return;
             ExpireAssemblies(unscaledDt);
@@ -784,7 +798,7 @@ namespace IFZ.ModPack
                 ushort id = unchecked((ushort)(_pingId + 1));
                 if (TrySend(NetMessage.Ping(id))) _pingId = id;
             }
-            FlushOutgoing(true);
+            FlushOutgoing(true, reserveLate: reserveLate);
         }
 
         private void DrainIncoming(int limit)
@@ -795,11 +809,10 @@ namespace IFZ.ModPack
                 lock (_gate)
                 {
                     if (_incoming.Count == 0) break;
-                    // The native Closed event can itself be behind several pumps
-                    // of data. Reserve room for a complete frame in either case.
-                    if ((_queuedMessages >= MaxQueuedMessages
-                            || _queuedMessageBytes > MaxQueuedMessageBytes - MaxFrameBytes)
-                        && (_draining || _channel is LibDataChannelDataChannel native && !native.IsOpen)) break;
+                    // A live burst can decode faster than NetSession dispatches it.
+                    // Leave chunks in the bounded input queue until a whole frame fits.
+                    if (_queuedMessages >= MaxQueuedMessages
+                        || _queuedMessageBytes > MaxQueuedMessageBytes - MaxFrameBytes) break;
                     packet = _incoming.Dequeue();
                     _pendingIncomingBytes -= packet.Count;
                 }

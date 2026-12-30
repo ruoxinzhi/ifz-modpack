@@ -84,13 +84,58 @@ internal static class WebRtcDataChannelRegressionTests
         GracefulByeDelivery(check);
         SessionDrainsClosedChannel(check);
         ClosedTailHonorsBudget(check);
-        ClosedTailDoesNotOverrunInbox(check);
+        BurstDoesNotOverrunInbox(check, false);
+        BurstDoesNotOverrunInbox(check, true);
         ClosedTailCanBeAborted(check);
         CloseAfterFlushDisposeRace(check);
         NativeCallbackCanReenterDuringSend(check);
         SessionPumpsHandshake(check);
         NoExtraFrameForNetworkDispatch(check);
         LateOrderDispatch(check);
+        LateOrderDuringWorldTransfer(check);
+    }
+
+    private static void LateOrderDuringWorldTransfer(Action<string, bool, string> check)
+    {
+        var wire = new FakeChannel();
+        var clientWire = new FakeChannel();
+        using (var link = new WebRtcDataChannelLink(wire, "host", 0x94UL))
+        using (var client = new WebRtcDataChannelLink(clientWire, "host", 0x94UL))
+        using (var host = new NetSession(NetRole.Host, ModPackInfo.Version) { Diagnostic = true })
+        {
+            host.HostOn(link, 0);
+            typeof(NetSession).GetField("_phase", BindingFlags.Instance | BindingFlags.NonPublic)
+                .SetValue(host, NetPhase.Active);
+            typeof(NetSession).GetProperty("WorldSynchronized").SetValue(host, true);
+            host.OnCommand = cmd => host.SendTo(NetCmd.EncResult(new NetReader(cmd.Payload).U16(), true, "ok"));
+            byte[] data = new byte[70 * 1024];
+            data[data.Length - 1] = 123;
+            host.SendTo(new NetMessage(NetMsg.Snapshot, data));
+            host.Tick(.01f);
+            client.Send(NetCmd.EncSquadMove(77, 2, 3, 51));
+            client.Tick(.01f);
+            wire.OnNextPump = clientWire.Sent[0];
+            host.PumpLateInput();
+            foreach (var packet in wire.Sent) clientWire.Push(packet);
+            client.Tick(.01f);
+            NetMessage received;
+            bool immediate = client.TryReceive(out received) && received.Type == NetMsg.CmdResult
+                && new NetReader(received.Payload).U16() == 51;
+            check("WebRTC lag: a late order gets its receipt this frame even during a large world transfer",
+                immediate && wire.Sent.Count <= 32, "sameFrame=" + immediate + " chunks=" + wire.Sent.Count);
+            wire.Sent.Clear();
+            host.Tick(.01f);
+            host.PumpLateInput();
+            bool fullBudget = wire.Sent.Count == 32;
+            host.Tick(.01f);
+            host.PumpLateInput();
+            foreach (var packet in wire.Sent) clientWire.Push(packet);
+            client.Tick(.01f);
+            check("WebRTC lag: an unused late slot still advances the transfer without losing world data",
+                fullBudget && client.TryReceive(out received) && received.Type == NetMsg.Snapshot
+                    && received.Payload.Length == data.Length && received.Payload[data.Length - 1] == 123
+                    && !client.HasPendingMessages, "fullBudget=" + fullBudget + " tailChunks=" + wire.Sent.Count);
+        }
     }
 
     private static void LateOrderDispatch(Action<string, bool, string> check)
@@ -899,7 +944,7 @@ internal static class WebRtcDataChannelRegressionTests
         }
     }
 
-    private static void ClosedTailDoesNotOverrunInbox(Action<string, bool, string> check)
+    private static void BurstDoesNotOverrunInbox(Action<string, bool, string> check, bool close)
     {
         var channel = new FakeChannel();
         using (var link = new WebRtcDataChannelLink(channel, "host", 0x85UL))
@@ -907,7 +952,7 @@ internal static class WebRtcDataChannelRegressionTests
             for (int i = 0; i < 1280; i++)
                 channel.Push(WebRtcDataChannelLink.BuildTestChunk(1, 0, 1, 0x85UL,
                     new byte[] { NetMsg.CmdResult, (byte)(i >> 8), (byte)i }));
-            channel.Drop("native data channel closed");
+            if (close) channel.Drop("native data channel closed");
             int received = 0;
             bool ordered = true;
             for (int frame = 0; frame < 40; frame++)
@@ -920,8 +965,10 @@ internal static class WebRtcDataChannelRegressionTests
                     received++;
                 }
             }
-            check("WebRTC close: a bounded consumer drains a tail larger than the decoded inbox",
-                ordered && received == 1280 && !link.HasPendingMessages, "received=" + received);
+            check(close ? "WebRTC close: a bounded consumer drains a tail larger than the decoded inbox"
+                        : "WebRTC live: a burst larger than the decoded inbox drains in order without disconnecting",
+                ordered && received == 1280 && !link.HasPendingMessages && link.Connected == !close,
+                "received=" + received + " error=" + link.LastError);
         }
     }
 
