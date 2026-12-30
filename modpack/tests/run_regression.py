@@ -530,7 +530,10 @@ def main():
     check("Stage 17 adaptive frame budget is driven from Update, not just configured",
           "FrameBudget.Sample();" in runner and 'SafeTick("perf"' in runner
           and "EffectiveInterval" in budget and "ForceScale" in budget
-          and "if (frame <= _lastFrame)" in budget
+          and verified("Stage 17 the budget raises the scale under load and lowers it again")
+          and verified("Stage 17 a frameCount rewind re-anchors instead of freezing the scheduler")
+          and verified("Performance cadence: adaptive budget releases throttling after a frame rewind")
+          and verified("Performance cadence: large intervals remain throttled when the budget scales up")
           and "_smoothMs > TargetMs * 1.25f" in budget
           and "_smoothMs < TargetMs * 0.85f" in budget,
           "EMA frame cost -> scale -> every throttled interval; hysteresis + rewind guard")
@@ -970,8 +973,12 @@ def main():
           and 'BlockedName' in guard and 'NetInputGuard.Install()' in patches,
           "one entry blocks every placement and adaptation cursor")
     check("Stage 36 the screen shows the host's numbers, not a local copy",
-          patches.count('NetTreasury.Get') >= 3 and 'GuestPurseLine' in patches,
-          "the guest's own treasury is never the one on screen")
+          verified("Guest flow: native resource displays receive materials and equipment from the host")
+          and verified("Guest flow: another colony receives only its own stock")
+          and verified("Guest flow: a bad core balance preserves the guest's last reading without blocking other stock")
+          and verified("Guest flow: a warehouse read failure cannot empty the guest's native resource panel")
+          and verified("Guest flow: a real zero after a failed read clears the previous amount"),
+          "guest HUD and native stock follow the host's seat snapshot, distinguishing unknown from zero")
 
     # Stage 37: the guest's clock is the host's clock, written through the game's own
     # setters instead of left to run.
