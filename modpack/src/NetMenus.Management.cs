@@ -78,13 +78,30 @@ namespace IFZ.ModPack
             }
         }
 
-        private static ManagementEdit CaptureManagementEdit()
+        private static int FocusedManagementSlot()
         {
-            if (!PanelOpen) return null;
             for (int slot = 0; slot <= ChatInputSlot; slot++)
             {
                 object input = ManagementInput(slot);
-                if (!NativeMount.Alive(input) || !Equals(getMember(input, "isFocused"), true)) continue;
+                if (input != null && GameBridge.Member(input, "isFocused") is bool focused && focused
+                    && NativeMount.Alive(input)) return slot;
+            }
+            return -1;
+        }
+
+        private static bool RadioInputFocused()
+        {
+            return _mountedOnGameplay && _gameplayCanvasRequested && FocusedManagementSlot() >= 0
+                && PanelOpen && !DecisionPanel.InputBlocked;
+        }
+
+        private static ManagementEdit CaptureManagementEdit()
+        {
+            if (!PanelOpen) return null;
+            int slot = FocusedManagementSlot();
+            if (slot >= 0)
+            {
+                object input = ManagementInput(slot);
                 // TMP initially selects the whole draft on a deferred activation.
                 if (_managementEdit != null && _managementEdit.Activating && ReferenceEquals(_managementEdit.Input, input))
                     return _managementEdit;

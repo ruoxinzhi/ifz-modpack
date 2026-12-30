@@ -332,6 +332,9 @@ namespace UnityEngine
 
     public static class Input
     {
+        public static string compositionString { get; set; } = "";
+        public static KeyCode Released;
+        public static bool GetKeyUp(KeyCode key) { return key == Released; }
         // Test-side stand-in: tests set Down[KeyCode.Alpha1] = true and call DecisionPanel.Tick().
         public static readonly Dictionary<KeyCode, bool> Down = new Dictionary<KeyCode, bool>();
         public static bool GetKeyDown(KeyCode key)

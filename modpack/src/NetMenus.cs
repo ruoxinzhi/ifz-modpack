@@ -190,6 +190,7 @@ namespace IFZ.ModPack
         private static bool _builtForLive;
         private static bool _builtForConnecting;
         private static bool _mountedInNative, _mountedOnGameplay;
+        private static UnityEngine.KeyCode _radioSubmitKey;
         private static object _roomGroup;
         private static bool _roomInputSuppressed;
         private static object _pauseMount;
@@ -260,6 +261,11 @@ namespace IFZ.ModPack
                 if (keyboardUpdate != null)
                     Harmony.Patch(keyboardUpdate, null, new HarmonyMethod(typeof(DecisionPanel)
                         .GetMethod(nameof(DecisionPanel.PauseKeyboardPostfix), BindingFlags.Public | BindingFlags.Static)));
+                Type gameplayKeys = ReflectionUtil.FindType("Controllers.GameKeysController");
+                Type cameraInput = ReflectionUtil.FindType("Cameras.GameCameraInput");
+                PatchInput(gameplayKeys, "KeyboardUpdate", nameof(GameplayKeyboardPrefix));
+                PatchInput(cameraInput, "GetMovementDirection", nameof(GameplayCameraPrefix));
+                PatchInput(cameraInput, "GetRotationDelta", nameof(GameplayCameraPrefix));
                 Type titleMenu = ReflectionUtil.FindType("UI.EscMenu.MenuCanvas");
                 MethodInfo titleEscape = titleMenu == null ? null : titleMenu.GetMethod("ChangeWindowState");
                 if (titleEscape != null)
@@ -280,6 +286,39 @@ namespace IFZ.ModPack
             }
         }
 
+        private static void PatchInput(Type target, string method, string prefix)
+        {
+            MethodInfo source = target?.GetMethod(method, Type.EmptyTypes);
+            if (source != null)
+                Harmony.Patch(source, new HarmonyMethod(typeof(NetMenus).GetMethod(prefix,
+                    BindingFlags.NonPublic | BindingFlags.Static)), null);
+        }
+
+        // The in-game radio does not switch to the pause menu keyboard. TMP and the
+        // game otherwise both receive the same speed, camera and building shortcuts.
+        private static bool GameplayKeyboardPrefix(object __instance)
+        {
+            // TMP ends editing on key-down; native Submit fires on key-up, after focus is gone.
+            if (_radioSubmitKey != UnityEngine.KeyCode.None && !UnityEngine.Input.GetKey(_radioSubmitKey))
+            {
+                bool released = UnityEngine.Input.GetKeyUp(_radioSubmitKey);
+                _radioSubmitKey = UnityEngine.KeyCode.None;
+                if (released) return false;
+            }
+            if (!RadioInputFocused()) return true;
+            try
+            {
+                if (string.IsNullOrEmpty(UnityEngine.Input.compositionString)
+                    && Equals(GameBridge.Method(__instance.GetType(), "IsCancelAction", 0)?.Invoke(__instance, null), true))
+                    GameplayEscapePrefix();
+            }
+            catch (Exception e) { ModPackLog.Warn("radio cancel input: " + ModPackLog.Detail(e)); }
+            return false;
+        }
+
+        // Skipping either axis getter returns the neutral value (zero vector / zero rotation).
+        private static bool GameplayCameraPrefix() { return !RadioInputFocused(); }
+
         public static void RemoveAll()
         {
             _bound = false;
@@ -298,6 +337,7 @@ namespace IFZ.ModPack
         internal static void ResetRoom()
         {
             _openRevision++;
+            _radioSubmitKey = UnityEngine.KeyCode.None;
             ResetManagement();
             _tradeDialogGeneration++;
             ClearChatDraft();
@@ -1149,21 +1189,6 @@ namespace IFZ.ModPack
             _chatHistoryLabel = Text(panel, "暂无消息", ChatFontSize, 0, -4, ChatWidth, ChatHeight, "TopLeft");
             _chatInput = ChatInputBox(panel, "输入消息", -66f, -178f, 632f);
             SetInput(_chatInput, _chatDraft);
-            object submit = getMember(_chatInput, "onSubmit");
-            if (submit != null)
-            {
-                MethodInfo add = submit.GetType().GetMethod("AddListener");
-                if (add != null)
-                {
-                    object origin = _chatInput;
-                    Action<string> handler = delegate
-                    {
-                        if (ReferenceEquals(origin, _chatInput) && Equals(getMember(GoOf(origin), "activeInHierarchy"), true))
-                            SendChatDraft();
-                    };
-                    add.Invoke(submit, new object[] { Delegate.CreateDelegate(add.GetParameters()[0].ParameterType, handler.Target, handler.Method) });
-                }
-            }
             _sendChatButton = Button(panel, "发送", 326, -178, 112, 42, SendChatDraft);
             _chatSendLabel = Text(panel, _chatSendStatus, 14, 0, -225, 764, 42, "Left");
             RefreshChat();
@@ -1221,6 +1246,22 @@ namespace IFZ.ModPack
             }
             SetInput(input, "");
             NativeSkin.StyleInput(input);
+            object submit = getMember(input, "onSubmit");
+            MethodInfo add = submit?.GetType().GetMethod("AddListener");
+            if (add != null)
+            {
+                Action<string> handler = delegate
+                {
+                    if (!Equals(getMember(GoOf(input), "activeInHierarchy"), true)) return;
+                    if (_mountedOnGameplay && _gameplayCanvasRequested)
+                    {
+                        if (UnityEngine.Input.GetKey(UnityEngine.KeyCode.Return)) _radioSubmitKey = UnityEngine.KeyCode.Return;
+                        else if (UnityEngine.Input.GetKey(UnityEngine.KeyCode.KeypadEnter)) _radioSubmitKey = UnityEngine.KeyCode.KeypadEnter;
+                    }
+                    if (ReferenceEquals(input, _chatInput)) SendChatDraft();
+                };
+                add.Invoke(submit, new object[] { Delegate.CreateDelegate(add.GetParameters()[0].ParameterType, handler.Target, handler.Method) });
+            }
             return input;
         }
 
@@ -2006,6 +2047,7 @@ namespace IFZ.ModPack
                     if (ManagementMountRequestedInGame())
                     {
                         if (_gameplayEscapeConsumedFrame == UnityEngine.Time.frameCount) return;
+                        if (!string.IsNullOrEmpty(UnityEngine.Input.compositionString) && RadioInputFocused()) return;
                         ConsumeGameplayEscape();
                     }
                     DismissTopPage();

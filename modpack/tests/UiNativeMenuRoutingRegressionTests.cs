@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using IFZ.ModPack;
@@ -9,6 +10,9 @@ internal static class UiNativeMenuRoutingRegressionTests
     private const BindingFlags Flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
     private sealed class Menu
     {
+        // These fields are bound by name by NetMenus.Apply.
+        internal readonly MenuButton settingsBtn = new MenuButton();
+        internal readonly UiRect menuPanel;
         private UiRect panelsParent;
         public UiGo panelToShow;
         public Switcher _escMenuSwitcher;
@@ -16,8 +20,51 @@ internal static class UiNativeMenuRoutingRegressionTests
         {
             panelToShow = new UiGo("Native menu visibility", new[] { typeof(UiRect) });
             ((UiRect)panelToShow.transform).sizeDelta = new UnityEngine.Vector2(1920,1080);
-            panelsParent = (UiRect)panelToShow.transform;
+            menuPanel = panelsParent = (UiRect)panelToShow.transform;
             panelToShow.SetActive(false); _escMenuSwitcher = new Switcher(this);
+        }
+    }
+    private sealed class MenuButton { internal readonly Label buttonText = new Label(); }
+    private sealed class GameplayKeys
+    {
+        internal bool Cancel;
+        private bool IsCancelAction() { return Cancel; }
+        public void KeyboardUpdate() { }
+    }
+    private sealed class CameraKeys
+    {
+        public UnityEngine.Vector2 GetMovementDirection() { return new UnityEngine.Vector2(1, 1); }
+        public float GetRotationDelta() { return 1; }
+        public float GetZoomDelta() { return 1; }
+    }
+
+    private static Dictionary<string, MethodInfo> RadioHooks()
+    {
+        var types = (Dictionary<string, Type>)typeof(ReflectionUtil).GetField("Resolved", Flags).GetValue(null);
+        var original = new Dictionary<string, Type>(types);
+        var installed = new HashSet<string>(HarmonyLib.Harmony.Active);
+        var observer = HarmonyLib.Harmony.PrefixInstalled;
+        var hooks = new Dictionary<string, MethodInfo>();
+        try
+        {
+            types["UI.EscMenuCanvas"] = typeof(Menu);
+            types["UI.EscMenu.MenuButton"] = typeof(MenuButton);
+            types["UnityEngine.GameObject"] = typeof(UiGo);
+            types["Controllers.GameKeysController"] = typeof(GameplayKeys);
+            types["Cameras.GameCameraInput"] = typeof(CameraKeys);
+            HarmonyLib.Harmony.PrefixInstalled = (target, hook) =>
+            {
+                if (target.DeclaringType == typeof(GameplayKeys) || target.DeclaringType == typeof(CameraKeys))
+                    hooks.Add(target.Name, hook);
+            };
+            NetMenus.Apply();
+            return hooks;
+        }
+        finally
+        {
+            HarmonyLib.Harmony.PrefixInstalled = observer;
+            HarmonyLib.Harmony.Active.Clear(); HarmonyLib.Harmony.Active.UnionWith(installed);
+            types.Clear(); foreach (var pair in original) types[pair.Key] = pair.Value;
         }
     }
     private sealed class Switcher
@@ -35,9 +82,19 @@ internal static class UiNativeMenuRoutingRegressionTests
             .SelectMany(type => type.GetFields(Flags))
             .Where(f => !f.IsInitOnly && !f.IsLiteral).ToDictionary(f => f, f => f.GetValue(null));
         UiGo[] objects = UiGo.All.ToArray();
+        string ime = UnityEngine.Input.compositionString;
+        int originalFrame = UnityEngine.Time.frameCount;
+        var originalDown = new Dictionary<UnityEngine.KeyCode, bool>(UnityEngine.Input.Down);
+        var originalRelease = UnityEngine.Input.Released;
         try
         {
             NetMenus.ResetRoom(); NativeMount.Reset();
+            var hooks = RadioHooks();
+            var keys = new GameplayKeys();
+            bool Permit(string name) => !hooks.TryGetValue(name, out var hook)
+                || (bool)hook.Invoke(null, name == "KeyboardUpdate" ? new object[] { keys } : null);
+            bool GameplayAllowed(bool expected) => Permit("KeyboardUpdate") == expected
+                && Permit("GetMovementDirection") == expected && Permit("GetRotationDelta") == expected && Permit("GetZoomDelta");
             typeof(UiArtAuditRegressionTests).GetMethod("Bind", Flags).Invoke(null, new object[] { typeof(NetMenus) });
             typeof(NetMenus).GetField("_bound", Flags).SetValue(null, true);
             typeof(NetMenus).GetField("_menuType", Flags).SetValue(null, typeof(Menu));
@@ -80,12 +137,55 @@ internal static class UiNativeMenuRoutingRegressionTests
                 NetMenus.PanelOpen && native._escMenuSwitcher.Calls == 0
                     && ReferenceEquals(((UiRect)((UiGo)root).transform).parent, radioCanvas.transform),
                 "pause-switch calls=" + native._escMenuSwitcher.Calls);
+            var chat = (Input)typeof(NetMenus).GetField("_chatInput", Flags).GetValue(null);
+            bool idle = GameplayAllowed(true);
+            chat.ActivateInputField();
+            check("UI native routing: editing a radio draft suppresses gameplay hotkeys and camera axes only while focused",
+                idle && chat.isFocused && GameplayAllowed(false), "installed=" + string.Join(",", hooks.Keys));
+            var popup = (Popup)typeof(UiArtAuditRegressionTests).GetMethod("BindPopup", Flags).Invoke(null, null);
+            popup.Open = true;
+            bool popupHasKeys = GameplayAllowed(true);
+            popup.Open = false;
+            chat.DeactivateInputField();
+            check("UI native routing: native popup and focus loss immediately release gameplay input",
+                popupHasKeys && GameplayAllowed(true), "popup=" + popupHasKeys);
+            int sent = 0;
+            NetMenus.SendChat = (text, id) => { if (text == "电台测试") sent++; };
+            bool SubmitReleased(Input field, UnityEngine.KeyCode key)
+            {
+                field.ActivateInputField();
+                UnityEngine.Input.Down[key] = true;
+                field.onSubmit.Invoke(field.text);
+                field.DeactivateInputField();
+                UnityEngine.Input.Down[key] = false;
+                UnityEngine.Input.Released = key;
+                bool consumed = !Permit("KeyboardUpdate");
+                UnityEngine.Input.Released = UnityEngine.KeyCode.None;
+                return consumed && GameplayAllowed(true);
+            }
+            chat.text = "电台测试";
+            check("UI native routing: submitting a chat line consumes the matching Enter release after TMP loses focus",
+                SubmitReleased(chat, UnityEngine.KeyCode.Return) && sent == 1, "sent=" + sent);
+            chat.ActivateInputField(); keys.Cancel = true;
+            UnityEngine.Input.compositionString = "ni";
+            UnityEngine.Input.Down[UnityEngine.KeyCode.Escape] = true;
+            typeof(NetMenus).GetField("_openClock", Flags).SetValue(null, 1f);
+            typeof(NetMenus).GetMethod("TickInput", Flags).Invoke(null, null);
+            bool composing = !Permit("KeyboardUpdate") && NetMenus.PanelOpen && chat.isFocused;
+            UnityEngine.Input.Down[UnityEngine.KeyCode.Escape] = false;
+            UnityEngine.Time.frameCount++;
+            UnityEngine.Input.compositionString = "";
+            check("UI native routing: cancel belongs to IME during composition, then the radio closes and releases keys",
+                composing && !Permit("KeyboardUpdate") && !NetMenus.PanelOpen && !chat.isFocused && GameplayAllowed(true),
+                "composing=" + composing + " panel=" + NetMenus.PanelOpen);
+            keys.Cancel = false;
+            NetMenus.OpenChatInGame();
+            UnityEngine.Time.frameCount++;
             bool escContinuesNativePause = NetMenus.GameplayEscapePrefix();
             check("UI native routing: Escape closes the in-game chat without opening the pause menu",
                 !escContinuesNativePause && !NetMenus.PanelOpen && native._escMenuSwitcher.Calls == 0,
                 "native Esc switch calls=" + native._escMenuSwitcher.Calls + " panel=" + NetMenus.PanelOpen);
 
-            var popup = (Popup)typeof(UiArtAuditRegressionTests).GetMethod("BindPopup", Flags).Invoke(null, null);
             bool OnRadio(string caption)
             {
                 var current = (UiGo)typeof(NetMenus).GetField("_root", Flags).GetValue(null);
@@ -121,6 +221,12 @@ internal static class UiNativeMenuRoutingRegressionTests
             Back();
             check("UI native routing: returning from an in-game trade detail opens a visible trade form",
                 opened && OnRadio("车队货单"), "detail=" + opened + " visible=" + NetMenus.PanelOpen);
+            var quantity = (Input)typeof(NetMenus).GetField("_tradeWantInput", Flags).GetValue(null);
+            quantity.ActivateInputField();
+            check("UI native routing: typing a trade amount cannot also change room speed",
+                GameplayAllowed(false), "focused=" + quantity.isFocused);
+            check("UI native routing: completing a quantity with keypad Enter cannot confirm another action or send chat",
+                SubmitReleased(quantity, UnityEngine.KeyCode.KeypadEnter) && sent == 1, "sent=" + sent);
 
             NetMenus.ResetRoom(); NetMenus.TradeOffers = null;
             int leaves = 0; NetMenus.Leave = () => leaves++;
@@ -131,30 +237,19 @@ internal static class UiNativeMenuRoutingRegressionTests
                 opened && leaves == 0 && OnRadio("离开房间"), "detail=" + opened + " visible=" + NetMenus.PanelOpen);
 
             NetMenus.ResetRoom(); NetMenus.OpenMessagesInGame(); Click("返回"); Click("贸易"); Click("选择收件人");
-            int originalFrame = UnityEngine.Time.frameCount;
-            bool hadEscape = UnityEngine.Input.Down.TryGetValue(UnityEngine.KeyCode.Escape, out bool escape);
-            try
-            {
-                UnityEngine.Time.frameCount++;
-                bool consumed = !NetMenus.GameplayEscapePrefix();
-                UnityEngine.Input.Down[UnityEngine.KeyCode.Escape] = true;
-                typeof(NetMenus).GetField("_openClock", Flags).SetValue(null, 1f);
-                typeof(NetMenus).GetMethod("TickInput", Flags).Invoke(null, null);
-                check("UI native routing: Escape from a radio picker returns to the trading form once",
-                    consumed && OnRadio("车队货单") && !NetMenus.GameplayEscapePrefix() && OnRadio("车队货单"),
-                    "consumed=" + consumed + " visible=" + NetMenus.PanelOpen);
-                UnityEngine.Time.frameCount++;
-                typeof(NetMenus).GetMethod("TickInput", Flags).Invoke(null, null);
-                check("UI native routing: the next Escape closes that form without opening pause",
-                    !NetMenus.PanelOpen && !NetMenus.GameplayEscapePrefix() && native._escMenuSwitcher.Calls == 0,
-                    "visible=" + NetMenus.PanelOpen);
-            }
-            finally
-            {
-                UnityEngine.Time.frameCount = originalFrame;
-                if (hadEscape) UnityEngine.Input.Down[UnityEngine.KeyCode.Escape] = escape;
-                else UnityEngine.Input.Down.Remove(UnityEngine.KeyCode.Escape);
-            }
+            UnityEngine.Time.frameCount++;
+            bool consumed = !NetMenus.GameplayEscapePrefix();
+            UnityEngine.Input.Down[UnityEngine.KeyCode.Escape] = true;
+            typeof(NetMenus).GetField("_openClock", Flags).SetValue(null, 1f);
+            typeof(NetMenus).GetMethod("TickInput", Flags).Invoke(null, null);
+            check("UI native routing: Escape from a radio picker returns to the trading form once",
+                consumed && OnRadio("车队货单") && !NetMenus.GameplayEscapePrefix() && OnRadio("车队货单"),
+                "consumed=" + consumed + " visible=" + NetMenus.PanelOpen);
+            UnityEngine.Time.frameCount++;
+            typeof(NetMenus).GetMethod("TickInput", Flags).Invoke(null, null);
+            check("UI native routing: the next Escape closes that form without opening pause",
+                !NetMenus.PanelOpen && !NetMenus.GameplayEscapePrefix() && native._escMenuSwitcher.Calls == 0,
+                "visible=" + NetMenus.PanelOpen);
 
             NetMenus.ResetRoom(); NativeMessageEntry.RemoveAll(); NativeMount.Reset(); native = new Menu();
             NativeMount.Remember(native); NetMenus.SessionActive = () => true; NetMenus.OpenMessagesInGame();
@@ -169,6 +264,10 @@ internal static class UiNativeMenuRoutingRegressionTests
         }
         finally
         {
+            UnityEngine.Input.compositionString = ime;
+            UnityEngine.Time.frameCount = originalFrame;
+            UnityEngine.Input.Down.Clear(); foreach (var pair in originalDown) UnityEngine.Input.Down[pair.Key] = pair.Value;
+            UnityEngine.Input.Released = originalRelease;
             NetMenus.ResetRoom(); NativeMessageEntry.RemoveAll(); DecisionPanel.Reset();
             foreach (var pair in saved) pair.Key.SetValue(null, pair.Value);
             UiGo.All.Clear(); UiGo.All.AddRange(objects);
