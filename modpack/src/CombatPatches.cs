@@ -334,6 +334,9 @@ namespace IFZ.ModPack
         private static MethodInfo _invokeOnDead;
         private static PropertyInfo _hp;
         private static PropertyInfo _maxHp;
+        private static Func<object, float> _readHp;
+        private static Action<object, float> _writeHp;
+        private static readonly Action<object, float> BleedTick = ApplyBleed;
 
         // ---- counters, surfaced in the log so the player can see the systems working ----
         public static int HeadHits;
@@ -389,6 +392,17 @@ namespace IFZ.ModPack
             _invokeOnDead = health.GetMethod("InvokeOnDead", BindingFlags.Public | BindingFlags.Instance);
             _hp = health.GetProperty("Hp", BindingFlags.Public | BindingFlags.Instance);
             _maxHp = health.GetProperty("MaxHp", BindingFlags.Public | BindingFlags.Instance);
+            _readHp = null;
+            _writeHp = null;
+            if (_hp != null && _setHp != null)
+            {
+                try
+                {
+                    typeof(CombatPatches).GetMethod(nameof(BindHealth), BindingFlags.NonPublic | BindingFlags.Static)
+                        .MakeGenericMethod(health).Invoke(null, null);
+                }
+                catch (Exception) { /* Nonstandard native signatures retain the reflection path. */ }
+            }
 
             int applied = 0;
 
@@ -505,6 +519,21 @@ namespace IFZ.ModPack
 
         // ------------------------------------------------------------------ hooks
 
+        // Bind once to the actual native Health type. Open delegates retain no characters;
+        // accessing a wounded target on each frame needs neither boxed floats nor argument arrays.
+        private static void BindHealth<T>() where T : class
+        {
+            var read = (Func<T, float>)_hp.GetGetMethod().CreateDelegate(typeof(Func<T, float>));
+            var write = (Action<T, float>)_setHp.CreateDelegate(typeof(Action<T, float>));
+            _readHp = target => read((T)target);
+            _writeHp = (target, value) => write((T)target, value);
+        }
+
+        private static float ReadHp(object health)
+        {
+            return _readHp != null ? _readHp(health) : ReadFloat(_hp, health, 0f);
+        }
+
         public static void GetDamagePostfix(object __instance, object weapon, object opponent, ref float __result)
         {
             CombatSection s = _s;
@@ -553,7 +582,7 @@ namespace IFZ.ModPack
             if (__instance == null || amount <= 0f) return;
             try
             {
-                float hp = ReadFloat(_hp, __instance, 0f);
+                float hp = ReadHp(__instance);
                 if (hp <= 0f) { RetireWounds(__instance); return; }
                 if (damageWeapon == null) return;                   // only weapon hits wound
                 if (s.Bleeding && CombatMath.Roll(s.BleedChancePerHit, UnityEngine.Random.value)
@@ -668,7 +697,7 @@ namespace IFZ.ModPack
                 if (!IsPlayer(__instance)) return true;
                 object health = Member(__instance, "Health");
                 if (health == null) return true;
-                float hp = ReadFloat(_hp, health, 0f);
+                float hp = ReadHp(health);
                 if (hp <= 0f || dmg < hp) return true;                    // not fatal
                 if (!LastStand.TryUse(health, GameBridge.Now, s.LastStandCooldownHours * GameBridge.HourSeconds)) return true;
                 dmg = CombatMath.LastStandDamage(dmg, hp);
@@ -728,7 +757,7 @@ namespace IFZ.ModPack
             _lastTick = now;
             if (dt > 5f) dt = 5f;               // after a load/pause, never dump a huge hit
             _applyingBleed = true;
-            try { WoundSystem.Tick(now, dt, ApplyBleed); }
+            try { WoundSystem.Tick(now, dt, BleedTick); }
             catch (Exception e) { ModPackLog.VerboseInfo("bleed tick: " + e.Message); }
             finally { _applyingBleed = false; }
         }
@@ -756,7 +785,7 @@ namespace IFZ.ModPack
         internal static void ApplyBleed(object health, float damage)
         {
             if (health == null || _setHp == null) return;
-            float hp = ReadFloat(_hp, health, 0f);
+            float hp = ReadHp(health);
             if (hp <= 0f)
             {
                 RetireWounds(health);
@@ -765,7 +794,8 @@ namespace IFZ.ModPack
             float left = hp - damage;
             // SetHp does not emit OnHealthSubtracted: bleeding must not consume the
             // group's medkits, and must not rewrite the death reason of a real hit.
-            _setHp.Invoke(health, new object[] { left > 0f ? left : 0f });
+            if (_writeHp != null) _writeHp(health, left > 0f ? left : 0f);
+            else _setHp.Invoke(health, new object[] { left > 0f ? left : 0f });
             if (left <= 0f)
             {
                 RetireWounds(health);

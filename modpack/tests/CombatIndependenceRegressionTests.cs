@@ -186,6 +186,28 @@ internal static class CombatIndependenceRegressionTests
             CombatPatches.Tick();
             check("Combat clock: the first wound pays from the hit, with zero extra damage during a pause",
                 partial && health.Hp == 99f && WoundSystem.Count == 0, "hp=" + health.Hp);
+
+            section.BleedSeconds = 30f; section.Suppression = false;
+            var wounded = new Health[256];
+            for (int i = 0; i < wounded.Length; i++)
+                CombatPatches.SubtractHpPostfix(wounded[i] = new Health(), 10f, null, rifle);
+            for (int frame = 0; frame < 16; frame++)
+            {
+                Controllers.Time.TimeController.GameplayTime += 0.03125f;
+                CombatPatches.Tick();
+            }
+            before = GC.GetAllocatedBytesForCurrentThread();
+            for (int frame = 0; frame < 128; frame++)
+            {
+                Controllers.Time.TimeController.GameplayTime += 0.03125f;
+                CombatPatches.Tick();
+            }
+            allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            int correct = 0;
+            foreach (var target in wounded)
+                if (target.Hp == 95.5f && target.HealthSubtractedCalls == 0) correct++;
+            check("Combat wounds: a sustained 256-target battle updates each health without per-target garbage",
+                correct == wounded.Length && allocated == 0, "frames=128 correct=" + correct + " bytes=" + allocated);
         }
         finally { Controllers.Time.TimeController.GameplayTime = saved; }
     }
