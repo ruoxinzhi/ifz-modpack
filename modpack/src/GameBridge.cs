@@ -76,10 +76,8 @@ namespace IFZ.ModPack
         {
             _clock = null;
             _lastTimeResolveAttempt = -1f;
-            _stockrooms = null;
-            _citizens = null;
+            ClearResolveCache();
             GameplayColonies.InvalidatePopulation();
-            _lastResolveAttempt = -1f;
             _resourceIdType = null;
             _addReasonType = null;
             _pContainer = null;
@@ -130,9 +128,7 @@ namespace IFZ.ModPack
 
         private static ClockReaders ResolveClockReaders()
         {
-            float now;
-            try { now = Time.time; }
-            catch (Exception) { now = 0f; }
+            float now = ResolveClock();
             if (_lastTimeResolveAttempt >= 0f && now >= _lastTimeResolveAttempt &&
                 now - _lastTimeResolveAttempt < 5f) return null;
             _lastTimeResolveAttempt = now;
@@ -372,10 +368,8 @@ namespace IFZ.ModPack
         public static object Stockrooms()
         {
             if (_stockrooms != null) return _stockrooms;
-            float now;
-            try { now = Time.time; }
-            catch (Exception) { now = 0f; }
-            if (_lastResolveAttempt >= 0f && now - _lastResolveAttempt < 5f) return null;
+            float now = ResolveClock();
+            if (_lastResolveAttempt >= 0f && now >= _lastResolveAttempt && now - _lastResolveAttempt < 5f) return null;
             _lastResolveAttempt = now;
             _stockrooms = Resolve("Controllers.StockroomsController");
             return _stockrooms;
@@ -440,7 +434,7 @@ namespace IFZ.ModPack
             object cached;
             float at;
             if (Resolved.TryGetValue(wanted, out cached) && ResolvedAt.TryGetValue(wanted, out at)
-                && now - at < ResolveTtlSeconds)
+                && now >= at && now - at < ResolveTtlSeconds)
             {
                 // Unity destroys objects on scene change; a dead reference throws on use.
                 if (!(cached is UnityEngine.Object) || (UnityEngine.Object)cached != null)

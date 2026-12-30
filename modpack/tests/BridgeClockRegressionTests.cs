@@ -32,15 +32,16 @@ internal static class BridgeClockRegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
+        ResolveAcrossClocks(check);
         // Stand in for differently shaped versions at the same lookup boundary as the real game.
         var types = (Dictionary<string, Type>)typeof(ReflectionUtil)
             .GetField("Resolved", BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
         Type original = ReflectionUtil.FindType(Controller);
-        float wall = Time.time;
+        float wall = Time.time, real = Time.unscaledTime;
         try
         {
             GameBridge.Reset();
-            Time.time = 100f;
+            Time.time = Time.unscaledTime = 100f;
             lock (types) types[Controller] = null;
             bool missing = !GameBridge.TimeKnown && GameBridge.Now == 0f && GameBridge.Day == 1
                 && GameBridge.Hour == 0 && !GameBridge.Paused && GameBridge.HourSeconds == 60f
@@ -48,9 +49,9 @@ internal static class BridgeClockRegressionTests
             Clock.GameplayTime = 150f; Clock.HourInt = 23; Clock.Day = 12; Clock.SpeedMultiplier = 1;
             Clock.HourLengthInGts = 35; Clock.DayLengthInSeconds = 847;
             lock (types) types[Controller] = typeof(Clock);
-            Time.time = 104.99f;
+            Time.unscaledTime = 104.99f;
             bool throttled = !GameBridge.TimeKnown;
-            Time.time = 105f;
+            Time.unscaledTime = 105f;
             bool ready = GameBridge.TimeKnown && GameBridge.Now == 150f && GameBridge.Day == 12
                 && GameBridge.Hour == 23 && !GameBridge.Paused && GameBridge.HourSeconds == 35f
                 && GameBridge.DaySeconds == 847f;
@@ -87,8 +88,50 @@ internal static class BridgeClockRegressionTests
         finally
         {
             lock (types) types[Controller] = original;
-            Time.time = wall;
+            Time.time = wall; Time.unscaledTime = real;
             GameBridge.Reset();
+        }
+    }
+
+    private static void ResolveAcrossClocks(Action<string, bool, string> check)
+    {
+        float oldTime = Time.time, oldUnscaled = Time.unscaledTime;
+        Type context = typeof(Zenject.SceneContext), stock = typeof(Controllers.StockroomsController);
+        var scene = new Zenject.SceneContext();
+        var previous = new Controllers.StockroomsController();
+        var replacement = new Controllers.StockroomsController();
+        bool hadScene = Resources.All.TryGetValue(context, out var original);
+        try
+        {
+            GameBridge.ClearResolveCache();
+            Resources.All[context] = new UnityEngine.Object[] { scene };
+            Time.time = Time.unscaledTime = 10000f;
+            scene.Container.Values[stock] = previous;
+            bool first = ReferenceEquals(GameBridge.ResolveType(stock), previous);
+            scene.Container.Values[stock] = replacement;
+            Time.unscaledTime = 5f;
+            check("Bridge cache: an unscaled time rewind cannot pin an older controller past its TTL",
+                first && ReferenceEquals(GameBridge.ResolveType(stock), replacement), "rewind=10000->5");
+            GameBridge.ClearResolveCache();
+            scene.Container.Values.Clear();
+            bool unavailable = GameBridge.Stockrooms() == null;
+            scene.Container.Values[stock] = replacement;
+            Time.unscaledTime = 12f;
+            check("Bridge cache: an unavailable warehouse is resolved after the real retry delay while paused",
+                unavailable && ReferenceEquals(GameBridge.Stockrooms(), replacement), "scaled clock stayed at 10000");
+            GameBridge.ClearResolveCache();
+            scene.Container.Values[stock] = previous;
+            first = ReferenceEquals(GameBridge.Stockrooms(), previous);
+            scene.Container.Values[stock] = replacement;
+            GameBridge.Reset();
+            check("Bridge cache: a reload drops both the captured and resolved warehouse in the same frame",
+                first && ReferenceEquals(GameBridge.Stockrooms(), replacement), "unscaled clock stayed at 12");
+        }
+        finally
+        {
+            if (hadScene) Resources.All[context] = original; else Resources.All.Remove(context);
+            Time.time = oldTime; Time.unscaledTime = oldUnscaled;
+            GameBridge.ClearResolveCache();
         }
     }
 
