@@ -223,9 +223,6 @@ internal static class FunctionalRoomAuditRegressionTests
         scene.Container.Values[typeof(TransportVehicles)] = vehicles;
         try
         {
-            types["Controllers.VehiclesController"] = typeof(TransportVehicles);
-            types["Gameplay.Vehicles.Vehicle"] = typeof(TransportVehicle);
-            assemblyCount.SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
             UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = new UnityEngine.Object[] { scene };
             GameBridge.ClearResolveCache(); NetTrade.Reset(); NetBases.Reset(); NetCoop.ResetSaveState();
             NetPeerRegistry.Join("transport-host"); NetPeerRegistry.Join("transport-sender"); NetPeerRegistry.Join("transport-target");
@@ -236,6 +233,10 @@ internal static class FunctionalRoomAuditRegressionTests
             NetTrade.Snapshot = () => new List<GroupState>
             { new GroupState { Handle = 917, Id = "transport-carrier", Members = 4, X = 0f, Z = 0f } };
             int orders = 0; NetTrade.OrderMove = (handle, x, z) => orders++; NetTrade.OnEvent = null;
+            // Cold room initialization can load assemblies and invalidate ReflectionUtil's cache.
+            types["Controllers.VehiclesController"] = typeof(TransportVehicles);
+            types["Gameplay.Vehicles.Vehicle"] = typeof(TransportVehicle);
+            assemblyCount.SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
             int near = NetTrade.VehiclesNear(0f, 0f, 150f);
             float capacity = NetTrade.CapacityFor("p1");
             check("Transport capacity: a resolved empty garage uses the foot limit",
@@ -363,8 +364,8 @@ internal static class FunctionalRoomAuditRegressionTests
             Dictionary<string, float> live = NetTreasury.SnapshotResourcesForNetwork();
             NetTreasury.Enter("p3");
             check("Purse snapshot: an invalid native resource cannot block live room heartbeats",
-                live == null,
-                "the caller falls back to core balances without clearing the untrusted resource");
+                live != null && !live.ContainsKey("res_cans") && live["res_ammo"] == 12f,
+                "omit the untrusted balance and keep the valid readings");
             check("Purse snapshot: both success and failure restore the caller's purse context",
                 NetTreasury.CurrentOwner == "p3" && NetCoop.CurrentOwner == "p3",
                 "purse=" + NetTreasury.CurrentOwner + " colony=" + NetCoop.CurrentOwner);

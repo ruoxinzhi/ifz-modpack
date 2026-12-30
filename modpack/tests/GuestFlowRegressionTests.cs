@@ -95,6 +95,31 @@ internal static class GuestFlowRegressionTests
             Resources(other)["res_metal"] == 7f && Resources(other)["res_ammo"] == 120f, "independent current-seat purse");
         NetCoop.Exit();
 
+        using (var purse = new FunctionalRoomAuditRegressionTests.CapacityPurse())
+        {
+            NetCoop.Enter("p1"); Set("_mySeat", "p1");
+            purse.Container.Stock[Gameplay.GameResources.ResourceID.res_food_rations] = 21f;
+            Call("ApplySlowState", NetCmd.EncSlowState((NetCmd.SlowState)Call("BuildSlowState")));
+            purse.Container.Stock[Gameplay.GameResources.ResourceID.res_food_rations] = float.NaN;
+            purse.Container.Stock[Gameplay.GameResources.ResourceID.res_ammo] = 42f;
+            purse.Container.Stock[Gameplay.GameResources.ResourceID.res_cans] = 3.5f;
+            Call("ApplySlowState", NetCmd.EncSlowState((NetCmd.SlowState)Call("BuildSlowState")));
+            check("Guest flow: a bad core balance preserves the guest's last reading without blocking other stock",
+                NetPatches.FoodShown == 21 && visible["res_food_rations"] == 21f && NetPatches.AmmoShown == 42
+                && visible["res_ammo"] == 42f && visible["res_cans"] == 3.5f,
+                "food=" + NetPatches.FoodShown + " mirrored=" + visible["res_food_rations"]);
+            purse.Container.FailReads = true;
+            Call("ApplySlowState", NetCmd.EncSlowState((NetCmd.SlowState)Call("BuildSlowState")));
+            check("Guest flow: a warehouse read failure cannot empty the guest's native resource panel",
+                NetPatches.AmmoShown == 42 && visible["res_ammo"] == 42f, "ammo=" + NetPatches.AmmoShown);
+            purse.Container.FailReads = false;
+            purse.Container.Stock[Gameplay.GameResources.ResourceID.res_food_rations] = 0f;
+            Call("ApplySlowState", NetCmd.EncSlowState((NetCmd.SlowState)Call("BuildSlowState")));
+            check("Guest flow: a real zero after a failed read clears the previous amount",
+                NetPatches.FoodShown == 0 && visible["res_food_rations"] == 0f, "food=" + NetPatches.FoodShown);
+            NetCoop.Exit();
+        }
+
         foreach (float invalid in new[] { float.NaN, float.PositiveInfinity, -1f })
         {
             byte[] basic = NetCmd.EncSlowState(new NetCmd.SlowState()).Payload;

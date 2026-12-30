@@ -1214,9 +1214,12 @@ namespace IFZ.ModPack
                 Objective = NetObjective.Export(),
                 Rewards = ExportRewards(),
                 War = NetWar.Export(),
-                Purses = NetTreasury.CapturePurses(),
+                Purses = new Dictionary<string, Dictionary<string, float>>(StringComparer.Ordinal),
                 PurseStates = NetTreasury.CapturePurseStates()
             };
+            // The legacy map and the detailed inventory must describe the same instant.
+            foreach (var purse in paper.PurseStates)
+                paper.Purses[purse.Key] = purse.Value.Resources;
             foreach (KeyValuePair<string, Colony> entry in Colonies)
                 paper.Seats[entry.Key] = PackSeat(entry.Key, entry.Value);
             return Newtonsoft.Json.JsonConvert.SerializeObject(paper, Newtonsoft.Json.Formatting.Indented);

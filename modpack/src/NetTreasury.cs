@@ -994,8 +994,12 @@ namespace IFZ.ModPack
         {
             amount = 0f;
             if (string.IsNullOrEmpty(resource)) return false;
-            resource = CanonicalId(resource);
-            Seat seat = P;
+            return TryReadBalance(P, CanonicalId(resource), out amount);
+        }
+
+        private static bool TryReadBalance(Seat seat, string resource, out float amount)
+        {
+            amount = 0f;
             if (!seat.Native)
             {
                 seat.Ledger.TryGetValue(resource, out amount);
@@ -1013,54 +1017,25 @@ namespace IFZ.ModPack
 
         /// <summary>A complete current-seat snapshot, including zeros that clear old client stock.</summary>
         public static Dictionary<string, float> SnapshotResources()
-        { return SnapshotResources(false); }
-
-        private static Dictionary<string, float> SnapshotResources(bool normalizeInvalid)
         {
             Seat seat = P;
-            var ids = new HashSet<string>(Ids, StringComparer.Ordinal);
-            Type resourceType = _resourceIdType ?? ReflectionUtil.FindType("Gameplay.GameResources.ResourceID");
-            if (resourceType != null)
-                foreach (string id in Enum.GetNames(resourceType)) ids.Add(id);
-            foreach (string id in seat.Ledger.Keys) ids.Add(id);
-            var snapshot = new Dictionary<string, float>(StringComparer.Ordinal);
-            foreach (string id in ids)
-            {
-                float quantity = seat.Native
-                    ? Convert.ToSingle(_getQuantity.Invoke(seat.Container, new[] { Res(id) }), CultureInfo.InvariantCulture)
-                    : Get(id);
-                if (float.IsNaN(quantity) || float.IsInfinity(quantity) || quantity < 0f)
-                {
-                    if (!normalizeInvalid)
-                        throw new InvalidDataException("Invalid current-seat resource quantity: " + id);
-                    lock (InvalidNativeWarnings)
-                        if (InvalidNativeWarnings.Add(id))
-                            ModPackLog.Warn("invalid native resource normalized to zero before save: " + id);
-                    quantity = 0f;
-                }
-                snapshot[id] = quantity;
-            }
-            return snapshot;
+            return SnapshotContainer(seat, seat.Container, false);
         }
 
-        private static Dictionary<string, float> SnapshotResourcesForSave()
-        { return SnapshotResources(true); }
-
         /// <summary>
-        /// Live room heartbeats can fall back to the legacy core balances when one
-        /// native resource is temporarily invalid. A failed read still aborts a
-        /// durable snapshot; only a successfully returned impossible value is
-        /// normalized before saving so a negative or non-finite reading cannot make
-        /// every future room save fail.
+        /// A missing entry means unknown, while a real zero clears the guest's stock.
+        /// A partial map also keeps the room status tail on the wire during a failed read.
         /// </summary>
         public static Dictionary<string, float> SnapshotResourcesForNetwork()
         {
-            try { return SnapshotResources(); }
-            catch (Exception e)
+            Seat seat = P;
+            var snapshot = new Dictionary<string, float>(StringComparer.Ordinal);
+            foreach (string id in SnapshotIds(seat))
             {
-                ModPackLog.Warn("network resource snapshot skipped: " + e.Message);
-                return null;
+                float quantity;
+                if (TryReadBalance(seat, id, out quantity)) snapshot[id] = quantity;
             }
+            return snapshot;
         }
 
         public static bool TrySpend(string resource, float amount)
@@ -1273,10 +1248,11 @@ namespace IFZ.ModPack
                 {
                     if (entry.Value.Borrowed) continue;
                     Enter(entry.Key);
-                    if (P.Borrowed) continue;
+                    Seat seat = P;
+                    if (seat.Borrowed) continue;
                     // A native zero is authoritative; the pre-binding ledger is not a
                     // fallback. Saving also must distinguish an unreadable balance from zero.
-                    purses[entry.Key] = SnapshotResourcesForSave();
+                    purses[entry.Key] = SnapshotContainer(seat, seat.Container, true);
                 }
                 return purses;
             }
@@ -1298,9 +1274,9 @@ namespace IFZ.ModPack
                     var state = new PurseSnapshot
                     {
                         Native = seat.Native && seat.Virtual != null,
-                        Resources = SnapshotContainer(seat, seat.Container),
+                        Resources = SnapshotContainer(seat, seat.Container, true),
                         VirtualResources = seat.Native && seat.Virtual != null
-                            ? SnapshotContainer(seat, seat.Virtual)
+                            ? SnapshotContainer(seat, seat.Virtual, true)
                             : new Dictionary<string, float>(StringComparer.Ordinal)
                     };
                     if (state.Native)
@@ -1309,6 +1285,8 @@ namespace IFZ.ModPack
                             "GetFoodRationsExpirations", "GetMeatRationsExpirations");
                         state.VirtualExpirations = CaptureExpirations(seat.Virtual,
                             "GetCorpsesRationsExpirations");
+                        ValidateExpirationGroup(state.PhysicalExpirations, state.Resources, "res_food_rations", "res_meat");
+                        ValidateExpirationGroup(state.VirtualExpirations, state.VirtualResources, "virt_corpse");
                         state.PhysicalStats = CaptureStats(seat.Container);
                     }
                     states[entry.Key] = state;
@@ -1586,15 +1564,20 @@ namespace IFZ.ModPack
             }
         }
 
-        private static Dictionary<string, float> SnapshotContainer(Seat seat, object container)
+        private static HashSet<string> SnapshotIds(Seat seat)
         {
-            var snapshot = new Dictionary<string, float>(StringComparer.Ordinal);
             var ids = new HashSet<string>(Ids, StringComparer.Ordinal);
             Type resourceType = _resourceIdType ?? ReflectionUtil.FindType("Gameplay.GameResources.ResourceID");
             if (resourceType != null)
                 foreach (string id in Enum.GetNames(resourceType)) ids.Add(id);
             foreach (string id in seat.Ledger.Keys) ids.Add(id);
-            foreach (string id in ids)
+            return ids;
+        }
+
+        private static Dictionary<string, float> SnapshotContainer(Seat seat, object container, bool forSave)
+        {
+            var snapshot = new Dictionary<string, float>(StringComparer.Ordinal);
+            foreach (string id in SnapshotIds(seat))
             {
                 float quantity;
                 if (seat.Native)
@@ -1603,6 +1586,13 @@ namespace IFZ.ModPack
                         throw new InvalidDataException("Native purse container is unavailable");
                     quantity = Convert.ToSingle(_getQuantity.Invoke(container, new[] { Res(id) }),
                         CultureInfo.InvariantCulture);
+                    if (forSave && (float.IsNaN(quantity) || float.IsInfinity(quantity) || quantity < 0f))
+                    {
+                        lock (InvalidNativeWarnings)
+                            if (InvalidNativeWarnings.Add(id))
+                                ModPackLog.Warn("invalid native resource normalized to zero before save: " + id);
+                        quantity = 0f;
+                    }
                 }
                 else
                 {
@@ -1628,19 +1618,7 @@ namespace IFZ.ModPack
                 object raw = getter.Invoke(container, null);
                 var values = raw as IEnumerable<float>;
                 if (values == null) throw new InvalidDataException("Invalid purse expiration data: " + resource);
-                List<float> buckets = new List<float>(values);
-                float sum = 0f;
-                foreach (float bucket in buckets)
-                {
-                    if (float.IsNaN(bucket) || float.IsInfinity(bucket) || bucket < 0f)
-                        throw new InvalidDataException("Invalid purse expiration quantity: " + resource);
-                    sum += bucket;
-                }
-                float balance = Convert.ToSingle(_getQuantity.Invoke(container, new[] { Res(resource) }),
-                    CultureInfo.InvariantCulture);
-                if (Math.Abs(sum - balance) > Math.Max(0.01f, balance * 0.0001f))
-                    throw new InvalidDataException("Purse expiration buckets do not match balance: " + resource);
-                result[resource] = buckets;
+                result[resource] = new List<float>(values);
             }
             return result;
         }
