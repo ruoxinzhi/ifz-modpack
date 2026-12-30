@@ -12,6 +12,7 @@ public static class PerformanceCadenceRegressionTests
     public static void Run(Action<string, bool, string> check)
     {
         int oldFrame = UnityEngine.Time.frameCount;
+        float oldDelta = UnityEngine.Time.unscaledDeltaTime;
         int oldSlots = UpdateFrameProvider.MaxFrames;
         float oldNow = Controllers.Time.TimeController.GameplayTime;
         try
@@ -22,6 +23,8 @@ public static class PerformanceCadenceRegressionTests
             NativeSlots(check, 3, 4);
             DenseCalls(check);
             FrameRewind(check);
+            BudgetRecovery(check);
+            LargeIntervals(check);
             WorldReset(check);
             WeakReferences(check);
             StaticCadence(check);
@@ -31,6 +34,7 @@ public static class PerformanceCadenceRegressionTests
             PerformanceHooks.RemoveAll();
             UpdateFrameProvider.MaxFrames = oldSlots;
             UnityEngine.Time.frameCount = oldFrame;
+            UnityEngine.Time.unscaledDeltaTime = oldDelta;
             Controllers.Time.TimeController.GameplayTime = oldNow;
         }
     }
@@ -131,6 +135,47 @@ public static class PerformanceCadenceRegressionTests
         check("Performance cadence: a frame rewind resumes immediately and anchors the next interval",
             first && waits && resumed && reanchored,
             "first=" + first + " waits=" + waits + " resumed=" + resumed + " reanchored=" + reanchored);
+    }
+
+    private static void BudgetRecovery(Action<string, bool, string> check)
+    {
+        MethodInfo method = Configure(4, 1);
+        var target = new NativeSlotTarget();
+        UnityEngine.Time.unscaledDeltaTime = 0.050f;
+        for (int i = 0; i < 120; i++)
+        {
+            UnityEngine.Time.frameCount = 60000 + i;
+            FrameBudget.Sample();
+        }
+        int loaded = FrameBudget.EffectiveInterval(4, 2);
+        UnityEngine.Time.unscaledDeltaTime = 0.005f;
+        for (int i = 0; i <= 120; i++)
+        {
+            UnityEngine.Time.frameCount = i;
+            FrameBudget.Sample();
+        }
+        bool first = Prefix(method, target);
+        UnityEngine.Time.frameCount = 124;
+        bool resumed = Prefix(method, target);
+        check("Performance cadence: adaptive budget releases throttling after a frame rewind",
+            loaded > 4 && first && resumed,
+            "underLoad=" + loaded + " recovered=" + FrameBudget.EffectiveInterval(4, 2));
+    }
+
+    private static void LargeIntervals(Action<string, bool, string> check)
+    {
+        MethodInfo method = Configure(int.MaxValue, 2);
+        var target = new NativeSlotTarget();
+        UnityEngine.Time.frameCount = 1;
+        bool first = Prefix(method, target);
+        UnityEngine.Time.frameCount = 2;
+        bool skipped = !Prefix(method, target);
+        UnityEngine.Time.frameCount = 65;
+        bool next = Prefix(method, target);
+        check("Performance cadence: large intervals remain throttled when the budget scales up",
+            first && skipped && next && FrameBudget.EffectiveInterval(int.MaxValue, 1) == 64,
+            "normal=" + FrameBudget.EffectiveInterval(int.MaxValue, 1)
+                + " cosmetic=" + FrameBudget.EffectiveInterval(int.MaxValue, 2));
     }
 
     private static void WorldReset(Action<string, bool, string> check)

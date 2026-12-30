@@ -20,6 +20,7 @@ namespace IFZ.ModPack
         private static bool _resumeAfterGeneration;
         private static bool _pendingExplicitApply;
         private static bool _pacingReleased;
+        private static int _nativeRateWrites;
         private static int _originalMaxFrames = -1;
         private static int _pendingMaxFrames = -1;
         private static float _lastRescan = -1f;
@@ -37,8 +38,11 @@ namespace IFZ.ModPack
         private static readonly Dictionary<UnityEngine.Object, PropertyInfo> Disabled =
             new Dictionary<UnityEngine.Object, PropertyInfo>();
 
-        private static bool ObserveDisplayChanges()
+        internal static bool ObserveDisplayChanges()
         {
+            // Both features need the same observers. Their temporary frame caps must never
+            // be treated as a saved setting, even when the selected value happens to match.
+            if (_hasSnapshot || NetFramePacing.Enabled) return true;
             if (DisplayTargets.Count != 0) PerformanceHooks.RemoveTargets(DisplayHooks, DisplayTargets);
             if (DisplayTargets.Count != 0) return false;
             var apply = typeof(global::Settings.SettingsApplier).GetMethod("Apply", new[] { typeof(bool) });
@@ -46,14 +50,15 @@ namespace IFZ.ModPack
             var fps = typeof(global::FpsHandler).GetMethod("SetTargetFrameRate", new[] { typeof(int), typeof(bool) });
             if (apply == null || generate?.ReturnType != typeof(Task) || fps == null || !fps.IsStatic)
             {
-                ModPackLog.Warn("Legacy tuning skipped: native display lifecycle unavailable");
+                ModPackLog.Warn("Temporary display settings skipped: native display lifecycle unavailable");
                 return false;
             }
             const BindingFlags hooks = BindingFlags.Static | BindingFlags.NonPublic;
             try
             {
                 DisplayTargets.Add(apply);
-                DisplayHooks.Patch(apply, null, new HarmonyMethod(typeof(PerformanceEngine).GetMethod(nameof(SettingsApplied), hooks)));
+                DisplayHooks.Patch(apply, new HarmonyMethod(typeof(PerformanceEngine).GetMethod(nameof(SettingsApplying), hooks)),
+                    new HarmonyMethod(typeof(PerformanceEngine).GetMethod(nameof(SettingsApplied), hooks)));
                 DisplayTargets.Add(fps);
                 DisplayHooks.Patch(fps, null, new HarmonyMethod(typeof(PerformanceEngine).GetMethod(nameof(FrameRateSaved), hooks)));
                 DisplayTargets.Add(generate);
@@ -64,15 +69,25 @@ namespace IFZ.ModPack
             catch (Exception e)
             {
                 PerformanceHooks.RemoveTargets(DisplayHooks, DisplayTargets);
-                ModPackLog.Warn("Legacy tuning skipped: " + e.Message);
+                ModPackLog.Warn("Temporary display settings skipped: " + e.Message);
                 return false;
             }
         }
 
         // SettingsApplier.Apply precedes GameSettings.Save. Observe the completed
         // operation, including same-value choices; Dispose clears the game's event.
-        internal static void SettingsApplied()
+        internal static void SettingsApplying(out int __state) { __state = _nativeRateWrites; }
+
+        internal static void SettingsApplied(int __state, bool __runOriginal)
         {
+            if (!__runOriginal) return;
+            if (NetFramePacing.Enabled)
+            {
+                // The temporary 120 Hz value alone is not proof that Apply actually
+                // wrote 120 FPS. Require its successful native setter call as well.
+                if (__state == _nativeRateWrites) return;
+                NetFramePacing.ReleaseTarget();
+            }
             if (!_hasSnapshot) return;
             _original.AcceptSettings(DisplaySettings.Read());
             _pacingReleased = true;
@@ -82,14 +97,18 @@ namespace IFZ.ModPack
         // (including our own) must never be imported as a saved choice.
         internal static void FrameRateSaved(int __0, bool __1, bool __runOriginal)
         {
-            if (!_hasSnapshot || !__runOriginal || !__1) return;
+            if (!__runOriginal || Application.targetFrameRate != __0) return;
+            _nativeRateWrites++;
+            if (!__1) return;
+            NetFramePacing.ReleaseTarget();
+            if (!_hasSnapshot) return;
             _original.Rate = __0;
             _pacingReleased = true;
         }
 
         internal static void RetryDisplayCleanup()
         {
-            if (!_hasSnapshot && DisplayTargets.Count != 0)
+            if (!_hasSnapshot && !NetFramePacing.Enabled && DisplayTargets.Count != 0)
                 PerformanceHooks.RemoveTargets(DisplayHooks, DisplayTargets);
         }
 
@@ -145,6 +164,8 @@ namespace IFZ.ModPack
             explicitApply |= _pendingExplicitApply;
             _pendingExplicitApply = false;
             _resumeAfterGeneration = false;
+            // A fresh profile must snapshot the real cap, never the temporary 120 Hz.
+            if (NetFramePacing.Enabled && (explicitApply || !_hasSnapshot)) NetFramePacing.Disable();
             if (!_hasSnapshot && !ObserveDisplayChanges()) return 0;
             DisplaySettings before = DisplaySettings.Read();
             // A foreign runtime cap is not a settings commit. Leave it in place
@@ -158,9 +179,9 @@ namespace IFZ.ModPack
                     _original.AcceptPacingChanges(before, _applied);
                     _pacingReleased = false;
                 }
-                else if (!before.SamePacing(_applied)) _pacingReleased = true;
+                else if (!NetFramePacing.Enabled && !before.SamePacing(_applied)) _pacingReleased = true;
             }
-            bool ownPacing = !_pacingReleased;
+            bool ownPacing = !_pacingReleased && !NetFramePacing.Enabled;
             int applied = 0;
 
             try
@@ -386,8 +407,13 @@ namespace IFZ.ModPack
             _pendingExplicitApply = false;
             _pendingMaxFrames = -1;
             _pacingReleased = false;
-            if (DisplayTargets.Count != 0) PerformanceHooks.RemoveTargets(DisplayHooks, DisplayTargets);
-            if (!_hasSnapshot && _originalMaxFrames < 0 && Disabled.Count == 0) return 0;
+            // Unwind the later override first; its 30 FPS baseline may itself be temporary.
+            if (_hasSnapshot && NetFramePacing.Enabled) NetFramePacing.Disable();
+            if (!_hasSnapshot && _originalMaxFrames < 0 && Disabled.Count == 0)
+            {
+                RetryDisplayCleanup();
+                return 0;
+            }
             int restored = 0;
             if (_hasSnapshot)
             {
@@ -415,6 +441,7 @@ namespace IFZ.ModPack
                 }
             }
             _hasSnapshot = false;
+            RetryDisplayCleanup();
             _lastRescan = -1f;
             _rescanned = 0;
             ModPackLog.Info("performance settings restored: " + restored);

@@ -81,9 +81,11 @@ namespace IFZ.ModPack
             int frame = Time.frameCount;
             // A scene reload / save load can reset Time.frameCount. Re-anchor instead of
             // treating it as a stall; otherwise the scheduler would stay wedged (F-008 pattern).
-            if (frame <= _lastFrame)
+            if (frame == _lastFrame) return;
+            if (frame < _lastFrame)
             {
                 _lastFrame = frame;
+                _lastAdjustFrame = frame;
                 _rewinds++;
                 return;
             }
@@ -102,7 +104,7 @@ namespace IFZ.ModPack
                 return;
             }
 
-            if (frame - _lastAdjustFrame < AdjustFrames) return;
+            if ((long)frame - _lastAdjustFrame < AdjustFrames) return;
             _lastAdjustFrame = frame;
 
             // Hysteresis band: +/-25% around the target. Without it the scale would oscillate
@@ -123,7 +125,8 @@ namespace IFZ.ModPack
         /// </summary>
         public static int EffectiveInterval(int interval, int priority)
         {
-            int baseInterval = Mathf.Max(1, interval);
+            // Clamp before scaling too: even valid positive config integers can overflow.
+            int baseInterval = Mathf.Clamp(interval, 1, MaxEffectiveInterval);
             int effective;
             if (!Enabled || _scale <= 1 || priority <= 0) effective = baseInterval;
             else if (priority == 1) effective = baseInterval + (_scale - 1);

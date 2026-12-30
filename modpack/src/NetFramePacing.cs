@@ -12,15 +12,20 @@ namespace IFZ.ModPack
         private const string Off = "未开启";
         private static int _lastFrame, _samples;
         private static double _seconds;
+        private static bool _targetReleased;
 
         internal static bool Enabled { get; private set; }
         internal static string Status { get; private set; } = Off;
 
         private static bool SettingsMatch()
         {
-            return Application.targetFrameRate == UpdateHz && QualitySettings.vSyncCount == 0
+            return !_targetReleased && Application.targetFrameRate == UpdateHz && QualitySettings.vSyncCount == 0
                 && OnDemandRendering.renderFrameInterval == RenderInterval;
         }
+
+        // Called by the native settings observers. Leave teardown to Tick or an explicit
+        // close; never unpatch a method from inside its own Harmony callback.
+        internal static void ReleaseTarget() { if (Enabled) _targetReleased = true; }
 
         internal static bool TryEnable(out string reason)
         {
@@ -44,6 +49,12 @@ namespace IFZ.ModPack
                 }
 
                 _lastFrame = Time.frameCount;
+                if (!PerformanceEngine.ObserveDisplayChanges())
+                {
+                    reason = Status = "无法跟踪游戏显示设置，未开启低延迟模式";
+                    return false;
+                }
+                _targetReleased = false;
                 _samples = 0;
                 _seconds = 0;
                 // Take ownership before either setter, so even a partial write can roll back.
@@ -101,7 +112,7 @@ namespace IFZ.ModPack
             Enabled = false;
             // A display change can replace one field without touching the other.
             // Release only our values, independently even if a Unity call fails.
-            bool intervalRestored = false, rateRestored = false;
+            bool intervalRestored = false, rateRestored = _targetReleased;
             // A setter can fail before or after the write. Re-read ownership before a single retry.
             for (int attempt = 0; attempt < 2 && (!intervalRestored || !rateRestored); attempt++)
             {
@@ -120,6 +131,7 @@ namespace IFZ.ModPack
                 }
                 catch (Exception) { }
             }
+            PerformanceEngine.RetryDisplayCleanup();
             if (!intervalRestored || !rateRestored)
             {
                 Status = "帧率设置未完全恢复，请检查显示设置";

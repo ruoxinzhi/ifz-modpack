@@ -51,6 +51,17 @@ internal static class NetFramePacingRegressionTests
             check("Frame pacing: an active session alone leaves 30 FPS untouched",
                 !NetFramePacing.Enabled && Matches(30, 0, 1), NetFramePacing.Status);
 
+            var failure = HarmonyLib.Harmony.PatchFailure;
+            try
+            {
+                HarmonyLib.Harmony.PatchFailure = method => method.DeclaringType == typeof(FpsHandler)
+                    ? new InvalidOperationException("cannot observe the native FPS setter") : null;
+                bool refused = !NetFramePacing.TryEnable(out reason);
+                check("Frame pacing: unavailable native display observer leaves no hooks or temporary settings",
+                    refused && !NetFramePacing.Enabled && Matches(30, 0, 1) && PerformanceEngine.DisplayHookCount == 0, reason);
+            }
+            finally { HarmonyLib.Harmony.PatchFailure = failure; NetFramePacing.Disable(); }
+
             OnDemandRendering.FailNextIntervalWrite = true;
             bool failed = !NetFramePacing.TryEnable(out reason);
             check("Frame pacing: a partially applied Unity setting rolls back",
@@ -101,12 +112,87 @@ internal static class NetFramePacingRegressionTests
             check("Frame pacing: external VSync changes restore only owned fields and leave prefs alone",
                 started && !NetFramePacing.Enabled && Matches(30, 2, 1) && PlayerPrefs.GetInt(pref) == 47,
                 NetFramePacing.Status);
+
+            QualitySettings.vSyncCount = 0;
+            started = NetFramePacing.TryEnable(out reason);
+            FpsHandler.SetTargetFrameRate(120, true);
+            PerformanceEngine.FrameRateSaved(120, true, true);
+            NetFramePacing.Disable();
+            check("Frame pacing: closing immediately after a console save keeps the selected 120 FPS",
+                started && !NetFramePacing.Enabled && Matches(120, 0, 1) && PlayerPrefs.GetInt(pref) == 120,
+                NetFramePacing.Status);
+
+            foreach (int sync in new[] { 0, 2 })
+            {
+                Application.targetFrameRate = 30;
+                QualitySettings.vSyncCount = 0;
+                started = NetFramePacing.TryEnable(out reason);
+                PerformanceEngine.SettingsApplying(out int before);
+                QualitySettings.vSyncCount = sync;
+                FpsHandler.SetTargetFrameRate(120, false);
+                PerformanceEngine.FrameRateSaved(120, false, true);
+                PerformanceEngine.SettingsApplied(before, true);
+                NetFramePacing.Tick(true);
+                check("Frame pacing: applying a native 120 FPS cap returns rendering to the game, vsync=" + sync,
+                    started && !NetFramePacing.Enabled && Matches(120, sync, 1), NetFramePacing.Status);
+                NetFramePacing.Disable();
+            }
+
+            QualitySettings.vSyncCount = 0;
+            Application.targetFrameRate = 30;
+            started = NetFramePacing.TryEnable(out reason);
+            PerformanceEngine.FrameRateSaved(120, false, true); // Outside SettingsApplier, not a save.
+            PerformanceEngine.SettingsApplying(out int prior);
+            PerformanceEngine.FrameRateSaved(120, false, false); // Suppressed native setter.
+            PerformanceEngine.FrameRateSaved(90, false, true);   // Native setter failed to write 90.
+            PerformanceEngine.SettingsApplied(prior, true);
+            PerformanceEngine.SettingsApplying(out prior);
+            PerformanceEngine.FrameRateSaved(120, false, true);
+            PerformanceEngine.SettingsApplied(prior, false);     // Suppressed native application.
+            PerformanceEngine.FrameRateSaved(120, true, false);
+            NetFramePacing.Tick(true);
+            bool retained = NetFramePacing.Enabled && Matches(120, 0, 4);
+            NetFramePacing.Disable();
+            check("Frame pacing: an incomplete native application cannot claim the temporary target",
+                started && retained && Matches(30, 0, 1) && PerformanceEngine.DisplayHookCount == 0, NetFramePacing.Status);
+
+            Application.targetFrameRate = 75;
+            var legacy = new PerformanceSection { LegacyTuning = true, TargetFrameRate = 30, CharacterUpdateDivider = 0 };
+            PerformanceEngine.Apply(legacy, false);
+            started = NetFramePacing.TryEnable(out reason);
+            PerformanceEngine.Restore();
+            NetFramePacing.Disable();
+            check("Frame pacing: releasing legacy first restores the player's original cap",
+                started && Matches(75, 0, 1) && PerformanceEngine.DisplayHookCount == 0, NetFramePacing.Status);
+
+            Application.targetFrameRate = 75;
+            PerformanceEngine.Apply(legacy, false);
+            started = NetFramePacing.TryEnable(out reason);
+            PerformanceEngine.Replay(legacy);
+            bool stillPacing = NetFramePacing.Enabled && Matches(120, 0, 4);
+            NetFramePacing.Disable();
+            bool stillLegacy = Matches(30, 0, 1) && PerformanceEngine.DisplayHookCount > 0;
+            PerformanceEngine.Restore();
+            check("Frame pacing: disabling low latency first keeps legacy observation until its own teardown",
+                started && stillPacing && stillLegacy && Matches(75, 0, 1) && PerformanceEngine.DisplayHookCount == 0,
+                NetFramePacing.Status);
+
+            Application.targetFrameRate = 30;
+            started = NetFramePacing.TryEnable(out reason);
+            legacy.TargetFrameRate = 60;
+            PerformanceEngine.Apply(legacy, false);
+            NetFramePacing.Tick(true);
+            bool applied = Matches(60, 0, 1);
+            PerformanceEngine.Restore();
+            check("Frame pacing: enabling legacy cannot snapshot the temporary 120 Hz as the player's cap",
+                started && applied && Matches(30, 0, 1) && PerformanceEngine.DisplayHookCount == 0, NetFramePacing.Status);
         }
         finally
         {
             OnDemandRendering.FailNextIntervalWrite = false;
             OnDemandRendering.SkipNextIntervalWrite = false;
             NetFramePacing.Disable();
+            PerformanceEngine.Restore();
             Application.targetFrameRate = oldTarget;
             QualitySettings.vSyncCount = oldSync;
             OnDemandRendering.renderFrameInterval = oldInterval;
