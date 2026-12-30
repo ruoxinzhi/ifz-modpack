@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using HarmonyLib;
 using UnityEngine;
 
@@ -112,11 +113,14 @@ namespace IFZ.ModPack
         private sealed class Wound
         {
             public float Dps;
+            public float From;
             public float Until;
             public int Stacks;
+            public Wound Earlier;
         }
 
         private static readonly Dictionary<object, Wound> Active = new Dictionary<object, Wound>();
+        private static readonly List<KeyValuePair<object, Wound>> Batch = new List<KeyValuePair<object, Wound>>();
         private static int _totalApplied;
 
         public static int Count { get { return Active.Count; } }
@@ -128,52 +132,53 @@ namespace IFZ.ModPack
             float dps = CombatMath.BleedDps(damage, s.BleedDpsFraction, maxHp);
             if (dps <= 0f) return false;
 
-            Wound wound;
-            if (Active.TryGetValue(target, out wound))
+            int stacks = 1;
+            Active.TryGetValue(target, out var wound);
+            if (wound != null && now < wound.From) wound = null;
+            if (wound != null && now < wound.Until)
             {
-                if (wound.Stacks >= s.BleedMaxStacks)
-                {
-                    wound.Until = now + s.BleedSeconds;   // refresh, do not stack further
-                    return false;
-                }
-                wound.Stacks++;
-                wound.Dps += dps;
-                wound.Until = now + s.BleedSeconds;
-                return true;
+                for (var open = wound; open != null && now < open.Until; open = open.Earlier)
+                    open.Until = now + s.BleedSeconds;
+                if (wound.Stacks >= s.BleedMaxStacks) return false;
+                stacks += wound.Stacks;
             }
-            Active[target] = new Wound { Dps = dps, Stacks = 1, Until = now + s.BleedSeconds };
+            // A hit may land after expiry but before Update has paid the preceding tail.
+            Active[target] = new Wound { Dps = dps, From = now, Stacks = stacks,
+                Until = now + s.BleedSeconds, Earlier = wound };
             return true;
         }
 
         /// <summary>Applies one tick of bleed damage to every live wound. Returns targets hit.</summary>
         public static int Tick(float now, float dt, Action<object, float> apply)
         {
-            if (Active.Count == 0 || dt <= 0f) return 0;
-            List<object> expired = null;
+            if (Active.Count == 0 || dt <= 0f || Batch.Count != 0) return 0;
             int applied = 0;
-            foreach (KeyValuePair<object, Wound> pair in Active)
+            // SetHp/InvokeOnDead can retire a wound, which invalidates a live Dictionary
+            // enumerator on the game's Mono. Reuse a snapshot and ignore superseded entries.
+            foreach (var pair in Active) Batch.Add(pair);
+            try
             {
-                Wound wound = pair.Value;
-                if (now >= wound.Until)
+                foreach (var pair in Batch)
                 {
-                    if (expired == null) expired = new List<object>();
-                    expired.Add(pair.Key);
-                    continue;
+                    if (!Active.TryGetValue(pair.Key, out var wound) || wound != pair.Value) continue;
+                    float damage = 0f;
+                    Wound lastOpen = null;
+                    for (var stack = wound; stack != null; stack = stack.Earlier)
+                    {
+                        float end = Math.Min(now, stack.Until);
+                        damage += stack.Dps * Math.Max(0f, end - Math.Max(now - dt, stack.From));
+                        if (now < stack.Until) lastOpen = stack;
+                    }
+                    if (lastOpen == null) Active.Remove(pair.Key);
+                    else lastOpen.Earlier = null;
+                    if (damage <= 0f) continue;
+                    if (apply != null) apply(pair.Key, damage);
+                    applied++;
                 }
-                float damage = wound.Dps * dt;
-                if (damage <= 0f) continue;
-                if (apply != null) apply(pair.Key, damage);
-                applied++;
             }
-            Remove(expired);
+            finally { Batch.Clear(); }
             _totalApplied += applied;
             return applied;
-        }
-
-        private static void Remove(List<object> keys)
-        {
-            if (keys == null) return;
-            for (int i = 0; i < keys.Count; i++) Active.Remove(keys[i]);
         }
 
         public static void Remove(object target)
@@ -191,36 +196,56 @@ namespace IFZ.ModPack
     /// <summary>Suppression: a staggered character loses its next attack ticks.</summary>
     public static class Suppression
     {
-        private static readonly Dictionary<object, int> Pending = new Dictionary<object, int>();
+        private static ConditionalWeakTable<object, StrongBox<int>> Pending = new ConditionalWeakTable<object, StrongBox<int>>();
+        // Mono's weak table is not enumerable. Keep only weak handles for the diagnostic
+        // count, compacting in batches so old targets cannot evict a live stagger.
+        private static readonly List<WeakReference> Tracked = new List<WeakReference>();
+        private static int _nextSweep = 4096;
         private static int _total;
 
-        public static int Count { get { return Pending.Count; } }
+        public static int Count { get { Compact(); return Tracked.Count; } }
         public static int TotalStaggers { get { return _total; } }
+
+        private static void Compact()
+        {
+            Tracked.RemoveAll(item => !(item.Target is StrongBox<int> state) || state.Value == 0);
+            _nextSweep = Math.Max(4096, Tracked.Count * 2);
+        }
 
         public static void Stagger(object target, int attacks)
         {
             if (target == null || attacks <= 0) return;
-            int current;
-            Pending.TryGetValue(target, out current);
-            Pending[target] = current + attacks;
+            if (!Pending.TryGetValue(target, out var current))
+            {
+                current = new StrongBox<int>();
+                Pending.Add(target, current);
+                if (Tracked.Count >= _nextSweep) Compact();
+                Tracked.Add(new WeakReference(current));
+            }
+            current.Value = (int)Math.Min(int.MaxValue, (long)current.Value + attacks);
             _total++;
-            if (Pending.Count > 4096) Pending.Clear();
         }
 
         /// <summary>True means "skip this attack tick".</summary>
         public static bool Consume(object target)
         {
             if (target == null) return false;
-            int left;
-            if (!Pending.TryGetValue(target, out left)) return false;
-            if (left <= 1) Pending.Remove(target);
-            else Pending[target] = left - 1;
+            if (!Pending.TryGetValue(target, out var left)) return false;
+            if (--left.Value == 0) Pending.Remove(target);
             return true;
+        }
+
+        internal static void Remove(object target)
+        {
+            if (Pending.TryGetValue(target, out var left)) left.Value = 0;
+            Pending.Remove(target);
         }
 
         public static void Clear()
         {
-            Pending.Clear();
+            Pending = new ConditionalWeakTable<object, StrongBox<int>>();
+            Tracked.Clear();
+            _nextSweep = 4096;
             _total = 0;
         }
     }
@@ -228,8 +253,8 @@ namespace IFZ.ModPack
     /// <summary>Reload pacing for firearms: N shots, then a real pause.</summary>
     public static class ReloadPacing
     {
-        private static readonly Dictionary<object, int> Shots = new Dictionary<object, int>();
-        private static readonly Dictionary<object, float> Until = new Dictionary<object, float>();
+        private sealed class Magazine { public int Shots; public float Until; }
+        private static ConditionalWeakTable<object, Magazine> Magazines = new ConditionalWeakTable<object, Magazine>();
         private static int _total;
 
         public static int TotalReloads { get { return _total; } }
@@ -237,38 +262,26 @@ namespace IFZ.ModPack
         public static bool OnShot(object handler, int magazine, float now, float seconds)
         {
             if (handler == null || magazine <= 0) return false;
-            int shots;
-            Shots.TryGetValue(handler, out shots);
-            shots++;
-            if (shots < magazine)
-            {
-                Shots[handler] = shots;
-                return false;
-            }
-            Shots[handler] = 0;
-            Until[handler] = CombatMath.ReloadUntil(now, seconds);
+            var state = Magazines.GetOrCreateValue(handler);
+            if (++state.Shots < magazine) return false;
+            state.Shots = 0;
+            state.Until = CombatMath.ReloadUntil(now, seconds);
             _total++;
-            if (Shots.Count > 4096) Clear();
             return true;
         }
 
         public static bool IsReloading(object handler, float now)
         {
             if (handler == null) return false;
-            float ready;
-            if (!Until.TryGetValue(handler, out ready)) return false;
-            if (now >= ready)
-            {
-                Until.Remove(handler);
-                return false;
-            }
-            return true;
+            if (!Magazines.TryGetValue(handler, out var state) || state.Until <= 0f) return false;
+            if (now < state.Until) return true;
+            state.Until = 0f;
+            return false;
         }
 
         public static void Clear()
         {
-            Shots.Clear();
-            Until.Clear();
+            Magazines = new ConditionalWeakTable<object, Magazine>();
             _total = 0;
         }
     }
@@ -276,7 +289,7 @@ namespace IFZ.ModPack
     /// <summary>One fatal blow per cooldown leaves a soldier standing at 1 hp.</summary>
     public static class LastStand
     {
-        private static readonly Dictionary<object, float> UsedAt = new Dictionary<object, float>();
+        private static ConditionalWeakTable<object, StrongBox<float>> UsedAt = new ConditionalWeakTable<object, StrongBox<float>>();
         private static int _total;
 
         public static int TotalSaves { get { return _total; } }
@@ -284,17 +297,19 @@ namespace IFZ.ModPack
         public static bool TryUse(object target, float now, float cooldownSeconds)
         {
             if (target == null) return false;
-            float used;
-            if (UsedAt.TryGetValue(target, out used) && now - used < cooldownSeconds) return false;
-            UsedAt[target] = now;
+            if (UsedAt.TryGetValue(target, out var used))
+            {
+                if (now - used.Value < cooldownSeconds) return false;
+                used.Value = now;
+            }
+            else UsedAt.Add(target, new StrongBox<float>(now));
             _total++;
-            if (UsedAt.Count > 4096) UsedAt.Clear();
             return true;
         }
 
         public static void Clear()
         {
-            UsedAt.Clear();
+            UsedAt = new ConditionalWeakTable<object, StrongBox<float>>();
             _total = 0;
         }
     }
@@ -319,8 +334,6 @@ namespace IFZ.ModPack
         private static MethodInfo _invokeOnDead;
         private static PropertyInfo _hp;
         private static PropertyInfo _maxHp;
-
-        private static Type _timeType;
 
         // ---- counters, surfaced in the log so the player can see the systems working ----
         public static int HeadHits;
@@ -360,7 +373,6 @@ namespace IFZ.ModPack
             Type fightSimulator = ReflectionUtil.FindType("Gameplay.Simulators.Fight.FightSimulator");
             Type character = ReflectionUtil.FindType("Gameplay.Units.Characters.Character");
             Type spawner = ReflectionUtil.FindType("Gameplay.Units.Spawning.SwarmSpawner");
-            _timeType = ReflectionUtil.FindType("Controllers.Time.TimeController");
 
             if (health == null || fightHandler == null)
             {
@@ -539,15 +551,13 @@ namespace IFZ.ModPack
             CombatSection s = _s;
             if (!_applied || s == null || !NetPatches.WorldAuthority || _applyingBleed) return;
             if (__instance == null || amount <= 0f) return;
-            if (damageWeapon == null) return;                       // only weapon hits wound
             try
             {
                 float hp = ReadFloat(_hp, __instance, 0f);
-                if (hp <= 0f) return;                               // already dead
-                float now = Now();
-                float maxHp = ReadFloat(_maxHp, __instance, 0f);
+                if (hp <= 0f) { RetireWounds(__instance); return; }
+                if (damageWeapon == null) return;                   // only weapon hits wound
                 if (s.Bleeding && CombatMath.Roll(s.BleedChancePerHit, UnityEngine.Random.value)
-                    && WoundSystem.Add(__instance, amount, maxHp, s, now))
+                    && OpenWound(__instance, amount, s))
                 {
                     BleedHits++;
                     ModPackLog.VerboseInfo("wound opened: " + amount.ToString("0.0") + " dmg -> bleeding");
@@ -562,6 +572,14 @@ namespace IFZ.ModPack
                 }
             }
             catch (Exception e) { ModPackLog.VerboseInfo("wound hook: " + e.Message); }
+        }
+
+        private static bool OpenWound(object health, float damage, CombatSection settings)
+        {
+            float now = GameBridge.Now;
+            if (!WoundSystem.Add(health, damage, ReadFloat(_maxHp, health, 0f), settings, now)) return false;
+            if (_lastTick < 0f || now < _lastTick) _lastTick = now;
+            return true;
         }
 
         /// <summary>
@@ -613,7 +631,7 @@ namespace IFZ.ModPack
             if (weapon == null || IsMeleeWeapon(weapon)) return;
             try
             {
-                if (ReloadPacing.OnShot(__instance, s.MagazineShots, Now(), s.ReloadSeconds))
+                if (ReloadPacing.OnShot(__instance, s.MagazineShots, GameBridge.Now, s.ReloadSeconds))
                 {
                     Reloads++;
                     ModPackLog.VerboseInfo("magazine empty -> reloading for "
@@ -652,7 +670,7 @@ namespace IFZ.ModPack
                 if (health == null) return true;
                 float hp = ReadFloat(_hp, health, 0f);
                 if (hp <= 0f || dmg < hp) return true;                    // not fatal
-                if (!LastStand.TryUse(health, Now(), s.LastStandCooldownHours * HourSeconds())) return true;
+                if (!LastStand.TryUse(health, GameBridge.Now, s.LastStandCooldownHours * GameBridge.HourSeconds)) return true;
                 dmg = CombatMath.LastStandDamage(dmg, hp);
                 Saves++;
                 ModPackLog.Info("last stand: soldier survives a fatal blow at 1 hp");
@@ -669,7 +687,7 @@ namespace IFZ.ModPack
                 || !s.HordeEscalation || __result <= 0f) return;
             try
             {
-                int day = Day();
+                int day = GameBridge.Day;
                 float scaled = CombatMath.ScaleAggro(__result, day, s.AggroGrowthPerDay, s.MaxAggroMultiplier);
                 if (Math.Abs(scaled - __result) > 0.001f)
                 {
@@ -688,7 +706,7 @@ namespace IFZ.ModPack
         public static void Tick()
         {
             if (!_applied || _s == null) return;
-            float now = Now();
+            float now = GameBridge.Now;
             LogStatsIfDue(now);
             if (!_s.Bleeding) return;
             if (WoundSystem.Count == 0)
@@ -741,15 +759,24 @@ namespace IFZ.ModPack
             float hp = ReadFloat(_hp, health, 0f);
             if (hp <= 0f)
             {
-                WoundSystem.Remove(health);
+                RetireWounds(health);
                 return;
             }
             float left = hp - damage;
             // SetHp does not emit OnHealthSubtracted: bleeding must not consume the
             // group's medkits, and must not rewrite the death reason of a real hit.
             _setHp.Invoke(health, new object[] { left > 0f ? left : 0f });
-            if (left <= 0f && _invokeOnDead != null)
-                _invokeOnDead.Invoke(health, null);
+            if (left <= 0f)
+            {
+                RetireWounds(health);
+                if (_invokeOnDead != null) _invokeOnDead.Invoke(health, null);
+            }
+        }
+
+        private static void RetireWounds(object health)
+        {
+            WoundSystem.Remove(health);
+            Suppression.Remove(health);
         }
 
         public static string StatsLine()
@@ -765,50 +792,7 @@ namespace IFZ.ModPack
         private static bool IsReloading(object handler)
         {
             if (_s == null) return false;
-            return ReloadPacing.IsReloading(handler, Now());
-        }
-
-        private static float Now()
-        {
-            if (_timeType != null)
-            {
-                try
-                {
-                    PropertyInfo p = _timeType.GetProperty("GameplayTime", BindingFlags.Public | BindingFlags.Static);
-                    if (p != null) return Convert.ToSingle(p.GetValue(null, null));
-                }
-                catch (Exception) { }
-            }
-            try { return Time.time; }
-            catch (Exception) { return 0f; }
-        }
-
-        private static int Day()
-        {
-            if (_timeType == null) return 1;
-            try
-            {
-                PropertyInfo p = _timeType.GetProperty("Day", BindingFlags.Public | BindingFlags.Static);
-                if (p != null) return Convert.ToInt32(p.GetValue(null, null));
-            }
-            catch (Exception) { }
-            return 1;
-        }
-
-        private static float HourSeconds()
-        {
-            if (_timeType == null) return 60f;
-            try
-            {
-                PropertyInfo p = _timeType.GetProperty("HourLengthInGts", BindingFlags.Public | BindingFlags.Static);
-                if (p != null)
-                {
-                    float v = Convert.ToSingle(p.GetValue(null, null));
-                    return v > 0f ? v : 60f;
-                }
-            }
-            catch (Exception) { }
-            return 60f;
+            return ReloadPacing.IsReloading(handler, GameBridge.Now);
         }
 
         private static object CharacterOf(object fightHandler)
