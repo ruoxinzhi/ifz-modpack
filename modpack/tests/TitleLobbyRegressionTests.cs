@@ -87,6 +87,9 @@ internal static class TitleLobbyRegressionTests
                 && !Overlap("TitleLobby.SearchInput", "TitleLobby.Search") && !Overlap("TitleLobby.SearchStatus", "TitleLobby.Room.0")
                 && !Overlap("TitleLobby.RoomName", "TitleLobby.Join.3") && !Overlap("TitleLobby.SearchInput", "TitleLobby.Room.0"),
                 "uses production-built RectTransform children, not a second layout description");
+            check("UI title lobby: switching to solo and dismissing the window have distinct hit areas",
+                !Overlap("TitleLobby.Solo", "TitleLobby.Close") && !Overlap("TitleLobby.PlayerName", "TitleLobby.Solo"),
+                "a close click must not share a hit area with a mode change");
             check("UI title lobby: clickables have a target graphic and centered non-raycast captions",
                 UiGo.All.Where(g => g.name.StartsWith("TitleLobby.") && g.GetComponent(typeof(Button)) is Button)
                     .All(g => ((Button)g.GetComponent(typeof(Button))).targetGraphic is Image
@@ -490,9 +493,30 @@ internal static class TitleLobbyRegressionTests
             MenuInject.Show(); Click("TitleLobby.Tab.Direct");
             var lan = new NetDiscovery.Peer { Ip = "192.0.2.16", Port = port, Room = "full LAN room",
                 Players = NetPeerRegistry.MaxPeers, WorldId = "lan-full-world", RoomId = "lan-full-room" };
+            var renderLan = title.GetMethod("RenderTitleLan", Hidden);
+            void RefreshLan(params string[] addresses)
+            {
+                var peers = new List<NetDiscovery.Peer>();
+                if (addresses.Length > 0) peers.Add(new NetDiscovery.Peer { Ip = addresses[0], Port = port, Room = lan.Room,
+                    Players = lan.Players, WorldId = lan.WorldId, RoomId = lan.RoomId, Routes = addresses.ToList() });
+                renderLan.Invoke(null, new object[] { peers });
+            }
+            RefreshLan("192.0.2.16");
+            RefreshLan("26.5.4.3", "192.0.2.16");
+            check("UI title lobby: automatic selection follows a newly discovered virtual adapter",
+                ((Label)Find("TitleLobby.Lan.Details").GetComponent(typeof(Label))).text.StartsWith("26.5.4.3:"),
+                "no route was selected manually");
+            RefreshLan();
+            RefreshLan("26.5.4.3");
+            RefreshLan("192.0.2.16");
+            check("UI title lobby: an expired automatic route disappears from the row and adapter selector",
+                ((Label)Find("TitleLobby.Lan.Details").GetComponent(typeof(Label))).text.StartsWith("192.0.2.16:")
+                    && !((Button)Find("TitleLobby.Lan.Route").GetComponent(typeof(Button))).interactable,
+                ((Label)Find("TitleLobby.Lan.Details").GetComponent(typeof(Label))).text);
+            RefreshLan();
             lan.Routes.Add("26.5.4.3");
             var lanPeers = new List<NetDiscovery.Peer> { lan };
-            title.GetMethod("RenderTitleLan", Hidden).Invoke(null, new object[] { lanPeers });
+            renderLan.Invoke(null, new object[] { lanPeers });
             check("UI title lobby: a full LAN beacon preserves its identity verification action",
                 ((Button)Find("TitleLobby.Lan.Join").GetComponent(typeof(Button))).interactable,
                 "the host remains the seat authority for LAN and directory joining");
@@ -542,11 +566,22 @@ internal static class TitleLobbyRegressionTests
                         && remembered.DirectRoutes.Contains("192.0.2.16")
                         && remembered.DirectRoutes.Contains("26.5.4.3"),
                     "result=" + (joinResult ?? "ok") + " target=" + settings.HostIp);
+                call("Leave", new object[] { "manual adapter join fixture cleanup", true, false });
+                MenuInject.Show(); Click("TitleLobby.Tab.Direct");
+                RefreshLan();
+                RefreshLan("192.0.2.16");
+                book.GetType().GetMethod("Add").Invoke(book, new object[] { freshPeer, 1e9f });
+                joinResult = MenuInject.UseFoundRoom();
+                remembered = NetMenuConfig.SelectedRoomFor("26.5.4.3", port);
+                check("UI title lobby: joining rechecks automatic routes when a beacon expires between paint and click",
+                    joinResult == null && settings.HostIp == "26.5.4.3" && remembered != null
+                        && remembered.DirectRoutes.SequenceEqual(new[] { "26.5.4.3" }),
+                    "result=" + (joinResult ?? "ok") + " target=" + settings.HostIp);
             }
             finally
             {
                 peerRows.Remove(endpoint); peerSeen.Remove(endpoint);
-                call("Leave", new object[] { "manual adapter join fixture cleanup", true, false });
+                call("Leave", new object[] { "automatic adapter join fixture cleanup", true, false });
             }
             FieldInfo runningBuild = typeof(VersionGuard).GetField("<RunningBuild>k__BackingField", Hidden);
             object oldRunningBuild = runningBuild.GetValue(null);

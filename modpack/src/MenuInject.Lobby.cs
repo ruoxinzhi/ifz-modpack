@@ -28,6 +28,7 @@ namespace IFZ.ModPack
         private static object _titlePopup;
         private static MethodInfo _titlePopupBusy, _titleCancelInput;
         private static NetDiscovery.Peer _lanSelected;
+        private static string _manualLanIp;
         private static float _roomClock, _openClock, _fitClock, _titleWidth, _titleHeight, _lastTitleSearchAt;
         private static bool _searchPending, _hasTitleSearch, _scanningTitleLan, _showHostPort, _titleInputSuppressed;
         private static int _page, _lanIndex;
@@ -59,7 +60,7 @@ namespace IFZ.ModPack
             LobbyText("TitleLobby.Title", _titlePanel, "联机大厅", 32, -294, 277, 240, 46);
             LobbyText("TitleLobby.PlayerNameLabel", _titlePanel, "昵称", 17, -124, 277, 72, 32);
             _playerNameField = LobbyInput("TitleLobby.PlayerName", _titlePanel, "玩家昵称", 74, 277, 300, 64);
-            LobbyButton("TitleLobby.Solo", _titlePanel, "切回单机", 313, 277, 116, 42,
+            LobbyButton("TitleLobby.Solo", _titlePanel, "切回单机", 297, 277, 116, 42,
                 delegate { StartMode(NetMenuConfig.RoleOff); });
             LobbyButton("TitleLobby.Close", _titlePanel, "×", 392, 277, 44, 42, Hide, size: 23);
             _sections = new object[3];
@@ -370,7 +371,7 @@ namespace IFZ.ModPack
         {
             if (_scanningTitleLan == active) return;
             _scanningTitleLan = active;
-            if (!active) { NetDiscovery.StopScan(); _lanSelected = null; return; }
+            if (!active) { NetDiscovery.StopScan(); _lanSelected = null; _manualLanIp = null; return; }
             NetDiscovery.StartScan();
             _roomClock = 0;
             RenderTitleLan(NetDiscovery.Peers());
@@ -407,7 +408,6 @@ namespace IFZ.ModPack
         {
             if (peers == null) peers = new List<NetDiscovery.Peer>();
             peers.RemoveAll(peer => peer != null && !NetDiscovery.GameBuildCompatible(peer));
-            NetDiscovery.Peer previous = _lanSelected;
             foreach (NetDiscovery.Peer peer in peers)
             {
                 if (peer.Routes == null) peer.Routes = new List<string>();
@@ -416,13 +416,14 @@ namespace IFZ.ModPack
                 if (peer.Routes.Count > 0) peer.Ip = peer.Routes[0];
             }
             int remembered = peers.FindIndex(peer => SameLanRoom(peer, _lanSelected));
+            if (remembered < 0) _manualLanIp = null;
             _lanIndex = Math.Max(0, Math.Min(remembered >= 0 ? remembered : _lanIndex, peers.Count - 1));
             _lanSelected = peers.Count == 0 ? null : peers[_lanIndex];
-            if (_lanSelected != null && previous != null && SameLanRoom(previous, _lanSelected)
-                && previous.Routes.Contains(previous.Ip))
+            // Only a player-selected adapter can outlive a missing beacon. Automatic routes follow discovery.
+            if (_manualLanIp != null)
             {
-                _lanSelected.Ip = previous.Ip;
-                if (!_lanSelected.Routes.Contains(previous.Ip)) _lanSelected.Routes.Add(previous.Ip);
+                _lanSelected.Ip = _manualLanIp;
+                if (!_lanSelected.Routes.Contains(_manualLanIp)) _lanSelected.Routes.Add(_manualLanIp);
             }
             SetText(_lanState, peers.Count == 0 ? "尚未发现房间。已组网可直接输入房主的虚拟 IP 和端口。" : "已发现 " + peers.Count + " 间房间");
             SetActive(_lanPanel, _lanSelected != null);
@@ -464,6 +465,7 @@ namespace IFZ.ModPack
                 Players = _lanSelected.Players, Routes = new List<string>(_lanSelected.Routes)
             };
             _lanSelected = selected;
+            _manualLanIp = selected.Ip;
             RenderSelectedLan();
         }
 
@@ -484,7 +486,7 @@ namespace IFZ.ModPack
                 RenderTitleLan(peers);
                 return TitleError("这间局域网房间使用另一游戏版本，请双方使用相同游戏构建后再加入。");
             }
-            string target = _lanSelected != null && !string.IsNullOrEmpty(_lanSelected.Ip) ? _lanSelected.Ip : peer.Ip;
+            string target = _manualLanIp ?? peer.Ip;
             var routes = new List<string>();
             if (!string.IsNullOrEmpty(target)) routes.Add(target);
             if (peer.Routes != null)
