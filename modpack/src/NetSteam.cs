@@ -490,6 +490,10 @@ namespace IFZ.ModPack
             if (!SteamBridge.Available) return 0;
             if (_buffer == null) _buffer = new byte[SteamBridge.ChunkBytes + 64];
             _packetsThisTick = 0;
+            // Steam has one destructive read queue for all peers. Leave the next
+            // packet there until each live inbox can accept a full-sized chunk.
+            foreach (var peer in Links.Values) if (peer.NeedsDrain) return 0;
+            foreach (var peer in Candidates.Values) if (peer.NeedsDrain) return 0;
             // A frame split into many chunks arrives as many packets; the cap keeps one
             // busy tick from freezing the game when a snapshot lands.
             while (_packetsThisTick < 256)
@@ -532,6 +536,7 @@ namespace IFZ.ModPack
                     }
                 }
                 link.Consume(_buffer, size);
+                if (link.NeedsDrain) break;
             }
             return _packetsThisTick;
         }
@@ -636,6 +641,10 @@ namespace IFZ.ModPack
         public string TransportKind { get { return "tcp"; } }
         public string CandidateType { get { return "steam"; } }
         public bool HasPendingMessages { get { return !_inbox.IsEmpty; } }
+        // Only complete messages can free space on the next session tick. A heap
+        // of incomplete assemblies must still hit the hard limit in Consume.
+        internal bool NeedsDrain { get { return !_closed && _queuedMessages > 0 &&
+            (_queuedMessages >= MaxQueuedMessages || MaxBufferedBytes - _bufferedBytes < SteamBridge.ChunkBytes); } }
         internal int QueuedMessageBytes { get { return _queuedMessageBytes; } }
         internal int BufferedBytes { get { return _bufferedBytes; } }
         /// <summary>

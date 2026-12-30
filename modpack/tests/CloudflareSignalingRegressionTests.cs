@@ -203,6 +203,8 @@ internal static class CloudflareSignalingRegressionTests
                 && !CloudflareSignalingClient.IsValidSignalEndpoint(
                     "ws://lobby.example.test/v1/rooms/ABC234/signal")
                 && !CloudflareSignalingClient.IsValidSignalEndpoint(
+                    "wss://lobby.example.test/v1/rooms/signal")
+                && !CloudflareSignalingClient.IsValidSignalEndpoint(
                     "wss://lobby.example.test/v1/rooms/bad/signal"),
             "endpoint policy");
 

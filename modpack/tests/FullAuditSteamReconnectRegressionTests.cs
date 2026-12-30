@@ -135,6 +135,40 @@ internal static class FullAuditSteamReconnectRegressionTests
             for (int i = 0; sameState && i < largeState.Length; i++) sameState = received[i] == largeState[i];
             check("Steam reconnect: the API queues preserve a fragmented reliable session message",
                 sameState, "received=" + (received == null ? 0 : received.Length));
+            // The guest may resume after several seconds in the native loader. Its API
+            // queue then holds more than a whole decoded inbox of reliable frames.
+            int delivered = 0;
+            bool ordered = true;
+            first.OnSnapshot = message => ordered &= new NetReader(message.Payload).I32() == delivered++;
+            for (int batch = 0; batch < 80; batch++)
+                At(Host, () =>
+                {
+                    for (int item = 0; item < 16; item++)
+                        original.SendTo(new NetMessage(NetMsg.Snapshot, new NetWriter().I32(batch * 16 + item).Build()));
+                    hostTick();
+                });
+            for (int step = 0; step < 55 && delivered < 1280 && first.Active; step++)
+                At(Guest, () => { SteamP2P.Pump(); first.Tick(0.01f); });
+            check("Steam loading: a reliable burst larger than the decoded inbox survives a stalled guest",
+                ordered && first.Active && delivered == 1280 && Guest.Incoming.Count == 0,
+                "received=" + delivered + " remaining=" + Guest.Incoming.Count + " reason=" + first.Reason);
+            int largeDelivered = 0;
+            var chunk = new byte[SteamBridge.ChunkBytes - 1];
+            first.OnSnapshot = m => ordered &= m.Payload.Length == chunk.Length && m.Payload[0] == (byte)largeDelivered++;
+            At(Host, () =>
+            {
+                SteamLink wire = SteamP2P.LinkFor(Guest.Id);
+                for (int i = 0; i < 400; i++)
+                {
+                    chunk[0] = (byte)i;
+                    wire.Send(new NetMessage(NetMsg.Snapshot, chunk));
+                }
+            });
+            for (int step = 0; step < 20 && largeDelivered < 400 && first.Active; step++)
+                At(Guest, () => { SteamP2P.Pump(); SteamP2P.Pump(); first.Tick(0.01f); });
+            check("Steam loading: repeated pumps respect the byte budget before the next consumer tick",
+                first.Active && ordered && largeDelivered == 400 && Guest.Incoming.Count == 0,
+                "received=" + largeDelivered + " remaining=" + Guest.Incoming.Count + " reason=" + first.Reason);
             Packet hello = Guest.Sent[0];
             Host.Incoming.Enqueue(hello); At(Host, hostTick);
             check("Steam reconnect: a duplicate Hello from the same connection does not retire an active owner",

@@ -315,7 +315,8 @@ namespace IFZ.ModPack
             if (!string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.UserInfo)) return false;
             const string prefix = "/v1/rooms/";
             const string suffix = "/signal";
-            if (!uri.AbsolutePath.StartsWith(prefix, StringComparison.Ordinal)
+            if (uri.AbsolutePath.Length <= prefix.Length + suffix.Length
+                || !uri.AbsolutePath.StartsWith(prefix, StringComparison.Ordinal)
                 || !uri.AbsolutePath.EndsWith(suffix, StringComparison.Ordinal)) return false;
             string code = uri.AbsolutePath.Substring(prefix.Length,
                 uri.AbsolutePath.Length - prefix.Length - suffix.Length);
