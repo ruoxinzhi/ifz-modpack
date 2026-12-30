@@ -962,6 +962,11 @@ namespace IFZ.ModPack
             string keep = NetTreasury.CurrentOwner;
             try
             {
+                if (!string.IsNullOrEmpty(to))
+                {
+                    NetTreasury.Enter(to);
+                    if (!NetTreasury.CanReceiveTransfer(resource, amount)) return false;
+                }
                 NetTreasury.Enter(from);
                 bool settled = false;
                 return NetTreasury.TrySpend(resource, amount, delegate

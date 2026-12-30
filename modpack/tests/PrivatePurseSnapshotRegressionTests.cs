@@ -23,6 +23,9 @@ internal static class PrivatePurseSnapshotRegressionTests
         public static int MeatShelfLife = 3;
         public static int CorpseDecayDays = 3;
         public static int TotalMutations;
+        public int FreeCrates = 1000;
+        public bool CapacityUnavailable;
+        public event Action OnResourcesUpdated;
         private readonly Dictionary<ResourceID, float> _resources = new Dictionary<ResourceID, float>();
         private readonly float[] _food = new float[FoodShelfLife];
         private readonly float[] _meat = new float[MeatShelfLife];
@@ -50,6 +53,7 @@ internal static class PrivatePurseSnapshotRegressionTests
             {
                 TotalMutations++;
                 _resources[id] = Math.Max(0f, current - amount);
+                OnResourcesUpdated?.Invoke();
             }
             if (ZenjectExtensions.Installers.GameInitializer.IsGameStarted)
             {
@@ -66,12 +70,22 @@ internal static class PrivatePurseSnapshotRegressionTests
             }
             return removed;
         }
+        public bool HasEnoughSpace(ResourceID id, float amount)
+        {
+            if (CapacityUnavailable) throw new InvalidOperationException("capacity unavailable");
+            float value = GetResourceQuantity(id);
+            return FreeCrates + ((float)Math.Ceiling(value) - value) >= amount;
+        }
         public bool AddResource(ResourceID id, float amount, ResourceAddReason reason)
-        { ForceAddResource(id, amount, reason); return true; }
+        {
+            if (!HasEnoughSpace(id, amount)) return false;
+            ForceAddResource(id, amount, reason); return true;
+        }
         public void ForceAddResource(ResourceID id, float amount, ResourceAddReason reason)
         {
             TotalMutations++;
             _resources[id] = GetResourceQuantity(id) + amount;
+            OnResourcesUpdated?.Invoke();
             float[] age = PerishableBuckets(id);
             if (age != null) age[age.Length - 1] += amount;
         }
@@ -122,6 +136,7 @@ internal static class PrivatePurseSnapshotRegressionTests
             Set("_tryRemove", typeof(Resources).GetMethod("TryRemoveResource"));
             Set("_add", typeof(Resources).GetMethod("AddResource"));
             Set("_forceAdd", typeof(Resources).GetMethod("ForceAddResource"));
+            Set("_hasEnoughSpace", typeof(Resources).GetMethod("HasEnoughSpace"));
             Set("_canStore", null);
 
             NetCoop.ResetSaveState();
@@ -226,6 +241,7 @@ internal static class PrivatePurseSnapshotRegressionTests
 
             RejectMalformedSnapshots(check, snapshot);
             RestoreChangedShelfLife(check, snapshot);
+            CheckTransferCapacity(check);
         }
         finally
         {
@@ -240,6 +256,46 @@ internal static class PrivatePurseSnapshotRegressionTests
 
     private static void Set(string name, object value)
     { typeof(NetTreasury).GetField(name, Hidden).SetValue(null, value); }
+
+    private static void CheckTransferCapacity(Action<string, bool, string> check)
+    {
+        const ResourceID food = ResourceID.res_food_rations;
+        NetCoop.Enter("p1");
+        var sender = ((Stockrooms)NetTreasury.Purse).Container;
+        sender.Seed(food, 100f);
+        sender.LoadResourceExpirations(food, new List<float> { 100f, 0f, 0f });
+        NetCoop.Enter("p2");
+        var receiver = ((Stockrooms)NetTreasury.Purse).Container;
+        receiver.Seed(food, 0.5f);
+        receiver.LoadResourceExpirations(food, new List<float> { 0f, 0f, 0.5f });
+        receiver.FreeCrates = 0;
+        int changes = 0;
+        sender.OnResourcesUpdated += delegate { changes++; };
+        receiver.OnResourcesUpdated += delegate { changes++; };
+
+        var loot = NetCoop.Transfer("p1", "p2", 0.03f, 200f);
+        check("Private purse transfer: a full raider cannot refresh expiring rations or create usage and events",
+            loot.Count == 0 && changes == 0 && sender.ResourcesUsedInLast24H.Count == 0
+                && sender.GetResourceQuantity(food) == 100f && receiver.GetResourceQuantity(food) == 0.5f
+                && EqualBuckets(new[] { 100f, 0f, 0f }, sender.Buckets(food)),
+            "expiring=" + sender.Buckets(food)[0] + " fresh=" + sender.Buckets(food)[2] + " events=" + changes);
+
+        int before = changes;
+        receiver.CapacityUnavailable = true;
+        bool refused = !NetCoop.MoveExact("p1", "p2", "res_food_rations", 1f);
+        receiver.CapacityUnavailable = false;
+        check("Private purse transfer: a failed capacity read leaves the sender and caller untouched",
+            refused && changes == before && NetTreasury.CurrentOwner == "p2" && NetCoop.CurrentOwner == "p2",
+            "events=" + (changes - before) + " current=" + NetTreasury.CurrentOwner);
+
+        before = changes;
+        bool moved = NetCoop.MoveExact("p1", "p2", "res_food_rations", 0.5f);
+        check("Private purse transfer: a half-filled crate can take an exact half even at zero free crates",
+            moved && changes == before + 2 && sender.GetResourceQuantity(food) == 99.5f
+                && receiver.GetResourceQuantity(food) == 1f && sender.Buckets(food)[0] == 99.5f
+                && receiver.Buckets(food)[2] == 1f && sender.ResourcesUsedInLast24H[food] == 0.5f,
+            "expiring=" + sender.Buckets(food)[0] + " received=" + receiver.GetResourceQuantity(food));
+    }
 
     private static void RejectMalformedSnapshots(Action<string, bool, string> check, string snapshot)
     {

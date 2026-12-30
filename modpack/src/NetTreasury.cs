@@ -183,6 +183,7 @@ namespace IFZ.ModPack
         private static MethodInfo _tryRemove;
         private static MethodInfo _add;
         private static MethodInfo _forceAdd;
+        private static MethodInfo _hasEnoughSpace;
         private static PropertyInfo _spaceLeft;
         private static MethodInfo _tryAddStockroom;
         private static MethodInfo _removeStockroom;
@@ -244,6 +245,9 @@ namespace IFZ.ModPack
                     BindingFlags.Public | BindingFlags.Instance);
                 _forceAdd = FindAdd(_containerType, "ForceAddResource");
                 _add = FindAdd(_containerType, "AddResource") ?? _forceAdd;
+                _hasEnoughSpace = _containerType.GetMethod("HasEnoughSpace",
+                    BindingFlags.Public | BindingFlags.Instance, null,
+                    new[] { _resourceIdType, typeof(float) }, null);
                 _tryRemove = _containerType.GetMethod("TryRemoveResource",
                     BindingFlags.Public | BindingFlags.Instance, null,
                     new[] { _resourceIdType, typeof(float), typeof(bool) }, null);
@@ -810,7 +814,7 @@ namespace IFZ.ModPack
                 s.Controller = s.Container = s.Virtual = null;
                 s.Why = "unbound";
             }
-            _getQuantity = _tryRemove = _add = _forceAdd = null;
+            _getQuantity = _tryRemove = _add = _forceAdd = _hasEnoughSpace = null;
             _spaceLeft = null;
             _tryAddStockroom = null;
             _removeStockroom = null;
@@ -1036,6 +1040,18 @@ namespace IFZ.ModPack
                 if (TryReadBalance(seat, id, out quantity)) snapshot[id] = quantity;
             }
             return snapshot;
+        }
+
+        // Ask the same whole-deposit question as AddResource, including partial crates.
+        // A debit followed by a refund would refresh food and record false consumption.
+        internal static bool CanReceiveTransfer(string resource, float amount)
+        {
+            Seat seat = P;
+            if (!seat.Native) return true;
+            if (_add == null) return false;
+            if (_hasEnoughSpace == null) return true; // Older containers decide in AddResource.
+            try { return (bool)_hasEnoughSpace.Invoke(seat.Container, new[] { Res(resource), (object)amount }); }
+            catch (Exception e) { NativeFailure("capacity", e); return false; }
         }
 
         public static bool TrySpend(string resource, float amount)
