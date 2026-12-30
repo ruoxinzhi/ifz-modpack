@@ -952,44 +952,35 @@ namespace IFZ.ModPack
         /// number, not a share of whatever happens to be in the crate.
         /// </summary>
         public static bool MoveExact(string from, string to, string resource, float amount)
-        {
-            if (string.IsNullOrEmpty(from) || string.IsNullOrEmpty(resource) || amount <= 0f)
-                return false;
-            string keep = _current;
-            try
-            {
-                NetTreasury.Enter(from);
-                if (NetTreasury.Get(resource) + 0.001f < amount) return false;
-                if (!NetTreasury.TrySpend(resource, amount)) return false;
-                if (!string.IsNullOrEmpty(to))
-                {
-                    NetTreasury.Enter(to);
-                    if (!NetTreasury.Gain(resource, amount))
-                    {
-                        NetTreasury.Enter(from);
-                        if (!NetTreasury.ForceGain(resource, amount))
-                            throw new InvalidOperationException("Resource transfer refund failed: " + resource);
-                        return false;
-                    }
-                }
-                MarkDirty();
-                return true;
-            }
-            finally { NetTreasury.Enter(keep); }
-        }
+        { return MoveExact(from, to, resource, amount, null); }
 
-        /// <summary>Debit into a caller-owned manifest before native resource notifications can save the world.</summary>
+        /// <summary>Finish settlement or compensation before native inventory listeners can save the world.</summary>
         internal static bool MoveExact(string from, string to, string resource, float amount, Action committed)
         {
-            if (string.IsNullOrEmpty(from) || !string.IsNullOrEmpty(to) || string.IsNullOrEmpty(resource)
-                || amount <= 0f || float.IsNaN(amount) || float.IsInfinity(amount)) return false;
-            string keep = _current;
+            if (string.IsNullOrEmpty(from) || (!string.IsNullOrEmpty(to) && committed != null)
+                || string.IsNullOrEmpty(resource) || amount <= 0f || float.IsNaN(amount) || float.IsInfinity(amount)) return false;
+            string keep = NetTreasury.CurrentOwner;
             try
             {
                 NetTreasury.Enter(from);
-                if (NetTreasury.Get(resource) + 0.001f < amount) return false;
+                bool settled = false;
                 return NetTreasury.TrySpend(resource, amount, delegate
-                { MarkDirty(); if (committed != null) committed(); });
+                {
+                    if (!string.IsNullOrEmpty(to))
+                    {
+                        NetTreasury.Enter(to);
+                        try { settled = NetTreasury.Gain(resource, amount, MarkDirty); }
+                        finally { NetTreasury.Enter(from); }
+                        if (!settled && !NetTreasury.ForceGain(resource, amount))
+                            throw new InvalidOperationException("Resource transfer refund failed: " + resource);
+                    }
+                    else
+                    {
+                        MarkDirty();
+                        if (committed != null) committed();
+                        settled = true;
+                    }
+                }) && settled;
             }
             finally { NetTreasury.Enter(keep); }
         }

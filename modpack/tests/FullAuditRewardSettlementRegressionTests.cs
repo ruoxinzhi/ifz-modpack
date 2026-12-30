@@ -12,6 +12,47 @@ internal static class FullAuditRewardSettlementRegressionTests
 
     internal static void Run(Action<string, bool, string> check)
     {
+        Case(check, "Contribution snapshot: saving during a debit and saving again after load keeps the paid progress", f =>
+        {
+            f.First.Stock[ResourceID.res_food_rations] = 100f;
+            NetObjective.Begin(10, 2, 0);
+            string snapshot = null;
+            f.First.OnResourcesUpdated += delegate { if (snapshot == null) snapshot = NetCoop.CaptureSaveSnapshot(); };
+            if (NetObjective.Contribute("p1", 25f) != null || snapshot == null) return false;
+            f.Restore(snapshot);
+            f.Restore(NetCoop.CaptureSaveSnapshot());
+            return f.Balance("p1", "res_food_rations") == 75f && NetObjective.Current.Pool == 25f
+                && !NetObjective.Current.Done && NetObjective.Completed == 0;
+        });
+        Case(check, "Contribution snapshot: the final debit cannot leave a paid but incomplete task on reload", f =>
+        {
+            string snapshot = null;
+            f.First.OnResourcesUpdated += delegate { if (snapshot == null) snapshot = NetCoop.CaptureSaveSnapshot(); };
+            if (f.CompleteObjective() != null || snapshot == null) return false;
+            f.Restore(snapshot); f.Retry(); f.Retry();
+            return NetObjective.Current.Done && NetObjective.Completed == 1 && NetObjective.Current.Pool == 80f
+                && f.Balance("p1", "res_food_rations") == 20f && f.Balance("p1", "res_wood") == 30f
+                && f.Balance("p2", "res_wood") == 30f;
+        });
+        Case(check, "Transfer snapshot: a sender notification cannot save between debit and recipient credit", f =>
+        {
+            f.First.Stock[ResourceID.res_wood] = 100f;
+            string snapshot = null;
+            f.First.OnResourcesUpdated += delegate { if (snapshot == null) snapshot = NetCoop.CaptureSaveSnapshot(); };
+            if (!NetCoop.MoveExact("p1", "p2", "res_wood", 20f) || snapshot == null) return false;
+            f.Restore(snapshot);
+            return f.Balance("p1", "res_wood") == 80f && f.Balance("p2", "res_wood") == 20f;
+        });
+        Case(check, "Transfer snapshot: a refused deposit restores both balances before the first notification", f =>
+        {
+            f.First.Stock[ResourceID.res_wood] = 100f; f.Second.FailDeposits = true;
+            string snapshot = null;
+            f.First.OnResourcesUpdated += delegate { if (snapshot == null) snapshot = NetCoop.CaptureSaveSnapshot(); };
+            if (NetCoop.MoveExact("p1", "p2", "res_wood", 20f) || snapshot == null) return false;
+            f.Second.FailDeposits = false;
+            f.Restore(snapshot);
+            return f.Balance("p1", "res_wood") == 100f && f.Balance("p2", "res_wood") == 0f;
+        });
         Case(check, "Reward commit: a throwing resource notification cannot report an already-credited reward as unpaid", f =>
         {
             f.First.OnResourceAdded += delegate { throw new InvalidOperationException("native notification failed"); };
@@ -226,7 +267,12 @@ internal static class FullAuditRewardSettlementRegressionTests
         public event Action OnResourcesUpdated;
         public float GetResourceQuantity(ResourceID resource) { float value; return Stock.TryGetValue(resource, out value) ? value : 0f; }
         public bool TryRemoveResource(ResourceID resource, float amount, bool removeAllIfNeed)
-        { float have = GetResourceQuantity(resource); if (have < amount) return false; Stock[resource] = have - amount; return true; }
+        {
+            float have = GetResourceQuantity(resource); if (have < amount) return false;
+            Stock[resource] = have - amount;
+            if (OnResourcesUpdated != null) OnResourcesUpdated();
+            return true;
+        }
         public bool AddResource(ResourceID resource, float amount, ResourceAddReason reason)
         { ForceAddResource(resource, amount, reason); return true; }
         public virtual void ForceAddResource(ResourceID resource, float amount, ResourceAddReason reason)

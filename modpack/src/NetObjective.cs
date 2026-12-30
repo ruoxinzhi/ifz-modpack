@@ -127,16 +127,18 @@ namespace IFZ.ModPack
             float left = _current.Goal - _current.Pool;
             if (left <= 0f) return "这一单已经满了";
             if (amount > left) amount = left;
-            if (!NetCoop.MoveExact(owner, null, _current.Resource, amount))
+            if (!NetCoop.MoveExact(owner, null, _current.Resource, amount, delegate
+            {
+                _current.Pool += amount;
+                if (_current.Pool + 0.001f >= _current.Goal) Complete();
+            }))
                 return "你的" + NetRegions.Friendly(_current.Resource) + "不够";
 
-            _current.Pool += amount;
             Action<string, float> h = OnContribute;
             if (h != null)
             {
                 try { h(owner, amount); } catch (Exception) { }
             }
-            if (_current.Pool + 0.001f >= _current.Goal) Complete();
             return null;
         }
 
