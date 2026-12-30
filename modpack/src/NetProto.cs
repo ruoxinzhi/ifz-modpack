@@ -45,6 +45,7 @@ namespace IFZ.ModPack
         public const byte PowerState = 36;  // host-authoritative electricity settings, grid and outputs
         public const byte FastBarrierGroups = 37; // reliable watermark before a reliable Groups state
         public const byte FastBarrierUnits = 38;  // reliable watermark before a reliable Units state
+        public const byte BaselineProgress = 39;  // optional: zero opts in, positive ordered checkpoints are echoed after dispatch
     }
 
     /// <summary>Owns the wire bytes. Once constructed, do not mutate the payload:

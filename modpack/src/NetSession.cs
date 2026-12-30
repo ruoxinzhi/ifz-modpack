@@ -45,6 +45,13 @@ namespace IFZ.ModPack
         private NetMessage _outgoing, _baselineMarker;
         private bool _capturingBaseline, _sendingBaseline, _outgoingIsMarker;
         private int _deferredBytes;
+        // A fast host can fill a slower guest's inbox even while the native send queue
+        // is empty. Keep four ordered batches in flight, independently for each seat.
+        private const int BatchMessages = 128, BatchBytes = 512 * 1024, WindowBatches = 4;
+        private bool _progressSupported;
+        private int _checkpoint, _confirmed, _batchMessages, _batchBytes;
+        private float _legacyAllowance;
+        private bool NeedsProgress { get { return _link is WebRtcDataChannelLink || _link is SteamLink; } }
         public bool SendingBaseline { get { return _sendingBaseline || _capturingBaseline; } }
 
         private INetLink _link;
@@ -724,6 +731,9 @@ namespace IFZ.ModPack
             if (_role != NetRole.Host || !Active || _link == null || source == null || _baselineSource != null
                 || _sendingBaseline && !_capturingBaseline) return false;
             _baselineSource = source.GetEnumerator(); _sendingBaseline = true; WorldSynchronized = false;
+            _confirmed = _checkpoint;
+            _batchBytes = _batchMessages = 0;
+            _legacyAllowance = BatchMessages * WindowBatches;
             NetVision.BeginBaseline(NetRoom.OwnerOf(this));
             PumpOutbound(); return true;
         }
@@ -784,7 +794,31 @@ namespace IFZ.ModPack
                 _deferred.Enqueue(msg); _deferredBytes += bytes; return;
             }
             if (_role == NetRole.Host && Active && !control && buffered != null) return;
-            if (_link != null) _link.Send(msg);
+            if (_link != null)
+            {
+                _link.Send(msg);
+                // Keep WorldReady empty and unchanged. Protocol 9 peers without flow
+                // control ignore this separate frame and never need to acknowledge it.
+                if (_role == NetRole.Client && msg.Type == NetMsg.WorldReady && NeedsProgress)
+                    _link.Send(Progress(0));
+            }
+        }
+
+        private static NetMessage Progress(int sequence)
+        { return new NetMessage(NetMsg.BaselineProgress, new NetWriter().I32(sequence).Build()); }
+
+        private void ReceiveProgress(NetMessage message)
+        {
+            if (!NeedsProgress || !Active) return;
+            var reader = new NetReader(message.Payload);
+            int sequence = reader.I32();
+            if (sequence < 0 || reader.HasMore()) throw new InvalidOperationException("invalid baseline progress");
+            if (_role == NetRole.Host)
+            {
+                if (sequence == 0) _progressSupported = true;
+                else if (_sendingBaseline && sequence > _confirmed && sequence <= _checkpoint) _confirmed = sequence;
+            }
+            else if (_worldReadySent && !WorldSynchronized && sequence > 0) _link.Send(Progress(sequence));
         }
 
         private void CancelOutbound()
@@ -792,6 +826,8 @@ namespace IFZ.ModPack
             IEnumerator<NetMessage> source = _baselineSource; _baselineSource = null;
             _deferred.Clear(); _deferredBytes = 0; _outgoing = _baselineMarker = null;
             _capturingBaseline = _sendingBaseline = _outgoingIsMarker = false;
+            _progressSupported = false;
+            _checkpoint = _confirmed = _batchMessages = _batchBytes = 0;
             if (source != null) try { source.Dispose(); } catch (Exception e) { ModPackLog.Warn("baseline disposal: " + e.Message); }
         }
         private void PumpOutbound()
@@ -811,6 +847,20 @@ namespace IFZ.ModPack
                         clock.Start();
                         clockStarted = true;
                     }
+                    bool pace = _sendingBaseline && NeedsProgress;
+                    if (pace && _progressSupported)
+                    {
+                        if (_checkpoint - _confirmed >= WindowBatches) return;
+                        if (_batchMessages >= BatchMessages || _batchBytes >= BatchBytes)
+                        {
+                            // Same reliable queue as the world stream, never the urgent lane.
+                            if (!((INetBackpressureLink)_link).TrySend(Progress(_checkpoint + 1))) return;
+                            _checkpoint++; _batchMessages = _batchBytes = 0;
+                            sent++; bytes += 5;
+                            continue;
+                        }
+                    }
+                    else if (pace && _legacyAllowance < 1f) return;
                     if (_outgoing == null)
                     {
                         if (_baselineSource != null)
@@ -833,9 +883,15 @@ namespace IFZ.ModPack
                     { _baselineMarker = _outgoing; _outgoing = null; _outgoingIsMarker = false; continue; }
                     int cost = _outgoing.Payload.Length + 1;
                     if (sent > 0 && cost > OutboundBytesPerTick - bytes) return;
+                    if (pace && _progressSupported && cost > BatchBytes && _confirmed != _checkpoint) return;
                     INetBackpressureLink buffered = _link as INetBackpressureLink;
                     if (buffered != null) { if (!buffered.TrySend(_outgoing)) return; }
                     else _link.Send(_outgoing);
+                    if (pace)
+                    {
+                        if (_progressSupported) { _batchMessages++; _batchBytes += cost; }
+                        else _legacyAllowance--;
+                    }
                     bytes += cost; sent++; _outgoing = null;
                     if (_outgoingIsMarker)
                     { _outgoingIsMarker = _sendingBaseline = false; _baselineMarker = null; WorldSynchronized = true; }
@@ -1081,6 +1137,10 @@ namespace IFZ.ModPack
                     return;
                 }
             }
+            // A legacy guest cannot report consumption. After the initial burst,
+            // stay below a 30 Hz guest's 32-message budget, even on a 120 Hz host.
+            if (_sendingBaseline && NeedsProgress && !_progressSupported)
+                _legacyAllowance = Math.Min(BatchMessages * WindowBatches, _legacyAllowance + 720f * unscaledDt);
             if (_phase == NetPhase.Active) PumpOutbound();
             if (_link == null || !ReferenceEquals(_link, link)) return;
             if (rtc != null) rtc.FinishTick(unscaledDt,
@@ -1099,6 +1159,7 @@ namespace IFZ.ModPack
 
         private void Dispatch(NetMessage msg)
         {
+            if (msg.Type == NetMsg.BaselineProgress) { ReceiveProgress(msg); return; }
             if (_role == NetRole.Client && _loadingCity && !AllowedDuringLoad(msg.Type)) return;
             // World state is one-way. A guest may submit intent, never replace the
             // host's roster, treasury, units or clock with its own copy.
