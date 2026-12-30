@@ -24,7 +24,7 @@ namespace IFZ.ModPack
     ///
     /// Every rule is a pure function so it can be asserted offline, and every hook fails
     /// open (any reflection miss leaves vanilla behaviour untouched). Each sub-rule has its
-    /// own switch; the whole section defaults on but is safe to disable from config.
+    /// own switch; presets opt in to the section explicitly.
     /// </summary>
     [Serializable]
     public class NpcAiSection
@@ -282,10 +282,8 @@ namespace IFZ.ModPack
             if (__result <= float.MinValue + 1f) return;
             try
             {
-                object health = HealthOfTarget(__args[0]);
-                if (health == null) return;
-                float hp = ReadFloat(health, "Hp");
-                float maxHp = ReadFloat(health, "MaxHp");
+                float hp, maxHp;
+                if (!TryTargetHealth(__args[0], out hp, out maxHp)) return;
                 float weighted = NpcAiMath.WoundedAppetite(__result, hp, maxHp,
                     _s.WoundedAppetiteBonus, _s.WoundedFullHealthThreshold);
                 if (weighted > __result) __result = weighted;
@@ -335,33 +333,31 @@ namespace IFZ.ModPack
         }
 
         /// <summary>Read Health from a target: Structure and Character both expose a public Health property.</summary>
-        private static object HealthOfTarget(object target)
+        private static bool TryTargetHealth(object target, out float hp, out float maxHp)
         {
-            if (target == null) return null;
-            Type t = target.GetType();
-            PropertyInfo prop = t.GetProperty("Health", BindingFlags.Public | BindingFlags.Instance);
-            if (prop != null) return prop.GetValue(target, null);
-            FieldInfo field = t.GetField("Health", BindingFlags.Public | BindingFlags.Instance);
-            return field == null ? null : field.GetValue(target);
-        }
-
-        private static float ReadFloat(object owner, string member)
-        {
-            if (owner == null) return 0f;
-            Type t = owner.GetType();
-            PropertyInfo p = t.GetProperty(member, BindingFlags.Public | BindingFlags.Instance);
-            if (p != null)
+            hp = maxHp = 0f;
+            object health = GameBridge.Member(target, "Health");
+            object current, maximum;
+            if (health != null)
             {
-                try { return Convert.ToSingle(p.GetValue(owner, null)); }
-                catch (Exception) { return 0f; }
+                current = GameBridge.Member(health, "Hp");
+                maximum = GameBridge.Member(health, "MaxHp");
             }
-            FieldInfo f = t.GetField(member, BindingFlags.Public | BindingFlags.Instance);
-            if (f != null)
+            else
             {
-                try { return Convert.ToSingle(f.GetValue(owner)); }
-                catch (Exception) { return 0f; }
+                // TargetSelector also scores an entire Group. It has no Health
+                // object; both averages use the same live character count.
+                MethodInfo average = GameBridge.Method(target.GetType(), "GetAverageHp", 0);
+                if (average == null) return false;
+                MethodInfo max = GameBridge.Method(target.GetType(), "GetAverageMaxHp", 0);
+                if (max == null) return false;
+                current = average.Invoke(target, null);
+                maximum = max.Invoke(target, null);
             }
-            return 0f;
+            if (current == null || maximum == null) return false;
+            hp = Convert.ToSingle(current);
+            maxHp = Convert.ToSingle(maximum);
+            return hp >= 0f && maxHp > 0f && hp < maxHp && !float.IsInfinity(maxHp);
         }
 
         /// <summary>Character.CollisionDetector.Radius, read by instance type to survive subclasses.</summary>

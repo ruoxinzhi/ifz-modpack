@@ -148,6 +148,42 @@ internal static class FunctionalGameplayAuditRegressionTests
         MineDamage(check);
         ReturnFire(check);
         WorkerFlee(check);
+        FinishWounded(check);
+    }
+
+    private sealed class SquadHealth
+    {
+        public float Average;
+        public float GetAverageHp() { return Average; }
+        public float GetAverageMaxHp() { return 100f; }
+    }
+
+    private static void FinishWounded(Action<string, bool, string> check)
+    {
+        var saved = new Dictionary<FieldInfo, object>();
+        var config = new NpcAiSection { Enabled = true, FinishWounded = true };
+        Save(saved, typeof(NpcAiPatches), "_s", config);
+        Save(saved, typeof(NetPatches), "_hosting", true);
+        try
+        {
+            float Score(object target, float score = 2f)
+            {
+                NpcAiPatches.AppetitePostfix(null, new object[] { target, false }, ref score);
+                return score;
+            }
+            var wounded = new SquadHealth { Average = 25f };
+            float person = Score(new { Health = new { Hp = 25f, MaxHp = 100f } });
+            float group = Score(wounded);
+            check("NPC targeting: a wounded squad receives the same focus as an equally injured character",
+                person > 2f && group == person, "squad=" + group + " person=" + person);
+            check("NPC targeting: unknown health, empty or healthy groups and untargetable enemies keep native scores",
+                Score(new { Health = new { MaxHp = 100f } }) == 2f && Score(new SquadHealth { Average = float.NaN }) == 2f
+                && Score(new SquadHealth { Average = 100f }) == 2f && Score(wounded, float.MinValue) == float.MinValue,
+                "an unreadable balance is not a critically wounded target");
+            config.FinishWounded = false;
+            check("NPC targeting: disabling focus keeps the original squad score", Score(wounded) == 2f, "disabled");
+        }
+        finally { foreach (var entry in saved) entry.Key.SetValue(null, entry.Value); }
     }
 
     private static void WorkerFlee(Action<string, bool, string> check)
