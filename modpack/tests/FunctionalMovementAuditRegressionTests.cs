@@ -25,13 +25,15 @@ internal static class FunctionalMovementAuditRegressionTests
             else if (!Orders.Remove(order)) { DoubleDisposals++; return; }
             Removed++;
         }
-        public bool CheckLoop, ShiftOverride, Blocked;
+        public bool CheckLoop, ShiftOverride, Blocked, StartImmediately;
+        public int Capacity = int.MaxValue;
         public void GiveOrder(object order, bool clearOrders = true, bool overrideClearByShifting = false,
                               bool checkLoop = false, bool clearRelatedData = true)
         {
-            if (Blocked) return;
+            if (Blocked || !clearOrders && Orders.Count >= Capacity) return;
             if (clearOrders) { CurrentOrder = null; Orders.Clear(); }
             Orders.Add(order); CheckLoop = checkLoop; ShiftOverride = overrideClearByShifting;
+            if (StartImmediately && CurrentOrder == null) StartNext();
         }
     }
     internal sealed class Group
@@ -51,7 +53,15 @@ internal static class FunctionalMovementAuditRegressionTests
         }
     }
     internal sealed class Keys { public bool IsShifPressed { get; set; } }
-    private sealed class Controller { public readonly List<object> Selected = new List<object>(); }
+    private sealed class Building { public string GetId() { return "movement-entry"; } }
+    private sealed class Controller
+    {
+        public readonly List<object> Selected = new List<object>();
+        public readonly Keys _gameKeysController = new Keys();
+        public void MoveSelected(Building building, Vector3 point) { }
+        public void FollowWithSelected(Group target) { }
+        public void DisbandAllSquads() { }
+    }
 
     public static void Run(Action<string, bool, string> check)
     {
@@ -112,6 +122,8 @@ internal static class FunctionalMovementAuditRegressionTests
             check("Movement audit: legacy destinations remain valid native replacement orders",
                 result.Bool() && group.OrdersHandlers.Orders.Count == 1 && move != null && move.Target.x == 4f,
                 "legacy wire remains supported");
+            QueueAcceptance(group, env, command, handle, check);
+            NativeIntentParameters(group, env, handle, check);
             NativeGroundForwarding(group, handle, check);
             GroundReconciliation(check);
         }
@@ -120,6 +132,109 @@ internal static class FunctionalMovementAuditRegressionTests
             foreach (var entry in saved) entry.Key.SetValue(null, entry.Value);
             NetCoop.ResetSaveState(); NetCoop.Enter(keep);
         }
+    }
+
+    private static void QueueAcceptance(Group group, NetCmd.Env env, NetMessage append, int handle,
+                                        Action<string, bool, string> check)
+    {
+        var handler = group.OrdersHandlers;
+        object previous = handler.FirstOrder;
+        int replacements = 0;
+        NetOrders.PlayerOrderGiven = g => { if (ReferenceEquals(group, g)) replacements++; };
+        NetOrders.GuestMode = () => false;
+        typeof(NetOrders).GetField("_orderGroup", Hidden).SetValue(null,
+            typeof(Handler).GetField("_group", BindingFlags.NonPublic | BindingFlags.Instance));
+        bool Accepted(NetMessage message)
+        {
+            var reply = new NetReader(NetCmd.Execute(message, env).Payload);
+            reply.U16(); return reply.Bool();
+        }
+
+        handler.Blocked = true;
+        bool blocked = Accepted(NetCmd.EncSquadMove(handle, 30f, 35f, 643));
+        check("Movement audit: a blocked replacement is refused without cancelling an existing deployment",
+            !blocked && ReferenceEquals(handler.FirstOrder, previous) && replacements == 0,
+            "accepted=" + blocked + " replacement notifications=" + replacements);
+        int before = replacements;
+        var rejected = new Gameplay.Units.Orders.MoveOrder(new Vector3(31f, 0f, 32f));
+        handler.GiveOrder(rejected);
+        NetOrders.GroundOrderPostfix(handler, rejected, null);
+        check("Movement audit: discarded local host orders leave the previous deployment intact",
+            replacements == before, "replacement notifications=" + (replacements - before));
+
+        handler.Blocked = false; handler.Capacity = 1;
+        before = replacements;
+        bool full = Accepted(append);
+        check("Movement audit: a full Shift queue refuses the new order even with an older move still present",
+            !full && handler.Orders.Count == 1 && ReferenceEquals(handler.FirstOrder, previous) && replacements == before,
+            "accepted=" + full + " replacement notifications=" + (replacements - before));
+
+        before = replacements;
+        handler.StartImmediately = true;
+        bool running = Accepted(NetCmd.EncSquadMove(handle, 43f, 44f, 644));
+        check("Movement audit: a replacement that already became the current order is accepted exactly once",
+            running && handler.CurrentOrder is Gameplay.Units.Orders.MoveOrder current && current.Target.x == 43f
+                && handler.Orders.Count == 0 && replacements == before + 1,
+            "accepted=" + running + " replacement notifications=" + (replacements - before));
+        handler.Capacity = int.MaxValue; handler.StartImmediately = false;
+        NetOrders.PlayerOrderGiven = null;
+    }
+
+    private static void NativeIntentParameters(Group group, NetCmd.Env env, int handle, Action<string, bool, string> check)
+    {
+        var controller = new Controller(); controller.Selected.Add(group);
+        controller._gameKeysController.IsShifPressed = true;
+        typeof(NetOrders).GetField("_selectedSquads", Hidden).SetValue(null, typeof(Controller).GetField("Selected"));
+        NetOrders.Active = () => true; NetOrders.GuestMode = () => true;
+        NetOrders.CanSend = () => true; NetOrders.CanControl = g => true;
+        NetOrders.HandleOf = NetHost.HandleOf;
+        var intents = new List<NetOrders.Intent>(); NetOrders.SendIntent = intents.Add;
+        var building = new Building();
+        bool hadScene = UnityEngine.Resources.All.TryGetValue(typeof(Zenject.SceneContext), out var savedScene);
+        try
+        {
+            var scene = new Zenject.SceneContext();
+            scene.Container.Values[typeof(Controllers.BuildingsController)] =
+                new Controllers.BuildingsController { Buildings = new[] { building } };
+            UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = new UnityEngine.Object[] { scene };
+            GameBridge.ClearResolveCache();
+            NetOrders.IntentPrefix(controller, typeof(Controller).GetMethod("MoveSelected"),
+                new object[] { building, new Vector3(18, 0, 23) });
+            env.SquadIntent = NetOrders.ExecuteIntent;
+            var handler = group.OrdersHandlers;
+            handler.CheckLoop = false;
+            object active = handler.CurrentOrder;
+            bool accepted = false;
+            if (intents.Count == 1)
+            {
+                var result = new NetReader(NetCmd.Execute(NetCmd.EncSquadIntent(intents[0], 645), env).Payload);
+                result.U16(); accepted = result.Bool();
+            }
+            check("Movement audit: Shift entry preserves the active move and asks the host to detect a native loop",
+                accepted && active != null && ReferenceEquals(handler.CurrentOrder, active)
+                    && handler.LastOrder is Gameplay.Units.Orders.MoveToBuildingOrder && handler.CheckLoop && !handler.ShiftOverride,
+                "accepted=" + accepted + " loop=" + handler.CheckLoop);
+        }
+        finally
+        {
+            if (hadScene) UnityEngine.Resources.All[typeof(Zenject.SceneContext)] = savedScene;
+            else UnityEngine.Resources.All.Remove(typeof(Zenject.SceneContext));
+            GameBridge.ClearResolveCache();
+        }
+
+        intents.Clear();
+        NetOrders.IntentPrefix(controller, typeof(Controller).GetMethod("DisbandAllSquads"), Array.Empty<object>());
+        check("Movement audit: disband ignores Shift as the native immediate replacement does",
+            intents.Count == 1 && intents[0].Kind == NetOrders.Disband && !intents[0].Queued,
+            "sent=" + intents.Count + " queued=" + (intents.Count > 0 && intents[0].Queued));
+
+        intents.Clear(); var leader = new Group(); controller.Selected.Add(leader);
+        int leaderHandle = NetHost.HandleOf(leader); NetCoop.NoteSquadOwner(leaderHandle, "p1");
+        NetOrders.IntentPrefix(controller, typeof(Controller).GetMethod("FollowWithSelected"), new object[] { leader });
+        check("Movement audit: a selected leader keeps its own orders when the remaining squads follow it",
+            intents.Count == 1 && intents[0].Kind == NetOrders.Follow && intents[0].Handle == handle
+                && intents[0].TargetHandle == leaderHandle && intents[0].Queued,
+            "sent=" + intents.Count);
     }
 
     private static void GroundReconciliation(Action<string, bool, string> check)

@@ -282,7 +282,7 @@ namespace IFZ.ModPack
             // A blocked/full queue can discard a submitted order inside GiveOrder.
             if (__state != null && ContainsOrder(GameBridge.Member(__instance, "OrdersQueue"), order))
                 NetPatches.TrackGroundOrder(__state, order);
-            if (_mirror > 0 || IsGuest() || _orderGroup == null) return;
+            if (_mirror > 0 || IsGuest() || _orderGroup == null || !OrderAccepted(__instance, order)) return;
             try { NotifyOrderGiven(_orderGroup.GetValue(__instance)); }
             catch (Exception e) { ModPackLog.VerboseInfo("native order observer: " + e.Message); }
         }
@@ -330,10 +330,11 @@ namespace IFZ.ModPack
             { Notify("目标的身份尚未同步，请稍后重试"); return false; }
             UnityEngine.Vector3 point = __args != null && __args.Length > 1
                 && __args[1] is UnityEngine.Vector3 ? (UnityEngine.Vector3)__args[1] : new UnityEngine.Vector3();
-            bool queued = Convert.ToBoolean(GameBridge.Member(GameBridge.Member(__instance,
+            bool queued = kind != Disband && Convert.ToBoolean(GameBridge.Member(GameBridge.Member(__instance,
                 "_gameKeysController"), "IsShifPressed") ?? false);
             foreach (object group in selected)
             {
+                if (kind == Follow && ReferenceEquals(group, target)) continue;
                 int handle = HandleOf == null ? 0 : HandleOf(group);
                 if (handle == 0) continue;
                 var intent = new Intent { Kind = kind, Handle = handle, TargetHandle = targetHandle,
@@ -439,7 +440,7 @@ namespace IFZ.ModPack
                         ? "ClickPosition" : "MoveToPosition");
                     if (point != null) point.SetValue(order, new UnityEngine.Vector3(intent.X, 0f, intent.Z));
                 }
-                return GiveNativeOrder(group, order, intent.Queued, false);
+                return GiveNativeOrder(group, order, intent.Queued, intent.Kind == Enter);
             }
             catch (Exception e) { return "小队操作失败：" + (e.InnerException ?? e).Message; }
         }
@@ -459,8 +460,17 @@ namespace IFZ.ModPack
             BeginMirror();
             try { give.Invoke(handler, values); }
             finally { EndMirror(); }
+            if (!OrderAccepted(handler, order)) return "小队当前无法接收指令，或指令队列已满";
             NotifyOrderGiven(group);
             return null;
+        }
+
+        private static bool OrderAccepted(object handler, object order)
+        {
+            // GiveOrder returns void and may silently dispose an order when blocked or full.
+            // Inspect after dispatch: the native callbacks can change the queue during the call.
+            object queue = GameBridge.Member(handler, "OrdersQueue");
+            return queue == null || ContainsOrder(queue, order);
         }
 
         private static void NotifyOrderGiven(object group)
