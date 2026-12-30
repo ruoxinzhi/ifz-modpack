@@ -34,7 +34,7 @@ namespace IFZ.ModPack
         /// <summary>允许下发的域名后缀。加新后缀＝必须发一次版，这是刻意的代价。</summary>
         public static readonly string[] AllowedDomains =
         {
-            "nodaroo.fun", "noblehost.cc", "tryaltare.ai",
+            "nodaroo.fun", "noblehost.cc",
             // Altara is temporarily offline; stale lists may still advertise it.
             "yqst.top",
         };

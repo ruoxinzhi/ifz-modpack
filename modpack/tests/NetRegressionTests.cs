@@ -116,9 +116,11 @@ internal static class NetRegressionTests
     {
         check("Network regression: retired Altara remains ignored from stale server lists",
             NetServers.Normalize("http://sg-sgp05.altare.global:26475") == null
+            && NetServers.Normalize("http://sg-sgp12.tryaltare.ai:26475") == null
             && !NetLobby.DefaultUrl.Contains("altare.global")
             && NetServers.ParseServers("{\"servers\":[\"http://host.noblehost.cc:30811\","
-                + "\"http://sg-sgp05.altare.global:26475\"]}").Count == 1,
+                + "\"http://sg-sgp05.altare.global:26475\","
+                + "\"http://sg-sgp12.tryaltare.ai:26475\"]}").Count == 1,
             "stale node lists must not send players back to the disabled host");
         RegressionLifecycle.OpenNetworkWork();
         SharedFrameAllocation(check);
