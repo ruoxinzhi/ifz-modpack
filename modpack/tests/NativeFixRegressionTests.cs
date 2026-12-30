@@ -739,7 +739,7 @@ namespace Cameras
 {
     public sealed class GameCamera
     {
-        public static GameCamera Active { get; } = new GameCamera();
+        public static GameCamera Active = new GameCamera();
         public Fog VolumetricFogPosT { get; } = new Fog();
         public sealed class Fog { public bool enabled = true; }
     }

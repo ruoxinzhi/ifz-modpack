@@ -41,6 +41,7 @@ namespace IFZ.ModPack
         private const string RetryAction = "headquarters-retry";
         private static bool _basesDirty;
         private static object _fogController;
+        private static bool? _fogVolumeHidden;
         private static bool _presentationCaptured, _fogEnabled, _labelsEnabled;
 
         public static bool Selecting { get { return (IsGuest() || IsHost()) && _selecting; } }
@@ -599,7 +600,7 @@ namespace IFZ.ModPack
                 TryCall(Read(_controller, "_hqSelectionCanvas"), "Clear");
                 TryCall(Read(_controller, "_gameplayUiManager"), "UnblockElements");
                 TryCall(Read(_controller, "_gameplayUiManager"), "TryToShowElements");
-                SetKeyboard(_controller, "GameInput.GameKeysController");
+                SetKeyboard(_controller, "Controllers.GameKeysController");
                 Type cursor = ReflectionUtil.FindType("GameInput.CursorsManager");
                 MethodInfo select = cursor == null ? null : cursor.GetMethod("SelectDefaultCursor");
                 if (select != null)
@@ -621,10 +622,12 @@ namespace IFZ.ModPack
         private static void CapturePresentation()
         {
             Type camera = ReflectionUtil.FindType("Cameras.GameCamera");
-            PropertyInfo active = camera == null ? null : camera.GetProperty("Active");
-            _fogController = GameBridge.Member(active == null ? null : active.GetValue(null, null), "VolumetricFogPosT");
+            object active = RefCache.Field(camera, "Active", false)?.GetValue(null);
+            _fogController = GameBridge.Member(active, "VolumetricFogPosT");
             object enabled = GameBridge.Member(_fogController, "enabled");
             _fogEnabled = enabled == null || Convert.ToBoolean(enabled);
+            // Newer builds also hide a separate fog volume during HQ selection.
+            _fogVolumeHidden = GameBridge.Member(Read(_controller, "_fogOfWarVolume"), "_hidden") as bool?;
             _labelsEnabled = false;
             object layers = Read(_controller, "_viewLayersController");
             if (layers != null)
@@ -651,6 +654,8 @@ namespace IFZ.ModPack
                     FieldInfo field = _fogController.GetType().GetField("enabled");
                     if (field != null) field.SetValue(_fogController, _fogEnabled);
                 }
+                if (_fogVolumeHidden.HasValue)
+                    TryCall(Read(_controller, "_fogOfWarVolume"), "SetHidden", _fogVolumeHidden.Value);
                 object layers = Read(_controller, "_viewLayersController");
                 MethodInfo method = layers == null ? null : layers.GetType().GetMethod("SetGroupLayerStatus");
                 if (method != null)
@@ -666,10 +671,15 @@ namespace IFZ.ModPack
             finally { _presentationCaptured = false; _fogController = null; }
         }
 
-        private static void TryCall(object target, string name)
+        private static void TryCall(object target, string name, params object[] args)
         {
             MethodInfo method = target == null ? null : target.GetType().GetMethod(name, Instance);
-            if (method != null) method.Invoke(target, null);
+            if (method == null) return;
+            // UnpauseGameplay gained an optional playPauseSound argument in 0.26.12.15.
+            ParameterInfo[] parameters = method.GetParameters();
+            if (args.Length == 0 && parameters.Length == 1 && parameters[0].HasDefaultValue)
+                args = new[] { parameters[0].DefaultValue };
+            method.Invoke(target, args);
         }
         private static void WriteOptional(object target, string name, object value)
         {

@@ -22,16 +22,29 @@ internal static class FullAuditHqClaimRecoveryRegressionTests
     }
     private const BindingFlags Hidden = BindingFlags.Static | BindingFlags.NonPublic;
 
-    private sealed class PauseController
+    private abstract class PauseController
     {
         public int PopupUnpauses, GameplayUnpauses;
         public void UnpausePopup() { PopupUnpauses++; }
+    }
+    private sealed class PreviousPause : PauseController
+    {
         public void UnpauseGameplay() { GameplayUnpauses++; }
+    }
+    private sealed class CurrentPause : PauseController
+    {
+        public void UnpauseGameplay(bool playPauseSound = true) { GameplayUnpauses++; }
+    }
+    private sealed class FogVolume
+    {
+        private bool _hidden;
+        public bool Hidden => _hidden;
+        public void SetHidden(bool hidden) { _hidden = hidden; }
     }
 
     private sealed class TimeSpeedSetter
     {
-        public readonly PauseController PauseController = new PauseController();
+        public PauseController PauseController = new CurrentPause();
         public int TimeUnlocks;
         public void UnblockTimeChanging() { TimeUnlocks++; }
     }
@@ -87,6 +100,7 @@ internal static class FullAuditHqClaimRecoveryRegressionTests
         public float _currPartialValue = .65f;
         public readonly BuildingsController _buildingsController = new BuildingsController();
         public readonly TimeSpeedSetter _timeSpeedSetter = new TimeSpeedSetter();
+        public FogVolume _fogOfWarVolume = new FogVolume();
         public readonly GameplayUiManager _gameplayUiManager = new GameplayUiManager();
         public readonly KeyboardControllersManager _keyboardControllersManager = new KeyboardControllersManager();
         public readonly SelectionCanvas _hqSelectionCanvas = new SelectionCanvas();
@@ -95,7 +109,12 @@ internal static class FullAuditHqClaimRecoveryRegressionTests
         public bool IsSelecting { get; private set; }
         public bool IsShowPopup { get; private set; }
         public int Prepared, Started, Confirmed, Denied, VisualsCleared;
-        public void HandleOnMapGenerated(object unused) { Prepared++; }
+        public void HandleOnMapGenerated(object unused)
+        {
+            Prepared++;
+            Cameras.GameCamera.Active.VolumetricFogPosT.enabled = false;
+            _fogOfWarVolume?.SetHidden(true);
+        }
         public void HandleGameStarted(object unused) { Started++; IsSelecting = true; }
         public bool CanBeHorizontallyAdapted(object building) { return false; }
         public void OnSelectionConfirmed() { Confirmed++; IsSelecting = IsShowPopup = false; }
@@ -113,6 +132,7 @@ internal static class FullAuditHqClaimRecoveryRegressionTests
         private readonly Func<object, float, bool, ushort> _oldClaim = NetHeadquarters.SendClaim;
         private readonly List<NetBases.SaveData> _oldBases = NetBases.Export();
         private readonly float _oldTime = UnityEngine.Time.unscaledTime;
+        private readonly bool _oldFog = Cameras.GameCamera.Active.VolumetricFogPosT.enabled;
         private readonly Dictionary<string, Type> _typeCache;
         private readonly Dictionary<string, Type> _oldTypes;
         private readonly object _oldAssemblyCount;
@@ -129,7 +149,8 @@ internal static class FullAuditHqClaimRecoveryRegressionTests
             _oldTypes = new Dictionary<string, Type>(_typeCache);
             _oldAssemblyCount = typeof(ReflectionUtil).GetField("_assemblyCount", Hidden).GetValue(null);
             typeof(ReflectionUtil).GetField("_assemblyCount", Hidden).SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
-            _typeCache["GameInput.GameKeysController"] = typeof(GameKeysController);
+            _typeCache["Controllers.GameKeysController"] = typeof(GameKeysController);
+            _typeCache["Cameras.GameCamera"] = typeof(Cameras.GameCamera);
             _typeCache["GameInput.CursorsManager"] = typeof(CursorsManager);
             _typeCache["Controllers.HqSelectionKeyboardController"] = typeof(SelectionKeysController);
             foreach (string name in new[] { "_popup", "_settingsType", "_bindRetryAt", "_bindFailures" })
@@ -173,6 +194,7 @@ internal static class FullAuditHqClaimRecoveryRegressionTests
         public void Dispose()
         {
             NetHeadquarters.Reset(); NetBases.Import(_oldBases);
+            Cameras.GameCamera.Active.VolumetricFogPosT.enabled = _oldFog;
             NetHeadquarters.GuestMode = _oldGuest; NetHeadquarters.HostMode = _oldHost;
             NetHeadquarters.MySeat = _oldSeat; NetHeadquarters.SendClaim = _oldClaim;
             UnityEngine.Time.unscaledTime = _oldTime;
@@ -200,6 +222,7 @@ internal static class FullAuditHqClaimRecoveryRegressionTests
         RejectionDuplicateAndRetry(check);
         StaleAckCannotTouchNewRequest(check);
         SceneResetRejectsLateAck(check);
+        CancelPresentation(check);
     }
 
     private static void SuccessfulRosterBeforeAck(Action<string, bool, string> check)
@@ -453,6 +476,36 @@ internal static class FullAuditHqClaimRecoveryRegressionTests
                     && f.Picker._timeSpeedSetter.PauseController.GameplayUnpauses > 0
                     && f.Picker._keyboardControllersManager.Current == typeof(GameKeysController)
                     && f.Picker.Confirmed == 0, State(f, request));
+        }
+    }
+
+    private static void CancelPresentation(Action<string, bool, string> check)
+    {
+        foreach (string build in new[] { "legacy", "current", "current with fog already hidden" })
+        using (var f = new Fixture())
+        {
+            bool hidden = build.EndsWith("already hidden", StringComparison.Ordinal);
+            var picker = f.Picker;
+            if (build == "legacy")
+            {
+                picker._timeSpeedSetter.PauseController = new PreviousPause();
+                picker._fogOfWarVolume = null;
+            }
+            else picker._fogOfWarVolume.SetHidden(hidden);
+            Cameras.GameCamera.Active.VolumetricFogPosT.enabled = !hidden;
+            ushort request = f.BeginClaim("hq-cancel-presentation");
+            bool selecting = picker._keyboardControllersManager.Current == typeof(SelectionKeysController)
+                && !Cameras.GameCamera.Active.VolumetricFogPosT.enabled;
+            NetHeadquarters.Reset();
+            check("HQ claim: cancelling restores keyboard and both fog states on " + build,
+                selecting && picker._keyboardControllersManager.Current == typeof(GameKeysController)
+                && picker._timeSpeedSetter.PauseController.GameplayUnpauses == 1
+                && picker._gameplayUiManager.Shows == 1 && !picker.FogAlive
+                && Cameras.GameCamera.Active.VolumetricFogPosT.enabled == !hidden
+                && (picker._fogOfWarVolume == null || picker._fogOfWarVolume.Hidden == hidden),
+                State(f, request) + " unpause=" + picker._timeSpeedSetter.PauseController.GameplayUnpauses
+                + " keyboard=" + picker._keyboardControllersManager.Current
+                + " fog=" + Cameras.GameCamera.Active.VolumetricFogPosT.enabled + " volumeHidden=" + picker._fogOfWarVolume?.Hidden);
         }
     }
 
