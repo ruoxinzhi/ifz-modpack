@@ -18,7 +18,19 @@ internal static class FullAuditVehicleRepairRegressionTests
         public void SetHp(float hp) { Hp = hp; OnHealthUpdated?.Invoke(); }
     }
     private sealed class Group
-    { public string Id = "vehicle-group"; public SeatHandler VehicleHandler; public readonly Orders OrdersHandlers = new Orders(); }
+    { public string Id = "vehicle-group"; public SeatHandler VehicleHandler; public readonly Orders OrdersHandlers = new Orders(); public readonly GroupMovement Movement = new GroupMovement(); }
+    private sealed class GroupMovement
+    {
+        public Vector3 Position;
+        public void UpdateGroupPosition(Vector3 position) { Position = position; }
+    }
+    private sealed class NativeMovement
+    {
+        public Vector3 Position;
+        public int Writes;
+        // Movement.CustomUpdate normally copies this into the transform. Guests skip that simulation.
+        public void SetPosition(Vector3 position, bool updateOnExpedition) { Position = position; Writes++; }
+    }
     private sealed class Orders
     { public Group _group; public object LastOrder; public bool Clear, CheckLoop; public void GiveOrder(object order, bool clearOrders, bool overrideClearByShifting, bool checkLoop) { LastOrder = order; Clear = clearOrders; CheckLoop = checkLoop; } }
     private sealed class Person { public string Id; public int NativeUnassigns; }
@@ -87,9 +99,9 @@ internal static class FullAuditVehicleRepairRegressionTests
         public NativeController(List<object> vehicles) { Vehicles = vehicles; _vehicleFactory = new NativeFactory(); }
         public void AddVehicle(Vehicle vehicle) { Vehicles.Add(vehicle); }
         public void SetInfoToLoadedVehicle(Vehicle vehicle, NativeVehicleSnapshot snapshot)
-        { Loads++; vehicle.Health.SetHp(snapshot.Hp); vehicle.transform.position = snapshot.MapObject.Position; vehicle.transform.localScale = snapshot.MapObject.Scale; vehicle.Trunk.LoadResources(snapshot.ResourcesInTrunk); }
+        { Loads++; vehicle.Health.SetHp(snapshot.Hp); vehicle.Trunk.LoadResources(snapshot.ResourcesInTrunk); }
         public void SetInfoToLoadedVehicle(Vehicle vehicle, CurrentNativeVehicleSnapshot snapshot)
-        { Loads++; vehicle.Health.SetHp(snapshot.Hp); vehicle.transform.position = snapshot.MapObject.Position; vehicle.transform.localScale = snapshot.MapObject.Scale; vehicle.Trunk.LoadResources(snapshot.ResourcesInTrunk); }
+        { Loads++; vehicle.Health.SetHp(snapshot.Hp); vehicle.Trunk.LoadResources(snapshot.ResourcesInTrunk); }
         private void OnPriorityChange(PrioritySignal signal) { PriorityChanges++; signal.WorkBase.Priority = signal.NewPriority; }
     }
     private sealed class NativeFactory
@@ -108,7 +120,8 @@ internal static class FullAuditVehicleRepairRegressionTests
         public readonly Container Trunk = new Container(); public int Destroyed;
         private Purse _stockroomsController = new Purse { Owner = "p0" };
         public string Payer { get { return _stockroomsController.Owner; } }
-        public Vector3 Position { get { return transform.position; } }
+        public NativeMovement Movement;
+        public Vector3 Position { get { return Movement == null ? transform.position : Movement.Position; } }
         public void AssignOwner(Group owner) { Owner = owner; if (OnOwnerChanged != null) OnOwnerChanged(owner); }
         public void InitRepairWork(bool shown)
         { Starts++; if (SkipStart) return; if (ThrowStart) throw new InvalidOperationException("native repair refusal"); RepairWork = new Work(this); VehicleState = "InRepair"; if (ThrowAfterStart) throw new InvalidOperationException("native repair presentation failure"); }
@@ -379,14 +392,16 @@ internal static class FullAuditVehicleRepairRegressionTests
             check("Vehicle repair: baseline carries start and end markers around each native vehicle",
                 baselineEncoded && messages.Count == vehicles.Count + 2 && ((NetMessage)messages[0]).Payload[0] == 0
                     && ((NetMessage)messages[messages.Count-1]).Payload[0] == 2, "messages=" + messages.Count);
-            var guestVehicle = new Vehicle { Id = vehicle.Id, Health = new Health { Hp = 9f } };
+            var guestVehicle = new Vehicle { Id = vehicle.Id, Health = new Health { Hp = 9f }, Movement = new NativeMovement() };
             vehicles.Clear(); vehicles.Add(guestVehicle); Set("GuestMode", (Func<bool>)(() => true));
             assemblyCount.SetValue(null, AppDomain.CurrentDomain.GetAssemblies().Length);
             types["VehicleSerialized"] = typeof(NativeVehicleSnapshot); types["Controllers.VehiclesController"] = typeof(NativeController); types["Gameplay.GameResources.ResourceID"] = typeof(ResourceID);
+            Call("Receive", messages[0]);
             if (hostState != null) Call("Receive", hostState);
+            Call("Receive", messages[messages.Count - 1]);
             check("Vehicle repair: guest rebuilds native repair progress and owner from the host baseline",
                 guestVehicle.RepairWork != null && guestVehicle.Health.Hp == vehicle.Health.Hp
-                    && guestVehicle.transform.position.x == 12f && guestVehicle.transform.position.z == 30f
+                    && guestVehicle.Position.x == 12f && guestVehicle.transform.position.x == 12f && guestVehicle.transform.position.z == 30f
                     && guestVehicle.transform.localScale.x == 2f && guestVehicle.transform.localScale.z == 4f
                     && Equals(Call("OwnerOf", guestVehicle), "p1"),
                 "work=" + (guestVehicle.RepairWork != null) + " hp=" + guestVehicle.Health.Hp
@@ -395,6 +410,7 @@ internal static class FullAuditVehicleRepairRegressionTests
             int loads = controller.Loads; bool rejected = false;
             if (hostState != null) try { byte[] bad = new byte[hostState.Payload.Length-1]; Array.Copy(hostState.Payload, bad, bad.Length); Call("Receive", new NetMessage(hostState.Type, bad)); } catch (TargetInvocationException) { rejected = true; }
             check("Vehicle repair: truncated state is rejected before any native vehicle mutation", rejected && controller.Loads == loads, "rejected=" + rejected + " loads=" + controller.Loads);
+            CheckGuestMotion(check, guestVehicle, hostState);
             Set("GuestMode", (Func<bool>)(() => false)); vehicles.Clear(); vehicles.Add(new Tanker { Id = "native-derived-cistern" });
             bool subtype = true; int subtypeMessages = 0;
             try { foreach (object message in (IEnumerable)Call("BaselineStream")) if (message != null) subtypeMessages++; } catch (Exception) { subtype = false; }
@@ -422,6 +438,43 @@ internal static class FullAuditVehicleRepairRegressionTests
         }
     }
     private static readonly List<object> Captured = new List<object>();
+    private static void CheckGuestMotion(Action<string, bool, string> check, Vehicle replica, NetMessage state)
+    {
+        float now = Time.unscaledTime;
+        try
+        {
+            var movement = replica.Movement;
+            movement.Position = replica.transform.position = new Vector3(112, 2, 30);
+            Call("Receive", state);
+            bool snapped = replica.Position.x == 12 && replica.transform.position.x == 12;
+            Time.unscaledTime += .125f; Call("Tick");
+            check("Vehicle repair: large corrections never rewind the model or native position on the next tick",
+                snapped && replica.Position.x == 12 && replica.transform.position.x == 12,
+                "native=" + replica.Position.x + " visible=" + replica.transform.position.x);
+            movement.Position = replica.transform.position = new Vector3(4, 2, 30);
+            Call("Receive", state);
+            Time.unscaledTime += .125f; Call("Tick");
+            check("Vehicle repair: short moves interpolate the visible model with native simulation disabled",
+                replica.Position.x == 8 && replica.transform.position.x == 8, "native=" + replica.Position.x + " visible=" + replica.transform.position.x);
+            Time.unscaledTime += .125f; Call("Tick");
+            int writes = movement.Writes;
+            Call("Receive", state);
+            for (int i = 0; i < 60; i++) { Time.unscaledTime += .02f; Call("Tick"); }
+            check("Vehicle repair: parked vehicles settle exactly and then stop receiving per-frame native movement calls",
+                replica.Position.x == 12 && replica.transform.position.x == 12 && movement.Writes == writes,
+                "redundant writes=" + (movement.Writes - writes));
+            var group = new Group(); replica.Owner = group;
+            replica.IsWaiting = false; Call("Move", replica, new Vector3(25, 0, 0));
+            replica.IsWaiting = true; Call("Move", replica, new Vector3(30, 0, 0));
+            check("Vehicle repair: the seated squad follows motion but a dismounted squad is not teleported to its waiting vehicle",
+                group.Movement.Position.x == 25 && replica.Position.x == 30, "group=" + group.Movement.Position.x);
+            replica.Owner = null;
+            Call("HideForVision", replica.Id);
+            check("Vehicle repair: a settled vehicle can still be removed when it leaves guest vision",
+                replica.Destroyed == 1 && replica.RepairWork == null && Call("OwnerOf", replica) == null, "destroyed=" + replica.Destroyed);
+        }
+        finally { Time.unscaledTime = now; }
+    }
     private static void RunLifecycle(Action<string, bool, string> check, IDictionary types, IDictionary instances, IDictionary timestamps, FieldInfo assemblyCount, NativeController controller, List<object> vehicles, Group group)
     {
         FieldInfo bound = typeof(NetUnits).GetField("_bound", Static); object oldBound = bound.GetValue(null);

@@ -829,11 +829,14 @@ namespace IFZ.ModPack
                 InvokeOptional(GameBridge.Member(vehicle, "Trunk"), "Clear");
                 Invoke(controller, "SetInfoToLoadedVehicle", vehicle, native);
                 object nativeMap = GameBridge.Member(native, "MapObject"), nativeRotation = GameBridge.Member(nativeMap, "Rotation");
-                if (nativeRotation is Vector3)
+                Transform transform = GameBridge.Member(vehicle, "transform") as Transform;
+                if (transform != null)
                 {
-                    Vector3 angles = (Vector3)nativeRotation; object transform = GameBridge.Member(vehicle, "transform");
-                    if (transform != null)
+                    object scale = GameBridge.Member(nativeMap, "Scale");
+                    if (scale is Vector3) transform.localScale = (Vector3)scale;
+                    if (nativeRotation is Vector3)
                     {
+                        Vector3 angles = (Vector3)nativeRotation;
                         PropertyInfo rotation = transform.GetType().GetProperty("localRotation", Instance) ?? Property(transform, "rotation");
                         rotation.SetValue(transform, Quaternion.Euler(angles.x, angles.y, angles.z), null);
                     }
@@ -855,12 +858,19 @@ namespace IFZ.ModPack
                     Jobs[state.Key] = new Job { Work = new WeakReference(work), Generation = w.Generation, State = w };
                     Invoke(work, "SetProgress", w.Progress, false); Invoke(work, "UpdateDispatcher"); Invoke(work, "ForceResourcesUpdate"); RefreshPanels(work);
                 }
-                object mapObject = GameBridge.Member(native, "MapObject"); object pos = GameBridge.Member(mapObject, "Position");
+                object pos = GameBridge.Member(nativeMap, "Position");
                 if (pos is Vector3)
                 {
                     Vector3 from = Position(vehicle), to = (Vector3)pos;
-                    Motions[state.Key] = new Motion { Vehicle = new WeakReference(vehicle), From = from, To = to, At = Time.unscaledTime };
-                    if (Math.Abs(from.x - to.x) + Math.Abs(from.z - to.z) > 60f) Move(vehicle, to);
+                    Motion current;
+                    if (_receivingBaseline || Math.Abs(from.x - to.x) + Math.Abs(from.z - to.z) > 60f)
+                    {
+                        Motions.Remove(state.Key);
+                        Move(vehicle, to);
+                    }
+                    else if (from.Equals(to)) Motions.Remove(state.Key);
+                    else if (!Motions.TryGetValue(state.Key, out current) || !ReferenceEquals(current.Vehicle.Target, vehicle) || !current.To.Equals(to))
+                        Motions[state.Key] = new Motion { Vehicle = new WeakReference(vehicle), From = from, To = to, At = Time.unscaledTime };
                 }
                 return complete;
             }
@@ -911,14 +921,25 @@ namespace IFZ.ModPack
             if (!Enabled()) return;
             if (Guest())
             {
-                var retired = new List<string>();
+                List<string> retired = null;
                 foreach (var pair in Motions)
                 {
-                    object vehicle = pair.Value.Vehicle.Target; if (!GameBridge.Alive(vehicle)) { retired.Add(pair.Key); continue; }
-                    Motion m = pair.Value; float f = Math.Min(1f, Math.Max(0f, (Time.unscaledTime - m.At) / .25f));
-                    Move(vehicle, new Vector3(m.From.x + (m.To.x - m.From.x) * f, m.From.y + (m.To.y - m.From.y) * f, m.From.z + (m.To.z - m.From.z) * f));
+                    Motion m = pair.Value; object vehicle = m.Vehicle.Target;
+                    if (GameBridge.Alive(vehicle))
+                    {
+                        float f = (Time.unscaledTime - m.At) / .25f;
+                        if (f >= 0f && f < 1f)
+                        {
+                            if (f > 0f) Move(vehicle, new Vector3(m.From.x + (m.To.x - m.From.x) * f, m.From.y + (m.To.y - m.From.y) * f, m.From.z + (m.To.z - m.From.z) * f));
+                            continue;
+                        }
+                        Move(vehicle, m.To);
+                    }
+                    if (retired == null) retired = new List<string>();
+                    retired.Add(pair.Key);
                 }
-                foreach (string key in retired) Motions.Remove(key);
+                if (retired != null) foreach (string key in retired) Motions.Remove(key);
+                if (Pending.Count == 0) return;
                 var pending = new List<string>(Pending.Keys);
                 if (_pendingCursor >= pending.Count) _pendingCursor = 0;
                 int pendingBudget = Math.Min(16, pending.Count);
@@ -1017,8 +1038,12 @@ namespace IFZ.ModPack
         {
             object movement = GameBridge.Member(vehicle, "Movement"); MethodInfo set = Method(movement, "SetPosition", 2);
             if (set != null) set.Invoke(movement, new object[] { position, true });
-            else { object transform = GameBridge.Member(vehicle, "transform"); if (transform != null) Property(transform, "position").SetValue(transform, position, null); }
-            object group = GameBridge.Member(vehicle, "Owner"); if (group != null) InvokeOptional(GameBridge.Member(group, "Movement"), "UpdateGroupPosition", position);
+            // SetPosition only changes Movement._position. The guest suppresses Vehicle.CustomUpdate,
+            // which normally copies that position to the model and moves the seated group.
+            Transform transform = GameBridge.Member(vehicle, "transform") as Transform;
+            if (transform != null) transform.position = position;
+            object group = GameBridge.Member(vehicle, "Owner");
+            if (group != null && !Flag(vehicle, "IsWaiting")) InvokeOptional(GameBridge.Member(group, "Movement"), "UpdateGroupPosition", position);
         }
         private static MethodInfo Method(object target, string name, int count)
         { return target == null ? null : GameBridge.Method(target.GetType(), name, count); }
