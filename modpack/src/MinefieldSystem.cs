@@ -153,6 +153,7 @@ namespace IFZ.ModPack
 
         private static Type _groupType, _healthType, _enemyReasonType;
         private static PropertyInfo _groupsProp, _charactersProp, _positionProp, _healthProp, _hpProp;
+        private static Func<object, Vector3> _characterPosition;
         private static MethodInfo _isEmpty, _subtractHp, _getAffiliation;
         private static PropertyInfo _affiliationProp;
         private static object _playerFraction;
@@ -160,10 +161,19 @@ namespace IFZ.ModPack
         private static object _enemyReason;
         private static object _explosionsController, _applierInstance;
         private static Type _settingsType;
-        private static MethodInfo _createExplosion, _invokeExplosions;
+        private static MethodInfo _createExplosion;
         private static FieldInfo _fDelay, _fDuration, _fRadius, _fDamage;
         private static bool _warnedVfx;
         private static float _nextTick;
+
+        private struct Candidate
+        {
+            public object Character;
+            public Vector3 Position;
+        }
+        private static readonly List<Candidate> Scan = new List<Candidate>();
+        private static readonly HashSet<object> Scanned = new HashSet<object>();
+        private static bool _scanning;
 
         public static bool Applied { get; private set; }
         public static bool VfxBound { get; private set; }
@@ -221,6 +231,16 @@ namespace IFZ.ModPack
 
             // 角色血量：Character 的 Health 属性，方法参数用 4 参重载（后两个可选）。
             Type characterType = _charactersProp.PropertyType.GetGenericArguments()[0];
+            PropertyInfo position = characterType.GetProperty("Position", BindingFlags.Public | BindingFlags.Instance);
+            if (position != null)
+            {
+                try
+                {
+                    typeof(MinefieldPatches).GetMethod(nameof(BindPosition), BindingFlags.Static | BindingFlags.NonPublic)
+                        .MakeGenericMethod(characterType).Invoke(null, new object[] { position });
+                }
+                catch (Exception) { _characterPosition = ch => (Vector3)position.GetValue(ch, null); }
+            }
             _healthProp = characterType.GetProperty("Health", BindingFlags.Public | BindingFlags.Instance);
             _healthType = _healthProp == null ? null : _healthProp.PropertyType;
             if (_healthType == null)
@@ -245,7 +265,7 @@ namespace IFZ.ModPack
             }
 
             BindVfx();
-            MinefieldControl.EnemiesInRadius = GroupsNear;
+            MinefieldControl.EnemiesInRadius = EnemiesNear;
             MinefieldControl.Detonate = DetonateAt;
             MinefieldControl.Consume = delegate (float amount)
             {
@@ -254,6 +274,12 @@ namespace IFZ.ModPack
             Applied = true;
             ModPackLog.Info("minefield armed | vfx=" + VfxBound + " cost=" + MinefieldControl.CostAmmo + " ammo");
             return 1;
+        }
+
+        private static void BindPosition<T>(PropertyInfo position) where T : class
+        {
+            var read = (Func<T, Vector3>)position.GetGetMethod().CreateDelegate(typeof(Func<T, Vector3>));
+            _characterPosition = ch => read((T)ch);
         }
 
         /// <summary>原生爆炸只负责表现：damage=0、radius≈0，伤害由本类结算，避免双扣。</summary>
@@ -272,12 +298,9 @@ namespace IFZ.ModPack
 
                 _explosionsController = GameBridge.ResolveType(controllerType);
                 _applierInstance = Activator.CreateInstance(applierType);
-                foreach (MethodInfo m in controllerType.GetMethods(BindingFlags.Public | BindingFlags.Instance))
-                {
-                    if (m.Name == "CreateExplosion") { _createExplosion = m; break; }
-                    if (m.Name == "InvokeExplosions") _invokeExplosions = m;
-                }
-                if (_createExplosion == null || _invokeExplosions == null) return;
+                _createExplosion = controllerType.GetMethod("CreateExplosion", BindingFlags.Public | BindingFlags.Instance,
+                    null, new[] { typeof(Vector3), _settingsType, applierType, typeof(bool) }, null);
+                if (_createExplosion == null) return;
                 _fDelay = _settingsType.GetField("delay");
                 _fDuration = _settingsType.GetField("duration");
                 _fRadius = _settingsType.GetField("radius");
@@ -293,12 +316,24 @@ namespace IFZ.ModPack
 
         public static void Tick()
         {
-            if (!Applied) return;
-            if (GameBridge.Paused) return;
+            if (!Applied || MinefieldControl.Mines.Count == 0 || GameBridge.Paused) return;
             float now = GameBridge.Now;
             if (now < _nextTick) return;
             _nextTick = now + TickSeconds;
-            int blown = MinefieldControl.Tick(now, GameBridge.Paused);
+            bool armed = false;
+            foreach (Mine mine in MinefieldControl.Mines)
+                if (now >= mine.ArmedAt) { armed = true; break; }
+            if (!armed) return;
+            int blown;
+            try
+            {
+                // A single scan feeds all armed mines. Health is checked separately for
+                // each mine because the preceding blast can kill or retire a character.
+                ScanEnemies();
+                _scanning = true;
+                blown = MinefieldControl.Tick(now);
+            }
+            finally { _scanning = false; ClearScan(); }
             if (blown > 0)
             {
                 ModPackHud.SetStatus("地雷响了 · 累计炸倒 " + MinefieldControl.Kills, 4f);
@@ -307,26 +342,59 @@ namespace IFZ.ModPack
             }
         }
 
-        private static List<object> GroupsNear(Vector3 center, float radius)
+        private static void ClearScan()
+        {
+            Scan.Clear();
+            Scanned.Clear();
+        }
+
+        private static void ScanEnemies()
+        {
+            object controller = GameBridge.Resolve("Gameplay.Units.Enemy.GroupsController");
+            if (controller == null) return;
+            IEnumerable groups = _groupsProp.GetValue(controller, null) as IEnumerable;
+            if (groups == null) return;
+            foreach (object g in groups)
+            {
+                if (!GameBridge.Alive(g) || !IsHostileToPlayer(g)) continue;
+                if (_isEmpty != null && (bool)_isEmpty.Invoke(g, null)) continue;
+                IEnumerable characters = _charactersProp.GetValue(g, null) as IEnumerable;
+                if (characters == null) continue;
+                // Character.Position is Movement.Position and can differ from Group.Position.
+                // Groups without individual coordinates retain the group position.
+                Vector3 groupPosition = _characterPosition == null
+                    ? (Vector3)_positionProp.GetValue(g, null) : Vector3.zero;
+                foreach (object ch in characters)
+                {
+                    if (!GameBridge.Alive(ch) || !Scanned.Add(ch)) continue;
+                    Vector3 position;
+                    try { position = _characterPosition == null ? groupPosition : _characterPosition(ch); }
+                    catch (Exception) { continue; }
+                    Scan.Add(new Candidate { Character = ch, Position = position });
+                }
+            }
+        }
+
+        private static List<object> EnemiesNear(Vector3 center, float radius)
         {
             var found = new List<object>();
             try
             {
-                object controller = GameBridge.Resolve("Gameplay.Units.Enemy.GroupsController");
-                if (controller == null) return found;
-                IEnumerable groups = _groupsProp.GetValue(controller, null) as IEnumerable;
-                if (groups == null) return found;
-                foreach (object g in groups)
+                if (!_scanning) ScanEnemies();
+                foreach (var candidate in Scan)
                 {
-                    if (g == null) continue;
-                    if (!IsHostileToPlayer(g)) continue;
-                    if (_isEmpty != null && (bool)_isEmpty.Invoke(g, null)) continue;
-                    Vector3 p = (Vector3)_positionProp.GetValue(g, null);
-                    if (Vector3.Distance(p, center) <= radius) found.Add(g);
+                    Vector3 p = candidate.Position;
+                    float x = p.x - center.x, y = p.y - center.y, z = p.z - center.z;
+                    if (!(x * x + y * y + z * z <= radius * radius)) continue;
+                    object ch = candidate.Character;
+                    if (!GameBridge.Alive(ch)) continue;
+                    object health = _healthProp.GetValue(ch, null);
+                    if (health != null && (_hpProp == null || Convert.ToSingle(_hpProp.GetValue(health, null)) > 0f))
+                        found.Add(ch);
                 }
+                return found;
             }
-            catch (Exception) { }
-            return found;
+            finally { if (!_scanning) ClearScan(); }
         }
 
         private static bool IsHostileToPlayer(object group)
@@ -344,20 +412,8 @@ namespace IFZ.ModPack
         private static int DetonateAt(Mine mine)
         {
             PlayExplosion(mine.Pos);
-            List<object> groups = GroupsNear(mine.Pos, mine.Radius);
-            var targets = new List<object>();
-            var seen = new HashSet<object>();
-            for (int i = 0; i < groups.Count; i++)
-            {
-                IEnumerable characters;
-                try { characters = _charactersProp.GetValue(groups[i], null) as IEnumerable; }
-                catch (Exception) { continue; }
-                if (characters == null) continue;
-                foreach (object ch in characters)
-                    if (ch != null && seen.Add(ch)) targets.Add(ch);
-            }
-
             // Native OnDeath removes people and empty groups synchronously. Freeze all victims first.
+            List<object> targets = EnemiesNear(mine.Pos, mine.Radius);
             int kills = 0;
             foreach (object ch in targets)
             {
@@ -390,7 +446,7 @@ namespace IFZ.ModPack
                 if (_fDamage != null) _fDamage.SetValue(settings, 0f);
                 _createExplosion.Invoke(_explosionsController, new object[] {
                     pos, settings, _applierInstance, false });
-                _invokeExplosions.Invoke(_explosionsController, null);
+                // GameManager.LateUpdate drains the shared queue after its scene/load checks.
             }
             catch (Exception e)
             {
@@ -416,6 +472,7 @@ namespace IFZ.ModPack
             _nextTick = 0f;
             _groupsProp = null;
             _positionProp = null;
+            _characterPosition = null;
             _isEmpty = null;
             _affiliationProp = null;
             _getAffiliation = null;
@@ -428,7 +485,6 @@ namespace IFZ.ModPack
             _explosionsController = null;
             _applierInstance = null;
             _createExplosion = null;
-            _invokeExplosions = null;
             MinefieldControl.EnemiesInRadius = null;
             MinefieldControl.Detonate = null;
             MinefieldControl.Consume = null;

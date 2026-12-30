@@ -56,6 +56,7 @@ internal static class CombatIndependenceRegressionTests
             CombatPatches.RemoveAll();
             UnityEngine.Random.Value = previousRoll;
         }
+        Gameplay137RegressionTests.Run(check);
     }
 
     private static void LargeBattle(Action<string, bool, string> check)
