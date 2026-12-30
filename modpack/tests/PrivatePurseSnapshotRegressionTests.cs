@@ -146,6 +146,39 @@ internal static class PrivatePurseSnapshotRegressionTests
             bool insufficientSpend = !NetTreasury.TrySpend("res_food_rations", 50f);
             NetCoop.Exit();
 
+            physical.Seed(ResourceID.res_cans, -1f);
+            virtualResources.Seed(ResourceID.res_ammo, float.PositiveInfinity);
+            string failure = null;
+            JObject normalized = null;
+            try { normalized = JObject.Parse(NetCoop.CaptureSaveSnapshot()); }
+            catch (InvalidDataException error) { failure = error.Message; }
+            check("Private purse snapshot: a complete room save normalizes invalid native readings in both stores",
+                normalized != null && (float)normalized["Purses"]["p1"]["res_cans"] == 0f
+                    && (float)normalized["PurseStates"]["p1"]["Resources"]["res_cans"] == 0f
+                    && (float)normalized["PurseStates"]["p1"]["VirtualResources"]["res_ammo"] == 0f
+                    && (float)normalized["PurseStates"]["p1"]["Resources"]["res_food_rations"] == 40f
+                    && (float)normalized["PurseStates"]["p1"]["VirtualResources"]["virt_corpse"] == 6f
+                    && physical.GetResourceQuantity(ResourceID.res_cans) == -1f,
+                failure ?? "the legacy and detailed snapshots must agree without modifying live resources");
+            physical.Seed(ResourceID.res_cans, 0f);
+            virtualResources.Seed(ResourceID.res_ammo, 0f);
+
+            physical.Seed(ResourceID.res_meat, -1f);
+            bool rejected = false;
+            try { NetCoop.CaptureSaveSnapshot(); }
+            catch (InvalidDataException) { rejected = true; }
+            check("Private purse snapshot: normalizing a balance cannot discard conflicting perishable batches",
+                rejected, "nonempty expiration buckets disagree with an empty stock");
+            Array.Clear(physical.Buckets(ResourceID.res_meat), 0, 3);
+            normalized = null;
+            try { normalized = JObject.Parse(NetCoop.CaptureSaveSnapshot()); }
+            catch (InvalidDataException error) { failure = error.Message; }
+            check("Private purse snapshot: empty age buckets permit a normalized perishable balance",
+                normalized != null && (float)normalized["PurseStates"]["p1"]["Resources"]["res_meat"] == 0f,
+                failure ?? "compare shelf data to the frozen balance, not a second untrusted read");
+            physical.Seed(ResourceID.res_meat, 15f);
+            physical.LoadResourceExpirations(ResourceID.res_meat, new List<float> { 3f, 5f, 7f });
+
             string snapshot = NetCoop.CaptureSaveSnapshot();
             JObject paper = JObject.Parse(snapshot);
             JObject purseStates = paper["PurseStates"] as JObject;
