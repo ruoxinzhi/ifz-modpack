@@ -5567,6 +5567,13 @@ namespace IFZ.ModPack
             return BuildSlowStateWithShared(CaptureSharedSlowFields());
         }
 
+        private static int LegacyBalance(Dictionary<string, float> stock, string id)
+        {
+            float amount;
+            if (!stock.TryGetValue(id, out amount)) return 0;
+            return amount >= int.MaxValue ? int.MaxValue : (int)amount;
+        }
+
         private static NetCmd.SlowState BuildSlowStateWithShared(SharedSlowFields shared)
         {
             float hx = 0f, hz = 0f;
@@ -5579,18 +5586,19 @@ namespace IFZ.ModPack
             }
             // B's purse, not A's stockroom: the guest draws its own numbers on screen
             // and its own copy of the treasury is not the one being spent.
+            var stock = NetTreasury.SnapshotResourcesForNetwork();
             return new NetCmd.SlowState
             {
                 HqX = hx,
                 HqZ = hz,
                 Tide = NetPact.Tide,
                 Truce = NetPact.AtPeace,
-                Food = (int)NetTreasury.Get("res_food_rations"),
-                Ammo = (int)NetTreasury.Get("res_ammo"),
-                Wood = (int)NetTreasury.Get("res_wood"),
-                Fuel = (int)NetTreasury.Get("res_fuel"),
-                Drugs = (int)NetTreasury.Get("res_drugs"),
-                Resources = NetTreasury.SnapshotResourcesForNetwork(),
+                Food = LegacyBalance(stock, "res_food_rations"),
+                Ammo = LegacyBalance(stock, "res_ammo"),
+                Wood = LegacyBalance(stock, "res_wood"),
+                Fuel = LegacyBalance(stock, "res_fuel"),
+                Drugs = LegacyBalance(stock, "res_drugs"),
+                Resources = stock,
                 TradeLine = LocalTradeStatus(NetCoop.CurrentOwner),
                 WarLine = shared.WarLine,
                 SiegeLine = NetWar.SiegeLine(NetCoop.CurrentOwner),
@@ -5708,10 +5716,11 @@ namespace IFZ.ModPack
             _hasHq = home != null && home.Alive;
             NetPact.RestoreTide(s.Tide);
             if (s.Truce != NetPact.Truce) NetPact.SetPact(s.Truce, null);
-            _food = s.Food;
-            _ammo = s.Ammo;
-            _wood = s.Wood;
-            _purseSeen = true;
+            // A partial snapshot omits unreadable entries. Legacy peers send only the integers.
+            if (s.Resources == null || s.Resources.ContainsKey("res_food_rations")) _food = s.Food;
+            if (s.Resources == null || s.Resources.ContainsKey("res_ammo")) _ammo = s.Ammo;
+            if (s.Resources == null || s.Resources.ContainsKey("res_wood")) _wood = s.Wood;
+            if (s.Resources == null || s.Resources.Count != 0) _purseSeen = true;
             _remoteTradeLine = s.TradeLine; _remoteWarLine = s.WarLine; _remoteSiegeLine = s.SiegeLine;
             // the game's own resource panel reads this machine's container, so put B's
             // real numbers there - otherwise it shows a stock nobody spends

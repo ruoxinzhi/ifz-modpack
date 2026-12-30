@@ -364,8 +364,8 @@ internal static class FunctionalRoomAuditRegressionTests
             Dictionary<string, float> live = NetTreasury.SnapshotResourcesForNetwork();
             NetTreasury.Enter("p3");
             check("Purse snapshot: an invalid native resource cannot block live room heartbeats",
-                live == null,
-                "the caller falls back to core balances without clearing the untrusted resource");
+                live != null && !live.ContainsKey("res_cans") && live["res_ammo"] == 12f,
+                "omit the untrusted balance and keep the valid readings");
             check("Purse snapshot: both success and failure restore the caller's purse context",
                 NetTreasury.CurrentOwner == "p3" && NetCoop.CurrentOwner == "p3",
                 "purse=" + NetTreasury.CurrentOwner + " colony=" + NetCoop.CurrentOwner);

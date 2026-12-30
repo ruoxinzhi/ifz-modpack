@@ -994,8 +994,12 @@ namespace IFZ.ModPack
         {
             amount = 0f;
             if (string.IsNullOrEmpty(resource)) return false;
-            resource = CanonicalId(resource);
-            Seat seat = P;
+            return TryReadBalance(P, CanonicalId(resource), out amount);
+        }
+
+        private static bool TryReadBalance(Seat seat, string resource, out float amount)
+        {
+            amount = 0f;
             if (!seat.Native)
             {
                 seat.Ledger.TryGetValue(resource, out amount);
@@ -1019,20 +1023,19 @@ namespace IFZ.ModPack
         }
 
         /// <summary>
-        /// Live room heartbeats can fall back to the legacy core balances when one
-        /// native resource is temporarily invalid. A failed read still aborts a
-        /// durable snapshot; only a successfully returned impossible value is
-        /// normalized before saving so a negative or non-finite reading cannot make
-        /// every future room save fail.
+        /// A missing entry means unknown, while a real zero clears the guest's stock.
+        /// A partial map also keeps the room status tail on the wire during a failed read.
         /// </summary>
         public static Dictionary<string, float> SnapshotResourcesForNetwork()
         {
-            try { return SnapshotResources(); }
-            catch (Exception e)
+            Seat seat = P;
+            var snapshot = new Dictionary<string, float>(StringComparer.Ordinal);
+            foreach (string id in SnapshotIds(seat))
             {
-                ModPackLog.Warn("network resource snapshot skipped: " + e.Message);
-                return null;
+                float quantity;
+                if (TryReadBalance(seat, id, out quantity)) snapshot[id] = quantity;
             }
+            return snapshot;
         }
 
         public static bool TrySpend(string resource, float amount)
@@ -1561,15 +1564,20 @@ namespace IFZ.ModPack
             }
         }
 
-        private static Dictionary<string, float> SnapshotContainer(Seat seat, object container, bool forSave)
+        private static HashSet<string> SnapshotIds(Seat seat)
         {
-            var snapshot = new Dictionary<string, float>(StringComparer.Ordinal);
             var ids = new HashSet<string>(Ids, StringComparer.Ordinal);
             Type resourceType = _resourceIdType ?? ReflectionUtil.FindType("Gameplay.GameResources.ResourceID");
             if (resourceType != null)
                 foreach (string id in Enum.GetNames(resourceType)) ids.Add(id);
             foreach (string id in seat.Ledger.Keys) ids.Add(id);
-            foreach (string id in ids)
+            return ids;
+        }
+
+        private static Dictionary<string, float> SnapshotContainer(Seat seat, object container, bool forSave)
+        {
+            var snapshot = new Dictionary<string, float>(StringComparer.Ordinal);
+            foreach (string id in SnapshotIds(seat))
             {
                 float quantity;
                 if (seat.Native)
