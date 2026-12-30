@@ -405,6 +405,7 @@ internal static class FullAuditAreaWorkRegressionTests
             PlantFlow(check);
             WorldScale(check);
             StableWorldSnapshot(check);
+            BaselineWorldDeltas(check);
             TaskSnapshotScale(check);
             BaselineCreationDuringJoin(check, wood);
             FailureAndPersistence(check);
@@ -699,6 +700,79 @@ internal static class FullAuditAreaWorkRegressionTests
         check("Native area: one map sampling tick has a fixed native-object and publish budget",
             WorldReads<=32&&Published.Count<=32&&Published.Count>0,"nativeReads="+WorldReads+" published="+Published.Count);
     }
+    private static void BaselineWorldDeltas(Action<string,bool,string> check)
+    {
+        float oldTime = Time.unscaledTime;
+        void Poll()
+        {
+            Time.unscaledTime += .26f;
+            RefreshFixtureResolveCache();
+            NetAreaWorks.Tick();
+        }
+        try
+        {
+            NetAreaWorks.Reset(); Guest=false; Objects=new Container(); Controller=new AreaController();
+            Regrowth=new NativeRegrowth(); Configure(); Published.Clear();
+            NetAreaWorks.ImportWorld(Enumerable.Range(41000,96).Select(id =>
+                new NetAreaWorks.WorldData { MapId=id.ToString(), Removed=true }).ToList());
+            int saved = 0;
+            foreach (var frame in NetAreaWorks.Baseline())
+            {
+                if (frame.Payload[0] != 2 || ++saved != 1) continue;
+                NetAreaWorks.MapRemovedPostfix(Object(42001, 9));
+                Poll();
+            }
+            check("Native area: a live removal reaches guests immediately during a long restored map baseline",
+                saved == 96 && Published.Count == 1 && WorldId(Published[0]) == "42001",
+                "saved="+saved+" live="+Published.Count);
+            Published.Clear();
+            for (int i=0; i<4; i++) Poll();
+            check("Native area: restored map records are sent in the baseline only",
+                Published.Count == 0, "replayed="+Published.Count);
+            NetAreaWorks.ResetTransport(); Published.Clear(); Poll();
+            int reopened = Baseline().Count(m => m.Payload[0] == 2);
+            Poll();
+            check("Native area: reopening a room keeps its map without replaying unchanged history as live traffic",
+                reopened == 97 && Published.Count == 0, "baseline="+reopened+" live="+Published.Count);
+
+            NetAreaWorks.Reset(); Published.Clear(); Objects=new Container(); Controller=new AreaController(); Configure();
+            var factory = new NativeFactory(); var prefab = new TreeLike(); prefab.gameObject.name="test-tree";
+            var point = new MapPoint { ID=43001 }; point.Tags["prefab"]="test-tree";
+            NetAreaWorks.Active = () => false;
+            factory.Create(point, new Vector3(7,0,8), prefab);
+            NetAreaWorks.Active = () => true;
+            var growth = new GrowthInfo { ID=43001, ChoppingDay=12 };
+            Regrowth._growingTreeInfos[43001] = growth;
+            var first = Baseline(); Poll();
+            check("Native area: discovering an existing native tree does not also enqueue a live copy",
+                first.Any(m => m.Payload[0] == 2 && WorldId(m) == "43001") && Published.Count == 0,
+                "live="+Published.Count);
+            Published.Clear();
+            growth.ChoppingDay=13;
+            var fresh = new MapPoint { ID=43002 }; fresh.Tags["prefab"]="test-tree";
+            factory.Create(fresh, new Vector3(13,0,21), prefab);
+            var second = Baseline(); Poll(); Poll();
+            var changed = Published.FirstOrDefault(m => WorldId(m) == "43001");
+            int day = 0;
+            if (changed != null)
+            {
+                var reader = new NetReader(changed.Payload);
+                reader.U8();reader.Text();reader.Bool();reader.Bool();reader.Text();reader.Text();
+                day = Newtonsoft.Json.JsonConvert.DeserializeObject<GrowthInfo>(reader.Text()).ChoppingDay;
+            }
+            check("Native area: another guest's baseline cannot consume pending growth or new trees for existing guests",
+                second.Count(m => m.Payload[0] == 2) == 2 && day == 13 && Published.Count == 2
+                    && Published.Any(m => WorldId(m) == "43002"), "live="+Published.Count+" growthDay="+day);
+        }
+        finally { Time.unscaledTime = oldTime; }
+    }
+
+    private static string WorldId(NetMessage message)
+    {
+        var reader = new NetReader(message.Payload);
+        return reader.U8() == 2 ? reader.Text() : null;
+    }
+
     private static void StableWorldSnapshot(Action<string,bool,string> check)
     {
         Call("Reset");Guest=false;Objects=new Container();Controller=new AreaController();Regrowth=new NativeRegrowth();Configure();Published.Clear();

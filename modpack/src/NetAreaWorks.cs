@@ -291,7 +291,14 @@ namespace IFZ.ModPack
         public static void Reset()
         { Tasks.Clear(); Owners.Clear(); Pending.Clear(); Retired.Clear(); Gathered.Clear(); Restoring.Clear(); World.Clear();PendingWorld.Clear();WorldOrder.Clear();DirtyWorld.Clear();DirtyWorldKeys.Clear(); BaselineKeys.Clear();SavedNativeItems.Clear();MapManifest.Clear();_hasMapManifest=false;_receivingBaseline=_visionBaseline=false; _creating = null; _mirror = _generation = _worldCursor = 0; _nextSample = 0f; }
         public static void ResetTransport()
-        { Pending.Clear(); PendingWorld.Clear(); BaselineKeys.Clear(); _receivingBaseline=_visionBaseline=false; foreach(Record record in Tasks.Values)record.Last=null; foreach(WorldData data in World.Values)data.LastPublished.Valid=false; _nextSample=0f; }
+        {
+            Pending.Clear(); PendingWorld.Clear(); BaselineKeys.Clear(); _receivingBaseline=_visionBaseline=false;
+            foreach(Record record in Tasks.Values)record.Last=null;
+            // A new room gets the complete map in its baseline, including unsent changes from the old room.
+            DirtyWorld.Clear(); DirtyWorldKeys.Clear();
+            foreach(WorldData data in World.Values)data.LastPublished.Valid=false;
+            _nextSample=0f;
+        }
         public static bool HasSaveState { get { return Tasks.Count != 0 || Restoring.Count != 0 || World.Count != 0; } }
         public static void CollectRecoveryAssetOwners(HashSet<string> owners)
         { if(owners==null)return;foreach(Record record in Tasks.Values)if(!string.IsNullOrEmpty(record.State.Owner))owners.Add(record.State.Owner);foreach(SaveData saved in Restoring)if(!string.IsNullOrEmpty(saved.Owner))owners.Add(saved.Owner); }
@@ -398,7 +405,7 @@ namespace IFZ.ModPack
             string id=Convert.ToString(GameBridge.Member(__instance,"Id"),CultureInfo.InvariantCulture);
             long parsed;if(!long.TryParse(id,NumberStyles.Integer,CultureInfo.InvariantCulture,out parsed)||parsed==0||parsed==-1)return;
             if(!World.ContainsKey(id)&&World.Count>=65536)throw new InvalidOperationException("地图变化记录已满");
-            RegisterWorld(new WorldData{MapId=id,Removed=true});NetCoop.MarkDirty();_nextSample=0f;
+            RegisterWorld(new WorldData{MapId=id,Removed=true}, changed:true);NetCoop.MarkDirty();_nextSample=0f;
         }
         public static void MapAddedPostfix(object __0,bool __result)
         {
@@ -423,12 +430,13 @@ namespace IFZ.ModPack
             {ModPackLog.Warn("native new tree has no stable prefab identity: "+id);return;}
             if(!World.ContainsKey(id)&&World.Count>=65536)throw new InvalidOperationException("地图变化记录已满");
             var data=new WorldData{MapId=id,Draft=draftName,PointJson=JsonConvert.SerializeObject(__args[0], SafeNativeJsonSettings),Native=new WeakReference(__result)};
-            RegisterWorld(data);NetCoop.MarkDirty();_nextSample=0f;
+            RegisterWorld(data, changed:true);NetCoop.MarkDirty();_nextSample=0f;
         }
-        private static void RegisterWorld(WorldData data)
+        private static void RegisterWorld(WorldData data, bool changed)
         {
             if(!World.ContainsKey(data.MapId))WorldOrder.Add(data.MapId);World[data.MapId]=data;
-            if(DirtyWorldKeys.Add(data.MapId))DirtyWorld.Enqueue(data.MapId);
+            data.LastPublished.Valid=false;
+            if(changed && DirtyWorldKeys.Add(data.MapId))DirtyWorld.Enqueue(data.MapId);
         }
         public static bool CancelPrefix(object __instance)
         {
@@ -756,6 +764,13 @@ namespace IFZ.ModPack
             foreach(string type in new[]{"coniferous","deciduous","palms","tropical"})
             {object draft=TreeDraft(Controller(),name,type);if(draft!=null)return draft;}return null;
         }
+        private static void SampleWorld(WorldData data, bool pendingChange)
+        {
+            CaptureWorld(data);
+            // Observe restored and pre-room objects once. A joining guest's baseline must
+            // never advance an established snapshot or consume a live create/remove event.
+            if (!pendingChange && !data.LastPublished.Valid) data.LastPublished=Snapshot(data);
+        }
         private static void CaptureWorld(WorldData data)
         {
             if(data.Removed)return;object tree=data.Native==null?FindMapObject(data.MapId):data.Native.Target;
@@ -900,7 +915,7 @@ namespace IFZ.ModPack
             if(saved==null)return;if(saved.Count>65536)throw new InvalidOperationException("地图变化存档过多");
             var prepared=new Dictionary<string,WorldData>(StringComparer.Ordinal);foreach(WorldData data in saved){ValidateWorld(data);if(prepared.ContainsKey(data.MapId))throw new InvalidOperationException("重复地图变化");prepared.Add(data.MapId,data);}
             World.Clear();WorldOrder.Clear();DirtyWorld.Clear();DirtyWorldKeys.Clear();_worldCursor=0;
-            foreach(var pair in prepared)RegisterWorld(pair.Value);
+            foreach(var pair in prepared)RegisterWorld(pair.Value, changed:false);
         }
         private static void Track(object work, string owner, SaveData saved)
         {
@@ -993,7 +1008,13 @@ namespace IFZ.ModPack
                 SeedNativeTrees(nativeObjects);
             }
             string[] worldKeys=new string[World.Count];World.Keys.CopyTo(worldKeys,0);
-            foreach(string worldKey in worldKeys){WorldData data;if(World.TryGetValue(worldKey,out data)){CaptureWorld(data);yield return EncodeWorld(data);}}
+            foreach(string worldKey in worldKeys)
+            {
+                WorldData data;
+                if(!World.TryGetValue(worldKey,out data))continue;
+                SampleWorld(data, DirtyWorldKeys.Contains(worldKey));
+                yield return EncodeWorld(data);
+            }
             foreach (string key in keys) { Record record; if (Tasks.TryGetValue(key, out record)) { Capture(record, liveWorks); yield return Encode(record.State); } }
             yield return new NetMessage(MessageType,new byte[]{4});
         }
@@ -1010,7 +1031,7 @@ namespace IFZ.ModPack
                 string key=id.ToString(CultureInfo.InvariantCulture);WorldData existing;if(World.TryGetValue(key,out existing)){if(!existing.Removed)existing.Native=new WeakReference(tree);continue;}
                 IDictionary tags=GameBridge.Member(point,"Tags") as IDictionary;string draft=tags==null?null:tags["prefab"] as string;if(string.IsNullOrEmpty(draft))draft=Text(GameBridge.Member(tree,"TreeDraft"),"PrefabName");
                 if(string.IsNullOrEmpty(draft))continue;if(World.Count>=65536)throw new InvalidOperationException("地图变化记录已满");
-                RegisterWorld(new WorldData{MapId=key,Draft=draft,PointJson=JsonConvert.SerializeObject(point, SafeNativeJsonSettings),Native=new WeakReference(tree)});
+                RegisterWorld(new WorldData{MapId=key,Draft=draft,PointJson=JsonConvert.SerializeObject(point, SafeNativeJsonSettings),Native=new WeakReference(tree)}, changed:false);
             }
         }
         public static void Tick()
@@ -1021,10 +1042,11 @@ namespace IFZ.ModPack
             while(worldBudget>0&&(DirtyWorld.Count>0||sampledWorld.Count<WorldOrder.Count))
             {
                 string worldKey;
-                if(DirtyWorld.Count>0){worldKey=DirtyWorld.Dequeue();DirtyWorldKeys.Remove(worldKey);}
+                bool pendingChange = DirtyWorld.Count>0;
+                if(pendingChange){worldKey=DirtyWorld.Dequeue();DirtyWorldKeys.Remove(worldKey);}
                 else{if(_worldCursor>=WorldOrder.Count)_worldCursor=0;worldKey=WorldOrder[_worldCursor++];}
                 if(!sampledWorld.Add(worldKey))continue;worldBudget--;WorldData data=World[worldKey];
-                CaptureWorld(data);
+                SampleWorld(data, pendingChange);
                 if(SameWorld(data,data.LastPublished))continue;
                 NetMessage message=EncodeWorld(data);if(Publish!=null)Publish(message);data.LastPublished=Snapshot(data);
             }
