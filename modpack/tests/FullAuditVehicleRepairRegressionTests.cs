@@ -18,18 +18,47 @@ internal static class FullAuditVehicleRepairRegressionTests
         public void SetHp(float hp) { Hp = hp; OnHealthUpdated?.Invoke(); }
     }
     private sealed class Group
-    { public string Id = "vehicle-group"; public Handler VehicleHandler; public readonly Orders OrdersHandlers = new Orders(); }
+    { public string Id = "vehicle-group"; public SeatHandler VehicleHandler; public readonly Orders OrdersHandlers = new Orders(); }
     private sealed class Orders
     { public Group _group; public object LastOrder; public bool Clear, CheckLoop; public void GiveOrder(object order, bool clearOrders, bool overrideClearByShifting, bool checkLoop) { LastOrder = order; Clear = clearOrders; CheckLoop = checkLoop; } }
     private sealed class Person { public string Id; public int NativeUnassigns; }
     private sealed class Purse { public string Owner; }
-    private sealed class Handler
+    private class SeatHandler
     {
         public Vehicle Vehicle, VehicleWaiting; public Group OwnerGroup; public int Departures;
         public bool CanExitVehicle = true;
         public void AssignVehicle(Vehicle vehicle, bool afterLoad) { Vehicle = vehicle; VehicleWaiting = null; vehicle.AssignOwner(OwnerGroup); }
-        public void UnassignVehicle(bool waiting) { Departures++; Vehicle vehicle = Vehicle ?? VehicleWaiting; if (vehicle == null) return; if (waiting) { VehicleWaiting = vehicle; vehicle.IsWaiting = true; } else { vehicle.AssignOwner(null); VehicleWaiting = null; } Vehicle = null; }
+        public void Leave(bool waiting) { Departures++; Vehicle vehicle = Vehicle ?? VehicleWaiting; if (vehicle == null) return; if (waiting) { VehicleWaiting = vehicle; vehicle.IsWaiting = true; } else { vehicle.AssignOwner(null); VehicleWaiting = null; vehicle.IsWaiting = false; } Vehicle = null; }
     }
+    private sealed class Handler : SeatHandler
+    {
+        public void UnassignVehicle(bool waiting) { Leave(waiting); }
+    }
+    private sealed class CrewHandler : SeatHandler
+    {
+        public bool Takeover, Refuse;
+        public void UnassignVehicle(bool waiting, bool allowPassengerTakeover = false)
+        { Takeover = allowPassengerTakeover; if (!Refuse) Leave(waiting); }
+    }
+    private sealed class SquadPanel { public Group Squad { get; set; } }
+    private sealed class Fleet { public readonly List<Group> Squads = new List<Group>(); }
+    private class PassengerVehicle : Vehicle
+    {
+        public readonly HashSet<string> AdditionalSquadsIds = new HashSet<string>();
+        private readonly Fleet _squadsController = new Fleet();
+        public void Register(Group group) { _squadsController.Squads.Add(group); }
+        public bool TryBoardSquad(Group group)
+        {
+            if (Owner == null || !AdditionalSquadsIds.Add(group.Id)) return false;
+            group.VehicleHandler.Vehicle = this; return true;
+        }
+        public void UnassignPassengerSquads()
+        {
+            foreach (Group g in _squadsController.Squads)
+                if (g.VehicleHandler.CanExitVehicle && AdditionalSquadsIds.Remove(g.Id)) g.VehicleHandler.Vehicle = null;
+        }
+    }
+    private sealed class CrewVehicle : PassengerVehicle { }
     private sealed class NativeVehicleSnapshot
     {
         public string Id; public NativeMapObject MapObject; public bool IsDiscovered, IsWaiting; public float Hp; public int VehicleType;
@@ -75,14 +104,14 @@ internal static class FullAuditVehicleRepairRegressionTests
         public event Action<object> OnOwnerChanged; public event Action<GameObject> OnDestroyed;
         public int OrderSubscriptions { get { return (OnOwnerChanged == null ? 0 : OnOwnerChanged.GetInvocationList().Length) + (OnDestroyed == null ? 0 : OnDestroyed.GetInvocationList().Length); } }
         public string VehicleState = "Recovered"; public bool IsDiscovered = true, UnderCarWorkshop;
-        public bool IsWaiting; public Work RepairWork; public int Starts, Assigns; public bool ThrowStart, ThrowAfterStart, ThrowAssign;
+        public bool IsWaiting; public Work RepairWork; public int Starts, Assigns; public bool ThrowStart, ThrowAfterStart, ThrowAssign, SkipStart;
         public readonly Container Trunk = new Container(); public int Destroyed;
         private Purse _stockroomsController = new Purse { Owner = "p0" };
         public string Payer { get { return _stockroomsController.Owner; } }
         public Vector3 Position { get { return transform.position; } }
         public void AssignOwner(Group owner) { Owner = owner; if (OnOwnerChanged != null) OnOwnerChanged(owner); }
         public void InitRepairWork(bool shown)
-        { Starts++; if (ThrowStart) throw new InvalidOperationException("native repair refusal"); RepairWork = new Work(this); VehicleState = "InRepair"; if (ThrowAfterStart) throw new InvalidOperationException("native repair presentation failure"); }
+        { Starts++; if (SkipStart) return; if (ThrowStart) throw new InvalidOperationException("native repair refusal"); RepairWork = new Work(this); VehicleState = "InRepair"; if (ThrowAfterStart) throw new InvalidOperationException("native repair presentation failure"); }
         public void AssignWorkers() { Assigns++; if (ThrowAssign) throw new InvalidOperationException("native assignment callback failed"); }
         public void SetState(string state) { VehicleState = state; }
         public void SetRecoveryProgress(float progress) { }
@@ -126,7 +155,7 @@ internal static class FullAuditVehicleRepairRegressionTests
     private sealed class Panel
     {
         public Vehicle _vehicle; public Work _displayedWork; public int LocalCalls;
-        public void StartRepair() { LocalCalls++; if (_vehicle.Owner != null) _vehicle.Owner.VehicleHandler.UnassignVehicle(false); _vehicle.InitRepairWork(true); _vehicle.AssignWorkers(); }
+        public void StartRepair() { LocalCalls++; if (_vehicle.Owner != null) _vehicle.Owner.VehicleHandler.Leave(false); _vehicle.InitRepairWork(true); _vehicle.AssignWorkers(); }
         public void Cancel() { LocalCalls++; _displayedWork.DeleteWork(); }
     }
     private sealed class Keys { public bool IsShifPressed; }
@@ -147,6 +176,65 @@ internal static class FullAuditVehicleRepairRegressionTests
         intentType.GetField("WorkKind").SetValue(intent, workKind); intentType.GetField("Amount").SetValue(intent, amount);
         intentType.GetField("GroupHandle").SetValue(intent, groupHandle);
         return Call("Execute", intent) as string;
+    }
+    private static void CheckCrew(Action<string, bool, string> check, List<object> vehicles)
+    {
+        var driver = new Group { Id = "crew-driver" };
+        var passenger = new Group { Id = "crew-passenger", VehicleHandler = new CrewHandler() };
+        var car = new CrewVehicle { Id = "occupied-car", Owner = driver };
+        var handler = new CrewHandler { OwnerGroup = driver, Vehicle = car };
+        driver.VehicleHandler = handler;
+        NetCoop.NoteSquadOwner(NetHost.HandleOf(driver), "p1");
+        vehicles.Add(car); car.Register(passenger); car.TryBoardSquad(passenger);
+        var squadPanel = new SquadPanel { Squad = driver };
+        Set("GuestMode", (Func<bool>)(() => true));
+        int before = Captured.Count;
+        bool run = Convert.ToBoolean(Call("StartFromSquad", squadPanel) ?? true);
+        var request = Captured.Count == before + 1 ? Captured[before] as NetVehicleRepairs.Intent : null;
+        check("Vehicle repair: occupied squad button routes the exact vehicle once before guest dismount",
+            !run && request != null && request.Key == car.Id && request.Kind == NetVehicleRepairs.Start
+            && handler.Departures == 0 && car.Starts == 0, "original=" + run + " sent=" + (Captured.Count - before));
+        Set("Active", (Func<bool>)(() => false));
+        check("Vehicle repair: solo squad button retains the native path", Equals(Call("StartFromSquad", squadPanel), true), null);
+        Set("Active", (Func<bool>)(() => true)); Set("GuestMode", (Func<bool>)(() => false));
+        passenger.VehicleHandler.CanExitVehicle = false;
+        string error = Execute(1, car.Id);
+        check("Vehicle repair: unable passenger blocks work before the driver gets out", error != null && car.Starts == 0
+            && handler.Departures == 0 && car.Owner == driver && passenger.VehicleHandler.Vehicle == car, error);
+        passenger.VehicleHandler.CanExitVehicle = true; handler.Refuse = true;
+        error = Execute(1, car.Id);
+        check("Vehicle repair: a silent driver refusal cannot start work", error != null && car.Starts == 0 && car.Owner == driver, error);
+        handler.Refuse = false; car.SkipStart = true;
+        error = Execute(1, car.Id);
+        check("Vehicle repair: a skipped native start reseats the crew and restores the payer", error != null && car.Starts == 1
+            && car.Owner == driver && handler.Vehicle == car && passenger.VehicleHandler.Vehicle == car && car.Payer == "p0", error);
+        car.SkipStart = false;
+        error = Execute(1, car.Id);
+        check("Vehicle repair: current game dismounts driver and passengers without promoting a new owner", error == null
+            && car.Owner == null && handler.Vehicle == null && !handler.Takeover && car.AdditionalSquadsIds.Count == 0
+            && passenger.VehicleHandler.Vehicle == null && car.RepairWork != null && car.Assigns == 1 && car.Payer == "p1", error);
+        vehicles.Remove(car);
+        Set("GuestMode", (Func<bool>)(() => true));
+        var blocked = new Vehicle(); handler.AssignVehicle(blocked, true); handler.Refuse = true;
+        bool deferred = Equals(Call("MirrorOwner", blocked, null, false), false) && blocked.Owner == driver && handler.Vehicle == blocked;
+        handler.Refuse = false;
+        check("Vehicle repair: a blocked replica dismount stays pending until the handler releases the vehicle",
+            deferred && Equals(Call("MirrorOwner", blocked, null, false), true) && blocked.Owner == null && handler.Vehicle == null, null);
+        foreach (SeatHandler seat in new SeatHandler[] { new Handler(), new CrewHandler() })
+        {
+            var replica = new Vehicle(); driver.VehicleHandler = seat; seat.OwnerGroup = driver;
+            bool waiting = false; string failure = null;
+            try
+            {
+                Call("MirrorOwner", replica, driver, true);
+                waiting = seat.VehicleWaiting == replica && replica.Owner == driver && seat.Vehicle == null;
+                Call("MirrorOwner", replica, null, false);
+            }
+            catch (TargetInvocationException e) { failure = e.InnerException.Message; }
+            check("Vehicle repair: guest mirrors waiting then abandonment on " + seat.GetType().Name,
+                waiting && seat.VehicleWaiting == null && replica.Owner == null && failure == null, failure);
+        }
+        Set("GuestMode", (Func<bool>)(() => false));
     }
     internal static void Run(Action<string, bool, string> check)
     {
@@ -243,6 +331,7 @@ internal static class FullAuditVehicleRepairRegressionTests
             error = Execute(1, tailFailure.Id);
             check("Vehicle repair: worker callback failure cannot falsely reject an already committed repair",
                 error == null && tailFailure.RepairWork != null && Equals(Call("OwnerOfWork", tailFailure.RepairWork), "p1"), error);
+            CheckCrew(check, vehicles);
             vehicle.RepairWork = new Work(vehicle); panel._displayedWork = vehicle.RepairWork;
             Set("GuestMode", (Func<bool>)(() => true)); int count = Captured.Count; Click(panel, true);
             check("Vehicle repair: guest cancel requests the host without deleting the displayed native task",
@@ -447,7 +536,7 @@ internal static class FullAuditVehicleRepairRegressionTests
             }
             var taken = new Vehicle { Id = "take-vehicle" }; vehicles.Clear(); vehicles.Add(taken); prepare();
             int handle = NetHost.HandleOf(group); string take = Execute(3, taken.Id, groupHandle: handle);
-            check("Vehicle repair: host take commands enter the native squad order controller", take == null && group.OrdersHandlers.LastOrder is Gameplay.Units.Orders.TakeVehicleOrder && group.OrdersHandlers.Clear && group.OrdersHandlers.CheckLoop, take);
+            check("Vehicle repair: host take commands match native boarding without a patrol loop", take == null && group.OrdersHandlers.LastOrder is Gameplay.Units.Orders.TakeVehicleOrder && group.OrdersHandlers.Clear && !group.OrdersHandlers.CheckLoop, take);
             NetCoop.Enter("p0"); object previous = group.OrdersHandlers.LastOrder; take = Execute(3, taken.Id, groupHandle: handle);
             check("Vehicle repair: another seat cannot commandeer a squad when taking an unowned vehicle", take != null && ReferenceEquals(previous, group.OrdersHandlers.LastOrder), take); NetCoop.Enter("p1");
             var guestTarget = new Vehicle { Id = "guest-take-target" }; vehicles.Clear(); vehicles.Add(guestTarget); group.OrdersHandlers._group = group;

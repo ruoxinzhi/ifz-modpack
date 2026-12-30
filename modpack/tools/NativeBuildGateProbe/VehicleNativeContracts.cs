@@ -13,6 +13,7 @@ internal static class VehicleNativeContracts
     {
         string[][] hooks = {
             new[] { "UI.InfoPanels.AbandonedVehiclePanelInfo", "StartRepair", "System.Void" },
+            new[] { "UI.InfoPanels.SquadPanelInfo", "StartRepair", "System.Void" },
             new[] { "UI.InfoPanels.VehicleInRepairPanel", "OnCancelButtonClicked", "System.Void" },
             new[] { "Gameplay.Units.Player.OrdersHandlers", "GiveOrder", "System.Void", "Gameplay.Units.Orders.Order", "System.Boolean", "System.Boolean", "System.Boolean", "System.Boolean" },
             new[] { "Gameplay.Vehicles.Vehicle", "CustomUpdate", "System.Void" },
@@ -33,6 +34,21 @@ internal static class VehicleNativeContracts
                 "vehicle native hook: " + hook[0] + "." + hook[1]);
         }
         Type vehicle = game.GetType("Gameplay.Vehicles.Vehicle", true);
+        Type handler = game.GetType("Gameplay.Units.VehicleHandler", true);
+        Type groupType = game.GetType("Gameplay.Units.Group", true);
+        Require(game.GetType("UI.InfoPanels.SquadPanelInfo", true).GetProperty("Squad", Members)?.PropertyType == groupType
+            && handler.GetProperty("Vehicle", Members)?.PropertyType == vehicle,
+            "vehicle squad repair can locate the occupied vehicle before dismount");
+        MethodInfo leave = handler.GetMethod("UnassignVehicle", Members);
+        var leaveArgs = leave?.GetParameters();
+        Require(leave?.ReturnType == typeof(void) && leaveArgs.Length is 1 or 2 && leaveArgs.All(p => p.ParameterType == typeof(bool)),
+            "vehicle dismount supports legacy or passenger-aware signature");
+        if (leaveArgs.Length == 2)
+            Require(Field(vehicle, "AdditionalSquadsIds")?.FieldType == typeof(System.Collections.Generic.HashSet<string>)
+                && Field(vehicle, "_squadsController") != null
+                && vehicle.GetMethod("UnassignPassengerSquads", Members, null, Type.EmptyTypes, null)?.ReturnType == typeof(void)
+                && vehicle.GetMethod("TryBoardSquad", Members, null, new[] { groupType }, null)?.ReturnType == typeof(bool),
+                "vehicle repair can dismount and reseat passengers");
         Type repair = game.GetType("VehicleRepairWork", true);
         MethodInfo execute = repair.GetMethod("Execute", Members);
         Require(execute != null && execute.ReturnType.IsEnum
@@ -86,7 +102,7 @@ internal static class VehicleNativeContracts
         var snapshotIl = PatchProcessor.GetOriginalInstructions(snapshot, out _);
         Require(snapshotIl.Any(i => i.operand is MethodInfo m && m.Name == "get_localEulerAngles"),
             "vehicle snapshot carries local rotation for existing replica updates");
-        Console.WriteLine("PASS native vehicle contract: 13 hook endpoints, inherited fields, repair/take/factory/rotation IL");
+        Console.WriteLine($"PASS native vehicle contract: {hooks.Length + 1} hook endpoints, inherited fields, repair/take/factory/rotation IL");
     }
 
     private static FieldInfo Field(Type type, string name)

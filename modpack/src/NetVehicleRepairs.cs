@@ -155,6 +155,7 @@ namespace IFZ.ModPack
         {
             Harmony.UnpatchAll(HarmonyId); int count = 0;
             count += Hook("UI.InfoPanels.AbandonedVehiclePanelInfo", "StartRepair", "StartFromPanel");
+            count += Hook("UI.InfoPanels.SquadPanelInfo", "StartRepair", "StartFromSquad");
             count += Hook("UI.InfoPanels.VehicleInRepairPanel", "OnCancelButtonClicked", "CancelFromPanel");
             count += Hook("Gameplay.Units.Player.OrdersHandlers", "GiveOrder", "TakeOrderPrefix");
             count += Hook("Gameplay.Vehicles.Vehicle", "CustomUpdate", "SimulationPrefix");
@@ -296,6 +297,12 @@ namespace IFZ.ModPack
             object vehicle = GameBridge.Member(__instance, "_vehicle");
             return Route(new Intent { Kind = Start, Key = Key(vehicle) });
         }
+        public static bool StartFromSquad(object __instance)
+        {
+            if (!Enabled() || _mirror > 0) return true;
+            object handler = GameBridge.Member(GameBridge.Member(__instance, "Squad"), "VehicleHandler");
+            return Route(new Intent { Kind = Start, Key = Key(GameBridge.Member(handler, "Vehicle")) });
+        }
         public static bool CancelFromPanel(object __instance)
         {
             if (!Enabled() || _mirror > 0) return true;
@@ -414,6 +421,28 @@ namespace IFZ.ModPack
             }
             catch (Exception e) { return "车辆操作未完成：" + Detail(e); }
         }
+        private static void Dismount(object handler, bool waiting)
+        {
+            // The passenger-aware build added an optional argument. Reflection still needs both.
+            MethodInfo modern = Method(handler, "UnassignVehicle", 2);
+            if (modern != null) modern.Invoke(handler, new object[] { waiting, false });
+            else Invoke(handler, "UnassignVehicle", waiting);
+        }
+        private static List<object> RepairPassengers(object vehicle, HashSet<string> ids)
+        {
+            if (ids == null || ids.Count == 0) return null;
+            var passengers = new List<object>(ids.Count);
+            object controller = GameBridge.DeclaredField(vehicle.GetType(), "_squadsController")?.GetValue(vehicle);
+            var squads = GameBridge.Member(controller, "Squads") as IEnumerable;
+            if (squads != null) foreach (object squad in squads)
+            {
+                if (!GameBridge.Alive(squad) || !ids.Contains(Key(squad))) continue;
+                object handler = GameBridge.Member(squad, "VehicleHandler");
+                if (ReferenceEquals(GameBridge.Member(handler, "Vehicle"), vehicle) && Flag(handler, "CanExitVehicle"))
+                    passengers.Add(squad);
+            }
+            return passengers;
+        }
         private static string StartRepair(object vehicle, string owner)
         {
             string state = Convert.ToString(GameBridge.Member(vehicle, "VehicleState"));
@@ -426,17 +455,29 @@ namespace IFZ.ModPack
             if (expedition != null && Equals(expedition.Invoke(null, new[] { position }), true)) return "远征地图内不能安排居民维修车辆。";
             object purse = NetEconomy.PurseFor(owner); if (purse == null) return "你的库房尚未就绪。";
             object oldGroup = GameBridge.Member(vehicle, "Owner"), handler = GameBridge.Member(oldGroup, "VehicleHandler");
-            if (handler != null && !Flag(handler, "CanExitVehicle")) return "小队当前不能离开车辆。";
+            if (oldGroup != null && !Flag(handler, "CanExitVehicle")) return "小队当前不能离开车辆。";
+            bool wasWaiting = ReferenceEquals(GameBridge.Member(handler, "VehicleWaiting"), vehicle);
+            var passengerIds = GameBridge.Member(vehicle, "AdditionalSquadsIds") as HashSet<string>;
+            var passengers = RepairPassengers(vehicle, passengerIds);
+            if (passengers != null && passengers.Count != passengerIds.Count) return "乘车小队当前不能离开车辆。";
             if (Method(vehicle, "InitRepairWork", 1) == null || Method(vehicle, "AssignWorkers", 0) == null) return "原生车辆维修接口尚未就绪。";
             string key = Key(vehicle), previousOwner; bool retained = Owners.TryGetValue(key, out previousOwner);
-            object previousPurse = GameBridge.Member(vehicle, "_stockroomsController");
+            object previousPurse = GameBridge.DeclaredField(vehicle.GetType(), "_stockroomsController")?.GetValue(vehicle);
             if (NetEconomy.BindConsumer(vehicle, purse) == 0) return "车辆无法接入你的库房。";
             // Remember the seat before the native dismount intentionally clears Owner.
             Owners[key] = owner; NetCoop.MarkDirty();
             try
             {
-                if (handler != null) Invoke(handler, "UnassignVehicle", false);
+                if (handler != null) Dismount(handler, false);
+                if (GameBridge.Member(vehicle, "Owner") != null) throw new InvalidOperationException("小队未能离开车辆。");
+                if (passengers != null)
+                {
+                    Invoke(vehicle, "UnassignPassengerSquads");
+                    if (passengerIds.Count != 0) throw new InvalidOperationException("乘车小队未能离开车辆。");
+                }
                 Invoke(vehicle, "InitRepairWork", false);
+                if (GameBridge.Member(vehicle, "RepairWork") == null || Convert.ToString(GameBridge.Member(vehicle, "VehicleState")) != "InRepair")
+                    throw new InvalidOperationException("原生维修任务没有创建成功。");
             }
             catch (Exception e)
             {
@@ -446,14 +487,20 @@ namespace IFZ.ModPack
                     if (work != null) { Invoke(work, "DeleteWork"); Set(vehicle, "_repairWork", null, false); }
                     if (previousPurse != null) NetEconomy.BindConsumer(vehicle, previousPurse);
                     if (retained) Owners[key] = previousOwner; else Owners.Remove(key);
-                    if (oldGroup != null && GameBridge.Member(vehicle, "Owner") == null) Invoke(handler, "AssignVehicle", vehicle, true);
                     NetCoop.MarkDirty();
+                    if (oldGroup != null && GameBridge.Member(vehicle, "Owner") == null)
+                    {
+                        Invoke(handler, "AssignVehicle", vehicle, true);
+                        if (wasWaiting) Dismount(handler, true);
+                    }
+                    if (passengers != null) foreach (object passenger in passengers)
+                        if (!passengerIds.Contains(Key(passenger)) && !Equals(Invoke(vehicle, "TryBoardSquad", passenger), true))
+                            return "维修未开始，乘车小队需要重新上车。";
                     return "维修未开始：" + Detail(e);
                 }
                 ModPackLog.Warn("vehicle repair started; native presentation callback failed: " + Detail(e));
             }
             object active = GameBridge.Member(vehicle, "RepairWork");
-            if (active == null) return "原生维修任务没有创建成功。";
             NetEconomy.BindConsumer(active, purse); Generation(vehicle, active);
             try { Invoke(vehicle, "AssignWorkers"); }
             catch (Exception e) { ModPackLog.Warn("vehicle repair started; native worker assignment callback failed: " + Detail(e)); }
@@ -473,7 +520,7 @@ namespace IFZ.ModPack
             _executing++;
             try
             {
-                object order = ctor.Invoke(new[] { vehicle }); string error = NetOrders.GiveNativeOrder(group, order, intent.Queued, true);
+                object order = ctor.Invoke(new[] { vehicle }); string error = NetOrders.GiveNativeOrder(group, order, intent.Queued, false);
                 if (error != null) ReleaseTakeOrder(order, vehicle); return error;
             }
             finally { _executing--; }
@@ -760,10 +807,20 @@ namespace IFZ.ModPack
                 }
                 if (Flag(native, "IsDiscovered") && !Flag(vehicle, "IsDiscovered")) Invoke(vehicle, "DiscoverVehicle");
                 object work = GameBridge.Member(vehicle, "RepairWork");
+                if (state.Work != null)
+                {
+                    if (!MirrorOwner(vehicle, owner, false)) return false;
+                    var ids = GameBridge.Member(vehicle, "AdditionalSquadsIds") as HashSet<string>;
+                    if (ids != null && ids.Count > 0)
+                    {
+                        Invoke(vehicle, "UnassignPassengerSquads");
+                        if (ids.Count > 0) return false;
+                    }
+                }
                 if (state.Work != null && (work == null || !Jobs.ContainsKey(state.Key) || Jobs[state.Key].Generation != state.Work.Generation))
                 { if (work != null) RetireWork(work); Invoke(vehicle, "InitRepairWork", false); work = GameBridge.Member(vehicle, "RepairWork"); }
                 else if (state.Work == null && work != null) { RetireWork(work); work = null; Jobs.Remove(state.Key); }
-                MirrorOwner(vehicle, owner, Flag(native, "IsWaiting"));
+                if (state.Work == null && !MirrorOwner(vehicle, owner, Flag(native, "IsWaiting"))) return false;
                 // Native AssignVehicle intentionally updates icons, hidden passengers,
                 // lights and the movement mode. Reload authoritative vehicle quantities
                 // afterwards; passenger ammo refill is suppressed only in that scope.
@@ -813,23 +870,33 @@ namespace IFZ.ModPack
         { string key = Key(vehicle); DestroyingPrefix(vehicle); Invoke(vehicle, "DestroyVehicle"); ForgetReplica(key); }
         private static void ForgetReplica(string key)
         { if (key == null) return; Owners.Remove(key); Pending.Remove(key); PendingFailures.Remove(key); PendingRetryAt.Remove(key); Jobs.Remove(key); Motions.Remove(key); Last.Remove(key); Known.Remove(key); }
-        private static void MirrorOwner(object vehicle, object desired, bool waiting)
+        private static bool MirrorOwner(object vehicle, object desired, bool waiting)
         {
             object current = GameBridge.Member(vehicle, "Owner");
             object currentHandler = GameBridge.Member(current, "VehicleHandler");
             object desiredHandler = GameBridge.Member(desired, "VehicleHandler");
             if (ReferenceEquals(current, desired) && (desired == null
-                || ReferenceEquals(GameBridge.Member(desiredHandler, waiting ? "VehicleWaiting" : "Vehicle"), vehicle))) return;
+                || ReferenceEquals(GameBridge.Member(desiredHandler, waiting ? "VehicleWaiting" : "Vehicle"), vehicle))) return true;
             _bindingVisuals++;
             try
             {
-                if (currentHandler != null) Invoke(currentHandler, "UnassignVehicle", false);
+                if (currentHandler != null)
+                {
+                    Dismount(currentHandler, false);
+                    if (GameBridge.Member(vehicle, "Owner") != null) return false;
+                }
+                else if (current != null) Invoke(vehicle, "AssignOwner", new object[] { null });
                 if (desiredHandler != null)
                 {
                     Invoke(desiredHandler, "AssignVehicle", vehicle, true);
-                    if (waiting) Invoke(desiredHandler, "UnassignVehicle", true);
+                    if (!ReferenceEquals(GameBridge.Member(desiredHandler, "Vehicle"), vehicle)) return false;
+                    if (waiting)
+                    {
+                        Dismount(desiredHandler, true);
+                        if (!ReferenceEquals(GameBridge.Member(desiredHandler, "VehicleWaiting"), vehicle)) return false;
+                    }
                 }
-                else if (current != null) Invoke(vehicle, "AssignOwner", new object[] { null });
+                return ReferenceEquals(GameBridge.Member(vehicle, "Owner"), desired);
             }
             finally { _bindingVisuals--; }
         }
