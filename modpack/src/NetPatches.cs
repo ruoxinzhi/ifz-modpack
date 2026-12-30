@@ -870,7 +870,15 @@ namespace IFZ.ModPack
             NetMenus.TradeCarriers = TradeCarrierChoices;
             NetMenus.TradeStock = delegate(string resource)
             {
-                if (!_hosting && !_purseSeen) return null;
+                if (!_hosting)
+                {
+                    // Native UI mirroring does not populate a guest-side private treasury.
+                    // Only the current seat's latest host reading can price a proposal.
+                    float amount;
+                    return _guestStockOwner == _mySeat && _guestStock != null && !string.IsNullOrEmpty(resource)
+                        && _guestStock.TryGetValue(NetTreasury.CanonicalId(resource), out amount)
+                        && amount >= 0f ? (float?)amount : null;
+                }
                 string keep = NetTreasury.CurrentOwner;
                 try { NetTreasury.Enter(_mySeat); float quantity; return NetTreasury.TryGet(resource, out quantity) ? (float?)quantity : null; }
                 finally { NetTreasury.Enter(keep); }
@@ -4304,6 +4312,7 @@ namespace IFZ.ModPack
             _lastSlowByOwner.Clear(); _lastSlowFullByOwner.Clear();
             _rosterBaseRevision = _rosterOwnershipRevision = -1;
             _food = _ammo = _wood = 0; _hqX = _hqZ = 0f; _hasHq = _purseSeen = false;
+            _guestStock = null; _guestStockOwner = null;
             _remoteTradeLine = _remoteWarLine = _remoteSiegeLine = null;
             NetEnding.ResetTransport();
             _lastHudText = null; _diagOpen = _endingOpen = false;
@@ -5636,6 +5645,8 @@ namespace IFZ.ModPack
         private static bool _hasHq;
         private static int _food, _ammo, _wood;
         private static bool _purseSeen;
+        private static string _guestStockOwner;
+        private static Dictionary<string, float> _guestStock;
         private static string _remoteTradeLine, _remoteWarLine, _remoteSiegeLine;
 
         private static string LocalTradeStatus(string owner)
@@ -5717,6 +5728,12 @@ namespace IFZ.ModPack
             NetPact.RestoreTide(s.Tide);
             if (s.Truce != NetPact.Truce) NetPact.SetPact(s.Truce, null);
             // A partial snapshot omits unreadable entries. Legacy peers send only the integers.
+            _guestStockOwner = _mySeat;
+            _guestStock = s.Resources ?? new Dictionary<string, float>(StringComparer.Ordinal)
+            {
+                { "res_food_rations", s.Food }, { "res_ammo", s.Ammo }, { "res_wood", s.Wood },
+                { "res_fuel", s.Fuel }, { "res_drugs", s.Drugs }
+            };
             if (s.Resources == null || s.Resources.ContainsKey("res_food_rations")) _food = s.Food;
             if (s.Resources == null || s.Resources.ContainsKey("res_ammo")) _ammo = s.Ammo;
             if (s.Resources == null || s.Resources.ContainsKey("res_wood")) _wood = s.Wood;

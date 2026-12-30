@@ -74,11 +74,21 @@ internal static class GuestFlowRegressionTests
         NetMirror.Add = (id, amount) => { visible[id] = NetMirror.Read(id) + amount; return true; };
         NetMirror.Take = (id, amount) => { visible[id] = NetMirror.Read(id) - amount; return true; };
         Set("_hosting", false); Set("_mySeat", "p2");
+        var partial = new NetCmd.SlowState { Ammo = 9,
+            Resources = new Dictionary<string, float> { { "res_ammo", 9.75f } } };
+        Call("ApplySlowState", NetCmd.EncSlowState(partial));
+        check("Guest trade: a partial first heartbeat cannot invent local starting stock for an unsynced resource",
+            NetMenus.TradeStock("res_ammo") == 9.75f && NetMenus.TradeStock("res_food_rations") == null,
+            "ammo=" + NetMenus.TradeStock("res_ammo") + " food=" + NetMenus.TradeStock("res_food_rations"));
         Call("ApplySlowState", packet);
+        check("Guest trade: the preview follows the host snapshot even when local stock has already changed",
+            NetMenus.TradeStock("res_grain") == 77.25f, "grain=" + NetMenus.TradeStock("res_grain"));
         check("Guest flow: native resource displays receive materials and equipment from the host",
             visible["res_grain"] == 77.25f && visible["res_metal"] == 31.5f && visible["eq_pistol"] == 4f,
             "grain=" + visible["res_grain"] + " metal=" + visible["res_metal"] + " pistol=" + visible["eq_pistol"]);
         Call("ApplySlowState", NetCmd.EncSlowState(zero));
+        check("Guest trade: an authoritative zero is available, not pending",
+            NetMenus.TradeStock("res_grain") == 0f, "grain=" + NetMenus.TradeStock("res_grain"));
         check("Guest flow: zero authoritative stock clears stale native quantities",
             visible["res_grain"] == 0f, "grain=" + visible["res_grain"]);
         NetTreasury.Set("res_grain", 0.25f);
@@ -86,7 +96,14 @@ internal static class GuestFlowRegressionTests
         check("Guest flow: fractional authoritative quantities are not rounded away",
             visible["res_grain"] == 0.25f, "grain=" + visible["res_grain"]);
         NetCoop.Exit();
-        Set("_mySeat", "p99"); Call("ApplySlowState", packet);
+        Set("_mySeat", "p99");
+        check("Guest trade: another seat cannot read a prior seat's preview before its first heartbeat",
+            NetMenus.TradeStock("res_grain") == null, "grain=" + NetMenus.TradeStock("res_grain"));
+        Call("ApplySlowState", NetCmd.EncSlowState(new NetCmd.SlowState { Food = 12 }));
+        check("Guest trade: a legacy heartbeat only establishes its five explicit balances",
+            NetMenus.TradeStock("res_food_rations") == 12f && NetMenus.TradeStock("res_grain") == null,
+            "food=" + NetMenus.TradeStock("res_food_rations") + " grain=" + NetMenus.TradeStock("res_grain"));
+        Call("ApplySlowState", packet);
         check("Guest flow: a purse update cannot invent a headquarters before the guest chooses one",
             !(bool)Get("_hasHq"), "headquarters must come from the guest base record");
         NetCoop.Enter("p3"); NetTreasury.Set("res_metal", 7f);
