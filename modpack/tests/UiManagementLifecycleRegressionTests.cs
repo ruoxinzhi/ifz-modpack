@@ -38,6 +38,7 @@ internal static class UiManagementLifecycleRegressionTests
             CheckRosterDraftAndSelection(check);
             CheckTaskLifecycle(check);
             CheckMessageDisplayDelivery(check);
+            CheckRecoveryDetails(check);
             CheckNumericModalFocus(check);
             CheckChatMessageNavigation(check);
             CheckTradeDecisionReadiness(check);
@@ -252,6 +253,38 @@ internal static class UiManagementLifecycleRegressionTests
         check("UI management lifecycle: a successfully displayed trade detail clears its existing task reminder",
             popup.Open && popup.Body.Contains("确认贸易货单") && Equals(Call("UnreadCount"), 0),
             "unread=" + Call("UnreadCount") + " popup=" + popup.Open);
+    }
+
+    private static void CheckRecoveryDetails(Action<string, bool, string> check)
+    {
+        const string key = "ui-history-recovery";
+        var pending = typeof(GameplayPersistence).GetField("_pendingSaveError", Flags);
+        object prior = pending.GetValue(null);
+        try
+        {
+            Prepare(0); var popup = BindPopup();
+            typeof(GameplayPersistence).GetMethod("ReportSaveFailure", Flags).Invoke(null, new object[] { "UI save warning fixture" });
+            NetMenus.OpenMessages();
+            Click(Captions("查看").Single(label => label.text == "查看"));
+            bool explained = popup.Open && popup.Body.Contains("未完整保存") && popup.Body.Contains("重新保存")
+                && GameplayPersistence.HasUnsavedWarning;
+            bool acknowledged = popup.Press("知道了");
+            check("UI management lifecycle: viewing an unsaved-progress warning opens its original actionable notice",
+                explained && acknowledged && !GameplayPersistence.HasUnsavedWarning,
+                "explained=" + explained + " acknowledged=" + acknowledged);
+
+            pending.SetValue(null, null); Prepare(0); popup = BindPopup();
+            int attempts = 0;
+            RecoveryTaskRegistry.Register(key, "重试归队", "未能恢复原小队。", () => attempts++);
+            NetMenus.OpenMessages();
+            RecoveryTaskRegistry.Remove(key);
+            NetMenus.SynchronizeTasks(false); NetMenus.OpenMessages();
+            Click(Captions("查看").Single(label => label.text == "查看"));
+            check("UI management lifecycle: completed recovery history is readable without re-executing the task",
+                popup.Open && popup.Body.Contains("未能恢复原小队") && popup.Body.Contains("无需继续重试") && attempts == 0,
+                "open=" + popup.Open + " attempts=" + attempts);
+        }
+        finally { RecoveryTaskRegistry.Remove(key); pending.SetValue(null, prior); }
     }
 
     private static void CheckTradeDecisionReadiness(Action<string, bool, string> check)

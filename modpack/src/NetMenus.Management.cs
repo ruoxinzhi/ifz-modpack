@@ -385,9 +385,8 @@ namespace IFZ.ModPack
                 {
                     Title = "未保存警告",
                     Body = "玩法进度未完整写入存档。查看失败原因后重新保存。",
-                    Kind = "recovery",
-                    Target = "unsaved-warning",
-                    Handler = GameplayPersistence.ShowUnsavedWarning
+                    Kind = "save-warning",
+                    Target = "unsaved-warning"
                 });
 
             string mine = MySeat == null ? null : MySeat();
@@ -404,7 +403,13 @@ namespace IFZ.ModPack
 
         private static void OpenMessage(MessageEntry entry)
         {
-            if (entry.Kind == "recovery")
+            if (entry.ActiveTask && entry.Kind == "save-warning")
+            {
+                // Persistence owns the pending notice and clears it only on acknowledgement or a successful save.
+                if (MessageCurrent(entry)) GameplayPersistence.ShowUnsavedWarning();
+                return;
+            }
+            if (entry.ActiveTask && entry.Kind == "recovery")
             {
                 ExecuteRecovery(entry);
                 return;
@@ -426,7 +431,11 @@ namespace IFZ.ModPack
             Close();
             int generation = _tradeDialogGeneration;
             Func<bool> current = () => generation == _tradeDialogGeneration;
-            Action back = delegate { if (current()) OpenMessages(); };
+            Action back = delegate
+            {
+                if (!current()) return;
+                if (_mountedOnGameplay) OpenMessagesInGame(); else OpenMessages();
+            };
             if (!DecisionPanel.ShowMessage(EscapeRichText(entry.Body), entry.Title, "返回", back, null,
                 back, current, () => MarkMessageRead(entry))) back();
         }
@@ -483,6 +492,8 @@ namespace IFZ.ModPack
                     { task.Title = "贸易已处理或失效"; task.Body += "\n该请求已处理、撤回或过期。"; }
                     else if (task.Kind == "alliance")
                     { task.Title = "同盟邀请已处理或失效"; task.Body += "\n该请求已处理、撤回或过期。"; }
+                    else if (task.Kind == "save-warning")
+                    { task.Title = "未保存警告（历史）"; task.Body = "此前有一次模组进度未完整保存。请以最近一次保存结果为准。"; }
                     else
                     { task.Title = "恢复任务已处理"; task.Body += "\n当前无需继续重试。"; task.Handler = null; }
                     _messageRevision++;

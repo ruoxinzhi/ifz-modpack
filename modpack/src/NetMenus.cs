@@ -189,7 +189,7 @@ namespace IFZ.ModPack
         private static float _openClock;
         private static bool _builtForLive;
         private static bool _builtForConnecting;
-        private static bool _mountedInNative;
+        private static bool _mountedInNative, _mountedOnGameplay;
         private static object _roomGroup;
         private static bool _roomInputSuppressed;
         private static object _pauseMount;
@@ -304,7 +304,7 @@ namespace IFZ.ModPack
             Retire(_root);
             _root = _panel = _body = _tabs = _noticeLabel = _statusLabel = _roleLabel = null;
             _mountedMenu = null;
-            _mountedInNative = false;
+            _mountedInNative = _mountedOnGameplay = false;
             _roomGroup = null;
             _roomInputSuppressed = false;
             _pauseMount = null;
@@ -355,15 +355,13 @@ namespace IFZ.ModPack
             }
             if (!PanelOpen || !_mountedInNative || _pauseMount != null || !ManagementMountRequestedInGame()) return true;
             ConsumeGameplayEscape();
-            if (_managementView == 0 && _tab == 4) BackFromManagement();
-            else Close();
+            DismissTopPage();
             return false;
         }
 
         private static void ConsumeGameplayEscape()
         {
             _gameplayEscapeConsumedFrame = UnityEngine.Time.frameCount;
-            _gameplayCanvasRequested = false;
         }
 
         public static bool TitleEscapePrefix()
@@ -883,6 +881,7 @@ namespace IFZ.ModPack
                 else
                     _mountedInNative = NativeMount.Mount(GetTransform(_root), _setParent, out mountedMenu);
                 _mountedMenu = mountedMenu;
+                _mountedOnGameplay = gameView && _mountedInNative;
                 _pauseMount = mountedMenu != null && _menuType != null && _menuType.IsInstanceOfType(mountedMenu) ? mountedMenu : null;
                 if (!_mountedInNative)
                 {
@@ -944,7 +943,7 @@ namespace IFZ.ModPack
             {
                 ModPackLog.Warn("coop panel build failed: " + ModPackLog.Detail(e));
                 Retire(_root); _root = _panel = _roomGroup = _mountedMenu = _pauseMount = null;
-                _mountedInNative = false;
+                _mountedInNative = _mountedOnGameplay = false;
                 MenuUnavailable(connecting);
             }
         }
@@ -954,6 +953,14 @@ namespace IFZ.ModPack
 
         private static bool ManagementMountInGame()
         { return ManagementMountRequestedInGame(); }
+
+        // Close clears the next open request, but a dialog must return to the canvas that launched it.
+        private static void ResumeAfterDialog()
+        {
+            _gameplayCanvasRequested = _mountedOnGameplay;
+            Open();
+            if (!PanelOpen) _gameplayCanvasRequested = false;
+        }
 
         internal static void OpenMessagesInGame()
         {
@@ -1467,7 +1474,7 @@ namespace IFZ.ModPack
             };
             if (DecisionPanel.ShowActions(detail, action, actions, delegate
             {
-                if ((!chosen || backAfterAction) && ReferenceEquals(room, _root) && NativeMount.Alive(room)) Open();
+                if ((!chosen || backAfterAction) && ReferenceEquals(room, _root) && NativeMount.Alive(room)) ResumeAfterDialog();
             }))
                 Close();
             else ShowRoomFeedback("有其他窗口正在使用，请稍后重试。");
@@ -1599,7 +1606,8 @@ namespace IFZ.ModPack
         private static void ReturnToTrade(int generation, string owner)
         {
             if (!TradeDialogCurrent(generation, owner) || !NativeMount.Alive(_root)) return;
-            Open(); SwitchTab(2);
+            ResumeAfterDialog();
+            if (PanelOpen) SwitchTab(2);
         }
 
         private static NetTradeConsent.OfferSnapshot FindTradeOffer(string id)
@@ -1995,7 +2003,11 @@ namespace IFZ.ModPack
             {
                 if (UnityEngine.Input.GetKeyDown(UnityEngine.KeyCode.Escape))
                 {
-                    if (ManagementMountRequestedInGame()) ConsumeGameplayEscape();
+                    if (ManagementMountRequestedInGame())
+                    {
+                        if (_gameplayEscapeConsumedFrame == UnityEngine.Time.frameCount) return;
+                        ConsumeGameplayEscape();
+                    }
                     DismissTopPage();
                 }
             }
