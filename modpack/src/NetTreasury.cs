@@ -177,6 +177,8 @@ namespace IFZ.ModPack
         }
 
         private static Type _resourceIdType;
+        private static readonly HashSet<string> InvalidNativeWarnings =
+            new HashSet<string>(StringComparer.Ordinal);
         private static MethodInfo _getQuantity;
         private static MethodInfo _tryRemove;
         private static MethodInfo _add;
@@ -1011,6 +1013,9 @@ namespace IFZ.ModPack
 
         /// <summary>A complete current-seat snapshot, including zeros that clear old client stock.</summary>
         public static Dictionary<string, float> SnapshotResources()
+        { return SnapshotResources(false); }
+
+        private static Dictionary<string, float> SnapshotResources(bool normalizeInvalid)
         {
             Seat seat = P;
             var ids = new HashSet<string>(Ids, StringComparer.Ordinal);
@@ -1025,16 +1030,28 @@ namespace IFZ.ModPack
                     ? Convert.ToSingle(_getQuantity.Invoke(seat.Container, new[] { Res(id) }), CultureInfo.InvariantCulture)
                     : Get(id);
                 if (float.IsNaN(quantity) || float.IsInfinity(quantity) || quantity < 0f)
-                    throw new InvalidDataException("Invalid current-seat resource quantity: " + id);
+                {
+                    if (!normalizeInvalid)
+                        throw new InvalidDataException("Invalid current-seat resource quantity: " + id);
+                    lock (InvalidNativeWarnings)
+                        if (InvalidNativeWarnings.Add(id))
+                            ModPackLog.Warn("invalid native resource normalized to zero before save: " + id);
+                    quantity = 0f;
+                }
                 snapshot[id] = quantity;
             }
             return snapshot;
         }
 
+        private static Dictionary<string, float> SnapshotResourcesForSave()
+        { return SnapshotResources(true); }
+
         /// <summary>
         /// Live room heartbeats can fall back to the legacy core balances when one
-        /// native resource is temporarily invalid. Durable snapshots still use the
-        /// strict method above so an unreadable balance is never persisted as zero.
+        /// native resource is temporarily invalid. A failed read still aborts a
+        /// durable snapshot; only a successfully returned impossible value is
+        /// normalized before saving so a negative or non-finite reading cannot make
+        /// every future room save fail.
         /// </summary>
         public static Dictionary<string, float> SnapshotResourcesForNetwork()
         {
@@ -1259,7 +1276,7 @@ namespace IFZ.ModPack
                     if (P.Borrowed) continue;
                     // A native zero is authoritative; the pre-binding ledger is not a
                     // fallback. Saving also must distinguish an unreadable balance from zero.
-                    purses[entry.Key] = SnapshotResources();
+                    purses[entry.Key] = SnapshotResourcesForSave();
                 }
                 return purses;
             }

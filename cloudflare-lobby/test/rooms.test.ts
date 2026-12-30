@@ -1,4 +1,4 @@
-import { exports } from "cloudflare:workers";
+import { env, exports } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const entry = exports.default as ExportedHandler;
@@ -31,8 +31,22 @@ function request(path: string, init: RequestInit = {}): Request {
   });
 }
 
+async function callWithTurn(path: string, init: RequestInit, enabled: boolean): Promise<Response> {
+  const mutable = env as unknown as Record<string, unknown>;
+  const oldKey = mutable.TURN_KEY_ID;
+  const oldSecret = mutable.TURN_KEY_API_TOKEN;
+  mutable.TURN_KEY_ID = enabled ? "test-turn-key" : undefined;
+  mutable.TURN_KEY_API_TOKEN = enabled ? "test-turn-secret" : undefined;
+  try {
+    return await entry.fetch(request(path, init), env as never, {} as never);
+  } finally {
+    mutable.TURN_KEY_ID = oldKey;
+    mutable.TURN_KEY_API_TOKEN = oldSecret;
+  }
+}
+
 async function call(path: string, init: RequestInit = {}): Promise<Response> {
-  return entry.fetch(request(path, init), {} as never, {} as never);
+  return callWithTurn(path, init, true);
 }
 
 async function createRoom(name: string, build = gameBuild): Promise<{
@@ -68,6 +82,37 @@ async function createRoom(name: string, build = gameBuild): Promise<{
 }
 
 describe("Cloudflare room directory and room leases", () => {
+  it("does not create a WebRTC room when TURN credentials are unavailable", async () => {
+    const response = await callWithTurn("/v1/rooms", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "No TURN",
+        modVersion,
+        protocol,
+        gameBuild,
+        worldId,
+        roomId,
+      }),
+    }, false);
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ ok: false, error: "turn_unavailable" });
+  });
+
+  it("hides existing room listings when TURN credentials are unavailable", async () => {
+    await createRoom("Existing TURN Room");
+    const response = await callWithTurn(
+      `/v1/rooms?q=Existing&version=${modVersion}&protocol=${protocol}&game=${encodeURIComponent(gameBuild)}`,
+      {},
+      false,
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: true,
+      turnAvailable: false,
+      rooms: [],
+    });
+  });
+
   it("rejects an incompatible client before allocating a room", async () => {
     const response = await call("/v1/rooms", {
       method: "POST",

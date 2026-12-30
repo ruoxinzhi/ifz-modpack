@@ -176,6 +176,7 @@ internal static class ConnectionJourneyRegressionTests
             }
             GracefulTcp(check, false); GracefulTcp(check, true); GracefulTcp(check, false, true);
             RelayReservation(check);
+            LazyRelayReservation(check);
         }
         finally
         {
@@ -222,6 +223,37 @@ internal static class ConnectionJourneyRegressionTests
         finally
         {
             seats.Clear(); foreach (object old in previous) seats.Add(old); Set("_hosting", false);
+        }
+    }
+
+    private static void LazyRelayReservation(Action<string, bool, string> check)
+    {
+        var seats = (IList)typeof(NetPatches).GetField("_relaySeats", Hidden).GetValue(null);
+        object[] previous = new object[seats.Count]; seats.CopyTo(previous, 0); seats.Clear();
+        FieldInfo overrideField = typeof(MenuInject).GetField("_lobbyUrlOverride", Hidden);
+        object previousOverride = overrideField.GetValue(null);
+        const string url = "http://127.0.0.1:1";
+        try
+        {
+            overrideField.SetValue(null, new List<string> { url });
+            Set("_relayCode", "");
+            Call("OpenRelay");
+            Type seatType = typeof(NetPatches).GetNestedType("RelaySeat", BindingFlags.NonPublic);
+            bool probedOnce = seats.Count == 1
+                && (string)seatType.GetField("Url").GetValue(seats[0]) == url
+                && seatType.GetField("Link").GetValue(seats[0]) == null;
+            seats.Clear();
+            MethodInfo expand = typeof(NetPatches).GetMethod("EnsureRelaySeats", Hidden);
+            if (expand != null) expand.Invoke(null, new object[] { url });
+            bool expanded = seats.Count == 7;
+            check("Relay reservation: one reachable lobby expands from one probe to its seven-seat group",
+                probedOnce && expanded, "probed=" + probedOnce + " group=" + seats.Count);
+        }
+        finally
+        {
+            try { Call("CloseRelay", true); } catch (Exception) { }
+            seats.Clear(); foreach (object old in previous) seats.Add(old);
+            overrideField.SetValue(null, previousOverride);
         }
     }
 

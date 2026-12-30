@@ -41,8 +41,8 @@ namespace IFZ.ModPack
         }
         /// <summary>大厅地址。可在 modpack.json 的 Multiplayer.LobbyUrl 覆盖。</summary>
         /// <summary>
-        /// 默认大厅：两台同时在线，房主往两台都登记，客人按空位和往返自动分流。
-        /// 一台挂了不影响另一台。配置里的 LobbyUrl 可以用逗号写自己的组合，覆盖这里。
+        /// 默认大厅：三台同时在线，房主往每台都登记，客人按空位和往返自动分流。
+        /// 一台挂了不影响其余节点。配置里的 LobbyUrl 可以用逗号写自己的组合，覆盖这里。
         /// </summary>
         public const string DefaultUrl =
             "http://host.noblehost.cc:30811,http://5.175.222.202:31037";

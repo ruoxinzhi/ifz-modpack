@@ -313,11 +313,20 @@ namespace IFZ.ModPack
             object loot = GameBridge.Member(structure, "ScavengeWork");
             if (loot != null)
             {
-                state.Loot = new Scavenge { Total = Number(loot, "TimeToScavenge"), Left = Number(loot, "TimeLeftToScavenge"), Worked = Number(loot, "_timeScavenged"),
-                    Discover = Number(loot, "_discoverTime"), OneDiscover = Number(loot, "_oneDiscoverTime") };
+                state.Loot = new Scavenge { Total = Number(loot, "TimeToScavenge"), Left = Number(loot, "TimeLeftToScavenge"),
+                    Worked = Number(loot, "_timeScavenged") };
                 IEnumerable crates = GameBridge.Member(loot, "ResourcesToFind") as IEnumerable;
+                int count = 0;
                 if (crates != null) foreach (object crate in crates)
+                {
                     state.Loot.Crates.Add(new Crate { Resource = GameBridge.Member(crate, "ResourceID").ToString(), Quantity = Number(crate, "Quantity"), Maximum = Number(crate, "MaxQuantity") });
+                    count++;
+                }
+                // The native ScavengeWork calculates 1 / ResourcesToFind.Count.
+                // An already-empty list therefore leaves both discovery timers at
+                // PositiveInfinity even though no discovery can happen again.
+                state.Loot.Discover = count == 0 ? 0f : Number(loot, "_discoverTime");
+                state.Loot.OneDiscover = count == 0 ? 0f : Number(loot, "_oneDiscoverTime");
             }
             state.Workforce = NetWorkOrders.Describe(structure);
             byte[] signature = EncodeBody(state, false);

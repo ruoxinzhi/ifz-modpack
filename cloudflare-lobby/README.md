@@ -21,9 +21,11 @@ Objects. They do not contact a deployed Cloudflare account.
 `TURN_KEY_ID` and `TURN_KEY_API_TOKEN` are Wrangler secrets. Create a Cloudflare
 Realtime TURN key and set both values with `wrangler secret put`; never put
 either value in `wrangler.jsonc`, `.dev.vars`, the game DLL, telemetry, or logs.
-If either secret is absent, the Worker does not issue TURN ICE servers and the
-client can only use direct P2P/STUN. Do not promise relay fallback in that
-state: players behind symmetric NAT or strict UDP firewalls may not connect.
+If either secret is absent, the Worker rejects new WebRTC rooms with
+`turn_unavailable` and hides existing WebRTC listings from directory searches.
+The game then stays on its self-hosted lobby/relay registrations, so a missing
+TURN subscription cannot leave players discovering a room that cannot traverse
+symmetric NAT or strict UDP firewalls.
 
 ```powershell
 npx wrangler secret put TURN_KEY_ID

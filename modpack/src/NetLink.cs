@@ -110,11 +110,6 @@ namespace IFZ.ModPack
         internal const int MaxQueuedOutboundBytes = 4 * 1024 * 1024;
         private const int OutboundControlReserveBytes = 64 * 1024;
 
-        private sealed class ReceiveQueueLimitException : IOException
-        {
-            public ReceiveQueueLimitException() : base("receive queue limit exceeded") { }
-        }
-
         private TcpClient _client;
         private TcpListener _pendingListener;
         private NetworkStream _stream;
@@ -588,6 +583,7 @@ namespace IFZ.ModPack
             }
             CloseTransport();
             if (discardInbox) ClearInbox();
+            lock (_inboxGate) Monitor.PulseAll(_inboxGate);
             if (h != null) h(reason);
         }
 
@@ -595,13 +591,12 @@ namespace IFZ.ModPack
         {
             lock (_inboxGate)
             {
+                while (!_closed && (_queuedMessages >= MaxQueuedMessages
+                    || bytes > MaxQueuedMessageBytes - _queuedMessageBytes))
+                    Monitor.Wait(_inboxGate);
                 if (_closed) throw new IOException("link closed");
-                int currentBytes = _queuedMessageBytes;
-                if (_queuedMessages >= MaxQueuedMessages
-                    || bytes > MaxQueuedMessageBytes - currentBytes)
-                    throw new ReceiveQueueLimitException();
                 _queuedMessages++;
-                _queuedMessageBytes = currentBytes + bytes;
+                _queuedMessageBytes += bytes;
                 _reservedInboxBytes += bytes;
             }
         }
@@ -615,6 +610,7 @@ namespace IFZ.ModPack
                 {
                     _queuedMessages--;
                     _queuedMessageBytes -= bytes;
+                    Monitor.PulseAll(_inboxGate);
                     return false;
                 }
                 _inbox.Enqueue(msg);
@@ -629,6 +625,7 @@ namespace IFZ.ModPack
                 _reservedInboxBytes -= bytes;
                 _queuedMessages--;
                 _queuedMessageBytes -= bytes;
+                Monitor.PulseAll(_inboxGate);
             }
         }
 
@@ -642,6 +639,7 @@ namespace IFZ.ModPack
                     _queuedMessages--;
                     _queuedMessageBytes -= (message.Payload == null ? 0 : message.Payload.Length) + 1;
                 }
+                Monitor.PulseAll(_inboxGate);
             }
         }
 
@@ -919,11 +917,6 @@ namespace IFZ.ModPack
                     reservedBytes = 0;
                 }
             }
-            catch (ReceiveQueueLimitException e)
-            {
-                if (reservedBytes > 0) { ReleaseReserved(reservedBytes); reservedBytes = 0; }
-                Fail("read: " + e.Message, true);
-            }
             catch (Exception e)
             {
                 if (reservedBytes > 0) { ReleaseReserved(reservedBytes); reservedBytes = 0; }
@@ -978,6 +971,7 @@ namespace IFZ.ModPack
                 if (!_inbox.TryDequeue(out msg)) return false;
                 _queuedMessages--;
                 _queuedMessageBytes -= (msg.Payload == null ? 0 : msg.Payload.Length) + 1;
+                Monitor.PulseAll(_inboxGate);
                 return true;
             }
         }

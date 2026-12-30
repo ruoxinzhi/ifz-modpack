@@ -51,7 +51,7 @@ internal static class FullAuditBaselineFlowRegressionTests
     { typeof(NetSession).GetMethod("Dispatch", Hidden).Invoke(session, new object[] { new NetMessage(NetMsg.WorldReady, new byte[0]) }); }
     public static void Run(Action<string, bool, string> check)
     {
-        Admission(check); BackpressureAndCancellation(check); Ordering(check); Fairness(check); TcpRecovery(check); TcpLargeFrameControl(check); SteamFlow(check); SourceFailure(check);
+        Admission(check); BackpressureAndCancellation(check); Ordering(check); Fairness(check); TcpRecovery(check); TcpLargeFrameControl(check); TcpReceiveBackpressure(check); SteamFlow(check); SourceFailure(check);
         NativeBuildingPacing(check); NativeCombatPacing(check); NativeCityPacing(check); NativeGroupPacing(check); NativeStructureOwnershipPacing(check);
     }
     private sealed class NativeGroup : Gameplay.Units.Group
@@ -554,6 +554,56 @@ internal static class FullAuditBaselineFlowRegressionTests
                     check("Real TCP baseline: ordinary frames cannot borrow the large-frame control allowance",
                         link.QueuedOutboundBytes == NetLink.MaxQueuedOutboundBytes && !link.TrySend(NetMessage.Ping(1)) && link.Connected,
                         "bytes=" + link.QueuedOutboundBytes + " connected=" + link.Connected);
+                }
+            }
+        }
+        finally { listener.Stop(); }
+    }
+
+    private static void TcpReceiveBackpressure(Action<string, bool, string> check)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            using (var peer = new TcpClient())
+            {
+                peer.Connect(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
+                using (TcpClient socket = listener.AcceptTcpClient())
+                using (var link = NetLink.Accepted(socket))
+                {
+                    NetworkStream stream = peer.GetStream();
+                    string writerError = null;
+                    var writer = new Thread(() =>
+                    {
+                        try
+                        {
+                            byte[] payload = new byte[1024];
+                            byte[] frame = new byte[NetLink.HeaderBytes + payload.Length];
+                            frame[2] = 4; frame[3] = 1; frame[4] = NetMsg.Snapshot;
+                            for (int i = 0; i < 2048; i++) stream.Write(frame, 0, frame.Length);
+                        }
+                        catch (Exception error) { writerError = error.Message; }
+                    }) { IsBackground = true };
+                    writer.Start();
+                    SpinWait.SpinUntil(() => !link.Connected || link.QueuedMessageCount >= 512, 3000);
+                    Thread.Sleep(150);
+                    bool stayedConnected = link.Connected;
+                    int received = 0;
+                    DateTime deadline = DateTime.UtcNow.AddSeconds(10);
+                    while (DateTime.UtcNow < deadline && received < 2048)
+                    {
+                        NetMessage message;
+                        while (link.TryReceive(out message))
+                            if (message.Type == NetMsg.Snapshot) received++;
+                        if (!link.Connected) break;
+                        Thread.Sleep(1);
+                    }
+                    writer.Join(2000);
+                    check("Real TCP receive queue: overflow pauses the reader instead of disconnecting the room",
+                        stayedConnected && link.Connected && received == 2048 && writerError == null,
+                        "stayed=" + stayedConnected + " connected=" + link.Connected + " received=" + received
+                            + " writer=" + (writerError ?? "ok") + " link=" + link.LastError);
                 }
             }
         }

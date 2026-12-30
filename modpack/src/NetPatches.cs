@@ -2984,20 +2984,11 @@ namespace IFZ.ModPack
                     continue;
                 }
                 relayHosts++;
-                for (int i = 0; i < RelaySeatsPerServer; i++)
-                {
-                    RelaySeat seat = new RelaySeat();
-                    seat.Url = urls[u];
-                    seat.Link = NetLink.Tunnel(host, port,
-                        "CONNECT /relay?room=" + _relayCode + "&role=host HTTP/1.1");
-                    _relaySeats.Add(seat);
-                    opened++;
-                }
-                ModPackLog.Info("relay: reserved " + RelaySeatsPerServer + " seats at "
-                                + host + ":" + port + " room=" + _relayCode);
+                _relaySeats.Add(new RelaySeat { Url = urls[u] });
+                opened++;
+                ModPackLog.Info("relay: probing " + host + ":" + port + " room=" + _relayCode);
             }
-            ModPackLog.Info("relay: " + opened + " seat tunnel(s) over "
-                            + urls.Count + " lobby host(s)");
+            ModPackLog.Info("relay: " + opened + " lobby probe(s)");
         }
 
         private static string NewRelayCode()
@@ -3172,6 +3163,7 @@ namespace IFZ.ModPack
                     continue;
                 }
                 if (!string.IsNullOrEmpty(seat.Url)) _relayFailStreak.Remove(seat.Url);
+                EnsureRelaySeats(seat.Url);
                 if (!link.HasPendingMessages) continue;
                 if (!CanAcceptHostSession()) continue;
                 NetSession s = new NetSession(NetRole.Host, ModVersion());
@@ -3183,6 +3175,17 @@ namespace IFZ.ModPack
                 ModPackLog.Info("relay: seat " + i + " bound to a session via " + seat.Url);
             }
             if (_lobbyLeases.Count > 0) NetLobby.UpdateRelay(RelayReady() ? _relayCode : "");
+        }
+
+        private static void EnsureRelaySeats(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return;
+            int count = 0;
+            for (int i = 0; i < _relaySeats.Count; i++)
+                if (_relaySeats[i] != null
+                    && string.Equals(_relaySeats[i].Url, url, StringComparison.OrdinalIgnoreCase)) count++;
+            while (count++ < RelaySeatsPerServer)
+                _relaySeats.Add(new RelaySeat { Url = url });
         }
 
         /// <summary>关掉房主预留的座位隧道，中转码作废。</summary>

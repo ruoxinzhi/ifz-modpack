@@ -35,9 +35,7 @@ namespace IFZ.ModPack
         public static readonly string[] AllowedDomains =
         {
             "nodaroo.fun", "noblehost.cc", "tryaltare.ai",
-            // 2026-12-04：Altare 重置后新机器只给 altare.global 域名，
-            // tryaltare.ai 的子域解析不出来了。旧客户端会直接丢掉这条。
-            "altare.global",
+            // Altara is temporarily offline; stale lists may still advertise it.
             "yqst.top",
         };
 

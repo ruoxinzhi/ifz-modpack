@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Reflection;
 using System.Threading;
 using Newtonsoft.Json.Linq;
@@ -156,6 +157,10 @@ internal static class CloudflareSignalingRegressionTests
         bool iceOk = CloudflareSignalMessage.TryParse(
             "{\"type\":\"ice\",\"candidate\":\"candidate:1 1 udp 1 192.0.2.1 5000 typ host\","
                 + "\"sdpMid\":\"0\",\"sdpMLineIndex\":0}", out ice, out error);
+        CloudflareSignalMessage replacementOffer;
+        bool replacementOfferOk = CloudflareSignalMessage.TryParse(
+            "{\"type\":\"offer\",\"sdp\":\"v=0\\r\\no=- 9 9 IN IP4 192.0.2.9\\r\\n\"}",
+            out replacementOffer, out error);
         var ticket = new NetLobby.JoinTicket
         {
             Code = "ABC234", SignalUrl = "wss://lobby.example.test/v1/rooms/ABC234/signal",
@@ -167,12 +172,29 @@ internal static class CloudflareSignalingRegressionTests
                 BindingFlags.Instance | BindingFlags.NonPublic);
             FieldInfo pendingField = typeof(CloudflareWebRtcGuest).GetField("_pendingIce",
                 BindingFlags.Instance | BindingFlags.NonPublic);
+            FieldInfo pendingOfferField = typeof(CloudflareWebRtcGuest).GetField("_pendingOffer",
+                BindingFlags.Instance | BindingFlags.NonPublic);
             if (iceOk && deliver != null && pendingField != null)
                 deliver.Invoke(guest, new object[] { ice });
             var pending = pendingField == null ? null : pendingField.GetValue(guest) as CloudflareIceQueue;
             check("Cloudflare signalling: guest message handler actually enqueues host ICE before offer",
                 iceOk && pending != null && pending.Count == 1,
                 "pending=" + (pending == null ? -1 : pending.Count));
+            bool keptBeforeFirstOffer = pending != null && pending.Count == 1;
+            if (offerOk && deliver != null) deliver.Invoke(guest, new object[] { offer });
+            bool retainedForFirstOffer = pending != null && pending.Count == 1;
+            if (replacementOfferOk && deliver != null)
+                deliver.Invoke(guest, new object[] { replacementOffer });
+            string pendingOffer = pendingOfferField == null
+                ? null : pendingOfferField.GetValue(guest) as string;
+            check("Cloudflare signalling: a replacement offer drops ICE from the abandoned negotiation",
+                replacementOfferOk && keptBeforeFirstOffer && retainedForFirstOffer
+                    && pending != null && pending.Count == 0
+                    && pendingOffer == replacementOffer.Sdp,
+                "before=" + (keptBeforeFirstOffer ? 1 : 0)
+                    + " first=" + (retainedForFirstOffer ? 1 : 0)
+                    + " after=" + (pending == null ? -1 : pending.Count)
+                    + " offer=" + (pendingOffer ?? ""));
         }
 
         check("Cloudflare signalling: authenticated WebSocket endpoint requires WSS and a valid room code",
@@ -192,6 +214,47 @@ internal static class CloudflareSignalingRegressionTests
             check("Cloudflare signalling: invite publication waits for an explicit open signal",
                 !host.SignallingReady && exposed, "ready=" + host.SignallingReady + " event=" + exposed);
         }
+
+        const BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+        MethodInfo createSignal = typeof(CloudflareWebRtcHost).GetMethod("CreateSignal", Hidden);
+        MethodInfo scheduleTurn = typeof(CloudflareWebRtcHost).GetMethod("ScheduleTurnRefresh", Hidden);
+        MethodInfo dispatchOpened = typeof(CloudflareSignalingClient).GetMethod("DispatchOpened", Hidden);
+        FieldInfo hostSignal = typeof(CloudflareWebRtcHost).GetField("_signal", Hidden);
+        FieldInfo hostIceServers = typeof(CloudflareWebRtcHost).GetField("_iceServers", Hidden);
+        FieldInfo hostRefreshAt = typeof(CloudflareWebRtcHost).GetField("_nextTurnRequestAt", Hidden);
+        FieldInfo hostRefreshTimer = typeof(CloudflareWebRtcHost).GetField("_turnRefresh", Hidden);
+        FieldInfo clientOpen = typeof(CloudflareSignalingClient).GetField("_open", Hidden);
+        bool turnRefreshRetained = false;
+        string turnRefreshDetail = "reflection unavailable";
+        if (createSignal != null && scheduleTurn != null && dispatchOpened != null
+            && hostSignal != null && hostIceServers != null && hostRefreshAt != null
+            && hostRefreshTimer != null && clientOpen != null)
+        {
+            using (var host = new CloudflareWebRtcHost(
+                       "wss://lobby.example.test/v1/rooms/ABC234/signal", new string('h', 48)))
+            {
+                var first = (CloudflareSignalingClient)createSignal.Invoke(host, null);
+                hostSignal.SetValue(host, first);
+                hostIceServers.SetValue(host, new[] { "stun:stun.cloudflare.com:3478" });
+                hostRefreshAt.SetValue(host, Stopwatch.GetTimestamp() + Stopwatch.Frequency);
+                scheduleTurn.Invoke(host, new object[] { first, TimeSpan.FromHours(1) });
+                var oldTimer = hostRefreshTimer.GetValue(host) as Timer;
+
+                var resumed = (CloudflareSignalingClient)createSignal.Invoke(host, null);
+                hostSignal.SetValue(host, resumed);
+                clientOpen.SetValue(first, true);
+                clientOpen.SetValue(resumed, true);
+                dispatchOpened.Invoke(resumed, null);
+                var newTimer = hostRefreshTimer.GetValue(host) as Timer;
+                turnRefreshRetained = oldTimer != null && newTimer != null
+                    && !ReferenceEquals(oldTimer, newTimer);
+                turnRefreshDetail = "old=" + (oldTimer != null) + " new=" + (newTimer != null)
+                    + " replaced=" + !ReferenceEquals(oldTimer, newTimer);
+                first.Dispose();
+            }
+        }
+        check("Cloudflare signalling: reconnecting the host re-arms its pending TURN refresh",
+            turnRefreshRetained, turnRefreshDetail);
 
         check("Cloudflare signalling: worker close codes become player-safe Chinese feedback",
             CloudflareSignalingClient.PlayerCloseReason("room closed") == "房间已关闭"

@@ -19,11 +19,12 @@
   - token 是 32 位随机 hex，只有持有者能保活/注销，防止别人踢掉房间。
   - TTL 过期自动清理；房间数、单 IP 房间数、房间名长度都有限制。
 """
-import io
 import hashlib
 import hmac
+import io
 import ipaddress
 import json
+import math
 import os
 import secrets
 import select
@@ -39,7 +40,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 PORT = int(os.environ.get("IFZ_LOBBY_PORT", "8080"))
 _NOFILE = -1
 # 网页面板没有命令行时，靠这一行确认「拉到的确实是新版」：浏览器打开 /health 就能看到。
-VERSION = "2026-11-28.5"
+VERSION = "2026-12-07.1"
 DATA = os.environ.get("IFZ_LOBBY_DATA", "/root/ifz-lobby/rooms.json")
 
 # ---- 运行时遥测 ----
@@ -79,8 +80,8 @@ ADMIN_LOG_LINES_MAX = 2000
 
 
 # ---- 节点列表下发 ----
-# 玩家客户端只内置一个「引导地址」，真正有哪些大厅由这里说了算。加一台机器＝改
-# servers.json，不用重新编译客户端、不用发版，也不用管玩家本地那份 modpack.json。
+# 玩家客户端只内置一个「引导地址」，真正有哪些大厅由这里说了算。维护节点时同步更新
+# servers.json 和部署配置；无需重新编译客户端，也不用改玩家本地那份 modpack.json。
 # 文件缺失或写坏了就回退到 DEFAULT_SERVERS：下发故障不该让人开不了房。
 SERVERS_FILE = os.environ.get(
     "IFZ_SERVERS_FILE", os.path.join(os.path.dirname(DATA) or ".", "servers.json"))
@@ -630,6 +631,7 @@ MAX_ROOMS = int(os.environ.get("IFZ_LOBBY_MAX", "120"))
 # 网吧/校园网/公司共用出口 IP：3 间太紧，公开后第一批投诉就是这个。默认 8。
 MAX_PER_IP = int(os.environ.get("IFZ_LOBBY_MAX_PER_IP", "8"))
 MAX_NAME = 24
+MAX_PLAYERS = 8
 # 去掉 O/0/I/1 等易混字符
 CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 CODE_LEN = 6
@@ -789,37 +791,41 @@ def _tel_store(session, body):
 def _tel_compare_delete(day, files):
     """Compare the whole batch before deleting; report confirmed effects on I/O failure."""
     try:
-        parsed = time.strptime(day, "%Y-%m-%d")
-        if time.strftime("%Y-%m-%d", parsed) != day:
+        parsed_day = time.strptime(day, "%Y-%m-%d")
+        if time.strftime("%Y-%m-%d", parsed_day) != day:
             return {"ok": False, "reason": "bad_args", "deleted": []}
     except (TypeError, ValueError):
         return {"ok": False, "reason": "bad_args", "deleted": []}
     if not isinstance(files, list) or not files or len(files) > TELEMETRY_MAX_SESSIONS_DAY:
         return {"ok": False, "reason": "bad_args", "deleted": []}
+
     entries, seen = [], set()
-    for item in files:
-        if not isinstance(item, dict):
+    for entry in files:
+        if not isinstance(entry, dict):
             return {"ok": False, "reason": "bad_args", "deleted": []}
-        session, expected = item.get("session"), item.get("sha256")
+        session, expected_sha256 = entry.get("session"), entry.get("sha256")
         if (_tel_safe_session(session) is None or session in seen
-                or not isinstance(expected, str) or len(expected) != 64
-                or any(ch not in "0123456789abcdef" for ch in expected)):
+                or not isinstance(expected_sha256, str) or len(expected_sha256) != 64
+                or any(char not in "0123456789abcdef" for char in expected_sha256)):
             return {"ok": False, "reason": "bad_args", "deleted": []}
         seen.add(session)
-        entries.append((session, expected, os.path.join(TELEMETRY_DIR, day, session + ".jsonl")))
+        entries.append((session, expected_sha256,
+                        os.path.join(TELEMETRY_DIR, day, session + ".jsonl")))
+
     with _tel_lock:
         changed, missing = [], []
         try:
-            for session, expected, path in entries:
+            for session, expected_sha256, path in entries:
                 try:
-                    hasher = hashlib.sha256()
                     with open(path, "rb") as source:
+                        hasher = hashlib.sha256()
                         for chunk in iter(lambda: source.read(65536), b""):
                             hasher.update(chunk)
+                        digest = hasher.hexdigest()
                 except FileNotFoundError:
                     missing.append(session)
                     continue
-                if not hmac.compare_digest(hasher.hexdigest(), expected):
+                if not hmac.compare_digest(digest, expected_sha256):
                     changed.append(session)
         except OSError:
             return {"ok": False, "reason": "unavailable", "deleted": []}
@@ -827,7 +833,7 @@ def _tel_compare_delete(day, files):
             return {"ok": False, "reason": "changed" if changed else "missing",
                     "changed": changed, "missing": missing, "deleted": []}
         deleted = []
-        for index, (session, _expected, path) in enumerate(entries):
+        for index, (session, _digest, path) in enumerate(entries):
             try:
                 os.remove(path)
             except OSError as exc:
@@ -1227,7 +1233,8 @@ def _save_locked():
     tmp = DATA + ".tmp"
     try:
         parent = os.path.dirname(DATA)
-        if parent: os.makedirs(parent, exist_ok=True)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"version": 1, "rooms": _rooms}, f, ensure_ascii=False, indent=1)
         os.replace(tmp, DATA)
@@ -1259,12 +1266,61 @@ def _load():
             blob = json.load(f)
         raw = blob.get("rooms", {}) if isinstance(blob, dict) else {}
         if isinstance(raw, dict):
+            now = _now()
             _rooms = {c: r for c, r in raw.items()
-                      if isinstance(r, dict) and r.get("updated", 0) >= _now() - TTL}
+                      if _valid_stored_room(c, r, now)}
     except FileNotFoundError:
         pass
     except Exception as e:
         print("load failed:", e, flush=True)
+
+
+def _valid_stored_room(code, room, now):
+    """Reject an incomplete saved row before it can break every room search."""
+    if (not isinstance(code, str) or len(code) != CODE_LEN
+            or any(ch not in CODE_CHARS for ch in code)
+            or not isinstance(room, dict)):
+        return False
+    name = room.get("name")
+    if not isinstance(name, str) or not name or _clean_name(name) != name:
+        return False
+    token = room.get("token")
+    if (not isinstance(token, str) or len(token) != 32
+            or any(ch not in "0123456789abcdef" for ch in token)):
+        return False
+    ip = room.get("ip")
+    if not isinstance(ip, str):
+        return False
+    try:
+        ipaddress.ip_address(ip)
+    except (TypeError, ValueError):
+        return False
+    if not _valid_port(room.get("port")):
+        return False
+    updated = room.get("updated")
+    if (isinstance(updated, bool) or not isinstance(updated, (int, float))
+            or isinstance(updated, float) and not math.isfinite(updated)
+            or updated < now - TTL):
+        return False
+    players = room.get("players", 1)
+    if (isinstance(players, bool) or not isinstance(players, int)
+            or not 1 <= players <= MAX_PLAYERS):
+        return False
+    city = room.get("city", "")
+    if not isinstance(city, str) or _clean_name(city) != city:
+        return False
+    steam = room.get("steam", "")
+    if not isinstance(steam, str) or _clean_steam(steam) != steam:
+        return False
+    relay = room.get("relay", "")
+    if not isinstance(relay, str) or _clean_relay(relay) != relay:
+        return False
+    world_id = room.get("world_id", "")
+    room_id = room.get("room_id", "")
+    if (not _valid_session_id(world_id) or not _valid_session_id(room_id)
+            or bool(world_id) != bool(room_id)):
+        return False
+    return True
 
 
 def _clean_name(value):
@@ -1275,7 +1331,14 @@ def _clean_name(value):
 
 
 def _valid_port(value):
-    return isinstance(value, int) and 1 <= value <= 65535
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535
+
+
+def _clamp_players(value):
+    """Keep display/capacity hints inside the supported eight-player room contract."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 1
+    return max(1, min(MAX_PLAYERS, value))
 
 
 def _valid_session_id(value):
@@ -1595,20 +1658,8 @@ class Handler(BaseHTTPRequestHandler):
         _tel_prune()
         return self._send({"ok": True, "stored": len(events)})
 
-    def _body(self):
-        try:
-            n = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            return {}
-        if n <= 0 or n > 8192:
-            return {}
-        try:
-            blob = json.loads(self.rfile.read(n).decode("utf-8"))
-            return blob if isinstance(blob, dict) else {}
-        except Exception:
-            return {}
-
     def _admin_telemetry_clean(self):
+        """Compare and delete an authenticated batch under the telemetry lock."""
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -1632,6 +1683,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(result, 409 if reason == "changed" else 404)
         result["error"] = "storage unavailable" if reason in ("unavailable", "partial") else "bad args"
         return self._send(result, 500 if reason in ("unavailable", "partial") else 400)
+
+    def _body(self):
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return {}
+        if n <= 0 or n > 8192:
+            return {}
+        try:
+            blob = json.loads(self.rfile.read(n).decode("utf-8"))
+            return blob if isinstance(blob, dict) else {}
+        except Exception:
+            return {}
 
     def _origin_ip(self, body):
         """房主公网 IP：优先 Cloudflare 透传的真实访客 IP，否则用来源地址。
@@ -1706,7 +1770,9 @@ class Handler(BaseHTTPRequestHandler):
             with _lock:
                 _prune_locked()
             rooms, relay_rooms, pairs, _free = _gauge()
-            return self._send({"ok": True, "version": VERSION, "rooms": rooms,
+            return self._send({"ok": True, "version": VERSION,
+                               "revision": os.environ.get("IFZ_DEPLOYMENT_REVISION", ""),
+                               "node": os.environ.get("IFZ_NODE_ID", ""), "rooms": rooms,
                                "relay_rooms": relay_rooms, "pairs": pairs,
                                "ttl": TTL, "max_rooms": MAX_ROOMS,
                                "servers": len(_servers_list())})
@@ -1794,6 +1860,7 @@ class Handler(BaseHTTPRequestHandler):
         # 遥测要单独读：通用 _body() 只收 8KB，一批事件最多 160KB。
         if path == "/api/telemetry":
             return self._telemetry()
+
         if path == "/admin/api/telemetry/clean":
             return self._admin_telemetry_clean()
 
@@ -1834,7 +1901,7 @@ class Handler(BaseHTTPRequestHandler):
                         "steam": _clean_steam(body.get("steam")),
                         "relay": _clean_relay(body.get("relay")),
                         "world_id": world_id, "room_id": room_id,
-                        "players": body.get("players") if isinstance(body.get("players"), int) else 1,
+                        "players": _clamp_players(body.get("players")),
                         "updated": _now(),
                     }
                     if not _save_locked():
@@ -1859,8 +1926,8 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     before = r.copy()
                     r["updated"] = _now()
-                    if isinstance(body.get("players"), int) and 0 <= body["players"] <= 32:
-                        r["players"] = body["players"]
+                    if "players" in body:
+                        r["players"] = _clamp_players(body["players"])
                     if isinstance(body.get("city"), str):
                         r["city"] = _clean_name(body["city"])[:24]
                     if "relay" in body:
@@ -1999,6 +2066,21 @@ def _handoff_to_new_supervisor():
 
 
 def main():
+    # One-time adoption by the legacy guardian on SFTP-only hosts.
+    root = os.path.dirname(os.path.abspath(__file__))
+    if (os.environ.get("IFZ_MANAGED_RUNTIME") != "1"
+            and os.path.isfile(os.path.join(root, ".deploy", "state.json"))):
+        parent = os.getppid()
+        try:
+            with open("/proc/%d/cmdline" % parent, "rb") as handle:
+                args = handle.read().split(b"\x00")
+        except OSError:
+            args = []
+        expected = os.fsencode(os.path.join(root, "deploy", "supervisor.py"))
+        if expected in args or b"deploy/supervisor.py" in args:
+            print("[lobby] handing legacy guardian to the verified release bootstrap", flush=True)
+            os.kill(parent, signal.SIGTERM)
+            return 0
     _handoff_to_new_supervisor()
     _load()
     global _NOFILE

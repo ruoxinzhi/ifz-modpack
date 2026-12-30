@@ -497,15 +497,17 @@ namespace IFZ.ModPack
         {
             string expected = NormalizeVersion(version);
             if (expected.Length == 0) return true;
-            int at = name.IndexOf(expected, StringComparison.OrdinalIgnoreCase);
+            string candidate = name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+                ? name.Substring(0, name.Length - 4) : name;
+            int at = candidate.IndexOf(expected, StringComparison.OrdinalIgnoreCase);
             while (at >= 0)
             {
                 int afterIndex = at + expected.Length;
-                char before = at > 0 ? name[at - 1] : '\0';
-                char after = afterIndex < name.Length ? name[afterIndex] : '\0';
+                char before = at > 0 ? candidate[at - 1] : '\0';
+                char after = afterIndex < candidate.Length ? candidate[afterIndex] : '\0';
                 if (!char.IsDigit(before) && before != '.' && !char.IsDigit(after) && after != '.')
                     return true;
-                at = name.IndexOf(expected, at + 1, StringComparison.OrdinalIgnoreCase);
+                at = candidate.IndexOf(expected, at + 1, StringComparison.OrdinalIgnoreCase);
             }
             return false;
         }

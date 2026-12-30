@@ -675,11 +675,17 @@ public static class Program
 
         Newtonsoft.Json.Linq.JArray updateAssets = Newtonsoft.Json.Linq.JArray.Parse("["
             + "{\"name\":\"IFZ.ModPack.dll\",\"browser_download_url\":\"https://github.com/ifz/update.dll\"},"
-            + "{\"name\":\"IFZ.ModPack-v9.zip\",\"browser_download_url\":\"https://github.com/ifz/update.zip\"}]");
+            + "{\"name\":\"IFZ.ModPack-v9.zip\",\"browser_download_url\":\"https://github.com/ifz/update.zip\"},"
+            + "{\"name\":\"IFZ.ModPack-v1.4.2.zip\",\"browser_download_url\":\"https://github.com/ifz/update.zip\"}]");
         string pickedName, pickedUrl;
         check("Stage 126 protocol 9 always selects the complete zip update",
             AutoUpdate.PickAsset(updateAssets, out pickedName, out pickedUrl)
                 && pickedName == "IFZ.ModPack-v9.zip" && pickedUrl.EndsWith("update.zip"),
+            pickedName + " " + pickedUrl);
+        check("Stage 126 the updater accepts the published versioned zip asset",
+            AutoUpdate.PickAsset(updateAssets, out pickedName, out pickedUrl, "1.4.2")
+                && pickedName == "IFZ.ModPack-v1.4.2.zip"
+                && pickedUrl == "https://github.com/ifz/update.zip",
             pickedName + " " + pickedUrl);
 
         MethodInfo targetScript = typeof(AutoUpdate).GetMethod("ApplyScript",
@@ -1012,6 +1018,12 @@ public static class Program
             {
                 UiRectificationLobbyRegressionTests.Run(Check);
                 UiNative137RegressionTests.Run(Check);
+                Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
+                return _failures == 0 ? 0 : 1;
+            }
+            if (Array.IndexOf(args, "--cloudflare-signalling-only") >= 0)
+            {
+                CloudflareSignalingRegressionTests.Run(Check);
                 Console.WriteLine("HARNESS: " + (_failures == 0 ? "PASS" : "FAIL") + " (" + _failures + " failures)");
                 return _failures == 0 ? 0 : 1;
             }

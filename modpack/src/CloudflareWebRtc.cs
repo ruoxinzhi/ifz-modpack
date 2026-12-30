@@ -571,6 +571,7 @@ namespace IFZ.ModPack
             {
                 Interlocked.Exchange(ref _failureReported, 0);
                 RequestTurnIfDue(signal);
+                ResumeTurnRefresh(signal);
                 Action handler = SignallingOpened;
                 if (handler != null)
                     try { handler(); }
@@ -778,6 +779,20 @@ namespace IFZ.ModPack
             JObject message = new JObject();
             message["type"] = "turn-request";
             if (!signal.Enqueue(message)) ReportSignallingFailure("Cloudflare 信令请求发送失败");
+        }
+
+        private void ResumeTurnRefresh(CloudflareSignalingClient signal)
+        {
+            long deadline;
+            lock (_gate)
+            {
+                if (!ReferenceMatchesLocked(signal) || _iceServers == null) return;
+                deadline = _nextTurnRequestAt;
+            }
+            long now = Stopwatch.GetTimestamp();
+            if (deadline <= now) return;
+            double remainingMs = (deadline - now) * 1000d / Stopwatch.Frequency;
+            ScheduleTurnRefresh(signal, TimeSpan.FromMilliseconds(Math.Max(1d, remainingMs)));
         }
 
         private void OnMessage(CloudflareSignalingClient signal, CloudflareSignalMessage message)
@@ -1239,7 +1254,14 @@ namespace IFZ.ModPack
             lock (_gate)
             {
                 connection = _connection;
-                if (connection == null && _iceServers == null) { _pendingOffer = sdp; return; }
+                if (connection == null && _iceServers == null)
+                {
+                    // A later offer starts a new negotiation. Candidates queued for
+                    // the abandoned offer must not leak into the replacement.
+                    if (_pendingOffer != null) _pendingIce.Clear();
+                    _pendingOffer = sdp;
+                    return;
+                }
                 if (connection != null && connection.ReadyDelivered) return;
                 if (connection != null)
                 {

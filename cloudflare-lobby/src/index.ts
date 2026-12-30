@@ -362,7 +362,12 @@ function publicOrigin(url: URL): string {
   return url.origin.replace(/^http:/u, "ws:").replace(/^https:/u, "wss:");
 }
 
+function turnAvailable(env: Env): boolean {
+  return Boolean(env.TURN_KEY_ID?.trim() && env.TURN_KEY_API_TOKEN?.trim());
+}
+
 async function handleCreate(request: Request, env: Env, url: URL): Promise<Response> {
+  if (!turnAvailable(env)) return failure(503, "turn_unavailable");
   const limited = await directoryRateLimit(request, env, "room-create", 8, 60 * 60_000);
   if (limited) return limited;
 
@@ -465,13 +470,15 @@ async function handleSearch(request: Request, env: Env, url: URL): Promise<Respo
   if (!response.ok) return failure(503, "directory_unavailable");
     const page = await response.json() as { ok?: boolean; rooms?: RoomRecord[] };
     const origin = publicOrigin(url);
+    const available = turnAvailable(env);
     return json({
       ...page,
-      rooms: (page.rooms ?? []).map((room) => ({
+      turnAvailable: available,
+      rooms: available ? (page.rooms ?? []).map((room) => ({
         ...room,
         signalUrl: `${origin}/v1/rooms/${room.code}/signal`,
         transport: "webrtc",
-      })),
+      })) : [],
     });
 }
 

@@ -114,6 +114,12 @@ internal static class NetRegressionTests
 
     public static void Run(Action<string, bool, string> check)
     {
+        check("Network regression: retired Altara remains ignored from stale server lists",
+            NetServers.Normalize("http://sg-sgp05.altare.global:26475") == null
+            && !NetLobby.DefaultUrl.Contains("altare.global")
+            && NetServers.ParseServers("{\"servers\":[\"http://host.noblehost.cc:30811\","
+                + "\"http://sg-sgp05.altare.global:26475\"]}").Count == 1,
+            "stale node lists must not send players back to the disabled host");
         RegressionLifecycle.OpenNetworkWork();
         SharedFrameAllocation(check);
         List<UnitSample> live = new List<UnitSample>
@@ -415,18 +421,21 @@ internal static class NetRegressionTests
             {
                 for (int i = 0; i < 2000; i++) floodStream.Write(tiny, 0, tiny.Length);
             }
-            catch (IOException) { }       // bounded inbox closes the abusive peer
-            catch (SocketException) { }   // platform surfaces the same close at socket level
-            bool bounded = floodDropped.WaitOne(3000);
+            catch (IOException) { }
+            catch (SocketException) { }
             PropertyInfo queuedCountProperty = typeof(NetLink).GetProperty("QueuedMessageCount",
                 BindingFlags.NonPublic | BindingFlags.Instance);
-            int queuedCount = queuedCountProperty == null ? -1
-                : (int)queuedCountProperty.GetValue(floodLink, null);
             int queueLimit = (int)(typeof(NetLink).GetField("MaxQueuedMessages",
                 BindingFlags.NonPublic | BindingFlags.Static)?.GetRawConstantValue() ?? 0);
+            SpinWait.SpinUntil(() => !floodLink.Connected
+                || queuedCountProperty != null
+                    && (int)queuedCountProperty.GetValue(floodLink, null) >= queueLimit, 3000);
+            int queuedCount = queuedCountProperty == null ? -1
+                : (int)queuedCountProperty.GetValue(floodLink, null);
+            bool dropped = floodDropped.WaitOne(150);
             check("network regression: TCP receive queue is bounded against a peer flooding frames",
-                bounded && queueLimit > 0 && queuedCount <= queueLimit,
-                "overflow drops the link instead of retaining an unbounded message backlog");
+                floodLink.Connected && !dropped && queueLimit > 0 && queuedCount == queueLimit,
+                "a full inbox pauses its reader and lets TCP backpressure hold the peer without dropping the link");
         }
         finally
         {
@@ -470,17 +479,20 @@ internal static class NetRegressionTests
             catch (IOException) { }
             catch (SocketException) { }
 
-            bool limited = byteDropped.WaitOne(5000);
             PropertyInfo queuedBytesProperty = typeof(NetLink).GetProperty("QueuedMessageBytes",
                 BindingFlags.NonPublic | BindingFlags.Instance);
             FieldInfo byteLimitField = typeof(NetLink).GetField("MaxQueuedMessageBytes",
                 BindingFlags.NonPublic | BindingFlags.Static);
+            int byteLimit = byteLimitField == null ? 0 : (int)byteLimitField.GetRawConstantValue();
+            SpinWait.SpinUntil(() => !byteLink.Connected
+                || queuedBytesProperty != null
+                    && (int)queuedBytesProperty.GetValue(byteLink, null) >= byteLimit, 5000);
             int queuedBytes = queuedBytesProperty == null ? -1
                 : (int)queuedBytesProperty.GetValue(byteLink, null);
-            int byteLimit = byteLimitField == null ? 0 : (int)byteLimitField.GetRawConstantValue();
+            bool dropped = byteDropped.WaitOne(150);
             check("network regression: TCP inbox has a byte budget for maximum-size frames",
-                limited && byteLimit >= frameBytes && queuedBytes >= 0 && queuedBytes <= byteLimit,
-                "the third full frame must not push retained payload beyond the per-link budget; queued="
+                byteLink.Connected && !dropped && byteLimit >= frameBytes && queuedBytes == byteLimit,
+                "the third full frame waits for capacity instead of exceeding the per-link budget or dropping; queued="
                 + queuedBytes + "/" + byteLimit);
         }
         finally
@@ -752,7 +764,6 @@ internal static class NetRegressionTests
         check("网络回归：正常节点地址原样接受",
             NetServers.Normalize("http://host.noblehost.cc:30811") == "http://host.noblehost.cc:30811"
             && NetServers.Normalize("  https://au3.nodaroo.fun:25927/  ") == "https://au3.nodaroo.fun:25927"
-            && NetServers.Normalize("http://sg-sgp05.altare.global") == "http://sg-sgp05.altare.global"
             && NetServers.Normalize("http://mc.yqst.top:31037") == "http://mc.yqst.top:31037"
             && NetServers.Normalize("http://har.yqst.top:31037") == "http://har.yqst.top:31037",
             "尾斜杠与空白要归一化，缺端口也要能用");

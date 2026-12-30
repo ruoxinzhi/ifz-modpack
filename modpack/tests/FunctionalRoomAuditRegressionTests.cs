@@ -344,6 +344,22 @@ internal static class FunctionalRoomAuditRegressionTests
             purse.Container.FailReads = false;
             purse.Container.Stock[ResourceID.res_cans] = -1f;
             NetTreasury.Enter("p1");
+            bool durableSaved = false;
+            float savedCans = -1f, savedAmmo = -1f;
+            string durableFailure = null;
+            try
+            {
+                Dictionary<string, Dictionary<string, float>> durable = NetTreasury.CapturePurses();
+                durableSaved = durable["p1"].TryGetValue("res_cans", out savedCans)
+                    && durable["p1"].TryGetValue("res_ammo", out savedAmmo);
+            }
+            catch (Exception error)
+            {
+                durableFailure = error.GetType().Name + ": " + error.Message;
+            }
+            check("Purse snapshot: an invalid native reading cannot block a durable room save",
+                durableSaved && savedCans == 0f && savedAmmo == 12f,
+                durableFailure ?? ("cans=" + savedCans + " ammo=" + savedAmmo));
             Dictionary<string, float> live = NetTreasury.SnapshotResourcesForNetwork();
             NetTreasury.Enter("p3");
             check("Purse snapshot: an invalid native resource cannot block live room heartbeats",

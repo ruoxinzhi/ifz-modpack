@@ -108,6 +108,7 @@ internal static class FullAuditConstructionRegressionTests
             check("Construction mirror: a truncated snapshot cannot partially replace the pending state", rejected && Convert.ToInt32(Call("PendingCount") ?? -2) == beforePending, "rejected=" + rejected);
             Call("Reset"); check("Construction mirror: leaving a room clears pending construction state", Equals(Call("PendingCount"), 0), "pending=" + Call("PendingCount"));
             RunEdges(check);
+            RunScavengeBaseline(check);
             RunRefundCommit(check);
             RunGuestRosterRetirement(check);
 
@@ -215,6 +216,42 @@ internal static class FullAuditConstructionRegressionTests
         List<NetMessage> large = Baseline(); int largest = 0, dataPackets = 0; foreach (NetMessage m in large) if (m.Payload[0] == 1) { dataPackets++; largest = Math.Max(largest, m.Payload.Length); }
         check("Construction transport: a native scavenge baseline splits by encoded bytes before the frame limit", dataPackets > 1 && largest < NetLink.MaxFrameBytes, "packets=" + dataPackets + " largest=" + largest);
     }
+    private static void RunScavengeBaseline(Action<string, bool, string> check)
+    {
+        Call("Reset"); NetWorkOrders.Reset(); Guest = false; NetCoop.Enter("p2");
+        var building = new Building { Id = "completed-scavenge-city" };
+        building.Start(false); NetCoop.BindStructure(building, "p2");
+        building.ScavengeWork = new Scavenge
+        {
+            _timeToScavenge = 60f,
+            _timeLeftToScavenge = 0f,
+            _oneDiscoverTime = float.PositiveInfinity,
+            _discoverTime = float.PositiveInfinity
+        };
+        var candidates = new List<object> { building };
+        Set("Snapshot", (Func<List<object>>)(() => candidates));
+        string failure = null;
+        bool accepted = false;
+        try
+        {
+            foreach (NetMessage message in Baseline())
+            {
+                if (message == null || message.Type != NetConstructionOrders.StateMessage
+                    || message.Payload == null || message.Payload.Length < 2 || message.Payload[0] != 1) continue;
+                NetMessage filtered = Call("FilterVision", message,
+                    new Func<NetAssetVision.Entry, bool>(entry => true)) as NetMessage;
+                accepted = filtered != null;
+                break;
+            }
+        }
+        catch (TargetInvocationException error)
+        {
+            failure = error.InnerException == null ? error.Message : error.InnerException.Message;
+        }
+        check("Construction baseline: completed empty scavenging state stays finite",
+            accepted && failure == null,
+            failure ?? (accepted ? "baseline state accepted" : "baseline state missing"));
+    }
     private static object RefundIntent(Building building)
     {
         Set("Snapshot", (Func<List<object>>)(() => new List<object> { building }));
@@ -314,7 +351,7 @@ internal static class FullAuditConstructionRegressionTests
     }
     public sealed class Health { public float Hp = 50f, MaxHp = 100f; public void SetHp(float v) { Hp = v; } public void SetMaxHpWithoutIncrease(float v) { MaxHp = v; } }
     public sealed class Crate { public Resource ResourceID; public float Quantity, MaxQuantity; public Crate(Resource resource, float quantity, float maximum) { ResourceID = resource; Quantity = quantity; MaxQuantity = maximum; } }
-    public sealed class Scavenge { public float _timeToScavenge, _timeLeftToScavenge; public List<Crate> ResourcesToFind = new List<Crate>(); public float TimeToScavenge { get { return _timeToScavenge; } } public float TimeLeftToScavenge { get { return _timeLeftToScavenge; } } }
+    public sealed class Scavenge { public float _timeToScavenge, _timeLeftToScavenge, _discoverTime, _oneDiscoverTime; public List<Crate> ResourcesToFind = new List<Crate>(); public float TimeToScavenge { get { return _timeToScavenge; } } public float TimeLeftToScavenge { get { return _timeLeftToScavenge; } } }
     public sealed class CurrentScavengeBuilding
     {
         public int TryCalls;
