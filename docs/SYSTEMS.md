@@ -27,7 +27,7 @@
 **问题**：原版疾病只在日落按抽象来源掷骰；被丧尸咬伤不会留下任何后果，药品在战斗中也没有意义。
 
 **机制**
-- `CharacterFightHandler.GetDamage` 是「攻击者 → 受害者」唯一能同时拿到两端的位置。攻击者为 `Infected`、受害者为玩家阵营时，按 `BiteChancePerHit` 传播。
+- `Character.ReceiveDamage` 结算后，只有被感染者近战打伤且仍存活的玩家角色才按 `BiteChancePerHit` 判定感染。护甲完全挡住、免疫或未掉血时不判定；队友替人承伤时只检查实际受伤者。
 - 感染分三段：**潜伏**（`IncubationHours`，无症状）→ **发热**（严重度按 `1/HoursToDeath` 每小时上涨，发热期间工作效率 ×`(1 - severity × EfficiencyPenalty)`，并且每小时按 `HpDrainPerHourFraction × maxHp × severity` 掉血）→ **死亡**（severity ≥ 1，`Character.Kill(Sickness)`）。
 - 治疗：每 `DrugCheckHours` 小时检查一次仓库 `res_drugs`，有药就消耗 1 份并让严重度 −`DrugCureSeverity`；严重度低于 3% 视为痊愈。
 - 轻症（severity < 0.6）每小时有 `NaturalRecoveryChancePerHour` 自愈概率。

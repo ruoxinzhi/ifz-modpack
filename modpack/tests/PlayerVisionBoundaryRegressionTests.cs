@@ -646,6 +646,13 @@ internal static class PlayerVisionBoundaryRegressionTests
                 var hidden = new Person("partial-hidden") { Fraction = "Infected", IndividualPosition = new Vector3(100f, 0f, 0f) };
                 squad.Add(visible); squad.Add(hidden); controller.Groups.Add(squad);
                 List<GroupState> collected = NetGroups.Collect(true);
+                Set(typeof(NetHost), "<Bound>k__BackingField", true);
+                Set(typeof(NetHost), "_enemyGroups", typeof(Controller).GetProperty("Groups"));
+                Set(typeof(NetHost), "_squadGroups", typeof(Controller).GetProperty("Squads"));
+                Set(typeof(NetHost), "_groupPosition", typeof(Group).GetProperty("Position"));
+                var sample = NetHost.CollectUnits().Single();
+                check("Player vision host: native groups expose their member total through Characters",
+                    sample.Count == 2 && sample.Id == collected.Single().Handle, "sample count=" + sample.Count);
                 var update = NetCmd.EncGroups(collected); update.PreferFast = true;
                 fixture.Session.SendTo(update);
                 NetMessage projected = fixture.Link.Sent.Last();

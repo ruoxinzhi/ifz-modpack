@@ -25,7 +25,6 @@ namespace IFZ.ModPack
         private static PropertyInfo _groupFraction;    // Group.Fraction
         private static PropertyInfo _groupAffiliation; // Group.AffiliationProvider
         private static PropertyInfo _groupPosition;    // Group.Position (Vector3)
-        private static PropertyInfo _groupCount;       // Group member count (int)
         private static PropertyInfo _groupTargetHandler;
         private static MethodInfo _setTarget;
         private static MethodInfo _affSetPair;         // AffiliationProvider.Set(Fraction, Affiliation)
@@ -105,10 +104,6 @@ namespace IFZ.ModPack
                 BindingFlags.Public | BindingFlags.Instance);
             _groupTargetHandler = group.GetProperty("TargetHandler",
                 BindingFlags.Public | BindingFlags.Instance);
-            _groupCount = group.GetProperty("MembersCount",
-                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
-                ?? group.GetProperty("Count",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
             _groupIsEmpty = group.GetMethod("IsEmpty", BindingFlags.Public | BindingFlags.Instance);
             _hqProperty2 = hq == null ? null : hq.GetProperty("MainHq",
                 BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
@@ -133,7 +128,7 @@ namespace IFZ.ModPack
         {
             Bound = false;
             _enemyGroups = _squadGroups = _groupFraction = _groupPosition = null;
-            _groupTargetHandler = _groupCount = _hqProperty2 = null;
+            _groupTargetHandler = _hqProperty2 = null;
             _setTarget = _affSetPair = null;
             _groupIsEmpty = null;
             ClearPlayerSquadOwners();
@@ -423,9 +418,9 @@ namespace IFZ.ModPack
         {
             try
             {
-                if (_groupCount == null) return 1;
-                object v = _groupCount.GetValue(group, null);
-                return v == null ? (byte)1 : (byte)Convert.ToInt32(v);
+                // Native Group.Characters exposes the backing List as IReadOnlyList.
+                ICollection members = GameBridge.Member(group, "Characters") as ICollection;
+                return members == null ? (byte)1 : (byte)Math.Min(byte.MaxValue, members.Count);
             }
             catch (Exception) { return 1; }
         }
