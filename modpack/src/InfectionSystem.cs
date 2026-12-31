@@ -289,14 +289,14 @@ namespace IFZ.ModPack
             }
             RemoveHooks();
 
-            Type handler = ReflectionUtil.FindType("Gameplay.Units.Characters.CharacterFightHandler");
             _characterType = ReflectionUtil.FindType("Gameplay.Units.Characters.Character");
             _healthType = ReflectionUtil.FindType("Gameplay.Units.Health");
-            MethodInfo getDamage = handler == null ? null
-                : handler.GetMethod("GetDamage", BindingFlags.NonPublic | BindingFlags.Instance);
-            if (getDamage == null || _healthType == null)
+            MethodInfo receiveDamage = _characterType == null ? null
+                : _characterType.GetMethod("ReceiveDamage", BindingFlags.Public | BindingFlags.Instance);
+            if (receiveDamage == null || receiveDamage.ReturnType != typeof(bool)
+                || receiveDamage.GetParameters().Length < 4 || _healthType == null)
             {
-                ModPackLog.Warn("infection layer skipped: GetDamage/Health not found");
+                ModPackLog.Warn("infection layer skipped: ReceiveDamage/Health not found");
                 return 0;
             }
 
@@ -306,9 +306,9 @@ namespace IFZ.ModPack
                 : _characterType.GetMethod("Kill", BindingFlags.Public | BindingFlags.Instance);
             _sicknessReason = _kill == null ? null : EnumValue(_kill, 0, "Sickness");
             int applied = 0;
-            Harmony.Patch(getDamage, null, new HarmonyMethod(
-                typeof(InfectionPatches).GetMethod("GetDamagePostfix",
-                    BindingFlags.Public | BindingFlags.Static)));
+            Harmony.Patch(receiveDamage,
+                new HarmonyMethod(typeof(InfectionPatches).GetMethod(nameof(ReceiveDamagePrefix))),
+                new HarmonyMethod(typeof(InfectionPatches).GetMethod(nameof(ReceiveDamagePostfix))));
             applied++;
 
             // per-character fever slows work; the getter is the single funnel for that number
@@ -361,32 +361,35 @@ namespace IFZ.ModPack
             InfectionControl.Reset();
         }
 
-        /// <summary>
-        /// Runs where an attack's damage is computed: the attacker is the handler's character and
-        /// the victim is the opponent, so transmission needs no extra game API.
-        /// </summary>
-        public static void GetDamagePostfix(object __instance, object opponent, ref float __result)
+        // Both supported versions pass IDamageApplier fourth. ReceiveDamage can recurse
+        // into a protector and return true on both victims; each call needs its own HP sample.
+        public static void ReceiveDamagePrefix(object __instance, object attackedWith, object __3, out float __state)
         {
+            __state = 0f;
             if (!_applied || _s == null || !NetPatches.WorldAuthority
-                || __result <= 0f || opponent == null) return;
+                || __3 == null || !GameBridge.IsMeleeWeapon(attackedWith) || !GameBridge.IsPlayer(__instance)) return;
+            object attacker = GameBridge.Member(__3, "Character");
+            if (GameBridge.CharacterTypeOf(attacker) == 1)
+                __state = GameBridge.HpOf(GameBridge.HealthOf(__instance));
+        }
+
+        public static void ReceiveDamagePostfix(object __instance, bool __result, float __state)
+        {
+            if (!__result || __state <= 0f || !_applied || _s == null || !NetPatches.WorldAuthority
+                || !GameBridge.Alive(__instance)) return;
             try
             {
-                object attacker = GameBridge.OwnerOf(__instance);
-                if (attacker == null) return;
-                if (GameBridge.CharacterTypeOf(attacker) != 1) return;      // only the infected transmit
-                if (!GameBridge.HasMember(opponent, "Health")) return;
-                if (!GameBridge.IsPlayer(opponent)) return;
-
-                GameBridge.Track(opponent);
+                object health = GameBridge.HealthOf(__instance);
+                float remaining = GameBridge.HpOf(health);
+                if (!(remaining > 0f && remaining < __state)) return;
+                GameBridge.Track(__instance);
                 // Cold and wet conditions make a bite take hold far more often (weather layer).
                 float chance = _s.BiteChancePerHit * EnvironmentModel.InfectionRisk;
                 if (chance > 1f) chance = 1f;
                 if (!CombatMath.Roll(chance, UnityEngine.Random.value)) return;
-                object health = GameBridge.HealthOf(opponent);
-                if (health == null) return;
                 float now = GameBridge.Now;
                 float hour = GameBridge.HourSeconds;
-                if (InfectionControl.Infect(health, opponent, _s.SeverityPerBite, now,
+                if (InfectionControl.Infect(health, __instance, _s.SeverityPerBite, now,
                                             _s.IncubationHours * hour, hour, _s))
                 {
                     ModPackLog.Info("infection: a colonist was bitten (severity "
