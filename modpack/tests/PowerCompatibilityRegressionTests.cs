@@ -200,6 +200,9 @@ internal static class PowerCompatibilityRegressionTests
             city.Index[731] = new PowerBuilding { Id = "731" };
             city.Index[912] = new PowerBuilding { Id = "912" };
             var indexedRouter = new IndexedRouter { BuildingsController = city, ElectricController = guestElectric };
+            // The late-pole test rewound the clock. Rebind the grid at the current
+            // time, as the bridge deliberately ignores entries from the future.
+            Instances(instances, times, guestGrids);
             instances[guestRouter.GetType()] = indexedRouter;
             times[guestRouter.GetType()] = UnityEngine.Time.unscaledTime;
             guestGrids.Restored = null;
