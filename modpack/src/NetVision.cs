@@ -28,6 +28,7 @@ namespace IFZ.ModPack
         private struct SightGroup
         {
             public string Id, Owner;
+            public int Handle;
             public float X, Z;
         }
         private sealed class View
@@ -80,7 +81,6 @@ namespace IFZ.ModPack
         private static readonly List<WeakReference> Groups = new List<WeakReference>();
         private static readonly List<WeakReference> Icons = new List<WeakReference>();
         private static readonly List<SightGroup> SightGroupsScratch = new List<SightGroup>();
-        private static readonly List<UnitSample> SightMovementScratch = new List<UnitSample>();
         private static readonly HashSet<object> SightReferencesScratch =
             new HashSet<object>(NetEconomy.ReferenceComparer.Instance);
         private static readonly HashSet<string> ConnectedOwnersScratch = new HashSet<string>(StringComparer.Ordinal);
@@ -466,13 +466,16 @@ namespace IFZ.ModPack
         {
             if (string.IsNullOrEmpty(owner) || groups == null) return null;
             Peer peer = For(owner);
-            var handles = new HashSet<int>();
-            foreach (GroupState group in groups)
-                if (group != null && (Shared(owner, group.Owner) || CanSee(owner, group.X, group.Z)))
-                    handles.Add(group.Handle);
+            // CollectSelected already captured the positions and roster for this reveal.
+            // A second scan of the whole map can disagree with the group packet just sent.
             var visible = new List<UnitSample>();
-            foreach (UnitSample unit in NetHost.CollectUnits())
-                if (handles.Contains(unit.Id)) visible.Add(unit);
+            foreach (GroupState group in groups)
+            {
+                if (group == null || group.Handle <= 0 || group.Members <= 0 || string.IsNullOrEmpty(group.Id)) continue;
+                if (!Shared(owner, group.Owner) && (!CanSee(owner, group.X, group.Z) || !HasVisibleMember(owner, group.Id))) continue;
+                visible.Add(new UnitSample { Id = group.Handle, Kind = (byte)(string.IsNullOrEmpty(group.Owner) ? 1 : 0),
+                    X = group.X, Z = group.Z, Count = (byte)Math.Min(byte.MaxValue, group.Members) });
+            }
             if (visible.Count == 0) return null;
             if (peer.LastMovementTick == int.MaxValue) throw new InvalidOperationException("movement tick exhausted");
             int tick = peer.LastMovementTick + 1;
@@ -717,8 +720,8 @@ namespace IFZ.ModPack
         internal static NetMessage InitialSightFor(string owner)
         {
             if (!Live() || string.IsNullOrEmpty(owner)) return null;
-            CollectSightGroups(SightGroupsScratch,SightMovementScratch,SightReferencesScratch);
-            NetMessage message = SightForSamples(owner,SightGroupsScratch,SightMovementScratch,true);
+            CollectSightGroups(SightGroupsScratch,SightReferencesScratch);
+            NetMessage message = SightForSamples(owner,SightGroupsScratch,null,true,trackGroups:true);
             TakeNewlyVisible(owner);
             return message;
         }
@@ -734,21 +737,25 @@ namespace IFZ.ModPack
         }
 
         private static NetMessage SightForSamples(string owner,List<SightGroup> groups,
-                                                   List<UnitSample> movement,bool force)
+                                                   List<UnitSample> movement,bool force,bool trackGroups = false)
         {
             if (!Live() || string.IsNullOrEmpty(owner)) return null;
             Peer peer = For(owner);
             HashSet<string> visible=peer.VisibleScratch;visible.Clear();
+            HashSet<int> visibleMovement = peer.MovementScratch; visibleMovement.Clear();
             foreach (SightGroup group in groups)
                 if (!string.IsNullOrEmpty(group.Id) && (Shared(owner, group.Owner)
                     || CanSee(owner, group.X, group.Z) && HasVisibleMember(owner, group.Id)))
+                {
                     visible.Add(group.Id);
+                    if (trackGroups) visibleMovement.Add(group.Handle);
+                }
             if (movement != null)
-            {
-                HashSet<int> visibleMovement=peer.MovementScratch;visibleMovement.Clear();
                 foreach (UnitSample unit in movement)
                     if (Shared(owner, NetCoop.OwnerOfSquad(unit.Id)) || CanSee(owner, unit.X, unit.Z))
                         visibleMovement.Add(unit.Id);
+            if (trackGroups || movement != null)
+            {
                 foreach (int id in peer.Movement)
                     if (!visibleMovement.Contains(id)) peer.PendingGoneMovement.Add(id);
             }
@@ -1207,17 +1214,16 @@ namespace IFZ.ModPack
             position = new Vector3(); owner = null; return false;
         }
 
-        private static void CollectSightGroups(List<SightGroup> groups,List<UnitSample> movement,HashSet<object> seen)
+        private static void CollectSightGroups(List<SightGroup> groups,HashSet<object> seen)
         {
-            groups.Clear();movement.Clear();seen.Clear();
+            groups.Clear();seen.Clear();
             AddSightGroups(GameBridge.Member(GameBridge.Resolve("Gameplay.Units.Enemy.GroupsController"), "Groups") as IEnumerable,
-                groups, movement, seen);
+                groups, seen);
             AddSightGroups(GameBridge.Member(GameBridge.Resolve("Gameplay.Units.SquadsController"), "Squads") as IEnumerable,
-                groups, movement, seen);
+                groups, seen);
         }
 
-        private static void AddSightGroups(IEnumerable source, List<SightGroup> groups,
-                                           List<UnitSample> movement, HashSet<object> seen)
+        private static void AddSightGroups(IEnumerable source, List<SightGroup> groups, HashSet<object> seen)
         {
             if (source == null) return;
             foreach (object group in source)
@@ -1228,8 +1234,7 @@ namespace IFZ.ModPack
                 if (string.IsNullOrEmpty(id) || !(position is Vector3)) continue;
                 Vector3 p = (Vector3)position;
                 int handle = NetHost.HandleOf(group);
-                groups.Add(new SightGroup { Id = id, Owner = NetCoop.OwnerOfSquad(handle), X = p.x, Z = p.z });
-                movement.Add(new UnitSample { Id = handle, X = p.x, Z = p.z });
+                groups.Add(new SightGroup { Id = id, Handle = handle, Owner = NetCoop.OwnerOfSquad(handle), X = p.x, Z = p.z });
             }
         }
 
@@ -1261,13 +1266,13 @@ namespace IFZ.ModPack
             if (!Hosting() || NetRoom.Count == 0) return;
             // Sight needs group identities and positions, not every character's
             // definition or a second population ownership attribution pass.
-            CollectSightGroups(SightGroupsScratch,SightMovementScratch,SightReferencesScratch);
+            CollectSightGroups(SightGroupsScratch,SightReferencesScratch);
             HashSet<string> connected=ConnectedOwnersScratch;connected.Clear();
             foreach (NetRoom.Entry entry in NetRoom.Snapshot)
             {
                 connected.Add(entry.Owner);
                 if (entry.Session == null || !entry.Session.Active || !entry.Session.WorldSynchronized) continue;
-                NetMessage sight = SightForSamples(entry.Owner,SightGroupsScratch,SightMovementScratch,false);
+                NetMessage sight = SightForSamples(entry.Owner,SightGroupsScratch,null,false,trackGroups:true);
                 if (sight != null) entry.Session.SendTo(sight);
                 NetMessage revoke = TakeMovementRevocations(entry.Owner);
                 if (revoke != null) entry.Session.SendTo(revoke);
@@ -1349,7 +1354,7 @@ namespace IFZ.ModPack
                 }
             }
             Groups.Clear(); Icons.Clear(); Sensors.Clear(); Peers.Clear(); _remote = null;
-            SightGroupsScratch.Clear();SightMovementScratch.Clear();SightReferencesScratch.Clear();
+            SightGroupsScratch.Clear();SightReferencesScratch.Clear();
             ConnectedOwnersScratch.Clear();LeftOwnersScratch.Clear();
             SensorCells.Clear(); MaxSensorRadius.Clear();
             _iconViews = new ConditionalWeakTable<object, IconView>();

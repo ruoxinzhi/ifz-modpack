@@ -658,6 +658,13 @@ internal static class PlayerVisionBoundaryRegressionTests
                         && groups[0].CharacterIds.Length == 1 && groups[0].CharacterIds[0] == visible.Identity,
                     "groups=" + groups.Count + " total=" + (groups.Count == 0 ? -1 : groups[0].Members)
                         + " projected=" + (groups.Count == 0 ? -1 : groups[0].CharacterIds.Length));
+                var reveal = NetVision.RevealMovement("p1", NetGroups.CollectSelected(new HashSet<string> { squad.Id }));
+                var tracks = new NetDelta();
+                if (reveal != null) { fixture.Session.SendTo(reveal); tracks.ApplyDelta(fixture.Link.Sent.Last()); }
+                int handle = collected.Single().Handle;
+                check("Partial squad view: newly visible movement matches the group's native roster even with one hidden identity",
+                    tracks.CountOf(handle) == 2 && tracks.KindOf(handle) == 1,
+                    "members=" + tracks.CountOf(handle) + " kind=" + tracks.KindOf(handle));
                 var hits = NetCmd.EncCombat(new List<CombatState> {
                     new CombatState { Id = visible.Identity, Hp01 = .6f }, new CombatState { Id = hidden.Identity, Hp01 = .7f } });
                 var wounds = NetCmd.DecCombat(NetVision.FilterFor("p1", hits).Payload);
@@ -670,12 +677,18 @@ internal static class PlayerVisionBoundaryRegressionTests
                     members.Count == 3 && definitions.Count == 1 && definitions[0].Id == "friendly-soldier",
                     "members=" + members.Count + " definitions=" + definitions.Count);
                 visible.IndividualPosition = new Vector3(105f, 0f, 0f);
+                check("Partial squad view: a group with every member out of sight produces no reveal movement",
+                    NetVision.RevealMovement("p1", collected) == null, "group center is still visible");
                 var unseen = NetCmd.DecGroups(NetVision.FilterFor("p1", NetCmd.EncGroups(collected)).Payload);
                 NetMessage withdrawn = NetVision.SightFor("p1", collected, false);
                 var sight = withdrawn == null ? null : new NetReader(withdrawn.Payload);
                 check("Partial squad view: losing every member does not send a false retirement",
                     unseen.Count == 0 && sight != null && sight.I32() > 0 && sight.U16() == 0 && !sight.HasMore(), "groups=" + unseen.Count
                         + " sightChanged=" + (withdrawn != null));
+                fixture.Link.Sent.Clear(); NetVision.Tick(.2f);
+                foreach (var frame in fixture.Link.Sent.Where(m => m.Type == NetMsg.Delta)) tracks.ApplyDelta(frame);
+                check("Partial squad view: loss of the last visible member also withdraws the guest movement track",
+                    reveal != null && tracks.CountOf(handle) == 0, "remaining=" + tracks.CountOf(handle));
                 visible.IndividualPosition = null; hidden.IndividualPosition = null;
                 fixture.Session.SendTo(update);
                 var restored = NetCmd.DecGroups(fixture.Link.Sent.Last().Payload);
@@ -813,6 +826,18 @@ internal static class PlayerVisionBoundaryRegressionTests
     {
         using (var fixture = new Fixture(true))
         {
+            NetCoop.NoteSquadOwner(501, "p1");
+            var reveal = NetVision.RevealMovement("p1", new List<GroupState> {
+                new GroupState { Id="owned", Owner="p1", Handle=501, X=900, Members=4 },
+                new GroupState { Id="crowd", Handle=502, X=10, Members=300 },
+                new GroupState { Id="gone", Handle=503, X=12, Members=0 },
+                new GroupState { Id="distant", Handle=504, X=900, Members=5 } });
+            var visible = new NetDelta();
+            if (reveal != null) { fixture.Session.SendTo(reveal); visible.ApplyDelta(fixture.Link.Sent.Last()); }
+            check("Player vision transport: reveal preserves squad counts, saturates large swarms and omits empty and unseen groups",
+                visible.KnownIds.Count() == 2 && visible.KindOf(501) == 0 && visible.CountOf(501) == 4
+                    && visible.KindOf(502) == 1 && visible.CountOf(502) == 255,
+                "revealed=" + string.Join(",", visible.KnownIds));
             var receiver = new NetDelta();
             fixture.Link.Sent.Clear();
             fixture.Session.SendTo(MovementFrame(NetMsg.Delta, 100, 401, 10f));
