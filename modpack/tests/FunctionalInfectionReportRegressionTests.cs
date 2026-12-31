@@ -29,6 +29,7 @@ internal static class FunctionalInfectionReportRegressionTests
         int hourLength = Controllers.Time.TimeController.HourLengthInGts;
         try
         {
+            BiteOutcome(check);
             TreatmentOwner(check);
             Report(check);
             ProtocolRefusal(check);
@@ -40,6 +41,60 @@ internal static class FunctionalInfectionReportRegressionTests
             NetCoop.Enter(owner);
             Controllers.Time.TimeController.GameplayTime = time;
             Controllers.Time.TimeController.HourLengthInGts = hourLength;
+        }
+    }
+
+    private static void BiteOutcome(Action<string, bool, string> check)
+    {
+        float roll = UnityEngine.Random.Value;
+        var tracked = (List<object>)typeof(GameBridge).GetField("Seen", Hidden).GetValue(null);
+        object[] previous = tracked.ToArray();
+        var guestReady = typeof(NetPatches).GetField("_guestReadySent", Hidden);
+        object wasReady = guestReady.GetValue(null);
+        try
+        {
+            Set(typeof(NetPatches), "_hosting", true);
+            UnityEngine.Random.Value = 0f;
+            var settings = new InfectionSection { BiteChancePerHit = 1f, SeverityPerBite = .25f };
+            InfectionPatches.Apply(new ModPackConfig { Enabled = true, Infection = settings });
+            check("Bite: both HP samples are registered on the actual victim's damage callback",
+                HarmonyLib.Harmony.Active.Contains("ifz.modpack.infection|Gameplay.Units.Characters.Character.ReceiveDamage|True|True"), "");
+            var source = new { Character = new { Type = "Infected" } };
+            var weapon = new Gameplay.Units.Equipment.Weapon { IsMelee = true };
+            var player = new Gameplay.Units.Characters.Character("Player");
+            var protector = new Gameplay.Units.Characters.Character("Player");
+            var npc = new Gameplay.Units.Characters.Character("Bandits");
+            void Hit(Gameplay.Units.Characters.Character target, bool accepted, float loss, object applier)
+            {
+                InfectionPatches.ReceiveDamagePrefix(target, weapon, applier, out float before);
+                target.Health.SetHp(target.Health.Hp - loss);
+                InfectionPatches.ReceiveDamagePostfix(target, accepted, before);
+            }
+            Hit(player, false, 0f, source);
+            check("Bite: group immunity and armor rejection cannot infect an unhurt colonist", InfectionControl.Count == 0, "cases=" + InfectionControl.Count);
+            InfectionPatches.ReceiveDamagePrefix(player, weapon, source, out float original);
+            Hit(protector, true, 10f, source);
+            InfectionPatches.ReceiveDamagePostfix(player, true, original);
+            check("Bite: a redirected wound infects the actual protector only once", InfectionControl.Get(player.Health) == null
+                && InfectionControl.Get(protector.Health)?.Severity == .25f, "cases=" + InfectionControl.Count);
+            Hit(protector, false, 0f, source);
+            check("Bite: a blocked second hit does not deepen an existing infection", InfectionControl.Get(protector.Health)?.Severity == .25f, "severity=" + InfectionControl.Get(protector.Health)?.Severity);
+            Hit(protector, true, 1f, source);
+            check("Bite: a second real wound still increases severity", InfectionControl.Get(protector.Health)?.Severity == .5f, "severity=" + InfectionControl.Get(protector.Health)?.Severity);
+            Hit(npc, true, 1f, source);
+            Hit(player, true, 1f, new { Character = new { Type = "Human" } });
+            weapon.IsMelee = false; Hit(player, true, 1f, source); weapon.IsMelee = true;
+            Hit(player, true, player.Health.Hp, source);
+            check("Bite: non-player victims, human attackers, ranged and lethal damage never create a case", InfectionControl.Count == 1, "cases=" + InfectionControl.Count);
+            Set(typeof(NetPatches), "_hosting", false); guestReady.SetValue(null, true);
+            Hit(protector, true, 1f, source);
+            check("Bite: guest playback cannot independently worsen a host case", InfectionControl.Get(protector.Health)?.Severity == .5f, "severity=" + InfectionControl.Get(protector.Health)?.Severity);
+        }
+        finally
+        {
+            guestReady.SetValue(null, wasReady);
+            tracked.Clear(); tracked.AddRange(previous);
+            UnityEngine.Random.Value = roll; InfectionPatches.RemoveAll();
         }
     }
 
