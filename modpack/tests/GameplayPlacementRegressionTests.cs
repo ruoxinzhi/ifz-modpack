@@ -25,12 +25,14 @@ internal static class GameplayPlacementRegressionTests
         MapEssentials.Map.RawBound = new Rect(-50f, -50f, 100f, 100f);
         var submitted = new List<string>();
         object squad = new object();
+        object oldCursor = GameInput.CursorsManager.CurrentCursor;
         NativeGameplayPlacement.CanControl = target => ReferenceEquals(target, squad);
         NativeGameplayPlacement.CanSubmit = () => true;
-            NativeGameplayPlacement.WorldMousePosition = () => new Vector3(12.34f, 4.56f, -7.89f);
+        NativeGameplayPlacement.WorldMousePosition = () => new Vector3(12.34f, 4.56f, -7.89f);
         NativeGameplayPlacement.Submit = (target, action, position) =>
             submitted.Add(action + ":" + position.x + "," + position.y + "," + position.z);
-        NativeGameplayPlacement.IsWorldCursor = cursor => cursor is GameInput.DefaultGameCursor;
+        NativeGameplayPlacement.IsWorldCursor = (Func<object, bool>)Delegate.CreateDelegate(typeof(Func<object, bool>),
+            typeof(UiGameplayBridge).GetMethod("IsWorldCursor", Hidden));
         NativeGameplayPlacement.PointerOverUi = () => false;
         try
         {
@@ -73,8 +75,38 @@ internal static class GameplayPlacementRegressionTests
                 !pauseAfterTick && !NativeGameplayPlacement.Active,
                 "pause route continued=" + pauseAfterTick + " active=" + NativeGameplayPlacement.Active);
 
-            NativeGameplayPlacement.Begin(squad, 1);
             NativeGameplayPlacement.WorldMousePosition = () => new Vector3(12.34f, 4.56f, -7.89f);
+            foreach (object selection in new object[] { new Gameplay.Units.Workers.WorkSystem.AreaWorkSystem.AreaScavengeCursor(),
+                                                     new Gameplay.Units.SquadsSelectionCursor() })
+            {
+                string name = selection.GetType().Name;
+                GameInput.CursorsManager.CurrentCursor = selection;
+                bool armed = NativeGameplayPlacement.Begin(squad, 1);
+                check("Gameplay placement: an active " + name + " keeps its own map gesture",
+                    !armed && !NativeGameplayPlacement.Active, "armed=" + armed);
+                NativeGameplayPlacement.Cancel();
+
+                GameInput.CursorsManager.CurrentCursor = new Gameplay.Units.Cursors.SquadCursor();
+                bool started = NativeGameplayPlacement.Begin(squad, 0);
+                GameInput.CursorsManager.CurrentCursor = selection;
+                NativeGameplayPlacement.Tick();
+                check("Gameplay placement: switching to " + name + " dismisses the placement prompt before release",
+                    started && !NativeGameplayPlacement.Active && submitted.Count == 0,
+                    "active=" + NativeGameplayPlacement.Active + " submitted=" + submitted.Count);
+                NativeGameplayPlacement.Cancel();
+
+                GameInput.CursorsManager.CurrentCursor = new Gameplay.Units.Cursors.SquadCursor();
+                started = NativeGameplayPlacement.Begin(squad, 1);
+                GameInput.CursorsManager.CurrentCursor = selection;
+                // CursorsManager can dispatch mouse-up before the mod's next Tick.
+                bool nativeRelease = NativeGameplayPlacement.PrimaryPrefix(selection, .3f);
+                check("Gameplay placement: same-frame " + name + " release reaches native drag cleanup without deploying",
+                    started && nativeRelease && !NativeGameplayPlacement.Active && submitted.Count == 0,
+                    "nativeRelease=" + nativeRelease + " submitted=" + submitted.Count);
+                NativeGameplayPlacement.Cancel(); submitted.Clear();
+            }
+            GameInput.CursorsManager.CurrentCursor = new Gameplay.Units.Cursors.SquadWeaponCursor();
+            NativeGameplayPlacement.Begin(squad, 1);
             bool continueVanilla = NativeGameplayPlacement.PrimaryPrefix(new Gameplay.Units.Cursors.SquadWeaponCursor(), 0.05f);
             check("Gameplay placement: one valid primary map click submits the exact action and point once",
                 !continueVanilla && !NativeGameplayPlacement.Active
@@ -84,6 +116,7 @@ internal static class GameplayPlacementRegressionTests
         finally
         {
             NativeGameplayPlacement.RemoveAll();
+            GameInput.CursorsManager.CurrentCursor = oldCursor;
             MapEssentials.Map.RawBound = oldBound;
             MapEssentials.Map.Mapper = oldMapper;
             Input.Down.Remove(KeyCode.Escape);
@@ -211,4 +244,19 @@ internal static class GameplayPlacementRegressionTests
             MapEssentials.Map.Mapper = oldMapper;
         }
     }
+}
+
+namespace GameInput
+{
+    internal static class CursorsManager { public static object CurrentCursor { get; set; } }
+}
+
+namespace Gameplay.Units
+{
+    internal sealed class SquadsSelectionCursor : GameInput.DefaultGameCursor { }
+}
+
+namespace Gameplay.Units.Workers.WorkSystem.AreaWorkSystem
+{
+    internal sealed class AreaScavengeCursor : GameInput.DefaultGameCursor { }
 }
