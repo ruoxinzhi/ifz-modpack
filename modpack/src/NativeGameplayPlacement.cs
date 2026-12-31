@@ -54,8 +54,7 @@ namespace IFZ.ModPack
                 return 0;
             }
 
-            // Placement accepts any native GameCursor. Patch the base implementation and every
-            // concrete override loaded in this process; UI hit testing remains the only exclusion.
+            // Release can be handled by the base implementation or a cursor-specific override.
             PatchDeclared(cursorBase, "OnReleasedPrimary", "PrimaryPrefix");
             PatchDeclared(cursorBase, "OnReleasedSecondary", "SecondaryPrefix");
             foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
@@ -115,6 +114,14 @@ namespace IFZ.ModPack
             ModPackHud.SetStatus(playerMessage, 15f);
         }
 
+        // Shift and Ctrl switch cursors without closing the squad panel. These cursors start
+        // selection on press and must receive the matching release to finish their drag.
+        private static bool SelectingArea(object cursor)
+        {
+            return cursor is Gameplay.Units.SquadsSelectionCursor
+                || cursor is Gameplay.Units.Workers.WorkSystem.AreaWorkSystem.AreaScavengeCursor;
+        }
+
         internal static bool Begin(object target, byte action, Func<bool> contextCurrent = null, Action changed = null)
         {
             if (!_installed || target == null || action > 1 || CanControl == null || !CanControl(target))
@@ -126,6 +133,12 @@ namespace IFZ.ModPack
             if (CanSubmit == null || !CanSubmit() || Submit == null)
             {
                 ModPackHud.SetStatus("联机同步完成后才能放置。", 6f);
+                return false;
+            }
+            if (SelectingArea(GameInput.CursorsManager.CurrentCursor))
+            {
+                Cancel();
+                ModPackHud.SetStatus("请先退出框选，再点击放置。", 6f);
                 return false;
             }
             if (Active && ReferenceEquals(_target, target) && _action == action)
@@ -213,6 +226,7 @@ namespace IFZ.ModPack
                 Cancel("已取消放置。");
                 return;
             }
+            if (SelectingArea(GameInput.CursorsManager.CurrentCursor)) { Cancel("已切换到框选，放置已取消。"); return; }
             if (_contextCurrent != null && !_contextCurrent()) { Cancel("小队面板已关闭，放置已取消。"); return; }
             if (CanControl == null || !CanControl(_target)) { Cancel("小队控制权已变化，放置已取消。"); return; }
         }
@@ -220,6 +234,7 @@ namespace IFZ.ModPack
         public static bool PrimaryPrefix(object __instance, float holdTime)
         {
             if (!Active) return true;
+            if (SelectingArea(__instance)) { Cancel("已切换到框选，放置已取消。"); return true; }
             if (DecisionPanel.InputBlocked)
             {
                 Cancel("弹窗已打开，放置已取消。");
