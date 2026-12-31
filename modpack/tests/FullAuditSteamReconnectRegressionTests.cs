@@ -264,6 +264,7 @@ internal static class FullAuditSteamReconnectRegressionTests
             At(Guest, () => { SteamP2P.Pump(); reconnect.Tick(45f); reconnect.Tick(0.01f); });
             check("Steam loading: a long native load and queued heartbeats survive on both peers",
                 recovered.Active && reconnect.Active, "host=" + recovered.Reason + " guest=" + reconnect.Reason);
+            LargeMapBaseline(check, recovered, reconnect);
             const ulong unfinishedRemote = 76561198000002999UL;
             At(Host, () =>
             {
@@ -307,6 +308,42 @@ internal static class FullAuditSteamReconnectRegressionTests
         check("Identity feedback: a rejected proof names identity verification instead of the address",
             invalid.Contains("身份") && invalid.Contains("验证"), invalid);
         LocalIdentityRecovery(check);
+    }
+
+    private static void LargeMapBaseline(Action<string, bool, string> check, NetSession host, NetSession guest)
+    {
+        var saved = NetAreaWorks.ExportWorld();
+        var active = NetAreaWorks.Active; var guestMode = NetAreaWorks.GuestMode;
+        try
+        {
+            const int count = 65536;
+            var map = new List<NetAreaWorks.WorldData>(count);
+            for (int id = 1; id <= count; id++)
+                map.Add(new NetAreaWorks.WorldData { MapId = id.ToString(), Removed = true });
+            NetAreaWorks.Active = () => true; NetAreaWorks.GuestMode = () => false;
+            NetAreaWorks.ImportWorld(map);
+            host.OnWorldReady = () => host.BeginBaseline(NetAreaWorks.Baseline());
+            int received = 0, frame = 0; bool ordered = true;
+            guest.OnNativeTaskState = message =>
+            {
+                var reader = new NetReader(message.Payload);
+                if (reader.U8() == 2) ordered &= reader.Text() == (++received).ToString() && reader.Bool();
+            };
+            At(Guest, () => guest.SendTo(new NetMessage(NetMsg.WorldReady, Array.Empty<byte>())));
+            // At 16 packets per host frame this supported save needs at least 136 s at 30 Hz.
+            for (; frame < 5400 && host.Active && guest.Active && !guest.WorldSynchronized; frame++)
+            {
+                At(Host, () => { SteamP2P.Pump(); host.Tick(1f / 30); });
+                At(Guest, () => { SteamP2P.Pump(); guest.Tick(1f / 30); });
+            }
+            check("Steam loading: a 30 Hz guest finishes all 65536 map records despite a transfer longer than two minutes",
+                ordered && received == count && host.WorldSynchronized && guest.WorldSynchronized,
+                "received=" + received + " frames=" + frame + " host=" + host.Reason + " guest=" + guest.Reason);
+        }
+        finally
+        {
+            NetAreaWorks.ImportWorld(saved); NetAreaWorks.Active = active; NetAreaWorks.GuestMode = guestMode;
+        }
     }
 
     private static bool PumpPair(NetSession guest, Action hostTick, Func<bool> completed)

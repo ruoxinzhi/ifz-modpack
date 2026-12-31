@@ -385,6 +385,36 @@ internal static class FullAuditBaselineFlowRegressionTests
         var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
         try
         {
+            using (var peer = new TcpClient())
+            {
+                peer.Connect(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
+                using (var tx = NetLink.Accepted(listener.AcceptTcpClient()))
+                using (var rx = NetLink.Accepted(peer))
+                using (var host = Host(tx))
+                using (var guest = new NetSession(NetRole.Client, "receiving") { Diagnostic = true })
+                {
+                    guest.JoinOn(rx, 42);
+                    typeof(NetSession).GetField("_phase", Hidden).SetValue(guest, NetPhase.Active);
+                    var progress = new Progress(); int count = 0; bool ordered = true;
+                    host.OnWorldReady = () => host.BeginBaseline(Frames(progress, 4096));
+                    guest.OnUnits = m => ordered &= m.Payload[0] == (byte)count++;
+                    guest.SendTo(new NetMessage(NetMsg.WorldReady, Array.Empty<byte>()));
+                    // Drive simulated guest time only on frames with data. At most 32 messages
+                    // can be dispatched per step; 4096 therefore take over 120 simulated seconds.
+                    var watch = System.Diagnostics.Stopwatch.StartNew();
+                    int steps = 0;
+                    while (host.Active && guest.Active && !guest.WorldSynchronized && watch.ElapsedMilliseconds < 8000)
+                    {
+                        host.Tick(0f);
+                        if (rx.QueuedMessageCount >= 32 || host.WorldSynchronized && rx.HasPendingMessages)
+                        { guest.Tick(1f); steps++; }
+                        else if (host.WorldSynchronized || !host.SendingBaseline || progress.Built % 128 == 0) Thread.Yield();
+                    }
+                    check("Real TCP baseline: sustained dispatch past two minutes still finishes in order",
+                        ordered && count == 4096 && guest.WorldSynchronized && host.WorldSynchronized && steps > 120,
+                        "count=" + count + " steps=" + steps + " guest=" + guest.Reason + " host=" + host.Reason);
+                }
+            }
             using (var sender = new TcpClient())
             using (var guest = new NetSession(NetRole.Client, "receiving") { Diagnostic = true })
             {
@@ -610,6 +640,35 @@ internal static class FullAuditBaselineFlowRegressionTests
         finally { listener.Stop(); }
     }
 
+    private static void SteamDeadline(Action<string, bool, string> check, List<byte[]> packets, bool keepAdvancing)
+    {
+        using (var sender = new SteamLink(1234, true, 42))
+        using (var receiver = new SteamLink(4321, false, 42))
+        using (var guest = new NetSession(NetRole.Client, "receiving") { Diagnostic = true })
+        {
+            guest.JoinOn(receiver, 42);
+            typeof(NetSession).GetField("_phase", Hidden).SetValue(guest, NetPhase.Active);
+            guest.SendTo(new NetMessage(NetMsg.WorldReady, Array.Empty<byte>()));
+            int elapsed = 0;
+            for (int batch = 1; batch <= 62 && guest.Active; batch++)
+            {
+                packets.Clear();
+                if (keepAdvancing || batch == 1)
+                    for (int i = 0; i < 128; i++)
+                        sender.Send(new NetMessage(NetMsg.Snapshot, new NetWriter().I32(batch * 128 + i).Build()));
+                sender.Send(new NetMessage(NetMsg.BaselineProgress, new NetWriter().I32(keepAdvancing ? batch : 1).Build()));
+                sender.Send(NetMessage.Ping(1));
+                foreach (var packet in packets) receiver.Consume(packet, packet.Length);
+                guest.Tick(10f); elapsed += 10;
+                for (int drain = 0; drain < 5 && guest.Active && receiver.HasPendingMessages; drain++) guest.Tick(0f);
+            }
+            check(keepAdvancing ? "Steam baseline: progress without a marker is still bounded by the transfer deadline"
+                                : "Steam baseline: repeating a checkpoint and heartbeats cannot extend a stalled transfer",
+                guest.Reason.Contains("marker not received") && (keepAdvancing ? elapsed > 590 && elapsed <= 620 : elapsed <= 140),
+                "elapsed=" + elapsed + " reason=" + guest.Reason);
+        }
+    }
+
     private static void SteamFlow(Action<string, bool, string> check)
     {
         bool running = Steamworks.SteamAPI.Running; var previous = Steamworks.SteamNetworking.SendPacket;
@@ -684,6 +743,8 @@ internal static class FullAuditBaselineFlowRegressionTests
                 check("Steam baseline: a new fragment keeps the guest connected but duplicates do not",
                     transferring && !guest.Active && guest.Reason.Contains("silent"), "transferring=" + transferring);
             }
+            SteamDeadline(check, packets, false);
+            SteamDeadline(check, packets, true);
             packets.Clear();
             using (var sender = new SteamLink(1234, false))
             {
