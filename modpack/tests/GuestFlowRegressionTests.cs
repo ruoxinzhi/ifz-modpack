@@ -206,10 +206,16 @@ internal static class GuestFlowRegressionTests
             check("Guest flow: connecting client cannot send gameplay commands before Hello",
                 !link.Sent.Exists(m => m.Type == NetMsg.Command), "sent=" + link.Sent.Count);
             link.Sent.Clear(); Activate(client, link);
+            check("Guest flow: the signed handshake activates the client before command checks",
+                client.Active, "phase=" + client.Phase + " reason=" + client.Reason);
+            if (!client.Active) return;
             Call("Issue", NetCmd.EncTide(1f, 101));
             check("Guest flow: handshake alone cannot enable commands before the world baseline",
                 !link.Sent.Exists(m => m.Type == NetMsg.Command), "world synchronized=" + client.WorldSynchronized);
             Synchronize(client, link); link.Sent.Clear();
+            check("Guest flow: the baseline is applied before submitting commands",
+                client.WorldSynchronized, "phase=" + client.Phase + " reason=" + client.Reason);
+            if (!client.WorldSynchronized) return;
             Call("Issue", NetCmd.EncTide(1f, 102));
             check("Guest flow: synchronized client sends a gameplay command exactly once",
                 link.Sent.FindAll(m => m.Type == NetMsg.Command).Count == 1, "sent=" + link.Sent.Count);
@@ -247,10 +253,12 @@ internal static class GuestFlowRegressionTests
                     NetPatches.NoticeLine().Contains("房主已确认") && NetPatches.NoticeLine().Contains("召回"),
                     "notice=" + NetPatches.NoticeLine());
             }
-            NetMenus.SetTruceWith("p0", false);
-            check("Guest flow: diplomacy waits for the host before reporting changed relations",
-                NetPatches.NoticeLine().Contains("等待房主"), "notice=" + NetPatches.NoticeLine());
+            link.Sent.Clear(); NetMenus.SetTruceWith("p0", false);
             NetMessage diplomacy = link.Sent.FindLast(m => m.Type == NetMsg.Command);
+            check("Guest flow: diplomacy waits for the host before reporting changed relations",
+                diplomacy != null && NetCmd.KindOf(diplomacy.Payload) == NetCmd.TruceSeat
+                    && NetPatches.NoticeLine().Contains("等待房主"), "notice=" + NetPatches.NoticeLine());
+            if (diplomacy == null) return;
             ushort diplomacyId = new NetReader(diplomacy.Payload).U16();
             link.Incoming.Enqueue(NetCmd.EncResult(diplomacyId, false, "对方已离线")); client.Tick(0.01f);
             check("Guest flow: host refusal remains visible instead of a claimed diplomatic success",
