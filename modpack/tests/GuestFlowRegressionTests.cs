@@ -488,10 +488,16 @@ internal static class GuestFlowRegressionTests
             client.JoinOn(link, 42); Activate(client, link);
             client.ApplyPendingWorld = dt => false;
             client.SendTo(new NetMessage(NetMsg.WorldReady, new byte[0]));
-            link.Incoming.Enqueue(new NetMessage(NetMsg.BaselineReady, new byte[0]));
-            for (int i = 0; i < 125 && client.Active; i++)
+            for (int i = 0; i < 110 && client.Active; i++)
             { link.Incoming.Enqueue(NetMessage.Ping(1)); client.Tick(1f); }
-            check("Guest flow: a baseline application timeout is distinguished from a missing marker",
+            link.Incoming.Enqueue(new NetMessage(NetMsg.BaselineReady, new byte[0]));
+            for (int i = 0; i < 110 && client.Active; i++)
+            { link.Incoming.Enqueue(NetMessage.Ping(1)); client.Tick(1f); }
+            check("Guest flow: a late baseline marker still gives the city time to apply its world",
+                client.Active && !client.WorldSynchronized, "phase=" + client.Phase + " reason=" + client.Reason);
+            for (int i = 0; i < 15 && client.Active; i++)
+            { link.Incoming.Enqueue(new NetMessage(NetMsg.BaselineReady, new byte[0])); client.Tick(1f); }
+            check("Guest flow: duplicate markers cannot postpone a baseline application timeout",
                 client.Phase == NetPhase.Dropped && client.Reason.Contains("application incomplete"), "phase=" + client.Phase + " reason=" + client.Reason);
         }
         link = new ConnectionJourneyRegressionTests.Link();

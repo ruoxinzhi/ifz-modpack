@@ -88,6 +88,7 @@ internal static class WebRtcDataChannelRegressionTests
         BurstDoesNotOverrunInbox(check, true);
         SlowBaselineReceiver(check, false);
         SlowBaselineReceiver(check, true);
+        SlowBaselineReceiver(check, false, 65536, 15);
         ClosedTailCanBeAborted(check);
         CloseAfterFlushDisposeRace(check);
         NativeCallbackCanReenterDuringSend(check);
@@ -97,9 +98,8 @@ internal static class WebRtcDataChannelRegressionTests
         LateOrderDuringWorldTransfer(check);
     }
 
-    private static void SlowBaselineReceiver(Action<string, bool, string> check, bool legacy)
+    private static void SlowBaselineReceiver(Action<string, bool, string> check, bool legacy, int total = 9000, int guestRate = 30)
     {
-        const int total = 9000;
         var a = new FakeChannel(); var b = new FakeChannel();
         using (var sender = new WebRtcDataChannelLink(a, "host", 93))
         using (var receiver = new WebRtcDataChannelLink(b, "host", 93))
@@ -117,10 +117,10 @@ internal static class WebRtcDataChannelRegressionTests
             host.OnWorldReady = () => host.BeginBaseline(Stream());
             guest.OnSnapshot = m => { if (new NetReader(m.Payload).I32() != ++received) ordered = false; };
             guest.SendTo(new NetMessage(NetMsg.WorldReady, new byte[0]));
-            for (int tick = 0; tick < 1100 && host.Active && guest.Active && !guest.WorldSynchronized; tick++)
+            for (int tick = 0; tick < total / 24 + 725 && host.Active && guest.Active && !guest.WorldSynchronized; tick++)
             {
                 int before = received;
-                if (legacy || tick < 8 || tick >= 55) guest.Tick(1f / 30);
+                if (legacy || tick < 8 || tick >= 55) guest.Tick(1f / guestRate);
                 maxDispatch = Math.Max(maxDispatch, received - before);
                 foreach (var packet in b.Sent)
                 {
@@ -128,12 +128,12 @@ internal static class WebRtcDataChannelRegressionTests
                     if (!legacy || type == NetMsg.WorldReady || type == NetMsg.Ping || type == NetMsg.Pong) a.Push(packet);
                 }
                 b.Sent.Clear();
-                for (int i = 0; i < 4; i++) host.Tick(1f / 120);
+                for (int i = 0; i < 120 / guestRate; i++) host.Tick(1f / 120);
                 foreach (var packet in a.Sent) b.Push(packet);
                 a.Sent.Clear(); peak = Math.Max(peak, built - received);
             }
-            check("WebRTC baseline: 120 Hz host completes 9000 ordered messages for "
-                + (legacy ? "a 30 Hz legacy guest" : "a 30 Hz guest that stops pumping and resumes"),
+            check("WebRTC baseline: 120 Hz host completes " + total + " ordered messages for a " + guestRate
+                + (legacy ? " Hz legacy guest" : " Hz guest that stops pumping and resumes"),
                 ordered && maxDispatch <= 32 && peak <= 1024 && received == total && host.WorldSynchronized && guest.WorldSynchronized,
                 "received=" + received + " peak=" + peak + " perTick=" + maxDispatch + " " + guest.Reason);
         }

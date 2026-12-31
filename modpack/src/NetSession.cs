@@ -51,7 +51,7 @@ namespace IFZ.ModPack
         private bool _progressSupported;
         private int _checkpoint, _confirmed, _batchMessages, _batchBytes;
         private float _legacyAllowance;
-        private bool NeedsProgress { get { return _link is WebRtcDataChannelLink || _link is SteamLink; } }
+        private bool NeedsProgress { get { return _link is WebRtcDataChannelLink || _link is SteamLink || _link is NetLink; } }
         public bool SendingBaseline { get { return _sendingBaseline || _capturingBaseline; } }
 
         private INetLink _link;
@@ -84,7 +84,8 @@ namespace IFZ.ModPack
         internal bool AwaitingGuestCity
         { get { return _role == NetRole.Host && Active && !_peerWorldReady && OnWorldReady != null && !SendingBaseline && !WorldSynchronized; } }
         private float _worldLoadClock;
-        private float _baselineClock;
+        private float _baselineClock, _baselineTransferClock;
+        private int _receivedCheckpoint;
         public bool WorldSynchronized { get; private set; }
         internal Func<float, bool> ApplyPendingWorld;
         public Action OnBaselineReady;
@@ -778,7 +779,7 @@ namespace IFZ.ModPack
             if (scope) msg = PrepareOutbound(msg, units);
             if (msg == null) return;
             if (_role == NetRole.Client && msg != null && msg.Type == NetMsg.WorldReady)
-            { _loadingCity = false; _worldReadySent = true; _baselineReceived = WorldSynchronized = false; _baselineClock = 0f; }
+            { _loadingCity = false; _worldReadySent = true; _baselineReceived = WorldSynchronized = false; _baselineClock = _baselineTransferClock = 0f; }
             bool control = msg.Type == NetMsg.Bye || msg.Type == NetMsg.Ping || msg.Type == NetMsg.Pong
                 || msg.Type == NetMsg.Chat || msg.Type == NetMsg.ChatReceipt || msg.Type == NetMsg.CmdResult || msg.Type == NetMsg.SaveNotice;
             INetBackpressureLink buffered = _link as INetBackpressureLink;
@@ -818,7 +819,14 @@ namespace IFZ.ModPack
                 if (sequence == 0) _progressSupported = true;
                 else if (_sendingBaseline && sequence > _confirmed && sequence <= _checkpoint) _confirmed = sequence;
             }
-            else if (_worldReadySent && !WorldSynchronized && sequence > 0) _link.Send(Progress(sequence));
+            else if (_worldReadySent && !_baselineReceived && sequence > _receivedCheckpoint)
+            {
+                // Only a new checkpoint dispatched after its ordered batch proves that
+                // the world is advancing. Heartbeats and repeated checkpoints do not.
+                _receivedCheckpoint = sequence;
+                _baselineClock = 0f;
+                _link.Send(Progress(sequence));
+            }
         }
 
         private void CancelOutbound()
@@ -827,7 +835,7 @@ namespace IFZ.ModPack
             _deferred.Clear(); _deferredBytes = 0; _outgoing = _baselineMarker = null;
             _capturingBaseline = _sendingBaseline = _outgoingIsMarker = false;
             _progressSupported = false;
-            _checkpoint = _confirmed = _batchMessages = _batchBytes = 0;
+            _checkpoint = _confirmed = _batchMessages = _batchBytes = _receivedCheckpoint = 0;
             if (source != null) try { source.Dispose(); } catch (Exception e) { ModPackLog.Warn("baseline disposal: " + e.Message); }
         }
         private void PumpOutbound()
@@ -936,7 +944,11 @@ namespace IFZ.ModPack
             }
             NetLink tcp = _link as NetLink;
             if (tcp != null && !string.IsNullOrEmpty(tcp.RemoteAddress)) SelectedAddress = tcp.RemoteAddress;
-            if (_role == NetRole.Client && _worldReadySent && !WorldSynchronized) _baselineClock += unscaledDt;
+            if (_role == NetRole.Client && _worldReadySent && !WorldSynchronized)
+            {
+                _baselineClock += unscaledDt;
+                if (!_baselineReceived) _baselineTransferClock += unscaledDt;
+            }
             if (_role == NetRole.Host && Active && !_peerWorldReady) _worldLoadClock += unscaledDt;
 
             if (_phase == NetPhase.Linking && _link.Connected) OnLinkUp();
@@ -1130,7 +1142,8 @@ namespace IFZ.ModPack
                     return;
                 }
                 if (!ReferenceEquals(_link, link) || !Active) return;
-                if (!WorldSynchronized && _baselineClock > BaselineTimeoutSec)
+                if (!WorldSynchronized && (_baselineClock > BaselineTimeoutSec
+                    || !_baselineReceived && _baselineTransferClock > WorldLoadTimeoutSec))
                 {
                     Fail(_baselineReceived ? "world synchronization stalled: application incomplete"
                         : "world synchronization stalled: marker not received");
@@ -1173,6 +1186,8 @@ namespace IFZ.ModPack
                     if (_role == NetRole.Client && _worldReadySent && !WorldSynchronized)
                     {
                         if (msg.Payload.Length != 0) throw new InvalidOperationException("invalid baseline marker");
+                        // Binding the world has its own budget, starting only on the first marker.
+                        if (!_baselineReceived) _baselineClock = 0f;
                         _baselineReceived = true;
                     }
                     break;
@@ -1379,7 +1394,7 @@ namespace IFZ.ModPack
             _hostSaving = false;
             _worldReadySent = _baselineReceived = WorldSynchronized = false;
             _peerWorldReady = false; _worldLoadClock = 0f;
-            _baselineClock = 0f;
+            _baselineClock = _baselineTransferClock = 0f;
             AwaitingRoomApproval = false;
             _offeredTx = _offeredTy = _offeredZoom = _offeredFingerprint = 0;
             OfferedPadding = 1; OfferedExpeditionSize = 9;
